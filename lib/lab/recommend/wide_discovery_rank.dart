@@ -49,8 +49,18 @@ const double _redundancyDecay = 0.5;
 // Exact normalized title only: do not infer a series or author from title text.
 const double _titleExposureDecay = 0.75;
 const int _deepVisibilityWindow = 6;
+const int _secondDeepVisibilityWindow = 12;
 const int _olderDeepMinMonths = 24;
 const double _olderDeepRelevanceFloorRatio = 0.5;
+const int _explorationStride = 5;
+
+/// Computes the default adaptive per-tag exposure ceiling for [limit] picks.
+int defaultWideMaxPerTag(int limit) {
+  if (limit <= 0) {
+    return 0;
+  }
+  return math.max(2, (limit + 2) ~/ 3);
+}
 
 /// Re-ranks wide discovery picks from explicit multi-page tag results.
 ///
@@ -60,30 +70,53 @@ const double _olderDeepRelevanceFloorRatio = 0.5;
 /// hard-filtered by [mixDiscovery]. Positive works always precede neutral
 /// works, which precede negative works; deep promotion never overrules those
 /// exclusions or promotes a non-positive work.
+///
+/// [maxPerTag] enforces an explicit per-primary-tag exposure ceiling in the
+/// positive tier while alternative non-capped positive candidates remain. When
+/// omitted, [defaultWideMaxPerTag] is used.
 List<DiscoveryPick> rankWidePicks({
   required TagPreferenceProfile profile,
   required Map<String, List<ComicSimple>> byTag,
   required Set<int> excludedIds,
   required Set<int> seenIds,
   required Set<int> deeperIds,
+  Set<int> priorSeenIds = const <int>{},
+  Set<int> explicitlySelectedIds = const <int>{},
   int limit = 18,
+  int? maxPerTag,
+  bool applyTagRarity = true,
 }) {
   if (limit <= 0 || byTag.isEmpty) {
     return const <DiscoveryPick>[];
   }
 
+  final effectiveExcluded = explicitlySelectedIds.isEmpty
+      ? excludedIds
+      : <int>{
+          for (final id in excludedIds)
+            if (!explicitlySelectedIds.contains(id)) id,
+        };
+  final effectiveSeen = explicitlySelectedIds.isEmpty
+      ? seenIds
+      : <int>{
+          for (final id in seenIds)
+            if (!explicitlySelectedIds.contains(id)) id,
+        };
+
   final base = mixDiscovery(
     profile: profile,
     byTag: byTag,
-    excludedIds: excludedIds,
-    seenIds: seenIds,
+    excludedIds: effectiveExcluded,
+    seenIds: effectiveSeen,
     limit: _maxWideCandidates,
+    applyTagRarity: applyTagRarity,
   );
   if (base.isEmpty) {
     return const <DiscoveryPick>[];
   }
 
   final positives = <_WideCandidate>[];
+  final seenPositives = <_WideCandidate>[];
   final neutrals = <_WideCandidate>[];
   final negatives = <_WideCandidate>[];
   for (var i = 0; i < base.length; i++) {
@@ -97,6 +130,9 @@ List<DiscoveryPick> rankWidePicks({
       }
       canonicalTags.add(key);
     }
+    final isPriorSeen =
+        priorSeenIds.contains(pick.comic.id) &&
+        !explicitlySelectedIds.contains(pick.comic.id);
     final candidate = _WideCandidate(
       pick: pick,
       canonicalTags: canonicalTags,
@@ -108,7 +144,11 @@ List<DiscoveryPick> rankWidePicks({
       titleKey: _discoveryTitleKey(pick.comic.title),
     );
     if (pick.score > 0.0) {
-      positives.add(candidate);
+      if (isPriorSeen) {
+        seenPositives.add(candidate);
+      } else {
+        positives.add(candidate);
+      }
     } else if (pick.score == 0.0) {
       neutrals.add(candidate);
     } else {
@@ -116,20 +156,36 @@ List<DiscoveryPick> rankWidePicks({
     }
   }
 
-  if (positives.isEmpty && neutrals.isEmpty && negatives.isEmpty) {
+  if (positives.isEmpty &&
+      seenPositives.isEmpty &&
+      neutrals.isEmpty &&
+      negatives.isEmpty) {
     return const <DiscoveryPick>[];
   }
 
   positives.sort(_compareWideCandidates);
+  seenPositives.sort(_compareWideCandidates);
   neutrals.sort(_compareWideCandidates);
   negatives.sort(_compareWideCandidates);
 
+  final effectiveCap = (maxPerTag != null && maxPerTag > 0)
+      ? maxPerTag
+      : defaultWideMaxPerTag(limit);
   final selected = <_WideCandidate>[];
   if (positives.isNotEmpty) {
     _selectDiversifiedPositives(
       pool: positives,
       maxTake: math.min(limit, positives.length),
       selected: selected,
+      maxPerTag: effectiveCap,
+    );
+  }
+  if (selected.length < limit && seenPositives.isNotEmpty) {
+    _selectDiversifiedPositives(
+      pool: seenPositives,
+      maxTake: math.min(limit - selected.length, seenPositives.length),
+      selected: selected,
+      maxPerTag: effectiveCap,
     );
   }
 
@@ -150,9 +206,10 @@ List<DiscoveryPick> rankWidePicks({
     }
   }
 
-  if (positives.any((candidate) => candidate.isPositiveDeep)) {
+  final promotionPool = positives.isNotEmpty ? positives : seenPositives;
+  if (promotionPool.any((candidate) => candidate.isPositiveDeep)) {
     _promoteDeepWork(
-      positives: positives,
+      positives: promotionPool,
       selected: selected,
       limit: limit,
     );
@@ -167,13 +224,50 @@ void _selectDiversifiedPositives({
   required List<_WideCandidate> pool,
   required int maxTake,
   required List<_WideCandidate> selected,
+  required int maxPerTag,
 }) {
   final state = _DiversityState();
+  final reserveUnrepresented = maxTake >= 6;
   for (var step = 0; step < maxTake; step++) {
+    var hasUncapped = false;
+    var hasUnrepresented = false;
+    for (final candidate in pool) {
+      if (candidate.picked) {
+        continue;
+      }
+      final primaryExposure = candidate.primaryTag.isEmpty
+          ? 0
+          : (state.tagExposure[candidate.primaryTag] ?? 0);
+      if (maxPerTag > 0 && primaryExposure < maxPerTag) {
+        hasUncapped = true;
+      }
+      if (candidate.primaryTag.isNotEmpty && primaryExposure == 0) {
+        hasUnrepresented = true;
+      }
+      if (hasUncapped && hasUnrepresented) {
+        break;
+      }
+    }
+
+    final isExplorationSlot =
+        reserveUnrepresented &&
+        hasUnrepresented &&
+        ((step + 1) % _explorationStride == 0);
+
     _WideCandidate? best;
     var bestEffective = double.negativeInfinity;
     for (final candidate in pool) {
       if (candidate.picked) {
+        continue;
+      }
+      final primaryExposure = candidate.primaryTag.isEmpty
+          ? 0
+          : (state.tagExposure[candidate.primaryTag] ?? 0);
+      if (isExplorationSlot) {
+        if (candidate.primaryTag.isEmpty || primaryExposure != 0) {
+          continue;
+        }
+      } else if (hasUncapped && maxPerTag > 0 && primaryExposure >= maxPerTag) {
         continue;
       }
       final factor = _diversityFactor(candidate, state);
@@ -230,34 +324,77 @@ void _promoteDeepWork({
     return;
   }
   final windowEnd = math.min(_deepVisibilityWindow, selected.length) - 1;
+  _WideCandidate? firstDeepInWindow;
   for (var i = 0; i <= windowEnd; i++) {
     if (selected[i].isPositiveDeep) {
-      return;
+      firstDeepInWindow = selected[i];
+      break;
     }
   }
 
-  final bestDeep = _selectDeepToPromote(positives);
-  if (bestDeep == null) {
-    return;
+  if (firstDeepInWindow == null) {
+    final bestDeep = _selectDeepToPromote(positives);
+    if (bestDeep != null) {
+      final targetIndex = math.min(
+        _deepVisibilityWindow - 1,
+        selected.length - 1,
+      );
+      final existingIndex = selected.indexOf(bestDeep);
+      if (existingIndex >= 0) {
+        selected.removeAt(existingIndex);
+        selected.insert(targetIndex, bestDeep);
+      } else {
+        selected.insert(targetIndex, bestDeep);
+        if (selected.length > limit) {
+          selected.removeLast();
+        }
+      }
+      firstDeepInWindow = bestDeep;
+    }
   }
 
-  final targetIndex = math.min(
-    _deepVisibilityWindow - 1,
-    selected.length - 1,
-  );
-  final existingIndex = selected.indexOf(bestDeep);
-  if (existingIndex >= 0) {
-    selected.removeAt(existingIndex);
-    selected.insert(targetIndex, bestDeep);
-    return;
-  }
-  selected.insert(targetIndex, bestDeep);
-  if (selected.length > limit) {
-    selected.removeLast();
+  // When the batch is large enough, ensure a second distinct positive deep or
+  // older-listed work is visible in the second half without disturbing slot 0..5.
+  if (limit >= _secondDeepVisibilityWindow &&
+      selected.length >= _secondDeepVisibilityWindow &&
+      firstDeepInWindow != null) {
+    var deepCount = 0;
+    for (final candidate in selected) {
+      if (candidate.isPositiveDeep) {
+        deepCount++;
+      }
+    }
+    if (deepCount < 2) {
+      final secondDeep = _selectDeepToPromote(
+        positives,
+        exclude: <_WideCandidate>{firstDeepInWindow},
+      );
+      if (secondDeep != null) {
+        final targetIndex = math.min(
+          _secondDeepVisibilityWindow - 1,
+          selected.length - 1,
+        );
+        final existingIndex = selected.indexOf(secondDeep);
+        if (existingIndex >= 0) {
+          if (existingIndex > targetIndex) {
+            selected.removeAt(existingIndex);
+            selected.insert(targetIndex, secondDeep);
+          }
+        } else {
+          selected.insert(targetIndex, secondDeep);
+          if (selected.length > limit) {
+            selected.removeLast();
+          }
+        }
+      }
+    }
   }
 }
 
-_WideCandidate? _selectDeepToPromote(List<_WideCandidate> positives) {
+_WideCandidate? _selectDeepToPromote(
+  List<_WideCandidate> positives, {
+  Set<_WideCandidate> exclude = const <_WideCandidate>{},
+}) {
   var strongestPositiveScore = double.negativeInfinity;
   DateTime? newestPositiveDate;
   for (final candidate in positives) {
@@ -278,7 +415,7 @@ _WideCandidate? _selectDeepToPromote(List<_WideCandidate> positives) {
   _WideCandidate? bestDeep;
   _WideCandidate? bestOlderDeep;
   for (final candidate in positives) {
-    if (!candidate.isPositiveDeep) {
+    if (!candidate.isPositiveDeep || exclude.contains(candidate)) {
       continue;
     }
     if (bestDeep == null || _compareWideCandidates(candidate, bestDeep) < 0) {
@@ -372,6 +509,8 @@ class _WideCandidate {
     required this.listedDate,
     required this.titleKey,
   });
+
+  String get primaryTag => canonicalTags.isEmpty ? '' : canonicalTags.first;
 }
 
 class _DiversityState {

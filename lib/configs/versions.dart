@@ -6,7 +6,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'app_update.dart';
 
 const _versionAssets = 'lib/assets/version.txt';
-const _fallbackVersion = 'v1.0.0';
+const _fallbackVersion = 'v1.0.2';
 
 String _version = _fallbackVersion;
 
@@ -31,12 +31,14 @@ class VersionInfo extends StatefulWidget {
 }
 
 class _VersionInfoState extends State<VersionInfo> {
-  late final AppUpdateService _updateService = AppUpdateService();
+  AppUpdateService? _updateService;
   bool _checking = false;
+
+  AppUpdateService _service() => _updateService ??= AppUpdateService();
 
   @override
   void dispose() {
-    _updateService.close();
+    _updateService?.close();
     super.dispose();
   }
 
@@ -48,7 +50,7 @@ class _VersionInfoState extends State<VersionInfo> {
     }
     setState(() => _checking = true);
     try {
-      final release = await _updateService.checkForUpdate();
+      final release = await _service().checkForUpdate();
       if (!mounted) return;
       if (release == null) {
         _showMessage('当前已经是最新版本');
@@ -108,7 +110,7 @@ class _VersionInfoState extends State<VersionInfo> {
       ),
     );
     try {
-      final path = await _updateService.downloadAndVerify(
+      final path = await _service().downloadAndVerify(
         release,
         onProgress: (received, total) {
           if (total != null && total > 0) {
@@ -121,7 +123,7 @@ class _VersionInfoState extends State<VersionInfo> {
         dialogVisible = false;
       }
       if (!mounted) return;
-      final result = await _updateService.installApk(path);
+      final result = await _service().installApk(path);
       if (!mounted) return;
       _showMessage(
         result == AppInstallResult.needsUnknownSourcesPermission

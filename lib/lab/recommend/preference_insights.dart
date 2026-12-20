@@ -302,6 +302,24 @@ String _formatSignedStrength(double value) {
   return '0.00';
 }
 
+String _formatRelativeDisplayScore(
+  double value, {
+  required double referenceMaxAbs,
+}) {
+  final normalized = normalizeAffinityDisplayScore(
+    value,
+    referenceMaxAbs: referenceMaxAbs,
+  );
+  if (normalized == 0.0) {
+    return '0';
+  }
+  final abs = normalized.abs();
+  final formatted = abs < 1.0
+      ? abs.toStringAsFixed(1)
+      : abs.round().toString();
+  return normalized > 0.0 ? '+$formatted' : '-$formatted';
+}
+
 List<_SourceContribution> _extractSourceContributions(TagAffinity affinity) {
   final list = <_SourceContribution>[];
   if (affinity.explicitContribution != 0.0) {
@@ -1744,11 +1762,14 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
   }) {
     final affinity = item.affinity!;
     final expanded = _expandedTags.contains(affinity.canonicalTag);
+    final referenceMaxAbs =
+        widget.controller.snapshot.ranking?.profile.maxAbsAffinity ?? 0.0;
     return _TagAffinityCard(
       affinity: affinity,
       displayTag: item.display ?? affinity.displayTag,
       rank: rank,
       relativeRatio: relativeRatio,
+      referenceMaxAbs: referenceMaxAbs,
       orderedRank: item.orderedRank,
       orderedTotal: orderedCount,
       expanded: expanded,
@@ -2283,6 +2304,7 @@ class _TagAffinityCard extends StatelessWidget {
   final String displayTag;
   final int? rank;
   final double relativeRatio;
+  final double referenceMaxAbs;
   final int? orderedRank;
   final int orderedTotal;
   final bool expanded;
@@ -2297,6 +2319,7 @@ class _TagAffinityCard extends StatelessWidget {
     required this.displayTag,
     required this.rank,
     required this.relativeRatio,
+    this.referenceMaxAbs = 0.0,
     required this.orderedRank,
     required this.orderedTotal,
     required this.expanded,
@@ -2316,7 +2339,13 @@ class _TagAffinityCard extends StatelessWidget {
     final accent = isPositive
         ? cs.primary
         : (affinity.score < 0.0 ? cs.error : muted);
-    final scoreLabel = _formatSignedStrength(affinity.score);
+    final rawScoreLabel = _formatSignedStrength(affinity.score);
+    final scoreLabel = referenceMaxAbs > 0.0 && affinity.score != 0.0
+        ? _formatRelativeDisplayScore(
+            affinity.score,
+            referenceMaxAbs: referenceMaxAbs,
+          )
+        : rawScoreLabel;
     final contributions = _extractSourceContributions(affinity);
     final sourceSummary = contributions.isEmpty
         ? '来源：暂无记录'
@@ -2367,7 +2396,9 @@ class _TagAffinityCard extends StatelessWidget {
         children: [
           Semantics(
             button: true,
-            label: '$displayTag，偏好强度 $scoreLabel，$sourceSummary',
+            label: referenceMaxAbs > 0.0 && affinity.score != 0.0
+                ? '$displayTag，相对强度 $scoreLabel，原始分 $rawScoreLabel，$sourceSummary'
+                : '$displayTag，偏好强度 $scoreLabel，$sourceSummary',
             hint: expanded ? '双击收起明细' : '双击展开来源明细与操作',
             child: InkWell(
               onTap: onToggleExpand,
@@ -2501,6 +2532,13 @@ class _TagAffinityCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   const Divider(height: 12),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      '相对强度 $scoreLabel（原始 $rawScoreLabel；显式/收藏/阅读按多标签均分与收缩计算，含显式双曲压缩、时间衰减与收藏归一化；导入标签仅截断加权）',
+                      style: theme.textTheme.labelSmall?.copyWith(color: muted),
+                    ),
+                  ),
                   for (final contrib in contributions)
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 2),

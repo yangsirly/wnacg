@@ -85,12 +85,19 @@ class AccountException implements Exception {
   final AccountErrorKind kind;
   final String message;
   final AccountFailureStage? stage;
+  final int? statusCode;
+  final Duration? retryAfter;
   final _FavoriteListIssue? _favoriteListIssue;
   final _FavoriteListIssue? _desktopFallbackIssue;
 
-  const AccountException(this.kind, this.message, {this.stage})
-    : _favoriteListIssue = null,
-      _desktopFallbackIssue = null;
+  const AccountException(
+    this.kind,
+    this.message, {
+    this.stage,
+    this.statusCode,
+    this.retryAfter,
+  }) : _favoriteListIssue = null,
+       _desktopFallbackIssue = null;
 
   const AccountException._invalidResponseWithDiagnostic(
     this.message, {
@@ -98,6 +105,8 @@ class AccountException implements Exception {
     _FavoriteListIssue? issue,
     _FavoriteListIssue? desktopIssue,
   }) : kind = AccountErrorKind.invalidResponse,
+       statusCode = null,
+       retryAfter = null,
        _favoriteListIssue = issue,
        _desktopFallbackIssue = desktopIssue;
 
@@ -121,8 +130,16 @@ class AccountException implements Exception {
   factory AccountException.network(
     String detail, {
     AccountFailureStage stage = AccountFailureStage.networkError,
+    int? statusCode,
+    Duration? retryAfter,
   }) {
-    return AccountException(AccountErrorKind.network, detail, stage: stage);
+    return AccountException(
+      AccountErrorKind.network,
+      detail,
+      stage: stage,
+      statusCode: statusCode,
+      retryAfter: retryAfter,
+    );
   }
 
   factory AccountException.crossOriginBlocked(String detail) {
@@ -461,6 +478,22 @@ bool _containsControlChars(String value) {
     }
   }
   return false;
+}
+
+Duration? _parseRetryAfterHeader(String? raw) {
+  final trimmed = raw?.trim();
+  if (trimmed == null || trimmed.isEmpty) return null;
+  final seconds = int.tryParse(trimmed);
+  if (seconds != null) {
+    return seconds < 0 ? Duration.zero : Duration(seconds: seconds);
+  }
+  try {
+    final target = HttpDate.parse(trimmed);
+    final diff = target.difference(DateTime.now().toUtc());
+    return diff.isNegative ? Duration.zero : diff;
+  } catch (_) {
+    return null;
+  }
 }
 
 bool _isSameHttpsOrigin(Uri originUri, Uri targetUri) {
@@ -2777,8 +2810,19 @@ class AccountService {
           continue;
         }
 
+        if (statusCode == 429) {
+          throw AccountException.network(
+            'Rate limited HTTP 429',
+            statusCode: 429,
+            retryAfter: _parseRetryAfterHeader(streamed.headers['retry-after']),
+          );
+        }
         if (statusCode >= 500) {
-          throw AccountException.network('Server error HTTP $statusCode');
+          throw AccountException.network(
+            'Server error HTTP $statusCode',
+            statusCode: statusCode,
+            retryAfter: _parseRetryAfterHeader(streamed.headers['retry-after']),
+          );
         }
         if (statusCode == 401) {
           throw AccountException.noLogin('NO_LOGIN: HTTP 401');

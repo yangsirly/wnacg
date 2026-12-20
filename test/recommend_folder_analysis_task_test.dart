@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite/sqflite.dart' show DatabaseException;
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/recommend/folder_analysis_task.dart';
@@ -12,6 +14,16 @@ import 'package:wnacg/lab/recommend/recommend_repository.dart';
 import 'package:wnacg/lab/recommend/recommend_screen.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
+
+class _FakeDatabaseException extends DatabaseException {
+  _FakeDatabaseException(super.message);
+
+  @override
+  int? getResultCode() => 1;
+
+  @override
+  Object? get result => null;
+}
 
 class _MemoryKv implements RecommendKvStore {
   final Map<String, String> values = <String, String>{};
@@ -165,6 +177,39 @@ void main() {
         classifyFolderAnalysisFailure(const FormatException('bad data')).kind,
         FolderAnalysisFailureKind.unrecoverable,
       );
+      expect(
+        classifyFolderAnalysisFailure(
+          const site.SiteParseException('missing .uwconn'),
+        ).kind,
+        FolderAnalysisFailureKind.network,
+      );
+      expect(
+        classifyFolderAnalysisFailure(
+          const site.SiteChallengeException('challenge'),
+        ).kind,
+        FolderAnalysisFailureKind.network,
+      );
+      expect(
+        classifyFolderAnalysisFailure(
+          site.SiteCrossOriginException(
+            'cross-origin',
+            targetUri: Uri.parse('https://other.invalid'),
+          ),
+        ).kind,
+        FolderAnalysisFailureKind.network,
+      );
+      final tagStageFallback = classifyFolderAnalysisFailure(
+        Exception('unexpected tag runtime error'),
+        stage: FolderAnalysisStage.fetchingTags,
+      );
+      expect(tagStageFallback.kind, FolderAnalysisFailureKind.network);
+      expect(tagStageFallback.reason, isNot(contains('不可恢复错误')));
+      final dbDuringTags = classifyFolderAnalysisFailure(
+        _FakeDatabaseException('disk I/O error'),
+        stage: FolderAnalysisStage.fetchingTags,
+      );
+      expect(dbDuringTags.kind, FolderAnalysisFailureKind.unrecoverable);
+      expect(dbDuringTags.reason, contains('本地存储数据异常'));
     });
   });
 
@@ -246,6 +291,7 @@ void main() {
             localDataSource: _FakeLocalDataSource(_emptyDataset()),
             folderSource: folder,
             folderTaskStore: FolderAnalysisTaskStore(kv: kv),
+            retryBaseDelay: const Duration(milliseconds: 1),
           );
           await controller.setEnabled(true);
           await controller.startFolderAnalysisTask(
@@ -373,6 +419,522 @@ void main() {
           expect(find.byKey(recommendFolderTaskResumeKey), findsOneWidget);
         },
       );
+
+      testWidgets(
+        'task card keeps tag enrichment progress after terminal failure or cancel',
+        (tester) async {
+          Future<void> pumpTask(FolderAnalysisTaskState task) async {
+            final kv = _MemoryKv();
+            final taskStore = FolderAnalysisTaskStore(kv: kv);
+            await taskStore.save(task);
+            final controller = TagRecommendController(
+              store: RecommendStore(kv: kv),
+              localDataSource: _FakeLocalDataSource(_emptyDataset()),
+              folderSource: _FakeFolderSource(
+                pages: <int, FetchComicResult>{
+                  1: _page(1, 1, <int>[401]),
+                },
+              ),
+              folderTagLoader: (id) async => <String>['t$id'],
+              folderTaskStore: taskStore,
+            );
+            await controller.setEnabled(true);
+            await tester.pumpWidget(
+              MaterialApp(
+                home: RecommendScreen(
+                  key: ValueKey(task.taskId),
+                  controllerForTest: controller,
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+          }
+
+          await pumpTask(
+            FolderAnalysisTaskState(
+              taskId: 'fa_ui_failed_tags',
+              styleId: 'default',
+              folderId: 7,
+              folderName: '网络失败夹',
+              stage: FolderAnalysisStage.failed,
+              failureKind: FolderAnalysisFailureKind.network,
+              failureReason: '网络请求超时，请检查网络后重试',
+              completedCount: 12,
+              totalCount: 40,
+              pagesDone: 18,
+              maxPage: 18,
+              tagsDone: 12,
+              tagsTotal: 40,
+              startedAtMs: 1000,
+              updatedAtMs: 2000,
+            ),
+          );
+          expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+          expect(find.textContaining('已补充 12/40 本'), findsOneWidget);
+          expect(find.textContaining('已完成 18/18 页'), findsNothing);
+
+          await pumpTask(
+            FolderAnalysisTaskState(
+              taskId: 'fa_ui_cancelled_tags',
+              styleId: 'default',
+              folderId: 7,
+              folderName: '已取消夹',
+              stage: FolderAnalysisStage.cancelled,
+              failureReason: '已手动取消分析',
+              completedCount: 9,
+              totalCount: 40,
+              pagesDone: 18,
+              maxPage: 18,
+              tagsDone: 9,
+              tagsTotal: 40,
+              startedAtMs: 1000,
+              updatedAtMs: 3000,
+            ),
+          );
+          expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+          expect(find.textContaining('已补充 9/40 本'), findsOneWidget);
+          expect(find.textContaining('已完成 18/18 页'), findsNothing);
+        },
+      );
+
+      test(
+        'single detail parse or runtime error completes scan as missing tag',
+        () async {
+          final kv = _MemoryKv();
+          final tagCalls = <int>[];
+          final controller = TagRecommendController(
+            store: RecommendStore(kv: kv),
+            localDataSource: _FakeLocalDataSource(_emptyDataset()),
+            folderSource: _FakeFolderSource(
+              pages: <int, FetchComicResult>{
+                1: _page(1, 2, <int>[501, 502]),
+                2: _page(2, 2, <int>[503]),
+              },
+            ),
+            folderTagLoader: (id) async {
+              tagCalls.add(id);
+              if (id == 502) {
+                throw const site.SiteParseException('missing .uwconn');
+              }
+              if (id == 503) {
+                throw const FormatException('malformed tag text');
+              }
+              return <String>['正常标签$id'];
+            },
+            folderTaskStore: FolderAnalysisTaskStore(kv: kv),
+          );
+          await controller.setEnabled(true);
+          final snapshot = await controller.captureEntireOfficialFolder(
+            folderId: 7,
+            folderName: '容错夹',
+          );
+          expect(tagCalls, <int>[501, 502, 503]);
+          expect(snapshot.fetchedTags[501], <String>['正常标签501']);
+          expect(snapshot.fetchedTags.containsKey(502), isFalse);
+          expect(snapshot.fetchedTags.containsKey(503), isFalse);
+          expect(snapshot.missingTagCount, 2);
+          expect(snapshot.fetchedPages, 2);
+          expect(snapshot.maxPage, 2);
+        },
+      );
+
+      test(
+        'network, auth, and session failures during tag lookup still fail and remain retryable',
+        () async {
+          final kv = _MemoryKv();
+          Object? tagError = const SocketException('offline');
+          final controller = TagRecommendController(
+            store: RecommendStore(kv: kv),
+            localDataSource: _FakeLocalDataSource(_emptyDataset()),
+            folderSource: _FakeFolderSource(
+              pages: <int, FetchComicResult>{
+                1: _page(1, 1, <int>[601, 602]),
+              },
+            ),
+            folderTagLoader: (id) async {
+              if (tagError != null && id == 602) {
+                throw tagError;
+              }
+              return <String>['标签$id'];
+            },
+            folderTaskStore: FolderAnalysisTaskStore(kv: kv),
+            retryBaseDelay: const Duration(milliseconds: 1),
+          );
+          await controller.setEnabled(true);
+
+          await controller.startFolderAnalysisTask(
+            folderId: 7,
+            folderName: '重试夹',
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(
+            controller.folderAnalysisTask?.stage,
+            FolderAnalysisStage.failed,
+          );
+          expect(
+            controller.folderAnalysisTask?.failureKind,
+            FolderAnalysisFailureKind.network,
+          );
+
+          tagError = const site.SiteHttpException('unauth', statusCode: 401);
+          await controller.resumeFolderAnalysisTask();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(
+            controller.folderAnalysisTask?.stage,
+            FolderAnalysisStage.failed,
+          );
+          expect(
+            controller.folderAnalysisTask?.failureKind,
+            FolderAnalysisFailureKind.loginExpired,
+          );
+
+          tagError = const RecommendFolderSessionChangedException();
+          await controller.resumeFolderAnalysisTask();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(
+            controller.folderAnalysisTask?.stage,
+            FolderAnalysisStage.failed,
+          );
+          expect(
+            controller.folderAnalysisTask?.failureKind,
+            FolderAnalysisFailureKind.loginExpired,
+          );
+
+          tagError = null;
+          await controller.resumeFolderAnalysisTask();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(
+            controller.folderAnalysisTask?.stage,
+            FolderAnalysisStage.completed,
+          );
+          expect(controller.folderAnalysisTask?.missingTagCount, 0);
+        },
+      );
     },
   );
+
+  group('Folder analysis retry/backoff classification & cancellation', () {
+    test('classifies retryable vs non-retryable errors strictly', () {
+      // Retryable: transient transport, timeout, 429, 5xx.
+      expect(
+        isRetryableFolderAnalysisError(const SocketException('reset')),
+        isTrue,
+      );
+      expect(
+        isRetryableFolderAnalysisError(const HttpException('closed')),
+        isTrue,
+      );
+      expect(
+        isRetryableFolderAnalysisError(const HandshakeException('tls')),
+        isTrue,
+      );
+      expect(
+        isRetryableFolderAnalysisError(TimeoutException('timeout')),
+        isTrue,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const site.SiteHttpException('rate limited', statusCode: 429),
+        ),
+        isTrue,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const site.SiteHttpException('bad gateway', statusCode: 502),
+        ),
+        isTrue,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          account.AccountException.network(
+            'Rate limited HTTP 429',
+            statusCode: 429,
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          account.AccountException.network(
+            'Server error HTTP 503',
+            statusCode: 503,
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          account.AccountException.network('Request timeout'),
+        ),
+        isTrue,
+      );
+
+      // Non-retryable: auth, session, anti-bot, cross-origin, parse, storage,
+      // cancel, state errors, and 4xx other than 429.
+      expect(
+        isRetryableFolderAnalysisError(
+          const site.SiteHttpException('bad request', statusCode: 400),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const site.SiteHttpException('unauth', statusCode: 401),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const site.SiteHttpException('forbidden', statusCode: 403),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const site.SiteHttpException('not found', statusCode: 404),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const site.SiteChallengeException('challenge'),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          site.SiteCrossOriginException(
+            'cross',
+            targetUri: Uri.parse('https://other.invalid'),
+          ),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const site.SiteParseException('parse fail'),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(const FormatException('bad format')),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(_FakeDatabaseException('disk full')),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const RecommendFolderNotLoggedInException(),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const RecommendFolderSessionChangedException(),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const account.AccountSessionChangedException(),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const account.AccountStorageException(),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          const account.AccountRequestCancelledException(),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(
+          account.AccountException.network(
+            'challenge',
+            stage: account.AccountFailureStage.challengeOrBlocked,
+          ),
+        ),
+        isFalse,
+      );
+      expect(
+        isRetryableFolderAnalysisError(StateError('style changed')),
+        isFalse,
+      );
+    });
+
+    test('computes exponential backoff honoring capped Retry-After', () {
+      expect(
+        computeFolderAnalysisRetryDelay(attempt: 1),
+        const Duration(milliseconds: 500),
+      );
+      expect(
+        computeFolderAnalysisRetryDelay(attempt: 2),
+        const Duration(milliseconds: 1000),
+      );
+      expect(
+        computeFolderAnalysisRetryDelay(
+          attempt: 1,
+          retryAfter: const Duration(seconds: 3),
+        ),
+        const Duration(seconds: 3),
+      );
+      expect(
+        computeFolderAnalysisRetryDelay(
+          attempt: 1,
+          retryAfter: const Duration(seconds: 120),
+        ),
+        folderAnalysisMaxRetryDelay,
+      );
+      expect(
+        computeFolderAnalysisRetryDelay(
+          attempt: 2,
+          retryAfter: const Duration(milliseconds: 200),
+        ),
+        const Duration(milliseconds: 1000),
+      );
+    });
+
+    test('classifies AccountException 429/5xx/auth/storage accurately', () {
+      expect(
+        classifyFolderAnalysisFailure(
+          account.AccountException.network(
+            'Rate limited HTTP 429',
+            statusCode: 429,
+          ),
+          stage: FolderAnalysisStage.scanningPages,
+        ).kind,
+        FolderAnalysisFailureKind.network,
+      );
+      expect(
+        classifyFolderAnalysisFailure(
+          account.AccountException.network(
+            'Server error HTTP 502',
+            statusCode: 502,
+          ),
+          stage: FolderAnalysisStage.scanningPages,
+        ).kind,
+        FolderAnalysisFailureKind.network,
+      );
+      expect(
+        classifyFolderAnalysisFailure(
+          account.AccountException.noLogin('NO_LOGIN: HTTP 401'),
+        ).kind,
+        FolderAnalysisFailureKind.loginExpired,
+      );
+      expect(
+        classifyFolderAnalysisFailure(
+          const account.AccountSessionChangedException(),
+        ).kind,
+        FolderAnalysisFailureKind.loginExpired,
+      );
+      expect(
+        classifyFolderAnalysisFailure(
+          const account.AccountStorageException(),
+        ).kind,
+        FolderAnalysisFailureKind.unrecoverable,
+      );
+      expect(
+        classifyFolderAnalysisFailure(
+          const account.AccountRequestCancelledException(),
+        ).kind,
+        FolderAnalysisFailureKind.cancelled,
+      );
+    });
+
+    test('retries transient errors up to cap and respects Retry-After', () async {
+      var attempts = 0;
+      final recordedDelays = <Duration>[];
+
+      final value = await runWithFolderAnalysisRetry<String>(
+        () async {
+          attempts++;
+          if (attempts == 1) {
+            throw const site.SiteHttpException(
+              'rate limit',
+              statusCode: 429,
+              retryAfter: Duration(seconds: 2),
+            );
+          }
+          if (attempts == 2) {
+            throw const SocketException('transient reset');
+          }
+          return 'ok';
+        },
+        isCancelled: () => false,
+        sleep: (delay, _) async => recordedDelays.add(delay),
+      );
+
+      expect(value, 'ok');
+      expect(attempts, 3);
+      expect(recordedDelays, <Duration>[
+        const Duration(seconds: 2),
+        const Duration(milliseconds: 1000),
+      ]);
+
+      // Exhausts cap cleanly and rethrows last transient error.
+      var failAttempts = 0;
+      await expectLater(
+        runWithFolderAnalysisRetry<void>(
+          () async {
+            failAttempts++;
+            throw const SocketException('still offline');
+          },
+          isCancelled: () => false,
+          sleep: (_, _) async {},
+        ),
+        throwsA(isA<SocketException>()),
+      );
+      expect(failAttempts, folderAnalysisMaxRequestAttempts);
+
+      // Does not retry non-retryable errors.
+      var nonRetryAttempts = 0;
+      await expectLater(
+        runWithFolderAnalysisRetry<void>(
+          () async {
+            nonRetryAttempts++;
+            throw const site.SiteHttpException('forbidden', statusCode: 403);
+          },
+          isCancelled: () => false,
+          sleep: (_, _) async {},
+        ),
+        throwsA(isA<site.SiteHttpException>()),
+      );
+      expect(nonRetryAttempts, 1);
+    });
+
+    test('cancels immediately during backoff without extra attempt', () async {
+      var attempts = 0;
+      var cancelled = false;
+      var onCancelledCalled = false;
+
+      await expectLater(
+        runWithFolderAnalysisRetry<void>(
+          () async {
+            attempts++;
+            throw const site.SiteHttpException('temp', statusCode: 503);
+          },
+          isCancelled: () => cancelled,
+          onCancelled: () {
+            onCancelledCalled = true;
+            throw const RecommendFolderSessionChangedException();
+          },
+          sleep: (delay, isCancelled) async {
+            cancelled = true;
+            expect(isCancelled(), isTrue);
+          },
+        ),
+        throwsA(isA<RecommendFolderSessionChangedException>()),
+      );
+
+      expect(attempts, 1);
+      expect(onCancelledCalled, isTrue);
+    });
+  });
 }

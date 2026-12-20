@@ -18,6 +18,26 @@ import 'dart:math' as math;
 /// external packages.
 typedef TagCanonicalizer = String Function(String rawTag);
 
+/// Maps a raw signed affinity [score] to a normalized display value in
+/// `[-100, 100]` relative to [referenceMaxAbs] (typically the strongest
+/// absolute affinity in a [TagPreferenceProfile]).
+///
+/// Raw stored affinity semantics are unchanged. Returns `0.0` when [score] is
+/// zero/non-finite or [referenceMaxAbs] is non-positive/non-finite.
+double normalizeAffinityDisplayScore(
+  double score, {
+  required double referenceMaxAbs,
+}) {
+  if (!score.isFinite ||
+      !referenceMaxAbs.isFinite ||
+      referenceMaxAbs <= 0.0 ||
+      score == 0.0) {
+    return 0.0;
+  }
+  final scaled = (score / referenceMaxAbs) * 100.0;
+  return scaled.clamp(-100.0, 100.0).toDouble();
+}
+
 final RegExp _whitespacePattern = RegExp(r'\s+');
 final RegExp _fullWidthTagPattern = RegExp(r'[\u3000\uFF01-\uFF5E]');
 
@@ -329,6 +349,31 @@ class TagPreferenceProfile {
       return 0.0;
     }
     return tagAffinities[key]?.score ?? 0.0;
+  }
+
+  /// Largest absolute affinity magnitude across all scored tags in this
+  /// profile, or `0.0` when no non-zero affinities exist.
+  double get maxAbsAffinity {
+    var maxAbs = 0.0;
+    for (final entry in tagAffinities.values) {
+      if (!entry.score.isFinite) {
+        continue;
+      }
+      final abs = entry.score.abs();
+      if (abs > maxAbs) {
+        maxAbs = abs;
+      }
+    }
+    return maxAbs;
+  }
+
+  /// Normalized signed display score in `[-100, 100]` relative to
+  /// [maxAbsAffinity]. Does not alter stored [TagAffinity.score] semantics.
+  double displayScoreFor(String rawTag) {
+    return normalizeAffinityDisplayScore(
+      affinityOf(rawTag),
+      referenceMaxAbs: maxAbsAffinity,
+    );
   }
 
   /// Top positively weighted tags ordered deterministically by score desc, key asc.

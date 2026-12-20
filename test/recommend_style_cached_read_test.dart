@@ -487,8 +487,10 @@ void main() {
             capturedAtMs: 1700000000000,
           ),
         );
+        // Commit 5b9dbfeb canonicalizes maxPage eagerly against the clamped
+        // fetchedPages so saveFolderSnapshot never returns maxPage < fetchedPages.
         expect(saved.folderSnapshot!.fetchedPages, 1);
-        expect(saved.folderSnapshot!.maxPage, 0);
+        expect(saved.folderSnapshot!.maxPage, 1);
 
         final parsed = await _store(kv).loadState();
         expect(parsed.folderSnapshot!.fetchedPages, 1);

@@ -332,9 +332,19 @@ void main() {
       // Old account operations remain intact inside SettingsScreen.
       await tester.ensureVisible(find.text('登录成功'));
       await tester.tap(find.text('登录成功'));
+      await pumpUntil(
+        tester,
+        () => find.text('账号会话').evaluate().isNotEmpty,
+      );
       await tester.pumpAndSettle();
       expect(find.text('账号会话'), findsOneWidget);
       await tester.tap(find.text('退出登录'));
+      await pumpUntil(
+        tester,
+        () =>
+            clearCalls == 1 &&
+            login_state.loginState == login_state.LoginState.noLogin,
+      );
       await tester.pumpAndSettle();
       expect(clearCalls, 1);
       expect(login_state.loginState, login_state.LoginState.noLogin);

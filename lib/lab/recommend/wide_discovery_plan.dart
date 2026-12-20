@@ -99,20 +99,26 @@ class WideDiscoveryPlan {
     DiscoveryTagPageLoader loader, {
     required bool Function() isCurrent,
     bool retryOnly = false,
+    int? maxRequests,
   }) async {
     final outcomes = <DiscoveryTagFetchOutcome>[];
-    if (_tags.isEmpty || !isCurrent()) {
+    final effectiveMax = maxRequests == null
+        ? maxDiscoveryWideRequestsPerBatch
+        : (maxRequests < maxDiscoveryWideRequestsPerBatch
+              ? maxRequests
+              : maxDiscoveryWideRequestsPerBatch);
+    if (_tags.isEmpty || !isCurrent() || effectiveMax <= 0) {
       return outcomes;
     }
     _pruneAllPending();
     if (retryOnly) {
-      await _runRetryBatch(loader, isCurrent, outcomes);
+      await _runRetryBatch(loader, isCurrent, outcomes, effectiveMax);
       return outcomes;
     }
     if (!_coldStarted) {
-      await _runColdBatch(loader, isCurrent, outcomes);
+      await _runColdBatch(loader, isCurrent, outcomes, effectiveMax);
     } else {
-      await _runRegularBatch(loader, isCurrent, outcomes);
+      await _runRegularBatch(loader, isCurrent, outcomes, effectiveMax);
     }
     return outcomes;
   }
@@ -121,8 +127,10 @@ class WideDiscoveryPlan {
     DiscoveryTagPageLoader loader,
     bool Function() isCurrent,
     List<DiscoveryTagFetchOutcome> outcomes,
+    int maxRequests,
   ) async {
-    final firstCount = _tags.length < 2 ? _tags.length : 2;
+    final firstCap = _tags.length < 2 ? _tags.length : 2;
+    final firstCount = firstCap < maxRequests ? firstCap : maxRequests;
     final loadedIndexes = <int>[];
     for (var i = 0; i < firstCount; i++) {
       if (!isCurrent()) {
@@ -142,7 +150,7 @@ class WideDiscoveryPlan {
       loadedIndexes.add(i);
     }
 
-    if (!isCurrent()) {
+    if (!isCurrent() || outcomes.length >= maxRequests) {
       return;
     }
     for (final index in loadedIndexes) {
@@ -166,7 +174,7 @@ class WideDiscoveryPlan {
       return;
     }
 
-    if (outcomes.length >= maxDiscoveryWideRequestsPerBatch) {
+    if (outcomes.length >= maxRequests) {
       return;
     }
     final nextIndex = _peekUnqueriedTagIndex();
@@ -188,10 +196,11 @@ class WideDiscoveryPlan {
     DiscoveryTagPageLoader loader,
     bool Function() isCurrent,
     List<DiscoveryTagFetchOutcome> outcomes,
+    int maxRequests,
   ) async {
     var preferNew = true;
     final visited = <({String tag, int page})>{};
-    for (var slot = 0; slot < maxDiscoveryWideRequestsPerBatch; slot++) {
+    for (var slot = 0; slot < maxRequests; slot++) {
       if (!isCurrent()) {
         return;
       }
@@ -223,10 +232,11 @@ class WideDiscoveryPlan {
     DiscoveryTagPageLoader loader,
     bool Function() isCurrent,
     List<DiscoveryTagFetchOutcome> outcomes,
+    int maxRequests,
   ) async {
     final keys = <({String tag, int page})>[];
     for (final key in _pendingRetries.keys) {
-      if (keys.length >= maxDiscoveryWideRequestsPerBatch) {
+      if (keys.length >= maxRequests) {
         break;
       }
       final state = _stateByTag[key.tag];

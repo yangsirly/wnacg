@@ -419,6 +419,14 @@ void main() {
       // Expand 纯爱 and promote to front.
       await tester.tap(find.byKey(const Key('PREF_INSIGHT_TAG_纯爱')));
       await tester.pumpAndSettle();
+      expect(find.textContaining('多标签均分'), findsOneWidget);
+      expect(find.textContaining('双曲压缩'), findsOneWidget);
+      expect(find.textContaining('收藏归一化'), findsOneWidget);
+      expect(find.textContaining('导入标签仅截断加权'), findsOneWidget);
+      await tester.ensureVisible(
+        find.byKey(const Key('PREF_INSIGHT_PROMOTE_纯爱')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('PREF_INSIGHT_PROMOTE_纯爱')));
       await tester.pumpAndSettle();
 

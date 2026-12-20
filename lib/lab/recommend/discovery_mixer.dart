@@ -39,6 +39,8 @@ const double _multiMatchBonusRate = 0.15;
 const double _multiExposureDecay = 0.12;
 const double _multiExposureFloor = 0.80;
 const double _singleExposureDecay = 0.50;
+const double _rarityFactorFloor = 0.50;
+const int _rarityMinPoolDocs = 4;
 const int _maxConsecutiveSingleTag = 3;
 const int _maxPrimaryMultiBuckets = 8;
 const int _maxPrimarySingleBuckets = 8;
@@ -219,12 +221,56 @@ List<String> suggestedDiscoveryTags(
 ///   independent of [byTag] key iteration order.
 /// - Preserves sign tiers (`positive > neutral > negative`) and strong
 ///   multi-tag matches while applying bounded-cost gentle cross-tag mixing.
+/// Computes deterministic local rarity (IDF-like) multipliers in `[0.5, 1.0]`
+/// from surviving candidate-pool document frequencies.
+///
+/// This measures local pool concentration rather than global site popularity.
+/// Returns uniform `1.0` factors when [totalDocs] `< 4` or fewer than 2 tags
+/// are present. Balanced tags receive equal factors (`1.0`). Zero external data
+/// or invented tags are used.
+Map<String, double> computeLocalTagRarityFactors(
+  Map<String, int> tagDocCounts,
+  int totalDocs,
+) {
+  if (tagDocCounts.isEmpty) {
+    return const <String, double>{};
+  }
+  if (totalDocs < _rarityMinPoolDocs || tagDocCounts.length < 2) {
+    return <String, double>{
+      for (final key in tagDocCounts.keys) key: 1.0,
+    };
+  }
+  final rawIdf = <String, double>{};
+  var maxIdf = 0.0;
+  for (final entry in tagDocCounts.entries) {
+    final df = entry.value < 0 ? 0 : entry.value;
+    final idf = math.log((totalDocs + 1.0) / (df + 1.0)) + 1.0;
+    rawIdf[entry.key] = idf;
+    if (idf > maxIdf) {
+      maxIdf = idf;
+    }
+  }
+  if (!maxIdf.isFinite || maxIdf <= 0.0) {
+    return <String, double>{
+      for (final key in tagDocCounts.keys) key: 1.0,
+    };
+  }
+  return <String, double>{
+    for (final entry in rawIdf.entries)
+      entry.key: _quantize(
+        (entry.value / maxIdf).clamp(_rarityFactorFloor, 1.0).toDouble(),
+      ),
+  };
+}
+
 List<DiscoveryPick> mixDiscovery({
   required TagPreferenceProfile profile,
   required Map<String, List<ComicSimple>> byTag,
   required Set<int> excludedIds,
   Set<int> seenIds = const <int>{},
   int limit = 30,
+  int? maxPerTag,
+  bool applyTagRarity = false,
 }) {
   if (limit <= 0 || byTag.isEmpty) {
     return const <DiscoveryPick>[];
@@ -336,14 +382,78 @@ List<DiscoveryPick> mixDiscovery({
   final neutralItems = <_ScoredCandidate>[];
   final negativeItems = <_ScoredCandidate>[];
 
-  for (final acc in accumulators.values) {
-    if (excludedByTagIds.contains(acc.id) || acc.matchedCanonicalTags.isEmpty) {
-      continue;
+  final survivingAccumulators = <_ComicAccumulator>[
+    for (final acc in accumulators.values)
+      if (!excludedByTagIds.contains(acc.id) &&
+          acc.matchedCanonicalTags.isNotEmpty)
+        acc,
+  ];
+  if (survivingAccumulators.isEmpty) {
+    return const <DiscoveryPick>[];
+  }
+
+  Map<String, double> rarityFactors = const <String, double>{};
+  Map<String, double>? effectiveWeights;
+  if (applyTagRarity) {
+    final docCounts = <String, int>{};
+    for (final acc in survivingAccumulators) {
+      for (final key in acc.matchedCanonicalTags) {
+        docCounts[key] = (docCounts[key] ?? 0) + 1;
+      }
+    }
+    rarityFactors = computeLocalTagRarityFactors(
+      docCounts,
+      survivingAccumulators.length,
+    );
+    effectiveWeights = <String, double>{
+      for (final meta in sortedTags)
+        meta.canonicalKey: meta.weight > 0.0
+            ? _quantize(
+                meta.weight * (rarityFactors[meta.canonicalKey] ?? 1.0),
+              )
+            : meta.weight,
+    };
+    int compareEffective(_TagMeta a, _TagMeta b) {
+      final byWeight = effectiveWeights![b.canonicalKey]!.compareTo(
+        effectiveWeights[a.canonicalKey]!,
+      );
+      if (byWeight != 0) {
+        return byWeight;
+      }
+      final byOrdered = _compareNullableRank(a.orderedRank, b.orderedRank);
+      if (byOrdered != 0) {
+        return byOrdered;
+      }
+      return a.canonicalKey.compareTo(b.canonicalKey);
     }
 
+    sortedTags.sort(compareEffective);
+    for (var i = 0; i < sortedTags.length; i++) {
+      sortedTags[i].tagRank = i;
+    }
+  }
+
+  int compareCandidateMeta(_TagMeta a, _TagMeta b) {
+    if (effectiveWeights != null) {
+      final byWeight = effectiveWeights[b.canonicalKey]!.compareTo(
+        effectiveWeights[a.canonicalKey]!,
+      );
+      if (byWeight != 0) {
+        return byWeight;
+      }
+      final byOrdered = _compareNullableRank(a.orderedRank, b.orderedRank);
+      if (byOrdered != 0) {
+        return byOrdered;
+      }
+      return a.canonicalKey.compareTo(b.canonicalKey);
+    }
+    return _compareTagMeta(a, b);
+  }
+
+  for (final acc in survivingAccumulators) {
     final matchedMetas = <_TagMeta>[
       for (final key in acc.matchedCanonicalTags) tagMetas[key]!,
-    ]..sort(_compareTagMeta);
+    ]..sort(compareCandidateMeta);
 
     var scoreSum = 0.0;
     var positiveCount = 0;
@@ -351,7 +461,10 @@ List<DiscoveryPick> mixDiscovery({
     int? bestOrderedRank;
 
     for (final meta in matchedMetas) {
-      scoreSum += meta.weight;
+      final weight = effectiveWeights != null
+          ? effectiveWeights[meta.canonicalKey]!
+          : meta.weight;
+      scoreSum += weight;
       if (meta.weight > 0.0) {
         positiveCount++;
       } else if (meta.weight < 0.0) {
@@ -406,12 +519,22 @@ List<DiscoveryPick> mixDiscovery({
 
   if (positiveItems.isNotEmpty && output.length < limit) {
     output.addAll(
-      _mixTier(positiveItems, limit - output.length, isPositiveTier: true),
+      _mixTier(
+        positiveItems,
+        limit - output.length,
+        isPositiveTier: true,
+        maxPerTag: maxPerTag,
+      ),
     );
   }
   if (neutralItems.isNotEmpty && output.length < limit) {
     output.addAll(
-      _mixTier(neutralItems, limit - output.length, isPositiveTier: false),
+      _mixTier(
+        neutralItems,
+        limit - output.length,
+        isPositiveTier: false,
+        maxPerTag: maxPerTag,
+      ),
     );
   }
   if (negativeItems.isNotEmpty && output.length < limit) {
@@ -430,6 +553,7 @@ List<DiscoveryPick> _mixTier(
   List<_ScoredCandidate> items,
   int maxTake, {
   required bool isPositiveTier,
+  int? maxPerTag,
 }) {
   if (items.isEmpty || maxTake <= 0) {
     return const <DiscoveryPick>[];
@@ -499,15 +623,36 @@ List<DiscoveryPick> _mixTier(
   }
 
   final picked = <DiscoveryPick>[];
+  final primaryTagCounts = <String, int>{};
+  final effectiveCap = (maxPerTag != null && maxPerTag > 0) ? maxPerTag : null;
   String? lastSingleBucketKey;
   var consecutiveSingleStreak = 0;
 
   for (var step = 0; step < maxTake; step++) {
+    var hasUncappedBucket = false;
+    if (effectiveCap != null) {
+      for (final bucket in buckets) {
+        if (!bucket.hasNext) {
+          continue;
+        }
+        final count = primaryTagCounts[bucket.head.primaryTag] ?? 0;
+        if (count < effectiveCap) {
+          hasUncappedBucket = true;
+          break;
+        }
+      }
+    }
+
     var hasAlternativeBucket = false;
     if (lastSingleBucketKey != null &&
         consecutiveSingleStreak >= _maxConsecutiveSingleTag) {
       for (final bucket in buckets) {
         if (bucket.hasNext && bucket.key != lastSingleBucketKey) {
+          if (hasUncappedBucket &&
+              (primaryTagCounts[bucket.head.primaryTag] ?? 0) >=
+                  effectiveCap!) {
+            continue;
+          }
           hasAlternativeBucket = true;
           break;
         }
@@ -522,13 +667,17 @@ List<DiscoveryPick> _mixTier(
       if (!bucket.hasNext) {
         continue;
       }
+      final head = bucket.head;
+      if (hasUncappedBucket &&
+          (primaryTagCounts[head.primaryTag] ?? 0) >= effectiveCap!) {
+        continue;
+      }
       if (hasAlternativeBucket &&
           !bucket.isMulti &&
           bucket.key == lastSingleBucketKey) {
         continue;
       }
 
-      final head = bucket.head;
       final streak = bucket.isMulti
           ? 0
           : (bucket.key == lastSingleBucketKey ? consecutiveSingleStreak : 0);
@@ -573,7 +722,10 @@ List<DiscoveryPick> _mixTier(
       break;
     }
 
+    final chosenPrimary = bestBucket.head.primaryTag;
     picked.add(bestBucket.head.pick);
+    primaryTagCounts[chosenPrimary] =
+        (primaryTagCounts[chosenPrimary] ?? 0) + 1;
     bestBucket.cursor++;
     bestBucket.pickedCount++;
 

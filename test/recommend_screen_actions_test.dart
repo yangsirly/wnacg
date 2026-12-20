@@ -10,6 +10,7 @@ import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/lab/recommend/discovery_screen.dart'
     show RecommendDiscoveryScreen;
+import 'package:wnacg/lab/recommend/folder_analysis_task.dart';
 import 'package:wnacg/lab/recommend/jm_import.dart';
 import 'package:wnacg/lab/recommend/preference_insights.dart'
     show PreferenceInsightsScreen;
@@ -29,8 +30,12 @@ class _RejectHttpOverrides extends HttpOverrides {
 
 class _MemoryRecommendKv implements RecommendKvStore {
   final Map<String, String> values = <String, String>{};
+  final List<String> writtenKeys = <String>[];
   int readCalls = 0;
   int writeCalls = 0;
+
+  int get nonTaskWriteCalls =>
+      writtenKeys.where((k) => k != labFolderAnalysisTaskPropertyKey).length;
 
   @override
   Future<String> read(String key) async {
@@ -41,6 +46,7 @@ class _MemoryRecommendKv implements RecommendKvStore {
   @override
   Future<void> write(String key, String value) async {
     writeCalls++;
+    writtenKeys.add(key);
     values[key] = value;
   }
 }
@@ -132,10 +138,13 @@ class _SpyBatchRecommendController extends TagRecommendController {
     required int folderId,
     required String folderName,
     required int startPage,
-    bool appendToExisting = false,
+    required bool appendToExisting,
     int maxPages = 5,
+    bool fetchMissingTags = false,
     bool Function()? cancelled,
+    Future<bool?> Function(int missingCount)? confirmLargeTagLookup,
     void Function(int currentPage, int maxPage)? onProgress,
+    void Function(int done, int total)? onTagProgress,
   }) {
     final recorded = (
       folderId: folderId,
@@ -158,8 +167,11 @@ class _SpyBatchRecommendController extends TagRecommendController {
       startPage: startPage,
       appendToExisting: appendToExisting,
       maxPages: maxPages,
+      fetchMissingTags: fetchMissingTags,
       cancelled: cancelled,
+      confirmLargeTagLookup: confirmLargeTagLookup,
       onProgress: onProgress,
+      onTagProgress: onTagProgress,
     );
   }
 }
@@ -518,7 +530,7 @@ void main() {
         expect(find.byKey(recommendFolderFetchTagsKey), findsOneWidget);
         expect(
           tester.widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey)).value,
-          isFalse,
+          isTrue,
         );
         await tester.tap(find.byKey(recommendFolderRangeLatestKey));
         await tester.pumpAndSettle();
@@ -527,7 +539,7 @@ void main() {
           '12',
         );
         await tester.pumpAndSettle();
-        expect(find.text('分析最近 12 本'), findsOneWidget);
+        expect(find.text('异步分析最近 12 本'), findsOneWidget);
         expect(folderFake.fetchCalls, isEmpty);
         expect(find.byKey(recommendFolderProgressKey), findsNothing);
       },
@@ -597,7 +609,7 @@ void main() {
 
         await tester.enterText(countField, '12');
         await tester.pumpAndSettle();
-        expect(find.text('分析最近 12 本'), findsOneWidget);
+        expect(find.text('异步分析最近 12 本'), findsOneWidget);
         expect(folderFake.fetchCalls, isEmpty);
         expect(find.byKey(recommendFolderProgressKey), findsNothing);
       },
@@ -662,7 +674,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(folderFake.fetchCalls, isEmpty);
-        expect(find.text('分析最近 2 本'), findsOneWidget);
+        expect(find.text('异步分析最近 2 本'), findsOneWidget);
         await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
         await tester.pumpAndSettle();
 
@@ -674,7 +686,27 @@ void main() {
         expect(snapshot.taggedWorkIds, equals(const <int>[101]));
         expect(snapshot.missingTagCount, 1);
         expect(snapshot.totalFetchedCount, 2);
-        expect(find.textContaining('最近 2 本'), findsWidgets);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('异步分析已完成'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderSnapshotCardKey),
+            matching: find.text('限量分析 · 最近 2 本'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderSnapshotCardKey),
+            matching: find.text('全部 · 最近 2 本'),
+          ),
+          findsOneWidget,
+        );
         expect(find.textContaining('最多 2 本'), findsNothing);
         expect(find.textContaining('已完成整个书架分析'), findsNothing);
 
@@ -705,7 +737,20 @@ void main() {
         final shortShelfSnapshot = controller.storedState.folderSnapshot!;
         expect(shortShelfSnapshot.maxBooks, 2);
         expect(shortShelfSnapshot.totalFetchedCount, 1);
-        expect(find.textContaining('最近 1 本'), findsWidgets);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderSnapshotCardKey),
+            matching: find.text('限量分析 · 最近 1 本'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderSnapshotCardKey),
+            matching: find.text('全部 · 最近 1 本'),
+          ),
+          findsOneWidget,
+        );
         expect(find.textContaining('最多 2 本'), findsNothing);
       },
     );
@@ -760,7 +805,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 1. Fresh folder: default is whole-folder analysis with tag fetch OFF.
+        // 1. Fresh folder: default is whole-folder analysis with tag fetch ON.
         await _revealInRecommendList(
           tester,
           find.byKey(recommendOfficialFolderButtonKey),
@@ -781,19 +826,25 @@ void main() {
           tester
               .widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey))
               .value,
-          isFalse,
+          isTrue,
         );
         expect(find.byKey(recommendFolderContinueToggleKey), findsNothing);
         expect(find.text('整个收藏夹'), findsOneWidget);
         expect(find.text('单页'), findsOneWidget);
         expect(find.text('最多 5 页'), findsOneWidget);
-        expect(find.text('开始分析'), findsOneWidget);
+        expect(find.text('开始异步分析'), findsOneWidget);
 
         // Explicitly select single-page quick mode (page 1 only).
         await tester.tap(find.byKey(recommendFolderModeSingleKey));
         await tester.pumpAndSettle();
-        expect(find.byKey(recommendFolderFetchTagsKey), findsNothing);
-        expect(find.text('读取第 1 页'), findsOneWidget);
+        expect(find.byKey(recommendFolderFetchTagsKey), findsOneWidget);
+        expect(
+          tester
+              .widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey))
+              .value,
+          isTrue,
+        );
+        expect(find.text('异步分析第 1 页'), findsOneWidget);
 
         await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
         await tester.pumpAndSettle();
@@ -824,26 +875,26 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byKey(recommendFolderContinueToggleKey), findsNothing);
-        expect(find.text('开始分析'), findsOneWidget);
+        expect(find.text('开始异步分析'), findsOneWidget);
 
         await tester.tap(find.byKey(recommendFolderModeSingleKey));
         await tester.pumpAndSettle();
         expect(find.byKey(recommendFolderContinueToggleKey), findsOneWidget);
-        expect(find.text('读取第 2 页'), findsOneWidget);
+        expect(find.text('异步分析第 2 页'), findsOneWidget);
 
         await tester.tap(find.byKey(recommendFolderModeBatchKey));
         await tester.pumpAndSettle();
-        expect(find.text('读取第 2–6 页'), findsOneWidget);
+        expect(find.text('异步分析第 2–6 页'), findsOneWidget);
 
         // Unchecking continue switches confirmed range back to 1-5.
         await tester.tap(find.byKey(recommendFolderContinueToggleKey));
         await tester.pumpAndSettle();
-        expect(find.text('读取第 1–5 页'), findsOneWidget);
+        expect(find.text('异步分析第 1–5 页'), findsOneWidget);
 
         // Re-check continue -> 2-6 and confirm batch capture.
         await tester.tap(find.byKey(recommendFolderContinueToggleKey));
         await tester.pumpAndSettle();
-        expect(find.text('读取第 2–6 页'), findsOneWidget);
+        expect(find.text('异步分析第 2–6 页'), findsOneWidget);
 
         await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
         await tester.pumpAndSettle();
@@ -858,7 +909,15 @@ void main() {
         expect(call.cancelled, isNotNull);
         expect(call.onProgress, isNotNull);
         expect(find.textContaining('部分'), findsWidgets);
-        expect(find.textContaining('第 6/7 页'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('异步分析已完成'),
+          ),
+          findsOneWidget,
+        );
+        expect(controller.folderAnalysisTask?.pagesDone, 6);
+        expect(controller.folderAnalysisTask?.maxPage, 7);
       },
     );
 
@@ -913,34 +972,50 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
         await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
 
-        expect(find.byKey(recommendFolderProgressKey), findsOneWidget);
-        expect(find.text('取消读取'), findsOneWidget);
+        expect(find.byKey(recommendFolderConfirmViewKey), findsNothing);
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(find.byKey(recommendFolderTaskCancelKey), findsOneWidget);
+        expect(find.text('取消任务'), findsOneWidget);
         expect(activeCall.cancelled!(), isFalse);
 
         activeCall.onProgress!(2, 6);
         await tester.pump();
-        expect(find.text('正在读取第 2/6 页（本次第 1–5 页）…'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('已完成 2/6 页'),
+          ),
+          findsOneWidget,
+        );
 
-        await tester.tap(find.byKey(recommendFolderCancelCaptureKey));
-        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(recommendFolderTaskCancelKey));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
 
         expect(activeCall.cancelled!(), isTrue);
-        expect(find.byKey(recommendFolderConfirmViewKey), findsNothing);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('异步分析已取消'),
+          ),
+          findsOneWidget,
+        );
 
-        // Late progress and cancellation exception after leaving must not crash
-        // or show stale notifications.
+        // Late progress and cancellation exception after cancelling must not
+        // crash or show stale completed summaries.
         activeCall.onProgress!(3, 6);
         pendingBatch.completeError(
           const RecommendFolderSessionChangedException(),
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.textContaining('已完成部分分析'), findsNothing);
+        expect(find.textContaining('异步分析已完成'), findsNothing);
         expect(find.textContaining('已完成部分分析'), findsNothing);
         expect(find.textContaining('已完成整个收藏夹分析'), findsNothing);
 
-        // 2. Session change while dialog stays open surfaces safe error text.
+        // 2. Session change surfaces login-expired state on the task card.
         await tester.tap(find.byKey(recommendOfficialFolderButtonKey));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('RECOMMEND_FOLDER_OPT_42')));
@@ -956,10 +1031,16 @@ void main() {
           const RecommendFolderSessionChangedException(),
         );
         await tester.pumpAndSettle();
-        expect(find.byKey(recommendFolderConfirmViewKey), findsOneWidget);
-        expect(find.textContaining('登录状态或分流已变更'), findsOneWidget);
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('登录已失效'),
+          ),
+          findsOneWidget,
+        );
         final retryBtn = tester.widget<FilledButton>(
-          find.byKey(recommendFolderConfirmFetchKey),
+          find.byKey(recommendFolderTaskRetryKey),
         );
         expect(retryBtn.onPressed, isNotNull);
       },
@@ -990,7 +1071,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        final writesBefore = kv.writeCalls;
+        final nonTaskWritesBefore = kv.nonTaskWriteCalls;
 
         Future<void> openConfirm({required bool batch}) async {
           folderFake.fetchCalls.clear();
@@ -1014,6 +1095,7 @@ void main() {
           await tester.pumpAndSettle();
           await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
           await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
         }
 
         Completer<FetchComicResult> holdNextFetch() {
@@ -1030,41 +1112,56 @@ void main() {
           maxPage: 7,
         );
 
-        // 1. Single-page in-dialog cancel: late page result must not write.
+        // 1. Single-page task cancel: late page result must not write snapshot.
         var pending = holdNextFetch();
         await openConfirm(batch: false);
-        expect(find.byKey(recommendFolderProgressKey), findsOneWidget);
-        expect(find.text('取消读取'), findsOneWidget);
-        expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
-        await tester.tap(find.byKey(recommendFolderCancelCaptureKey));
-        await tester.pumpAndSettle();
         expect(find.byKey(recommendFolderConfirmViewKey), findsNothing);
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(find.byKey(recommendFolderTaskCancelKey), findsOneWidget);
+        expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
+        await tester.tap(find.byKey(recommendFolderTaskCancelKey));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('异步分析已取消'),
+          ),
+          findsOneWidget,
+        );
         pending.complete(validPage);
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(controller.storedState.folderSnapshot, isNull);
-        expect(kv.writeCalls, writesBefore);
-        expect(find.textContaining('已完成部分分析'), findsNothing);
+        expect(kv.nonTaskWriteCalls, nonTaskWritesBefore);
+        expect(find.textContaining('异步分析已完成'), findsNothing);
         expect(find.textContaining('已完成部分分析'), findsNothing);
         expect(find.textContaining('已完成整个收藏夹分析'), findsNothing);
 
-        // 2. Closing the dialog while single-page capture is in flight aborts.
-        pending = holdNextFetch();
-        await openConfirm(batch: false);
-        expect(find.byKey(recommendFolderProgressKey), findsOneWidget);
-        expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
+        // 2. Closing the confirm dialog before confirmation makes no requests.
+        folderFake.fetchCalls.clear();
+        await _revealInRecommendList(
+          tester,
+          find.byKey(recommendOfficialFolderButtonKey),
+          delta: 200,
+          step: 'revealing official folder button',
+        );
+        await tester.tap(find.byKey(recommendOfficialFolderButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('RECOMMEND_FOLDER_OPT_42')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(recommendFolderChooseNextKey));
+        await tester.pumpAndSettle();
         Navigator.of(
           tester.element(find.byKey(recommendFolderConfirmViewKey)),
         ).pop();
         await tester.pumpAndSettle();
         expect(find.byKey(recommendFolderConfirmViewKey), findsNothing);
-        pending.complete(validPage);
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
+        expect(folderFake.fetchCalls, isEmpty);
         expect(controller.storedState.folderSnapshot, isNull);
-        expect(kv.writeCalls, writesBefore);
+        expect(kv.nonTaskWriteCalls, nonTaskWritesBefore);
 
-        // 3. Single-page page-metadata mismatch is rejected before any write.
+        // 3. Single-page page-metadata mismatch is rejected before any snapshot write.
         pending = holdNextFetch();
         await openConfirm(batch: false);
         expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
@@ -1078,10 +1175,23 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.textContaining('读取失败'), findsOneWidget);
+        expect(controller.folderAnalysisTask?.stage, FolderAnalysisStage.failed);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('错误'),
+          ),
+          findsOneWidget,
+        );
         expect(controller.storedState.folderSnapshot, isNull);
-        expect(kv.writeCalls, writesBefore);
-        await tester.tap(find.byKey(recommendFolderCancelCaptureKey));
+        expect(kv.nonTaskWriteCalls, nonTaskWritesBefore);
+        await _revealInRecommendList(
+          tester,
+          find.byKey(recommendFolderTaskDismissKey),
+          delta: -200,
+          step: 'revealing task dismiss button',
+        );
+        await tester.tap(find.byKey(recommendFolderTaskDismissKey));
         await tester.pumpAndSettle();
 
         // 4. Account/session change mid-flight aborts single-page capture.
@@ -1092,28 +1202,50 @@ void main() {
             'https://example.invalid|success|other_user';
         pending.complete(validPage);
         await tester.pumpAndSettle();
-        expect(find.textContaining('登录状态或分流已变更'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('登录已失效'),
+          ),
+          findsOneWidget,
+        );
         expect(controller.storedState.folderSnapshot, isNull);
-        expect(kv.writeCalls, writesBefore);
+        expect(kv.nonTaskWriteCalls, nonTaskWritesBefore);
         folderFake.sessionScopeKey =
             'https://example.invalid|success|synthetic_user';
-        await tester.tap(find.byKey(recommendFolderCancelCaptureKey));
+        await _revealInRecommendList(
+          tester,
+          find.byKey(recommendFolderTaskDismissKey),
+          delta: -200,
+          step: 'revealing task dismiss button',
+        );
+        await tester.tap(find.byKey(recommendFolderTaskDismissKey));
         await tester.pumpAndSettle();
 
-        // 5. Multi-page in-dialog cancel: late completion stops before page 2.
+        // 5. Multi-page task cancel: late completion stops before page 2.
         pending = holdNextFetch();
         await openConfirm(batch: true);
-        expect(find.byKey(recommendFolderProgressKey), findsOneWidget);
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(find.byKey(recommendFolderTaskCancelKey), findsOneWidget);
         expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
-        await tester.tap(find.byKey(recommendFolderCancelCaptureKey));
-        await tester.pumpAndSettle();
-        expect(find.byKey(recommendFolderConfirmViewKey), findsNothing);
+        await tester.ensureVisible(find.byKey(recommendFolderTaskCancelKey));
+        await tester.pump();
+        await tester.tap(find.byKey(recommendFolderTaskCancelKey));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('异步分析已取消'),
+          ),
+          findsOneWidget,
+        );
         pending.complete(validPage);
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
         expect(controller.storedState.folderSnapshot, isNull);
-        expect(kv.writeCalls, writesBefore);
+        expect(kv.nonTaskWriteCalls, nonTaskWritesBefore);
       },
     );
   });
@@ -1216,7 +1348,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(recommendFolderModeBatchKey));
         await tester.pumpAndSettle();
-        expect(find.text('读取第 2–6 页'), findsOneWidget);
+        expect(find.text('异步分析第 2–6 页'), findsOneWidget);
 
         await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
         await tester.pumpAndSettle();
@@ -1525,7 +1657,7 @@ void main() {
           );
           expect(
             tester.widget<CheckboxListTile>(fetchTagsToggle).value,
-            isFalse,
+            isTrue,
           );
           _expectMinTouchTarget(tester, fetchTagsToggle, '补充官网标签');
 
@@ -1542,8 +1674,8 @@ void main() {
             tester,
             'selecting folder batch mode',
           );
-          expect(find.byKey(recommendFolderFetchTagsKey), findsNothing);
-          expect(find.text('读取第 2–6 页'), findsOneWidget);
+          expect(find.byKey(recommendFolderFetchTagsKey), findsOneWidget);
+          expect(find.text('异步分析第 2–6 页'), findsOneWidget);
 
           final confirmFetch = find.byKey(recommendFolderConfirmFetchKey);
           _expectMinTouchTarget(tester, confirmFetch, '确认读取按钮');
@@ -1655,10 +1787,27 @@ void main() {
         await tester.tap(find.byKey(recommendFolderChooseNextKey));
         await tester.pumpAndSettle();
 
-        // Default whole-folder mode is ON, fetchTags opt-in is OFF, and copy is accurate.
+        // Default whole-folder mode is ON, fetchTags defaults ON, and opt-out copy is accurate.
         expect(find.byKey(recommendFolderModeAllKey), findsOneWidget);
         expect(find.text('整个收藏夹'), findsOneWidget);
-        expect(find.text('开始分析'), findsOneWidget);
+        expect(find.text('开始异步分析'), findsOneWidget);
+        expect(
+          tester
+              .widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey))
+              .value,
+          isTrue,
+        );
+        expect(
+          find.text('结果只保存在本机，不修改官网收藏。'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('无本地标签的作品会查询官网详情标签，≥100 本时会先确认'),
+          findsOneWidget,
+        );
+        // Opt out of tag fetching explicitly.
+        await tester.tap(find.byKey(recommendFolderFetchTagsKey));
+        await tester.pumpAndSettle();
         expect(
           tester
               .widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey))
@@ -1667,14 +1816,6 @@ void main() {
         );
         expect(
           find.text('读取整个收藏夹；缺少标签的作品只计数，不参与排序。'),
-          findsOneWidget,
-        );
-        expect(
-          find.text('结果只保存在本机，不修改官网收藏。'),
-          findsOneWidget,
-        );
-        expect(
-          find.text('仅为缺少标签的作品联网查询，数量多时会较久'),
           findsOneWidget,
         );
         expect(folderFake.fetchCalls, isEmpty);
@@ -1707,7 +1848,17 @@ void main() {
         expect(find.textContaining('七页收藏夹 · 共 7 页'), findsOneWidget);
         expect(find.byKey(recommendFolderNextPageButtonKey), findsNothing);
         expect(
-          find.textContaining('已完成整个收藏夹分析：已分析 3 本，缺标签 7 本（共 7 页）'),
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('异步分析已完成'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('已分析 3 本 · 缺标签 7 本'),
+          ),
           findsOneWidget,
         );
       },
@@ -1777,18 +1928,24 @@ void main() {
         await tester.tap(find.byKey(recommendFolderChooseNextKey));
         await tester.pumpAndSettle();
 
-        // Opt-in toggle is OFF by default, hidden in quick mode, and resets OFF when returning.
-        await tester.tap(find.byKey(recommendFolderFetchTagsKey));
-        await tester.pumpAndSettle();
+        // Tag fetch toggle is ON by default, remains available in quick mode, and supports opt-out.
         expect(
           tester
               .widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey))
               .value,
           isTrue,
         );
+        await tester.tap(find.byKey(recommendFolderFetchTagsKey));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey))
+              .value,
+          isFalse,
+        );
         await tester.tap(find.byKey(recommendFolderModeSingleKey));
         await tester.pumpAndSettle();
-        expect(find.byKey(recommendFolderFetchTagsKey), findsNothing);
+        expect(find.byKey(recommendFolderFetchTagsKey), findsOneWidget);
         await tester.tap(find.byKey(recommendFolderModeAllKey));
         await tester.pumpAndSettle();
         expect(
@@ -1798,16 +1955,29 @@ void main() {
           isFalse,
         );
 
-        // Enable opt-in tag fetch and confirm.
+        // Re-enable tag fetch and confirm.
         await tester.tap(find.byKey(recommendFolderFetchTagsKey));
         await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey))
+              .value,
+          isTrue,
+        );
         await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
         await tester.pump();
-        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
 
-        // Live list progress renders while page 2 is in flight.
-        expect(find.byKey(recommendFolderProgressKey), findsOneWidget);
-        expect(find.text('正在读取收藏夹第 1/2 页…'), findsOneWidget);
+        // Live list progress renders on the async task card while page 2 is in flight.
+        expect(find.byKey(recommendFolderConfirmViewKey), findsNothing);
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('已完成 1/2 页'),
+          ),
+          findsOneWidget,
+        );
         expect(tagCalls, isEmpty);
 
         page2Completer.complete(
@@ -1828,8 +1998,13 @@ void main() {
         await tester.pump();
         await tester.pump();
 
-        expect(find.text('列表读取完成（2/2 页）'), findsOneWidget);
-        expect(find.text('正在补充官网标签 1/2 本…'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('已补充 1/2 本'),
+          ),
+          findsOneWidget,
+        );
         expect(tagCalls, equals(const <int>[9301, 9302]));
 
         // Unavailable tags for 9302 are skipped gracefully.
@@ -1846,8 +2021,27 @@ void main() {
           controller.snapshot.ranking!.profile.affinityFor('百合')?.score ?? 0.0,
           greaterThan(0.0),
         );
-        expect(find.textContaining('含补充标签 1 本'), findsWidgets);
-        expect(find.textContaining('缺标签 1 本'), findsWidgets);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('异步分析已完成'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('含补充标签 1 本'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('缺标签 1 本'),
+          ),
+          findsOneWidget,
+        );
       },
     );
 
@@ -1909,37 +2103,53 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(recommendFolderChooseNextKey));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(recommendFolderFetchTagsKey));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
-        // The underlying modal progress indicator animates until the confirmation
-        // dialog is answered, so use bounded pumps instead of pumpAndSettle().
-        var promptVisible = false;
-        for (var i = 0; i < 40; i++) {
-          await tester.pump(const Duration(milliseconds: 50));
-          if (find.text('补充大量官网标签？').evaluate().isNotEmpty) {
-            promptVisible = true;
-            break;
-          }
-        }
         expect(
-          promptVisible,
+          tester
+              .widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey))
+              .value,
           isTrue,
-          reason: 'Expected large missing-tag confirmation prompt.',
         );
-        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
+        await tester.pumpAndSettle();
 
-        expect(find.text('补充大量官网标签？'), findsOneWidget);
-        expect(find.textContaining('发现 100 本缺少标签'), findsOneWidget);
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('等待确认补充官网标签'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('发现 100 本作品缺少标签'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.byKey(recommendFolderTaskSkipTagsKey), findsOneWidget);
         expect(find.text('仅用已有标签'), findsOneWidget);
-        await tester.tap(find.text('仅用已有标签'));
+        await tester.tap(find.byKey(recommendFolderTaskSkipTagsKey));
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
         expect(tagCalls, isEmpty);
         expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
         expect(controller.storedState.folderSnapshot?.missingTagCount, 100);
-        expect(find.textContaining('缺标签 100 本'), findsWidgets);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('异步分析已完成'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('缺标签 100 本'),
+          ),
+          findsOneWidget,
+        );
       },
     );
 
@@ -1980,7 +2190,7 @@ void main() {
           appendToExisting: false,
         );
         final priorSnapshot = controller.storedState.folderSnapshot!;
-        final writesBefore = kv.writeCalls;
+        final nonTaskWritesBefore = kv.nonTaskWriteCalls;
         folderFake.fetchCalls.clear();
 
         folderFake.onFetchPage = (_, page) {
@@ -2024,12 +2234,20 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
         await tester.pump();
-        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
 
-        expect(find.byKey(recommendFolderProgressKey), findsOneWidget);
-        expect(find.text('正在读取收藏夹第 1/7 页…'), findsOneWidget);
-        await tester.tap(find.byKey(recommendFolderCancelCaptureKey));
-        await tester.pumpAndSettle();
+        expect(find.byKey(recommendFolderConfirmViewKey), findsNothing);
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('已完成 1/7 页'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(recommendFolderTaskCancelKey));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
 
         page2Completer.complete(
           const FetchComicResult(
@@ -2043,15 +2261,23 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1), (42, 2)]));
-        expect(kv.writeCalls, writesBefore);
+        expect(kv.nonTaskWriteCalls, nonTaskWritesBefore);
         expect(controller.storedState.folderSnapshot!.wholeFolder, isFalse);
         expect(
           controller.storedState.folderSnapshot!.taggedWorkIds,
           equals(priorSnapshot.taggedWorkIds),
         );
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('异步分析已取消'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.textContaining('异步分析已完成'), findsNothing);
         expect(find.textContaining('已完成整个收藏夹分析'), findsNothing);
 
-        // 2. Session change mid-flight surfaces error and preserves prior snapshot.
+        // 2. Session change mid-flight surfaces error on task card and preserves prior snapshot.
         useSessionCompleter = true;
         await tester.tap(find.byKey(recommendOfficialFolderButtonKey));
         await tester.pumpAndSettle();
@@ -2074,8 +2300,14 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.textContaining('登录状态或分流已变更'), findsOneWidget);
-        expect(kv.writeCalls, writesBefore);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('登录已失效'),
+          ),
+          findsOneWidget,
+        );
+        expect(kv.nonTaskWriteCalls, nonTaskWritesBefore);
         expect(controller.storedState.folderSnapshot!.wholeFolder, isFalse);
       },
     );
@@ -2143,7 +2375,17 @@ void main() {
         expect(snap.missingTagCount, 0);
         expect(find.text('收藏夹为空'), findsOneWidget);
         expect(
-          find.textContaining('已完成整个收藏夹分析：目录为空（共 1 页）'),
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('异步分析已完成'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderTaskCardKey),
+            matching: find.textContaining('已分析 0 本 · 缺标签 0 本'),
+          ),
           findsOneWidget,
         );
       },

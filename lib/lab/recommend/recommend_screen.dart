@@ -2295,7 +2295,8 @@ class _FolderAnalysisTaskCard extends StatelessWidget {
               ' · 缺标签 ${task.missingTagCount} 本'
         : task.stage == FolderAnalysisStage.awaitingLargeTagConfirmation
         ? '发现 ${task.tagsTotal} 本作品缺少标签，确认后将继续补充官网标签（不加载图片）。'
-        : task.stage == FolderAnalysisStage.fetchingTags
+        : task.stage == FolderAnalysisStage.fetchingTags ||
+              (task.tagsTotal > 0 && task.tagsDone > 0)
         ? '已补充 ${task.tagsDone}/${task.tagsTotal} 本'
         : task.pagesDone > 0
         ? '已完成 ${task.pagesDone}${task.maxPage > 0 ? '/${task.maxPage}' : ''} 页'

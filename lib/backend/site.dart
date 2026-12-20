@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HttpDate;
 import 'dart:typed_data' show BytesBuilder;
 
 import 'package:html/dom.dart' as dom;
@@ -168,12 +169,34 @@ class SiteException implements Exception {
 /// Exception thrown when a site request receives a non-2xx HTTP response.
 class SiteHttpException extends SiteException {
   final int statusCode;
+  final Duration? retryAfter;
 
-  const SiteHttpException(super.message, {required this.statusCode, super.uri});
+  const SiteHttpException(
+    super.message, {
+    required this.statusCode,
+    this.retryAfter,
+    super.uri,
+  });
 
   @override
   String toString() =>
       'SiteHttpException($statusCode${uri == null ? '' : ', $uri'}): $message';
+}
+
+Duration? _parseRetryAfterHeader(String? raw) {
+  final trimmed = raw?.trim();
+  if (trimmed == null || trimmed.isEmpty) return null;
+  final seconds = int.tryParse(trimmed);
+  if (seconds != null) {
+    return seconds < 0 ? Duration.zero : Duration(seconds: seconds);
+  }
+  try {
+    final target = HttpDate.parse(trimmed);
+    final diff = target.difference(DateTime.now().toUtc());
+    return diff.isNegative ? Duration.zero : diff;
+  } catch (_) {
+    return null;
+  }
 }
 
 /// Exception thrown when a request or redirect attempts to escape the active
@@ -533,11 +556,13 @@ Future<SiteResponse> siteGet({
     }
 
     if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+      final retryAfter = _parseRetryAfterHeader(streamed.headers['retry-after']);
       abortRequest();
       _cancelByteStream(streamed.stream);
       throw SiteHttpException(
         'Unexpected HTTP status ${streamed.statusCode}.',
         statusCode: streamed.statusCode,
+        retryAfter: retryAfter,
         uri: currentUri,
       );
     }

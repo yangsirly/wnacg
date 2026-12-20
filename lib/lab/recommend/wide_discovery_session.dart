@@ -8,10 +8,12 @@
 //   acknowledges HongShi2333/jmcomic-next @ 50428f13efd23e359897972442afb0ebdd0c7dfd
 //   (GPL-3.0) as read-only reference; no upstream source code was copied.
 
+import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
 
 import 'discovery_mixer.dart';
 import 'discovery_session.dart';
+import 'folder_analysis_task.dart' show folderAnalysisRetryAfter;
 import 'tag_engine.dart';
 import 'wide_discovery_plan.dart';
 import 'wide_discovery_rank.dart';
@@ -20,6 +22,63 @@ const int _wideBatchLimit = 18;
 const int _wideMaxDisplayed = 150;
 const int _wideMaxPoolDistinct = 360;
 const int _wideMaxTagPool = 50;
+
+/// Default total loader-request budget for one explicit quality scan.
+const int defaultWideQualityScanRequestBudget = 12;
+
+/// Hard upper bound on loader requests for one explicit quality scan.
+const int maxWideQualityScanRequestBudget = 30;
+
+/// Default sequential spacing between requests during a quality scan.
+const Duration defaultWideQualityScanRequestDelay = Duration(milliseconds: 300);
+
+/// Hard upper bound for honoring a server-provided `Retry-After` wait during
+/// a sequential quality scan.
+const Duration maxWideQualityScanRetryAfter = Duration(seconds: 8);
+
+const Duration _scanSleepPollStep = Duration(milliseconds: 100);
+
+/// Reason why [WideDiscoverySession.runBudgetedScan] stopped.
+enum WideDiscoveryScanStopReason {
+  none,
+  completed,
+  budgetExhausted,
+  cancelled,
+  rateLimited,
+  allFailed,
+  noMoreProgress,
+}
+
+/// Progress snapshot streamed by [WideDiscoverySession.runBudgetedScan].
+class WideDiscoveryScanProgress {
+  final int requestsUsed;
+  final int maxRequests;
+  final int batchCount;
+  final int addedPickCount;
+  final int failedCount;
+  final bool cancelled;
+  final bool budgetExhausted;
+  final bool completed;
+  final bool rateLimited;
+  final Duration? retryAfterApplied;
+  final String? lastErrorMessage;
+  final WideDiscoveryScanStopReason stopReason;
+
+  const WideDiscoveryScanProgress({
+    required this.requestsUsed,
+    required this.maxRequests,
+    required this.batchCount,
+    required this.addedPickCount,
+    required this.failedCount,
+    required this.cancelled,
+    required this.budgetExhausted,
+    required this.completed,
+    this.rateLimited = false,
+    this.retryAfterApplied,
+    this.lastErrorMessage,
+    this.stopReason = WideDiscoveryScanStopReason.none,
+  });
+}
 
 /// One in-memory wide-discovery session owned by the UI per style/origin/profile.
 ///
@@ -37,6 +96,8 @@ class WideDiscoverySession {
   late final WideDiscoveryPlan _plan;
   final Set<int> _hiddenIds = <int>{};
   final Set<int> _displayedIds = <int>{};
+  final Set<int> _priorSeenIds = <int>{};
+  final Set<int> _explicitlySelectedIds = <int>{};
   // Bounded provenance for currently visible picks only; pending candidates
   // keep their provenance in the bounded _pool placements.
   final Set<int> _displayedDeeperIds = <int>{};
@@ -125,12 +186,18 @@ class WideDiscoverySession {
     required Set<int> excludedIds,
     required bool Function() isCurrent,
     bool retryOnly = false,
+    Set<int> priorSeenIds = const <int>{},
+    Set<int> explicitlySelectedIds = const <int>{},
   }) async {
     if (_loading || !isCurrent() || _picks.length >= _wideMaxDisplayed) {
       return;
     }
     _loading = true;
     try {
+      _updatePreferenceSets(
+        priorSeenIds: priorSeenIds,
+        explicitlySelectedIds: explicitlySelectedIds,
+      );
       _pruneExcluded(_effectiveExcluded(excludedIds));
       if (_picks.length >= _wideMaxDisplayed) {
         return;
@@ -171,15 +238,297 @@ class WideDiscoverySession {
     }
   }
 
+  /// Runs sequential bounded planner batches up to [maxRequests] total loader
+  /// calls, streaming partial results after each batch via [onProgress].
+  ///
+  /// Guarantees:
+  /// - Requests are strictly sequential (never concurrent).
+  /// - Respects [isCurrent] before every request, during [requestDelay], and
+  ///   after every await; stops cleanly when cancelled.
+  /// - Preserves already-fetched partial results on failure or cancellation.
+  /// - Does not guarantee execution after process termination.
+  Future<WideDiscoveryScanProgress> runBudgetedScan(
+    DiscoveryTagPageLoader loader, {
+    required Set<int> excludedIds,
+    required bool Function() isCurrent,
+    int maxRequests = defaultWideQualityScanRequestBudget,
+    Duration requestDelay = Duration.zero,
+    Duration retryAfterCap = maxWideQualityScanRetryAfter,
+    bool waitOnRetryAfter = true,
+    Set<int> priorSeenIds = const <int>{},
+    Set<int> explicitlySelectedIds = const <int>{},
+    void Function(WideDiscoveryScanProgress progress)? onProgress,
+  }) async {
+    final effectiveBudget = maxRequests <= 0
+        ? 0
+        : (maxRequests > maxWideQualityScanRequestBudget
+              ? maxWideQualityScanRequestBudget
+              : maxRequests);
+    if (_loading ||
+        !isCurrent() ||
+        effectiveBudget <= 0 ||
+        _picks.length >= _wideMaxDisplayed) {
+      final reason = !isCurrent()
+          ? WideDiscoveryScanStopReason.cancelled
+          : (effectiveBudget <= 0
+                ? WideDiscoveryScanStopReason.budgetExhausted
+                : WideDiscoveryScanStopReason.completed);
+      return WideDiscoveryScanProgress(
+        requestsUsed: 0,
+        maxRequests: effectiveBudget,
+        batchCount: 0,
+        addedPickCount: 0,
+        failedCount: _plan.failedCount,
+        cancelled: !isCurrent(),
+        budgetExhausted: effectiveBudget <= 0,
+        completed: _picks.length >= _wideMaxDisplayed,
+        stopReason: reason,
+      );
+    }
+
+    _loading = true;
+    var requestsUsed = 0;
+    var batchCount = 0;
+    var addedTotal = 0;
+    var cancelled = false;
+    var budgetHit = false;
+    var rateLimited = false;
+    Duration? retryAfterApplied;
+    String? lastErrorMessage;
+    var stopReason = WideDiscoveryScanStopReason.completed;
+    final delay = requestDelay.isNegative ? Duration.zero : requestDelay;
+    final safeRetryCap = retryAfterCap.isNegative ? Duration.zero : retryAfterCap;
+
+    Future<bool> cancellableSleep(Duration duration) async {
+      var remaining = duration;
+      while (remaining > Duration.zero) {
+        if (!isCurrent()) {
+          return false;
+        }
+        final step = remaining < _scanSleepPollStep
+            ? remaining
+            : _scanSleepPollStep;
+        await Future<void>.delayed(step);
+        remaining -= step;
+      }
+      return isCurrent();
+    }
+
+    Future<FetchComicResult> budgetedLoader(String tag, int page) async {
+      if (!isCurrent()) {
+        cancelled = true;
+        throw StateError('Wide discovery scan cancelled');
+      }
+      if (rateLimited) {
+        throw StateError('Wide discovery scan paused due to rate limit');
+      }
+      if (requestsUsed >= effectiveBudget) {
+        budgetHit = true;
+        throw StateError('Wide discovery scan request budget exhausted');
+      }
+      if (requestsUsed > 0 && delay > Duration.zero) {
+        final ok = await cancellableSleep(delay);
+        if (!ok) {
+          cancelled = true;
+          throw StateError('Wide discovery scan cancelled');
+        }
+      }
+      requestsUsed++;
+      try {
+        return await loader(tag, page);
+      } catch (error) {
+        lastErrorMessage = _sanitizeScanError(
+          error,
+          retryAfterCap: safeRetryCap,
+        );
+        final serverRetryAfter = folderAnalysisRetryAfter(error);
+        final isHttp429 =
+            error is site.SiteHttpException && error.statusCode == 429;
+        if (isHttp429 || serverRetryAfter != null) {
+          rateLimited = true;
+          final clamped = _clampRetryAfter(serverRetryAfter, safeRetryCap);
+          if (clamped != null) {
+            retryAfterApplied = clamped;
+          }
+          // Do not sleep here: runBudgetedScan stops immediately on rate limit
+          // and never retries within the same scan.
+          if (!isCurrent()) {
+            cancelled = true;
+          }
+        }
+        rethrow;
+      }
+    }
+
+    bool canContinue() => !cancelled && !budgetHit && !rateLimited && isCurrent();
+
+    try {
+      _updatePreferenceSets(
+        priorSeenIds: priorSeenIds,
+        explicitlySelectedIds: explicitlySelectedIds,
+      );
+      _pruneExcluded(_effectiveExcluded(excludedIds));
+      while (hasMore &&
+          requestsUsed < effectiveBudget &&
+          !cancelled &&
+          !rateLimited) {
+        if (!isCurrent()) {
+          cancelled = true;
+          break;
+        }
+        final picksBefore = _picks.length;
+        final List<DiscoveryTagFetchOutcome> outcomes;
+        if (_plan.canLoadMore) {
+          outcomes = await _plan.next(
+            budgetedLoader,
+            isCurrent: canContinue,
+            maxRequests: effectiveBudget - requestsUsed,
+          );
+        } else {
+          outcomes = const <DiscoveryTagFetchOutcome>[];
+        }
+
+        if (!isCurrent()) {
+          cancelled = true;
+          break;
+        }
+
+        final excludedNow = _effectiveExcluded(excludedIds);
+        _pruneExcluded(excludedNow);
+
+        var anySucceeded = false;
+        if (outcomes.isNotEmpty) {
+          anySucceeded = outcomes.any((outcome) => outcome.succeeded);
+          if (anySucceeded) {
+            _ingestOutcomes(outcomes, excludedNow);
+          }
+        }
+
+        if (outcomes.isEmpty || anySucceeded) {
+          _reveal(excludedNow);
+        }
+
+        final addedNow = _picks.length - picksBefore;
+        if (addedNow > 0) {
+          addedTotal += addedNow;
+        }
+        batchCount++;
+
+        final batchReason = rateLimited
+            ? WideDiscoveryScanStopReason.rateLimited
+            : (cancelled
+                  ? WideDiscoveryScanStopReason.cancelled
+                  : (outcomes.isNotEmpty && !anySucceeded
+                        ? WideDiscoveryScanStopReason.allFailed
+                        : (outcomes.isEmpty && addedNow <= 0
+                              ? WideDiscoveryScanStopReason.noMoreProgress
+                              : (!hasMore
+                                    ? WideDiscoveryScanStopReason.completed
+                                    : WideDiscoveryScanStopReason
+                                          .budgetExhausted))));
+
+        final progress = WideDiscoveryScanProgress(
+          requestsUsed: requestsUsed,
+          maxRequests: effectiveBudget,
+          batchCount: batchCount,
+          addedPickCount: addedTotal,
+          failedCount: _plan.failedCount,
+          cancelled: cancelled,
+          budgetExhausted: requestsUsed >= effectiveBudget || budgetHit,
+          completed: !hasMore,
+          rateLimited: rateLimited,
+          retryAfterApplied: retryAfterApplied,
+          lastErrorMessage: lastErrorMessage,
+          stopReason: batchReason,
+        );
+        onProgress?.call(progress);
+        stopReason = batchReason;
+
+        if (rateLimited) {
+          break;
+        }
+        // Stop if a batch made no progress and no more pages remain, or if all
+        // requests in the batch failed so we do not hammer a failing endpoint.
+        if (outcomes.isNotEmpty && !anySucceeded) {
+          break;
+        }
+        if (outcomes.isEmpty && addedNow <= 0) {
+          break;
+        }
+      }
+    } finally {
+      _loading = false;
+    }
+
+    final finalCancelled = cancelled || !isCurrent();
+    if (finalCancelled) {
+      stopReason = WideDiscoveryScanStopReason.cancelled;
+    } else if (rateLimited) {
+      stopReason = WideDiscoveryScanStopReason.rateLimited;
+    } else if (stopReason == WideDiscoveryScanStopReason.allFailed ||
+        stopReason == WideDiscoveryScanStopReason.noMoreProgress) {
+      // Preserve explicit terminal batch failure / no-progress reason even
+      // when it occurred on the final or only budgeted request.
+    } else if (!hasMore) {
+      stopReason = WideDiscoveryScanStopReason.completed;
+    } else if (requestsUsed >= effectiveBudget || budgetHit) {
+      stopReason = WideDiscoveryScanStopReason.budgetExhausted;
+    }
+
+    return WideDiscoveryScanProgress(
+      requestsUsed: requestsUsed,
+      maxRequests: effectiveBudget,
+      batchCount: batchCount,
+      addedPickCount: addedTotal,
+      failedCount: _plan.failedCount,
+      cancelled: finalCancelled,
+      budgetExhausted: requestsUsed >= effectiveBudget || budgetHit,
+      completed: !hasMore,
+      rateLimited: rateLimited,
+      retryAfterApplied: retryAfterApplied,
+      lastErrorMessage: lastErrorMessage,
+      stopReason: stopReason,
+    );
+  }
+
+  void _updatePreferenceSets({
+    required Set<int> priorSeenIds,
+    required Set<int> explicitlySelectedIds,
+  }) {
+    if (priorSeenIds.isNotEmpty) {
+      for (final id in priorSeenIds) {
+        if (id > 0) {
+          _priorSeenIds.add(id);
+        }
+      }
+    }
+    if (explicitlySelectedIds.isNotEmpty) {
+      for (final id in explicitlySelectedIds) {
+        if (id > 0) {
+          _explicitlySelectedIds.add(id);
+          _hiddenIds.remove(id);
+        }
+      }
+    }
+  }
+
   Set<int> _effectiveExcluded(Set<int> excludedIds) {
     final excluded = <int>{};
     for (final id in excludedIds) {
-      if (id > 0) {
+      if (id > 0 && !_explicitlySelectedIds.contains(id)) {
         excluded.add(id);
       }
     }
-    excluded.addAll(_profileKnownIds);
-    excluded.addAll(_hiddenIds);
+    for (final id in _profileKnownIds) {
+      if (!_explicitlySelectedIds.contains(id)) {
+        excluded.add(id);
+      }
+    }
+    for (final id in _hiddenIds) {
+      if (!_explicitlySelectedIds.contains(id)) {
+        excluded.add(id);
+      }
+    }
     return excluded;
   }
 
@@ -299,6 +648,8 @@ class WideDiscoverySession {
       excludedIds: Set<int>.unmodifiable(excluded),
       seenIds: Set<int>.unmodifiable(_displayedIds),
       deeperIds: Set<int>.unmodifiable(pendingDeeperIds),
+      priorSeenIds: Set<int>.unmodifiable(_priorSeenIds),
+      explicitlySelectedIds: Set<int>.unmodifiable(_explicitlySelectedIds),
       limit: limit,
     );
     for (final pick in ranked) {
@@ -378,6 +729,63 @@ List<String> _buildWideTags(TagPreferenceProfile profile) {
     }
   }
   return tags;
+}
+
+Duration? _clampRetryAfter(Duration? value, Duration cap) {
+  if (value == null) {
+    return null;
+  }
+  if (value.isNegative) {
+    return Duration.zero;
+  }
+  return value > cap ? cap : value;
+}
+
+String _formatRetryAfterLabel(Duration duration) {
+  final ms = duration.inMilliseconds;
+  if (ms < 1000) {
+    return '不足 1 秒';
+  }
+  if (ms % 1000 == 0) {
+    return '${duration.inSeconds} 秒';
+  }
+  return '约 ${(ms / 1000).toStringAsFixed(1)} 秒';
+}
+
+String _sanitizeScanError(
+  Object error, {
+  Duration retryAfterCap = maxWideQualityScanRetryAfter,
+}) {
+  if (error is site.SiteHttpException) {
+    final safeCap = retryAfterCap.isNegative ? Duration.zero : retryAfterCap;
+    final clampedRetryAfter = _clampRetryAfter(error.retryAfter, safeCap);
+    final hasWait =
+        clampedRetryAfter != null && clampedRetryAfter > Duration.zero;
+    if (error.statusCode == 429) {
+      if (hasWait) {
+        return '上游限流（HTTP 429，建议等待 ${_formatRetryAfterLabel(clampedRetryAfter)}）';
+      }
+      return '上游限流（HTTP 429）';
+    }
+    if (hasWait) {
+      return '站点响应异常（HTTP ${error.statusCode}，建议等待 ${_formatRetryAfterLabel(clampedRetryAfter)}）';
+    }
+    return '站点响应异常（HTTP ${error.statusCode}）';
+  }
+  if (error is site.SiteChallengeException) {
+    return '触发站点验证，已停止深度查找';
+  }
+  if (error is site.SiteCrossOriginException) {
+    return '发生跨站重定向，已停止深度查找';
+  }
+  if (error is site.SiteParseException || error is FormatException) {
+    return '页面格式异常，已保留已获取结果';
+  }
+  final typeName = error.runtimeType.toString();
+  if (typeName == 'TimeoutException') {
+    return '请求超时，已保留已获取结果';
+  }
+  return '请求失败，已保留已获取结果';
 }
 
 class _WidePoolEntry {

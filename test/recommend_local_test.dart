@@ -796,7 +796,7 @@ void main() {
         // the original single-page workflow, so select that mode explicitly.
         await tester.tap(find.byKey(recommendFolderModeSingleKey));
         await tester.pumpAndSettle();
-        expect(find.text('读取第 1 页'), findsOneWidget);
+        expect(find.text('异步分析第 1 页'), findsOneWidget);
         // Still zero page fetch calls before explicit confirm!
         expect(folderFake.fetchCalls, isEmpty);
 
@@ -814,7 +814,13 @@ void main() {
 
         // UI explicitly displays matched & missing counts + manual next-page option.
         expect(find.byKey(recommendFolderSnapshotCardKey), findsOneWidget);
-        expect(find.textContaining('已分析 1 本 · 缺标签 2 本'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(recommendFolderSnapshotCardKey),
+            matching: find.textContaining('已分析 1 本 · 缺标签 2 本'),
+          ),
+          findsOneWidget,
+        );
         expect(find.byKey(recommendFolderNextPageButtonKey), findsOneWidget);
 
         // Folder snapshot boosts work 302 (奇幻) above 301 (纯爱).

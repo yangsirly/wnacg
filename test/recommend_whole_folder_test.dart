@@ -1146,16 +1146,17 @@ void main() {
           throwsFormatException,
         );
 
-        // 3) Detail loader throws.
+        // 3) Detail loader network failure aborts and preserves prior snapshot.
         folder.onFetchPage = (_, p) async => _page(p, 1, const <int>[101, 404]);
-        tagLoaderImpl = (_) async => throw StateError('detail error');
+        tagLoaderImpl = (_) async =>
+            throw const SocketException('detail network error');
         await expectLater(
           () => controller.captureEntireOfficialFolder(
             folderId: 10,
             folderName: '详情失败',
             fetchMissingTags: true,
           ),
-          throwsStateError,
+          throwsA(isA<SocketException>()),
         );
 
         // 4) Cancelled mid-scan.

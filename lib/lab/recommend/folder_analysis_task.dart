@@ -13,6 +13,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show HandshakeException, HttpException, SocketException;
 
+import 'package:sqflite/sqflite.dart' show DatabaseException;
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/site.dart' as site;
 
 import 'recommend_models.dart';
@@ -348,14 +350,238 @@ String sanitizeFolderAnalysisFailureReason(String raw) {
   return trimmed.substring(0, _maxFailureReasonLength);
 }
 
+/// Maximum total attempts (initial attempt + retries) for a single read-only
+/// folder page or comic tag request during folder analysis.
+const int folderAnalysisMaxRequestAttempts = 3;
+
+/// Base backoff delay before the first retry of a transient request failure.
+const Duration folderAnalysisBaseRetryDelay = Duration(milliseconds: 500);
+
+/// Hard upper bound for a single backoff wait (including server Retry-After).
+const Duration folderAnalysisMaxRetryDelay = Duration(seconds: 8);
+
+/// Granularity used when polling cancellation during backoff waits.
+const Duration _backoffPollStep = Duration(milliseconds: 100);
+
+/// Extracts a safe server-provided `Retry-After` duration when available.
+Duration? folderAnalysisRetryAfter(Object error) {
+  if (error is site.SiteHttpException) {
+    return error.retryAfter;
+  }
+  if (error is account.AccountException) {
+    return error.retryAfter;
+  }
+  return null;
+}
+
+/// Returns whether [error] is a transient, read-only retryable failure
+/// (transport errors, timeouts, HTTP 429, or HTTP 5xx).
+///
+/// Never retries auth/session changes, anti-bot challenges, cross-origin
+/// redirects, parse/format errors, 4xx other than 429, storage errors,
+/// cancellation, or state errors.
+bool isRetryableFolderAnalysisError(Object error) {
+  final typeName = error.runtimeType.toString();
+  if (typeName == 'RecommendFolderNotLoggedInException' ||
+      typeName == 'RecommendFolderSessionChangedException' ||
+      typeName == 'WholeFolderTagLookupCancelledException' ||
+      typeName == 'RecommendStorageException' ||
+      error is account.AccountRequestCancelledException ||
+      error is account.AccountSessionChangedException ||
+      error is account.AccountStorageException ||
+      error is DatabaseException ||
+      error is FormatException ||
+      error is StateError ||
+      error is site.SiteChallengeException ||
+      error is site.SiteCrossOriginException ||
+      error is site.SiteParseException) {
+    return false;
+  }
+  if (error is site.SiteHttpException) {
+    return error.statusCode == 429 || error.statusCode >= 500;
+  }
+  if (error is account.AccountException) {
+    if (error.kind == account.AccountErrorKind.noLogin ||
+        error.kind == account.AccountErrorKind.crossOriginBlocked ||
+        error.kind == account.AccountErrorKind.unsupportedRoute ||
+        error.kind == account.AccountErrorKind.invalidResponse ||
+        error.kind == account.AccountErrorKind.invalidHost ||
+        error.stage == account.AccountFailureStage.challengeOrBlocked) {
+      return false;
+    }
+    final status = error.statusCode;
+    if (status != null) {
+      return status == 429 || status >= 500;
+    }
+    return error.kind == account.AccountErrorKind.network &&
+        error.stage == account.AccountFailureStage.networkError;
+  }
+  if (error is SocketException ||
+      error is HttpException ||
+      error is HandshakeException ||
+      error is TimeoutException ||
+      typeName == 'ClientException') {
+    return true;
+  }
+  return false;
+}
+
+/// Computes the bounded exponential backoff delay for retry [attempt] (1-based:
+/// `1` is the wait after the first failed attempt). Respects [retryAfter] when
+/// it exceeds the computed backoff, while capping the wait at [maxDelay].
+Duration computeFolderAnalysisRetryDelay({
+  required int attempt,
+  Duration? retryAfter,
+  Duration baseDelay = folderAnalysisBaseRetryDelay,
+  Duration maxDelay = folderAnalysisMaxRetryDelay,
+}) {
+  if (maxDelay <= Duration.zero) {
+    return Duration.zero;
+  }
+  final safeAttempt = attempt < 1 ? 1 : attempt;
+  final factor = safeAttempt >= 10 ? 512 : (1 << (safeAttempt - 1));
+  final backoffMs = baseDelay.inMilliseconds * factor;
+  var delay = backoffMs <= 0
+      ? Duration.zero
+      : Duration(milliseconds: backoffMs);
+  if (retryAfter != null && retryAfter > delay) {
+    delay = retryAfter;
+  }
+  if (delay > maxDelay) {
+    return maxDelay;
+  }
+  return delay;
+}
+
+Future<void> _cancellableBackoffSleep(
+  Duration delay,
+  bool Function() isCancelled,
+) async {
+  var remaining = delay;
+  while (remaining > Duration.zero) {
+    if (isCancelled()) return;
+    final step = remaining > _backoffPollStep ? _backoffPollStep : remaining;
+    await Future<void>.delayed(step);
+    remaining -= step;
+  }
+}
+
+/// Runs a read-only [action] with bounded retry/backoff on transient errors.
+///
+/// Checks [isCancelled] before each attempt and during backoff waits. When
+/// cancelled during backoff, invokes [onCancelled] (if supplied) so callers can
+/// surface their own cancellation exception, or rethrows the last error.
+Future<T> runWithFolderAnalysisRetry<T>(
+  Future<T> Function() action, {
+  required bool Function() isCancelled,
+  void Function()? onCancelled,
+  int maxAttempts = folderAnalysisMaxRequestAttempts,
+  Duration baseDelay = folderAnalysisBaseRetryDelay,
+  Duration maxDelay = folderAnalysisMaxRetryDelay,
+  Future<void> Function(Duration delay, bool Function() isCancelled)? sleep,
+}) async {
+  final effectiveMax = maxAttempts < 1 ? 1 : maxAttempts;
+  final sleepFn = sleep ?? _cancellableBackoffSleep;
+  for (var attempt = 1; ; attempt++) {
+    if (isCancelled()) {
+      onCancelled?.call();
+      throw StateError('folder analysis cancelled');
+    }
+    try {
+      return await action();
+    } catch (error) {
+      if (isCancelled()) {
+        onCancelled?.call();
+        rethrow;
+      }
+      if (attempt >= effectiveMax || !isRetryableFolderAnalysisError(error)) {
+        rethrow;
+      }
+      final delay = computeFolderAnalysisRetryDelay(
+        attempt: attempt,
+        retryAfter: folderAnalysisRetryAfter(error),
+        baseDelay: baseDelay,
+        maxDelay: maxDelay,
+      );
+      if (delay > Duration.zero) {
+        await sleepFn(delay, isCancelled);
+      }
+      if (isCancelled()) {
+        onCancelled?.call();
+        rethrow;
+      }
+    }
+  }
+}
+
 /// Maps an arbitrary thrown object to a categorized failure kind and a safe,
 /// user-visible Chinese message without exposing raw response bodies or
 /// credentials.
 ({FolderAnalysisFailureKind kind, String reason}) classifyFolderAnalysisFailure(
-  Object error,
-) {
+  Object error, {
+  FolderAnalysisStage? stage,
+}) {
   final text = error.toString();
   final lower = text.toLowerCase();
+
+  if (error is account.AccountRequestCancelledException) {
+    return (kind: FolderAnalysisFailureKind.cancelled, reason: '已取消分析');
+  }
+  if (error is account.AccountSessionChangedException) {
+    return (
+      kind: FolderAnalysisFailureKind.loginExpired,
+      reason: '登录状态或分流已变更，已中止本次分析',
+    );
+  }
+  if (error is account.AccountStorageException) {
+    return (
+      kind: FolderAnalysisFailureKind.unrecoverable,
+      reason: '本机会话存储异常，已保护原数据并中止分析',
+    );
+  }
+  if (error is account.AccountException) {
+    if (error.kind == account.AccountErrorKind.noLogin) {
+      return (
+        kind: FolderAnalysisFailureKind.loginExpired,
+        reason: '登录已失效或无访问权限，请重新登录后继续',
+      );
+    }
+    if (error.statusCode == 429) {
+      return (
+        kind: FolderAnalysisFailureKind.network,
+        reason: '请求过于频繁（HTTP 429），请稍后继续分析',
+      );
+    }
+    final status = error.statusCode;
+    if (status != null && status >= 500) {
+      return (
+        kind: FolderAnalysisFailureKind.network,
+        reason: '官网服务暂时不可用（HTTP $status），请稍后重试',
+      );
+    }
+    if (error.stage == account.AccountFailureStage.challengeOrBlocked) {
+      return (
+        kind: FolderAnalysisFailureKind.network,
+        reason: '官网触发验证或暂时限制访问，已保留进度，请稍后重试',
+      );
+    }
+    if (error.kind == account.AccountErrorKind.crossOriginBlocked) {
+      return (
+        kind: FolderAnalysisFailureKind.network,
+        reason: '官网分流地址跳转异常，已保留进度，请稍后重试',
+      );
+    }
+    if (error.kind == account.AccountErrorKind.network) {
+      return (
+        kind: FolderAnalysisFailureKind.network,
+        reason: '网络连接异常或超时，已保留进度，可稍后继续',
+      );
+    }
+    return (
+      kind: FolderAnalysisFailureKind.unrecoverable,
+      reason: '收藏夹响应异常，已中止本次分析',
+    );
+  }
 
   if (error is site.SiteHttpException) {
     final code = error.statusCode;
@@ -383,10 +609,29 @@ String sanitizeFolderAnalysisFailureReason(String raw) {
     );
   }
 
+  if (error is site.SiteChallengeException) {
+    return (
+      kind: FolderAnalysisFailureKind.network,
+      reason: '官网触发验证或暂时限制访问，已保留进度，请稍后重试',
+    );
+  }
+  if (error is site.SiteCrossOriginException) {
+    return (
+      kind: FolderAnalysisFailureKind.network,
+      reason: '官网分流地址跳转异常，已保留进度，请稍后重试',
+    );
+  }
+  if (error is site.SiteParseException) {
+    return (
+      kind: FolderAnalysisFailureKind.network,
+      reason: '官网页面解析异常，已保留进度，可稍后重试',
+    );
+  }
   if (error is SocketException ||
       error is HttpException ||
       error is HandshakeException ||
-      error is TimeoutException) {
+      error is TimeoutException ||
+      error.runtimeType.toString() == 'ClientException') {
     return (
       kind: FolderAnalysisFailureKind.network,
       reason: '网络连接异常或超时，已保留进度，可稍后继续',
@@ -411,7 +656,7 @@ String sanitizeFolderAnalysisFailureReason(String raw) {
   if (typeName == 'WholeFolderTagLookupCancelledException') {
     return (kind: FolderAnalysisFailureKind.cancelled, reason: '已取消分析');
   }
-  if (typeName == 'RecommendStorageException') {
+  if (typeName == 'RecommendStorageException' || error is DatabaseException) {
     return (
       kind: FolderAnalysisFailureKind.unrecoverable,
       reason: '本地存储数据异常，已保护原数据并中止分析',
@@ -487,6 +732,12 @@ String sanitizeFolderAnalysisFailureReason(String raw) {
     return (
       kind: FolderAnalysisFailureKind.loginExpired,
       reason: '登录已失效或未登录，请重新登录后继续',
+    );
+  }
+  if (stage == FolderAnalysisStage.fetchingTags) {
+    return (
+      kind: FolderAnalysisFailureKind.network,
+      reason: '补充官网标签时发生临时异常，已保留进度，可稍后重试',
     );
   }
   return (

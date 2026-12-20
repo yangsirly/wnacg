@@ -70,7 +70,10 @@ if ($missingLinks.Count -gt 0) { throw "Missing relative Markdown links: $($miss
 
 Remove-Item -LiteralPath $extract -Recurse -Force
 $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-$files = @(& git ls-tree -r --name-only $resolvedCommit | Where-Object { $denyPrefixes -notcontains $_ })
+$files = @($tracked | Where-Object {
+        $path = $_
+        -not ($denyPrefixes | Where-Object { $path -eq $_ -or $path.StartsWith($_) })
+    })
 [ordered]@{
     commit = $resolvedCommit
     archive = (Split-Path $archive -Leaf)

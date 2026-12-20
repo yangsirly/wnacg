@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:io' show HandshakeException, HttpException, SocketException;
 
 import 'package:flutter/material.dart';
-import 'package:sqflite/sqflite.dart' show Database;
+import 'package:sqflite/sqflite.dart' show Database, DatabaseException;
+import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/entities.dart';
 
@@ -113,6 +115,7 @@ class TagRecommendController extends ChangeNotifier {
   final Future<List<String>> Function(int id)? _folderTagLoader;
   final FolderTagCheckpointStore? _folderCheckpointStore;
   final FolderAnalysisTaskStore? _folderTaskStore;
+  final Duration _retryBaseDelay;
   FolderAnalysisTaskState? _folderTask;
   bool _folderTaskLoaded = false;
   bool _folderTaskRunning = false;
@@ -166,6 +169,7 @@ class TagRecommendController extends ChangeNotifier {
     Future<List<String>> Function(int id)? folderTagLoader,
     FolderTagCheckpointStore? checkpointStore,
     FolderAnalysisTaskStore? folderTaskStore,
+    Duration retryBaseDelay = folderAnalysisBaseRetryDelay,
     DateTime Function()? now,
   }) : _store = store ?? RecommendStore(),
        _localDataSource =
@@ -187,6 +191,7 @@ class TagRecommendController extends ChangeNotifier {
            (store == null && localDataSource == null
                ? folderAnalysisTaskStore
                : null),
+       _retryBaseDelay = retryBaseDelay,
        _now = now ?? DateTime.now,
        _tracksDefaultStorage = store == null && localDataSource == null;
 
@@ -1132,9 +1137,12 @@ class TagRecommendController extends ChangeNotifier {
     for (var offset = 0; offset < pageBudget; offset++) {
       ensureContextValid();
       final requestedPage = startPage + offset;
-      final pageResult = await ctx.expectedFolderSource.fetchFolderPage(
-        folderId,
-        requestedPage,
+      final pageResult = await _runFolderRequestWithRetry(
+        () => ctx.expectedFolderSource.fetchFolderPage(
+          folderId,
+          requestedPage,
+        ),
+        ensureContextValid,
       );
       ensureContextValid();
 
@@ -1311,7 +1319,10 @@ class TagRecommendController extends ChangeNotifier {
     Future<FetchComicResult> readPage(int page) async {
       ensureContextValid();
       try {
-        final result = await rawReadPage(page);
+        final result = await _runFolderRequestWithRetry(
+          () => rawReadPage(page),
+          ensureContextValid,
+        );
         ensureContextValid();
         return result;
       } catch (_) {
@@ -1621,6 +1632,62 @@ class TagRecommendController extends ChangeNotifier {
     return cachedTags;
   }
 
+  bool _shouldAbortOnTagLookupError(Object error) {
+    if (error is RecommendFolderNotLoggedInException ||
+        error is RecommendFolderSessionChangedException ||
+        error is WholeFolderTagLookupCancelledException ||
+        error is RecommendStorageException ||
+        error is DatabaseException) {
+      return true;
+    }
+    if (error is SocketException ||
+        error is HttpException ||
+        error is HandshakeException ||
+        error is TimeoutException ||
+        error is site.SiteCrossOriginException ||
+        error is site.SiteChallengeException) {
+      return true;
+    }
+    if (error is site.SiteHttpException) {
+      return error.statusCode != 404 && error.statusCode != 410;
+    }
+    if (error.runtimeType.toString() == 'ClientException') {
+      return true;
+    }
+    if (error is StateError) {
+      final text = error.toString();
+      if (text.contains('安全上限') ||
+          text.contains('maxWholeFolderWorks') ||
+          text.contains('风格') ||
+          text.contains('开启') ||
+          text.contains('正在清除')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<T> _runFolderRequestWithRetry<T>(
+    Future<T> Function() action,
+    void Function() ensureContextValid,
+  ) {
+    bool isInactive() {
+      try {
+        ensureContextValid();
+        return false;
+      } catch (_) {
+        return true;
+      }
+    }
+
+    return runWithFolderAnalysisRetry<T>(
+      action,
+      isCancelled: isInactive,
+      onCancelled: ensureContextValid,
+      baseDelay: _retryBaseDelay,
+    );
+  }
+
   Future<List<String>> Function(int id)? _buildWholeFolderTagReader({
     required OfficialFolderSource source,
     required void Function() ensureContextValid,
@@ -1631,12 +1698,18 @@ class TagRecommendController extends ChangeNotifier {
       return (int id) async {
         ensureContextValid();
         try {
-          final tags = await injectedTagLoader(id);
+          final tags = await _runFolderRequestWithRetry(
+            () => injectedTagLoader(id),
+            ensureContextValid,
+          );
           ensureCheckpointContextValid();
           return tags;
-        } catch (_) {
+        } catch (error) {
           ensureCheckpointContextValid();
-          rethrow;
+          if (_shouldAbortOnTagLookupError(error)) {
+            rethrow;
+          }
+          return const <String>[];
         }
       };
     }
@@ -1650,12 +1723,18 @@ class TagRecommendController extends ChangeNotifier {
         }
         fetchedAny = true;
         try {
-          final tags = await source.fetchComicTags(id);
+          final tags = await _runFolderRequestWithRetry(
+            () => source.fetchComicTags(id),
+            ensureContextValid,
+          );
           ensureCheckpointContextValid();
           return tags;
-        } catch (_) {
+        } catch (error) {
           ensureCheckpointContextValid();
-          rethrow;
+          if (_shouldAbortOnTagLookupError(error)) {
+            rethrow;
+          }
+          return const <String>[];
         }
       };
     }
@@ -2016,7 +2095,10 @@ class TagRecommendController extends ChangeNotifier {
         );
         return;
       }
-      final classified = classifyFolderAnalysisFailure(error);
+      final classified = classifyFolderAnalysisFailure(
+        error,
+        stage: state.stage,
+      );
       await updateTask(
         state.copyWith(
           stage: classified.kind == FolderAnalysisFailureKind.cancelled
