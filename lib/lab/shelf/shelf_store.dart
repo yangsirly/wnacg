@@ -1,0 +1,648 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:wnacg/backend/storage.dart' as storage;
+
+import 'shelf_models.dart';
+
+/// Existing SQLite `properties` KV key storing minimal non-sensitive local
+/// shelf markers (`readLater`, optional local title snapshot while saved, and
+/// custom `tags` keyed by comic ID).
+const String labShelfMarkersPropertyKey = 'lab_shelf_markers_v1';
+
+const int _schemaVersion = 1;
+const Set<String> _knownRootKeys = <String>{'v', 'items'};
+const Set<String> _knownItemKeys = <String>{'rl', 'la', 't', 'tags', 'at'};
+
+/// Category of local KV marker payload corruption or incompatibility.
+enum ShelfMarkerStorageErrorKind {
+  /// Non-empty KV value is not valid JSON (e.g. truncated or garbled).
+  corruptJson,
+
+  /// JSON parsed but root structure is invalid or contains unrecognized fields.
+  invalidStructure,
+
+  /// Schema version `v` is unrecognized or newer than supported (`v != 1`).
+  unsupportedVersion,
+
+  /// Some entries inside `items` are malformed or contain unrecognized fields.
+  partialCorruption,
+}
+
+/// Explicit exception raised when `lab_shelf_markers_v1` is corrupted,
+/// partially corrupted, or uses an unsupported schema version.
+///
+/// Write operations throw this exception before modifying KV so existing user
+/// data is never silently overwritten or cleared.
+class ShelfMarkerStorageException implements Exception {
+  final ShelfMarkerStorageErrorKind kind;
+  final String detail;
+  final Object? foundVersion;
+  final int corruptedEntryCount;
+
+  const ShelfMarkerStorageException({
+    required this.kind,
+    required this.detail,
+    this.foundVersion,
+    this.corruptedEntryCount = 0,
+  });
+
+  /// Concise Chinese message safe for UI SnackBars and warning banners.
+  String get userMessage {
+    switch (kind) {
+      case ShelfMarkerStorageErrorKind.corruptJson:
+        return '本地标记数据损坏，已保护原数据并阻止覆盖写入';
+      case ShelfMarkerStorageErrorKind.invalidStructure:
+        return '本地标记格式异常，已保护原数据并阻止覆盖写入';
+      case ShelfMarkerStorageErrorKind.unsupportedVersion:
+        final ver = foundVersion == null ? '' : '（v=$foundVersion）';
+        return '本地标记版本不受支持$ver，已保护原数据并阻止覆盖写入';
+      case ShelfMarkerStorageErrorKind.partialCorruption:
+        final suffix =
+            corruptedEntryCount > 0 ? '（$corruptedEntryCount 条异常）' : '';
+        return '本地标记存在部分损坏$suffix，已保护原数据并阻止覆盖写入';
+    }
+  }
+
+  /// Shorter summary for the inline shelf warning banner.
+  String get bannerTitle {
+    switch (kind) {
+      case ShelfMarkerStorageErrorKind.corruptJson:
+        return '本地标记数据已损坏';
+      case ShelfMarkerStorageErrorKind.invalidStructure:
+        return '本地标记格式异常';
+      case ShelfMarkerStorageErrorKind.unsupportedVersion:
+        return '本地标记版本不受支持';
+      case ShelfMarkerStorageErrorKind.partialCorruption:
+        return '本地标记存在部分异常';
+    }
+  }
+
+  @override
+  String toString() =>
+      'ShelfMarkerStorageException(${kind.name}): $detail';
+}
+
+/// Result of inspecting the raw KV marker payload without modifying it.
+class ShelfMarkerInspection {
+  /// Strictly valid markers recovered for read-only display.
+  final Map<int, ShelfMarker> markers;
+
+  /// Non-null whenever the raw KV payload has corruption or incompatibility
+  /// that must block subsequent writes.
+  final ShelfMarkerStorageException? issue;
+
+  const ShelfMarkerInspection({
+    required this.markers,
+    required this.issue,
+  });
+
+  bool get isHealthy => issue == null;
+}
+
+/// Minimal key-value interface backed by the app's existing `properties` table.
+abstract class ShelfKvStore {
+  Future<String> read(String key);
+  Future<void> write(String key, String value);
+}
+
+/// Default KV implementation using `lib/backend/storage.dart`.
+class StorageShelfKvStore implements ShelfKvStore {
+  const StorageShelfKvStore();
+
+  @override
+  Future<String> read(String key) => storage.readProperty(key);
+
+  @override
+  Future<void> write(String key, String value) =>
+      storage.writeProperty(key, value);
+}
+
+/// Result of a serialized "稍后再看" state mutation, retaining the previous
+/// marker snapshot so UI can offer deterministic, race-safe undo.
+class ShelfLaterMutationResult {
+  final int comicId;
+  final bool isLater;
+  final ShelfMarker previousMarker;
+  final ShelfMarker currentMarker;
+  final Map<int, ShelfMarker> markers;
+
+  const ShelfLaterMutationResult({
+    required this.comicId,
+    required this.isLater,
+    required this.previousMarker,
+    required this.currentMarker,
+    required this.markers,
+  });
+}
+
+/// Manages local bookshelf markers inside the app's existing KV store.
+///
+/// All read-modify-write mutations are serialized through a FIFO queue to
+/// prevent lost updates under rapid consecutive operations.
+///
+/// Before any write, the existing KV payload is strictly validated; corrupted,
+/// partially corrupted, or unknown-version payloads raise
+/// [ShelfMarkerStorageException] and are NEVER silently overwritten or cleared.
+///
+/// Only stores comic ID, `readLater` flag, `laterAddedAt` timestamp, optional
+/// minimal local title snapshot while `readLater == true` (cleared immediately
+/// on removal), custom tags, and marker timestamp. Never persists cover URLs,
+/// host URLs, cookies, or account credentials.
+class ShelfMarkerStore {
+  final ShelfKvStore _kv;
+  final int Function() _nowMs;
+
+  Future<void>? _mutationLock;
+  int _lastLaterTimestamp = 0;
+
+  ShelfMarkerStore({
+    ShelfKvStore? kv,
+    int Function()? nowMs,
+  })  : _kv = kv ?? const StorageShelfKvStore(),
+        _nowMs = nowMs ?? _defaultNowMs;
+
+  static int _defaultNowMs() => DateTime.now().millisecondsSinceEpoch;
+
+  int _nextMonotonicLaterTimestamp(Map<int, ShelfMarker> current) {
+    final now = _nowMs();
+    var floor = _lastLaterTimestamp;
+    for (final marker in current.values) {
+      if (marker.effectiveLaterAddedAt > floor) {
+        floor = marker.effectiveLaterAddedAt;
+      }
+    }
+    final next = now > floor ? now : floor + 1;
+    _lastLaterTimestamp = next;
+    return next;
+  }
+
+  Future<T> _runSerialized<T>(Future<T> Function() action) async {
+    final previous = _mutationLock;
+    final current = Completer<void>();
+    final currentFuture = current.future;
+    _mutationLock = currentFuture;
+    try {
+      if (previous != null) {
+        await previous;
+      }
+      return await action();
+    } finally {
+      if (identical(_mutationLock, currentFuture)) {
+        _mutationLock = null;
+      }
+      if (!current.isCompleted) {
+        current.complete();
+      }
+    }
+  }
+
+  /// Inspects raw KV payload and returns both readable valid markers and any
+  /// corruption/version issue without modifying KV.
+  Future<ShelfMarkerInspection> inspectMarkers() async {
+    final raw = await _kv.read(labShelfMarkersPropertyKey);
+    return _inspectRawPayload(raw);
+  }
+
+  /// Strictly loads markers from KV, throwing [ShelfMarkerStorageException] on
+  /// corrupted JSON, invalid structure, unsupported version, or partial
+  /// corruption.
+  Future<Map<int, ShelfMarker>> loadMarkersStrict() async {
+    final inspection = await inspectMarkers();
+    if (inspection.issue != null) {
+      throw inspection.issue!;
+    }
+    return Map<int, ShelfMarker>.of(inspection.markers);
+  }
+
+  /// Loads readable markers from KV without throwing on corrupt payloads
+  /// (returns empty map for wholly unreadable/unsupported payloads, or valid
+  /// readable entries for partially corrupted payloads) and never mutates KV.
+  Future<Map<int, ShelfMarker>> loadMarkers() async {
+    final inspection = await inspectMarkers();
+    return Map<int, ShelfMarker>.of(inspection.markers);
+  }
+
+  Future<Map<int, ShelfMarker>> _loadValidatedForWriteUnlocked() async {
+    final raw = await _kv.read(labShelfMarkersPropertyKey);
+    final inspection = _inspectRawPayload(raw);
+    if (inspection.issue != null) {
+      throw inspection.issue!;
+    }
+    return Map<int, ShelfMarker>.of(inspection.markers);
+  }
+
+  Future<Map<int, ShelfMarker>> saveMarkers(Map<int, ShelfMarker> markers) {
+    return _runSerialized(() async {
+      // Refuse to overwrite corrupted, unknown-version, or partially corrupted
+      // KV data with a brand-new map.
+      await _loadValidatedForWriteUnlocked();
+      return _saveMarkersUnlocked(markers);
+    });
+  }
+
+  Future<Map<int, ShelfMarker>> _saveMarkersUnlocked(
+    Map<int, ShelfMarker> markers,
+  ) async {
+    final cleaned = <int, ShelfMarker>{};
+    final serializedItems = <String, Object?>{};
+    final sortedIds = markers.keys.toList()..sort();
+    for (final comicId in sortedIds) {
+      if (comicId < 0) continue;
+      final marker = markers[comicId];
+      if (marker == null || marker.isEmpty) continue;
+      final normalized = ShelfMarker(
+        readLater: marker.readLater,
+        tags: normalizeShelfTags(marker.tags),
+        updatedAt: marker.updatedAt < 0 ? 0 : marker.updatedAt,
+        laterAddedAt: !marker.readLater
+            ? 0
+            : (marker.laterAddedAt < 0 ? 0 : marker.laterAddedAt),
+        titleSnapshot: !marker.readLater
+            ? ''
+            : normalizeShelfTitleSnapshot(marker.titleSnapshot),
+      );
+      if (normalized.isEmpty) continue;
+      cleaned[comicId] = normalized;
+      serializedItems['$comicId'] = normalized.toJson();
+    }
+
+    if (serializedItems.isEmpty) {
+      await _kv.write(labShelfMarkersPropertyKey, '');
+      return cleaned;
+    }
+
+    final payload = jsonEncode(<String, Object?>{
+      'v': _schemaVersion,
+      'items': serializedItems,
+    });
+    await _kv.write(labShelfMarkersPropertyKey, payload);
+    return cleaned;
+  }
+
+  Future<ShelfLaterMutationResult> setReadLaterDetailed(
+    int comicId,
+    bool readLater, {
+    String? titleSnapshot,
+  }) {
+    return _runSerialized(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      final existing = current[comicId] ?? ShelfMarker.empty;
+      final now = _nowMs();
+
+      final ShelfMarker next;
+      if (readLater) {
+        final addedAt = existing.readLater && existing.effectiveLaterAddedAt > 0
+            ? existing.effectiveLaterAddedAt
+            : _nextMonotonicLaterTimestamp(current);
+        final candidateTitle = normalizeShelfTitleSnapshot(titleSnapshot);
+        final resolvedTitle = candidateTitle.isNotEmpty
+            ? candidateTitle
+            : existing.titleSnapshot;
+        next = existing.copyWith(
+          readLater: true,
+          laterAddedAt: addedAt,
+          titleSnapshot: resolvedTitle,
+          updatedAt: now,
+        );
+      } else {
+        // Removing clears later timestamp and title snapshot while preserving
+        // custom tags.
+        next = existing.copyWith(
+          readLater: false,
+          laterAddedAt: 0,
+          titleSnapshot: '',
+          updatedAt: now,
+        );
+      }
+
+      if (next.isEmpty) {
+        current.remove(comicId);
+      } else {
+        current[comicId] = next;
+      }
+
+      final saved = await _saveMarkersUnlocked(current);
+      return ShelfLaterMutationResult(
+        comicId: comicId,
+        isLater: next.readLater,
+        previousMarker: existing,
+        currentMarker: saved[comicId] ?? ShelfMarker.empty,
+        markers: saved,
+      );
+    });
+  }
+
+  Future<ShelfLaterMutationResult> toggleReadLater(
+    int comicId, {
+    String? titleSnapshot,
+  }) {
+    return _runSerialized(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      final existing = current[comicId] ?? ShelfMarker.empty;
+      final target = !existing.readLater;
+      final now = _nowMs();
+
+      final ShelfMarker next;
+      if (target) {
+        final addedAt = _nextMonotonicLaterTimestamp(current);
+        final candidateTitle = normalizeShelfTitleSnapshot(titleSnapshot);
+        next = existing.copyWith(
+          readLater: true,
+          laterAddedAt: addedAt,
+          titleSnapshot: candidateTitle.isNotEmpty
+              ? candidateTitle
+              : existing.titleSnapshot,
+          updatedAt: now,
+        );
+      } else {
+        next = existing.copyWith(
+          readLater: false,
+          laterAddedAt: 0,
+          titleSnapshot: '',
+          updatedAt: now,
+        );
+      }
+
+      if (next.isEmpty) {
+        current.remove(comicId);
+      } else {
+        current[comicId] = next;
+      }
+
+      final saved = await _saveMarkersUnlocked(current);
+      return ShelfLaterMutationResult(
+        comicId: comicId,
+        isLater: target,
+        previousMarker: existing,
+        currentMarker: saved[comicId] ?? ShelfMarker.empty,
+        markers: saved,
+      );
+    });
+  }
+
+  /// Reverts a previous "稍后再看" toggle/set mutation without overwriting any
+  /// concurrent custom-tag edits made in the meantime.
+  Future<Map<int, ShelfMarker>> undoLaterMutation(
+    ShelfLaterMutationResult mutation,
+  ) {
+    return _runSerialized(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      final latest = current[mutation.comicId] ?? ShelfMarker.empty;
+      final prev = mutation.previousMarker;
+      final restored = latest.copyWith(
+        readLater: prev.readLater,
+        laterAddedAt: prev.readLater ? prev.effectiveLaterAddedAt : 0,
+        titleSnapshot: prev.readLater ? prev.titleSnapshot : '',
+        updatedAt: _nowMs(),
+      );
+      if (restored.isEmpty) {
+        current.remove(mutation.comicId);
+      } else {
+        current[mutation.comicId] = restored;
+      }
+      return _saveMarkersUnlocked(current);
+    });
+  }
+
+  Future<Map<int, ShelfMarker>> setReadLater(
+    int comicId,
+    bool readLater, {
+    String? titleSnapshot,
+  }) async {
+    final result = await setReadLaterDetailed(
+      comicId,
+      readLater,
+      titleSnapshot: titleSnapshot,
+    );
+    return result.markers;
+  }
+
+  Future<Map<int, ShelfMarker>> setTags(
+    int comicId,
+    Iterable<String> tags,
+  ) {
+    return _runSerialized(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      final existing = current[comicId] ?? ShelfMarker.empty;
+      final next = existing.copyWith(
+        tags: normalizeShelfTags(tags),
+        updatedAt: _nowMs(),
+      );
+      if (next.isEmpty) {
+        current.remove(comicId);
+      } else {
+        current[comicId] = next;
+      }
+      return _saveMarkersUnlocked(current);
+    });
+  }
+
+  Future<Map<int, ShelfMarker>> removeMarker(int comicId) {
+    return _runSerialized(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      current.remove(comicId);
+      return _saveMarkersUnlocked(current);
+    });
+  }
+
+  /// Clears only the "稍后再看" flag and title snapshot from all entries while
+  /// preserving custom tags. Refuses to overwrite damaged or unknown-version KV.
+  Future<Map<int, ShelfMarker>> clearAllReadLater() {
+    return _runSerialized(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      final now = _nowMs();
+      final next = <int, ShelfMarker>{};
+      for (final entry in current.entries) {
+        final updated = entry.value.copyWith(
+          readLater: false,
+          laterAddedAt: 0,
+          titleSnapshot: '',
+          updatedAt: now,
+        );
+        if (updated.isNotEmpty) {
+          next[entry.key] = updated;
+        }
+      }
+      return _saveMarkersUnlocked(next);
+    });
+  }
+
+  /// Clears all local shelf markers when KV is healthy. Refuses to silently
+  /// wipe corrupted, partially corrupted, or unsupported-version KV data.
+  Future<Map<int, ShelfMarker>> clearAllMarkers() {
+    return _runSerialized(() async {
+      await _loadValidatedForWriteUnlocked();
+      await _kv.write(labShelfMarkersPropertyKey, '');
+      return <int, ShelfMarker>{};
+    });
+  }
+}
+
+ShelfMarkerInspection _inspectRawPayload(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return const ShelfMarkerInspection(
+      markers: <int, ShelfMarker>{},
+      issue: null,
+    );
+  }
+
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(trimmed);
+  } catch (error) {
+    return ShelfMarkerInspection(
+      markers: const <int, ShelfMarker>{},
+      issue: ShelfMarkerStorageException(
+        kind: ShelfMarkerStorageErrorKind.corruptJson,
+        detail: 'JSON decode failed: $error',
+      ),
+    );
+  }
+
+  if (decoded is! Map) {
+    return ShelfMarkerInspection(
+      markers: const <int, ShelfMarker>{},
+      issue: ShelfMarkerStorageException(
+        kind: ShelfMarkerStorageErrorKind.invalidStructure,
+        detail: 'Root JSON value must be an object, got ${decoded.runtimeType}.',
+      ),
+    );
+  }
+
+  // Check schema version first (allow legacy payloads without `v` if structure
+  // is otherwise valid, reject any explicit `v != 1`).
+  if (decoded.containsKey('v')) {
+    final rawVersion = decoded['v'];
+    if (rawVersion is! int || rawVersion != _schemaVersion) {
+      return ShelfMarkerInspection(
+        markers: const <int, ShelfMarker>{},
+        issue: ShelfMarkerStorageException(
+          kind: ShelfMarkerStorageErrorKind.unsupportedVersion,
+          detail: 'Unsupported shelf marker schema version: $rawVersion.',
+          foundVersion: rawVersion,
+        ),
+      );
+    }
+  }
+
+  // Reject unrecognized root keys that would be lost if rewritten.
+  for (final key in decoded.keys) {
+    if (key is! String || !_knownRootKeys.contains(key)) {
+      return ShelfMarkerInspection(
+        markers: const <int, ShelfMarker>{},
+        issue: ShelfMarkerStorageException(
+          kind: ShelfMarkerStorageErrorKind.invalidStructure,
+          detail: 'Unrecognized root key "$key".',
+        ),
+      );
+    }
+  }
+
+  if (!decoded.containsKey('items') || decoded['items'] is! Map) {
+    return const ShelfMarkerInspection(
+      markers: <int, ShelfMarker>{},
+      issue: ShelfMarkerStorageException(
+        kind: ShelfMarkerStorageErrorKind.invalidStructure,
+        detail: 'Missing or non-object "items" field.',
+      ),
+    );
+  }
+
+  final itemsRaw = decoded['items'] as Map;
+  final validMarkers = <int, ShelfMarker>{};
+  var corruptedEntries = 0;
+  String? firstCorruptDetail;
+
+  void recordCorrupt(String detail) {
+    corruptedEntries++;
+    firstCorruptDetail ??= detail;
+  }
+
+  for (final entry in itemsRaw.entries) {
+    final keyStr = entry.key is String ? (entry.key as String).trim() : '';
+    final comicId = int.tryParse(keyStr);
+    if (entry.key is! String || comicId == null || comicId < 0) {
+      recordCorrupt('Invalid comic ID key "${entry.key}".');
+      continue;
+    }
+
+    final value = entry.value;
+    if (value is! Map) {
+      recordCorrupt(
+        'Marker for comic $comicId is not an object (${value.runtimeType}).',
+      );
+      continue;
+    }
+
+    final validationError = _validateItemMap(comicId, value);
+    if (validationError != null) {
+      recordCorrupt(validationError);
+      continue;
+    }
+
+    final map = value.map<String, Object?>(
+      (k, v) => MapEntry<String, Object?>('$k', v),
+    );
+    final marker = ShelfMarker.fromJson(map);
+    if (marker.isNotEmpty) {
+      validMarkers[comicId] = marker;
+    }
+  }
+
+  if (corruptedEntries > 0) {
+    return ShelfMarkerInspection(
+      markers: Map<int, ShelfMarker>.unmodifiable(validMarkers),
+      issue: ShelfMarkerStorageException(
+        kind: ShelfMarkerStorageErrorKind.partialCorruption,
+        detail: firstCorruptDetail ?? 'Partial corruption in shelf items.',
+        corruptedEntryCount: corruptedEntries,
+      ),
+    );
+  }
+
+  return ShelfMarkerInspection(
+    markers: Map<int, ShelfMarker>.unmodifiable(validMarkers),
+    issue: null,
+  );
+}
+
+String? _validateItemMap(int comicId, Map<dynamic, dynamic> value) {
+  for (final rawKey in value.keys) {
+    if (rawKey is! String || !_knownItemKeys.contains(rawKey)) {
+      return 'Comic $comicId contains unrecognized field "$rawKey".';
+    }
+  }
+
+  if (value.containsKey('rl') && value['rl'] is! bool) {
+    return 'Comic $comicId has non-boolean "rl".';
+  }
+  if (value.containsKey('t') && value['t'] is! String) {
+    return 'Comic $comicId has non-string "t".';
+  }
+  if (value.containsKey('at')) {
+    final at = value['at'];
+    if (at is! int || at < 0) {
+      return 'Comic $comicId has invalid "at".';
+    }
+  }
+  if (value.containsKey('la')) {
+    final la = value['la'];
+    if (la is! int || la < 0) {
+      return 'Comic $comicId has invalid "la".';
+    }
+  }
+  if (value.containsKey('tags')) {
+    final rawTags = value['tags'];
+    if (rawTags is! List) {
+      return 'Comic $comicId has non-list "tags".';
+    }
+    for (final tag in rawTags) {
+      if (tag is! String) {
+        return 'Comic $comicId has non-string element in "tags".';
+      }
+    }
+  }
+  return null;
+}

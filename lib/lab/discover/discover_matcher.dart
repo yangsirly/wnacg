@@ -1,0 +1,524 @@
+import 'dart:async';
+
+import 'package:wnacg/backend/convert.dart';
+
+import 'discover_filter.dart';
+import 'discover_models.dart';
+
+final RegExp _discoverWhitespacePattern = RegExp(r'\s+');
+
+/// Lightweight title matcher supporting Traditional/Simplified Chinese folding
+/// via the app's bundled OpenCC `t2s` converter (loaded lazily on demand).
+class DiscoverTextMatcher {
+  final ZhConverter? _t2sConverter;
+
+  const DiscoverTextMatcher({ZhConverter? t2sConverter})
+      : _t2sConverter = t2sConverter;
+
+  bool get supportsZhScriptFolding => _t2sConverter != null;
+
+  /// Normalizes whitespace and ASCII letter case without script conversion.
+  static String normalizeRaw(String input) {
+    if (input.isEmpty) {
+      return '';
+    }
+    return input.trim().replaceAll(_discoverWhitespacePattern, ' ').toLowerCase();
+  }
+
+  /// Normalizes [input] to a canonical lowercase + Simplified Chinese string
+  /// when the OpenCC `t2s` dictionary is available.
+  String normalizeFolded(String input) {
+    final raw = normalizeRaw(input);
+    final converter = _t2sConverter;
+    if (raw.isEmpty || converter == null) {
+      return raw;
+    }
+    return converter.convert(raw);
+  }
+
+  /// Evaluates [rules] against already-loaded [items] while preserving original
+  /// order and deduplicating by comic id.
+  DiscoverEvaluationResult evaluate({
+    required List<DiscoverLoadedItem> items,
+    required DiscoverRuleSet rules,
+    bool showAllOverride = false,
+  }) => evaluateWithMetadata(
+        items: items,
+        rules: rules,
+        showAllOverride: showAllOverride,
+      );
+
+  /// Evaluates with an explicitly supplied bounded metadata snapshot. A null
+  /// map preserves the title-only fast path and does no metadata lookups.
+  DiscoverEvaluationResult evaluateWithMetadata({
+    required List<DiscoverLoadedItem> items,
+    required DiscoverRuleSet rules,
+    bool showAllOverride = false,
+    Map<String, DiscoverDetailMetadata>? metadata,
+  }) {
+    final deduped = <DiscoverLoadedItem>[];
+    final seenIds = <int>{};
+    for (final item in items) {
+      if (item.comic.id <= 0 || seenIds.add(item.comic.id)) {
+        deduped.add(item);
+      }
+    }
+
+    if (rules.isEmpty) {
+      final evaluated = <DiscoverEvaluatedItem>[
+        for (final item in deduped)
+          DiscoverEvaluatedItem(
+            item: item,
+            subscriptionMatches: const <DiscoverRuleMatch>[],
+            excludeMatches: const <DiscoverRuleMatch>[],
+            exceptionMatches: const <DiscoverRuleMatch>[],
+          ),
+      ];
+      return DiscoverEvaluationResult(
+        allItems: List<DiscoverEvaluatedItem>.unmodifiable(evaluated),
+        visibleFilteredItems:
+            List<DiscoverEvaluatedItem>.unmodifiable(evaluated),
+        visibleSubscriptionItems: const <DiscoverEvaluatedItem>[],
+        totalCount: evaluated.length,
+        excludedCount: 0,
+        rescuedCount: 0,
+        totalSubscriptionHitCount: 0,
+        hiddenSubscriptionHitCount: 0,
+        usedZhConverter: supportsZhScriptFolding,
+      );
+    }
+
+    final preparedSubscriptions = _prepareRules(rules.subscriptions);
+    final preparedExcludes = _prepareRules(rules.excludes);
+    final preparedExceptions = _prepareRules(rules.keepExceptions);
+
+    final allEvaluated = <DiscoverEvaluatedItem>[];
+    final visibleFiltered = <DiscoverEvaluatedItem>[];
+    final visibleSubscriptions = <DiscoverEvaluatedItem>[];
+    var excludedCount = 0;
+    var rescuedCount = 0;
+    var totalSubHits = 0;
+    var hiddenSubHits = 0;
+
+    for (final item in deduped) {
+      final details = metadata?[item.stableKey];
+      final rawTitle = normalizeRaw(item.comic.title);
+      final foldedTitle =
+          supportsZhScriptFolding ? normalizeFolded(item.comic.title) : rawTitle;
+
+      final subMatches = _matchItem(
+        item.comic.id, details, rawTitle, foldedTitle, preparedSubscriptions,
+      );
+      final excludeMatches = _matchItem(
+        item.comic.id, details, rawTitle, foldedTitle, preparedExcludes,
+      );
+      final exceptionMatches = excludeMatches.isEmpty
+          ? const <DiscoverRuleMatch>[]
+          : _matchItem(item.comic.id, details, rawTitle, foldedTitle, preparedExceptions);
+
+      final entry = DiscoverEvaluatedItem(
+        item: item,
+        subscriptionMatches: subMatches,
+        excludeMatches: excludeMatches,
+        exceptionMatches: exceptionMatches,
+      );
+      allEvaluated.add(entry);
+
+      if (entry.isExcluded) {
+        excludedCount++;
+      } else if (entry.isRescuedByException) {
+        rescuedCount++;
+      }
+
+      if (showAllOverride || !entry.isExcluded) {
+        visibleFiltered.add(entry);
+      }
+
+      if (entry.hasSubscriptionHit) {
+        totalSubHits++;
+        if (entry.isExcluded) {
+          hiddenSubHits++;
+        }
+        if (showAllOverride || !entry.isExcluded) {
+          visibleSubscriptions.add(entry);
+        }
+      }
+    }
+
+    return DiscoverEvaluationResult(
+      allItems: List<DiscoverEvaluatedItem>.unmodifiable(allEvaluated),
+      visibleFilteredItems:
+          List<DiscoverEvaluatedItem>.unmodifiable(visibleFiltered),
+      visibleSubscriptionItems:
+          List<DiscoverEvaluatedItem>.unmodifiable(visibleSubscriptions),
+      totalCount: allEvaluated.length,
+      excludedCount: excludedCount,
+      rescuedCount: rescuedCount,
+      totalSubscriptionHitCount: totalSubHits,
+      hiddenSubscriptionHitCount: hiddenSubHits,
+      usedZhConverter: supportsZhScriptFolding,
+    );
+  }
+
+  List<_PreparedRule> _prepareRules(List<DiscoverRule> source) {
+    if (source.isEmpty) {
+      return const <_PreparedRule>[];
+    }
+    final result = <_PreparedRule>[];
+    for (final rule in source) {
+      final raw = normalizeRaw(rule.keyword);
+      if (raw.isEmpty) {
+        continue;
+      }
+      final folded = supportsZhScriptFolding ? normalizeFolded(rule.keyword) : raw;
+      result.add(_PreparedRule(rule: rule, raw: raw, folded: folded));
+    }
+    return result;
+  }
+
+  List<DiscoverRuleMatch> _matchItem(
+    int comicId,
+    DiscoverDetailMetadata? details,
+    String rawTitle,
+    String foldedTitle,
+    List<_PreparedRule> prepared,
+  ) {
+    if (prepared.isEmpty) return const <DiscoverRuleMatch>[];
+    final matches = <DiscoverRuleMatch>[];
+    for (final candidate in prepared) {
+      if (candidate.rule.target == DiscoverRuleTarget.title ||
+          candidate.rule.target == DiscoverRuleTarget.seriesDislike) {
+        matches.addAll(_matchList(rawTitle, foldedTitle, <_PreparedRule>[candidate]));
+        continue;
+      }
+      if (candidate.rule.target == DiscoverRuleTarget.workDislike) {
+        if (int.tryParse(candidate.rule.keyword) == comicId) {
+          matches.add(DiscoverRuleMatch(rule: candidate.rule, viaScriptConvert: false));
+        }
+        continue;
+      }
+      if (details == null) continue;
+      for (final value in details.valuesFor(candidate.rule.target)) {
+        final raw = normalizeRaw(value);
+        final folded = supportsZhScriptFolding ? normalizeFolded(value) : raw;
+        final hit = raw.contains(candidate.raw);
+        final foldedHit = !hit && supportsZhScriptFolding &&
+            candidate.folded.isNotEmpty && folded.contains(candidate.folded);
+        if (hit || foldedHit) {
+          matches.add(DiscoverRuleMatch(
+            rule: candidate.rule,
+            viaScriptConvert: foldedHit,
+          ));
+          break;
+        }
+      }
+    }
+    return matches.isEmpty
+        ? const <DiscoverRuleMatch>[]
+        : List<DiscoverRuleMatch>.unmodifiable(matches);
+  }
+
+  List<DiscoverRuleMatch> _matchList(
+    String rawTitle,
+    String foldedTitle,
+    List<_PreparedRule> prepared,
+  ) {
+    if (prepared.isEmpty || rawTitle.isEmpty) {
+      return const <DiscoverRuleMatch>[];
+    }
+    List<DiscoverRuleMatch>? matches;
+    for (final candidate in prepared) {
+      if (rawTitle.contains(candidate.raw)) {
+        (matches ??= <DiscoverRuleMatch>[]).add(
+          DiscoverRuleMatch(rule: candidate.rule, viaScriptConvert: false),
+        );
+      } else if (supportsZhScriptFolding &&
+          candidate.folded.isNotEmpty &&
+          foldedTitle.contains(candidate.folded)) {
+        (matches ??= <DiscoverRuleMatch>[]).add(
+          DiscoverRuleMatch(rule: candidate.rule, viaScriptConvert: true),
+        );
+      }
+    }
+    if (matches == null) {
+      return const <DiscoverRuleMatch>[];
+    }
+    return List<DiscoverRuleMatch>.unmodifiable(matches);
+  }
+}
+
+class _PreparedRule {
+  final DiscoverRule rule;
+  final String raw;
+  final String folded;
+
+  const _PreparedRule({
+    required this.rule,
+    required this.raw,
+    required this.folded,
+  });
+}
+
+/// Manages lazy on-demand loading of the bundled OpenCC `t2s` dictionary so
+/// app startup pays zero cost until Discover is opened.
+class DiscoverMatcherProvider {
+  ZhConverter? _converter;
+  bool _loadAttempted = false;
+  bool _loadFailed = false;
+  Future<DiscoverTextMatcher>? _inFlight;
+  DictAssetLoader? _assetLoaderOverride;
+
+  DiscoverTextMatcher get current =>
+      DiscoverTextMatcher(t2sConverter: _converter);
+
+  bool get loadFailed => _loadFailed;
+
+  Future<DiscoverTextMatcher> ensureLoaded() {
+    if (_converter != null || _loadAttempted) {
+      return Future<DiscoverTextMatcher>.value(current);
+    }
+    final existing = _inFlight;
+    if (existing != null) {
+      return existing;
+    }
+    final future = _loadInternal();
+    _inFlight = future;
+    return future;
+  }
+
+  Future<DiscoverTextMatcher> _loadInternal() async {
+    try {
+      final converter = await loadZhConverter(
+        ConvertDirection.t2s,
+        assetLoader: _assetLoaderOverride,
+        cacheLimit: 2000,
+      );
+      _converter = converter;
+      _loadFailed = false;
+      _loadAttempted = true;
+    } catch (_) {
+      _converter = null;
+      _loadFailed = true;
+      _loadAttempted = true;
+    } finally {
+      _inFlight = null;
+    }
+    return current;
+  }
+
+  void resetForTest({
+    ZhConverter? converter,
+    DictAssetLoader? assetLoader,
+    bool loadFailed = false,
+  }) {
+    _inFlight = null;
+    _converter = converter;
+    _assetLoaderOverride = assetLoader;
+    _loadFailed = loadFailed;
+    _loadAttempted = converter != null || loadFailed;
+  }
+}
+
+final DiscoverMatcherProvider discoverMatcherProvider =
+    DiscoverMatcherProvider();
+
+/// Opt-in, in-memory recommendation ordering for the already loaded Discover
+/// candidates. This does not alter [DiscoverTextMatcher.evaluate] or its order.
+///
+/// Subscription rules are independent interests. Optional metadata is only the
+/// caller's bounded already-fetched snapshot. Exclusions (including
+/// keep-exceptions) are resolved by the existing evaluator before ranking.
+/// Candidates matching more interests always precede unmatched exploration;
+/// ties are interleaved by interest. Unmatched titles are grouped by their
+/// rarest title token to retain a small amount of sparse-tag exploration.
+class DiscoverRecommendationMatcher {
+  static const int maxCandidates = 300;
+
+  final DiscoverTextMatcher textMatcher;
+
+  const DiscoverRecommendationMatcher({
+    this.textMatcher = const DiscoverTextMatcher(),
+  });
+
+  List<DiscoverRecommendation> recommend({
+    required List<DiscoverLoadedItem> items,
+    required DiscoverRuleSet rules,
+    int limit = 20,
+    Map<String, DiscoverDetailMetadata>? metadata,
+  }) {
+    if (limit <= 0 || items.isEmpty) {
+      return const <DiscoverRecommendation>[];
+    }
+
+    // Bound work before evaluation: slicing after evaluate would still scan an
+    // arbitrarily large local pool. Evaluation itself remains unchanged.
+    final boundedItems = items.length <= maxCandidates
+        ? items
+        : items.sublist(0, maxCandidates);
+
+    // Reuse the established matcher so exclusions, exceptions, script folding,
+    // and first-seen comic-id deduplication retain their existing semantics.
+    final evaluation = metadata == null
+        ? textMatcher.evaluate(items: boundedItems, rules: rules)
+        : textMatcher.evaluateWithMetadata(
+            items: boundedItems,
+            rules: rules,
+            metadata: metadata,
+          );
+    final eligible = evaluation.visibleFilteredItems;
+    if (eligible.isEmpty) {
+      return const <DiscoverRecommendation>[];
+    }
+
+    final interests = rules.subscriptions;
+    final records = <DiscoverRecommendation>[];
+    final tokenCounts = <String, int>{};
+    final tokenById = <int, List<String>>{};
+
+    // First gather sparse title tokens using linear work; no pairwise similarity
+    // comparisons are needed. Punctuation and whitespace delimit simple tags.
+    for (var index = 0; index < eligible.length; index++) {
+      final evaluated = eligible[index];
+      final normalized = textMatcher.normalizeFolded(evaluated.item.comic.title);
+      final tokens = _recommendationTokens(normalized);
+      tokenById[index] = tokens;
+      for (final token in tokens) {
+        tokenCounts.update(token, (count) => count + 1, ifAbsent: () => 1);
+      }
+    }
+
+    for (var index = 0; index < eligible.length; index++) {
+      final evaluated = eligible[index];
+      final hitIds = evaluated.subscriptionMatches
+          .map((match) => match.rule.id)
+          .toSet();
+      final matched = <int>[
+        for (var interest = 0; interest < interests.length; interest++)
+          if (hitIds.contains(interests[interest].id)) interest,
+      ];
+      final recommendation = DiscoverRecommendation(
+        item: evaluated.item,
+        score: matched.length,
+        matchedInterests: List<int>.unmodifiable(matched),
+      );
+      records.add(recommendation);
+    }
+
+    final ranked = <DiscoverRecommendation>[];
+    final positiveScores = records
+        .where((record) => record.score > 0)
+        .map((record) => record.score)
+        .toSet()
+        .toList()
+      ..sort((a, b) => b.compareTo(a));
+    for (final score in positiveScores) {
+      final tier = records.where((record) => record.score == score).toList();
+      // Round-robin only within an equal score tier, preserving priority for
+      // stronger matches and deterministic input order within each bucket.
+      final buckets = <int, List<DiscoverRecommendation>>{};
+      for (final record in tier) {
+        final key = record.matchedInterests.isEmpty
+            ? -1
+            : _leastLoadedInterest(record.matchedInterests, buckets);
+        buckets.putIfAbsent(key, () => <DiscoverRecommendation>[]).add(record);
+      }
+      ranked.addAll(_roundRobin(buckets));
+    }
+
+    // No explicit subscription hit: use sparse title tokens for exploration.
+    // When there are positive matches, unmatched items follow them and are
+    // spread by the rarest token; tokenless titles remain stable at the end.
+    final unmatched = records.where((record) => record.score == 0).toList();
+    if (unmatched.isNotEmpty) {
+      final explorationBuckets = <String, List<DiscoverRecommendation>>{};
+      final tokenless = <DiscoverRecommendation>[];
+      for (var index = 0; index < eligible.length; index++) {
+        final record = records[index];
+        if (record.score != 0) continue;
+        final tokens = tokenById[index] ?? const <String>[];
+        if (tokens.isEmpty) {
+          tokenless.add(record);
+          continue;
+        }
+        var rarest = tokens.first;
+        var rarestCount = tokenCounts[rarest] ?? 0;
+        for (final token in tokens.skip(1)) {
+          final count = tokenCounts[token] ?? 0;
+          if (count < rarestCount ||
+              (count == rarestCount && token.compareTo(rarest) < 0)) {
+            rarest = token;
+            rarestCount = count;
+          }
+        }
+        explorationBuckets
+            .putIfAbsent(rarest, () => <DiscoverRecommendation>[])
+            .add(record);
+      }
+      ranked
+        ..addAll(_roundRobin(explorationBuckets))
+        ..addAll(tokenless);
+    }
+
+    return List<DiscoverRecommendation>.unmodifiable(
+      ranked.take(limit),
+    );
+  }
+
+  static int _leastLoadedInterest(
+    List<int> matches,
+    Map<int, List<DiscoverRecommendation>> buckets,
+  ) {
+    var selected = matches.first;
+    for (final candidate in matches.skip(1)) {
+      final candidateSize = buckets[candidate]?.length ?? 0;
+      final selectedSize = buckets[selected]?.length ?? 0;
+      if (candidateSize < selectedSize) selected = candidate;
+    }
+    return selected;
+  }
+
+  static List<DiscoverRecommendation> _roundRobin<K>(
+    Map<K, List<DiscoverRecommendation>> buckets,
+  ) {
+    final keys = buckets.keys.toList();
+    final positions = <K, int>{for (final key in keys) key: 0};
+    final result = <DiscoverRecommendation>[];
+    var remaining = buckets.values.fold<int>(0, (sum, bucket) => sum + bucket.length);
+    while (remaining > 0) {
+      for (final key in keys) {
+        final position = positions[key]!;
+        final bucket = buckets[key]!;
+        if (position >= bucket.length) continue;
+        result.add(bucket[position]);
+        positions[key] = position + 1;
+        remaining--;
+      }
+    }
+    return result;
+  }
+}
+
+class DiscoverRecommendation {
+  final DiscoverLoadedItem item;
+  /// Number of distinct subscription interests matched by the title.
+  final int score;
+  /// Indices into [DiscoverRuleSet.subscriptions], in rule order.
+  final List<int> matchedInterests;
+
+  const DiscoverRecommendation({
+    required this.item,
+    required this.score,
+    required this.matchedInterests,
+  });
+}
+
+final RegExp _recommendationTokenPattern = RegExp(
+  r'[\s\[\]（）(){}<>《》「」『』,，、:：;；.!?！？|/\\·—_+=-]+',
+);
+
+List<String> _recommendationTokens(String title) => title
+    .split(_recommendationTokenPattern)
+    .where((token) => token.length >= 2)
+    .toSet()
+    .toList()
+  ..sort();

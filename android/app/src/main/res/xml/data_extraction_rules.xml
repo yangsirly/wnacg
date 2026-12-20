@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Disable cloud backup and device-to-device transfer on Android 12+ (API 31+).
+    Session cookies are encrypted with AndroidKeyStore keys (non-exportable) via
+    flutter_secure_storage; backing up encrypted SharedPreferences or local reading
+    history without Keystore keys risks decryption errors and unintended data upload.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" />
+        <exclude domain="file" />
+        <exclude domain="database" />
+        <exclude domain="sharedpref" />
+        <exclude domain="external" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" />
+        <exclude domain="file" />
+        <exclude domain="database" />
+        <exclude domain="sharedpref" />
+        <exclude domain="external" />
+    </device-transfer>
+</data-extraction-rules>

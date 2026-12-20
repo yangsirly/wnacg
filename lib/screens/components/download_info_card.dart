@@ -1,0 +1,157 @@
+import 'package:flutter/material.dart';
+import 'package:wnacg/basic/entities.dart';
+
+import '../../basic/commons.dart';
+import '../../basic/methods.dart';
+import '../../configs/content_convert.dart';
+import 'images.dart';
+
+class DownloadInfoCard extends StatelessWidget {
+  final bool link;
+  final ComicDownloadDto comic;
+  final Widget? trailing;
+  final Widget? footer;
+  final bool selected;
+  final bool showProgressBar;
+
+  const DownloadInfoCard(
+    this.comic, {
+    this.link = false,
+    this.trailing,
+    this.footer,
+    this.selected = false,
+    this.showProgressBar = true,
+    super.key,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    const titleStyle = TextStyle(fontWeight: FontWeight.bold);
+
+    final bool isDeleting = comic.deleting;
+    final bool isFailed = !isDeleting && comic.status == 2;
+    final bool isSuccess = !isDeleting && comic.status == 1;
+    final bool isPreparing =
+        !isDeleting && !isFailed && !isSuccess && (!comic.fetchedInfo || !comic.fetchPage);
+
+    final String statusText = isDeleting
+        ? "删除中"
+        : isFailed
+            ? "下载失败"
+            : isSuccess
+                ? "下载成功"
+                : isPreparing
+                    ? "准备中"
+                    : "下载中";
+
+    final Color statusColor = (isDeleting || isFailed)
+        ? colorScheme.error
+        : isSuccess
+            ? (theme.brightness == Brightness.dark
+                ? Colors.green.shade300
+                : Colors.green.shade700)
+            : colorScheme.primary;
+
+    final bool hasDeterminateProgress =
+        showProgressBar && !isDeleting && !isSuccess && comic.pageCount > 0;
+    final double progressValue = hasDeterminateProgress
+        ? (comic.pageDown / comic.pageCount).clamp(0.0, 1.0)
+        : 0.0;
+
+    final Widget titleWidget = CcText(
+      comic.title,
+      style: titleStyle,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+    );
+
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
+      decoration: BoxDecoration(
+        color: selected
+            ? colorScheme.primaryContainer.withAlpha(72)
+            : null,
+        border: Border(
+          bottom: BorderSide(
+            color: theme.dividerColor,
+          ),
+        ),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Card(
+            margin: const EdgeInsets.all(2),
+            clipBehavior: Clip.antiAlias,
+            child: ComicImage(
+              key: ValueKey(
+                'download_cover_${comic.id}_${comic.coverDownload}_${comic.coverPath}',
+              ),
+              url: methods.offlineDownloadCoverUri(comic.id),
+              width: 100 * coverWidth / coverHeight,
+              height: 100,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                link
+                    ? GestureDetector(
+                        onLongPress: () {
+                          confirmCopy(context, comic.title);
+                        },
+                        child: titleWidget,
+                      )
+                    : titleWidget,
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      statusText,
+                      style: TextStyle(
+                        color: statusColor,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    Text(
+                      "${comic.pageDown} / ${comic.pageCount}",
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+                if (hasDeterminateProgress) ...[
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(2),
+                    child: LinearProgressIndicator(
+                      value: progressValue,
+                      minHeight: 4,
+                      color: isFailed ? colorScheme.error : colorScheme.primary,
+                      backgroundColor: colorScheme.surfaceContainerHighest,
+                    ),
+                  ),
+                ],
+                if (footer != null) ...[
+                  const SizedBox(height: 6),
+                  footer!,
+                ],
+              ],
+            ),
+          ),
+          if (trailing != null) ...[
+            const SizedBox(width: 4),
+            trailing!,
+          ],
+        ],
+      ),
+    );
+  }
+}

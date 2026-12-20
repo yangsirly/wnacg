@@ -1,0 +1,12 @@
+# Keep private coordination and machine-specific records out of git archives.
+AGENTS.md export-ignore
+STATE.md export-ignore
+TASK_STATE.md export-ignore
+GOAL.md export-ignore
+PRODUCT.md export-ignore
+SITE_COMPAT.md export-ignore
+docs/handoff/ export-ignore
+build/ export-ignore
+.codex/ export-ignore
+.github/workflows/Release.yml export-ignore
+scripts/github_release.sh export-ignore

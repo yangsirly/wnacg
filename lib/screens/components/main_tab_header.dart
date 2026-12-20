@@ -1,0 +1,162 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:wnacg/configs/host.dart';
+import 'package:wnacg/screens/settings_screen.dart';
+
+const Key mainTabSearchActionKey = Key('MAIN_TAB_SEARCH_ACTION');
+const Key mainTabSettingsActionKey = Key('MAIN_TAB_SETTINGS_ACTION');
+const Key mainTabOverflowActionKey = Key('MAIN_TAB_OVERFLOW_ACTION');
+
+/// A display-only menu description. Screen owners supply their existing actions.
+class MainTabOverflowEntry {
+  final String? value;
+  final IconData? icon;
+  final String? label;
+  final String? trailingText;
+  final VoidCallback? onSelected;
+
+  const MainTabOverflowEntry.item({
+    required String this.value,
+    required IconData this.icon,
+    required String this.label,
+    this.trailingText,
+    required VoidCallback this.onSelected,
+  });
+
+  const MainTabOverflowEntry.divider()
+    : value = null,
+      icon = null,
+      label = null,
+      trailingText = null,
+      onSelected = null;
+}
+
+String safeCurrentHostLabel() {
+  try {
+    return currentHost();
+  } catch (_) {
+    return presetHostMap[defaultSiteHost] ?? defaultSiteHost;
+  }
+}
+
+void openSettingsScreen(BuildContext context) {
+  Navigator.of(
+    context,
+  ).push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()));
+}
+
+TextStyle mainTabTitleTextStyle(BuildContext context) {
+  final theme = Theme.of(context);
+  final narrow = MediaQuery.sizeOf(context).width < 360;
+  return (theme.textTheme.titleLarge ?? const TextStyle()).copyWith(
+    fontSize: narrow ? 18 : 20,
+    fontWeight: FontWeight.w700,
+    height: 1.2,
+    color: theme.colorScheme.onSurface,
+  );
+}
+
+AppBar buildMainTabAppBar({
+  required BuildContext context,
+  required Widget title,
+  bool compactTitleSpacing = false,
+  bool automaticallyImplyLeading = true,
+  bool showBottomBorder = true,
+  VoidCallback? onSearch,
+  Key searchKey = mainTabSearchActionKey,
+  List<Widget> extraPrimaryActions = const <Widget>[],
+  bool showSettings = true,
+  Key settingsKey = mainTabSettingsActionKey,
+  List<MainTabOverflowEntry> Function(BuildContext)? overflowBuilder,
+  Key overflowKey = mainTabOverflowActionKey,
+}) {
+  final theme = Theme.of(context);
+  final titleStyle = mainTabTitleTextStyle(context);
+  final scaledTitle = MediaQuery.textScalerOf(
+    context,
+  ).scale(titleStyle.fontSize!);
+  final toolbarHeight = (scaledTitle * 1.2 + 16)
+      .clamp(kToolbarHeight, 92.0)
+      .toDouble();
+  final overflowEntries =
+      overflowBuilder?.call(context) ?? const <MainTabOverflowEntry>[];
+
+  return AppBar(
+    centerTitle: false,
+    elevation: 0,
+    scrolledUnderElevation: 0,
+    surfaceTintColor: Colors.transparent,
+    backgroundColor: theme.scaffoldBackgroundColor,
+    foregroundColor: theme.colorScheme.onSurface,
+    iconTheme: IconThemeData(color: theme.colorScheme.onSurface),
+    actionsIconTheme: IconThemeData(color: theme.colorScheme.onSurface),
+    systemOverlayStyle: theme.brightness == Brightness.dark
+        ? SystemUiOverlayStyle.light
+        : SystemUiOverlayStyle.dark,
+    shape: showBottomBorder
+        ? Border(bottom: BorderSide(color: theme.dividerColor))
+        : const Border(),
+    toolbarHeight: toolbarHeight,
+    automaticallyImplyLeading: automaticallyImplyLeading,
+    titleSpacing: compactTitleSpacing ? 10 : 16,
+    titleTextStyle: titleStyle,
+    title: title,
+    actions: [
+      ...extraPrimaryActions,
+      if (onSearch != null)
+        IconButton(
+          key: searchKey,
+          tooltip: '搜索',
+          onPressed: onSearch,
+          icon: const Icon(Icons.search),
+        ),
+      if (showSettings)
+        IconButton(
+          key: settingsKey,
+          tooltip: '设置',
+          onPressed: () => openSettingsScreen(context),
+          icon: const Icon(Icons.settings),
+        ),
+      if (overflowEntries.isNotEmpty)
+        PopupMenuButton<MainTabOverflowEntry>(
+          key: overflowKey,
+          tooltip: '更多选项',
+          onSelected: (entry) => entry.onSelected?.call(),
+          itemBuilder: (menuContext) => [
+            for (final entry in overflowBuilder!(menuContext))
+              if (entry.value == null)
+                const PopupMenuDivider()
+              else
+                PopupMenuItem<MainTabOverflowEntry>(
+                  value: entry,
+                  child: Row(
+                    children: [
+                      Icon(entry.icon, size: 20),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(entry.label!),
+                              if (entry.trailingText != null)
+                                Text(
+                                  entry.trailingText!,
+                                  style: Theme.of(
+                                    menuContext,
+                                  ).textTheme.bodySmall,
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+          ],
+        ),
+    ],
+  );
+}

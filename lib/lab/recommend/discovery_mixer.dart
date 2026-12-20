@@ -1,0 +1,901 @@
+// Experimental pure-Dart local discovery tag selector and multi-tag mixer for
+// wnacg Lab.
+//
+// Attribution & boundaries:
+// - Original independent Dart implementation with zero IO, zero network access,
+//   and zero changes to TagRecommendationEngine / TagPreferenceProfile APIs.
+// - Conceptual inspiration (multi-tag merging, priority-ordered tag selection,
+//   and diverse cross-source interleaving) acknowledges
+//   HongShi2333/jmcomic-next @ 50428f13efd23e359897972442afb0ebdd0c7dfd
+//   (GPL-3.0) as read-only reference; no upstream source code was copied.
+// - Explicit tag pages only: only normalized keys of `byTag` under which a
+//   comic appeared are treated as known tag matches. Never infers tags from
+//   titles or covers, never invents categories, and never assigns negative
+//   signals for absent tags.
+//
+// Algorithm & tradeoffs:
+// - Bounded-bucket dampened mixing avoids O(N^2) all-pairs similarity matrices:
+//   total worst-case cost is O(E + N log N) time and O(N) memory, where E is
+//   the total `(tag, comic)` input count and N is surviving unique comics.
+// - Active mixing buckets are capped at 18 (up to 8 multi-tag pair buckets +
+//   1 multi overflow + up to 8 single-tag buckets + 1 single overflow), so each
+//   output slot examines at most 18 bucket heads (O(1) per pick).
+// - Tradeoff: capping buckets and dampening by primary/pair tag rather than
+//   pairwise Jaccard similarity may slightly under-diversify exotic 4+-tag
+//   overlap shapes, in exchange for predictable low-latency Android execution
+//   and strict determinism independent of `byTag` key insertion order.
+
+import 'dart:math' as math;
+
+import 'package:wnacg/basic/entities.dart';
+
+import 'tag_engine.dart';
+
+const double _scoreScale = 1000000000.0; // 1e9 deterministic precision
+const double _orderedFallbackBase =
+    0.002; // strictly below 1 opened read (0.003)
+const double _orderedFallbackDecay = 0.25;
+const double _multiMatchBonusRate = 0.15;
+const double _multiExposureDecay = 0.12;
+const double _multiExposureFloor = 0.80;
+const double _singleExposureDecay = 0.50;
+const int _maxConsecutiveSingleTag = 3;
+const int _maxPrimaryMultiBuckets = 8;
+const int _maxPrimarySingleBuckets = 8;
+
+final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1F\x7F]+');
+final RegExp _collapseWhitespacePattern = RegExp(r'\s+');
+
+/// Immutable ranked new-work discovery item merged from explicit WNACG tag
+/// pages.
+///
+/// [matchedTags] contains only normalized real tags from `byTag` under which
+/// [comic] appeared, ordered from strongest to weakest preference signal.
+/// [score] is the comic's quantized deterministic preference score derived from
+/// the profile and [matchedTags] (not mutated by diversification dampening).
+final class DiscoveryPick {
+  final ComicSimple comic;
+  final List<String> matchedTags;
+  final double score;
+
+  DiscoveryPick({
+    required this.comic,
+    required List<String> matchedTags,
+    required this.score,
+  }) : matchedTags = List<String>.unmodifiable(matchedTags);
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    if (other is! DiscoveryPick ||
+        other.comic != comic ||
+        other.score != score ||
+        other.matchedTags.length != matchedTags.length) {
+      return false;
+    }
+    for (var i = 0; i < matchedTags.length; i++) {
+      if (other.matchedTags[i] != matchedTags[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(comic, score, Object.hashAll(matchedTags));
+
+  @override
+  String toString() =>
+      'DiscoveryPick(id: ${comic.id}, score: $score, matchedTags: $matchedTags)';
+}
+
+/// Selects up to [limit] positive, non-excluded tags from [profile] for
+/// querying explicit WNACG tag pages (default 3).
+///
+/// Preserves [TagRecommendationEngine]'s signal priority (`explicit > folder >
+/// imported > reading`, including depth and time decay) via
+/// `profile.tagAffinities`, breaking score ties by `profile.orderedTags` rank
+/// and canonical key. When fewer than [limit] positive-affinity tags exist,
+/// backfills remaining slots from non-excluded, non-negative
+/// `profile.orderedTags`. Never invents tags or categories.
+List<String> suggestedDiscoveryTags(
+  TagPreferenceProfile profile, {
+  int limit = 3,
+}) {
+  if (limit <= 0) {
+    return const <String>[];
+  }
+
+  final orderedRankMap = _buildOrderedRankMap(profile);
+  final positive = <_SuggestedTagEntry>[];
+  final affinityByCanonical = <String, TagAffinity>{};
+
+  for (final entry in profile.tagAffinities.values) {
+    final cleanedCanonical = _cleanTagText(entry.canonicalTag);
+    final key = cleanedCanonical.isNotEmpty
+        ? profile.tagKey(cleanedCanonical)
+        : profile.tagKey(_cleanTagText(entry.displayTag));
+    if (key.isEmpty) {
+      continue;
+    }
+    affinityByCanonical.putIfAbsent(key, () => entry);
+    if (_isTagExcluded(profile, entry.canonicalTag, key) ||
+        _isTagExcluded(profile, entry.displayTag, key)) {
+      continue;
+    }
+    if (!entry.score.isFinite || entry.score <= 0.0) {
+      continue;
+    }
+    if (_isWeakImportedPriorMaskingNetDislike(entry)) {
+      continue;
+    }
+    final display = _cleanTagText(entry.displayTag);
+    final label = display.isNotEmpty ? display : cleanedCanonical;
+    if (label.isEmpty) {
+      continue;
+    }
+    positive.add(
+      _SuggestedTagEntry(
+        canonicalKey: key,
+        displayTag: label,
+        score: _quantize(entry.score),
+        orderedRank: orderedRankMap[key],
+      ),
+    );
+  }
+
+  positive.sort((a, b) {
+    final byScore = b.score.compareTo(a.score);
+    if (byScore != 0) {
+      return byScore;
+    }
+    final byOrdered = _compareNullableRank(a.orderedRank, b.orderedRank);
+    if (byOrdered != 0) {
+      return byOrdered;
+    }
+    return a.canonicalKey.compareTo(b.canonicalKey);
+  });
+
+  final result = <String>[];
+  final seenKeys = <String>{};
+  for (final item in positive) {
+    if (result.length >= limit) {
+      break;
+    }
+    if (seenKeys.add(item.canonicalKey)) {
+      result.add(item.displayTag);
+    }
+  }
+
+  if (result.length < limit) {
+    for (final raw in profile.orderedTags) {
+      if (result.length >= limit) {
+        break;
+      }
+      final cleaned = _cleanTagText(raw);
+      if (cleaned.isEmpty) {
+        continue;
+      }
+      final key = profile.tagKey(cleaned);
+      if (key.isEmpty ||
+          seenKeys.contains(key) ||
+          _isTagExcluded(profile, cleaned, key)) {
+        continue;
+      }
+      final affinity = profile.tagAffinities[key] ?? affinityByCanonical[key];
+      if (affinity != null &&
+          (!affinity.score.isFinite ||
+              affinity.score < 0.0 ||
+              affinity.explicitContribution < 0.0)) {
+        continue;
+      }
+      final effectiveAffinity = profile.affinityOf(cleaned);
+      if (!effectiveAffinity.isFinite || effectiveAffinity < 0.0) {
+        continue;
+      }
+      seenKeys.add(key);
+      final display = _cleanTagText(affinity?.displayTag ?? '');
+      result.add(display.isNotEmpty ? display : profile.tagLabel(cleaned));
+    }
+  }
+
+  return List<String>.unmodifiable(result);
+}
+
+/// Merges, filters, scores, and gently diversifies new-work discovery results
+/// fetched from explicit WNACG tag pages.
+///
+/// Guarantees:
+/// - Pure local computation with no IO or network calls.
+/// - Only normalized real keys in [byTag] count as known tags for a comic;
+///   never infers tags from titles/covers or assigns negative scores for
+///   unobserved tags.
+/// - Hard-excludes invalid IDs (`<= 0`), [excludedIds], [seenIds], works
+///   already recorded in `profile.resolvedWorkSources`, active directly disliked
+///   IDs (even without tags), and any comic under an excluded tag key in [byTag].
+/// - Deduplicates repeated IDs and repeated tag variants deterministically,
+///   independent of [byTag] key iteration order.
+/// - Preserves sign tiers (`positive > neutral > negative`) and strong
+///   multi-tag matches while applying bounded-cost gentle cross-tag mixing.
+List<DiscoveryPick> mixDiscovery({
+  required TagPreferenceProfile profile,
+  required Map<String, List<ComicSimple>> byTag,
+  required Set<int> excludedIds,
+  Set<int> seenIds = const <int>{},
+  int limit = 30,
+}) {
+  if (limit <= 0 || byTag.isEmpty) {
+    return const <DiscoveryPick>[];
+  }
+
+  final orderedRankMap = _buildOrderedRankMap(profile);
+  final tagMetas = <String, _TagMeta>{};
+  final excludedByTagIds = <int>{};
+  final accumulators = <int, _ComicAccumulator>{};
+
+  for (final entry in byTag.entries) {
+    final cleanedTag = _cleanTagText(entry.key);
+    if (cleanedTag.isEmpty) {
+      continue;
+    }
+    final canonical = profile.tagKey(cleanedTag);
+    if (canonical.isEmpty) {
+      continue;
+    }
+
+    final comics = entry.value;
+    if (_isTagExcluded(profile, cleanedTag, canonical)) {
+      for (final comic in comics) {
+        if (comic.id > 0) {
+          excludedByTagIds.add(comic.id);
+        }
+      }
+      continue;
+    }
+
+    final orderedRank = orderedRankMap[canonical];
+    final profileAffinity = profile.tagAffinities[canonical];
+    final profileDisplay = _cleanTagText(profileAffinity?.displayTag ?? '');
+
+    var meta = tagMetas[canonical];
+    if (meta == null) {
+      final weight = _resolveTagWeight(
+        profile: profile,
+        cleanedRaw: cleanedTag,
+        canonicalKey: canonical,
+        orderedRank: orderedRank,
+      );
+      meta = _TagMeta(
+        canonicalKey: canonical,
+        displayTag: profileDisplay.isNotEmpty ? profileDisplay : cleanedTag,
+        hasProfileDisplay: profileDisplay.isNotEmpty,
+        weight: weight,
+        orderedRank: orderedRank,
+      );
+      tagMetas[canonical] = meta;
+    } else if (!meta.hasProfileDisplay &&
+        cleanedTag.compareTo(meta.displayTag) < 0) {
+      meta.displayTag = cleanedTag;
+    }
+
+    for (var pos = 0; pos < comics.length; pos++) {
+      final comic = comics[pos];
+      final id = comic.id;
+      if (id <= 0 ||
+          excludedIds.contains(id) ||
+          seenIds.contains(id) ||
+          profile.dislikedWorkIds.contains(id) ||
+          profile.resolvedWorkSources.containsKey(id)) {
+        continue;
+      }
+
+      final acc = accumulators[id];
+      if (acc == null) {
+        accumulators[id] = _ComicAccumulator(
+          id: id,
+          comic: comic,
+          bestComicMeta: meta,
+          bestComicPos: pos,
+          bestWithinTagIndex: pos,
+          firstCanonicalTag: canonical,
+        );
+      } else {
+        acc.matchedCanonicalTags.add(canonical);
+        if (pos < acc.bestWithinTagIndex) {
+          acc.bestWithinTagIndex = pos;
+        }
+        if (_shouldReplaceComic(
+          current: acc.comic,
+          currentMeta: acc.bestComicMeta,
+          currentPos: acc.bestComicPos,
+          candidate: comic,
+          candidateMeta: meta,
+          candidatePos: pos,
+        )) {
+          acc.comic = comic;
+          acc.bestComicMeta = meta;
+          acc.bestComicPos = pos;
+        }
+      }
+    }
+  }
+
+  if (accumulators.isEmpty) {
+    return const <DiscoveryPick>[];
+  }
+
+  final sortedTags = tagMetas.values.toList(growable: false)
+    ..sort(_compareTagMeta);
+  for (var i = 0; i < sortedTags.length; i++) {
+    sortedTags[i].tagRank = i;
+  }
+
+  final positiveItems = <_ScoredCandidate>[];
+  final neutralItems = <_ScoredCandidate>[];
+  final negativeItems = <_ScoredCandidate>[];
+
+  for (final acc in accumulators.values) {
+    if (excludedByTagIds.contains(acc.id) || acc.matchedCanonicalTags.isEmpty) {
+      continue;
+    }
+
+    final matchedMetas = <_TagMeta>[
+      for (final key in acc.matchedCanonicalTags) tagMetas[key]!,
+    ]..sort(_compareTagMeta);
+
+    var scoreSum = 0.0;
+    var positiveCount = 0;
+    var negativeCount = 0;
+    int? bestOrderedRank;
+
+    for (final meta in matchedMetas) {
+      scoreSum += meta.weight;
+      if (meta.weight > 0.0) {
+        positiveCount++;
+      } else if (meta.weight < 0.0) {
+        negativeCount++;
+      }
+      final ord = meta.orderedRank;
+      if (ord != null && (bestOrderedRank == null || ord < bestOrderedRank)) {
+        bestOrderedRank = ord;
+      }
+    }
+
+    var totalScore = scoreSum;
+    if (positiveCount >= 2 && scoreSum > 0.0) {
+      final bonusMultiplier =
+          _multiMatchBonusRate * (1.0 - (1.0 / positiveCount));
+      totalScore = scoreSum * (1.0 + bonusMultiplier);
+    }
+    final finalScore = _quantize(totalScore);
+
+    final isMultiMatch = finalScore > 0.0
+        ? positiveCount >= 2
+        : (finalScore == 0.0 && matchedMetas.length >= 2 && negativeCount == 0);
+
+    final candidate = _ScoredCandidate(
+      pick: DiscoveryPick(
+        comic: acc.comic,
+        matchedTags: <String>[for (final meta in matchedMetas) meta.displayTag],
+        score: finalScore,
+      ),
+      primaryTag: matchedMetas.first.canonicalKey,
+      secondaryTag: matchedMetas.length >= 2
+          ? matchedMetas[1].canonicalKey
+          : null,
+      isMultiMatch: isMultiMatch,
+      positiveSupportCount: positiveCount,
+      negativeSupportCount: negativeCount,
+      bestOrderedRank: bestOrderedRank,
+      bestTagRank: matchedMetas.first.tagRank,
+      bestWithinTagIndex: acc.bestWithinTagIndex,
+    );
+
+    if (finalScore > 0.0) {
+      positiveItems.add(candidate);
+    } else if (finalScore == 0.0) {
+      neutralItems.add(candidate);
+    } else {
+      negativeItems.add(candidate);
+    }
+  }
+
+  final output = <DiscoveryPick>[];
+
+  if (positiveItems.isNotEmpty && output.length < limit) {
+    output.addAll(
+      _mixTier(positiveItems, limit - output.length, isPositiveTier: true),
+    );
+  }
+  if (neutralItems.isNotEmpty && output.length < limit) {
+    output.addAll(
+      _mixTier(neutralItems, limit - output.length, isPositiveTier: false),
+    );
+  }
+  if (negativeItems.isNotEmpty && output.length < limit) {
+    negativeItems.sort(_compareBaseCandidate);
+    final remaining = limit - output.length;
+    final take = math.min(remaining, negativeItems.length);
+    for (var i = 0; i < take; i++) {
+      output.add(negativeItems[i].pick);
+    }
+  }
+
+  return List<DiscoveryPick>.unmodifiable(output);
+}
+
+List<DiscoveryPick> _mixTier(
+  List<_ScoredCandidate> items,
+  int maxTake, {
+  required bool isPositiveTier,
+}) {
+  if (items.isEmpty || maxTake <= 0) {
+    return const <DiscoveryPick>[];
+  }
+
+  items.sort(_compareBaseCandidate);
+
+  final multiBuckets = <String, _MixBucket>{};
+  _MixBucket? multiOverflow;
+  final singleBuckets = <String, _MixBucket>{};
+  _MixBucket? singleOverflow;
+
+  for (final candidate in items) {
+    if (candidate.isMultiMatch) {
+      final pairKey = candidate.secondaryTag == null
+          ? 'm:${candidate.primaryTag}'
+          : 'm:${candidate.primaryTag}\x00${candidate.secondaryTag}';
+      final existing = multiBuckets[pairKey];
+      if (existing != null) {
+        existing.items.add(candidate);
+      } else if (multiBuckets.length < _maxPrimaryMultiBuckets) {
+        multiBuckets[pairKey] = _MixBucket(
+          key: pairKey,
+          isMulti: true,
+          items: <_ScoredCandidate>[candidate],
+        );
+      } else {
+        multiOverflow ??= _MixBucket(
+          key: '\x00multi_overflow',
+          isMulti: true,
+          items: <_ScoredCandidate>[],
+        );
+        multiOverflow.items.add(candidate);
+      }
+    } else {
+      final singleKey = 's:${candidate.primaryTag}';
+      final existing = singleBuckets[singleKey];
+      if (existing != null) {
+        existing.items.add(candidate);
+      } else if (singleBuckets.length < _maxPrimarySingleBuckets) {
+        singleBuckets[singleKey] = _MixBucket(
+          key: singleKey,
+          isMulti: false,
+          items: <_ScoredCandidate>[candidate],
+        );
+      } else {
+        singleOverflow ??= _MixBucket(
+          key: '\x00single_overflow',
+          isMulti: false,
+          items: <_ScoredCandidate>[],
+        );
+        singleOverflow.items.add(candidate);
+      }
+    }
+  }
+
+  final buckets = <_MixBucket>[
+    ...multiBuckets.values,
+    ?multiOverflow,
+    ...singleBuckets.values,
+    ?singleOverflow,
+  ];
+
+  if (buckets.length <= 1) {
+    final take = math.min(maxTake, items.length);
+    return <DiscoveryPick>[for (var i = 0; i < take; i++) items[i].pick];
+  }
+
+  final picked = <DiscoveryPick>[];
+  String? lastSingleBucketKey;
+  var consecutiveSingleStreak = 0;
+
+  for (var step = 0; step < maxTake; step++) {
+    var hasAlternativeBucket = false;
+    if (lastSingleBucketKey != null &&
+        consecutiveSingleStreak >= _maxConsecutiveSingleTag) {
+      for (final bucket in buckets) {
+        if (bucket.hasNext && bucket.key != lastSingleBucketKey) {
+          hasAlternativeBucket = true;
+          break;
+        }
+      }
+    }
+
+    _MixBucket? bestBucket;
+    var bestEffective = double.negativeInfinity;
+    var bestStreak = 0;
+
+    for (final bucket in buckets) {
+      if (!bucket.hasNext) {
+        continue;
+      }
+      if (hasAlternativeBucket &&
+          !bucket.isMulti &&
+          bucket.key == lastSingleBucketKey) {
+        continue;
+      }
+
+      final head = bucket.head;
+      final streak = bucket.isMulti
+          ? 0
+          : (bucket.key == lastSingleBucketKey ? consecutiveSingleStreak : 0);
+
+      final double effective;
+      if (isPositiveTier) {
+        if (bucket.isMulti) {
+          final factor = math.max(
+            _multiExposureFloor,
+            1.0 / (1.0 + _multiExposureDecay * bucket.pickedCount),
+          );
+          effective = _quantize(head.pick.score * factor);
+        } else {
+          final exposureFactor =
+              1.0 / (1.0 + _singleExposureDecay * bucket.pickedCount);
+          final streakFactor = streak >= 2 ? 0.5 : (streak == 1 ? 0.8 : 1.0);
+          effective = _quantize(
+            head.pick.score * exposureFactor * streakFactor,
+          );
+        }
+      } else {
+        effective = 0.0;
+      }
+
+      if (bestBucket == null ||
+          _isBetterBucketChoice(
+            candidateBucket: bucket,
+            candidateEffective: effective,
+            candidateStreak: streak,
+            bestBucket: bestBucket,
+            bestEffective: bestEffective,
+            bestStreak: bestStreak,
+            isPositiveTier: isPositiveTier,
+          )) {
+        bestBucket = bucket;
+        bestEffective = effective;
+        bestStreak = streak;
+      }
+    }
+
+    if (bestBucket == null) {
+      break;
+    }
+
+    picked.add(bestBucket.head.pick);
+    bestBucket.cursor++;
+    bestBucket.pickedCount++;
+
+    if (bestBucket.isMulti) {
+      lastSingleBucketKey = null;
+      consecutiveSingleStreak = 0;
+    } else if (lastSingleBucketKey == bestBucket.key) {
+      consecutiveSingleStreak++;
+    } else {
+      lastSingleBucketKey = bestBucket.key;
+      consecutiveSingleStreak = 1;
+    }
+  }
+
+  return picked;
+}
+
+bool _isBetterBucketChoice({
+  required _MixBucket candidateBucket,
+  required double candidateEffective,
+  required int candidateStreak,
+  required _MixBucket bestBucket,
+  required double bestEffective,
+  required int bestStreak,
+  required bool isPositiveTier,
+}) {
+  if (isPositiveTier) {
+    final byEffective = candidateEffective.compareTo(bestEffective);
+    if (byEffective != 0) {
+      return byEffective > 0;
+    }
+  } else {
+    if (candidateBucket.isMulti != bestBucket.isMulti) {
+      return candidateBucket.isMulti;
+    }
+  }
+  final byPicked = candidateBucket.pickedCount.compareTo(
+    bestBucket.pickedCount,
+  );
+  if (byPicked != 0) {
+    return byPicked < 0;
+  }
+  final byStreak = candidateStreak.compareTo(bestStreak);
+  if (byStreak != 0) {
+    return byStreak < 0;
+  }
+  return _compareBaseCandidate(candidateBucket.head, bestBucket.head) < 0;
+}
+
+String _cleanTagText(String raw) {
+  final stripped = raw.replaceAll(_controlCharsPattern, ' ').trim();
+  if (stripped.isEmpty) {
+    return '';
+  }
+  return stripped.replaceAll(_collapseWhitespacePattern, ' ');
+}
+
+/// True when a tag is net-downvoted by explicit feedback and its positive score
+/// relies on imported priority support while stronger genuine channels
+/// (explicit, folder, implicit reading) do not outweigh the dislike.
+bool _isWeakImportedPriorMaskingNetDislike(TagAffinity entry) {
+  if (entry.explicitContribution >= 0.0 || entry.importedContribution <= 0.0) {
+    return false;
+  }
+  final genuineContribution =
+      entry.explicitContribution +
+      entry.folderContribution +
+      entry.implicitContribution;
+  return genuineContribution <= 0.0;
+}
+
+bool _isTagExcluded(
+  TagPreferenceProfile profile,
+  String rawOrCleaned,
+  String canonicalKey,
+) {
+  return profile.isExcluded(rawOrCleaned) ||
+      profile.isExcluded(canonicalKey) ||
+      profile.excludedTags.contains(canonicalKey);
+}
+
+Map<String, int> _buildOrderedRankMap(TagPreferenceProfile profile) {
+  final ranks = <String, int>{};
+  for (var i = 0; i < profile.orderedTags.length; i++) {
+    final cleaned = _cleanTagText(profile.orderedTags[i]);
+    if (cleaned.isEmpty) {
+      continue;
+    }
+    final canonical = profile.tagKey(cleaned);
+    if (canonical.isEmpty || _isTagExcluded(profile, cleaned, canonical)) {
+      continue;
+    }
+    ranks.putIfAbsent(canonical, () => i);
+  }
+  return ranks;
+}
+
+double _tagAffinity(
+  TagPreferenceProfile profile,
+  String cleanedRaw,
+  String canonicalKey,
+) {
+  final direct = profile.tagAffinities[canonicalKey];
+  if (direct != null) {
+    return direct.score.isFinite ? direct.score : 0.0;
+  }
+  final byRaw = profile.affinityOf(cleanedRaw);
+  if (byRaw.isFinite && byRaw != 0.0) {
+    return byRaw;
+  }
+  final byCanonical = profile.affinityOf(canonicalKey);
+  return byCanonical.isFinite ? byCanonical : 0.0;
+}
+
+double _resolveTagWeight({
+  required TagPreferenceProfile profile,
+  required String cleanedRaw,
+  required String canonicalKey,
+  required int? orderedRank,
+}) {
+  final affinity = _tagAffinity(profile, cleanedRaw, canonicalKey);
+  if (affinity != 0.0) {
+    return _quantize(affinity);
+  }
+  final direct = profile.tagAffinities[canonicalKey];
+  if (direct != null && direct.explicitContribution < 0.0) {
+    return 0.0;
+  }
+  if (orderedRank != null) {
+    return _quantize(
+      _orderedFallbackBase / (1.0 + _orderedFallbackDecay * orderedRank),
+    );
+  }
+  return 0.0;
+}
+
+double _quantize(double value) {
+  if (!value.isFinite || value == 0.0) {
+    return 0.0;
+  }
+  final rounded = (value * _scoreScale).roundToDouble() / _scoreScale;
+  return rounded == 0.0 ? 0.0 : rounded;
+}
+
+int _compareNullableRank(int? a, int? b) {
+  if (a != null && b != null) {
+    return a.compareTo(b);
+  }
+  if (a != null) {
+    return -1;
+  }
+  if (b != null) {
+    return 1;
+  }
+  return 0;
+}
+
+int _compareTagMeta(_TagMeta a, _TagMeta b) {
+  final byWeight = b.weight.compareTo(a.weight);
+  if (byWeight != 0) {
+    return byWeight;
+  }
+  final byOrdered = _compareNullableRank(a.orderedRank, b.orderedRank);
+  if (byOrdered != 0) {
+    return byOrdered;
+  }
+  return a.canonicalKey.compareTo(b.canonicalKey);
+}
+
+bool _shouldReplaceComic({
+  required ComicSimple current,
+  required _TagMeta currentMeta,
+  required int currentPos,
+  required ComicSimple candidate,
+  required _TagMeta candidateMeta,
+  required int candidatePos,
+}) {
+  final curHasTitle = current.title.trim().isNotEmpty;
+  final candHasTitle = candidate.title.trim().isNotEmpty;
+  if (curHasTitle != candHasTitle) {
+    return candHasTitle;
+  }
+  final curHasCover = current.cover.trim().isNotEmpty;
+  final candHasCover = candidate.cover.trim().isNotEmpty;
+  if (curHasCover != candHasCover) {
+    return candHasCover;
+  }
+  final byMeta = _compareTagMeta(candidateMeta, currentMeta);
+  if (byMeta != 0) {
+    return byMeta < 0;
+  }
+  if (candidatePos != currentPos) {
+    return candidatePos < currentPos;
+  }
+  final byTitle = candidate.title.compareTo(current.title);
+  if (byTitle != 0) {
+    return byTitle < 0;
+  }
+  final byCover = candidate.cover.compareTo(current.cover);
+  if (byCover != 0) {
+    return byCover < 0;
+  }
+  return candidate.favouriteId < current.favouriteId;
+}
+
+int _compareBaseCandidate(_ScoredCandidate a, _ScoredCandidate b) {
+  final byScore = b.pick.score.compareTo(a.pick.score);
+  if (byScore != 0) {
+    return byScore;
+  }
+  final byPositive = b.positiveSupportCount.compareTo(a.positiveSupportCount);
+  if (byPositive != 0) {
+    return byPositive;
+  }
+  final byNegative = a.negativeSupportCount.compareTo(b.negativeSupportCount);
+  if (byNegative != 0) {
+    return byNegative;
+  }
+  final byMatchCount = b.pick.matchedTags.length.compareTo(
+    a.pick.matchedTags.length,
+  );
+  if (byMatchCount != 0) {
+    return byMatchCount;
+  }
+  final byOrdered = _compareNullableRank(a.bestOrderedRank, b.bestOrderedRank);
+  if (byOrdered != 0) {
+    return byOrdered;
+  }
+  final byTagRank = a.bestTagRank.compareTo(b.bestTagRank);
+  if (byTagRank != 0) {
+    return byTagRank;
+  }
+  final byPos = a.bestWithinTagIndex.compareTo(b.bestWithinTagIndex);
+  if (byPos != 0) {
+    return byPos;
+  }
+  return a.pick.comic.id.compareTo(b.pick.comic.id);
+}
+
+class _SuggestedTagEntry {
+  final String canonicalKey;
+  final String displayTag;
+  final double score;
+  final int? orderedRank;
+
+  const _SuggestedTagEntry({
+    required this.canonicalKey,
+    required this.displayTag,
+    required this.score,
+    required this.orderedRank,
+  });
+}
+
+class _TagMeta {
+  final String canonicalKey;
+  String displayTag;
+  final bool hasProfileDisplay;
+  final double weight;
+  final int? orderedRank;
+  int tagRank = 0;
+
+  _TagMeta({
+    required this.canonicalKey,
+    required this.displayTag,
+    required this.hasProfileDisplay,
+    required this.weight,
+    required this.orderedRank,
+  });
+}
+
+class _ComicAccumulator {
+  final int id;
+  ComicSimple comic;
+  _TagMeta bestComicMeta;
+  int bestComicPos;
+  int bestWithinTagIndex;
+  final Set<String> matchedCanonicalTags;
+
+  _ComicAccumulator({
+    required this.id,
+    required this.comic,
+    required this.bestComicMeta,
+    required this.bestComicPos,
+    required this.bestWithinTagIndex,
+    required String firstCanonicalTag,
+  }) : matchedCanonicalTags = <String>{firstCanonicalTag};
+}
+
+class _ScoredCandidate {
+  final DiscoveryPick pick;
+  final String primaryTag;
+  final String? secondaryTag;
+  final bool isMultiMatch;
+  final int positiveSupportCount;
+  final int negativeSupportCount;
+  final int? bestOrderedRank;
+  final int bestTagRank;
+  final int bestWithinTagIndex;
+
+  const _ScoredCandidate({
+    required this.pick,
+    required this.primaryTag,
+    required this.secondaryTag,
+    required this.isMultiMatch,
+    required this.positiveSupportCount,
+    required this.negativeSupportCount,
+    required this.bestOrderedRank,
+    required this.bestTagRank,
+    required this.bestWithinTagIndex,
+  });
+}
+
+class _MixBucket {
+  final String key;
+  final bool isMulti;
+  final List<_ScoredCandidate> items;
+  int cursor = 0;
+  int pickedCount = 0;
+
+  _MixBucket({required this.key, required this.isMulti, required this.items});
+
+  bool get hasNext => cursor < items.length;
+
+  _ScoredCandidate get head => items[cursor];
+}

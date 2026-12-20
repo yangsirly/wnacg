@@ -1,0 +1,227 @@
+name: Build
+
+permissions: {}
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  flutter_channel: 'stable'
+  flutter_version: '3.38.4'
+
+jobs:
+
+  ci-pass:
+    name: CI is green
+    runs-on: ubuntu-latest
+    needs:
+      - build_release_assets
+    steps:
+      - run: exit 0
+
+  build_release_assets:
+    name: Build release assets
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - target: windows
+            host: windows-latest
+          - target: macos
+            host: macos-latest
+          - target: linux
+            host: ubuntu-latest
+          - target: ios
+            host: macos-latest
+          - target: android
+            host: ubuntu-latest
+
+    runs-on: ${{ matrix.config.host }}
+
+    env:
+      TARGET: ${{ matrix.config.target }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.flutter_channel }}
+          flutter-version: ${{ env.flutter_version }}
+          cache: true
+
+      - name: Cache Gradle dependencies (Android)
+        if: matrix.config.target == 'android'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Setup java (Android)
+        if: matrix.config.target == 'android'
+        uses: actions/setup-java@v4
+        with:
+          java-version: 17
+          distribution: 'zulu'
+
+      - name: Configure Gradle memory limits (Android CI)
+        if: matrix.config.target == 'android'
+        run: |
+          set -euo pipefail
+          GRADLE_HOME_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$GRADLE_HOME_DIR"
+          cat << 'EOF' > "${GRADLE_HOME_DIR}/gradle.properties"
+          org.gradle.jvmargs=-Xmx3G -XX:MaxMetaspaceSize=1G -XX:ReservedCodeCacheSize=256m
+          org.gradle.workers.max=2
+          EOF
+
+      - name: Install dependencies (Linux)
+        if: matrix.config.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libsecret-1-dev libsqlite3-dev liblzma-dev libstdc++-12-dev
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        if: matrix.config.target == 'linux'
+        run: flutter analyze --no-fatal-infos
+
+      - name: Test offline modules
+        if: matrix.config.target == 'linux'
+        run: flutter test
+
+      - name: Write bundled version
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lib/assets
+          name="$(awk '/^version:/ { print $2; exit }' pubspec.yaml | tr -d '\r' | cut -d+ -f1)"
+          if [ -z "$name" ]; then
+            echo "pubspec.yaml version not found" >&2
+            exit 1
+          fi
+          if [[ "$name" == v* ]]; then
+            printf '%s\n' "$name" > lib/assets/version.txt
+          else
+            printf 'v%s\n' "$name" > lib/assets/version.txt
+          fi
+
+      - name: Build (windows)
+        if: matrix.config.target == 'windows'
+        run: |
+          flutter config --enable-windows-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath build\build.zip -Force
+
+      - name: Build (macos)
+        if: matrix.config.target == 'macos'
+        run: |
+          set -euo pipefail
+          flutter config --enable-macos-desktop
+          flutter build macos --release
+          ARCHS="$(lipo -archs build/macos/Build/Products/Release/wnacg.app/Contents/MacOS/wnacg)"
+          echo "Built macOS architectures: ${ARCHS}"
+          case " ${ARCHS} " in
+            *" arm64 "*) ;;
+            *) echo "Expected universal macOS binary (missing arm64): ${ARCHS}" >&2; exit 1 ;;
+          esac
+          case " ${ARCHS} " in
+            *" x86_64 "*) ;;
+            *) echo "Expected universal macOS binary (missing x86_64): ${ARCHS}" >&2; exit 1 ;;
+          esac
+          hdiutil create -volname wnacg -srcfolder build/macos/Build/Products/Release/wnacg.app -ov -format UDZO build/build.dmg
+
+      - name: Build (linux)
+        if: matrix.config.target == 'linux'
+        run: |
+          set -euo pipefail
+          flutter config --enable-linux-desktop
+          flutter build linux --release
+          tar -czf build/build-linux-x86_64.tar.gz -C build/linux/x64/release/bundle .
+
+      - name: Append application-identifier (ios)
+        if: matrix.config.target == 'ios'
+        run: |
+          /usr/libexec/PlistBuddy -c 'Set :application-identifier opensource.wnacg' ios/Runner/Info.plist 2>/dev/null || /usr/libexec/PlistBuddy -c 'Add :application-identifier string opensource.wnacg' ios/Runner/Info.plist
+
+      - name: Build (ios)
+        if: matrix.config.target == 'ios'
+        run: |
+          flutter build ios --release --no-codesign
+          rm -rf build/Payload build/nosign.ipa
+          mkdir -p build/Payload
+          cp -R build/ios/iphoneos/Runner.app build/Payload/
+          cd build
+          zip -9 -r nosign.ipa Payload
+
+      - name: Build (android)
+        if: matrix.config.target == 'android'
+        run: |
+          flutter build apk --release --target-platform android-arm,android-arm64,android-x64
+
+      - name: Test Android unit tests
+        if: matrix.config.target == 'android'
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          (cd android && ./gradlew testDebugUnitTest)
+
+      - if: matrix.config.target == 'ios'
+        name: 'Upload Artifact (iOS)'
+        uses: actions/upload-artifact@v4
+        with:
+          name: 'nosign-${{ env.flutter_version }}.ipa'
+          path: 'build/nosign.ipa'
+          retention-days: 3
+          overwrite: true
+      - if: matrix.config.target == 'windows'
+        name: 'Upload Artifact (Windows)'
+        uses: actions/upload-artifact@v4
+        with:
+          name: 'build-${{ env.flutter_version }}-${{ matrix.config.target }}.zip'
+          path: 'build/build.zip'
+          retention-days: 3
+          overwrite: true
+      - if: matrix.config.target == 'android'
+        name: 'Upload Artifact (Android)'
+        uses: actions/upload-artifact@v4
+        with:
+          name: 'app-debugsigned-${{ env.flutter_version }}-android.apk'
+          path: 'build/app/outputs/flutter-apk/app-release.apk'
+          retention-days: 3
+          overwrite: true
+      - if: matrix.config.target == 'linux'
+        name: 'Upload Artifact (Linux)'
+        uses: actions/upload-artifact@v4
+        with:
+          name: 'build-${{ env.flutter_version }}-linux-x86_64.tar.gz'
+          path: 'build/build-linux-x86_64.tar.gz'
+          retention-days: 3
+          overwrite: true
+      - if: matrix.config.target == 'macos'
+        name: 'Upload Artifact (MacOS)'
+        uses: actions/upload-artifact@v4
+        with:
+          name: 'build-${{ env.flutter_version }}-macos-universal.dmg'
+          path: 'build/build.dmg'
+          retention-days: 3
+          overwrite: true

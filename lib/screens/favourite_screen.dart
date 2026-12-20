@@ -1,0 +1,2165 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:wnacg/backend/account.dart' as account;
+import 'package:wnacg/backend/favorite_membership.dart' as fm;
+import 'package:wnacg/basic/commons.dart';
+import 'package:wnacg/configs/content_convert.dart';
+import 'package:wnacg/configs/host.dart';
+import 'package:wnacg/configs/login_state.dart';
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/lab/share/reading_list_codec.dart';
+import 'package:wnacg/lab/share/reading_lists_screen.dart' show copyReadingList;
+import 'package:wnacg/lab/share/shelf_lists.dart';
+import 'package:wnacg/screens/comic_histories_screen.dart';
+import 'package:wnacg/screens/downloads_screen.dart';
+import 'components/comic_list.dart';
+import 'components/comic_pager.dart';
+import 'components/feed_prefetch_controller.dart' show FeedVisibilityScope;
+import 'components/main_tab_header.dart';
+
+const Key favouriteGuestLoginPromptKey = Key('FAVOURITE_GUEST_LOGIN_PROMPT');
+const Key favouriteLoginButtonKey = Key('FAVOURITE_LOGIN_BUTTON');
+// Kept for test symbol compatibility; no standalone widget is mounted.
+const Key favouriteLaterEntryKey = Key('FAVOURITE_LATER_ENTRY');
+// Kept for test symbol compatibility; no standalone widget is mounted.
+const Key favouriteLocalShelfEntryKey = Key('FAVOURITE_LOCAL_SHELF_ENTRY');
+const Key favouriteLocalReadingListsEntryKey = Key(
+  'FAVOURITE_LOCAL_READING_LISTS_ENTRY',
+);
+const Key favouriteHistoryEntryKey = Key('FAVOURITE_HISTORY_ENTRY');
+const Key favouriteDownloadsEntryKey = Key('FAVOURITE_DOWNLOADS_ENTRY');
+const Key favouritePartitionSelectorKey = Key('FAVOURITE_PARTITION_SELECTOR');
+const Key favouriteShareMenuButtonKey = Key('FAVOURITE_SHARE_MENU_BUTTON');
+const Key favouriteCopyShareMenuKey = Key('FAVOURITE_COPY_SHARE_MENU');
+// Kept for test symbol compatibility; import entry moved to 我的清单.
+const Key favouriteReadingListsMenuKey = Key('FAVOURITE_READING_LISTS_MENU');
+// Kept for test symbol compatibility; unified into favouritePartitionSelectorKey.
+const Key favouritePartitionManageButtonKey = Key(
+  'FAVOURITE_PARTITION_MANAGE_BUTTON',
+);
+// Kept for test symbol compatibility; unified into favouriteManageRetryButtonKey.
+const Key favouritePartitionRetryButtonKey = Key(
+  'FAVOURITE_PARTITION_RETRY_BUTTON',
+);
+const Key favouriteManageRetryButtonKey = Key('FAVOURITE_MANAGE_RETRY_BUTTON');
+const Key favouriteManageWriteProgressKey = Key(
+  'FAVOURITE_MANAGE_WRITE_PROGRESS',
+);
+
+enum _FavouriteShareAction { copyLoaded }
+
+class _PagerLists {
+  final List<ComicSimple> data;
+  final List<ComicSimple>? selected;
+
+  const _PagerLists(this.data, this.selected);
+}
+
+class _FavouriteShareCapture {
+  final List<SharedWork> works;
+  final bool selecting;
+  final List<ComicSimple> data;
+  final List<ComicSimple>? selected;
+  final String originHost;
+  final int sessionVersion;
+  final account.AccountSessionToken? sessionToken;
+  final int partitionScope;
+  final int partitionId;
+  final int pagerGeneration;
+
+  const _FavouriteShareCapture({
+    required this.works,
+    required this.selecting,
+    required this.data,
+    required this.selected,
+    required this.originHost,
+    required this.sessionVersion,
+    required this.sessionToken,
+    required this.partitionScope,
+    required this.partitionId,
+    required this.pagerGeneration,
+  });
+}
+
+class _FavouriteSessionSnapshot {
+  final int scope;
+  final int pagerGeneration;
+  final String originHost;
+  final int sessionVersion;
+  final account.AccountSessionToken? sessionToken;
+  final int partitionId;
+
+  const _FavouriteSessionSnapshot({
+    required this.scope,
+    required this.pagerGeneration,
+    required this.originHost,
+    required this.sessionVersion,
+    required this.sessionToken,
+    required this.partitionId,
+  });
+}
+
+bool _isSessionTokenCurrent(account.AccountSessionToken? token) {
+  return token != null && account.isCurrentSession(token);
+}
+
+String _partitionLoadErrorText(Object? error) {
+  if (error is account.AccountException) {
+    if (error is account.AccountStorageException) {
+      return error.message;
+    }
+    if (error.kind == account.AccountErrorKind.noLogin) {
+      return '登录态已失效，请重新登录';
+    }
+    if (error.stage == account.AccountFailureStage.challengeOrBlocked) {
+      return '站点返回验证拦截，请稍后重试';
+    }
+    if (error.kind == account.AccountErrorKind.crossOriginBlocked) {
+      return '检测到跨站跳转并已拦截，请检查分流后重试';
+    }
+  }
+  return '加载收藏夹失败，可稍后重试';
+}
+
+String _partitionMutationErrorText(String action, Object error) {
+  if (error is account.AccountException) {
+    if (error is account.AccountStorageException) {
+      return error.message;
+    }
+    if (error.kind == account.AccountErrorKind.noLogin) {
+      return '登录态已失效，请重新登录';
+    }
+    if (error.stage == account.AccountFailureStage.challengeOrBlocked) {
+      return '站点返回验证拦截，请稍后重试';
+    }
+    if (error.kind == account.AccountErrorKind.crossOriginBlocked) {
+      return '检测到跨站跳转并已拦截，请检查分流后重试';
+    }
+  }
+  return '$action失败，请稍后重试';
+}
+
+class FavouriteScreen extends StatefulWidget {
+  final bool inMainTab;
+
+  const FavouriteScreen({this.inMainTab = false, super.key});
+
+  @override
+  State<StatefulWidget> createState() => _FavouriteScreenState();
+}
+
+class _FavouriteScreenState extends State<FavouriteScreen>
+    with AutomaticKeepAliveClientMixin, RouteAware {
+  @override
+  bool get wantKeepAlive => true;
+
+  final List<FavoritesPartitionDto> _partitions = [];
+  final ComicPagerController _pagerController = ComicPagerController();
+  int _partitionId = 0;
+  int _pagerGeneration = 0;
+  Key _pagerKey = UniqueKey();
+  late _FavouriteSessionSnapshot _pagerSession;
+  late LoginState _observedLoginState;
+  late String _observedHost;
+  late int _observedSessionVersion;
+  account.AccountSessionToken? _observedSessionToken;
+  int? _sessionSyncRequestedVersion;
+  account.AccountSessionToken? _sessionSyncRequestedToken;
+  int _partitionLoadSeq = 0;
+  int _partitionScope = 0;
+  Future<void>? _partitionRefresh;
+  bool _partitionsLoaded = false;
+  bool _partitionsLoadFailed = false;
+  Object? _partitionsLoadError;
+  ModalRoute<void>? _subscribedRoute;
+  bool _tabActive = true;
+  bool _routeCovered = false;
+  int _observedFavoritesRevision = 0;
+  bool _suppressOwnMembershipNotification = false;
+  bool _pendingMembershipRefresh = false;
+  bool _membershipRefreshScheduled = false;
+  int _activeDeleteCount = 0;
+  _FavouriteShareCapture? _shareCapture;
+
+  bool get _isShelfVisible => _tabActive && !_routeCovered;
+
+  _FavouriteSessionSnapshot _capturePagerSession() {
+    return _FavouriteSessionSnapshot(
+      scope: _partitionScope,
+      pagerGeneration: _pagerGeneration,
+      originHost: _observedHost,
+      sessionVersion: _observedSessionVersion,
+      sessionToken: _observedSessionToken,
+      partitionId: _partitionId,
+    );
+  }
+
+  void _resetPager() {
+    _shareCapture = null;
+    _pagerGeneration++;
+    _pagerKey = UniqueKey();
+    _pagerSession = _capturePagerSession();
+    _pendingMembershipRefresh = false;
+    _observedFavoritesRevision = fm.favorites.revision;
+  }
+
+  bool _isSessionSnapshotCurrent(_FavouriteSessionSnapshot snapshot) {
+    return mounted &&
+        snapshot.scope == _partitionScope &&
+        snapshot.pagerGeneration == _pagerGeneration &&
+        host == snapshot.originHost &&
+        loginState == LoginState.success &&
+        loginSessionVersion == snapshot.sessionVersion &&
+        loginSessionToken == snapshot.sessionToken &&
+        _isSessionTokenCurrent(snapshot.sessionToken);
+  }
+
+  void _triggerSessionRefreshOnce({
+    required String expectedHost,
+    required int expectedVersion,
+    required account.AccountSessionToken? expectedToken,
+  }) {
+    if (!mounted ||
+        expectedToken == null ||
+        host != expectedHost ||
+        loginState != LoginState.success ||
+        loginSessionVersion != expectedVersion ||
+        loginSessionToken != expectedToken ||
+        account.isCurrentSession(expectedToken)) {
+      return;
+    }
+    if (_sessionSyncRequestedVersion == expectedVersion &&
+        _sessionSyncRequestedToken == expectedToken) {
+      return;
+    }
+    _sessionSyncRequestedVersion = expectedVersion;
+    _sessionSyncRequestedToken = expectedToken;
+    unawaited(reloadLogin());
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _observedLoginState = loginState;
+    _observedHost = host;
+    _observedSessionVersion = loginSessionVersion;
+    _observedSessionToken = loginSessionToken;
+    _observedFavoritesRevision = fm.favorites.revision;
+    _pagerSession = _capturePagerSession();
+    loginEvent.subscribe(_onAuthOrHostChanged);
+    hostEvent.subscribe(_onAuthOrHostChanged);
+    fm.favorites.addListener(_onFavoritesMembershipChanged);
+    if (_observedLoginState == LoginState.success) {
+      unawaited(_refreshPartitions());
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route != null && !identical(route, _subscribedRoute)) {
+      if (_subscribedRoute != null) {
+        routeObserver.unsubscribe(this);
+      }
+      routeObserver.subscribe(this, route);
+      _subscribedRoute = route;
+    }
+    final nextTabActive = FeedVisibilityScope.isActiveOf(context);
+    if (_tabActive != nextTabActive) {
+      _tabActive = nextTabActive;
+      if (_isShelfVisible && _pendingMembershipRefresh) {
+        _scheduleMembershipRefreshIfReady();
+      }
+    }
+  }
+
+  @override
+  void didPushNext() {
+    _routeCovered = true;
+  }
+
+  @override
+  void didPopNext() {
+    if (!_routeCovered) {
+      return;
+    }
+    _routeCovered = false;
+    if (_isShelfVisible && _pendingMembershipRefresh) {
+      _scheduleMembershipRefreshIfReady();
+    }
+  }
+
+  @override
+  void dispose() {
+    _partitionLoadSeq++;
+    fm.favorites.removeListener(_onFavoritesMembershipChanged);
+    loginEvent.unsubscribe(_onAuthOrHostChanged);
+    hostEvent.unsubscribe(_onAuthOrHostChanged);
+    if (_subscribedRoute != null) {
+      routeObserver.unsubscribe(this);
+      _subscribedRoute = null;
+    }
+    _pagerController.dispose();
+    super.dispose();
+  }
+
+  void _onFavoritesMembershipChanged() {
+    final nextRevision = fm.favorites.revision;
+    if (_suppressOwnMembershipNotification) {
+      _observedFavoritesRevision = nextRevision;
+      return;
+    }
+    if (nextRevision == _observedFavoritesRevision) {
+      return;
+    }
+    _observedFavoritesRevision = nextRevision;
+    if (!mounted ||
+        loginState != LoginState.success ||
+        !_isSessionTokenCurrent(_observedSessionToken)) {
+      return;
+    }
+    _pendingMembershipRefresh = true;
+    _scheduleMembershipRefreshIfReady();
+  }
+
+  void _scheduleMembershipRefreshIfReady() {
+    if (!mounted ||
+        !_pendingMembershipRefresh ||
+        _membershipRefreshScheduled ||
+        !_isShelfVisible ||
+        _activeDeleteCount > 0 ||
+        loginState != LoginState.success ||
+        !_isSessionTokenCurrent(_observedSessionToken)) {
+      return;
+    }
+    _membershipRefreshScheduled = true;
+    scheduleMicrotask(() {
+      _membershipRefreshScheduled = false;
+      if (!mounted ||
+          !_pendingMembershipRefresh ||
+          !_isShelfVisible ||
+          _activeDeleteCount > 0 ||
+          loginState != LoginState.success ||
+          !_isSessionTokenCurrent(_observedSessionToken)) {
+        return;
+      }
+      _pendingMembershipRefresh = false;
+      unawaited(_pagerController.refreshFirstPage(silent: true));
+    });
+  }
+
+  void _recordOwnFavoriteRemoval(
+    account.AccountSessionToken token,
+    int comicId,
+  ) {
+    _suppressOwnMembershipNotification = true;
+    try {
+      fm.favorites.removed(token, comicId);
+      _observedFavoritesRevision = fm.favorites.revision;
+    } finally {
+      _suppressOwnMembershipNotification = false;
+    }
+  }
+
+  void _onAuthOrHostChanged(_) {
+    if (!mounted) {
+      return;
+    }
+    final nextState = loginState;
+    final nextHost = host;
+    final nextVersion = loginSessionVersion;
+    final nextToken = loginSessionToken;
+    final hostChanged = nextHost != _observedHost;
+    final stateChanged = nextState != _observedLoginState;
+    final sessionChanged =
+        nextVersion != _observedSessionVersion ||
+        nextToken != _observedSessionToken ||
+        (_observedSessionToken != null &&
+            !account.isCurrentSession(_observedSessionToken!));
+    if (!hostChanged && !stateChanged && !sessionChanged) {
+      return;
+    }
+    _observedHost = nextHost;
+    _observedLoginState = nextState;
+    _shareCapture = null;
+    _observedSessionVersion = nextVersion;
+    _observedSessionToken = nextToken;
+    _sessionSyncRequestedVersion = null;
+    _sessionSyncRequestedToken = null;
+    _partitionScope++;
+    _partitionLoadSeq++;
+    _partitionRefresh = null;
+    _partitionsLoaded = false;
+    _partitionsLoadFailed = false;
+    _partitionsLoadError = null;
+    _pendingMembershipRefresh = false;
+    _observedFavoritesRevision = fm.favorites.revision;
+
+    if (nextState == LoginState.success) {
+      if (hostChanged || sessionChanged) {
+        _partitions.clear();
+        _partitionId = 0;
+      }
+      _resetPager();
+      setState(() {});
+      unawaited(_refreshPartitions());
+      return;
+    }
+
+    _partitions.clear();
+    _partitionId = 0;
+    _resetPager();
+    setState(() {});
+  }
+
+  String get _screenLabel => widget.inMainTab ? "我的书架" : "收藏";
+
+  String get _currentPartitionName {
+    if (_partitionId == 0) {
+      return "全部";
+    }
+    for (final p in _partitions) {
+      if (p.id == _partitionId) {
+        return p.name;
+      }
+    }
+    return "全部";
+  }
+
+  Future<void> _refreshPartitions({bool force = false}) {
+    if (loginState != LoginState.success) return Future<void>.value();
+    final current = _partitionRefresh;
+    if (!force && current != null) return current;
+    final request = _loadPartitions(++_partitionLoadSeq);
+    _partitionRefresh = request;
+    return request.whenComplete(() {
+      if (identical(_partitionRefresh, request)) _partitionRefresh = null;
+    });
+  }
+
+  void _applyLoadedPartitions(List<FavoritesPartitionDto> loaded) {
+    _partitions
+      ..clear()
+      ..addAll(loaded);
+    _partitionsLoaded = true;
+    _partitionsLoadFailed = false;
+    _partitionsLoadError = null;
+    if (_partitionId != 0 && !_partitions.any((e) => e.id == _partitionId)) {
+      _partitionId = 0;
+      _resetPager();
+    }
+    setState(() {});
+  }
+
+  Future<void> _loadPartitions(int seq) async {
+    final requestHost = host;
+    final requestVersion = loginSessionVersion;
+    final requestToken = loginSessionToken;
+    if (loginState != LoginState.success ||
+        !_isSessionTokenCurrent(requestToken)) {
+      _triggerSessionRefreshOnce(
+        expectedHost: requestHost,
+        expectedVersion: requestVersion,
+        expectedToken: requestToken,
+      );
+      return;
+    }
+    try {
+      final res = await account.favoriteFoldersForSelection(
+        host: requestHost,
+        expectedSession: requestToken,
+      );
+      if (!mounted ||
+          seq != _partitionLoadSeq ||
+          host != requestHost ||
+          loginState != LoginState.success ||
+          loginSessionVersion != requestVersion ||
+          loginSessionToken != requestToken ||
+          !_isSessionTokenCurrent(requestToken)) {
+        _triggerSessionRefreshOnce(
+          expectedHost: requestHost,
+          expectedVersion: requestVersion,
+          expectedToken: requestToken,
+        );
+        return;
+      }
+      _applyLoadedPartitions(res.partitionList);
+    } on account.AccountSessionChangedException {
+      _triggerSessionRefreshOnce(
+        expectedHost: requestHost,
+        expectedVersion: requestVersion,
+        expectedToken: requestToken,
+      );
+      return;
+    } catch (e) {
+      if (!mounted ||
+          seq != _partitionLoadSeq ||
+          host != requestHost ||
+          loginState != LoginState.success ||
+          loginSessionVersion != requestVersion ||
+          loginSessionToken != requestToken ||
+          !_isSessionTokenCurrent(requestToken)) {
+        _triggerSessionRefreshOnce(
+          expectedHost: requestHost,
+          expectedVersion: requestVersion,
+          expectedToken: requestToken,
+        );
+        return;
+      }
+      _partitionsLoadFailed = true;
+      _partitionsLoadError = e;
+      // 不打断收藏列表展示（仍可用“全部”）
+      debugPrint("Failed to load favorites partitions: ${e.runtimeType}");
+      setState(() {});
+    }
+  }
+
+  Future<void> _openPartitionPanel() async {
+    if (loginState != LoginState.success) {
+      await loginDialog(context);
+      return;
+    }
+    final scope = _partitionScope;
+    final expectedHost = host;
+    final expectedVersion = loginSessionVersion;
+    final expectedToken = loginSessionToken;
+    if (!_isSessionTokenCurrent(expectedToken)) {
+      _triggerSessionRefreshOnce(
+        expectedHost: expectedHost,
+        expectedVersion: expectedVersion,
+        expectedToken: expectedToken,
+      );
+      return;
+    }
+    bool isManageScopeCurrent() =>
+        mounted &&
+        scope == _partitionScope &&
+        host == expectedHost &&
+        loginState == LoginState.success &&
+        loginSessionVersion == expectedVersion &&
+        loginSessionToken == expectedToken &&
+        _isSessionTokenCurrent(expectedToken);
+    final reduceMotion =
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context);
+    var sheetClosed = false;
+    var needsRefresh = false;
+    final selectedId = await showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      sheetAnimationStyle: reduceMotion ? AnimationStyle.noAnimation : null,
+      builder: (context) => _FavoritesPartitionManageSheet(
+        currentPartitionId: _partitionId,
+        originHost: expectedHost,
+        sessionVersion: expectedVersion,
+        sessionToken: expectedToken!,
+        initialPartitions: List<FavoritesPartitionDto>.unmodifiable(
+          _partitions,
+        ),
+        initialLoaded: _partitionsLoaded,
+        initialLoadFailed: _partitionsLoadFailed,
+        initialLoadError: _partitionsLoadError,
+        inFlightRefresh: _partitionRefresh,
+        readParentPartitions: () =>
+            List<FavoritesPartitionDto>.unmodifiable(_partitions),
+        readParentLoaded: () => _partitionsLoaded,
+        readParentLoadFailed: () => _partitionsLoadFailed,
+        readParentLoadError: () => _partitionsLoadError,
+        onSessionChanged: () => _triggerSessionRefreshOnce(
+          expectedHost: expectedHost,
+          expectedVersion: expectedVersion,
+          expectedToken: expectedToken,
+        ),
+        onPartitionsSynced: (loaded) {
+          if (!isManageScopeCurrent()) {
+            return;
+          }
+          needsRefresh = false;
+          _applyLoadedPartitions(loaded);
+        },
+        onMutationSucceeded: () {
+          if (!isManageScopeCurrent()) {
+            return;
+          }
+          if (sheetClosed) {
+            unawaited(_refreshPartitions(force: true));
+          } else {
+            needsRefresh = true;
+          }
+        },
+      ),
+    );
+    sheetClosed = true;
+    if (!isManageScopeCurrent()) {
+      _triggerSessionRefreshOnce(
+        expectedHost: expectedHost,
+        expectedVersion: expectedVersion,
+        expectedToken: expectedToken,
+      );
+      return;
+    }
+    if (needsRefresh) {
+      await _refreshPartitions(force: true);
+      if (!isManageScopeCurrent()) {
+        _triggerSessionRefreshOnce(
+          expectedHost: expectedHost,
+          expectedVersion: expectedVersion,
+          expectedToken: expectedToken,
+        );
+        return;
+      }
+    }
+    if (selectedId != null &&
+        (selectedId == 0 || _partitions.any((item) => item.id == selectedId)) &&
+        selectedId != _partitionId) {
+      setState(() {
+        _partitionId = selectedId;
+        _resetPager();
+      });
+    }
+  }
+
+  _PagerLists? _readPagerLists() {
+    ComicList? found;
+    void visit(Element element) {
+      if (found != null) return;
+      final widget = element.widget;
+      if (widget is ComicList) {
+        found = widget;
+        return;
+      }
+      element.visitChildren(visit);
+    }
+
+    final root = context;
+    if (root is Element) {
+      root.visitChildren(visit);
+    }
+    final list = found;
+    if (list == null) {
+      return null;
+    }
+    return _PagerLists(list.data, list.selected);
+  }
+
+  List<SharedWork> _shareWorksFromPager(_PagerLists pager) {
+    final selected = pager.selected;
+    final works = <SharedWork>[];
+    for (final item in pager.data) {
+      if (selected != null && !selected.contains(item)) {
+        continue;
+      }
+      if (item.id <= 0 || item.title.trim().isEmpty) {
+        continue;
+      }
+      works.add(SharedWork(id: item.id, title: item.title));
+    }
+    return List<SharedWork>.unmodifiable(works);
+  }
+
+  void _captureShareSnapshot() {
+    if (!mounted ||
+        loginState != LoginState.success ||
+        !_isSessionTokenCurrent(loginSessionToken)) {
+      _shareCapture = null;
+      return;
+    }
+    final pager = _readPagerLists();
+    if (pager == null) {
+      _shareCapture = null;
+      return;
+    }
+    _shareCapture = _FavouriteShareCapture(
+      works: _shareWorksFromPager(pager),
+      selecting: pager.selected != null,
+      data: pager.data,
+      selected: pager.selected,
+      originHost: host,
+      sessionVersion: loginSessionVersion,
+      sessionToken: loginSessionToken,
+      partitionScope: _partitionScope,
+      partitionId: _partitionId,
+      pagerGeneration: _pagerGeneration,
+    );
+  }
+
+  bool _isShareCaptureCurrent(_FavouriteShareCapture capture) {
+    if (!mounted ||
+        loginState != LoginState.success ||
+        host != capture.originHost ||
+        loginSessionVersion != capture.sessionVersion ||
+        loginSessionToken != capture.sessionToken ||
+        !_isSessionTokenCurrent(capture.sessionToken) ||
+        _partitionScope != capture.partitionScope ||
+        _partitionId != capture.partitionId ||
+        _pagerGeneration != capture.pagerGeneration) {
+      return false;
+    }
+    final pager = _readPagerLists();
+    if (pager == null ||
+        !identical(pager.data, capture.data) ||
+        !identical(pager.selected, capture.selected)) {
+      return false;
+    }
+    final current = _shareWorksFromPager(pager);
+    if (current.length != capture.works.length) {
+      return false;
+    }
+    for (var i = 0; i < current.length; i++) {
+      if (current[i].id != capture.works[i].id ||
+          current[i].title != capture.works[i].title) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Future<void> _copyShareCapture(_FavouriteShareCapture? capture) async {
+    if (capture == null || capture.works.isEmpty) {
+      return;
+    }
+    if (!_isShareCaptureCurrent(capture)) {
+      _showCopyStaleFeedback();
+      return;
+    }
+    await copyReadingList(context, capture.works);
+  }
+
+  void _showCopyStaleFeedback() {
+    if (!mounted) {
+      return;
+    }
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null || !messenger.mounted) {
+      return;
+    }
+    messenger
+      ..clearSnackBars()
+      ..removeCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('列表或登录状态已变化，请重新打开菜单重试'),
+          duration: Duration(seconds: 2),
+          persist: false,
+        ),
+      );
+  }
+
+  bool _stackAppBarTitle(BuildContext context) =>
+      MediaQuery.sizeOf(context).width < 360 ||
+      MediaQuery.textScalerOf(context).scale(18) > 18 * 1.3;
+
+  Widget _buildAppBarTitle(BuildContext context, bool isLoggedIn) {
+    final title = Text(_screenLabel, maxLines: 1, softWrap: false);
+    if (!isLoggedIn) return title;
+    // Keep the full screen title and the only folder trigger in the top bar.
+    // A taller, stacked toolbar leaves room for large text on narrow screens.
+    if (_stackAppBarTitle(context)) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          title,
+          const SizedBox(height: 4),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: _buildPartitionDropdown(context),
+          ),
+        ],
+      );
+    }
+    return Row(
+      children: [
+        title,
+        const SizedBox(width: 8),
+        Flexible(child: _buildPartitionDropdown(context)),
+      ],
+    );
+  }
+
+  Widget _buildPartitionDropdown(BuildContext context) {
+    final theme = Theme.of(context);
+    final folderLabel = ccConvert(_currentPartitionName);
+    final semanticsLabel = '切换或管理收藏夹：$folderLabel';
+    return Semantics(
+      container: true,
+      button: true,
+      label: semanticsLabel,
+      onTap: _openPartitionPanel,
+      child: Tooltip(
+        message: semanticsLabel,
+        excludeFromSemantics: true,
+        child: Material(
+          color: theme.colorScheme.surfaceContainerHighest.withValues(
+            alpha: 0.65,
+          ),
+          shape: StadiumBorder(
+            side: BorderSide(
+              color: theme.colorScheme.outlineVariant.withValues(alpha: 0.7),
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: favouritePartitionSelectorKey,
+            onTap: _openPartitionPanel,
+            excludeFromSemantics: true,
+            child: ExcludeSemantics(
+              child: Container(
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: CcText(
+                        _currentPartitionName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    const Icon(Icons.arrow_drop_down, size: 18),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final isLoggedIn = loginState == LoginState.success;
+    final theme = Theme.of(context);
+    final titleStyle = mainTabTitleTextStyle(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    final titleHeight = scaler.scale(titleStyle.fontSize!) * 1.2;
+    final folderHeight = scaler.scale(
+      theme.textTheme.labelLarge?.fontSize ?? 14,
+    ) * 1.5 + 8;
+    final dropdownHeight = folderHeight < 48 ? 48.0 : folderHeight;
+    final stacked = isLoggedIn && _stackAppBarTitle(context);
+    final toolbarHeight = stacked
+        ? titleHeight + 4 + dropdownHeight + 16
+        : (titleHeight + 16).clamp(kToolbarHeight, double.infinity).toDouble();
+    return Scaffold(
+      // The shared header caps its height at one line; this screen also needs
+      // room for its folder control without shrinking the user's text scale.
+      appBar: AppBar(
+        centerTitle: false,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        surfaceTintColor: Colors.transparent,
+        backgroundColor: theme.scaffoldBackgroundColor,
+        foregroundColor: theme.colorScheme.onSurface,
+        iconTheme: IconThemeData(color: theme.colorScheme.onSurface),
+        actionsIconTheme: IconThemeData(color: theme.colorScheme.onSurface),
+        systemOverlayStyle: theme.brightness == Brightness.dark
+            ? SystemUiOverlayStyle.light
+            : SystemUiOverlayStyle.dark,
+        shape: Border(bottom: BorderSide(color: theme.dividerColor)),
+        toolbarHeight: toolbarHeight,
+        titleSpacing: 16,
+        titleTextStyle: titleStyle,
+        title: _buildAppBarTitle(context, isLoggedIn),
+        automaticallyImplyLeading: !widget.inMainTab,
+        actions: [
+          if (isLoggedIn)
+            PopupMenuButton<_FavouriteShareAction>(
+              key: favouriteShareMenuButtonKey,
+              icon: const Icon(Icons.share_outlined),
+              tooltip: '复制分享',
+              onOpened: _captureShareSnapshot,
+              onCanceled: () {
+                _shareCapture = null;
+              },
+              onSelected: (_) {
+                final capture = _shareCapture;
+                _shareCapture = null;
+                unawaited(_copyShareCapture(capture));
+              },
+              itemBuilder: (menuContext) {
+                var capture = _shareCapture;
+                if (capture == null || !_isShareCaptureCurrent(capture)) {
+                  _captureShareSnapshot();
+                  capture = _shareCapture;
+                }
+                final loggedIn = loginState == LoginState.success;
+                final selecting = capture?.selecting ?? false;
+                final count = capture?.works.length ?? 0;
+                final canCopy = loggedIn && capture != null && count > 0;
+                final copyTitle = !loggedIn
+                    ? '复制分享（登录后可用）'
+                    : selecting
+                    ? (count > 0 ? '复制分享（已选 $count 项）' : '复制分享（请选择作品）')
+                    : (count > 0 ? '复制分享（已加载 $count 项）' : '复制分享（暂无已加载作品）');
+                return <PopupMenuEntry<_FavouriteShareAction>>[
+                  PopupMenuItem<_FavouriteShareAction>(
+                    key: favouriteCopyShareMenuKey,
+                    value: _FavouriteShareAction.copyLoaded,
+                    enabled: canCopy,
+                    height: 64,
+                    child: _FavouriteShareMenuLabel(
+                      title: copyTitle,
+                      subtitle: selecting
+                          ? '仅复制已选作品的编号和标题，不联网、不预取、不批量添加'
+                          : '仅复制当前收藏夹已加载的编号和标题，不联网、不预取、不批量添加',
+                    ),
+                  ),
+                ];
+              },
+            ),
+          IconButton(
+            key: mainTabSettingsActionKey,
+            tooltip: '设置',
+            onPressed: () => openSettingsScreen(context),
+            icon: const Icon(Icons.settings),
+          ),
+        ],
+      ),
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const _BookshelfLocalActions(),
+          const Divider(height: 1),
+          Expanded(child: _buildBody(context)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBody(BuildContext context) {
+    switch (loginState) {
+      case LoginState.success:
+        final session = _pagerSession;
+        return ComicPager(
+          key: _pagerKey,
+          controller: _pagerController,
+          onPage: (page) => _fetch(page, session),
+          emptyTitle: '暂无收藏',
+          onDeleteItems: (items) => _deleteFavourites(items, session),
+          longPressToSelect: true,
+          showShelfItemRemoveAction: true,
+          deleteActionLabel: '移除收藏',
+          deletingActionLabel: '移除中',
+        );
+      case LoginState.logging:
+        return const Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(height: 12),
+              Text('正在校验当前分流登录态...'),
+            ],
+          ),
+        );
+      case LoginState.noLogin:
+        return _buildLoginRequiredState(
+          context,
+          icon: Icons.bookmarks_outlined,
+          title: '登录后查看我的书架',
+          subtitle: '登录当前分流账号后可同步在线书架与收藏夹；访客仍可直接使用历史和下载。',
+          primaryLabel: '立即登录',
+          onPrimary: () => unawaited(loginDialog(context)),
+        );
+      case LoginState.fail:
+        return _buildLoginRequiredState(
+          context,
+          icon: Icons.cloud_off_rounded,
+          title: '登录态校验失败',
+          subtitle: _failureDescription(),
+          primaryLabel: '重新登录',
+          onPrimary: () => unawaited(loginDialog(context)),
+          secondaryLabel: '重试校验',
+          onSecondary: () => unawaited(reloadLogin()),
+        );
+    }
+  }
+
+  String _failureDescription() {
+    switch (lastLoginFailureStage) {
+      case account.AccountFailureStage.challengeOrBlocked:
+        return '站点返回风控校验拦截，可稍后重试或重新登录；本地历史和下载不受影响。';
+      case account.AccountFailureStage.siteSessionUnconfirmed:
+        return '站点未能确认当前登录态，请重试校验或重新登录；本地历史和下载不受影响。';
+      case account.AccountFailureStage.crossOriginBlocked:
+        return '校验过程中检测到跨站跳转并已拦截，请切换分流或重试。';
+      case account.AccountFailureStage.networkError:
+        return '当前网络或站点不可达，请检查网络后重试；本地历史和下载仍可直接使用。';
+      default:
+        return '本机会话存储读写失败或登录态校验异常（已有登录信息已保留），请重试校验；本地历史和下载仍可直接使用。';
+    }
+  }
+
+  Widget _buildLoginRequiredState(
+    BuildContext context, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required String primaryLabel,
+    required VoidCallback onPrimary,
+    String? secondaryLabel,
+    VoidCallback? onSecondary,
+  }) {
+    final theme = Theme.of(context);
+    final iconColor = theme.colorScheme.onSurface.withValues(alpha: 0.55);
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        return SingleChildScrollView(
+          key: favouriteGuestLoginPromptKey,
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight: (constraints.maxHeight - 48).clamp(
+                0.0,
+                double.infinity,
+              ),
+            ),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 360),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(icon, size: 52, color: iconColor),
+                    const SizedBox(height: 14),
+                    Text(
+                      title,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      subtitle,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 20),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        ElevatedButton.icon(
+                          key: favouriteLoginButtonKey,
+                          onPressed: onPrimary,
+                          icon: const Icon(Icons.login, size: 18),
+                          label: Text(primaryLabel),
+                        ),
+                        if (secondaryLabel != null && onSecondary != null)
+                          OutlinedButton.icon(
+                            onPressed: onSecondary,
+                            icon: const Icon(Icons.refresh, size: 18),
+                            label: Text(secondaryLabel),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<FetchComicResult> _fetch(
+    int page,
+    _FavouriteSessionSnapshot session,
+  ) async {
+    if (!_isSessionSnapshotCurrent(session)) {
+      _triggerSessionRefreshOnce(
+        expectedHost: session.originHost,
+        expectedVersion: session.sessionVersion,
+        expectedToken: session.sessionToken,
+      );
+      throw const account.AccountSessionChangedException();
+    }
+    try {
+      final result = await account.favoriteList(
+        host: session.originHost,
+        partitionId: session.partitionId,
+        page: page,
+        expectedSession: session.sessionToken,
+      );
+      if (!_isSessionSnapshotCurrent(session)) {
+        _triggerSessionRefreshOnce(
+          expectedHost: session.originHost,
+          expectedVersion: session.sessionVersion,
+          expectedToken: session.sessionToken,
+        );
+        throw const account.AccountSessionChangedException();
+      }
+      final token = session.sessionToken;
+      if (token != null && result.comics.isNotEmpty) {
+        fm.favorites.recordPage(token, result.comics.map((comic) => comic.id));
+      }
+      return result;
+    } on account.AccountSessionChangedException {
+      _triggerSessionRefreshOnce(
+        expectedHost: session.originHost,
+        expectedVersion: session.sessionVersion,
+        expectedToken: session.sessionToken,
+      );
+      rethrow;
+    }
+  }
+
+  Future<ComicDeleteResult> _deleteFavourites(
+    List<ComicSimple> items,
+    _FavouriteSessionSnapshot session,
+  ) async {
+    _activeDeleteCount++;
+    final removed = <ComicSimple>[];
+    final failed = <ComicSimple>[];
+    final notifiedComicIds = <int>{};
+    var missingTargetCount = 0;
+    Object? lastError;
+    var sessionChanged = false;
+    try {
+      for (var i = 0; i < items.length; i++) {
+        if (!_isSessionSnapshotCurrent(session)) {
+          _triggerSessionRefreshOnce(
+            expectedHost: session.originHost,
+            expectedVersion: session.sessionVersion,
+            expectedToken: session.sessionToken,
+          );
+          sessionChanged = true;
+          lastError = const account.AccountSessionChangedException();
+          break;
+        }
+        final item = items[i];
+        final useRecordId =
+            item.favouriteRecordId > 0 && item.favouriteId == 0;
+        final useLegacyFavouriteId =
+            item.favouriteId > 0 && item.favouriteRecordId == 0;
+        if (!useRecordId && !useLegacyFavouriteId) {
+          failed.add(item);
+          missingTargetCount++;
+          continue;
+        }
+        try {
+          if (useRecordId) {
+            await account.deleteFavouriteRecord(
+              host: session.originHost,
+              favouriteRecordId: item.favouriteRecordId,
+              expectedSession: session.sessionToken,
+            );
+          } else {
+            await account.deleteFavourite(
+              host: session.originHost,
+              favouriteId: item.favouriteId,
+              expectedSession: session.sessionToken,
+            );
+          }
+          if (!_isSessionSnapshotCurrent(session)) {
+            _triggerSessionRefreshOnce(
+              expectedHost: session.originHost,
+              expectedVersion: session.sessionVersion,
+              expectedToken: session.sessionToken,
+            );
+            sessionChanged = true;
+            lastError = const account.AccountSessionChangedException();
+            break;
+          }
+          removed.add(item);
+          final token = session.sessionToken;
+          if (token != null && item.id > 0 && notifiedComicIds.add(item.id)) {
+            _recordOwnFavoriteRemoval(token, item.id);
+          }
+        } on account.AccountSessionChangedException catch (e) {
+          _triggerSessionRefreshOnce(
+            expectedHost: session.originHost,
+            expectedVersion: session.sessionVersion,
+            expectedToken: session.sessionToken,
+          );
+          sessionChanged = true;
+          lastError = e;
+          break;
+        } catch (e) {
+          if (!_isSessionSnapshotCurrent(session)) {
+            _triggerSessionRefreshOnce(
+              expectedHost: session.originHost,
+              expectedVersion: session.sessionVersion,
+              expectedToken: session.sessionToken,
+            );
+            sessionChanged = true;
+            lastError = const account.AccountSessionChangedException();
+            break;
+          }
+          lastError = e;
+          failed.add(item);
+        }
+      }
+    } finally {
+      _activeDeleteCount--;
+      if (_activeDeleteCount == 0 && _pendingMembershipRefresh) {
+        _scheduleMembershipRefreshIfReady();
+      }
+    }
+    if (sessionChanged) {
+      return ComicDeleteResult(
+        removed: const <ComicSimple>[],
+        failed: const <ComicSimple>[],
+        lastError: lastError ?? const account.AccountSessionChangedException(),
+      );
+    }
+    String? failureMessage;
+    if (removed.isEmpty &&
+        failed.isNotEmpty &&
+        missingTargetCount == 0 &&
+        lastError is account.AccountException) {
+      final error = lastError;
+      if (error is account.AccountStorageException ||
+          error.kind == account.AccountErrorKind.noLogin ||
+          error.stage == account.AccountFailureStage.challengeOrBlocked ||
+          error.kind == account.AccountErrorKind.crossOriginBlocked) {
+        failureMessage = _partitionMutationErrorText('移除收藏', error);
+      }
+    }
+    return ComicDeleteResult(
+      removed: removed,
+      failed: failed,
+      lastError: lastError,
+      missingTargetCount: missingTargetCount,
+      failureMessage: failureMessage,
+    );
+  }
+}
+
+class _FavouriteShareMenuLabel extends StatelessWidget {
+  final String title;
+  final String subtitle;
+
+  const _FavouriteShareMenuLabel({
+    required this.title,
+    required this.subtitle,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurface.withValues(alpha: 0.72);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(title),
+        const SizedBox(height: 2),
+        Text(
+          subtitle,
+          style: theme.textTheme.bodySmall?.copyWith(color: muted),
+        ),
+      ],
+    );
+  }
+}
+
+/// Local library actions remain available regardless of the online login state.
+class _BookshelfLocalActions extends StatelessWidget {
+  const _BookshelfLocalActions();
+
+  @override
+  Widget build(BuildContext context) {
+    void open(Widget page) {
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+    }
+
+    Widget action(
+      Key key,
+      IconData icon,
+      String label,
+      VoidCallback onTap, {
+      required bool showIcon,
+      required int flex,
+    }) {
+      return Expanded(
+        flex: flex,
+        child: OutlinedButton(
+          key: key,
+          onPressed: onTap,
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size(48, 32),
+            tapTargetSize: MaterialTapTargetSize.padded,
+            visualDensity: VisualDensity.standard,
+            padding: EdgeInsets.all(showIcon ? 4 : 0),
+          ),
+          child: showIcon
+              ? Wrap(
+                  alignment: WrapAlignment.center,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 4,
+                  runSpacing: 2,
+                  children: [
+                    Icon(icon, size: 18),
+                    Text(label, textAlign: TextAlign.center),
+                  ],
+                )
+              : Text(label, textAlign: TextAlign.center),
+        ),
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const horizontalPadding = 12.0;
+        const actionGap = 4.0;
+        final textWidth = MediaQuery.textScalerOf(context).scale(14) * 4;
+        final iconRowWidth =
+            (constraints.maxWidth - horizontalPadding * 2 - actionGap * 2) / 3;
+        final showIcons = iconRowWidth >= textWidth + 30;
+        return Padding(
+          padding: EdgeInsets.fromLTRB(
+            showIcons ? horizontalPadding : 8,
+            2,
+            showIcons ? horizontalPadding : 8,
+            2,
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              action(
+                favouriteHistoryEntryKey,
+                Icons.history,
+                '阅读历史',
+                () => open(const ComicHistoriesScreen()),
+                showIcon: showIcons,
+                flex: showIcons ? 1 : 4,
+              ),
+              const SizedBox(width: 4),
+              action(
+                favouriteLocalReadingListsEntryKey,
+                Icons.playlist_add_check,
+                '我的清单',
+                () => openShelfLists(context),
+                showIcon: showIcons,
+                flex: showIcons ? 1 : 4,
+              ),
+              const SizedBox(width: 4),
+              action(
+                favouriteDownloadsEntryKey,
+                Icons.download_outlined,
+                '下载',
+                () => open(const DownloadsScreen()),
+                showIcon: showIcons,
+                flex: showIcons ? 1 : 2,
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _FavoritesPartitionManageSheet extends StatefulWidget {
+  final int currentPartitionId;
+  final String originHost;
+  final int sessionVersion;
+  final account.AccountSessionToken sessionToken;
+  final List<FavoritesPartitionDto> initialPartitions;
+  final bool initialLoaded;
+  final bool initialLoadFailed;
+  final Object? initialLoadError;
+  final Future<void>? inFlightRefresh;
+  final List<FavoritesPartitionDto> Function() readParentPartitions;
+  final bool Function() readParentLoaded;
+  final bool Function() readParentLoadFailed;
+  final Object? Function() readParentLoadError;
+  final VoidCallback? onSessionChanged;
+  final ValueChanged<List<FavoritesPartitionDto>>? onPartitionsSynced;
+  final VoidCallback? onMutationSucceeded;
+
+  const _FavoritesPartitionManageSheet({
+    required this.currentPartitionId,
+    required this.originHost,
+    required this.sessionVersion,
+    required this.sessionToken,
+    required this.initialPartitions,
+    required this.initialLoaded,
+    required this.initialLoadFailed,
+    required this.initialLoadError,
+    required this.inFlightRefresh,
+    required this.readParentPartitions,
+    required this.readParentLoaded,
+    required this.readParentLoadFailed,
+    required this.readParentLoadError,
+    this.onSessionChanged,
+    this.onPartitionsSynced,
+    this.onMutationSucceeded,
+  });
+
+  @override
+  State<_FavoritesPartitionManageSheet> createState() =>
+      _FavoritesPartitionManageSheetState();
+}
+
+class _FavoritesPartitionManageSheetState
+    extends State<_FavoritesPartitionManageSheet> {
+  bool _loading = false;
+  bool _hasLoaded = false;
+  bool _loadFailed = false;
+  Object? _loadError;
+  bool _mutating = false;
+  bool _sessionInvalidated = false;
+  int _loadSeq = 0;
+  List<FavoritesPartitionDto> _partitions = [];
+
+  bool get _isOriginalSessionActive =>
+      !_sessionInvalidated &&
+      host == widget.originHost &&
+      loginState == LoginState.success &&
+      loginSessionVersion == widget.sessionVersion &&
+      loginSessionToken == widget.sessionToken &&
+      account.isCurrentSession(widget.sessionToken);
+
+  bool get _isSessionCurrent => mounted && _isOriginalSessionActive;
+
+  void _setMutating(bool value) {
+    if (_mutating == value) {
+      return;
+    }
+    _mutating = value;
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _invalidateSession({bool notifyParent = false}) {
+    if (!_sessionInvalidated) {
+      _sessionInvalidated = true;
+      _loadSeq++;
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _loadFailed = false;
+          _loadError = null;
+          _partitions = const [];
+        });
+      }
+    }
+    if (notifyParent) {
+      widget.onSessionChanged?.call();
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _partitions = List<FavoritesPartitionDto>.of(widget.initialPartitions);
+    _hasLoaded = widget.initialLoaded;
+    _loadFailed = widget.initialLoadFailed;
+    _loadError = widget.initialLoadError;
+    loginEvent.subscribe(_onSessionChanged);
+    hostEvent.subscribe(_onSessionChanged);
+    if (!_hasLoaded && !_loadFailed) {
+      final inFlight = widget.inFlightRefresh;
+      if (inFlight != null) {
+        _loading = true;
+        final seq = ++_loadSeq;
+        unawaited(
+          inFlight.whenComplete(() {
+            if (!mounted || seq != _loadSeq) {
+              return;
+            }
+            if (!_isSessionCurrent) {
+              _invalidateSession(notifyParent: true);
+              return;
+            }
+            final loaded = widget.readParentLoaded();
+            final failed = widget.readParentLoadFailed();
+            setState(() {
+              _partitions = List<FavoritesPartitionDto>.of(
+                widget.readParentPartitions(),
+              );
+              _hasLoaded = loaded;
+              _loadFailed = failed;
+              _loadError = widget.readParentLoadError();
+              _loading = false;
+            });
+            if (!loaded && !failed) {
+              unawaited(_load());
+            }
+          }),
+        );
+      } else {
+        _loading = true;
+        unawaited(_load());
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _loadSeq++;
+    loginEvent.unsubscribe(_onSessionChanged);
+    hostEvent.unsubscribe(_onSessionChanged);
+    super.dispose();
+  }
+
+  void _onSessionChanged(_) {
+    if (!mounted || _sessionInvalidated) {
+      return;
+    }
+    if (_isOriginalSessionActive) {
+      return;
+    }
+    _invalidateSession();
+  }
+
+  Future<bool> _load() async {
+    if (!_isSessionCurrent) {
+      _invalidateSession(notifyParent: true);
+      return false;
+    }
+    final seq = ++_loadSeq;
+    final requestHost = widget.originHost;
+    final requestToken = widget.sessionToken;
+    try {
+      if (mounted && (!_loading || _loadFailed || _loadError != null)) {
+        setState(() {
+          _loading = true;
+          _loadFailed = false;
+          _loadError = null;
+        });
+      }
+      final res = await account.favoriteFoldersForSelection(
+        host: requestHost,
+        expectedSession: requestToken,
+      );
+      if (!_isSessionCurrent || seq != _loadSeq) {
+        if (!_isOriginalSessionActive) {
+          _invalidateSession(notifyParent: true);
+        }
+        return false;
+      }
+      setState(() {
+        _partitions = res.partitionList;
+        _loading = false;
+        _hasLoaded = true;
+        _loadFailed = false;
+        _loadError = null;
+      });
+      widget.onPartitionsSynced?.call(
+        List<FavoritesPartitionDto>.unmodifiable(res.partitionList),
+      );
+      return true;
+    } on account.AccountSessionChangedException {
+      _invalidateSession(notifyParent: true);
+      return false;
+    } catch (e) {
+      debugPrint(
+        "Failed to load manage favorites partitions: ${e.runtimeType}",
+      );
+      if (!_isSessionCurrent || seq != _loadSeq) {
+        if (!_isOriginalSessionActive) {
+          _invalidateSession(notifyParent: true);
+        }
+        return false;
+      }
+      setState(() {
+        _loading = false;
+        _loadFailed = true;
+        _loadError = e;
+      });
+      return false;
+    }
+  }
+
+  Future<void> _create() async {
+    if (_mutating || !_isSessionCurrent) {
+      if (!_isOriginalSessionActive) {
+        _invalidateSession(notifyParent: true);
+      }
+      return;
+    }
+    final requestHost = widget.originHost;
+    final requestToken = widget.sessionToken;
+    final name = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => _SessionGuardedTextInputDialog(
+        title: "新建收藏夹",
+        hint: "输入收藏夹名称",
+        isSessionCurrent: () => _isSessionCurrent,
+        onSessionInvalidated: () => _invalidateSession(notifyParent: true),
+      ),
+    );
+    if (!_isSessionCurrent) {
+      _invalidateSession(notifyParent: true);
+      return;
+    }
+    final trimmed = name?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      return;
+    }
+    _setMutating(true);
+    try {
+      await account.createFavoritesPartition(
+        host: requestHost,
+        name: trimmed,
+        expectedSession: requestToken,
+      );
+      if (_isOriginalSessionActive) {
+        widget.onMutationSucceeded?.call();
+      } else {
+        _invalidateSession(notifyParent: true);
+      }
+      if (!_isSessionCurrent) return;
+      final reloaded = await _load();
+      if (!mounted || !_isSessionCurrent) return;
+      defaultToast(context, reloaded ? "创建成功" : "创建成功，但刷新收藏夹失败，请重试");
+    } on account.AccountSessionChangedException {
+      _invalidateSession(notifyParent: true);
+    } catch (e) {
+      debugPrint("Failed to create favorites partition: ${e.runtimeType}");
+      if (!mounted || !_isSessionCurrent) {
+        _invalidateSession(notifyParent: true);
+        return;
+      }
+      defaultToast(context, _partitionMutationErrorText("创建", e));
+    } finally {
+      _setMutating(false);
+    }
+  }
+
+  Future<void> _rename(FavoritesPartitionDto dto) async {
+    if (_mutating || !_isSessionCurrent) {
+      if (!_isOriginalSessionActive) {
+        _invalidateSession(notifyParent: true);
+      }
+      return;
+    }
+    final requestHost = widget.originHost;
+    final requestToken = widget.sessionToken;
+    final name = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => _SessionGuardedTextInputDialog(
+        title: "重命名收藏夹",
+        initialValue: dto.name,
+        hint: "输入新名称",
+        isSessionCurrent: () => _isSessionCurrent,
+        onSessionInvalidated: () => _invalidateSession(notifyParent: true),
+      ),
+    );
+    if (!_isSessionCurrent) {
+      _invalidateSession(notifyParent: true);
+      return;
+    }
+    final trimmed = name?.trim() ?? '';
+    if (trimmed.isEmpty || trimmed == dto.name) {
+      return;
+    }
+    _setMutating(true);
+    try {
+      await account.renameFavoritesPartition(
+        host: requestHost,
+        id: dto.id,
+        name: trimmed,
+        expectedSession: requestToken,
+      );
+      if (_isOriginalSessionActive) {
+        widget.onMutationSucceeded?.call();
+      } else {
+        _invalidateSession(notifyParent: true);
+      }
+      if (!_isSessionCurrent) return;
+      final reloaded = await _load();
+      if (!mounted || !_isSessionCurrent) return;
+      defaultToast(context, reloaded ? "修改成功" : "修改成功，但刷新收藏夹失败，请重试");
+    } on account.AccountSessionChangedException {
+      _invalidateSession(notifyParent: true);
+    } catch (e) {
+      debugPrint("Failed to rename favorites partition: ${e.runtimeType}");
+      if (!mounted || !_isSessionCurrent) {
+        _invalidateSession(notifyParent: true);
+        return;
+      }
+      defaultToast(context, _partitionMutationErrorText("修改", e));
+    } finally {
+      _setMutating(false);
+    }
+  }
+
+  Future<void> _delete(FavoritesPartitionDto dto) async {
+    if (_mutating || !_isSessionCurrent) {
+      if (!_isOriginalSessionActive) {
+        _invalidateSession(notifyParent: true);
+      }
+      return;
+    }
+    final requestHost = widget.originHost;
+    final requestToken = widget.sessionToken;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => _SessionGuardedConfirmDialog(
+        title: "删除收藏夹 ${ccConvert(dto.name)} ?",
+        confirmLabel: "删除",
+        isSessionCurrent: () => _isSessionCurrent,
+        onSessionInvalidated: () => _invalidateSession(notifyParent: true),
+      ),
+    );
+    if (!_isSessionCurrent) {
+      _invalidateSession(notifyParent: true);
+      return;
+    }
+    if (confirmed != true) {
+      return;
+    }
+    _setMutating(true);
+    try {
+      await account.deleteFavoritesPartition(
+        host: requestHost,
+        id: dto.id,
+        expectedSession: requestToken,
+      );
+      if (_isOriginalSessionActive) {
+        widget.onMutationSucceeded?.call();
+      } else {
+        _invalidateSession(notifyParent: true);
+      }
+      if (!mounted || !_isSessionCurrent) return;
+      if (widget.currentPartitionId == dto.id) {
+        defaultToast(context, "删除成功");
+        Navigator.of(context).pop(0);
+        return;
+      }
+      final reloaded = await _load();
+      if (!mounted || !_isSessionCurrent) return;
+      defaultToast(context, reloaded ? "删除成功" : "删除成功，但刷新收藏夹失败，请重试");
+    } on account.AccountSessionChangedException {
+      _invalidateSession(notifyParent: true);
+    } catch (e) {
+      debugPrint("Failed to delete favorites partition: ${e.runtimeType}");
+      if (!mounted || !_isSessionCurrent) {
+        _invalidateSession(notifyParent: true);
+        return;
+      }
+      defaultToast(context, _partitionMutationErrorText("删除", e));
+    } finally {
+      _setMutating(false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.75;
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      "收藏夹",
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (!_sessionInvalidated)
+                    IconButton(
+                      icon: const Icon(Icons.refresh, size: 20),
+                      tooltip: "刷新收藏夹",
+                      onPressed: (_loading || _mutating) ? null : _load,
+                    ),
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    tooltip: "关闭",
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            if (_mutating && !_sessionInvalidated)
+              const LinearProgressIndicator(
+                key: favouriteManageWriteProgressKey,
+                minHeight: 2,
+              ),
+            if (_sessionInvalidated)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 24, 24, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      "当前分流或账号已切换，请关闭后重试",
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 12),
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text("关闭"),
+                    ),
+                  ],
+                ),
+              )
+            else
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.only(bottom: 8),
+                  children: [
+                    ListTile(
+                      enabled: !_mutating,
+                      leading: const Icon(Icons.all_inbox),
+                      title: const Text("全部"),
+                      subtitle: const Text("所有收藏的漫画"),
+                      selected: widget.currentPartitionId == 0,
+                      trailing: widget.currentPartitionId == 0
+                          ? Icon(
+                              Icons.check,
+                              size: 18,
+                              color: theme.colorScheme.primary,
+                            )
+                          : null,
+                      onTap: _mutating
+                          ? null
+                          : () {
+                              if (!_isSessionCurrent) {
+                                _invalidateSession(notifyParent: true);
+                                return;
+                              }
+                              Navigator.of(context).pop(0);
+                            },
+                    ),
+                    if (_loading)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(16, 12, 16, 12),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            SizedBox(width: 12),
+                            Expanded(child: Text("正在载入收藏夹…")),
+                          ],
+                        ),
+                      )
+                    else if (_loadFailed)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _partitionLoadErrorText(_loadError),
+                              style: TextStyle(color: theme.colorScheme.error),
+                            ),
+                            const SizedBox(height: 8),
+                            OutlinedButton.icon(
+                              key: favouriteManageRetryButtonKey,
+                              onPressed: _mutating ? null : _load,
+                              icon: const Icon(Icons.refresh, size: 18),
+                              label: const Text("重试"),
+                            ),
+                          ],
+                        ),
+                      )
+                    else ...[
+                      if (_hasLoaded && _partitions.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(16, 12, 16, 8),
+                          child: Text("暂无自定义收藏夹"),
+                        ),
+                      ..._partitions.map((p) {
+                        final isActive = widget.currentPartitionId == p.id;
+                        return ListTile(
+                          enabled: !_mutating,
+                          leading: Icon(
+                            isActive
+                                ? Icons.folder_rounded
+                                : Icons.folder_outlined,
+                          ),
+                          title: CcText(
+                            p.name,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          selected: isActive,
+                          onTap: _mutating
+                              ? null
+                              : () {
+                                  if (!_isSessionCurrent) {
+                                    _invalidateSession(notifyParent: true);
+                                    return;
+                                  }
+                                  Navigator.of(context).pop(p.id);
+                                },
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (isActive)
+                                Padding(
+                                  padding: const EdgeInsetsDirectional.only(
+                                    end: 4,
+                                  ),
+                                  child: Icon(
+                                    Icons.check,
+                                    size: 18,
+                                    color: theme.colorScheme.primary,
+                                  ),
+                                ),
+                              PopupMenuButton<String>(
+                                enabled: !_mutating,
+                                tooltip: "管理收藏夹",
+                                icon: const Icon(Icons.more_vert),
+                                onSelected: (value) async {
+                                  if (value == "rename") {
+                                    await _rename(p);
+                                    return;
+                                  }
+                                  if (value == "delete") {
+                                    await _delete(p);
+                                  }
+                                },
+                                itemBuilder: (context) => const [
+                                  PopupMenuItem(
+                                    value: "rename",
+                                    child: Text("编辑名称"),
+                                  ),
+                                  PopupMenuItem(
+                                    value: "delete",
+                                    child: Text("删除收藏夹"),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                      if (_hasLoaded) ...[
+                        const Divider(height: 1),
+                        ListTile(
+                          enabled: !_mutating,
+                          leading: const Icon(Icons.add),
+                          title: const Text("新建收藏夹"),
+                          onTap: _mutating ? null : _create,
+                        ),
+                      ],
+                    ],
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SessionGuardedTextInputDialog extends StatefulWidget {
+  final String title;
+  final String initialValue;
+  final String hint;
+  final bool Function() isSessionCurrent;
+  final VoidCallback? onSessionInvalidated;
+
+  const _SessionGuardedTextInputDialog({
+    required this.title,
+    this.initialValue = '',
+    required this.hint,
+    required this.isSessionCurrent,
+    this.onSessionInvalidated,
+  });
+
+  @override
+  State<_SessionGuardedTextInputDialog> createState() =>
+      _SessionGuardedTextInputDialogState();
+}
+
+class _SessionGuardedTextInputDialogState
+    extends State<_SessionGuardedTextInputDialog> {
+  late final TextEditingController _controller;
+  bool _sessionInvalidated = false;
+
+  bool get _isCurrent => !_sessionInvalidated && widget.isSessionCurrent();
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialValue);
+    loginEvent.subscribe(_onSessionChanged);
+    hostEvent.subscribe(_onSessionChanged);
+  }
+
+  @override
+  void dispose() {
+    loginEvent.unsubscribe(_onSessionChanged);
+    hostEvent.unsubscribe(_onSessionChanged);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onSessionChanged(_) {
+    if (!mounted) return;
+    if (!widget.isSessionCurrent()) {
+      _sessionInvalidated = true;
+      setState(() {});
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isCurrent = _isCurrent;
+    return AlertDialog(
+      title: Text(widget.title),
+      content: isCurrent
+          ? SingleChildScrollView(
+              child: ListBody(
+                children: [
+                  TextField(
+                    controller: _controller,
+                    decoration: InputDecoration(hintText: widget.hint),
+                  ),
+                ],
+              ),
+            )
+          : const Text('当前分流或账号已切换，请关闭后重试'),
+      actions: isCurrent
+          ? <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                onPressed: () {
+                  if (!_isCurrent) {
+                    setState(() {
+                      _sessionInvalidated = true;
+                    });
+                    widget.onSessionInvalidated?.call();
+                    return;
+                  }
+                  Navigator.of(context).pop(_controller.text);
+                },
+                child: const Text('确认'),
+              ),
+            ]
+          : <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('关闭'),
+              ),
+            ],
+    );
+  }
+}
+
+class _SessionGuardedConfirmDialog extends StatefulWidget {
+  final String title;
+  final String confirmLabel;
+  final bool Function() isSessionCurrent;
+  final VoidCallback? onSessionInvalidated;
+
+  const _SessionGuardedConfirmDialog({
+    required this.title,
+    required this.confirmLabel,
+    required this.isSessionCurrent,
+    this.onSessionInvalidated,
+  });
+
+  @override
+  State<_SessionGuardedConfirmDialog> createState() =>
+      _SessionGuardedConfirmDialogState();
+}
+
+class _SessionGuardedConfirmDialogState
+    extends State<_SessionGuardedConfirmDialog> {
+  bool _sessionInvalidated = false;
+
+  bool get _isCurrent => !_sessionInvalidated && widget.isSessionCurrent();
+
+  @override
+  void initState() {
+    super.initState();
+    loginEvent.subscribe(_onSessionChanged);
+    hostEvent.subscribe(_onSessionChanged);
+  }
+
+  @override
+  void dispose() {
+    loginEvent.unsubscribe(_onSessionChanged);
+    hostEvent.unsubscribe(_onSessionChanged);
+    super.dispose();
+  }
+
+  void _onSessionChanged(_) {
+    if (!mounted) return;
+    if (!widget.isSessionCurrent()) {
+      _sessionInvalidated = true;
+      setState(() {});
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isCurrent = _isCurrent;
+    return SimpleDialog(
+      title: Text(widget.title),
+      children: isCurrent
+          ? [
+              SimpleDialogOption(
+                onPressed: () {
+                  if (!_isCurrent) {
+                    setState(() {
+                      _sessionInvalidated = true;
+                    });
+                    widget.onSessionInvalidated?.call();
+                    return;
+                  }
+                  Navigator.of(context).pop(true);
+                },
+                child: Text(widget.confirmLabel),
+              ),
+              SimpleDialogOption(
+                onPressed: () => Navigator.of(context).pop(false),
+                child: const Text('取消'),
+              ),
+            ]
+          : [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(24, 12, 24, 8),
+                child: Text('当前分流或账号已切换，请关闭后重试'),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: TextButton(
+                    onPressed: () => Navigator.of(context).pop(false),
+                    child: const Text('关闭'),
+                  ),
+                ),
+              ),
+            ],
+    );
+  }
+}

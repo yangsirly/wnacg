@@ -1,0 +1,203 @@
+import 'dart:collection';
+
+import 'package:wnacg/backend/storage.dart';
+
+import 'discover_models.dart';
+
+/// Local evidence only. [completed] means read through the final page, NOT a
+/// publication's completion status. Null is unknown and must never hide a work.
+class DiscoverDetailMetadata {
+  final List<String> tags;
+  final String uploaderName;
+  final String uploaderUid;
+  final int? totalPages;
+  final bool? completed;
+
+  const DiscoverDetailMetadata({
+    this.tags = const <String>[],
+    this.uploaderName = '',
+    this.uploaderUid = '',
+    this.totalPages,
+    this.completed,
+  });
+
+  Iterable<String> valuesFor(DiscoverRuleTarget target) sync* {
+    switch (target) {
+      case DiscoverRuleTarget.tag:
+        yield* tags;
+        break;
+      case DiscoverRuleTarget.uploader:
+        if (uploaderName.isNotEmpty) yield uploaderName;
+        if (uploaderUid.isNotEmpty) yield uploaderUid;
+        break;
+      case DiscoverRuleTarget.completed:
+        if (completed == true) yield 'completed';
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+/// Opt-in, origin-scoped RAM index, at most 300 entries by default. No fetches,
+/// disk writes, title parsing, or asset loading. All supplied lists are copied.
+class DiscoverFilterMetadataIndex {
+  final int maxEntries;
+  final LinkedHashMap<String, DiscoverDetailMetadata> _entries =
+      LinkedHashMap<String, DiscoverDetailMetadata>();
+  final Map<DiscoverSource, bool> _needsMetadata = <DiscoverSource, bool>{};
+
+  DiscoverFilterMetadataIndex({this.maxEntries = 300}) : assert(maxEntries > 0);
+
+  bool get needsMetadata => _needsMetadata.values.any((value) => value);
+  int get length => _entries.length;
+
+  void setRules(DiscoverSource source, DiscoverRuleSet rules) {
+    _needsMetadata[source] = rules.rules.any((rule) =>
+        rule.target == DiscoverRuleTarget.tag ||
+        rule.target == DiscoverRuleTarget.uploader ||
+        rule.target == DiscoverRuleTarget.completed);
+    if (!needsMetadata) _entries.clear();
+  }
+
+  /// Only call with details already fetched for another user action. Hydrate
+  /// source rules first. Pass the existing Discover opt-in as [enabled]; false
+  /// performs no indexing. Do not pass scraped/guessed tags or series metadata.
+  void recordFetchedDetail({
+    required bool enabled,
+    required String origin,
+    required int comicId,
+    required DiscoverDetailMetadata metadata,
+  }) {
+    if (!enabled || !needsMetadata || comicId <= 0) return;
+    String bounded(String value) => value.trim().length <= 160
+        ? value.trim()
+        : value.trim().substring(0, 160);
+    final key = '$origin#$comicId';
+    _entries.remove(key);
+    _entries[key] = DiscoverDetailMetadata(
+      tags: List<String>.unmodifiable(metadata.tags.take(32).map(bounded)
+          .where((value) => value.isNotEmpty)),
+      uploaderName: bounded(metadata.uploaderName),
+      uploaderUid: bounded(metadata.uploaderUid),
+      totalPages: metadata.totalPages,
+      // Completion is refreshed from history in a batch, never cached here.
+    );
+    while (_entries.length > maxEntries) {
+      _entries.remove(_entries.keys.first);
+    }
+  }
+
+  DiscoverDetailMetadata? forItem(DiscoverLoadedItem item) =>
+      _entries[item.stableKey];
+
+  void clear() {
+    _entries.clear();
+    _needsMetadata.clear();
+  }
+}
+
+final DiscoverFilterMetadataIndex discoverFilterMetadata =
+    DiscoverFilterMetadataIndex();
+
+/// Zero-based saved page plus optional reliable local download page count.
+class DiscoverReadingEvidence {
+  final int lastPage;
+  final int? totalPages;
+  final String title;
+  const DiscoverReadingEvidence(
+    this.lastPage, {
+    this.totalPages,
+    this.title = '',
+  });
+}
+
+typedef DiscoverHistoryBatchReader =
+    Future<Map<int, DiscoverReadingEvidence>> Function(String origin, List<int> ids);
+
+/// SELECT-only bounded history lookup; at most two queries for 300 candidates.
+/// No per-card loadViewLog, no history writes, no full shelf/global hydration.
+Future<Map<int, DiscoverReadingEvidence>> readDiscoverHistoryBatch(
+  String origin,
+  List<int> ids,
+) async {
+  final result = <int, DiscoverReadingEvidence>{};
+  final database = db;
+  final boundedIds = ids.where((id) => id > 0).toSet().take(300).toList();
+  for (var start = 0; start < boundedIds.length; start += 200) {
+    final chunk = boundedIds.skip(start).take(200).toList();
+    final placeholders = List<String>.filled(chunk.length, '?').join(',');
+    final rows = await database.rawQuery(
+      'SELECT h.comic_id, h.last_page, h.title, d.page_count, d.fetch_page '
+      'FROM view_log h LEFT JOIN downloads d '
+      'ON d.id = h.comic_id AND d.host = ? AND d.deleting = 0 '
+      'WHERE h.viewed_at > 0 AND h.comic_id IN ($placeholders)',
+      <Object?>[origin, ...chunk],
+    );
+    for (final row in rows) {
+      final id = row['comic_id'];
+      final lastPage = row['last_page'];
+      final count = row['page_count'];
+      if (id is int && lastPage is int) {
+        result[id] = DiscoverReadingEvidence(
+          lastPage,
+          title: row['title'] is String ? row['title'] as String : '',
+          totalPages: row['fetch_page'] == 1 && count is int ? count : null,
+        );
+      }
+    }
+  }
+  return result;
+}
+
+/// Explicit-action preparation, never call from build/scroll. Disabled or
+/// title/work/series-only rules perform zero metadata/history reads. Returns a
+/// bounded immutable snapshot for a matcher; unknown or failed reads stay open.
+Future<Map<String, DiscoverDetailMetadata>> loadDiscoverFilterMetadata({
+  required bool enabled,
+  required String origin,
+  required List<DiscoverLoadedItem> items,
+  required DiscoverRuleSet rules,
+  DiscoverFilterMetadataIndex? index,
+  DiscoverHistoryBatchReader readHistory = readDiscoverHistoryBatch,
+}) async {
+  if (!enabled) return const <String, DiscoverDetailMetadata>{};
+  final needsDetails = rules.rules.any((rule) =>
+      rule.target == DiscoverRuleTarget.tag ||
+      rule.target == DiscoverRuleTarget.uploader ||
+      rule.target == DiscoverRuleTarget.completed);
+  if (!needsDetails) return const <String, DiscoverDetailMetadata>{};
+  final candidates = items.where((item) => item.origin == origin).take(300).toList();
+  final metadataIndex = index ?? discoverFilterMetadata;
+  var history = const <int, DiscoverReadingEvidence>{};
+  if (rules.rules.any((rule) => rule.target == DiscoverRuleTarget.completed)) {
+    final ids = candidates.map((item) => item.comic.id)
+        .where((id) => id > 0).toSet().toList();
+    if (ids.isNotEmpty) {
+      try {
+        history = await readHistory(origin, ids);
+      } catch (_) {
+        // Unknown is not completed. Existing title/tag rules still apply.
+      }
+    }
+  }
+  final result = <String, DiscoverDetailMetadata>{};
+  for (final item in candidates) {
+    final details = metadataIndex.forItem(item);
+    final progress = history[item.comic.id];
+    final total = progress?.totalPages ?? details?.totalPages;
+    final sameKnownTitle = progress != null &&
+        progress.title.trim().toLowerCase() == item.comic.title.trim().toLowerCase();
+    final completed = sameKnownTitle && total != null && total >= 2
+        ? progress.lastPage >= total - 1
+        : null;
+    result[item.stableKey] = DiscoverDetailMetadata(
+      tags: details?.tags ?? const <String>[],
+      uploaderName: details?.uploaderName ?? '',
+      uploaderUid: details?.uploaderUid ?? '',
+      totalPages: total,
+      completed: completed,
+    );
+  }
+  return Map<String, DiscoverDetailMetadata>.unmodifiable(result);
+}

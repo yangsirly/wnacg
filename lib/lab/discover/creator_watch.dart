@@ -1,0 +1,491 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/basic/methods.dart';
+
+const creatorWatchMaxAuthors = 40;
+const creatorWatchMaxHits = 240;
+const _maxName = 100;
+const _maxTitle = 1000;
+
+/// Names are explicitly confirmed by the user, never inferred from an uploader.
+class WatchedArtist {
+  final String name;
+  final List<String> aliases;
+  final List<String> _terms;
+  final List<String> _lowerTerms;
+
+  factory WatchedArtist({required String name, List<String> aliases = const []}) {
+    name = name.trim();
+    if (name.isEmpty || name.length > _maxName || aliases.length > 12) {
+      throw const FormatException('名称限 1–100 字，别名最多 12 个');
+    }
+    final unique = <String>{name.toLowerCase()};
+    final clean = <String>[];
+    for (final alias in aliases) {
+      final value = alias.trim();
+      if (value.isEmpty) continue;
+      if (value.length > _maxName) throw const FormatException('别名最多 100 字');
+      if (unique.add(value.toLowerCase())) clean.add(value);
+    }
+    return WatchedArtist._(name, List.unmodifiable(clean));
+  }
+
+  WatchedArtist._(this.name, this.aliases)
+      : _terms = List.unmodifiable([name, ...aliases]),
+        _lowerTerms = List.unmodifiable([name, ...aliases].map((e) => e.toLowerCase()));
+  List<String> get terms => _terms;
+  Map<String, Object?> toJson() => {'name': name, 'aliases': aliases};
+}
+
+class _TitlePart {
+  final String text;
+  final bool bracket;
+  const _TitlePart(this.text, this.bracket);
+}
+
+// Fixed delimiters only. User text is never evaluated as a regular expression.
+Iterable<_TitlePart> _titleParts(String title) sync* {
+  var start = 0;
+  var index = 0;
+  while (index < title.length) {
+    final open = title[index];
+    final close = open == '[' ? ']' : (open == '【' ? '】' : null);
+    if (close == null) { index++; continue; }
+    final end = title.indexOf(close, index + 1);
+    if (end < 0) break;
+    if (start < index) yield _TitlePart(title.substring(start, index), false);
+    yield _TitlePart(title.substring(index + 1, end), true);
+    start = end + 1;
+    index = start;
+  }
+  if (start < title.length) yield _TitlePart(title.substring(start), false);
+}
+
+String? _parenthesizedArtist(String marker) {
+  final text = marker.replaceAll('（', '(').replaceAll('）', ')').trim();
+  final open = text.indexOf('(');
+  if (open <= 0 || !text.endsWith(')') || text.indexOf('(', open + 1) >= 0 ||
+      text.indexOf(')') != text.length - 1) {
+    return null;
+  }
+  final artist = text.substring(open + 1, text.length - 1).trim();
+  return artist.isEmpty || artist.length > _maxName ? null : artist;
+}
+
+String? _explicitAuthor(String marker) {
+  final text = marker.trim();
+  final lower = text.toLowerCase();
+  const prefixes = [
+    'author:', 'author：', 'artist:', 'artist：', '作者:', '作者：',
+  ];
+  for (final prefix in prefixes) {
+    if (!lower.startsWith(prefix)) continue;
+    final artist = text.substring(prefix.length).trim();
+    return artist.isEmpty || artist.length > _maxName ? null : artist;
+  }
+  return null;
+}
+
+bool _otherRole(String marker) {
+  final value = marker.toLowerCase();
+  return const ['uploader', 'uploaded', '上传', '上傳', '搬运', '搬運',
+    '翻译', '翻譯', '汉化', '漢化', '翻訳', 'translator', 'translated',
+    'uploader:', 'uploader：', 'uploaded by', '上传者', '上傳者',
+    '上传:', '上传：', '上傳:', '上傳：', 'circle:', 'circle：',
+    'translator:', 'translator：']
+      .any(value.contains);
+}
+
+/// Suggest only the artist portion, not the circle. Never saves automatically.
+String? suggestArtistFromTitle(String title) {
+  if (title.length > _maxTitle) return null;
+  for (final part in _titleParts(title)) {
+    if (_otherRole(part.text)) continue;
+    final artist = part.bracket
+        ? (_parenthesizedArtist(part.text) ?? _explicitAuthor(part.text))
+        : _explicitAuthor(part.text);
+    if (artist != null) return artist;
+  }
+  return null;
+}
+
+bool _boundary(String text, int at) =>
+    at < 0 || at >= text.length ||
+    ' \t\r\n[](){}【】（）「」『』《》〈〉.,，。:：;；!！?？/\\|+＝=~～·・—–-"“”‘’'.contains(text[at]);
+
+bool _literalMatch(String lowerText, String lowerTerm) {
+  if (lowerTerm.isEmpty) return false;
+  var from = 0;
+  while (from < lowerText.length) {
+    final at = lowerText.indexOf(lowerTerm, from);
+    if (at < 0) return false;
+    if (_boundary(lowerText, at - 1) &&
+        _boundary(lowerText, at + lowerTerm.length)) {
+      return true;
+    }
+    from = at + 1;
+  }
+  return false;
+}
+
+enum CreatorTitleEvidence { artistMarker, titleOnly }
+
+class CreatorArtistMatch {
+  final String alias;
+  final CreatorTitleEvidence evidence;
+  const CreatorArtistMatch(this.alias, this.evidence);
+}
+
+/// Title evidence only; never uses tags, uploader identity, or series metadata.
+/// `[Circle (Artist)]` matches Artist, NOT Circle. Unstructured text is weaker
+/// evidence. Both kinds remain unverified candidates, not confirmed attribution.
+CreatorArtistMatch? matchCreatorTitle(String title, WatchedArtist artist) {
+  if (title.length > _maxTitle) return null;
+  CreatorArtistMatch? weak;
+  final terms = artist.terms;
+  for (final part in _titleParts(title)) {
+    if (_otherRole(part.text)) continue;
+    final marked = part.bracket
+        ? (_parenthesizedArtist(part.text) ?? _explicitAuthor(part.text))
+        : _explicitAuthor(part.text);
+    // Bracket-only labels have no reliable creator role; avoid guessing at a
+    // circle, translator, uploader or arbitrary category tag.
+    if (part.bracket && marked == null) continue;
+    final lowerPart = marked == null ? part.text.toLowerCase() : '';
+    for (var i = 0; i < terms.length; i++) {
+      final term = terms[i];
+      if (marked != null) {
+        if (marked.toLowerCase() == artist._lowerTerms[i]) {
+          return CreatorArtistMatch(term, CreatorTitleEvidence.artistMarker);
+        }
+      } else if (_literalMatch(lowerPart, artist._lowerTerms[i])) {
+        weak ??= CreatorArtistMatch(term, CreatorTitleEvidence.titleOnly);
+      }
+    }
+  }
+  return weak;
+}
+
+class CreatorWatchHit {
+  final int id;
+  final String title;
+  final String artist;
+  final String matchedAlias;
+  final CreatorTitleEvidence evidence;
+  final bool seen;
+  const CreatorWatchHit({required this.id, required this.title, required this.artist,
+    required this.matchedAlias, required this.evidence, this.seen = false});
+
+  CreatorWatchHit asSeen() => CreatorWatchHit(id: id, title: title, artist: artist,
+    matchedAlias: matchedAlias, evidence: evidence, seen: true);
+  Map<String, Object?> toJson() => {'id': id, 'title': title, 'artist': artist,
+    'alias': matchedAlias, 'evidence': evidence.name, 'seen': seen};
+}
+
+class CreatorWatchState {
+  final List<WatchedArtist> authors;
+  final List<CreatorWatchHit> hits;
+  CreatorWatchState({List<WatchedArtist> authors = const [], List<CreatorWatchHit> hits = const []})
+      : authors = List.unmodifiable(authors.take(creatorWatchMaxAuthors)),
+        hits = List.unmodifiable(hits.take(creatorWatchMaxHits));
+
+  CreatorWatchState withAuthor(WatchedArtist author) {
+    final index = authors.indexWhere((a) => a.name.toLowerCase() == author.name.toLowerCase());
+    if (index < 0 && authors.length >= creatorWatchMaxAuthors) {
+      throw const FormatException('最多关注 40 位画师，请先删除不需要的关注');
+    }
+    final next = [...authors];
+    if (index < 0) {
+      next.add(author);
+    } else {
+      if (listEquals(authors[index].aliases, author.aliases)) return this;
+      next[index] = WatchedArtist(name: authors[index].name, aliases: author.aliases);
+    }
+    return CreatorWatchState(authors: next, hits: hits);
+  }
+
+  CreatorWatchState withoutAuthor(String name) {
+    if (!authors.any((a) => a.name == name)) return this;
+    return CreatorWatchState(
+      authors: authors.where((a) => a.name != name).toList(),
+      hits: hits.where((h) => h.artist != name).toList(),
+    );
+  }
+
+  CreatorWatchState markSeen(int id) {
+    if (!hits.any((h) => h.id == id && !h.seen)) return this;
+    return CreatorWatchState(authors: authors,
+      hits: hits.map((h) => h.id == id ? h.asSeen() : h).toList());
+  }
+
+  /// Called on fetch completion, never in build/scroll. One row per positive ID.
+  /// Scan at most 200 cards; retain bounded evidence across application releases.
+  CreatorWatchState observe(Iterable<ComicSimple> comics) {
+    if (authors.isEmpty) return this;
+    final next = [...hits];
+    final known = next.map((e) => e.id).toSet();
+    var changed = false;
+    for (final comic in comics.take(200)) {
+      if (comic.id <= 0 || known.contains(comic.id)) continue;
+      for (final author in authors) {
+        final match = matchCreatorTitle(comic.title, author);
+        if (match == null) continue;
+        next.insert(0, CreatorWatchHit(id: comic.id, title: comic.title,
+          artist: author.name, matchedAlias: match.alias, evidence: match.evidence));
+        known.add(comic.id);
+        changed = true;
+        break;
+      }
+    }
+    return changed ? CreatorWatchState(authors: authors, hits: next) : this;
+  }
+}
+
+/// Existing local properties KV, no server writes or network. Unknown/corrupt
+/// schemas fail visibly, rather than silently overwriting existing user data.
+class CreatorWatchRepository {
+  static const storageKey = 'lab_creator_watch_v1';
+  final Future<String> Function(String) _read;
+  final Future<void> Function(String, String) _write;
+  CreatorWatchRepository({Future<String> Function(String)? read,
+    Future<void> Function(String, String)? write})
+      : _read = read ?? ((key) => methods.loadProperty(k: key)),
+        _write = write ?? ((key, value) => methods.saveProperty(k: key, v: value));
+
+  Future<CreatorWatchState> load() async {
+    final raw = await _read(storageKey);
+    if (raw.trim().isEmpty) return CreatorWatchState();
+    if (raw.length > 512000) throw const FormatException('关注数据过大');
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map || decoded['v'] != 1 || decoded['authors'] is! List || decoded['hits'] is! List) {
+      throw const FormatException('无法识别关注数据');
+    }
+    final authors = <WatchedArtist>[];
+    final names = <String>{};
+    for (final item in (decoded['authors'] as List).take(creatorWatchMaxAuthors)) {
+      if (item is! Map || item['name'] is! String || item['aliases'] is! List) {
+        throw const FormatException('画师记录损坏');
+      }
+      final artist = WatchedArtist(name: item['name'] as String,
+        aliases: (item['aliases'] as List).cast<String>());
+      if (names.add(artist.name.toLowerCase())) authors.add(artist);
+    }
+    final hits = <CreatorWatchHit>[];
+    final ids = <int>{};
+    for (final item in (decoded['hits'] as List).take(creatorWatchMaxHits)) {
+      if (item is! Map || item['id'] is! int || (item['id'] as int) <= 0 ||
+          item['title'] is! String || (item['title'] as String).length > _maxTitle ||
+          item['artist'] is! String || item['alias'] is! String ||
+          item['seen'] is! bool ||
+          !CreatorTitleEvidence.values.any((e) => e.name == item['evidence'])) {
+        throw const FormatException('候选记录损坏');
+      }
+      if (!names.contains((item['artist'] as String).toLowerCase()) || !ids.add(item['id'] as int)) continue;
+      hits.add(CreatorWatchHit(id: item['id'] as int, title: item['title'] as String,
+        artist: item['artist'] as String, matchedAlias: item['alias'] as String,
+        evidence: CreatorTitleEvidence.values.firstWhere((e) => e.name == item['evidence']),
+        seen: item['seen'] == true));
+    }
+    return CreatorWatchState(authors: authors, hits: hits);
+  }
+
+  Future<void> save(CreatorWatchState state) => _write(storageKey, jsonEncode({
+    'v': 1, 'authors': state.authors.map((e) => e.toJson()).toList(),
+    'hits': state.hits.map((e) => e.toJson()).toList(),
+  }));
+}
+
+class _ObservationRequest {
+  final List<ComicSimple> page;
+  final Completer<void> completion = Completer<void>();
+
+  _ObservationRequest(this.page);
+
+  void complete() {
+    if (!completion.isCompleted) completion.complete();
+  }
+}
+
+/// Lazily loaded and serialized: observation, edits and explicit entry cannot
+/// race and overwrite each other. A failed write leaves the last good state.
+class CreatorWatchController extends ChangeNotifier {
+  static const _maxObservedIds = 1000;
+  final CreatorWatchRepository repository;
+  CreatorWatchState? _state;
+  CreatorWatchState? get state => _state;
+  Future<void> _tail = Future<void>.value();
+  final Set<int> _observedIds = <int>{};
+  final List<_ObservationRequest> _observationQueue = <_ObservationRequest>[];
+  final Map<int, _ObservationRequest> _queuedObservations = <int, _ObservationRequest>{};
+  bool _observationWorkerRunning = false;
+  Object? _loadFailure;
+  StackTrace? _loadFailureStack;
+  bool _disposed = false;
+
+  CreatorWatchController({CreatorWatchRepository? repository})
+      : repository = repository ?? CreatorWatchRepository();
+
+  Future<T> _serial<T>(Future<T> Function() action) {
+    final result = _tail.then((_) => action());
+    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
+  }
+
+  Future<CreatorWatchState> _read() async {
+    final state = _state;
+    if (state != null) return state;
+    final failure = _loadFailure;
+    if (failure != null) {
+      Error.throwWithStackTrace(failure, _loadFailureStack ?? StackTrace.current);
+    }
+    try {
+      return _state = await repository.load();
+    } catch (error, stack) {
+      _loadFailure = error;
+      _loadFailureStack = stack;
+      Error.throwWithStackTrace(error, stack);
+    }
+  }
+
+  /// Explicit feature entry loads once per controller; failures stay cached so
+  /// repeated page completions cannot create a retry storm.
+  Future<CreatorWatchState> load() => _serial(_read);
+
+  Future<void> _update(CreatorWatchState Function(CreatorWatchState) change,
+          {bool resetObservation = false}) =>
+      _serial(() async {
+        final before = await _read();
+        final next = change(before);
+        if (identical(before, next)) return;
+        await repository.save(next);
+        _state = next;
+        if (resetObservation) _observedIds.clear();
+        notifyListeners();
+      });
+
+  Future<void> saveArtist(WatchedArtist artist) =>
+      _update((s) => s.withAuthor(artist), resetObservation: true);
+
+  Future<void> deleteArtist(String name) => _update((s) => s.withoutAuthor(name));
+
+  /// Only call after the user explicitly opens a candidate, never on rendering.
+  Future<void> enterHit(int id) => _update((s) => s.markSeen(id));
+
+  /// Observation is best effort and deliberately does not load storage. The
+  /// returned future completes when this page has been admitted and scanned;
+  /// persistence may still be pending. Feed callers can remain unawaited.
+  Future<void> observeLoaded(Iterable<ComicSimple> comics) {
+    final state = _state;
+    if (_disposed || _loadFailure != null || state?.authors.isEmpty == true) {
+      return Future<void>.value();
+    }
+    final page = comics.take(200).where((comic) => comic.id > 0).toList(growable: false);
+    if (page.isEmpty) return Future<void>.value();
+
+    final unique = <int>{};
+    final candidates = page.where((comic) =>
+        unique.add(comic.id) &&
+        !_observedIds.contains(comic.id) &&
+        !_queuedObservations.containsKey(comic.id)).toList(growable: false);
+    if (candidates.isEmpty) {
+      for (final comic in page) {
+        final pending = _queuedObservations[comic.id];
+        if (pending != null) return pending.completion.future;
+      }
+      return Future<void>.value();
+    }
+    final available = _maxObservedIds - _queuedObservations.length;
+    if (available <= 0) return Future<void>.value();
+    final request = _ObservationRequest(candidates.take(available).toList(growable: false));
+    if (request.page.isEmpty) return Future<void>.value();
+    _observationQueue.add(request);
+    for (final comic in request.page) {
+      _queuedObservations[comic.id] = request;
+    }
+    _scheduleObservationDrain();
+    return request.completion.future;
+  }
+
+  void _scheduleObservationDrain() {
+    if (_observationWorkerRunning || _disposed) return;
+    _observationWorkerRunning = true;
+    unawaited(_drainObservationQueue());
+  }
+
+  Future<void> _drainObservationQueue() async {
+    try {
+      while (_observationQueue.isNotEmpty) {
+        final request = _observationQueue.removeAt(0);
+        await _processObservation(request);
+      }
+    } finally {
+      _observationWorkerRunning = false;
+      if (_observationQueue.isNotEmpty) _scheduleObservationDrain();
+    }
+  }
+
+  Future<void> _processObservation(_ObservationRequest request) async {
+    var successful = false;
+    final processed = <int>[];
+    try {
+      await _serial(() async {
+        try {
+          if (_disposed) return;
+          final before = await _read();
+          final fresh = request.page
+              .where((comic) => !_observedIds.contains(comic.id))
+              .toList(growable: false);
+          if (fresh.isEmpty || before.authors.isEmpty) return;
+          processed.addAll(fresh.map((comic) => comic.id));
+          final next = before.observe(fresh);
+          request.complete();
+          if (!identical(before, next)) {
+            await repository.save(next);
+            _state = next;
+            successful = true;
+            if (!_disposed) notifyListeners();
+          } else {
+            successful = true;
+          }
+        } finally {
+          request.complete();
+          for (final id in request.page.map((comic) => comic.id)) {
+            if (identical(_queuedObservations[id], request)) {
+              _queuedObservations.remove(id);
+            }
+          }
+          if (successful) {
+            for (final id in processed) {
+              _observedIds.add(id);
+              if (_observedIds.length > _maxObservedIds) {
+                _observedIds.remove(_observedIds.first);
+              }
+            }
+          }
+        }
+      });
+    } catch (_) {
+      // Observation must never invalidate the successful page fetch. A load
+      // failure is cached by _read, so repeated completions do not retry it.
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+}
+
+// Construction does not read disk. The first opt-in observation lazily loads
+// one KV in the background; loaded-empty and failed states then fast-return.
+final creatorWatchController = CreatorWatchController();
+
+/// Non-blocking hook for already-loaded results, not build/scroll. Even legacy
+/// callers that await it do not wait for observation or persistence.
+Future<void> observeLoadedCreatorPage(Iterable<ComicSimple> comics,
+    {CreatorWatchController? controller}) =>
+    (controller ?? creatorWatchController).observeLoaded(comics);

@@ -1,0 +1,481 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_search_bar/flutter_search_bar.dart' as sb;
+
+import '../basic/entities.dart';
+import '../lab/discover/creator_watch.dart';
+import '../basic/methods.dart';
+import '../configs/appearance.dart' show AppAppearanceTheme, appearance;
+import '../configs/host.dart';
+import '../lab/discover/discover_access.dart';
+import '../lab/discover/discover_models.dart';
+import '../lab/discover/discover_store.dart';
+import '../lab/discover/discover_matcher.dart';
+import '../lab/discover/feed_exclusions.dart';
+import 'components/comic_pager.dart';
+import 'components/main_tab_header.dart';
+import 'rank_position_store.dart';
+import 'search_screen.dart';
+
+const Key rankPositionActionKey = Key('RANK_POSITION_ACTION');
+const Key rankSavedPositionBarKey = Key('RANK_SAVED_POSITION_BAR');
+const Key rankRestorePositionButtonKey = Key('RANK_RESTORE_POSITION_BUTTON');
+const Key rankUpdatePositionButtonKey = Key('RANK_UPDATE_POSITION_BUTTON');
+const Key rankClearPositionButtonKey = Key('RANK_CLEAR_POSITION_BUTTON');
+const Key rankBackToTopButtonKey = Key('RANK_BACK_TO_TOP_BUTTON');
+
+enum _RankPositionAction { restore, update, clear }
+
+typedef _RankSlot = ({String origin, String period});
+
+class RankScreen extends StatefulWidget {
+  final bool inMainTab;
+  final RankPositionStore? positionStore;
+
+  const RankScreen({this.inMainTab = false, this.positionStore, super.key});
+
+  @override
+  State<RankScreen> createState() => _RankScreenState();
+}
+
+class _RankScreenState extends State<RankScreen>
+    with AutomaticKeepAliveClientMixin, SingleTickerProviderStateMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  static const List<({String type, String label})> _ranks = [
+    (type: 'day', label: '日榜'),
+    (type: 'week', label: '周榜'),
+    (type: 'month', label: '月榜'),
+    (type: 'year', label: '年榜'),
+  ];
+
+  final _pager = ComicPagerController();
+  final _searchController = TextEditingController();
+  final _saved = <_RankSlot, RankBrowsePosition?>{};
+  final _pendingLoads = <_RankSlot>{};
+  final _pendingWrites = <_RankSlot>{};
+  late final _store = widget.positionStore ?? const RankPositionStore();
+  late final _tabController = TabController(length: _ranks.length, vsync: this);
+  late String _origin;
+  int _index = 0;
+  int _scopeGeneration = 0;
+  int _laidOutGeneration = 0;
+  Object? _activeMove;
+  bool _positionSheetOpen = false;
+
+  _RankSlot get _slot => (origin: _origin, period: _ranks[_index].type);
+  bool get _hasCurrentPager => _laidOutGeneration == _scopeGeneration;
+
+  late final sb.SearchBar _searchBar = sb.SearchBar(
+    hintText: '搜索',
+    controller: _searchController,
+    inBar: false,
+    setState: setState,
+    onSubmitted: (value) {
+      final keyword = value.trim();
+      if (keyword.isNotEmpty) {
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => SearchScreen(keyword: keyword),
+          ),
+        );
+      }
+    },
+    buildDefaultAppBar: (context) {
+      final saved = _saved[_slot];
+      final busy = _pendingWrites.contains(_slot) || _activeMove != null;
+      return buildMainTabAppBar(
+        context: context,
+        title: const Text('排行'),
+        automaticallyImplyLeading: !widget.inMainTab,
+        showBottomBorder: false,
+        onSearch: () => _searchBar.beginSearch(context),
+        extraPrimaryActions: [
+          IconButton(
+            key: rankPositionActionKey,
+            tooltip: saved == null
+                ? '记住当前位置'
+                : '已存第 ${saved.page} 页位置，点击管理',
+            color: saved == null ? null : Theme.of(context).colorScheme.primary,
+            icon: Icon(
+              saved == null
+                  ? Icons.bookmark_add_outlined
+                  : Icons.bookmark_rounded,
+            ),
+            onPressed: busy
+                ? null
+                : () => unawaited(_onPositionActionPressed()),
+          ),
+        ],
+      );
+    },
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _origin = host;
+    hostEvent.subscribe(_onHostChanged);
+    unawaited(_loadPosition(_slot));
+  }
+
+  @override
+  void dispose() {
+    hostEvent.unsubscribe(_onHostChanged);
+    _tabController.dispose();
+    _pager.dispose();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _onHostChanged(_) {
+    if (!mounted || _origin == host) return;
+    _changeSlot(origin: host, index: _index);
+  }
+
+  void _changeSlot({required String origin, required int index}) {
+    if (_origin == origin && _index == index) return;
+    final generation = ++_scopeGeneration;
+    setState(() {
+      _origin = origin;
+      _index = index;
+      _activeMove = null;
+    });
+    // The previous period's pager may still be attached until this frame ends.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _scopeGeneration == generation) {
+        _laidOutGeneration = generation;
+      }
+    });
+    unawaited(_loadPosition(_slot));
+  }
+
+  Future<void> _loadPosition(_RankSlot slot) async {
+    if (_saved.containsKey(slot) || !_pendingLoads.add(slot)) return;
+    try {
+      final loaded = await _store.load(
+        period: slot.period,
+        category: slot.origin,
+      );
+      if (mounted && !_saved.containsKey(slot)) {
+        // An explicit save or clear that finished after this read wins.
+        setState(() => _saved[slot] = loaded);
+      }
+    } catch (_) {
+      // A local storage failure does not prevent reading an ordinary rank list.
+    } finally {
+      _pendingLoads.remove(slot);
+    }
+  }
+
+  bool _shouldReduceMotion(BuildContext context) {
+    final themeMotion = Theme.of(context).extension<AppAppearanceTheme>();
+    return MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context) ||
+        (themeMotion?.reduceAnimations ?? appearance.reduceAnimations);
+  }
+
+  void _feedback(String message) {
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+      );
+  }
+
+  Future<void> _onPositionActionPressed() async {
+    if (_positionSheetOpen ||
+        _activeMove != null ||
+        _pendingWrites.contains(_slot)) {
+      return;
+    }
+    final slot = _slot;
+    final saved = _saved[slot];
+    if (saved == null) {
+      await _saveCurrentPosition();
+      return;
+    }
+    final generation = _scopeGeneration;
+    final reduceMotion = _shouldReduceMotion(context);
+    _positionSheetOpen = true;
+    _RankPositionAction? action;
+    try {
+      action = await showModalBottomSheet<_RankPositionAction>(
+        context: context,
+        showDragHandle: true,
+        sheetAnimationStyle: reduceMotion ? AnimationStyle.noAnimation : null,
+        builder: (sheetContext) =>
+            _buildPositionActionSheet(sheetContext, saved: saved),
+      );
+    } finally {
+      _positionSheetOpen = false;
+    }
+    if (!mounted ||
+        slot != _slot ||
+        generation != _scopeGeneration ||
+        action == null) {
+      return;
+    }
+    switch (action) {
+      case _RankPositionAction.restore:
+        final currentSaved = _saved[slot];
+        if (currentSaved == null) return;
+        await _moveTo(
+          ComicPagerRestoreTarget(
+            page: currentSaved.page,
+            comicId: currentSaved.comicId,
+            indexInPage: currentSaved.indexInPage,
+          ),
+          bookmark: true,
+        );
+      case _RankPositionAction.update:
+        await _saveCurrentPosition();
+      case _RankPositionAction.clear:
+        await _writePosition(slot, null);
+    }
+  }
+
+  Future<void> _saveCurrentPosition() async {
+    if (!_hasCurrentPager || _activeMove != null) return;
+    final slot = _slot;
+    final snapshot = _pager.captureCurrentPosition();
+    if (snapshot == null) {
+      _feedback('当前暂无可记住的浏览位置');
+      return;
+    }
+    await _writePosition(
+      slot,
+      RankBrowsePosition(
+        period: slot.period,
+        category: slot.origin,
+        page: snapshot.page,
+        comicId: snapshot.comicId,
+        comicTitle: snapshot.comicTitle,
+        indexInPage: snapshot.indexInPage,
+        savedAtMillis: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+
+  Future<void> _writePosition(
+    _RankSlot slot,
+    RankBrowsePosition? position,
+  ) async {
+    if (_activeMove != null || !_pendingWrites.add(slot)) return;
+    final label = _ranks[_index].label;
+    setState(() {});
+    bool written = false;
+    try {
+      if (position == null) {
+        await _store.clear(period: slot.period, category: slot.origin);
+      } else {
+        await _store.save(position);
+      }
+      written = true;
+    } catch (_) {
+      // Keep the previous bookmark on a storage failure.
+    } finally {
+      _pendingWrites.remove(slot);
+      if (mounted) {
+        setState(() {
+          if (written) _saved[slot] = position;
+        });
+      }
+    }
+    if (!mounted || slot != _slot) return;
+    if (!written) {
+      _feedback(position == null ? '清除位置失败，请稍后重试' : '保存位置失败，请稍后重试');
+    } else {
+      _feedback(
+        position == null
+            ? '已清除$label保存的位置'
+            : '已记住$label第 ${position.page} 页位置',
+      );
+    }
+  }
+
+  Future<void> _moveTo(
+    ComicPagerRestoreTarget target, {
+    bool bookmark = false,
+  }) async {
+    if (!_hasCurrentPager || _activeMove != null) return;
+    final request = Object();
+    final generation = _scopeGeneration;
+    setState(() => _activeMove = request);
+    bool moved = false;
+    try {
+      moved = await _pager.restorePosition(
+        target,
+        reduceMotion: _shouldReduceMotion(context),
+      );
+    } catch (_) {
+      // An interrupted viewport must not leave these controls busy.
+    } finally {
+      if (mounted && identical(_activeMove, request)) {
+        setState(() => _activeMove = null);
+      }
+    }
+    if (!mounted || generation != _scopeGeneration) return;
+    if (!moved) {
+      _feedback(bookmark ? '恢复位置失败，请稍后重试' : '回到顶部失败，请稍后重试');
+    }
+  }
+
+  Widget _buildPositionActionSheet(
+    BuildContext sheetContext, {
+    required RankBrowsePosition saved,
+  }) {
+    final theme = Theme.of(sheetContext);
+    final trimmedTitle = saved.comicTitle.trim();
+    final summary = trimmedTitle.isEmpty
+        ? '已存第 ${saved.page} 页'
+        : '已存第 ${saved.page} 页 · $trimmedTitle';
+    return SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text(
+              summary,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            key: rankRestorePositionButtonKey,
+            leading: const Icon(Icons.restore_rounded),
+            title: const Text('恢复到已存位置'),
+            onTap: () =>
+                Navigator.of(sheetContext).pop(_RankPositionAction.restore),
+          ),
+          ListTile(
+            key: rankUpdatePositionButtonKey,
+            leading: const Icon(Icons.bookmark_add_outlined),
+            title: const Text('更新为当前位置'),
+            onTap: () =>
+                Navigator.of(sheetContext).pop(_RankPositionAction.update),
+          ),
+          ListTile(
+            key: rankClearPositionButtonKey,
+            leading: const Icon(Icons.bookmark_remove_outlined),
+            title: const Text('清除已存位置'),
+            onTap: () =>
+                Navigator.of(sheetContext).pop(_RankPositionAction.clear),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<FetchComicResult> _fetchRankPage({
+    required _RankSlot slot,
+    required String label,
+    required int generation,
+    required int page,
+  }) async {
+    final shouldCapture = discoverEnabled.value;
+    final captureEpoch = shouldCapture ? discoverCaptureEpoch : -1;
+    final activeOrigin = shouldCapture ? currentDiscoverOrigin() : '';
+    final result = await methods.rankComic(slot.period, page);
+    final fresh = mounted && generation == _scopeGeneration && slot == _slot;
+    if (shouldCapture &&
+        discoverEnabled.value &&
+        discoverCaptureEpoch == captureEpoch &&
+        fresh &&
+        activeOrigin == normalizeDiscoverOrigin(slot.origin) &&
+        activeOrigin == currentDiscoverOrigin()) {
+      discoverStore.recordLoadedPage(
+        origin: activeOrigin,
+        source: DiscoverSource.rank,
+        channelKey: slot.period,
+        channelLabel: label,
+        page: page,
+        result: result,
+      );
+    }
+    if (fresh) {
+      unawaited(observeLoadedCreatorPage(result.comics).catchError((Object _) {}));
+    }
+    if (!discoverFeedExclusionsEnabled) return result;
+    final rules = await discoverFeedRuleCache.load(
+      DiscoverSource.rank,
+      () => discoverRuleRepository.load(DiscoverSource.rank),
+    );
+    if (!mounted || generation != _scopeGeneration || slot != _slot) return result;
+    final visible = await filterLoadedFeed(
+      enabled: discoverFeedExclusionsEnabled,
+      origin: slot.origin,
+      source: DiscoverSource.rank,
+      comics: result.comics,
+      rules: rules,
+      matcher: discoverMatcherProvider.current,
+      channelKey: slot.period,
+      channelLabel: label,
+      page: page,
+    );
+    return FetchComicResult(comics: visible, currentPage: result.currentPage, maxPage: result.maxPage);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final slot = _slot;
+    final rankLabel = _ranks[_index].label;
+    final scopeGeneration = _scopeGeneration;
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: _searchBar.build(context),
+      floatingActionButton: ValueListenableBuilder<bool>(
+        valueListenable: _pager.showBackToTop,
+        builder: (context, show, _) => !show
+            ? const SizedBox.shrink()
+            : FloatingActionButton.small(
+                key: rankBackToTopButtonKey,
+                heroTag: null,
+                tooltip: '回到榜单顶部',
+                onPressed: _activeMove != null
+                    ? null
+                    : () => unawaited(
+                        _moveTo(const ComicPagerRestoreTarget(page: 1)),
+                      ),
+                child: const Icon(Icons.vertical_align_top_rounded),
+              ),
+      ),
+      body: Column(
+        children: [
+          TabBar(
+            controller: _tabController,
+            labelColor:
+                theme.textTheme.bodyLarge?.color ?? theme.colorScheme.onSurface,
+            unselectedLabelColor:
+                theme.textTheme.bodyMedium?.color ??
+                theme.colorScheme.onSurface.withValues(alpha: 0.6),
+            tabs: [for (final rank in _ranks) Tab(text: rank.label)],
+            onTap: (index) => _changeSlot(origin: _origin, index: index),
+          ),
+          Expanded(
+            child: ComicPager(
+              key: ValueKey(slot),
+              controller: _pager,
+              onPage: (page) => _fetchRankPage(
+                slot: slot,
+                label: rankLabel,
+                generation: scopeGeneration,
+                page: page,
+              ),
+              emptyTitle: '暂无排行数据',
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

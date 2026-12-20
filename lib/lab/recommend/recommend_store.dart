@@ -1,0 +1,1806 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart' show compute;
+import 'package:wnacg/backend/storage.dart' as storage;
+import 'package:wnacg/lab/shelf/shelf_models.dart'
+    show maxShelfTagLength, maxShelfTagsPerItem;
+
+import 'recommend_models.dart';
+import 'tag_engine.dart';
+
+/// Independent SQLite `properties` KV key for the opt-in reading preference
+/// experiment. Strictly isolated from `lab_shelf_markers_v1`.
+const String labTagRecommendPropertyKey = 'lab_tag_recommend_v1';
+
+const int _schemaVersion = 1;
+const int _schemaVersionStyles = 2;
+/// Cold parses at or above this payload size run in a one-shot isolate so
+/// large multi-style values do not block the UI thread.
+const int _largePayloadComputeThreshold = 128 * 1024;
+const Set<String> _knownRootKeys = <String>{
+  'v',
+  'enabled',
+  'feedback',
+  'folder',
+  'imported',
+  'at',
+};
+const Set<String> _knownRootKeysV2 = <String>{
+  'v',
+  'enabled',
+  'activeStyleId',
+  'styles',
+  'at',
+  'rev',
+  'seq',
+};
+const Set<String> _knownStyleKeys = <String>{
+  'id',
+  'name',
+  'feedback',
+  'folder',
+  'imported',
+  'at',
+};
+const Set<String> _knownFeedbackKeys = <String>{'v', 'tags', 'at'};
+const Set<String> _knownFolderKeys = <String>{
+  'fid',
+  'name',
+  'ids',
+  'miss',
+  'fp',
+  'mp',
+  'at',
+  'whole',
+  'lim',
+  'ftags',
+};
+const Set<String> _knownImportedKeys = <String>{'ord', 'exc', 'at'};
+
+/// Category of local preference KV payload corruption or incompatibility.
+enum RecommendStorageErrorKind {
+  corruptJson,
+  invalidStructure,
+  unsupportedVersion,
+  partialCorruption,
+}
+
+/// Explicit exception raised when `lab_tag_recommend_v1` is corrupted or uses
+/// an unsupported schema version.
+class RecommendStorageException implements Exception {
+  final RecommendStorageErrorKind kind;
+  final String detail;
+  final Object? foundVersion;
+  final int corruptedEntryCount;
+
+  const RecommendStorageException({
+    required this.kind,
+    required this.detail,
+    this.foundVersion,
+    this.corruptedEntryCount = 0,
+  });
+
+  String get userMessage {
+    switch (kind) {
+      case RecommendStorageErrorKind.corruptJson:
+        return '阅读偏好本地数据损坏，已保护原数据并阻止覆盖写入';
+      case RecommendStorageErrorKind.invalidStructure:
+        return '阅读偏好本地数据格式异常，已保护原数据并阻止覆盖写入';
+      case RecommendStorageErrorKind.unsupportedVersion:
+        final ver = foundVersion == null ? '' : '（v=$foundVersion）';
+        return '阅读偏好本地数据版本不受支持$ver，已保护原数据并阻止覆盖写入';
+      case RecommendStorageErrorKind.partialCorruption:
+        final suffix =
+            corruptedEntryCount > 0 ? '（$corruptedEntryCount 条异常）' : '';
+        return '阅读偏好本地数据存在部分异常$suffix，已保护原数据并阻止覆盖写入';
+    }
+  }
+
+  @override
+  String toString() => 'RecommendStorageException(${kind.name}): $detail';
+}
+
+/// Result of inspecting the raw KV payload without modifying it.
+class RecommendStateInspection {
+  final RecommendStoredState state;
+  final RecommendStorageException? issue;
+
+  const RecommendStateInspection({
+    required this.state,
+    required this.issue,
+  });
+
+  bool get isHealthy => issue == null;
+}
+
+/// Minimal key-value interface backed by the app's existing `properties` table.
+abstract class RecommendKvStore {
+  Future<String> read(String key);
+  Future<void> write(String key, String value);
+}
+
+/// Default KV implementation using `lib/backend/storage.dart`.
+class StorageRecommendKvStore implements RecommendKvStore {
+  const StorageRecommendKvStore();
+
+  @override
+  Future<String> read(String key) => storage.readProperty(key);
+
+  @override
+  Future<void> write(String key, String value) =>
+      storage.writeProperty(key, value);
+}
+
+/// Result of a serialized explicit feedback mutation, carrying previous state
+/// for deterministic, race-safe undo.
+class RecommendFeedbackMutationResult {
+  final int workId;
+  final RecommendFeedbackEntry? previousEntry;
+  final RecommendFeedbackEntry? currentEntry;
+  final RecommendStoredState state;
+
+  const RecommendFeedbackMutationResult({
+    required this.workId,
+    required this.previousEntry,
+    required this.currentEntry,
+    required this.state,
+  });
+}
+
+/// Persists opt-in reading preference state in its own KV key
+/// (`lab_tag_recommend_v1`), serialized via a FIFO queue and protected against
+/// silent overwrite on corrupt payloads.
+class RecommendStore {
+  final RecommendKvStore _kv;
+  final int Function() _nowMs;
+
+  Future<void>? _mutationLock;
+  String? _cachedRaw;
+  RecommendStoredState? _cachedState;
+  bool _cachedStateIsCanonical = false;
+
+  RecommendStore({
+    RecommendKvStore? kv,
+    int Function()? nowMs,
+  })  : _kv = kv ?? const StorageRecommendKvStore(),
+        _nowMs = nowMs ?? _defaultNowMs;
+
+  static int _defaultNowMs() => DateTime.now().millisecondsSinceEpoch;
+
+  Future<T> _runSerialized<T>(Future<T> Function() action) async {
+    final previous = _mutationLock;
+    final current = Completer<void>();
+    final currentFuture = current.future;
+    _mutationLock = currentFuture;
+    try {
+      if (previous != null) {
+        await previous;
+      }
+      return await action();
+    } finally {
+      if (identical(_mutationLock, currentFuture)) {
+        _mutationLock = null;
+      }
+      if (!current.isCompleted) {
+        current.complete();
+      }
+    }
+  }
+
+  Future<RecommendStateInspection> inspectState() => _readInspectedPayload();
+
+  Future<RecommendStoredState> loadState() async {
+    final inspection = await inspectState();
+    return inspection.state;
+  }
+
+  void _clearCachedSnapshot() {
+    _cachedRaw = null;
+    _cachedState = null;
+    _cachedStateIsCanonical = false;
+  }
+
+  /// Always reads KV; reuses the single immutable snapshot only when the exact
+  /// raw payload is unchanged. External writes and read errors stay visible.
+  Future<RecommendStateInspection> _readInspectedPayload() async {
+    final String raw;
+    try {
+      raw = await _kv.read(labTagRecommendPropertyKey);
+    } catch (_) {
+      _clearCachedSnapshot();
+      rethrow;
+    }
+    if (raw.trim().isEmpty) {
+      _clearCachedSnapshot();
+      return const RecommendStateInspection(
+        state: RecommendStoredState.disabledEmpty,
+        issue: null,
+      );
+    }
+    final cachedState = _cachedState;
+    if (cachedState != null && raw == _cachedRaw) {
+      return RecommendStateInspection(state: cachedState, issue: null);
+    }
+    final RecommendStateInspection inspection;
+    if (raw.length >= _largePayloadComputeThreshold) {
+      // Pure top-level parse: only the raw string crosses the isolate, with no
+      // controller, KV store, user data or closures captured. One-shot.
+      inspection = await compute(_inspectRawPayload, raw);
+    } else {
+      inspection = _inspectRawPayload(raw);
+    }
+    if (inspection.issue == null) {
+      _cachedRaw = raw;
+      _cachedState = inspection.state;
+      _cachedStateIsCanonical = false;
+    } else {
+      _clearCachedSnapshot();
+    }
+    return inspection;
+  }
+
+  /// Writes the single KV row. Cache updates happen only after a successful
+  /// write and only for a caller-verified canonical round-trip snapshot.
+  Future<void> _writePayloadUnlocked(
+    String payload, {
+    RecommendStoredState? cacheState,
+  }) async {
+    try {
+      await _kv.write(labTagRecommendPropertyKey, payload);
+    } catch (_) {
+      _clearCachedSnapshot();
+      rethrow;
+    }
+    if (payload.isEmpty || cacheState == null) {
+      _clearCachedSnapshot();
+      return;
+    }
+    _cachedRaw = payload;
+    _cachedState = cacheState;
+    _cachedStateIsCanonical = true;
+  }
+
+  Future<RecommendStoredState> _loadValidatedForWriteUnlocked() async {
+    final inspection = await _readInspectedPayload();
+    if (inspection.issue != null) {
+      throw inspection.issue!;
+    }
+    return inspection.state;
+  }
+
+  /// Re-checks enabled state inside the serialized lock before persisting
+  /// opt-in data, so queued saves cannot repopulate after clear/disable.
+  Future<RecommendStoredState> _loadEnabledForWriteUnlocked() async {
+    final current = await _loadValidatedForWriteUnlocked();
+    if (!current.enabled) {
+      throw StateError('阅读偏好实验尚未开启，已阻止写入本地偏好');
+    }
+    return current;
+  }
+
+  Future<RecommendStoredState> _writeStateUnlocked(
+    RecommendStoredState state,
+  ) async {
+    final trustedState = _cachedStateIsCanonical ? _cachedState : null;
+    final activeFolderTrusted = trustedState != null &&
+        identical(state.folderSnapshot, trustedState.folderSnapshot);
+    final cleanedActive = _cleanStyleContent(
+      feedback: state.feedback,
+      folderSnapshot: state.folderSnapshot,
+      importedTags: state.importedTags,
+      trustFolder: activeFolderTrusted,
+    );
+    var stylesCanonical = _isCanonicalFeedback(cleanedActive.feedback) &&
+        (activeFolderTrusted ||
+            _isCanonicalFolder(cleanedActive.folderSnapshot)) &&
+        _isCanonicalImported(cleanedActive.importedTags);
+    final activeId = state.activeStyleId;
+    final writeV2 = state.usesStyleProfiles ||
+        state.styleSequence > 1 ||
+        state.styleNames.length > 1 ||
+        state.otherStyles.isNotEmpty ||
+        activeId != recommendDefaultStyleId;
+    final cleanedOtherStyles = <String, RecommendStyleData>{};
+    for (final entry in state.styleNames.entries) {
+      if (entry.key == activeId) continue;
+      final data = state.otherStyles[entry.key] ??
+          RecommendStyleData(id: entry.key);
+      final trustedOther = trustedState?.otherStyles[entry.key];
+      final otherFolderTrusted = trustedState != null &&
+          (identical(data.folderSnapshot, trustedOther?.folderSnapshot) ||
+              identical(data.folderSnapshot, trustedState.folderSnapshot));
+      // Inactive styles originate from validated KV reads and stay immutable.
+      // Skip cleaning only when already bounded, canonical, and sorted; large,
+      // unsorted, v1-migrated, or otherwise non-canonical data still cleans.
+      if (data.id == entry.key &&
+          (identical(data, trustedOther) ||
+              (otherFolderTrusted &&
+                  data.updatedAtMs >= 0 &&
+                  _isCanonicalFeedback(data.feedback) &&
+                  _isCanonicalImported(data.importedTags)) ||
+              _isCanonicalStyleData(data))) {
+        cleanedOtherStyles[entry.key] = data;
+        continue;
+      }
+      final cleaned = _cleanStyleContent(
+        feedback: data.feedback,
+        folderSnapshot: data.folderSnapshot,
+        importedTags: data.importedTags,
+        trustFolder: otherFolderTrusted,
+      );
+      if (stylesCanonical) {
+        stylesCanonical = _isCanonicalFeedback(cleaned.feedback) &&
+            (otherFolderTrusted ||
+                _isCanonicalFolder(cleaned.folderSnapshot)) &&
+            _isCanonicalImported(cleaned.importedTags);
+      }
+      cleanedOtherStyles[entry.key] = RecommendStyleData(
+        id: entry.key,
+        feedback:
+            Map<int, RecommendFeedbackEntry>.unmodifiable(cleaned.feedback),
+        folderSnapshot: cleaned.folderSnapshot,
+        importedTags: cleaned.importedTags,
+        updatedAtMs: data.updatedAtMs < 0 ? 0 : data.updatedAtMs,
+      );
+    }
+    final nextRev = writeV2 ? state.rev + 1 : state.rev;
+    final cleanedState = RecommendStoredState(
+      enabled: state.enabled,
+      feedback:
+          Map<int, RecommendFeedbackEntry>.unmodifiable(cleanedActive.feedback),
+      folderSnapshot: cleanedActive.folderSnapshot,
+      importedTags: cleanedActive.importedTags,
+      updatedAtMs: state.updatedAtMs < 0 ? 0 : state.updatedAtMs,
+      activeStyleId: activeId,
+      styleNames: Map<String, String>.unmodifiable(state.styleNames),
+      otherStyles: Map<String, RecommendStyleData>.unmodifiable(
+        cleanedOtherStyles,
+      ),
+      styleSequence: state.styleSequence,
+      rev: nextRev,
+      usesStyleProfiles: writeV2,
+    );
+
+    if (!cleanedState.hasAnyData) {
+      await _writePayloadUnlocked('');
+      return RecommendStoredState.disabledEmpty;
+    }
+
+    if (!writeV2) {
+      final feedbackJson = <String, Object?>{
+        for (final entry in cleanedState.feedback.entries)
+          '${entry.key}': entry.value.toJson(),
+      };
+      final payloadMap = <String, Object?>{
+        'v': _schemaVersion,
+        'enabled': cleanedState.enabled,
+        if (feedbackJson.isNotEmpty) 'feedback': feedbackJson,
+        if (cleanedState.folderSnapshot != null)
+          'folder': cleanedState.folderSnapshot!.toCanonicalJson(),
+        if (cleanedState.importedTags.isNotEmpty)
+          'imported': cleanedState.importedTags.toJson(),
+        if (cleanedState.updatedAtMs > 0) 'at': cleanedState.updatedAtMs,
+      };
+      final payload = _shouldOffloadEncode(cleanedState)
+          ? await compute(_encodeJsonPayload, payloadMap)
+          : jsonEncode(payloadMap);
+      final cacheable =
+          stylesCanonical && _isCanonicalV1Envelope(cleanedState);
+      await _writePayloadUnlocked(
+        payload,
+        cacheState: cacheable ? cleanedState : null,
+      );
+      return cleanedState;
+    }
+
+    final stylesJson = <Map<String, Object?>>[];
+    for (final entry in cleanedState.styleNames.entries) {
+      final id = entry.key;
+      final isActive = id == cleanedState.activeStyleId;
+      final data = isActive ? null : cleanedState.otherStyles[id];
+      final feedback = isActive
+          ? cleanedState.feedback
+          : (data?.feedback ?? const <int, RecommendFeedbackEntry>{});
+      final folder =
+          isActive ? cleanedState.folderSnapshot : data?.folderSnapshot;
+      final imported = isActive
+          ? cleanedState.importedTags
+          : (data?.importedTags ?? RecommendImportedTags.empty);
+      final atMs =
+          isActive ? cleanedState.updatedAtMs : (data?.updatedAtMs ?? 0);
+      final feedbackJson = <String, Object?>{
+        for (final item in feedback.entries)
+          '${item.key}': item.value.toJson(),
+      };
+      stylesJson.add(<String, Object?>{
+        'id': id,
+        'name': entry.value,
+        if (feedbackJson.isNotEmpty) 'feedback': feedbackJson,
+        if (folder != null) 'folder': folder.toCanonicalJson(),
+        if (imported.isNotEmpty) 'imported': imported.toJson(),
+        if (atMs > 0) 'at': atMs,
+      });
+    }
+    final payloadMap = <String, Object?>{
+      'v': _schemaVersionStyles,
+      'enabled': cleanedState.enabled,
+      'activeStyleId': cleanedState.activeStyleId,
+      'styles': stylesJson,
+      if (cleanedState.updatedAtMs > 0) 'at': cleanedState.updatedAtMs,
+      'rev': nextRev,
+      'seq': cleanedState.styleSequence,
+    };
+    final payload = _shouldOffloadEncode(cleanedState)
+        ? await compute(_encodeJsonPayload, payloadMap)
+        : jsonEncode(payloadMap);
+    final cacheable =
+        stylesCanonical && _isCanonicalV2Envelope(cleanedState);
+    await _writePayloadUnlocked(
+      payload,
+      cacheState: cacheable ? cleanedState : null,
+    );
+    return cleanedState;
+  }
+
+  /// Explicitly enables or disables the local reading preference experiment.
+  Future<RecommendStoredState> setEnabled(bool enabled) {
+    return _runSerialized(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      final next = current.copyWith(
+        enabled: enabled,
+        updatedAtMs: _nowMs(),
+      );
+      return _writeStateUnlocked(next);
+    });
+  }
+
+  /// Records explicit like/dislike feedback for a tagged work, or retracts
+  /// feedback when [vote] is [TagFeedbackVote.neutral].
+  ///
+  /// Throws [ArgumentError] if [workId] <= 0 or if a non-neutral vote has no
+  /// usable tags (untagged works must never be recorded as feedback).
+  Future<RecommendFeedbackMutationResult> setFeedback({
+    required int workId,
+    required TagFeedbackVote vote,
+    required Iterable<String> tags,
+  }) {
+    if (workId <= 0) {
+      throw ArgumentError.value(workId, 'workId', 'must be > 0');
+    }
+    final normalizedTags = normalizeRecommendTagList(tags);
+    if (vote != TagFeedbackVote.neutral && normalizedTags.isEmpty) {
+      throw ArgumentError.value(
+        tags,
+        'tags',
+        'cannot record explicit feedback for an untagged work',
+      );
+    }
+    return _runSerialized(() async {
+      final current = await _loadEnabledForWriteUnlocked();
+      final previousEntry = current.feedback[workId];
+      final nextFeedback =
+          Map<int, RecommendFeedbackEntry>.of(current.feedback);
+      final now = _nowMs();
+      RecommendFeedbackEntry? nextEntry;
+      if (vote == TagFeedbackVote.neutral) {
+        nextFeedback.remove(workId);
+      } else {
+        nextEntry = RecommendFeedbackEntry(
+          workId: workId,
+          vote: vote,
+          tags: normalizedTags,
+          updatedAtMs: now,
+        );
+        nextFeedback[workId] = nextEntry;
+      }
+      final saved = await _writeStateUnlocked(
+        current.copyWith(feedback: nextFeedback, updatedAtMs: now),
+      );
+      return RecommendFeedbackMutationResult(
+        workId: workId,
+        previousEntry: previousEntry,
+        currentEntry: saved.feedback[workId],
+        state: saved,
+      );
+    });
+  }
+
+  /// Reverts a previous feedback mutation without clobbering concurrent edits
+  /// to other works, folder snapshot, or imported tags.
+  Future<RecommendStoredState> undoFeedbackMutation(
+    RecommendFeedbackMutationResult mutation,
+  ) {
+    return _runSerialized(() async {
+      final current = await _loadEnabledForWriteUnlocked();
+      if (mutation.state.activeStyleId != current.activeStyleId) {
+        throw StateError('当前风格已切换，已阻止撤销旧风格的反馈');
+      }
+      final nextFeedback =
+          Map<int, RecommendFeedbackEntry>.of(current.feedback);
+      final prev = mutation.previousEntry;
+      if (prev == null || !prev.isValid) {
+        nextFeedback.remove(mutation.workId);
+      } else {
+        nextFeedback[mutation.workId] = prev;
+      }
+      return _writeStateUnlocked(
+        current.copyWith(feedback: nextFeedback, updatedAtMs: _nowMs()),
+      );
+    });
+  }
+
+  /// Persists a user-confirmed read-only official folder snapshot (intersected
+  /// tagged work IDs and missing count only).
+  Future<RecommendStoredState> saveFolderSnapshot(
+    RecommendFolderSnapshot snapshot,
+  ) {
+    final limitError = validateWholeFolderSnapshotLimits(snapshot);
+    if (limitError != null) {
+      throw ArgumentError(limitError);
+    }
+    return _runSerialized(() async {
+      final current = await _loadEnabledForWriteUnlocked();
+      final now = _nowMs();
+      final stamped = snapshot.capturedAtMs > 0
+          ? snapshot
+          : RecommendFolderSnapshot(
+              folderId: snapshot.folderId,
+              folderName: snapshot.folderName,
+              taggedWorkIds: snapshot.taggedWorkIds,
+              missingTagCount: snapshot.missingTagCount,
+              fetchedPages: snapshot.fetchedPages,
+              maxPage: snapshot.maxPage,
+              capturedAtMs: now,
+              wholeFolder: snapshot.wholeFolder,
+              maxBooks: snapshot.maxBooks,
+              fetchedTags: snapshot.fetchedTags,
+            );
+      return _writeStateUnlocked(
+        current.copyWith(folderSnapshot: stamped, updatedAtMs: now),
+      );
+    });
+  }
+
+  /// Clears only the saved official folder snapshot.
+  Future<RecommendStoredState> clearFolderSnapshot() {
+    return _runSerialized(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      return _writeStateUnlocked(
+        current.copyWith(clearFolderSnapshot: true, updatedAtMs: _nowMs()),
+      );
+    });
+  }
+
+  /// Persists confirmed normalized imported tags (never raw pasted text).
+  Future<RecommendStoredState> saveImportedTags({
+    required Iterable<String> orderedTags,
+    required Iterable<String> excludedTags,
+  }) {
+    return _runSerialized(() async {
+      final current = await _loadEnabledForWriteUnlocked();
+      final now = _nowMs();
+      final normalized = RecommendImportedTags.normalized(
+        orderedTags: orderedTags,
+        excludedTags: excludedTags,
+        updatedAtMs: now,
+      );
+      return _writeStateUnlocked(
+        current.copyWith(importedTags: normalized, updatedAtMs: now),
+      );
+    });
+  }
+
+  /// Clears only the confirmed imported tags.
+  Future<RecommendStoredState> clearImportedTags() {
+    return _runSerialized(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      return _writeStateUnlocked(
+        current.copyWith(
+          importedTags: RecommendImportedTags.empty,
+          updatedAtMs: _nowMs(),
+        ),
+      );
+    });
+  }
+
+  String _validatedStyleName(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError('风格名称不能为空');
+    }
+    if (RegExp(r'[\x00-\x1F\x7F-\x9F]').hasMatch(trimmed)) {
+      throw ArgumentError('风格名称不能包含控制字符');
+    }
+    if (trimmed.runes.length > maxRecommendStyleNameCodePoints) {
+      throw ArgumentError('风格名称最多 $maxRecommendStyleNameCodePoints 个字');
+    }
+    return trimmed;
+  }
+
+  void _ensureUniqueStyleName(
+    RecommendStoredState state,
+    String name, {
+    String? ignoreId,
+  }) {
+    final key = name.toLowerCase();
+    for (final entry in state.styleNames.entries) {
+      if (entry.key == ignoreId) continue;
+      if (entry.value.toLowerCase() == key) {
+        throw StateError('已存在同名风格');
+      }
+    }
+  }
+
+  RecommendStyleData _activeStyleData(RecommendStoredState state) {
+    return RecommendStyleData(
+      id: state.activeStyleId,
+      feedback: state.feedback,
+      folderSnapshot: state.folderSnapshot,
+      importedTags: state.importedTags,
+      updatedAtMs: state.updatedAtMs,
+    );
+  }
+
+  /// Creates a new empty named taste style and activates it in one write.
+  Future<RecommendStoredState> createStyle(String name) {
+    final trimmedName = _validatedStyleName(name);
+    return _runSerialized(() async {
+      final current = await _loadEnabledForWriteUnlocked();
+      _ensureUniqueStyleName(current, trimmedName);
+      if (current.styleNames.length >= maxRecommendStyles) {
+        throw StateError('最多保留 $maxRecommendStyles 个风格');
+      }
+      var serial = current.styleSequence < 1 ? 1 : current.styleSequence;
+      while (current.styleNames.containsKey('s$serial')) {
+        serial++;
+      }
+      final newId = 's$serial';
+      final now = _nowMs();
+      final otherStyles = <String, RecommendStyleData>{
+        ...current.otherStyles,
+        current.activeStyleId: _activeStyleData(current),
+      };
+      final styleNames = <String, String>{
+        ...current.styleNames,
+        newId: trimmedName,
+      };
+      final next = RecommendStoredState(
+        enabled: current.enabled,
+        activeStyleId: newId,
+        feedback: const <int, RecommendFeedbackEntry>{},
+        folderSnapshot: null,
+        importedTags: RecommendImportedTags.empty,
+        updatedAtMs: now,
+        styleNames: Map<String, String>.unmodifiable(styleNames),
+        otherStyles: Map<String, RecommendStyleData>.unmodifiable(otherStyles),
+        styleSequence: serial + 1,
+        rev: current.rev,
+        usesStyleProfiles: true,
+      );
+      return _writeStateUnlocked(next);
+    });
+  }
+
+  /// Switches the active style to [id] without touching any style's data.
+  Future<RecommendStoredState> switchStyle(String id) {
+    return _runSerialized(() async {
+      final current = await _loadEnabledForWriteUnlocked();
+      if (!current.styleNames.containsKey(id)) {
+        throw StateError('风格不存在');
+      }
+      if (id == current.activeStyleId) {
+        return current;
+      }
+      final otherStyles = <String, RecommendStyleData>{
+        ...current.otherStyles,
+        current.activeStyleId: _activeStyleData(current),
+      };
+      final target = otherStyles.remove(id) ?? RecommendStyleData(id: id);
+      final next = RecommendStoredState(
+        enabled: current.enabled,
+        activeStyleId: id,
+        feedback: target.feedback,
+        folderSnapshot: target.folderSnapshot,
+        importedTags: target.importedTags,
+        updatedAtMs: _nowMs(),
+        styleNames: current.styleNames,
+        otherStyles: Map<String, RecommendStyleData>.unmodifiable(otherStyles),
+        styleSequence: current.styleSequence,
+        rev: current.rev,
+        usesStyleProfiles: true,
+      );
+      return _writeStateUnlocked(next);
+    });
+  }
+
+  /// Renames a non-default style. The reserved default style keeps `综合`.
+  Future<RecommendStoredState> renameStyle(String id, String name) {
+    final trimmedName = _validatedStyleName(name);
+    return _runSerialized(() async {
+      final current = await _loadEnabledForWriteUnlocked();
+      if (id == recommendDefaultStyleId) {
+        throw StateError('默认风格不可重命名');
+      }
+      if (!current.styleNames.containsKey(id)) {
+        throw StateError('风格不存在');
+      }
+      _ensureUniqueStyleName(current, trimmedName, ignoreId: id);
+      final styleNames = <String, String>{
+        ...current.styleNames,
+        id: trimmedName,
+      };
+      final next = RecommendStoredState(
+        enabled: current.enabled,
+        activeStyleId: current.activeStyleId,
+        feedback: current.feedback,
+        folderSnapshot: current.folderSnapshot,
+        importedTags: current.importedTags,
+        updatedAtMs: _nowMs(),
+        styleNames: Map<String, String>.unmodifiable(styleNames),
+        otherStyles: current.otherStyles,
+        styleSequence: current.styleSequence,
+        rev: current.rev,
+        usesStyleProfiles: true,
+      );
+      return _writeStateUnlocked(next);
+    });
+  }
+
+  /// Deletes a non-default style; deleting the active style returns to default.
+  Future<RecommendStoredState> deleteStyle(String id) {
+    return _runSerialized(() async {
+      final current = await _loadEnabledForWriteUnlocked();
+      if (id == recommendDefaultStyleId) {
+        throw StateError('默认风格不可删除');
+      }
+      if (!current.styleNames.containsKey(id)) {
+        throw StateError('风格不存在');
+      }
+      final now = _nowMs();
+      final styleNames = <String, String>{...current.styleNames}
+        ..remove(id);
+      final otherStyles = <String, RecommendStyleData>{
+        ...current.otherStyles,
+      };
+      if (id == current.activeStyleId) {
+        final fallback = otherStyles.remove(recommendDefaultStyleId) ??
+            const RecommendStyleData(id: recommendDefaultStyleId);
+        final next = RecommendStoredState(
+          enabled: current.enabled,
+          activeStyleId: recommendDefaultStyleId,
+          feedback: fallback.feedback,
+          folderSnapshot: fallback.folderSnapshot,
+          importedTags: fallback.importedTags,
+          updatedAtMs: now,
+          styleNames: Map<String, String>.unmodifiable(styleNames),
+          otherStyles:
+              Map<String, RecommendStyleData>.unmodifiable(otherStyles),
+          styleSequence: current.styleSequence,
+          rev: current.rev,
+          usesStyleProfiles: true,
+        );
+        return _writeStateUnlocked(next);
+      }
+      otherStyles.remove(id);
+      final next = RecommendStoredState(
+        enabled: current.enabled,
+        activeStyleId: current.activeStyleId,
+        feedback: current.feedback,
+        folderSnapshot: current.folderSnapshot,
+        importedTags: current.importedTags,
+        updatedAtMs: now,
+        styleNames: Map<String, String>.unmodifiable(styleNames),
+        otherStyles: Map<String, RecommendStyleData>.unmodifiable(otherStyles),
+        styleSequence: current.styleSequence,
+        rev: current.rev,
+        usesStyleProfiles: true,
+      );
+      return _writeStateUnlocked(next);
+    });
+  }
+
+  /// Clears all persisted reading preference state (feedback, folder snapshot,
+  /// imported tags) and disables the experiment back to default OFF.
+  Future<RecommendStoredState> clearAndDisable() {
+    return _runSerialized(() async {
+      await _writePayloadUnlocked('');
+      return RecommendStoredState.disabledEmpty;
+    });
+  }
+}
+
+/// Pure top-level JSON encoder used with `compute()` for large payloads.
+String _encodeJsonPayload(Map<String, Object?> data) => jsonEncode(data);
+
+int _estimateFolderBytes(RecommendFolderSnapshot? folder) {
+  if (folder == null) return 0;
+  var bytes = 64 + folder.taggedWorkIds.length * 8;
+  for (final entry in folder.fetchedTags.entries) {
+    bytes += estimateRecommendFetchedTagEntryBytes(entry.key, entry.value);
+  }
+  return bytes;
+}
+
+bool _shouldOffloadEncode(RecommendStoredState state) {
+  var estimatedBytes = 128 +
+      state.feedback.length * 96 +
+      state.importedTags.orderedTags.length * 24 +
+      state.importedTags.excludedTags.length * 24 +
+      _estimateFolderBytes(state.folderSnapshot);
+  if (estimatedBytes >= _largePayloadComputeThreshold) return true;
+  for (final style in state.otherStyles.values) {
+    estimatedBytes += 64 +
+        style.feedback.length * 96 +
+        style.importedTags.orderedTags.length * 24 +
+        style.importedTags.excludedTags.length * 24 +
+        _estimateFolderBytes(style.folderSnapshot);
+    if (estimatedBytes >= _largePayloadComputeThreshold) return true;
+  }
+  return false;
+}
+
+/// Whether [tag] is already a fixed point of `normalizeRecommendTag`.
+///
+/// Accepts ordinary non-whitespace text and single interior ASCII spaces;
+/// rejects control/Unicode whitespace and over-limit text so the round-trip
+/// check can skip allocation-heavy normalization safely.
+bool _isCanonicalTag(String tag) {
+  if (tag.isEmpty || tag.length > maxShelfTagLength) return false;
+  var previousWasSpace = false;
+  for (var i = 0; i < tag.length; i++) {
+    final unit = tag.codeUnitAt(i);
+    if (unit == 0x20) {
+      if (i == 0 || i == tag.length - 1 || previousWasSpace) return false;
+      previousWasSpace = true;
+      continue;
+    }
+    previousWasSpace = false;
+    if (unit <= 0x1F || unit == 0x7F) return false;
+    if (unit >= 0x80 &&
+        (unit <= 0x9F ||
+            unit == 0xA0 ||
+            unit == 0x1680 ||
+            (unit >= 0x2000 && unit <= 0x200A) ||
+            unit == 0x2028 ||
+            unit == 0x2029 ||
+            unit == 0x202F ||
+            unit == 0x205F ||
+            unit == 0x3000 ||
+            unit == 0xFEFF)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool _isCanonicalFeedback(
+  Map<int, RecommendFeedbackEntry> feedback,
+) {
+  if (feedback.length > maxRecommendFeedbackEntries) return false;
+  var previousWorkId = 0;
+  for (final entry in feedback.entries) {
+    final workId = entry.key;
+    if (workId <= previousWorkId || workId <= 0) return false;
+    final item = entry.value;
+    if (item.workId != workId || !item.isValid || item.updatedAtMs < 0) {
+      return false;
+    }
+    final tags = item.tags;
+    if (tags.isEmpty || tags.length > maxShelfTagsPerItem) return false;
+    for (final tag in tags) {
+      if (!_isCanonicalTag(tag)) return false;
+    }
+    previousWorkId = workId;
+  }
+  return true;
+}
+
+bool _isCanonicalFolder(RecommendFolderSnapshot? folder) {
+  if (folder == null) return true;
+  if (folder.folderId < 0 ||
+      folder.missingTagCount < 0 ||
+      folder.fetchedPages < 1 ||
+      folder.maxPage < folder.fetchedPages ||
+      folder.capturedAtMs < 0) {
+    return false;
+  }
+  if (sanitizeRecommendFolderName(
+        folder.folderName,
+        folderId: folder.folderId,
+      ) !=
+      folder.folderName) {
+    return false;
+  }
+  final ids = folder.taggedWorkIds;
+  final idLimit = folder.wholeFolder
+      ? maxWholeFolderWorks
+      : maxRecommendFolderWorkIds;
+  if (ids.length > idLimit) return false;
+  if (folder.maxBooks != null &&
+      (folder.maxBooks! < 1 || folder.maxBooks! > maxWholeFolderWorks)) {
+    return false;
+  }
+  if (!folder.wholeFolder && folder.maxBooks != null) return false;
+  if (folder.wholeFolder) {
+    if (folder.missingTagCount > maxWholeFolderWorks ||
+        ids.length + folder.missingTagCount > maxWholeFolderWorks ||
+        (folder.maxBooks != null &&
+            ids.length + folder.missingTagCount > folder.maxBooks!)) {
+      return false;
+    }
+  }
+  var previousId = 0;
+  for (final id in ids) {
+    if (id <= previousId) return false;
+    previousId = id;
+  }
+  final fetched = folder.fetchedTags;
+  if (fetched.isNotEmpty) {
+    if (fetched.length > ids.length) return false;
+    var previousKey = 0;
+    var idIndex = 0;
+    for (final entry in fetched.entries) {
+      final key = entry.key;
+      if (key <= previousKey) return false;
+      previousKey = key;
+      while (idIndex < ids.length && ids[idIndex] < key) {
+        idIndex++;
+      }
+      if (idIndex >= ids.length || ids[idIndex] != key) return false;
+      idIndex++;
+      final tags = entry.value;
+      if (tags.isEmpty || tags.length > maxShelfTagsPerItem) return false;
+      for (final tag in tags) {
+        if (!_isCanonicalTag(tag)) return false;
+      }
+      if (tags.length == 2) {
+        if (tags[0].toLowerCase() == tags[1].toLowerCase()) return false;
+      } else if (tags.length > 2) {
+        final seen = <String>{};
+        for (final tag in tags) {
+          if (!seen.add(tag.toLowerCase())) return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool _isCanonicalImported(RecommendImportedTags imported) {
+  if (imported.updatedAtMs < 0) return false;
+  if (imported.orderedTags.length > maxRecommendOrderedTags ||
+      imported.excludedTags.length > maxRecommendExcludedTags) {
+    return false;
+  }
+  for (final tag in imported.orderedTags) {
+    if (!_isCanonicalTag(tag)) return false;
+  }
+  for (final tag in imported.excludedTags) {
+    if (!_isCanonicalTag(tag)) return false;
+  }
+  return true;
+}
+
+bool _isCanonicalStyleContent({
+  required Map<int, RecommendFeedbackEntry> feedback,
+  required RecommendFolderSnapshot? folderSnapshot,
+  required RecommendImportedTags importedTags,
+}) {
+  return _isCanonicalFeedback(feedback) &&
+      _isCanonicalFolder(folderSnapshot) &&
+      _isCanonicalImported(importedTags);
+}
+
+bool _isCanonicalStyleData(RecommendStyleData data) {
+  return data.updatedAtMs >= 0 &&
+      _isCanonicalStyleContent(
+        feedback: data.feedback,
+        folderSnapshot: data.folderSnapshot,
+        importedTags: data.importedTags,
+      );
+}
+
+bool _isCanonicalV1Envelope(RecommendStoredState state) {
+  return !state.usesStyleProfiles &&
+      state.activeStyleId == recommendDefaultStyleId &&
+      state.styleNames.length == 1 &&
+      state.styleNames[recommendDefaultStyleId] == recommendDefaultStyleName &&
+      state.otherStyles.isEmpty &&
+      state.styleSequence == 1 &&
+      state.rev == 0 &&
+      state.updatedAtMs >= 0;
+}
+
+bool _isCanonicalV2Envelope(RecommendStoredState state) {
+  if (!state.usesStyleProfiles) return false;
+  if (state.rev < 0 ||
+      state.updatedAtMs < 0 ||
+      state.styleSequence < 1) {
+    return false;
+  }
+  final activeId = state.activeStyleId;
+  if (!_isValidStyleId(activeId)) return false;
+  final names = state.styleNames;
+  if (names.isEmpty || names.length > maxRecommendStyles) return false;
+  var hasDefault = false;
+  var maxSerialSuffix = 0;
+  final seenNames = <String>{};
+  for (final entry in names.entries) {
+    final id = entry.key;
+    final name = entry.value;
+    if (!_isValidStyleId(id) || !isValidRecommendStyleName(name)) {
+      return false;
+    }
+    if (id == recommendDefaultStyleId) {
+      if (name != recommendDefaultStyleName) return false;
+      hasDefault = true;
+    }
+    if (!seenNames.add(name.toLowerCase())) return false;
+    if (id.startsWith('s')) {
+      final serial = int.tryParse(id.substring(1));
+      if (serial != null && serial > maxSerialSuffix) {
+        maxSerialSuffix = serial;
+      }
+    }
+  }
+  if (!hasDefault || !names.containsKey(activeId)) return false;
+  if (state.styleSequence <= maxSerialSuffix) return false;
+  if (state.otherStyles.length != names.length - 1) return false;
+  for (final entry in state.otherStyles.entries) {
+    final id = entry.key;
+    if (id == activeId || !names.containsKey(id)) return false;
+    final data = entry.value;
+    if (data.id != id || data.updatedAtMs < 0) return false;
+  }
+  return true;
+}
+
+RecommendStateInspection _inspectRawPayload(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return const RecommendStateInspection(
+      state: RecommendStoredState.disabledEmpty,
+      issue: null,
+    );
+  }
+
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(trimmed);
+  } catch (error) {
+    return RecommendStateInspection(
+      state: RecommendStoredState.disabledEmpty,
+      issue: RecommendStorageException(
+        kind: RecommendStorageErrorKind.corruptJson,
+        detail: 'JSON decode failed: $error',
+      ),
+    );
+  }
+
+  if (decoded is! Map) {
+    return RecommendStateInspection(
+      state: RecommendStoredState.disabledEmpty,
+      issue: RecommendStorageException(
+        kind: RecommendStorageErrorKind.invalidStructure,
+        detail: 'Root JSON value must be an object, got ${decoded.runtimeType}.',
+      ),
+    );
+  }
+
+  if (!decoded.containsKey('v')) {
+    return const RecommendStateInspection(
+      state: RecommendStoredState.disabledEmpty,
+      issue: RecommendStorageException(
+        kind: RecommendStorageErrorKind.invalidStructure,
+        detail: 'Missing required schema version "v".',
+      ),
+    );
+  }
+
+  final rawVersion = decoded['v'];
+  if (rawVersion is! int ||
+      (rawVersion != _schemaVersion && rawVersion != _schemaVersionStyles)) {
+    return RecommendStateInspection(
+      state: RecommendStoredState.disabledEmpty,
+      issue: RecommendStorageException(
+        kind: RecommendStorageErrorKind.unsupportedVersion,
+        detail: 'Unsupported recommend schema version: $rawVersion.',
+        foundVersion: rawVersion,
+      ),
+    );
+  }
+  if (rawVersion == _schemaVersion) {
+    return _inspectV1Payload(decoded);
+  }
+  return _inspectV2Payload(decoded);
+}
+
+RecommendStateInspection _invalidStructureInspection(String detail) {
+  return RecommendStateInspection(
+    state: RecommendStoredState.disabledEmpty,
+    issue: RecommendStorageException(
+      kind: RecommendStorageErrorKind.invalidStructure,
+      detail: detail,
+    ),
+  );
+}
+
+RecommendStateInspection _inspectV1Payload(Map<dynamic, dynamic> decoded) {
+  for (final key in decoded.keys) {
+    if (key is! String || !_knownRootKeys.contains(key)) {
+      return _invalidStructureInspection('Unrecognized root key "$key".');
+    }
+  }
+
+  if (decoded.containsKey('enabled') && decoded['enabled'] is! bool) {
+    return _invalidStructureInspection('Field "enabled" must be boolean.');
+  }
+  final enabled = decoded['enabled'] == true;
+
+  if (decoded.containsKey('at')) {
+    final rawAt = decoded['at'];
+    if (rawAt is! int || rawAt < 0) {
+      return _invalidStructureInspection(
+        'Field "at" must be a non-negative integer.',
+      );
+    }
+  }
+  final updatedAtMs = decoded['at'] is int ? decoded['at'] as int : 0;
+
+  final parsed = _parseStyleContentFields(decoded);
+  if (parsed.fatalIssue != null) {
+    return RecommendStateInspection(
+      state: RecommendStoredState.disabledEmpty,
+      issue: parsed.fatalIssue,
+    );
+  }
+
+  final state = RecommendStoredState(
+    enabled: enabled,
+    feedback: Map<int, RecommendFeedbackEntry>.unmodifiable(parsed.feedback),
+    folderSnapshot: parsed.folderSnapshot,
+    importedTags: parsed.importedTags,
+    updatedAtMs: updatedAtMs,
+  );
+
+  if (parsed.corruptedEntries > 0) {
+    return RecommendStateInspection(
+      state: state,
+      issue: RecommendStorageException(
+        kind: RecommendStorageErrorKind.partialCorruption,
+        detail: parsed.firstCorruptDetail ??
+            'Partial corruption in feedback entries.',
+        corruptedEntryCount: parsed.corruptedEntries,
+      ),
+    );
+  }
+
+  return RecommendStateInspection(state: state, issue: null);
+}
+
+final RegExp _styleIdControlCharsPattern = RegExp(r'[\x00-\x1F\x7F-\x9F]');
+
+bool _isValidStyleId(String id) {
+  return id.isNotEmpty &&
+      id == id.trim() &&
+      id.runes.length <= 64 &&
+      !_styleIdControlCharsPattern.hasMatch(id);
+}
+
+RecommendStateInspection _inspectV2Payload(Map<dynamic, dynamic> decoded) {
+  for (final key in decoded.keys) {
+    if (key is! String || !_knownRootKeysV2.contains(key)) {
+      return _invalidStructureInspection('Unrecognized root key "$key".');
+    }
+  }
+
+  if (decoded.containsKey('enabled') && decoded['enabled'] is! bool) {
+    return _invalidStructureInspection('Field "enabled" must be boolean.');
+  }
+  final enabled = decoded['enabled'] == true;
+
+  if (decoded.containsKey('at')) {
+    final rawAt = decoded['at'];
+    if (rawAt is! int || rawAt < 0) {
+      return _invalidStructureInspection(
+        'Field "at" must be a non-negative integer.',
+      );
+    }
+  }
+  final rootAt = decoded['at'] is int ? decoded['at'] as int : 0;
+
+  if (decoded.containsKey('rev')) {
+    final rawRev = decoded['rev'];
+    if (rawRev is! int || rawRev < 0) {
+      return _invalidStructureInspection(
+        'Field "rev" must be a non-negative integer.',
+      );
+    }
+  }
+  final rev = decoded['rev'] is int ? decoded['rev'] as int : 0;
+
+  int? persistedSeq;
+  if (decoded.containsKey('seq')) {
+    final rawSeq = decoded['seq'];
+    if (rawSeq is! int || rawSeq < 1) {
+      return _invalidStructureInspection(
+        'Field "seq" must be a positive integer.',
+      );
+    }
+    persistedSeq = rawSeq;
+  }
+
+  final rawActiveId = decoded['activeStyleId'];
+  if (rawActiveId is! String || !_isValidStyleId(rawActiveId)) {
+    return _invalidStructureInspection(
+      'Field "activeStyleId" must be a valid style ID.',
+    );
+  }
+  final activeStyleId = rawActiveId;
+
+  final rawStyles = decoded['styles'];
+  if (rawStyles is! List || rawStyles.isEmpty) {
+    return _invalidStructureInspection('Field "styles" must be a non-empty list.');
+  }
+  if (rawStyles.length > maxRecommendStyles) {
+    return _invalidStructureInspection(
+      'Too many styles: ${rawStyles.length}.',
+    );
+  }
+
+  var corruptedEntries = 0;
+  String? firstCorruptDetail;
+  final styleNames = <String, String>{};
+  final parsedStyles = <String, RecommendStyleData>{};
+  final seenNames = <String>{};
+  var hasDefault = false;
+  var maxSerialSuffix = 0;
+
+  for (final rawStyle in rawStyles) {
+    if (rawStyle is! Map) {
+      return _invalidStructureInspection(
+        'Each style entry must be an object.',
+      );
+    }
+    for (final key in rawStyle.keys) {
+      if (key is! String || !_knownStyleKeys.contains(key)) {
+        return _invalidStructureInspection(
+          'Style contains unrecognized key "$key".',
+        );
+      }
+    }
+    final rawId = rawStyle['id'];
+    if (rawId is! String || !_isValidStyleId(rawId)) {
+      return _invalidStructureInspection('Style has an invalid "id".');
+    }
+    final id = rawId;
+    if (parsedStyles.containsKey(id)) {
+      return _invalidStructureInspection('Duplicate style id "$id".');
+    }
+    final rawName = rawStyle['name'];
+    if (rawName is! String || !isValidRecommendStyleName(rawName)) {
+      return _invalidStructureInspection('Style "$id" has an invalid "name".');
+    }
+    final name = rawName;
+    if (id == recommendDefaultStyleId) {
+      if (name != recommendDefaultStyleName) {
+        return _invalidStructureInspection(
+          'Default style must keep its reserved name.',
+        );
+      }
+      hasDefault = true;
+    }
+    if (!seenNames.add(name.toLowerCase())) {
+      return _invalidStructureInspection('Duplicate style name "$name".');
+    }
+    var styleAt = 0;
+    if (rawStyle.containsKey('at')) {
+      final rawAt = rawStyle['at'];
+      if (rawAt is! int || rawAt < 0) {
+        return _invalidStructureInspection('Style "$id" has invalid "at".');
+      }
+      styleAt = rawAt;
+    }
+    if (id.startsWith('s')) {
+      final serial = int.tryParse(id.substring(1));
+      if (serial != null && serial > maxSerialSuffix) {
+        maxSerialSuffix = serial;
+      }
+    }
+    final parsed = _parseStyleContentFields(rawStyle, prefix: 'Style "$id": ');
+    if (parsed.fatalIssue != null) {
+      return RecommendStateInspection(
+        state: RecommendStoredState.disabledEmpty,
+        issue: parsed.fatalIssue,
+      );
+    }
+    corruptedEntries += parsed.corruptedEntries;
+    firstCorruptDetail ??= parsed.firstCorruptDetail;
+    styleNames[id] = name;
+    parsedStyles[id] = RecommendStyleData(
+      id: id,
+      feedback: Map<int, RecommendFeedbackEntry>.unmodifiable(parsed.feedback),
+      folderSnapshot: parsed.folderSnapshot,
+      importedTags: parsed.importedTags,
+      updatedAtMs: styleAt,
+    );
+  }
+
+  if (!hasDefault) {
+    return _invalidStructureInspection('Missing reserved default style.');
+  }
+  if (!parsedStyles.containsKey(activeStyleId)) {
+    return _invalidStructureInspection(
+      'Active style "$activeStyleId" does not exist in styles.',
+    );
+  }
+  final styleSequence = persistedSeq ?? (maxSerialSuffix + 1);
+  if (styleSequence <= maxSerialSuffix) {
+    return _invalidStructureInspection(
+      'Field "seq" must exceed existing style serials.',
+    );
+  }
+  final active = parsedStyles[activeStyleId]!;
+  final otherStyles = <String, RecommendStyleData>{
+    for (final entry in parsedStyles.entries)
+      if (entry.key != activeStyleId) entry.key: entry.value,
+  };
+  final state = RecommendStoredState(
+    enabled: enabled,
+    feedback: active.feedback,
+    folderSnapshot: active.folderSnapshot,
+    importedTags: active.importedTags,
+    updatedAtMs: rootAt > 0 ? rootAt : active.updatedAtMs,
+    activeStyleId: activeStyleId,
+    styleNames: Map<String, String>.unmodifiable(styleNames),
+    otherStyles: Map<String, RecommendStyleData>.unmodifiable(otherStyles),
+    styleSequence: styleSequence,
+    rev: rev,
+    usesStyleProfiles: true,
+  );
+  if (corruptedEntries > 0) {
+    return RecommendStateInspection(
+      state: state,
+      issue: RecommendStorageException(
+        kind: RecommendStorageErrorKind.partialCorruption,
+        detail: firstCorruptDetail ?? 'Partial corruption in style data.',
+        corruptedEntryCount: corruptedEntries,
+      ),
+    );
+  }
+  return RecommendStateInspection(state: state, issue: null);
+}
+
+class _ParsedStyleContent {
+  final Map<int, RecommendFeedbackEntry> feedback;
+  final RecommendFolderSnapshot? folderSnapshot;
+  final RecommendImportedTags importedTags;
+  final int corruptedEntries;
+  final String? firstCorruptDetail;
+  final RecommendStorageException? fatalIssue;
+
+  const _ParsedStyleContent({
+    this.feedback = const <int, RecommendFeedbackEntry>{},
+    this.folderSnapshot,
+    this.importedTags = RecommendImportedTags.empty,
+    this.corruptedEntries = 0,
+    this.firstCorruptDetail,
+    this.fatalIssue,
+  });
+}
+
+/// Shared strict validation for v1 root fields and each v2 style entry.
+_ParsedStyleContent _parseStyleContentFields(
+  Map<dynamic, dynamic> decoded, {
+  String prefix = '',
+}) {
+  var corruptedEntries = 0;
+  String? firstCorruptDetail;
+  void recordCorrupt(String detail) {
+    corruptedEntries++;
+    firstCorruptDetail ??= detail;
+  }
+
+  final validFeedback = <int, RecommendFeedbackEntry>{};
+  if (decoded.containsKey('feedback')) {
+    final rawFeedback = decoded['feedback'];
+    if (rawFeedback is! Map) {
+      return _ParsedStyleContent(
+        fatalIssue: RecommendStorageException(
+          kind: RecommendStorageErrorKind.invalidStructure,
+          detail: '${prefix}Field "feedback" must be an object.',
+        ),
+      );
+    }
+    for (final entry in rawFeedback.entries) {
+      final keyStr = entry.key is String ? (entry.key as String).trim() : '';
+      final workId = int.tryParse(keyStr);
+      if (entry.key is! String || workId == null || workId <= 0) {
+        recordCorrupt('Invalid feedback workId "${entry.key}".');
+        continue;
+      }
+      final val = entry.value;
+      if (val is! Map) {
+        recordCorrupt('Feedback for work $workId is not an object.');
+        continue;
+      }
+      final err = _validateFeedbackMap(workId, val);
+      if (err != null) {
+        recordCorrupt(err);
+        continue;
+      }
+      final typed = val.map<String, Object?>(
+        (k, v) => MapEntry<String, Object?>('$k', v),
+      );
+      final parsed = RecommendFeedbackEntry.fromJson(workId, typed);
+      if (parsed.isValid) {
+        validFeedback[workId] = parsed;
+      } else {
+        recordCorrupt('Feedback for work $workId is missing tags or vote.');
+      }
+    }
+  }
+
+  RecommendFolderSnapshot? folderSnapshot;
+  if (decoded.containsKey('folder')) {
+    final rawFolder = decoded['folder'];
+    if (rawFolder is! Map) {
+      return _ParsedStyleContent(
+        fatalIssue: RecommendStorageException(
+          kind: RecommendStorageErrorKind.invalidStructure,
+          detail: '${prefix}Field "folder" must be an object.',
+        ),
+      );
+    }
+    final err = _validateFolderMap(rawFolder);
+    if (err != null) {
+      return _ParsedStyleContent(
+        fatalIssue: RecommendStorageException(
+          kind: RecommendStorageErrorKind.invalidStructure,
+          detail: err,
+        ),
+      );
+    }
+    folderSnapshot = RecommendFolderSnapshot.fromJson(
+      rawFolder.map<String, Object?>((k, v) => MapEntry<String, Object?>('$k', v)),
+    );
+  }
+
+  var importedTags = RecommendImportedTags.empty;
+  if (decoded.containsKey('imported')) {
+    final rawImported = decoded['imported'];
+    if (rawImported is! Map) {
+      return _ParsedStyleContent(
+        fatalIssue: RecommendStorageException(
+          kind: RecommendStorageErrorKind.invalidStructure,
+          detail: '${prefix}Field "imported" must be an object.',
+        ),
+      );
+    }
+    final err = _validateImportedMap(rawImported);
+    if (err != null) {
+      return _ParsedStyleContent(
+        fatalIssue: RecommendStorageException(
+          kind: RecommendStorageErrorKind.invalidStructure,
+          detail: err,
+        ),
+      );
+    }
+    importedTags = RecommendImportedTags.fromJson(
+      rawImported.map<String, Object?>(
+        (k, v) => MapEntry<String, Object?>('$k', v),
+      ),
+    );
+  }
+
+  return _ParsedStyleContent(
+    feedback: validFeedback,
+    folderSnapshot: folderSnapshot,
+    importedTags: importedTags,
+    corruptedEntries: corruptedEntries,
+    firstCorruptDetail: firstCorruptDetail,
+  );
+}
+
+class _CleanedStyleContent {
+  final Map<int, RecommendFeedbackEntry> feedback;
+  final RecommendFolderSnapshot? folderSnapshot;
+  final RecommendImportedTags importedTags;
+
+  const _CleanedStyleContent({
+    required this.feedback,
+    required this.folderSnapshot,
+    required this.importedTags,
+  });
+}
+
+_CleanedStyleContent _cleanStyleContent({
+  required Map<int, RecommendFeedbackEntry> feedback,
+  required RecommendFolderSnapshot? folderSnapshot,
+  required RecommendImportedTags importedTags,
+  bool trustFolder = false,
+}) {
+  final validEntries = <RecommendFeedbackEntry>[];
+  for (final entry in feedback.entries) {
+    final workId = entry.key;
+    final item = entry.value;
+    if (workId <= 0 || !item.isValid) continue;
+    final normalizedTags = normalizeRecommendTagList(item.tags);
+    if (normalizedTags.isEmpty) continue;
+    validEntries.add(
+      RecommendFeedbackEntry(
+        workId: workId,
+        vote: item.vote,
+        tags: normalizedTags,
+        updatedAtMs: item.updatedAtMs < 0 ? 0 : item.updatedAtMs,
+      ),
+    );
+  }
+  if (validEntries.length > maxRecommendFeedbackEntries) {
+    validEntries.sort((a, b) {
+      final byTime = b.updatedAtMs.compareTo(a.updatedAtMs);
+      if (byTime != 0) return byTime;
+      return b.workId.compareTo(a.workId);
+    });
+    validEntries.removeRange(
+      maxRecommendFeedbackEntries,
+      validEntries.length,
+    );
+  }
+  validEntries.sort((a, b) => a.workId.compareTo(b.workId));
+  final cleanedFeedback = <int, RecommendFeedbackEntry>{
+    for (final item in validEntries) item.workId: item,
+  };
+
+  final cleanedImported = RecommendImportedTags.normalized(
+    orderedTags: importedTags.orderedTags,
+    excludedTags: importedTags.excludedTags,
+    updatedAtMs: importedTags.updatedAtMs,
+  );
+
+  final folder = folderSnapshot;
+  RecommendFolderSnapshot? cleanedFolder;
+  if (folder != null) {
+    if (trustFolder || _isCanonicalFolder(folder)) {
+      cleanedFolder = folder;
+    } else {
+      final limitError = validateWholeFolderSnapshotLimits(folder);
+      if (limitError != null) {
+        throw ArgumentError(limitError);
+      }
+      final fid = folder.folderId < 0 ? 0 : folder.folderId;
+      final idSet = <int>{
+        for (final id in folder.taggedWorkIds)
+          if (id > 0) id,
+      };
+      final sortedIds = idSet.toList()..sort();
+      final keepAllIds = folder.wholeFolder ||
+          sortedIds.length <= maxRecommendFolderWorkIds;
+      final finalIds = keepAllIds
+          ? sortedIds
+          : sortedIds.sublist(0, maxRecommendFolderWorkIds);
+      final allowedIds = keepAllIds ? idSet : finalIds.toSet();
+      final cleanedFetchedTags = folder.fetchedTags.isEmpty
+          ? const <int, List<String>>{}
+          : sanitizeRecommendFolderFetchedTags(
+              folder.fetchedTags,
+              allowedWorkIds: allowedIds,
+            );
+      final safeFp = folder.fetchedPages < 1 ? 1 : folder.fetchedPages;
+      final safeMp = folder.maxPage < safeFp ? safeFp : folder.maxPage;
+      cleanedFolder = RecommendFolderSnapshot(
+        folderId: fid,
+        folderName: sanitizeRecommendFolderName(
+          folder.folderName,
+          folderId: fid,
+        ),
+        taggedWorkIds: List<int>.unmodifiable(finalIds),
+        missingTagCount:
+            folder.missingTagCount < 0 ? 0 : folder.missingTagCount,
+        fetchedPages: safeFp,
+        maxPage: safeMp,
+        capturedAtMs: folder.capturedAtMs < 0 ? 0 : folder.capturedAtMs,
+        wholeFolder: folder.wholeFolder,
+        maxBooks: folder.maxBooks,
+        fetchedTags: cleanedFetchedTags,
+      );
+    }
+  }
+
+  return _CleanedStyleContent(
+    feedback: cleanedFeedback,
+    folderSnapshot: cleanedFolder,
+    importedTags: cleanedImported,
+  );
+}
+
+String? _validateFeedbackMap(int workId, Map<dynamic, dynamic> value) {
+  for (final key in value.keys) {
+    if (key is! String || !_knownFeedbackKeys.contains(key)) {
+      return 'Feedback $workId contains unrecognized key "$key".';
+    }
+  }
+  final vote = value['v'];
+  if (vote is! int || (vote != 1 && vote != -1)) {
+    return 'Feedback $workId has invalid vote "$vote".';
+  }
+  final rawTags = value['tags'];
+  if (rawTags is! List || rawTags.isEmpty) {
+    return 'Feedback $workId has missing or non-list "tags".';
+  }
+  for (final tag in rawTags) {
+    if (tag is! String) {
+      return 'Feedback $workId has non-string tag.';
+    }
+  }
+  if (value.containsKey('at')) {
+    final at = value['at'];
+    if (at is! int || at < 0) {
+      return 'Feedback $workId has invalid "at".';
+    }
+  }
+  return null;
+}
+
+String? _validateFolderMap(Map<dynamic, dynamic> value) {
+  for (final key in value.keys) {
+    if (key is! String || !_knownFolderKeys.contains(key)) {
+      return 'Folder snapshot contains unrecognized key "$key".';
+    }
+  }
+  final fid = value['fid'];
+  if (fid is! int || fid < 0) {
+    return 'Folder snapshot has invalid "fid".';
+  }
+  if (value.containsKey('name') && value['name'] is! String) {
+    return 'Folder snapshot has non-string "name".';
+  }
+  if (value.containsKey('whole') && value['whole'] is! bool) {
+    return 'Folder snapshot has non-boolean "whole".';
+  }
+  final isWhole = value['whole'] == true;
+  final rawLimit = value['lim'];
+  if (rawLimit != null &&
+      (rawLimit is! int || rawLimit < 1 || rawLimit > maxWholeFolderWorks)) {
+    return 'Folder snapshot has invalid "lim".';
+  }
+  if (!isWhole && rawLimit != null) {
+    return 'Quick folder snapshot cannot contain "lim".';
+  }
+  final maxBooks = rawLimit is int ? rawLimit : null;
+  final ids = value['ids'];
+  if (ids is! List) {
+    return 'Folder snapshot has non-list "ids".';
+  }
+  if (isWhole && ids.length > maxWholeFolderWorks) {
+    return 'Whole-folder snapshot "ids" (${ids.length}) exceeds maxWholeFolderWorks ($maxWholeFolderWorks).';
+  }
+  var previousId = 0;
+  var uniqueCount = 0;
+  Set<int>? seenIds;
+  for (var i = 0; i < ids.length; i++) {
+    final id = ids[i];
+    if (id is! int || id <= 0) {
+      return 'Folder snapshot contains invalid work ID "$id".';
+    }
+    if (isWhole) {
+      if (seenIds == null) {
+        if (id > previousId) {
+          previousId = id;
+          uniqueCount++;
+        } else {
+          seenIds = <int>{};
+          for (var j = 0; j < i; j++) {
+            seenIds.add(ids[j] as int);
+          }
+          if (seenIds.add(id)) {
+            uniqueCount++;
+          }
+        }
+      } else if (seenIds.add(id)) {
+        uniqueCount++;
+      }
+    }
+  }
+  final miss = value['miss'];
+  if (miss is! int || miss < 0) {
+    return 'Folder snapshot has invalid "miss".';
+  }
+  if (isWhole) {
+    if (miss > maxWholeFolderWorks) {
+      return 'Whole-folder snapshot "miss" ($miss) exceeds maxWholeFolderWorks ($maxWholeFolderWorks).';
+    }
+    if (uniqueCount + miss > maxWholeFolderWorks) {
+      return 'Whole-folder snapshot total works (${uniqueCount + miss}) exceeds maxWholeFolderWorks ($maxWholeFolderWorks).';
+    }
+    if (maxBooks != null && uniqueCount + miss > maxBooks) {
+      return 'Capped whole-folder snapshot total works (${uniqueCount + miss}) exceeds maxBooks ($maxBooks).';
+    }
+  }
+  final fp = value['fp'];
+  if (fp is! int || fp < 1) {
+    return 'Folder snapshot has invalid "fp".';
+  }
+  final mp = value['mp'];
+  if (mp is! int || mp < fp) {
+    return 'Folder snapshot has invalid "mp".';
+  }
+  if (value.containsKey('at')) {
+    final at = value['at'];
+    if (at is! int || at < 0) {
+      return 'Folder snapshot has invalid "at".';
+    }
+  }
+  if (value.containsKey('ftags')) {
+    final rawFtags = value['ftags'];
+    if (rawFtags is! Map) {
+      return 'Folder snapshot "ftags" must be an object.';
+    }
+    if (rawFtags.length > maxWholeFolderWorks) {
+      return 'Folder snapshot "ftags" (${rawFtags.length}) exceeds maxWholeFolderWorks ($maxWholeFolderWorks).';
+    }
+    final validIds = rawFtags.isEmpty
+        ? const <int>{}
+        : (seenIds ?? <int>{for (final id in ids) id as int});
+    var fetchedTagBytes = 0;
+    for (final entry in rawFtags.entries) {
+      final rawKey = entry.key;
+      final workId = rawKey is String ? int.tryParse(rawKey) : null;
+      if (rawKey is! String ||
+          workId == null ||
+          workId <= 0 ||
+          '$workId' != rawKey) {
+        return 'Folder snapshot "ftags" contains invalid work ID "$rawKey".';
+      }
+      if (!validIds.contains(workId)) {
+        return 'Folder snapshot "ftags" contains orphan work ID "$workId".';
+      }
+      final rawTags = entry.value;
+      if (rawTags is! List) {
+        return 'Folder snapshot "ftags" for work $workId must be a list.';
+      }
+      for (final tag in rawTags) {
+        if (tag is! String) {
+          return 'Folder snapshot "ftags" for work $workId contains non-string tag.';
+        }
+      }
+      fetchedTagBytes += estimateRecommendFetchedTagEntryBytes(
+        workId,
+        rawTags.cast<String>(),
+      );
+      if (fetchedTagBytes > maxWholeFolderFetchedTagBytes) {
+        return 'Folder snapshot fetched tag metadata exceeds the $maxWholeFolderFetchedTagBytes-byte safety budget.';
+      }
+    }
+  }
+  return null;
+}
+
+String? _validateImportedMap(Map<dynamic, dynamic> value) {
+  for (final key in value.keys) {
+    if (key is! String || !_knownImportedKeys.contains(key)) {
+      return 'Imported tags contain unrecognized key "$key".';
+    }
+  }
+  for (final listKey in const <String>['ord', 'exc']) {
+    if (value.containsKey(listKey)) {
+      final rawList = value[listKey];
+      if (rawList is! List) {
+        return 'Imported "$listKey" must be a list.';
+      }
+      for (final item in rawList) {
+        if (item is! String) {
+          return 'Imported "$listKey" contains non-string element.';
+        }
+      }
+    }
+  }
+  if (value.containsKey('at')) {
+    final at = value['at'];
+    if (at is! int || at < 0) {
+      return 'Imported tags have invalid "at".';
+    }
+  }
+  return null;
+}

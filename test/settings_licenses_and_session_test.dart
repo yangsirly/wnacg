@@ -1,0 +1,863 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart' show LicenseRegistry;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/android_version.dart';
+import 'package:wnacg/configs/app_orientation.dart';
+import 'package:wnacg/configs/auto_clean.dart';
+import 'package:wnacg/configs/content_convert.dart';
+import 'package:wnacg/configs/download_foreground_notice.dart';
+import 'package:wnacg/configs/full_screen_page_number.dart';
+import 'package:wnacg/configs/host.dart';
+import 'package:wnacg/configs/login_state.dart';
+import 'package:wnacg/configs/no_reader_anime.dart';
+import 'package:wnacg/configs/show_viewed_mark.dart';
+import 'package:wnacg/configs/themes.dart';
+import 'package:wnacg/configs/third_party_licenses.dart';
+import 'package:wnacg/configs/versions.dart';
+import 'package:wnacg/configs/view_log_clean.dart';
+import 'package:wnacg/configs/volume_controller.dart';
+import 'package:wnacg/screens/settings_screen.dart';
+import 'package:wnacg/screens/site_login_screen.dart';
+
+class _OfflineHttpOverrides extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) =>
+      throw const SocketException('Settings license test is strictly offline');
+}
+
+Future<void> _waitFor(
+  WidgetTester tester,
+  bool Function() ready, {
+  String reason = 'condition not met',
+}) async {
+  final timer = Stopwatch()..start();
+  while (timer.elapsed < const Duration(seconds: 5)) {
+    await tester.pump(const Duration(milliseconds: 30));
+    if (ready()) {
+      return;
+    }
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+  }
+  fail(reason);
+}
+
+void _resetLicenses({LicenseAssetLoader? assetLoader}) {
+  LicenseRegistry.reset();
+  resetBundledThirdPartyLicensesForTest(assetLoader: assetLoader);
+}
+
+final Map<String, String> _accountPageProperties = <String, String>{};
+
+void _resetLoginStateForTest({
+  Future<LoginUser> Function()? loginUserLoader,
+  Future<void> Function()? sessionClearer,
+  Future<void> Function(String origin)? webViewCookieCleaner,
+  Future<String> Function(String key)? propertyReader,
+  Future<void> Function(String key, String value)? propertyWriter,
+}) {
+  resetLoginStateForTest(
+    loginUserLoader: loginUserLoader,
+    sessionClearer: sessionClearer,
+    webViewCookieCleaner: webViewCookieCleaner,
+    propertyReader: propertyReader ??
+        (key) async => _accountPageProperties[key] ?? '',
+    propertyWriter: propertyWriter ?? (key, value) async {
+      if (value.isEmpty) {
+        _accountPageProperties.remove(key);
+      } else {
+        _accountPageProperties[key] = value;
+      }
+    },
+  );
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  Directory? tempStorageRoot;
+  HttpOverrides? originalOverrides;
+
+  setUpAll(() async {
+    originalOverrides = HttpOverrides.current;
+    HttpOverrides.global = _OfflineHttpOverrides();
+    tempStorageRoot = await Directory.systemTemp.createTemp(
+      'wnacg_settings_licenses_test_',
+    );
+    await initStorage(root: tempStorageRoot!.path);
+    _resetLoginStateForTest();
+    await initAndroidVersion();
+    await initHost();
+    await initContentConvert();
+    await initNoReaderAnime();
+    await initFullScreenPageNumber();
+    await initShowViewedMark();
+    await initViewLogClean();
+    await initAutoClean();
+    if (Platform.isAndroid || Platform.isIOS) {
+      await initAppOrientation();
+    }
+    if (Platform.isAndroid) {
+      await initVolumeController();
+      await initDownloadForegroundNotice();
+    }
+    await initTheme();
+  });
+
+  tearDownAll(() async {
+    _resetLicenses();
+    _resetLoginStateForTest();
+    await closeStorage();
+    HttpOverrides.global = originalOverrides;
+    final root = tempStorageRoot;
+    tempStorageRoot = null;
+    if (root != null && await root.exists()) {
+      await root.delete(recursive: true);
+    }
+  });
+
+  setUp(() {
+    _resetLicenses();
+    _accountPageProperties.clear();
+    _resetLoginStateForTest();
+  });
+
+  group('Bundled third-party license registration', () {
+    test(
+      'registers lazily without eager asset IO and avoids duplicate entries',
+      () async {
+        final loadedPaths = <String>[];
+        _resetLicenses(
+          assetLoader: (String assetPath) {
+            loadedPaths.add(assetPath);
+            return rootBundle.loadString(assetPath, cache: false);
+          },
+        );
+
+        expect(areBundledThirdPartyLicensesRegistered, isFalse);
+        registerBundledThirdPartyLicenses();
+        registerBundledThirdPartyLicenses();
+        registerBundledThirdPartyLicenses();
+
+        expect(areBundledThirdPartyLicensesRegistered, isTrue);
+        expect(loadedPaths, isEmpty);
+
+        final entries = await LicenseRegistry.licenses.toList();
+        expect(loadedPaths, const <String>[
+          openCcLicenseAsset,
+          flutterSearchBarLicenseAsset,
+        ]);
+        expect(entries, hasLength(2));
+
+        final byPackage = <String, String>{
+          for (final entry in entries)
+            entry.packages.single: entry.paragraphs
+                .map((p) => p.text)
+                .join('\n'),
+        };
+        expect(
+          byPackage.keys,
+          containsAll(<String>[
+            openCcLicensePackage,
+            flutterSearchBarLicensePackage,
+          ]),
+        );
+        expect(byPackage.containsKey('wnacg'), isFalse);
+
+        final openCcText = byPackage[openCcLicensePackage]!;
+        expect(openCcText, contains('OpenCC (Open Chinese Convert)'));
+        expect(openCcText, contains('ver.1.1.9'));
+        expect(openCcText, contains('https://github.com/BYVoid/OpenCC'));
+        expect(openCcText, contains('Apache License'));
+        expect(openCcText, contains('Version 2.0'));
+
+        final searchBarText = byPackage[flutterSearchBarLicensePackage]!;
+        expect(searchBarText, contains('flutter_search_bar'));
+        expect(searchBarText, contains('3.0.0'));
+        expect(
+          searchBarText,
+          contains('https://github.com/ArcticZeroo/flutter-search-bar'),
+        );
+        expect(searchBarText, contains('Copyright (c) 2017, Spencer.'));
+        expect(
+          searchBarText,
+          contains('Redistribution and use in source and binary forms'),
+        );
+      },
+    );
+
+    test('one unreadable asset does not block the remaining notice', () async {
+      _resetLicenses(
+        assetLoader: (String assetPath) async {
+          if (assetPath == openCcLicenseAsset) {
+            throw StateError('simulated missing asset');
+          }
+          return rootBundle.loadString(assetPath, cache: false);
+        },
+      );
+
+      registerBundledThirdPartyLicenses();
+      final entries = await LicenseRegistry.licenses.toList();
+      expect(entries, hasLength(1));
+      expect(entries.single.packages, const <String>[
+        flutterSearchBarLicensePackage,
+      ]);
+    });
+  });
+
+  group('SettingsScreen license viewer and locked logout dialog', () {
+    testWidgets(
+      'mounts without eager license IO, opens standard LicensePage offline, and avoids duplicates on reopen',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final loadedPaths = <String>[];
+        _resetLicenses(
+          assetLoader: (String assetPath) {
+            loadedPaths.add(assetPath);
+            return rootBundle.loadString(assetPath, cache: false);
+          },
+        );
+
+        await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
+        await tester.pumpAndSettle();
+
+        expect(areBundledThirdPartyLicensesRegistered, isFalse);
+        expect(loadedPaths, isEmpty);
+
+        final scrollable = find.descendant(
+          of: find.byType(SettingsScreen),
+          matching: find.byType(Scrollable),
+        );
+        final licenseTile = find.byKey(settingsThirdPartyLicensesKey);
+        await tester.scrollUntilVisible(
+          licenseTile,
+          200,
+          scrollable: scrollable,
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('第三方许可'), findsOneWidget);
+        expect(find.text('查看随应用附带的第三方组件许可与声明'), findsOneWidget);
+        expect(loadedPaths, isEmpty);
+
+        await tester.tap(licenseTile);
+        await _waitFor(
+          tester,
+          () =>
+              find.byType(LicensePage).evaluate().isNotEmpty &&
+              find.text(openCcLicensePackage).evaluate().isNotEmpty &&
+              find.text(flutterSearchBarLicensePackage).evaluate().isNotEmpty,
+          reason:
+              'LicensePage should load bundled OpenCC and flutter_search_bar notices',
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('wnacg'), findsOneWidget);
+        expect(find.text(currentVersion()), findsOneWidget);
+        expect(find.text('本页仅展示第三方组件许可与声明，不构成本应用整体授权。'), findsOneWidget);
+
+        final openCcTile = find.ancestor(
+          of: find.text(openCcLicensePackage),
+          matching: find.byType(ListTile),
+        );
+        final searchBarTile = find.ancestor(
+          of: find.text(flutterSearchBarLicensePackage),
+          matching: find.byType(ListTile),
+        );
+        expect(
+          find.descendant(of: openCcTile, matching: find.text('1 license.')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: searchBarTile, matching: find.text('1 license.')),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.text(openCcLicensePackage));
+        await _waitFor(
+          tester,
+          () => find
+              .textContaining('https://github.com/BYVoid/OpenCC')
+              .evaluate()
+              .isNotEmpty,
+          reason: 'OpenCC license detail text should render offline',
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Apache License'), findsWidgets);
+
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(find.text(flutterSearchBarLicensePackage), findsOneWidget);
+
+        await tester.tap(find.text(flutterSearchBarLicensePackage));
+        await _waitFor(
+          tester,
+          () => find
+              .textContaining('Copyright (c) 2017, Spencer.')
+              .evaluate()
+              .isNotEmpty,
+          reason:
+              'flutter_search_bar license detail text should render offline',
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining(
+            'https://github.com/ArcticZeroo/flutter-search-bar',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining(
+            'Redistribution and use in source and binary forms',
+          ),
+          findsOneWidget,
+        );
+
+        // Return all the way to SettingsScreen and reopen to verify no duplicate registration.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(find.text(openCcLicensePackage), findsOneWidget);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(find.byKey(settingsThirdPartyLicensesKey), findsOneWidget);
+
+        await tester.tap(find.byKey(settingsThirdPartyLicensesKey));
+        await _waitFor(
+          tester,
+          () =>
+              find.byType(LicensePage).evaluate().isNotEmpty &&
+              find.text(openCcLicensePackage).evaluate().isNotEmpty,
+          reason: 'Reopening LicensePage should load bundled notices again',
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(of: openCcTile, matching: find.text('1 license.')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: searchBarTile, matching: find.text('1 license.')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'account menu opens My Homepage only for the still-valid session',
+      (WidgetTester tester) async {
+        final previousHost = host;
+        addTearDown(() => host = previousHost);
+        host = 'https://www.wnacg.buzz';
+        _resetLoginStateForTest(
+          loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+          sessionClearer: () async {},
+        );
+        await reloadLogin();
+        expect(loginState, LoginState.success);
+
+        var openCalls = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: LoginStateSetting(
+                accountPageOpener: (_) async {
+                  openCalls++;
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('我的主页'), findsOneWidget);
+
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('我的主页'));
+        await tester.pumpAndSettle();
+        expect(openCalls, 1);
+
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        await reloadLogin();
+        await tester.pump();
+        await tester.tap(find.text('我的主页'));
+        await tester.pumpAndSettle();
+        expect(openCalls, 1);
+      },
+    );
+
+    testWidgets(
+      'logout confirmation stays bound to captured origin and session version',
+      (WidgetTester tester) async {
+        final previousHost = host;
+        addTearDown(() => host = previousHost);
+        var clearCalls = 0;
+        host = 'https://www.wnacg.buzz';
+        _resetLoginStateForTest(
+          loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+          sessionClearer: () async {
+            clearCalls++;
+          },
+        );
+        await reloadLogin();
+        expect(loginState, LoginState.success);
+
+        await tester.pumpWidget(
+          const MaterialApp(home: Scaffold(body: LoginStateSetting())),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Origin changes while dialog is open -> confirm logout does nothing.
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        expect(find.text('账号会话'), findsOneWidget);
+
+        host = 'https://www.wnacg.site';
+        await tester.tap(find.text('退出登录'));
+        await tester.pumpAndSettle();
+        expect(clearCalls, 0);
+        expect(loginState, LoginState.success);
+
+        // 2. Session version changes while dialog is open -> confirm logout does nothing.
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        expect(find.text('账号会话'), findsOneWidget);
+
+        await reloadLogin();
+        await tester.pump();
+        await tester.tap(find.text('退出登录'));
+        await tester.pumpAndSettle();
+        expect(clearCalls, 0);
+        expect(loginState, LoginState.success);
+
+        // 3. Unchanged origin and session version -> confirm logout clears once.
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('退出登录'));
+        await tester.pumpAndSettle();
+        expect(clearCalls, 1);
+        expect(loginState, LoginState.noLogin);
+      },
+    );
+
+    test('successful logout clears only the captured origin WebView cookies', () async {
+      final previousHost = host;
+      addTearDown(() => host = previousHost);
+      final clearedOrigins = <String>[];
+      host = 'https://www.wnacg.buzz';
+      _resetLoginStateForTest(
+        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+        sessionClearer: () async {},
+        webViewCookieCleaner: (origin) async => clearedOrigins.add(origin),
+      );
+
+      await reloadLogin();
+      expect(clearedOrigins, isEmpty);
+      await logout();
+
+      expect(clearedOrigins, <String>['https://www.wnacg.buzz']);
+      expect(loginState, LoginState.noLogin);
+    });
+
+    test('stale logout does not clean WebView cookies after a mirror switch', () async {
+      final previousHost = host;
+      addTearDown(() => host = previousHost);
+      final clearCompleter = Completer<void>();
+      final clearedOrigins = <String>[];
+      var currentUser = const LoginUser(nicename: 'ReaderA');
+      host = 'https://www.wnacg.buzz';
+      _resetLoginStateForTest(
+        loginUserLoader: () async => currentUser,
+        sessionClearer: () => clearCompleter.future,
+        webViewCookieCleaner: (origin) async => clearedOrigins.add(origin),
+      );
+      await reloadLogin();
+
+      final logoutFuture = logout();
+      currentUser = const LoginUser(nicename: 'ReaderB');
+      host = 'https://www.wnacg.site';
+      hostEvent.broadcast();
+      await activeLoginCheckFuture;
+      clearCompleter.complete();
+      await logoutFuture;
+
+      expect(clearedOrigins, isEmpty);
+      expect(loginState, LoginState.success);
+      expect(loginUserInfo?.nicename, 'ReaderB');
+    });
+
+    testWidgets('aborted relogin blocks the saved session account page until success', (
+      WidgetTester tester,
+    ) async {
+      final previousHost = host;
+      addTearDown(() => host = previousHost);
+      var allowRelogin = false;
+      var loginAttempts = 0;
+      var accountPageOpens = 0;
+      host = 'https://www.wnacg.buzz';
+      _resetLoginStateForTest(
+        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+        sessionClearer: () async {},
+      );
+      await reloadLogin();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: LoginStateSetting(
+              accountPageOpener: (_) async => accountPageOpens++,
+              loginOpener: (_, _) async {
+                loginAttempts++;
+                return allowRelogin;
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新登录'));
+      await tester.pumpAndSettle();
+      expect(loginAttempts, 1);
+      expect(loginState, LoginState.success);
+      expect(loginUserInfo?.nicename, 'ReaderA');
+
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      expect(find.text('我的主页'), findsNothing);
+      expect(find.text('重新登录'), findsOneWidget);
+      Navigator.of(tester.element(find.byType(SimpleDialog))).pop();
+      await tester.pumpAndSettle();
+      expect(accountPageOpens, 0);
+
+      // A guard on mirror A must not affect mirror B or be cleared by B's
+      // explicit logout. Reset in-memory login state to model a process restart.
+      host = 'https://www.wnacg.site';
+      await reloadLogin();
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      expect(find.text('我的主页'), findsOneWidget);
+      await tester.tap(find.text('退出登录'));
+      await tester.pumpAndSettle();
+      expect(loginState, LoginState.noLogin);
+
+      host = 'https://www.wnacg.buzz';
+      _resetLoginStateForTest(
+        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+        sessionClearer: () async {},
+      );
+      await reloadLogin();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      expect(find.text('我的主页'), findsNothing);
+      expect(find.text('重新登录'), findsOneWidget);
+      Navigator.of(tester.element(find.byType(SimpleDialog))).pop();
+      await tester.pumpAndSettle();
+
+      allowRelogin = true;
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新登录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      expect(find.text('我的主页'), findsOneWidget);
+    });
+
+    for (final covered in <bool>[false, true]) {
+      final mode = covered ? 'covered' : 'normal';
+      testWidgets(
+        '$mode successful save verifies once and restores the account menu',
+        (WidgetTester tester) async {
+          final previousHost = host;
+          addTearDown(() => host = previousHost);
+          final saveCompleter = Completer<void>();
+          const guardKey =
+              'blocked_account_page_https%3A%2F%2Fwww.wnacg.buzz';
+          var reloadCalls = 0;
+          var saveCalls = 0;
+          var accountPageOpens = 0;
+          host = 'https://www.wnacg.buzz';
+          _resetLoginStateForTest(
+            loginUserLoader: () async {
+              reloadCalls++;
+              return const LoginUser(nicename: 'ReaderA');
+            },
+            sessionClearer: () async {},
+          );
+          await reloadLogin();
+          expect(reloadCalls, 1);
+          await tester.pumpWidget(MaterialApp(
+            home: Scaffold(
+              body: LoginStateSetting(
+                accountPageOpener: (_) async => accountPageOpens++,
+                siteLoginScreenBuilderForTest: (path, onCoveredSave) =>
+                    SiteLoginScreen(
+                      path: path,
+                      operatingSystemOverride: 'android',
+                      readOriginCookiesForTest: (_) async => 'sid=valid',
+                      saveCookiesForTest: (cookies) {
+                        expect(cookies, 'sid=valid');
+                        expect(_accountPageProperties[guardKey], '1');
+                        saveCalls++;
+                        return saveCompleter.future;
+                      },
+                      onCoveredSave: onCoveredSave,
+                      webViewBuilderForTest: (_, bridge) {
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          bridge.markWebViewReady();
+                        });
+                        return const SizedBox.shrink();
+                      },
+                    ),
+              ),
+            ),
+          ));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byType(LoginStateSetting));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('重新登录'));
+          await tester.pumpAndSettle();
+          expect(_accountPageProperties.values, contains('1'));
+          expect(_accountPageProperties[guardKey], '1');
+          expect(find.byType(SiteLoginScreen), findsOneWidget);
+
+          await tester.tap(
+            find.byKey(const ValueKey('site_login_complete_button')),
+          );
+          await tester.pump();
+          expect(saveCompleter.isCompleted, isFalse);
+          expect(saveCalls, 1);
+          expect(reloadCalls, 1);
+          if (covered) {
+            unawaited(
+              Navigator.of(tester.element(find.byType(SiteLoginScreen)))
+                  .push<void>(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const Scaffold(body: Text('save cover')),
+                    ),
+                  ),
+            );
+            await tester.pumpAndSettle();
+          }
+          saveCompleter.complete();
+          await tester.pumpAndSettle();
+
+          expect(loginState, LoginState.success);
+          expect(loginUserInfo?.nicename, 'ReaderA');
+          expect(reloadCalls, 2);
+          expect(_accountPageProperties.containsKey(guardKey), isFalse);
+          if (covered) {
+            expect(find.text('save cover'), findsOneWidget);
+            Navigator.of(tester.element(find.text('save cover'))).pop();
+            await tester.pumpAndSettle();
+            expect(find.byType(SiteLoginScreen), findsOneWidget);
+            Navigator.of(tester.element(find.byType(SiteLoginScreen))).pop();
+            await tester.pumpAndSettle();
+          }
+          expect(find.byType(SiteLoginScreen), findsNothing);
+
+          await tester.tap(find.byType(LoginStateSetting));
+          await tester.pumpAndSettle();
+          expect(find.text('账号会话'), findsOneWidget);
+          expect(find.text('我的主页'), findsOneWidget);
+          await tester.tap(find.text('我的主页'));
+          await tester.pumpAndSettle();
+          expect(accountPageOpens, 1);
+          expect(saveCalls, 1);
+          // Returning from the covered login and reopening the menu must not
+          // trigger a second verification after the successful save.
+          expect(reloadCalls, 2);
+          expect(_accountPageProperties.containsKey(guardKey), isFalse);
+        },
+      );
+    }
+
+    testWidgets('late logout cannot clear a newer same-origin re-login guard', (
+      WidgetTester tester,
+    ) async {
+      final previousHost = host;
+      addTearDown(() => host = previousHost);
+      final clearCompleter = Completer<void>();
+      host = 'https://www.wnacg.buzz';
+      _resetLoginStateForTest(
+        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+        sessionClearer: () => clearCompleter.future,
+      );
+      await reloadLogin();
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: LoginStateSetting(loginOpener: (_, _) async => false),
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      final logoutFuture = logout();
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新登录'));
+      await tester.pumpAndSettle();
+      expect(
+        _accountPageProperties[
+          'blocked_account_page_https%3A%2F%2Fwww.wnacg.buzz'
+        ],
+        '1',
+      );
+
+      await reloadLogin();
+      clearCompleter.complete();
+      await logoutFuture;
+
+      // The stale logout must not clear the guard written by the newer
+      // same-origin re-login attempt.
+      expect(
+        _accountPageProperties[
+          'blocked_account_page_https%3A%2F%2Fwww.wnacg.buzz'
+        ],
+        '1',
+      );
+      expect(loginState, LoginState.success);
+    });
+
+    testWidgets('stale guard write does not open shared login WebView', (
+      WidgetTester tester,
+    ) async {
+      final previousHost = host;
+      addTearDown(() => host = previousHost);
+      final guardWrite = Completer<void>();
+      var openerCalls = 0;
+      var writerStarted = false;
+      host = 'https://www.wnacg.buzz';
+      _resetLoginStateForTest(
+        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+        sessionClearer: () async {},
+        propertyWriter: (_, value) async {
+          if (value == '1') {
+            writerStarted = true;
+            await guardWrite.future;
+          }
+        },
+      );
+      await reloadLogin();
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: LoginStateSetting(
+            loginOpener: (_, _) async {
+              openerCalls++;
+              return false;
+            },
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新登录'));
+      await tester.pump();
+      expect(writerStarted, isTrue);
+
+      host = 'https://www.wnacg.site';
+      await reloadLogin();
+      guardWrite.complete();
+      await tester.pumpAndSettle();
+
+      expect(openerCalls, 0);
+      expect(loginState, LoginState.success);
+      expect(loginUserInfo?.nicename, 'ReaderA');
+    });
+
+    testWidgets('account menu is not shown after guard read becomes stale', (
+      WidgetTester tester,
+    ) async {
+      final previousHost = host;
+      addTearDown(() => host = previousHost);
+      final guardRead = Completer<String>();
+      var readStarted = false;
+      host = 'https://www.wnacg.buzz';
+      _resetLoginStateForTest(
+        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+        sessionClearer: () async {},
+        propertyReader: (_) {
+          readStarted = true;
+          return guardRead.future;
+        },
+      );
+      await reloadLogin();
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: LoginStateSetting())),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pump();
+      expect(readStarted, isTrue);
+
+      host = 'https://www.wnacg.site';
+      await reloadLogin();
+      guardRead.complete('');
+      await tester.pumpAndSettle();
+
+      expect(find.text('账号会话'), findsNothing);
+      expect(loginState, LoginState.success);
+    });
+
+    testWidgets('failed guard clear after successful relogin stays fail-closed', (
+      WidgetTester tester,
+    ) async {
+      final previousHost = host;
+      addTearDown(() => host = previousHost);
+      var allowRelogin = false;
+      var openerCalls = 0;
+      host = 'https://www.wnacg.buzz';
+      _resetLoginStateForTest(
+        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+        sessionClearer: () async {},
+        propertyWriter: (_, value) async {
+          if (value.isEmpty) throw StateError('simulated guard clear failure');
+          _accountPageProperties['guard'] = value;
+        },
+      );
+      await reloadLogin();
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: LoginStateSetting(
+            accountPageOpener: (_) async => openerCalls++,
+            loginOpener: (_, _) async {
+              openerCalls++;
+              return allowRelogin;
+            },
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新登录'));
+      await tester.pumpAndSettle();
+      allowRelogin = true;
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新登录'));
+      await tester.pumpAndSettle();
+
+      expect(openerCalls, 2);
+      expect(loginState, LoginState.success);
+      await tester.tap(find.byType(LoginStateSetting));
+      await tester.pumpAndSettle();
+      expect(find.text('我的主页'), findsNothing);
+      expect(find.text('重新登录'), findsOneWidget);
+    });
+  });
+}

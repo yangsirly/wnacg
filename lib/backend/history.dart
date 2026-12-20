@@ -1,0 +1,489 @@
+import 'dart:async';
+
+import 'package:sqflite/sqflite.dart' show Database;
+import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/backend/offline.dart' show isOfflineDownloadImageUri;
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/basic/translation_visibility.dart';
+
+const String _viewLogTable = 'view_log';
+
+/// Default page size used by [fetchHistory].
+const int historyPageSize = 20;
+
+/// Maximum number of comic IDs per SQLite `IN (...)` query in [hasViewLogs].
+///
+/// Kept safely below SQLite's historical 999 host-parameter limit across older
+/// Android/iOS builds.
+const int historyBatchQueryChunkSize = 500;
+
+/// Selects rows that represent real browsing-history entries (series or comics
+/// with saved metadata) while excluding chapter-progress-only and metadata-less
+/// progress rows.
+const String _historyEntryWhereClause =
+    "viewed_at > 0 AND (title != '' OR cover != '')";
+
+Future<void>? _historyWriteLock;
+final StreamController<void> _historyChangedController =
+    StreamController<void>.broadcast();
+
+/// Broadcast stream that emits after any local mutation to `view_log` commits.
+Stream<void> get historyChanges => _historyChangedController.stream;
+
+/// Saves or refreshes comic/series metadata in the local `view_log` table
+/// without discarding any previously recorded reading progress (`last_page`).
+///
+/// When an existing row is updated, non-empty incoming `title` and `cover`
+/// values replace previous values, while empty incoming values preserve
+/// existing stored metadata. Offline snapshots only fill missing titles and
+/// preserve existing favourite IDs. Private offline image URIs are never stored.
+///
+/// Reader mounts may supply [initialRank] to commit metadata and the initial
+/// page atomically (one history-change event), before queued page turns. Other
+/// callers omit it to preserve the current page.
+Future<void> saveViewInfo(ComicSimple simple, {int? initialRank}) async {
+  final offlineCover = isOfflineDownloadImageUri(simple.cover);
+  final cover = offlineCover ? '' : simple.cover;
+  final rank = initialRank == null ? null : _normalizeRank(initialRank);
+  await _runHistoryWrite((database) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    await database.transaction((txn) async {
+      final rows = await txn.query(
+        _viewLogTable,
+        columns: const <String>['title', 'cover', 'favourite_id'],
+        where: 'comic_id = ?',
+        whereArgs: <Object?>[simple.id],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        await txn.insert(
+          _viewLogTable,
+          <String, Object?>{
+            'comic_id': simple.id,
+            'title': simple.title,
+            'cover': cover,
+            'favourite_id': simple.favouriteId,
+            'last_page': rank ?? 0,
+            'viewed_at': nowMs,
+          },
+        );
+      } else {
+        final existingTitle = rows.first['title'] as String? ?? '';
+        final storedCover = rows.first['cover'] as String? ?? '';
+        final existingCover =
+            isOfflineDownloadImageUri(storedCover) ? '' : storedCover;
+        await txn.update(
+          _viewLogTable,
+          <String, Object?>{
+            'title': offlineCover && existingTitle.trim().isNotEmpty
+                ? existingTitle
+                : (simple.title.isNotEmpty ? simple.title : existingTitle),
+            'cover': cover.isNotEmpty ? cover : existingCover,
+            'favourite_id':
+                offlineCover ? rows.first['favourite_id'] : simple.favouriteId,
+            if (rank != null) 'last_page': rank,
+            'viewed_at': nowMs,
+          },
+          where: 'comic_id = ?',
+          whereArgs: <Object?>[simple.id],
+        );
+      }
+    });
+  });
+}
+
+/// Updates reading progress (`last_page`) and last-viewed timestamp for a
+/// standalone or downloaded comic without overwriting its saved metadata.
+///
+/// If no row exists yet for [id] (for example, when reading a downloaded comic
+/// directly), a metadata-less progress row is inserted so [loadViewLog] and
+/// [hasViewLog] reflect the reading progress without polluting [fetchHistory].
+Future<void> updateViewLog(int id, int initRank) async {
+  final rank = _normalizeRank(initRank);
+  await _runHistoryWrite((database) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    await database.transaction((txn) async {
+      final updated = await txn.update(
+        _viewLogTable,
+        <String, Object?>{
+          'last_page': rank,
+          'viewed_at': nowMs,
+        },
+        where: 'comic_id = ?',
+        whereArgs: <Object?>[id],
+      );
+      if (updated == 0) {
+        await txn.insert(
+          _viewLogTable,
+          <String, Object?>{
+            'comic_id': id,
+            'title': '',
+            'cover': '',
+            'favourite_id': 0,
+            'last_page': rank,
+            'viewed_at': nowMs,
+          },
+        );
+      }
+    });
+  });
+}
+
+/// Saves reading progress (`last_page`) for a chapter belonging to a series.
+///
+/// Unlike [saveViewInfo], chapter progress rows store empty `title`/`cover` so
+/// they never pollute [fetchHistory] (where the parent series is listed
+/// instead). If [id] already exists as a standalone history entry, only its
+/// `last_page` is updated so its metadata and history ordering are preserved.
+Future<void> saveChapterProgress(int id, int initRank) async {
+  final rank = _normalizeRank(initRank);
+  await _runHistoryWrite((database) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    await database.transaction((txn) async {
+      final rows = await txn.query(
+        _viewLogTable,
+        columns: const <String>['title', 'cover'],
+        where: 'comic_id = ?',
+        whereArgs: <Object?>[id],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        await txn.insert(
+          _viewLogTable,
+          <String, Object?>{
+            'comic_id': id,
+            'title': '',
+            'cover': '',
+            'favourite_id': 0,
+            'last_page': rank,
+            'viewed_at': nowMs,
+          },
+        );
+      } else {
+        final existingTitle = rows.first['title'] as String? ?? '';
+        final existingCover = rows.first['cover'] as String? ?? '';
+        final isProgressOnly = existingTitle.isEmpty && existingCover.isEmpty;
+        await txn.update(
+          _viewLogTable,
+          <String, Object?>{
+            'last_page': rank,
+            if (isProgressOnly) 'viewed_at': nowMs,
+          },
+          where: 'comic_id = ?',
+          whereArgs: <Object?>[id],
+        );
+      }
+    });
+  });
+}
+
+/// Loads the saved reading page index (`last_page`) for [id], returning `0`
+/// when no record exists.
+Future<int> loadViewLog(int id) async {
+  final database = db;
+  final rows = await database.query(
+    _viewLogTable,
+    columns: const <String>['last_page'],
+    where: 'comic_id = ?',
+    whereArgs: <Object?>[id],
+    limit: 1,
+  );
+  if (rows.isEmpty) {
+    return 0;
+  }
+  return _normalizeRank(_toInt(rows.first['last_page']));
+}
+
+const String _readerPositionPrefix = 'reader_position52:';
+
+String _readerPositionKey(int id, String mode, String direction) {
+  if (mode != 'webtoon' && mode != 'webToonFreeZoom') {
+    throw ArgumentError.value(mode, 'mode', 'Not a continuous reader mode');
+  }
+  return '$_readerPositionPrefix$id:$mode:$direction';
+}
+
+/// Small optional page-local supplement; integer history APIs stay unchanged.
+/// A mismatching public page index always wins over the supplemental position.
+Future<String> loadReaderPosition(
+  int id,
+  int page,
+  String mode,
+  String direction,
+) async {
+  final rows = await db.rawQuery(
+    'SELECT p.v FROM properties p JOIN $_viewLogTable h ON h.comic_id = ? '
+    'WHERE p.k = ? AND h.last_page = ? LIMIT 1',
+    <Object?>[id, _readerPositionKey(id, mode, direction), page],
+  );
+  return rows.isEmpty ? '' : (rows.first['v'] as String? ?? '');
+}
+
+/// Writes only on reader settle/dispose. Never recreates deleted history.
+/// At most 128 compact local positions survive (no schema or startup work).
+Future<void> saveReaderPosition(
+  int id,
+  int page,
+  String mode,
+  String direction,
+  String value,
+) async {
+  final key = _readerPositionKey(id, mode, direction);
+  if (page < 0 || value.length > 256) return;
+  await _runHistoryWrite((database) async {
+    await database.transaction((txn) async {
+      final rows = await txn.query(
+        _viewLogTable,
+        columns: const <String>['last_page'],
+        where: 'comic_id = ?',
+        whereArgs: <Object?>[id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return;
+      final old = await txn.query(
+        'properties',
+        columns: const <String>['v'],
+        where: 'k = ?',
+        whereArgs: <Object?>[key],
+        limit: 1,
+      );
+      if (old.isNotEmpty && old.first['v'] == value) return;
+      await txn.rawInsert(
+        'INSERT OR REPLACE INTO properties (k, v) VALUES (?, ?)',
+        <Object?>[key, value],
+      );
+      await txn.rawDelete(
+        'DELETE FROM properties WHERE k IN '
+        '(SELECT k FROM properties WHERE k GLOB ? '
+        'ORDER BY rowid DESC LIMIT -1 OFFSET 128)',
+        <Object?>['$_readerPositionPrefix*'],
+      );
+    });
+  }, notify: false);
+}
+
+/// Returns whether a view log record exists for [id].
+Future<bool> hasViewLog(int id) async {
+  final database = db;
+  final rows = await database.query(
+    _viewLogTable,
+    columns: const <String>['comic_id'],
+    where: 'comic_id = ?',
+    whereArgs: <Object?>[id],
+    limit: 1,
+  );
+  return rows.isNotEmpty;
+}
+
+/// Batch-checks whether view log records exist for [ids], returning a map
+/// keyed by `id.toString()`.
+///
+/// Queries are chunked to stay below SQLite host-parameter limits.
+Future<Map<String, bool>> hasViewLogs(List<int> ids) async {
+  final database = db;
+  if (ids.isEmpty) {
+    return <String, bool>{};
+  }
+
+  final uniqueIds = ids.toSet().toList(growable: false);
+  final viewedIds = <int>{};
+
+  for (var start = 0;
+      start < uniqueIds.length;
+      start += historyBatchQueryChunkSize) {
+    final end = start + historyBatchQueryChunkSize < uniqueIds.length
+        ? start + historyBatchQueryChunkSize
+        : uniqueIds.length;
+    final chunk = uniqueIds.sublist(start, end);
+    final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+    final rows = await database.rawQuery(
+      'SELECT comic_id FROM $_viewLogTable WHERE comic_id IN ($placeholders)',
+      chunk,
+    );
+    for (final row in rows) {
+      final rawId = row['comic_id'];
+      if (rawId is num) {
+        viewedIds.add(rawId.toInt());
+      }
+    }
+  }
+
+  return <String, bool>{
+    for (final id in uniqueIds) id.toString(): viewedIds.contains(id),
+  };
+}
+
+/// Deletes view log entries older than [time] milliseconds relative to now.
+///
+/// Non-positive [time] values are treated as a no-op after verifying storage
+/// initialization.
+Future<void> autoClearViewLog({required int time}) async {
+  if (time <= 0) {
+    if (!db.isOpen) {
+      throw StateError(
+        'Storage is not initialized. Call initStorage() before accessing db.',
+      );
+    }
+    return;
+  }
+  await _runHistoryWrite((database) async {
+    final cutoffMs = DateTime.now().millisecondsSinceEpoch - time;
+    await database.transaction((txn) async {
+      await txn.rawDelete(
+        'DELETE FROM properties WHERE k GLOB ? AND k IN '
+        '(SELECT p.k FROM properties p JOIN $_viewLogTable h '
+        "ON p.k GLOB (? || h.comic_id || ':*') WHERE h.viewed_at < ?)",
+        <Object?>['$_readerPositionPrefix*', _readerPositionPrefix, cutoffMs],
+      );
+      await txn.delete(
+        _viewLogTable,
+        where: 'viewed_at < ?',
+        whereArgs: <Object?>[cutoffMs],
+      );
+    });
+  });
+  await pruneCachedComicTranslationStatusesAgainstViewLog();
+}
+
+/// Fetches a 1-based page of browsing history ordered by `viewed_at DESC`
+/// with deterministic `comic_id DESC` tie-breaking.
+///
+/// Excludes chapter-progress-only rows that have no comic/series metadata.
+Future<FetchComicResult> fetchHistory(int page) async {
+  final database = db;
+  final currentPage = page < 1 ? 1 : page;
+  final offset = (currentPage - 1) * historyPageSize;
+
+  return database.transaction((txn) async {
+    final countRows = await txn.rawQuery(
+      'SELECT COUNT(*) AS cnt FROM $_viewLogTable '
+      'WHERE $_historyEntryWhereClause',
+    );
+    final total = countRows.isEmpty ? 0 : _toInt(countRows.first['cnt']);
+    final maxPage =
+        total == 0 ? 1 : (total + historyPageSize - 1) ~/ historyPageSize;
+
+    if (total == 0 || offset >= total) {
+      return FetchComicResult(
+        comics: const <ComicSimple>[],
+        currentPage: currentPage,
+        maxPage: maxPage,
+      );
+    }
+
+    final rows = await txn.query(
+      _viewLogTable,
+      columns: const <String>[
+        'comic_id',
+        'title',
+        'cover',
+        'favourite_id',
+      ],
+      where: _historyEntryWhereClause,
+      orderBy: 'viewed_at DESC, comic_id DESC',
+      limit: historyPageSize,
+      offset: offset,
+    );
+
+    final comics = rows
+        .map(
+          (row) => ComicSimple(
+            id: _toInt(row['comic_id']),
+            cover: row['cover'] as String? ?? '',
+            title: row['title'] as String? ?? '',
+            favouriteId: _toInt(row['favourite_id']),
+          ),
+        )
+        .toList(growable: false);
+
+    return FetchComicResult(
+      comics: comics,
+      currentPage: currentPage,
+      maxPage: maxPage,
+    );
+  });
+}
+
+/// Clears all view log entries (both browsing history and chapter progress).
+Future<void> clearHistory() async {
+  await _runHistoryWrite((database) async {
+    await database.transaction((txn) async {
+      await txn.delete(_viewLogTable);
+      await txn.delete(
+        'properties',
+        where: 'k GLOB ?',
+        whereArgs: <Object?>['$_readerPositionPrefix*'],
+      );
+    });
+  });
+  await clearCachedComicTranslationStatuses();
+}
+
+/// Removes a single comic's view log entry by [id].
+Future<void> clearHistoryById(int id) async {
+  await _runHistoryWrite((database) async {
+    await database.transaction((txn) async {
+      await txn.delete(
+        _viewLogTable,
+        where: 'comic_id = ?',
+        whereArgs: <Object?>[id],
+      );
+      await txn.delete(
+        'properties',
+        where: 'k GLOB ?',
+        whereArgs: <Object?>['$_readerPositionPrefix$id:*'],
+      );
+    });
+  });
+  await removeCachedComicTranslationStatus(id);
+}
+
+int _normalizeRank(int rank) => rank < 0 ? 0 : rank;
+
+int _toInt(Object? value) {
+  if (value is int) {
+    return value;
+  }
+  if (value is num) {
+    return value.toInt();
+  }
+  return 0;
+}
+
+Future<T> _runHistoryWrite<T>(
+  Future<T> Function(Database database) action, {
+  bool notify = true,
+}) async {
+  final database = db;
+  final previous = _historyWriteLock;
+  final current = Completer<void>();
+  final currentFuture = current.future;
+  _historyWriteLock = currentFuture;
+
+  try {
+    if (previous != null) {
+      await previous;
+    }
+    if (!database.isOpen) {
+      throw StateError('Storage database was closed before write completed.');
+    }
+    final result = await action(database);
+    if (identical(_historyWriteLock, currentFuture)) {
+      _historyWriteLock = null;
+    }
+    if (!current.isCompleted) {
+      current.complete();
+    }
+    if (notify) {
+      _historyChangedController.add(null);
+    }
+    return result;
+  } finally {
+    if (identical(_historyWriteLock, currentFuture)) {
+      _historyWriteLock = null;
+    }
+    if (!current.isCompleted) {
+      current.complete();
+    }
+  }
+}

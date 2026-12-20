@@ -1,0 +1,337 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/local_backup.dart';
+import 'package:wnacg/backend/storage.dart' as storage;
+
+const _key = 'lab_tag_recommend_v1';
+const _feedback = <String, Object?>{
+  'v': 1,
+  'tags': <String, Object?>{'private-like': 1},
+  'at': 1700000000001,
+};
+const _folder = <String, Object?>{
+  'fid': 'private-folder-id',
+  'name': '本机文件夹',
+  'ids': <int>[11],
+  'at': 1700000000002,
+};
+const _imported = <String, Object?>{
+  'ord': <String>['private-import'],
+  'exc': <String>['private-exclusion'],
+  'at': 1700000000003,
+};
+
+void main() {
+  late Directory root;
+  const engine = LocalBackupEngine();
+
+  setUp(() async {
+    root = await Directory.systemTemp.createTemp('wnacg-backup54-');
+    await storage.initStorage(root: root.path);
+  });
+
+  tearDown(() async {
+    await storage.closeStorage();
+    if (root.existsSync()) await root.delete(recursive: true);
+  });
+
+  test(
+    'export excludes private recommend data; same-device restore keeps it',
+    () async {
+      final live = _recommend(
+        <Object?>[
+          _style(
+            'default',
+            '综合',
+            feedback: _feedback,
+            folder: _folder,
+            imported: _imported,
+            at: 1700000000004,
+          ),
+          _style('local-only', '本机样式', feedback: _feedback),
+        ],
+        seq: 9,
+        at: 1700000000009,
+      );
+      await _writeRecommend(live);
+
+      final bytes = await engine.exportBackup();
+      final exported = utf8.decode(bytes);
+      for (final privateValue in <String>[
+        'feedback',
+        'folder',
+        'imported',
+        'private-like',
+        'private-folder-id',
+        'private-import',
+        'private-exclusion',
+        '"seq"',
+      ]) {
+        expect(exported, isNot(contains(privateValue)), reason: privateValue);
+      }
+      final preview = await engine.previewBackup(bytes);
+      await engine.restoreBackup(preview, confirmed: true);
+
+      final after = await _stored();
+      expect(after['enabled'], true);
+      expect(after['activeStyleId'], 'default');
+      expect(after['seq'], 9);
+      expect(after['at'], 1700000000009);
+      expect(_styleIn(after, 'default'), containsPair('feedback', _feedback));
+      expect(_styleIn(after, 'default'), containsPair('folder', _folder));
+      expect(_styleIn(after, 'default'), containsPair('imported', _imported));
+      expect(_styleIn(after, 'default')['at'], 1700000000004);
+      expect(_styleIn(after, 'local-only')['feedback'], _feedback);
+    },
+  );
+
+  test(
+    'legacy v1 backup changes enabled without collapsing live v2 styles',
+    () async {
+      await _writeRecommend(
+        _recommend(
+          <Object?>[
+            _style('default', '综合', feedback: _feedback),
+            _style('local-only', '本机样式', feedback: _feedback),
+          ],
+          enabled: true,
+          seq: 4,
+        ),
+      );
+      final preview = await engine.previewBackup(
+        _backupBytes(<String, Object?>{
+          'v': 1,
+          'enabled': false,
+          'feedback': <String, Object?>{'remote': 1},
+        }),
+      );
+
+      await engine.restoreBackup(preview, confirmed: true);
+
+      final after = await _stored();
+      expect(after['v'], 2);
+      expect(after['enabled'], false);
+      expect(after['seq'], 4);
+      expect(_styleIn(after, 'default')['feedback'], _feedback);
+      expect(_styleIn(after, 'local-only')['feedback'], _feedback);
+    },
+  );
+
+  test(
+    'restore merges against current storage, not the state seen at preview',
+    () async {
+      final preview = await engine.previewBackup(
+        _backupBytes(
+          _backupV2(
+            enabled: false,
+            active: 'remote-only',
+            styles: <Object?>[
+              _style('default', '综合'),
+              _style('remote-only', '远端样式'),
+            ],
+          ),
+        ),
+      );
+      await _writeRecommend(
+        _recommend(
+          <Object?>[
+            _style('default', '综合', feedback: _feedback, folder: _folder),
+            _style('added-after-preview', '新本机样式', feedback: _feedback),
+          ],
+          enabled: true,
+          seq: 27,
+          at: 1700000000027,
+        ),
+      );
+
+      final result = await engine.restoreBackup(preview, confirmed: true);
+
+      final after = await _stored();
+      expect(result.propertiesReplaced, 1);
+      expect(after['enabled'], false);
+      expect(after['activeStyleId'], 'remote-only');
+      expect(after['seq'], 27);
+      expect(after['at'], 1700000000027);
+      expect(_styleIn(after, 'default')['name'], '综合');
+      expect(_styleIn(after, 'default')['feedback'], _feedback);
+      expect(_styleIn(after, 'default')['folder'], _folder);
+      expect(_styleIn(after, 'added-after-preview')['feedback'], _feedback);
+      expect(_styleIn(after, 'remote-only'), <String, Object?>{
+        'id': 'remote-only',
+        'name': '远端样式',
+      });
+    },
+  );
+
+  test(
+    'same style id with a different name does not reattribute local signals',
+    () async {
+      await _writeRecommend(
+        _recommend(<Object?>[
+          _style('default', '综合'),
+          _style('shared-id', '本机名称', feedback: _feedback),
+        ], seq: 5),
+      );
+      final preview = await engine.previewBackup(
+        _backupBytes(
+          _backupV2(
+            enabled: true,
+            active: 'shared-id',
+            styles: <Object?>[
+              _style('default', '综合'),
+              _style('shared-id', '另一身份'),
+            ],
+          ),
+        ),
+      );
+
+      final result = await engine.restoreBackup(preview, confirmed: true);
+
+      final after = await _stored();
+      expect(result.propertiesReplaced, 0);
+      expect(_styleIn(after, 'shared-id')['name'], '本机名称');
+      expect(_styleIn(after, 'shared-id')['feedback'], _feedback);
+      expect(after['activeStyleId'], isNot('shared-id'));
+    },
+  );
+
+  test(
+    'capacity conflict keeps the complete live preference, not a truncated merge',
+    () async {
+      final localStyles = <Object?>[
+        _style('default', '综合', feedback: _feedback),
+        for (var i = 1; i < 12; i++)
+          _style('local-$i', '本机$i', feedback: _feedback),
+      ];
+      final live = _recommend(localStyles, enabled: true, seq: 31);
+      await _writeRecommend(live);
+      final preview = await engine.previewBackup(
+        _backupBytes(
+          _backupV2(
+            enabled: false,
+            active: 'backup-only',
+            styles: <Object?>[
+              _style('default', '综合'),
+              _style('backup-only', '备份样式'),
+            ],
+          ),
+        ),
+      );
+
+      await engine.restoreBackup(preview, confirmed: true);
+
+      expect(await _stored(), live);
+    },
+  );
+
+  test('oversized live metadata is preserved rather than truncated', () async {
+    final live = _recommend(<Object?>[
+      _style(
+        'default',
+        '综合',
+        feedback: <String, Object?>{'local-payload': 'x' * (512 * 1024)},
+      ),
+    ], seq: 44);
+    await _writeRecommend(live);
+    final preview = await engine.previewBackup(
+      _backupBytes(
+        _backupV2(
+          enabled: false,
+          active: 'default',
+          styles: <Object?>[
+            _style('default', '综合'),
+            _style('backup-only', '备份样式'),
+          ],
+        ),
+      ),
+    );
+
+    await engine.restoreBackup(preview, confirmed: true);
+
+    expect(await _stored(), live);
+  });
+
+  test('v1 live feedback survives a v1 enabled-state restore', () async {
+    const live = <String, Object?>{
+      'v': 1,
+      'enabled': true,
+      'feedback': <String, Object?>{'local-signal': 1},
+      'at': 1700000000042,
+    };
+    await _writeRecommend(live);
+    final preview = await engine.previewBackup(
+      _backupBytes(<String, Object?>{'v': 1, 'enabled': false}),
+    );
+
+    await engine.restoreBackup(preview, confirmed: true);
+
+    final after = await _stored();
+    expect(after['v'], 1);
+    expect(after['enabled'], false);
+    expect(after['feedback'], live['feedback']);
+    expect(after['at'], 1700000000042);
+  });
+}
+
+Map<String, Object?> _style(
+  String id,
+  String name, {
+  Object? feedback,
+  Object? folder,
+  Object? imported,
+  int? at,
+}) => <String, Object?>{
+  'id': id,
+  'name': name,
+  'feedback': ?feedback,
+  'folder': ?folder,
+  'imported': ?imported,
+  'at': ?at,
+};
+
+Map<String, Object?> _recommend(
+  List<Object?> styles, {
+  bool enabled = true,
+  String active = 'default',
+  int? seq,
+  int? at,
+}) => <String, Object?>{
+  'v': 2,
+  'enabled': enabled,
+  'activeStyleId': active,
+  'seq': ?seq,
+  'at': ?at,
+  'styles': styles,
+};
+
+Map<String, Object?> _backupV2({
+  required bool enabled,
+  required String active,
+  required List<Object?> styles,
+}) => <String, Object?>{
+  'v': 2,
+  'enabled': enabled,
+  'activeStyleId': active,
+  'styles': styles,
+};
+
+Future<void> _writeRecommend(Map<String, Object?> value) =>
+    storage.writeProperty(_key, jsonEncode(value));
+
+Future<Map> _stored() async =>
+    jsonDecode(await storage.readProperty(_key)) as Map;
+
+List<int> _backupBytes(Map<String, Object?> recommend) => utf8.encode(
+  jsonEncode(<String, Object?>{
+    'format': 'wnacg-local-backup',
+    'v': 1,
+    'createdAt': 0,
+    'history': <Object?>[],
+    'properties': <String, String>{_key: jsonEncode(recommend)},
+  }),
+);
+
+Map _styleIn(Map state, String id) =>
+    (state['styles'] as List).cast<Map>().firstWhere((s) => s['id'] == id);

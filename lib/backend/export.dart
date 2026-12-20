@@ -1,0 +1,2146 @@
+import 'dart:async';
+import 'dart:convert' show ascii, jsonDecode, jsonEncode, utf8;
+import 'dart:io';
+import 'dart:isolate' show Isolate, TransferableTypedData;
+import 'dart:math' show Random, max, min, sqrt;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:archive/archive_io.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite/sqflite.dart' show Database;
+
+import 'storage.dart';
+
+/// Export format constants matching `ExportingScreen` and `GOAL.md`.
+const int exportTypeZip = 1;
+const int exportTypeCbz = 2;
+const int exportTypePdf = 3;
+
+const String _downloadsTable = 'downloads';
+const String _downloadPagesTable = 'download_pages';
+const String _exportTempLedgerKey = 'export_active_temp_files_v1';
+const String _exportLockDirName = '.export_locks';
+
+const int _downloadStatusComplete = 1;
+const int _maxBaseNameRunes = 100;
+const int _maxFileNameUtf8Bytes = 255;
+const int _maxConflictAttempts = 10000;
+const int _maxTempLedgerEntries = 64;
+const double _maxPdfPagePoints = 14400.0;
+const int _maxPdfDecodedDimension = 8192;
+const int _maxPdfDecodedPixels = 8 * 1024 * 1024;
+
+final RegExp _exportTempFileNamePattern = RegExp(
+  r'^\.wnacg_export_\d+_\d+_\d+_[0-9a-f]{16}\.tmp$',
+);
+final RegExp _exportLockFileNamePattern = RegExp(
+  r'^export_run_\d+_\d+_\d+_[0-9a-f]{16}\.lock$',
+);
+
+const Set<String> _windowsReservedNames = <String>{
+  'CON',
+  'PRN',
+  'AUX',
+  'NUL',
+  'COM1',
+  'COM2',
+  'COM3',
+  'COM4',
+  'COM5',
+  'COM6',
+  'COM7',
+  'COM8',
+  'COM9',
+  'LPT1',
+  'LPT2',
+  'LPT3',
+  'LPT4',
+  'LPT5',
+  'LPT6',
+  'LPT7',
+  'LPT8',
+  'LPT9',
+};
+
+int _tempFileSequence = 0;
+int _exportRunSequence = 0;
+final Random _nonceRandom = _createNonceRandom();
+final Set<String> _activeRunIds = <String>{};
+final Set<String> _activeTempFilePaths = <String>{};
+Future<void>? _ledgerLock;
+
+Random _createNonceRandom() {
+  try {
+    return Random.secure();
+  } catch (_) {
+    return Random();
+  }
+}
+
+String _nextHexNonce() {
+  final buffer = StringBuffer();
+  for (var i = 0; i < 4; i++) {
+    buffer.write(_nonceRandom.nextInt(0x10000).toRadixString(16).padLeft(4, '0'));
+  }
+  return buffer.toString();
+}
+
+/// Exception thrown when an export operation cannot be completed safely.
+class ExportException implements Exception {
+  final String message;
+  final Object? cause;
+
+  const ExportException(this.message, [this.cause]);
+
+  @override
+  String toString() => cause == null
+      ? 'ExportException: $message'
+      : 'ExportException: $message ($cause)';
+}
+
+/// Exception thrown when an export operation is cooperatively cancelled.
+class ExportCancelledException implements Exception {
+  final String message;
+
+  /// Number of comics already committed to the destination directory before
+  /// cancellation took effect. Committed comics are preserved intact.
+  final int completedCount;
+
+  /// Whether one or more unfinished temporary files could not be removed
+  /// immediately and remain tracked (with the session lock preserved) for
+  /// automatic cleanup on a subsequent run.
+  final bool hasPendingTempCleanup;
+
+  const ExportCancelledException([
+    this.message = 'Export cancelled.',
+    this.completedCount = 0,
+    this.hasPendingTempCleanup = false,
+  ]);
+
+  @override
+  String toString() => completedCount > 0
+      ? 'ExportCancelledException: $message (completed: $completedCount)'
+      : 'ExportCancelledException: $message';
+}
+
+/// Lightweight cooperative cancellation token for [exportToDir].
+class ExportCancelToken {
+  bool _isCancelled = false;
+
+  /// Whether cancellation has been requested.
+  bool get isCancelled => _isCancelled;
+
+  /// Requests cancellation of any in-progress export using this token.
+  /// Idempotent and safe to call multiple times.
+  void cancel() {
+    _isCancelled = true;
+  }
+
+  /// Throws [ExportCancelledException] if cancellation has been requested.
+  void throwIfCancelled({int completedCount = 0}) {
+    if (_isCancelled) {
+      throw ExportCancelledException('Export cancelled.', completedCount);
+    }
+  }
+}
+
+/// Lightweight snapshot of export progress reported per page and per comic.
+class ExportProgress {
+  final int completedComics;
+  final int totalComics;
+  final int currentComicId;
+  final String currentComicTitle;
+  final int currentPage;
+  final int totalPages;
+
+  const ExportProgress({
+    required this.completedComics,
+    required this.totalComics,
+    required this.currentComicId,
+    required this.currentComicTitle,
+    required this.currentPage,
+    required this.totalPages,
+  });
+}
+
+typedef ExportProgressCallback = void Function(ExportProgress progress);
+
+/// Exports one or more completed comic downloads to [folder].
+///
+/// [exportType] selects the output container format:
+/// - `1`: `*.jpegs.zip`
+/// - `2`: `*.cbz`
+/// - `3`: `*.pdf`
+///
+/// All requested comics are validated before any output file is written:
+/// incomplete downloads, deleting entries, missing page files, and any file
+/// paths escaping [dataDir] are rejected. Pages are processed sequentially in
+/// ascending `page_index` order into temporary files that are cleaned up on
+/// cancellation or failure and atomically renamed to conflict-free target
+/// filenames on success. Already-committed comics are preserved if a later
+/// comic is cancelled or fails.
+///
+/// When [cancelToken] is provided, cancellation is checked before each comic
+/// and each page (yielding briefly to the event loop between pages so UI
+/// cancellation gestures remain responsive).
+Future<void> exportToDir({
+  required String folder,
+  required List<int> comicIds,
+  required int exportType,
+  ExportCancelToken? cancelToken,
+  ExportProgressCallback? onProgress,
+}) async {
+  final extension = _extensionForType(exportType);
+
+  if (comicIds.isEmpty) {
+    throw ArgumentError.value(
+      comicIds,
+      'comicIds',
+      'At least one comic ID is required for export.',
+    );
+  }
+
+  final trimmedFolder = folder.trim();
+  if (trimmedFolder.isEmpty || trimmedFolder.contains('\u0000')) {
+    throw ArgumentError.value(
+      folder,
+      'folder',
+      'Export folder path must be a non-empty valid path.',
+    );
+  }
+
+  await _checkCancelled(cancelToken);
+
+  // Ensure storage is initialized and resolve canonical data root before
+  // touching the output directory.
+  final database = db;
+  final rawDataDir = p.normalize(dataDir.absolute.path);
+  final canonicalDataDir = p.normalize(await dataDir.resolveSymbolicLinks());
+
+  final uniqueIds = <int>{...comicIds}.toList(growable: false);
+  final comics = await _loadValidatedComics(
+    database: database,
+    rawDataDir: rawDataDir,
+    canonicalDataDir: canonicalDataDir,
+    comicIds: uniqueIds,
+    cancelToken: cancelToken,
+  );
+
+  await _checkCancelled(cancelToken);
+  final outDir = await _prepareOutputDirectory(trimmedFolder);
+
+  // On-demand cleanup of provably app-owned, OS-lock-verified inactive temp
+  // files left behind by an earlier force-killed export session.
+  await cleanupOrphanExportTempFiles(canonicalDataDir: canonicalDataDir);
+  await _checkCancelled(cancelToken);
+
+  final session = await _ExportSessionLock.acquire(canonicalDataDir);
+  var completedCount = 0;
+
+  try {
+    for (final comic in comics) {
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedCount,
+      );
+
+      final baseName = _sanitizeFileBaseName(
+        comic.title,
+        comic.id,
+        extension: extension,
+      );
+      final trackedTemp = await _createTrackedTempExportFile(
+        outDir: outDir,
+        comicId: comic.id,
+        session: session,
+      );
+      var committed = false;
+
+      try {
+        await _checkCancelled(
+          cancelToken,
+          completedCount: completedCount,
+        );
+        if (exportType == exportTypeZip || exportType == exportTypeCbz) {
+          await _writeZipArchive(
+            tempFile: trackedTemp.file,
+            outDir: outDir,
+            comic: comic,
+            session: session,
+            completedComics: completedCount,
+            totalComics: comics.length,
+            cancelToken: cancelToken,
+            onProgress: onProgress,
+          );
+        } else {
+          await _writeStreamingPdf(
+            tempFile: trackedTemp.file,
+            comic: comic,
+            completedComics: completedCount,
+            totalComics: comics.length,
+            cancelToken: cancelToken,
+            onProgress: onProgress,
+          );
+        }
+
+        await _checkCancelled(
+          cancelToken,
+          completedCount: completedCount,
+        );
+
+        await _commitTempFileToUniqueTarget(
+          tempFile: trackedTemp.file,
+          outDir: outDir,
+          baseName: baseName,
+          extension: extension,
+        );
+        committed = true;
+        completedCount++;
+      } finally {
+        var removeLedgerEntry = committed;
+        if (!committed) {
+          removeLedgerEntry = await _tryDeleteFile(trackedTemp.file);
+        }
+        await _releaseTrackedTempFile(
+          trackedTemp,
+          session: session,
+          removeFromLedger: removeLedgerEntry,
+        );
+      }
+    }
+  } on ExportCancelledException catch (error) {
+    if (session.hasPendingLedgerCleanup && !error.hasPendingTempCleanup) {
+      throw ExportCancelledException(
+        error.message,
+        error.completedCount,
+        true,
+      );
+    }
+    rethrow;
+  } finally {
+    await session.release();
+  }
+}
+
+/// On-demand cleanup of unfinished `.wnacg_export_*.tmp` files recorded in the
+/// app-private SQLite ledger from earlier force-killed or crashed runs.
+///
+/// Only files that are **both** recorded by this app (matching exact canonical
+/// directory, filename, and 64-bit nonce, and strictly a regular non-symlink
+/// file) **and** proven inactive via a non-blocking exclusive OS lock on the
+/// owning session's lock file inside [dataDir] are ever deleted. Unrelated user
+/// files or active exports are never touched.
+Future<int> cleanupOrphanExportTempFiles({
+  String? canonicalDataDir,
+}) async {
+  // Ensure storage is open before reading ledger.
+  final resolvedDataDir = canonicalDataDir ??
+      p.normalize(await dataDir.resolveSymbolicLinks());
+
+  return _runLedgerLocked(() async {
+    final entries = await _readTempLedgerUnlocked();
+    if (entries.isEmpty) {
+      return 0;
+    }
+
+    final lockDirPath = p.normalize(p.join(resolvedDataDir, _exportLockDirName));
+    final groupedByLock = <String, List<_TempFileLedgerEntry>>{};
+    final keptEntries = <_TempFileLedgerEntry>[];
+    var deletedCount = 0;
+
+    for (final entry in entries) {
+      if (_activeRunIds.contains(entry.runId) ||
+          _activeTempFilePaths.contains(entry.path)) {
+        keptEntries.add(entry);
+        continue;
+      }
+      if (!_isValidLedgerEntry(entry)) {
+        // Drop malformed records without touching the filesystem.
+        continue;
+      }
+      groupedByLock
+          .putIfAbsent(entry.lockFile, () => <_TempFileLedgerEntry>[])
+          .add(entry);
+    }
+
+    for (final group in groupedByLock.entries) {
+      final lockFileName = group.key;
+      final groupEntries = group.value;
+      final lockPath = p.normalize(p.join(lockDirPath, lockFileName));
+
+      if (!p.isWithin(lockDirPath, lockPath)) {
+        continue;
+      }
+
+      final lockType =
+          await FileSystemEntity.type(lockPath, followLinks: false);
+      if (lockType != FileSystemEntityType.file) {
+        // Fail closed when the lock file is absent or not a regular file:
+        // never delete an existing file without OS-lock inactivity proof,
+        // and only prune ledger entries whose temp file is already gone.
+        for (final entry in groupEntries) {
+          final fileType =
+              await FileSystemEntity.type(entry.path, followLinks: false);
+          if (fileType != FileSystemEntityType.notFound) {
+            keptEntries.add(entry);
+          }
+        }
+        continue;
+      }
+
+      RandomAccessFile? lockProbe;
+      var lockAcquired = false;
+      try {
+        lockProbe = await File(lockPath).open(mode: FileMode.append);
+        await lockProbe.lock(FileLock.exclusive);
+        lockAcquired = true;
+      } on FileSystemException {
+        // Lock is held by another live process (or inaccessible): treat as
+        // active and leave both lock file and temp files untouched.
+        keptEntries.addAll(groupEntries);
+        continue;
+      } finally {
+        if (!lockAcquired && lockProbe != null) {
+          try {
+            await lockProbe.close();
+          } catch (_) {
+            // Ignore close failure on failed lock probe.
+          }
+        }
+      }
+
+      var allResolvedForLock = true;
+      try {
+        for (final entry in groupEntries) {
+          final outcome = await _tryCleanVerifiedOrphanEntry(entry);
+          switch (outcome) {
+            case _OrphanCleanupOutcome.deleted:
+              deletedCount++;
+              break;
+            case _OrphanCleanupOutcome.alreadyMissing:
+            case _OrphanCleanupOutcome.rejectedNotOwned:
+              break;
+            case _OrphanCleanupOutcome.deleteFailed:
+              allResolvedForLock = false;
+              keptEntries.add(entry);
+              break;
+          }
+        }
+      } finally {
+        try {
+          await lockProbe.unlock();
+        } catch (_) {
+          // Ignore unlock failure during cleanup.
+        }
+        try {
+          await lockProbe.close();
+        } catch (_) {
+          // Ignore close failure during cleanup.
+        }
+      }
+
+      if (allResolvedForLock) {
+        await _tryDeleteFile(File(lockPath));
+      }
+    }
+
+    await _writeTempLedgerUnlocked(keptEntries);
+    return deletedCount;
+  });
+}
+
+Future<void> _checkCancelled(
+  ExportCancelToken? cancelToken, {
+  int completedCount = 0,
+  bool yieldEventLoop = false,
+}) async {
+  cancelToken?.throwIfCancelled(completedCount: completedCount);
+  if (yieldEventLoop) {
+    await Future<void>.delayed(Duration.zero);
+    cancelToken?.throwIfCancelled(completedCount: completedCount);
+  }
+}
+
+String _extensionForType(int exportType) {
+  switch (exportType) {
+    case exportTypeZip:
+      return '.jpegs.zip';
+    case exportTypeCbz:
+      return '.cbz';
+    case exportTypePdf:
+      return '.pdf';
+    default:
+      throw ArgumentError.value(
+        exportType,
+        'exportType',
+        'Unsupported exportType (expected 1, 2, or 3).',
+      );
+  }
+}
+
+Future<Directory> _prepareOutputDirectory(String folderPath) async {
+  if (folderPath.startsWith('content://')) {
+    throw ExportException(
+      'Export destination is an Android SAF content URI ($folderPath) that '
+      'cannot be written directly. Please choose a local subdirectory '
+      '(for example under Download or Documents).',
+    );
+  }
+
+  try {
+    final rawType = await FileSystemEntity.type(folderPath, followLinks: false);
+    if (rawType == FileSystemEntityType.file) {
+      throw ExportException(
+        'Export destination is an existing file, not a directory: $folderPath',
+      );
+    }
+
+    final dir = Directory(folderPath);
+    if (rawType == FileSystemEntityType.notFound) {
+      await dir.create(recursive: true);
+    } else if (rawType == FileSystemEntityType.link) {
+      final targetType =
+          await FileSystemEntity.type(folderPath, followLinks: true);
+      if (targetType != FileSystemEntityType.directory) {
+        throw ExportException(
+          'Export destination symlink does not point to a directory: $folderPath',
+        );
+      }
+    }
+
+    final resolvedPath = p.normalize(await dir.resolveSymbolicLinks());
+    return Directory(resolvedPath);
+  } on ExportException {
+    rethrow;
+  } on FileSystemException catch (error) {
+    throw ExportException(
+      'Export destination directory is not accessible or writable: $folderPath',
+      error,
+    );
+  }
+}
+
+Future<List<_ExportComic>> _loadValidatedComics({
+  required Database database,
+  required String rawDataDir,
+  required String canonicalDataDir,
+  required List<int> comicIds,
+  ExportCancelToken? cancelToken,
+}) async {
+  final canonicalDbPath =
+      p.normalize(p.join(canonicalDataDir, storageDbFileName));
+  final comics = <_ExportComic>[];
+
+  for (final comicId in comicIds) {
+    await _checkCancelled(cancelToken);
+    final downloadRows = await database.query(
+      _downloadsTable,
+      columns: const <String>[
+        'id',
+        'title',
+        'status',
+        'page_count',
+        'page_down',
+        'deleting',
+      ],
+      where: 'id = ?',
+      whereArgs: <Object>[comicId],
+      limit: 1,
+    );
+
+    if (downloadRows.isEmpty) {
+      throw ExportException('Comic $comicId was not found in downloads.');
+    }
+
+    final row = downloadRows.first;
+    final title = (row['title'] as String?) ?? '';
+    final status = (row['status'] as int?) ?? 0;
+    final pageCount = (row['page_count'] as int?) ?? 0;
+    final pageDown = (row['page_down'] as int?) ?? 0;
+    final deleting = ((row['deleting'] as int?) ?? 0) != 0;
+
+    if (deleting) {
+      throw ExportException('Comic $comicId is marked for deletion.');
+    }
+    if (status != _downloadStatusComplete) {
+      throw ExportException(
+        'Comic $comicId download is incomplete (status=$status).',
+      );
+    }
+    if (pageCount <= 0) {
+      throw ExportException(
+        'Comic $comicId has no downloadable pages (page_count=$pageCount).',
+      );
+    }
+    if (pageDown < pageCount) {
+      throw ExportException(
+        'Comic $comicId download is incomplete ($pageDown/$pageCount pages).',
+      );
+    }
+
+    final pageRows = await database.query(
+      _downloadPagesTable,
+      columns: const <String>[
+        'page_index',
+        'path',
+        'status',
+      ],
+      where: 'comic_id = ?',
+      whereArgs: <Object>[comicId],
+      orderBy: 'page_index ASC',
+    );
+
+    if (pageRows.isEmpty || pageRows.length != pageCount) {
+      throw ExportException(
+        'Comic $comicId page list is incomplete '
+        '(${pageRows.length}/$pageCount pages).',
+      );
+    }
+
+    final pages = <_ExportPage>[];
+    for (final pageRow in pageRows) {
+      await _checkCancelled(cancelToken);
+      final pageIndex = (pageRow['page_index'] as int?) ?? -1;
+      final pageStatus = (pageRow['status'] as int?) ?? 0;
+      if (pageStatus != _downloadStatusComplete) {
+        throw ExportException(
+          'Comic $comicId page $pageIndex is not completely downloaded '
+          '(status=$pageStatus).',
+        );
+      }
+
+      final rawPath = ((pageRow['path'] as String?) ?? '').trim();
+      final validatedFile = await _validatePageFile(
+        comicId: comicId,
+        pageIndex: pageIndex,
+        rawPath: rawPath,
+        rawDataDir: rawDataDir,
+        canonicalDataDir: canonicalDataDir,
+        canonicalDbPath: canonicalDbPath,
+      );
+
+      pages.add(
+        _ExportPage(
+          pageIndex: pageIndex,
+          file: validatedFile,
+        ),
+      );
+    }
+
+    comics.add(
+      _ExportComic(
+        id: comicId,
+        title: title,
+        pages: pages,
+      ),
+    );
+  }
+
+  return comics;
+}
+
+Future<File> _validatePageFile({
+  required int comicId,
+  required int pageIndex,
+  required String rawPath,
+  required String rawDataDir,
+  required String canonicalDataDir,
+  required String canonicalDbPath,
+}) async {
+  if (rawPath.isEmpty || rawPath.contains('\u0000')) {
+    throw ExportException(
+      'Comic $comicId page $pageIndex has an empty or invalid path.',
+    );
+  }
+
+  final isAbsolute = p.isAbsolute(rawPath);
+  final candidatePath = isAbsolute
+      ? p.normalize(rawPath)
+      : p.normalize(p.join(canonicalDataDir, rawPath));
+
+  // Pre-check before touching the filesystem so arbitrary external paths and
+  // relative traversals are rejected immediately. Accept both rawDataDir and
+  // canonicalDataDir for absolute paths (e.g. macOS /var vs /private/var or
+  // Windows 8.3 short paths); symlink resolution enforces canonical containment.
+  final passesPreCheck = isAbsolute
+      ? (p.isWithin(canonicalDataDir, candidatePath) ||
+          p.isWithin(rawDataDir, candidatePath))
+      : p.isWithin(canonicalDataDir, candidatePath);
+  if (!passesPreCheck) {
+    throw ExportException(
+      'Comic $comicId page $pageIndex references a file outside app storage.',
+    );
+  }
+
+  final resolvedType =
+      await FileSystemEntity.type(candidatePath, followLinks: true);
+  if (resolvedType != FileSystemEntityType.file) {
+    throw ExportException(
+      'Comic $comicId page $pageIndex file is missing or not a regular file.',
+    );
+  }
+
+  final canonicalFilePath =
+      p.normalize(await File(candidatePath).resolveSymbolicLinks());
+  if (!p.isWithin(canonicalDataDir, canonicalFilePath)) {
+    throw ExportException(
+      'Comic $comicId page $pageIndex resolves outside app storage.',
+    );
+  }
+
+  if (p.equals(canonicalFilePath, canonicalDbPath) ||
+      p.equals(canonicalFilePath, '$canonicalDbPath-wal') ||
+      p.equals(canonicalFilePath, '$canonicalDbPath-shm') ||
+      p.equals(canonicalFilePath, '$canonicalDbPath-journal')) {
+    throw ExportException(
+      'Comic $comicId page $pageIndex points to an internal database file.',
+    );
+  }
+
+  final file = File(canonicalFilePath);
+  final stat = await file.stat();
+  if (stat.type != FileSystemEntityType.file || stat.size <= 0) {
+    throw ExportException(
+      'Comic $comicId page $pageIndex file is empty or unreadable.',
+    );
+  }
+
+  return file;
+}
+
+Future<void> _writeZipArchive({
+  required File tempFile,
+  required Directory outDir,
+  required _ExportComic comic,
+  required _ExportSessionLock session,
+  required int completedComics,
+  required int totalComics,
+  ExportCancelToken? cancelToken,
+  ExportProgressCallback? onProgress,
+}) async {
+  final encoder = ZipFileEncoder();
+  var encoderOpen = false;
+  final padWidth = comic.pages.length >= 10000
+      ? comic.pages.length.toString().length
+      : 4;
+
+  try {
+    encoder.create(tempFile.path, level: ZipFileEncoder.store);
+    encoderOpen = true;
+
+    for (var i = 0; i < comic.pages.length; i++) {
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedComics,
+        yieldEventLoop: true,
+      );
+      onProgress?.call(
+        ExportProgress(
+          completedComics: completedComics,
+          totalComics: totalComics,
+          currentComicId: comic.id,
+          currentComicTitle: comic.title,
+          currentPage: i + 1,
+          totalPages: comic.pages.length,
+        ),
+      );
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedComics,
+      );
+
+      final page = comic.pages[i];
+      final pageLabel = (i + 1).toString().padLeft(padWidth, '0');
+      final detected = await _sniffImageFormat(page.file);
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedComics,
+      );
+
+      if (detected != _ImageFormat.unknown) {
+        final entryName = '$pageLabel.${detected.extension}';
+        await encoder.addFile(page.file, entryName, ZipFileEncoder.store);
+      } else {
+        // Fallback for uncommon platform-supported formats (e.g. HEIF/AVIF),
+        // and rejects corrupted non-image files.
+        final pngBytes = await _decodeFileToPngBytes(
+          file: page.file,
+          comicId: comic.id,
+          pageIndex: page.pageIndex,
+          cancelToken: cancelToken,
+          completedComics: completedComics,
+        );
+        await _checkCancelled(
+          cancelToken,
+          completedCount: completedComics,
+        );
+        final trackedPageTemp = await _createTrackedTempExportFile(
+          outDir: outDir,
+          comicId: comic.id,
+          session: session,
+        );
+        try {
+          await _checkCancelled(
+            cancelToken,
+            completedCount: completedComics,
+          );
+          await trackedPageTemp.file.writeAsBytes(pngBytes, flush: true);
+          await _checkCancelled(
+            cancelToken,
+            completedCount: completedComics,
+          );
+          await encoder.addFile(
+            trackedPageTemp.file,
+            '$pageLabel.png',
+            ZipFileEncoder.store,
+          );
+        } finally {
+          final deleted = await _tryDeleteFile(trackedPageTemp.file);
+          await _releaseTrackedTempFile(
+            trackedPageTemp,
+            session: session,
+            removeFromLedger: deleted,
+          );
+        }
+      }
+    }
+
+    await _checkCancelled(
+      cancelToken,
+      completedCount: completedComics,
+    );
+    await encoder.close();
+    encoderOpen = false;
+  } finally {
+    if (encoderOpen) {
+      try {
+        await encoder.close();
+      } catch (_) {
+        // Ignore secondary errors while releasing file handle before cleanup.
+      }
+    }
+  }
+}
+
+Future<void> _writeStreamingPdf({
+  required File tempFile,
+  required _ExportComic comic,
+  required int completedComics,
+  required int totalComics,
+  ExportCancelToken? cancelToken,
+  ExportProgressCallback? onProgress,
+}) async {
+  final raf = await tempFile.open(mode: FileMode.write);
+  var closed = false;
+
+  try {
+    final writer = _StreamingPdfWriter(raf);
+    await writer.writeHeader();
+
+    for (var i = 0; i < comic.pages.length; i++) {
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedComics,
+        yieldEventLoop: true,
+      );
+      onProgress?.call(
+        ExportProgress(
+          completedComics: completedComics,
+          totalComics: totalComics,
+          currentComicId: comic.id,
+          currentComicTitle: comic.title,
+          currentPage: i + 1,
+          totalPages: comic.pages.length,
+        ),
+      );
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedComics,
+      );
+
+      final page = comic.pages[i];
+      final payload = await _encodePageForPdf(
+        file: page.file,
+        comicId: comic.id,
+        pageIndex: page.pageIndex,
+        cancelToken: cancelToken,
+        completedComics: completedComics,
+      );
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedComics,
+      );
+      await writer.addImagePage(payload);
+    }
+
+    await _checkCancelled(
+      cancelToken,
+      completedCount: completedComics,
+    );
+    await writer.finish();
+    await raf.close();
+    closed = true;
+  } finally {
+    if (!closed) {
+      try {
+        await raf.close();
+      } catch (_) {
+        // Ignore secondary errors while releasing file handle before cleanup.
+      }
+    }
+  }
+}
+
+Future<_PdfImagePayload> _encodePageForPdf({
+  required File file,
+  required int comicId,
+  required int pageIndex,
+  ExportCancelToken? cancelToken,
+  int completedComics = 0,
+}) async {
+  if (await file.length() <= 0) {
+    throw ExportException('Comic $comicId page $pageIndex file is empty.');
+  }
+
+  final format = await _sniffImageFormat(file);
+  await _checkCancelled(cancelToken, completedCount: completedComics);
+
+  final ({int width, int height, TransferableTypedData rgba}) decoded;
+  if (format == _ImageFormat.jpeg) {
+    final rawBytes = await file.readAsBytes();
+    if (rawBytes.isEmpty) {
+      throw ExportException('Comic $comicId page $pageIndex file is empty.');
+    }
+    final jpegInfo = _parseJpegInfo(rawBytes);
+    if (jpegInfo != null) {
+      return _PdfImagePayload(
+        width: jpegInfo.width,
+        height: jpegInfo.height,
+        colorSpace: jpegInfo.components == 1 ? '/DeviceGray' : '/DeviceRGB',
+        filter: '/DCTDecode',
+        streamBytes: rawBytes,
+      );
+    }
+    decoded = await _decodePdfRgbaTransferable(
+      file: file,
+      preloadedBytes: rawBytes,
+      comicId: comicId,
+      pageIndex: pageIndex,
+      cancelToken: cancelToken,
+      completedComics: completedComics,
+    );
+  } else {
+    decoded = await _decodePdfRgbaTransferable(
+      file: file,
+      preloadedBytes: null,
+      comicId: comicId,
+      pageIndex: pageIndex,
+      cancelToken: cancelToken,
+      completedComics: completedComics,
+    );
+  }
+
+  await _checkCancelled(cancelToken, completedCount: completedComics);
+  final pixelCount = decoded.width * decoded.height;
+  final Uint8List compressed;
+  try {
+    compressed = await _compressRgbaInBackground(decoded.rgba, pixelCount);
+  } on ExportException {
+    rethrow;
+  } catch (error) {
+    throw ExportException(
+      'Failed to compress image for comic $comicId page $pageIndex.',
+      error,
+    );
+  }
+
+  return _PdfImagePayload(
+    width: decoded.width,
+    height: decoded.height,
+    colorSpace: '/DeviceRGB',
+    filter: '/FlateDecode',
+    streamBytes: compressed,
+  );
+}
+
+Future<({int width, int height, TransferableTypedData rgba})>
+    _decodePdfRgbaTransferable({
+  required File file,
+  required Uint8List? preloadedBytes,
+  required int comicId,
+  required int pageIndex,
+  ExportCancelToken? cancelToken,
+  required int completedComics,
+}) async {
+  // Decode WebP, PNG, GIF, BMP, CMYK-JPEG, or other formats one page at a time
+  // via Flutter dart:ui with bounded pixel dimensions and immediately dispose
+  // native resources before extracting and compressing pixel data.
+  ui.ImmutableBuffer? buffer;
+  ui.ImageDescriptor? descriptor;
+  ui.Codec? codec;
+  ui.Image? image;
+  try {
+    buffer = preloadedBytes != null
+        ? await ui.ImmutableBuffer.fromUint8List(preloadedBytes)
+        : await ui.ImmutableBuffer.fromFilePath(file.path);
+    if (buffer.length <= 0) {
+      throw ExportException('Comic $comicId page $pageIndex file is empty.');
+    }
+
+    descriptor = await ui.ImageDescriptor.encoded(buffer);
+    final srcWidth = descriptor.width;
+    final srcHeight = descriptor.height;
+    if (srcWidth <= 0 || srcHeight <= 0) {
+      throw ExportException(
+        'Comic $comicId page $pageIndex decoded with invalid dimensions '
+        '(${srcWidth}x$srcHeight).',
+      );
+    }
+
+    await _checkCancelled(cancelToken, completedCount: completedComics);
+
+    final target = _boundedDecodeSize(srcWidth, srcHeight);
+    final needsResize = target.width != srcWidth || target.height != srcHeight;
+    codec = needsResize
+        ? await descriptor.instantiateCodec(
+            targetWidth: target.width,
+            targetHeight: target.height,
+          )
+        : await descriptor.instantiateCodec();
+    final frame = await codec.getNextFrame();
+    image = frame.image;
+
+    codec.dispose();
+    codec = null;
+    descriptor.dispose();
+    descriptor = null;
+    buffer.dispose();
+    buffer = null;
+
+    await _checkCancelled(cancelToken, completedCount: completedComics);
+
+    final width = image.width;
+    final height = image.height;
+    if (width <= 0 || height <= 0) {
+      throw ExportException(
+        'Comic $comicId page $pageIndex decoded with invalid dimensions '
+        '(${width}x$height).',
+      );
+    }
+
+    final byteData = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    image.dispose();
+    image = null;
+
+    if (byteData == null) {
+      throw ExportException(
+        'Comic $comicId page $pageIndex failed to extract pixel data.',
+      );
+    }
+
+    await _checkCancelled(cancelToken, completedCount: completedComics);
+
+    final rgba = byteData.buffer.asUint8List(
+      byteData.offsetInBytes,
+      byteData.lengthInBytes,
+    );
+    if (rgba.length < width * height * 4) {
+      throw const ExportException(
+        'Decoded RGBA buffer is shorter than expected.',
+      );
+    }
+
+    final transferable = TransferableTypedData.fromList(<TypedData>[rgba]);
+    return (width: width, height: height, rgba: transferable);
+  } on ExportException {
+    rethrow;
+  } on ExportCancelledException {
+    rethrow;
+  } catch (error) {
+    throw ExportException(
+      'Failed to decode image for comic $comicId page $pageIndex.',
+      error,
+    );
+  } finally {
+    image?.dispose();
+    codec?.dispose();
+    descriptor?.dispose();
+    buffer?.dispose();
+  }
+}
+
+Future<Uint8List> _compressRgbaInBackground(
+  TransferableTypedData rgbaData,
+  int pixelCount,
+) {
+  return Isolate.run<Uint8List>(
+    () => _compressPremultipliedRgbaToFlate(rgbaData, pixelCount),
+  );
+}
+
+Uint8List _compressPremultipliedRgbaToFlate(
+  TransferableTypedData rgbaData,
+  int pixelCount,
+) {
+  final bytes = rgbaData.materialize().asUint8List();
+  final rgb = _premultipliedRgbaToWhiteRgbInPlace(bytes, pixelCount);
+  final encoded = zlib.encode(rgb);
+  return encoded is Uint8List ? encoded : Uint8List.fromList(encoded);
+}
+
+({int width, int height}) _boundedDecodeSize(int width, int height) {
+  final pixels = width.toDouble() * height.toDouble();
+  var scale = 1.0;
+  if (width > _maxPdfDecodedDimension) {
+    scale = min(scale, _maxPdfDecodedDimension / width);
+  }
+  if (height > _maxPdfDecodedDimension) {
+    scale = min(scale, _maxPdfDecodedDimension / height);
+  }
+  if (pixels > _maxPdfDecodedPixels) {
+    scale = min(scale, sqrt(_maxPdfDecodedPixels / pixels));
+  }
+  if (scale >= 1.0) {
+    return (width: width, height: height);
+  }
+  var targetWidth = max(1, (width * scale).floor());
+  var targetHeight = max(1, (height * scale).floor());
+  if (targetWidth > _maxPdfDecodedDimension) {
+    targetWidth = _maxPdfDecodedDimension;
+  }
+  if (targetHeight > _maxPdfDecodedDimension) {
+    targetHeight = _maxPdfDecodedDimension;
+  }
+  return (width: targetWidth, height: targetHeight);
+}
+
+Future<Uint8List> _decodeFileToPngBytes({
+  required File file,
+  required int comicId,
+  required int pageIndex,
+  ExportCancelToken? cancelToken,
+  int completedComics = 0,
+}) async {
+  if (await file.length() <= 0) {
+    throw ExportException('Comic $comicId page $pageIndex file is empty.');
+  }
+
+  ui.ImmutableBuffer? buffer;
+  ui.ImageDescriptor? descriptor;
+  ui.Codec? codec;
+  ui.Image? image;
+  try {
+    buffer = await ui.ImmutableBuffer.fromFilePath(file.path);
+    if (buffer.length <= 0) {
+      throw ExportException('Comic $comicId page $pageIndex file is empty.');
+    }
+    descriptor = await ui.ImageDescriptor.encoded(buffer);
+    final srcWidth = descriptor.width;
+    final srcHeight = descriptor.height;
+    if (srcWidth <= 0 || srcHeight <= 0) {
+      throw ExportException(
+        'Comic $comicId page $pageIndex decoded with invalid dimensions '
+        '(${srcWidth}x$srcHeight).',
+      );
+    }
+
+    await _checkCancelled(cancelToken, completedCount: completedComics);
+
+    final target = _boundedDecodeSize(srcWidth, srcHeight);
+    final needsResize = target.width != srcWidth || target.height != srcHeight;
+    codec = needsResize
+        ? await descriptor.instantiateCodec(
+            targetWidth: target.width,
+            targetHeight: target.height,
+          )
+        : await descriptor.instantiateCodec();
+    final frame = await codec.getNextFrame();
+    image = frame.image;
+
+    codec.dispose();
+    codec = null;
+    descriptor.dispose();
+    descriptor = null;
+    buffer.dispose();
+    buffer = null;
+
+    await _checkCancelled(cancelToken, completedCount: completedComics);
+
+    final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+    if (byteData == null || byteData.lengthInBytes == 0) {
+      throw ExportException(
+        'Comic $comicId page $pageIndex failed to encode fallback PNG.',
+      );
+    }
+    return byteData.buffer.asUint8List(
+      byteData.offsetInBytes,
+      byteData.lengthInBytes,
+    );
+  } on ExportException {
+    rethrow;
+  } on ExportCancelledException {
+    rethrow;
+  } catch (error) {
+    throw ExportException(
+      'Comic $comicId page $pageIndex contains unsupported or corrupt image data.',
+      error,
+    );
+  } finally {
+    image?.dispose();
+    codec?.dispose();
+    descriptor?.dispose();
+    buffer?.dispose();
+  }
+}
+
+/// Compacts premultiplied RGBA8888 pixels (from `ui.ImageByteFormat.rawRgba`)
+/// in-place into opaque RGB888 composited onto a white background for PDF
+/// rendering, returning a zero-copy view over the leading `pixelCount * 3`
+/// bytes.
+Uint8List _premultipliedRgbaToWhiteRgbInPlace(
+  Uint8List rgba,
+  int pixelCount,
+) {
+  if (rgba.length < pixelCount * 4) {
+    throw const ExportException('Decoded RGBA buffer is shorter than expected.');
+  }
+
+  var src = 0;
+  var dst = 0;
+  for (var i = 0; i < pixelCount; i++) {
+    final r0 = rgba[src];
+    final g0 = rgba[src + 1];
+    final b0 = rgba[src + 2];
+    final a = rgba[src + 3];
+    if (a == 255) {
+      rgba[dst] = r0;
+      rgba[dst + 1] = g0;
+      rgba[dst + 2] = b0;
+    } else if (a == 0) {
+      rgba[dst] = 255;
+      rgba[dst + 1] = 255;
+      rgba[dst + 2] = 255;
+    } else {
+      final invA = 255 - a;
+      final r = r0 + invA;
+      final g = g0 + invA;
+      final b = b0 + invA;
+      rgba[dst] = r > 255 ? 255 : r;
+      rgba[dst + 1] = g > 255 ? 255 : g;
+      rgba[dst + 2] = b > 255 ? 255 : b;
+    }
+    src += 4;
+    dst += 3;
+  }
+  return Uint8List.sublistView(rgba, 0, pixelCount * 3);
+}
+
+Future<_ImageFormat> _sniffImageFormat(File file) async {
+  final raf = await file.open(mode: FileMode.read);
+  try {
+    final header = await raf.read(16);
+    return _detectImageFormatFromBytes(header);
+  } finally {
+    await raf.close();
+  }
+}
+
+_ImageFormat _detectImageFormatFromBytes(Uint8List bytes) {
+  if (bytes.length >= 3 &&
+      bytes[0] == 0xFF &&
+      bytes[1] == 0xD8 &&
+      bytes[2] == 0xFF) {
+    return _ImageFormat.jpeg;
+  }
+  if (bytes.length >= 8 &&
+      bytes[0] == 0x89 &&
+      bytes[1] == 0x50 &&
+      bytes[2] == 0x4E &&
+      bytes[3] == 0x47 &&
+      bytes[4] == 0x0D &&
+      bytes[5] == 0x0A &&
+      bytes[6] == 0x1A &&
+      bytes[7] == 0x0A) {
+    return _ImageFormat.png;
+  }
+  if (bytes.length >= 12 &&
+      bytes[0] == 0x52 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x46 &&
+      bytes[8] == 0x57 &&
+      bytes[9] == 0x45 &&
+      bytes[10] == 0x42 &&
+      bytes[11] == 0x50) {
+    return _ImageFormat.webp;
+  }
+  if (bytes.length >= 6 &&
+      bytes[0] == 0x47 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x38 &&
+      (bytes[4] == 0x37 || bytes[4] == 0x39) &&
+      bytes[5] == 0x61) {
+    return _ImageFormat.gif;
+  }
+  if (bytes.length >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+    return _ImageFormat.bmp;
+  }
+  return _ImageFormat.unknown;
+}
+
+/// Parses baseline/extended/progressive 8-bit Grayscale or RGB JPEG metadata
+/// suitable for direct PDF `/DCTDecode` embedding. Returns `null` if the JPEG
+/// uses unsupported SOF modes, CMYK, or appears truncated/corrupt.
+_JpegInfo? _parseJpegInfo(Uint8List bytes) {
+  if (bytes.length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+    return null;
+  }
+
+  var offset = 2;
+  _JpegInfo? sofInfo;
+
+  while (offset < bytes.length) {
+    if (bytes[offset] != 0xFF) {
+      return null;
+    }
+    while (offset < bytes.length && bytes[offset] == 0xFF) {
+      offset++;
+    }
+    if (offset >= bytes.length) {
+      return null;
+    }
+
+    final marker = bytes[offset++];
+    if (marker == 0x00 || marker == 0xD9) {
+      return null;
+    }
+    if (marker == 0xDA) {
+      // SOS (Start of Scan): verify header length and presence of EOI marker.
+      if (offset + 2 > bytes.length) {
+        return null;
+      }
+      final sosLen = (bytes[offset] << 8) | bytes[offset + 1];
+      if (sosLen < 2 || offset + sosLen > bytes.length) {
+        return null;
+      }
+      var hasEoi = false;
+      for (var i = bytes.length - 2; i >= offset + sosLen; i--) {
+        if (bytes[i] == 0xFF && bytes[i + 1] == 0xD9) {
+          hasEoi = true;
+          break;
+        }
+      }
+      return hasEoi ? sofInfo : null;
+    }
+    if (marker == 0x01 ||
+        (marker >= 0xD0 && marker <= 0xD7) ||
+        marker == 0xD8) {
+      continue;
+    }
+
+    if (offset + 2 > bytes.length) {
+      return null;
+    }
+    final segmentLength = (bytes[offset] << 8) | bytes[offset + 1];
+    if (segmentLength < 2 || offset + segmentLength > bytes.length) {
+      return null;
+    }
+
+    if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+      if (segmentLength < 8) {
+        return null;
+      }
+      final precision = bytes[offset + 2];
+      final height = (bytes[offset + 3] << 8) | bytes[offset + 4];
+      final width = (bytes[offset + 5] << 8) | bytes[offset + 6];
+      final components = bytes[offset + 7];
+      if (precision == 8 &&
+          width > 0 &&
+          height > 0 &&
+          (components == 1 || components == 3)) {
+        sofInfo = _JpegInfo(
+          width: width,
+          height: height,
+          components: components,
+        );
+      } else {
+        return null;
+      }
+    } else if (marker >= 0xC3 &&
+        marker <= 0xCF &&
+        marker != 0xC4 &&
+        marker != 0xC8 &&
+        marker != 0xCC) {
+      return null;
+    }
+
+    offset += segmentLength;
+  }
+
+  return null;
+}
+
+String _sanitizeFileBaseName(
+  String rawTitle,
+  int comicId, {
+  required String extension,
+}) {
+  final maxBaseBytes = _maxBaseNameUtf8BytesForExtension(extension);
+  final replaced = rawTitle
+      .replaceAll(RegExp(r'[\x00-\x1F\x7F<>:"/\\|?*]'), '_')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+
+  var cleaned = _trimLeadingAndTrailingDotsAndSpaces(replaced);
+  cleaned = _truncateToRuneAndUtf8Limit(
+    cleaned,
+    maxRunes: _maxBaseNameRunes,
+    maxUtf8Bytes: maxBaseBytes,
+  );
+  cleaned = _trimLeadingAndTrailingDotsAndSpaces(cleaned);
+
+  if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') {
+    cleaned = 'comic_$comicId';
+  }
+
+  final dotIndex = cleaned.indexOf('.');
+  final stem = dotIndex == -1 ? cleaned : cleaned.substring(0, dotIndex);
+  if (_windowsReservedNames.contains(stem.toUpperCase())) {
+    cleaned = _trimLeadingAndTrailingDotsAndSpaces(
+      _truncateToRuneAndUtf8Limit(
+        '_$cleaned',
+        maxRunes: _maxBaseNameRunes,
+        maxUtf8Bytes: maxBaseBytes,
+      ),
+    );
+    if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') {
+      cleaned = 'comic_$comicId';
+    }
+  }
+
+  return cleaned;
+}
+
+int _maxBaseNameUtf8BytesForExtension(String extension) {
+  final extensionBytes = utf8.encode(extension).length;
+  final maxSuffixBytes = utf8.encode(' (${_maxConflictAttempts - 1})').length;
+  final available = _maxFileNameUtf8Bytes - extensionBytes - maxSuffixBytes;
+  return available > 0 ? available : 1;
+}
+
+String _truncateToRuneAndUtf8Limit(
+  String value, {
+  required int maxRunes,
+  required int maxUtf8Bytes,
+}) {
+  final buffer = StringBuffer();
+  var runeCount = 0;
+  var byteCount = 0;
+  for (final rune in value.runes) {
+    if (runeCount >= maxRunes) {
+      break;
+    }
+    final runeBytes = _utf8ByteLength(rune);
+    if (byteCount + runeBytes > maxUtf8Bytes) {
+      break;
+    }
+    buffer.writeCharCode(rune);
+    runeCount++;
+    byteCount += runeBytes;
+  }
+  return buffer.toString();
+}
+
+int _utf8ByteLength(int rune) {
+  if (rune <= 0x7F) {
+    return 1;
+  }
+  if (rune <= 0x7FF) {
+    return 2;
+  }
+  if (rune <= 0xFFFF) {
+    return 3;
+  }
+  return 4;
+}
+
+String _trimLeadingAndTrailingDotsAndSpaces(String value) {
+  var start = 0;
+  var end = value.length;
+  while (start < end && (value[start] == '.' || value[start] == ' ')) {
+    start++;
+  }
+  while (end > start && (value[end - 1] == '.' || value[end - 1] == ' ')) {
+    end--;
+  }
+  return value.substring(start, end);
+}
+
+Future<_TrackedTempFile> _createTrackedTempExportFile({
+  required Directory outDir,
+  required int comicId,
+  required _ExportSessionLock session,
+}) async {
+  final canonicalOutDir = p.normalize(outDir.path);
+  for (var attempt = 0; attempt < 100; attempt++) {
+    final seq = ++_tempFileSequence;
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final nonce = _nextHexNonce();
+    final fileName = '.wnacg_export_${comicId}_${stamp}_${seq}_$nonce.tmp';
+    final filePath = p.normalize(p.join(canonicalOutDir, fileName));
+    final file = File(filePath);
+    try {
+      await file.create(exclusive: true);
+    } on PathExistsException {
+      continue;
+    } on FileSystemException catch (error) {
+      throw ExportException(
+        'Unable to create temporary export file in $canonicalOutDir.',
+        error,
+      );
+    }
+
+    final entry = _TempFileLedgerEntry(
+      runId: session.runId,
+      path: filePath,
+      folder: canonicalOutDir,
+      fileName: fileName,
+      nonce: nonce,
+      lockFile: session.lockFileName,
+      pid: pid,
+      createdAtMicros: stamp,
+    );
+    _activeTempFilePaths.add(filePath);
+    try {
+      await _registerTempLedgerEntry(entry);
+    } catch (_) {
+      _activeTempFilePaths.remove(filePath);
+      await _tryDeleteFile(file);
+      rethrow;
+    }
+    return _TrackedTempFile(file: file, entry: entry);
+  }
+  throw const ExportException('Unable to create temporary export file.');
+}
+
+Future<void> _releaseTrackedTempFile(
+  _TrackedTempFile tracked, {
+  required _ExportSessionLock session,
+  required bool removeFromLedger,
+}) async {
+  _activeTempFilePaths.remove(tracked.entry.path);
+  if (!removeFromLedger) {
+    session.markPendingLedgerCleanup();
+    return;
+  }
+  try {
+    await _unregisterTempLedgerEntry(tracked.entry.path);
+  } catch (_) {
+    session.markPendingLedgerCleanup();
+    // Best-effort ledger cleanup (storage may already be closing).
+  }
+}
+
+Future<T> _runLedgerLocked<T>(Future<T> Function() action) {
+  final previous = _ledgerLock;
+  final completer = Completer<void>();
+  final current = completer.future;
+  _ledgerLock = current;
+
+  Future<T> run() async {
+    if (previous != null) {
+      try {
+        await previous;
+      } catch (_) {
+        // Previous ledger operation failed; continue.
+      }
+    }
+    try {
+      return await action();
+    } finally {
+      if (identical(_ledgerLock, current)) {
+        _ledgerLock = null;
+      }
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+  }
+
+  return run();
+}
+
+Future<void> _registerTempLedgerEntry(_TempFileLedgerEntry entry) {
+  return _runLedgerLocked(() async {
+    final entries = await _readTempLedgerUnlocked();
+    entries.removeWhere((e) => e.path == entry.path);
+    entries.add(entry);
+    if (entries.length > _maxTempLedgerEntries) {
+      entries.removeRange(0, entries.length - _maxTempLedgerEntries);
+    }
+    await _writeTempLedgerUnlocked(entries);
+  });
+}
+
+Future<void> _unregisterTempLedgerEntry(String path) {
+  return _runLedgerLocked(() async {
+    final entries = await _readTempLedgerUnlocked();
+    final before = entries.length;
+    entries.removeWhere((e) => e.path == path);
+    if (entries.length != before) {
+      await _writeTempLedgerUnlocked(entries);
+    }
+  });
+}
+
+Future<List<_TempFileLedgerEntry>> _readTempLedgerUnlocked() async {
+  final raw = await readProperty(_exportTempLedgerKey);
+  if (raw.trim().isEmpty) {
+    return <_TempFileLedgerEntry>[];
+  }
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) {
+      return <_TempFileLedgerEntry>[];
+    }
+    final result = <_TempFileLedgerEntry>[];
+    for (final item in decoded) {
+      if (item is Map<String, Object?>) {
+        final parsed = _TempFileLedgerEntry.tryFromJson(item);
+        if (parsed != null) {
+          result.add(parsed);
+        }
+      } else if (item is Map) {
+        final parsed = _TempFileLedgerEntry.tryFromJson(
+          item.cast<String, Object?>(),
+        );
+        if (parsed != null) {
+          result.add(parsed);
+        }
+      }
+    }
+    return result;
+  } catch (_) {
+    return <_TempFileLedgerEntry>[];
+  }
+}
+
+Future<void> _writeTempLedgerUnlocked(List<_TempFileLedgerEntry> entries) async {
+  final encoded = jsonEncode(
+    entries.map((e) => e.toJson()).toList(growable: false),
+  );
+  await writeProperty(_exportTempLedgerKey, encoded);
+}
+
+bool _isValidLedgerEntry(_TempFileLedgerEntry entry) {
+  if (entry.runId.isEmpty ||
+      entry.path.isEmpty ||
+      entry.folder.isEmpty ||
+      entry.fileName.isEmpty ||
+      entry.nonce.length != 16) {
+    return false;
+  }
+  if (!_exportTempFileNamePattern.hasMatch(entry.fileName)) {
+    return false;
+  }
+  if (!entry.fileName.endsWith('_${entry.nonce}.tmp')) {
+    return false;
+  }
+  if (!_exportLockFileNamePattern.hasMatch(entry.lockFile)) {
+    return false;
+  }
+  final normalizedPath = p.normalize(entry.path);
+  final normalizedFolder = p.normalize(entry.folder);
+  if (p.basename(normalizedPath) != entry.fileName) {
+    return false;
+  }
+  if (!p.equals(p.normalize(p.dirname(normalizedPath)), normalizedFolder)) {
+    return false;
+  }
+  return true;
+}
+
+enum _OrphanCleanupOutcome {
+  deleted,
+  alreadyMissing,
+  rejectedNotOwned,
+  deleteFailed,
+}
+
+Future<_OrphanCleanupOutcome> _tryCleanVerifiedOrphanEntry(
+  _TempFileLedgerEntry entry,
+) async {
+  final normalizedPath = p.normalize(entry.path);
+  final normalizedFolder = p.normalize(entry.folder);
+
+  // Never follow symlinks on the target file itself.
+  final fileType =
+      await FileSystemEntity.type(normalizedPath, followLinks: false);
+  if (fileType == FileSystemEntityType.notFound) {
+    return _OrphanCleanupOutcome.alreadyMissing;
+  }
+  if (fileType != FileSystemEntityType.file) {
+    return _OrphanCleanupOutcome.rejectedNotOwned;
+  }
+
+  // Verify the parent folder resolves to the exact canonical directory recorded
+  // when this app created the temp file, preventing symlink swap attacks.
+  final folderType =
+      await FileSystemEntity.type(normalizedFolder, followLinks: false);
+  if (folderType != FileSystemEntityType.directory) {
+    return _OrphanCleanupOutcome.rejectedNotOwned;
+  }
+  try {
+    final resolvedFolder =
+        p.normalize(await Directory(normalizedFolder).resolveSymbolicLinks());
+    if (!p.equals(resolvedFolder, normalizedFolder)) {
+      return _OrphanCleanupOutcome.rejectedNotOwned;
+    }
+    final resolvedFile =
+        p.normalize(await File(normalizedPath).resolveSymbolicLinks());
+    if (!p.equals(p.normalize(p.dirname(resolvedFile)), normalizedFolder) ||
+        p.basename(resolvedFile) != entry.fileName) {
+      return _OrphanCleanupOutcome.rejectedNotOwned;
+    }
+  } on FileSystemException {
+    return _OrphanCleanupOutcome.deleteFailed;
+  }
+
+  try {
+    await File(normalizedPath).delete();
+    return _OrphanCleanupOutcome.deleted;
+  } on PathNotFoundException {
+    return _OrphanCleanupOutcome.alreadyMissing;
+  } on FileSystemException {
+    return _OrphanCleanupOutcome.deleteFailed;
+  }
+}
+
+class _ExportSessionLock {
+  final String runId;
+  final String lockFileName;
+  final File _lockFile;
+  final RandomAccessFile _raf;
+  bool _released = false;
+  bool _hasPendingLedgerCleanup = false;
+
+  _ExportSessionLock._({
+    required this.runId,
+    required this.lockFileName,
+    required File lockFile,
+    required RandomAccessFile raf,
+  })  : _lockFile = lockFile,
+        _raf = raf;
+
+  bool get hasPendingLedgerCleanup => _hasPendingLedgerCleanup;
+
+  void markPendingLedgerCleanup() {
+    _hasPendingLedgerCleanup = true;
+  }
+
+  static Future<_ExportSessionLock> acquire(String canonicalDataDir) async {
+    final lockDir = Directory(p.join(canonicalDataDir, _exportLockDirName));
+    if (!await lockDir.exists()) {
+      await lockDir.create(recursive: true);
+    }
+
+    for (var attempt = 0; attempt < 50; attempt++) {
+      final seq = ++_exportRunSequence;
+      final stamp = DateTime.now().microsecondsSinceEpoch;
+      final nonce = _nextHexNonce();
+      final runId = '${pid}_${stamp}_${seq}_$nonce';
+      final lockFileName = 'export_run_$runId.lock';
+      final lockFile = File(p.join(lockDir.path, lockFileName));
+
+      try {
+        await lockFile.create(exclusive: true);
+      } on PathExistsException {
+        continue;
+      }
+
+      RandomAccessFile? raf;
+      try {
+        raf = await lockFile.open(mode: FileMode.write);
+        await raf.lock(FileLock.exclusive);
+        _activeRunIds.add(runId);
+        return _ExportSessionLock._(
+          runId: runId,
+          lockFileName: lockFileName,
+          lockFile: lockFile,
+          raf: raf,
+        );
+      } catch (_) {
+        try {
+          await raf?.close();
+        } catch (_) {}
+        await _tryDeleteFile(lockFile);
+        rethrow;
+      }
+    }
+
+    throw const ExportException('Unable to acquire export session lock.');
+  }
+
+  Future<void> release() async {
+    if (_released) {
+      return;
+    }
+    _released = true;
+    try {
+      try {
+        await _raf.unlock();
+      } catch (_) {
+        // Ignore unlock errors on shutdown.
+      }
+      try {
+        await _raf.close();
+      } catch (_) {
+        // Ignore close errors on shutdown.
+      }
+      if (!_hasPendingLedgerCleanup) {
+        await _tryDeleteFile(_lockFile);
+      }
+    } finally {
+      _activeRunIds.remove(runId);
+    }
+  }
+}
+
+class _TrackedTempFile {
+  final File file;
+  final _TempFileLedgerEntry entry;
+
+  const _TrackedTempFile({
+    required this.file,
+    required this.entry,
+  });
+}
+
+class _TempFileLedgerEntry {
+  final String runId;
+  final String path;
+  final String folder;
+  final String fileName;
+  final String nonce;
+  final String lockFile;
+  final int pid;
+  final int createdAtMicros;
+
+  const _TempFileLedgerEntry({
+    required this.runId,
+    required this.path,
+    required this.folder,
+    required this.fileName,
+    required this.nonce,
+    required this.lockFile,
+    required this.pid,
+    required this.createdAtMicros,
+  });
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'runId': runId,
+        'path': path,
+        'folder': folder,
+        'fileName': fileName,
+        'nonce': nonce,
+        'lockFile': lockFile,
+        'pid': pid,
+        'createdAtMicros': createdAtMicros,
+      };
+
+  static _TempFileLedgerEntry? tryFromJson(Map<String, Object?> json) {
+    final runId = json['runId'];
+    final path = json['path'];
+    final folder = json['folder'];
+    final fileName = json['fileName'];
+    final nonce = json['nonce'];
+    final lockFile = json['lockFile'];
+    final pidVal = json['pid'];
+    final created = json['createdAtMicros'];
+    if (runId is! String ||
+        path is! String ||
+        folder is! String ||
+        fileName is! String ||
+        nonce is! String ||
+        lockFile is! String ||
+        pidVal is! int ||
+        created is! int) {
+      return null;
+    }
+    return _TempFileLedgerEntry(
+      runId: runId,
+      path: p.normalize(path),
+      folder: p.normalize(folder),
+      fileName: fileName,
+      nonce: nonce,
+      lockFile: lockFile,
+      pid: pidVal,
+      createdAtMicros: created,
+    );
+  }
+}
+
+Future<File> _commitTempFileToUniqueTarget({
+  required File tempFile,
+  required Directory outDir,
+  required String baseName,
+  required String extension,
+}) async {
+  for (var suffix = 0; suffix < _maxConflictAttempts; suffix++) {
+    final fileName =
+        suffix == 0 ? '$baseName$extension' : '$baseName ($suffix)$extension';
+    if (p.basename(fileName) != fileName) {
+      throw ExportException('Generated unsafe output filename: $fileName');
+    }
+
+    final candidatePath = p.normalize(p.join(outDir.path, fileName));
+    if (!p.isWithin(outDir.path, candidatePath)) {
+      throw ExportException(
+        'Generated output path escapes destination directory: $fileName',
+      );
+    }
+
+    final existingType =
+        await FileSystemEntity.type(candidatePath, followLinks: false);
+    if (existingType != FileSystemEntityType.notFound) {
+      continue;
+    }
+
+    final targetFile = File(candidatePath);
+    var reserved = false;
+    try {
+      await targetFile.create(exclusive: true);
+      reserved = true;
+      return await tempFile.rename(candidatePath);
+    } on PathExistsException {
+      continue;
+    } catch (_) {
+      if (reserved) {
+        await _tryDeleteFile(targetFile);
+      }
+      rethrow;
+    }
+  }
+
+  throw ExportException(
+    'Unable to allocate a unique output filename for "$baseName$extension".',
+  );
+}
+
+Future<bool> _tryDeleteFile(File file) async {
+  try {
+    if (await file.exists()) {
+      await file.delete();
+    }
+    return true;
+  } on PathNotFoundException {
+    return true;
+  } catch (_) {
+    // Best-effort cleanup of temporary files.
+    return false;
+  }
+}
+
+enum _ImageFormat {
+  jpeg('jpg'),
+  png('png'),
+  webp('webp'),
+  gif('gif'),
+  bmp('bmp'),
+  unknown('');
+
+  final String extension;
+  const _ImageFormat(this.extension);
+}
+
+class _ExportComic {
+  final int id;
+  final String title;
+  final List<_ExportPage> pages;
+
+  const _ExportComic({
+    required this.id,
+    required this.title,
+    required this.pages,
+  });
+}
+
+class _ExportPage {
+  final int pageIndex;
+  final File file;
+
+  const _ExportPage({
+    required this.pageIndex,
+    required this.file,
+  });
+}
+
+class _JpegInfo {
+  final int width;
+  final int height;
+  final int components;
+
+  const _JpegInfo({
+    required this.width,
+    required this.height,
+    required this.components,
+  });
+}
+
+class _PdfImagePayload {
+  final int width;
+  final int height;
+  final String colorSpace;
+  final String filter;
+  final Uint8List streamBytes;
+
+  const _PdfImagePayload({
+    required this.width,
+    required this.height,
+    required this.colorSpace,
+    required this.filter,
+    required this.streamBytes,
+  });
+}
+
+/// Minimal ISO 32000-1 / PDF 1.4 writer that streams one image page at a time
+/// directly to disk while tracking exact byte offsets for the xref table.
+class _StreamingPdfWriter {
+  final RandomAccessFile _raf;
+  final Map<int, int> _objectOffsets = <int, int>{};
+  final List<int> _pageObjectIds = <int>[];
+
+  int _offset = 0;
+  // Object 1 is /Catalog, object 2 is /Pages.
+  int _nextObjectId = 3;
+
+  _StreamingPdfWriter(this._raf);
+
+  Future<void> writeHeader() async {
+    await _writeAscii('%PDF-1.4\n');
+    await _writeBytes(
+      Uint8List.fromList(const <int>[0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]),
+    );
+  }
+
+  Future<void> addImagePage(_PdfImagePayload image) async {
+    double pageW = image.width.toDouble();
+    double pageH = image.height.toDouble();
+    final maxDim = pageW > pageH ? pageW : pageH;
+    if (maxDim > _maxPdfPagePoints) {
+      final scale = _maxPdfPagePoints / maxDim;
+      pageW *= scale;
+      pageH *= scale;
+    }
+
+    final wStr = _formatPdfNumber(pageW);
+    final hStr = _formatPdfNumber(pageH);
+
+    final imageObjId = _nextObjectId++;
+    final contentObjId = _nextObjectId++;
+    final pageObjId = _nextObjectId++;
+    _pageObjectIds.add(pageObjId);
+
+    _objectOffsets[imageObjId] = _offset;
+    await _writeAscii(
+      '$imageObjId 0 obj\n'
+      '<< /Type /XObject /Subtype /Image '
+      '/Width ${image.width} /Height ${image.height} '
+      '/ColorSpace ${image.colorSpace} /BitsPerComponent 8 '
+      '/Filter ${image.filter} /Length ${image.streamBytes.length} >>\n'
+      'stream\n',
+    );
+    await _writeBytes(image.streamBytes);
+    await _writeAscii('\nendstream\nendobj\n');
+
+    final contentText = 'q\n$wStr 0 0 $hStr 0 0 cm\n/Im0 Do\nQ\n';
+    final contentBytes = Uint8List.fromList(ascii.encode(contentText));
+    _objectOffsets[contentObjId] = _offset;
+    await _writeAscii(
+      '$contentObjId 0 obj\n'
+      '<< /Length ${contentBytes.length} >>\n'
+      'stream\n',
+    );
+    await _writeBytes(contentBytes);
+    await _writeAscii('\nendstream\nendobj\n');
+
+    _objectOffsets[pageObjId] = _offset;
+    await _writeAscii(
+      '$pageObjId 0 obj\n'
+      '<< /Type /Page /Parent 2 0 R '
+      '/MediaBox [0 0 $wStr $hStr] '
+      '/Resources << /XObject << /Im0 $imageObjId 0 R >> '
+      '/ProcSet [/PDF /ImageB /ImageC] >> '
+      '/Contents $contentObjId 0 R >>\n'
+      'endobj\n',
+    );
+  }
+
+  Future<void> finish() async {
+    _objectOffsets[1] = _offset;
+    await _writeAscii(
+      '1 0 obj\n'
+      '<< /Type /Catalog /Pages 2 0 R >>\n'
+      'endobj\n',
+    );
+
+    final kids = _pageObjectIds.map((id) => '$id 0 R').join(' ');
+    _objectOffsets[2] = _offset;
+    await _writeAscii(
+      '2 0 obj\n'
+      '<< /Type /Pages /Kids [$kids] /Count ${_pageObjectIds.length} >>\n'
+      'endobj\n',
+    );
+
+    final xrefOffset = _offset;
+    final totalObjects = _nextObjectId;
+    final xrefBuffer = StringBuffer()
+      ..write('xref\n')
+      ..write('0 $totalObjects\n')
+      ..write('0000000000 65535 f \n');
+    for (var id = 1; id < totalObjects; id++) {
+      final objOffset = _objectOffsets[id];
+      if (objOffset == null) {
+        throw StateError('Missing PDF xref offset for object $id.');
+      }
+      xrefBuffer
+        ..write(objOffset.toString().padLeft(10, '0'))
+        ..write(' 00000 n \n');
+    }
+    await _writeAscii(xrefBuffer.toString());
+
+    await _writeAscii(
+      'trailer\n'
+      '<< /Size $totalObjects /Root 1 0 R >>\n'
+      'startxref\n'
+      '$xrefOffset\n'
+      '%%EOF\n',
+    );
+    await _raf.flush();
+  }
+
+  Future<void> _writeAscii(String text) async {
+    final bytes = ascii.encode(text);
+    await _raf.writeFrom(bytes);
+    _offset += bytes.length;
+  }
+
+  Future<void> _writeBytes(Uint8List bytes) async {
+    await _raf.writeFrom(bytes);
+    _offset += bytes.length;
+  }
+
+  String _formatPdfNumber(double value) {
+    if ((value - value.roundToDouble()).abs() < 1e-6) {
+      return value.round().toString();
+    }
+    var formatted = value.toStringAsFixed(4);
+    while (formatted.contains('.') &&
+        (formatted.endsWith('0') || formatted.endsWith('.'))) {
+      formatted = formatted.substring(0, formatted.length - 1);
+    }
+    return formatted;
+  }
+}
