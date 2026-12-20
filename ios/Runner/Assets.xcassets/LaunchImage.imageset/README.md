@@ -6,4 +6,5 @@
 
 在 macOS 上打开 `ios/Runner.xcworkspace`，进入 Runner 的资源目录检查 LaunchImage，再冷启动确认启动屏与首帧衔接。此目录不控制 Android 启动屏或桌面图标。
 
-当前仓库以 Android 体验为主，iOS 启动图目前沿用 Flutter 官方模板占位图；平台定位与构建限制见 [项目说明](../../../../README.md)，模板资源来源见 [代码来源与使用边界](../../../../PROVENANCE.md)。
+当前仓库以 Android 体验为主，iOS 启动图目前沿用 Flutter 官方模板占位图；平台定位与构建限制见 [项目说明](../../../../README.md)，模板资源与第三方许可见 [第三方组件与许可声明](../../../../THIRD_PARTY_NOTICES.md)。
+
