@@ -48,7 +48,7 @@
 
 - [GitHub Release v1.0.0+56](https://github.com/yangsirly/wnacg/releases/tag/v1.0.0%2B56)
 - [直接下载 ARM64 APK](https://github.com/yangsirly/wnacg/releases/download/v1.0.0%2B56/wnacg-v1.0.0%2B56-arm64.apk)
-- [下载源码压缩包](https://github.com/yangsirly/wnacg/releases/download/v1.0.0%2B56/wnacg-source-19578ff98059.zip)
+- [下载源码压缩包](https://github.com/yangsirly/wnacg/releases/download/v1.0.0%2B56/wnacg-source-v1.0.0+56.zip)
 - [SHA-256 校验文件](https://github.com/yangsirly/wnacg/releases/download/v1.0.0%2B56/SHA256SUMS.txt)
 
 应用内可以在「设置 → 软件版本」手动检查 GitHub Releases。应用只会下载已发布的 ARM64 APK，校验 SHA-256 后调起 Android 系统安装确认，不会静默安装。覆盖更新要求安装包使用同一签名。
@@ -68,3 +68,4 @@ flutter build apk --release --target-platform android-arm64
 ## 许可与第三方组件
 
 本仓库暂未声明统一的整体开源许可证。仓库中的第三方组件、Flutter 模板资源和相关许可文件以 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 及各组件随附的原始许可文件为准。提交代码前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题请参考 [SECURITY.md](SECURITY.md)。
+

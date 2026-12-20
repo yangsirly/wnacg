@@ -6,7 +6,7 @@
 
 - [Release 页面](https://github.com/yangsirly/wnacg/releases/tag/v1.0.0%2B56)
 - [ARM64 APK](https://github.com/yangsirly/wnacg/releases/download/v1.0.0%2B56/wnacg-v1.0.0%2B56-arm64.apk)
-- [源码压缩包](https://github.com/yangsirly/wnacg/releases/download/v1.0.0%2B56/wnacg-source-19578ff98059.zip)
+- [源码压缩包](https://github.com/yangsirly/wnacg/releases/download/v1.0.0%2B56/wnacg-source-v1.0.0+56.zip)
 - [SHA-256 清单](https://github.com/yangsirly/wnacg/releases/download/v1.0.0%2B56/SHA256SUMS.txt)
 
 ## 发布要求
@@ -33,3 +33,4 @@ flutter build apk --release --target-platform android-arm64 --tree-shake-icons
 ```
 
 本地构建可能使用开发环境签名，只适合开发和测试。正式版本应从 GitHub Release 获取。
+
