@@ -70,8 +70,17 @@ class Methods {
     );
   }
 
-  Future<FetchComicResult> rankComic(String type, int page) {
-    return site.rankComic(host: host, query: type, pageNumber: page);
+  Future<FetchComicResult> rankComic(
+    String type,
+    int page, {
+    String? category,
+  }) {
+    return site.rankComic(
+      host: host,
+      query: type,
+      pageNumber: page,
+      category: category,
+    );
   }
 
   Future<int> androidGetVersion() async {

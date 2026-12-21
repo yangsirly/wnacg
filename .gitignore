@@ -48,3 +48,6 @@ app.*.map.json
 /android/app/release
 
 .fvm/
+graphify-out/
+.claude/
+.codex/

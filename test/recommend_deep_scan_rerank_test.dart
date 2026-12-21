@@ -164,7 +164,7 @@ void main() {
       final scanProgressText = tester
           .widget<Text>(find.byKey(wideDiscoveryScanProgressKey))
           .data!;
-      expect(scanProgressText, contains('深度召回'));
+      expect(scanProgressText, contains('深度查找'));
       expect(detailCalls, isEmpty);
 
       // While deep recall is running, scan button is replaced by stop button so
@@ -441,7 +441,7 @@ void main() {
     expect(find.byKey(discoveryItemKey(505)), findsNothing);
     expect(
       _bannerText(tester, wideDiscoveryEnrichStatusKey),
-      contains('过滤低权重 1 本'),
+      contains('已过滤不太符合的 1 本'),
     );
   });
 

@@ -464,7 +464,7 @@ void main() {
       // Live async progress banner and cancel button should be visible.
       expect(find.byKey(wideDiscoveryEnrichProgressKey), findsOneWidget);
       expect(find.byKey(wideDiscoveryStopEnrichButtonKey), findsOneWidget);
-      expect(find.textContaining('质量优先自动扫描进行中'), findsOneWidget);
+      expect(find.textContaining('自动整理结果进行中'), findsOneWidget);
       expect(find.textContaining('已完成 0/'), findsOneWidget);
       expect(detailCalls, 1);
 
@@ -711,7 +711,7 @@ void main() {
       await tester.pump();
 
       expect(find.byKey(wideDiscoveryEnrichProgressKey), findsOneWidget);
-      expect(find.textContaining('手动高预算精准重排进行中'), findsOneWidget);
+      expect(find.textContaining('精准重排进行中'), findsOneWidget);
       expect(
         find.textContaining('已完成 0/$defaultManualHighBudgetEnrichBudget 本'),
         findsOneWidget,

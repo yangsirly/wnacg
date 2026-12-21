@@ -21,6 +21,16 @@
 
 阅读器默认使用适合手机的竖向连续模式。横向模式默认逐页翻页。两种方向的模式设置独立保存，可以在阅读设置中调整动画、预加载和图片质量。
 
+## 纯数字搜索来源
+
+在「设置 → 纯数字搜索来源」中，可以配置搜索栏输入纯数字关键词时的来源策略（禁漫号与 WNACG 漫画 ID 无关）：
+
+- **仅 WNACG**：纯数字关键词仅搜索 WNACG，不自动请求 JM，也不显示 JM 回退提示。
+- **仅禁漫（JM）**：纯数字关键词先按禁漫号解析标题，再用解析出的标题搜索 WNACG。若返回空标题、遇到人机验证或网络/解析失败，会停止请求并提示错误，可重试或改用标题搜索。
+- **两者（WNACG 无结果后提示 JM）**（默认）：纯数字关键词先搜索 WNACG；仅在第一页无结果时显示提示条，需用户手动点击「解析标题并重试」后才会解析 JM 标题并重新搜索 WNACG。
+
+对于带 `JM` 前缀的显式查询（如 `JM 123456`、`jm123456`），应用会先搜索 WNACG；若第一页无结果，会提示手动点击「解析标题并搜索」。
+
 ## 实验室功能
 
 在「设置 → 实验室」中可以按需开启以下功能：
@@ -44,14 +54,9 @@
 
 ## 安装与更新
 
-当前公开版本为 **v1.0.2+64**，Android 包名为 `opensource.wnacg`，提供 ARM64 安装包。
+当前源码构建版本为 **1.0.2+65**（`pubspec.yaml`：`version: 1.0.2+65`），Android 包名为 `opensource.wnacg`，目标架构为 ARM64。
 
-- [GitHub Release v1.0.2+64](https://github.com/yangsirly/wnacg/releases/tag/v1.0.2%2B64)
-- [直接下载 ARM64 APK](https://github.com/yangsirly/wnacg/releases/download/v1.0.2%2B64/wnacg-v1.0.2%2B64-arm64.apk)
-- [下载源码压缩包](https://github.com/yangsirly/wnacg/releases/download/v1.0.2%2B64/wnacg-source-v1.0.2+64.zip)
-- [SHA-256 校验文件](https://github.com/yangsirly/wnacg/releases/download/v1.0.2%2B64/SHA256SUMS.txt)
-
-当前 APK 文件为 `wnacg-v1.0.2+64-arm64.apk`，SHA-256 为 `e1aaa690e17585dec7d277a4fa77e2247c461aa6d0fbf329fba504c500193299`。
+`v1.0.2+65` 的正式 GitHub Release 尚未发布，当前不提供该版本的下载链接、安装包文件名或 SHA-256 校验值；请勿继续将旧版 `v1.0.2+64` 的链接或哈希当作当前 `+65` 构建使用。待正式版本发布后，可在 [GitHub Releases](https://github.com/yangsirly/wnacg/releases) 获取对应 ARM64 APK、源码包和 `SHA256SUMS.txt`。
 
 应用内可以在「设置 → 软件版本」手动检查 GitHub Releases。应用只会下载已发布的 ARM64 APK，校验 SHA-256 后调起 Android 系统安装确认，不会静默安装。覆盖更新要求安装包使用同一签名。
 

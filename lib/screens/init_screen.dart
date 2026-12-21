@@ -3,6 +3,7 @@ import '../backend/downloads.dart' show resumeDownloads;
 import 'package:flutter/material.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/no_reader_anime.dart';
+import 'package:wnacg/configs/numeric_search_source.dart';
 import 'package:wnacg/configs/pager_column_number.dart';
 import 'package:wnacg/configs/pager_controller_mode.dart';
 import 'package:wnacg/configs/pager_view_mode.dart';
@@ -74,6 +75,7 @@ class _InitScreenState extends State<InitScreen> {
     await initPagerColumnCount();
     await initPagerControllerMode();
     await initPagerViewMode();
+    await initNumericSearchSource();
     await initHost();
     await initVolumeController();
     await initNoReaderAnime();

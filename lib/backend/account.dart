@@ -2063,7 +2063,10 @@ class AccountService {
     final cookie = await _readStoredCookie(origin);
     _ensurePinnedSessionCurrent();
     if (cookie == null || cookie.trim().isEmpty) {
-      throw AccountException.noLogin('NO_LOGIN: no saved session');
+      throw AccountException.noLogin(
+        'NO_LOGIN: no saved session',
+        stage: AccountFailureStage.cookieReadEmpty,
+      );
     }
     return cookie;
   }
@@ -6404,16 +6407,33 @@ int? _favoritePageNumberOrFirst(Uri uri) {
   return _hasExplicitFavoritePageParam(uri) ? null : 1;
 }
 
-/// Folder route identity with any page segment/parameter stripped. Links that
-/// differ in folder path, filters or other query fields are never reused.
+final RegExp _zeroPartitionPathSegmentPattern = RegExp(
+  r'-(?:favc_id|class_id|cate_id|favc|cid|class|cate|c)-0+(?=[-.]|$)',
+  caseSensitive: false,
+);
+
+/// Folder route identity with any page segment/parameter stripped. Explicit
+/// partition-0 markers (e.g. `-c-0`, `c=0`, `favc_id=0`) are normalized out
+/// only when the entire URI represents the "all favorites" partition so
+/// `/users-users_fav.html` matches its explicit partition-0 pagination links.
+/// Links that differ in folder path, non-zero folder IDs, filters or other
+/// query fields are never reused.
 String _favoriteFolderTemplateKey(Uri uri) {
-  final strippedPath = uri.path
+  final normalizeZeroPartition = _matchesExpectedFavoritePartition(uri, 0);
+  var strippedPath = uri.path
       .replaceAll(_pagePathSegmentPattern, '')
       .toLowerCase();
+  if (normalizeZeroPartition) {
+    strippedPath = strippedPath.replaceAll(_zeroPartitionPathSegmentPattern, '');
+  }
   final params = <String>[];
   for (final entry in uri.queryParametersAll.entries) {
     final keyLower = entry.key.toLowerCase();
     if (keyLower == 'page') {
+      continue;
+    }
+    if (normalizeZeroPartition &&
+        _favoritePartitionQueryKeys.contains(keyLower)) {
       continue;
     }
     for (final value in entry.value) {

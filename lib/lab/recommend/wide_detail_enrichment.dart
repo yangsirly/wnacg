@@ -196,12 +196,12 @@ class DetailEnrichProgress {
   /// Human-readable phase label for async progress display.
   String get stageLabel => switch (phase) {
     DetailEnrichPhase.cacheLookup => '读取本地缓存',
-    DetailEnrichPhase.fetchingDetails => '顺序补全详情与元数据',
-    DetailEnrichPhase.reranking => '质量重排与过滤',
+    DetailEnrichPhase.fetchingDetails => '补充详情信息',
+    DetailEnrichPhase.reranking => '整理排序',
     DetailEnrichPhase.finished => switch (stopReason) {
       DetailEnrichStopReason.cancelled => '已停止',
-      DetailEnrichStopReason.rateLimited => '已触发限流熔断',
-      DetailEnrichStopReason.siteBlocked => '已触发站点阻断熔断',
+      DetailEnrichStopReason.rateLimited => '已暂停（请求受限）',
+      DetailEnrichStopReason.siteBlocked => '已停止（站点限制）',
       DetailEnrichStopReason.allFailed => '全部失败',
       _ => '已完成',
     },
@@ -228,10 +228,10 @@ class DetailEnrichProgress {
       parts.add('排除含屏蔽标签 $excludedCount 本');
     }
     if (filteredLowScoreCount > 0) {
-      parts.add('过滤低权重 $filteredLowScoreCount 本');
+      parts.add('已过滤不太符合的 $filteredLowScoreCount 本');
     }
     if (failedCount > 0) {
-      parts.add('失败回退粗排 $failedCount 本');
+      parts.add('未获取到详情 $failedCount 本，已保留原结果');
     }
     final prefix = switch (stopReason) {
       DetailEnrichStopReason.rateLimited =>
@@ -240,13 +240,13 @@ class DetailEnrichProgress {
         lastErrorMessage ?? '触发站点安全限制，已停止详情补全并保留已有结果',
       DetailEnrichStopReason.cancelled => '已取消精准重排，已保留已有结果',
       DetailEnrichStopReason.allFailed =>
-        lastErrorMessage ?? '详情标签获取全部失败，已保留粗排结果',
-      DetailEnrichStopReason.nothingToEnrich => '暂无需要补全标签的候选',
+        lastErrorMessage ?? '未能获取详情标签，已保留现有结果',
+      DetailEnrichStopReason.nothingToEnrich => '暂无需要补充标签的作品',
       DetailEnrichStopReason.budgetZero =>
         cacheHits > 0
-            ? '当前补全预算为 0，仅使用缓存重排，未发起详情请求'
-            : '当前补全预算为 0，未发起详情请求，已保留粗排结果',
-      DetailEnrichStopReason.budgetExhausted => '已按预算完成精准重排',
+            ? '当前未开启详情请求，仅使用本地缓存重排'
+            : '当前未开启详情请求，已保留现有结果',
+      DetailEnrichStopReason.budgetExhausted => '已完成本轮精准重排',
       DetailEnrichStopReason.completed => '已完成精准重排',
     };
     final base = parts.isEmpty ? prefix : '$prefix（${parts.join('，')}）';
@@ -1136,11 +1136,11 @@ String _sanitizeEnrichError(
     return '发生跨站重定向，已停止详情补全';
   }
   if (error is site.SiteParseException || error is FormatException) {
-    return '详情页格式异常，已保留粗排结果';
+    return '详情页格式异常，已保留现有结果';
   }
   final typeName = error.runtimeType.toString();
   if (typeName == 'TimeoutException') {
-    return '详情请求超时，已保留粗排结果';
+    return '详情请求超时，已保留现有结果';
   }
-  return '详情请求失败，已保留粗排结果';
+  return '详情请求失败，已保留现有结果';
 }

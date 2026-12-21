@@ -1,0 +1,115 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/configs/numeric_search_source.dart';
+import 'package:wnacg/configs/themes.dart';
+import 'package:wnacg/screens/settings_screen.dart';
+
+void main() {
+  late Directory tempDir;
+
+  setUp(() async {
+    tempDir = await Directory.systemTemp.createTemp('wnacg_num_source_test_');
+    await initStorage(root: tempDir.path);
+    await host_config.initHost();
+    await initTheme();
+    await initNumericSearchSource();
+  });
+
+  tearDown(() async {
+    await closeStorage();
+    if (tempDir.existsSync()) {
+      try {
+        await tempDir.delete(recursive: true);
+      } catch (_) {}
+    }
+  });
+
+  test('has exactly three options, defaults to both, and persists selection',
+      () async {
+    expect(NumericSearchSource.values, [
+      NumericSearchSource.wnacgOnly,
+      NumericSearchSource.jmOnly,
+      NumericSearchSource.both,
+    ]);
+    expect(numericSearchSource, NumericSearchSource.both);
+    expect(numericSearchSourceLabels.length, 3);
+
+    await setNumericSearchSource(NumericSearchSource.jmOnly);
+    expect(numericSearchSource, NumericSearchSource.jmOnly);
+    expect(
+      await readProperty(numericSearchSourcePropertyKey),
+      NumericSearchSource.jmOnly.toString(),
+    );
+
+    // Reload from storage confirms persistence.
+    await setNumericSearchSource(NumericSearchSource.wnacgOnly);
+    await writeProperty(
+      numericSearchSourcePropertyKey,
+      NumericSearchSource.jmOnly.toString(),
+    );
+    await initNumericSearchSource();
+    expect(numericSearchSource, NumericSearchSource.jmOnly);
+
+    // Invalid stored values fall back to default (both).
+    await writeProperty(numericSearchSourcePropertyKey, 'invalid_mode');
+    await initNumericSearchSource();
+    expect(numericSearchSource, NumericSearchSource.both);
+  });
+
+  testWidgets('SettingsScreen displays Chinese label/options and persists choice',
+      (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(home: SettingsScreen()),
+    );
+    await tester.pumpAndSettle();
+
+    final tile = find.byKey(settingsNumericSearchSourceKey);
+    expect(tile, findsOneWidget);
+    expect(find.text('纯数字搜索来源'), findsOneWidget);
+    expect(
+      find.text(numericSearchSourceLabels[NumericSearchSource.both]!),
+      findsOneWidget,
+    );
+
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+
+    expect(find.text('请选择纯数字搜索来源'), findsOneWidget);
+    final dialog = find.byType(SimpleDialog);
+    expect(dialog, findsOneWidget);
+    for (final label in numericSearchSourceLabels.values) {
+      expect(
+        find.descendant(of: dialog, matching: find.text(label)),
+        findsOneWidget,
+      );
+    }
+
+    await tester.tap(
+      find.descendant(
+        of: dialog,
+        matching: find.text(
+          numericSearchSourceLabels[NumericSearchSource.wnacgOnly]!,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(numericSearchSource, NumericSearchSource.wnacgOnly);
+    expect(
+      await tester.runAsync(() => readProperty(numericSearchSourcePropertyKey)),
+      NumericSearchSource.wnacgOnly.toString(),
+    );
+    expect(
+      find.text(numericSearchSourceLabels[NumericSearchSource.wnacgOnly]!),
+      findsOneWidget,
+    );
+  });
+}

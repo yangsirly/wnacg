@@ -370,6 +370,72 @@ void main() {
       );
     });
 
+    test('rankComic supports optional validated category parameter', () async {
+      final requestedPaths = <String>[];
+      final client = MockClient((request) async {
+        requestedPaths.add(request.url.path);
+        return _utf8Response(_listHtmlPage1);
+      });
+
+      await rankComic(
+        host: _testHost,
+        query: 'day',
+        pageNumber: 1,
+        category: '',
+        client: client,
+      );
+      await rankComic(
+        host: _testHost,
+        query: 'day',
+        pageNumber: 1,
+        category: '   ',
+        client: client,
+      );
+      await rankComic(
+        host: _testHost,
+        query: 'day',
+        pageNumber: 1,
+        category: '5',
+        client: client,
+      );
+      await rankComic(
+        host: _testHost,
+        query: 'day',
+        pageNumber: 2,
+        category: '5',
+        client: client,
+      );
+      await rankComic(
+        host: _testHost,
+        query: 'month',
+        pageNumber: 3,
+        category: ' 12 ',
+        client: client,
+      );
+
+      expect(requestedPaths, <String>[
+        '/albums-favorite_ranking-type-day-cate.html',
+        '/albums-favorite_ranking-type-day-cate.html',
+        '/albums-favorite_ranking-type-day-cate-5.html',
+        '/albums-favorite_ranking-page-2-type-day-cate-5.html',
+        '/albums-favorite_ranking-page-3-type-month-cate-12.html',
+      ]);
+
+      for (final bad in const ['abc', '5/../1', '5-6', '-1']) {
+        await expectLater(
+          rankComic(
+            host: _testHost,
+            query: 'day',
+            pageNumber: 1,
+            category: bad,
+            client: client,
+          ),
+          throwsArgumentError,
+          reason: 'Expected ArgumentError for category "$bad"',
+        );
+      }
+    });
+
     test('searchComicPage supports heat sorts and cursor deep pagination beyond page 10',
         () async {
       final requestedUris = <Uri>[];

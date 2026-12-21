@@ -333,7 +333,7 @@ void main() {
         tester.widget<Text>(sourceLine).data,
         isNot(matches(RegExp(r'[+-]\d'))),
       );
-      expect(find.text('显式反馈'), findsNothing);
+      expect(find.text('喜欢/不喜欢反馈'), findsNothing);
       expect(find.textContaining('不会算作不喜欢'), findsOneWidget);
 
       // Tap to inspect real source contribution details.
@@ -343,7 +343,7 @@ void main() {
         find.byKey(const Key('PREF_INSIGHT_TAG_DETAIL_奇幻')),
         findsOneWidget,
       );
-      expect(find.text('显式反馈'), findsOneWidget);
+      expect(find.text('喜欢/不喜欢反馈'), findsOneWidget);
       expect(
         find.descendant(
           of: find.byKey(const Key('PREF_INSIGHT_TAG_DETAIL_奇幻')),
@@ -419,10 +419,16 @@ void main() {
       // Expand 纯爱 and promote to front.
       await tester.tap(find.byKey(const Key('PREF_INSIGHT_TAG_纯爱')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('多标签均分'), findsOneWidget);
-      expect(find.textContaining('双曲压缩'), findsOneWidget);
-      expect(find.textContaining('收藏归一化'), findsOneWidget);
-      expect(find.textContaining('导入标签仅截断加权'), findsOneWidget);
+      expect(find.textContaining('相对强度'), findsOneWidget);
+      expect(find.textContaining('综合多个来源'), findsOneWidget);
+      expect(find.textContaining('多标签均分'), findsNothing);
+      expect(find.textContaining('显式双曲压缩'), findsNothing);
+      expect(find.textContaining('双曲压缩'), findsNothing);
+      expect(find.textContaining('收藏归一化'), findsNothing);
+      expect(find.textContaining('时间衰减'), findsNothing);
+      expect(find.textContaining('收缩'), findsNothing);
+      expect(find.textContaining('原始'), findsNothing);
+      expect(find.textContaining('导入标签仅截断加权'), findsNothing);
       await tester.ensureVisible(
         find.byKey(const Key('PREF_INSIGHT_PROMOTE_纯爱')),
       );

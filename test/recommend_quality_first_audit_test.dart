@@ -164,7 +164,7 @@ void main() {
 
       final status = _enrichBannerText(tester);
       expect(status, contains('排除含屏蔽标签 1 本'));
-      expect(status, contains('过滤低权重 1 本'));
+      expect(status, contains('已过滤不太符合的 1 本'));
       expect(find.byKey(discoveryItemKey(6)), findsNothing);
       expect(find.byKey(discoveryItemKey(5)), findsNothing);
       expect(find.byKey(discoveryItemKey(1)), findsOneWidget);

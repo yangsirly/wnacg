@@ -1,5 +1,7 @@
 import 'package:event/event.dart';
 import 'package:flutter/material.dart';
+import 'package:wnacg/backend/mirror_discovery.dart'
+    show mirrorDiscoveryService;
 import 'package:wnacg/backend/site.dart' show isValidPublicImageHostname;
 import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/basic/methods.dart';
@@ -150,19 +152,84 @@ String currentHost() {
   return "自定义";
 }
 
+/// Builds the `label -> origin` map for the host selection dialog, keeping
+/// preset hosts intact and appending any valid discovered mirrors not already
+/// present in [presets].
+Map<String, String> buildSelectableHostMap({
+  Map<String, String> presets = presetHostMap,
+  Iterable<String> discoveredMirrors = const <String>[],
+}) {
+  final seenOrigins = <String>{};
+  final map = <String, String>{};
+  for (final entry in presets.entries) {
+    final normalized = normalizeValidHttpsHost(entry.key);
+    if (normalized != null && seenOrigins.add(normalized)) {
+      map[entry.value] = normalized;
+    }
+  }
+  for (final raw in discoveredMirrors) {
+    final normalized = normalizeValidHttpsHost(raw);
+    if (normalized == null || !seenOrigins.add(normalized)) {
+      continue;
+    }
+    final parsed = Uri.tryParse(normalized);
+    final label = parsed != null && parsed.host.isNotEmpty
+        ? '发现 (${parsed.host})'
+        : normalized;
+    map[label] = normalized;
+  }
+  return map;
+}
+
+Future _showSelectableHostDialog(
+  BuildContext context, {
+  required List<String> discoveredMirrors,
+}) async {
+  final options = buildSelectableHostMap(discoveredMirrors: discoveredMirrors);
+  final selected = await chooseMapDialog(
+    context,
+    title: "分流",
+    values: options,
+  );
+  if (selected != null && context.mounted) {
+    await _updateHost(
+      context,
+      selected,
+      isCustom: !presetHostMap.containsKey(selected),
+    );
+  }
+}
+
 Future chooseHost(BuildContext context) async {
-  var choose =
-      await chooseListDialog(context, values: ["选择预设", "手动输入"], title: '分流');
+  var choose = await chooseListDialog(
+    context,
+    values: ["选择预设", "刷新可用线路", "手动输入"],
+    title: '分流',
+  );
   if (!context.mounted) return;
   if ("选择预设" == choose) {
-    choose = await chooseMapDialog(context,
-        title: "分流",
-        values: presetHostMap.map((key, value) => MapEntry(value, key)));
-    if (choose != null) {
-      if (context.mounted) {
-        await _updateHost(context, choose, isCustom: false);
-      }
+    final cached = await mirrorDiscoveryService.loadCachedMirrors();
+    if (!context.mounted) return;
+    await _showSelectableHostDialog(context, discoveredMirrors: cached);
+  } else if ("刷新可用线路" == choose) {
+    final result = await mirrorDiscoveryService.discoverMirrors(
+      forceRefresh: true,
+    );
+    if (!context.mounted) return;
+    if (result.hasError) {
+      defaultToast(
+        context,
+        result.mirrors.isNotEmpty
+            ? '刷新失败，已保留当前线路与缓存'
+            : '刷新失败，暂无可用缓存',
+      );
+    } else if (result.mirrors.isEmpty) {
+      defaultToast(context, '未发现新的可用线路');
     }
+    await _showSelectableHostDialog(
+      context,
+      discoveredMirrors: result.mirrors,
+    );
   } else if ("手动输入" == choose) {
     choose = await displayTextInputDialog(context, src: host);
     if (choose != null) {

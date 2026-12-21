@@ -10,3 +10,4 @@ build/ export-ignore
 .codex/ export-ignore
 .github/workflows/Release.yml export-ignore
 scripts/github_release.sh export-ignore
+graphify-out/graph.json merge=graphify

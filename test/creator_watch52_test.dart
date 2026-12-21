@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -368,6 +369,196 @@ void main() {
     expect(controller.state!.authors.single.aliases, ['Alias', 'Other']);
     await tester.pumpWidget(const SizedBox.shrink());
     controller.dispose();
+  });
+
+  group('structured title candidates (needs review)', () {
+    test('retains both bracket prefix and paren alias candidate with source offsets', () {
+      const title = '[作者(别名)]标题';
+      final candidates = parseCreatorTitleCandidates(title);
+      expect(candidates, hasLength(2));
+      expect(candidates[0].value, '作者');
+      expect(candidates[0].kind, CreatorCandidateKind.bracketPrefix);
+      expect(candidates[0].label, '方括号前项');
+      expect(title.substring(candidates[0].start, candidates[0].end), '作者');
+      expect(candidates[1].value, '别名');
+      expect(candidates[1].kind, CreatorCandidateKind.parenAliasCandidate);
+      expect(candidates[1].label, '圆括号别名候选');
+      expect(title.substring(candidates[1].start, candidates[1].end), '别名');
+      expect(candidates[0].groupIndex, candidates[1].groupIndex);
+      // Legacy helper keeps returning paren item for compatibility.
+      expect(suggestArtistFromTitle(title), '别名');
+    });
+
+    test('supports [社团(画师)]标题 and fullwidth punctuation without losing compatibility', () {
+      const asciiTitle = '[社团(画师)]标题';
+      final ascii = parseCreatorTitleCandidates(asciiTitle);
+      expect(ascii.map((e) => (e.value, e.kind)), [
+        ('社团', CreatorCandidateKind.bracketPrefix),
+        ('画师', CreatorCandidateKind.parenAliasCandidate),
+      ]);
+      expect(suggestArtistFromTitle(asciiTitle), '画师');
+
+      const fullTitle = '【作者（别名）】标题';
+      final full = parseCreatorTitleCandidates(fullTitle);
+      expect(full, hasLength(2));
+      expect(fullTitle.substring(full[0].start, full[0].end), '作者');
+      expect(fullTitle.substring(full[1].start, full[1].end), '别名');
+      expect(full[0].kind, CreatorCandidateKind.bracketPrefix);
+      expect(full[1].kind, CreatorCandidateKind.parenAliasCandidate);
+
+      const mixedTitle = '【作者(别名)】标题';
+      final mixed = parseCreatorTitleCandidates(mixedTitle);
+      expect(mixed, hasLength(2));
+      expect(mixedTitle.substring(mixed[0].start, mixed[0].end), '作者');
+      expect(mixedTitle.substring(mixed[1].start, mixed[1].end), '别名');
+    });
+
+    test('bare brackets become review candidates; explicit author keeps offset; roles skipped', () {
+      const bareEn = '[Artist] work';
+      final en = parseCreatorTitleCandidates(bareEn);
+      expect(en, hasLength(1));
+      expect(en.single.value, 'Artist');
+      expect(en.single.kind, CreatorCandidateKind.bareBracket);
+      expect(en.single.label, '方括号候选');
+      expect(bareEn.substring(en.single.start, en.single.end), 'Artist');
+      expect(suggestArtistFromTitle(bareEn), isNull);
+
+      const bareZh = '[作者] 作品';
+      final zh = parseCreatorTitleCandidates(bareZh);
+      expect(zh.single.value, '作者');
+      expect(zh.single.kind, CreatorCandidateKind.bareBracket);
+
+      const explicitEn = '[AUTHOR: Artist] work';
+      final exEn = parseCreatorTitleCandidates(explicitEn);
+      expect(exEn.single.value, 'Artist');
+      expect(exEn.single.kind, CreatorCandidateKind.explicitAuthor);
+      expect(explicitEn.substring(exEn.single.start, exEn.single.end), 'Artist');
+
+      const explicitZh = '【作者：山田】作品';
+      final exZh = parseCreatorTitleCandidates(explicitZh);
+      expect(exZh.single.value, '山田');
+      expect(exZh.single.kind, CreatorCandidateKind.explicitAuthor);
+      expect(explicitZh.substring(exZh.single.start, exZh.single.end), '山田');
+
+      const explicitPlain = '作者：Artist';
+      final exPlain = parseCreatorTitleCandidates(explicitPlain);
+      expect(exPlain.single.value, 'Artist');
+      expect(exPlain.single.kind, CreatorCandidateKind.explicitAuthor);
+      expect(explicitPlain.substring(exPlain.single.start, exPlain.single.end), 'Artist');
+
+      for (final skipped in [
+        '[Uploader (Artist)] work',
+        '[翻译组 (Translator)]',
+        '[某汉化组] 作品',
+        '【上传者】作品',
+      ]) {
+        expect(parseCreatorTitleCandidates(skipped), isEmpty, reason: skipped);
+      }
+
+      const mixed = '[作者(别名)] [翻译组 (Translator)] 作品';
+      final mixedCandidates = parseCreatorTitleCandidates(mixed);
+      expect(mixedCandidates.map((e) => e.value), ['作者', '别名']);
+    });
+
+    test('keeps unsplit multi-alias candidate intact and rejects overlong title', () {
+      const multi = '[作者(别名1 / 别名2)]标题';
+      final candidates = parseCreatorTitleCandidates(multi);
+      expect(candidates.map((e) => e.value), ['作者', '别名1 / 别名2']);
+      expect(parseCreatorTitleCandidates(List.filled(1001, 'a').join()), isEmpty);
+    });
+
+    test('list observation matches saved name/alias against both structured candidates', () async {
+      final memory = _Memory();
+      final controller = memory.controller();
+      addTearDown(controller.dispose);
+      await controller.saveArtist(WatchedArtist(name: '作者', aliases: const ['别名']));
+      await controller.observeLoaded([
+        _comic(10, '[作者(其他)] 作品一'),
+        _comic(11, '[社团(别名)] 作品二'),
+        _comic(12, '[作者] 裸括号不被动匹配'),
+        _comic(13, '[上传者(作者)] 跳过角色'),
+        _comic(14, '[翻译组(别名)] 跳过角色'),
+      ]);
+      await _settle(controller);
+      final hits = controller.state!.hits;
+      expect(hits.map((h) => h.id), [11, 10]);
+      expect(hits.singleWhere((h) => h.id == 10).matchedAlias, '作者');
+      expect(hits.singleWhere((h) => h.id == 10).evidence, CreatorTitleEvidence.titleOnly);
+      expect(hits.singleWhere((h) => h.id == 11).matchedAlias, '别名');
+      expect(hits.singleWhere((h) => h.id == 11).evidence, CreatorTitleEvidence.artistMarker);
+    });
+  });
+
+  testWidgets('candidate chips allow picking primary name, setting alias, or canceling', (tester) async {
+    const title = '[作者(别名)]标题';
+    final candidates = parseCreatorTitleCandidates(title);
+    final memory = _Memory();
+    final controller = memory.controller();
+    await tester.pumpWidget(MaterialApp(home: CreatorWatchScreen(
+      controller: controller,
+      suggestedName: suggestArtistFromTitle(title) ?? candidates.first.value,
+      titleCandidates: candidates,
+    )));
+    await tester.pumpAndSettle();
+    expect(controller.state!.authors, isEmpty);
+
+    // Open editor and cancel -> nothing saved.
+    await tester.tap(find.text('核对标题候选（需要核对，共 2 项）'));
+    await tester.pumpAndSettle();
+    expect(find.text('标题候选（需要核对，未自动确认）：'), findsOneWidget);
+    expect(find.byKey(const ValueKey('creator-candidate-primary-0')), findsOneWidget);
+    expect(find.byKey(const ValueKey('creator-candidate-primary-1')), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(controller.state!.authors, isEmpty);
+
+    // Reopen, choose bracket prefix as primary, set paren candidate as alias, save.
+    await tester.tap(find.text('核对标题候选（需要核对，共 2 项）'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('creator-candidate-primary-0')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('creator-candidate-alias-别名')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('已核对，保存关注'));
+    await tester.tap(find.text('已核对，保存关注'));
+    await tester.pumpAndSettle();
+    expect(controller.state!.authors.single.name, '作者');
+    expect(controller.state!.authors.single.aliases, ['别名']);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+  });
+
+  testWidgets('CreatorWatchButton renders for bare bracket and hides for skipped role', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Column(children: [
+      CreatorWatchButton(title: '[Artist] work'),
+      CreatorWatchButton(title: '[翻译组 (Translator)] work'),
+    ]))));
+    expect(find.text('核对并关注画师'), findsOneWidget);
+  });
+
+  testWidgets('detail page gating uses parseCreatorTitleCandidates for bare and dual candidates', (tester) async {
+    const bareTitle = '[Artist] work';
+    const dualTitle = '[社团(画师)]标题';
+    const skippedTitle = '[翻译组 (Translator)] work';
+    expect(suggestArtistFromTitle(bareTitle), isNull);
+    expect(parseCreatorTitleCandidates(bareTitle), hasLength(1));
+    expect(parseCreatorTitleCandidates(dualTitle), hasLength(2));
+    expect(parseCreatorTitleCandidates(skippedTitle), isEmpty);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Column(children: [
+      CreatorWatchButton(title: bareTitle),
+      CreatorWatchButton(title: dualTitle),
+      CreatorWatchButton(title: skippedTitle),
+    ]))));
+    expect(find.text('核对并关注画师'), findsNWidgets(2));
+
+    final detailSource = File('lib/screens/comic_info_screen.dart').readAsStringSync();
+    expect(detailSource, isNot(contains('suggestArtistFromTitle')));
+    expect(
+      detailSource,
+      contains('if (parseCreatorTitleCandidates(comic.title).isNotEmpty)'),
+    );
   });
 }
 

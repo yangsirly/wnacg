@@ -17,6 +17,7 @@ import '../configs/feed_network.dart';
 import '../configs/full_screen_page_number.dart';
 import '../configs/image_cache_clean.dart';
 import '../configs/login_state.dart';
+import '../configs/numeric_search_source.dart';
 import '../configs/pager_column_number.dart';
 import '../configs/pager_controller_mode.dart';
 import '../configs/pager_view_mode.dart';
@@ -31,6 +32,7 @@ enum _SettingsEntry {
   versionInfo,
   loginState,
   host,
+  numericSearchSource,
   lab,
   lightTheme,
   darkTheme,
@@ -93,6 +95,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _SettingsEntry.divider,
       _SettingsEntry.loginState,
       _SettingsEntry.host,
+      _SettingsEntry.numericSearchSource,
       _SettingsEntry.divider,
       _SettingsEntry.lab,
       _SettingsEntry.divider,
@@ -193,6 +196,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return const LoginStateSetting();
       case _SettingsEntry.host:
         return hostSetting();
+      case _SettingsEntry.numericSearchSource:
+        return numericSearchSourceSetting();
       case _SettingsEntry.lab:
         return const _LabSettingTile();
       case _SettingsEntry.lightTheme:

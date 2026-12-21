@@ -43,7 +43,9 @@ class WatchedArtist {
 class _TitlePart {
   final String text;
   final bool bracket;
-  const _TitlePart(this.text, this.bracket);
+  final int start;
+  final int end;
+  const _TitlePart(this.text, this.bracket, this.start, this.end);
 }
 
 // Fixed delimiters only. User text is never evaluated as a regular expression.
@@ -56,12 +58,118 @@ Iterable<_TitlePart> _titleParts(String title) sync* {
     if (close == null) { index++; continue; }
     final end = title.indexOf(close, index + 1);
     if (end < 0) break;
-    if (start < index) yield _TitlePart(title.substring(start, index), false);
-    yield _TitlePart(title.substring(index + 1, end), true);
+    if (start < index) {
+      yield _TitlePart(title.substring(start, index), false, start, index);
+    }
+    yield _TitlePart(title.substring(index + 1, end), true, index + 1, end);
     start = end + 1;
     index = start;
   }
-  if (start < title.length) yield _TitlePart(title.substring(start), false);
+  if (start < title.length) {
+    yield _TitlePart(title.substring(start), false, start, title.length);
+  }
+}
+
+enum CreatorCandidateKind {
+  bracketPrefix('方括号前项'),
+  parenAliasCandidate('圆括号别名候选'),
+  explicitAuthor('显式作者标记'),
+  bareBracket('方括号候选');
+
+  final String label;
+  const CreatorCandidateKind(this.label);
+}
+
+/// Unverified candidate extracted from a title. Never auto-confirmed or saved.
+class CreatorTitleCandidate {
+  final String value;
+  final CreatorCandidateKind kind;
+  final int start;
+  final int end;
+  final int groupIndex;
+  final String sourceText;
+
+  const CreatorTitleCandidate({
+    required this.value,
+    required this.kind,
+    required this.start,
+    required this.end,
+    required this.groupIndex,
+    required this.sourceText,
+  });
+
+  String get label => kind.label;
+}
+
+({
+  String prefix,
+  int prefixStart,
+  int prefixEnd,
+  String inner,
+  int innerStart,
+  int innerEnd,
+})? _splitParenthesizedPair(String raw, int baseOffset) {
+  final leading = raw.length - raw.trimLeft().length;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  final trimmedBase = baseOffset + leading;
+  final openHalf = trimmed.indexOf('(');
+  final openFull = trimmed.indexOf('（');
+  final open = (openHalf >= 0 && openFull >= 0)
+      ? (openHalf < openFull ? openHalf : openFull)
+      : (openHalf >= 0 ? openHalf : openFull);
+  if (open <= 0) return null;
+  final closeChar = trimmed[open] == '(' ? ')' : '）';
+  if (!trimmed.endsWith(closeChar)) return null;
+  if (trimmed.indexOf('(', open + 1) >= 0 ||
+      trimmed.indexOf('（', open + 1) >= 0) {
+    return null;
+  }
+  final close = trimmed.indexOf(closeChar, open + 1);
+  if (close != trimmed.length - 1) return null;
+
+  final prefixRaw = trimmed.substring(0, open);
+  final prefixLead = prefixRaw.length - prefixRaw.trimLeft().length;
+  final prefix = prefixRaw.trim();
+  final innerRaw = trimmed.substring(open + 1, close);
+  final innerLead = innerRaw.length - innerRaw.trimLeft().length;
+  final inner = innerRaw.trim();
+  if (prefix.isEmpty ||
+      prefix.length > _maxName ||
+      inner.isEmpty ||
+      inner.length > _maxName) {
+    return null;
+  }
+  return (
+    prefix: prefix,
+    prefixStart: trimmedBase + prefixLead,
+    prefixEnd: trimmedBase + prefixLead + prefix.length,
+    inner: inner,
+    innerStart: trimmedBase + open + 1 + innerLead,
+    innerEnd: trimmedBase + open + 1 + innerLead + inner.length,
+  );
+}
+
+({String value, int start, int end})? _explicitAuthorSpan(
+  String raw,
+  int baseOffset,
+) {
+  final leading = raw.length - raw.trimLeft().length;
+  final text = raw.trim();
+  final lower = text.toLowerCase();
+  const prefixes = [
+    'author:', 'author：', 'artist:', 'artist：', '作者:', '作者：',
+  ];
+  for (final prefix in prefixes) {
+    if (!lower.startsWith(prefix)) continue;
+    final after = text.substring(prefix.length);
+    final innerLead = after.length - after.trimLeft().length;
+    final artist = after.trim();
+    if (artist.isEmpty || artist.length > _maxName) return null;
+    final start = baseOffset + leading + prefix.length + innerLead;
+    return (value: artist, start: start, end: start + artist.length);
+  }
+  return null;
 }
 
 String? _parenthesizedArtist(String marker) {
@@ -108,6 +216,89 @@ String? suggestArtistFromTitle(String title) {
         ? (_parenthesizedArtist(part.text) ?? _explicitAuthor(part.text))
         : _explicitAuthor(part.text);
     if (artist != null) return artist;
+  }
+  return null;
+}
+
+/// Extract structured title candidates with exact source offsets for user review.
+/// For `[xxx(yyy)]` (and fullwidth equivalents), keeps both `xxx` and `yyy`
+/// labeled as `方括号前项` and `圆括号别名候选` without auto-confirming either.
+/// Bare brackets are returned as `方括号候选` for review; excluded role markers
+/// (uploader, translator, etc.) are skipped. Multi-alias strings are kept intact.
+List<CreatorTitleCandidate> parseCreatorTitleCandidates(String title) {
+  if (title.length > _maxTitle) return const [];
+  final result = <CreatorTitleCandidate>[];
+  var groupIndex = 0;
+  for (final part in _titleParts(title)) {
+    if (_otherRole(part.text)) continue;
+    final explicit = _explicitAuthorSpan(part.text, part.start);
+    if (explicit != null) {
+      result.add(CreatorTitleCandidate(
+        value: explicit.value,
+        kind: CreatorCandidateKind.explicitAuthor,
+        start: explicit.start,
+        end: explicit.end,
+        groupIndex: groupIndex++,
+        sourceText: part.text,
+      ));
+      continue;
+    }
+    if (!part.bracket) continue;
+    final pair = _splitParenthesizedPair(part.text, part.start);
+    if (pair != null) {
+      final group = groupIndex++;
+      result.add(CreatorTitleCandidate(
+        value: pair.prefix,
+        kind: CreatorCandidateKind.bracketPrefix,
+        start: pair.prefixStart,
+        end: pair.prefixEnd,
+        groupIndex: group,
+        sourceText: part.text,
+      ));
+      result.add(CreatorTitleCandidate(
+        value: pair.inner,
+        kind: CreatorCandidateKind.parenAliasCandidate,
+        start: pair.innerStart,
+        end: pair.innerEnd,
+        groupIndex: group,
+        sourceText: part.text,
+      ));
+      continue;
+    }
+    final leading = part.text.length - part.text.trimLeft().length;
+    final bare = part.text.trim();
+    if (bare.isEmpty || bare.length > _maxName) continue;
+    final start = part.start + leading;
+    result.add(CreatorTitleCandidate(
+      value: bare,
+      kind: CreatorCandidateKind.bareBracket,
+      start: start,
+      end: start + bare.length,
+      groupIndex: groupIndex++,
+      sourceText: part.text,
+    ));
+  }
+  return List.unmodifiable(result);
+}
+
+CreatorArtistMatch? _matchStructuredBracketCandidate(
+  String title,
+  WatchedArtist artist,
+) {
+  final candidates = parseCreatorTitleCandidates(title);
+  if (candidates.isEmpty) return null;
+  final terms = artist.terms;
+  for (final candidate in candidates) {
+    if (candidate.kind != CreatorCandidateKind.bracketPrefix &&
+        candidate.kind != CreatorCandidateKind.parenAliasCandidate) {
+      continue;
+    }
+    final lowerValue = candidate.value.toLowerCase();
+    for (var i = 0; i < terms.length; i++) {
+      if (lowerValue == artist._lowerTerms[i]) {
+        return CreatorArtistMatch(terms[i], CreatorTitleEvidence.titleOnly);
+      }
+    }
   }
   return null;
 }
@@ -231,7 +422,8 @@ class CreatorWatchState {
     for (final comic in comics.take(200)) {
       if (comic.id <= 0 || known.contains(comic.id)) continue;
       for (final author in authors) {
-        final match = matchCreatorTitle(comic.title, author);
+        final match = matchCreatorTitle(comic.title, author) ??
+            _matchStructuredBracketCandidate(comic.title, author);
         if (match == null) continue;
         next.insert(0, CreatorWatchHit(id: comic.id, title: comic.title,
           artist: author.name, matchedAlias: match.alias, evidence: match.evidence));

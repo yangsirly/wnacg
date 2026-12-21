@@ -1720,7 +1720,7 @@ class _RecommendScreenState extends State<RecommendScreen>
           ],
         ),
         Text(
-          '复制当前风格排序（仅编号与标题），不含偏好数据；导入需显式粘贴',
+          '复制当前风格排序（仅编号与标题），不含偏好数据；导入需手动粘贴',
           style: theme.textTheme.labelSmall?.copyWith(color: muted),
         ),
       ],
@@ -2173,7 +2173,7 @@ String _safeFolderErrorMessage(Object error) {
   if (error is StateError) {
     final message = error.message;
     if (message.contains('maxWholeFolderWorks') || message.contains('安全上限')) {
-      return '收藏夹作品数量超过安全上限（$maxWholeFolderWorks），未保存截断结果';
+      return '收藏夹作品数量超过上限（$maxWholeFolderWorks），未保存不完整结果';
     }
     if (message.contains('正在清除收藏夹快照')) {
       return '正在清除收藏夹分析，请稍候重试';
@@ -2188,25 +2188,25 @@ String _safeFolderErrorMessage(Object error) {
   if (error is FormatException) {
     final message = error.message;
     if (message.contains('异常空页')) {
-      return '收藏夹返回异常空页，已中止完整扫描';
+      return '收藏夹返回异常空页，已停止读取';
     }
     if (message.contains('重复页')) {
-      return '收藏夹分页出现重复页，已中止完整扫描';
+      return '收藏夹出现重复页，已停止读取';
     }
     if (message.contains('安全上限')) {
-      return '收藏夹总页数超过安全上限，已中止完整扫描';
+      return '收藏夹页数超过上限，已停止读取';
     }
     if (message.contains('页码与请求不一致')) {
       return '收藏夹返回页码与请求不一致，已中止扫描';
     }
     if (message.contains('最大页数小于当前页码')) {
-      return '收藏夹分页元数据异常，已中止扫描';
+      return '收藏夹分页信息异常，已停止读取';
     }
     if (message.contains('不包含有效作品')) {
       return '收藏夹页面不包含有效作品，已中止扫描';
     }
     if (message.contains('分页元数据无效')) {
-      return '收藏夹分页元数据无效，已中止扫描';
+      return '收藏夹分页信息无效，已停止读取';
     }
   }
   return '请稍后重试';
@@ -3529,7 +3529,7 @@ class _TagPasteImportDialogState extends State<_TagPasteImportDialog> {
             children: [
               Text(
                 '支持每行一个优先标签，或仅含 orderedTags / excludedTags 的严格 JSON。'
-                '仅用于预览提取标签，原始粘贴文本不会落盘保存。'
+                '仅用于预览提取标签，粘贴的原文不会保存。'
                 '仅作用于当前风格「${widget.styleName}」。',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: cs.onSurface.withValues(alpha: 0.76),
@@ -3656,7 +3656,7 @@ class _TagPasteImportDialogState extends State<_TagPasteImportDialog> {
                             ],
                             const SizedBox(height: 6),
                             Text(
-                              '确认后仅保存以上规范化标签，不保存原始粘贴内容。',
+                              '确认后仅保存以上标签，不保存粘贴的原文。',
                               style: theme.textTheme.labelSmall?.copyWith(
                                 color: cs.onSurface.withValues(alpha: 0.68),
                               ),

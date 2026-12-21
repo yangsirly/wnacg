@@ -827,11 +827,12 @@ Future<FetchComicResult> searchComic({
 }
 
 /// Fetches a ranking comic listing where [query] is `day`, `week`, `month`, or
-/// `year`.
+/// `year`, with an optional validated numeric [category] id.
 Future<FetchComicResult> rankComic({
   required String host,
   required String query,
   required int pageNumber,
+  String? category,
   http.Client? client,
 }) async {
   _requireValidPageNumber(pageNumber);
@@ -844,9 +845,21 @@ Future<FetchComicResult> rankComic({
     );
   }
 
+  final normalizedCategory = category?.trim() ?? '';
+  if (normalizedCategory.isNotEmpty &&
+      !_digitsOnlyPattern.hasMatch(normalizedCategory)) {
+    throw ArgumentError.value(
+      category,
+      'category',
+      'Category id must be numeric',
+    );
+  }
+
+  final cateSegment =
+      normalizedCategory.isEmpty ? 'cate' : 'cate-$normalizedCategory';
   final path = pageNumber == 1
-      ? '/albums-favorite_ranking-type-$rankType-cate.html'
-      : '/albums-favorite_ranking-page-$pageNumber-type-$rankType-cate.html';
+      ? '/albums-favorite_ranking-type-$rankType-$cateSegment.html'
+      : '/albums-favorite_ranking-page-$pageNumber-type-$rankType-$cateSegment.html';
 
   final response = await siteGet(host: host, path: path, client: client);
   final baseUri = normalizeSiteHost(host);

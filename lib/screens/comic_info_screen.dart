@@ -12,7 +12,7 @@ import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/translation_visibility.dart';
 import 'package:wnacg/lab/comments/comments_sheet.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart'
-    show suggestArtistFromTitle;
+    show parseCreatorTitleCandidates;
 import 'package:wnacg/lab/discover/creator_watch_screen.dart';
 import 'package:wnacg/lab/discover/discover_access.dart' as discover_access;
 import 'package:wnacg/lab/discover/discover_filter.dart';
@@ -2633,7 +2633,7 @@ class _ComicInfoSecondaryActionsState
               );
             },
           ),
-          if (suggestArtistFromTitle(comic.title) != null)
+          if (parseCreatorTitleCandidates(comic.title).isNotEmpty)
             CreatorWatchButton(title: comic.title),
           Tooltip(
             message: '查看只读评论，可前往官网发表或回复',

@@ -15,9 +15,16 @@ import '../lab/discover/discover_matcher.dart';
 import '../lab/discover/feed_exclusions.dart';
 import 'components/comic_pager.dart';
 import 'components/main_tab_header.dart';
+import 'rank_category_filter.dart';
+import 'rank_category_filter_sheet.dart';
 import 'rank_position_store.dart';
 import 'search_screen.dart';
 
+const Key rankFilterActionKey = Key('RANK_FILTER_ACTION');
+const Key rankActiveFilterBarKey = Key('RANK_ACTIVE_FILTER_BAR');
+const Key rankActiveFilterResetKey = Key('RANK_ACTIVE_FILTER_RESET');
+const Key rankExcludeBlockedPanelKey = Key('RANK_EXCLUDE_BLOCKED_PANEL');
+const Key rankExcludeSwitchIncludeKey = Key('RANK_EXCLUDE_SWITCH_INCLUDE');
 const Key rankPositionActionKey = Key('RANK_POSITION_ACTION');
 const Key rankSavedPositionBarKey = Key('RANK_SAVED_POSITION_BAR');
 const Key rankRestorePositionButtonKey = Key('RANK_RESTORE_POSITION_BUTTON');
@@ -32,8 +39,14 @@ typedef _RankSlot = ({String origin, String period});
 class RankScreen extends StatefulWidget {
   final bool inMainTab;
   final RankPositionStore? positionStore;
+  final RankCategoryFilterStore? filterStore;
 
-  const RankScreen({this.inMainTab = false, this.positionStore, super.key});
+  const RankScreen({
+    this.inMainTab = false,
+    this.positionStore,
+    this.filterStore,
+    super.key,
+  });
 
   @override
   State<RankScreen> createState() => _RankScreenState();
@@ -56,16 +69,25 @@ class _RankScreenState extends State<RankScreen>
   final _saved = <_RankSlot, RankBrowsePosition?>{};
   final _pendingLoads = <_RankSlot>{};
   final _pendingWrites = <_RankSlot>{};
+  final _filterByOrigin = <String, RankCategoryFilter>{};
+  final _pendingFilterLoads = <String>{};
   late final _store = widget.positionStore ?? const RankPositionStore();
+  late final _filterStore =
+      widget.filterStore ?? const RankCategoryFilterStore();
   late final _tabController = TabController(length: _ranks.length, vsync: this);
   late String _origin;
   int _index = 0;
   int _scopeGeneration = 0;
   int _laidOutGeneration = 0;
+  int _partialFailureCount = 0;
+  int _partialRequestCount = 0;
   Object? _activeMove;
   bool _positionSheetOpen = false;
+  bool _filterSheetOpen = false;
 
   _RankSlot get _slot => (origin: _origin, period: _ranks[_index].type);
+  RankCategoryFilter get _filter =>
+      _filterByOrigin[_origin] ?? const RankCategoryFilter.none();
   bool get _hasCurrentPager => _laidOutGeneration == _scopeGeneration;
 
   late final sb.SearchBar _searchBar = sb.SearchBar(
@@ -85,6 +107,7 @@ class _RankScreenState extends State<RankScreen>
     },
     buildDefaultAppBar: (context) {
       final saved = _saved[_slot];
+      final filter = _filter;
       final busy = _pendingWrites.contains(_slot) || _activeMove != null;
       return buildMainTabAppBar(
         context: context,
@@ -93,6 +116,21 @@ class _RankScreenState extends State<RankScreen>
         showBottomBorder: false,
         onSearch: () => _searchBar.beginSearch(context),
         extraPrimaryActions: [
+          IconButton(
+            key: rankFilterActionKey,
+            tooltip: filter.isActive
+                ? '分类筛选（已选 ${filter.categoryIds.length} 项·${filter.modeLabel}）'
+                : '筛选分类',
+            color: filter.isActive
+                ? Theme.of(context).colorScheme.primary
+                : null,
+            icon: Icon(
+              filter.isActive
+                  ? Icons.filter_alt_rounded
+                  : Icons.filter_list_rounded,
+            ),
+            onPressed: () => unawaited(_onFilterActionPressed()),
+          ),
           IconButton(
             key: rankPositionActionKey,
             tooltip: saved == null
@@ -119,6 +157,7 @@ class _RankScreenState extends State<RankScreen>
     _origin = host;
     hostEvent.subscribe(_onHostChanged);
     unawaited(_loadPosition(_slot));
+    unawaited(_loadFilter(_origin));
   }
 
   @override
@@ -137,11 +176,14 @@ class _RankScreenState extends State<RankScreen>
 
   void _changeSlot({required String origin, required int index}) {
     if (_origin == origin && _index == index) return;
+    final originChanged = _origin != origin;
     final generation = ++_scopeGeneration;
     setState(() {
       _origin = origin;
       _index = index;
       _activeMove = null;
+      _partialFailureCount = 0;
+      _partialRequestCount = 0;
     });
     // The previous period's pager may still be attached until this frame ends.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -150,6 +192,92 @@ class _RankScreenState extends State<RankScreen>
       }
     });
     unawaited(_loadPosition(_slot));
+    if (originChanged) {
+      unawaited(_loadFilter(origin));
+    }
+  }
+
+  Future<void> _loadFilter(String origin) async {
+    if (_filterByOrigin.containsKey(origin) ||
+        !_pendingFilterLoads.add(origin)) {
+      return;
+    }
+    try {
+      final loaded = await _filterStore.load(origin: origin);
+      if (mounted && !_filterByOrigin.containsKey(origin)) {
+        final shouldBump = origin == _origin && loaded.isActive;
+        final generation = shouldBump ? ++_scopeGeneration : _scopeGeneration;
+        setState(() {
+          _filterByOrigin[origin] = loaded;
+          if (shouldBump) {
+            _activeMove = null;
+            _partialFailureCount = 0;
+            _partialRequestCount = 0;
+          }
+        });
+        if (shouldBump) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _scopeGeneration == generation) {
+              _laidOutGeneration = generation;
+            }
+          });
+        }
+      }
+    } catch (_) {
+      // A local storage failure does not prevent reading an ordinary rank list.
+    } finally {
+      _pendingFilterLoads.remove(origin);
+    }
+  }
+
+  Future<void> _onFilterActionPressed() async {
+    if (_filterSheetOpen) return;
+    final origin = _origin;
+    final initial = _filter;
+    final reduceMotion = _shouldReduceMotion(context);
+    _filterSheetOpen = true;
+    RankCategoryFilter? chosen;
+    try {
+      chosen = await showRankCategoryFilterSheet(
+        context: context,
+        initial: initial,
+        reduceMotion: reduceMotion,
+      );
+    } finally {
+      _filterSheetOpen = false;
+    }
+    if (!mounted || origin != _origin || chosen == null) return;
+    await _applyFilter(origin: origin, next: chosen);
+  }
+
+  Future<void> _applyFilter({
+    required String origin,
+    required RankCategoryFilter next,
+  }) async {
+    final current = _filterByOrigin[origin] ?? const RankCategoryFilter.none();
+    final generation = (origin == _origin && current != next)
+        ? ++_scopeGeneration
+        : _scopeGeneration;
+    setState(() {
+      _filterByOrigin[origin] = next;
+      if (origin == _origin && current != next) {
+        _activeMove = null;
+        _partialFailureCount = 0;
+        _partialRequestCount = 0;
+      }
+    });
+    if (origin == _origin && current != next) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _scopeGeneration == generation) {
+          _laidOutGeneration = generation;
+        }
+      });
+    }
+    try {
+      await _filterStore.save(origin: origin, filter: next);
+    } catch (_) {
+      // Keep the in-memory filter active even if persistence fails.
+    }
   }
 
   Future<void> _loadPosition(_RankSlot slot) async {
@@ -377,15 +505,30 @@ class _RankScreenState extends State<RankScreen>
 
   Future<FetchComicResult> _fetchRankPage({
     required _RankSlot slot,
+    required RankCategoryFilter filter,
     required String label,
     required int generation,
     required int page,
   }) async {
-    final shouldCapture = discoverEnabled.value;
+    final shouldCapture = !filter.isActive && discoverEnabled.value;
     final captureEpoch = shouldCapture ? discoverCaptureEpoch : -1;
     final activeOrigin = shouldCapture ? currentDiscoverOrigin() : '';
-    final result = await methods.rankComic(slot.period, page);
+    final filtered = await fetchFilteredRankPage(
+      filter: filter,
+      page: page,
+      fetchStream: (p, category) =>
+          methods.rankComic(slot.period, p, category: category),
+    );
+    final result = filtered.page;
     final fresh = mounted && generation == _scopeGeneration && slot == _slot;
+    if (fresh &&
+        (_partialFailureCount != filtered.failedStreams ||
+            _partialRequestCount != filtered.requestedStreams)) {
+      setState(() {
+        _partialFailureCount = filtered.failedStreams;
+        _partialRequestCount = filtered.requestedStreams;
+      });
+    }
     if (shouldCapture &&
         discoverEnabled.value &&
         discoverCaptureEpoch == captureEpoch &&
@@ -401,10 +544,14 @@ class _RankScreenState extends State<RankScreen>
         result: result,
       );
     }
-    if (fresh) {
-      unawaited(observeLoadedCreatorPage(result.comics).catchError((Object _) {}));
+    if (fresh && !filtered.excludeBlocked) {
+      unawaited(
+        observeLoadedCreatorPage(result.comics).catchError((Object _) {}),
+      );
     }
-    if (!discoverFeedExclusionsEnabled) return result;
+    if (!discoverFeedExclusionsEnabled || filtered.excludeBlocked) {
+      return result;
+    }
     final rules = await discoverFeedRuleCache.load(
       DiscoverSource.rank,
       () => discoverRuleRepository.load(DiscoverSource.rank),
@@ -424,31 +571,163 @@ class _RankScreenState extends State<RankScreen>
     return FetchComicResult(comics: visible, currentPage: result.currentPage, maxPage: result.maxPage);
   }
 
+  Widget _buildActiveFilterBar(BuildContext context, RankCategoryFilter filter) {
+    final theme = Theme.of(context);
+    final hasPartial =
+        !filter.isExcludeBlocked &&
+        _partialFailureCount > 0 &&
+        _partialFailureCount < _partialRequestCount;
+    return Material(
+      key: rankActiveFilterBarKey,
+      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  filter.isExcludeBlocked
+                      ? '${filter.summaryText}（暂不支持精确排除）'
+                      : filter.summaryText,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                if (hasPartial)
+                  Text(
+                    '部分分类加载失败（$_partialFailureCount/$_partialRequestCount），当前仅展示已加载结果',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.error,
+                    ),
+                  ),
+              ],
+            ),
+            TextButton(
+              key: rankActiveFilterResetKey,
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                minimumSize: const Size(0, 32),
+              ),
+              onPressed: () => unawaited(
+                _applyFilter(
+                  origin: _origin,
+                  next: const RankCategoryFilter.none(),
+                ),
+              ),
+              child: const Text('重置'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildExcludeBlockedPanel(
+    BuildContext context,
+    RankCategoryFilter filter,
+  ) {
+    final theme = Theme.of(context);
+    return Center(
+      key: rankExcludeBlockedPanelKey,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.block_rounded,
+                size: 40,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                '排除模式暂不可用',
+                style: theme.textTheme.titleMedium,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '官方排行接口不支持按分类排除（仅支持单分类 cate 参数），且榜单列表卡片不包含分类信息。为避免漏排除导致结果失真，已暂停请求。',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton(
+                    key: rankExcludeSwitchIncludeKey,
+                    onPressed: () => unawaited(
+                      _applyFilter(
+                        origin: _origin,
+                        next: RankCategoryFilter(
+                          mode: RankCategoryFilterMode.include,
+                          categoryIds: filter.categoryIds,
+                        ),
+                      ),
+                    ),
+                    child: const Text('切换为包含'),
+                  ),
+                  OutlinedButton(
+                    onPressed: () => unawaited(
+                      _applyFilter(
+                        origin: _origin,
+                        next: const RankCategoryFilter.none(),
+                      ),
+                    ),
+                    child: const Text('重置筛选'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
     final slot = _slot;
+    final filter = _filter;
     final rankLabel = _ranks[_index].label;
     final scopeGeneration = _scopeGeneration;
     final theme = Theme.of(context);
     return Scaffold(
       appBar: _searchBar.build(context),
-      floatingActionButton: ValueListenableBuilder<bool>(
-        valueListenable: _pager.showBackToTop,
-        builder: (context, show, _) => !show
-            ? const SizedBox.shrink()
-            : FloatingActionButton.small(
-                key: rankBackToTopButtonKey,
-                heroTag: null,
-                tooltip: '回到榜单顶部',
-                onPressed: _activeMove != null
-                    ? null
-                    : () => unawaited(
-                        _moveTo(const ComicPagerRestoreTarget(page: 1)),
-                      ),
-                child: const Icon(Icons.vertical_align_top_rounded),
-              ),
-      ),
+      floatingActionButton: filter.isExcludeBlocked
+          ? null
+          : ValueListenableBuilder<bool>(
+              valueListenable: _pager.showBackToTop,
+              builder: (context, show, _) => !show
+                  ? const SizedBox.shrink()
+                  : FloatingActionButton.small(
+                      key: rankBackToTopButtonKey,
+                      heroTag: null,
+                      tooltip: '回到榜单顶部',
+                      onPressed: _activeMove != null
+                          ? null
+                          : () => unawaited(
+                              _moveTo(const ComicPagerRestoreTarget(page: 1)),
+                            ),
+                      child: const Icon(Icons.vertical_align_top_rounded),
+                    ),
+            ),
       body: Column(
         children: [
           TabBar(
@@ -461,18 +740,22 @@ class _RankScreenState extends State<RankScreen>
             tabs: [for (final rank in _ranks) Tab(text: rank.label)],
             onTap: (index) => _changeSlot(origin: _origin, index: index),
           ),
+          if (filter.isActive) _buildActiveFilterBar(context, filter),
           Expanded(
-            child: ComicPager(
-              key: ValueKey(slot),
-              controller: _pager,
-              onPage: (page) => _fetchRankPage(
-                slot: slot,
-                label: rankLabel,
-                generation: scopeGeneration,
-                page: page,
-              ),
-              emptyTitle: '暂无排行数据',
-            ),
+            child: filter.isExcludeBlocked
+                ? _buildExcludeBlockedPanel(context, filter)
+                : ComicPager(
+                    key: ValueKey((slot.origin, slot.period, filter.cacheKey)),
+                    controller: _pager,
+                    onPage: (page) => _fetchRankPage(
+                      slot: slot,
+                      filter: filter,
+                      label: rankLabel,
+                      generation: scopeGeneration,
+                      page: page,
+                    ),
+                    emptyTitle: '暂无排行数据',
+                  ),
           ),
         ],
       ),

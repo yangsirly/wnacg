@@ -677,7 +677,7 @@ void main() {
       expect(result.lastErrorMessage, contains('HTTP 404'));
       expect(result.formatStatusSummary(), contains('HTTP 404'));
       expect(result.formatStatusSummary(), contains('确认无标签 1 本'));
-      expect(result.formatStatusSummary(), contains('失败回退粗排 1 本'));
+      expect(result.formatStatusSummary(), contains('未获取到详情 1 本，已保留原结果'));
     });
 
     test('enforces >=300ms spacing for non-UI callers even when shorter delay is passed', () async {
@@ -790,8 +790,8 @@ void main() {
 
       expect(calls, equals(0));
       expect(noCache.stopReason, equals(DetailEnrichStopReason.budgetZero));
-      expect(noCache.formatStatusSummary(), contains('预算为 0'));
-      expect(noCache.formatStatusSummary(), contains('未发起详情请求'));
+      expect(noCache.formatStatusSummary(), contains('未开启详情请求'));
+      expect(noCache.formatStatusSummary(), contains('已保留现有结果'));
       expect(noCache.picks.map((p) => p.comic.id).toList(), equals(<int>[1, 2]));
 
       final cache = ComicTagCache(kv: _MemoryKv());
@@ -818,7 +818,7 @@ void main() {
       expect(withCache.stopReason, equals(DetailEnrichStopReason.budgetZero));
       expect(withCache.cacheHits, equals(1));
       expect(withCache.picks.first.comic.id, equals(2));
-      expect(withCache.formatStatusSummary(), contains('仅使用缓存重排'));
+      expect(withCache.formatStatusSummary(), contains('仅使用本地缓存重排'));
     });
   });
 

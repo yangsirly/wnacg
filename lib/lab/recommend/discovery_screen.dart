@@ -1530,7 +1530,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
           resolvedFavoriteCountById: prev.resolvedFavoriteCountById,
         );
       } else {
-        _wideResetNotice = '已停止质量扫描，已保留粗排结果';
+        _wideResetNotice = '已停止深度查找，已保留现有结果';
       }
     });
   }
@@ -1665,7 +1665,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       setState(() {
         _wideEnriching = false;
         _wideEnrichStage = '异常中止';
-        _wideResetNotice = '精准重排异常中止，已保留粗排结果（${error.runtimeType}）';
+        _wideResetNotice = '精准重排中断，已保留现有结果';
       });
       return;
     }
@@ -2318,7 +2318,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final cacheHits = current?.cacheHits ?? 0;
     final modeLabel = _wideEnrichFromDeepScan
         ? '深度查找 · 正在精选详情标签'
-        : (_wideEnrichIsAuto ? '质量优先自动扫描' : '手动高预算精准重排');
+        : (_wideEnrichIsAuto ? '自动整理结果' : '精准重排');
     final stage = _wideEnrichStage.isNotEmpty
         ? _wideEnrichStage
         : (current?.stageLabel ?? '准备中');
@@ -2327,8 +2327,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         ? ' · 含 ≥90 天老作品 ${current!.olderEnrichedCount} 本'
         : '';
     final headline = _wideEnrichFromDeepScan
-        ? '$modeLabel · 阶段：$stage · 已完成 $completed/$total 本$cacheText$olderText（结果实时更新）'
-        : '$modeLabel进行中 · 阶段：$stage · 已完成 $completed/$total 本$cacheText$olderText（结果实时更新）';
+        ? '$modeLabel · $stage · 已完成 $completed/$total 本$cacheText$olderText（结果会逐步更新）'
+        : '$modeLabel进行中 · $stage · 已完成 $completed/$total 本$cacheText$olderText（结果会逐步更新）';
     return Card(
       key: wideDiscoveryEnrichProgressKey,
       margin: const EdgeInsets.only(bottom: 10),
@@ -2467,7 +2467,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
             ),
             const SizedBox(height: 6),
             Text(
-              '在你点击下方按钮时，仅使用正向标签池向当前站点（$siteLabel）顺序请求，不会自动发起。「查找」每批最多 3 次标签查询；「深度查找」先执行深度召回（最多 $defaultWideQualityScanRequestBudget 次标签页请求），完成后自动精选详情标签并细排（默认最多 $defaultAutoFirstStageEnrichBudget 本、硬上限 $maxAutoFirstStageEnrichBudget 本，覆盖 ≥90 天老作品）。「精准重排」可手动运行更高预算补全（默认 $defaultManualHighBudgetEnrichBudget 本、硬上限 $maxManualHighBudgetEnrichBudget 本），间隔 ≥${defaultDetailEnrichDelay.inMilliseconds}ms，遇限流/验证/跨站立即停止。',
+              '点击下方按钮时，仅按你的偏好标签向当前站点（$siteLabel）请求，不会自动发起。「查找」每次查看最多 3 个标签；「深度查找」会先广泛查找（最多 $defaultWideQualityScanRequestBudget 次页面请求），再自动补充详情标签并优化排序（默认最多 $defaultAutoFirstStageEnrichBudget 本，最多 $maxAutoFirstStageEnrichBudget 本，也会覆盖较早作品）。「精准重排」可手动补充更多详情标签（默认最多 $defaultManualHighBudgetEnrichBudget 本，最多 $maxManualHighBudgetEnrichBudget 本）；遇限流、验证或跨站会立即停止。',
               key: wideDiscoveryDisclosureTextKey,
               style: theme.textTheme.bodySmall?.copyWith(
                 color: muted,
@@ -2533,8 +2533,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                   ),
                   Text(
                     _wideScanProgress == null
-                        ? '深度召回中…（最多 $defaultWideQualityScanRequestBudget 次标签页请求，完成后自动精选详情标签）'
-                        : '深度召回：已请求 ${_wideScanProgress!.requestsUsed}/${_wideScanProgress!.maxRequests} 次标签页，完成后自动精选详情标签',
+                        ? '深度查找中…（最多 $defaultWideQualityScanRequestBudget 次请求，完成后自动补充详情标签）'
+                        : '深度查找：已请求 ${_wideScanProgress!.requestsUsed}/${_wideScanProgress!.maxRequests} 次，完成后自动补充详情标签',
                     key: wideDiscoveryScanProgressKey,
                     style: theme.textTheme.bodySmall?.copyWith(color: muted),
                   ),

@@ -326,7 +326,7 @@ List<_SourceContribution> _extractSourceContributions(TagAffinity affinity) {
     list.add(
       _SourceContribution(
         shortLabel: '反馈',
-        fullLabel: '显式反馈',
+        fullLabel: '喜欢/不喜欢反馈',
         value: affinity.explicitContribution,
       ),
     );
@@ -335,7 +335,7 @@ List<_SourceContribution> _extractSourceContributions(TagAffinity affinity) {
     list.add(
       _SourceContribution(
         shortLabel: '收藏夹',
-        fullLabel: '官网收藏夹快照',
+        fullLabel: '官网收藏夹',
         value: affinity.folderContribution,
       ),
     );
@@ -2229,7 +2229,7 @@ class _InsightSummaryCard extends StatelessWidget {
     final theme = Theme.of(context);
     final muted = theme.colorScheme.onSurface.withValues(alpha: 0.72);
     final folderSuffix = item.hasFolderSnapshot
-        ? '；收藏夹快照缺标签 ${item.folderMissingTagCount} 条'
+        ? '；收藏夹缺标签 ${item.folderMissingTagCount} 条'
         : '';
 
     return Card(
@@ -2397,7 +2397,7 @@ class _TagAffinityCard extends StatelessWidget {
           Semantics(
             button: true,
             label: referenceMaxAbs > 0.0 && affinity.score != 0.0
-                ? '$displayTag，相对强度 $scoreLabel，原始分 $rawScoreLabel，$sourceSummary'
+                ? '$displayTag，相对强度 $scoreLabel，$sourceSummary'
                 : '$displayTag，偏好强度 $scoreLabel，$sourceSummary',
             hint: expanded ? '双击收起明细' : '双击展开来源明细与操作',
             child: InkWell(
@@ -2535,7 +2535,7 @@ class _TagAffinityCard extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.only(bottom: 4),
                     child: Text(
-                      '相对强度 $scoreLabel（原始 $rawScoreLabel；显式/收藏/阅读按多标签均分与收缩计算，含显式双曲压缩、时间衰减与收藏归一化；导入标签仅截断加权）',
+                      '相对强度 $scoreLabel（综合多个来源，根据阅读记录调整）',
                       style: theme.textTheme.labelSmall?.copyWith(color: muted),
                     ),
                   ),

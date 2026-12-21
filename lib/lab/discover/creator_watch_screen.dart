@@ -8,6 +8,7 @@ import 'creator_watch.dart';
 /// No work starts until this local feature or its observation hook is used.
 class CreatorWatchScreen extends StatefulWidget {
   final String? suggestedName;
+  final List<CreatorTitleCandidate> titleCandidates;
   final CreatorWatchController? controller;
   final Future<void> Function(CreatorWatchHit)? onOpenHit;
   final Future<void> Function(String)? onLookup;
@@ -15,6 +16,7 @@ class CreatorWatchScreen extends StatefulWidget {
   const CreatorWatchScreen({
     super.key,
     this.suggestedName,
+    this.titleCandidates = const [],
     this.controller,
     this.onOpenHit,
     this.onLookup,
@@ -77,10 +79,18 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
     }
   }
 
-  Future<void> _edit({WatchedArtist? artist, String initial = ''}) async {
+  Future<void> _edit({
+    WatchedArtist? artist,
+    String initial = '',
+    List<CreatorTitleCandidate> candidates = const [],
+  }) async {
     final confirmed = await showDialog<WatchedArtist>(
       context: context,
-      builder: (_) => _ArtistEditor(artist: artist, initial: initial),
+      builder: (_) => _ArtistEditor(
+        artist: artist,
+        initial: initial,
+        candidates: candidates,
+      ),
     );
     if (confirmed != null && mounted) {
       await _change(() => _controller.saveArtist(confirmed));
@@ -155,11 +165,29 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
             const Text('只关注你核对过的画师名称和别名，不是系列、社团、翻译或上传者。标题匹配仅是候选，不代表作品归属。'),
             const SizedBox(height: 8),
             const Text('只观察已加载列表；不后台抓取。主动搜索会打开现有网站搜索。最多 40 位画师、240 条候选，超出候选容量时淘汰最早记录。'),
-            if (widget.suggestedName != null) TextButton(
-              style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
-              onPressed: _busy ? null : () => _edit(initial: widget.suggestedName!),
-              child: Text('核对标题中的画师候选：${widget.suggestedName}'),
-            ),
+            if (widget.titleCandidates.isNotEmpty)
+              TextButton(
+                style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
+                onPressed: _busy
+                    ? null
+                    : () => _edit(
+                          initial: widget.suggestedName ??
+                              widget.titleCandidates.first.value,
+                          candidates: widget.titleCandidates,
+                        ),
+                child: Text(
+                  widget.titleCandidates.length > 1
+                      ? '核对标题候选（需要核对，共 ${widget.titleCandidates.length} 项）'
+                      : '核对标题候选（需要核对）：${widget.titleCandidates.first.value}',
+                ),
+              )
+            else if (widget.suggestedName != null)
+              TextButton(
+                style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
+                onPressed:
+                    _busy ? null : () => _edit(initial: widget.suggestedName!),
+                child: Text('核对标题中的画师候选：${widget.suggestedName}'),
+              ),
             FilledButton.icon(
               style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
               onPressed: _busy ? null : () => _edit(),
@@ -259,7 +287,12 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
 class _ArtistEditor extends StatefulWidget {
   final WatchedArtist? artist;
   final String initial;
-  const _ArtistEditor({this.artist, this.initial = ''});
+  final List<CreatorTitleCandidate> candidates;
+  const _ArtistEditor({
+    this.artist,
+    this.initial = '',
+    this.candidates = const [],
+  });
 
   @override
   State<_ArtistEditor> createState() => _ArtistEditorState();
@@ -277,12 +310,41 @@ class _ArtistEditorState extends State<_ArtistEditor> {
     super.dispose();
   }
 
+  List<String> _parseAliasList() => _aliases.text
+      .replaceAll('，', ',')
+      .split(',')
+      .map((e) => e.trim())
+      .where((e) => e.isNotEmpty)
+      .toList();
+
+  void _selectPrimary(String value) {
+    setState(() {
+      _name.text = value;
+      _error = null;
+    });
+  }
+
+  void _addAlias(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return;
+    final currentName = _name.text.trim().toLowerCase();
+    final existing = _parseAliasList();
+    if (trimmed.toLowerCase() == currentName ||
+        existing.any((e) => e.toLowerCase() == trimmed.toLowerCase())) {
+      return;
+    }
+    setState(() {
+      existing.add(trimmed);
+      _aliases.text = existing.join('，');
+      _error = null;
+    });
+  }
+
   void _confirm() {
     try {
       final artist = WatchedArtist(
         name: _name.text,
-        aliases: _aliases.text.replaceAll('，', ',').split(',')
-            .map((e) => e.trim()).where((e) => e.isNotEmpty).toList(),
+        aliases: _parseAliasList(),
       );
       Navigator.pop(context, artist);
     } on FormatException catch (error) {
@@ -290,22 +352,82 @@ class _ArtistEditorState extends State<_ArtistEditor> {
     }
   }
 
+  Widget _candidateSection() {
+    final currentName = _name.text.trim().toLowerCase();
+    final existingAliases = _parseAliasList().map((e) => e.toLowerCase()).toSet();
+    final aliasOptions = <String>[];
+    final seenAliasValues = <String>{};
+    for (final candidate in widget.candidates) {
+      final lower = candidate.value.toLowerCase();
+      if (lower == currentName ||
+          existingAliases.contains(lower) ||
+          !seenAliasValues.add(lower)) {
+        continue;
+      }
+      aliasOptions.add(candidate.value);
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 12, bottom: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('标题候选（需要核对，未自动确认）：'),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              for (var i = 0; i < widget.candidates.length; i++)
+                ChoiceChip(
+                  key: ValueKey('creator-candidate-primary-$i'),
+                  label: Text(
+                    '${widget.candidates[i].value} · ${widget.candidates[i].label}',
+                  ),
+                  selected: widget.candidates[i].value.toLowerCase() == currentName,
+                  onSelected: (_) => _selectPrimary(widget.candidates[i].value),
+                ),
+            ],
+          ),
+          if (widget.candidates.length > 1 && aliasOptions.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                for (final value in aliasOptions)
+                  ActionChip(
+                    key: ValueKey('creator-candidate-alias-$value'),
+                    label: Text('设「$value」为别名'),
+                    onPressed: () => _addAlias(value),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => AlertDialog(
     scrollable: true,
     title: const Text('核对画师名称与别名'),
     content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const Text('请确认这些是画师本人名称/别名，不是作品、社团、翻译或上传者。[社团 (画师)] 只取括号中的画师。保存仅确认名称，不确认作品归属。'),
+      const Text('请确认这些是画师本人名称或别名，不是作品、社团、翻译或上传者。标题候选需要核对，未自动确认作者归属。保存仅确认名称，不确认作品归属。'),
+      if (widget.artist == null && widget.candidates.isNotEmpty)
+        _candidateSection(),
       TextField(
         controller: _name,
         readOnly: widget.artist != null,
         maxLength: 100,
+        onChanged: (_) => setState(() {}),
         decoration: const InputDecoration(labelText: '画师名称'),
       ),
       TextField(
         controller: _aliases,
         maxLength: 1211,
         maxLines: 3,
+        onChanged: (_) => setState(() {}),
         decoration: const InputDecoration(labelText: '已核对别名（逗号分隔，最多 12 个）'),
       ),
       if (_error != null) Text(_error!, semanticsLabel: '输入错误：$_error'),
@@ -318,18 +440,22 @@ class _ArtistEditorState extends State<_ArtistEditor> {
 }
 
 /// Lightweight detail affordance. Parsing a bounded title starts no I/O.
-/// [suggestArtistFromTitle] is also available when a caller owns the UI.
+/// [parseCreatorTitleCandidates] returns structured candidates for user review.
 class CreatorWatchButton extends StatelessWidget {
   final String title;
   const CreatorWatchButton({super.key, required this.title});
 
   @override
   Widget build(BuildContext context) {
-    final candidate = suggestArtistFromTitle(title);
-    if (candidate == null) return const SizedBox.shrink();
+    final candidates = parseCreatorTitleCandidates(title);
+    if (candidates.isEmpty) return const SizedBox.shrink();
+    final suggested = suggestArtistFromTitle(title) ?? candidates.first.value;
     return TextButton.icon(
       onPressed: () => Navigator.push<void>(context, MaterialPageRoute(
-        builder: (_) => CreatorWatchScreen(suggestedName: candidate),
+        builder: (_) => CreatorWatchScreen(
+          suggestedName: suggested,
+          titleCandidates: candidates,
+        ),
       )),
       icon: const Icon(Icons.person_add_alt_1),
       label: const Text('核对并关注画师'),
