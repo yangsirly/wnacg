@@ -1488,7 +1488,13 @@ ComicInfoResult _parseComicInfoDocument(
   }
 
   return ComicInfoResult(
-    comicInfo: ComicInfo(labels: labels, tags: tags, description: description),
+    comicInfo: ComicInfo(
+      labels: labels,
+      tags: tags,
+      description: description,
+      pageCount: _extractPageCountFromLabels(labels),
+      favoriteCount: _extractFavoriteCountFromLabels(labels),
+    ),
     uploader: _detailUploader(uinfo, baseUri),
   );
 }
@@ -1855,6 +1861,7 @@ ComicSimple? _parseComicListItem(
     title: title,
     favouriteId: 0,
     listedDate: includeListedDate ? _extractListedDate(item) : null,
+    pageCount: _extractListPageCount(item),
   );
 }
 
@@ -2764,6 +2771,94 @@ DateTime? _validateListedYmd(int year, int month, int day) {
     return null;
   }
   return candidate;
+}
+
+final RegExp _listPageCountPattern = RegExp(
+  r'(?<!\d)(\d{1,6})\s*(?:張圖片|张图片|張|张|頁|页|[Pp]\b)',
+);
+final RegExp _detailPageCountLabelPattern = RegExp(
+  r'^(?:頁數|页数)\s*[：:]?\s*(\d{1,6})\s*(?:[Pp]|頁|页)?$',
+);
+final RegExp _detailFavoriteCountLabelPattern = RegExp(
+  r'^(?:收藏|收藏數|收藏数)\s*[：:]\s*(\d+(?:[,，]\d{3})*)$',
+);
+
+int? _parsePositivePageCount(String rawDigits) {
+  final value = int.tryParse(rawDigits);
+  if (value == null || value <= 0 || value > 100000) {
+    return null;
+  }
+  return value;
+}
+
+int? _extractListPageCount(dom.Element item) {
+  int? resolved;
+  var matched = 0;
+  for (final infoCol in item.querySelectorAll('.info_col')) {
+    if (_isIgnoredListedDateAncestor(infoCol, item)) {
+      continue;
+    }
+    final text = _collectListedDateText(infoCol);
+    if (text == null || text.isEmpty) {
+      continue;
+    }
+    for (final match in _listPageCountPattern.allMatches(text)) {
+      matched++;
+      if (matched > _maxListedDateMatchesPerCard) {
+        return null;
+      }
+      final parsed = _parsePositivePageCount(match.group(1)!);
+      if (parsed == null) {
+        return null;
+      }
+      if (resolved != null && resolved != parsed) {
+        return null;
+      }
+      resolved = parsed;
+    }
+  }
+  return resolved;
+}
+
+int? _extractPageCountFromLabels(List<String> labels) {
+  int? resolved;
+  for (final raw in labels) {
+    final cleaned = _cleanText(raw);
+    final match = _detailPageCountLabelPattern.firstMatch(cleaned);
+    if (match == null) {
+      continue;
+    }
+    final parsed = _parsePositivePageCount(match.group(1)!);
+    if (parsed == null) {
+      continue;
+    }
+    if (resolved != null && resolved != parsed) {
+      return null;
+    }
+    resolved = parsed;
+  }
+  return resolved;
+}
+
+int? _extractFavoriteCountFromLabels(List<String> labels) {
+  int? resolved;
+  for (final raw in labels) {
+    final cleaned = _cleanText(raw);
+    final match = _detailFavoriteCountLabelPattern.firstMatch(cleaned);
+    if (match == null) {
+      continue;
+    }
+    final normalized = match.group(1)!.replaceAll(',', '').replaceAll('，', '');
+    final parsed = int.tryParse(normalized);
+    if (parsed == null || parsed < 0 || parsed > 100000000) {
+      continue;
+    }
+    if (resolved != null && resolved != parsed) {
+      return null;
+    }
+    resolved = parsed;
+  }
+  return resolved;
 }
 
 DateTime? _extractListedDate(dom.Element item) {

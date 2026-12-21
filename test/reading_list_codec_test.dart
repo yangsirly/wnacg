@@ -332,4 +332,37 @@ void main() {
     expect(decoded.first.id, 1);
     expect(decoded.last.id, maxSharedWorks);
   });
+
+  test('encodes and decodes WNACG3 host-aware cross-site same-id works', () {
+    const works = [
+      SharedWork(id: 100, title: '站点A作品', sourceHost: 'https://A.Example'),
+      SharedWork(id: 100, title: '站点B作品', sourceHost: 'b.example'),
+      SharedWork(id: 100, title: '站点A重复', sourceHost: 'a.example'),
+      SharedWork(id: 101, title: '无站点旧条目'),
+    ];
+    final encoded = encodeReadingList(works);
+    expect(encoded, startsWith('WNACG3:'));
+
+    final decoded = decodeReadingList(encoded);
+    expect(decoded, hasLength(3));
+    expect(decoded[0].id, 100);
+    expect(decoded[0].title, '站点A作品');
+    expect(decoded[0].sourceHost, 'a.example');
+    expect(decoded[1].id, 100);
+    expect(decoded[1].title, '站点B作品');
+    expect(decoded[1].sourceHost, 'b.example');
+    expect(decoded[2].id, 101);
+    expect(decoded[2].title, '无站点旧条目');
+    expect(decoded[2].sourceHost, isEmpty);
+
+    // Rejects non-canonical host or wrong tuple length in WNACG3.
+    final badHost = 'WNACG3:${base64Url.encode(utf8.encode(jsonEncode([
+      [1, 't', 'UPPER.EXAMPLE'],
+    ])))}';
+    _expectInvalid(badHost);
+    final badLen = 'WNACG3:${base64Url.encode(utf8.encode(jsonEncode([
+      [1, 't'],
+    ])))}';
+    _expectInvalid(badLen);
+  });
 }

@@ -14,6 +14,7 @@ import 'package:wnacg/lab/recommend/recommend_models.dart';
 import 'package:wnacg/lab/recommend/recommend_repository.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
+import 'package:wnacg/lab/share/reading_list_store.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
 
 class _RejectHttpOverrides extends HttpOverrides {
@@ -173,6 +174,16 @@ ShelfItem _makeDownloadedShelfItem({
     readingState: cls.readingState,
     downloadState: cls.downloadState,
     classificationBasis: cls.basis,
+  );
+}
+
+ReadingListStore _emptyReadingListStore() {
+  final kv = <String, String>{};
+  return ReadingListStore(
+    read: (key) async => kv[key],
+    write: (key, value) async {
+      kv[key] = value;
+    },
   );
 }
 
@@ -405,6 +416,7 @@ void main() {
         _wrapScreen(
           RecommendDiscoveryScreen(
             controller: controller,
+            readingListStoreForTest: _emptyReadingListStore(),
             onOpenComicForTest: (_, comic) => openedComic = comic,
             tagPageLoaderForTest: (tag, page) async {
               calls.add((tag, page));
@@ -481,6 +493,7 @@ void main() {
         _wrapScreen(
           RecommendDiscoveryScreen(
             controller: controller,
+            readingListStoreForTest: _emptyReadingListStore(),
             tagPageLoaderForTest: (tag, page) async {
               calls.add((tag, page));
               if (page == 1) {

@@ -44,12 +44,14 @@
 
 ## 安装与更新
 
-当前公开版本为 **v1.0.2+60**，Android 包名为 `opensource.wnacg`，提供 ARM64 安装包。
+当前公开版本为 **v1.0.2+64**，Android 包名为 `opensource.wnacg`，提供 ARM64 安装包。
 
-- [GitHub Release v1.0.2+60](https://github.com/yangsirly/wnacg/releases/tag/v1.0.2%2B60)
-- [直接下载 ARM64 APK](https://github.com/yangsirly/wnacg/releases/download/v1.0.2%2B60/wnacg-v1.0.2%2B60-arm64.apk)
-- [下载源码压缩包](https://github.com/yangsirly/wnacg/releases/download/v1.0.2%2B60/wnacg-source-v1.0.2+60.zip)
-- [SHA-256 校验文件](https://github.com/yangsirly/wnacg/releases/download/v1.0.2%2B60/SHA256SUMS.txt)
+- [GitHub Release v1.0.2+64](https://github.com/yangsirly/wnacg/releases/tag/v1.0.2%2B64)
+- [直接下载 ARM64 APK](https://github.com/yangsirly/wnacg/releases/download/v1.0.2%2B64/wnacg-v1.0.2%2B64-arm64.apk)
+- [下载源码压缩包](https://github.com/yangsirly/wnacg/releases/download/v1.0.2%2B64/wnacg-source-v1.0.2+64.zip)
+- [SHA-256 校验文件](https://github.com/yangsirly/wnacg/releases/download/v1.0.2%2B64/SHA256SUMS.txt)
+
+当前 APK 文件为 `wnacg-v1.0.2+64-arm64.apk`，SHA-256 为 `e1aaa690e17585dec7d277a4fa77e2247c461aa6d0fbf329fba504c500193299`。
 
 应用内可以在「设置 → 软件版本」手动检查 GitHub Releases。应用只会下载已发布的 ARM64 APK，校验 SHA-256 后调起 Android 系统安装确认，不会静默安装。覆盖更新要求安装包使用同一签名。
 

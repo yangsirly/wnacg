@@ -6,6 +6,7 @@ import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/discover/creator_watch_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
+import 'package:wnacg/screens/components/images.dart' show ComicImage;
 
 import 'reading_list_codec.dart';
 import 'reading_list_store.dart';
@@ -35,6 +36,14 @@ Key readingListDeleteSavedKey(String id) =>
     Key('READING_LIST_DELETE_SAVED_$id');
 
 Key readingListWorkKey(int id) => Key('READING_LIST_WORK_$id');
+
+Key readingListWorkDeleteKey(int id) => Key('READING_LIST_WORK_DELETE_$id');
+
+Key readingListWorkSwipeKey(String listId, String compositeKey) =>
+    Key('READING_LIST_SWIPE_${listId}_$compositeKey');
+
+const Key readingListDetailEmptyKey = Key('READING_LIST_DETAIL_EMPTY');
+const Key readingListUndoDeleteKey = Key('READING_LIST_UNDO_DELETE');
 
 /// Writes one clipboard payload. Injectable so widget tests stay offline.
 typedef ReadingListClipboardWriter = Future<void> Function(String text);
@@ -480,8 +489,22 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
         context,
         _SavedReadingListDetailPage(
           list: list,
+          store: _store,
           clipboardWriterForTest: widget.clipboardWriterForTest,
           openWorkForTest: widget.openWorkForTest,
+          onListChanged: (updated) {
+            if (!mounted) {
+              return;
+            }
+            setState(() {
+              final next = List<SavedReadingList>.of(_lists);
+              final idx = next.indexWhere((item) => item.id == updated.id);
+              if (idx >= 0) {
+                next[idx] = updated;
+              }
+              _lists = List<SavedReadingList>.unmodifiable(next);
+            });
+          },
         ),
       ),
     );
@@ -965,7 +988,12 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          '${list.works.length} 部作品',
+                          list.batchMeta != null &&
+                                  list.batchMeta!.batchLabel.isNotEmpty
+                              ? '${list.works.length} 部作品 · ${list.batchMeta!.batchLabel}'
+                              : '${list.works.length} 部作品',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: muted,
                           ),
@@ -1077,79 +1105,456 @@ Widget _buildWorkRow(
   );
 }
 
-class _SavedReadingListDetailPage extends StatelessWidget {
+class _SavedReadingListDetailPage extends StatefulWidget {
   const _SavedReadingListDetailPage({
     required this.list,
+    required this.store,
     this.clipboardWriterForTest,
     this.openWorkForTest,
+    this.onListChanged,
   });
 
   final SavedReadingList list;
+  final ReadingListStore store;
   final ReadingListClipboardWriter? clipboardWriterForTest;
   final ReadingListWorkOpener? openWorkForTest;
+  final ValueChanged<SavedReadingList>? onListChanged;
+
+  @override
+  State<_SavedReadingListDetailPage> createState() =>
+      _SavedReadingListDetailPageState();
+}
+
+class _SavedReadingListDetailPageState
+    extends State<_SavedReadingListDetailPage> {
+  late SavedReadingList _list;
+  bool _mutating = false;
+  final Map<
+    String,
+    ({SavedReadingList list, ReadingListWorkEntry removed, int index})
+  >
+  _pendingDismissResults =
+      <
+        String,
+        ({SavedReadingList list, ReadingListWorkEntry removed, int index})
+      >{};
+
+  @override
+  void initState() {
+    super.initState();
+    _list = widget.list;
+  }
+
+  Future<({SavedReadingList list, ReadingListWorkEntry removed, int index})?>
+  _removeWorkFromStore(ReadingListWorkEntry entry) async {
+    if (_mutating) {
+      return null;
+    }
+    setState(() {
+      _mutating = true;
+    });
+    try {
+      final result = await widget.store.removeWork(
+        _list.id,
+        entry.id,
+        sourceHost: entry.sourceHost.isEmpty ? null : entry.sourceHost,
+      );
+      if (result == null && mounted) {
+        _showFeedback(context, '条目已不存在');
+      }
+      return result;
+    } on FormatException catch (error) {
+      if (mounted) {
+        _showFeedback(context, _formatReason(error) ?? '删除失败，请重试');
+      }
+      return null;
+    } catch (_) {
+      if (mounted) {
+        _showFeedback(context, '删除失败，请重试');
+      }
+      return null;
+    } finally {
+      if (mounted) {
+        setState(() {
+          _mutating = false;
+        });
+      }
+    }
+  }
+
+  void _applyRemovalResult(
+    ({SavedReadingList list, ReadingListWorkEntry removed, int index}) result, {
+    bool notifyParent = true,
+  }) {
+    if (notifyParent) {
+      widget.onListChanged?.call(result.list);
+    }
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _list = result.list;
+    });
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null || !messenger.mounted) {
+      return;
+    }
+    messenger
+      ..clearSnackBars()
+      ..removeCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            '已删除「${result.removed.title}」',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          duration: const Duration(seconds: 4),
+          persist: false,
+          action: SnackBarAction(
+            key: readingListUndoDeleteKey,
+            label: '撤销',
+            onPressed: () => unawaited(
+              _undoDelete(result.removed, result.index),
+            ),
+          ),
+        ),
+      );
+  }
+
+  Future<void> _deleteByButton(ReadingListWorkEntry entry) async {
+    final result = await _removeWorkFromStore(entry);
+    if (result != null) {
+      _applyRemovalResult(result);
+    }
+  }
+
+  Future<void> _undoDelete(ReadingListWorkEntry removed, int index) async {
+    if (!mounted || _mutating) {
+      return;
+    }
+    setState(() {
+      _mutating = true;
+    });
+    try {
+      final restored = await widget.store.restoreWork(
+        _list.id,
+        removed,
+        index: index,
+      );
+      widget.onListChanged?.call(restored);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _list = restored;
+      });
+      _showFeedback(context, '已恢复「${removed.title}」');
+    } on FormatException catch (error) {
+      if (mounted) {
+        _showFeedback(context, _formatReason(error) ?? '撤销失败，请重试');
+      }
+    } catch (_) {
+      if (mounted) {
+        _showFeedback(context, '撤销失败，请重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _mutating = false;
+        });
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurface.withValues(alpha: 0.68);
+    final items = _list.items;
+    final batchLabel = _list.batchMeta?.batchLabel ?? '';
     return Scaffold(
       appBar: AppBar(
-        title: Text(list.name, overflow: TextOverflow.ellipsis),
+        title: Text(_list.name, overflow: TextOverflow.ellipsis),
       ),
       body: SafeArea(
         child: ListView.builder(
           padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
-          itemCount: list.works.length + 1,
+          itemCount: items.isEmpty ? 2 : items.length + 1,
           itemBuilder: (context, index) {
             if (index == 0) {
               return Padding(
-                padding: const EdgeInsets.only(bottom: 4),
+                padding: const EdgeInsets.only(bottom: 8),
                 child: Card(
                   margin: EdgeInsets.zero,
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-                    child: Row(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Expanded(
-                          child: Text(
-                            '${list.works.length} 部作品',
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w600,
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '${items.length} 部作品',
+                                style: theme.textTheme.titleSmall?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            OutlinedButton.icon(
+                              key: readingListDetailCopyKey,
+                              onPressed: items.isEmpty
+                                  ? null
+                                  : () => unawaited(
+                                      _copyWorks(
+                                        context,
+                                        _list.works,
+                                        writer: widget.clipboardWriterForTest,
+                                      ),
+                                    ),
+                              icon: const Icon(Icons.copy, size: 18),
+                              label: const Text('复制分享'),
+                            ),
+                          ],
+                        ),
+                        if (batchLabel.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            '批次：$batchLabel',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: muted,
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        OutlinedButton.icon(
-                          key: readingListDetailCopyKey,
-                          onPressed: list.works.isEmpty
-                              ? null
-                              : () => unawaited(
-                                  _copyWorks(
-                                    context,
-                                    list.works,
-                                    writer: clipboardWriterForTest,
-                                  ),
-                                ),
-                          icon: const Icon(Icons.copy, size: 18),
-                          label: const Text('复制分享'),
-                        ),
+                        ],
                       ],
                     ),
                   ),
                 ),
               );
             }
-            return _buildWorkRow(
-              context,
-              list.works[index - 1],
-              openWork: openWorkForTest,
-              order: index,
-              showDivider: index < list.works.length,
-            );
+            if (items.isEmpty) {
+              return Card(
+                key: readingListDetailEmptyKey,
+                margin: EdgeInsets.zero,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text(
+                    '清单已空。可点击下方“撤销”恢复，或从推荐结果重新保存。',
+                    style: theme.textTheme.bodyMedium?.copyWith(color: muted),
+                  ),
+                ),
+              );
+            }
+            final entry = items[index - 1];
+            return _buildSwipeableWorkCard(context, entry);
           },
         ),
       ),
     );
   }
+
+  Widget _buildSwipeableWorkCard(
+    BuildContext context,
+    ReadingListWorkEntry entry,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final swipeId = entry.compositeKey;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Dismissible(
+        key: readingListWorkSwipeKey(_list.id, swipeId),
+        direction: DismissDirection.horizontal,
+        background: _buildSwipeDeleteBg(cs, alignStart: true),
+        secondaryBackground: _buildSwipeDeleteBg(cs, alignStart: false),
+        confirmDismiss: (_) async {
+          final result = await _removeWorkFromStore(entry);
+          if (result == null) {
+            return false;
+          }
+          _pendingDismissResults[swipeId] = result;
+          // Notify parent immediately once persistence succeeds so popping
+          // during the exit animation never leaves the parent count stale.
+          widget.onListChanged?.call(result.list);
+          return true;
+        },
+        onDismissed: (_) {
+          final result = _pendingDismissResults.remove(swipeId);
+          if (result != null) {
+            _applyRemovalResult(result, notifyParent: false);
+          }
+        },
+        child: _buildWorkCard(context, entry),
+      ),
+    );
+  }
+
+  Widget _buildSwipeDeleteBg(ColorScheme cs, {required bool alignStart}) {
+    return Container(
+      decoration: BoxDecoration(
+        color: cs.errorContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      alignment: alignStart ? Alignment.centerLeft : Alignment.centerRight,
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!alignStart) ...[
+            Text(
+              '删除',
+              style: TextStyle(
+                color: cs.onErrorContainer,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(width: 6),
+          ],
+          Icon(Icons.delete_outline, color: cs.onErrorContainer),
+          if (alignStart) ...[
+            const SizedBox(width: 6),
+            Text(
+              '删除',
+              style: TextStyle(
+                color: cs.onErrorContainer,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWorkCard(BuildContext context, ReadingListWorkEntry entry) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final muted = cs.onSurface.withValues(alpha: 0.68);
+    final metaParts = <String>[
+      if (entry.pageCount != null && entry.pageCount! > 0)
+        '${entry.pageCount} 页',
+      if (entry.listedDate != null && entry.listedDate!.isNotEmpty)
+        entry.listedDate!,
+      if (entry.sourceHost.isNotEmpty) entry.sourceHost,
+    ];
+    return Card(
+      key: readingListWorkKey(entry.id),
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () => _openWorkEntry(context, entry, widget.openWorkForTest),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 86),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(8, 8, 4, 8),
+            child: Row(
+              children: [
+                _buildWorkCover(context, entry),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        entry.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          height: 1.25,
+                        ),
+                      ),
+                      if (metaParts.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          metaParts.join(' · '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: muted,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                IconButton(
+                  key: readingListWorkDeleteKey(entry.id),
+                  tooltip: '删除',
+                  onPressed: _mutating
+                      ? null
+                      : () => unawaited(_deleteByButton(entry)),
+                  icon: Icon(Icons.delete_outline, color: muted),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWorkCover(BuildContext context, ReadingListWorkEntry entry) {
+    final cs = Theme.of(context).colorScheme;
+    final url = entry.cover.trim();
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(6),
+      child: SizedBox(
+        width: 52,
+        height: 70,
+        child: url.isEmpty
+            ? DecoratedBox(
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest,
+                ),
+                child: Center(
+                  child: Icon(
+                    Icons.menu_book_outlined,
+                    size: 22,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              )
+            : ComicImage(
+                url: url,
+                width: 52,
+                height: 70,
+                enableLongPressMenu: false,
+              ),
+      ),
+    );
+  }
+}
+
+void _openWorkEntry(
+  BuildContext context,
+  ReadingListWorkEntry entry,
+  ReadingListWorkOpener? opener,
+) {
+  if (opener != null) {
+    opener(context, entry.toSharedWork());
+    return;
+  }
+  unawaited(
+    Navigator.of(context).push<void>(
+      _pageRoute<void>(
+        context,
+        ComicInfoScreen(
+          ComicSimple(
+            id: entry.id,
+            cover: entry.cover,
+            title: entry.title,
+            favouriteId: 0,
+            pageCount: entry.pageCount,
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 Future<void> _copyWorks(

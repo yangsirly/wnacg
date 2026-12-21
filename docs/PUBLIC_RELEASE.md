@@ -23,15 +23,15 @@ pwsh -NoProfile -File .\scripts\prepare_public_source.ps1 -Commit HEAD
 
 首个公开版本应先创建 Draft Release，上传经过正式签名的 ARM64 APK、SHA-256 清单和变更说明，完成人工检查后再点击发布。不要把 Source code 压缩包当作 APK，也不要让工作流自动公开 Release、自动向社区发消息或静默复用旧资产。
 
-当前公开版本为 **1.0.2**，对应 Android `versionCode` **60**（公开首版为 **1.0.0** / `versionCode` **56**）。Android 的 `versionCode` 需要保持递增。因为已有安装使用过 `55`，若仍使用同一包名和签名，后续公开版本必须使用 `56` 或更高，否则 Android 会把它判定为降级包。只有另起包名并接受无法覆盖旧安装时，才可以把 `versionCode` 重置为 `1`。
+当前公开版本为 **1.0.2**，对应 Android `versionCode` **64**（公开首版为 **1.0.0** / `versionCode` **56**）。当前 APK 为 `wnacg-v1.0.2+64-arm64.apk`（SHA-256：`e1aaa690e17585dec7d277a4fa77e2247c461aa6d0fbf329fba504c500193299`），对应源码包为 `wnacg-source-v1.0.2+64.zip`。Android 的 `versionCode` 需要保持递增。因为已有安装使用过 `55`，若仍使用同一包名和签名，后续公开版本必须使用 `56` 或更高，否则 Android 会把它判定为降级包。只有另起包名并接受无法覆盖旧安装时，才可以把 `versionCode` 重置为 `1`。
 
 ## 应用内更新
 
 第一版已在「设置 → 软件版本」接入手动更新。客户端请求公开 GitHub Releases API，只接受非草稿、非预发布版本，寻找文件名包含 `arm64` 或 `arm64-v8a` 的正式 APK，以及同名 `.sha256`、`.sha256sum` 或标准 `SHA256SUMS` 校验文件，下载到应用专用目录后校验哈希，再通过 Android 系统安装确认页面调起安装。首次安装更新需要用户允许该应用请求安装未知来源应用。应用不会在启动时联网，也不会后台轮询。
 
-Release 的 tag 建议使用 `v1.0.2+60` 这种形式，把展示版本和 Android build number 一起写入，确保同一展示版本的后续构建也能被正确比较。
+Release 的 tag 建议使用 `v1.0.2+64` 这种形式，把展示版本和 Android build number 一起写入，确保同一展示版本的后续构建也能被正确比较。
 
-当前私有发布工作流已经按完整版本号生成 tag，Android 只构建 `arm64-v8a`，资产名使用 `wnacg-v1.0.2+60-arm64.apk`，并在同一 Draft Release 上传 `SHA256SUMS.txt`。工作流仍需维护者手动触发和配置正式签名密钥，发布前还要由维护者人工检查并点击发布。
+当前私有发布工作流已经按完整版本号生成 tag，Android 只构建 `arm64-v8a`，资产名使用 `wnacg-v1.0.2+64-arm64.apk`，并在同一 Draft Release 上传 `SHA256SUMS.txt`。工作流仍需维护者手动触发和配置正式签名密钥，发布前还要由维护者人工检查并点击发布。
 
 更新实现会限制 GitHub 仓库和 Release 资产路径，拒绝其他主机的下载地址。下载失败、代理不可用、权限被拒绝、文件过大、校验不一致或系统签名不一致时停止安装并保留当前版本。
 

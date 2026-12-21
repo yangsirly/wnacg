@@ -6,6 +6,8 @@
 //   HongShi2333/jmcomic-next @ 50428f13efd23e359897972442afb0ebdd0c7dfd
 //   (GPL-3.0) as read-only reference; no upstream source code was copied.
 
+import 'dart:math' as math;
+
 import 'package:wnacg/basic/entities.dart';
 
 import 'discovery_mixer.dart';
@@ -430,6 +432,85 @@ Future<List<DiscoveryTagFetchOutcome>> fetchDiscoveryTagBatch(
   );
 }
 
+/// Computes the default bounded per-primary-tag cap for a manual discovery
+/// batch so one dominant tag cannot fill most of the batch while still
+/// relaxing naturally when only 1–2 positive tags exist.
+int defaultManualDiscoveryMaxPerTag(int candidateCount) {
+  final effective = candidateCount < discoveryBatchLimit
+      ? candidateCount
+      : discoveryBatchLimit;
+  if (effective <= 0) {
+    return 0;
+  }
+  return math.max(2, (effective + 2) ~/ 3);
+}
+
+/// Deterministically interleaves front (newer) and back (older) entries within
+/// a single tag page so same-tag ties do not collapse strictly newest-to-oldest.
+///
+/// Uses observed [ComicSimple.listedDate] when at least two distinct calendar
+/// dates are present, otherwise uses the page listing order. Never infers
+/// relevance from titles or unverified tags.
+List<ComicSimple> interleaveTagPageComics(List<ComicSimple> comics) {
+  if (comics.length <= 2) {
+    return comics;
+  }
+  final indexed = <({ComicSimple comic, int index, DateTime? day})>[];
+  final distinctDays = <DateTime>{};
+  for (var i = 0; i < comics.length; i++) {
+    final comic = comics[i];
+    final raw = comic.listedDate;
+    final day = raw == null
+        ? null
+        : DateTime.utc(raw.toUtc().year, raw.toUtc().month, raw.toUtc().day);
+    if (day != null) {
+      distinctDays.add(day);
+    }
+    indexed.add((comic: comic, index: i, day: day));
+  }
+  if (distinctDays.length >= 2) {
+    indexed.sort((a, b) {
+      if (a.day != null && b.day != null) {
+        final byDay = b.day!.compareTo(a.day!);
+        if (byDay != 0) {
+          return byDay;
+        }
+      } else if (a.day != null) {
+        return -1;
+      } else if (b.day != null) {
+        return 1;
+      }
+      return a.index.compareTo(b.index);
+    });
+  }
+  final n = indexed.length;
+  final firstEnd = (n + 2) ~/ 3;
+  final secondEnd = firstEnd + ((n - firstEnd + 1) ~/ 2);
+  final newest = indexed.sublist(0, firstEnd);
+  final middle = indexed.sublist(firstEnd, secondEnd);
+  final oldest = indexed.sublist(secondEnd);
+  final buckets = <List<({ComicSimple comic, int index, DateTime? day})>>[
+    newest,
+    oldest,
+    middle,
+  ];
+  final interleaved = <ComicSimple>[];
+  var maxLen = 0;
+  for (final bucket in buckets) {
+    if (bucket.length > maxLen) {
+      maxLen = bucket.length;
+    }
+  }
+  for (var i = 0; i < maxLen; i++) {
+    for (final bucket in buckets) {
+      if (i < bucket.length) {
+        interleaved.add(bucket[i].comic);
+      }
+    }
+  }
+  return List<ComicSimple>.unmodifiable(interleaved);
+}
+
 /// Applies settled batch outcomes to [current], mixing via [mixDiscovery],
 /// deduplicating against [excludedIds] and prior `shownIds`, and keeping
 /// previous results intact whenever a batch fails completely.
@@ -440,6 +521,10 @@ DiscoverySessionState applyDiscoveryBatchOutcomes({
   required List<String> requestedTags,
   required List<DiscoveryTagFetchOutcome> outcomes,
   required bool isFreshSearch,
+  Set<int> priorSeenIds = const <int>{},
+  Set<int> explicitlySelectedIds = const <int>{},
+  int? maxPerTag,
+  bool applyTagRarity = true,
 }) {
   final byTag = <String, List<ComicSimple>>{};
   var succeededCount = 0;
@@ -595,18 +680,45 @@ DiscoverySessionState applyDiscoveryBatchOutcomes({
 
   // The session threshold limits future requests, not already-fetched results.
   // Keep the complete final batch instead of advancing cursors past lost picks.
+  final effectiveExcluded = explicitlySelectedIds.isEmpty
+      ? excludedIds
+      : <int>{
+          for (final id in excludedIds)
+            if (!explicitlySelectedIds.contains(id)) id,
+        };
+  final effectiveMaxPerTag = (maxPerTag != null && maxPerTag > 0)
+      ? maxPerTag
+      : defaultManualDiscoveryMaxPerTag(rawComicCount);
+  final interleavedByTag = <String, List<ComicSimple>>{
+    for (final entry in byTag.entries)
+      entry.key: interleaveTagPageComics(entry.value),
+  };
+  final tagMaxPages = <String, int>{
+    for (final tag in byTag.keys)
+      if ((nextCursors[tag]?.maxPage ?? 0) > 1) tag: nextCursors[tag]!.maxPage!,
+  };
   final mixed = mixDiscovery(
     profile: profile,
-    byTag: byTag,
-    excludedIds: excludedIds,
+    byTag: interleavedByTag,
+    excludedIds: effectiveExcluded,
     seenIds: nextShownIds,
     limit: rawComicCount,
+    maxPerTag: effectiveMaxPerTag > 0 ? effectiveMaxPerTag : null,
+    applyTagRarity: applyTagRarity,
+    tagMaxPages: tagMaxPages.isEmpty ? null : tagMaxPages,
+  );
+  final orderedMixed = _demotePriorSeenByTier(
+    mixed,
+    priorSeenIds: priorSeenIds,
+    explicitlySelectedIds: explicitlySelectedIds,
   );
 
   final addedPicks = <DiscoveryPick>[];
-  for (final pick in mixed) {
+  for (final pick in orderedMixed) {
     final id = pick.comic.id;
-    if (id <= 0 || excludedIds.contains(id) || nextShownIds.contains(id)) {
+    if (id <= 0 ||
+        effectiveExcluded.contains(id) ||
+        nextShownIds.contains(id)) {
       continue;
     }
     nextShownIds.add(id);
@@ -715,11 +827,50 @@ int _revealCount({
   return pendingCount < chunkSize ? pendingCount : chunkSize;
 }
 
-/// Formats a concise match reason using ONLY the queried tag matches present in
+List<DiscoveryPick> _demotePriorSeenByTier(
+  List<DiscoveryPick> picks, {
+  required Set<int> priorSeenIds,
+  required Set<int> explicitlySelectedIds,
+}) {
+  if (picks.length <= 1 || priorSeenIds.isEmpty) {
+    return picks;
+  }
+  final unseenPos = <DiscoveryPick>[];
+  final seenPos = <DiscoveryPick>[];
+  final unseenNeu = <DiscoveryPick>[];
+  final seenNeu = <DiscoveryPick>[];
+  final unseenNeg = <DiscoveryPick>[];
+  final seenNeg = <DiscoveryPick>[];
+
+  for (final pick in picks) {
+    final id = pick.comic.id;
+    final isPriorSeen =
+        priorSeenIds.contains(id) && !explicitlySelectedIds.contains(id);
+    if (pick.score > 0.0) {
+      (isPriorSeen ? seenPos : unseenPos).add(pick);
+    } else if (pick.score == 0.0) {
+      (isPriorSeen ? seenNeu : unseenNeu).add(pick);
+    } else {
+      (isPriorSeen ? seenNeg : unseenNeg).add(pick);
+    }
+  }
+
+  return <DiscoveryPick>[
+    ...unseenPos,
+    ...seenPos,
+    ...unseenNeu,
+    ...seenNeu,
+    ...unseenNeg,
+    ...seenNeg,
+  ];
+}
+
+/// Formats a concise match reason using ONLY the matched tags present in
 /// [matchedTags]; never invents or infers unseen tags.
 String formatDiscoveryMatchReason(
   List<String> matchedTags, {
   TagPreferenceProfile? profile,
+  bool detailEnriched = false,
 }) {
   final unique = <String>[];
   final seen = <String>{};
@@ -731,10 +882,10 @@ String formatDiscoveryMatchReason(
     unique.add(trimmed);
   }
   if (unique.isEmpty) {
-    return '来自所选标签页';
+    return detailEnriched ? '详情已核验（暂无正向偏好命中）' : '来自所选标签页';
   }
   if (unique.length == 1) {
-    return '来自标签：${unique.first}';
+    return detailEnriched ? '命中偏好标签：${unique.first}' : '来自标签：${unique.first}';
   }
   return '同时命中 ${unique.length} 个标签：${unique.join('、')}';
 }

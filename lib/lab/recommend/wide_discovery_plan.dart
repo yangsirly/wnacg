@@ -26,10 +26,11 @@ const int maxDiscoveryWideAttemptsPerPage = 3;
 ///
 /// The planner only calls the supplied loader from [next]. Each call performs
 /// at most [maxDiscoveryWideRequestsPerBatch] requests: on the first call it
-/// requests page 1 of the first two labels, then one seeded deeper page if a
-/// response exposed a valid one (otherwise one more new label). Later calls
-/// alternate as-yet-unqueried labels with known middle/deeper pages, rotating
-/// through the positive tag pool.
+/// requests page 1 of up to the first three distinct labels when available,
+/// falling back to a seeded deeper page of an already-loaded label when fewer
+/// than three usable labels exist. Later calls alternate as-yet-unqueried
+/// labels with known middle/deeper pages, rotating through the positive tag
+/// pool.
 class WideDiscoveryPlan {
   final int _seed;
   final List<String> _tags;
@@ -129,7 +130,9 @@ class WideDiscoveryPlan {
     List<DiscoveryTagFetchOutcome> outcomes,
     int maxRequests,
   ) async {
-    final firstCap = _tags.length < 2 ? _tags.length : 2;
+    final firstCap = _tags.length < maxDiscoveryWideRequestsPerBatch
+        ? _tags.length
+        : maxDiscoveryWideRequestsPerBatch;
     final firstCount = firstCap < maxRequests ? firstCap : maxRequests;
     final loadedIndexes = <int>[];
     for (var i = 0; i < firstCount; i++) {
@@ -341,16 +344,74 @@ class WideDiscoveryPlan {
     return (maxPage - 1) - blocked > 0;
   }
 
-  int? _pickDeeperPage(_WideTagState state) {
+  /// Attempts at most one deterministic older-stratum deep-page request from
+  /// already-observed multi-page tags (preferring bands around 45%–85% and
+  /// 75%–100% of `observedMaxPage`), without assuming page index equals date.
+  Future<DiscoveryTagFetchOutcome?> loadOlderStratum(
+    DiscoveryTagPageLoader loader, {
+    required bool Function() isCurrent,
+    int minMaxPage = 4,
+  }) async {
+    if (_tags.isEmpty || !isCurrent()) {
+      return null;
+    }
+    for (var offset = 0; offset < _states.length; offset++) {
+      final index = (_deepTagCursor + offset) % _states.length;
+      final state = _states[index];
+      final maxPage = state.observedMaxPage;
+      if (maxPage == null || maxPage < minMaxPage) {
+        continue;
+      }
+      final page = _pickDeeperPage(state, preferOlder: true);
+      if (page == null) {
+        continue;
+      }
+      _deepTagCursor = (index + 1) % _states.length;
+      return _performRequest(
+        loader: loader,
+        isCurrent: isCurrent,
+        request: _WideRequest(tag: state.tag, page: page, isRetry: false),
+      );
+    }
+    return null;
+  }
+
+  int? _pickDeeperPage(_WideTagState state, {bool preferOlder = false}) {
     if (!_hasDeeperPage(state)) {
       return null;
     }
     final maxPage = state.observedMaxPage!;
-    final middle = (maxPage + 1) ~/ 2;
-    final lower = middle < 2 ? 2 : middle;
-    final preferred = _pickPageInRange(state, lower, maxPage);
-    if (preferred != null) {
-      return preferred;
+    if (maxPage < 4) {
+      final middle = (maxPage + 1) ~/ 2;
+      final lower = middle < 2 ? 2 : middle;
+      return _pickPageInRange(state, lower, maxPage) ??
+          _pickPageInRange(state, 2, maxPage);
+    }
+
+    int clampBand(double ratio) {
+      final raw = (maxPage * ratio).round();
+      if (raw < 2) return 2;
+      if (raw > maxPage) return maxPage;
+      return raw;
+    }
+
+    // Stratified bands ordered to explicitly surface >= 3 month old and
+    // legacy (years-old) candidates without assuming page == exact date.
+    final bands = <({int lower, int upper})>[
+      (lower: clampBand(0.45), upper: clampBand(0.85)), // older stratum
+      (lower: clampBand(0.75), upper: maxPage),         // legacy / archive
+      (lower: clampBand(0.15), upper: clampBand(0.45)), // mid stratum
+      (lower: 2, upper: clampBand(0.15)),               // recent-deep
+    ];
+    final startBand = preferOlder ? 0 : (state.deeperBandCursor % bands.length);
+    for (var offset = 0; offset < bands.length; offset++) {
+      final bandIndex = (startBand + offset) % bands.length;
+      final band = bands[bandIndex];
+      final picked = _pickPageInRange(state, band.lower, band.upper);
+      if (picked != null) {
+        state.deeperBandCursor = (bandIndex + 1) % bands.length;
+        return picked;
+      }
     }
     return _pickPageInRange(state, 2, maxPage);
   }
@@ -549,6 +610,7 @@ class _WideTagState {
   final Map<int, int> attempts = <int, int>{};
   int? observedMaxPage;
   int retryAttemptsUsed = 0;
+  int deeperBandCursor = 0;
   bool exhausted = false;
 
   _WideTagState(this.tag);

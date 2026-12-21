@@ -41,6 +41,8 @@ const double _multiExposureFloor = 0.80;
 const double _singleExposureDecay = 0.50;
 const double _rarityFactorFloor = 0.50;
 const int _rarityMinPoolDocs = 4;
+const double _generalityLogAlpha = 0.10;
+const double _generalityFactorFloor = 0.55;
 const int _maxConsecutiveSingleTag = 3;
 const int _maxPrimaryMultiBuckets = 8;
 const int _maxPrimarySingleBuckets = 8;
@@ -263,6 +265,32 @@ Map<String, double> computeLocalTagRarityFactors(
   };
 }
 
+/// Computes a bounded, log-compressed generality dampener in `[0.55, 1.0]`
+/// from an observed tag [maxPage].
+///
+/// Treats [maxPage] strictly as a noisy soft signal (never an exact count or
+/// hard filter): missing or `<= 1` values return neutral `1.0`, and very large
+/// page counts saturate at `0.55`.
+double computeTagGeneralityFactor(int? maxPage) {
+  if (maxPage == null || maxPage <= 1) {
+    return 1.0;
+  }
+  final factor = 1.0 / (1.0 + _generalityLogAlpha * math.log(maxPage));
+  return _quantize(factor.clamp(_generalityFactorFloor, 1.0).toDouble());
+}
+
+/// Computes bounded generality dampeners in `[0.55, 1.0]` for observed tag
+/// `maxPage` counts. Positive tags only; neutral/negative tags are unaffected.
+Map<String, double> computeTagGeneralityFactors(Map<String, int> tagMaxPages) {
+  if (tagMaxPages.isEmpty) {
+    return const <String, double>{};
+  }
+  return <String, double>{
+    for (final entry in tagMaxPages.entries)
+      entry.key: computeTagGeneralityFactor(entry.value),
+  };
+}
+
 List<DiscoveryPick> mixDiscovery({
   required TagPreferenceProfile profile,
   required Map<String, List<ComicSimple>> byTag,
@@ -271,6 +299,7 @@ List<DiscoveryPick> mixDiscovery({
   int limit = 30,
   int? maxPerTag,
   bool applyTagRarity = false,
+  Map<String, int>? tagMaxPages,
 }) {
   if (limit <= 0 || byTag.isEmpty) {
     return const <DiscoveryPick>[];
@@ -393,23 +422,52 @@ List<DiscoveryPick> mixDiscovery({
   }
 
   Map<String, double> rarityFactors = const <String, double>{};
-  Map<String, double>? effectiveWeights;
-  if (applyTagRarity) {
-    final docCounts = <String, int>{};
-    for (final acc in survivingAccumulators) {
-      for (final key in acc.matchedCanonicalTags) {
-        docCounts[key] = (docCounts[key] ?? 0) + 1;
+  Map<String, double> generalityFactors = const <String, double>{};
+  if (tagMaxPages != null && tagMaxPages.isNotEmpty) {
+    final canonicalMaxPages = <String, int>{};
+    for (final entry in tagMaxPages.entries) {
+      if (entry.value <= 1) {
+        continue;
+      }
+      final cleaned = _cleanTagText(entry.key);
+      if (cleaned.isEmpty) {
+        continue;
+      }
+      final canonical = profile.tagKey(cleaned);
+      if (canonical.isEmpty) {
+        continue;
+      }
+      final prev = canonicalMaxPages[canonical] ?? 0;
+      if (entry.value > prev) {
+        canonicalMaxPages[canonical] = entry.value;
       }
     }
-    rarityFactors = computeLocalTagRarityFactors(
-      docCounts,
-      survivingAccumulators.length,
-    );
+    if (canonicalMaxPages.isNotEmpty) {
+      generalityFactors = computeTagGeneralityFactors(canonicalMaxPages);
+    }
+  }
+
+  Map<String, double>? effectiveWeights;
+  if (applyTagRarity || generalityFactors.isNotEmpty) {
+    if (applyTagRarity) {
+      final docCounts = <String, int>{};
+      for (final acc in survivingAccumulators) {
+        for (final key in acc.matchedCanonicalTags) {
+          docCounts[key] = (docCounts[key] ?? 0) + 1;
+        }
+      }
+      rarityFactors = computeLocalTagRarityFactors(
+        docCounts,
+        survivingAccumulators.length,
+      );
+    }
     effectiveWeights = <String, double>{
       for (final meta in sortedTags)
         meta.canonicalKey: meta.weight > 0.0
             ? _quantize(
-                meta.weight * (rarityFactors[meta.canonicalKey] ?? 1.0),
+                meta.weight *
+                    (rarityFactors[meta.canonicalKey] ?? 1.0) *
+                    (generalityFactors[meta.canonicalKey] ?? 1.0),
               )
             : meta.weight,
     };

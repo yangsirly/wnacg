@@ -169,10 +169,20 @@ class ComicInfo {
   final List<String> tags;
   final String description;
 
+  /// Parsed official body page count from `.uwconn` labels (e.g. `頁數：528P`),
+  /// or `null` when absent/unparseable.
+  final int? pageCount;
+
+  /// Parsed official favorite count from `.uwconn` labels (e.g. `收藏：56`),
+  /// or `null` when absent/unparseable (never faked as 0).
+  final int? favoriteCount;
+
   const ComicInfo({
     required this.labels,
     required this.tags,
     required this.description,
+    this.pageCount,
+    this.favoriteCount,
   });
 
   @override
@@ -252,6 +262,10 @@ class ComicSimple {
   /// upload/publication date). Null when absent, ambiguous, or invalid.
   final DateTime? listedDate;
 
+  /// Official body page count parsed from list card `.info_col`
+  /// (e.g. `528張圖片`), or `null` when absent or ambiguous.
+  final int? pageCount;
+
   const ComicSimple({
     required this.id,
     required this.cover,
@@ -259,6 +273,7 @@ class ComicSimple {
     required this.favouriteId,
     this.favouriteRecordId = 0,
     this.listedDate,
+    this.pageCount,
   });
 
   String get shelfTargetKey =>

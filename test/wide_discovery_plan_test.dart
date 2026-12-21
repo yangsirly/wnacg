@@ -40,27 +40,46 @@ void main() {
       expect(plan.canLoadMore, isFalse);
     });
 
-    test('cold first click requests first two tags then a supported deeper page',
-        () async {
-      final plan = WideDiscoveryPlan(const <String>['a', 'b', 'c', 'd']);
-      final calls = <({String tag, int page})>[];
+    test(
+      'cold first click requests three distinct tags when at least three exist',
+      () async {
+        final plan = WideDiscoveryPlan(const <String>['a', 'b', 'c', 'd']);
+        final calls = <({String tag, int page})>[];
 
-      final outcomes = await plan.next((tag, page) async {
-        calls.add((tag: tag, page: page));
-        return _result(page: page, maxPage: 3);
-      }, isCurrent: () => true);
+        final outcomes = await plan.next((tag, page) async {
+          calls.add((tag: tag, page: page));
+          return _result(page: page, maxPage: 3);
+        }, isCurrent: () => true);
 
-      final firstTwoTags = plan.tags.take(2).toSet();
-      expect(calls.length, lessThanOrEqualTo(3));
-      expect(calls.length, 3);
-      expect(calls.take(2).map((c) => c.tag).toSet(), firstTwoTags);
-      expect(calls.take(2).every((c) => c.page == 1), isTrue);
-      final third = calls[2];
-      expect(firstTwoTags.contains(third.tag), isTrue);
-      expect(third.page, greaterThan(1));
-      expect(third.page, lessThanOrEqualTo(3));
-      expect(outcomes.where((o) => o.succeeded).length, calls.length);
-    });
+        expect(calls.length, 3);
+        expect(calls.map((c) => c.tag).toList(), <String>['a', 'b', 'c']);
+        expect(calls.every((c) => c.page == 1), isTrue);
+        expect(outcomes.where((o) => o.succeeded).length, calls.length);
+      },
+    );
+
+    test(
+      'cold first click falls back to deeper page when only two usable tags exist',
+      () async {
+        final plan = WideDiscoveryPlan(const <String>['a', 'b']);
+        final calls = <({String tag, int page})>[];
+
+        final outcomes = await plan.next((tag, page) async {
+          calls.add((tag: tag, page: page));
+          return _result(page: page, maxPage: 3);
+        }, isCurrent: () => true);
+
+        final firstTwoTags = plan.tags.take(2).toSet();
+        expect(calls.length, 3);
+        expect(calls.take(2).map((c) => c.tag).toSet(), firstTwoTags);
+        expect(calls.take(2).every((c) => c.page == 1), isTrue);
+        final third = calls[2];
+        expect(firstTwoTags.contains(third.tag), isTrue);
+        expect(third.page, greaterThan(1));
+        expect(third.page, lessThanOrEqualTo(3));
+        expect(outcomes.where((o) => o.succeeded).length, calls.length);
+      },
+    );
 
     test('cold first click uses one fresh tag when no deeper page exists',
         () async {

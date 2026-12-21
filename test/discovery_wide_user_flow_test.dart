@@ -427,13 +427,12 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(calls, isNotEmpty);
-      expect(calls.length, lessThanOrEqualTo(3));
-      expect(calls.first.$2, 1);
-      expect(calls.any((call) => call.$2 > 1), isTrue);
+      expect(calls.length, 3);
+      expect(calls.map((call) => call.$1).toSet().length, 3);
+      expect(calls.every((call) => call.$2 == 1), isTrue);
       expect(calls.every((call) => _wideTags.contains(call.$1)), isTrue);
       expect(calls.any((call) => call.$1 == 'Banned'), isFalse);
       expect(find.byKey(wideDiscoveryResultsHeaderKey), findsOneWidget);
-      expect(find.byKey(wideDiscoveryDeeperNoticeKey), findsOneWidget);
       expect(_discoveryItems, findsWidgets);
       expect(find.byKey(discoveryItemKey(501)), findsNothing);
       expect(find.byKey(discoveryItemKey(502)), findsNothing);
@@ -445,6 +444,7 @@ void main() {
 
       final batchCalls = calls.length - beforeNext;
       expect(batchCalls, inInclusiveRange(1, 3));
+      expect(calls.any((call) => call.$2 > 1), isTrue);
       expect(calls.every((call) => _wideTags.contains(call.$1)), isTrue);
       final loadedTags = calls.map((call) => call.$1).toSet();
       expect(loadedTags.length, greaterThan(3));
@@ -453,6 +453,7 @@ void main() {
           .toList();
       expect(requestKeys.toSet().length, requestKeys.length);
       expect(find.byKey(wideDiscoveryResultsHeaderKey), findsOneWidget);
+      expect(find.byKey(wideDiscoveryDeeperNoticeKey), findsOneWidget);
     },
   );
 
@@ -722,7 +723,7 @@ void main() {
     'wide discovery shows older listed dates and copies exact ordered '
     'id/title payload on explicit tap without reads or extra requests',
     (tester) async {
-      _useTallSurface(tester);
+      _useTallSurface(tester, size: const Size(800, 5000));
       final clipboard = _PlatformClipboard()..install();
       final controller = await _buildController(
         importedOrdered: _wideTags,
@@ -794,12 +795,20 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(calls, isNotEmpty);
-      expect(calls.length, lessThanOrEqualTo(3));
+      expect(calls.length, 3);
+      expect(calls.map((call) => call.$1).toSet().length, 3);
+      expect(calls.every((call) => call.$2 == 1), isTrue);
       expect(find.byKey(wideDiscoveryResultsHeaderKey), findsOneWidget);
-      expect(find.byKey(wideDiscoveryDeeperNoticeKey), findsOneWidget);
       expect(find.byKey(wideDiscoveryShareCopyButtonKey), findsOneWidget);
       expect(clipboard.reads, 0);
       expect(clipboard.writes, isEmpty);
+
+      // Second explicit click fetches deeper pages with older listed dates.
+      await tester.ensureVisible(find.byKey(wideDiscoveryNextButtonKey));
+      await tester.tap(find.byKey(wideDiscoveryNextButtonKey));
+      await tester.pumpAndSettle();
+      expect(calls.any((call) => call.$2 > 1), isTrue);
+      expect(find.byKey(wideDiscoveryDeeperNoticeKey), findsOneWidget);
 
       final visualIds = _renderedItemIds(tester);
       expect(visualIds, isNotEmpty);

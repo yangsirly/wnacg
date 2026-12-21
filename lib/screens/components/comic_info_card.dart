@@ -65,6 +65,16 @@ class ComicInfoCard extends StatelessWidget {
                       )
                     : CcText(comic.title, style: titleStyle),
                 Container(height: 4),
+                if (comic.pageCount != null && comic.pageCount! > 0)
+                  Text(
+                    '${comic.pageCount}P',
+                    semanticsLabel: '${comic.pageCount} 页',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: Theme.of(
+                        context,
+                      ).colorScheme.onSurface.withValues(alpha: 0.65),
+                    ),
+                  ),
               ],
             ),
           ),

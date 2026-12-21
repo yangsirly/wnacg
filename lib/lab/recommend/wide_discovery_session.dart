@@ -38,6 +38,12 @@ const Duration maxWideQualityScanRetryAfter = Duration(seconds: 8);
 
 const Duration _scanSleepPollStep = Duration(milliseconds: 100);
 
+/// Default older-stratum request limit for one [WideDiscoverySession.load].
+const int defaultMaxOlderStratumRequests = 2;
+
+/// Hard upper bound on older-stratum requests for one [WideDiscoverySession.load].
+const int maxOlderStratumRequestsCeiling = 2;
+
 /// Reason why [WideDiscoverySession.runBudgetedScan] stopped.
 enum WideDiscoveryScanStopReason {
   none,
@@ -45,6 +51,7 @@ enum WideDiscoveryScanStopReason {
   budgetExhausted,
   cancelled,
   rateLimited,
+  siteBlocked,
   allFailed,
   noMoreProgress,
 }
@@ -91,13 +98,16 @@ class WideDiscoveryScanProgress {
 /// pool (evicting the oldest buffered entries when necessary).
 class WideDiscoverySession {
   final TagPreferenceProfile _profile;
+  final int _seed;
   late final Set<int> _profileKnownIds;
   late final List<String> _tags;
   late final WideDiscoveryPlan _plan;
   final Set<int> _hiddenIds = <int>{};
+  final Set<int> _savedListIds = <int>{};
   final Set<int> _displayedIds = <int>{};
   final Set<int> _priorSeenIds = <int>{};
   final Set<int> _explicitlySelectedIds = <int>{};
+  final Map<String, int> _observedTagMaxPages = <String, int>{};
   // Bounded provenance for currently visible picks only; pending candidates
   // keep their provenance in the bounded _pool placements.
   final Set<int> _displayedDeeperIds = <int>{};
@@ -107,7 +117,8 @@ class WideDiscoverySession {
   int _sequence = 0;
 
   WideDiscoverySession({required TagPreferenceProfile profile, int seed = 0})
-    : _profile = profile {
+    : _profile = profile,
+      _seed = seed {
     _profileKnownIds = Set<int>.unmodifiable(
       profile.resolvedWorkSources.keys.where((id) => id > 0),
     );
@@ -186,14 +197,19 @@ class WideDiscoverySession {
     required Set<int> excludedIds,
     required bool Function() isCurrent,
     bool retryOnly = false,
+    bool ensureOlderStratum = false,
+    int maxOlderStratumRequests = defaultMaxOlderStratumRequests,
+    Duration olderStratumDelay = defaultWideQualityScanRequestDelay,
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
+    Set<int> savedListIds = const <int>{},
   }) async {
     if (_loading || !isCurrent() || _picks.length >= _wideMaxDisplayed) {
       return;
     }
     _loading = true;
     try {
+      _updateSavedListIds(savedListIds);
       _updatePreferenceSets(
         priorSeenIds: priorSeenIds,
         explicitlySelectedIds: explicitlySelectedIds,
@@ -232,10 +248,86 @@ class WideDiscoverySession {
         return;
       }
 
+      var batchBlocked = _hasRateLimitOrSiteBlock(outcomes);
+      final maxOlderAttempts = maxOlderStratumRequests < 0
+          ? 0
+          : (maxOlderStratumRequests > maxOlderStratumRequestsCeiling
+                ? maxOlderStratumRequestsCeiling
+                : maxOlderStratumRequests);
+      var olderAttempts = 0;
+      while (ensureOlderStratum &&
+          !retryOnly &&
+          !batchBlocked &&
+          olderAttempts < maxOlderAttempts &&
+          isCurrent() &&
+          !_hasOlderStratumCandidate() &&
+          _observedTagMaxPages.values.any((maxPage) => maxPage >= 4)) {
+        final ok = olderStratumDelay > Duration.zero
+            ? await _cancellableDelay(olderStratumDelay, isCurrent)
+            : isCurrent();
+        if (!ok) {
+          break;
+        }
+        olderAttempts++;
+        final olderOutcome = await _plan.loadOlderStratum(
+          loader,
+          isCurrent: isCurrent,
+        );
+        if (!isCurrent() || olderOutcome == null) {
+          break;
+        }
+        if (olderOutcome.succeeded) {
+          _ingestOutcomes(<DiscoveryTagFetchOutcome>[olderOutcome], excludedNow);
+        } else if (_hasRateLimitOrSiteBlock(
+          <DiscoveryTagFetchOutcome>[olderOutcome],
+        )) {
+          batchBlocked = true;
+          break;
+        }
+      }
+
       _reveal(excludedNow);
     } finally {
       _loading = false;
     }
+  }
+
+  bool _hasRateLimitOrSiteBlock(List<DiscoveryTagFetchOutcome> outcomes) {
+    for (final outcome in outcomes) {
+      final error = outcome.error;
+      if (error == null) {
+        continue;
+      }
+      if (error is site.SiteHttpException && error.statusCode == 429) {
+        return true;
+      }
+      if (folderAnalysisRetryAfter(error) != null) {
+        return true;
+      }
+      if (error is site.SiteChallengeException ||
+          error is site.SiteCrossOriginException) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<bool> _cancellableDelay(
+    Duration duration,
+    bool Function() isCurrent,
+  ) async {
+    var remaining = duration;
+    while (remaining > Duration.zero) {
+      if (!isCurrent()) {
+        return false;
+      }
+      final step = remaining < _scanSleepPollStep
+          ? remaining
+          : _scanSleepPollStep;
+      await Future<void>.delayed(step);
+      remaining -= step;
+    }
+    return isCurrent();
   }
 
   /// Runs sequential bounded planner batches up to [maxRequests] total loader
@@ -257,6 +349,7 @@ class WideDiscoverySession {
     bool waitOnRetryAfter = true,
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
+    Set<int> savedListIds = const <int>{},
     void Function(WideDiscoveryScanProgress progress)? onProgress,
   }) async {
     final effectiveBudget = maxRequests <= 0
@@ -293,6 +386,7 @@ class WideDiscoverySession {
     var cancelled = false;
     var budgetHit = false;
     var rateLimited = false;
+    var siteBlocked = false;
     Duration? retryAfterApplied;
     String? lastErrorMessage;
     var stopReason = WideDiscoveryScanStopReason.completed;
@@ -319,7 +413,7 @@ class WideDiscoverySession {
         cancelled = true;
         throw StateError('Wide discovery scan cancelled');
       }
-      if (rateLimited) {
+      if (rateLimited || siteBlocked) {
         throw StateError('Wide discovery scan paused due to rate limit');
       }
       if (requestsUsed >= effectiveBudget) {
@@ -344,6 +438,9 @@ class WideDiscoverySession {
         final serverRetryAfter = folderAnalysisRetryAfter(error);
         final isHttp429 =
             error is site.SiteHttpException && error.statusCode == 429;
+        final isSiteBlocked =
+            error is site.SiteChallengeException ||
+            error is site.SiteCrossOriginException;
         if (isHttp429 || serverRetryAfter != null) {
           rateLimited = true;
           final clamped = _clampRetryAfter(serverRetryAfter, safeRetryCap);
@@ -355,23 +452,33 @@ class WideDiscoverySession {
           if (!isCurrent()) {
             cancelled = true;
           }
+        } else if (isSiteBlocked) {
+          siteBlocked = true;
+          // Stop immediately within the batch on challenge/cross-origin block
+          // and never retry within the same scan.
+          if (!isCurrent()) {
+            cancelled = true;
+          }
         }
         rethrow;
       }
     }
 
-    bool canContinue() => !cancelled && !budgetHit && !rateLimited && isCurrent();
+    bool canContinue() =>
+        !cancelled && !budgetHit && !rateLimited && !siteBlocked && isCurrent();
 
     try {
       _updatePreferenceSets(
         priorSeenIds: priorSeenIds,
         explicitlySelectedIds: explicitlySelectedIds,
       );
+      _updateSavedListIds(savedListIds);
       _pruneExcluded(_effectiveExcluded(excludedIds));
       while (hasMore &&
           requestsUsed < effectiveBudget &&
           !cancelled &&
-          !rateLimited) {
+          !rateLimited &&
+          !siteBlocked) {
         if (!isCurrent()) {
           cancelled = true;
           break;
@@ -416,16 +523,19 @@ class WideDiscoverySession {
 
         final batchReason = rateLimited
             ? WideDiscoveryScanStopReason.rateLimited
-            : (cancelled
-                  ? WideDiscoveryScanStopReason.cancelled
-                  : (outcomes.isNotEmpty && !anySucceeded
-                        ? WideDiscoveryScanStopReason.allFailed
-                        : (outcomes.isEmpty && addedNow <= 0
-                              ? WideDiscoveryScanStopReason.noMoreProgress
-                              : (!hasMore
-                                    ? WideDiscoveryScanStopReason.completed
-                                    : WideDiscoveryScanStopReason
-                                          .budgetExhausted))));
+            : (siteBlocked
+                  ? WideDiscoveryScanStopReason.siteBlocked
+                  : (cancelled
+                        ? WideDiscoveryScanStopReason.cancelled
+                        : (outcomes.isNotEmpty && !anySucceeded
+                              ? WideDiscoveryScanStopReason.allFailed
+                              : (outcomes.isEmpty && addedNow <= 0
+                                    ? WideDiscoveryScanStopReason.noMoreProgress
+                                    : (!hasMore
+                                          ? WideDiscoveryScanStopReason
+                                                .completed
+                                          : WideDiscoveryScanStopReason
+                                                .budgetExhausted)))));
 
         final progress = WideDiscoveryScanProgress(
           requestsUsed: requestsUsed,
@@ -444,7 +554,7 @@ class WideDiscoverySession {
         onProgress?.call(progress);
         stopReason = batchReason;
 
-        if (rateLimited) {
+        if (rateLimited || siteBlocked) {
           break;
         }
         // Stop if a batch made no progress and no more pages remain, or if all
@@ -465,6 +575,8 @@ class WideDiscoverySession {
       stopReason = WideDiscoveryScanStopReason.cancelled;
     } else if (rateLimited) {
       stopReason = WideDiscoveryScanStopReason.rateLimited;
+    } else if (siteBlocked) {
+      stopReason = WideDiscoveryScanStopReason.siteBlocked;
     } else if (stopReason == WideDiscoveryScanStopReason.allFailed ||
         stopReason == WideDiscoveryScanStopReason.noMoreProgress) {
       // Preserve explicit terminal batch failure / no-progress reason even
@@ -532,6 +644,26 @@ class WideDiscoverySession {
     return excluded;
   }
 
+  void _updateSavedListIds(Set<int> savedListIds) {
+    _savedListIds.clear();
+    for (final id in savedListIds) {
+      if (id > 0) {
+        _savedListIds.add(id);
+      }
+    }
+    if (_savedListIds.isNotEmpty && _pool.isNotEmpty) {
+      final savedPoolIds = <int>[
+        for (final id in _pool.keys)
+          if (_savedListIds.contains(id) &&
+              !_explicitlySelectedIds.contains(id))
+            id,
+      ];
+      for (final id in savedPoolIds) {
+        _pool.remove(id);
+      }
+    }
+  }
+
   void _pruneExcluded(Set<int> excluded) {
     if (excluded.isEmpty) {
       return;
@@ -575,11 +707,18 @@ class WideDiscoverySession {
       if (clampedBack) {
         continue;
       }
+      if (result.maxPage > (_observedTagMaxPages[tag] ?? 0)) {
+        _observedTagMaxPages[tag] = result.maxPage;
+      }
       final comics = result.comics;
       for (var ordinal = 0; ordinal < comics.length; ordinal++) {
         final comic = comics[ordinal];
         final id = comic.id;
-        if (id <= 0 || excluded.contains(id) || _displayedIds.contains(id)) {
+        if (id <= 0 ||
+            excluded.contains(id) ||
+            _displayedIds.contains(id) ||
+            (_savedListIds.contains(id) &&
+                !_explicitlySelectedIds.contains(id))) {
           continue;
         }
         _addPlacement(
@@ -606,14 +745,23 @@ class WideDiscoverySession {
       _pool[id] = entry;
     }
     final previous = entry.placements[tag];
-    if (previous == null ||
-        page < previous.page ||
-        (page == previous.page && ordinal < previous.ordinal)) {
+    if (previous == null) {
       entry.placements[tag] = _WideTagPlacement(
         comic: comic,
         page: page,
         ordinal: ordinal,
         sequence: _sequence++,
+      );
+    } else {
+      final mergedComic = _mergeMoreCompleteComic(previous.comic, comic);
+      final preferIncomingPosition =
+          page < previous.page ||
+          (page == previous.page && ordinal < previous.ordinal);
+      entry.placements[tag] = _WideTagPlacement(
+        comic: mergedComic,
+        page: preferIncomingPosition ? page : previous.page,
+        ordinal: preferIncomingPosition ? ordinal : previous.ordinal,
+        sequence: preferIncomingPosition ? _sequence++ : previous.sequence,
       );
     }
     // Keep the unseen candidate pool bounded. Insertion order makes the oldest
@@ -626,6 +774,32 @@ class WideDiscoverySession {
       }
       _pool.remove(oldestId);
     }
+  }
+
+  bool _hasOlderStratumCandidate({int minDays = 90}) {
+    final nowUtc = DateTime.now().toUtc();
+    DateTime? newest = nowUtc;
+    for (final pick in _picks) {
+      final d = pick.comic.listedDate?.toUtc();
+      if (d != null && d.isAfter(newest!)) {
+        newest = d;
+      }
+    }
+    for (final entry in _pool.values) {
+      for (final placement in entry.placements.values) {
+        final d = placement.comic.listedDate?.toUtc();
+        if (d != null && newest!.difference(d).inDays >= minDays) {
+          return true;
+        }
+      }
+    }
+    for (final pick in _picks) {
+      final d = pick.comic.listedDate?.toUtc();
+      if (d != null && newest!.difference(d).inDays >= minDays) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void _reveal(Set<int> excluded) {
@@ -642,15 +816,25 @@ class WideDiscoverySession {
       for (final entry in _pool.values)
         if (entry.isDeeper) entry.id,
     };
+    final revealExcluded = _savedListIds.isEmpty
+        ? excluded
+        : <int>{
+            ...excluded,
+            for (final id in _savedListIds)
+              if (!_explicitlySelectedIds.contains(id)) id,
+          };
     final ranked = rankWidePicks(
       profile: _profile,
       byTag: byTag,
-      excludedIds: Set<int>.unmodifiable(excluded),
+      excludedIds: Set<int>.unmodifiable(revealExcluded),
       seenIds: Set<int>.unmodifiable(_displayedIds),
       deeperIds: Set<int>.unmodifiable(pendingDeeperIds),
       priorSeenIds: Set<int>.unmodifiable(_priorSeenIds),
       explicitlySelectedIds: Set<int>.unmodifiable(_explicitlySelectedIds),
       limit: limit,
+      tagMaxPages: _observedTagMaxPages.isEmpty
+          ? null
+          : Map<String, int>.unmodifiable(_observedTagMaxPages),
     );
     for (final pick in ranked) {
       if (_picks.length >= _wideMaxDisplayed) {
@@ -684,29 +868,129 @@ class WideDiscoverySession {
     final byTag = <String, List<ComicSimple>>{};
     for (final tag in tags) {
       final items = perTag[tag]!;
-      items.sort((a, b) {
-        final byPage = a.placement.page.compareTo(b.placement.page);
-        if (byPage != 0) {
-          return byPage;
-        }
-        final byOrdinal = a.placement.ordinal.compareTo(b.placement.ordinal);
-        if (byOrdinal != 0) {
-          return byOrdinal;
-        }
-        final bySequence = a.placement.sequence.compareTo(
-          b.placement.sequence,
-        );
-        if (bySequence != 0) {
-          return bySequence;
-        }
-        return a.id.compareTo(b.id);
-      });
-      byTag[tag] = List<ComicSimple>.unmodifiable(
-        items.map((item) => item.placement.comic),
-      );
+      byTag[tag] = _interleaveWideTagPlacements(tag, items, seed: _seed);
     }
     return byTag;
   }
+}
+
+List<ComicSimple> _interleaveWideTagPlacements(
+  String tag,
+  List<_WidePlacedComic> items, {
+  required int seed,
+}) {
+  if (items.length <= 1) {
+    return List<ComicSimple>.unmodifiable(
+      items.map((item) => item.placement.comic),
+    );
+  }
+  final byPage = <int, List<_WidePlacedComic>>{};
+  for (final item in items) {
+    byPage.putIfAbsent(item.placement.page, () => <_WidePlacedComic>[]).add(
+      item,
+    );
+  }
+  final pages = byPage.keys.toList()..sort();
+  if (pages.length > 2 && seed != 0) {
+    // Keep page 1 (if present) anchored first and deterministically rotate
+    // deeper pages by seed so explicit seeds replay identically while varying
+    // deeper-page tie order across sessions.
+    final start = pages.first == 1 ? 1 : 0;
+    final deeper = pages.sublist(start);
+    final shift = _seededWideOffset(tag, seed, deeper.length);
+    if (shift > 0) {
+      final rotated = <int>[
+        ...deeper.sublist(shift),
+        ...deeper.sublist(0, shift),
+      ];
+      pages.replaceRange(start, pages.length, rotated);
+    }
+  }
+
+  final pageLists = <List<ComicSimple>>[];
+  for (final page in pages) {
+    final pageItems = byPage[page]!;
+    pageItems.sort((a, b) {
+      final byOrdinal = a.placement.ordinal.compareTo(b.placement.ordinal);
+      if (byOrdinal != 0) {
+        return byOrdinal;
+      }
+      final bySequence = a.placement.sequence.compareTo(b.placement.sequence);
+      if (bySequence != 0) {
+        return bySequence;
+      }
+      return a.id.compareTo(b.id);
+    });
+    pageLists.add(
+      interleaveTagPageComics(<ComicSimple>[
+        for (final item in pageItems) item.placement.comic,
+      ]),
+    );
+  }
+
+  if (pageLists.length == 1) {
+    return pageLists.first;
+  }
+
+  final merged = <ComicSimple>[];
+  var maxLen = 0;
+  for (final list in pageLists) {
+    if (list.length > maxLen) {
+      maxLen = list.length;
+    }
+  }
+  for (var i = 0; i < maxLen; i++) {
+    for (final list in pageLists) {
+      if (i < list.length) {
+        merged.add(list[i]);
+      }
+    }
+  }
+  return List<ComicSimple>.unmodifiable(merged);
+}
+
+ComicSimple _mergeMoreCompleteComic(ComicSimple existing, ComicSimple incoming) {
+  final cover = existing.cover.trim().isNotEmpty
+      ? existing.cover
+      : incoming.cover;
+  final title = incoming.title.trim().length > existing.title.trim().length
+      ? incoming.title
+      : existing.title;
+  final favouriteId = existing.favouriteId > 0
+      ? existing.favouriteId
+      : incoming.favouriteId;
+  final listedDate = existing.listedDate ?? incoming.listedDate;
+  final pageCount = (existing.pageCount != null && existing.pageCount! > 0)
+      ? existing.pageCount
+      : incoming.pageCount;
+  if (identical(cover, existing.cover) &&
+      identical(title, existing.title) &&
+      favouriteId == existing.favouriteId &&
+      listedDate == existing.listedDate &&
+      pageCount == existing.pageCount) {
+    return existing;
+  }
+  return ComicSimple(
+    id: existing.id,
+    cover: cover,
+    title: title,
+    favouriteId: favouriteId,
+    listedDate: listedDate,
+    pageCount: pageCount,
+  );
+}
+
+int _seededWideOffset(String tag, int seed, int count) {
+  if (count <= 1) {
+    return 0;
+  }
+  var hash = 0x811c9dc5 ^ (seed & 0xffffffff);
+  hash = (hash * 0x01000193) & 0xffffffff;
+  for (final unit in tag.codeUnits) {
+    hash ^= unit;
+    hash = (hash * 0x01000193) & 0xffffffff;
+  }
+  return (hash & 0x7fffffff) % count;
 }
 
 List<String> _buildWideTags(TagPreferenceProfile profile) {

@@ -85,6 +85,7 @@ List<DiscoveryPick> rankWidePicks({
   int limit = 18,
   int? maxPerTag,
   bool applyTagRarity = true,
+  Map<String, int>? tagMaxPages,
 }) {
   if (limit <= 0 || byTag.isEmpty) {
     return const <DiscoveryPick>[];
@@ -110,6 +111,7 @@ List<DiscoveryPick> rankWidePicks({
     seenIds: effectiveSeen,
     limit: _maxWideCandidates,
     applyTagRarity: applyTagRarity,
+    tagMaxPages: tagMaxPages,
   );
   if (base.isEmpty) {
     return const <DiscoveryPick>[];
@@ -275,7 +277,7 @@ void _selectDiversifiedPositives({
       if (best == null ||
           effective > bestEffective ||
           (effective == bestEffective &&
-              _compareWideCandidates(candidate, best) < 0)) {
+              _isPreferredSameScoreCandidate(candidate, best, state))) {
         best = candidate;
         bestEffective = effective;
       }
@@ -433,22 +435,11 @@ _WideCandidate? _selectDeepToPromote(
       continue;
     }
     if (bestOlderDeep == null ||
-        _compareWideCandidates(candidate, bestOlderDeep) < 0) {
+        _compareOlderDeepCandidates(candidate, bestOlderDeep) < 0) {
       bestOlderDeep = candidate;
     }
   }
   return bestOlderDeep ?? bestDeep;
-}
-
-String _discoveryTitleKey(String raw) => defaultCanonicalizeTag(raw);
-
-/// Reduces a listed webpage date to its UTC calendar day; `null` stays `null`.
-DateTime? _utcCalendarDate(DateTime? value) {
-  if (value == null) {
-    return null;
-  }
-  final utc = value.toUtc();
-  return DateTime.utc(utc.year, utc.month, utc.day);
 }
 
 bool _isAtLeastCalendarMonthsOlder(
@@ -461,6 +452,30 @@ bool _isAtLeastCalendarMonthsOlder(
 }
 
 int _calendarMonthIndex(DateTime date) => date.year * 12 + (date.month - 1);
+
+int _compareOlderDeepCandidates(_WideCandidate a, _WideCandidate b) {
+  final byBase = _compareWideCandidates(a, b);
+  if (byBase != 0) {
+    return byBase;
+  }
+  final dateA = a.listedDate;
+  final dateB = b.listedDate;
+  if (dateA != null && dateB != null) {
+    return dateA.compareTo(dateB);
+  }
+  return 0;
+}
+
+String _discoveryTitleKey(String raw) => defaultCanonicalizeTag(raw);
+
+/// Reduces a listed webpage date to its UTC calendar day; `null` stays `null`.
+DateTime? _utcCalendarDate(DateTime? value) {
+  if (value == null) {
+    return null;
+  }
+  final utc = value.toUtc();
+  return DateTime.utc(utc.year, utc.month, utc.day);
+}
 
 int _compareWideCandidates(_WideCandidate a, _WideCandidate b) {
   final byScore = b.pick.score.compareTo(a.pick.score);
@@ -513,14 +528,40 @@ class _WideCandidate {
   String get primaryTag => canonicalTags.isEmpty ? '' : canonicalTags.first;
 }
 
+bool _isPreferredSameScoreCandidate(
+  _WideCandidate candidate,
+  _WideCandidate best,
+  _DiversityState state,
+) {
+  if (candidate.primaryTag.isNotEmpty &&
+      candidate.primaryTag == best.primaryTag &&
+      candidate.isPositiveDeep != best.isPositiveDeep) {
+    final exposure = state.tagExposure[candidate.primaryTag] ?? 0;
+    if (exposure > 0) {
+      final wantDeep = !(state.lastWasDeepByTag[candidate.primaryTag] ?? false);
+      if (candidate.isPositiveDeep == wantDeep) {
+        return true;
+      }
+      if (best.isPositiveDeep == wantDeep) {
+        return false;
+      }
+    }
+  }
+  return _compareWideCandidates(candidate, best) < 0;
+}
+
 class _DiversityState {
   final Map<String, int> tagExposure = <String, int>{};
   final Map<String, int> setExposure = <String, int>{};
   final Map<String, int> titleExposure = <String, int>{};
+  final Map<String, bool> lastWasDeepByTag = <String, bool>{};
 
   void record(_WideCandidate candidate) {
     for (final tag in candidate.canonicalTags) {
       tagExposure[tag] = (tagExposure[tag] ?? 0) + 1;
+    }
+    if (candidate.primaryTag.isNotEmpty) {
+      lastWasDeepByTag[candidate.primaryTag] = candidate.isPositiveDeep;
     }
     if (candidate.tagSetKey.isNotEmpty) {
       setExposure[candidate.tagSetKey] =
