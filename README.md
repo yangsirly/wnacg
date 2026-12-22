@@ -23,17 +23,19 @@
 
 ## 纯数字搜索来源
 
-在「设置 → 纯数字搜索来源」中，可以配置搜索栏输入纯数字关键词时的来源策略（禁漫号与 WNACG 漫画 ID 无关）：
+在「设置 → 纯数字搜索来源」中，可以配置搜索栏输入纯数字关键词时的来源策略。禁漫号与 WNACG 漫画 ID 无关。
 
-- **仅 WNACG**：纯数字关键词仅搜索 WNACG，不自动请求 JM，也不显示 JM 回退提示。
-- **仅禁漫（JM）**：纯数字关键词先按禁漫号解析标题，再用解析出的标题搜索 WNACG。若返回空标题、遇到人机验证或网络/解析失败，会停止请求并提示错误，可重试或改用标题搜索。
-- **两者（WNACG 无结果后提示 JM）**（默认）：纯数字关键词先搜索 WNACG；仅在第一页无结果时显示提示条，需用户手动点击「解析标题并重试」后才会解析 JM 标题并重新搜索 WNACG。
+| 来源 | 纯数字关键词的处理 |
+| --- | --- |
+| 仅 WNACG | 只作为 WNACG 搜索词，不自动查询 JM。 |
+| 仅禁漫（JM） | 按 JM 号解析标题，再自动用标题搜索 WNACG。解析失败时显示错误，可在搜索栏手动输入标题继续搜索。可重试的错误提供重试操作。 |
+| 两者（默认） | 同时提供 WNACG 数字搜索和 JM 标题转搜。首屏无数字结果时自动切换到标题结果，可在两种结果间切换。 |
 
-对于带 `JM` 前缀的显式查询（如 `JM 123456`、`jm123456`），应用会先搜索 WNACG；若第一页无结果，会提示手动点击「解析标题并搜索」。
+显式 JM 查询（如 `JM 123456`、`jm123456`）会按 JM 号解析并用标题搜索 WNACG，不受纯数字来源设置影响。JM 解析失败时可手动输入标题搜索。JM 编号与 WNACG 漫画 ID 是不同编号。
 
 ## 实验室功能
 
-在「设置 → 实验室」中可以按需开启以下功能：
+在「设置 → 实验室」中可以按需开启以下功能。
 
 - 阅读偏好和标签反馈
 - 发现筛选规则
@@ -54,15 +56,15 @@
 
 ## 安装与更新
 
-当前源码构建版本为 **1.0.2+65**（`pubspec.yaml`：`version: 1.0.2+65`），Android 包名为 `opensource.wnacg`，目标架构为 ARM64。
+源码版本号以 [`pubspec.yaml`](pubspec.yaml) 中的 `version` 字段为准。它描述当前源码，不表示该版本已经发布。正式发行版和可下载资产以[最新 GitHub Release](https://github.com/yangsirly/wnacg/releases/latest)为准，`main` 分支源码、Release 附件和测试构建产物彼此有别，不应互相替代。
 
-`v1.0.2+65` 的正式 GitHub Release 尚未发布，当前不提供该版本的下载链接、安装包文件名或 SHA-256 校验值；请勿继续将旧版 `v1.0.2+64` 的链接或哈希当作当前 `+65` 构建使用。待正式版本发布后，可在 [GitHub Releases](https://github.com/yangsirly/wnacg/releases) 获取对应 ARM64 APK、源码包和 `SHA256SUMS.txt`。
+Release tag 使用 `v<semver>+<build>` 标识版本和构建号。正式 ARM64 APK 使用 `wnacg-v<semver>-arm64.apk` 命名，例如 `wnacg-v1.2.3-arm64.apk`。`SHA256SUMS.txt` 将实际上传的文件名对应到其 SHA-256 值，不用 tag 标识文件。历史 APK 资产可能采用带构建号的其他文件名，请以 Release 实际附件和校验清单为准。
 
-应用内可以在「设置 → 软件版本」手动检查 GitHub Releases。应用只会下载已发布的 ARM64 APK，校验 SHA-256 后调起 Android 系统安装确认，不会静默安装。覆盖更新要求安装包使用同一签名。
+应用内可在「设置 → 软件版本」手动检查已发布更新。应用会校验下载 APK 的 SHA-256，再调起 Android 系统安装确认，不会静默安装。覆盖更新要求 application ID 相同、签名证书连续一致，且 Android `versionCode` 递增。不要用测试构建替换正式安装。
 
 ## 从源码运行
 
-需要 Flutter SDK、Android SDK 和对应的 Android 构建工具。准备好环境后，在仓库根目录执行：
+需要 Flutter SDK、Android SDK 和对应的 Android 构建工具。准备好环境后，在仓库根目录执行以下命令。
 
 ```powershell
 flutter pub get

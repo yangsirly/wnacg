@@ -17,8 +17,8 @@ enum NumericSearchSource {
 
 const Map<NumericSearchSource, String> _nameMap = {
   NumericSearchSource.wnacgOnly: '仅 WNACG',
-  NumericSearchSource.jmOnly: '仅禁漫（JM）',
-  NumericSearchSource.both: '两者（WNACG 无结果后提示 JM）',
+  NumericSearchSource.jmOnly: 'JM 标题转搜 WNACG',
+  NumericSearchSource.both: '两者（数字也查 JM，自动转搜标题）',
 };
 
 NumericSearchSource _value = NumericSearchSource.both;

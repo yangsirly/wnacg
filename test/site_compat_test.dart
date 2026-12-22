@@ -17,6 +17,7 @@ import 'package:wnacg/configs/pager_column_number.dart';
 import 'package:wnacg/configs/pager_controller_mode.dart';
 import 'package:wnacg/configs/pager_view_mode.dart';
 import 'package:wnacg/configs/show_viewed_mark.dart';
+import 'package:wnacg/lab/discover/creator_watch.dart' show creatorWatchController;
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/rank_position_store.dart';
 import 'package:wnacg/screens/rank_screen.dart';
@@ -306,6 +307,8 @@ void main() {
 ''');
         }),
       );
+      // Creator-watch storage is loaded outside fake time.
+      await tester.runAsync(creatorWatchController.load);
       await tester.pumpWidget(
         const MaterialApp(home: SearchScreen(keyword: '漢化')),
       );

@@ -25,6 +25,7 @@ import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/configs/view_log_clean.dart';
 import 'package:wnacg/configs/volume_controller.dart';
+import 'package:wnacg/lab/discover/creator_watch.dart' show creatorWatchController;
 import 'package:wnacg/screens/rank_position_store.dart';
 import 'package:wnacg/screens/rank_screen.dart';
 import 'package:wnacg/screens/search_screen.dart';
@@ -245,6 +246,8 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('frontend_search_header_');
       root = dir;
       await initStorage(root: dir.path);
+      // Creator-watch storage must load outside fake time.
+      await creatorWatchController.load();
       host_config.host = _host;
       await writeProperty('pager_view_mode', PagerViewMode.info.toString());
       await writeProperty('pager_controller_mode', PagerControllerMode.stream.toString());

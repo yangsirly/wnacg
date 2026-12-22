@@ -14,6 +14,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
+import 'recommend_helpers.dart';
 import 'recommend_store.dart';
 
 /// Isolated `properties` KV key for cached comic detail tag lists.
@@ -72,7 +73,9 @@ class ComicTagCacheEntry {
     required this.fetchedAtMs,
     this.pageCount,
     this.favoriteCount,
-  }) : tags = List<String>.unmodifiable(_sanitizeTags(tags));
+  }) : tags = List<String>.unmodifiable(
+         sanitizeRecommendTags(tags, maxCount: _maxTagsPerWork),
+       );
 
   bool isExpired({required int nowMs, required Duration ttl}) {
     if (ttl.isNegative) {
@@ -319,7 +322,10 @@ class ComicTagCache {
         if (workId <= 0) {
           continue;
         }
-        final sanitized = _sanitizeTags(item.value.tags);
+        final sanitized = sanitizeRecommendTags(
+          item.value.tags,
+          maxCount: _maxTagsPerWork,
+        );
         final key = _entryKey(origin, workId);
         _lru.remove(key);
         final rawPageCount = item.value.pageCount;
@@ -430,7 +436,10 @@ class ComicTagCache {
           final favoriteCount = favoriteCountRaw is int && favoriteCountRaw >= 0
               ? favoriteCountRaw
               : null;
-          final sanitized = _sanitizeTags(tags);
+          final sanitized = sanitizeRecommendTags(
+            tags,
+            maxCount: _maxTagsPerWork,
+          );
           restored[_entryKey(origin, workId)] = ComicTagCacheEntry(
             tags: sanitized,
             fetchedAtMs: fetchedAtRaw,
@@ -468,20 +477,4 @@ class ComicTagCache {
     };
     await _kv.write(labComicTagsCachePropertyKey, jsonEncode(payload));
   }
-}
-
-List<String> _sanitizeTags(Iterable<String> rawTags) {
-  final result = <String>[];
-  final seen = <String>{};
-  for (final raw in rawTags) {
-    final cleaned = raw.trim();
-    if (cleaned.isEmpty || !seen.add(cleaned)) {
-      continue;
-    }
-    result.add(cleaned);
-    if (result.length >= _maxTagsPerWork) {
-      break;
-    }
-  }
-  return result;
 }

@@ -62,6 +62,7 @@ const Key comicInfoFavoriteSubmittingKey =
 const Key comicInfoFavoriteLoadingKey = Key('COMIC_INFO_FAVORITE_LOADING');
 const Key comicInfoStaleSourceBannerKey = Key('COMIC_INFO_STALE_SOURCE_BANNER');
 const Key comicInfoChapterToggleKey = Key('COMIC_INFO_CHAPTER_TOGGLE');
+const Key comicInfoDirectoryButtonKey = Key('COMIC_INFO_DIRECTORY_BUTTON');
 const Key comicInfoQuickActionsKey = Key('COMIC_INFO_QUICK_ACTIONS');
 const Key comicInfoLaterButtonKey = Key('COMIC_INFO_LATER_BUTTON');
 const Key comicInfoCommentsButtonKey = Key('COMIC_INFO_COMMENTS_BUTTON');
@@ -162,6 +163,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen> with RouteAware {
   account.AccountSessionToken? _confirmedDirectToken;
   bool _openingPreview = false;
   final _detailMessenger = GlobalKey<ScaffoldMessengerState>();
+  final GlobalKey _chapterHeaderKey = GlobalKey();
   ValueNotifier<bool> _coverSettled = ValueNotifier<bool>(false);
   bool _detailCoverDone = false;
   late String _detailHost;
@@ -790,12 +792,13 @@ class _ComicInfoScreenState extends State<ComicInfoScreen> with RouteAware {
       bottomNavigationBar: SafeArea(
         top: false,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 22),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               _favouriteButton(),
               const SizedBox(width: 12),
+              _directoryButton(),
               Expanded(
                 child: Align(
                   alignment: Alignment.bottomRight,
@@ -1166,7 +1169,10 @@ class _ComicInfoScreenState extends State<ComicInfoScreen> with RouteAware {
               ),
             if (chapters.isNotEmpty) ...[
               SliverToBoxAdapter(
-                child: _buildChapterHeader(chapters.length),
+                child: KeyedSubtree(
+                  key: _chapterHeaderKey,
+                  child: _buildChapterHeader(chapters.length),
+                ),
               ),
               if (_chaptersExpanded)
                 SliverList.builder(
@@ -1182,6 +1188,52 @@ class _ComicInfoScreenState extends State<ComicInfoScreen> with RouteAware {
                 ),
             ],
           ],
+        );
+      },
+    );
+  }
+
+  Widget _directoryButton() {
+    return FutureBuilder<site.ComicDetailResult>(
+      future: _detailFuture,
+      builder: (BuildContext context,
+          AsyncSnapshot<site.ComicDetailResult> snapshot) {
+        if (snapshot.connectionState != ConnectionState.done ||
+            snapshot.hasError ||
+            snapshot.requireData.chapters.comics.length < 2) {
+          return const SizedBox.shrink();
+        }
+        return Padding(
+          padding: const EdgeInsets.only(top: 8, right: 4),
+          child: FloatingActionButton.small(
+            key: comicInfoDirectoryButtonKey,
+            heroTag: 'comic_info_directory',
+            tooltip: '目录',
+            child: const Icon(Icons.format_list_bulleted),
+            onPressed: () {
+              if (!mounted) return;
+              final reduceMotion = appShouldReduceMotion(context);
+              if (!_chaptersExpanded) {
+                setState(() => _chaptersExpanded = true);
+              }
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!mounted) return;
+                final chapterHeaderContext = _chapterHeaderKey.currentContext;
+                final duration = reduceMotion
+                    ? Duration.zero
+                    : const Duration(milliseconds: 220);
+                if (chapterHeaderContext == null) return;
+                unawaited(
+                  Scrollable.ensureVisible(
+                    chapterHeaderContext,
+                    alignment: 0.15,
+                    duration: duration,
+                    curve: Curves.easeOutCubic,
+                  ),
+                );
+              });
+            },
+          ),
         );
       },
     );
@@ -1217,7 +1269,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen> with RouteAware {
                 heroTag: hasResume
                     ? 'comic_info_continue_read'
                     : 'comic_info_read',
-                reservedLeftWidth: 76,
+                reservedLeftWidth: chapters.length >= 2 ? 120 : 76,
                 onPrimaryPressed: () {
                   final series = chapters.map(_chapterComic).toList();
                   final targetIndex = hasResume && latest != null

@@ -153,14 +153,22 @@ void main() {
         expect(loadedPaths, const <String>[
           openCcLicenseAsset,
           flutterSearchBarLicenseAsset,
+          jmComicApiLicenseAsset,
+          jsoupLicenseAsset,
+          slf4jLicenseAsset,
+          commonsLangNoticeAsset,
+          apacheLicenseAsset,
         ]);
-        expect(entries, hasLength(2));
+        expect(entries, hasLength(7));
 
         final byPackage = <String, String>{
           for (final entry in entries)
-            entry.packages.single: entry.paragraphs
-                .map((p) => p.text)
-                .join('\n'),
+            for (final package in entry.packages)
+              package: entries
+                  .where((candidate) => candidate.packages.contains(package))
+                  .expand((candidate) => candidate.paragraphs)
+                  .map((p) => p.text)
+                  .join('\n'),
         };
         expect(
           byPackage.keys,
@@ -170,6 +178,56 @@ void main() {
           ]),
         );
         expect(byPackage.containsKey('wnacg'), isFalse);
+        expect(byPackage.keys, unorderedEquals(<String>[
+          openCcLicensePackage,
+          flutterSearchBarLicensePackage,
+          'jmcomic-api',
+          'jmcomic-core',
+          'jmcomic-android-support',
+          'jsoup',
+          'slf4j-api',
+          'slf4j-nop',
+          'commons-lang3',
+          'okhttp',
+          'okhttp-urlconnection',
+          'okio',
+          'okio-jvm',
+          'gson',
+          'error_prone_annotations',
+          'kotlin-stdlib',
+          'kotlin-stdlib-common',
+          'kotlin-stdlib-jdk7',
+          'kotlin-stdlib-jdk8',
+          'annotations',
+          'desugar_jdk_libs_nio',
+        ]));
+        for (final package in <String>[
+          'jmcomic-api',
+          'jmcomic-core',
+          'jmcomic-android-support',
+        ]) {
+          expect(byPackage[package], contains('Copyright (c) 2025 JUKOMU'));
+          expect(byPackage[package], contains('JMComic-Api-Java v1.1.15'));
+        }
+        expect(byPackage['jsoup'], contains('Jonathan Hedley'));
+        for (final package in <String>['slf4j-api', 'slf4j-nop']) {
+          expect(byPackage[package], contains('QOS.ch Sarl'));
+        }
+        final commonsEntries = entries
+            .where((entry) => entry.packages.contains('commons-lang3'))
+            .toList();
+        expect(commonsEntries, hasLength(2));
+        expect(commonsEntries.first.packages, <String>['commons-lang3']);
+        final noticeText = commonsEntries.first.paragraphs
+            .map((p) => p.text)
+            .join('\n');
+        expect(noticeText, contains('Apache Commons Lang NOTICE'));
+        expect(noticeText, contains('Copyright 2001-2025'));
+        expect(noticeText, isNot(contains('TERMS AND CONDITIONS')));
+        for (final package in entries.last.packages) {
+          expect(byPackage[package], contains('Version 2.0, January 2004'));
+          expect(byPackage[package], contains('END OF TERMS AND CONDITIONS'));
+        }
 
         final openCcText = byPackage[openCcLicensePackage]!;
         expect(openCcText, contains('OpenCC (Open Chinese Convert)'));
@@ -193,7 +251,7 @@ void main() {
       },
     );
 
-    test('one unreadable asset does not block the remaining notice', () async {
+    test('one unreadable asset does not block the remaining notices', () async {
       _resetLicenses(
         assetLoader: (String assetPath) async {
           if (assetPath == openCcLicenseAsset) {
@@ -205,10 +263,19 @@ void main() {
 
       registerBundledThirdPartyLicenses();
       final entries = await LicenseRegistry.licenses.toList();
-      expect(entries, hasLength(1));
-      expect(entries.single.packages, const <String>[
+      expect(entries, hasLength(6));
+      expect(entries.first.packages, const <String>[
         flutterSearchBarLicensePackage,
       ]);
+      expect(
+        entries.expand((entry) => entry.packages),
+        isNot(contains(openCcLicensePackage)),
+      );
+      expect(entries.last.packages, contains('desugar_jdk_libs_nio'));
+      expect(
+        entries.last.paragraphs.map((p) => p.text).join('\n'),
+        contains('END OF TERMS AND CONDITIONS'),
+      );
     });
   });
 

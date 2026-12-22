@@ -9,28 +9,46 @@ class ContentLoading extends StatelessWidget {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
-        var width = constraints.maxWidth;
-        var height = constraints.maxHeight;
-        var min = width < height ? width : height;
-        var theme = Theme.of(context);
-        return Center(
-          child: Column(
-            children: [
-              Expanded(child: Container()),
-              SizedBox(
-                width: min / 2,
-                height: min / 2,
-                child: CircularProgressIndicator(
-                  color: theme.colorScheme.secondary,
-                  backgroundColor: Colors.grey[100],
-                ),
+        final hasBoundedWidth =
+            constraints.hasBoundedWidth && constraints.maxWidth.isFinite;
+        final hasBoundedHeight =
+            constraints.hasBoundedHeight && constraints.maxHeight.isFinite;
+        final width = hasBoundedWidth ? constraints.maxWidth : 120.0;
+        final height = hasBoundedHeight ? constraints.maxHeight : 120.0;
+        final rawMin = width < height ? width : height;
+        final min = rawMin.isFinite && rawMin > 0 ? rawMin : 120.0;
+        final indicatorSize = (min / 2).clamp(24.0, 120.0).toDouble();
+        final gap = (min / 10).clamp(8.0, 24.0).toDouble();
+        final fontSize = (min / 15).clamp(12.0, 18.0).toDouble();
+        final theme = Theme.of(context);
+        final content = Column(
+          mainAxisSize:
+              hasBoundedHeight ? MainAxisSize.max : MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (hasBoundedHeight) const Spacer(),
+            SizedBox(
+              width: indicatorSize,
+              height: indicatorSize,
+              child: CircularProgressIndicator(
+                color: theme.colorScheme.secondary,
+                backgroundColor: Colors.grey[100],
               ),
-              Container(height: min / 10),
-              Text(label, style: TextStyle(fontSize: min / 15)),
-              Expanded(child: Container()),
-            ],
-          ),
+            ),
+            SizedBox(height: gap),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Text(
+                label,
+                textAlign: TextAlign.center,
+                softWrap: true,
+                style: TextStyle(fontSize: fontSize),
+              ),
+            ),
+            if (hasBoundedHeight) const Spacer(),
+          ],
         );
+        return Center(child: content);
       },
     );
   }

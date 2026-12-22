@@ -17,9 +17,10 @@
 // - Stage 1 calls [mixDiscovery] once with a wide-enough limit (<=360 distinct
 //   unseen candidates) to reuse its observed affinity aggregation, hard
 //   exclusions, sign tiers, and deterministic candidate deduplication.
-// - Stage 2 greedily re-orders the positive tier using label/tag-set exposure
-//   dampening derived from already selected picks. Only the base score is
-//   multiplied by a factor in (0, 1]; affinities are never added a second time.
+// - Stage 2 greedily re-orders positive tiers using exposure across every
+//   non-ubiquitous positive matched tag, tag-set, and exact title from selected
+//   and prior visible picks; only the base score is
+//   multiplied by a factor in (0, 1], and affinities are never added again.
 // - Work is O(E + N log N + K * N * tags) with K <= limit (18 by default), not
 //   a full N^2 all-pairs pass, and no per-item profile copies are made.
 // - One relevant positive deep work is promoted into the first six slots when
@@ -39,11 +40,12 @@ import 'dart:math' as math;
 import 'package:wnacg/basic/entities.dart';
 
 import 'discovery_mixer.dart';
+import 'recommend_helpers.dart';
 import 'tag_engine.dart';
+import 'tag_exposure.dart';
 
 /// Hard upper bound on distinct unseen candidates passed to [mixDiscovery].
 const int _maxWideCandidates = 360;
-const double _scoreScale = 1000000000.0;
 const double _labelExposureDecay = 0.5;
 const double _redundancyDecay = 0.5;
 // Exact normalized title only: do not infer a series or author from title text.
@@ -52,7 +54,6 @@ const int _deepVisibilityWindow = 6;
 const int _secondDeepVisibilityWindow = 12;
 const int _olderDeepMinMonths = 24;
 const double _olderDeepRelevanceFloorRatio = 0.5;
-const int _explorationStride = 5;
 
 /// Computes the default adaptive per-tag exposure ceiling for [limit] picks.
 int defaultWideMaxPerTag(int limit) {
@@ -71,9 +72,12 @@ int defaultWideMaxPerTag(int limit) {
 /// works, which precede negative works; deep promotion never overrules those
 /// exclusions or promotes a non-positive work.
 ///
-/// [maxPerTag] enforces an explicit per-primary-tag exposure ceiling in the
-/// positive tier while alternative non-capped positive candidates remain. When
-/// omitted, [defaultWideMaxPerTag] is used.
+/// [maxPerTag] enforces an adaptive positive-tag exposure ceiling while
+/// alternatives remain. Every actual non-ubiquitous positive matched label
+/// consumes exposure; ubiquitous metadata labels are ignored by the shared plan.
+/// When omitted, [defaultWideMaxPerTag]
+/// is used. [priorPicks] carries visible session history into later batches so
+/// per-tag balance does not reset at each page/reveal.
 List<DiscoveryPick> rankWidePicks({
   required TagPreferenceProfile profile,
   required Map<String, List<ComicSimple>> byTag,
@@ -86,6 +90,7 @@ List<DiscoveryPick> rankWidePicks({
   int? maxPerTag,
   bool applyTagRarity = true,
   Map<String, int>? tagMaxPages,
+  List<DiscoveryPick> priorPicks = const <DiscoveryPick>[],
 }) {
   if (limit <= 0 || byTag.isEmpty) {
     return const <DiscoveryPick>[];
@@ -158,6 +163,20 @@ List<DiscoveryPick> rankWidePicks({
     }
   }
 
+  final allCandidates = <_WideCandidate>[
+    ...positives,
+    ...seenPositives,
+    ...neutrals,
+    ...negatives,
+  ];
+  final exposurePlan = TagExposurePlan(
+    profile,
+    allCandidates.map((candidate) => candidate.canonicalTags),
+  );
+  for (final candidate in allCandidates) {
+    candidate.diversityTags = exposurePlan.tags(candidate.canonicalTags);
+  }
+
   if (positives.isEmpty &&
       seenPositives.isEmpty &&
       neutrals.isEmpty &&
@@ -174,12 +193,19 @@ List<DiscoveryPick> rankWidePicks({
       ? maxPerTag
       : defaultWideMaxPerTag(limit);
   final selected = <_WideCandidate>[];
+  final diversityState = _DiversityState(
+    initialTagExposure: _buildWidePriorTagExposure(
+      priorPicks,
+      exposurePlan: exposurePlan,
+    ),
+  );
   if (positives.isNotEmpty) {
     _selectDiversifiedPositives(
       pool: positives,
       maxTake: math.min(limit, positives.length),
       selected: selected,
       maxPerTag: effectiveCap,
+      state: diversityState,
     );
   }
   if (selected.length < limit && seenPositives.isNotEmpty) {
@@ -188,6 +214,7 @@ List<DiscoveryPick> rankWidePicks({
       maxTake: math.min(limit - selected.length, seenPositives.length),
       selected: selected,
       maxPerTag: effectiveCap,
+      state: diversityState,
     );
   }
 
@@ -227,34 +254,35 @@ void _selectDiversifiedPositives({
   required int maxTake,
   required List<_WideCandidate> selected,
   required int maxPerTag,
+  required _DiversityState state,
 }) {
-  final state = _DiversityState();
   final reserveUnrepresented = maxTake >= 6;
   for (var step = 0; step < maxTake; step++) {
     var hasUncapped = false;
     var hasUnrepresented = false;
+    var bestExposureRound = 0x3fffffff;
     for (final candidate in pool) {
       if (candidate.picked) {
         continue;
       }
-      final primaryExposure = candidate.primaryTag.isEmpty
-          ? 0
-          : (state.tagExposure[candidate.primaryTag] ?? 0);
-      if (maxPerTag > 0 && primaryExposure < maxPerTag) {
-        hasUncapped = true;
+      final routes = candidate.diversityTags;
+      final exposureRound = tagExposureRound(
+        routes,
+        state.tagExposure,
+        maxPerTag,
+      );
+      if (exposureRound < bestExposureRound) {
+        bestExposureRound = exposureRound;
       }
-      if (candidate.primaryTag.isNotEmpty && primaryExposure == 0) {
+      if (exposureRound == 0) hasUncapped = true;
+      if (routes.any((tag) => (state.tagExposure[tag] ?? 0) == 0)) {
         hasUnrepresented = true;
-      }
-      if (hasUncapped && hasUnrepresented) {
-        break;
       }
     }
 
-    final isExplorationSlot =
-        reserveUnrepresented &&
-        hasUnrepresented &&
-        ((step + 1) % _explorationStride == 0);
+    // Prefer any actually uncovered positive interest before generic-only
+    // fillers; caps still relax naturally once no such candidate remains.
+    final prioritizeUnrepresented = reserveUnrepresented && hasUnrepresented;
 
     _WideCandidate? best;
     var bestEffective = double.negativeInfinity;
@@ -262,22 +290,26 @@ void _selectDiversifiedPositives({
       if (candidate.picked) {
         continue;
       }
-      final primaryExposure = candidate.primaryTag.isEmpty
-          ? 0
-          : (state.tagExposure[candidate.primaryTag] ?? 0);
-      if (isExplorationSlot) {
-        if (candidate.primaryTag.isEmpty || primaryExposure != 0) {
-          continue;
-        }
-      } else if (hasUncapped && maxPerTag > 0 && primaryExposure >= maxPerTag) {
+      final routes = candidate.diversityTags;
+      final exposureRound = tagExposureRound(
+        routes,
+        state.tagExposure,
+        maxPerTag,
+      );
+      if ((hasUncapped && exposureRound != 0) ||
+          (!hasUncapped && exposureRound != bestExposureRound)) {
+        continue;
+      }
+      if (prioritizeUnrepresented &&
+          !routes.any((tag) => (state.tagExposure[tag] ?? 0) == 0)) {
         continue;
       }
       final factor = _diversityFactor(candidate, state);
-      final effective = _quantize(candidate.pick.score * factor);
+      final effective = quantizeRecommendScore(candidate.pick.score * factor);
       if (best == null ||
           effective > bestEffective ||
           (effective == bestEffective &&
-              _isPreferredSameScoreCandidate(candidate, best, state))) {
+              _compareWideCandidates(candidate, best) < 0)) {
         best = candidate;
         bestEffective = effective;
       }
@@ -292,18 +324,13 @@ void _selectDiversifiedPositives({
 }
 
 double _diversityFactor(_WideCandidate candidate, _DiversityState state) {
-  if (candidate.canonicalTags.isEmpty) {
+  if (candidate.diversityTags.isEmpty) {
     return 1.0;
   }
-  // Use the most-used shared label rather than a sum over tags so a work is
-  // not penalized merely for matching more explicit evidence tags.
-  var repeatedLabelExposure = 0;
-  for (final tag in candidate.canonicalTags) {
-    final exposure = state.tagExposure[tag] ?? 0;
-    if (exposure > repeatedLabelExposure) {
-      repeatedLabelExposure = exposure;
-    }
-  }
+  final repeatedLabelExposure = maximumTagExposure(
+    candidate.diversityTags,
+    state.tagExposure,
+  );
   final redundantSetExposure = candidate.tagSetKey.isEmpty
       ? 0
       : (state.setExposure[candidate.tagSetKey] ?? 0);
@@ -495,12 +522,17 @@ int _compareWideCandidates(_WideCandidate a, _WideCandidate b) {
   return a.pick.comic.id.compareTo(b.pick.comic.id);
 }
 
-double _quantize(double value) {
-  if (!value.isFinite || value == 0.0) {
-    return 0.0;
+Map<String, int> _buildWidePriorTagExposure(
+  List<DiscoveryPick> priorPicks, {
+  required TagExposurePlan exposurePlan,
+}) {
+  final exposure = <String, int>{};
+  for (final pick in priorPicks) {
+    if (pick.score > 0.0) {
+      recordTagExposure(exposurePlan.tags(pick.matchedTags), exposure);
+    }
   }
-  final rounded = (value * _scoreScale).roundToDouble() / _scoreScale;
-  return rounded == 0.0 ? 0.0 : rounded;
+  return exposure;
 }
 
 class _WideCandidate {
@@ -513,6 +545,7 @@ class _WideCandidate {
   // Exact normalized title only; this is a conservative duplicate-work signal,
   // not a guessed series or author key.
   final String titleKey;
+  List<String> diversityTags = const <String>[];
   bool picked = false;
 
   _WideCandidate({
@@ -525,44 +558,19 @@ class _WideCandidate {
     required this.titleKey,
   });
 
-  String get primaryTag => canonicalTags.isEmpty ? '' : canonicalTags.first;
-}
-
-bool _isPreferredSameScoreCandidate(
-  _WideCandidate candidate,
-  _WideCandidate best,
-  _DiversityState state,
-) {
-  if (candidate.primaryTag.isNotEmpty &&
-      candidate.primaryTag == best.primaryTag &&
-      candidate.isPositiveDeep != best.isPositiveDeep) {
-    final exposure = state.tagExposure[candidate.primaryTag] ?? 0;
-    if (exposure > 0) {
-      final wantDeep = !(state.lastWasDeepByTag[candidate.primaryTag] ?? false);
-      if (candidate.isPositiveDeep == wantDeep) {
-        return true;
-      }
-      if (best.isPositiveDeep == wantDeep) {
-        return false;
-      }
-    }
-  }
-  return _compareWideCandidates(candidate, best) < 0;
 }
 
 class _DiversityState {
   final Map<String, int> tagExposure = <String, int>{};
   final Map<String, int> setExposure = <String, int>{};
   final Map<String, int> titleExposure = <String, int>{};
-  final Map<String, bool> lastWasDeepByTag = <String, bool>{};
+
+  _DiversityState({Map<String, int> initialTagExposure = const <String, int>{}}) {
+    tagExposure.addAll(initialTagExposure);
+  }
 
   void record(_WideCandidate candidate) {
-    for (final tag in candidate.canonicalTags) {
-      tagExposure[tag] = (tagExposure[tag] ?? 0) + 1;
-    }
-    if (candidate.primaryTag.isNotEmpty) {
-      lastWasDeepByTag[candidate.primaryTag] = candidate.isPositiveDeep;
-    }
+    recordTagExposure(candidate.diversityTags, tagExposure);
     if (candidate.tagSetKey.isNotEmpty) {
       setExposure[candidate.tagSetKey] =
           (setExposure[candidate.tagSetKey] ?? 0) + 1;

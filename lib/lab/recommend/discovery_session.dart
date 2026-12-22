@@ -706,6 +706,9 @@ DiscoverySessionState applyDiscoveryBatchOutcomes({
     maxPerTag: effectiveMaxPerTag > 0 ? effectiveMaxPerTag : null,
     applyTagRarity: applyTagRarity,
     tagMaxPages: tagMaxPages.isEmpty ? null : tagMaxPages,
+    priorPicks: isFreshSearch
+        ? const <DiscoveryPick>[]
+        : <DiscoveryPick>[...current.picks, ...current.pendingPicks],
   );
   final orderedMixed = _demotePriorSeenByTier(
     mixed,

@@ -29,9 +29,10 @@ import 'dart:math' as math;
 
 import 'package:wnacg/basic/entities.dart';
 
+import 'recommend_helpers.dart';
 import 'tag_engine.dart';
+import 'tag_exposure.dart';
 
-const double _scoreScale = 1000000000.0; // 1e9 deterministic precision
 const double _orderedFallbackBase =
     0.002; // strictly below 1 opened read (0.003)
 const double _orderedFallbackDecay = 0.25;
@@ -144,7 +145,7 @@ List<String> suggestedDiscoveryTags(
       _SuggestedTagEntry(
         canonicalKey: key,
         displayTag: label,
-        score: _quantize(entry.score),
+        score: quantizeRecommendScore(entry.score),
         orderedRank: orderedRankMap[key],
       ),
     );
@@ -223,6 +224,9 @@ List<String> suggestedDiscoveryTags(
 ///   independent of [byTag] key iteration order.
 /// - Preserves sign tiers (`positive > neutral > negative`) and strong
 ///   multi-tag matches while applying bounded-cost gentle cross-tag mixing.
+/// - [priorPicks] seeds bounded route exposure from a previous page/reveal
+///   without changing scores; each non-ubiquitous positive matched tag consumes
+///   exposure, while ubiquitous metadata labels do not create quotas.
 /// Computes deterministic local rarity (IDF-like) multipliers in `[0.5, 1.0]`
 /// from surviving candidate-pool document frequencies.
 ///
@@ -259,7 +263,7 @@ Map<String, double> computeLocalTagRarityFactors(
   }
   return <String, double>{
     for (final entry in rawIdf.entries)
-      entry.key: _quantize(
+      entry.key: quantizeRecommendScore(
         (entry.value / maxIdf).clamp(_rarityFactorFloor, 1.0).toDouble(),
       ),
   };
@@ -276,7 +280,7 @@ double computeTagGeneralityFactor(int? maxPage) {
     return 1.0;
   }
   final factor = 1.0 / (1.0 + _generalityLogAlpha * math.log(maxPage));
-  return _quantize(factor.clamp(_generalityFactorFloor, 1.0).toDouble());
+  return quantizeRecommendScore(factor.clamp(_generalityFactorFloor, 1.0).toDouble());
 }
 
 /// Computes bounded generality dampeners in `[0.55, 1.0]` for observed tag
@@ -300,6 +304,7 @@ List<DiscoveryPick> mixDiscovery({
   int? maxPerTag,
   bool applyTagRarity = false,
   Map<String, int>? tagMaxPages,
+  List<DiscoveryPick> priorPicks = const <DiscoveryPick>[],
 }) {
   if (limit <= 0 || byTag.isEmpty) {
     return const <DiscoveryPick>[];
@@ -464,7 +469,7 @@ List<DiscoveryPick> mixDiscovery({
     effectiveWeights = <String, double>{
       for (final meta in sortedTags)
         meta.canonicalKey: meta.weight > 0.0
-            ? _quantize(
+            ? quantizeRecommendScore(
                 meta.weight *
                     (rarityFactors[meta.canonicalKey] ?? 1.0) *
                     (generalityFactors[meta.canonicalKey] ?? 1.0),
@@ -540,7 +545,7 @@ List<DiscoveryPick> mixDiscovery({
           _multiMatchBonusRate * (1.0 - (1.0 / positiveCount));
       totalScore = scoreSum * (1.0 + bonusMultiplier);
     }
-    final finalScore = _quantize(totalScore);
+    final finalScore = quantizeRecommendScore(totalScore);
 
     final isMultiMatch = finalScore > 0.0
         ? positiveCount >= 2
@@ -573,6 +578,25 @@ List<DiscoveryPick> mixDiscovery({
     }
   }
 
+  final allCandidates = <_ScoredCandidate>[
+    ...positiveItems,
+    ...neutralItems,
+    ...negativeItems,
+  ];
+  final exposurePlan = TagExposurePlan(
+    profile,
+    allCandidates.map((candidate) => candidate.pick.matchedTags),
+  );
+  for (final candidate in allCandidates) {
+    candidate.diversityTags = exposurePlan.tags(candidate.pick.matchedTags);
+  }
+  final priorTagExposure = <String, int>{};
+  for (final pick in priorPicks) {
+    if (pick.score > 0) {
+      recordTagExposure(exposurePlan.tags(pick.matchedTags), priorTagExposure);
+    }
+  }
+
   final output = <DiscoveryPick>[];
 
   if (positiveItems.isNotEmpty && output.length < limit) {
@@ -582,6 +606,7 @@ List<DiscoveryPick> mixDiscovery({
         limit - output.length,
         isPositiveTier: true,
         maxPerTag: maxPerTag,
+        priorTagExposure: priorTagExposure,
       ),
     );
   }
@@ -592,6 +617,7 @@ List<DiscoveryPick> mixDiscovery({
         limit - output.length,
         isPositiveTier: false,
         maxPerTag: maxPerTag,
+        priorTagExposure: priorTagExposure,
       ),
     );
   }
@@ -612,6 +638,7 @@ List<DiscoveryPick> _mixTier(
   int maxTake, {
   required bool isPositiveTier,
   int? maxPerTag,
+  Map<String, int> priorTagExposure = const <String, int>{},
 }) {
   if (items.isEmpty || maxTake <= 0) {
     return const <DiscoveryPick>[];
@@ -675,30 +702,22 @@ List<DiscoveryPick> _mixTier(
     ?singleOverflow,
   ];
 
-  if (buckets.length <= 1) {
-    final take = math.min(maxTake, items.length);
-    return <DiscoveryPick>[for (var i = 0; i < take; i++) items[i].pick];
-  }
-
   final picked = <DiscoveryPick>[];
-  final primaryTagCounts = <String, int>{};
+  final tagExposure = <String, int>{...priorTagExposure};
   final effectiveCap = (maxPerTag != null && maxPerTag > 0) ? maxPerTag : null;
   String? lastSingleBucketKey;
   var consecutiveSingleStreak = 0;
 
   for (var step = 0; step < maxTake; step++) {
-    var hasUncappedBucket = false;
-    if (effectiveCap != null) {
-      for (final bucket in buckets) {
-        if (!bucket.hasNext) {
-          continue;
-        }
-        final count = primaryTagCounts[bucket.head.primaryTag] ?? 0;
-        if (count < effectiveCap) {
-          hasUncappedBucket = true;
-          break;
-        }
-      }
+    var bestExposureRound = 0x3fffffff;
+    for (final bucket in buckets) {
+      if (!bucket.hasNext) continue;
+      final round = tagExposureRound(
+        bucket.head.diversityTags,
+        tagExposure,
+        effectiveCap,
+      );
+      if (round < bestExposureRound) bestExposureRound = round;
     }
 
     var hasAlternativeBucket = false;
@@ -706,11 +725,12 @@ List<DiscoveryPick> _mixTier(
         consecutiveSingleStreak >= _maxConsecutiveSingleTag) {
       for (final bucket in buckets) {
         if (bucket.hasNext && bucket.key != lastSingleBucketKey) {
-          if (hasUncappedBucket &&
-              (primaryTagCounts[bucket.head.primaryTag] ?? 0) >=
-                  effectiveCap!) {
-            continue;
-          }
+          final round = tagExposureRound(
+            bucket.head.diversityTags,
+            tagExposure,
+            effectiveCap,
+          );
+          if (round != bestExposureRound) continue;
           hasAlternativeBucket = true;
           break;
         }
@@ -726,10 +746,12 @@ List<DiscoveryPick> _mixTier(
         continue;
       }
       final head = bucket.head;
-      if (hasUncappedBucket &&
-          (primaryTagCounts[head.primaryTag] ?? 0) >= effectiveCap!) {
-        continue;
-      }
+      final round = tagExposureRound(
+        head.diversityTags,
+        tagExposure,
+        effectiveCap,
+      );
+      if (round != bestExposureRound) continue;
       if (hasAlternativeBucket &&
           !bucket.isMulti &&
           bucket.key == lastSingleBucketKey) {
@@ -747,12 +769,12 @@ List<DiscoveryPick> _mixTier(
             _multiExposureFloor,
             1.0 / (1.0 + _multiExposureDecay * bucket.pickedCount),
           );
-          effective = _quantize(head.pick.score * factor);
+          effective = quantizeRecommendScore(head.pick.score * factor);
         } else {
           final exposureFactor =
               1.0 / (1.0 + _singleExposureDecay * bucket.pickedCount);
           final streakFactor = streak >= 2 ? 0.5 : (streak == 1 ? 0.8 : 1.0);
-          effective = _quantize(
+          effective = quantizeRecommendScore(
             head.pick.score * exposureFactor * streakFactor,
           );
         }
@@ -780,10 +802,9 @@ List<DiscoveryPick> _mixTier(
       break;
     }
 
-    final chosenPrimary = bestBucket.head.primaryTag;
-    picked.add(bestBucket.head.pick);
-    primaryTagCounts[chosenPrimary] =
-        (primaryTagCounts[chosenPrimary] ?? 0) + 1;
+    final chosen = bestBucket.head;
+    picked.add(chosen.pick);
+    recordTagExposure(chosen.diversityTags, tagExposure);
     bestBucket.cursor++;
     bestBucket.pickedCount++;
 
@@ -906,26 +927,18 @@ double _resolveTagWeight({
 }) {
   final affinity = _tagAffinity(profile, cleanedRaw, canonicalKey);
   if (affinity != 0.0) {
-    return _quantize(affinity);
+    return quantizeRecommendScore(affinity);
   }
   final direct = profile.tagAffinities[canonicalKey];
   if (direct != null && direct.explicitContribution < 0.0) {
     return 0.0;
   }
   if (orderedRank != null) {
-    return _quantize(
+    return quantizeRecommendScore(
       _orderedFallbackBase / (1.0 + _orderedFallbackDecay * orderedRank),
     );
   }
   return 0.0;
-}
-
-double _quantize(double value) {
-  if (!value.isFinite || value == 0.0) {
-    return 0.0;
-  }
-  final rounded = (value * _scoreScale).roundToDouble() / _scoreScale;
-  return rounded == 0.0 ? 0.0 : rounded;
 }
 
 int _compareNullableRank(int? a, int? b) {
@@ -1082,8 +1095,9 @@ class _ScoredCandidate {
   final int? bestOrderedRank;
   final int bestTagRank;
   final int bestWithinTagIndex;
+  List<String> diversityTags = const <String>[];
 
-  const _ScoredCandidate({
+  _ScoredCandidate({
     required this.pick,
     required this.primaryTag,
     required this.secondaryTag,

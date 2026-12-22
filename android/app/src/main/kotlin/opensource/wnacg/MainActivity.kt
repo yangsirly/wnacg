@@ -32,6 +32,7 @@ class MainActivity : FlutterActivity() {
     private var volumeEventChannel: EventChannel? = null
     private var feedNetworkEventChannel: EventChannel? = null
     private var jmPreferencesChannel: JmPreferencesChannel? = null
+    private var jmMetadataChannel: JmMetadataChannel? = null
     private val feedNetworkStream by lazy { FeedNetworkStream(this) }
     private var volumeEvents: EventChannel.EventSink? = null
     private var downloadNoticeActive = false
@@ -46,11 +47,17 @@ class MainActivity : FlutterActivity() {
         }.also { ioExecutor = it }
     }
 
-    private fun MethodChannel.Result.runOnIo(exec: () -> Any?) {
+    private fun MethodChannel.Result.runOnIo(
+        originChannel: MethodChannel?,
+        exec: () -> Any?,
+    ) {
         getIoExecutor().execute {
             try {
                 val data = exec()
                 uiThreadHandler.post {
+                    if (originChannel == null || methodChannel !== originChannel || isDestroyed) {
+                        return@post
+                    }
                     when (data) {
                         is Unit, null -> success(null)
                         else -> success(data)
@@ -59,6 +66,9 @@ class MainActivity : FlutterActivity() {
             } catch (e: Exception) {
                 Log.e(TAG, "Method call failed", e)
                 uiThreadHandler.post {
+                    if (originChannel == null || methodChannel !== originChannel || isDestroyed) {
+                        return@post
+                    }
                     error("ANDROID_IO_ERROR", e.message, null)
                 }
             }
@@ -108,7 +118,7 @@ class MainActivity : FlutterActivity() {
                             result.error("DOWNLOAD_NOTICE_FAILED", e.message, null)
                         }
                     }
-                    "dataLocal" -> result.runOnIo {
+                    "dataLocal" -> result.runOnIo(channel) {
                         AndroidPlatformHelpers.resolveDataLocalPath(filesDir)
                     }
                     else -> result.notImplemented()
@@ -128,6 +138,9 @@ class MainActivity : FlutterActivity() {
         ).also { channel ->
             channel.setStreamHandler(feedNetworkStream)
         }
+        jmMetadataChannel = JmMetadataChannel().also { handler ->
+            handler.attach(flutterEngine.dartExecutor.binaryMessenger)
+        }
         jmPreferencesChannel = JmPreferencesChannel(this).also { handler ->
             handler.attach(flutterEngine.dartExecutor.binaryMessenger)
         }
@@ -140,6 +153,8 @@ class MainActivity : FlutterActivity() {
         volumeEventChannel = null
         feedNetworkEventChannel?.setStreamHandler(null)
         feedNetworkEventChannel = null
+        jmMetadataChannel?.dispose()
+        jmMetadataChannel = null
         jmPreferencesChannel?.detach()
         jmPreferencesChannel = null
         feedNetworkStream.setForeground(false)
@@ -183,6 +198,8 @@ class MainActivity : FlutterActivity() {
         }
         ioExecutor?.shutdownNow()
         ioExecutor = null
+        jmMetadataChannel?.dispose()
+        jmMetadataChannel = null
         jmPreferencesChannel?.dispose()
         jmPreferencesChannel = null
         super.onDestroy()

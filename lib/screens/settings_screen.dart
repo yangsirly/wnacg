@@ -25,6 +25,8 @@ import '../configs/show_viewed_mark.dart';
 import '../configs/third_party_licenses.dart';
 import '../configs/view_log_clean.dart';
 import '../configs/volume_controller.dart';
+import '../backend/cloud_sync/cloud_sync_binding.dart';
+import 'cloud_sync_screen.dart';
 import 'local_backup_screen.dart';
 
 enum _SettingsEntry {
@@ -54,6 +56,7 @@ enum _SettingsEntry {
   autoClean,
   imageCacheClean,
   localBackup,
+  cloudSync,
   downloadForegroundNotice,
   feedPreload,
   thirdPartyLicenses,
@@ -122,6 +125,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _SettingsEntry.autoClean,
       _SettingsEntry.imageCacheClean,
       _SettingsEntry.localBackup,
+      _SettingsEntry.cloudSync,
       if (Platform.isAndroid) _SettingsEntry.downloadForegroundNotice,
       _SettingsEntry.feedPreload,
       _SettingsEntry.divider,
@@ -255,6 +259,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return imageCacheCleanSetting(controller: _imageCacheController);
       case _SettingsEntry.localBackup:
         return const _LocalBackupSettingTile();
+      case _SettingsEntry.cloudSync:
+        return const _CloudSyncSettingTile();
       case _SettingsEntry.downloadForegroundNotice:
         return downloadForegroundNoticeSetting();
       case _SettingsEntry.feedPreload:
@@ -353,6 +359,29 @@ class _LocalBackupSettingTile extends StatelessWidget {
         Navigator.of(context).push(
           MaterialPageRoute<void>(
             builder: (BuildContext context) => const LocalBackupScreen(),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _CloudSyncSettingTile extends StatelessWidget {
+  const _CloudSyncSettingTile();
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      key: cloudSyncEntryKey,
+      title: const Text('云同步'),
+      subtitle: const Text('用恢复码加密阅读偏好、清单和阅读历史，在你自己的同步服务上合并'),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () {
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (BuildContext context) => CloudSyncScreen(
+              model: createCloudSyncScreenModel(),
+            ),
           ),
         );
       },

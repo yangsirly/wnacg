@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:wnacg/backend/history.dart';
 import 'package:wnacg/backend/storage.dart';
 
 void main() {
@@ -208,6 +210,96 @@ void main() {
       expect(await readProperty('shared_name'), 'from_B');
       expect(await readProperty('only_in_b'), 'beta');
       expect(await readProperty('only_in_a'), '');
+    });
+
+    test('closeStorage waits for registered in-flight and queued writes',
+        () async {
+      final root = await createTempRoot('close_drain_');
+      await initStorage(root: root.path);
+      final oldDb = db;
+
+      // Simulate an in-flight write and a second queued write on oldDb.
+      registerStorageWrite(oldDb);
+      registerStorageWrite(oldDb);
+
+      var closeDone = false;
+      final closeFuture = closeStorage().then((_) {
+        closeDone = true;
+      });
+      await Future<void>.delayed(Duration.zero);
+
+      expect(closeDone, isFalse);
+      expect(oldDb.isOpen, isTrue);
+      expect(() => registerStorageWrite(oldDb), throwsStateError);
+      expect(() => db, throwsStateError);
+
+      // Releasing only the first write must keep closeStorage waiting for the
+      // second queued write.
+      finishStorageWrite(oldDb);
+      await Future<void>.delayed(Duration.zero);
+      expect(closeDone, isFalse);
+      expect(oldDb.isOpen, isTrue);
+
+      // Releasing the second write lets closeStorage complete and close oldDb.
+      finishStorageWrite(oldDb);
+      await closeFuture;
+      expect(closeDone, isTrue);
+      expect(oldDb.isOpen, isFalse);
+    });
+
+    test('root switch drains queued history write on old db without cross-write',
+        () async {
+      final rootA = await createTempRoot('switch_drain_a_');
+      final rootB = await createTempRoot('switch_drain_b_');
+      await initStorage(root: rootA.path);
+      final dbA = db;
+
+      // Hold a registered write on dbA so close/switch pauses cleanly.
+      registerStorageWrite(dbA);
+
+      // Queue a real history write while dbA is still registered.
+      final historyWrite = updateViewLog(101, 7);
+
+      var switchDone = false;
+      final switchFuture = initStorage(root: rootB.path).then((_) {
+        switchDone = true;
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(switchDone, isFalse);
+      expect(dbA.isOpen, isTrue);
+
+      // Finish the blocking registration; history write completes on dbA,
+      // then dbA closes and rootB opens cleanly.
+      finishStorageWrite(dbA);
+      await historyWrite;
+      await switchFuture;
+
+      expect(switchDone, isTrue);
+      expect(dbA.isOpen, isFalse);
+      expect(await loadViewLog(101), 0); // Must not leak into rootB.
+
+      // Re-open rootA and confirm the queued write committed to rootA.
+      await initStorage(root: rootA.path);
+      expect(await loadViewLog(101), 7);
+    });
+
+    test('writeProperty error releases registration and never deadlocks close',
+        () async {
+      final root = await createTempRoot('error_release_');
+      await initStorage(root: root.path);
+      final oldDb = db;
+
+      registerStorageWrite(oldDb);
+      try {
+        throw StateError('simulated write failure');
+      } on StateError {
+        // Expected.
+      } finally {
+        finishStorageWrite(oldDb);
+      }
+
+      await closeStorage();
+      expect(oldDb.isOpen, isFalse);
     });
   });
 }

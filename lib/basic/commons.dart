@@ -140,17 +140,14 @@ String add0(int num, int len) {
   return rsp;
 }
 
-var _controller =
-    TextEditingController.fromValue(const TextEditingValue(text: ''));
-
 Future<String?> displayTextInputDialog(BuildContext context,
     {String? title,
     String src = "",
     String? hint,
     String? desc,
     bool isPasswd = false}) {
-  _controller.text = src;
-  return showDialog(
+  var value = src;
+  return showDialog<String>(
     context: context,
     builder: (context) {
       return AlertDialog(
@@ -158,8 +155,9 @@ Future<String?> displayTextInputDialog(BuildContext context,
         content: SingleChildScrollView(
           child: ListBody(
             children: [
-              TextField(
-                controller: _controller,
+              TextFormField(
+                initialValue: src,
+                onChanged: (next) => value = next,
                 decoration: InputDecoration(hintText: hint),
                 obscureText: isPasswd,
                 obscuringCharacter: '\u2022',
@@ -194,7 +192,7 @@ Future<String?> displayTextInputDialog(BuildContext context,
           MaterialButton(
             child: const Text('确认'),
             onPressed: () {
-              Navigator.of(context).pop(_controller.text);
+              Navigator.of(context).pop(value);
             },
           ),
         ],

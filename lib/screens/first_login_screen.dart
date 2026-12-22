@@ -40,8 +40,8 @@ class _FirstLoginScreenState extends State<FirstLoginScreen> {
             return const AppScreen();
           },
         ));
-      } catch (e, s) {
-        print("$e\n$s");
+      } catch (e) {
+        if (!mounted) return;
         defaultToast(context, "$e", duration: 7);
         setState(() {
           _logging = false;
@@ -72,15 +72,19 @@ class _FirstLoginScreenState extends State<FirstLoginScreen> {
                         });
                         try {
                           if (await registerDialog(context)) {
+                            if (!mounted) return;
                             defaultToast(context, "注册成功", duration: 10);
                           }
-                        } catch (e, s) {
-                          print("$e\n$s");
+                        } catch (e) {
+                          if (!mounted) return;
                           defaultToast(context, "$e", duration: 8);
+                        } finally {
+                          if (mounted) {
+                            setState(() {
+                              _logging = false;
+                            });
+                          }
                         }
-                        setState(() {
-                          _logging = false;
-                        });
                       }
                     },
                     icon: Text(currentVersion()),

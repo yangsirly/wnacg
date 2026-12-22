@@ -46,17 +46,31 @@ class _JmBridgeDialogState extends State<JmBridgeDialog> {
   );
   bool _loading = false;
   String? _error;
+  bool _retryable = true;
   JmAlbumMetadata? _result;
+  late final TextEditingController _titleController = TextEditingController();
+  String? _titleError;
   int _lookupGeneration = 0;
 
   @override
   void dispose() {
     _lookupGeneration++;
     _controller.dispose();
+    _titleController.dispose();
     super.dispose();
   }
 
+  void _submitTitle() {
+    final title = _titleController.text.trim();
+    if (title.isEmpty) {
+      setState(() => _titleError = '请输入搜索标题。');
+      return;
+    }
+    Navigator.of(context).pop(title);
+  }
+
   Future<void> _lookup() async {
+    if (_loading) return;
     final normalized = parseJmId(_controller.text);
     if (normalized == null) {
       setState(() {
@@ -77,24 +91,15 @@ class _JmBridgeDialogState extends State<JmBridgeDialog> {
       setState(() {
         _loading = false;
         _result = metadata;
+        _titleController.text = metadata.title;
       });
-    } on JmBridgeChallengeException {
+    } catch (error) {
       if (!mounted || generation != _lookupGeneration) return;
+      final failure = jmBridgeFailure(error);
       setState(() {
         _loading = false;
-        _error = 'JM 页面返回了人机验证，已停止请求。请稍后再试或直接使用漫画标题搜索。';
-      });
-    } on JmBridgeException catch (error) {
-      if (!mounted || generation != _lookupGeneration) return;
-      setState(() {
-        _loading = false;
-        _error = error.message;
-      });
-    } catch (_) {
-      if (!mounted || generation != _lookupGeneration) return;
-      setState(() {
-        _loading = false;
-        _error = '查询失败，请检查网络或直接使用漫画标题搜索。';
+        _error = failure.label;
+        _retryable = failure.canRetry;
       });
     }
   }
@@ -105,7 +110,7 @@ class _JmBridgeDialogState extends State<JmBridgeDialog> {
     final result = _result;
     return AlertDialog(
       key: jmBridgeDialogKey,
-      title: const Text('禁漫号元数据查找'),
+      title: const Text('禁漫号转搜 WNACG'),
       content: SingleChildScrollView(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 420),
@@ -114,7 +119,7 @@ class _JmBridgeDialogState extends State<JmBridgeDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                '输入数字禁漫号（JM ID），仅无 Cookie 读取网页标题与作者；不下载图片、不使用账号凭据，也不会将 JM 号当作 WNACG 漫画 ID。',
+                '查找漫画标题与作者，再用标题搜索 WNACG。',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
@@ -130,6 +135,12 @@ class _JmBridgeDialogState extends State<JmBridgeDialog> {
                   border: OutlineInputBorder(),
                 ),
                 textInputAction: TextInputAction.search,
+                onChanged: (_) => setState(() {
+                  _lookupGeneration++;
+                  _result = null;
+                  _error = null;
+                  _titleError = null;
+                }),
                 onSubmitted: (_) => _lookup(),
               ),
               if (_loading) ...[
@@ -144,6 +155,21 @@ class _JmBridgeDialogState extends State<JmBridgeDialog> {
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.error,
                   ),
+                ),
+              ],
+              if (result == null && _error != null) ...[
+                const SizedBox(height: 12),
+                TextField(
+                  key: const Key('JM_BRIDGE_MANUAL_TITLE_INPUT'),
+                  controller: _titleController,
+                  decoration: InputDecoration(
+                    labelText: 'WNACG 搜索标题（可手动输入）',
+                    border: const OutlineInputBorder(),
+                    errorText: _titleError,
+                  ),
+                  textInputAction: TextInputAction.search,
+                  onChanged: (_) => setState(() => _titleError = null),
+                  onSubmitted: (_) => _submitTitle(),
                 ),
               ],
               if (result != null) ...[
@@ -165,7 +191,6 @@ class _JmBridgeDialogState extends State<JmBridgeDialog> {
                         ),
                       ),
                       const SizedBox(height: 4),
-                      Text(result.title, style: theme.textTheme.titleSmall),
                       if (result.author != null) ...[
                         const SizedBox(height: 2),
                         Text(
@@ -173,15 +198,19 @@ class _JmBridgeDialogState extends State<JmBridgeDialog> {
                           style: theme.textTheme.bodySmall,
                         ),
                       ],
-                      if (result.sourceUri != null) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          '来源：${result.sourceUri!.host}',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        key: const Key('JM_BRIDGE_TITLE_INPUT'),
+                        controller: _titleController,
+                        decoration: InputDecoration(
+                          labelText: 'WNACG 搜索标题',
+                          border: const OutlineInputBorder(),
+                          errorText: _titleError,
                         ),
-                      ],
+                        textInputAction: TextInputAction.search,
+                        onChanged: (_) => setState(() => _titleError = null),
+                        onSubmitted: (_) => _submitTitle(),
+                      ),
                     ],
                   ),
                 ),
@@ -195,16 +224,22 @@ class _JmBridgeDialogState extends State<JmBridgeDialog> {
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
-        if (result == null)
+        if (result == null && (_error == null || _retryable))
           FilledButton(
             key: jmBridgeLookupButtonKey,
             onPressed: _loading ? null : _lookup,
-            child: const Text('解析元数据'),
-          )
-        else
+            child: const Text('查找标题'),
+          ),
+        if (result == null && _error != null)
           FilledButton(
             key: jmBridgeSearchWnacgButtonKey,
-            onPressed: () => Navigator.of(context).pop(result.searchKeyword),
+            onPressed: _titleController.text.trim().isEmpty ? null : _submitTitle,
+            child: const Text('用标题搜索 WNACG'),
+          ),
+        if (result != null)
+          FilledButton(
+            key: jmBridgeSearchWnacgButtonKey,
+            onPressed: _titleController.text.trim().isEmpty ? null : _submitTitle,
             child: const Text('用标题搜索 WNACG'),
           ),
       ],

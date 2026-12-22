@@ -14,6 +14,7 @@ import 'package:wnacg/basic/entities.dart';
 import 'discovery_mixer.dart';
 import 'discovery_session.dart';
 import 'folder_analysis_task.dart' show folderAnalysisRetryAfter;
+import 'recommend_helpers.dart';
 import 'tag_engine.dart';
 import 'wide_discovery_plan.dart';
 import 'wide_discovery_rank.dart';
@@ -443,7 +444,7 @@ class WideDiscoverySession {
             error is site.SiteCrossOriginException;
         if (isHttp429 || serverRetryAfter != null) {
           rateLimited = true;
-          final clamped = _clampRetryAfter(serverRetryAfter, safeRetryCap);
+          final clamped = clampRetryAfter(serverRetryAfter, safeRetryCap);
           if (clamped != null) {
             retryAfterApplied = clamped;
           }
@@ -831,6 +832,7 @@ class WideDiscoverySession {
       deeperIds: Set<int>.unmodifiable(pendingDeeperIds),
       priorSeenIds: Set<int>.unmodifiable(_priorSeenIds),
       explicitlySelectedIds: Set<int>.unmodifiable(_explicitlySelectedIds),
+      priorPicks: List<DiscoveryPick>.unmodifiable(_picks),
       limit: limit,
       tagMaxPages: _observedTagMaxPages.isEmpty
           ? null
@@ -1015,44 +1017,23 @@ List<String> _buildWideTags(TagPreferenceProfile profile) {
   return tags;
 }
 
-Duration? _clampRetryAfter(Duration? value, Duration cap) {
-  if (value == null) {
-    return null;
-  }
-  if (value.isNegative) {
-    return Duration.zero;
-  }
-  return value > cap ? cap : value;
-}
-
-String _formatRetryAfterLabel(Duration duration) {
-  final ms = duration.inMilliseconds;
-  if (ms < 1000) {
-    return '不足 1 秒';
-  }
-  if (ms % 1000 == 0) {
-    return '${duration.inSeconds} 秒';
-  }
-  return '约 ${(ms / 1000).toStringAsFixed(1)} 秒';
-}
-
 String _sanitizeScanError(
   Object error, {
   Duration retryAfterCap = maxWideQualityScanRetryAfter,
 }) {
   if (error is site.SiteHttpException) {
     final safeCap = retryAfterCap.isNegative ? Duration.zero : retryAfterCap;
-    final clampedRetryAfter = _clampRetryAfter(error.retryAfter, safeCap);
+    final clampedRetryAfter = clampRetryAfter(error.retryAfter, safeCap);
     final hasWait =
         clampedRetryAfter != null && clampedRetryAfter > Duration.zero;
     if (error.statusCode == 429) {
       if (hasWait) {
-        return '上游限流（HTTP 429，建议等待 ${_formatRetryAfterLabel(clampedRetryAfter)}）';
+        return '上游限流（HTTP 429，建议等待 ${formatRetryAfterLabel(clampedRetryAfter)}）';
       }
       return '上游限流（HTTP 429）';
     }
     if (hasWait) {
-      return '站点响应异常（HTTP ${error.statusCode}，建议等待 ${_formatRetryAfterLabel(clampedRetryAfter)}）';
+      return '站点响应异常（HTTP ${error.statusCode}，建议等待 ${formatRetryAfterLabel(clampedRetryAfter)}）';
     }
     return '站点响应异常（HTTP ${error.statusCode}）';
   }

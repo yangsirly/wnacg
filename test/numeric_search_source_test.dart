@@ -12,7 +12,8 @@ void main() {
   late Directory tempDir;
 
   setUp(() async {
-    tempDir = await Directory.systemTemp.createTemp('wnacg_num_source_test_');
+    await Directory('build').create(recursive: true);
+    tempDir = await Directory('build').createTemp('wnacg_num_source_test_');
     await initStorage(root: tempDir.path);
     await host_config.initHost();
     await initTheme();
@@ -37,6 +38,11 @@ void main() {
     ]);
     expect(numericSearchSource, NumericSearchSource.both);
     expect(numericSearchSourceLabels.length, 3);
+    expect(numericSearchSourceLabels[NumericSearchSource.wnacgOnly], '仅 WNACG');
+    expect(numericSearchSourceLabels[NumericSearchSource.jmOnly], 'JM 标题转搜 WNACG');
+    expect(numericSearchSourceLabels[NumericSearchSource.both],
+        '两者（数字也查 JM，自动转搜标题）');
+    expect(numericSearchSourceLabels.values.join(), isNot(contains('无结果后提示')));
 
     await setNumericSearchSource(NumericSearchSource.jmOnly);
     expect(numericSearchSource, NumericSearchSource.jmOnly);

@@ -52,6 +52,7 @@ import 'components/reader_prefetch.dart';
 import 'components/reader_wheel.dart';
 import 'file_photo_view_screen.dart';
 import '../configs/webtoon_scroll_mode.dart';
+import '../backend/cloud_sync/cloud_sync_activity.dart';
 
 bool isOfflineComicPages(ComicSimple comic, ComicPagesResult pagesResult) {
   if (isOfflineDownloadUrl(comic.cover)) {
@@ -304,6 +305,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
 
   @override
   void initState() {
+    CloudSyncActivity.enterReader();
     _startIndex = widget.initRank;
     _fullScreenOnInit = widget.fullScreenOnInit;
     _readerType = currentReaderType;
@@ -345,6 +347,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
 
   @override
   void dispose() {
+    CloudSyncActivity.leaveReader();
     _keyboardFocusNode?.dispose();
     _keyboardFocusNode = null;
     _restoreSystemUi();

@@ -1,0 +1,21 @@
+# Paste the two locations into the TLS server for the sync name.
+# Do not log request bodies. POST /v1/session carries a site cookie in JSON,
+# and the sync process drops that cookie after the users.html check.
+
+client_max_body_size 8m;
+
+location = /healthz {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization $http_authorization;
+}
+
+location /v1/ {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization $http_authorization;
+}

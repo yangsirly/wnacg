@@ -11,6 +11,8 @@
 
 import 'dart:math' as math;
 
+import 'recommend_helpers.dart';
+
 /// Converts a raw tag string into its canonical lookup key.
 ///
 /// Callers may inject a custom canonicalizer (for example, wrapping a
@@ -511,7 +513,6 @@ class TagRankingResult {
 /// - Ranking is deterministic, quantized for total-order stability, and
 ///   explainable per work and per tag.
 class TagRecommendationEngine {
-  static const double _scoreScale = 1000000000.0; // 1e9 deterministic precision
   static const double _msPerDay = 86400000.0;
 
   final TagEngineConfig config;
@@ -861,18 +862,18 @@ class TagRecommendationEngine {
     for (final tag in allTags) {
       final rawE = explicitRaw[tag] ?? 0.0;
       final compressedE = rawE == 0.0 ? 0.0 : rawE / (1.0 + rawE.abs());
-      final explicitContrib = _quantize(
+      final explicitContrib = quantizeRecommendScore(
         config.explicitWeight * explicitReliability * compressedE,
       );
 
       final rawF = folderRaw[tag] ?? 0.0;
       final normalizedF = folderTotal > 0.0 ? rawF / folderTotal : 0.0;
-      final folderContrib = _quantize(
+      final folderContrib = quantizeRecommendScore(
         config.folderWeight * folderReliability * normalizedF,
       );
 
       final boundedM = importedBounded[tag] ?? 0.0;
-      var importedContrib = _quantize(config.importedWeight * boundedM);
+      var importedContrib = quantizeRecommendScore(config.importedWeight * boundedM);
       if (explicitContrib < 0.0 && importedContrib > 0.0) {
         // A net-downvoted tag must not be flipped positive by the weaker
         // imported-priority channel (explicit feedback outranks imports).
@@ -882,11 +883,11 @@ class TagRecommendationEngine {
 
       final rawI = implicitRaw[tag] ?? 0.0;
       final clampedI = rawI.clamp(0.0, maxImplicit).toDouble();
-      final implicitContrib = _quantize(
+      final implicitContrib = quantizeRecommendScore(
         config.implicitWeight * implicitReliability * clampedI,
       );
 
-      final totalScore = _quantize(
+      final totalScore = quantizeRecommendScore(
         explicitContrib + folderContrib + importedContrib + implicitContrib,
       );
 
@@ -917,9 +918,9 @@ class TagRecommendationEngine {
         ignoredFutureEventCount: ignoredFutureEventCount,
         supersededFolderWorkCount: supersededFolderWorkCount,
         supersededImplicitWorkCount: supersededImplicitWorkCount,
-        explicitReliability: _quantize(explicitReliability),
-        folderReliability: _quantize(folderReliability),
-        implicitReliability: _quantize(implicitReliability),
+        explicitReliability: quantizeRecommendScore(explicitReliability),
+        folderReliability: quantizeRecommendScore(folderReliability),
+        implicitReliability: quantizeRecommendScore(implicitReliability),
       ),
       referenceTime: effectiveRef,
       canonicalizer: canonicalizer,
@@ -1088,7 +1089,7 @@ class TagRecommendationEngine {
         return a.canonicalTag.compareTo(b.canonicalTag);
       });
 
-      final finalScore = _quantize(scoreSum);
+      final finalScore = quantizeRecommendScore(scoreSum);
       final status = contributions.isEmpty
           ? TagCandidateStatus.neutral
           : TagCandidateStatus.scored;
@@ -1313,14 +1314,6 @@ class TagRecommendationEngine {
       return 1.0;
     }
     return count / (count + shrinkage);
-  }
-
-  static double _quantize(double value) {
-    if (!value.isFinite || value == 0.0) {
-      return 0.0;
-    }
-    final rounded = (value * _scoreScale).roundToDouble() / _scoreScale;
-    return rounded == 0.0 ? 0.0 : rounded;
   }
 
   static int _compareRankedWorks(RankedTagWork a, RankedTagWork b) {

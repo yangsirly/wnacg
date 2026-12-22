@@ -379,6 +379,21 @@ Future<bool> removeCustomTheme(String id) async {
 ThemeData buildCustomThemeData(CustomTheme theme, ThemeData rawData) {
   final c = theme.colors;
   final brightness = theme.isDark ? Brightness.dark : Brightness.light;
+  final colorScheme = theme.isDark
+      ? ColorScheme.dark(
+          primary: c.primary,
+          secondary: c.primary,
+          outline: c.dividerColor,
+          outlineVariant: c.dividerColor,
+          surface: c.cardColor,
+        )
+      : ColorScheme.light(
+          primary: c.primary,
+          secondary: c.primary,
+          outline: c.dividerColor,
+          outlineVariant: c.dividerColor,
+          surface: c.cardColor,
+        );
   return rawData.copyWith(
     brightness: brightness,
     scaffoldBackgroundColor: c.scaffoldBackground,
@@ -386,13 +401,7 @@ ThemeData buildCustomThemeData(CustomTheme theme, ThemeData rawData) {
     primaryColor: c.primary,
     dividerColor: c.dividerColor,
     pageTransitionsTheme: appPageTransitionsTheme,
-    colorScheme: ColorScheme.light(
-      primary: c.primary,
-      secondary: c.primary,
-      outline: c.dividerColor,
-      outlineVariant: c.dividerColor,
-      surface: c.cardColor,
-    ),
+    colorScheme: colorScheme,
     appBarTheme: AppBarTheme(
       systemOverlayStyle: SystemUiOverlayStyle.light.copyWith(
         statusBarColor: c.appBarColor,

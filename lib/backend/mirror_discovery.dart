@@ -673,6 +673,7 @@ class MirrorDiscoveryService {
       final request = http.Request('GET', releasePageUri)
         ..followRedirects = false
         ..headers['Accept'] = 'text/html,application/xhtml+xml';
+      final stopwatch = Stopwatch()..start();
       // Deliberately omit Cookie and Authorization headers.
       final response = await client.send(request).timeout(timeout);
       if (response.statusCode != 200) {
@@ -683,37 +684,74 @@ class MirrorDiscoveryService {
         );
       }
 
+      final remaining = timeout - stopwatch.elapsed;
+      if (remaining <= Duration.zero) {
+        await response.stream.listen((_) {}).cancel();
+        throw TimeoutException('Release page request timed out', timeout);
+      }
+
       final completer = Completer<List<int>>();
       final bytes = <int>[];
-      late final StreamSubscription<List<int>> sub;
-      sub = response.stream.timeout(timeout).listen(
+      StreamSubscription<List<int>>? sub;
+      Timer? timer;
+
+      void finishWithError(Object error, [StackTrace? stackTrace]) {
+        if (completer.isCompleted) {
+          return;
+        }
+        timer?.cancel();
+        timer = null;
+        final subscription = sub;
+        if (subscription != null) {
+          unawaited(subscription.cancel());
+        }
+        completer.completeError(error, stackTrace);
+      }
+
+      void finishWithBytes() {
+        if (completer.isCompleted) {
+          return;
+        }
+        timer?.cancel();
+        timer = null;
+        completer.complete(bytes);
+      }
+
+      timer = Timer(remaining, () {
+        finishWithError(
+          TimeoutException('Release page request timed out', timeout),
+        );
+      });
+
+      sub = response.stream.listen(
         (chunk) {
+          if (completer.isCompleted) {
+            return;
+          }
           if (bytes.length + chunk.length > maxBytes) {
-            unawaited(sub.cancel());
-            if (!completer.isCompleted) {
-              completer.completeError(
-                const FormatException('Release page exceeds size limit'),
-              );
-            }
+            finishWithError(
+              const FormatException('Release page exceeds size limit'),
+            );
             return;
           }
           bytes.addAll(chunk);
         },
         onError: (Object error, StackTrace stackTrace) {
-          if (!completer.isCompleted) {
-            completer.completeError(error, stackTrace);
-          }
+          finishWithError(error, stackTrace);
         },
-        onDone: () {
-          if (!completer.isCompleted) {
-            completer.complete(bytes);
-          }
-        },
+        onDone: finishWithBytes,
         cancelOnError: true,
       );
+      if (completer.isCompleted) {
+        unawaited(sub.cancel());
+      }
 
-      final bodyBytes = await completer.future;
-      return utf8.decode(bodyBytes, allowMalformed: true);
+      try {
+        final bodyBytes = await completer.future;
+        return utf8.decode(bodyBytes, allowMalformed: true);
+      } finally {
+        timer?.cancel();
+      }
     } finally {
       if (ownsClient) {
         client.close();

@@ -454,7 +454,7 @@ Future<T> _runHistoryWrite<T>(
   Future<T> Function(Database database) action, {
   bool notify = true,
 }) async {
-  final database = db;
+  final database = registerStorageWrite(db);
   final previous = _historyWriteLock;
   final current = Completer<void>();
   final currentFuture = current.future;
@@ -479,6 +479,7 @@ Future<T> _runHistoryWrite<T>(
     }
     return result;
   } finally {
+    finishStorageWrite(database);
     if (identical(_historyWriteLock, currentFuture)) {
       _historyWriteLock = null;
     }

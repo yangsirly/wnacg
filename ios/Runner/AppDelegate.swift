@@ -12,30 +12,31 @@ import UIKit
     let applicationSupportsPath = NSSearchPathForDirectoriesInDomains(
       .applicationSupportDirectory, .userDomainMask, true)[0]
 
-    let controller = self.window?.rootViewController as! FlutterViewController
-    let channel = FlutterMethodChannel(
-      name: "methods", binaryMessenger: controller.binaryMessenger)
+    if let controller = self.window?.rootViewController as? FlutterViewController {
+      let channel = FlutterMethodChannel(
+        name: "methods", binaryMessenger: controller.binaryMessenger)
 
-    channel.setMethodCallHandler { (call, result) in
-      let finish: (Any?) -> Void = { value in
-        DispatchQueue.main.async { result(value) }
-      }
-      if call.method == "verifyAuthentication" {
-        let context = LAContext()
-        let can = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
-        guard can == true else {
-          finish(false)
-          return
+      channel.setMethodCallHandler { (call, result) in
+        let finish: (Any?) -> Void = { value in
+          DispatchQueue.main.async { result(value) }
         }
-        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "身份验证") { success, _ in
-          finish(success)
+        if call.method == "verifyAuthentication" {
+          let context = LAContext()
+          let can = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
+          guard can == true else {
+            finish(false)
+            return
+          }
+          context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "身份验证") { success, _ in
+            finish(success)
+          }
+        } else if call.method == "iosGetDocumentDir" {
+          finish(documentsPath)
+        } else if call.method == "iosGetApplicationSupportDir" {
+          finish(applicationSupportsPath)
+        } else {
+          finish(FlutterMethodNotImplemented)
         }
-      } else if call.method == "iosGetDocumentDir" {
-        finish(documentsPath)
-      } else if call.method == "iosGetApplicationSupportDir" {
-        finish(applicationSupportsPath)
-      } else {
-        finish(FlutterMethodNotImplemented)
       }
     }
 

@@ -44,6 +44,7 @@ third_party/flutter_search_bar/LICENSE.
 - **平台构建与原生依赖**：
   - Android 构建配置（[android/settings.gradle.kts](android/settings.gradle.kts)、[android/app/build.gradle.kts](android/app/build.gradle.kts)、[android/gradle/wrapper/gradle-wrapper.properties](android/gradle/wrapper/gradle-wrapper.properties)）声明了 Gradle、Android Gradle Plugin、Kotlin Android Plugin 与仅用于单元测试的 `junit`，以及各 Flutter 插件在构建时引入的原生依赖（仓库未跟踪 Gradle/CocoaPods 锁文件，需按实际构建产物采集）。
   - 桌面端在 `pubspec.yaml` 中配置 `sqlite3` 使用系统库（Windows 指向 `winsqlite3`）。
+  - Android 匿名 JM 元数据查询使用 `io.github.jukomu:jmcomic-api`、`jmcomic-core` 与 `jmcomic-android-support` `v1.1.15`（MIT，Copyright (c) 2025 JUKOMU；上游：[JMComic-Api-Java](https://github.com/JUKOMU/JMComic-Api-Java)）。`webp-imageio` 已从 Android 运行依赖排除。传递运行依赖 `jsoup` `1.17.2` 与 `slf4j-api` / `slf4j-nop` `2.0.12` 为 MIT；`commons-lang3` `3.18.0`、OkHttp/Okio `4.12.0`/`3.6.0`、Gson `2.13.2`、Error Prone annotations `2.41.0`、Kotlin stdlib `1.8.21`/`1.9.10`、JetBrains annotations `13.0` 及 Android `desugar_jdk_libs_nio` `2.1.4` 为 Apache-2.0。MIT 文本、Commons Lang NOTICE 与共用 Apache-2.0 文本保留于 [`third_party/jm_metadata/`](third_party/jm_metadata/)，作为应用许可资源随包提供。`HongShi2333/jmcomic-next`（[上游](https://github.com/HongShi2333/jmcomic-next)，GPL-3.0）仅作集成参考，未复制其源码。
   - 初始提交曾误跟踪的旧 Gradle 构建诊断网页已从当前工作树移除，不再进入公开源码导出或运行产物（仅私有 Git 历史另行留存）。
 - **辅助脚本与 CI 打包工具（不打入 Android APK）**：
   - [scripts/site_probe/pyproject.toml](scripts/site_probe/pyproject.toml) 与 [scripts/site_probe/uv.lock](scripts/site_probe/uv.lock) 声明了站点探测脚本的 Python 依赖（以 `patchright` 为主及其传递包）。
@@ -52,5 +53,5 @@ third_party/flutter_search_bar/LICENSE.
 ## 4. 维护与对外分发前核查步骤
 
 1. **保持原始许可文件不变**：更新 OpenCC 词典或 `third_party/` 组件时，完整保留其原始 `LICENSE`/`NOTICE`。
-2. **保持应用内展示同步并补齐剩余依赖许可**：应用设置页（[lib/screens/settings_screen.dart](lib/screens/settings_screen.dart)）已通过 [lib/configs/third_party_licenses.dart](lib/configs/third_party_licenses.dart)（基于 `LicenseRegistry` 与 `showLicensePage`）提供离线「第三方许可」入口，按需加载并展示随包附带的 OpenCC（[lib/assets/OpenCC-LICENSE.txt](lib/assets/OpenCC-LICENSE.txt)）与 `flutter_search_bar`（[third_party/flutter_search_bar/LICENSE](third_party/flutter_search_bar/LICENSE)）许可，并注明不构成本应用整体授权。对外分发二进制包前，仍需在具备依赖解析环境的构建流程中补齐其余外部 Dart 与原生依赖的完整许可文本，并在应用内许可页或发行包中完整提供。
+2. **保持应用内展示同步并补齐剩余依赖许可**：应用设置页（[lib/screens/settings_screen.dart](lib/screens/settings_screen.dart)）已通过 [lib/configs/third_party_licenses.dart](lib/configs/third_party_licenses.dart)（基于 `LicenseRegistry` 与 `showLicensePage`）提供离线「第三方许可」入口，按需加载并展示随包附带的 OpenCC（[lib/assets/OpenCC-LICENSE.txt](lib/assets/OpenCC-LICENSE.txt)）、`flutter_search_bar`（[third_party/flutter_search_bar/LICENSE](third_party/flutter_search_bar/LICENSE)）及上述 JM Android 元数据组件与依赖（[third_party/jm_metadata/](third_party/jm_metadata/)）许可；共用许可按组件名分别关联，Commons Lang NOTICE 单独展示，并注明不构成本应用整体授权。对外分发二进制包前，仍需在具备依赖解析环境的构建流程中补齐其余外部 Dart 与原生依赖的完整许可文本，并在应用内许可页或发行包中完整提供。
 3. **变更同步**：每次调整 `pubspec.yaml`、`pubspec.lock`、`third_party/`、`lib/assets/` 或平台构建/打包工具依赖后，同步复核本文件与 [PROVENANCE.md](PROVENANCE.md)。

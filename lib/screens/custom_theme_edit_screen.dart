@@ -42,6 +42,9 @@ class _CustomThemeEditScreenState extends State<CustomThemeEditScreen> {
       initial: current,
       title: title,
     );
+    if (!mounted) {
+      return;
+    }
     if (color != null) {
       setState(() {
         apply(color);

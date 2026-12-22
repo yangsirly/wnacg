@@ -1750,6 +1750,11 @@ class _DownloadManager {
     Database database,
     Future<T> Function(Database database) action,
   ) {
+    try {
+      registerStorageWrite(database);
+    } catch (error, stackTrace) {
+      return Future<T>.error(error, stackTrace);
+    }
     final completer = Completer<T>();
     _dbWriteLock = _dbWriteLock.whenComplete(() async {
       try {
@@ -1761,6 +1766,8 @@ class _DownloadManager {
         completer.complete(await action(database));
       } catch (error, stackTrace) {
         completer.completeError(error, stackTrace);
+      } finally {
+        finishStorageWrite(database);
       }
     });
     return completer.future;

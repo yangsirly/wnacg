@@ -16,33 +16,85 @@ const String flutterSearchBarLicensePackage = 'flutter_search_bar';
 const String flutterSearchBarLicenseAsset =
     'third_party/flutter_search_bar/LICENSE';
 
+const String jmComicApiLicenseAsset =
+    'third_party/jm_metadata/JMComic-Api-Java-LICENSE.txt';
+const String jsoupLicenseAsset = 'third_party/jm_metadata/jsoup-LICENSE.txt';
+const String slf4jLicenseAsset = 'third_party/jm_metadata/slf4j-LICENSE.txt';
+const String commonsLangNoticeAsset =
+    'third_party/jm_metadata/commons-lang3-NOTICE.txt';
+const String apacheLicenseAsset = 'third_party/jm_metadata/Apache-2.0-LICENSE.txt';
+
 const String _flutterSearchBarAttributionHeader =
     'Package : flutter_search_bar\n'
     'Version : 3.0.0\n'
     'Source  : https://github.com/ArcticZeroo/flutter-search-bar\n'
     'Bundled : third_party/flutter_search_bar/\n\n';
 
+const String _jmComicAttributionHeader =
+    'JMComic-Api-Java v1.1.15\n'
+    'Source: https://github.com/JUKOMU/JMComic-Api-Java\n\n';
+
 class _BundledLicenseSpec {
   const _BundledLicenseSpec({
-    required this.packageName,
+    required this.packageNames,
     required this.assetPath,
     this.attributionHeader = '',
   });
 
-  final String packageName;
+  final List<String> packageNames;
   final String assetPath;
   final String attributionHeader;
 }
 
 const List<_BundledLicenseSpec> _bundledSpecs = <_BundledLicenseSpec>[
   _BundledLicenseSpec(
-    packageName: openCcLicensePackage,
+    packageNames: <String>[openCcLicensePackage],
     assetPath: openCcLicenseAsset,
   ),
   _BundledLicenseSpec(
-    packageName: flutterSearchBarLicensePackage,
+    packageNames: <String>[flutterSearchBarLicensePackage],
     assetPath: flutterSearchBarLicenseAsset,
     attributionHeader: _flutterSearchBarAttributionHeader,
+  ),
+  _BundledLicenseSpec(
+    packageNames: <String>[
+      'jmcomic-api',
+      'jmcomic-core',
+      'jmcomic-android-support',
+    ],
+    assetPath: jmComicApiLicenseAsset,
+    attributionHeader: _jmComicAttributionHeader,
+  ),
+  _BundledLicenseSpec(
+    packageNames: <String>['jsoup'],
+    assetPath: jsoupLicenseAsset,
+  ),
+  _BundledLicenseSpec(
+    packageNames: <String>['slf4j-api', 'slf4j-nop'],
+    assetPath: slf4jLicenseAsset,
+  ),
+  _BundledLicenseSpec(
+    packageNames: <String>['commons-lang3'],
+    assetPath: commonsLangNoticeAsset,
+    attributionHeader: 'Apache Commons Lang NOTICE\n\n',
+  ),
+  _BundledLicenseSpec(
+    packageNames: <String>[
+      'commons-lang3',
+      'okhttp',
+      'okhttp-urlconnection',
+      'okio',
+      'okio-jvm',
+      'gson',
+      'error_prone_annotations',
+      'kotlin-stdlib',
+      'kotlin-stdlib-common',
+      'kotlin-stdlib-jdk7',
+      'kotlin-stdlib-jdk8',
+      'annotations',
+      'desugar_jdk_libs_nio',
+    ],
+    assetPath: apacheLicenseAsset,
   ),
 ];
 
@@ -68,7 +120,7 @@ Stream<LicenseEntry> _collectBundledThirdPartyLicenses() async* {
       final body = spec.attributionHeader.isEmpty
           ? normalized
           : '${spec.attributionHeader}$normalized';
-      yield LicenseEntryWithLineBreaks(<String>[spec.packageName], body);
+      yield LicenseEntryWithLineBreaks(spec.packageNames, body);
     } catch (error) {
       debugPrint(
         'Failed to load bundled license ${spec.assetPath}: ${error.runtimeType}',

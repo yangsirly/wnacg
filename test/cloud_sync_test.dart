@@ -1,0 +1,1472 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/cloud_sync/cloud_sync_activity.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_buckets.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_client.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_controller.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_crypto.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_envelope.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_model.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_scheduler.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_store.dart';
+import 'package:wnacg/lab/share/reading_list_codec.dart';
+import 'package:wnacg/screens/cloud_sync_screen.dart';
+
+const String _cookie = 'SECRET-COOKIE-DO-NOT-STORE';
+const String _sunscreen =
+    "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+
+void main() {
+  setUp(CloudSyncActivity.debugReset);
+  tearDown(CloudSyncActivity.debugReset);
+
+  group('encryption', () {
+    test('RFC 8439 ChaCha20-Poly1305 sunscreen vector', () {
+      final sealed = aeadChaCha20Poly1305Encrypt(
+        key: _hex(
+          '808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f',
+        ),
+        nonce: _hex('070000004041424344454647'),
+        plaintext: Uint8List.fromList(utf8.encode(_sunscreen)),
+        aad: _hex('50515253c0c1c2c3c4c5c6c7'),
+      );
+      expect(
+        sealed,
+        _hex(
+          'd31a8d34648e60db7b86afbc53ef7ec2'
+          'a4aded51296e08fea9e2b5a736ee62d6'
+          '3dbea45e8ca9671282fafb69da92728b'
+          '1a71de0a9e060b2905d6a5b67ecd3b36'
+          '92ddbd7f2d778b8c9803aee328091b58'
+          'fab324e4fad675945585808b4831d7bc'
+          '3ff4def08e4b7a9de576d26586cec64b'
+          '6116'
+          '1ae10b594f09e26a7e902ecbd0600691',
+        ),
+      );
+    });
+
+    test('XChaCha20-Poly1305 draft appendix A.3.1', () {
+      final sealed = aeadXChaCha20Poly1305Encrypt(
+        key: _hex(
+          '808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f',
+        ),
+        nonce: _hex('404142434445464748494a4b4c4d4e4f5051525354555657'),
+        plaintext: Uint8List.fromList(utf8.encode(_sunscreen)),
+        aad: _hex('50515253c0c1c2c3c4c5c6c7'),
+      );
+      expect(
+        sealed,
+        _hex(
+          'bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb'
+          '731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b452'
+          '2f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff9'
+          '21f9664c97637da9768812f615c68b13b52e'
+          'c0875924c1c7987947deafd8780acf49',
+        ),
+      );
+    });
+
+    test('recovery code wraps the data key and rejects tampering', () {
+      final code = generateRecoveryCode(random: Random(1));
+      expect(code, startsWith('WNCG-'));
+      expect(code.split('-'), hasLength(9));
+      final secret = decodeRecoveryCode(code.toLowerCase().replaceAll('-', ' '));
+      expect(formatRecoveryCode(secret), code);
+      final messy = code.replaceAll('0', 'O').replaceAll('1', 'L').toLowerCase();
+      expect(decodeRecoveryCode(messy), secret);
+      final key = generateDataKey(random: Random(2));
+      final wrapped = wrapDataKey(
+        dataKey: key,
+        recoveryCode: code,
+        random: Random(3),
+      );
+      expect(
+        unwrapDataKey(wrapped: wrapped, recoveryCode: formatRecoveryCode(secret)),
+        key,
+      );
+      final flipped = Uint8List.fromList(wrapped)..[wrapped.length - 1] ^= 0x01;
+      expect(
+        () => unwrapDataKey(wrapped: flipped, recoveryCode: code),
+        throwsA(
+          isA<CloudSyncCryptoException>().having(
+            (error) => error.message,
+            'message',
+            '恢复码无法解开数据密钥',
+          ),
+        ),
+      );
+      expect(
+        () => unwrapDataKey(
+          wrapped: wrapped,
+          recoveryCode: generateRecoveryCode(random: Random(9)),
+        ),
+        throwsA(
+          isA<CloudSyncCryptoException>().having(
+            (error) => error.message,
+            'message',
+            '恢复码无法解开数据密钥',
+          ),
+        ),
+      );
+      expect(
+        () => decodeRecoveryCode('WNCG-!!!!'),
+        throwsA(
+          isA<CloudSyncCryptoException>().having(
+            (error) => error.message,
+            'message',
+            '恢复码格式不正确',
+          ),
+        ),
+      );
+    });
+
+    test('pair code wrap and bucket tamper fail closed', () {
+      final key = generateDataKey(random: Random(4));
+      final wrapped = wrapDataKeyForPairCode(
+        dataKey: key,
+        code: '123456',
+        random: Random(5),
+      );
+      expect(
+        unwrapDataKeyForPairCode(wrapped: wrapped, code: '123456'),
+        key,
+      );
+      expect(
+        () => unwrapDataKeyForPairCode(wrapped: wrapped, code: '000000'),
+        throwsA(
+          isA<CloudSyncCryptoException>().having(
+            (error) => error.message,
+            'message',
+            '配对码无法解开数据密钥',
+          ),
+        ),
+      );
+      final envelope = sealCloudSyncEnvelope(
+        bucket: 'settings',
+        plaintext: utf8.encode('{"v":1}'),
+        dataKey: key,
+        wrappedKey: wrapped,
+        random: Random(6),
+      );
+      final opened = openCloudSyncEnvelope(
+        bucket: 'settings',
+        gzipped: envelope,
+        dataKey: key,
+      );
+      expect(utf8.decode(opened.plaintext), '{"v":1}');
+      expect(peekCloudSyncWrappedKey(envelope), wrapped);
+      final tampered = Uint8List.fromList(envelope)..[envelope.length - 1] ^= 0x01;
+      expect(
+        () => openCloudSyncEnvelope(
+          bucket: 'settings',
+          gzipped: tampered,
+          dataKey: key,
+        ),
+        throwsA(
+          isA<CloudSyncCryptoException>().having(
+            (error) => error.message,
+            'message',
+            '密文已被篡改或密钥不正确',
+          ),
+        ),
+      );
+    });
+
+    test('sync secrets use their own prefix', () {
+      expect(
+        cloudSyncStorageKey('data_key'),
+        'wnacg.cloud_sync.v1.data_key',
+      );
+      expect(
+        cloudSyncStorageKey('data_key').startsWith('wnacg.account.session'),
+        isFalse,
+      );
+    });
+
+    test('openCloudSyncEnvelope rejects oversized gzip payload during decode', () {
+      final key = generateDataKey(random: Random(10));
+      final bomb = Uint8List.fromList(
+        gzip.encode(Uint8List(9 * 1024 * 1024)),
+      );
+      expect(
+        () => openCloudSyncEnvelope(
+          bucket: 'settings',
+          gzipped: bomb,
+          dataKey: key,
+        ),
+        throwsA(
+          isA<CloudSyncCryptoException>().having(
+            (error) => error.message,
+            'message',
+            '密文已被篡改或密钥不正确',
+          ),
+        ),
+      );
+    });
+
+    test('pair code wrap uses version 2 salted PBKDF2 and rejects v1', () {
+      final key = generateDataKey(random: Random(11));
+      final first = wrapDataKeyForPairCode(
+        dataKey: key,
+        code: '123456',
+        random: Random(12),
+      );
+      final second = wrapDataKeyForPairCode(
+        dataKey: key,
+        code: '123456',
+        random: Random(13),
+      );
+      expect(first[0], 2);
+      expect(first, isNot(second));
+      expect(unwrapDataKeyForPairCode(wrapped: first, code: '123456'), key);
+      final downgraded = Uint8List.fromList(first)..[0] = 1;
+      expect(
+        () => unwrapDataKeyForPairCode(wrapped: downgraded, code: '123456'),
+        throwsA(
+          isA<CloudSyncCryptoException>().having(
+            (error) => error.message,
+            'message',
+            '配对数据已损坏',
+          ),
+        ),
+      );
+    });
+  });
+
+  group('buckets', () {
+    test('exports eight buckets and keeps recommend feedback', () {
+      final lists = encodeReadingList(<SharedWork>[
+        const SharedWork(id: 3, title: 'listed'),
+      ]);
+      final properties = <String, String>{
+        'host': 'https://www.wnacg.buzz',
+        'window_width': '800',
+        'showViewedMark': 'true',
+        'viewLog_clean': '${1000 * 3600 * 24 * 7}',
+        cloudSyncThemeLightKey: '{"seed":1}',
+        cloudSyncRecommendKey: jsonEncode(<String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'default',
+              'name': '综合',
+              'at': 5,
+              'feedback': <String, Object?>{
+                '42': <String, Object?>{
+                  'v': 1,
+                  'tags': <String>['soft'],
+                  'at': 9,
+                },
+              },
+              'folder': <String, Object?>{
+                'fid': 1,
+                'name': 'fav',
+                'ids': <int>[4, 5, 6],
+                'whole': true,
+                'ftags': <String, Object?>{
+                  '4': <String>['cached'],
+                },
+              },
+            },
+            <String, Object?>{
+              'id': 's1',
+              'name': '速览',
+              'at': 6,
+              'folder': <String, Object?>{
+                'fid': 2,
+                'name': 'quick',
+                'ids': <int>[8, 7],
+                'whole': false,
+                'ftags': <String, Object?>{
+                  '8': <String>['skip'],
+                },
+              },
+            },
+          ],
+          'at': 6,
+          'seq': 2,
+        }),
+        cloudSyncListsKey: jsonEncode(<String, Object?>{
+          'v': 1,
+          'lists': <Map<String, String>>[
+            <String, String>{'id': 'l1', 'name': 'mine', 'works': lists},
+          ],
+        }),
+        cloudSyncListsMetaKey: jsonEncode(<String, Object?>{
+          'v': 1,
+          'lists': <String, Object?>{
+            'l1': <String, Object?>{
+              'works': <String, Object?>{
+                '3': <String, Object?>{'owned': true},
+              },
+            },
+          },
+        }),
+        cloudSyncShelfKey: jsonEncode(<String, Object?>{
+          'v': 1,
+          'items': <String, Object?>{
+            '9': <String, Object?>{
+              't': 'later',
+              'tags': <String>['mark'],
+              'at': 4,
+            },
+          },
+        }),
+        cloudSyncDiscoverEnabledKey: 'true',
+        cloudSyncDiscoverUpdatesKey: jsonEncode(<String, Object?>{
+          'v': 1,
+          'rules': <Map<String, String>>[
+            <String, String>{'id': 'u1', 'name': 'follow'},
+          ],
+        }),
+        cloudSyncCreatorWatchKey: jsonEncode(<String, Object?>{
+          'v': 1,
+          'authors': <Map<String, Object?>>[
+            <String, Object?>{'name': 'Ada', 'aliases': <String>['A']},
+          ],
+          'hits': <Map<String, Object?>>[
+            <String, Object?>{'id': 9, 'title': 'hit', 'artist': 'Ada'},
+          ],
+        }),
+        cloudSyncDiscoveryStateKey: jsonEncode(<String, Object?>{
+          'v': 1,
+          'seen': <int>[1],
+          'dismissed': <int>[2],
+        }),
+      };
+      final exported = exportCloudSyncBuckets(
+        properties: properties,
+        history: <CloudSyncHistoryRow>[
+          const CloudSyncHistoryRow(id: 0, title: 'drop', page: 1, at: 9),
+          const CloudSyncHistoryRow(id: 2, title: 'second', page: 3, at: 8),
+        ],
+        stamps: const CloudSyncStampBook(),
+        nowMs: 1000,
+        limits: const CloudSyncMergeLimits(maxHistory: 1),
+      );
+      expect(exported.buckets.keys, cloudSyncBucketNames.toSet());
+      final settings = jsonEncode(exported.buckets['settings']);
+      expect(settings.contains('host'), isFalse);
+      expect(settings.contains('window_width'), isFalse);
+      expect(settings.contains('showViewedMark'), isTrue);
+      final clean = (exported.buckets['settings']!['keys'] as Map)['viewLog_clean'];
+      expect((clean as Map)['clearsHistory'], isTrue);
+      final recommend = jsonEncode(exported.buckets['recommend']);
+      expect(recommend.contains('ftags'), isFalse);
+      expect(recommend.contains('soft'), isTrue);
+      expect(recommend.contains('"42"'), isTrue);
+      final folder = exported.buckets['recommend_folder']!['styles'] as Map;
+      expect(folder['default'], <int>[4, 5, 6]);
+      expect(folder.containsKey('s1'), isFalse);
+      expect(recommend.contains('"8"') || recommend.contains('8'), isTrue);
+      final history = exported.buckets['history']!['items'] as List;
+      expect(history, hasLength(1));
+      expect((history.single as Map)['id'], 2);
+      expect((history.single as Map).containsKey('cover'), isFalse);
+      expect(exported.buckets['lists']!['lists'], isNotEmpty);
+      expect(exported.buckets['shelf']!['items'], isNotEmpty);
+      expect(exported.buckets['themes']!['light'], '{"seed":1}');
+      expect(exported.buckets['discover']!['enabled'], isNotNull);
+
+      final stored = materializeCloudSyncBuckets(
+        currentProperties: properties,
+        buckets: exported.buckets,
+      );
+      final roundTrip = jsonDecode(stored.properties[cloudSyncRecommendKey]!);
+      final encoded = jsonEncode(roundTrip);
+      expect(encoded.contains('soft'), isTrue);
+      expect(encoded.contains('cached'), isTrue);
+      expect(encoded.contains('4'), isTrue);
+    });
+
+    test('merges every bucket without dropping newer feedback', () {
+      final localWorks = encodeReadingList(<SharedWork>[
+        const SharedWork(id: 1, title: 'one'),
+      ]);
+      final remoteWorks = encodeReadingList(<SharedWork>[
+        const SharedWork(id: 2, title: 'two'),
+      ]);
+      final settings = mergeCloudSyncBucket('settings', <String, Object?>{
+        'v': 1,
+        'keys': <String, Object?>{
+          'showViewedMark': <String, Object?>{'value': 'true', 'at': 10},
+          'viewLog_clean': <String, Object?>{'value': '100', 'at': 10},
+          'host': <String, Object?>{'value': 'nope', 'at': 99},
+        },
+      }, <String, Object?>{
+        'v': 1,
+        'keys': <String, Object?>{
+          'showViewedMark': <String, Object?>{'value': 'false', 'at': 10},
+          'viewLog_clean': <String, Object?>{
+            'value': '200',
+            'at': 30,
+            'clearsHistory': true,
+          },
+        },
+      });
+      final keys = settings.document['keys'] as Map;
+      expect((keys['showViewedMark'] as Map)['value'], 'true');
+      expect((keys['viewLog_clean'] as Map)['value'], '200');
+      expect((keys['viewLog_clean'] as Map)['clearsHistory'], isTrue);
+      expect(keys.containsKey('host'), isFalse);
+      expect(settings.viewLogCleanChanged, isTrue);
+      expect(settings.warnings.single, cloudSyncViewLogCleanNotice);
+
+      final themes = mergeCloudSyncBucket('themes', <String, Object?>{
+        'v': 1,
+        'at': 5,
+        'light': 'local',
+      }, <String, Object?>{
+        'v': 1,
+        'at': 6,
+        'light': 'remote',
+      });
+      expect(themes.document['light'], 'remote');
+
+      final recommend = mergeCloudSyncBucket('recommend', <String, Object?>{
+        'v': 2,
+        'enabled': true,
+        'activeStyleId': 'default',
+        'seq': 1,
+        'styles': <Map<String, Object?>>[
+          <String, Object?>{
+            'id': 'default',
+            'name': '综合',
+            'at': 10,
+            'feedback': <String, Object?>{
+              '10': <String, Object?>{'v': 1, 'tags': <String>['keep'], 'at': 200},
+            },
+            'folder': <String, Object?>{
+              'fid': 1,
+              'name': 'old',
+              'ids': <int>[1],
+              'at': 1,
+            },
+          },
+        ],
+      }, <String, Object?>{
+        'v': 2,
+        'enabled': true,
+        'activeStyleId': 'default',
+        'seq': 1,
+        'styles': <Map<String, Object?>>[
+          <String, Object?>{
+            'id': 'default',
+            'name': '综合',
+            'at': 11,
+            'feedback': <String, Object?>{
+              '10': <String, Object?>{'v': -1, 'tags': <String>['old'], 'at': 100},
+              '11': <String, Object?>{'v': 1, 'tags': <String>['new'], 'at': 300},
+            },
+            'imported': <String, Object?>{
+              'ord': <String>['remote-tag'],
+              'exc': <String>['skip'],
+            },
+            'folder': <String, Object?>{
+              'fid': 1,
+              'name': 'new',
+              'ids': <int>[2],
+              'at': 20,
+              'ftags': <String, Object?>{'2': <String>['gone']},
+            },
+          },
+          <String, Object?>{'id': 's9', 'name': '额外', 'at': 1},
+        ],
+      });
+      final feedback = _defaultFeedback(recommend.document);
+      expect((feedback['10'] as Map)['v'], 1);
+      expect((feedback['11'] as Map)['tags'], <String>['new']);
+      final recommendJson = jsonEncode(recommend.document);
+      expect(recommendJson.contains('ftags'), isFalse);
+      expect(recommendJson.contains('remote-tag'), isTrue);
+      final styles = recommend.document['styles'] as List;
+      expect(styles.map((style) => (style as Map)['id']), containsAll(<String>['default', 's9']));
+      final folder = styles.cast<Map>().firstWhere((style) => style['id'] == 'default')['folder'] as Map;
+      expect(folder['ids'], <int>[2]);
+      expect(folder['name'], 'new');
+
+      final capped = mergeCloudSyncBucket(
+        'recommend',
+        <String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'seq': 2,
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{'id': 'default', 'name': '综合', 'at': 1},
+          ],
+        },
+        <String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'seq': 2,
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{'id': 'default', 'name': '综合', 'at': 1},
+            <String, Object?>{'id': 's1', 'name': '更多', 'at': 1},
+          ],
+        },
+        limits: const CloudSyncMergeLimits(maxStyles: 1),
+      );
+      expect(capped.warnings.join('\n'), contains('上限'));
+
+      final folders = mergeCloudSyncBucket(
+        'recommend_folder',
+        <String, Object?>{
+          'v': 1,
+          'styles': <String, List<int>>{'default': <int>[3, 1]},
+        },
+        <String, Object?>{
+          'v': 1,
+          'styles': <String, List<int>>{'default': <int>[2, 1, 4]},
+        },
+        limits: const CloudSyncMergeLimits(maxFolderIdsPerStyle: 2),
+      );
+      expect((folders.document['styles'] as Map)['default'], <int>[1, 3]);
+      expect(folders.warnings, isNotEmpty);
+
+      final listsResult = mergeCloudSyncBucket('lists', <String, Object?>{
+        'v': 1,
+        'lists': <Map<String, String>>[
+          <String, String>{'id': 'l1', 'name': 'mine', 'works': localWorks},
+        ],
+        'meta': <String, Object?>{
+          'v': 1,
+          'lists': <String, Object?>{
+            'l1': <String, Object?>{
+              'works': <String, Object?>{
+                '1': <String, Object?>{'owned': true},
+              },
+            },
+          },
+        },
+      }, <String, Object?>{
+        'v': 1,
+        'lists': <Map<String, String>>[
+          <String, String>{'id': 'l1', 'name': 'remote', 'works': remoteWorks},
+          <String, String>{'id': 'l2', 'name': 'other', 'works': localWorks},
+        ],
+      });
+      final mergedLists = listsResult.document['lists'] as List;
+      expect(mergedLists, hasLength(2));
+      expect((mergedLists.first as Map)['name'], 'mine');
+      final decodedWorks = decodeReadingList((mergedLists.first as Map)['works'] as String);
+      expect(decodedWorks.map((work) => work.id), <int>[1, 2]);
+
+      final shelf = mergeCloudSyncBucket('shelf', <String, Object?>{
+        'v': 1,
+        'items': <String, Object?>{
+          '9': <String, Object?>{
+            't': 'local title',
+            'tags': <String>['a'],
+            'at': 5,
+          },
+        },
+      }, <String, Object?>{
+        'v': 1,
+        'items': <String, Object?>{
+          '9': <String, Object?>{
+            't': 'remote title',
+            'tags': <String>['b'],
+            'at': 8,
+          },
+        },
+      });
+      final item = ((shelf.document['items'] as Map)['9'] as Map);
+      expect(item['t'], 'remote title');
+      expect(item['tags'], <String>['a', 'b']);
+      expect(item['at'], 8);
+
+      final history = mergeCloudSyncBucket('history', <String, Object?>{
+        'v': 1,
+        'items': <Map<String, Object?>>[
+          <String, Object?>{
+            'id': 1,
+            'title': 'local',
+            'page': 1,
+            'at': 10,
+            'cover': 'secret',
+            'favourite_id': 4,
+          },
+        ],
+      }, <String, Object?>{
+        'v': 1,
+        'items': <Map<String, Object?>>[
+          <String, Object?>{'id': 1, 'title': 'older', 'page': 2, 'at': 9},
+          <String, Object?>{'id': 2, 'title': 'remote', 'page': 0, 'at': 4},
+        ],
+      });
+      final rows = history.document['items'] as List;
+      expect(jsonEncode(rows).contains('cover'), isFalse);
+      expect(jsonEncode(rows).contains('favourite_id'), isFalse);
+      expect((rows.first as Map)['title'], 'local');
+      expect(rows, hasLength(2));
+      final kept = mergeCloudSyncBucket('history', history.document, <String, Object?>{
+        'v': 1,
+        'items': <Object>[],
+      });
+      expect(kept.document['items'], isNotEmpty);
+
+      final discover = mergeCloudSyncBucket(
+        'discover',
+        <String, Object?>{
+          'v': 1,
+          'enabled': <String, Object?>{'value': 'true', 'at': 1},
+          'rules': <String, Object?>{
+            'updates': <String, Object?>{
+              'v': 1,
+              'rules': <Map<String, String>>[
+                <String, String>{'id': 'u1', 'name': 'local'},
+              ],
+            },
+          },
+          'creators': <String, Object?>{
+            'v': 1,
+            'authors': <Map<String, Object?>>[
+              <String, Object?>{'name': 'Ada', 'aliases': <String>['a1']},
+            ],
+            'hits': <Map<String, Object?>>[
+              <String, Object?>{'id': 5, 'title': 'one', 'artist': 'Ada'},
+            ],
+          },
+          'state': <String, Object?>{
+            'v': 1,
+            'seen': <int>[1, 2, 3],
+            'dismissed': <int>[8],
+          },
+        },
+        <String, Object?>{
+          'v': 1,
+          'enabled': <String, Object?>{'value': 'false', 'at': 2},
+          'rules': <String, Object?>{
+            'updates': <String, Object?>{
+              'v': 1,
+              'rules': <Map<String, String>>[
+                <String, String>{'id': 'u1', 'name': 'remote'},
+                <String, String>{'id': 'u2', 'name': 'added'},
+              ],
+            },
+          },
+          'creators': <String, Object?>{
+            'v': 1,
+            'authors': <Map<String, Object?>>[
+              <String, Object?>{'name': 'ada', 'aliases': <String>['a2']},
+              <String, Object?>{'name': 'Bea', 'aliases': <String>[]},
+            ],
+            'hits': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 5,
+                'title': 'one',
+                'artist': 'Ada',
+                'seen': true,
+              },
+              <String, Object?>{'id': 6, 'title': 'drop', 'artist': 'Nobody'},
+            ],
+          },
+          'state': <String, Object?>{
+            'v': 1,
+            'seen': <int>[4],
+            'dismissed': <int>[9],
+          },
+        },
+        limits: const CloudSyncMergeLimits(maxSeen: 3),
+      );
+      expect((discover.document['enabled'] as Map)['value'], 'false');
+      final rules = (((discover.document['rules'] as Map)['updates'] as Map)['rules'] as List);
+      expect(rules.map((rule) => (rule as Map)['id']), <String>['u1', 'u2']);
+      expect((rules.first as Map)['name'], 'local');
+      final authors = ((discover.document['creators'] as Map)['authors'] as List);
+      expect(authors, hasLength(2));
+      expect((authors.first as Map)['aliases'], <String>['a1', 'a2']);
+      final hits = ((discover.document['creators'] as Map)['hits'] as List);
+      expect(hits, hasLength(1));
+      expect((hits.single as Map)['seen'], isTrue);
+      expect((discover.document['state'] as Map)['seen'], <int>[2, 3, 4]);
+    });
+
+    test('corrupt recommend JSON degrades only recommend buckets', () {
+      final exported = exportCloudSyncBuckets(
+        properties: <String, String>{
+          'showViewedMark': 'true',
+          cloudSyncRecommendKey: '{broken json',
+        },
+        history: const <CloudSyncHistoryRow>[
+          CloudSyncHistoryRow(id: 7, title: 'ok', page: 1, at: 100),
+        ],
+        stamps: const CloudSyncStampBook(),
+        nowMs: 1000,
+      );
+      expect(exported.bucketErrors['recommend'], isNotNull);
+      expect(exported.bucketErrors['recommend_folder'], isNotNull);
+      expect(cloudSyncBucketIsEmpty('settings', exported.buckets['settings']), isFalse);
+      expect(cloudSyncBucketIsEmpty('history', exported.buckets['history']), isFalse);
+      expect(cloudSyncBucketIsEmpty('recommend', exported.buckets['recommend']), isTrue);
+    });
+  });
+
+  group('client and scheduler', () {
+    test('rejects non-https sync addresses', () {
+      expect(
+        () => validateCloudSyncBaseUrl('http://sync.example'),
+        throwsA(isA<CloudSyncUrlException>()),
+      );
+      expect(
+        () => CloudSyncClient(
+          baseUrl: 'http://sync.example',
+          httpClient: _RecordingClient(_FakeSyncServer()),
+        ),
+        throwsA(
+          isA<CloudSyncUrlException>().having(
+            (error) => error.message,
+            'message',
+            '同步服务地址必须使用 https://',
+          ),
+        ),
+      );
+      expect(
+        () => validateCloudSyncBaseUrl('https://user:pass@sync.example'),
+        throwsA(isA<CloudSyncUrlException>()),
+      );
+      expect(
+        () => validateCloudSyncBaseUrl('https://sync.example/sync?x=1'),
+        throwsA(isA<CloudSyncUrlException>()),
+      );
+    });
+
+    test('debounces writes, stays quiet in the reader, and backs off', () {
+      final clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1));
+      final scheduler = CloudSyncScheduler(
+        clock: clock,
+        connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+      );
+      scheduler.noteWrite('settings');
+      clock.advance(const Duration(seconds: 44));
+      expect(scheduler.dueBuckets(), isEmpty);
+      clock.advance(const Duration(seconds: 1));
+      expect(scheduler.dueBuckets(), <String>['settings']);
+      scheduler.noteWrite('settings');
+      expect(scheduler.dueBuckets(), isEmpty);
+      clock.advance(const Duration(seconds: 45));
+      CloudSyncActivity.enterReader();
+      expect(scheduler.dueBuckets(), isEmpty);
+      expect(scheduler.dueBuckets(ignoreReader: true), <String>['settings']);
+      CloudSyncActivity.leaveReader();
+      scheduler.noteFailure('settings');
+      expect(scheduler.dueBuckets(), isEmpty);
+      clock.advance(const Duration(minutes: 14));
+      expect(scheduler.dueBuckets(), isEmpty);
+      clock.advance(const Duration(minutes: 1));
+      expect(scheduler.dueBuckets(), <String>['settings']);
+      expect(
+        scheduler.shouldPull(lastSuccess: DateTime.utc(2026, 1, 1), localAhead: false),
+        isFalse,
+      );
+      clock.advance(const Duration(hours: 6));
+      expect(
+        scheduler.shouldPull(
+          lastSuccess: DateTime.utc(2026, 1, 1, 0, 1),
+          localAhead: false,
+        ),
+        isTrue,
+      );
+      expect(
+        scheduler.shouldPull(lastSuccess: clock.now(), localAhead: true),
+        isTrue,
+      );
+    });
+
+    test('holds large buckets until wifi and battery allow them', () {
+      final clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1));
+      final cellular = CloudSyncScheduler(
+        clock: clock,
+        connectivity: const CloudSyncConnectivitySnapshot(onWifi: false),
+      );
+      cellular.noteWrite('history');
+      cellular.noteWrite('settings');
+      clock.advance(const Duration(seconds: 45));
+      expect(cellular.dueBuckets(), <String>['settings']);
+      expect(cellular.allowsUpload('history'), isFalse);
+      expect(cellular.allowsUpload('recommend_folder'), isFalse);
+      final low = CloudSyncScheduler(
+        clock: clock,
+        connectivity: const CloudSyncConnectivitySnapshot(
+          onWifi: true,
+          lowBattery: true,
+        ),
+      );
+      expect(low.allowsUpload('history'), isFalse);
+      expect(low.allowsUpload('settings'), isTrue);
+    });
+  });
+
+  group('controller', () {
+    test('merges a 409 and retries with the new revision', () async {
+      final rig = _Rig();
+      rig.local.properties[cloudSyncRecommendKey] = _recommend(<String, Object?>{
+        '10': <String, Object?>{'v': 1, 'tags': <String>['keep'], 'at': 200},
+      });
+      await rig.enable();
+      final code = rig.controller.recoveryCode!;
+      await rig.controller.confirmRecoverySaved();
+      final key = _dataKey(rig.secrets);
+      rig.server.buckets['recommend'] = _Stored(
+        7,
+        sealCloudSyncEnvelope(
+          bucket: 'recommend',
+          plaintext: utf8.encode(
+            _recommend(<String, Object?>{
+              '10': <String, Object?>{'v': -1, 'tags': <String>['old'], 'at': 100},
+              '11': <String, Object?>{'v': 1, 'tags': <String>['new'], 'at': 300},
+            }),
+          ),
+          dataKey: key,
+          wrappedKey: _wrapped(rig.secrets),
+          random: Random(8),
+        ),
+      );
+      _setRev(rig.local, 'recommend', 3);
+      await rig.controller.load();
+      await rig.controller.syncNow();
+      final puts = rig.server.calls
+          .where(
+            (call) => call.method == 'PUT' && call.path.endsWith('/recommend'),
+          )
+          .toList();
+      expect(puts.map((call) => call.ifMatch), <String>['3', '7']);
+      expect(puts.last.authorization, 'Bearer sync-token-1');
+      final session = rig.server.calls.singleWhere(
+        (call) => call.method == 'POST' && call.path.endsWith('/v1/session'),
+      );
+      expect(session.authorization, isNull);
+      expect(session.body.contains(_cookie), isTrue);
+      expect(session.body.contains('password'), isFalse);
+      _expectCookieAbsent(rig);
+      expect(rig.local.properties[cloudSyncDeviceMetaKey]!.contains(code), isFalse);
+      final uploaded = jsonDecode(
+        utf8.decode(
+          openCloudSyncEnvelope(
+            bucket: 'recommend',
+            gzipped: rig.server.buckets['recommend']!.bytes,
+            dataKey: key,
+          ).plaintext,
+        ),
+      ) as Map<String, dynamic>;
+      final feedback = _defaultFeedback(uploaded.cast<String, Object?>());
+      expect((feedback['10'] as Map)['v'], 1);
+      expect(feedback.containsKey('11'), isTrue);
+      expect(rig.controller.error, isNull);
+      expect(rig.controller.message, '同步已完成');
+    });
+
+    test('stops after two automatic conflict retries', () async {
+      final rig = _Rig();
+      rig.local.properties[cloudSyncRecommendKey] = _recommend(<String, Object?>{
+        '10': <String, Object?>{'v': 1, 'tags': <String>['keep'], 'at': 200},
+      });
+      await rig.enable();
+      await rig.controller.confirmRecoverySaved();
+      rig.server.alwaysConflict = true;
+      rig.server.buckets['recommend'] = _Stored(
+        7,
+        sealCloudSyncEnvelope(
+          bucket: 'recommend',
+          plaintext: utf8.encode(
+            _recommend(<String, Object?>{
+              '11': <String, Object?>{'v': 1, 'tags': <String>['extra'], 'at': 1},
+            }),
+          ),
+          dataKey: _dataKey(rig.secrets),
+          random: Random(8),
+        ),
+      );
+      _setRev(rig.local, 'recommend', 3);
+      await rig.controller.load();
+      await rig.controller.syncNow();
+      final puts = rig.server.calls.where((call) => call.method == 'PUT');
+      expect(puts, hasLength(3));
+      expect(rig.controller.error, '连续冲突已停止，本地修改还在');
+      expect(rig.local.properties[cloudSyncRecommendKey], contains('keep'));
+    });
+
+    test('debounces automatic flush and backs off after a failure', () async {
+      final rig = _Rig();
+      rig.local.properties['showViewedMark'] = 'true';
+      await rig.enable();
+      await rig.controller.confirmRecoverySaved();
+      await rig.controller.flushAutomatic();
+      expect(rig.server.calls.where((call) => call.method == 'PUT'), isEmpty);
+      rig.clock.advance(const Duration(seconds: 44));
+      await rig.controller.flushAutomatic();
+      expect(rig.server.calls.where((call) => call.method == 'PUT'), isEmpty);
+      rig.clock.advance(const Duration(seconds: 1));
+      CloudSyncActivity.enterReader();
+      await rig.controller.flushAutomatic();
+      expect(rig.server.calls.where((call) => call.method == 'PUT'), isEmpty);
+      CloudSyncActivity.leaveReader();
+      await rig.controller.flushAutomatic();
+      expect(
+        rig.server.calls.where((call) => call.method == 'PUT'),
+        hasLength(1),
+      );
+      rig.local.properties['showViewedMark'] = 'false';
+      rig.controller.scheduler.noteWrite('settings');
+      rig.clock.advance(const Duration(seconds: 45));
+      rig.server.failPuts = 1;
+      await rig.controller.flushAutomatic();
+      expect(rig.server.calls.where((call) => call.method == 'PUT'), hasLength(2));
+      rig.clock.advance(const Duration(minutes: 14));
+      await rig.controller.flushAutomatic();
+      expect(rig.server.calls.where((call) => call.method == 'PUT'), hasLength(2));
+      rig.clock.advance(const Duration(minutes: 1));
+      await rig.controller.flushAutomatic();
+      expect(rig.server.calls.where((call) => call.method == 'PUT'), hasLength(3));
+    });
+
+    test('skips large buckets off wifi and can restore with the recovery code', () async {
+      final rig = _Rig(onWifi: false);
+      rig.local.properties['showViewedMark'] = 'true';
+      rig.local.history.add(
+        const CloudSyncHistoryRow(id: 15, title: 'read', page: 2, at: 50),
+      );
+      await rig.enable();
+      final code = rig.controller.recoveryCode!;
+      await rig.controller.confirmRecoverySaved();
+      await rig.controller.syncNow();
+      expect(rig.server.buckets.containsKey('settings'), isTrue);
+      expect(rig.server.buckets.containsKey('history'), isFalse);
+      expect(
+        rig.controller.buckets
+            .firstWhere((bucket) => bucket.name == 'history')
+            .detail,
+        '等待 Wi-Fi 且电量充足后再同步',
+      );
+      final other = _Rig(server: rig.server);
+      await other.controller.load();
+      await other.controller.setServerUrl('https://sync.example');
+      await other.controller.restoreWithRecoveryCode(code);
+      expect(other.local.properties['showViewedMark'], 'true');
+      expect(other.secrets.values.values.join('\n').contains(_cookie), isFalse);
+      expect(other.controller.message, '已用恢复码解开云端数据');
+    });
+
+    test('pairs a second device and sign-out keeps reading data', () async {
+      final rig = _Rig();
+      rig.local.properties[cloudSyncRecommendKey] = _recommend(<String, Object?>{
+        '10': <String, Object?>{'v': 1, 'tags': <String>['keep'], 'at': 5},
+      });
+      await rig.enable();
+      await rig.controller.confirmRecoverySaved();
+      await rig.controller.syncNow();
+      await rig.controller.showPairCode();
+      expect(rig.controller.pairCode, '654321');
+      final other = _Rig(server: rig.server);
+      await other.controller.load();
+      await other.controller.setServerUrl('https://sync.example');
+      await other.controller.joinWithPairCode('654321');
+      expect(other.local.properties[cloudSyncRecommendKey], contains('keep'));
+      rig.server.failDelete = true;
+      await rig.controller.signOut();
+      expect(rig.controller.message, '云端会话没有删掉，本机同步凭证已清除');
+      expect(rig.secrets.values, isEmpty);
+      expect(rig.local.properties[cloudSyncRecommendKey], contains('keep'));
+      expect(rig.local.properties['showViewedMark'], isNull);
+    });
+
+    test('corrupt recommend JSON does not block syncing other buckets', () async {
+      final rig = _Rig();
+      rig.local.properties['showViewedMark'] = 'true';
+      rig.local.properties[cloudSyncRecommendKey] = '{not valid json';
+      await rig.enable();
+      await rig.controller.confirmRecoverySaved();
+      await rig.controller.syncNow();
+      expect(rig.server.buckets.containsKey('settings'), isTrue);
+      expect(rig.server.buckets.containsKey('recommend'), isFalse);
+      final recStatus = rig.controller.buckets
+          .firstWhere((bucket) => bucket.name == 'recommend');
+      expect(recStatus.state, 'error');
+    });
+
+    test('flushAutomatic is single-flight while a push is in progress', () async {
+      final rig = _Rig();
+      rig.local.properties['showViewedMark'] = 'true';
+      final gate = Completer<void>();
+      rig.server.putGate = gate;
+      await rig.enable();
+      await rig.controller.confirmRecoverySaved();
+      rig.clock.advance(const Duration(seconds: 45));
+      final first = rig.controller.flushAutomatic();
+      await Future<void>.delayed(Duration.zero);
+      final second = rig.controller.flushAutomatic();
+      await Future<void>.delayed(Duration.zero);
+      gate.complete();
+      await Future.wait(<Future<void>>[first, second]);
+      final puts = rig.server.calls.where((call) => call.method == 'PUT');
+      expect(puts, hasLength(1));
+    });
+  });
+
+  group('screen', () {
+    test('requires an injected model', () {
+      expect(
+        () => CloudSyncScreen(),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    testWidgets('logged-out state asks for an official login', (tester) async {
+      final model = _FakeSyncModel(loggedIn: false);
+      await _pump(tester, model);
+      expect(find.text('请先登录'), findsOneWidget);
+      expect(find.textContaining('请先登录 wnacg 官网'), findsOneWidget);
+      final tile = tester.widget<SwitchListTile>(
+        find.byKey(const Key('cloud_sync_enabled')),
+      );
+      expect(tile.onChanged, isNull);
+    });
+
+    testWidgets('enable shows the recovery code and the actions run', (
+      tester,
+    ) async {
+      final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
+        ..buckets = <CloudSyncBucketStatus>[
+          for (final name in cloudSyncBucketNames)
+            CloudSyncBucketStatus(
+              name: name,
+              label: cloudSyncBucketLabels[name] ?? name,
+              state: 'idle',
+              detail: '尚未同步',
+            ),
+        ];
+      await _pump(tester, model);
+      expect(find.text('reader'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const Key('cloud_sync_server_url')),
+        'http://bad.example',
+      );
+      await tester.tap(find.byKey(const Key('cloud_sync_enabled')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('https://'), findsWidgets);
+      expect(model.calls, isEmpty);
+      await tester.enterText(
+        find.byKey(const Key('cloud_sync_server_url')),
+        'https://sync.example',
+      );
+      await tester.tap(find.byKey(const Key('cloud_sync_enabled')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('cloud_sync_recovery_code')), findsOneWidget);
+      expect(find.text('我已保存恢复码'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('cloud_sync_copy_recovery')));
+      await tester.pumpAndSettle();
+      expect(model.copied, isNotNull);
+      expect(model.copied, startsWith('WNCG-'));
+      await tester.tap(find.byKey(const Key('cloud_sync_confirm_recovery')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('cloud_sync_recovery_code')), findsNothing);
+      expect(find.text('设置'), findsOneWidget);
+      expect(find.text('阅读历史'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('cloud_sync_now')));
+      await tester.tap(find.byKey(const Key('cloud_sync_restore')));
+      await tester.tap(find.byKey(const Key('cloud_sync_sign_out')));
+      await tester.pumpAndSettle();
+      expect(model.calls, containsAll(<String>['syncNow', 'restore', 'signOut']));
+    });
+
+    testWidgets('a lost recovery code tells the user to start again', (
+      tester,
+    ) async {
+      final model = _FakeSyncModel(loggedIn: true)
+        ..enabled = true
+        ..needsRecoveryConfirm = true;
+      await _pump(tester, model);
+      expect(find.textContaining('只展示一次'), findsOneWidget);
+    });
+  });
+}
+
+Uint8List _hex(String text) {
+  final out = Uint8List(text.length ~/ 2);
+  for (var i = 0; i < out.length; i++) {
+    out[i] = int.parse(text.substring(i * 2, i * 2 + 2), radix: 16);
+  }
+  return out;
+}
+
+Map<String, Object?> _defaultFeedback(Map<String, Object?> document) {
+  final direct = document['feedback'];
+  if (direct is Map) {
+    return direct.map((key, value) => MapEntry(key.toString(), value));
+  }
+  final styles = document['styles'];
+  if (styles is! List) {
+    return <String, Object?>{};
+  }
+  for (final raw in styles) {
+    if (raw is Map && raw['id'] == 'default' && raw['feedback'] is Map) {
+      final feedback = raw['feedback'] as Map;
+      return feedback.map((key, value) => MapEntry(key.toString(), value));
+    }
+  }
+  return <String, Object?>{};
+}
+
+String _recommend(Map<String, Object?> feedback) {
+  return jsonEncode(<String, Object?>{
+    'v': 2,
+    'enabled': true,
+    'activeStyleId': 'default',
+    'styles': <Map<String, Object?>>[
+      <String, Object?>{
+        'id': 'default',
+        'name': '综合',
+        'at': 20,
+        'feedback': feedback,
+      },
+    ],
+    'at': 20,
+    'rev': 1,
+    'seq': 1,
+  });
+}
+
+Uint8List _dataKey(MemoryCloudSyncSecretStore secrets) {
+  return Uint8List.fromList(
+    base64Decode(secrets.values[cloudSyncStorageKey(cloudSyncDataKeyName)]!),
+  );
+}
+
+Uint8List _wrapped(MemoryCloudSyncSecretStore secrets) {
+  return Uint8List.fromList(
+    base64Decode(secrets.values[cloudSyncStorageKey(cloudSyncWrappedKeyName)]!),
+  );
+}
+
+void _setRev(MemoryCloudSyncLocalStore local, String bucket, int rev) {
+  final meta = jsonDecode(local.properties[cloudSyncDeviceMetaKey]!)
+      as Map<String, dynamic>;
+  meta['revs'] = <String, int>{bucket: rev};
+  local.properties[cloudSyncDeviceMetaKey] = jsonEncode(meta);
+}
+
+void _expectCookieAbsent(_Rig rig) {
+  expect(rig.secrets.values.values.join('\n').contains(_cookie), isFalse);
+  expect(rig.local.properties[cloudSyncDeviceMetaKey]!.contains(_cookie), isFalse);
+}
+
+class _Stored {
+  _Stored(this.rev, this.bytes);
+
+  final int rev;
+  final Uint8List bytes;
+}
+
+class _Call {
+  _Call({
+    required this.method,
+    required this.path,
+    required this.body,
+    required this.ifMatch,
+    required this.authorization,
+  });
+
+  final String method;
+  final String path;
+  final String body;
+  final String? ifMatch;
+  final String? authorization;
+}
+
+class _FakeSyncServer {
+  final List<_Call> calls = <_Call>[];
+  final Map<String, _Stored> buckets = <String, _Stored>{};
+  String? pairBlob;
+  bool alwaysConflict = false;
+  int failPuts = 0;
+  bool failDelete = false;
+  Completer<void>? putGate;
+
+  Future<http.StreamedResponse> handle(http.BaseRequest request) async {
+    final body = request is http.Request ? request.body : '';
+    final call = _Call(
+      method: request.method,
+      path: request.url.path,
+      body: body,
+      ifMatch: request.headers['if-match'],
+      authorization: request.headers['authorization'],
+    );
+    calls.add(call);
+    if (request.method == 'POST' && request.url.path.endsWith('/v1/session')) {
+      return _json(200, <String, Object?>{
+        'token': 'sync-token-1',
+        'sync_user_id': 'user-1',
+        'nicename': 'reader',
+      });
+    }
+    if (request.method == 'DELETE' && request.url.path.endsWith('/v1/session')) {
+      if (failDelete) {
+        return _json(500, const <String, Object?>{});
+      }
+      return _json(204, const <String, Object?>{});
+    }
+    if (request.method == 'POST' && request.url.path.endsWith('/v1/pair')) {
+      final decoded = body.isEmpty
+          ? const <String, Object?>{}
+          : (jsonDecode(body) as Map).map(
+              (key, value) => MapEntry(key.toString(), value),
+            );
+      final action = decoded['action'];
+      if (action == 'create') {
+        return _json(200, const <String, Object?>{
+          'code': '654321',
+          'expires_at': 1700000000,
+        });
+      }
+      if (action == 'offer') {
+        pairBlob = decoded['blob'] as String;
+        return _json(200, const <String, Object?>{'ok': true});
+      }
+      return _json(200, <String, Object?>{'ok': true, 'blob': pairBlob ?? ''});
+    }
+    final name = request.url.path.split('/').last;
+    if (request.method == 'GET') {
+      final stored = buckets[name];
+      if (stored == null) {
+        return _json(404, const <String, Object?>{});
+      }
+      return _json(200, _bucketJson(stored));
+    }
+    if (request.method == 'PUT') {
+      if (putGate != null) {
+        final pending = putGate!;
+        putGate = null;
+        await pending.future;
+      }
+      if (failPuts > 0) {
+        failPuts -= 1;
+        return _json(500, const <String, Object?>{});
+      }
+      final decoded = jsonDecode(body) as Map<String, dynamic>;
+      final bytes = Uint8List.fromList(base64Decode(decoded['ciphertext'] as String));
+      final current = buckets[name];
+      final sent = int.tryParse(call.ifMatch ?? '');
+      if (current != null && (alwaysConflict || sent != current.rev)) {
+        return _json(409, _bucketJson(current));
+      }
+      final saved = _Stored((current?.rev ?? 0) + 1, bytes);
+      buckets[name] = saved;
+      return _json(200, _bucketJson(saved));
+    }
+    return _json(404, const <String, Object?>{});
+  }
+
+  Map<String, Object?> _bucketJson(_Stored stored) {
+    return <String, Object?>{
+      'rev': stored.rev,
+      'ciphertext': base64Encode(stored.bytes),
+      'updated_at': 1700000000000,
+    };
+  }
+}
+
+http.StreamedResponse _json(int status, Map<String, Object?> body) {
+  return http.StreamedResponse(
+    Stream<List<int>>.value(utf8.encode(jsonEncode(body))),
+    status,
+    headers: const <String, String>{'content-type': 'application/json'},
+  );
+}
+
+class _RecordingClient extends http.BaseClient {
+  _RecordingClient(this.server);
+
+  final _FakeSyncServer server;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    return server.handle(request);
+  }
+}
+
+class _Rig {
+  _Rig({this.onWifi = true, _FakeSyncServer? server})
+    : clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1)),
+      secrets = MemoryCloudSyncSecretStore(),
+      local = MemoryCloudSyncLocalStore(),
+      server = server ?? _FakeSyncServer() {
+    client = _RecordingClient(this.server);
+    controller = CloudSyncController(
+      secrets: secrets,
+      local: local,
+      clock: clock,
+      connectivity: CloudSyncConnectivitySnapshot(onWifi: onWifi),
+      loginReader: () async => const CloudSyncLogin(
+        loggedIn: true,
+        nicename: 'reader',
+        origin: 'https://www.wnacg.buzz',
+        cookie: _cookie,
+      ),
+      httpClient: client,
+    );
+  }
+
+  final bool onWifi;
+  final ManualCloudSyncClock clock;
+  final MemoryCloudSyncSecretStore secrets;
+  final MemoryCloudSyncLocalStore local;
+  final _FakeSyncServer server;
+  late final _RecordingClient client;
+  late final CloudSyncController controller;
+
+  Future<void> enable() async {
+    await controller.load();
+    await controller.setServerUrl('https://sync.example');
+    await controller.setEnabled(true);
+  }
+}
+
+class _FakeSyncModel extends CloudSyncScreenModel {
+  _FakeSyncModel({required this.loggedIn, this.nicename});
+
+  @override
+  bool ready = false;
+
+  @override
+  bool loggedIn;
+
+  @override
+  String? nicename;
+
+  @override
+  String serverUrl = '';
+
+  @override
+  bool enabled = false;
+
+  @override
+  bool busy = false;
+
+  @override
+  String? recoveryCode;
+
+  @override
+  bool needsRecoveryConfirm = false;
+
+  @override
+  String? message;
+
+  @override
+  String? error;
+
+  @override
+  String? viewLogCleanNotice;
+
+  @override
+  String? pairCode;
+
+  @override
+  List<CloudSyncBucketStatus> buckets = const <CloudSyncBucketStatus>[];
+
+  final List<String> calls = <String>[];
+  String? copied;
+  bool confirmed = false;
+
+  @override
+  Future<void> load() async {
+    ready = true;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setServerUrl(String url) async {
+    final trimmed = url.trim();
+    if (trimmed.isNotEmpty && !trimmed.startsWith('https://')) {
+      error = '同步服务地址必须使用 https://';
+      notifyListeners();
+      return;
+    }
+    serverUrl = trimmed;
+    error = null;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setEnabled(bool value) async {
+    calls.add('setEnabled:$value');
+    if (!loggedIn) {
+      error = '请先登录 wnacg 官网，再开启云同步';
+      notifyListeners();
+      return;
+    }
+    if (value && !serverUrl.startsWith('https://')) {
+      error = '同步服务地址必须使用 https://';
+      notifyListeners();
+      return;
+    }
+    enabled = value;
+    if (value && !confirmed) {
+      recoveryCode = 'WNCG-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH';
+      needsRecoveryConfirm = true;
+    }
+    notifyListeners();
+  }
+
+  @override
+  Future<void> confirmRecoverySaved() async {
+    confirmed = true;
+    recoveryCode = null;
+    needsRecoveryConfirm = false;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> restoreWithRecoveryCode(String code) async {}
+
+  @override
+  Future<void> showPairCode() async {}
+
+  @override
+  Future<void> joinWithPairCode(String code) async {}
+
+  @override
+  Future<void> syncNow() async {
+    calls.add('syncNow');
+    notifyListeners();
+  }
+
+  @override
+  Future<void> restoreFromCloud() async {
+    calls.add('restore');
+    notifyListeners();
+  }
+
+  @override
+  Future<void> signOut() async {
+    calls.add('signOut');
+    notifyListeners();
+  }
+
+  @override
+  Future<void> copyText(String text) async {
+    copied = text;
+    message = '已复制';
+    notifyListeners();
+  }
+}
+
+Future<void> _pump(WidgetTester tester, CloudSyncScreenModel model) async {
+  tester.view.physicalSize = const Size(1200, 2800);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(MaterialApp(home: CloudSyncScreen(model: model)));
+  await tester.pump();
+}

@@ -46,6 +46,48 @@ bool _ffiInitialized = false;
 
 Future<void>? _lifecycleLock;
 Future<void>? _writeLock;
+final Map<Database, _PendingDbWrites> _pendingDbWrites =
+    Map<Database, _PendingDbWrites>.identity();
+final Set<Database> _closingDatabases = Set<Database>.identity();
+
+class _PendingDbWrites {
+  int count = 0;
+  Completer<void>? drained;
+}
+
+/// Synchronously registers an accepted write against [database] before it
+/// enters its queue, preventing [closeStorage] or root switching from closing
+/// [database] while the write is queued or executing.
+///
+/// Throws a [StateError] if [database] is closed or already closing. Every
+/// successful call must be paired with [finishStorageWrite] in a `finally`
+/// block.
+Database registerStorageWrite(Database database) {
+  if (!database.isOpen || _closingDatabases.contains(database)) {
+    throw StateError(
+      'Storage database is closed or closing before write was accepted.',
+    );
+  }
+  final tracker = _pendingDbWrites.putIfAbsent(database, _PendingDbWrites.new);
+  tracker.count += 1;
+  return database;
+}
+
+/// Releases a write previously registered via [registerStorageWrite].
+void finishStorageWrite(Database database) {
+  final tracker = _pendingDbWrites[database];
+  if (tracker == null) {
+    return;
+  }
+  tracker.count -= 1;
+  if (tracker.count <= 0) {
+    final drained = tracker.drained;
+    _pendingDbWrites.remove(database);
+    if (drained != null && !drained.isCompleted) {
+      drained.complete();
+    }
+  }
+}
 
 /// Active SQLite database handle.
 ///
@@ -131,17 +173,21 @@ Future<String> readProperty(String key) async {
 ///
 /// Concurrent calls are serialized to avoid SQLite write-lock contention.
 Future<void> writeProperty(String key, String value) async {
-  final database = db;
-  await _runWrite(() async {
-    if (!database.isOpen) {
-      throw StateError('Storage database was closed before write completed.');
-    }
-    await database.insert(
-      _propertiesTable,
-      <String, Object?>{'k': key, 'v': value},
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-  });
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.insert(
+        _propertiesTable,
+        <String, Object?>{'k': key, 'v': value},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
 }
 
 /// Reads only the requested properties for the local backup allowlist.
@@ -189,12 +235,13 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
   Map<String, String? Function(String?, String)> mergeProperties =
       const <String, String? Function(String?, String)>{},
 }) async {
-  final database = db;
-  return _runWrite(() async {
-    if (!database.isOpen) {
-      throw StateError('Storage database was closed before restore completed.');
-    }
-    return database.transaction((txn) async {
+  final database = registerStorageWrite(db);
+  try {
+    return await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before restore completed.');
+      }
+      return database.transaction((txn) async {
       var imported = 0;
       var preserved = 0;
       var replaced = 0;
@@ -267,6 +314,9 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
       );
     });
   });
+  } finally {
+    finishStorageWrite(database);
+  }
 }
 
 int _backupInt(Object? value) => value is int && value >= 0 ? value : 0;
@@ -280,17 +330,35 @@ Future<void> closeStorage() {
 
 Future<void> _closeUnlocked() async {
   final closingDb = _db;
+  if (closingDb != null) {
+    _closingDatabases.add(closingDb);
+  }
   _db = null;
   _dataDir = null;
   _activeDataDirPath = null;
+
+  if (closingDb != null) {
+    final tracker = _pendingDbWrites[closingDb];
+    if (tracker != null && tracker.count > 0) {
+      final drained = tracker.drained ??= Completer<void>();
+      await drained.future;
+    }
+  }
 
   final pendingWrite = _writeLock;
   if (pendingWrite != null) {
     await pendingWrite;
   }
 
-  if (closingDb != null && closingDb.isOpen) {
-    await closingDb.close();
+  if (closingDb != null) {
+    try {
+      if (closingDb.isOpen) {
+        await closingDb.close();
+      }
+    } finally {
+      _closingDatabases.remove(closingDb);
+      _pendingDbWrites.remove(closingDb);
+    }
   }
 }
 

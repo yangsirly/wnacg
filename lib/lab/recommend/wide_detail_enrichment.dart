@@ -18,6 +18,7 @@ import 'package:wnacg/backend/site.dart' as site;
 import 'comic_tag_cache.dart';
 import 'discovery_mixer.dart';
 import 'folder_analysis_task.dart' show folderAnalysisRetryAfter;
+import 'recommend_helpers.dart';
 import 'tag_engine.dart';
 
 /// Default uncached detail-request budget for the automatic quality-first
@@ -53,6 +54,7 @@ const Duration maxDetailEnrichRetryAfter = Duration(seconds: 8);
 
 const Duration _enrichSleepPollStep = Duration(milliseconds: 100);
 const double _tieDiversityDecay = 0.50;
+const int _ubiquitousRerankMinCandidates = 4;
 
 /// Public detail metadata loaded from one comic detail request.
 class ComicDetailMetadata {
@@ -554,7 +556,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           error is site.SiteHttpException && error.statusCode == 429;
       if (isHttp429 || serverRetryAfter != null) {
         rateLimited = true;
-        final clamped = _clampRetryAfter(serverRetryAfter, safeRetryCap);
+        final clamped = clampRetryAfter(serverRetryAfter, safeRetryCap);
         if (clamped != null) {
           retryAfterApplied = clamped;
         }
@@ -884,9 +886,15 @@ _RerankOutput _rerankWithEngine({
     final listedUtc = original.comic.listedDate?.toUtc();
     final isOlderTier = listedUtc != null &&
         nowUtc.difference(listedUtc).inDays >= olderStratumMinAgeDays;
+    final positiveKeys = <String>{
+      for (final contribution in ranked.contributions)
+        if (contribution.score > 0.0 && contribution.canonicalTag.isNotEmpty)
+          contribution.canonicalTag,
+    };
     final entry = _RerankEntry(
       pick: updatedPick,
       primaryKey: primaryKey,
+      positiveKeys: positiveKeys,
       positiveMatchCount: ranked.positiveMatchCount,
       negativeMatchCount: ranked.negativeMatchCount,
       coarseIndex: ranked.inputIndex,
@@ -960,20 +968,60 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
   final remaining = List<_RerankEntry>.of(entries);
   final selected = <DiscoveryPick>[];
   final tagExposure = <String, int>{};
+  final ubiquitousTags = <String>{};
+  if (entries.length >= _ubiquitousRerankMinCandidates) {
+    final counts = <String, int>{};
+    for (final entry in entries) {
+      for (final key in entry.positiveKeys) {
+        counts[key] = (counts[key] ?? 0) + 1;
+      }
+    }
+    for (final entry in counts.entries) {
+      if (entry.value * 5 >= entries.length * 4) {
+        ubiquitousTags.add(entry.key);
+      }
+    }
+  }
+  final routesByEntry = <_RerankEntry, List<String>>{};
+  for (final entry in entries) {
+    if (entry.pick.score <= 0.0) {
+      routesByEntry[entry] = const <String>[];
+      continue;
+    }
+    final positive = entry.positiveKeys.toList()..sort();
+    final specific = <String>[];
+    for (final key in positive) {
+      if (!ubiquitousTags.contains(key)) {
+        specific.add(key);
+      }
+    }
+    routesByEntry[entry] = specific.isNotEmpty
+        ? specific
+        : (positive.isNotEmpty ? <String>[positive.first] : const <String>[]);
+  }
+  final displayWindow = math.min(entries.length, 18);
+  final routeExposureLimit = (displayWindow / 3).ceil();
   String lastPrimaryKey = '';
   bool? lastWasOlderTier;
 
   while (remaining.isNotEmpty) {
     var bestIdx = 0;
-    var bestEff = _effectiveTierScore(remaining[0], tagExposure);
+    var bestEff = _effectiveTierScore(
+      remaining[0],
+      tagExposure,
+      routesByEntry[remaining[0]]!,
+    );
     for (var i = 1; i < remaining.length; i++) {
       final candidate = remaining[i];
-      final eff = _effectiveTierScore(candidate, tagExposure);
-      final best = remaining[bestIdx];
+      final eff = _effectiveTierScore(
+        candidate,
+        tagExposure,
+        routesByEntry[candidate]!,
+      );
       if (_isBetterCandidate(
         candidate,
         eff,
-        best,
+        remaining[bestIdx],
         bestEff,
         lastPrimaryKey,
         lastWasOlderTier,
@@ -982,11 +1030,47 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
         bestEff = eff;
       }
     }
+
+    final currentBest = remaining[bestIdx];
+    final bestRoutes = routesByEntry[currentBest]!;
+    if (currentBest.pick.score > 0.0 &&
+        _hasSaturatedRoute(bestRoutes, tagExposure, routeExposureLimit)) {
+      final qualityFloor = currentBest.pick.score * 0.80;
+      var alternativeIdx = -1;
+      var alternativeEff = double.negativeInfinity;
+      for (var i = 0; i < remaining.length; i++) {
+        final candidate = remaining[i];
+        final routes = routesByEntry[candidate]!;
+        if (candidate.pick.score < qualityFloor ||
+            _hasSaturatedRoute(routes, tagExposure, routeExposureLimit)) {
+          continue;
+        }
+        final eff = _effectiveTierScore(candidate, tagExposure, routes);
+        if (alternativeIdx < 0 ||
+            _isBetterCandidate(
+              candidate,
+              eff,
+              remaining[alternativeIdx],
+              alternativeEff,
+              lastPrimaryKey,
+              lastWasOlderTier,
+            )) {
+          alternativeIdx = i;
+          alternativeEff = eff;
+        }
+      }
+      if (alternativeIdx >= 0) {
+        bestIdx = alternativeIdx;
+      }
+    }
     final picked = remaining.removeAt(bestIdx);
     selected.add(picked.pick);
+    // Exposure is occurrence-based: a multi-tag work increments every
+    // meaningful positive route, not an arbitrarily assigned quota route.
+    for (final route in routesByEntry[picked]!) {
+      tagExposure[route] = (tagExposure[route] ?? 0) + 1;
+    }
     if (picked.primaryKey.isNotEmpty) {
-      tagExposure[picked.primaryKey] =
-          (tagExposure[picked.primaryKey] ?? 0) + 1;
       lastPrimaryKey = picked.primaryKey;
     } else {
       lastPrimaryKey = '';
@@ -996,12 +1080,35 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
   return selected;
 }
 
-double _effectiveTierScore(_RerankEntry entry, Map<String, int> tagExposure) {
+bool _hasSaturatedRoute(
+  List<String> routes,
+  Map<String, int> tagExposure,
+  int limit,
+) {
+  for (final route in routes) {
+    if ((tagExposure[route] ?? 0) >= limit) {
+      return true;
+    }
+  }
+  return false;
+}
+
+double _effectiveTierScore(
+  _RerankEntry entry,
+  Map<String, int> tagExposure,
+  List<String> routes,
+) {
   final score = entry.pick.score;
-  if (score <= 0.0 || entry.primaryKey.isEmpty) {
+  if (score <= 0.0 || routes.isEmpty) {
     return score;
   }
-  final exposure = tagExposure[entry.primaryKey] ?? 0;
+  var exposure = 0;
+  for (final route in routes) {
+    final candidateExposure = tagExposure[route] ?? 0;
+    if (candidateExposure > exposure) {
+      exposure = candidateExposure;
+    }
+  }
   return score / (1.0 + _tieDiversityDecay * exposure);
 }
 
@@ -1059,6 +1166,7 @@ bool _isBetterCandidate(
 class _RerankEntry {
   final DiscoveryPick pick;
   final String primaryKey;
+  final Set<String> positiveKeys;
   final int positiveMatchCount;
   final int negativeMatchCount;
   final int coarseIndex;
@@ -1068,6 +1176,7 @@ class _RerankEntry {
   const _RerankEntry({
     required this.pick,
     required this.primaryKey,
+    required this.positiveKeys,
     required this.positiveMatchCount,
     required this.negativeMatchCount,
     required this.coarseIndex,
@@ -1088,44 +1197,23 @@ List<String> _cleanTagList(Iterable<String> raw) {
   return result;
 }
 
-Duration? _clampRetryAfter(Duration? value, Duration cap) {
-  if (value == null) {
-    return null;
-  }
-  if (value.isNegative) {
-    return Duration.zero;
-  }
-  return value > cap ? cap : value;
-}
-
-String _formatRetryAfterLabel(Duration duration) {
-  final ms = duration.inMilliseconds;
-  if (ms < 1000) {
-    return '不足 1 秒';
-  }
-  if (ms % 1000 == 0) {
-    return '${duration.inSeconds} 秒';
-  }
-  return '约 ${(ms / 1000).toStringAsFixed(1)} 秒';
-}
-
 String _sanitizeEnrichError(
   Object error, {
   Duration retryAfterCap = maxDetailEnrichRetryAfter,
 }) {
   if (error is site.SiteHttpException) {
     final safeCap = retryAfterCap.isNegative ? Duration.zero : retryAfterCap;
-    final clampedRetryAfter = _clampRetryAfter(error.retryAfter, safeCap);
+    final clampedRetryAfter = clampRetryAfter(error.retryAfter, safeCap);
     final hasWait =
         clampedRetryAfter != null && clampedRetryAfter > Duration.zero;
     if (error.statusCode == 429) {
       if (hasWait) {
-        return '上游限流（HTTP 429，建议等待 ${_formatRetryAfterLabel(clampedRetryAfter)}）';
+        return '上游限流（HTTP 429，建议等待 ${formatRetryAfterLabel(clampedRetryAfter)}）';
       }
       return '上游限流（HTTP 429）';
     }
     if (hasWait) {
-      return '站点响应异常（HTTP ${error.statusCode}，建议等待 ${_formatRetryAfterLabel(clampedRetryAfter)}）';
+      return '站点响应异常（HTTP ${error.statusCode}，建议等待 ${formatRetryAfterLabel(clampedRetryAfter)}）';
     }
     return '站点响应异常（HTTP ${error.statusCode}）';
   }

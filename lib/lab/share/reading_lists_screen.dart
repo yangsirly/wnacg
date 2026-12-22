@@ -5,8 +5,10 @@ import 'package:flutter/services.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/discover/creator_watch_screen.dart';
+import 'package:wnacg/screens/batch_favorite_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/components/images.dart' show ComicImage;
+import 'package:wnacg/screens/favorite_import_screen.dart';
 
 import 'reading_list_codec.dart';
 import 'reading_list_store.dart';
@@ -25,6 +27,8 @@ const Key readingListSavePreviewKey = Key('READING_LIST_SAVE_PREVIEW');
 const Key readingListRetryLoadKey = Key('READING_LIST_RETRY_LOAD');
 const Key readingListConfirmDeleteKey = Key('READING_LIST_CONFIRM_DELETE');
 const Key readingListDetailCopyKey = Key('READING_LIST_DETAIL_COPY');
+const Key favoriteImportEntryKey = Key('FAVORITE_IMPORT_ENTRY');
+const Key batchFavoriteEntryKey = Key('BATCH_FAVORITE_ENTRY');
 
 Key readingListSavedCardKey(String id) => Key('READING_LIST_SAVED_CARD_$id');
 
@@ -151,6 +155,15 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
   void dispose() {
     _importController.dispose();
     super.dispose();
+  }
+
+  Future<void> _openFavoriteImport() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(builder: (_) => const FavoriteImportScreen()),
+    );
+    if (mounted) {
+      await _loadLists();
+    }
   }
 
   Future<void> _loadLists() async {
@@ -516,6 +529,13 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
       key: readingListScreenKey,
       appBar: AppBar(
         title: const Text('我的清单', overflow: TextOverflow.ellipsis),
+        actions: [
+          TextButton(
+            key: favoriteImportEntryKey,
+            onPressed: _openFavoriteImport,
+            child: const Text('导入外部收藏'),
+          ),
+        ],
       ),
       body: SafeArea(
         child: CustomScrollView(
@@ -1292,17 +1312,17 @@ class _SavedReadingListDetailPageState
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            Expanded(
-                              child: Text(
-                                '${items.length} 部作品',
-                                style: theme.textTheme.titleSmall?.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                ),
+                            Text(
+                              '${items.length} 部作品',
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
-                            const SizedBox(width: 8),
                             OutlinedButton.icon(
                               key: readingListDetailCopyKey,
                               onPressed: items.isEmpty
@@ -1316,6 +1336,22 @@ class _SavedReadingListDetailPageState
                                     ),
                               icon: const Icon(Icons.copy, size: 18),
                               label: const Text('复制分享'),
+                            ),
+                            OutlinedButton.icon(
+                              key: batchFavoriteEntryKey,
+                              onPressed: items.isEmpty
+                                  ? null
+                                  : () => unawaited(
+                                      Navigator.of(context).push<void>(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) => BatchFavoriteScreen(
+                                            works: _list.items,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                              icon: const Icon(Icons.star_outline, size: 18),
+                              label: const Text('批量添加到收藏夹'),
                             ),
                           ],
                         ),

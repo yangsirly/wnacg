@@ -1,5 +1,6 @@
 // Offline focused tests for dynamic mirror discovery using synthetic HTML
 // fixtures only. No real network calls, cookies, credentials, or device access.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -528,5 +529,67 @@ void main() {
       expect(login_state.loginState, login_state.LoginState.success);
       expect(login_state.loginUserInfo?.nicename, 'UserA');
     });
+
+    test('discoverMirrors enforces a single total deadline across slow chunks',
+        () async {
+      var cancelled = false;
+      var chunkCount = 0;
+      Timer? emitter;
+      final client = _SlowStreamingClient(
+        onSend: () {
+          final controller = StreamController<List<int>>(
+            onCancel: () {
+              cancelled = true;
+              emitter?.cancel();
+            },
+          );
+          emitter = Timer.periodic(const Duration(milliseconds: 20), (_) {
+            if (controller.isClosed) {
+              return;
+            }
+            chunkCount += 1;
+            controller.add(utf8.encode('<div>chunk $chunkCount</div>'));
+          });
+          return http.StreamedResponse(
+            controller.stream,
+            200,
+            headers: const <String, String>{
+              'content-type': 'text/html; charset=utf-8',
+            },
+          );
+        },
+      );
+
+      final service = MirrorDiscoveryService(
+        clientFactory: () => client,
+        timeout: const Duration(milliseconds: 80),
+        propertyReader: (_) async => '',
+        propertyWriter: (_, __) async {},
+      );
+
+      final result = await service.discoverMirrors(forceRefresh: true);
+      expect(result.mirrors, isEmpty);
+      expect(result.error, isA<TimeoutException>());
+      expect(cancelled, isTrue);
+      expect(client.closed, isFalse);
+      emitter?.cancel();
+    });
   });
+}
+
+class _SlowStreamingClient extends http.BaseClient {
+  _SlowStreamingClient({required this.onSend});
+
+  final http.StreamedResponse Function() onSend;
+  bool closed = false;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    return onSend();
+  }
+
+  @override
+  void close() {
+    closed = true;
+  }
 }

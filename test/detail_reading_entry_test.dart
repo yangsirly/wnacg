@@ -467,6 +467,7 @@ void main() {
 
       // First-time visit: single primary CTA "开始阅读", no CONTINUE_READ_BUTTON.
       expect(find.text('开始阅读'), findsOneWidget);
+      expect(find.byKey(comicInfoDirectoryButtonKey), findsNothing);
       expect(find.byKey(const Key('CONTINUE_READ_BUTTON')), findsNothing);
       expect(find.text('从头阅读'), findsNothing);
 
@@ -593,6 +594,7 @@ void main() {
           data: const MediaQueryData(
             size: Size(320, 640),
             textScaler: TextScaler.linear(1.5),
+            disableAnimations: true,
           ),
           child: MaterialApp(
             navigatorObservers: [routeObserver],
@@ -617,8 +619,47 @@ void main() {
       expect(find.byKey(const Key('CONTINUE_READ_BUTTON')), findsOneWidget);
       expect(find.byKey(const Key('READ_BUTTON')), findsOneWidget);
       expect(find.text('从头阅读'), findsOneWidget);
-      // On 320px/1.5x, scroll to the chapter section; chapters stay collapsed by default.
+      // The floating compact directory stays beside the other left action and
+      // jumps to the existing chapter section on a narrow, enlarged layout.
+      final directory = find.byKey(comicInfoDirectoryButtonKey);
+      expect(directory, findsOneWidget);
+      expect(directory.hitTestable(), findsOneWidget);
+      expect(find.byTooltip('目录'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: directory,
+          matching: find.byIcon(Icons.format_list_bulleted),
+        ),
+        findsOneWidget,
+      );
+      final favorite = find.byKey(const Key('FAVOURITE_BUTTON'));
+      final continueButton = find.byKey(const Key('CONTINUE_READ_BUTTON'));
+      expect(
+        tester.getRect(directory).bottom,
+        closeTo(tester.getRect(continueButton).bottom, 1),
+      );
+      expect(
+        tester.getRect(directory).left,
+        greaterThan(tester.getRect(favorite).right),
+      );
+      expect(
+        tester.getRect(directory).right,
+        lessThan(tester.getRect(continueButton).left),
+      );
+      expect(tester.getRect(directory).bottom, lessThan(630));
       final chapterHeader = find.text('章节 (3)');
+      await tester.tap(directory);
+      await tester.pumpAndSettle();
+      final viewport = tester.getRect(detailScrollable());
+      expect(
+        tester.getRect(chapterHeader).top,
+        lessThan(viewport.top + viewport.height * 0.35),
+      );
+      expect(chapterHeader.hitTestable(), findsOneWidget);
+      expect(find.text('第 1 话'), findsOneWidget);
+      expect(find.text('第 2 话'), findsOneWidget);
+      await tester.tap(chapterHeader);
+      await tester.pumpAndSettle();
       await scrollDetailHeaderIntoClearView(tester, chapterHeader);
       expect(chapterHeader, findsOneWidget);
       expect(find.text('上次读到：第 2 章 · 第 5 页'), findsOneWidget);
@@ -686,6 +727,124 @@ void main() {
       await unmountAndFlush(tester);
       expect(rawHttpRequests, isEmpty);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'ComicInfoScreen directory reveals an offscreen long-content chapter header',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 640));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await runRealAsync(tester, () async {
+        final dir = await Directory.systemTemp.createTemp('wnacg_ux_ser_dir_');
+        tempDirs.add(dir);
+        await initStorage(root: dir.path);
+        await initConfigs();
+      });
+
+      const seriesId = 72600;
+      final chapters = List<({int id, String title})>.generate(
+        12,
+        (index) => (
+          id: seriesId + index + 1,
+          title: '第 ${index + 1} 话',
+        ),
+      );
+      final firstChapterId = chapters.first.id;
+      final longDescription = List<String>.filled(
+        240,
+        '目录前置内容：用于验证长简介下的目录定位。',
+      ).join(' ');
+      final seriesPath = '/photos-index-aid-$seriesId.html';
+      final firstChapterPath = '/photos-index-aid-$firstChapterId.html';
+
+      site.setSiteHttpClient(
+        MockClient((request) async {
+          siteRequests.add(request.url);
+          if (request.url.path == seriesPath) {
+            return _utf8Html(
+              _seriesDetailHtml(
+                seriesId: seriesId,
+                labels: const ['分類：合集'],
+                chapters: chapters,
+                description: '簡介：$longDescription',
+              ),
+            );
+          }
+          if (request.url.path == firstChapterPath) {
+            return _utf8Html(_detailHtml(labels: const ['頁數：1P']));
+          }
+          throw SocketException('Unexpected: ${request.url}');
+        }),
+      );
+
+      for (final disableAnimations in <bool>[false, true]) {
+        await tester.pumpWidget(
+          MediaQuery(
+            data: MediaQueryData(
+              size: const Size(320, 640),
+              disableAnimations: disableAnimations,
+            ),
+            child: MaterialApp(
+              navigatorObservers: [routeObserver],
+              home: const ComicInfoScreen(
+                ComicSimple(
+                  id: seriesId,
+                  cover: 'https://t4.wnimg2.cfd/data/t/72/60/cover.webp',
+                  title: '长简介目录定位测试',
+                  favouriteId: 0,
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final directory = find.byKey(comicInfoDirectoryButtonKey);
+        final description = find.textContaining('目录前置内容');
+        await pumpUntil(
+          tester,
+          () =>
+              directory.evaluate().isNotEmpty &&
+              description.evaluate().isNotEmpty,
+        );
+        final scrollable = detailScrollable();
+        final initialViewport = tester.getRect(scrollable);
+        final chapterHeader = find.text('章节 (12)');
+        final chapterHeaderIncludingOffstage = find.text(
+          '章节 (12)',
+          skipOffstage: false,
+        );
+        expect(description, findsOneWidget);
+        // SliverToBoxAdapter is mounted by Viewport but excluded from default
+        // onstage finders while it lies beyond the visible viewport.
+        expect(chapterHeaderIncludingOffstage, findsOneWidget);
+        expect(chapterHeader, findsNothing);
+        expect(chapterHeader.hitTestable(), findsNothing);
+        expect(
+          tester.getRect(description).bottom,
+          greaterThan(initialViewport.bottom),
+        );
+
+        await tester.tap(directory);
+        await tester.pumpAndSettle();
+        final visibleViewport = tester.getRect(scrollable);
+        final headerRect = tester.getRect(chapterHeader);
+        expect(chapterHeader.hitTestable(), findsOneWidget);
+        expect(
+          headerRect.top,
+          greaterThanOrEqualTo(visibleViewport.top - 1),
+        );
+        expect(
+          headerRect.top,
+          lessThan(visibleViewport.top + visibleViewport.height * 0.35),
+        );
+        expect(find.text('第 1 话').hitTestable(), findsOneWidget);
+        expect(find.text('第 12 话').hitTestable(), findsNothing);
+        expect(tester.takeException(), isNull);
+
+        await unmountAndFlush(tester);
+      }
     },
   );
 
@@ -1034,6 +1193,7 @@ String _seriesDetailHtml({
   required List<String> labels,
   List<String> tags = const <String>[],
   required List<({int id, String title})> chapters,
+  String description = '簡介：测试合集',
 }) {
   final labelHtml = labels.map((l) => '<label>$l</label>').join();
   final tagHtml = tags.isEmpty
@@ -1049,7 +1209,7 @@ String _seriesDetailHtml({
 <!doctype html>
 <html><body>
   <div class="asTB">
-    <div class="asTBcell uwconn">$labelHtml$tagHtml<p>簡介：测试合集</p></div>
+    <div class="asTBcell uwconn">$labelHtml$tagHtml<p>$description</p></div>
     <div class="asTBcell uwuinfo"><p>Uploader</p></div>
   </div>
   <div class="cc filter sr_filter" id="sr_pub" data-order="asc" data-mode="list" data-aid="$seriesId" data-page="1" data-total="${chapters.length}" data-per="12" data-pageurl="/photos-index-aid-$seriesId-page-%5B%23page%23%5D.html"></div>

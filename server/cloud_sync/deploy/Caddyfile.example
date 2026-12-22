@@ -1,0 +1,20 @@
+# Replace sync.example.com with the public name. TLS ends here.
+# Only /healthz and /v1/* reach the loopback service.
+sync.example.com {
+	handle /healthz {
+		reverse_proxy 127.0.0.1:8787 {
+			header_up Cookie ""
+		}
+	}
+	handle /v1/* {
+		request_body {
+			max_size 8MB
+		}
+		reverse_proxy 127.0.0.1:8787 {
+			header_up Cookie ""
+		}
+	}
+	handle {
+		respond "not found" 404
+	}
+}

@@ -9,6 +9,7 @@
 import 'package:wnacg/basic/entities.dart' show FetchComicResult;
 
 import 'discovery_session.dart';
+import 'recommend_helpers.dart';
 
 /// Maximum number of distinct label spellings a wide plan keeps.
 const int maxDiscoveryWideLabels = 50;
@@ -45,7 +46,9 @@ class WideDiscoveryPlan {
 
   WideDiscoveryPlan(List<String> tags, {int seed = 0})
       : _seed = seed,
-        _tags = List<String>.unmodifiable(_sanitizeTags(tags)) {
+        _tags = List<String>.unmodifiable(
+          sanitizeRecommendTags(tags, maxCount: maxDiscoveryWideLabels),
+        ) {
     _states = <_WideTagState>[
       for (final tag in _tags) _WideTagState(tag),
     ];
@@ -626,20 +629,4 @@ class _WideRequest {
     required this.page,
     required this.isRetry,
   });
-}
-
-List<String> _sanitizeTags(List<String> tags) {
-  final cleaned = <String>[];
-  final seen = <String>{};
-  for (final raw in tags) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty || !seen.add(trimmed)) {
-      continue;
-    }
-    cleaned.add(trimmed);
-    if (cleaned.length >= maxDiscoveryWideLabels) {
-      break;
-    }
-  }
-  return cleaned;
 }

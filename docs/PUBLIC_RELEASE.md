@@ -1,74 +1,20 @@
-# 公开发布准备
+# 发布、安装与源码核验
 
-本文只描述从私有 `main` 准备公开源码和 Android Release 的流程。当前仓库仍然是私有的，本文不表示已经取得所有代码授权，也不授予项目整体许可证。
+## 查找正式发行版
 
-## 当前阻塞
+Android 正式发行版以[最新 GitHub Release](https://github.com/yangsirly/wnacg/releases/latest)为准。仓库 `main` 分支是持续变化的源码，`pubspec.yaml` 中的版本号说明源码版本，不代表对应版本已经发布。正式 APK、源码与测试构建产物不是同一类文件，不要把测试包当作正式更新包。
 
-- `PROVENANCE.md` 记录的早期代码来源和授权链仍需由维护者核实。
-- `THIRD_PARTY_NOTICES.md` 还需要完成直接依赖和原生依赖的许可证复核。
-- 公开安装包必须使用独立保管的正式发布密钥。当前本地验收包使用测试密钥，不能上传为公开安装包。
-- 公开前应使用 `scripts/prepare_public_source.ps1` 生成干净源码包，并由另一位审阅者检查清单和链接。
+Release tag 使用 `v<semver>+<build>` 标识版本和构建号。正式 ARM64 APK 使用 `wnacg-v<semver>-arm64.apk` 命名，例如 `wnacg-v1.2.3-arm64.apk`。`SHA256SUMS.txt` 只将实际上传的文件名对应到其 SHA-256 值。它不以 tag 作为文件名，也不表示必须额外上传 `.idsig` 文件。`.idsig` 不是 APK。历史 APK 资产可能在文件名中带构建号，应以 Release 页面实际列出的文件为准。
 
-## 源码包
+## 校验与安装
 
-在准备公开的提交上运行：
+1. 从正式 Release 页面下载 APK 和 `SHA256SUMS.txt`，确认两者属于同一 Release，并核对 tag、说明和文件名。
+2. 按清单中 APK 的准确文件名核对 SHA-256。哈希可帮助发现文件损坏或不匹配，但不能单独证明 APK 的来源或签名身份。需要进一步确认时，应将 APK 签名证书与可信的正式版本或其他可信来源提供的信息比对。
+3. 使用 Android 系统安装确认完成安装。Android 可能要求允许所用安装程序安装未知来源应用。应用内手动更新也会先核验下载文件的哈希，再请求系统安装确认。
+4. 原位更新前，确认新 APK 与已安装应用的 application ID 相同、签名证书一致，且 Android `versionCode` 更高。条件不满足时，Android 不会将其作为正常覆盖更新安装。不要用测试构建替代正式资产。
 
-```powershell
-pwsh -NoProfile -File .\scripts\prepare_public_source.ps1 -Commit HEAD
-```
+## 核验源码与许可信息
 
-脚本只写入被 Git 忽略的 `build/public-release/`，会排除本地协作文档、设备验收记录、构建产物和当前尚未审阅的自动发布工作流。它会检查必需入口文件、仓库内 Markdown 相对链接，并写出源码包、文件清单和 SHA-256。脚本失败时不会生成可交付包。
+将 Release 对应的源码 tag 或提交与公开源码进行比对。当前 `main` 分支会变化，不能单独作为某个发行版的固定源码记录。核对 `pubspec.yaml` 中的源码版本，并结合 Release 说明和资产校验清单检查。
 
-## GitHub Release
-
-首个公开版本应先创建 Draft Release，上传经过正式签名的 ARM64 APK、SHA-256 清单和变更说明，完成人工检查后再点击发布。不要把 Source code 压缩包当作 APK，也不要让工作流自动公开 Release、自动向社区发消息或静默复用旧资产。
-
-当前源码构建版本为 **1.0.2**，对应 Android `versionCode` **65**（公开首版为 **1.0.0** / `versionCode` **56**）。`v1.0.2+65` 的正式 GitHub Release 尚未发布，当前不记录该版本的正式 APK 文件名或 SHA-256 校验值；发布后以实际 Draft Release 上传的 ARM64 APK、源码包和 `SHA256SUMS.txt` 为准。Android 的 `versionCode` 需要保持递增。因为已有安装使用过 `55`，若仍使用同一包名和签名，后续公开版本必须使用 `56` 或更高，否则 Android 会把它判定为降级包。只有另起包名并接受无法覆盖旧安装时，才可以把 `versionCode` 重置为 `1`。
-
-## 应用内更新
-
-第一版已在「设置 → 软件版本」接入手动更新。客户端请求公开 GitHub Releases API，只接受非草稿、非预发布版本，寻找文件名包含 `arm64` 或 `arm64-v8a` 的正式 APK，以及同名 `.sha256`、`.sha256sum` 或标准 `SHA256SUMS` 校验文件，下载到应用专用目录后校验哈希，再通过 Android 系统安装确认页面调起安装。首次安装更新需要用户允许该应用请求安装未知来源应用。应用不会在启动时联网，也不会后台轮询。
-
-Release 的 tag 建议使用 `v1.0.2+65` 这种形式，把展示版本和 Android build number 一起写入，确保同一展示版本的后续构建也能被正确比较。
-
-当前私有发布工作流已经按完整版本号生成 tag，Android 只构建 `arm64-v8a`，资产名格式为 `wnacg-v<version>-arm64.apk`（例如 `wnacg-v1.0.2+65-arm64.apk`），并在同一 Draft Release 上传 `SHA256SUMS.txt`。工作流仍需维护者手动触发和配置正式签名密钥，发布前还要由维护者人工检查并点击发布。
-
-更新实现会限制 GitHub 仓库和 Release 资产路径，拒绝其他主机的下载地址。下载失败、代理不可用、权限被拒绝、文件过大、校验不一致或系统签名不一致时停止安装并保留当前版本。
-
-应用内更新仍需要维护者发布正式签名 APK、更新 SHA-256 和 Release 说明。GitHub 只提供托管和下载，不替项目保管 Android 发布密钥，也不能替客户端验证一个没有签名和哈希的文件。
-
-## 生成正式 Android 签名
-
-发布密钥只生成一次，之后所有同包名的正式版本都必须继续使用它。不要使用仓库内的 `debug.keystore`，不要把 keystore、密码、Base64 文件或密码写入 Git。
-
-在 Windows PowerShell 中运行下面的命令。`keytool` 会交互式询问 keystore 密码、密钥密码和证书信息：
-
-```powershell
-$keystore = Join-Path $env:USERPROFILE 'wnacg-release.jks'
-& keytool -genkeypair -v -storetype JKS `
-  -keystore $keystore `
-  -alias wnacg-release `
-  -keyalg RSA -keysize 4096 -validity 10000
-```
-
-生成后应把 JKS 文件复制到至少两个离线安全位置。丢失它会导致以后无法更新同包名应用。建议单独记录下面三项，密码不要写进项目文件：
-
-- keystore 文件路径
-- keystore 密码
-- alias `wnacg-release` 及密钥密码
-
-GitHub Actions 使用以下仓库 Secret 和 Variable：
-
-```powershell
-$base64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($keystore))
-$base64 | gh secret set KEY_FILE_BASE64 --repo yangsirly/wnacg
-gh secret set KEY_PASSWORD --repo yangsirly/wnacg
-gh secret set KEY_STORE_PASSWORD --repo yangsirly/wnacg
-gh variable set KEY_ALIAS --body 'wnacg-release' --repo yangsirly/wnacg
-```
-
-执行 `gh secret set KEY_PASSWORD` 和 `gh secret set KEY_STORE_PASSWORD` 时，按提示输入密码。不要把密码放进 `--body`、PowerShell 历史或聊天记录。完成后在 GitHub 的 **Settings → Secrets and variables → Actions** 中只核对名称，不查看或复制 Secret 内容。
-
-配置完成后，在 GitHub 的 **Actions → Release → Run workflow** 手动运行。工作流会先完成分析和测试，再构建 ARM64 APK，使用这些 Secret 签名，并拒绝 Debug 证书。首次运行建议保留 Draft Release，下载 APK 后用 `apksigner verify --print-certs` 核对证书摘要，再人工点击发布。
-
-当前手机上的 +55 使用 Debug 证书。Android 不允许新的正式证书直接覆盖这个安装。首次公开安装需要先卸载开发包，或者把公开版换成全新的 application ID。卸载会删除应用私有数据，需先导出可恢复的本地数据。之后所有正式版本都必须使用同一份正式 keystore，不能重新生成一份替代它。
+在使用或再分发源码前，应检查来源记录和适用的组件许可。仓库没有声明适用于整个项目的单一许可证。请查看 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) 及第三方组件各自附带的许可文件。声明文件不能替代对各组件及源码贡献授权情况的核实。如有来源或许可疑问，应先解决再分发。

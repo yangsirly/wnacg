@@ -71,7 +71,7 @@ class ReleaseVersion implements Comparable<ReleaseVersion> {
   @override
   String toString() => '$major.$minor.$patch+$build';
 
-  String get displayName => build == 0 ? '$major.$minor.$patch' : toString();
+  String get displayName => '$major.$minor.$patch';
 }
 
 class AppUpdateRelease {
@@ -106,15 +106,24 @@ class AppUpdateException implements Exception {
 }
 
 class AppUpdateService {
-  AppUpdateService({http.Client? client, MethodChannel? channel})
-    : _client = client ?? http.Client(),
-      _channel = channel ?? const MethodChannel('methods');
+  AppUpdateService({
+    http.Client? client,
+    MethodChannel? channel,
+    Future<ReleaseVersion> Function()? currentVersion,
+  }) : _ownsClient = client == null,
+       _client = client ?? http.Client(),
+       _channel = channel ?? const MethodChannel('methods'),
+       _versionReader = currentVersion;
 
+  final bool _ownsClient;
   final http.Client _client;
   final MethodChannel _channel;
+  final Future<ReleaseVersion> Function()? _versionReader;
 
   void close() {
-    _client.close();
+    if (_ownsClient) {
+      _client.close();
+    }
   }
 
   Future<AppUpdateRelease?> checkForUpdate() async {
@@ -137,7 +146,10 @@ class AppUpdateService {
       throw const AppUpdateException('更新信息格式无效');
     }
     final release = _parseRelease(decoded);
-    final current = await _currentVersion();
+    final current = await (_versionReader?.call() ?? _currentVersion());
+    // Android requires versionCode to increase even when versionName increases.
+    // A build-less tag cannot prove that it is safe for a known installed build.
+    if (current.build > 0 && release.version.build <= current.build) return null;
     return release.version.compareTo(current) > 0 ? release : null;
   }
 
@@ -266,10 +278,17 @@ class AppUpdateService {
     final checksum = checksumCandidates.first;
     final apkUri = _validatedAssetUri(apk.url);
     final checksumUri = _validatedAssetUri(checksum.url);
+    var releaseName = '${json['name'] ?? tagName}';
+    try {
+      // Legacy releases often use the machine tag as their human-facing name.
+      releaseName = ReleaseVersion.parse(releaseName).displayName;
+    } on FormatException {
+      // Preserve descriptive release titles.
+    }
     return AppUpdateRelease(
       version: version,
       tagName: tagName,
-      releaseName: '${json['name'] ?? tagName}',
+      releaseName: releaseName,
       apkUri: apkUri,
       checksumUri: checksumUri,
       apkName: apk.name,

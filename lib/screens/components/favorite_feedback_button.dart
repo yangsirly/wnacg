@@ -55,10 +55,8 @@ class FavoriteFeedbackButton extends StatelessWidget {
                 : Center(child: currentChild);
           },
           transitionBuilder: (Widget child, Animation<double> animation) {
-            final curved = CurvedAnimation(
-              parent: animation,
-              curve: Curves.easeOutCubic,
-            );
+            final curved = CurveTween(curve: Curves.easeOutCubic)
+                .animate(animation);
             return FadeTransition(
               opacity: curved,
               child: ScaleTransition(

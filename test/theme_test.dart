@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/configs/custom_theme.dart';
 import 'package:wnacg/configs/themes.dart';
 
 void main() {
@@ -40,5 +41,48 @@ void main() {
     expect(Theme.of(context).useMaterial3, isFalse);
     expect(side.width, 0);
     expect(side.color, Colors.grey.shade200);
+  });
+
+  test('dark custom theme uses dark colorScheme defaults and keeps custom colors',
+      () {
+    const customPrimary = Color(0xFF33AAFF);
+    const customScaffold = Color(0xFF101216);
+    const customCard = Color(0xFF1A1E24);
+    const customAppBar = Color(0xFF151920);
+    const customAppBarFg = Color(0xFFEAEFF5);
+    const customBottomBg = Color(0xFF12151A);
+    const customBottomSel = Color(0xFF55CCFF);
+    const customBottomUnsel = Color(0xFF8892A0);
+    const customDivider = Color(0xFF2B313B);
+
+    final theme = CustomTheme(
+      id: 'dark-custom',
+      name: 'Dark Custom',
+      isDark: true,
+      colors: const CustomThemeColors(
+        primary: customPrimary,
+        scaffoldBackground: customScaffold,
+        cardColor: customCard,
+        appBarColor: customAppBar,
+        appBarForeground: customAppBarFg,
+        bottomNavBackground: customBottomBg,
+        bottomNavSelected: customBottomSel,
+        bottomNavUnselected: customBottomUnsel,
+        dividerColor: customDivider,
+      ),
+    );
+
+    final built = buildCustomThemeData(theme, ThemeData.light());
+    expect(built.brightness, Brightness.dark);
+    expect(built.colorScheme.brightness, Brightness.dark);
+    expect(built.colorScheme.onSurface, ColorScheme.dark().onSurface);
+    expect(built.colorScheme.primary, customPrimary);
+    expect(built.colorScheme.secondary, customPrimary);
+    expect(built.colorScheme.surface, customCard);
+    expect(built.scaffoldBackgroundColor, customScaffold);
+    expect(built.cardColor, customCard);
+    expect(built.appBarTheme.backgroundColor, customAppBar);
+    expect(built.appBarTheme.foregroundColor, customAppBarFg);
+    expect(built.dividerColor, customDivider);
   });
 }

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_search_bar/flutter_search_bar.dart' as sb;
 import 'package:wnacg/backend/jm_bridge.dart' as jm;
+import 'package:wnacg/backend/jm_title_query.dart' as jm_query;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
@@ -12,6 +13,7 @@ import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'components/comic_pager.dart';
 import 'components/jm_bridge_dialog.dart';
+import 'components/jm_search_metadata.dart';
 
 const Key searchJmBridgeActionKey = Key('SEARCH_JM_BRIDGE_ACTION');
 const Key searchJmHintBannerKey = Key('SEARCH_JM_HINT_BANNER');
@@ -19,6 +21,13 @@ const Key searchJmHintButtonKey = Key('SEARCH_JM_HINT_BUTTON');
 const Key searchJmLookupErrorKey = Key('SEARCH_JM_LOOKUP_ERROR');
 const Key searchJmLookupRetryKey = Key('SEARCH_JM_LOOKUP_RETRY');
 const Key searchJmResolvedBannerKey = Key('SEARCH_JM_RESOLVED_BANNER');
+const Key searchJmEmptyWnacgKey = Key('SEARCH_JM_EMPTY_WNACG');
+const Key searchJmTitleInputKey = Key('SEARCH_JM_TITLE_INPUT');
+const Key searchJmTitleSubmitKey = Key('SEARCH_JM_TITLE_SUBMIT');
+const Key searchJmAuthorSubmitKey = Key('SEARCH_JM_AUTHOR_SUBMIT');
+const Key searchDigitSourceKey = Key('SEARCH_DIGIT_SOURCE');
+const Key searchTitleSourceKey = Key('SEARCH_TITLE_SOURCE');
+const Key searchJmRelatedKey = Key('SEARCH_JM_RELATED');
 
 const List<({String value, String label})> searchSortOptions = [
   (value: site.searchSortCreateTimeDesc, label: '最新'),
@@ -44,6 +53,8 @@ class SearchScreen extends StatefulWidget {
   State<StatefulWidget> createState() => _SearchScreenState();
 }
 
+enum _JmQueryMode { title, author, related }
+
 class _SearchScreenState extends State<SearchScreen> {
   late String _sort = site.supportedSearchSorts.contains(widget.initialSort)
       ? widget.initialSort
@@ -51,11 +62,41 @@ class _SearchScreenState extends State<SearchScreen> {
   late String _host;
   late numeric_source.NumericSearchSource _numericSearchSource;
   int _requestGeneration = 0;
-  bool _firstPageEmpty = false;
+  int _titleRevision = 0;
+  bool _showTitle = false;
+  bool _sourceChosen = false;
+  bool _manualBridge = false;
+  bool _jmResolving = false;
+  bool _leaving = false;
+  _JmQueryMode _jmQueryMode = _JmQueryMode.title;
+  bool _titlePageLoading = false;
+  int _lookupGeneration = 0;
+  int? _digitResultCount;
+  int? _titleResultCount;
+  String? _titleQuery;
+  String? _prefilledRawTitle;
+  String? _prefilledCleanTitle;
   jm.JmAlbumMetadata? _resolvedJmMetadata;
   String? _jmLookupError;
-  Future<void>? _jmResolveFuture;
-  final Map<int, String> _pageCursors = <int, String>{};
+  bool _jmLookupRetryable = true;
+  final _titleController = TextEditingController();
+  final Map<String, Map<int, String>> _pageCursors = {};
+  final Map<String, Future<FetchComicResult>> _pageFlights = {};
+
+  String? get _jmId {
+    if (_manualBridge) return null;
+    final explicit = jm.parseExplicitJmQuery(widget.keyword);
+    if (explicit != null) return explicit;
+    if (_numericSearchSource == numeric_source.NumericSearchSource.wnacgOnly) {
+      return null;
+    }
+    return jm.parseJmId(widget.keyword);
+  }
+
+  bool get _both => !_manualBridge &&
+      jm.parseExplicitJmQuery(widget.keyword) == null &&
+      _jmId != null &&
+      _numericSearchSource == numeric_source.NumericSearchSource.both;
 
   @override
   void initState() {
@@ -63,9 +104,7 @@ class _SearchScreenState extends State<SearchScreen> {
     _host = _readCurrentHost();
     _numericSearchSource = numeric_source.numericSearchSource;
     host_config.hostEvent.subscribe(_onHostChanged);
-    numeric_source.numericSearchSourceEvent.subscribe(
-      _onNumericSearchSourceChanged,
-    );
+    numeric_source.numericSearchSourceEvent.subscribe(_onNumericSearchSourceChanged);
   }
 
   @override
@@ -78,13 +117,31 @@ class _SearchScreenState extends State<SearchScreen> {
     }
   }
 
-  void _resetScope() {
+  void _invalidatePages() {
     _requestGeneration++;
-    _firstPageEmpty = false;
+    _titlePageLoading = false;
+    _digitResultCount = null;
+    _titleResultCount = null;
+    _pageCursors.clear();
+    _pageFlights.clear();
+  }
+
+  void _resetScope() {
+    _invalidatePages();
+    _lookupGeneration++;
+    _titleRevision++;
+    _showTitle = false;
+    _sourceChosen = false;
+    _manualBridge = false;
+    _jmResolving = false;
+    _jmQueryMode = _JmQueryMode.title;
+    _titleQuery = null;
+    _prefilledRawTitle = null;
+    _prefilledCleanTitle = null;
+    _titleController.clear();
     _resolvedJmMetadata = null;
     _jmLookupError = null;
-    _jmResolveFuture = null;
-    _pageCursors.clear();
+    _jmLookupRetryable = true;
   }
 
   String _readCurrentHost() {
@@ -97,30 +154,18 @@ class _SearchScreenState extends State<SearchScreen> {
 
   void _onHostChanged(Object? _) {
     final nextHost = _readCurrentHost();
-    if (nextHost == _host) {
-      return;
-    }
-    _resetScope();
-    if (!mounted) {
-      _host = nextHost;
-      return;
-    }
+    if (!mounted || nextHost == _host) return;
     setState(() {
+      _resetScope();
       _host = nextHost;
     });
   }
 
   void _onNumericSearchSourceChanged(Object? _) {
     final nextSource = numeric_source.numericSearchSource;
-    if (nextSource == _numericSearchSource) {
-      return;
-    }
-    _resetScope();
-    if (!mounted) {
-      _numericSearchSource = nextSource;
-      return;
-    }
+    if (!mounted || nextSource == _numericSearchSource) return;
     setState(() {
+      _resetScope();
       _numericSearchSource = nextSource;
     });
   }
@@ -133,12 +178,15 @@ class _SearchScreenState extends State<SearchScreen> {
     inBar: false,
     setState: setState,
     onSubmitted: (value) {
-      if (value.isNotEmpty) {
+      if (value.trim().isNotEmpty) {
+        _leaving = true;
+        _requestGeneration++;
+        _lookupGeneration++;
         Navigator.pushReplacement(
           context,
           MaterialPageRoute(
             builder: (context) => SearchScreen(
-              keyword: value,
+              keyword: value.trim(),
               initialSort: _sort,
               jmMetadataFetcher: widget.jmMetadataFetcher,
             ),
@@ -153,6 +201,8 @@ class _SearchScreenState extends State<SearchScreen> {
           _sort == site.searchSortCreateTimeDesc
               ? widget.keyword
               : '${widget.keyword} · $sortLabel',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
         ),
         actions: [
           _searchBar.getSearchAction(context),
@@ -160,11 +210,7 @@ class _SearchScreenState extends State<SearchScreen> {
             key: searchJmBridgeActionKey,
             tooltip: '禁漫号查找',
             icon: const Icon(Icons.tag_rounded),
-            onPressed: () => unawaited(
-              _openJmBridge(
-                initialId: jm.parseJmId(widget.keyword) ?? '',
-              ),
-            ),
+            onPressed: () => unawaited(_openJmBridge()),
           ),
           _buildSortMenu(),
         ],
@@ -174,420 +220,417 @@ class _SearchScreenState extends State<SearchScreen> {
 
   String _currentSortLabel() {
     for (final option in searchSortOptions) {
-      if (option.value == _sort) {
-        return option.label;
-      }
+      if (option.value == _sort) return option.label;
     }
     return '最新';
   }
 
-  Widget _buildSortMenu() {
-    return PopupMenuButton<String>(
-      key: const Key('SEARCH_SORT_BUTTON'),
-      tooltip: '排序',
-      icon: const Icon(Icons.sort),
-      initialValue: _sort,
-      onSelected: (value) {
-        if (value == _sort) {
-          return;
-        }
-        setState(() {
-          _sort = value;
+  Widget _buildSortMenu() => PopupMenuButton<String>(
+    key: const Key('SEARCH_SORT_BUTTON'),
+    tooltip: '排序',
+    icon: const Icon(Icons.sort),
+    initialValue: _sort,
+    onSelected: (value) {
+      if (value == _sort) return;
+      setState(() {
+        _sort = value;
+        if (_resolvedJmMetadata != null) {
+          _invalidatePages();
+        } else {
           _resetScope();
-        });
-      },
-      itemBuilder: (context) {
-        return searchSortOptions
-            .map(
-              (option) => CheckedPopupMenuItem<String>(
-                value: option.value,
-                checked: option.value == _sort,
-                child: Text(option.label),
-              ),
-            )
-            .toList();
-      },
-    );
-  }
+        }
+      });
+    },
+    itemBuilder: (context) => searchSortOptions.map((option) =>
+      CheckedPopupMenuItem<String>(
+        value: option.value,
+        checked: option.value == _sort,
+        child: Text(option.label),
+      ),
+    ).toList(),
+  );
 
   @override
   void dispose() {
     _requestGeneration++;
+    _lookupGeneration++;
     host_config.hostEvent.unsubscribe(_onHostChanged);
-    numeric_source.numericSearchSourceEvent.unsubscribe(
-      _onNumericSearchSourceChanged,
-    );
+    numeric_source.numericSearchSourceEvent.unsubscribe(_onNumericSearchSourceChanged);
     _textEditController.dispose();
+    _titleController.dispose();
     super.dispose();
   }
 
-  Future<void> _openJmBridge({String initialId = ''}) async {
-    final parsedTitle = await showJmBridgeDialog(
+  Future<void> _openJmBridge() async {
+    final generation = _requestGeneration;
+    final title = await showJmBridgeDialog(
       context: context,
-      initialId: initialId,
+      initialId: jm.parseJmId(widget.keyword) ?? '',
       fetchMetadata: widget.jmMetadataFetcher,
     );
-    if (!mounted || parsedTitle == null || parsedTitle.trim().isEmpty) {
+    if (!mounted || generation != _requestGeneration ||
+        title == null || title.trim().isEmpty) {
       return;
     }
-    Navigator.pushReplacement(
-      context,
-      MaterialPageRoute(
-        builder: (context) => SearchScreen(
-          keyword: parsedTitle.trim(),
-          initialSort: _sort,
-          jmMetadataFetcher: widget.jmMetadataFetcher,
-        ),
-      ),
-    );
+    setState(() {
+      _resetScope();
+      _manualBridge = true;
+      _titleQuery = title.trim();
+      _titleController.text = title.trim();
+    });
   }
 
-  Widget _buildJmHintBanner(
-    BuildContext context,
-    String jmId, {
-    required bool isExplicit,
-  }) {
-    final theme = Theme.of(context);
-    final hintText = isExplicit
-        ? 'WNACG 暂无结果；检测到禁漫号 JM $jmId（与 WNACG 漫画 ID 无关）'
-        : 'WNACG 暂无 $jmId 的结果；若这是禁漫号，可解析标题后重试';
-    final buttonLabel = isExplicit ? '解析标题并搜索' : '解析标题并重试';
-    return Material(
-      key: searchJmHintBannerKey,
-      color: theme.colorScheme.secondaryContainer,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        child: Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            Text(
-              hintText,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSecondaryContainer,
-              ),
-            ),
-            TextButton(
-              key: searchJmHintButtonKey,
-              style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                minimumSize: const Size(0, 32),
-              ),
-              onPressed: () => unawaited(_openJmBridge(initialId: jmId)),
-              child: Text(buttonLabel),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  bool _scopeCurrent(int generation, String sort, String activeHost) =>
+      mounted && !_leaving && generation == _requestGeneration && sort == _sort &&
+      activeHost == _host && activeHost == _readCurrentHost();
 
-  void _ensureJmOnlyResolved(
-    String jmId, {
-    required int generation,
-    required String sort,
-    required String activeHost,
-  }) {
-    if (_jmResolveFuture != null ||
-        _resolvedJmMetadata != null ||
-        _jmLookupError != null) {
-      return;
-    }
-    _jmResolveFuture = _resolveJmOnly(
-      jmId,
-      generation: generation,
-      sort: sort,
-      activeHost: activeHost,
-    );
-  }
-
-  Future<void> _resolveJmOnly(
-    String jmId, {
-    required int generation,
-    required String sort,
-    required String activeHost,
-  }) async {
-    final fetcher = widget.jmMetadataFetcher ?? jm.fetchJmAlbumMetadata;
-    bool isStale() =>
-        !mounted ||
-        generation != _requestGeneration ||
-        sort != _sort ||
-        activeHost != _host ||
-        activeHost != _readCurrentHost() ||
-        _numericSearchSource != numeric_source.NumericSearchSource.jmOnly;
-    try {
-      final metadata = await fetcher(jmId);
-      if (isStale()) return;
-      final title = metadata.title.trim();
-      if (title.isEmpty) {
-        setState(() {
-          _jmResolveFuture = null;
-          _jmLookupError = '禁漫号 JM $jmId 返回的标题为空，无法搜索 WNACG。';
-        });
-        return;
+  void _ensureJmResolved(String id) {
+    if (_leaving || _jmResolving || _resolvedJmMetadata != null || _jmLookupError != null) return;
+    _jmResolving = true;
+    final generation = _requestGeneration;
+    final lookup = ++_lookupGeneration;
+    final sort = _sort;
+    final activeHost = _host;
+    // A synchronous injected failure must not call setState during build.
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      bool current() {
+        final valid = _scopeCurrent(generation, sort, activeHost) &&
+            lookup == _lookupGeneration;
+        if (!valid && generation == _requestGeneration && lookup == _lookupGeneration) {
+          _jmResolving = false;
+        }
+        return valid;
       }
-      setState(() {
-        _jmResolveFuture = null;
-        _resolvedJmMetadata = jm.JmAlbumMetadata(
-          jmId: metadata.jmId,
-          title: title,
+      if (!current()) return;
+      try {
+        final fetcher = widget.jmMetadataFetcher ?? jm.fetchJmAlbumMetadata;
+        final metadata = await fetcher(id);
+        if (!current()) return;
+        final title = jm_query.jmTitleQuery(
+          metadata.title,
           author: metadata.author,
-          sourceUri: metadata.sourceUri,
-        );
-        _jmLookupError = null;
-      });
-    } on jm.JmBridgeChallengeException {
-      if (isStale()) return;
-      setState(() {
-        _jmResolveFuture = null;
-        _jmLookupError = 'JM 页面返回了人机验证，已停止请求。请稍后再试或直接使用漫画标题搜索。';
-      });
-    } on jm.JmBridgeException catch (error) {
-      if (isStale()) return;
-      setState(() {
-        _jmResolveFuture = null;
-        _jmLookupError = '禁漫号 JM $jmId 解析失败：${error.message}';
-      });
-    } catch (_) {
-      if (isStale()) return;
-      setState(() {
-        _jmResolveFuture = null;
-        _jmLookupError = '禁漫号 JM $jmId 解析失败，请检查网络或直接使用漫画标题搜索。';
-      });
-    }
+        ).trim();
+        if (title.isEmpty) throw const jm.JmBridgeException('Missing title');
+        setState(() {
+          _jmResolving = false;
+          _resolvedJmMetadata = metadata;
+          // Preserve a title the user submitted while the lookup was pending.
+          if (_titleQuery == null) {
+            _titleQuery = title;
+            if (_both && title == widget.keyword.trim()) {
+              _titleResultCount = _digitResultCount;
+            }
+            if (_titleController.text.trim().isEmpty) {
+              _prefilledRawTitle = metadata.title.trim();
+              _prefilledCleanTitle = title;
+              _titleController.text = _prefilledRawTitle!;
+            }
+          }
+        });
+      } catch (error) {
+        if (!current()) return;
+        final failure = jm.jmBridgeFailure(error);
+        setState(() {
+          _jmResolving = false;
+          _jmLookupError = failure.label;
+          _jmLookupRetryable = failure.canRetry;
+        });
+      }
+    });
   }
 
-  Widget _buildJmResolvedBanner(
-    BuildContext context,
-    jm.JmAlbumMetadata metadata,
-  ) {
-    final theme = Theme.of(context);
+  void _applyJmQuery(String query, _JmQueryMode mode) {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      final changed = _titleQuery != query;
+      if (changed || (_titleResultCount == 0 && !_titlePageLoading)) {
+        _titleRevision++;
+        if (changed) _titlePageLoading = false;
+        _titleResultCount = _both && query == widget.keyword.trim()
+            ? _digitResultCount : null;
+        _titleQuery = query;
+        _pageCursors.remove('title');
+      }
+      _jmQueryMode = mode;
+      _showTitle = true;
+      _sourceChosen = true;
+    });
+  }
+
+  void _submitTitle({bool related = false}) {
+    final enteredTitle = _titleController.text.trim();
+    if (enteredTitle.isEmpty) return;
+    final title = !related && enteredTitle == _prefilledRawTitle
+        ? _prefilledCleanTitle ?? enteredTitle
+        : enteredTitle;
+    _applyJmQuery(title, related ? _JmQueryMode.related : _JmQueryMode.title);
+  }
+
+  void _submitAuthor() {
+    final author = _resolvedJmMetadata?.author?.trim() ?? '';
+    if (author.isEmpty) return;
+    _applyJmQuery(author, _JmQueryMode.author);
+  }
+
+  String get _activeSourceLabel => switch (_jmQueryMode) {
+    _JmQueryMode.author => 'JM 作者',
+    _JmQueryMode.related => '相关系列',
+    _JmQueryMode.title => 'JM 标题',
+  };
+
+  String get _jmEmptyLabel => switch (_jmQueryMode) {
+    _JmQueryMode.author => 'WNACG 暂无作者匹配结果',
+    _JmQueryMode.related => 'WNACG 暂无相关系列结果，可修改标题再搜。',
+    _JmQueryMode.title => 'WNACG 暂无标题匹配结果，可修改标题再搜。',
+  };
+
+  Widget _buildJmHeader() {
+    final metadata = _resolvedJmMetadata;
+    final author = metadata?.author?.trim() ?? '';
+    final related = metadata == null || _jmQueryMode != _JmQueryMode.title || _titlePageLoading || _titleResultCount != 0
+        ? null : jm_query.jmRelatedQuery(metadata.title, metadata.author);
     return Material(
-      key: searchJmResolvedBannerKey,
-      color: theme.colorScheme.secondaryContainer,
+      color: Theme.of(context).scaffoldBackgroundColor,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                '已按禁漫号 JM ${metadata.jmId} 解析标题「${metadata.title}」并搜索 WNACG',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSecondaryContainer,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildJmOnlyBody(
-    BuildContext context, {
-    required String jmId,
-    required int generation,
-    required String sort,
-    required String activeHost,
-  }) {
-    final error = _jmLookupError;
-    if (error != null) {
-      final theme = Theme.of(context);
-      return Center(
-        key: searchJmLookupErrorKey,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.error_outline,
-                size: 48,
-                color: theme.colorScheme.error,
-              ),
-              const SizedBox(height: 12),
-              Text(
-                error,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodyMedium,
-              ),
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                alignment: WrapAlignment.center,
-                children: [
-                  FilledButton(
-                    key: searchJmLookupRetryKey,
-                    onPressed: () {
-                      setState(() {
-                        _jmLookupError = null;
-                        _jmResolveFuture = null;
-                      });
-                    },
-                    child: const Text('重试解析 JM'),
-                  ),
-                  OutlinedButton(
-                    onPressed: () => unawaited(_openJmBridge(initialId: jmId)),
-                    child: const Text('手动查找'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    final resolved = _resolvedJmMetadata;
-    if (resolved == null) {
-      _ensureJmOnlyResolved(
-        jmId,
-        generation: generation,
-        sort: sort,
-        activeHost: activeHost,
-      );
-      return Center(
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
-            const CircularProgressIndicator(),
-            const SizedBox(height: 12),
-            Text('正在解析禁漫号 JM $jmId 标题…'),
+            if (_jmResolving) const Text('正在解析 JM 标题…'),
+            if (_jmLookupError != null)
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                children: [
+                  Text(_jmLookupError!, key: searchJmLookupErrorKey),
+                  if (_jmLookupRetryable)
+                    TextButton(
+                      key: searchJmLookupRetryKey,
+                      onPressed: () => setState(() => _jmLookupError = null),
+                      child: const Text('重试解析'),
+                    ),
+                ],
+              ),
+            if (metadata != null)
+              JmSearchMetadata(
+                key: _titleResultCount == 0
+                    ? searchJmEmptyWnacgKey : searchJmResolvedBannerKey,
+                title: metadata.title,
+                author: metadata.author,
+                titleController: _titleController,
+              ),
+            if (_titleResultCount == 0 && !_titlePageLoading) Text(_jmEmptyLabel),
+            if (_jmQueryMode == _JmQueryMode.related)
+              const Text('正在按相关系列搜索，结果可能包含其他卷。'),
+            if (related != null && related != _titleQuery)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  key: searchJmRelatedKey,
+                  onPressed: () {
+                    _titleController.text = related;
+                    _submitTitle(related: true);
+                  },
+                  child: const Text('查找相关系列（可能含其他卷）'),
+                ),
+              ),
+            const SizedBox(height: 4),
+            TextField(
+              key: searchJmTitleInputKey,
+              controller: _titleController,
+              decoration: const InputDecoration(
+                labelText: 'WNACG 搜索标题',
+                isDense: true,
+                border: OutlineInputBorder(),
+              ),
+              textInputAction: TextInputAction.search,
+              onSubmitted: (_) => _submitTitle(),
+            ),
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 8,
+              children: [
+                if (author.isNotEmpty)
+                  TextButton.icon(
+                    key: searchJmAuthorSubmitKey,
+                    onPressed: _submitAuthor,
+                    label: const Text('按作者搜索'),
+                    icon: _jmQueryMode == _JmQueryMode.author && !_both
+                        ? const Icon(Icons.check, size: 16)
+                        : null,
+                  ),
+                TextButton(
+                  key: searchJmTitleSubmitKey,
+                  onPressed: _submitTitle,
+                  child: const Text('按标题搜索'),
+                ),
+              ],
+            ),
           ],
         ),
-      );
-    }
+      ),
+    );
+  }
 
-    return Column(
-      children: [
-        _buildJmResolvedBanner(context, resolved),
-        Expanded(
-          child: ComicPager(
-            key: ValueKey<String>(
-              'search:jm:${resolved.jmId}:${resolved.title}:$sort:$activeHost:$generation',
-            ),
-            onPage: (page) => _fetch(
-              page,
-              query: resolved.title,
-              generation: generation,
-              sort: sort,
-              activeHost: activeHost,
-              trackEmptyForJmHint: false,
-            ),
-            showViewedMark: true,
-          ),
-        ),
-      ],
+  Widget _sourceChip({required bool title}) {
+    final count = title ? _titleResultCount : _digitResultCount;
+    final theme = Theme.of(context);
+    final background = theme.scaffoldBackgroundColor;
+    final onSurface = theme.colorScheme.onSurface;
+    final selected = title == _showTitle;
+    final selectedFill = Color.alphaBlend(
+      onSurface.withValues(alpha: 0.12),
+      background,
+    );
+    return ChoiceChip(
+      key: title ? searchTitleSourceKey : searchDigitSourceKey,
+      label: Text('${title ? _activeSourceLabel : 'WNACG 数字'}'
+          '${count == null ? '' : ' · 首屏 $count'}'),
+      selected: selected,
+      showCheckmark: true,
+      checkmarkColor: onSurface,
+      labelStyle: TextStyle(color: onSurface),
+      backgroundColor: background,
+      selectedColor: selectedFill,
+      surfaceTintColor: Colors.transparent,
+      color: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected) ? selectedFill : background),
+      side: BorderSide(color: onSurface.withValues(alpha: selected ? 0.32 : 0.16)),
+      onSelected: (_) => setState(() {
+        _showTitle = title;
+        _sourceChosen = true;
+      }),
+    );
+  }
+
+  Widget _pager({required bool title}) {
+    final query = title ? _titleQuery : widget.keyword.trim();
+    if (query == null) {
+      return Center(child: Text(_jmResolving ? '正在查找漫画标题…' : '输入标题即可搜索 WNACG'));
+    }
+    final generation = _requestGeneration;
+    final revision = _titleRevision;
+    final sort = _sort;
+    final activeHost = _host;
+    return ComicPager(
+      key: ValueKey<String>('search:$title:$query:$sort:$activeHost:$generation:${title ? revision : 0}'),
+      emptyTitle: !title
+          ? 'WNACG 暂无匹配结果'
+          : _jmQueryMode == _JmQueryMode.author
+              ? 'WNACG 暂无作者匹配结果「$query」'
+              : 'WNACG 暂无匹配「$query」的结果',
+      onPage: (page) => _fetch(
+        page,
+        query: query,
+        title: title,
+        generation: generation,
+        revision: revision,
+        sort: sort,
+        activeHost: activeHost,
+      ),
+      showViewedMark: true,
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final generation = _requestGeneration;
-    final sort = _sort;
-    final activeHost = _host;
-    final explicitJmId = jm.parseExplicitJmQuery(widget.keyword);
-    final bareNumericJmId =
-        explicitJmId == null ? jm.parseJmId(widget.keyword) : null;
-    final isBareNumericJmOnly =
-        bareNumericJmId != null &&
-        _numericSearchSource == numeric_source.NumericSearchSource.jmOnly;
-    final showFallbackHint =
-        _firstPageEmpty &&
-        (explicitJmId != null ||
-            (bareNumericJmId != null &&
-                _numericSearchSource ==
-                    numeric_source.NumericSearchSource.both));
-    final fallbackJmId = explicitJmId ?? bareNumericJmId;
-    final trackEmptyForJmHint =
-        explicitJmId != null ||
-        (bareNumericJmId != null &&
-            _numericSearchSource == numeric_source.NumericSearchSource.both);
-
+    final id = _jmId;
+    if (id != null) _ensureJmResolved(id);
+    final bridge = id != null || _manualBridge;
     return Scaffold(
       appBar: _searchBar.build(context),
-      body: isBareNumericJmOnly
-          ? _buildJmOnlyBody(
-              context,
-              jmId: bareNumericJmId,
-              generation: generation,
-              sort: sort,
-              activeHost: activeHost,
-            )
-          : Column(
-              children: [
-                if (showFallbackHint && fallbackJmId != null)
-                  _buildJmHintBanner(
-                    context,
-                    fallbackJmId,
-                    isExplicit: explicitJmId != null,
-                  ),
-                Expanded(
-                  child: ComicPager(
-                    key: ValueKey<String>(
-                      'search:${widget.keyword}:$sort:$activeHost:$_numericSearchSource:$generation',
-                    ),
-                    onPage: (page) => _fetch(
-                      page,
-                      query: widget.keyword,
-                      generation: generation,
-                      sort: sort,
-                      activeHost: activeHost,
-                      trackEmptyForJmHint: trackEmptyForJmHint,
-                    ),
-                    showViewedMark: true,
-                  ),
-                ),
-              ],
+      body: Column(
+        children: [
+          if (bridge)
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .4),
+              child: SingleChildScrollView(child: _buildJmHeader()),
             ),
+          if (_both)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: Wrap(spacing: 8, children: [
+                _sourceChip(title: false),
+                _sourceChip(title: true),
+              ]),
+            ),
+          Expanded(
+            child: _both
+                // Keep both pagers mounted: switching sources retains results,
+                // scroll position and independent pagination without refetching.
+                ? IndexedStack(
+                    index: _showTitle && _titleQuery != widget.keyword.trim() ? 1 : 0,
+                    children: [
+                      _pager(title: false),
+                      _titleQuery == widget.keyword.trim()
+                          ? const SizedBox.shrink() : _pager(title: true),
+                    ],
+                  )
+                : _pager(title: bridge),
+          ),
+        ],
+      ),
     );
   }
 
   Future<FetchComicResult> _fetch(
     int page, {
     required String query,
+    required bool title,
     required int generation,
+    required int revision,
     required String sort,
     required String activeHost,
-    required bool trackEmptyForJmHint,
   }) async {
-    if (!mounted ||
-        generation != _requestGeneration ||
-        sort != _sort ||
-        activeHost != _host ||
-        activeHost != _readCurrentHost()) {
-      throw const site.SiteException('Search scope changed.');
-    }
-    final cursor = page > 1 ? _pageCursors[page] : null;
-    final result = await methods.searchComicPage(
-      query,
-      page,
-      sort: sort,
-      cursor: cursor,
-    );
-    if (!mounted ||
-        generation != _requestGeneration ||
-        sort != _sort ||
-        activeHost != _host ||
-        activeHost != _readCurrentHost()) {
-      throw const site.SiteException('Search scope changed.');
-    }
-    if (result.pageCursors.isNotEmpty) {
-      _pageCursors.addAll(result.pageCursors);
-    }
-    if (page == 1) {
-      final isEmpty = trackEmptyForJmHint && result.page.comics.isEmpty;
-      if (isEmpty != _firstPageEmpty) {
+    bool current() => _scopeCurrent(generation, sort, activeHost) &&
+        (!title || (revision == _titleRevision && query == _titleQuery));
+    if (!current()) throw const site.SiteException('搜索已更新，请重试。');
+    final source = title ? 'title' : 'digits';
+    if (title && page == 1) _titlePageLoading = true;
+    final cursors = _pageCursors.putIfAbsent(source, () => <int, String>{});
+    // Share only current in-flight page loads; explicit refreshes stay fresh.
+    final flightKey = '$generation:$source:${title ? revision : 0}:$query:$page:${page > 1 ? cursors[page] : ''}';
+    final existing = _pageFlights[flightKey];
+    final future = existing ?? () async {
+      try {
+        final result = await methods.searchComicPage(
+          query, page, sort: sort, cursor: page > 1 ? cursors[page] : null,
+        );
+        if (!current()) throw const site.SiteException('搜索已更新，请重试。');
+        cursors.addAll(result.pageCursors);
+        unawaited(observeLoadedCreatorPage(result.page.comics).catchError((Object _) {}));
+        return result.page;
+      } on site.SiteException {
+        rethrow;
+      } catch (_) {
+        throw const site.SiteException('搜索暂时不可用，请稍后重试。');
+      }
+    }();
+    _pageFlights[flightKey] = future;
+    try {
+      final result = await future;
+      if (!current()) throw const site.SiteException('搜索已更新，请重试。');
+      if (page == 1) {
         setState(() {
-          _firstPageEmpty = isEmpty;
+          if (title) {
+            _titlePageLoading = false;
+            _titleResultCount = result.comics.length;
+          } else {
+            _digitResultCount = result.comics.length;
+            if (_both && _titleQuery == widget.keyword.trim()) {
+              _titleResultCount = result.comics.length;
+            }
+            if (_both && result.comics.isEmpty && !_sourceChosen) _showTitle = true;
+          }
         });
       }
+      return result;
+    } finally {
+      if (title && page == 1 && _titlePageLoading && current()) {
+        setState(() => _titlePageLoading = false);
+      }
+      if (identical(_pageFlights[flightKey], future)) _pageFlights.remove(flightKey);
     }
-    unawaited(observeLoadedCreatorPage(result.page.comics).catchError((Object _) {}));
-    return result.page;
   }
 }

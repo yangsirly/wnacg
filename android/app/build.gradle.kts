@@ -15,6 +15,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
     }
 
     kotlin {
@@ -55,6 +56,7 @@ android {
 
     buildTypes {
         release {
+            proguardFile("jm-metadata-rules.pro")
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
@@ -86,5 +88,16 @@ flutter {
 
 dependencies {
     implementation("androidx.core:core:1.13.1")
+    // Metadata only: never package desktop/native image decoders, including transitively.
+    implementation("io.github.jukomu:jmcomic-api:v1.1.15")
+    implementation("io.github.jukomu:jmcomic-core:v1.1.15") {
+        exclude(group = "io.github.darkxanter", module = "webp-imageio")
+    }
+    implementation("io.github.jukomu:jmcomic-android-support:v1.1.15") {
+        exclude(group = "io.github.darkxanter", module = "webp-imageio")
+    }
+    // The SDK must not log response metadata or exception messages.
+    runtimeOnly("org.slf4j:slf4j-nop:2.0.12")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.4")
     testImplementation("junit:junit:4.12")
 }
