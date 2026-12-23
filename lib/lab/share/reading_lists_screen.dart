@@ -677,7 +677,7 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
             context,
             key: shelfListsCreatorWatchEntryKey,
             icon: Icons.people_outline,
-            title: '关注作者',
+            title: '画师关注',
             iconColor: theme.colorScheme.primary,
             chevronColor: muted,
             onTap: _openCreatorWatch,
@@ -1560,6 +1560,8 @@ class _SavedReadingListDetailPageState
                 width: 52,
                 height: 70,
                 enableLongPressMenu: false,
+                resizeToDisplay: true,
+                cancelWhenInactive: true,
               ),
       ),
     );

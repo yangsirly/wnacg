@@ -19,6 +19,7 @@ import '../../basic/commons.dart';
 import '../../basic/entities.dart';
 import '../../basic/methods.dart';
 import '../../configs/host.dart' as host_config;
+import '../../configs/reader_background.dart' show ReaderCanvasScope;
 import '../file_photo_view_screen.dart';
 import 'ai_reader.dart';
 import 'feed_prefetch_controller.dart' show FeedVisibilityScope;
@@ -989,8 +990,8 @@ class ComicImage extends StatefulWidget {
     this.useReaderPageLoading = false,
     this.onNetworkMetric,
     this.onNetworkError,
-    Key? key,
-  }) : super(key: key);
+    super.key,
+  });
 
   @override
   State<StatefulWidget> createState() => _ComicImageState();
@@ -1665,38 +1666,6 @@ class TextMenu {
   TextMenu(this.text, this.action);
 }
 
-Widget pathFutureImage(
-  Future<String> future,
-  double? width,
-  double? height, {
-  BoxFit fit = BoxFit.cover,
-  BuildContext? context,
-  List<TextMenu>? addLongPressMenus,
-  String? initialData,
-  int? cacheWidth,
-  VoidCallback? onImageError,
-  VoidCallback? onRetry,
-  int? readerPageNumber,
-  bool enableLongPressMenu = true,
-  Widget Function(double? width, double? height)? loadingBuilder,
-}) {
-  return _fileFutureImage<String>(
-    future,
-    width,
-    height,
-    fit: fit,
-    addLongPressMenus: addLongPressMenus,
-    initialData: initialData,
-    pathOf: (String path) => path,
-    cacheWidthOf: (_) => cacheWidth,
-    onImageError: onImageError != null ? (_) => onImageError() : null,
-    onRetry: onRetry,
-    readerPageNumber: readerPageNumber,
-    enableLongPressMenu: enableLongPressMenu,
-    loadingBuilder: loadingBuilder,
-  );
-}
-
 Widget _fileFutureImage<T extends Object>(
   Future<T> future,
   double? width,
@@ -1779,63 +1748,71 @@ Widget buildError(
       (width == null || width >= 64);
   if (readerPageNumber != null && readerPageNumber > 0) {
     final label = readerPageLoadingLabel(readerPageNumber);
-    return SizedBox(
-      width: width,
-      height: height,
-      child: ColoredBox(
-        color: Colors.grey.withAlpha(24),
-        child: Center(
-          child: Semantics(
-            label: '$label加载失败',
-            button: onRetry != null,
-            onTap: onRetry,
-            excludeSemantics: true,
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: onRetry,
-              excludeFromSemantics: true,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-                child: Padding(
-                  padding: const EdgeInsets.all(4),
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.error_outline,
-                          size: iconSize ?? 24,
-                          color: Colors.grey,
+    return Builder(
+      builder: (BuildContext context) {
+        final palette = ReaderCanvasScope.maybeOf(context);
+        final fgColor = palette?.placeholderForeground ?? Colors.grey;
+        final bgColor =
+            palette?.placeholderSurface ?? Colors.grey.withAlpha(24);
+        return SizedBox(
+          width: width,
+          height: height,
+          child: ColoredBox(
+            color: bgColor,
+            child: Center(
+              child: Semantics(
+                label: '$label加载失败',
+                button: onRetry != null,
+                onTap: onRetry,
+                excludeSemantics: true,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onRetry,
+                  excludeFromSemantics: true,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 48,
+                      minHeight: 48,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.error_outline,
+                              size: iconSize ?? 24,
+                              color: fgColor,
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              label,
+                              maxLines: 1,
+                              softWrap: false,
+                              style: TextStyle(fontSize: 13, color: fgColor),
+                            ),
+                            if (showRetryLabel) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                '重试',
+                                maxLines: 1,
+                                textScaler: TextScaler.noScaling,
+                                style: TextStyle(fontSize: 11, color: fgColor),
+                              ),
+                            ],
+                          ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          label,
-                          maxLines: 1,
-                          softWrap: false,
-                          style: const TextStyle(
-                            fontSize: 13,
-                            color: Colors.grey,
-                          ),
-                        ),
-                        if (showRetryLabel) ...[
-                          const SizedBox(height: 2),
-                          const Text(
-                            '重试',
-                            maxLines: 1,
-                            textScaler: TextScaler.noScaling,
-                            style: TextStyle(fontSize: 11, color: Colors.grey),
-                          ),
-                        ],
-                      ],
+                      ),
                     ),
                   ),
                 ),
               ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
   final Widget content = Center(
@@ -1897,6 +1874,9 @@ class ReaderPageLoading extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final fgColor =
+        ReaderCanvasScope.maybeOf(context)?.placeholderForeground ??
+        const Color(0xFF9E9E9E);
     final Widget content = Center(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -1906,14 +1886,14 @@ class ReaderPageLoading extends StatelessWidget {
           softWrap: false,
           overflow: TextOverflow.ellipsis,
           textAlign: TextAlign.center,
-          style: const TextStyle(
-            color: Color(0xFF9E9E9E),
+          style: TextStyle(
+            color: fgColor,
             fontSize: 13,
             fontWeight: FontWeight.w400,
             letterSpacing: 0.4,
             height: 1.2,
             decoration: TextDecoration.none,
-            fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+            fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
           ),
         ),
       ),
@@ -2076,8 +2056,8 @@ class HorizontalStretchComicImage extends StatelessWidget {
   const HorizontalStretchComicImage({
     required this.url,
     required this.originSize,
-    Key? key,
-  }) : super(key: key);
+    super.key,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -2086,7 +2066,12 @@ class HorizontalStretchComicImage extends StatelessWidget {
         var width = constraints.maxWidth;
         var height =
             constraints.maxWidth * originSize.height / originSize.width;
-        return ComicImage(url: url, width: width, height: height);
+        return ComicImage(
+          url: url,
+          width: width,
+          height: height,
+          resizeToDisplay: true,
+        );
       },
     );
   }

@@ -67,15 +67,17 @@ void _resetLoginStateForTest({
     loginUserLoader: loginUserLoader,
     sessionClearer: sessionClearer,
     webViewCookieCleaner: webViewCookieCleaner,
-    propertyReader: propertyReader ??
-        (key) async => _accountPageProperties[key] ?? '',
-    propertyWriter: propertyWriter ?? (key, value) async {
-      if (value.isEmpty) {
-        _accountPageProperties.remove(key);
-      } else {
-        _accountPageProperties[key] = value;
-      }
-    },
+    propertyReader:
+        propertyReader ?? (key) async => _accountPageProperties[key] ?? '',
+    propertyWriter:
+        propertyWriter ??
+        (key, value) async {
+          if (value.isEmpty) {
+            _accountPageProperties.remove(key);
+          } else {
+            _accountPageProperties[key] = value;
+          }
+        },
   );
 }
 
@@ -178,29 +180,32 @@ void main() {
           ]),
         );
         expect(byPackage.containsKey('wnacg'), isFalse);
-        expect(byPackage.keys, unorderedEquals(<String>[
-          openCcLicensePackage,
-          flutterSearchBarLicensePackage,
-          'jmcomic-api',
-          'jmcomic-core',
-          'jmcomic-android-support',
-          'jsoup',
-          'slf4j-api',
-          'slf4j-nop',
-          'commons-lang3',
-          'okhttp',
-          'okhttp-urlconnection',
-          'okio',
-          'okio-jvm',
-          'gson',
-          'error_prone_annotations',
-          'kotlin-stdlib',
-          'kotlin-stdlib-common',
-          'kotlin-stdlib-jdk7',
-          'kotlin-stdlib-jdk8',
-          'annotations',
-          'desugar_jdk_libs_nio',
-        ]));
+        expect(
+          byPackage.keys,
+          unorderedEquals(<String>[
+            openCcLicensePackage,
+            flutterSearchBarLicensePackage,
+            'jmcomic-api',
+            'jmcomic-core',
+            'jmcomic-android-support',
+            'jsoup',
+            'slf4j-api',
+            'slf4j-nop',
+            'commons-lang3',
+            'okhttp',
+            'okhttp-urlconnection',
+            'okio',
+            'okio-jvm',
+            'gson',
+            'error_prone_annotations',
+            'kotlin-stdlib',
+            'kotlin-stdlib-common',
+            'kotlin-stdlib-jdk7',
+            'kotlin-stdlib-jdk8',
+            'annotations',
+            'desugar_jdk_libs_nio',
+          ]),
+        );
         for (final package in <String>[
           'jmcomic-api',
           'jmcomic-core',
@@ -512,137 +517,150 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('退出登录'));
         await tester.pumpAndSettle();
+        expect(find.byKey(logoutConfirmDialogKey), findsOneWidget);
+        await tester.tap(find.byKey(logoutConfirmSubmitKey));
+        await tester.pumpAndSettle();
         expect(clearCalls, 1);
         expect(loginState, LoginState.noLogin);
       },
     );
 
-    test('successful logout clears only the captured origin WebView cookies', () async {
-      final previousHost = host;
-      addTearDown(() => host = previousHost);
-      final clearedOrigins = <String>[];
-      host = 'https://www.wnacg.buzz';
-      _resetLoginStateForTest(
-        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
-        sessionClearer: () async {},
-        webViewCookieCleaner: (origin) async => clearedOrigins.add(origin),
-      );
+    test(
+      'successful logout clears only the captured origin WebView cookies',
+      () async {
+        final previousHost = host;
+        addTearDown(() => host = previousHost);
+        final clearedOrigins = <String>[];
+        host = 'https://www.wnacg.buzz';
+        _resetLoginStateForTest(
+          loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+          sessionClearer: () async {},
+          webViewCookieCleaner: (origin) async => clearedOrigins.add(origin),
+        );
 
-      await reloadLogin();
-      expect(clearedOrigins, isEmpty);
-      await logout();
+        await reloadLogin();
+        expect(clearedOrigins, isEmpty);
+        await logout();
 
-      expect(clearedOrigins, <String>['https://www.wnacg.buzz']);
-      expect(loginState, LoginState.noLogin);
-    });
+        expect(clearedOrigins, <String>['https://www.wnacg.buzz']);
+        expect(loginState, LoginState.noLogin);
+      },
+    );
 
-    test('stale logout does not clean WebView cookies after a mirror switch', () async {
-      final previousHost = host;
-      addTearDown(() => host = previousHost);
-      final clearCompleter = Completer<void>();
-      final clearedOrigins = <String>[];
-      var currentUser = const LoginUser(nicename: 'ReaderA');
-      host = 'https://www.wnacg.buzz';
-      _resetLoginStateForTest(
-        loginUserLoader: () async => currentUser,
-        sessionClearer: () => clearCompleter.future,
-        webViewCookieCleaner: (origin) async => clearedOrigins.add(origin),
-      );
-      await reloadLogin();
+    test(
+      'stale logout does not clean WebView cookies after a mirror switch',
+      () async {
+        final previousHost = host;
+        addTearDown(() => host = previousHost);
+        final clearCompleter = Completer<void>();
+        final clearedOrigins = <String>[];
+        var currentUser = const LoginUser(nicename: 'ReaderA');
+        host = 'https://www.wnacg.buzz';
+        _resetLoginStateForTest(
+          loginUserLoader: () async => currentUser,
+          sessionClearer: () => clearCompleter.future,
+          webViewCookieCleaner: (origin) async => clearedOrigins.add(origin),
+        );
+        await reloadLogin();
 
-      final logoutFuture = logout();
-      currentUser = const LoginUser(nicename: 'ReaderB');
-      host = 'https://www.wnacg.site';
-      hostEvent.broadcast();
-      await activeLoginCheckFuture;
-      clearCompleter.complete();
-      await logoutFuture;
+        final logoutFuture = logout();
+        currentUser = const LoginUser(nicename: 'ReaderB');
+        host = 'https://www.wnacg.site';
+        hostEvent.broadcast();
+        await activeLoginCheckFuture;
+        clearCompleter.complete();
+        await logoutFuture;
 
-      expect(clearedOrigins, isEmpty);
-      expect(loginState, LoginState.success);
-      expect(loginUserInfo?.nicename, 'ReaderB');
-    });
+        expect(clearedOrigins, isEmpty);
+        expect(loginState, LoginState.success);
+        expect(loginUserInfo?.nicename, 'ReaderB');
+      },
+    );
 
-    testWidgets('aborted relogin blocks the saved session account page until success', (
-      WidgetTester tester,
-    ) async {
-      final previousHost = host;
-      addTearDown(() => host = previousHost);
-      var allowRelogin = false;
-      var loginAttempts = 0;
-      var accountPageOpens = 0;
-      host = 'https://www.wnacg.buzz';
-      _resetLoginStateForTest(
-        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
-        sessionClearer: () async {},
-      );
-      await reloadLogin();
+    testWidgets(
+      'aborted relogin blocks the saved session account page until success',
+      (WidgetTester tester) async {
+        final previousHost = host;
+        addTearDown(() => host = previousHost);
+        var allowRelogin = false;
+        var loginAttempts = 0;
+        var accountPageOpens = 0;
+        host = 'https://www.wnacg.buzz';
+        _resetLoginStateForTest(
+          loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+          sessionClearer: () async {},
+        );
+        await reloadLogin();
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: LoginStateSetting(
-              accountPageOpener: (_) async => accountPageOpens++,
-              loginOpener: (_, _) async {
-                loginAttempts++;
-                return allowRelogin;
-              },
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: LoginStateSetting(
+                accountPageOpener: (_) async => accountPageOpens++,
+                loginOpener: (_, _) async {
+                  loginAttempts++;
+                  return allowRelogin;
+                },
+              ),
             ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+        );
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.byType(LoginStateSetting));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('重新登录'));
-      await tester.pumpAndSettle();
-      expect(loginAttempts, 1);
-      expect(loginState, LoginState.success);
-      expect(loginUserInfo?.nicename, 'ReaderA');
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('重新登录'));
+        await tester.pumpAndSettle();
+        expect(loginAttempts, 1);
+        expect(loginState, LoginState.success);
+        expect(loginUserInfo?.nicename, 'ReaderA');
 
-      await tester.tap(find.byType(LoginStateSetting));
-      await tester.pumpAndSettle();
-      expect(find.text('我的主页'), findsNothing);
-      expect(find.text('重新登录'), findsOneWidget);
-      Navigator.of(tester.element(find.byType(SimpleDialog))).pop();
-      await tester.pumpAndSettle();
-      expect(accountPageOpens, 0);
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        expect(find.text('我的主页'), findsNothing);
+        expect(find.text('重新登录'), findsOneWidget);
+        Navigator.of(tester.element(find.byType(SimpleDialog))).pop();
+        await tester.pumpAndSettle();
+        expect(accountPageOpens, 0);
 
-      // A guard on mirror A must not affect mirror B or be cleared by B's
-      // explicit logout. Reset in-memory login state to model a process restart.
-      host = 'https://www.wnacg.site';
-      await reloadLogin();
-      await tester.tap(find.byType(LoginStateSetting));
-      await tester.pumpAndSettle();
-      expect(find.text('我的主页'), findsOneWidget);
-      await tester.tap(find.text('退出登录'));
-      await tester.pumpAndSettle();
-      expect(loginState, LoginState.noLogin);
+        // A guard on mirror A must not affect mirror B or be cleared by B's
+        // explicit logout. Reset in-memory login state to model a process restart.
+        host = 'https://www.wnacg.site';
+        await reloadLogin();
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        expect(find.text('我的主页'), findsOneWidget);
+        await tester.tap(find.text('退出登录'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(logoutConfirmDialogKey), findsOneWidget);
+        await tester.tap(find.byKey(logoutConfirmSubmitKey));
+        await tester.pumpAndSettle();
+        expect(loginState, LoginState.noLogin);
 
-      host = 'https://www.wnacg.buzz';
-      _resetLoginStateForTest(
-        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
-        sessionClearer: () async {},
-      );
-      await reloadLogin();
-      await tester.pumpAndSettle();
-      await tester.tap(find.byType(LoginStateSetting));
-      await tester.pumpAndSettle();
-      expect(find.text('我的主页'), findsNothing);
-      expect(find.text('重新登录'), findsOneWidget);
-      Navigator.of(tester.element(find.byType(SimpleDialog))).pop();
-      await tester.pumpAndSettle();
+        host = 'https://www.wnacg.buzz';
+        _resetLoginStateForTest(
+          loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+          sessionClearer: () async {},
+        );
+        await reloadLogin();
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        expect(find.text('我的主页'), findsNothing);
+        expect(find.text('重新登录'), findsOneWidget);
+        Navigator.of(tester.element(find.byType(SimpleDialog))).pop();
+        await tester.pumpAndSettle();
 
-      allowRelogin = true;
-      await tester.tap(find.byType(LoginStateSetting));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('重新登录'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byType(LoginStateSetting));
-      await tester.pumpAndSettle();
-      expect(find.text('我的主页'), findsOneWidget);
-    });
+        allowRelogin = true;
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('重新登录'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        expect(find.text('我的主页'), findsOneWidget);
+      },
+    );
 
     for (final covered in <bool>[false, true]) {
       final mode = covered ? 'covered' : 'normal';
@@ -652,8 +670,7 @@ void main() {
           final previousHost = host;
           addTearDown(() => host = previousHost);
           final saveCompleter = Completer<void>();
-          const guardKey =
-              'blocked_account_page_https%3A%2F%2Fwww.wnacg.buzz';
+          const guardKey = 'blocked_account_page_https%3A%2F%2Fwww.wnacg.buzz';
           var reloadCalls = 0;
           var saveCalls = 0;
           var accountPageOpens = 0;
@@ -667,32 +684,34 @@ void main() {
           );
           await reloadLogin();
           expect(reloadCalls, 1);
-          await tester.pumpWidget(MaterialApp(
-            home: Scaffold(
-              body: LoginStateSetting(
-                accountPageOpener: (_) async => accountPageOpens++,
-                siteLoginScreenBuilderForTest: (path, onCoveredSave) =>
-                    SiteLoginScreen(
-                      path: path,
-                      operatingSystemOverride: 'android',
-                      readOriginCookiesForTest: (_) async => 'sid=valid',
-                      saveCookiesForTest: (cookies) {
-                        expect(cookies, 'sid=valid');
-                        expect(_accountPageProperties[guardKey], '1');
-                        saveCalls++;
-                        return saveCompleter.future;
-                      },
-                      onCoveredSave: onCoveredSave,
-                      webViewBuilderForTest: (_, bridge) {
-                        WidgetsBinding.instance.addPostFrameCallback((_) {
-                          bridge.markWebViewReady();
-                        });
-                        return const SizedBox.shrink();
-                      },
-                    ),
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: LoginStateSetting(
+                  accountPageOpener: (_) async => accountPageOpens++,
+                  siteLoginScreenBuilderForTest: (path, onCoveredSave) =>
+                      SiteLoginScreen(
+                        path: path,
+                        operatingSystemOverride: 'android',
+                        readOriginCookiesForTest: (_) async => 'sid=valid',
+                        saveCookiesForTest: (cookies) {
+                          expect(cookies, 'sid=valid');
+                          expect(_accountPageProperties[guardKey], '1');
+                          saveCalls++;
+                          return saveCompleter.future;
+                        },
+                        onCoveredSave: onCoveredSave,
+                        webViewBuilderForTest: (_, bridge) {
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            bridge.markWebViewReady();
+                          });
+                          return const SizedBox.shrink();
+                        },
+                      ),
+                ),
               ),
             ),
-          ));
+          );
           await tester.pumpAndSettle();
           await tester.tap(find.byType(LoginStateSetting));
           await tester.pumpAndSettle();
@@ -711,12 +730,13 @@ void main() {
           expect(reloadCalls, 1);
           if (covered) {
             unawaited(
-              Navigator.of(tester.element(find.byType(SiteLoginScreen)))
-                  .push<void>(
-                    MaterialPageRoute<void>(
-                      builder: (_) => const Scaffold(body: Text('save cover')),
-                    ),
-                  ),
+              Navigator.of(
+                tester.element(find.byType(SiteLoginScreen)),
+              ).push<void>(
+                MaterialPageRoute<void>(
+                  builder: (_) => const Scaffold(body: Text('save cover')),
+                ),
+              ),
             );
             await tester.pumpAndSettle();
           }
@@ -765,11 +785,13 @@ void main() {
         sessionClearer: () => clearCompleter.future,
       );
       await reloadLogin();
-      await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-          body: LoginStateSetting(loginOpener: (_, _) async => false),
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: LoginStateSetting(loginOpener: (_, _) async => false),
+          ),
         ),
-      ));
+      );
       await tester.pumpAndSettle();
 
       final logoutFuture = logout();
@@ -778,9 +800,7 @@ void main() {
       await tester.tap(find.text('重新登录'));
       await tester.pumpAndSettle();
       expect(
-        _accountPageProperties[
-          'blocked_account_page_https%3A%2F%2Fwww.wnacg.buzz'
-        ],
+        _accountPageProperties['blocked_account_page_https%3A%2F%2Fwww.wnacg.buzz'],
         '1',
       );
 
@@ -791,9 +811,7 @@ void main() {
       // The stale logout must not clear the guard written by the newer
       // same-origin re-login attempt.
       expect(
-        _accountPageProperties[
-          'blocked_account_page_https%3A%2F%2Fwww.wnacg.buzz'
-        ],
+        _accountPageProperties['blocked_account_page_https%3A%2F%2Fwww.wnacg.buzz'],
         '1',
       );
       expect(loginState, LoginState.success);
@@ -819,16 +837,18 @@ void main() {
         },
       );
       await reloadLogin();
-      await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-          body: LoginStateSetting(
-            loginOpener: (_, _) async {
-              openerCalls++;
-              return false;
-            },
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: LoginStateSetting(
+              loginOpener: (_, _) async {
+                openerCalls++;
+                return false;
+              },
+            ),
           ),
         ),
-      ));
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byType(LoginStateSetting));
       await tester.pumpAndSettle();
@@ -880,51 +900,55 @@ void main() {
       expect(loginState, LoginState.success);
     });
 
-    testWidgets('failed guard clear after successful relogin stays fail-closed', (
-      WidgetTester tester,
-    ) async {
-      final previousHost = host;
-      addTearDown(() => host = previousHost);
-      var allowRelogin = false;
-      var openerCalls = 0;
-      host = 'https://www.wnacg.buzz';
-      _resetLoginStateForTest(
-        loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
-        sessionClearer: () async {},
-        propertyWriter: (_, value) async {
-          if (value.isEmpty) throw StateError('simulated guard clear failure');
-          _accountPageProperties['guard'] = value;
-        },
-      );
-      await reloadLogin();
-      await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-          body: LoginStateSetting(
-            accountPageOpener: (_) async => openerCalls++,
-            loginOpener: (_, _) async {
-              openerCalls++;
-              return allowRelogin;
-            },
+    testWidgets(
+      'failed guard clear after successful relogin stays fail-closed',
+      (WidgetTester tester) async {
+        final previousHost = host;
+        addTearDown(() => host = previousHost);
+        var allowRelogin = false;
+        var openerCalls = 0;
+        host = 'https://www.wnacg.buzz';
+        _resetLoginStateForTest(
+          loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
+          sessionClearer: () async {},
+          propertyWriter: (_, value) async {
+            if (value.isEmpty)
+              throw StateError('simulated guard clear failure');
+            _accountPageProperties['guard'] = value;
+          },
+        );
+        await reloadLogin();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: LoginStateSetting(
+                accountPageOpener: (_) async => openerCalls++,
+                loginOpener: (_, _) async {
+                  openerCalls++;
+                  return allowRelogin;
+                },
+              ),
+            ),
           ),
-        ),
-      ));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byType(LoginStateSetting));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('重新登录'));
-      await tester.pumpAndSettle();
-      allowRelogin = true;
-      await tester.tap(find.byType(LoginStateSetting));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('重新登录'));
-      await tester.pumpAndSettle();
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('重新登录'));
+        await tester.pumpAndSettle();
+        allowRelogin = true;
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('重新登录'));
+        await tester.pumpAndSettle();
 
-      expect(openerCalls, 2);
-      expect(loginState, LoginState.success);
-      await tester.tap(find.byType(LoginStateSetting));
-      await tester.pumpAndSettle();
-      expect(find.text('我的主页'), findsNothing);
-      expect(find.text('重新登录'), findsOneWidget);
-    });
+        expect(openerCalls, 2);
+        expect(loginState, LoginState.success);
+        await tester.tap(find.byType(LoginStateSetting));
+        await tester.pumpAndSettle();
+        expect(find.text('我的主页'), findsNothing);
+        expect(find.text('重新登录'), findsOneWidget);
+      },
+    );
   });
 }

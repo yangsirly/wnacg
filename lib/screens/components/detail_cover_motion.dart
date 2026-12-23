@@ -40,19 +40,6 @@ final Animatable<Offset> _popFallbackOffsetTween = Tween<Offset>(
   end: Offset.zero,
 ).chain(CurveTween(curve: Curves.easeOutCubic));
 
-/// Pure timing snapshot for the staged reverse transition: non-cover detail
-/// content and background fade out in place first, then only the detail cover
-/// glides back into the exact tapped card with no whole-page scaling.
-class ComicDetailPopTransitionState {
-  const ComicDetailPopTransitionState({
-    required this.contentOpacity,
-    required this.coverGlideProgress,
-  });
-
-  final double contentOpacity;
-  final double coverGlideProgress;
-}
-
 /// Computes the in-place opacity for non-cover detail content/background as
 /// [routeAnimationValue] moves from `1.0` down to `0.0`.
 double computeComicDetailPopContentOpacity(double routeAnimationValue) {
@@ -74,18 +61,6 @@ double computeComicDetailPopCoverProgress(double popProgress) {
               (1.0 - kComicDetailPopCoverGlideStart))
           .clamp(0.0, 1.0);
   return const Cubic(0.3, 0.0, 0.2, 1.0).transform(glideT);
-}
-
-/// Computes both staged reverse channels for [routeAnimationValue] moving from
-/// `1.0` down to `0.0`.
-ComicDetailPopTransitionState computeComicDetailPopTransition({
-  required double routeAnimationValue,
-}) {
-  final v = routeAnimationValue.clamp(0.0, 1.0);
-  return ComicDetailPopTransitionState(
-    contentOpacity: computeComicDetailPopContentOpacity(v),
-    coverGlideProgress: computeComicDetailPopCoverProgress(1.0 - v),
-  );
 }
 
 class _StagedPopCoverRectTween extends RectTween {
@@ -527,12 +502,11 @@ class _ComicDetailCoverSourceState extends State<ComicDetailCoverSource>
       child: Hero(
         tag: tag ?? _idleTag,
         transitionOnUserGestures: false,
-        createRectTween: (Rect? begin, Rect? end) =>
-            _createStagedPopRectTween(
-              begin,
-              end,
-              readPopProgress: () => widget.handle._rawPopProgress,
-            ),
+        createRectTween: (Rect? begin, Rect? end) => _createStagedPopRectTween(
+          begin,
+          end,
+          readPopProgress: () => widget.handle._rawPopProgress,
+        ),
         placeholderBuilder: _keepCoverMounted,
         child: KeyedSubtree(key: _coverChildKey, child: widget.child),
       ),

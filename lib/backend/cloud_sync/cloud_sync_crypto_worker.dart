@@ -28,10 +28,7 @@ Future<R> cloudSyncInlineCryptoRunner<Q, R>(
 }
 
 class SealedCloudSyncDocument {
-  const SealedCloudSyncDocument({
-    required this.digest,
-    this.ciphertext,
-  });
+  const SealedCloudSyncDocument({required this.digest, this.ciphertext});
 
   final String digest;
   final Uint8List? ciphertext;
@@ -47,6 +44,28 @@ class OpenedCloudSyncDocument {
 
   final Map<String, Object?> document;
   final Uint8List wrappedKey;
+}
+
+class CloudSyncSealDocumentInput {
+  const CloudSyncSealDocumentInput({
+    required this.bucket,
+    required this.document,
+    this.skipIfDigestMatches,
+  });
+
+  final String bucket;
+  final Map<String, Object?> document;
+  final String? skipIfDigestMatches;
+}
+
+class CloudSyncOpenDocumentInput {
+  const CloudSyncOpenDocumentInput({
+    required this.bucket,
+    required this.ciphertext,
+  });
+
+  final String bucket;
+  final Uint8List ciphertext;
 }
 
 /// Async worker that offloads cloud sync envelope, JSON/SHA-256, wrapped-key
@@ -144,6 +163,71 @@ class CloudSyncCryptoWorker {
     );
   }
 
+  Future<Map<String, SealedCloudSyncDocument>> sealDocuments({
+    required List<CloudSyncSealDocumentInput> documents,
+    required Uint8List dataKey,
+    Uint8List? wrappedKey,
+  }) async {
+    if (documents.isEmpty) {
+      return const <String, SealedCloudSyncDocument>{};
+    }
+    final results = await _runner(
+      _sealDocumentsBatchTask,
+      _SealDocumentsBatchRequest(
+        items: <_SealDocumentBatchItem>[
+          for (final item in documents)
+            _SealDocumentBatchItem(
+              bucket: item.bucket,
+              document: item.document,
+              skipIfDigestMatches: item.skipIfDigestMatches,
+            ),
+        ],
+        dataKey: TransferableTypedData.fromList(<TypedData>[dataKey]),
+        wrappedKey: wrappedKey == null
+            ? null
+            : TransferableTypedData.fromList(<TypedData>[wrappedKey]),
+      ),
+    );
+    return <String, SealedCloudSyncDocument>{
+      for (final item in results)
+        item.bucket: SealedCloudSyncDocument(
+          digest: item.digest,
+          ciphertext: item.ciphertext?.materialize().asUint8List(),
+        ),
+    };
+  }
+
+  Future<Map<String, OpenedCloudSyncDocument>> openDocuments({
+    required List<CloudSyncOpenDocumentInput> documents,
+    required Uint8List dataKey,
+  }) async {
+    if (documents.isEmpty) {
+      return const <String, OpenedCloudSyncDocument>{};
+    }
+    final results = await _runner(
+      _openDocumentsBatchTask,
+      _OpenDocumentsBatchRequest(
+        items: <_OpenDocumentBatchItem>[
+          for (final item in documents)
+            _OpenDocumentBatchItem(
+              bucket: item.bucket,
+              gzipped: TransferableTypedData.fromList(<TypedData>[
+                item.ciphertext,
+              ]),
+            ),
+        ],
+        dataKey: TransferableTypedData.fromList(<TypedData>[dataKey]),
+      ),
+    );
+    return <String, OpenedCloudSyncDocument>{
+      for (final item in results)
+        item.bucket: OpenedCloudSyncDocument(
+          document: item.document,
+          wrappedKey: item.wrappedKey.materialize().asUint8List(),
+        ),
+    };
+  }
+
   Future<Uint8List> peekWrappedKey(Uint8List gzipped) async {
     final result = await _runner(
       _peekWrappedKeyTask,
@@ -234,10 +318,7 @@ class _SealDocumentRequest {
 }
 
 class _SealDocumentResponse {
-  const _SealDocumentResponse({
-    required this.digest,
-    this.ciphertext,
-  });
+  const _SealDocumentResponse({required this.digest, this.ciphertext});
 
   final String digest;
   final TransferableTypedData? ciphertext;
@@ -254,13 +335,75 @@ class _OpenDocumentResponse {
 }
 
 class _PairCodeRequest {
-  const _PairCodeRequest({
-    required this.bytes,
-    required this.code,
-  });
+  const _PairCodeRequest({required this.bytes, required this.code});
 
   final TransferableTypedData bytes;
   final String code;
+}
+
+class _SealDocumentBatchItem {
+  const _SealDocumentBatchItem({
+    required this.bucket,
+    required this.document,
+    this.skipIfDigestMatches,
+  });
+
+  final String bucket;
+  final Map<String, Object?> document;
+  final String? skipIfDigestMatches;
+}
+
+class _SealDocumentsBatchRequest {
+  const _SealDocumentsBatchRequest({
+    required this.items,
+    required this.dataKey,
+    this.wrappedKey,
+  });
+
+  final List<_SealDocumentBatchItem> items;
+  final TransferableTypedData dataKey;
+  final TransferableTypedData? wrappedKey;
+}
+
+class _SealDocumentBatchResponseItem {
+  const _SealDocumentBatchResponseItem({
+    required this.bucket,
+    required this.digest,
+    this.ciphertext,
+  });
+
+  final String bucket;
+  final String digest;
+  final TransferableTypedData? ciphertext;
+}
+
+class _OpenDocumentBatchItem {
+  const _OpenDocumentBatchItem({required this.bucket, required this.gzipped});
+
+  final String bucket;
+  final TransferableTypedData gzipped;
+}
+
+class _OpenDocumentsBatchRequest {
+  const _OpenDocumentsBatchRequest({
+    required this.items,
+    required this.dataKey,
+  });
+
+  final List<_OpenDocumentBatchItem> items;
+  final TransferableTypedData dataKey;
+}
+
+class _OpenDocumentBatchResponseItem {
+  const _OpenDocumentBatchResponseItem({
+    required this.bucket,
+    required this.document,
+    required this.wrappedKey,
+  });
+
+  final String bucket;
+  final Map<String, Object?> document;
+  final TransferableTypedData wrappedKey;
 }
 
 TransferableTypedData _sealEnvelopeTask(_SealEnvelopeRequest request) {
@@ -341,4 +484,68 @@ TransferableTypedData _unwrapPairCodeTask(_PairCodeRequest request) {
     code: request.code,
   );
   return TransferableTypedData.fromList(<TypedData>[key]);
+}
+
+List<_SealDocumentBatchResponseItem> _sealDocumentsBatchTask(
+  _SealDocumentsBatchRequest request,
+) {
+  final dataKey = request.dataKey.materialize().asUint8List();
+  final wrappedKey = request.wrappedKey?.materialize().asUint8List();
+  final results = <_SealDocumentBatchResponseItem>[];
+  for (final item in request.items) {
+    final plain = utf8.encode(jsonEncode(item.document));
+    final digest = sha256.convert(plain).toString();
+    if (item.skipIfDigestMatches != null &&
+        digest == item.skipIfDigestMatches) {
+      results.add(
+        _SealDocumentBatchResponseItem(bucket: item.bucket, digest: digest),
+      );
+      continue;
+    }
+    final sealed = sealCloudSyncEnvelope(
+      bucket: item.bucket,
+      plaintext: plain,
+      dataKey: dataKey,
+      wrappedKey: wrappedKey,
+    );
+    results.add(
+      _SealDocumentBatchResponseItem(
+        bucket: item.bucket,
+        digest: digest,
+        ciphertext: TransferableTypedData.fromList(<TypedData>[sealed]),
+      ),
+    );
+  }
+  return results;
+}
+
+List<_OpenDocumentBatchResponseItem> _openDocumentsBatchTask(
+  _OpenDocumentsBatchRequest request,
+) {
+  final dataKey = request.dataKey.materialize().asUint8List();
+  final results = <_OpenDocumentBatchResponseItem>[];
+  for (final item in request.items) {
+    final opened = openCloudSyncEnvelope(
+      bucket: item.bucket,
+      gzipped: item.gzipped.materialize().asUint8List(),
+      dataKey: dataKey,
+    );
+    final decoded = jsonDecode(utf8.decode(opened.plaintext));
+    if (decoded is! Map) {
+      throw const CloudSyncCryptoException('密文已被篡改或密钥不正确');
+    }
+    results.add(
+      _OpenDocumentBatchResponseItem(
+        bucket: item.bucket,
+        document: <String, Object?>{
+          for (final entry in decoded.entries)
+            entry.key.toString(): entry.value,
+        },
+        wrappedKey: TransferableTypedData.fromList(<TypedData>[
+          opened.wrappedKey,
+        ]),
+      ),
+    );
+  }
+  return results;
 }

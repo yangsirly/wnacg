@@ -28,11 +28,13 @@ import 'package:wnacg/configs/reader_direction.dart';
 import 'package:wnacg/configs/reader_scroll_by_screen_percentage.dart';
 import 'package:wnacg/configs/reader_side_inset.dart';
 import 'package:wnacg/configs/reader_slider_position.dart';
+import 'package:wnacg/configs/reader_trim.dart';
 import 'package:wnacg/configs/reader_two_page_direction.dart';
 import 'package:wnacg/configs/reader_type.dart';
 import 'package:wnacg/configs/reader_wheel.dart';
 import 'package:wnacg/configs/reader_zoom_scale.dart';
 import 'package:wnacg/configs/two_page_direction.dart';
+import 'package:wnacg/configs/two_page_single_cover.dart';
 import 'package:wnacg/configs/volume_controller.dart';
 import 'package:wnacg/configs/webtoon_scroll_mode.dart';
 import 'package:wnacg/screens/app_screen.dart';
@@ -61,9 +63,7 @@ void main() {
   }
 
   Future<Directory> createPlainTempRoot(String suffix) async {
-    final dir = await Directory.systemTemp.createTemp(
-      'wnacg_override_$suffix',
-    );
+    final dir = await Directory.systemTemp.createTemp('wnacg_override_$suffix');
     tempDirs.add(dir);
     return dir;
   }
@@ -93,6 +93,7 @@ void main() {
     await initFullScreenPageNumber();
     await setFullScreenShowPageNumber(true);
     await initTwoPageDirection();
+    await initTwoPageSingleCover();
     await initReaderTwoPageDirection();
     await initVolumeController();
     await initNoReaderAnime();
@@ -310,10 +311,7 @@ void main() {
         }
         await methods.saveProperty(
           k: comicReaderOverridesPropertyName,
-          v: jsonEncode(<String, Object>{
-            'version': 1,
-            'entries': seedEntries,
-          }),
+          v: jsonEncode(<String, Object>{'version': 1, 'entries': seedEntries}),
         );
         await initComicReaderOverrides();
 
@@ -453,7 +451,9 @@ void main() {
 
         // Dismiss sheet -> Comic A reloads immediately into rightToLeft gallery.
         Navigator.of(
-          tester.element(find.byKey(const ValueKey<String>('reader_setting_scope_toggle'))),
+          tester.element(
+            find.byKey(const ValueKey<String>('reader_setting_scope_toggle')),
+          ),
         ).pop();
         await _pumpUntil(
           tester,
@@ -478,11 +478,10 @@ void main() {
         );
         await _pumpUntil(
           tester,
-          () =>
-              find
-                  .byType(zoomable.ZoomablePositionedList)
-                  .evaluate()
-                  .isNotEmpty,
+          () => find
+              .byType(zoomable.ZoomablePositionedList)
+              .evaluate()
+              .isNotEmpty,
         );
         expect(find.byType(PhotoViewGallery), findsNothing);
 
@@ -582,7 +581,9 @@ void main() {
 
         expect(hasComicReaderOverride(comicA.id), isFalse);
         expect(
-          tester.widget<PhotoViewGallery>(find.byType(PhotoViewGallery)).reverse,
+          tester
+              .widget<PhotoViewGallery>(find.byType(PhotoViewGallery))
+              .reverse,
           isFalse,
         );
 
@@ -634,6 +635,316 @@ void main() {
         expect(currentReaderDirection, ReaderDirection.leftToRight);
         expect(find.byType(zoomable.ZoomablePositionedList), findsOneWidget);
         expect(find.text('3/6'), findsOneWidget);
+
+        await unmountAndFlush(tester);
+      },
+    );
+
+    testWidgets(
+      'settings sheet separates scoped card from global section and adapts to landscape viewport',
+      (tester) async {
+        final root = await createTempRoot(tester, 'settings_layout_');
+        final png = _createTestPng(width: 24, height: 32, seed: 1);
+        const comic = ComicSimple(
+          id: 92001,
+          cover: 'https://img4.wnimg2.cfd/data/layout/cover.png',
+          title: 'Settings Layout Comic',
+          favouriteId: 0,
+        );
+        final pages = List<ComicPage>.generate(
+          4,
+          (i) => ComicPage(
+            caption: '${i + 1}.png',
+            url: 'https://img4.wnimg2.cfd/data/layout/p$i.png',
+          ),
+        );
+
+        await tester.runAsync(() async {
+          await initStorage(root: root.path);
+          await initAllReaderConfigs();
+          for (final page in pages) {
+            await _seedDiskCacheImage(
+              url: page.url,
+              pngBytes: png,
+              width: 24,
+              height: 32,
+            );
+          }
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ComicReaderScreen(
+              comic: comic,
+              initRank: 0,
+              loadResult: () async => ComicPagesResult(pages: pages),
+            ),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find.byType(FlutterSlider).evaluate().isNotEmpty,
+        );
+
+        // Open settings sheet in portrait.
+        await tester.tap(find.byIcon(Icons.more_horiz));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+
+        final cardFinder = find.byKey(
+          const ValueKey<String>('reader_setting_scoped_card'),
+        );
+        final globalHeaderFinder = find.byKey(
+          const ValueKey<String>('reader_setting_global_header'),
+        );
+        final dragHandleFinder = find.byKey(
+          const ValueKey<String>('reader_setting_drag_handle'),
+        );
+        expect(cardFinder, findsOneWidget);
+        expect(globalHeaderFinder, findsOneWidget);
+        expect(dragHandleFinder, findsOneWidget);
+
+        // Direction & mode are inside the scoped card; global trim & others are outside.
+        expect(
+          find.descendant(of: cardFinder, matching: find.text('阅读方向')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: cardFinder, matching: find.text('阅读模式')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: cardFinder,
+            matching: find.byType(ReaderTrimSetting),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: cardFinder, matching: find.text('预览当前页图片')),
+          findsNothing,
+        );
+
+        // Scroll down to verify ReaderTrimSetting is below the global header.
+        final listView = find.descendant(
+          of: find.byKey(const ValueKey<String>('reader_setting_sheet')),
+          matching: find.byType(ListView),
+        );
+        await tester.drag(listView, const Offset(0, -350));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byType(ReaderTrimSetting), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Close sheet and verify 360dp-tall landscape viewport height >= 75%.
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        tester.view.physicalSize = const Size(800, 360);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.pump();
+
+        await tester.tap(find.byIcon(Icons.more_horiz));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+
+        expect(dragHandleFinder, findsOneWidget);
+        final sheetSize = tester.getSize(
+          find.byKey(const ValueKey<String>('reader_setting_sheet')),
+        );
+        expect(sheetSize.height, greaterThanOrEqualTo(360 * 0.75));
+        expect(tester.takeException(), isNull);
+
+        await unmountAndFlush(tester);
+      },
+    );
+
+    test(
+      'twoPageSingleCover spread math covers 0..6 pages and override JSON round-trip',
+      () async {
+        // singleCover == false
+        expect(twoPageSpreadCount(0, singleCover: false), 0);
+        expect(twoPageSpreadCount(1, singleCover: false), 1);
+        expect(twoPageSpreadCount(2, singleCover: false), 1);
+        expect(twoPageSpreadCount(3, singleCover: false), 2);
+        expect(twoPageSpreadCount(4, singleCover: false), 2);
+        expect(twoPageSpreadCount(5, singleCover: false), 3);
+        expect(twoPageSpreadCount(6, singleCover: false), 3);
+
+        expect(twoPageSpreadPages(0, 5, singleCover: false), <int>[0, 1]);
+        expect(twoPageSpreadPages(1, 5, singleCover: false), <int>[2, 3]);
+        expect(twoPageSpreadPages(2, 5, singleCover: false), <int>[4]);
+        expect(twoPageToSpread(0, 5, singleCover: false), 0);
+        expect(twoPageToSpread(1, 5, singleCover: false), 0);
+        expect(twoPageToSpread(2, 5, singleCover: false), 1);
+        expect(twoPageSpreadFirstPage(1, 5, singleCover: false), 2);
+
+        // singleCover == true
+        expect(twoPageSpreadCount(0, singleCover: true), 0);
+        expect(twoPageSpreadCount(1, singleCover: true), 1);
+        expect(twoPageSpreadCount(2, singleCover: true), 2);
+        expect(twoPageSpreadCount(3, singleCover: true), 2);
+        expect(twoPageSpreadCount(4, singleCover: true), 3);
+        expect(twoPageSpreadCount(5, singleCover: true), 3);
+        expect(twoPageSpreadCount(6, singleCover: true), 4);
+
+        expect(twoPageSpreadPages(0, 5, singleCover: true), <int>[0]);
+        expect(twoPageSpreadPages(1, 5, singleCover: true), <int>[1, 2]);
+        expect(twoPageSpreadPages(2, 5, singleCover: true), <int>[3, 4]);
+        expect(twoPageSpreadPages(0, 2, singleCover: true), <int>[0]);
+        expect(twoPageSpreadPages(1, 2, singleCover: true), <int>[1]);
+        expect(twoPageToSpread(0, 5, singleCover: true), 0);
+        expect(twoPageToSpread(1, 5, singleCover: true), 1);
+        expect(twoPageToSpread(2, 5, singleCover: true), 1);
+        expect(twoPageToSpread(3, 5, singleCover: true), 2);
+        expect(twoPageToSpread(4, 5, singleCover: true), 2);
+        expect(twoPageSpreadFirstPage(0, 5, singleCover: true), 0);
+        expect(twoPageSpreadFirstPage(1, 5, singleCover: true), 1);
+        expect(twoPageSpreadFirstPage(2, 5, singleCover: true), 3);
+
+        // ComicReaderOverride JSON round-trip preserves twoPageSingleCover.
+        final root = await createPlainTempRoot('single_cover_json_');
+        await initStorage(root: root.path);
+        await initAllReaderConfigs();
+        await setComicReaderTwoPageSingleCoverOverride(777, true);
+        expect(hasComicReaderOverride(777), isTrue);
+        expect(resolveReaderSettingsForComic(777).twoPageSingleCover, isTrue);
+        expect(resolveReaderSettingsForComic(778).twoPageSingleCover, isFalse);
+
+        await closeStorage();
+        resetComicReaderOverridesForTest();
+        await initStorage(root: root.path);
+        await initAllReaderConfigs();
+        expect(resolveReaderSettingsForComic(777).twoPageSingleCover, isTrue);
+        expect(resolveReaderSettingsForComic(778).twoPageSingleCover, isFalse);
+      },
+    );
+
+    testWidgets(
+      'two-page gallery with single cover renders solo cover, pairs (1,2)/(3,4), and hides next pill on 2-page spread 0',
+      (tester) async {
+        final root = await createTempRoot(tester, 'two_page_cover_');
+        final png = _createTestPng(width: 24, height: 32, seed: 2);
+        const comic5 = ComicSimple(
+          id: 93001,
+          cover: 'https://img4.wnimg2.cfd/data/tp/cover.png',
+          title: 'Two Page Cover Comic',
+          favouriteId: 0,
+        );
+        final pages5 = List<ComicPage>.generate(
+          5,
+          (i) => ComicPage(
+            caption: '${i + 1}.png',
+            url: 'https://img4.wnimg2.cfd/data/tp/p$i.png',
+          ),
+        );
+
+        await tester.runAsync(() async {
+          await initStorage(root: root.path);
+          await initAllReaderConfigs();
+          await setReaderDirection(ReaderDirection.leftToRight);
+          await setReaderType(ReaderType.twoPageGallery);
+          await setTwoPageSingleCover(true);
+          for (final page in pages5) {
+            await _seedDiskCacheImage(
+              url: page.url,
+              pngBytes: png,
+              width: 24,
+              height: 32,
+            );
+          }
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ComicReaderScreen(
+              comic: comic5,
+              initRank: 0,
+              loadResult: () async => ComicPagesResult(pages: pages5),
+            ),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find.byType(PhotoViewGallery).evaluate().isNotEmpty,
+        );
+
+        // Spread 0 renders solo cover centered.
+        expect(
+          find.byKey(const ValueKey<String>('reader_two_page_solo_cover')),
+          findsOneWidget,
+        );
+        expect(find.text('1/5'), findsOneWidget);
+        expect(find.text('结束阅读'), findsNothing);
+
+        // Settings sheet shows 封面单页 inside scoped card in two-page mode.
+        await tester.tap(find.byIcon(Icons.more_horiz));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(
+          find.descendant(
+            of: find.byKey(
+              const ValueKey<String>('reader_setting_scoped_card'),
+            ),
+            matching: find.byKey(
+              const ValueKey<String>('reader_setting_two_page_single_cover'),
+            ),
+          ),
+          findsOneWidget,
+        );
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        // Advance to spread 1 -> pages (1, 2) (1-based 2/5).
+        final gallery = tester.widget<PhotoViewGallery>(
+          find.byType(PhotoViewGallery),
+        );
+        gallery.pageController!.jumpToPage(1);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          find.byKey(const ValueKey<String>('reader_two_page_solo_cover')),
+          findsNothing,
+        );
+        expect(find.text('2/5'), findsOneWidget);
+
+        // Advance to spread 2 (final spread) -> pages (3, 4) (1-based 4/5) + 结束阅读 pill.
+        gallery.pageController!.jumpToPage(2);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('4/5'), findsOneWidget);
+        expect(find.text('结束阅读'), findsOneWidget);
+
+        // 2-page comic with singleCover == true: spread 0 hides 结束阅读, spread 1 shows it.
+        await unmountAndFlush(tester);
+        final pages2 = pages5.sublist(0, 2);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ComicReaderScreen(
+              key: const ValueKey<String>('two_page_2p'),
+              comic: comic5,
+              initRank: 0,
+              loadResult: () async => ComicPagesResult(pages: pages2),
+            ),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find.byType(PhotoViewGallery).evaluate().isNotEmpty,
+        );
+        expect(find.text('1/2'), findsOneWidget);
+        expect(find.text('结束阅读'), findsNothing);
+
+        final gallery2 = tester.widget<PhotoViewGallery>(
+          find.byType(PhotoViewGallery),
+        );
+        gallery2.pageController!.jumpToPage(1);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('2/2'), findsOneWidget);
+        expect(find.text('结束阅读'), findsOneWidget);
 
         await unmountAndFlush(tester);
       },
@@ -690,8 +1001,9 @@ Future<void> _pumpUntil(
   for (var i = 0; i < maxAttempts; i++) {
     await tester.pump();
     if (ready()) return;
-    await tester
-        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 20)),
+    );
     await tester.pump(const Duration(milliseconds: 30));
     if (ready()) return;
   }
@@ -783,11 +1095,11 @@ Uint8List _pngChunk(String type, List<int> data) {
 }
 
 List<int> _uint32be(int v) => <int>[
-      (v >> 24) & 0xFF,
-      (v >> 16) & 0xFF,
-      (v >> 8) & 0xFF,
-      v & 0xFF,
-    ];
+  (v >> 24) & 0xFF,
+  (v >> 16) & 0xFF,
+  (v >> 8) & 0xFF,
+  v & 0xFF,
+];
 
 int _crc32(List<int> bytes) {
   var crc = 0xFFFFFFFF;

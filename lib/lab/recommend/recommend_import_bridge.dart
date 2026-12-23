@@ -67,20 +67,6 @@ class RecommendTagImportPreview {
   bool get isEmpty => orderedTags.isEmpty && excludedTags.isEmpty;
 
   bool get isNotEmpty => !isEmpty;
-
-  /// Plans applying this parsed import against [currentImported] in merge or
-  /// replace mode without mutating any state.
-  RecommendImportPlan planAgainst(
-    RecommendImportedTags currentImported, {
-    required bool replace,
-  }) {
-    return currentImported.planImport(
-      newOrderedTags: effectiveCandidateOrderedTags,
-      newExcludedTags: effectiveCandidateExcludedTags,
-      preDroppedConflictTags: conflictDroppedOrderedTags,
-      replace: replace,
-    );
-  }
 }
 
 typedef RecommendTagImportParser = RecommendTagImportPreview Function(

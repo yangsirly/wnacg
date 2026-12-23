@@ -562,7 +562,7 @@ void main() {
         clientFactory: () => client,
         timeout: const Duration(milliseconds: 80),
         propertyReader: (_) async => '',
-        propertyWriter: (_, __) async {},
+        propertyWriter: (_, _) async {},
       );
 
       final result = await service.discoverMirrors(forceRefresh: true);

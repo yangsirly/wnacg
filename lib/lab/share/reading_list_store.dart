@@ -1,5 +1,6 @@
-import 'dart:async';
 import 'dart:convert';
+
+import 'package:wnacg/basic/serial_async_queue.dart';
 
 import '../../backend/storage.dart' as backend;
 import 'reading_list_codec.dart';
@@ -62,7 +63,7 @@ class ReadingListStore {
 
   static final ReadingListStore instance = ReadingListStore();
 
-  static Future<void>? _tail;
+  static final SerialAsyncQueue _queue = SerialAsyncQueue();
   static int _idCounter = 0;
   static final RegExp _controlChars = RegExp(r'[\x00-\x1F\x7F]');
 
@@ -79,7 +80,7 @@ class ReadingListStore {
 
   /// Loads all saved lists, throwing [FormatException] on corrupt or oversized data.
   Future<List<SavedReadingList>> load() {
-    return _serialized(() async {
+    return _queue.run(() async {
       final entries = await _readEntries();
       final metaState = await _readMetaSafe();
       return List<SavedReadingList>.unmodifiable(
@@ -95,7 +96,7 @@ class ReadingListStore {
   Future<ReadingListSavedIdsSnapshot> loadSavedWorkIds({
     String? sourceHost,
   }) {
-    return _serialized(() async {
+    return _queue.run(() async {
       final entries = await _readEntries();
       final metaState = await _readMetaSafe();
       final host = canonicalizeReadingListHost(sourceHost);
@@ -149,7 +150,7 @@ class ReadingListStore {
     final nowMs = savedAtMs ?? DateTime.now().millisecondsSinceEpoch;
     final cleanBatchLabel = (batchLabel ?? '').trim();
 
-    return _serialized(() async {
+    return _queue.run(() async {
       final storedLists = await _readEntries();
       final metaState = await _readMetaSafe();
       final existingIndex = storedLists.indexWhere(
@@ -317,7 +318,7 @@ class ReadingListStore {
     }
     final snapshot = List<SharedWork>.of(works);
 
-    return _serialized(() async {
+    return _queue.run(() async {
       final encodedWorks = encodeReadingList(snapshot);
       final normalizedWorks = decodeReadingList(encodedWorks);
       if (normalizedWorks.isEmpty) {
@@ -368,7 +369,7 @@ class ReadingListStore {
 
   /// Removes the list with [id]. The caller UI must confirm deletion first.
   Future<void> remove(String id) {
-    return _serialized(() async {
+    return _queue.run(() async {
       final entries = await _readEntries();
       final index = entries.indexWhere((entry) => entry.id == id);
       if (index < 0) {
@@ -391,7 +392,7 @@ class ReadingListStore {
     int workId, {
     String? sourceHost,
   }) {
-    return _serialized(() async {
+    return _queue.run(() async {
       final entries = await _readEntries();
       final listIndex = entries.indexWhere((entry) => entry.id == listId);
       if (listIndex < 0) {
@@ -454,7 +455,7 @@ class ReadingListStore {
     ReadingListWorkEntry entry, {
     int? index,
   }) {
-    return _serialized(() async {
+    return _queue.run(() async {
       final entries = await _readEntries();
       final listIndex = entries.indexWhere((item) => item.id == listId);
       if (listIndex < 0) {
@@ -505,26 +506,6 @@ class ReadingListStore {
         batchMeta: hydrated.batchMeta,
       );
     });
-  }
-
-  Future<T> _serialized<T>(Future<T> Function() action) async {
-    final previous = _tail;
-    final done = Completer<void>();
-    final current = done.future;
-    _tail = current;
-    try {
-      if (previous != null) {
-        await previous;
-      }
-      return await action();
-    } finally {
-      if (identical(_tail, current)) {
-        _tail = null;
-      }
-      if (!done.isCompleted) {
-        done.complete();
-      }
-    }
   }
 
   Future<List<_StoredList>> _readEntries() async {

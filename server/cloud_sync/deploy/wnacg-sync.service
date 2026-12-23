@@ -17,6 +17,13 @@ Environment=WNACG_SYNC_DATA_DIR=/var/lib/wnacg-sync
 # Trusted reverse proxies for pairing rate-limit client IP extraction.
 # Defaults to 127.0.0.1,::1; set empty to ignore forwarded headers.
 # Environment=WNACG_SYNC_TRUSTED_PROXIES=127.0.0.1,::1
+# Allowed login origins (comma-separated hostnames or *.suffix / .suffix).
+# Leave empty to accept any public HTTPS origin.
+# Environment=WNACG_SYNC_ALLOWED_ORIGINS=wnacg.com,*.wnacg.com
+# Global SQLite blob storage quota in bytes (default 536870912 = 512 MiB; 0 disables).
+# Environment=WNACG_SYNC_MAX_DB_BYTES=536870912
+# Maximum registered sync accounts (default 1000; 0 disables).
+# Environment=WNACG_SYNC_MAX_USERS=1000
 # Login check only. HTTP CONNECT, not SOCKS. Stable listener on this host.
 # Environment=WNACG_SYNC_VERIFY_PROXY=http://127.0.0.1:8080
 ExecStart=/usr/bin/python3 -B /opt/wnacg-sync/wnacg_sync.py

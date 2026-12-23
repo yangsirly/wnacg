@@ -55,15 +55,31 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
   String? _error;
   BatchFavoriteResult? _result;
   List<int> _ids = const <int>[];
+  Map<int, String> _titlesById = const <int, String>{};
+  int _progressCompleted = 0;
+  int _progressTotal = 0;
+  int? _activeComicId;
 
   @override
   void initState() {
     super.initState();
     final seen = <int>{};
-    _ids = <int>[
-      for (final work in widget.works)
-        if (work.id > 0 && seen.add(work.id)) work.id,
-    ];
+    final ids = <int>[];
+    final titles = <int, String>{};
+    for (final work in widget.works) {
+      if (work.id <= 0) {
+        continue;
+      }
+      final title = work.title.trim();
+      if (title.isNotEmpty && !titles.containsKey(work.id)) {
+        titles[work.id] = title;
+      }
+      if (seen.add(work.id)) {
+        ids.add(work.id);
+      }
+    }
+    _ids = ids;
+    _titlesById = titles;
     unawaited(_load());
   }
 
@@ -96,6 +112,17 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
     _result = null;
     _error = null;
     _cancel = false;
+    _progressCompleted = 0;
+    _progressTotal = 0;
+    _activeComicId = null;
+  }
+
+  String _titleFor(int comicId) {
+    final title = _titlesById[comicId];
+    if (title != null && title.isNotEmpty) {
+      return title;
+    }
+    return '#$comicId';
   }
 
   Future<void> _load() async {
@@ -123,9 +150,7 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
         _partitions = partitions.where((p) => p.id > 0).toList(growable: false);
         _partitionId = _partitions.isEmpty ? null : _partitions.first.id;
         _result = null;
-        _error = _partitions.isEmpty
-            ? '没有可用的收藏夹分组，请先在收藏页新建一个'
-            : null;
+        _error = _partitions.isEmpty ? '没有可用的收藏夹分组，请先在收藏页新建一个' : null;
         _loading = false;
       });
     } catch (_) {
@@ -152,16 +177,13 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
       partitionId: partitionId,
       verifySelectedFolder: true,
     );
-    return collectFavoriteIds(
-      (page) async {
-        final result = await read(page);
-        return (
-          ids: <int>[for (final comic in result.comics) comic.id],
-          maxPage: result.maxPage,
-        );
-      },
-      cancelled: cancelled,
-    );
+    return collectFavoriteIds((page) async {
+      final result = await read(page);
+      return (
+        ids: <int>[for (final comic in result.comics) comic.id],
+        maxPage: result.maxPage,
+      );
+    }, cancelled: cancelled);
   }
 
   Future<void> _run({
@@ -186,6 +208,9 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
       _running = true;
       _error = null;
       _cancel = false;
+      _progressCompleted = startIndex;
+      _progressTotal = 0;
+      _activeComicId = null;
       if (isFreshRun) {
         _result = null;
       }
@@ -232,6 +257,17 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
               step.kind == BatchWriteKind.alreadyExists)
             step.comicId,
       };
+      final liveSteps = List<BatchWriteStep>.of(cleanPriorSteps);
+      setState(() {
+        _progressCompleted = startIndex;
+        _progressTotal = _ids.length;
+        _activeComicId = startIndex < _ids.length ? _ids[startIndex] : null;
+        _result = BatchFavoriteResult(
+          steps: List<BatchWriteStep>.unmodifiable(liveSteps),
+          nextIndex: startIndex,
+          paused: false,
+        );
+      });
       var invalidated = false;
       final result = await runBatchFavorite(
         comicIds: _ids,
@@ -247,6 +283,27 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
           return _cancel || !mounted || _runGeneration != binding.generation;
         },
         wait: widget.wait ?? (delay) => Future<void>.delayed(delay),
+        onProgress: (progress) {
+          if (!mounted ||
+              invalidated ||
+              _runGeneration != binding.generation ||
+              _safeHost() != binding.host ||
+              loginSessionVersion != binding.sessionVersion ||
+              _partitionId != binding.partitionId) {
+            return;
+          }
+          liveSteps.add(progress.step);
+          setState(() {
+            _progressCompleted = progress.completed;
+            _progressTotal = progress.total;
+            _activeComicId = progress.comicId;
+            _result = BatchFavoriteResult(
+              steps: List<BatchWriteStep>.unmodifiable(liveSteps),
+              nextIndex: progress.completed,
+              paused: false,
+            );
+          });
+        },
         favorite: (id) {
           if (_safeHost() != binding.host ||
               loginSessionVersion != binding.sessionVersion ||
@@ -278,10 +335,7 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
         return;
       }
       final merged = BatchFavoriteResult(
-        steps: <BatchWriteStep>[
-          ...cleanPriorSteps,
-          ...result.steps,
-        ],
+        steps: <BatchWriteStep>[...cleanPriorSteps, ...result.steps],
         nextIndex: result.nextIndex,
         paused: result.paused,
         pauseReason: result.pauseReason,
@@ -310,9 +364,71 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
       }
     } finally {
       if (mounted && _runGeneration == binding.generation) {
-        setState(() => _running = false);
+        setState(() {
+          _running = false;
+          _activeComicId = null;
+        });
       }
     }
+  }
+
+  Widget _buildProgressCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final hasTotal = _progressTotal > 0;
+    final headerText = hasTotal
+        ? '正在写入 $_progressCompleted / $_progressTotal'
+        : '正在读取收藏夹已有列表…';
+    final progressValue = hasTotal ? _progressCompleted / _progressTotal : null;
+    final activeId = _activeComicId;
+    return Card(
+      elevation: 0,
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: colors.outlineVariant),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(headerText, style: theme.textTheme.titleSmall),
+                ),
+                TextButton(
+                  onPressed: _cancel
+                      ? null
+                      : () => setState(() => _cancel = true),
+                  child: Text(_cancel ? '正在暂停…' : '暂停'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                value: progressValue,
+                minHeight: 6,
+              ),
+            ),
+            if (activeId != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                '当前：${_titleFor(activeId)}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 
   @override
@@ -383,19 +499,18 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
                               : () => _run(),
                           child: Text(_running ? '写入中…' : '开始添加'),
                         ),
-                        if (_running)
-                          TextButton(
-                            onPressed: () => _cancel = true,
-                            child: const Text('暂停'),
-                          ),
+                        if (_running) ...[
+                          const SizedBox(height: 12),
+                          _buildProgressCard(context),
+                        ],
                         if (result != null && result.paused)
                           OutlinedButton(
                             onPressed: _running
                                 ? null
                                 : () => _run(
-                                      startIndex: result.nextIndex,
-                                      priorSteps: result.steps,
-                                    ),
+                                    startIndex: result.nextIndex,
+                                    priorSteps: result.steps,
+                                  ),
                             child: const Text('继续'),
                           ),
                         if (result != null) ...[
@@ -415,11 +530,21 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
                       itemCount: steps.length,
                       itemBuilder: (context, index) {
                         final step = steps[index];
+                        final title = _titlesById[step.comicId];
+                        final hasTitle = title != null && title.isNotEmpty;
                         return ListTile(
                           key: ValueKey('batch_step_${index}_${step.comicId}'),
                           contentPadding: EdgeInsets.zero,
-                          title: Text('#${step.comicId}'),
-                          subtitle: Text(_kindLabel(step)),
+                          title: Text(
+                            hasTitle ? title : '#${step.comicId}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            hasTitle
+                                ? '#${step.comicId} · ${_kindLabel(step)}'
+                                : _kindLabel(step),
+                          ),
                         );
                       },
                     ),

@@ -3,15 +3,37 @@ import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/discover_filter.dart';
 import 'package:wnacg/lab/discover/discover_matcher.dart';
 import 'package:wnacg/lab/discover/discover_models.dart';
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
+import 'package:wnacg/lab/recommend/recommend_store.dart';
+
+class _MemoryTagKv implements RecommendKvStore {
+  final Map<String, String> values = <String, String>{};
+
+  @override
+  Future<String> read(String key) async => values[key] ?? '';
+
+  @override
+  Future<void> write(String key, String value) async {
+    values[key] = value;
+  }
+}
+
+class _ThrowingTagKv implements RecommendKvStore {
+  @override
+  Future<String> read(String key) async => throw StateError('cache read error');
+
+  @override
+  Future<void> write(String key, String value) async {}
+}
 
 DiscoverLoadedItem _item(int id, String title) => DiscoverLoadedItem(
-      origin: 'https://filter.test',
-      source: DiscoverSource.updates,
-      channelKey: 'all',
-      channelLabel: 'all',
-      page: 1,
-      comic: ComicSimple(id: id, cover: '', title: title, favouriteId: 0),
-    );
+  origin: 'https://filter.test',
+  source: DiscoverSource.updates,
+  channelKey: 'all',
+  channelLabel: 'all',
+  page: 1,
+  comic: ComicSimple(id: id, cover: '', title: title, favouriteId: 0),
+);
 
 void main() {
   test('old rules decode as title rules and target rules persist', () {
@@ -61,7 +83,9 @@ void main() {
       rules: rules,
       metadata: metadata,
     );
-    expect(result.visibleFilteredItems.map((entry) => entry.item.comic.id), [2]);
+    expect(result.visibleFilteredItems.map((entry) => entry.item.comic.id), [
+      2,
+    ]);
     expect(result.excludedCount, 1);
     expect(result.allItems.first.filterExplanation, contains('spoiler'));
   });
@@ -85,7 +109,9 @@ void main() {
       ),
     ]);
     final result = matcher.evaluate(items: [targeted, other], rules: rules);
-    expect(result.visibleFilteredItems.map((entry) => entry.item.comic.id), [13]);
+    expect(result.visibleFilteredItems.map((entry) => entry.item.comic.id), [
+      13,
+    ]);
     expect(result.excludedCount, 1);
   });
 
@@ -142,50 +168,183 @@ void main() {
       item.stableKey: const DiscoverDetailMetadata(tags: ['blocked']),
     };
     expect(
-      textMatcher.evaluateWithMetadata(
-        items: [item],
-        rules: rules,
-        metadata: metadata,
-      ).visibleFilteredItems,
+      textMatcher
+          .evaluateWithMetadata(items: [item], rules: rules, metadata: metadata)
+          .visibleFilteredItems,
       isEmpty,
     );
     expect(
-      const DiscoverRecommendationMatcher(textMatcher: textMatcher)
-          .recommend(items: [item], rules: rules, metadata: metadata),
+      const DiscoverRecommendationMatcher(
+        textMatcher: textMatcher,
+      ).recommend(items: [item], rules: rules, metadata: metadata),
       isEmpty,
     );
   });
 
-  test('history loader batches bounded IDs and failed/unknown completion stays open',
-      () async {
-    var calls = 0;
-    final result = await loadDiscoverFilterMetadata(
-      enabled: true,
-      origin: 'https://filter.test',
-      items: [_item(1, 'Known'), _item(2, 'Unknown')],
-      rules: DiscoverRuleSet(const [
-        DiscoverRule(
-          id: 'finished',
-          kind: DiscoverRuleKind.exclude,
-          keyword: 'completed',
-          target: DiscoverRuleTarget.completed,
-        ),
-      ]),
-      index: DiscoverFilterMetadataIndex(),
-      readHistory: (origin, ids) async {
-        calls++;
-        expect(ids, [1, 2]);
-        return {
-          1: const DiscoverReadingEvidence(
-            4,
-            totalPages: 5,
-            title: 'Known',
+  test(
+    'history loader batches bounded IDs and failed/unknown completion stays open',
+    () async {
+      var calls = 0;
+      final result = await loadDiscoverFilterMetadata(
+        enabled: true,
+        origin: 'https://filter.test',
+        items: [_item(1, 'Known'), _item(2, 'Unknown')],
+        rules: DiscoverRuleSet(const [
+          DiscoverRule(
+            id: 'finished',
+            kind: DiscoverRuleKind.exclude,
+            keyword: 'completed',
+            target: DiscoverRuleTarget.completed,
           ),
-        };
-      },
-    );
-    expect(calls, 1);
-    expect(result.values.firstWhere((value) => value.completed == true).completed, true);
-    expect(result.values.firstWhere((value) => value.completed == null).completed, isNull);
-  });
+        ]),
+        index: DiscoverFilterMetadataIndex(),
+        readHistory: (origin, ids) async {
+          calls++;
+          expect(ids, [1, 2]);
+          return {
+            1: const DiscoverReadingEvidence(4, totalPages: 5, title: 'Known'),
+          };
+        },
+      );
+      expect(calls, 1);
+      expect(
+        result.values.firstWhere((value) => value.completed == true).completed,
+        true,
+      );
+      expect(
+        result.values.firstWhere((value) => value.completed == null).completed,
+        isNull,
+      );
+    },
+  );
+
+  test(
+    'loads persisted ComicTagCache tags for tag rules and includeDetailTags when RAM index is empty',
+    () async {
+      final kv = _MemoryTagKv();
+      final writerCache = ComicTagCache(kv: kv);
+      await writerCache.putBatch('https://filter.test', <int, List<String>>{
+        1: const <String>['spoiler', 'fantasy'],
+        2: const <String>['fullcolor'],
+      });
+      // Fresh instance simulates persisted cache before load() has been called.
+      final readerCache = ComicTagCache(kv: kv);
+      final emptyRamIndex = DiscoverFilterMetadataIndex();
+      final items = <DiscoverLoadedItem>[
+        _item(1, 'Plain title one'),
+        _item(2, 'Plain title two'),
+        _item(3, 'Uncached title'),
+      ];
+
+      final forTagRule = await loadDiscoverFilterMetadata(
+        enabled: true,
+        origin: 'https://filter.test',
+        items: items,
+        rules: DiscoverRuleSet(const <DiscoverRule>[
+          DiscoverRule(
+            id: 'tag-ex',
+            kind: DiscoverRuleKind.exclude,
+            keyword: 'spoiler',
+            target: DiscoverRuleTarget.tag,
+          ),
+        ]),
+        index: emptyRamIndex,
+        tagCache: readerCache,
+      );
+      expect(forTagRule[items[0].stableKey]?.tags, const <String>[
+        'spoiler',
+        'fantasy',
+      ]);
+      expect(forTagRule[items[1].stableKey]?.tags, const <String>['fullcolor']);
+      expect(forTagRule[items[2].stableKey]?.tags, isEmpty);
+
+      // Also loads persisted tags when includeDetailTags is true with empty rules.
+      final freshCache = ComicTagCache(kv: kv);
+      final forIncludeTags = await loadDiscoverFilterMetadata(
+        enabled: true,
+        origin: 'https://filter.test',
+        items: items,
+        rules: DiscoverRuleSet.empty,
+        includeDetailTags: true,
+        index: emptyRamIndex,
+        tagCache: freshCache,
+      );
+      expect(forIncludeTags[items[0].stableKey]?.tags, const <String>[
+        'spoiler',
+        'fantasy',
+      ]);
+      expect(forIncludeTags[items[1].stableKey]?.tags, const <String>[
+        'fullcolor',
+      ]);
+    },
+  );
+
+  test(
+    'prefers non-empty RAM tags over persisted ComicTagCache tags and degrades safely on cache errors',
+    () async {
+      final kv = _MemoryTagKv();
+      final cache = ComicTagCache(kv: kv);
+      await cache.putBatch('https://filter.test', <int, List<String>>{
+        1: const <String>['cached-tag'],
+        2: const <String>['cached-fallback'],
+      });
+
+      final ramIndex = DiscoverFilterMetadataIndex();
+      ramIndex.setBridgedNeedsMetadata(true);
+      ramIndex.recordFetchedDetail(
+        enabled: true,
+        origin: 'https://filter.test',
+        comicId: 1,
+        metadata: const DiscoverDetailMetadata(
+          tags: <String>['fresher-ram-tag'],
+        ),
+      );
+      ramIndex.recordFetchedDetail(
+        enabled: true,
+        origin: 'https://filter.test',
+        comicId: 2,
+        metadata: const DiscoverDetailMetadata(tags: <String>[]),
+      );
+
+      final items = <DiscoverLoadedItem>[
+        _item(1, 'RAM fresher'),
+        _item(2, 'RAM empty falls back to cache'),
+      ];
+      final merged = await loadDiscoverFilterMetadata(
+        enabled: true,
+        origin: 'https://filter.test',
+        items: items,
+        rules: DiscoverRuleSet.empty,
+        includeDetailTags: true,
+        index: ramIndex,
+        tagCache: cache,
+      );
+      expect(merged[items[0].stableKey]?.tags, const <String>[
+        'fresher-ram-tag',
+      ]);
+      expect(merged[items[1].stableKey]?.tags, const <String>[
+        'cached-fallback',
+      ]);
+
+      // Cache failures stay best-effort and never throw or hide comics.
+      final brokenCache = ComicTagCache(kv: _ThrowingTagKv());
+      final fallback = await loadDiscoverFilterMetadata(
+        enabled: true,
+        origin: 'https://filter.test',
+        items: items,
+        rules: DiscoverRuleSet(const <DiscoverRule>[
+          DiscoverRule(
+            id: 'tag-ex',
+            kind: DiscoverRuleKind.exclude,
+            keyword: 'cached-fallback',
+            target: DiscoverRuleTarget.tag,
+          ),
+        ]),
+        index: DiscoverFilterMetadataIndex(),
+        tagCache: brokenCache,
+      );
+      expect(fallback[items[0].stableKey]?.tags, isEmpty);
+      expect(fallback[items[1].stableKey]?.tags, isEmpty);
+    },
+  );
 }

@@ -3,16 +3,14 @@ name: CI
 permissions: {}
 
 on:
-  pull_request:
-    branches:
-      - main
   push:
     branches:
       - main
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   flutter_channel: 'stable'
@@ -22,6 +20,7 @@ jobs:
   verify:
     name: Verify analyze and tests
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -117,6 +116,7 @@ jobs:
   ci-pass:
     name: CI is green
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs:
       - verify
     steps:

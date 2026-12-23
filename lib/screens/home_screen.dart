@@ -1,15 +1,20 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/home.dart' as home_backend;
 import 'package:wnacg/basic/cates.dart';
 import 'package:wnacg/basic/commons.dart' show defaultToast;
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart';
+import 'package:wnacg/configs/login_state.dart' as login_state;
 import 'package:wnacg/configs/themes.dart' show simpleModeEnabled;
 import 'package:wnacg/screens/browser_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/search_screen.dart';
+import 'package:wnacg/screens/site_challenge_screen.dart';
+import 'package:wnacg/screens/site_login_screen.dart';
 
 import 'components/content_error.dart';
 import 'components/detail_cover_motion.dart';
@@ -21,11 +26,25 @@ import 'components/quick_resume.dart';
 const Key homeCategoryActionKey = Key('HOME_CATEGORY_ACTION');
 const Key homeRetryAreaKey = Key('HOME_RETRY_AREA');
 const Key homeSwitchMirrorButtonKey = Key('HOME_SWITCH_MIRROR_BUTTON');
+const Key homeVerifyWebViewButtonKey = Key('HOME_VERIFY_WEBVIEW_BUTTON');
+const Key homeReloginButtonKey = Key('HOME_RELOGIN_BUTTON');
 
 class HomeScreen extends StatefulWidget {
   final VoidCallback? onOpenUpdates;
+  @visibleForTesting
+  final String? operatingSystemOverride;
+  @visibleForTesting
+  final Future<bool?> Function(BuildContext context)? onVerifyChallengeForTest;
+  @visibleForTesting
+  final Future<bool?> Function(BuildContext context)? onReloginForTest;
 
-  const HomeScreen({this.onOpenUpdates, super.key});
+  const HomeScreen({
+    this.onOpenUpdates,
+    this.operatingSystemOverride,
+    this.onVerifyChallengeForTest,
+    this.onReloginForTest,
+    super.key,
+  });
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -150,14 +169,15 @@ class _HomeScreenState extends State<HomeScreen>
     if (!mounted || chosen == null) {
       return;
     }
-    final cate = sanitizeCateValue('$chosen');
+    final cate = sanitizeCateValue(chosen);
     if (cate.isEmpty) {
       _openUpdatesTab();
       return;
     }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (BuildContext context) => BrowserScreen(cate: cate),
+        builder: (BuildContext context) =>
+            BrowserScreen(cate: cate, onOpenUpdates: widget.onOpenUpdates),
       ),
     );
   }
@@ -185,7 +205,8 @@ class _HomeScreenState extends State<HomeScreen>
     }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (BuildContext context) => BrowserScreen(cate: cateId),
+        builder: (BuildContext context) =>
+            BrowserScreen(cate: cateId, onOpenUpdates: widget.onOpenUpdates),
       ),
     );
   }
@@ -256,14 +277,85 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
+  Future<void> _handleVerifyChallenge(BuildContext context) async {
+    final handler = widget.onVerifyChallengeForTest;
+    final bool? verified;
+    if (handler != null) {
+      verified = await handler(context);
+    } else {
+      verified = await Navigator.of(context).push<bool>(
+        MaterialPageRoute<bool>(builder: (_) => const SiteChallengeScreen()),
+      );
+    }
+    if (verified != true || !mounted) {
+      return;
+    }
+    await _loadHome();
+  }
+
+  Future<void> _handleRelogin(BuildContext context) async {
+    final handler = widget.onReloginForTest;
+    final bool? loggedIn;
+    if (handler != null) {
+      loggedIn = await handler(context);
+    } else {
+      loggedIn = await Navigator.of(context).push<bool>(
+        MaterialPageRoute<bool>(
+          builder: (_) =>
+              const SiteLoginScreen(path: account.verifiedLoginPath),
+        ),
+      );
+      if (loggedIn == true) {
+        unawaited(login_state.reloadLogin());
+      }
+    }
+    if (loggedIn != true || !mounted) {
+      return;
+    }
+    await _loadHome();
+  }
+
   Widget _buildErrorView(BuildContext context) {
     final failure = firstLoadFailureCopy(_error);
     final isNetworkError =
         failure?.isNetwork ??
         (errorType('${_error ?? ''}') == ERROR_TYPE_NETWORK);
+    final isChallenge = isChallengeOrBlockError(_error);
     final message =
         failure?.message ?? (isNetworkError ? '连接不上啦, 请检查网络' : '首页加载失败');
+    final os = widget.operatingSystemOverride ?? Platform.operatingSystem;
+    final showVerifyWebView =
+        isChallenge && LoginWebViewPolicy.isSupportedOperatingSystem(os);
+    final showRelogin = isReloginRecoverableError(_error);
     final showSwitchMirror = isMirrorSwitchableError(_error);
+    final actionButtons = <Widget>[
+      if (showVerifyWebView)
+        FilledButton.icon(
+          key: homeVerifyWebViewButtonKey,
+          onPressed: () => unawaited(_handleVerifyChallenge(context)),
+          style: FilledButton.styleFrom(minimumSize: const Size(48, 44)),
+          icon: const Icon(Icons.verified_user_outlined, size: 18),
+          label: const Text('前往验证'),
+        ),
+      if (showRelogin)
+        FilledButton.icon(
+          key: homeReloginButtonKey,
+          onPressed: () => unawaited(_handleRelogin(context)),
+          style: FilledButton.styleFrom(minimumSize: const Size(48, 44)),
+          icon: const Icon(Icons.login_rounded, size: 18),
+          label: const Text('重新登录'),
+        ),
+      if (showSwitchMirror)
+        OutlinedButton.icon(
+          key: homeSwitchMirrorButtonKey,
+          onPressed: () {
+            unawaited(chooseHost(context));
+          },
+          style: OutlinedButton.styleFrom(minimumSize: const Size(48, 44)),
+          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+          label: const Text('切换分流'),
+        ),
+    ];
     final iconColor = Theme.of(
       context,
     ).colorScheme.onSurface.withValues(alpha: 0.55);
@@ -299,7 +391,9 @@ class _HomeScreenState extends State<HomeScreen>
                             Icon(
                               isNetworkError
                                   ? Icons.wifi_off_rounded
-                                  : Icons.sync_problem_rounded,
+                                  : (isChallenge
+                                        ? Icons.verified_user_outlined
+                                        : Icons.sync_problem_rounded),
                               size: 56,
                               color: iconColor,
                             ),
@@ -319,18 +413,13 @@ class _HomeScreenState extends State<HomeScreen>
                         ),
                       ),
                     ),
-                    if (showSwitchMirror) ...[
+                    if (actionButtons.isNotEmpty) ...[
                       const SizedBox(height: 12),
-                      OutlinedButton.icon(
-                        key: homeSwitchMirrorButtonKey,
-                        onPressed: () {
-                          unawaited(chooseHost(context));
-                        },
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(48, 44),
-                        ),
-                        icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-                        label: const Text('切换分流'),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        alignment: WrapAlignment.center,
+                        children: actionButtons,
                       ),
                     ],
                   ],
@@ -455,105 +544,108 @@ class _HomeComicCard extends StatelessWidget {
     final coverRadius = BorderRadius.circular(simpleModeEnabled ? 6 : 10);
     return ComicDetailCoverRegion(
       key: ValueKey<int>(item.comic.id),
-      builder: (
-        BuildContext context,
-        ComicDetailCoverSourceHandle coverHandle,
-      ) {
-        return SizedBox(
-          width: width,
-          child: InkWell(
-            borderRadius: coverRadius,
-            onTap: () {
-              pushComicDetailRoute<void>(
-                context,
-                source: coverHandle,
-                builder: (BuildContext context) => ComicInfoScreen(item.comic),
-              );
-            },
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: width,
-                  height: coverHeight,
-                  child: ClipRRect(
-                    borderRadius: coverRadius,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        ComicDetailCoverSource(
-                          handle: coverHandle,
-                          borderRadius: coverRadius,
-                          child: ComicImage(
-                            url: item.comic.cover,
-                            width: width,
-                            height: coverHeight,
-                            ignoreFormat: true,
-                            resizeToDisplay: true,
-                            enableLongPressMenu: false,
-                          ),
-                        ),
-                        if (item.badges.isNotEmpty)
-                          Positioned(
-                            top: 4,
-                            left: 4,
-                            right: 4,
-                            child: Wrap(
-                              runSpacing: 3,
-                              children: [
-                                for (final badge in item.badges)
-                                  Container(
-                                    margin: const EdgeInsets.only(right: 3),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 5,
-                                      vertical: 1.5,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: Colors.black.withValues(alpha: 0.7),
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: CcText(
-                                      badge,
-                                      maxLines: 1,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 10,
-                                        height: 1.15,
-                                      ),
-                                    ),
-                                  ),
-                              ],
+      builder:
+          (BuildContext context, ComicDetailCoverSourceHandle coverHandle) {
+            return SizedBox(
+              width: width,
+              child: InkWell(
+                borderRadius: coverRadius,
+                onTap: () {
+                  pushComicDetailRoute<void>(
+                    context,
+                    source: coverHandle,
+                    builder: (BuildContext context) =>
+                        ComicInfoScreen(item.comic),
+                  );
+                },
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: width,
+                      height: coverHeight,
+                      child: ClipRRect(
+                        borderRadius: coverRadius,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            ComicDetailCoverSource(
+                              handle: coverHandle,
+                              borderRadius: coverRadius,
+                              child: ComicImage(
+                                url: item.comic.cover,
+                                width: width,
+                                height: coverHeight,
+                                ignoreFormat: true,
+                                resizeToDisplay: true,
+                                enableLongPressMenu: false,
+                              ),
                             ),
-                          ),
-                      ],
+                            if (item.badges.isNotEmpty)
+                              Positioned(
+                                top: 4,
+                                left: 4,
+                                right: 4,
+                                child: Wrap(
+                                  runSpacing: 3,
+                                  children: [
+                                    for (final badge in item.badges)
+                                      Container(
+                                        margin: const EdgeInsets.only(right: 3),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 1.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: Colors.black.withValues(
+                                            alpha: 0.7,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            4,
+                                          ),
+                                        ),
+                                        child: CcText(
+                                          badge,
+                                          maxLines: 1,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 10,
+                                            height: 1.15,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-                const SizedBox(height: 5),
-                CcText(
-                  item.comic.title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 13, height: 1.25),
-                ),
-                if (item.subtitle.isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  CcText(
-                    item.subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11,
-                      height: 1.2,
-                      color: subtitleColor,
+                    const SizedBox(height: 5),
+                    CcText(
+                      item.comic.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13, height: 1.25),
                     ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        );
-      },
+                    if (item.subtitle.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      CcText(
+                        item.subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          height: 1.2,
+                          color: subtitleColor,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            );
+          },
     );
   }
 }

@@ -13,6 +13,10 @@ import 'package:wnacg/screens/site_login_screen.dart';
 
 enum LoginState { logging, success, fail, noLogin }
 
+const Key logoutConfirmDialogKey = Key('LOGIN_LOGOUT_CONFIRM_DIALOG');
+const Key logoutConfirmCancelKey = Key('LOGIN_LOGOUT_CONFIRM_CANCEL');
+const Key logoutConfirmSubmitKey = Key('LOGIN_LOGOUT_CONFIRM_SUBMIT');
+
 LoginState _loginState = LoginState.noLogin;
 LoginUser? _loginUser;
 account.AccountFailureStage? _lastFailureStage;
@@ -181,6 +185,7 @@ Future<void> _verifyCurrentHost() {
       } else if (_isNoLoginError(e)) {
         _lastFailureStage = e is account.AccountException ? e.stage : null;
         _loginState = LoginState.noLogin;
+        await account.clearPersistedAccountScope();
       } else {
         _lastFailureStage = e is account.AccountException
             ? e.stage
@@ -204,8 +209,9 @@ Future<void> _verifyCurrentHost() {
 /// Safe to invoke asynchronously; broadcasts `loginEvent` when verification
 /// starts and finishes. When no session exists for the current origin,
 /// `account.loginUser` throws `NO_LOGIN` immediately without network I/O.
-Future<void> initLogin() {
+Future<void> initLogin() async {
   _attachHostListener();
+  await account.loadPersistedAccountScope();
   return _verifyCurrentHost();
 }
 
@@ -507,6 +513,36 @@ class _LoginStateSettingState extends State<LoginStateSetting> {
     }
   }
 
+  Future<bool> _confirmLogout(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        final colorScheme = Theme.of(dialogContext).colorScheme;
+        return AlertDialog(
+          key: logoutConfirmDialogKey,
+          title: const Text('确认退出登录？'),
+          content: const Text(
+            '退出后将清除当前分流的登录状态，之后需要重新登录才能使用收藏等账号功能。本机已有的阅读记录、下载内容和书单不会被删除。',
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: logoutConfirmCancelKey,
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              key: logoutConfirmSubmitKey,
+              style: TextButton.styleFrom(foregroundColor: colorScheme.error),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('退出登录'),
+            ),
+          ],
+        );
+      },
+    );
+    return confirmed == true;
+  }
+
   Future<void> _loginStateAction(BuildContext context) async {
     switch (loginState) {
       case LoginState.logging:
@@ -543,6 +579,9 @@ class _LoginStateSettingState extends State<LoginStateSetting> {
           context,
           title: '账号会话',
           values: values,
+          tips: blockedForCurrentOrigin
+              ? '当前分流暂不可打开「我的主页」，可选择重新登录或切换其他分流后重试。'
+              : null,
         );
         if (!context.mounted) return;
         // Mirror or session changed while the dialog was open: act on nothing.
@@ -576,6 +615,17 @@ class _LoginStateSettingState extends State<LoginStateSetting> {
             guardAbortedRelogin: true,
           );
         } else if (action == '退出登录') {
+          final confirmed = await _confirmLogout(context);
+          if (!confirmed ||
+              !context.mounted ||
+              host != capturedHost ||
+              loginSessionVersion != capturedVersion ||
+              loginState != LoginState.success ||
+              loginSessionToken != capturedToken ||
+              (capturedToken != null &&
+                  !account.isCurrentSession(capturedToken))) {
+            return;
+          }
           await logout();
         }
         return;
@@ -600,6 +650,15 @@ class _LoginStateSettingState extends State<LoginStateSetting> {
         } else if (action == '重新登录') {
           await loginDialog(context);
         } else if (action == '退出登录') {
+          final confirmed = await _confirmLogout(context);
+          if (!confirmed ||
+              !context.mounted ||
+              host != capturedHost ||
+              loginSessionVersion != capturedVersion ||
+              (capturedToken != null &&
+                  !account.isCurrentSession(capturedToken))) {
+            return;
+          }
           await logout();
         }
         return;

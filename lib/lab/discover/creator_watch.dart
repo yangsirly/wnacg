@@ -2,8 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
+import 'package:wnacg/basic/serial_async_queue.dart';
+import 'package:wnacg/lab/recommend/recommend_store.dart'
+    show recommendAccountScopeId, recommendGuestAccountScope;
 
 const creatorWatchMaxAuthors = 40;
 const creatorWatchMaxHits = 240;
@@ -436,19 +440,35 @@ class CreatorWatchState {
   }
 }
 
+/// Derives the per-account `properties` KV key for [CreatorWatchRepository].
+String creatorWatchStorageKeyForScope(String? verifiedAccountScope) {
+  final scopeId = recommendAccountScopeId(verifiedAccountScope);
+  if (scopeId == recommendGuestAccountScope) {
+    return CreatorWatchRepository.storageKey;
+  }
+  return '${CreatorWatchRepository.storageKey}_$scopeId';
+}
+
 /// Existing local properties KV, no server writes or network. Unknown/corrupt
 /// schemas fail visibly, rather than silently overwriting existing user data.
 class CreatorWatchRepository {
   static const storageKey = 'lab_creator_watch_v1';
   final Future<String> Function(String) _read;
   final Future<void> Function(String, String) _write;
-  CreatorWatchRepository({Future<String> Function(String)? read,
-    Future<void> Function(String, String)? write})
-      : _read = read ?? ((key) => methods.loadProperty(k: key)),
-        _write = write ?? ((key, value) => methods.saveProperty(k: key, v: value));
+  final String? Function() _scopeProvider;
+  CreatorWatchRepository({
+    Future<String> Function(String)? read,
+    Future<void> Function(String, String)? write,
+    String? Function()? scopeProvider,
+  }) : _read = read ?? ((key) => methods.loadProperty(k: key)),
+       _write = write ?? ((key, value) => methods.saveProperty(k: key, v: value)),
+       _scopeProvider = scopeProvider ?? account.activeAccountScope;
+
+  String get currentStorageKey =>
+      creatorWatchStorageKeyForScope(_scopeProvider());
 
   Future<CreatorWatchState> load() async {
-    final raw = await _read(storageKey);
+    final raw = await _read(currentStorageKey);
     if (raw.trim().isEmpty) return CreatorWatchState();
     if (raw.length > 512000) throw const FormatException('关注数据过大');
     final decoded = jsonDecode(raw);
@@ -484,7 +504,7 @@ class CreatorWatchRepository {
     return CreatorWatchState(authors: authors, hits: hits);
   }
 
-  Future<void> save(CreatorWatchState state) => _write(storageKey, jsonEncode({
+  Future<void> save(CreatorWatchState state) => _write(currentStorageKey, jsonEncode({
     'v': 1, 'authors': state.authors.map((e) => e.toJson()).toList(),
     'hits': state.hits.map((e) => e.toJson()).toList(),
   }));
@@ -507,8 +527,10 @@ class CreatorWatchController extends ChangeNotifier {
   static const _maxObservedIds = 1000;
   final CreatorWatchRepository repository;
   CreatorWatchState? _state;
-  CreatorWatchState? get state => _state;
-  Future<void> _tail = Future<void>.value();
+  String? _loadedStorageKey;
+  CreatorWatchState? get state =>
+      _loadedStorageKey == repository.currentStorageKey ? _state : null;
+  final SerialAsyncQueue _queue = SerialAsyncQueue();
   final Set<int> _observedIds = <int>{};
   final List<_ObservationRequest> _observationQueue = <_ObservationRequest>[];
   final Map<int, _ObservationRequest> _queuedObservations = <int, _ObservationRequest>{};
@@ -520,13 +542,15 @@ class CreatorWatchController extends ChangeNotifier {
   CreatorWatchController({CreatorWatchRepository? repository})
       : repository = repository ?? CreatorWatchRepository();
 
-  Future<T> _serial<T>(Future<T> Function() action) {
-    final result = _tail.then((_) => action());
-    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return result;
-  }
-
   Future<CreatorWatchState> _read() async {
+    final storageKey = repository.currentStorageKey;
+    if (_loadedStorageKey != storageKey) {
+      _loadedStorageKey = storageKey;
+      _state = null;
+      _loadFailure = null;
+      _loadFailureStack = null;
+      _observedIds.clear();
+    }
     final state = _state;
     if (state != null) return state;
     final failure = _loadFailure;
@@ -534,7 +558,9 @@ class CreatorWatchController extends ChangeNotifier {
       Error.throwWithStackTrace(failure, _loadFailureStack ?? StackTrace.current);
     }
     try {
-      return _state = await repository.load();
+      final loaded = await repository.load();
+      _loadedStorageKey = storageKey;
+      return _state = loaded;
     } catch (error, stack) {
       _loadFailure = error;
       _loadFailureStack = stack;
@@ -544,11 +570,29 @@ class CreatorWatchController extends ChangeNotifier {
 
   /// Explicit feature entry loads once per controller; failures stay cached so
   /// repeated page completions cannot create a retry storm.
-  Future<CreatorWatchState> load() => _serial(_read);
+  Future<CreatorWatchState> load() => _queue.run(_read);
+
+  /// Resets cached state if the active account scope changed and reloads the
+  /// active scope's watched creators.
+  Future<CreatorWatchState> reloadForScopeChange() => _queue.run(() async {
+    final storageKey = repository.currentStorageKey;
+    if (_loadedStorageKey != storageKey) {
+      _loadedStorageKey = storageKey;
+      _state = null;
+      _loadFailure = null;
+      _loadFailureStack = null;
+      _observedIds.clear();
+    }
+    final loaded = await _read();
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return loaded;
+  });
 
   Future<void> _update(CreatorWatchState Function(CreatorWatchState) change,
           {bool resetObservation = false}) =>
-      _serial(() async {
+      _queue.run(() async {
         final before = await _read();
         final next = change(before);
         if (identical(before, next)) return;
@@ -623,7 +667,7 @@ class CreatorWatchController extends ChangeNotifier {
     var successful = false;
     final processed = <int>[];
     try {
-      await _serial(() async {
+      await _queue.run(() async {
         try {
           if (_disposed) return;
           final before = await _read();

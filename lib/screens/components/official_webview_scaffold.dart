@@ -219,6 +219,7 @@ class OfficialWebViewStatusBanner extends StatelessWidget {
   final IconData icon;
   final String text;
   final Widget? trailing;
+  final List<Widget> actions;
 
   const OfficialWebViewStatusBanner({
     super.key,
@@ -227,31 +228,53 @@ class OfficialWebViewStatusBanner extends StatelessWidget {
     required this.icon,
     required this.text,
     this.trailing,
+    this.actions = const <Widget>[],
   });
 
   @override
   Widget build(BuildContext context) {
+    final hasActions = actions.isNotEmpty;
     return Container(
       width: double.infinity,
       color: backgroundColor,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      padding: EdgeInsets.symmetric(
+        horizontal: 12,
+        vertical: hasActions ? 10 : 8,
+      ),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon, size: 15, color: foregroundColor),
-          const SizedBox(width: 6),
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(icon, size: 16, color: foregroundColor),
+          ),
+          const SizedBox(width: 8),
           Expanded(
-            child: Text(
-              text,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                color: foregroundColor,
-                height: 1.3,
-              ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  text,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: foregroundColor,
+                    height: 1.4,
+                  ),
+                ),
+                if (hasActions) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: actions,
+                  ),
+                ],
+              ],
             ),
           ),
-          ?trailing,
+          if (!hasActions) ?trailing,
         ],
       ),
     );

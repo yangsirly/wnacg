@@ -4,6 +4,7 @@ import 'dart:math' show Random;
 import 'package:crypto/crypto.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/basic/serial_async_queue.dart';
 
 import 'folder_analysis_task.dart' show folderAnalysisTaskStore;
 import 'recommend_controller.dart' show labTagRecommendController;
@@ -104,23 +105,17 @@ class _TagEntry {
 /// instance so an in-flight write is drained before clearing.
 class FolderTagCheckpointStore {
   final RecommendKvStore _kv;
-  Future<void> _tail = Future<void>.value();
+  final SerialAsyncQueue _queue = SerialAsyncQueue();
   int _generation = 0;
   bool _sessionResetFailed = false;
 
   FolderTagCheckpointStore({RecommendKvStore? kv})
     : _kv = kv ?? const StorageRecommendKvStore();
 
-  Future<T> _serialized<T>(Future<T> Function() action) {
-    final result = _tail.then((_) => action());
-    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return result;
-  }
-
   Future<void> resetSession() {
     _generation++;
     _sessionResetFailed = false;
-    return _serialized(() async {
+    return _queue.run(() async {
       try {
         await _kv.write(folderTagCheckpointPropertyPrefix, '');
         for (var bucket = 0; bucket < _bucketCount; bucket++) {
@@ -141,7 +136,7 @@ class FolderTagCheckpointStore {
     required String scopeKey,
     required void Function() checkScope,
     required int Function() nowMs,
-  }) => _serialized(() async {
+  }) => _queue.run(() async {
     if (!_opaqueId.hasMatch(scopeKey)) {
       throw ArgumentError('Invalid opaque checkpoint scope');
     }
@@ -241,7 +236,7 @@ class FolderTagCheckpointStore {
   Future<void> _save(
     FolderTagCheckpoint checkpoint,
     void Function() checkScope,
-  ) => _serialized(() async {
+  ) => _queue.run(() async {
     void checkCurrent() {
       checkScope();
       if (checkpoint._generation != _generation) {

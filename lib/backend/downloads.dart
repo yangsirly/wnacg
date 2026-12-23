@@ -8,6 +8,9 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../basic/entities.dart';
+import '../configs/feed_network.dart';
+import '../configs/host.dart' as host_config;
+import '../screens/components/error_types.dart';
 import 'cache.dart' as cache;
 import 'site.dart' as site;
 import 'storage.dart';
@@ -56,26 +59,177 @@ const List<String> _downloadListColumns = <String>[
   'page_down',
   'deleting',
   'cover_path',
+  'last_error_code',
+  'last_error_message',
+  'last_error_host',
 ];
 
-/// Fetches comic metadata (labels, tags, description) for [id] on [host].
-typedef DownloadComicInfoFetcher = Future<ComicInfoResult> Function({
+/// Sanitized download failure summary persisted on the `downloads` row.
+class DownloadFailureDiagnostic {
+  final String code;
+  final String message;
+  final String host;
+
+  const DownloadFailureDiagnostic({
+    required this.code,
+    required this.message,
+    required this.host,
+  });
+}
+
+final RegExp _httpStatusCodePattern = RegExp(
+  r'\b(?:http\s*|status(?:\s+code)?\s*[:=]?\s*)([45]\d\d)\b',
+  caseSensitive: false,
+);
+final RegExp _sensitiveDownloadErrorPattern = RegExp(
+  r'(?:^|[\s;?,&])(?:set-cookie|cookie|authorization|phpsessid|wnacg_auth|password|passwd|secret|token)\s*[:=]|\bbearer\s+\S+|<!doctype|<html\b',
+  caseSensitive: false,
+);
+
+String _sanitizeErrorHost(String rawHost) {
+  final trimmed = rawHost.trim();
+  if (trimmed.isEmpty || _sensitiveDownloadErrorPattern.hasMatch(trimmed)) {
+    return '';
+  }
+  final parsed = Uri.tryParse(trimmed);
+  if (parsed != null && parsed.hasScheme && parsed.host.isNotEmpty) {
+    return Uri(
+      scheme: parsed.scheme.toLowerCase(),
+      host: parsed.host.toLowerCase(),
+      port: parsed.hasPort ? parsed.port : null,
+    ).toString();
+  }
+  final hostOnly = trimmed.split(RegExp(r'[\s/?#]')).first;
+  if (hostOnly.contains('/') || hostOnly.contains(r'\')) {
+    return '';
+  }
+  return hostOnly;
+}
+
+/// Classifies and sanitizes a download worker exception into a plain-language
+/// category, short message, and mirror host without leaking cookies, headers,
+/// HTML bodies, or local filesystem paths.
+DownloadFailureDiagnostic classifyDownloadFailure(
+  Object error, {
   required String host,
-  required int id,
-});
+}) {
+  final cleanHost = _sanitizeErrorHost(host);
+  final raw = '$error';
+  final lower = raw.toLowerCase();
+
+  if (error is FileSystemException) {
+    return DownloadFailureDiagnostic(
+      code: 'STORAGE_ERROR',
+      message: '本地存储读写失败，请检查可用空间或权限',
+      host: cleanHost,
+    );
+  }
+
+  if (lower.contains('failed host lookup') ||
+      lower.contains('no address associated with hostname') ||
+      lower.contains('temporary failure in name resolution') ||
+      lower.contains('nodename nor servname') ||
+      lower.contains('no such host is known')) {
+    return DownloadFailureDiagnostic(
+      code: 'DNS_ERROR',
+      message: '域名解析失败，当前分流可能不可用',
+      host: cleanHost,
+    );
+  }
+
+  if (error is TimeoutException ||
+      lower.contains('timeout') ||
+      lower.contains('timed out') ||
+      lower.contains('deadline')) {
+    return DownloadFailureDiagnostic(
+      code: 'TIMEOUT',
+      message: '连接超时，请检查网络或切换分流',
+      host: cleanHost,
+    );
+  }
+
+  if (lower.contains('handshakeexception') ||
+      lower.contains('tlsexception') ||
+      lower.contains('tls handshake') ||
+      lower.contains('handshake error') ||
+      lower.contains('certificate')) {
+    return DownloadFailureDiagnostic(
+      code: 'TLS_ERROR',
+      message: '安全连接握手失败，请尝试切换分流',
+      host: cleanHost,
+    );
+  }
+
+  final httpMatch = _httpStatusCodePattern.firstMatch(raw);
+  if (httpMatch != null) {
+    final status = int.tryParse(httpMatch.group(1) ?? '');
+    if (status != null) {
+      if (status >= 500) {
+        return DownloadFailureDiagnostic(
+          code: 'HTTP_$status',
+          message: '服务器返回异常 ($status)，请稍后重试或切换分流',
+          host: cleanHost,
+        );
+      }
+      if (status == 403 || status == 429) {
+        return DownloadFailureDiagnostic(
+          code: 'HTTP_$status',
+          message: '请求被站点限制 ($status)，请稍后重试或切换分流',
+          host: cleanHost,
+        );
+      }
+      if (status == 404) {
+        return DownloadFailureDiagnostic(
+          code: 'HTTP_404',
+          message: '资源不存在 (404)，请尝试切换分流或查看在线详情',
+          host: cleanHost,
+        );
+      }
+      return DownloadFailureDiagnostic(
+        code: 'HTTP_$status',
+        message: '请求失败 (HTTP $status)，请稍后重试或切换分流',
+        host: cleanHost,
+      );
+    }
+  }
+
+  if (error is SocketException || errorType(raw) == ERROR_TYPE_NETWORK) {
+    return DownloadFailureDiagnostic(
+      code: 'NETWORK_ERROR',
+      message: '网络连接异常，请检查网络或切换分流',
+      host: cleanHost,
+    );
+  }
+
+  if (error is FormatException) {
+    return DownloadFailureDiagnostic(
+      code: 'PARSE_ERROR',
+      message: '页面内容解析失败，请稍后重试或切换分流',
+      host: cleanHost,
+    );
+  }
+
+  return DownloadFailureDiagnostic(
+    code: 'UNKNOWN_ERROR',
+    message: '下载失败，请稍后重试或切换分流',
+    host: cleanHost,
+  );
+}
+/// Fetches comic metadata (labels, tags, description) for [id] on [host].
+typedef DownloadComicInfoFetcher =
+    Future<ComicInfoResult> Function({required String host, required int id});
 
 /// Fetches comic page URLs and captions for [id] on [host].
-typedef DownloadComicPagesFetcher = Future<ComicPagesResult> Function({
-  required String host,
-  required int id,
-});
+typedef DownloadComicPagesFetcher =
+    Future<ComicPagesResult> Function({required String host, required int id});
 
 /// Downloads and caches an image [url] for [host], returning its local file
 /// path and pixel dimensions.
-typedef DownloadImageCacher = Future<CacheImageResult> Function({
-  required String host,
-  required String url,
-});
+typedef DownloadImageCacher =
+    Future<CacheImageResult> Function({
+      required String host,
+      required String url,
+    });
 
 /// Injectable remote/cache data sources used by the download queue.
 class DownloadDataSource {
@@ -119,10 +273,18 @@ const DownloadDataSource defaultDownloadDataSource = DownloadDataSource(
 );
 
 /// Notifies listeners whenever the download queue transitions between idle
-/// (`false`) and actively processing or holding pending downloads (`true`).
+/// (`false`) and actively processing downloads (`true`).
 final ValueNotifier<bool> downloadBusy = ValueNotifier<bool>(false);
 
+/// Notifies listeners whenever pending downloads are paused waiting for Wi-Fi
+/// because `download_only_wifi` is enabled and the current network is not Wi-Fi.
+final ValueNotifier<bool> downloadWaitingForWifi = ValueNotifier<bool>(false);
+
 final _DownloadManager _manager = _DownloadManager();
+
+/// Allows pending downloads to run over mobile data for the current queue
+/// session. Clears automatically when Wi-Fi returns or the queue finishes.
+void allowMobileDownloadsOnce() => _manager.allowMobileDownloadsOnce();
 
 /// Overrides data sources or retry parameters (primarily for unit tests).
 void configureDownloadManager({
@@ -146,8 +308,10 @@ void resetDownloadManagerConfig() {
 /// up interrupted deletions left behind by previous runs.
 ///
 /// Safe to call at app startup; does nothing and makes no network requests when
-/// no pending downloads exist.
-Future<void> resumeDownloads() => _manager.resumeDownloads();
+/// no pending downloads exist. Refreshes stored row hosts to [host] (or the
+/// active mirror in `lib/configs/host.dart` when initialized).
+Future<void> resumeDownloads({String? host}) =>
+    _manager.resumeDownloads(host: host);
 
 /// Stops all in-memory download scheduling, cancels retry timers, and waits for
 /// in-progress local disk/SQLite writes to finish cleanly.
@@ -173,8 +337,7 @@ Future<ComicDownloadsRes> downloads() => _manager.downloads();
 /// newest-first. Falls back to [downloads] when [includeIds] is large.
 Future<ComicDownloadsRes> activeDownloads({
   Iterable<int> includeIds = const <int>[],
-}) =>
-    _manager.activeDownloads(includeIds: includeIds);
+}) => _manager.activeDownloads(includeIds: includeIds);
 
 /// Returns full persisted metadata for download [id], including labels, tags,
 /// and description.
@@ -192,9 +355,20 @@ Future<DownloadComicPages> downloadPages({required int id}) {
 /// deleted.
 Future<bool> hasDownload({required int id}) => _manager.hasDownload(id: id);
 
+/// Returns the set of comic IDs that have completed local downloads
+/// (`status == downloadStatusSuccess` and `deleting == 0`).
+///
+/// When [ids] is provided, restricts the lookup to those comic IDs using chunked
+/// SQLite `IN (...)` queries.
+Future<Set<int>> completedDownloadIds({Iterable<int>? ids}) =>
+    _manager.completedDownloadIds(ids: ids);
+
 /// Resets failed downloads (`status == 2`) and failed pages back to pending
-/// (`status == 0`) while preserving already downloaded pages, then resumes.
-Future<void> resetDownload() => _manager.resetDownload();
+/// (`status == 0`) while preserving already downloaded pages, refreshes their
+/// mirror host to [host] (or the active mirror), clears persisted error fields,
+/// and resumes.
+Future<void> resetDownload({String? host}) =>
+    _manager.resetDownload(host: host);
 
 /// Persists and applies the download concurrency limit, clamped to `1..5`.
 Future<void> setDownloadThread({required int count}) {
@@ -218,9 +392,10 @@ Future<void> pauseDownloadById({required int id}) {
 }
 
 /// Resumes a paused download (`status == 3`) back to pending (`status == 0`),
-/// cleaning up partial temp files and downloading only incomplete pages.
-Future<void> resumeDownloadById({required int id}) {
-  return _manager.resumeDownloadById(id: id);
+/// refreshing its mirror host to [host] (or the active mirror), cleaning up
+/// partial temp files, and downloading only incomplete pages.
+Future<void> resumeDownloadById({required int id, String? host}) {
+  return _manager.resumeDownloadById(id: id, host: host);
 }
 
 /// Pauses all currently pending downloads (`status == 0`) without altering
@@ -228,13 +403,36 @@ Future<void> resumeDownloadById({required int id}) {
 Future<void> pauseAllDownloads() => _manager.pauseAllDownloads();
 
 /// Resumes all currently paused downloads (`status == 3`) without altering
-/// completed or failed items.
-Future<void> resumePausedDownloads() => _manager.resumePausedDownloads();
+/// completed or failed items, refreshing their mirror host to [host] (or the
+/// active mirror).
+Future<void> resumePausedDownloads({String? host}) =>
+    _manager.resumePausedDownloads(host: host);
 
 /// Cancels active work and deletes files and SQLite rows for all comics in
 /// [ids].
 Future<void> deleteDownloadsByIds({required Iterable<int> ids}) {
   return _manager.deleteDownloadsByIds(ids: ids);
+}
+
+const int _pageCompletionFlushBatchSize = 16;
+const Duration _pageCompletionFlushDelay = Duration(milliseconds: 300);
+
+class _PendingPageCompletion {
+  const _PendingPageCompletion({
+    required this.pageIndex,
+    required this.width,
+    required this.height,
+    required this.format,
+    required this.path,
+    required this.completedAtMs,
+  });
+
+  final int pageIndex;
+  final int width;
+  final int height;
+  final String format;
+  final String path;
+  final int completedAtMs;
 }
 
 class _CancelledException implements Exception {
@@ -267,9 +465,24 @@ class _ComicWorkState {
   bool hasFatalFailure = false;
   bool finalizing = false;
 
+  String lastErrorCode = '';
+  String lastErrorMessage = '';
+  String lastErrorHost = '';
+
+  void recordFailure(Object error) {
+    final diag = classifyDownloadFailure(error, host: host);
+    lastErrorCode = diag.code;
+    lastErrorMessage = diag.message;
+    lastErrorHost = diag.host;
+    hasFatalFailure = true;
+  }
+
   final Queue<int> pendingPages = ListQueue<int>();
   final Map<int, ComicPage> pageMeta = <int, ComicPage>{};
   final Set<int> inFlightPages = <int>{};
+  final List<_PendingPageCompletion> pendingPageCompletions =
+      <_PendingPageCompletion>[];
+  Timer? pageFlushTimer;
 
   final Completer<void> _cancelCompleter = Completer<void>();
   bool _cancelled = false;
@@ -277,7 +490,18 @@ class _ComicWorkState {
   bool get isCancelled => _cancelled;
   Future<void> get onCancel => _cancelCompleter.future;
 
+  void cancelFlushTimer() {
+    pageFlushTimer?.cancel();
+    pageFlushTimer = null;
+  }
+
+  void discardPendingPageCompletions() {
+    cancelFlushTimer();
+    pendingPageCompletions.clear();
+  }
+
   void cancel() {
+    cancelFlushTimer();
     if (!_cancelled) {
       _cancelled = true;
       if (!_cancelCompleter.isCompleted) {
@@ -323,6 +547,10 @@ class _ComicWorkState {
 }
 
 class _DownloadManager {
+  _DownloadManager() {
+    feedNetwork.addListener(_onFeedNetworkChanged);
+  }
+
   DownloadDataSource _dataSource = defaultDownloadDataSource;
   int _maxRetryAttempts = _defaultMaxRetryAttempts;
   Duration _retryBaseDelay = _defaultRetryBaseDelay;
@@ -337,6 +565,7 @@ class _DownloadManager {
   int _inFlightGlobal = 0;
   bool _pumping = false;
   bool _pumpAgain = false;
+  bool _allowMobileOnce = false;
 
   final Map<int, _ComicWorkState> _activeComics = <int, _ComicWorkState>{};
   final List<int> _scheduleOrder = <int>[];
@@ -346,6 +575,43 @@ class _DownloadManager {
   final Map<int, Future<void>> _localIoLocks = <int, Future<void>>{};
   Future<void> _dbWriteLock = Future<void>.value();
   int _stopGeneration = 0;
+
+  String? _resolveActiveMirrorHost(String? overrideHost) {
+    final explicit = overrideHost?.trim();
+    if (explicit != null && explicit.isNotEmpty) {
+      return explicit;
+    }
+    return host_config.activeHostOrNull();
+  }
+
+  bool get _hasPendingActiveWork =>
+      _activeComics.values.any((state) => !state.isCancelled);
+
+  bool get _isBlockedByWifiGuard =>
+      !_allowMobileOnce && !feedNetwork.canRunDownloads;
+
+  bool get _isWaitingForWifi => _isBlockedByWifiGuard && _hasPendingActiveWork;
+
+  bool get _isBusy =>
+      _inFlightGlobal > 0 ||
+      _finalizingRunIds.isNotEmpty ||
+      (_hasPendingActiveWork && !_isBlockedByWifiGuard);
+
+  void _onFeedNetworkChanged() {
+    if (feedNetwork.kind == FeedNetworkKind.wifi) {
+      _allowMobileOnce = false;
+    }
+    _syncBusyState();
+    if (feedNetwork.canRunDownloads && _hasPendingActiveWork) {
+      _pump();
+    }
+  }
+
+  void allowMobileDownloadsOnce() {
+    _allowMobileOnce = true;
+    _syncBusyState();
+    _pump();
+  }
 
   void configure({
     DownloadDataSource? dataSource,
@@ -359,8 +625,9 @@ class _DownloadManager {
       _maxRetryAttempts = maxRetryAttempts < 1 ? 1 : maxRetryAttempts;
     }
     if (retryBaseDelay != null) {
-      _retryBaseDelay =
-          retryBaseDelay.isNegative ? Duration.zero : retryBaseDelay;
+      _retryBaseDelay = retryBaseDelay.isNegative
+          ? Duration.zero
+          : retryBaseDelay;
     }
   }
 
@@ -370,12 +637,16 @@ class _DownloadManager {
     _retryBaseDelay = _defaultRetryBaseDelay;
   }
 
-  bool get _isBusy =>
-      _activeComics.values.any((state) => !state.isCancelled) ||
-      _inFlightGlobal > 0 ||
-      _finalizingRunIds.isNotEmpty;
-
   void _syncBusyState() {
+    if (!_hasPendingActiveWork &&
+        _inFlightGlobal == 0 &&
+        _finalizingRunIds.isEmpty) {
+      _allowMobileOnce = false;
+    }
+    final waiting = _isWaitingForWifi;
+    if (downloadWaitingForWifi.value != waiting) {
+      downloadWaitingForWifi.value = waiting;
+    }
     final busy = _isBusy;
     if (downloadBusy.value != busy) {
       downloadBusy.value = busy;
@@ -394,7 +665,11 @@ class _DownloadManager {
   Database _ensureBoundToCurrentStorage() {
     final currentDb = db;
     final currentDirPath = dataDir.path;
-    if (!identical(_boundDb, currentDb) || _boundDataDirPath != currentDirPath) {
+    if (!identical(_boundDb, currentDb) ||
+        _boundDataDirPath != currentDirPath) {
+      for (final state in _activeComics.values) {
+        state.discardPendingPageCompletions();
+      }
       _cancelAllInMemoryUnlocked();
       _boundDb = currentDb;
       _boundDataDirPath = currentDirPath;
@@ -411,6 +686,7 @@ class _DownloadManager {
 
   void _cancelAllInMemoryUnlocked() {
     _stopGeneration++;
+    _allowMobileOnce = false;
     for (final state in _activeComics.values) {
       state.cancel();
     }
@@ -420,6 +696,8 @@ class _DownloadManager {
   }
 
   Future<void> stopDownloads() async {
+    final database = _boundDb;
+    final statesToFlush = List<_ComicWorkState>.from(_activeComics.values);
     _cancelAllInMemoryUnlocked();
     while (_localIoLocks.isNotEmpty || _inFlightGlobal > 0) {
       final ioFutures = List<Future<void>>.from(_localIoLocks.values);
@@ -428,6 +706,24 @@ class _DownloadManager {
       }
       await _dbWriteLock;
       await Future<void>.delayed(Duration.zero);
+    }
+    if (database != null && _isStorageActive(database)) {
+      for (final state in statesToFlush) {
+        if (state.pendingPageCompletions.isNotEmpty &&
+            _isStorageActive(database)) {
+          await _runComicIoLock(state.id, () async {
+            await _flushPendingPageCompletionsLocked(
+              database,
+              state,
+              allowWhenCancelled: true,
+            );
+          });
+        }
+      }
+    } else {
+      for (final state in statesToFlush) {
+        state.discardPendingPageCompletions();
+      }
     }
     await _dbWriteLock;
     _localIoLocks.clear();
@@ -483,6 +779,59 @@ class _DownloadManager {
     return rows.isNotEmpty;
   }
 
+  int _pendingPageCompletionCount(int comicId) {
+    final state = _activeComics[comicId];
+    if (state == null || state.isCancelled) {
+      return 0;
+    }
+    return state.pendingPageCompletions.length;
+  }
+
+  Future<Set<int>> completedDownloadIds({Iterable<int>? ids}) async {
+    final database = _ensureBoundToCurrentStorage();
+    final completed = <int>{};
+    if (ids == null) {
+      final rows = await database.query(
+        _downloadsTable,
+        columns: const <String>['id'],
+        where: 'status = ? AND deleting = 0',
+        whereArgs: const <Object?>[downloadStatusSuccess],
+      );
+      for (final row in rows) {
+        final rawId = row['id'];
+        if (rawId is num) {
+          completed.add(rawId.toInt());
+        }
+      }
+      return completed;
+    }
+
+    final uniqueIds = ids.toSet().toList(growable: false);
+    if (uniqueIds.isEmpty) {
+      return completed;
+    }
+    const chunkSize = 500;
+    for (var start = 0; start < uniqueIds.length; start += chunkSize) {
+      final end = start + chunkSize < uniqueIds.length
+          ? start + chunkSize
+          : uniqueIds.length;
+      final chunk = uniqueIds.sublist(start, end);
+      final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+      final rows = await database.rawQuery(
+        'SELECT id FROM $_downloadsTable '
+        'WHERE status = ? AND deleting = 0 AND id IN ($placeholders)',
+        <Object?>[downloadStatusSuccess, ...chunk],
+      );
+      for (final row in rows) {
+        final rawId = row['id'];
+        if (rawId is num) {
+          completed.add(rawId.toInt());
+        }
+      }
+    }
+    return completed;
+  }
+
   Future<ComicDownloadsRes> downloads() async {
     final database = _ensureBoundToCurrentStorage();
     final rows = await database.query(
@@ -490,7 +839,14 @@ class _DownloadManager {
       columns: _downloadListColumns,
       orderBy: 'created_at DESC, id DESC',
     );
-    final list = rows.map(_mapDownloadDto).toList(growable: false);
+    final list = rows
+        .map(
+          (row) => _mapDownloadDto(
+            row,
+            pendingPageCount: _pendingPageCompletionCount(_asInt(row['id'])),
+          ),
+        )
+        .toList(growable: false);
     return ComicDownloadsRes(downloads: list);
   }
 
@@ -519,7 +875,14 @@ class _DownloadManager {
       whereArgs: whereArgs,
       orderBy: 'created_at DESC, id DESC',
     );
-    final list = rows.map(_mapDownloadDto).toList(growable: false);
+    final list = rows
+        .map(
+          (row) => _mapDownloadDto(
+            row,
+            pendingPageCount: _pendingPageCompletionCount(_asInt(row['id'])),
+          ),
+        )
+        .toList(growable: false);
     return ComicDownloadsRes(downloads: list);
   }
 
@@ -534,7 +897,10 @@ class _DownloadManager {
     if (rows.isEmpty) {
       throw StateError('Download comic $id not found.');
     }
-    return _mapDownloadInfoDto(rows.first);
+    return _mapDownloadInfoDto(
+      rows.first,
+      pendingPageCount: _pendingPageCompletionCount(id),
+    );
   }
 
   Future<DownloadComicPages> downloadPages({required int id}) async {
@@ -545,8 +911,58 @@ class _DownloadManager {
       whereArgs: <Object?>[id],
       orderBy: 'page_index ASC',
     );
-    final pages = rows.map(_mapDownloadPageDto).toList(growable: false);
+    final state = _activeComics[id];
+    final pendingByIndex =
+        state != null &&
+            !state.isCancelled &&
+            state.pendingPageCompletions.isNotEmpty
+        ? <int, _PendingPageCompletion>{
+            for (final item in state.pendingPageCompletions)
+              item.pageIndex: item,
+          }
+        : null;
+    final pages = rows
+        .map(
+          (row) => _mapDownloadPageDto(
+            row,
+            pending: pendingByIndex?[_asInt(row['page_index'])],
+          ),
+        )
+        .toList(growable: false);
     return DownloadComicPages(pages: pages);
+  }
+
+  Future<void> _insertPendingDownloadRow(
+    Database database, {
+    required ComicSimple comic,
+    required String host,
+    required int createdAt,
+    required int updatedAt,
+  }) async {
+    await _runDbWrite(database, (d) async {
+      await d.insert(_downloadsTable, <String, Object?>{
+        'id': comic.id,
+        'host': host,
+        'cover': comic.cover,
+        'title': comic.title,
+        'status': downloadStatusPending,
+        'cover_download': 0,
+        'fetched_info': 0,
+        'fetch_page': 0,
+        'page_count': 0,
+        'page_down': 0,
+        'deleting': 0,
+        'cover_path': '',
+        'labels_json': '[]',
+        'tags_json': '[]',
+        'description': '',
+        'created_at': createdAt,
+        'updated_at': updatedAt,
+        'last_error_code': '',
+        'last_error_message': '',
+        'last_error_host': '',
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    });
   }
 
   Future<void> pushToDownloads({
@@ -583,31 +999,13 @@ class _DownloadManager {
           limit: 1,
         );
         if (existing.isEmpty) {
-          await _runDbWrite(database, (d) async {
-            await d.insert(
-              _downloadsTable,
-              <String, Object?>{
-                'id': comic.id,
-                'host': trimmedHost,
-                'cover': comic.cover,
-                'title': comic.title,
-                'status': downloadStatusPending,
-                'cover_download': 0,
-                'fetched_info': 0,
-                'fetch_page': 0,
-                'page_count': 0,
-                'page_down': 0,
-                'deleting': 0,
-                'cover_path': '',
-                'labels_json': '[]',
-                'tags_json': '[]',
-                'description': '',
-                'created_at': now,
-                'updated_at': now,
-              },
-              conflictAlgorithm: ConflictAlgorithm.replace,
-            );
-          });
+          await _insertPendingDownloadRow(
+            database,
+            comic: comic,
+            host: trimmedHost,
+            createdAt: now,
+            updatedAt: now,
+          );
           shouldEnqueue = true;
           return;
         }
@@ -625,31 +1023,13 @@ class _DownloadManager {
           _removeActiveState(comic.id, active);
           final prevUpdatedAt = _asInt(row['updated_at']);
           final updatedAt = now > prevUpdatedAt ? now : prevUpdatedAt + 1;
-          await _runDbWrite(database, (d) async {
-            await d.insert(
-              _downloadsTable,
-              <String, Object?>{
-                'id': comic.id,
-                'host': trimmedHost,
-                'cover': comic.cover,
-                'title': comic.title,
-                'status': downloadStatusPending,
-                'cover_download': 0,
-                'fetched_info': 0,
-                'fetch_page': 0,
-                'page_count': 0,
-                'page_down': 0,
-                'deleting': 0,
-                'cover_path': '',
-                'labels_json': '[]',
-                'tags_json': '[]',
-                'description': '',
-                'created_at': now,
-                'updated_at': updatedAt,
-              },
-              conflictAlgorithm: ConflictAlgorithm.replace,
-            );
-          });
+          await _insertPendingDownloadRow(
+            database,
+            comic: comic,
+            host: trimmedHost,
+            createdAt: now,
+            updatedAt: updatedAt,
+          );
           shouldEnqueue = true;
           return;
         }
@@ -673,7 +1053,9 @@ class _DownloadManager {
             await d.transaction((txn) async {
               await txn.rawUpdate(
                 'UPDATE $_downloadsTable '
-                'SET host = ?, cover = ?, title = ?, status = ?, '
+                "SET host = ?, cover = ?, title = ?, status = ?, "
+                "last_error_code = '', last_error_message = '', "
+                "last_error_host = '', "
                 'updated_at = MAX(updated_at, ?) '
                 'WHERE id = ?',
                 <Object?>[
@@ -712,20 +1094,39 @@ class _DownloadManager {
     _pump();
   }
 
-  Future<void> resetDownload() async {
+  Future<void> resetDownload({String? host}) async {
     final database = _ensureBoundToCurrentStorage();
     await _ensureConcurrencyLoaded();
     await _cleanupStaleDeletingRows(database);
 
+    final resolvedHost = _resolveActiveMirrorHost(host);
     final now = DateTime.now().millisecondsSinceEpoch;
     await _runDbWrite(database, (d) async {
       await d.transaction((txn) async {
-        await txn.rawUpdate(
-          'UPDATE $_downloadsTable '
-          'SET status = ?, updated_at = MAX(updated_at, ?) '
-          'WHERE status = ? AND deleting = 0',
-          <Object?>[downloadStatusPending, now, downloadStatusFailed],
-        );
+        if (resolvedHost != null) {
+          await txn.rawUpdate(
+            'UPDATE $_downloadsTable '
+            "SET host = ?, status = ?, last_error_code = '', "
+            "last_error_message = '', last_error_host = '', "
+            'updated_at = MAX(updated_at, ?) '
+            'WHERE status = ? AND deleting = 0',
+            <Object?>[
+              resolvedHost,
+              downloadStatusPending,
+              now,
+              downloadStatusFailed,
+            ],
+          );
+        } else {
+          await txn.rawUpdate(
+            'UPDATE $_downloadsTable '
+            "SET status = ?, last_error_code = '', "
+            "last_error_message = '', last_error_host = '', "
+            'updated_at = MAX(updated_at, ?) '
+            'WHERE status = ? AND deleting = 0',
+            <Object?>[downloadStatusPending, now, downloadStatusFailed],
+          );
+        }
         await txn.rawUpdate(
           '''
           UPDATE $_downloadPagesTable
@@ -745,29 +1146,35 @@ class _DownloadManager {
     _pump();
   }
 
-  Future<void> resumeDownloads() async {
+  Future<void> resumeDownloads({String? host}) async {
     final database = _ensureBoundToCurrentStorage();
     await _ensureConcurrencyLoaded();
     await _cleanupStaleDeletingRows(database);
+    final resolvedHost = _resolveActiveMirrorHost(host);
+    if (resolvedHost != null && _isStorageActive(database)) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await _runDbWrite(database, (d) async {
+        await d.rawUpdate(
+          'UPDATE $_downloadsTable '
+          'SET host = ?, updated_at = MAX(updated_at, ?) '
+          'WHERE status = ? AND deleting = 0 AND host != ?',
+          <Object?>[resolvedHost, now, downloadStatusPending, resolvedHost],
+        );
+      });
+    }
     await _enqueueAllPendingFromDb(database);
     _syncBusyState();
     _pump();
   }
 
-  Future<void> deleteDownloadById({required int id}) async {
-    final database = _ensureBoundToCurrentStorage();
-
-    final existingState = _activeComics[id];
-    if (existingState != null) {
-      existingState.cancel();
-    }
-
+  Future<void> _deleteComicByIdLocked(Database database, int id) async {
     await _runComicIoLock(id, () async {
       if (!_isStorageActive(database)) {
         return;
       }
       final current = _activeComics[id];
       if (current != null) {
+        current.discardPendingPageCompletions();
         current.cancel();
       }
 
@@ -785,6 +1192,17 @@ class _DownloadManager {
       await _deleteComicFilesAndRowsUnlocked(database, id);
       _removeActiveState(id, current);
     });
+  }
+
+  Future<void> deleteDownloadById({required int id}) async {
+    final database = _ensureBoundToCurrentStorage();
+
+    final existingState = _activeComics[id];
+    if (existingState != null) {
+      existingState.cancel();
+    }
+
+    await _deleteComicByIdLocked(database, id);
 
     _syncBusyState();
     _pump();
@@ -812,6 +1230,11 @@ class _DownloadManager {
       final current = _activeComics[id];
       if (current != null) {
         current.cancel();
+        await _flushPendingPageCompletionsLocked(
+          database,
+          current,
+          allowWhenCancelled: true,
+        );
       }
 
       final now = DateTime.now().millisecondsSinceEpoch;
@@ -829,10 +1252,11 @@ class _DownloadManager {
     });
   }
 
-  Future<void> resumeDownloadById({required int id}) async {
-    final database = _ensureBoundToCurrentStorage();
-    await _ensureConcurrencyLoaded();
-
+  Future<void> _resumeComicByIdLocked(
+    Database database,
+    int id, {
+    String? resolvedHost,
+  }) async {
     var shouldEnqueue = false;
     await _runComicIoLock(id, () async {
       if (!_isStorageActive(database)) {
@@ -840,9 +1264,27 @@ class _DownloadManager {
       }
       final now = DateTime.now().millisecondsSinceEpoch;
       final updated = await _runDbWrite(database, (d) async {
+        if (resolvedHost != null) {
+          return d.rawUpdate(
+            'UPDATE $_downloadsTable '
+            "SET host = ?, status = ?, last_error_code = '', "
+            "last_error_message = '', last_error_host = '', "
+            'updated_at = MAX(updated_at, ?) '
+            'WHERE id = ? AND deleting = 0 AND status = ?',
+            <Object?>[
+              resolvedHost,
+              downloadStatusPending,
+              now,
+              id,
+              downloadStatusPaused,
+            ],
+          );
+        }
         return d.rawUpdate(
           'UPDATE $_downloadsTable '
-          'SET status = ?, updated_at = MAX(updated_at, ?) '
+          "SET status = ?, last_error_code = '', "
+          "last_error_message = '', last_error_host = '', "
+          'updated_at = MAX(updated_at, ?) '
           'WHERE id = ? AND deleting = 0 AND status = ?',
           <Object?>[downloadStatusPending, now, id, downloadStatusPaused],
         );
@@ -853,6 +1295,14 @@ class _DownloadManager {
     if (shouldEnqueue && _isStorageActive(database)) {
       await _enqueueComicFromDb(database, id);
     }
+  }
+
+  Future<void> resumeDownloadById({required int id, String? host}) async {
+    final database = _ensureBoundToCurrentStorage();
+    await _ensureConcurrencyLoaded();
+
+    final resolvedHost = _resolveActiveMirrorHost(host);
+    await _resumeComicByIdLocked(database, id, resolvedHost: resolvedHost);
 
     _syncBusyState();
     _pump();
@@ -893,7 +1343,7 @@ class _DownloadManager {
     _pump();
   }
 
-  Future<void> resumePausedDownloads() async {
+  Future<void> resumePausedDownloads({String? host}) async {
     final database = _ensureBoundToCurrentStorage();
     await _ensureConcurrencyLoaded();
 
@@ -908,30 +1358,15 @@ class _DownloadManager {
       return;
     }
 
-    final targetIds = rows.map((row) => _asInt(row['id'])).toList(growable: false);
+    final resolvedHost = _resolveActiveMirrorHost(host);
+    final targetIds = rows
+        .map((row) => _asInt(row['id']))
+        .toList(growable: false);
     for (final id in targetIds) {
       if (!_isStorageActive(database)) {
         break;
       }
-      var shouldEnqueue = false;
-      await _runComicIoLock(id, () async {
-        if (!_isStorageActive(database)) {
-          return;
-        }
-        final now = DateTime.now().millisecondsSinceEpoch;
-        final updated = await _runDbWrite(database, (d) async {
-          return d.rawUpdate(
-            'UPDATE $_downloadsTable '
-            'SET status = ?, updated_at = MAX(updated_at, ?) '
-            'WHERE id = ? AND deleting = 0 AND status = ?',
-            <Object?>[downloadStatusPending, now, id, downloadStatusPaused],
-          );
-        });
-        shouldEnqueue = updated > 0;
-      });
-      if (shouldEnqueue && _isStorageActive(database)) {
-        await _enqueueComicFromDb(database, id);
-      }
+      await _resumeComicByIdLocked(database, id, resolvedHost: resolvedHost);
     }
 
     _syncBusyState();
@@ -946,36 +1381,18 @@ class _DownloadManager {
     }
 
     for (final id in uniqueIds) {
-      _activeComics[id]?.cancel();
+      final state = _activeComics[id];
+      if (state != null) {
+        state.discardPendingPageCompletions();
+        state.cancel();
+      }
     }
 
     for (final id in uniqueIds) {
       if (!_isStorageActive(database)) {
         break;
       }
-      await _runComicIoLock(id, () async {
-        if (!_isStorageActive(database)) {
-          return;
-        }
-        final current = _activeComics[id];
-        if (current != null) {
-          current.cancel();
-        }
-
-        final now = DateTime.now().millisecondsSinceEpoch;
-        await _runDbWrite(database, (d) async {
-          await d.rawUpdate(
-            'UPDATE $_downloadsTable '
-            'SET deleting = 1, '
-            'updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END '
-            'WHERE id = ?',
-            <Object?>[now, now, id],
-          );
-        });
-
-        await _deleteComicFilesAndRowsUnlocked(database, id);
-        _removeActiveState(id, current);
-      });
+      await _deleteComicByIdLocked(database, id);
     }
 
     _syncBusyState();
@@ -1007,7 +1424,8 @@ class _DownloadManager {
         final currentRows = await database.query(
           _downloadsTable,
           columns: const <String>['id'],
-          where: 'id = ? AND deleting = 1 AND created_at = ? AND updated_at = ?',
+          where:
+              'id = ? AND deleting = 1 AND created_at = ? AND updated_at = ?',
           whereArgs: <Object?>[comicId, expectedCreatedAt, expectedUpdatedAt],
           limit: 1,
         );
@@ -1184,27 +1602,32 @@ class _DownloadManager {
           final now = DateTime.now().millisecondsSinceEpoch;
           await _runDbWrite(database, (d) async {
             await d.transaction((txn) async {
-              for (final idx in missingDonePages) {
-                await txn.update(
-                  _downloadPagesTable,
-                  <String, Object?>{
-                    'width': 0,
-                    'height': 0,
-                    'format': '',
-                    'path': '',
-                    'status': downloadStatusPending,
-                  },
-                  where: 'comic_id = ? AND page_index = ?',
-                  whereArgs: <Object?>[comicId, idx],
-                );
-              }
-              for (final idx in failedPagesToReset) {
-                await txn.update(
-                  _downloadPagesTable,
-                  <String, Object?>{'status': downloadStatusPending},
-                  where: 'comic_id = ? AND page_index = ?',
-                  whereArgs: <Object?>[comicId, idx],
-                );
+              if (missingDonePages.isNotEmpty ||
+                  failedPagesToReset.isNotEmpty) {
+                final batch = txn.batch();
+                for (final idx in missingDonePages) {
+                  batch.update(
+                    _downloadPagesTable,
+                    <String, Object?>{
+                      'width': 0,
+                      'height': 0,
+                      'format': '',
+                      'path': '',
+                      'status': downloadStatusPending,
+                    },
+                    where: 'comic_id = ? AND page_index = ?',
+                    whereArgs: <Object?>[comicId, idx],
+                  );
+                }
+                for (final idx in failedPagesToReset) {
+                  batch.update(
+                    _downloadPagesTable,
+                    <String, Object?>{'status': downloadStatusPending},
+                    where: 'comic_id = ? AND page_index = ?',
+                    whereArgs: <Object?>[comicId, idx],
+                  );
+                }
+                await batch.commit(noResult: true);
               }
               await txn.rawUpdate(
                 'UPDATE $_downloadsTable '
@@ -1228,7 +1651,8 @@ class _DownloadManager {
         await _runDbWrite(database, (d) async {
           await d.rawUpdate(
             'UPDATE $_downloadsTable '
-            'SET status = ?, updated_at = MAX(updated_at, ?) '
+            "SET status = ?, last_error_code = '', last_error_message = '', "
+            "last_error_host = '', updated_at = MAX(updated_at, ?) "
             'WHERE id = ? AND deleting = 0',
             <Object?>[downloadStatusSuccess, now, comicId],
           );
@@ -1262,12 +1686,14 @@ class _DownloadManager {
           break;
         }
 
-        while (_inFlightGlobal < _concurrency && _scheduleOrder.isNotEmpty) {
-          final nextState = _pickNextWorkState();
-          if (nextState == null) {
-            break;
+        if (!_isBlockedByWifiGuard) {
+          while (_inFlightGlobal < _concurrency && _scheduleOrder.isNotEmpty) {
+            final nextState = _pickNextWorkState();
+            if (nextState == null) {
+              break;
+            }
+            _dispatchOneUnit(database, nextState);
           }
-          _dispatchOneUnit(database, nextState);
         }
 
         // Check if any active comic is ready to finalize.
@@ -1379,9 +1805,9 @@ class _DownloadManager {
       });
     } on _CancelledException {
       // Cancelled; ignore cleanly.
-    } catch (_) {
+    } catch (error) {
       if (!state.isCancelled) {
-        state.hasFatalFailure = true;
+        state.recordFailure(error);
       }
     } finally {
       state.infoInFlight = false;
@@ -1408,11 +1834,11 @@ class _DownloadManager {
         final pendingIndices = <int>[];
         await _runDbWrite(database, (d) async {
           await d.transaction((txn) async {
-            for (var i = 0; i < pages.length; i++) {
-              final page = pages[i];
-              await txn.insert(
-                _downloadPagesTable,
-                <String, Object?>{
+            if (pages.isNotEmpty) {
+              final batch = txn.batch();
+              for (var i = 0; i < pages.length; i++) {
+                final page = pages[i];
+                batch.insert(_downloadPagesTable, <String, Object?>{
                   'comic_id': state.id,
                   'page_index': i,
                   'width': 0,
@@ -1422,9 +1848,9 @@ class _DownloadManager {
                   'url': page.url,
                   'caption': page.caption,
                   'status': downloadStatusPending,
-                },
-                conflictAlgorithm: ConflictAlgorithm.ignore,
-              );
+                }, conflictAlgorithm: ConflictAlgorithm.ignore);
+              }
+              await batch.commit(noResult: true);
             }
             final existingRows = await txn.query(
               _downloadPagesTable,
@@ -1462,9 +1888,9 @@ class _DownloadManager {
       });
     } on _CancelledException {
       // Cancelled; ignore cleanly.
-    } catch (_) {
+    } catch (error) {
       if (!state.isCancelled) {
-        state.hasFatalFailure = true;
+        state.recordFailure(error);
       }
     } finally {
       state.pagesInFlight = false;
@@ -1480,10 +1906,7 @@ class _DownloadManager {
 
       final cached = await _withRetries(
         state,
-        () => _fetchAndValidateCachedImage(
-          host: state.host,
-          url: coverUrl,
-        ),
+        () => _fetchAndValidateCachedImage(host: state.host, url: coverUrl),
       );
       if (state.isCancelled || !_isStorageActive(database)) {
         return;
@@ -1525,9 +1948,9 @@ class _DownloadManager {
       });
     } on _CancelledException {
       // Cancelled; ignore cleanly.
-    } catch (_) {
+    } catch (error) {
       if (!state.isCancelled) {
-        state.hasFatalFailure = true;
+        state.recordFailure(error);
       }
     } finally {
       state.coverInFlight = false;
@@ -1547,10 +1970,7 @@ class _DownloadManager {
 
       final cached = await _withRetries(
         state,
-        () => _fetchAndValidateCachedImage(
-          host: state.host,
-          url: page.url,
-        ),
+        () => _fetchAndValidateCachedImage(host: state.host, url: page.url),
       );
       if (state.isCancelled || !_isStorageActive(database)) {
         return;
@@ -1580,37 +2000,28 @@ class _DownloadManager {
         }
 
         final now = DateTime.now().millisecondsSinceEpoch;
-        await _runDbWrite(database, (d) async {
-          await d.transaction((txn) async {
-            final newlyCompleted = await txn.update(
-              _downloadPagesTable,
-              <String, Object?>{
-                'width': cached.width,
-                'height': cached.height,
-                'format': format,
-                'path': copiedPath,
-                'status': downloadStatusSuccess,
-              },
-              where: 'comic_id = ? AND page_index = ? AND status != ?',
-              whereArgs: <Object?>[state.id, pageIndex, downloadStatusSuccess],
-            );
-            if (newlyCompleted > 0) {
-              await txn.rawUpdate(
-                'UPDATE $_downloadsTable '
-                'SET page_down = MIN(page_count, page_down + 1), '
-                'updated_at = MAX(updated_at, ?) '
-                'WHERE id = ? AND deleting = 0',
-                <Object?>[now, state.id],
-              );
-            }
-          });
-        });
+        state.pendingPageCompletions.add(
+          _PendingPageCompletion(
+            pageIndex: pageIndex,
+            width: cached.width,
+            height: cached.height,
+            format: format,
+            path: copiedPath,
+            completedAtMs: now,
+          ),
+        );
+        if (state.pendingPageCompletions.length >=
+            _pageCompletionFlushBatchSize) {
+          await _flushPendingPageCompletionsLocked(database, state);
+        } else {
+          _schedulePageCompletionFlush(database, state);
+        }
       });
     } on _CancelledException {
       // Cancelled; ignore cleanly.
-    } catch (_) {
+    } catch (error) {
       if (!state.isCancelled) {
-        state.hasFatalFailure = true;
+        state.recordFailure(error);
         if (_isStorageActive(database)) {
           try {
             await _runComicIoLock(state.id, () async {
@@ -1676,12 +2087,100 @@ class _DownloadManager {
     );
   }
 
+  void _schedulePageCompletionFlush(Database database, _ComicWorkState state) {
+    if (state.pageFlushTimer != null || state.isCancelled) {
+      return;
+    }
+    state.pageFlushTimer = Timer(_pageCompletionFlushDelay, () {
+      state.pageFlushTimer = null;
+      if (state.isCancelled ||
+          !_isStorageActive(database) ||
+          state.pendingPageCompletions.isEmpty) {
+        return;
+      }
+      unawaited(
+        _runComicIoLock(state.id, () async {
+          await _flushPendingPageCompletionsLocked(database, state);
+        }).catchError((Object _, StackTrace _) {}),
+      );
+    });
+  }
+
+  Future<void> _flushPendingPageCompletionsLocked(
+    Database database,
+    _ComicWorkState state, {
+    bool allowWhenCancelled = false,
+  }) async {
+    state.cancelFlushTimer();
+    if (state.pendingPageCompletions.isEmpty) {
+      return;
+    }
+    if (!_isStorageActive(database) ||
+        (!allowWhenCancelled && state.isCancelled)) {
+      return;
+    }
+    final completions = List<_PendingPageCompletion>.from(
+      state.pendingPageCompletions,
+    );
+    state.pendingPageCompletions.clear();
+    await _runDbWrite(database, (d) async {
+      await d.transaction((txn) async {
+        final batch = txn.batch();
+        var maxCompletedAt = 0;
+        for (final item in completions) {
+          if (item.completedAtMs > maxCompletedAt) {
+            maxCompletedAt = item.completedAtMs;
+          }
+          batch.update(
+            _downloadPagesTable,
+            <String, Object?>{
+              'width': item.width,
+              'height': item.height,
+              'format': item.format,
+              'path': item.path,
+              'status': downloadStatusSuccess,
+            },
+            where: 'comic_id = ? AND page_index = ? AND status != ?',
+            whereArgs: <Object?>[
+              state.id,
+              item.pageIndex,
+              downloadStatusSuccess,
+            ],
+          );
+        }
+        final results = await batch.commit(noResult: false);
+        var newlyCompleted = 0;
+        for (final result in results) {
+          if (result is int && result > 0) {
+            newlyCompleted += result;
+          }
+        }
+        if (newlyCompleted > 0) {
+          final now = maxCompletedAt > 0
+              ? maxCompletedAt
+              : DateTime.now().millisecondsSinceEpoch;
+          await txn.rawUpdate(
+            'UPDATE $_downloadsTable '
+            'SET page_down = MIN(page_count, page_down + ?), '
+            'updated_at = MAX(updated_at, ?) '
+            'WHERE id = ? AND deleting = 0',
+            <Object?>[newlyCompleted, now, state.id],
+          );
+        }
+      });
+    });
+  }
+
   Future<void> _finalizeComicAsync(
     Database database,
     _ComicWorkState state,
     int finalStatus,
   ) async {
     await _runComicIoLock(state.id, () async {
+      if (state.isCancelled || !_isStorageActive(database)) {
+        return;
+      }
+      await _flushPendingPageCompletionsLocked(database, state);
       if (state.isCancelled || !_isStorageActive(database)) {
         return;
       }
@@ -1702,19 +2201,68 @@ class _DownloadManager {
           final resolvedStatus = doneCount == totalCount
               ? downloadStatusSuccess
               : downloadStatusFailed;
-          await d.rawUpdate(
-            'UPDATE $_downloadsTable '
-            'SET status = ?, page_count = ?, page_down = ?, '
-            'updated_at = MAX(updated_at, ?) '
-            'WHERE id = ? AND deleting = 0',
-            <Object?>[resolvedStatus, totalCount, doneCount, now, state.id],
-          );
+          if (resolvedStatus == downloadStatusSuccess) {
+            await d.rawUpdate(
+              'UPDATE $_downloadsTable '
+              'SET status = ?, page_count = ?, page_down = ?, '
+              "last_error_code = '', last_error_message = '', "
+              "last_error_host = '', "
+              'updated_at = MAX(updated_at, ?) '
+              'WHERE id = ? AND deleting = 0',
+              <Object?>[resolvedStatus, totalCount, doneCount, now, state.id],
+            );
+          } else {
+            final errCode = state.lastErrorCode.isNotEmpty
+                ? state.lastErrorCode
+                : 'INCOMPLETE_PAGES';
+            final errMsg = state.lastErrorMessage.isNotEmpty
+                ? state.lastErrorMessage
+                : '部分页面未下载完成，请重试或切换分流';
+            final errHost = state.lastErrorHost.isNotEmpty
+                ? state.lastErrorHost
+                : _sanitizeErrorHost(state.host);
+            await d.rawUpdate(
+              'UPDATE $_downloadsTable '
+              'SET status = ?, page_count = ?, page_down = ?, '
+              'last_error_code = ?, last_error_message = ?, '
+              'last_error_host = ?, '
+              'updated_at = MAX(updated_at, ?) '
+              'WHERE id = ? AND deleting = 0',
+              <Object?>[
+                resolvedStatus,
+                totalCount,
+                doneCount,
+                errCode,
+                errMsg,
+                errHost,
+                now,
+                state.id,
+              ],
+            );
+          }
         } else {
+          final errCode = state.lastErrorCode.isNotEmpty
+              ? state.lastErrorCode
+              : 'UNKNOWN_ERROR';
+          final errMsg = state.lastErrorMessage.isNotEmpty
+              ? state.lastErrorMessage
+              : '下载失败，请稍后重试或切换分流';
+          final errHost = state.lastErrorHost.isNotEmpty
+              ? state.lastErrorHost
+              : _sanitizeErrorHost(state.host);
           await d.rawUpdate(
             'UPDATE $_downloadsTable '
-            'SET status = ?, updated_at = MAX(updated_at, ?) '
+            'SET status = ?, last_error_code = ?, last_error_message = ?, '
+            'last_error_host = ?, updated_at = MAX(updated_at, ?) '
             'WHERE id = ? AND deleting = 0',
-            <Object?>[downloadStatusFailed, now, state.id],
+            <Object?>[
+              downloadStatusFailed,
+              errCode,
+              errMsg,
+              errHost,
+              now,
+              state.id,
+            ],
           );
         }
       });
@@ -1724,6 +2272,7 @@ class _DownloadManager {
   void _removeActiveState(int comicId, _ComicWorkState? expected) {
     final current = _activeComics[comicId];
     if (expected == null || identical(current, expected)) {
+      current?.cancelFlushTimer();
       _activeComics.remove(comicId);
       _scheduleOrder.remove(comicId);
     }
@@ -1739,7 +2288,10 @@ class _DownloadManager {
     }
     final sourceFile = File(res.localPath);
     if (!await sourceFile.exists()) {
-      throw FileSystemException('Cached image file does not exist', res.localPath);
+      throw FileSystemException(
+        'Cached image file does not exist',
+        res.localPath,
+      );
     }
     if (await sourceFile.length() <= 0) {
       throw FileSystemException('Cached image file is empty', res.localPath);
@@ -1784,10 +2336,7 @@ class _DownloadManager {
     );
   }
 
-  Future<T> _raceCancel<T>(
-    _ComicWorkState state,
-    Future<T> Function() action,
-  ) {
+  Future<T> _raceCancel<T>(_ComicWorkState state, Future<T> Function() action) {
     if (state.isCancelled) {
       return Future<T>.error(const _CancelledException());
     }
@@ -1898,7 +2447,10 @@ class _DownloadManager {
       return;
     }
     try {
-      await for (final entity in dir.list(recursive: true, followLinks: false)) {
+      await for (final entity in dir.list(
+        recursive: true,
+        followLinks: false,
+      )) {
         if (entity is File && p.basename(entity.path).contains('.part.')) {
           try {
             await entity.delete();
@@ -1945,10 +2497,7 @@ class _DownloadManager {
     }
   }
 
-  Future<T> _runComicIoLock<T>(
-    int comicId,
-    Future<T> Function() action,
-  ) {
+  Future<T> _runComicIoLock<T>(int comicId, Future<T> Function() action) {
     final previous = _localIoLocks[comicId] ?? Future<void>.value();
     final completer = Completer<T>();
     final next = previous.whenComplete(() async {
@@ -1997,7 +2546,15 @@ class _DownloadManager {
   }
 }
 
-ComicDownloadDto _mapDownloadDto(Map<String, Object?> row) {
+ComicDownloadDto _mapDownloadDto(
+  Map<String, Object?> row, {
+  int pendingPageCount = 0,
+}) {
+  final pageCount = _asInt(row['page_count']);
+  final rawPageDown = _asInt(row['page_down']);
+  final effectivePageDown = pageCount > 0 && pendingPageCount > 0
+      ? (rawPageDown + pendingPageCount).clamp(0, pageCount)
+      : rawPageDown;
   return ComicDownloadDto(
     host: _asString(row['host']),
     id: _asInt(row['id']),
@@ -2007,14 +2564,25 @@ ComicDownloadDto _mapDownloadDto(Map<String, Object?> row) {
     coverDownload: _asBool(row['cover_download']),
     fetchedInfo: _asBool(row['fetched_info']),
     fetchPage: _asBool(row['fetch_page']),
-    pageCount: _asInt(row['page_count']),
-    pageDown: _asInt(row['page_down']),
+    pageCount: pageCount,
+    pageDown: effectivePageDown,
     deleting: _asBool(row['deleting']),
     coverPath: _asString(row['cover_path']),
+    lastErrorCode: _asString(row['last_error_code']),
+    lastErrorMessage: _asString(row['last_error_message']),
+    lastErrorHost: _asString(row['last_error_host']),
   );
 }
 
-ComicDownloadInfoDto _mapDownloadInfoDto(Map<String, Object?> row) {
+ComicDownloadInfoDto _mapDownloadInfoDto(
+  Map<String, Object?> row, {
+  int pendingPageCount = 0,
+}) {
+  final pageCount = _asInt(row['page_count']);
+  final rawPageDown = _asInt(row['page_down']);
+  final effectivePageDown = pageCount > 0 && pendingPageCount > 0
+      ? (rawPageDown + pendingPageCount).clamp(0, pageCount)
+      : rawPageDown;
   return ComicDownloadInfoDto(
     host: _asString(row['host']),
     id: _asInt(row['id']),
@@ -2022,21 +2590,29 @@ ComicDownloadInfoDto _mapDownloadInfoDto(Map<String, Object?> row) {
     title: _asString(row['title']),
     status: _asInt(row['status']),
     coverDownload: _asBool(row['cover_download']),
-    pageCount: _asInt(row['page_count']),
-    pageDown: _asInt(row['page_down']),
+    pageCount: pageCount,
+    pageDown: effectivePageDown,
     deleting: _asBool(row['deleting']),
     labels: _decodeStringList(_asString(row['labels_json'])),
     tags: _decodeStringList(_asString(row['tags_json'])),
     description: _asString(row['description']),
+    lastErrorCode: _asString(row['last_error_code']),
+    lastErrorMessage: _asString(row['last_error_message']),
+    lastErrorHost: _asString(row['last_error_host']),
   );
 }
 
-DownloadComicPageDto _mapDownloadPageDto(Map<String, Object?> row) {
+DownloadComicPageDto _mapDownloadPageDto(
+  Map<String, Object?> row, {
+  _PendingPageCompletion? pending,
+}) {
+  final usePending =
+      pending != null && _asInt(row['status']) != downloadStatusSuccess;
   return DownloadComicPageDto(
-    width: _asInt(row['width']),
-    height: _asInt(row['height']),
-    format: _asString(row['format']),
-    path: _asString(row['path']),
+    width: usePending ? pending.width : _asInt(row['width']),
+    height: usePending ? pending.height : _asInt(row['height']),
+    format: usePending ? pending.format : _asString(row['format']),
+    path: usePending ? pending.path : _asString(row['path']),
     url: _asString(row['url']),
     caption: _asString(row['caption']),
   );

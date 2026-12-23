@@ -29,8 +29,8 @@ class FeedVisibilityScope extends InheritedWidget {
   });
 
   static bool isActiveOf(BuildContext context) {
-    final scope =
-        context.dependOnInheritedWidgetOfExactType<FeedVisibilityScope>();
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<FeedVisibilityScope>();
     if (scope == null) {
       return true;
     }
@@ -38,8 +38,8 @@ class FeedVisibilityScope extends InheritedWidget {
   }
 
   static ValueListenable<bool>? listenableOf(BuildContext context) {
-    final scope =
-        context.dependOnInheritedWidgetOfExactType<FeedVisibilityScope>();
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<FeedVisibilityScope>();
     return scope?.activeListenable;
   }
 
@@ -69,11 +69,7 @@ class FeedPrefetchConfig {
 }
 
 /// Direction of the user's most recent scroll gesture.
-enum FeedScrollDirection {
-  idle,
-  forward,
-  reverse,
-}
+enum FeedScrollDirection { idle, forward, reverse }
 
 /// Geometry and scroll-motion snapshot reported by [ComicList].
 class FeedScrollSnapshot {
@@ -99,8 +95,7 @@ class FeedScrollSnapshot {
     required this.coverCacheWidth,
   });
 
-  double get remainingExtent =>
-      math.max(0.0, maxScrollExtent - pixels);
+  double get remainingExtent => math.max(0.0, maxScrollExtent - pixels);
 
   FeedScrollDirection get direction {
     if (delta > 0.5 || isOverscrollForward) {
@@ -132,12 +127,7 @@ class FeedNetworkEstimator {
   DateTime? _coverBackoffUntil;
 
   FeedNetworkEstimator({DateTime Function() clock = DateTime.now})
-      : _clock = clock;
-
-  double get ewmaPageLatencyMs => _pageLatencyMs;
-  double get ewmaCoverLatencyMs => _coverLatencyMs;
-  int get consecutivePageFailures => _consecutivePageFailures;
-  int get consecutiveCoverFailures => _consecutiveCoverFailures;
+    : _clock = clock;
 
   bool get isPageInBackoff {
     final until = _pageBackoffUntil;
@@ -211,10 +201,13 @@ class FeedNetworkEstimator {
 
   void recordPageFailure() {
     _consecutivePageFailures = math.min(_consecutivePageFailures + 1, 6);
-    final idx =
-        math.min(_consecutivePageFailures - 1, _pageBackoffMs.length - 1);
-    _pageBackoffUntil =
-        _clock().add(Duration(milliseconds: _pageBackoffMs[idx]));
+    final idx = math.min(
+      _consecutivePageFailures - 1,
+      _pageBackoffMs.length - 1,
+    );
+    _pageBackoffUntil = _clock().add(
+      Duration(milliseconds: _pageBackoffMs[idx]),
+    );
   }
 
   void recordCoverMetric(ImageDownloadMetric metric) {
@@ -236,10 +229,13 @@ class FeedNetworkEstimator {
 
   void recordCoverFailure() {
     _consecutiveCoverFailures = math.min(_consecutiveCoverFailures + 1, 6);
-    final idx =
-        math.min(_consecutiveCoverFailures - 1, _coverBackoffMs.length - 1);
-    _coverBackoffUntil =
-        _clock().add(Duration(milliseconds: _coverBackoffMs[idx]));
+    final idx = math.min(
+      _consecutiveCoverFailures - 1,
+      _coverBackoffMs.length - 1,
+    );
+    _coverBackoffUntil = _clock().add(
+      Duration(milliseconds: _coverBackoffMs[idx]),
+    );
   }
 
   /// Computes how many pixels before the bottom next-page prefetch should start
@@ -325,8 +321,6 @@ class FeedCoverPrefetcher {
   });
 
   bool get isActive => _isActive && !_disposed;
-  double get lastVelocityPxPerSec => _lastVelocityPxPerSec;
-  int get activePrefetchCount => _activeTokens.length;
   int get sessionPrefetchedBytes => _sessionPrefetchedBytes;
 
   void setActive(bool active) {
@@ -383,10 +377,7 @@ class FeedCoverPrefetcher {
 
   /// Schedules cover prefetching for [desiredUrls] in closest-first order,
   /// pruning any previously queued prefetch URLs that fell out of window.
-  void scheduleCovers(
-    List<String> desiredUrls, {
-    required int? cacheWidth,
-  }) {
+  void scheduleCovers(List<String> desiredUrls, {required int? cacheWidth}) {
     if (!config.enabled || !isActive) {
       return;
     }
@@ -494,11 +485,7 @@ class FeedCoverPrefetcher {
           token.isCancelled) {
         return;
       }
-      rememberResolvedCoverImage(
-        url,
-        result,
-        expectedEpoch: expectedEpoch,
-      );
+      rememberResolvedCoverImage(url, result, expectedEpoch: expectedEpoch);
       _warmDecodedIfAllowed(url, result.localPath, cacheWidth: cacheWidth);
     } on ImageRequestCancelledException {
       // Expected on tab switch / scroll-past / jump / dispose.

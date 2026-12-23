@@ -159,19 +159,9 @@ class AppUpdateService {
     final current = await (_versionReader?.call() ?? _currentVersion());
     // Android requires versionCode to increase even when versionName increases.
     // A build-less tag cannot prove that it is safe for a known installed build.
-    if (current.build > 0 && release.version.build <= current.build) return null;
+    if (current.build > 0 && release.version.build <= current.build)
+      return null;
     return release.version.compareTo(current) > 0 ? release : null;
-  }
-
-  Future<String> downloadAndVerify(
-    AppUpdateRelease release, {
-    void Function(int received, int? total)? onProgress,
-  }) async {
-    final result = await downloadOrReuseVerifiedApk(
-      release,
-      onProgress: onProgress,
-    );
-    return result.path;
   }
 
   Future<AppUpdateDownloadResult> downloadOrReuseVerifiedApk(

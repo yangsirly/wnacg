@@ -76,7 +76,7 @@ Future<void> _verifyStaleCleanupPreservesReaddedDownload({
     await db.insert('downloads', <String, Object?>{
       'id': id,
       'deleting': 1,
-      if (seededUpdatedAt != null) 'updated_at': seededUpdatedAt,
+      'updated_at': ?seededUpdatedAt,
     });
     await db.insert('download_pages', <String, Object?>{
       'comic_id': id,

@@ -11,16 +11,25 @@ import 'package:wnacg/screens/components/content_error.dart';
 import 'package:wnacg/screens/components/content_loading.dart';
 
 import '../configs/download_thread_count.dart';
+import '../configs/host.dart' as host_config;
 import 'components/detail_cover_motion.dart';
 import 'components/download_info_card.dart';
 import 'components/download_live_sync_mixin.dart';
 import 'download_info_screen.dart';
+import 'exporting_screen.dart';
 import 'exports_screen.dart';
 
 const Key downloadsRefreshButtonKey = Key('DOWNLOADS_REFRESH_BUTTON');
 const Key downloadsExportButtonKey = Key('DOWNLOADS_EXPORT_BUTTON');
 const Key downloadsRetryAllFailedButtonKey = Key(
   'DOWNLOADS_RETRY_ALL_FAILED_BUTTON',
+);
+const Key downloadsSwitchMirrorButtonKey = Key(
+  'DOWNLOADS_SWITCH_MIRROR_BUTTON',
+);
+const Key downloadsWifiWaitingBannerKey = Key('DOWNLOADS_WIFI_WAITING_BANNER');
+const Key downloadsAllowMobileOnceButtonKey = Key(
+  'DOWNLOADS_ALLOW_MOBILE_ONCE_BUTTON',
 );
 const Key downloadsEmptyStateKey = Key('DOWNLOADS_EMPTY_STATE');
 const Key downloadsGlobalPauseResumeButtonKey = Key(
@@ -51,6 +60,7 @@ const Key downloadsBulkActionBarKey = Key('DOWNLOADS_BULK_ACTION_BAR');
 const Key downloadsBulkPauseButtonKey = Key('DOWNLOADS_BULK_PAUSE_BUTTON');
 const Key downloadsBulkResumeButtonKey = Key('DOWNLOADS_BULK_RESUME_BUTTON');
 const Key downloadsBulkRetryButtonKey = Key('DOWNLOADS_BULK_RETRY_BUTTON');
+const Key downloadsBulkExportButtonKey = Key('DOWNLOADS_BULK_EXPORT_BUTTON');
 const Key downloadsBulkDeleteButtonKey = Key('DOWNLOADS_BULK_DELETE_BUTTON');
 
 enum DownloadStatusFilter { all, active, paused, completed, failed }
@@ -70,6 +80,8 @@ class _DownloadListSummary {
   final int pausedCount;
   final int completedCount;
   final int failedCount;
+  final String sampleFailedReason;
+  final String sampleFailedHost;
 
   const _DownloadListSummary({
     required this.totalCount,
@@ -77,6 +89,8 @@ class _DownloadListSummary {
     required this.pausedCount,
     required this.completedCount,
     required this.failedCount,
+    this.sampleFailedReason = '',
+    this.sampleFailedHost = '',
   });
 
   static const _DownloadListSummary empty = _DownloadListSummary(
@@ -93,11 +107,24 @@ class _DownloadListSummary {
     var paused = 0;
     var completed = 0;
     var failed = 0;
+    var sampleReason = '';
+    var sampleHost = '';
     for (final item in list) {
       total++;
       if (item.deleting) continue;
       if (item.status == downloads_backend.downloadStatusFailed) {
         failed++;
+        if (sampleReason.isEmpty && item.lastErrorMessage.trim().isNotEmpty) {
+          sampleReason = item.lastErrorMessage.trim();
+        }
+        if (sampleHost.isEmpty) {
+          final candidateHost = item.lastErrorHost.trim().isNotEmpty
+              ? item.lastErrorHost.trim()
+              : item.host.trim();
+          if (candidateHost.isNotEmpty) {
+            sampleHost = candidateHost;
+          }
+        }
       } else if (item.status == downloads_backend.downloadStatusPending) {
         active++;
       } else if (item.status == downloads_backend.downloadStatusPaused) {
@@ -112,6 +139,8 @@ class _DownloadListSummary {
       pausedCount: paused,
       completedCount: completed,
       failedCount: failed,
+      sampleFailedReason: sampleReason,
+      sampleFailedHost: sampleHost,
     );
   }
 
@@ -123,7 +152,9 @@ class _DownloadListSummary {
           activeCount == other.activeCount &&
           pausedCount == other.pausedCount &&
           completedCount == other.completedCount &&
-          failedCount == other.failedCount;
+          failedCount == other.failedCount &&
+          sampleFailedReason == other.sampleFailedReason &&
+          sampleFailedHost == other.sampleFailedHost;
 
   @override
   int get hashCode =>
@@ -131,7 +162,9 @@ class _DownloadListSummary {
       activeCount.hashCode ^
       pausedCount.hashCode ^
       completedCount.hashCode ^
-      failedCount.hashCode;
+      failedCount.hashCode ^
+      sampleFailedReason.hashCode ^
+      sampleFailedHost.hashCode;
 }
 
 class DownloadsScreen extends StatefulWidget {
@@ -144,7 +177,10 @@ class DownloadsScreen extends StatefulWidget {
   final Future<void> Function(int comicId)? _resumeDownloadForTest;
   final Future<void> Function()? _pauseAllDownloadsForTest;
   final Future<void> Function()? _resumePausedDownloadsForTest;
+  final Future<bool> Function(BuildContext context)? _chooseHostForTest;
   final ValueListenable<bool>? _downloadBusyForTest;
+  final ValueListenable<bool>? _downloadWaitingForWifiForTest;
+  final VoidCallback? _allowMobileDownloadsOnceForTest;
   final Duration? _progressThrottleForTest;
 
   const DownloadsScreen({
@@ -163,7 +199,11 @@ class DownloadsScreen extends StatefulWidget {
     Future<void> Function(int comicId)? resumeDownloadForTest,
     @visibleForTesting Future<void> Function()? pauseAllDownloadsForTest,
     @visibleForTesting Future<void> Function()? resumePausedDownloadsForTest,
+    @visibleForTesting
+    Future<bool> Function(BuildContext context)? chooseHostForTest,
     @visibleForTesting ValueListenable<bool>? downloadBusyForTest,
+    @visibleForTesting ValueListenable<bool>? downloadWaitingForWifiForTest,
+    @visibleForTesting VoidCallback? allowMobileDownloadsOnceForTest,
     @visibleForTesting Duration? progressThrottleForTest,
   }) : _loadDownloadsForTest = loadDownloadsForTest,
        _resetFailedDownloadsForTest = resetFailedDownloadsForTest,
@@ -174,7 +214,10 @@ class DownloadsScreen extends StatefulWidget {
        _resumeDownloadForTest = resumeDownloadForTest,
        _pauseAllDownloadsForTest = pauseAllDownloadsForTest,
        _resumePausedDownloadsForTest = resumePausedDownloadsForTest,
+       _chooseHostForTest = chooseHostForTest,
        _downloadBusyForTest = downloadBusyForTest,
+       _downloadWaitingForWifiForTest = downloadWaitingForWifiForTest,
+       _allowMobileDownloadsOnceForTest = allowMobileDownloadsOnceForTest,
        _progressThrottleForTest = progressThrottleForTest;
 
   @override
@@ -234,6 +277,23 @@ class _DownloadsScreenState extends State<DownloadsScreen>
   bool _isResumable(ComicDownloadDto item) {
     return !item.deleting &&
         item.status == downloads_backend.downloadStatusPaused;
+  }
+
+  bool _isExportableCompleted(ComicDownloadDto item) {
+    return !item.deleting &&
+        item.status == downloads_backend.downloadStatusSuccess &&
+        item.pageCount > 0 &&
+        item.pageDown >= item.pageCount;
+  }
+
+  ValueListenable<bool> get _waitingForWifiListenable =>
+      widget._downloadWaitingForWifiForTest ??
+      downloads_backend.downloadWaitingForWifi;
+
+  void _onHostChanged(_) {
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   bool _matchesFilter(ComicDownloadDto item) {
@@ -317,11 +377,13 @@ class _DownloadsScreenState extends State<DownloadsScreen>
   @override
   void initState() {
     super.initState();
+    host_config.hostEvent.subscribe(_onHostChanged);
     unawaited(_loadInitial());
   }
 
   @override
   void dispose() {
+    host_config.hostEvent.unsubscribe(_onHostChanged);
     _loadSeq++;
     for (final notifier in _itemNotifiers.values) {
       notifier.dispose();
@@ -529,8 +591,9 @@ class _DownloadsScreenState extends State<DownloadsScreen>
       if (retryItem != null) {
         await retryItem(latest);
       } else {
+        final targetHost = host_config.activeHostOrNull() ?? latest.host;
         await downloads_backend.pushToDownloads(
-          host: latest.host,
+          host: targetHost,
           comics: <ComicSimple>[
             ComicSimple(
               id: latest.id,
@@ -905,12 +968,13 @@ class _DownloadsScreenState extends State<DownloadsScreen>
     });
     try {
       final retryItem = widget._retryFailedItemForTest;
+      final activeMirror = host_config.activeHostOrNull();
       for (final item in targetItems) {
         if (retryItem != null) {
           await retryItem(item);
         } else {
           await downloads_backend.pushToDownloads(
-            host: item.host,
+            host: activeMirror ?? item.host,
             comics: <ComicSimple>[
               ComicSimple(
                 id: item.id,
@@ -996,6 +1060,46 @@ class _DownloadsScreenState extends State<DownloadsScreen>
         });
       }
     }
+  }
+
+  Future<void> _switchMirrorInline() async {
+    final picker = widget._chooseHostForTest ?? host_config.chooseHost;
+    final changed = await picker(context);
+    if (!mounted) return;
+    if (changed) {
+      setState(() {});
+    }
+  }
+
+  void _allowMobileDownloadsOnce() {
+    final overrideFn =
+        widget._allowMobileDownloadsOnceForTest ??
+        downloads_backend.allowMobileDownloadsOnce;
+    overrideFn();
+    if (mounted) {
+      defaultToast(context, '已放行本次移动数据下载');
+    }
+  }
+
+  Future<void> _bulkExportSelected(
+    List<int> completedIds,
+    int skippedCount,
+  ) async {
+    if (completedIds.isEmpty || _bulkActionBusy) return;
+    _exitSelectionMode();
+    if (skippedCount > 0) {
+      defaultToast(
+        context,
+        '已跳过 $skippedCount 项未完成下载，将导出 ${completedIds.length} 项已完成漫画',
+      );
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext context) {
+          return ExportingScreen(completedIds);
+        },
+      ),
+    );
   }
 
   void _clearFilters() {
@@ -1102,6 +1206,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
     final pendingIds = <int>[];
     final pausedIds = <int>[];
     final failedItems = <ComicDownloadDto>[];
+    final completedIds = <int>[];
     final deletableIds = <int>[];
 
     for (final id in _selectedIds) {
@@ -1114,8 +1219,11 @@ class _DownloadsScreenState extends State<DownloadsScreen>
         pausedIds.add(id);
       } else if (_isRetryableFailed(dto)) {
         failedItems.add(dto);
+      } else if (_isExportableCompleted(dto)) {
+        completedIds.add(id);
       }
     }
+    final skippedForExportCount = deletableIds.length - completedIds.length;
 
     Widget actionButton({
       required Key buttonKey,
@@ -1186,6 +1294,17 @@ class _DownloadsScreenState extends State<DownloadsScreen>
                     : () => _bulkRetrySelected(failedItems),
               ),
               actionButton(
+                buttonKey: downloadsBulkExportButtonKey,
+                icon: Icons.sim_card_download_outlined,
+                label: '导出',
+                onPressed: _bulkActionBusy || completedIds.isEmpty
+                    ? null
+                    : () => _bulkExportSelected(
+                        completedIds,
+                        skippedForExportCount,
+                      ),
+              ),
+              actionButton(
                 buttonKey: downloadsBulkDeleteButtonKey,
                 icon: Icons.delete_outline,
                 label: '删除',
@@ -1227,13 +1346,22 @@ class _DownloadsScreenState extends State<DownloadsScreen>
     return Column(
       children: [
         _buildSearchAndFilterBar(),
+        ValueListenableBuilder<bool>(
+          valueListenable: _waitingForWifiListenable,
+          builder: (context, waitingForWifi, _) {
+            if (!waitingForWifi) {
+              return const SizedBox.shrink();
+            }
+            return _buildWifiWaitingBanner(context);
+          },
+        ),
         ValueListenableBuilder<_DownloadListSummary>(
           valueListenable: _summaryNotifier,
           builder: (context, summary, _) {
             if (summary.failedCount <= 0) {
               return const SizedBox.shrink();
             }
-            return _buildFailedBanner(context, summary.failedCount);
+            return _buildFailedBanner(context, summary);
           },
         ),
         Expanded(
@@ -1414,16 +1542,17 @@ class _DownloadsScreenState extends State<DownloadsScreen>
     );
   }
 
-  Widget _buildFailedBanner(BuildContext context, int failedCount) {
+  Widget _buildWifiWaitingBanner(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     return Material(
-      color: colorScheme.errorContainer.withAlpha(110),
+      key: downloadsWifiWaitingBannerKey,
+      color: colorScheme.secondaryContainer.withAlpha(150),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         child: Row(
           children: [
-            Icon(Icons.error_outline, color: colorScheme.error, size: 20),
+            Icon(Icons.wifi_off_outlined, color: colorScheme.primary, size: 20),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -1431,16 +1560,16 @@ class _DownloadsScreenState extends State<DownloadsScreen>
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    '有 $failedCount 项下载失败',
+                    '等待 Wi-Fi 连接以继续下载',
                     style: theme.textTheme.bodyMedium?.copyWith(
                       fontWeight: FontWeight.w600,
-                      color: colorScheme.onErrorContainer,
+                      color: colorScheme.onSecondaryContainer,
                     ),
                   ),
                   Text(
-                    '仅重试失败项，已下载页面会保留',
+                    '已开启“仅在 Wi-Fi 下下载”，连接 Wi-Fi 后将自动继续',
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: colorScheme.onErrorContainer.withAlpha(200),
+                      color: colorScheme.onSecondaryContainer.withAlpha(200),
                     ),
                   ),
                 ],
@@ -1448,8 +1577,86 @@ class _DownloadsScreenState extends State<DownloadsScreen>
             ),
             const SizedBox(width: 8),
             FilledButton.tonal(
+              key: downloadsAllowMobileOnceButtonKey,
+              onPressed: _allowMobileDownloadsOnce,
+              child: const Text('本次使用移动数据'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFailedBanner(
+    BuildContext context,
+    _DownloadListSummary summary,
+  ) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final activeMirrorLabel = host_config.currentHost();
+    final failedHostLabel = host_config.formatMirrorHostLabel(
+      summary.sampleFailedHost,
+    );
+    final reasonText = summary.sampleFailedReason.isNotEmpty
+        ? summary.sampleFailedReason
+        : '仅重试失败项，已下载页面会保留';
+    final mirrorSummary = failedHostLabel.isNotEmpty
+        ? '失败分流：$failedHostLabel · 当前：$activeMirrorLabel'
+        : '当前分流：$activeMirrorLabel';
+
+    return Material(
+      color: colorScheme.errorContainer.withAlpha(110),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, color: colorScheme.error, size: 20),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '有 ${summary.failedCount} 项下载失败',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: colorScheme.onErrorContainer,
+                    ),
+                  ),
+                  Text(
+                    '$reasonText · $mirrorSummary',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onErrorContainer.withAlpha(205),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            OutlinedButton(
+              key: downloadsSwitchMirrorButtonKey,
+              onPressed: _retryingAllFailed ? null : _switchMirrorInline,
+              style: OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                foregroundColor: colorScheme.onErrorContainer,
+                side: BorderSide(
+                  color: colorScheme.error.withValues(alpha: 0.45),
+                ),
+              ),
+              child: const Text('切换分流'),
+            ),
+            const SizedBox(width: 6),
+            FilledButton.tonal(
               key: downloadsRetryAllFailedButtonKey,
               onPressed: _retryingAllFailed ? null : _confirmAndRetryAllFailed,
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+              ),
               child: const Text('重试全部失败'),
             ),
           ],

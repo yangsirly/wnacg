@@ -367,15 +367,12 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
   var cacheCorrupted = false;
 
   if (cache != null) {
-    if (!cache.isLoaded) {
-      await cache.load();
-    }
-    cacheCorrupted = cache.hasCorruption;
-    final hits = cache.lookupEntryBatch(
+    final hits = await cache.lookupEntryBatchAsync(
       siteOrigin,
       coarsePicks.map((pick) => pick.comic.id),
       nowMs: nowMs,
     );
+    cacheCorrupted = cache.hasCorruption;
     for (final entry in hits.entries) {
       resolvedTagsById[entry.key] = entry.value.tags;
       final p = entry.value.pageCount;
@@ -669,9 +666,14 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       failedCount++;
       break;
     } catch (error) {
-      lastErrorMessage = _sanitizeEnrichError(
+      lastErrorMessage = sanitizeWideSiteError(
         error,
         retryAfterCap: safeRetryCap,
+        challengeMessage: '触发站点验证，已停止详情补全',
+        crossOriginMessage: '发生跨站重定向，已停止详情补全',
+        parseMessage: '详情页格式异常，已保留现有结果',
+        timeoutMessage: '详情请求超时，已保留现有结果',
+        fallbackMessage: '详情请求失败，已保留现有结果',
       );
       final serverRetryAfter = folderAnalysisRetryAfter(error);
       final isHttp429 =
@@ -815,13 +817,21 @@ filterLowWeightDiscoveryPicks({
   }
 
   final kept = <DiscoveryPick>[];
+  final deferredUnenriched = <DiscoveryPick>[];
   final filteredIds = <int>{};
   var filteredCount = 0;
   for (final pick in picks) {
     final id = pick.comic.id;
     final isEnriched = enrichedIds.contains(id);
     if (!isEnriched) {
-      kept.add(pick);
+      final belowFloor =
+          pick.score <= 0.0 ||
+          (positiveFloor != null && pick.score < positiveFloor);
+      if (belowFloor) {
+        deferredUnenriched.add(pick);
+      } else {
+        kept.add(pick);
+      }
       continue;
     }
     if (pick.score <= 0.0) {
@@ -841,6 +851,9 @@ filterLowWeightDiscoveryPicks({
       continue;
     }
     kept.add(pick);
+  }
+  if (deferredUnenriched.isNotEmpty) {
+    kept.addAll(deferredUnenriched);
   }
   return (
     kept: kept,
@@ -1150,70 +1163,137 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
   }
   final displayWindow = math.min(entries.length, 18);
   final routeExposureLimit = (displayWindow / 3).ceil();
+  var strongestPositiveScore = 0.0;
+  var strongestSingleTagScore = 0.0;
+  for (final entry in entries) {
+    final score = entry.pick.score;
+    if (score <= 0.0) {
+      continue;
+    }
+    if (score > strongestPositiveScore) {
+      strongestPositiveScore = score;
+    }
+    final tagCount = entry.positiveMatchCount > 1
+        ? entry.positiveMatchCount
+        : 1;
+    final singleEquiv = score / tagCount;
+    if (singleEquiv > strongestSingleTagScore) {
+      strongestSingleTagScore = singleEquiv;
+    }
+  }
+  final multiTagOlderFloor = strongestPositiveScore * 0.5;
+  final singleTagOlderFloor = strongestSingleTagScore * 0.5;
+  bool qualifiesForOlderSlot(_RerankEntry entry) {
+    if (!entry.isOlderTier || entry.pick.score <= 0.0) {
+      return false;
+    }
+    final floor = entry.positiveMatchCount <= 1
+        ? singleTagOlderFloor
+        : multiTagOlderFloor;
+    return entry.pick.score >= floor;
+  }
+
   String lastPrimaryKey = '';
   bool? lastWasOlderTier;
+  var olderSelectedCount = 0;
 
   while (remaining.isNotEmpty) {
-    var bestIdx = 0;
-    var bestEff = _effectiveTierScore(
-      remaining[0],
-      tagExposure,
-      routesByEntry[remaining[0]]!,
-    );
-    for (var i = 1; i < remaining.length; i++) {
-      final candidate = remaining[i];
-      final eff = _effectiveTierScore(
-        candidate,
-        tagExposure,
-        routesByEntry[candidate]!,
-      );
-      if (_isBetterCandidate(
-        candidate,
-        eff,
-        remaining[bestIdx],
-        bestEff,
-        lastPrimaryKey,
-        lastWasOlderTier,
-      )) {
-        bestIdx = i;
-        bestEff = eff;
-      }
-    }
-
-    final currentBest = remaining[bestIdx];
-    final bestRoutes = routesByEntry[currentBest]!;
-    if (currentBest.pick.score > 0.0 &&
-        _hasSaturatedRoute(bestRoutes, tagExposure, routeExposureLimit)) {
-      final qualityFloor = currentBest.pick.score * 0.80;
-      var alternativeIdx = -1;
-      var alternativeEff = double.negativeInfinity;
+    final slotIndex = selected.length;
+    final reserveOlderSlot =
+        (slotIndex == 5 && olderSelectedCount < 1) ||
+        (slotIndex == 11 && olderSelectedCount < 2);
+    var bestIdx = -1;
+    var bestEff = double.negativeInfinity;
+    if (reserveOlderSlot) {
       for (var i = 0; i < remaining.length; i++) {
         final candidate = remaining[i];
-        final routes = routesByEntry[candidate]!;
-        if (candidate.pick.score < qualityFloor ||
-            _hasSaturatedRoute(routes, tagExposure, routeExposureLimit)) {
+        if (!qualifiesForOlderSlot(candidate)) {
           continue;
         }
-        final eff = _effectiveTierScore(candidate, tagExposure, routes);
-        if (alternativeIdx < 0 ||
+        final eff = _effectiveTierScore(
+          candidate,
+          tagExposure,
+          routesByEntry[candidate]!,
+        );
+        if (bestIdx < 0 ||
             _isBetterCandidate(
               candidate,
               eff,
-              remaining[alternativeIdx],
-              alternativeEff,
+              remaining[bestIdx],
+              bestEff,
               lastPrimaryKey,
               lastWasOlderTier,
             )) {
-          alternativeIdx = i;
-          alternativeEff = eff;
+          bestIdx = i;
+          bestEff = eff;
         }
       }
-      if (alternativeIdx >= 0) {
-        bestIdx = alternativeIdx;
+    }
+    if (bestIdx < 0) {
+      bestIdx = 0;
+      bestEff = _effectiveTierScore(
+        remaining[0],
+        tagExposure,
+        routesByEntry[remaining[0]]!,
+      );
+      for (var i = 1; i < remaining.length; i++) {
+        final candidate = remaining[i];
+        final eff = _effectiveTierScore(
+          candidate,
+          tagExposure,
+          routesByEntry[candidate]!,
+        );
+        if (_isBetterCandidate(
+          candidate,
+          eff,
+          remaining[bestIdx],
+          bestEff,
+          lastPrimaryKey,
+          lastWasOlderTier,
+        )) {
+          bestIdx = i;
+          bestEff = eff;
+        }
+      }
+
+      final currentBest = remaining[bestIdx];
+      final bestRoutes = routesByEntry[currentBest]!;
+      if (currentBest.pick.score > 0.0 &&
+          _hasSaturatedRoute(bestRoutes, tagExposure, routeExposureLimit)) {
+        final qualityFloor = currentBest.pick.score * 0.80;
+        var alternativeIdx = -1;
+        var alternativeEff = double.negativeInfinity;
+        for (var i = 0; i < remaining.length; i++) {
+          final candidate = remaining[i];
+          final routes = routesByEntry[candidate]!;
+          if (candidate.pick.score < qualityFloor ||
+              _hasSaturatedRoute(routes, tagExposure, routeExposureLimit)) {
+            continue;
+          }
+          final eff = _effectiveTierScore(candidate, tagExposure, routes);
+          if (alternativeIdx < 0 ||
+              _isBetterCandidate(
+                candidate,
+                eff,
+                remaining[alternativeIdx],
+                alternativeEff,
+                lastPrimaryKey,
+                lastWasOlderTier,
+              )) {
+            alternativeIdx = i;
+            alternativeEff = eff;
+          }
+        }
+        if (alternativeIdx >= 0) {
+          bestIdx = alternativeIdx;
+        }
       }
     }
     final picked = remaining.removeAt(bestIdx);
     selected.add(picked.pick);
+    if (picked.isOlderTier && picked.pick.score > 0.0) {
+      olderSelectedCount++;
+    }
     // Exposure is occurrence-based: a multi-tag work increments every
     // meaningful positive route, not an arbitrarily assigned quota route.
     for (final route in routesByEntry[picked]!) {
@@ -1342,40 +1422,4 @@ List<String> _cleanTagList(Iterable<String> raw) {
     }
   }
   return result;
-}
-
-String _sanitizeEnrichError(
-  Object error, {
-  Duration retryAfterCap = maxDetailEnrichRetryAfter,
-}) {
-  if (error is site.SiteHttpException) {
-    final safeCap = retryAfterCap.isNegative ? Duration.zero : retryAfterCap;
-    final clampedRetryAfter = clampRetryAfter(error.retryAfter, safeCap);
-    final hasWait =
-        clampedRetryAfter != null && clampedRetryAfter > Duration.zero;
-    if (error.statusCode == 429) {
-      if (hasWait) {
-        return '上游限流（HTTP 429，建议等待 ${formatRetryAfterLabel(clampedRetryAfter)}）';
-      }
-      return '上游限流（HTTP 429）';
-    }
-    if (hasWait) {
-      return '站点响应异常（HTTP ${error.statusCode}，建议等待 ${formatRetryAfterLabel(clampedRetryAfter)}）';
-    }
-    return '站点响应异常（HTTP ${error.statusCode}）';
-  }
-  if (error is site.SiteChallengeException) {
-    return '触发站点验证，已停止详情补全';
-  }
-  if (error is site.SiteCrossOriginException) {
-    return '发生跨站重定向，已停止详情补全';
-  }
-  if (error is site.SiteParseException || error is FormatException) {
-    return '详情页格式异常，已保留现有结果';
-  }
-  final typeName = error.runtimeType.toString();
-  if (typeName == 'TimeoutException') {
-    return '详情请求超时，已保留现有结果';
-  }
-  return '详情请求失败，已保留现有结果';
 }

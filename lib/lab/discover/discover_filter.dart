@@ -195,34 +195,46 @@ Future<Map<String, DiscoverDetailMetadata>> loadDiscoverFilterMetadata({
       .take(300)
       .toList();
   final metadataIndex = index ?? discoverFilterMetadata;
+  final needsCompleted = rules.rules.any(
+    (rule) => rule.target == DiscoverRuleTarget.completed,
+  );
+  final needsTagCache =
+      includeDetailTags ||
+      needsCompleted ||
+      rules.rules.any((rule) => rule.target == DiscoverRuleTarget.tag);
   var history = const <int, DiscoverReadingEvidence>{};
   final cachedPages = <int, int>{};
-  if (rules.rules.any((rule) => rule.target == DiscoverRuleTarget.completed)) {
+  final cachedTags = <int, List<String>>{};
+  if (needsCompleted || needsTagCache) {
     final ids = candidates
         .map((item) => item.comic.id)
         .where((id) => id > 0)
         .toSet()
         .toList();
     if (ids.isNotEmpty) {
-      try {
-        history = await readHistory(origin, ids);
-      } catch (_) {
-        // Unknown is not completed. Existing title/tag rules still apply.
+      if (needsCompleted) {
+        try {
+          history = await readHistory(origin, ids);
+        } catch (_) {
+          // Unknown is not completed. Existing title/tag rules still apply.
+        }
       }
-      try {
-        final cache = tagCache ?? sharedComicTagCache;
-        if (!cache.isLoaded) {
-          await cache.load();
-        }
-        final hits = cache.lookupEntryBatch(origin, ids);
-        for (final entry in hits.entries) {
-          final p = entry.value.pageCount;
-          if (p != null && p > 0) {
-            cachedPages[entry.key] = p;
+      if (needsTagCache) {
+        try {
+          final cache = tagCache ?? sharedComicTagCache;
+          final hits = await cache.lookupEntryBatchAsync(origin, ids);
+          for (final entry in hits.entries) {
+            final p = entry.value.pageCount;
+            if (p != null && p > 0) {
+              cachedPages[entry.key] = p;
+            }
+            if (entry.value.tags.isNotEmpty) {
+              cachedTags[entry.key] = entry.value.tags;
+            }
           }
+        } catch (_) {
+          // Persisted tag/page-count fallback is best-effort; unknown stays null.
         }
-      } catch (_) {
-        // Persisted page-count fallback is best-effort; unknown stays null.
       }
     }
   }
@@ -241,8 +253,12 @@ Future<Map<String, DiscoverDetailMetadata>> loadDiscoverFilterMetadata({
     final completed = sameKnownTitle && total != null && total >= 2
         ? progress.lastPage >= total - 1
         : null;
+    final ramTags = details?.tags;
+    final mergedTags = ramTags != null && ramTags.isNotEmpty
+        ? ramTags
+        : (cachedTags[item.comic.id] ?? const <String>[]);
     result[item.stableKey] = DiscoverDetailMetadata(
-      tags: details?.tags ?? const <String>[],
+      tags: mergedTags,
       uploaderName: details?.uploaderName ?? '',
       uploaderUid: details?.uploaderUid ?? '',
       totalPages: total,

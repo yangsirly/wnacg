@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/screens/settings_screen.dart';
 
 const Key mainTabSearchActionKey = Key('MAIN_TAB_SEARCH_ACTION');
@@ -29,14 +28,6 @@ class MainTabOverflowEntry {
       label = null,
       trailingText = null,
       onSelected = null;
-}
-
-String safeCurrentHostLabel() {
-  try {
-    return currentHost();
-  } catch (_) {
-    return presetHostMap[defaultSiteHost] ?? defaultSiteHost;
-  }
 }
 
 void openSettingsScreen(BuildContext context) {

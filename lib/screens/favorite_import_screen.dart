@@ -45,6 +45,10 @@ class FavoriteImportScreen extends StatefulWidget {
   State<FavoriteImportScreen> createState() => _FavoriteImportScreenState();
 }
 
+enum _ImportAction { none, pull, match, save, forget }
+
+enum _ImportPhaseFilter { all, review, problem, ready }
+
 class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
   final TextEditingController _email = TextEditingController();
   final TextEditingController _password = TextEditingController();
@@ -59,14 +63,21 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       widget.lists ?? ReadingListStore.instance;
 
   static const int _maxPullPagesPerRun = 200;
+  static const int _matchCheckpointSaveInterval = 5;
 
   String _source = 'pica';
   ImportCheckpoint? _checkpoint;
   String? _error;
   var _restoring = true;
-  var _busy = false;
+  var _activeAction = _ImportAction.none;
   var _cancel = false;
+  var _phaseFilter = _ImportPhaseFilter.all;
+  int _matchCompleted = 0;
+  int _matchTotal = 0;
+  String _matchCurrentTitle = '';
   String Function(String text)? _fold;
+
+  bool get _busy => _activeAction != _ImportAction.none;
 
   ImportCheckpoint? get _activeCheckpoint {
     final current = _checkpoint;
@@ -160,7 +171,8 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       pageNumber: 1,
     );
     return <({int id, String title})>[
-      for (final comic in result.page.comics) (id: comic.id, title: comic.title),
+      for (final comic in result.page.comics)
+        (id: comic.id, title: comic.title),
     ];
   }
 
@@ -169,7 +181,8 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     if (other == null || other.source == targetSource) {
       return true;
     }
-    final hasProgress = other.items.isNotEmpty &&
+    final hasProgress =
+        other.items.isNotEmpty &&
         (!other.pullComplete ||
             other.paused ||
             other.items.any((item) => item.phase != ImportItemPhase.saved));
@@ -248,7 +261,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       return;
     }
     setState(() {
-      _busy = true;
+      _activeAction = _ImportAction.forget;
       _error = null;
     });
     try {
@@ -264,9 +277,9 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         }
       }
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已忘记本机保存的 $label 登录信息')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('已忘记本机保存的 $label 登录信息')));
       }
     } catch (_) {
       if (mounted) {
@@ -274,7 +287,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       }
     } finally {
       if (mounted) {
-        setState(() => _busy = false);
+        setState(() => _activeAction = _ImportAction.none);
       }
     }
   }
@@ -289,7 +302,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       return;
     }
     setState(() {
-      _busy = true;
+      _activeAction = _ImportAction.pull;
       _error = null;
       _cancel = false;
     });
@@ -317,7 +330,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       }
     } finally {
       if (mounted) {
-        setState(() => _busy = false);
+        setState(() => _activeAction = _ImportAction.none);
       }
     }
   }
@@ -368,7 +381,9 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         int returnedPage,
         bool lastPage,
       })
-    > Function(int requestedPage) fetchPage,
+    >
+    Function(int requestedPage)
+    fetchPage,
     required bool validateReturnedPage,
   }) async {
     var checkpoint = initial;
@@ -441,10 +456,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       return;
     }
     if (token == null || token.isEmpty) {
-      token = await client.signIn(
-        email: _email.text,
-        password: _password.text,
-      );
+      token = await client.signIn(email: _email.text, password: _password.text);
       if (!mounted || _cancel) {
         return;
       }
@@ -471,18 +483,11 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       initial: checkpoint,
       validateReturnedPage: true,
       fetchPage: (requestedPage) async {
-        final page = await client.favorites(
-          token: token!,
-          page: requestedPage,
-        );
+        final page = await client.favorites(token: token!, page: requestedPage);
         return (
           items: <({String externalId, String title, String? author})>[
             for (final comic in page.comics)
-              (
-                externalId: comic.id,
-                title: comic.title,
-                author: comic.author,
-              ),
+              (externalId: comic.id, title: comic.title, author: comic.author),
           ],
           returnedPage: page.page,
           lastPage: page.page >= page.pages,
@@ -505,9 +510,9 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       await _credentials.writeEhCookie(loggedIn);
       if (mounted) {
         setState(() => _error = null);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('已保存 E-Hentai 登录 Cookie')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('已保存 E-Hentai 登录 Cookie')));
       }
     } catch (_) {
       if (mounted) {
@@ -535,9 +540,9 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       await _credentials.writeEhCredentials(credentials);
       if (mounted) {
         setState(() => _error = null);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('已保存 E-Hentai 登录 Cookie')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('已保存 E-Hentai 登录 Cookie')));
       }
     } catch (_) {
       if (mounted) {
@@ -603,21 +608,52 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     if (_busy || _restoring || current == null) {
       return;
     }
+    final pendingItems = current.items
+        .where((item) => item.phase == ImportItemPhase.pending)
+        .toList(growable: false);
     setState(() {
-      _busy = true;
+      _activeAction = _ImportAction.match;
       _error = null;
       _cancel = false;
+      _matchCompleted = 0;
+      _matchTotal = pendingItems.length;
+      _matchCurrentTitle = pendingItems.isEmpty ? '' : pendingItems.first.title;
     });
     try {
       await _ensureFold();
+      var lastProgressCompleted = 0;
+      var savedAtCompleted = 0;
       final run = await matchPending(
         checkpoint: current.copyWith(paused: false, pauseReason: ''),
         search: _search,
         wait: _wait,
         fold: _fold,
         cancelled: () => _cancel || !mounted,
+        onProgress: (progress) async {
+          lastProgressCompleted = progress.completed;
+          if (mounted) {
+            setState(() {
+              _checkpoint = progress.checkpoint;
+              _matchCompleted = progress.completed;
+              _matchTotal = progress.total;
+              _matchCurrentTitle = progress.currentTitle;
+            });
+          }
+          if (progress.completed - savedAtCompleted >=
+              _matchCheckpointSaveInterval) {
+            savedAtCompleted = progress.completed;
+            await _saveCheckpointSafe(progress.checkpoint);
+          }
+        },
       );
-      await _saveCheckpointSafe(run.checkpoint);
+      final needsFinalSave =
+          run.paused ||
+          current.paused ||
+          lastProgressCompleted != savedAtCompleted ||
+          savedAtCompleted == 0;
+      if (needsFinalSave) {
+        await _saveCheckpointSafe(run.checkpoint);
+      }
       if (mounted) {
         setState(() {
           _checkpoint = run.checkpoint;
@@ -630,7 +666,12 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       }
     } finally {
       if (mounted) {
-        setState(() => _busy = false);
+        setState(() {
+          _activeAction = _ImportAction.none;
+          _matchCompleted = 0;
+          _matchTotal = 0;
+          _matchCurrentTitle = '';
+        });
       }
     }
   }
@@ -641,7 +682,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       return;
     }
     setState(() {
-      _busy = true;
+      _activeAction = _ImportAction.save;
       _error = null;
     });
     try {
@@ -681,7 +722,11 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         plan.items,
         entries.map((entry) => entry.id).toSet(),
       );
-      final next = current.copyWith(items: saved, listName: name, paused: false);
+      final next = current.copyWith(
+        items: saved,
+        listName: name,
+        paused: false,
+      );
       await _saveCheckpointSafe(next);
       if (mounted) {
         setState(() => _checkpoint = next);
@@ -699,7 +744,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       }
     } finally {
       if (mounted) {
-        setState(() => _busy = false);
+        setState(() => _activeAction = _ImportAction.none);
       }
     }
   }
@@ -778,19 +823,169 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     }
   }
 
+  bool _matchesFilter(ImportItem item, _ImportPhaseFilter filter) {
+    return switch (filter) {
+      _ImportPhaseFilter.all => true,
+      _ImportPhaseFilter.review => item.phase == ImportItemPhase.review,
+      _ImportPhaseFilter.problem =>
+        item.phase == ImportItemPhase.miss ||
+            item.phase == ImportItemPhase.failed,
+      _ImportPhaseFilter.ready =>
+        item.phase == ImportItemPhase.high ||
+            item.phase == ImportItemPhase.saved ||
+            item.phase == ImportItemPhase.skipped,
+    };
+  }
+
+  Widget _actionButtonChild({
+    required bool active,
+    required String activeLabel,
+    required String idleLabel,
+  }) {
+    if (!active) {
+      return Text(idleLabel);
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        const SizedBox(
+          width: 16,
+          height: 16,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+        const SizedBox(width: 8),
+        Text(activeLabel),
+      ],
+    );
+  }
+
+  Widget _buildMatchProgressCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final progressValue = _matchTotal > 0
+        ? _matchCompleted / _matchTotal
+        : null;
+    final statusLine = _matchCurrentTitle.isNotEmpty
+        ? '当前：$_matchCurrentTitle · 已自动保存进度'
+        : '已自动保存进度';
+    return Card(
+      elevation: 0,
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: colors.outlineVariant),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '正在匹配 $_matchCompleted / $_matchTotal',
+                    style: theme.textTheme.titleSmall,
+                  ),
+                ),
+                TextButton(
+                  onPressed: _cancel
+                      ? null
+                      : () => setState(() => _cancel = true),
+                  child: Text(_cancel ? '正在暂停…' : '暂停'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                value: progressValue,
+                minHeight: 6,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              statusLine,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPhaseFilterRow(List<ImportItem> items) {
+    final totalCount = items.length;
+    var reviewCount = 0;
+    var problemCount = 0;
+    var readyCount = 0;
+    for (final item in items) {
+      switch (item.phase) {
+        case ImportItemPhase.review:
+          reviewCount++;
+        case ImportItemPhase.miss:
+        case ImportItemPhase.failed:
+          problemCount++;
+        case ImportItemPhase.high:
+        case ImportItemPhase.saved:
+        case ImportItemPhase.skipped:
+          readyCount++;
+        case ImportItemPhase.pending:
+          break;
+      }
+    }
+    final chips = <({_ImportPhaseFilter filter, String label})>[
+      (filter: _ImportPhaseFilter.all, label: '全部 $totalCount'),
+      (filter: _ImportPhaseFilter.review, label: '待确认 $reviewCount'),
+      (filter: _ImportPhaseFilter.problem, label: '未命中/失败 $problemCount'),
+      (filter: _ImportPhaseFilter.ready, label: '已就绪 $readyCount'),
+    ];
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Row(
+        children: [
+          for (var i = 0; i < chips.length; i++) ...[
+            if (i > 0) const SizedBox(width: 8),
+            FilterChip(
+              selected: _phaseFilter == chips[i].filter,
+              label: Text(chips[i].label),
+              visualDensity: VisualDensity.compact,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              onSelected: (_) {
+                setState(() => _phaseFilter = chips[i].filter);
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final checkpoint = _activeCheckpoint;
     final items = checkpoint?.items ?? const <ImportItem>[];
     final disabled = _busy || _restoring;
+    final colors = Theme.of(context).colorScheme;
+    final filteredEntries = <({int index, ImportItem item})>[
+      for (var i = 0; i < items.length; i++)
+        if (_matchesFilter(items[i], _phaseFilter)) (index: i, item: items[i]),
+    ];
     return Scaffold(
       key: favoriteImportScreenKey,
       appBar: AppBar(
         title: const Text('导入外部收藏'),
         actions: [
-          if (_busy)
+          if (_activeAction == _ImportAction.pull)
             TextButton(
-              onPressed: () => _cancel = true,
+              onPressed: _cancel ? null : () => setState(() => _cancel = true),
               child: const Text('暂停'),
             ),
         ],
@@ -798,7 +993,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       body: CustomScrollView(
         slivers: [
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
             sliver: SliverToBoxAdapter(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -811,18 +1006,22 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                     selected: <String>{_source},
                     onSelectionChanged: disabled
                         ? null
-                        : (value) => setState(() => _source = value.first),
+                        : (value) => setState(() {
+                            _source = value.first;
+                            _phaseFilter = _ImportPhaseFilter.all;
+                          }),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
                   TextField(
                     controller: _listName,
                     decoration: const InputDecoration(
                       labelText: '保存到清单',
                       border: OutlineInputBorder(),
+                      isDense: true,
                     ),
                   ),
                   if (_source == 'pica') ...[
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 8),
                     TextField(
                       controller: _email,
                       keyboardType: TextInputType.emailAddress,
@@ -830,6 +1029,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                       decoration: const InputDecoration(
                         labelText: '哔咔账号（邮箱）',
                         border: OutlineInputBorder(),
+                        isDense: true,
                       ),
                     ),
                     const SizedBox(height: 8),
@@ -839,10 +1039,11 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                       decoration: const InputDecoration(
                         labelText: '密码（只用于登录，不保存）',
                         border: OutlineInputBorder(),
+                        isDense: true,
                       ),
                     ),
                   ] else ...[
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 8),
                     const Text(
                       '可直接在手机 WebView 登录，若遇到 Cloudflare 验证卡住，可改用粘贴 / 手动填写 Cookie。',
                     ),
@@ -859,32 +1060,56 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                         ),
                         OutlinedButton.icon(
                           key: ehOpenManualCookieKey,
-                          onPressed: disabled ? null : _openEhManualCookieImport,
+                          onPressed: disabled
+                              ? null
+                              : _openEhManualCookieImport,
                           icon: const Icon(Icons.paste, size: 18),
                           label: const Text('粘贴 / 手动填写 Cookie'),
                         ),
                       ],
                     ),
                   ],
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
                   FilledButton(
                     onPressed: disabled ? null : _pull,
-                    child: Text(_busy ? '处理中…' : '拉取收藏'),
+                    child: _actionButtonChild(
+                      active: _activeAction == _ImportAction.pull,
+                      activeLabel: '拉取中…',
+                      idleLabel: '拉取收藏',
+                    ),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   OutlinedButton(
+                    style: _activeAction == _ImportAction.match
+                        ? OutlinedButton.styleFrom(
+                            disabledForegroundColor: colors.primary,
+                            side: BorderSide(color: colors.primary),
+                          )
+                        : null,
                     onPressed: disabled || items.isEmpty ? null : _match,
-                    child: const Text('匹配 WNACG'),
+                    child: _actionButtonChild(
+                      active: _activeAction == _ImportAction.match,
+                      activeLabel: '匹配中…',
+                      idleLabel: '匹配 WNACG',
+                    ),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   FilledButton.tonal(
                     onPressed: disabled || items.isEmpty ? null : _saveList,
-                    child: const Text('保存到我的清单'),
+                    child: _actionButtonChild(
+                      active: _activeAction == _ImportAction.save,
+                      activeLabel: '保存中…',
+                      idleLabel: '保存到我的清单',
+                    ),
                   ),
                   const SizedBox(height: 4),
                   Align(
                     alignment: Alignment.centerLeft,
                     child: TextButton(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
                       onPressed: disabled ? null : _forgetCurrentCredentials,
                       child: const Text('忘记当前来源登录信息'),
                     ),
@@ -893,17 +1118,16 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                     '仅删除本应用保存的当前来源凭据，不等同于网站注销。',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
+                  if (_activeAction == _ImportAction.match) ...[
+                    const SizedBox(height: 8),
+                    _buildMatchProgressCard(context),
+                  ],
                   if (_error != null) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      _error!,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
-                      ),
-                    ),
+                    const SizedBox(height: 8),
+                    Text(_error!, style: TextStyle(color: colors.error)),
                   ],
                   if (checkpoint != null) ...[
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 8),
                     Text(
                       '已拉取 ${items.length} 条'
                       '${checkpoint.pullComplete ? '，拉取完成' : ''}'
@@ -916,10 +1140,30 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
           ),
           if (items.isNotEmpty)
             SliverPadding(
+              padding: const EdgeInsets.only(top: 8),
+              sliver: SliverToBoxAdapter(child: _buildPhaseFilterRow(items)),
+            ),
+          if (filteredEntries.isNotEmpty)
+            SliverPadding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
               sliver: SliverList.builder(
-                itemCount: items.length,
-                itemBuilder: (context, index) => _itemTile(items[index], index),
+                itemCount: filteredEntries.length,
+                itemBuilder: (context, listIndex) {
+                  final entry = filteredEntries[listIndex];
+                  return _itemTile(entry.item, entry.index);
+                },
+              ),
+            )
+          else if (items.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+              sliver: SliverToBoxAdapter(
+                child: Text(
+                  '当前筛选下没有条目',
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
               ),
             )
           else
@@ -940,7 +1184,10 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
           children: [
             Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis),
             const SizedBox(height: 4),
-            Text(_phaseLabel(item), style: Theme.of(context).textTheme.bodySmall),
+            Text(
+              _phaseLabel(item),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
             if (item.phase == ImportItemPhase.review)
               for (final candidate in item.candidates)
                 ListTile(

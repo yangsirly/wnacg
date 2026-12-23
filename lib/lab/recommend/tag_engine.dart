@@ -99,11 +99,7 @@ enum TagFeedbackVote {
 }
 
 /// Winning work-level evidence channel after per-work-ID deduplication.
-enum TagSignalSource {
-  explicitFeedback,
-  folderSnapshot,
-  implicitReading,
-}
+enum TagSignalSource { explicitFeedback, folderSnapshot, implicitReading }
 
 /// Scoring classification for a non-excluded candidate work in the ranked feed.
 enum TagCandidateStatus {
@@ -136,6 +132,7 @@ class TagEngineConfig {
   final double explicitDislikeStrength;
 
   final double explicitHalfLifeDays;
+  final double explicitDecayFloor;
   final double implicitHalfLifeDays;
   final double implicitDecayFloor;
 
@@ -159,6 +156,7 @@ class TagEngineConfig {
     this.explicitLikeStrength = 1.0,
     this.explicitDislikeStrength = 2.0,
     this.explicitHalfLifeDays = 90.0,
+    this.explicitDecayFloor = 0.25,
     this.implicitHalfLifeDays = 60.0,
     this.implicitDecayFloor = 0.15,
     this.implicitOpenedStrength = 0.10,
@@ -223,10 +221,7 @@ class TagWorkCandidate {
   final int workId;
   final List<String> tags;
 
-  const TagWorkCandidate({
-    required this.workId,
-    required this.tags,
-  });
+  const TagWorkCandidate({required this.workId, required this.tags});
 }
 
 /// Computed per-tag preference affinity and per-channel breakdown.
@@ -405,28 +400,6 @@ class TagPreferenceProfile {
     }
     return List<TagAffinity>.unmodifiable(list.sublist(0, limit));
   }
-
-  /// Top negatively weighted tags ordered deterministically by score asc, key asc.
-  List<TagAffinity> topNegativeTags({int limit = 5}) {
-    if (limit <= 0) {
-      return const <TagAffinity>[];
-    }
-    final list = <TagAffinity>[
-      for (final entry in tagAffinities.values)
-        if (entry.score < 0.0) entry,
-    ];
-    list.sort((a, b) {
-      final byScore = a.score.compareTo(b.score);
-      if (byScore != 0) {
-        return byScore;
-      }
-      return a.canonicalTag.compareTo(b.canonicalTag);
-    });
-    if (list.length <= limit) {
-      return List<TagAffinity>.unmodifiable(list);
-    }
-    return List<TagAffinity>.unmodifiable(list.sublist(0, limit));
-  }
 }
 
 /// Explainable per-tag score contribution for a ranked candidate work.
@@ -570,7 +543,9 @@ class TagRecommendationEngine {
       }
       normalizedOrderedTags.add(key);
       // Preserve pure-engine lowercase cold-start behavior for unchanged keys.
-      orderedLabels[key] = defaultCanonicalizeTag(raw) == key ? key : raw.trim();
+      orderedLabels[key] = defaultCanonicalizeTag(raw) == key
+          ? key
+          : raw.trim();
     }
 
     final feedbackList = feedback.toList(growable: false);
@@ -735,6 +710,7 @@ class TagRecommendationEngine {
     // document frequencies across tagged evidence works for bounded IDF.
     final taggedWorkIds = <int>[];
     final tagDocFreq = <String, int>{};
+    var positiveEvidenceWorkCount = 0;
     for (final workId in sortedWorkIds) {
       final explicitEntry = latestExplicitByWork[workId];
       final hasActiveExplicit =
@@ -765,14 +741,19 @@ class TagRecommendationEngine {
         continue;
       }
       taggedWorkIds.add(workId);
-      for (final tag in tags) {
-        tagDocFreq[tag] = (tagDocFreq[tag] ?? 0) + 1;
+      final isExplicitDislike =
+          hasActiveExplicit && explicitEntry.vote == TagFeedbackVote.dislike;
+      if (!isExplicitDislike) {
+        positiveEvidenceWorkCount++;
+        for (final tag in tags) {
+          tagDocFreq[tag] = (tagDocFreq[tag] ?? 0) + 1;
+        }
       }
     }
 
     final profileIdfFactors = _computeProfileTagIdfFactors(
       tagDocFreq,
-      taggedWorkIds.length,
+      positiveEvidenceWorkCount,
     );
 
     // Pass 4b: accumulate channel signals with bounded local IDF dampening on
@@ -802,13 +783,16 @@ class TagRecommendationEngine {
           eventTime: explicitEntry.timestamp,
           referenceTime: effectiveRef,
           halfLifeDays: config.explicitHalfLifeDays,
+          minRetention: config.explicitDecayFloor,
         );
-        final signedStrength = explicitEntry.vote == TagFeedbackVote.like
+        final isLike = explicitEntry.vote == TagFeedbackVote.like;
+        final signedStrength = isLike
             ? config.explicitLikeStrength.abs()
             : -config.explicitDislikeStrength.abs();
-        final delta = decay * signedStrength * share;
+        final baseDelta = decay * signedStrength * share;
         for (final tag in sortedTags) {
-          explicitRaw[tag] = (explicitRaw[tag] ?? 0.0) + delta;
+          final idf = isLike ? (profileIdfFactors[tag] ?? 1.0) : 1.0;
+          explicitRaw[tag] = (explicitRaw[tag] ?? 0.0) + baseDelta * idf;
         }
       } else if (hasFolder) {
         resolvedWorkSources[workId] = TagSignalSource.folderSnapshot;
@@ -874,9 +858,11 @@ class TagRecommendationEngine {
       config.implicitShrinkage,
     );
 
-    var folderTotal = 0.0;
+    var folderMax = 0.0;
     for (final value in folderRaw.values) {
-      folderTotal += value;
+      if (value > folderMax) {
+        folderMax = value;
+      }
     }
 
     final allTags = <String>{
@@ -899,13 +885,15 @@ class TagRecommendationEngine {
       );
 
       final rawF = folderRaw[tag] ?? 0.0;
-      final normalizedF = folderTotal > 0.0 ? rawF / folderTotal : 0.0;
+      final normalizedF = folderMax > 0.0 ? rawF / folderMax : 0.0;
       final folderContrib = quantizeRecommendScore(
         config.folderWeight * folderReliability * normalizedF,
       );
 
       final boundedM = importedBounded[tag] ?? 0.0;
-      var importedContrib = quantizeRecommendScore(config.importedWeight * boundedM);
+      var importedContrib = quantizeRecommendScore(
+        config.importedWeight * boundedM,
+      );
       if (explicitContrib < 0.0 && importedContrib > 0.0) {
         // A net-downvoted tag must not be flipped positive by the weaker
         // imported-priority channel (explicit feedback outranks imports).
@@ -1373,10 +1361,8 @@ class TagRecommendationEngine {
     if (tagDocFreq.isEmpty) {
       return const <String, double>{};
     }
-    if (totalEvidenceWorks < 2 || tagDocFreq.length < 2) {
-      return <String, double>{
-        for (final tag in tagDocFreq.keys) tag: 1.0,
-      };
+    if (totalEvidenceWorks < 4 || tagDocFreq.length < 2) {
+      return <String, double>{for (final tag in tagDocFreq.keys) tag: 1.0};
     }
     var minDf = totalEvidenceWorks;
     var maxDf = 0;
@@ -1389,9 +1375,7 @@ class TagRecommendationEngine {
       }
     }
     if (minDf >= maxDf) {
-      return <String, double>{
-        for (final tag in tagDocFreq.keys) tag: 1.0,
-      };
+      return <String, double>{for (final tag in tagDocFreq.keys) tag: 1.0};
     }
     final rawIdf = <String, double>{};
     var maxRawIdf = 0.0;
@@ -1405,9 +1389,7 @@ class TagRecommendationEngine {
       }
     }
     if (!maxRawIdf.isFinite || maxRawIdf <= 0.0) {
-      return <String, double>{
-        for (final tag in tagDocFreq.keys) tag: 1.0,
-      };
+      return <String, double>{for (final tag in tagDocFreq.keys) tag: 1.0};
     }
     return <String, double>{
       for (final entry in rawIdf.entries)
@@ -1556,8 +1538,5 @@ class _MergedCandidate {
   final List<String> canonicalTags = <String>[];
   final Set<String> seenTags = <String>{};
 
-  _MergedCandidate({
-    required this.workId,
-    required this.inputIndex,
-  });
+  _MergedCandidate({required this.workId, required this.inputIndex});
 }

@@ -155,16 +155,57 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
     }
   }
 
+  void _showInfoSheet(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurface.withValues(alpha: 0.72);
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '画师关注说明',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                '只关注你核对过的画师名称和别名，不是系列、社团、翻译或上传者。标题匹配仅作参考，不代表作品归属。',
+                key: const Key('CREATOR_WATCH_INFO_SCOPE'),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: muted,
+                  height: 1.5,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '仅匹配你已浏览加载的列表，不会在后台抓取；点击搜索会打开现有网站搜索。本地最多保存 40 位画师、240 条候选，超出候选容量时会淘汰最早记录。',
+                key: const Key('CREATOR_WATCH_INFO_LIMITS'),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: muted,
+                  height: 1.5,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _manage(CreatorWatchState state) => ListView.builder(
     itemCount: state.authors.length + 1,
     itemBuilder: (context, index) {
       if (index == 0) {
         return Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('只关注你核对过的画师名称和别名，不是系列、社团、翻译或上传者。标题匹配仅是候选，不代表作品归属。'),
-            const SizedBox(height: 8),
-            const Text('只观察已加载列表；不后台抓取。主动搜索会打开现有网站搜索。最多 40 位画师、240 条候选，超出候选容量时淘汰最早记录。'),
             if (widget.titleCandidates.isNotEmpty)
               TextButton(
                 style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
@@ -244,13 +285,14 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
           );
         }
         final hit = hits[index - 1];
-        final evidence = hit.evidence == CreatorTitleEvidence.artistMarker
-            ? '标题括号画师位' : '标题字面（角色不明）';
+        final matchLabel = hit.matchedAlias == hit.artist
+            ? hit.artist
+            : '${hit.artist}（${hit.matchedAlias}）';
         return ListTile(
           key: ValueKey('creator-hit-${hit.id}'),
           onTap: _busy ? null : () => _openHit(hit),
           title: Text(hit.title, maxLines: 3, overflow: TextOverflow.ellipsis),
-          subtitle: Text('关注名：${hit.artist}\n证据：$evidence · ${hit.matchedAlias}\n候选 · 未确认作品归属'),
+          subtitle: Text('$matchLabel · 按标题匹配 · 仅供参考'),
           trailing: Icon(viewed ? Icons.visibility_outlined : Icons.fiber_new_outlined,
               semanticLabel: viewed ? '已查看' : '未进入的新候选'),
         );
@@ -262,7 +304,17 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
   Widget build(BuildContext context) {
     final state = _controller.state;
     return Scaffold(
-      appBar: AppBar(title: const Text('画师关注')),
+      appBar: AppBar(
+        title: const Text('画师关注'),
+        actions: [
+          IconButton(
+            key: const Key('CREATOR_WATCH_INFO_ACTION'),
+            tooltip: '使用说明',
+            icon: const Icon(Icons.info_outline),
+            onPressed: () => _showInfoSheet(context),
+          ),
+        ],
+      ),
       body: !_ready || state == null
           ? Center(child: _loadFailed
               ? Column(mainAxisSize: MainAxisSize.min, children: [

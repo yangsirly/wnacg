@@ -348,8 +348,8 @@ void main() {
 
       expect(freshCalls.length, lessThanOrEqualTo(3));
       expect(freshCalls, isNotEmpty);
-      // A stale request already consumed "a" page 1; do not silently repeat it.
-      expect(freshCalls, isNot(contains((tag: 'a', page: 1))));
+      // A stale aborted request rolls back its attempt so "a" page 1 can be fetched on a later tap.
+      expect(freshCalls, contains((tag: 'a', page: 1)));
       expect(freshCalls, contains((tag: 'b', page: 1)));
       expect(fresh.where((o) => o.succeeded), isNotEmpty);
       expect(plan.canLoadMore, isFalse);

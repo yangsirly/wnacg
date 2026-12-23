@@ -28,6 +28,7 @@ import 'reader_zoom_scale.dart';
 import 'show_viewed_mark.dart';
 import 'themes.dart';
 import 'two_page_direction.dart';
+import 'two_page_single_cover.dart';
 import 'view_log_clean.dart';
 import 'volume_controller.dart';
 import 'webtoon_scroll_mode.dart';
@@ -55,6 +56,7 @@ Future<void> initRestorablePreferenceConfigs() async {
   await initShowViewedMark();
   await initTwoPageDirection();
   await initReaderTwoPageDirection();
+  await initTwoPageSingleCover();
   await initTheme();
   await initPagerColumnCount();
   await initPagerControllerMode();
@@ -97,6 +99,7 @@ Future<void> reloadRestoredConfigs({
       initShowViewedMark,
       initTwoPageDirection,
       initReaderTwoPageDirection,
+      initTwoPageSingleCover,
       initTheme,
       initPagerColumnCount,
       initPagerControllerMode,
@@ -111,6 +114,7 @@ Future<void> reloadRestoredConfigs({
       reloadReaderTrimEnabled,
       reloadViewLogCleanConfig,
       feedNetwork.reloadAllowMobilePreload,
+      feedNetwork.reloadDownloadOnlyWifi,
     ];
     for (final step in steps) {
       try {

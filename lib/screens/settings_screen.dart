@@ -67,6 +67,7 @@ enum _SettingsEntry {
   localBackup,
   cloudSync,
   downloadForegroundNotice,
+  downloadOnlyWifi,
   feedPreload,
   aboutAndLicensesHeader,
   thirdPartyLicenses,
@@ -145,6 +146,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _SettingsEntry.localBackup,
       _SettingsEntry.cloudSync,
       if (Platform.isAndroid) _SettingsEntry.downloadForegroundNotice,
+      _SettingsEntry.downloadOnlyWifi,
       _SettingsEntry.feedPreload,
       _SettingsEntry.divider,
       _SettingsEntry.aboutAndLicensesHeader,
@@ -276,6 +278,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return const _CloudSyncSettingTile();
       case _SettingsEntry.downloadForegroundNotice:
         return downloadForegroundNoticeSetting();
+      case _SettingsEntry.downloadOnlyWifi:
+        return const _DownloadOnlyWifiSettingTile();
       case _SettingsEntry.feedPreload:
         return const _FeedPreloadSettingTile();
       case _SettingsEntry.aboutAndLicensesHeader:
@@ -315,6 +319,42 @@ class _SettingsSectionHeader extends StatelessWidget {
         alignment: AlignmentDirectional.centerStart,
         child: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
       ),
+    );
+  }
+}
+
+class _DownloadOnlyWifiSettingTile extends StatefulWidget {
+  const _DownloadOnlyWifiSettingTile();
+
+  @override
+  State<_DownloadOnlyWifiSettingTile> createState() =>
+      _DownloadOnlyWifiSettingTileState();
+}
+
+class _DownloadOnlyWifiSettingTileState
+    extends State<_DownloadOnlyWifiSettingTile> {
+  @override
+  void initState() {
+    super.initState();
+    unawaited(feedNetwork.ensureInitialized());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: feedNetwork,
+      builder: (BuildContext context, Widget? child) {
+        return SwitchListTile.adaptive(
+          key: const Key('download_only_wifi_setting'),
+          dense: true,
+          title: const Text('仅在 Wi-Fi 下下载'),
+          subtitle: const Text('默认开启。使用移动数据时暂停离线下载队列并等待 Wi-Fi，可在下载页临时放行本次任务。'),
+          value: feedNetwork.downloadOnlyWifi,
+          onChanged: (bool value) async {
+            await feedNetwork.setDownloadOnlyWifi(value);
+          },
+        );
+      },
     );
   }
 }

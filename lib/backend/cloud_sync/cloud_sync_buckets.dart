@@ -1,5 +1,14 @@
 import 'dart:convert';
 
+import 'package:wnacg/lab/discover/creator_watch.dart'
+    show creatorWatchStorageKeyForScope;
+import 'package:wnacg/lab/discover/discover_models.dart' show DiscoverSource;
+import 'package:wnacg/lab/discover/discover_store.dart'
+    show DiscoverRuleRepository;
+import 'package:wnacg/lab/recommend/discovery_state_store.dart'
+    show discoveryStateStorageKeyForScope;
+import 'package:wnacg/lab/recommend/recommend_store.dart'
+    show recommendStorageKeyForScope;
 import 'package:wnacg/lab/share/reading_list_codec.dart';
 
 /// Bucket names and the pure export / merge / materialize engine.
@@ -64,6 +73,7 @@ const Set<String> cloudSyncSettingsKeys = <String>{
   'readerType.rightToLeft',
   'showViewedMark',
   'twoPageDirection',
+  'twoPageSingleCover',
   'volumeController',
   'webtoonScrollMode',
   'viewLog_clean',
@@ -109,6 +119,34 @@ const Set<String> cloudSyncReadablePropertyKeys = <String>{
   cloudSyncDiscoveryStateKey,
   cloudSyncDeviceMetaKey,
 };
+
+/// Resolves a portable logical cloud-sync property key to the active
+/// account-scoped SQLite `properties` key. Guest scope keeps unscoped keys.
+String cloudSyncPhysicalPropertyKeyForLogical(
+  String logicalKey, {
+  String? accountScope,
+}) {
+  switch (logicalKey) {
+    case cloudSyncRecommendKey:
+      return recommendStorageKeyForScope(accountScope);
+    case cloudSyncDiscoverUpdatesKey:
+      return DiscoverRuleRepository.storageKeyFor(
+        DiscoverSource.updates,
+        accountScope: accountScope,
+      );
+    case cloudSyncDiscoverRankKey:
+      return DiscoverRuleRepository.storageKeyFor(
+        DiscoverSource.rank,
+        accountScope: accountScope,
+      );
+    case cloudSyncCreatorWatchKey:
+      return creatorWatchStorageKeyForScope(accountScope);
+    case cloudSyncDiscoveryStateKey:
+      return discoveryStateStorageKeyForScope(accountScope);
+    default:
+      return logicalKey;
+  }
+}
 
 class CloudSyncMergeLimits {
   const CloudSyncMergeLimits({
@@ -176,11 +214,11 @@ class CloudSyncHistoryRow {
   final int at;
 
   Map<String, Object?> toJson() => <String, Object?>{
-        'id': id,
-        'title': title,
-        'page': page,
-        'at': at,
-      };
+    'id': id,
+    'title': title,
+    'page': page,
+    'at': at,
+  };
 }
 
 class CloudSyncStampBook {
@@ -212,13 +250,13 @@ class CloudSyncStampBook {
   }
 
   Map<String, Object?> toMetaFields() => <String, Object?>{
-        'settingsAt': settingsAt,
-        'settingsValues': settingsValues,
-        'themesAt': themesAt,
-        'themeValues': themeValues,
-        'discoverEnabledAt': discoverEnabledAt,
-        'discoverEnabledValue': discoverEnabledValue,
-      };
+    'settingsAt': settingsAt,
+    'settingsValues': settingsValues,
+    'themesAt': themesAt,
+    'themeValues': themeValues,
+    'discoverEnabledAt': discoverEnabledAt,
+    'discoverEnabledValue': discoverEnabledValue,
+  };
 }
 
 class CloudSyncExported {
@@ -281,10 +319,13 @@ CloudSyncExported exportCloudSyncBuckets({
   final dark = properties[cloudSyncThemeDarkKey] ?? '';
   final customs = properties[cloudSyncThemeCustomsKey] ?? '';
   final previousThemes = stamps.themeValues;
-  final themesChanged = previousThemes['light'] != light ||
+  final themesChanged =
+      previousThemes['light'] != light ||
       previousThemes['dark'] != dark ||
       previousThemes['customs'] != customs;
-  final themesAt = themesChanged ? nowMs : (stamps.themesAt == 0 ? nowMs : stamps.themesAt);
+  final themesAt = themesChanged
+      ? nowMs
+      : (stamps.themesAt == 0 ? nowMs : stamps.themesAt);
   final themes = <String, Object?>{
     'v': 1,
     'at': themesAt,
@@ -312,10 +353,7 @@ CloudSyncExported exportCloudSyncBuckets({
       'settings': <String, Object?>{'v': 1, 'keys': keys},
       'themes': themes,
       'recommend': split.document,
-      'recommend_folder': <String, Object?>{
-        'v': 1,
-        'styles': split.folderIds,
-      },
+      'recommend_folder': <String, Object?>{'v': 1, 'styles': split.folderIds},
       'lists': _exportLists(properties),
       'shelf': _exportShelf(properties[cloudSyncShelfKey]),
       'history': historyDoc,
@@ -330,7 +368,8 @@ CloudSyncExported exportCloudSyncBuckets({
         'dark': dark,
         'customs': customs,
       },
-      discoverEnabledAt: (properties[cloudSyncDiscoverEnabledKey] ?? '') ==
+      discoverEnabledAt:
+          (properties[cloudSyncDiscoverEnabledKey] ?? '') ==
                   stamps.discoverEnabledValue &&
               stamps.discoverEnabledAt > 0
           ? stamps.discoverEnabledAt
@@ -396,16 +435,18 @@ SplitRecommend splitRecommendDocument(String? raw) {
       final folder = _copyMap(style['folder']);
       _takeWholeFolderIds(folder, id, folderIds);
       _capQuickFolderIds(folder);
-      styles.add(_cleanStyle(<String, Object?>{
-        'id': id,
-        'name': _string(style['name']),
-        if (_copyMap(style['feedback']) != null)
-          'feedback': _cleanFeedback(_copyMap(style['feedback'])!),
-        'folder': ?folder,
-        if (_copyMap(style['imported']) != null)
-          'imported': _cleanImported(_copyMap(style['imported'])!),
-        if (_asInt(style['at']) > 0) 'at': _asInt(style['at']),
-      }));
+      styles.add(
+        _cleanStyle(<String, Object?>{
+          'id': id,
+          'name': _string(style['name']),
+          if (_copyMap(style['feedback']) != null)
+            'feedback': _cleanFeedback(_copyMap(style['feedback'])!),
+          'folder': ?folder,
+          if (_copyMap(style['imported']) != null)
+            'imported': _cleanImported(_copyMap(style['imported'])!),
+          if (_asInt(style['at']) > 0) 'at': _asInt(style['at']),
+        }),
+      );
     }
   }
   return SplitRecommend(
@@ -516,7 +557,9 @@ CloudSyncMaterialized materializeCloudSyncBuckets({
         if (!cloudSyncSettingsKeys.contains(key)) {
           continue;
         }
-        final value = entry.value is Map ? _string((entry.value as Map)['value']) : '';
+        final value = entry.value is Map
+            ? _string((entry.value as Map)['value'])
+            : '';
         if (value.isNotEmpty) {
           properties[key] = value;
         }
@@ -529,7 +572,8 @@ CloudSyncMaterialized materializeCloudSyncBuckets({
     _putTheme(properties, cloudSyncThemeDarkKey, themes['dark']);
     _putTheme(properties, cloudSyncThemeCustomsKey, themes['customs']);
   }
-  if (buckets.containsKey('recommend') || buckets.containsKey('recommend_folder')) {
+  if (buckets.containsKey('recommend') ||
+      buckets.containsKey('recommend_folder')) {
     properties[cloudSyncRecommendKey] = stitchRecommendProperty(
       currentRaw: currentProperties[cloudSyncRecommendKey],
       recommend: buckets['recommend'],
@@ -579,7 +623,9 @@ CloudSyncMaterialized materializeCloudSyncBuckets({
       properties[cloudSyncDiscoveryStateKey] = jsonEncode(<String, Object?>{
         'v': 1,
         'seen': state['seen'] is List ? state['seen'] : const <Object>[],
-        'dismissed': state['dismissed'] is List ? state['dismissed'] : const <Object>[],
+        'dismissed': state['dismissed'] is List
+            ? state['dismissed']
+            : const <Object>[],
       });
     }
   }
@@ -627,7 +673,8 @@ String stitchRecommendProperty({
           currentStyle?['folder'],
         );
         final ftags = _ftagsFor(currentStyle?['folder'], ids);
-        final folderMap = _copyMap(style['folder']) ?? _copyMap(currentStyle?['folder']);
+        final folderMap =
+            _copyMap(style['folder']) ?? _copyMap(currentStyle?['folder']);
         if (folderMap != null) {
           folderMap.remove('ftags');
           if (ids.isNotEmpty) {
@@ -635,7 +682,12 @@ String stitchRecommendProperty({
           }
           style['folder'] = folderMap;
         } else if (ids.isNotEmpty) {
-          style['folder'] = <String, Object?>{'fid': 0, 'name': '', 'ids': ids, 'miss': 0};
+          style['folder'] = <String, Object?>{
+            'fid': 0,
+            'name': '',
+            'ids': ids,
+            'miss': 0,
+          };
         }
         if (ftags != null) {
           final stored = _copyMap(style['folder']) ?? <String, Object?>{};
@@ -673,14 +725,16 @@ String stitchRecommendProperty({
       folderMap['ftags'] = ftags;
     }
   }
-  return jsonEncode(_cleanRecommendRoot(<String, Object?>{
-    'v': 1,
-    'enabled': base['enabled'] == true,
-    if (_copyMap(base['feedback']) != null) 'feedback': base['feedback'],
-    'folder': ?folderMap,
-    if (_copyMap(base['imported']) != null) 'imported': base['imported'],
-    if (_asInt(base['at']) > 0) 'at': _asInt(base['at']),
-  }));
+  return jsonEncode(
+    _cleanRecommendRoot(<String, Object?>{
+      'v': 1,
+      'enabled': base['enabled'] == true,
+      if (_copyMap(base['feedback']) != null) 'feedback': base['feedback'],
+      'folder': ?folderMap,
+      if (_copyMap(base['imported']) != null) 'imported': base['imported'],
+      if (_asInt(base['at']) > 0) 'at': _asInt(base['at']),
+    }),
+  );
 }
 
 CloudSyncMergeResult _mergeSettings(
@@ -735,9 +789,11 @@ CloudSyncMergeResult _mergeThemes(
     document: <String, Object?>{
       'v': 1,
       'at': _asInt(winner['at']),
-      if (_string(winner['light']).isNotEmpty) 'light': _string(winner['light']),
+      if (_string(winner['light']).isNotEmpty)
+        'light': _string(winner['light']),
       if (_string(winner['dark']).isNotEmpty) 'dark': _string(winner['dark']),
-      if (_string(winner['customs']).isNotEmpty) 'customs': _string(winner['customs']),
+      if (_string(winner['customs']).isNotEmpty)
+        'customs': _string(winner['customs']),
     },
   );
 }
@@ -759,7 +815,9 @@ CloudSyncMergeResult _mergeRecommend(
   for (final style in localStyles) {
     final id = _string(style['id']);
     final other = remoteById.remove(id);
-    final next = other == null ? style : _mergeStyle(style, other, limits, warnings);
+    final next = other == null
+        ? style
+        : _mergeStyle(style, other, limits, warnings);
     final nameKey = _string(next['name']).toLowerCase();
     usedNames[nameKey] = id;
     merged.add(next);
@@ -791,7 +849,10 @@ CloudSyncMergeResult _mergeRecommend(
   if (!hasDefault) {
     if (merged.length >= limits.maxStyles) {
       warnings.add('缺少默认风格，已停止合并并保留本机阅读偏好');
-      return CloudSyncMergeResult(document: _copyDocument(local), warnings: warnings);
+      return CloudSyncMergeResult(
+        document: _copyDocument(local),
+        warnings: warnings,
+      );
     }
     merged.insert(0, <String, Object?>{'id': 'default', 'name': '综合'});
   }
@@ -803,9 +864,15 @@ CloudSyncMergeResult _mergeRecommend(
   final localAt = _docAt(local, localStyles);
   final remoteAt = _docAt(remote, remoteStyles);
   final preferRemote = remoteAt > localAt;
-  final enabled = preferRemote ? remote['enabled'] == true : local['enabled'] == true;
-  final activeCandidate = _string(preferRemote ? remote['activeStyleId'] : local['activeStyleId']);
-  final fallbackActive = _string(preferRemote ? local['activeStyleId'] : remote['activeStyleId']);
+  final enabled = preferRemote
+      ? remote['enabled'] == true
+      : local['enabled'] == true;
+  final activeCandidate = _string(
+    preferRemote ? remote['activeStyleId'] : local['activeStyleId'],
+  );
+  final fallbackActive = _string(
+    preferRemote ? local['activeStyleId'] : remote['activeStyleId'],
+  );
   final ids = <String>{for (final style in merged) _string(style['id'])};
   final active = ids.contains(activeCandidate)
       ? activeCandidate
@@ -824,7 +891,8 @@ CloudSyncMergeResult _mergeRecommend(
     _asInt(remote['seq']),
     maxSerial + 1,
   ].reduce((a, b) => a > b ? a : b);
-  final bothV1 = _asInt(local['v']) == 1 && _asInt(remote['v']) == 1 && merged.length == 1;
+  final bothV1 =
+      _asInt(local['v']) == 1 && _asInt(remote['v']) == 1 && merged.length == 1;
   if (bothV1) {
     final only = merged.first;
     return CloudSyncMergeResult(
@@ -863,8 +931,12 @@ Map<String, Object?> _mergeStyle(
 ) {
   final localAt = _asInt(local['at']);
   final remoteAt = _asInt(remote['at']);
-  final preferred = remoteAt > localAt ? _string(remote['name']) : _string(local['name']);
-  final fallback = remoteAt > localAt ? _string(local['name']) : _string(remote['name']);
+  final preferred = remoteAt > localAt
+      ? _string(remote['name'])
+      : _string(local['name']);
+  final fallback = remoteAt > localAt
+      ? _string(local['name'])
+      : _string(remote['name']);
   final name = preferred.isEmpty ? fallback : preferred;
   final feedback = _mergeFeedback(
     _copyMap(local['feedback']) ?? <String, Object?>{},
@@ -904,8 +976,8 @@ Map<String, Object?> _mergeFeedback(
     final winner = right == null
         ? left
         : left == null
-            ? right
-            : (_asInt(right['at']) > _asInt(left['at']) ? right : left);
+        ? right
+        : (_asInt(right['at']) > _asInt(left['at']) ? right : left);
     if (winner == null) {
       continue;
     }
@@ -981,10 +1053,7 @@ CloudSyncMergeResult _mergeFolder(
   for (final id in ids) {
     final kept = <int>[];
     final seen = <int>{};
-    for (final workId in <int>[
-      ...?localStyles[id],
-      ...?remoteStyles[id],
-    ]) {
+    for (final workId in <int>[...?localStyles[id], ...?remoteStyles[id]]) {
       if (workId <= 0 || !seen.add(workId)) {
         continue;
       }
@@ -1215,7 +1284,10 @@ Map<String, Object?> _mergeListMeta(
     if (left == null && right == null) {
       continue;
     }
-    final batch = _newerMap(_copyMap(left?['batch']), _copyMap(right?['batch']));
+    final batch = _newerMap(
+      _copyMap(left?['batch']),
+      _copyMap(right?['batch']),
+    );
     final works = <String, Object?>{};
     final leftWorks = _copyMap(left?['works']) ?? <String, Object?>{};
     final rightWorks = _copyMap(right?['works']) ?? <String, Object?>{};
@@ -1276,11 +1348,14 @@ CloudSyncMergeResult _mergeShelf(
     final title = _clip(_string(winner['t']), 120);
     items[id] = <String, Object?>{
       if (winner['rl'] == true) 'rl': true,
-      if (winner['rl'] == true && _asInt(winner['la']) > 0) 'la': _asInt(winner['la']),
+      if (winner['rl'] == true && _asInt(winner['la']) > 0)
+        'la': _asInt(winner['la']),
       if (title.isNotEmpty) 't': title,
       if (tags.isNotEmpty) 'tags': tags,
       if (_asInt(a['at']) > 0 || _asInt(b['at']) > 0)
-        'at': _asInt(a['at']) > _asInt(b['at']) ? _asInt(a['at']) : _asInt(b['at']),
+        'at': _asInt(a['at']) > _asInt(b['at'])
+            ? _asInt(a['at'])
+            : _asInt(b['at']),
     };
   }
   var document = <String, Object?>{'v': 1, 'items': items};
@@ -1288,7 +1363,11 @@ CloudSyncMergeResult _mergeShelf(
   if (encoded.length > limits.maxShelfBytes) {
     warnings.add('稍后再看超过 1MB，已去掉较早的标记');
     final ranked = items.entries.toList()
-      ..sort((a, b) => _asInt((b.value as Map)['at']).compareTo(_asInt((a.value as Map)['at'])));
+      ..sort(
+        (a, b) => _asInt(
+          (b.value as Map)['at'],
+        ).compareTo(_asInt((a.value as Map)['at'])),
+      );
     final baseLength = jsonEncode(<String, Object?>{
       'v': 1,
       'items': <String, Object?>{},
@@ -1339,9 +1418,7 @@ CloudSyncMergeResult _mergeHistory(
   return CloudSyncMergeResult(
     document: <String, Object?>{
       'v': 1,
-      'items': <Map<String, Object?>>[
-        for (final row in capped) row.toJson(),
-      ],
+      'items': <Map<String, Object?>>[for (final row in capped) row.toJson()],
     },
     warnings: rows.length > limits.maxHistory
         ? <String>['阅读历史只保留最近 ${limits.maxHistory} 条']
@@ -1424,10 +1501,16 @@ Map<String, Object?> _mergeCreators(
       }
       authors.add(<String, Object?>{
         'name': name,
-        'aliases': _unionStrings(_stringList(author['aliases']), const <String>[], 12, maxChars: 100),
+        'aliases': _unionStrings(
+          _stringList(author['aliases']),
+          const <String>[],
+          12,
+          maxChars: 100,
+        ),
       });
     }
   }
+
   addAuthors(local['authors'], allowExistingAliases: false);
   addAuthors(remote['authors'], allowExistingAliases: true);
   final hits = <Map<String, Object?>>[];
@@ -1459,6 +1542,7 @@ Map<String, Object?> _mergeCreators(
       hits.add(hit);
     }
   }
+
   addHits(local['hits']);
   addHits(remote['hits']);
   return <String, Object?>{'v': 1, 'authors': authors, 'hits': hits};
@@ -1474,17 +1558,18 @@ Map<String, Object?> _mergeDiscoveryState(
   return <String, Object?>{
     'v': 1,
     'seen': _unionTailIds(local['seen'], remote['seen'], limits.maxSeen),
-    'dismissed': _unionTailIds(local['dismissed'], remote['dismissed'], limits.maxDismissed),
+    'dismissed': _unionTailIds(
+      local['dismissed'],
+      remote['dismissed'],
+      limits.maxDismissed,
+    ),
   };
 }
 
 List<int> _unionTailIds(Object? local, Object? remote, int cap) {
   final out = <int>[];
   final seen = <int>{};
-  for (final raw in <Object?>[
-    ...?_asList(local),
-    ...?_asList(remote),
-  ]) {
+  for (final raw in <Object?>[...?_asList(local), ...?_asList(remote)]) {
     final id = _asInt(raw);
     if (id <= 0 || !seen.add(id)) {
       continue;
@@ -1526,23 +1611,26 @@ Map<String, Object?> _historyDocument(
   List<CloudSyncHistoryRow> history,
   CloudSyncMergeLimits limits,
 ) {
-  final rows = <CloudSyncHistoryRow>[
-    for (final row in history)
-      if (row.id > 0)
-        CloudSyncHistoryRow(
-          id: row.id,
-          title: _clip(row.title, limits.maxHistoryTitleChars),
-          page: row.page < 0 ? 0 : row.page,
-          at: row.at < 0 ? 0 : row.at,
-        ),
-  ]..sort((a, b) {
-      final at = b.at.compareTo(a.at);
-      if (at != 0) {
-        return at;
-      }
-      return a.id.compareTo(b.id);
-    });
-  final capped = rows.length > limits.maxHistory ? rows.sublist(0, limits.maxHistory) : rows;
+  final rows =
+      <CloudSyncHistoryRow>[
+        for (final row in history)
+          if (row.id > 0)
+            CloudSyncHistoryRow(
+              id: row.id,
+              title: _clip(row.title, limits.maxHistoryTitleChars),
+              page: row.page < 0 ? 0 : row.page,
+              at: row.at < 0 ? 0 : row.at,
+            ),
+      ]..sort((a, b) {
+        final at = b.at.compareTo(a.at);
+        if (at != 0) {
+          return at;
+        }
+        return a.id.compareTo(b.id);
+      });
+  final capped = rows.length > limits.maxHistory
+      ? rows.sublist(0, limits.maxHistory)
+      : rows;
   return <String, Object?>{
     'v': 1,
     'items': <Map<String, Object?>>[for (final row in capped) row.toJson()],
@@ -1607,8 +1695,8 @@ Map<String, Object?> _exportDiscover(
   int nowMs,
 ) {
   final enabled = properties[cloudSyncDiscoverEnabledKey] ?? '';
-  final enabledAt = enabled == stamps.discoverEnabledValue &&
-          stamps.discoverEnabledAt > 0
+  final enabledAt =
+      enabled == stamps.discoverEnabledValue && stamps.discoverEnabledAt > 0
       ? stamps.discoverEnabledAt
       : nowMs;
   final updates = _tryDecodeMap(properties[cloudSyncDiscoverUpdatesKey]);
@@ -1620,16 +1708,15 @@ Map<String, Object?> _exportDiscover(
     if (enabled.isNotEmpty)
       'enabled': <String, Object?>{'value': enabled, 'at': enabledAt},
     if (updates != null || rank != null)
-      'rules': <String, Object?>{
-        'updates': ?updates,
-        'rank': ?rank,
-      },
+      'rules': <String, Object?>{'updates': ?updates, 'rank': ?rank},
     'creators': ?creators,
     if (state != null)
       'state': <String, Object?>{
         'v': 1,
         'seen': state['seen'] is List ? state['seen'] : const <Object>[],
-        'dismissed': state['dismissed'] is List ? state['dismissed'] : const <Object>[],
+        'dismissed': state['dismissed'] is List
+            ? state['dismissed']
+            : const <Object>[],
       },
   };
 }
@@ -1771,7 +1858,8 @@ bool _discoverHasPayload(Map<String, Object?> document) {
   if (creators is Map) {
     final authors = creators['authors'];
     final hits = creators['hits'];
-    if ((authors is List && authors.isNotEmpty) || (hits is List && hits.isNotEmpty)) {
+    if ((authors is List && authors.isNotEmpty) ||
+        (hits is List && hits.isNotEmpty)) {
       return true;
     }
   }
@@ -1802,9 +1890,12 @@ List<Map<String, Object?>> _styleList(Map<String, Object?> document) {
     <String, Object?>{
       'id': 'default',
       'name': '综合',
-      if (_copyMap(document['feedback']) != null) 'feedback': _copyMap(document['feedback']),
-      if (_copyMap(document['folder']) != null) 'folder': _copyMap(document['folder']),
-      if (_copyMap(document['imported']) != null) 'imported': _copyMap(document['imported']),
+      if (_copyMap(document['feedback']) != null)
+        'feedback': _copyMap(document['feedback']),
+      if (_copyMap(document['folder']) != null)
+        'folder': _copyMap(document['folder']),
+      if (_copyMap(document['imported']) != null)
+        'imported': _copyMap(document['imported']),
       if (_asInt(document['at']) > 0) 'at': _asInt(document['at']),
     },
   ];
@@ -1985,7 +2076,10 @@ String? _settingValue(Object? raw) {
   return value is String ? value : null;
 }
 
-Map<String, Object?>? _newerMap(Map<String, Object?>? local, Map<String, Object?>? remote) {
+Map<String, Object?>? _newerMap(
+  Map<String, Object?>? local,
+  Map<String, Object?>? remote,
+) {
   if (local == null) {
     return remote;
   }
@@ -2027,7 +2121,10 @@ List<String> _stringList(Object? raw) {
   if (list == null) {
     return const <String>[];
   }
-  return <String>[for (final item in list) if (item is String) item];
+  return <String>[
+    for (final item in list)
+      if (item is String) item,
+  ];
 }
 
 void _putTheme(Map<String, String> properties, String key, Object? value) {

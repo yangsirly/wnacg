@@ -44,7 +44,10 @@ class _AppScreenState extends State<AppScreen> {
       case _homeTabIndex:
         return HomeScreen(onOpenUpdates: () => _selectTab(_updatesTabIndex));
       case _updatesTabIndex:
-        return const BrowserScreen(inMainTab: true);
+        return BrowserScreen(
+          inMainTab: true,
+          onOpenUpdates: () => _selectTab(_updatesTabIndex),
+        );
       case _rankTabIndex:
         return const RankScreen(inMainTab: true);
       case _bookshelfTabIndex:

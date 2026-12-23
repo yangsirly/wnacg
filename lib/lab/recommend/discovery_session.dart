@@ -12,6 +12,8 @@ import 'package:wnacg/basic/entities.dart';
 
 import 'discovery_mixer.dart';
 import 'recommend_controller.dart';
+import 'recommend_request_governor.dart'
+    show RecommendGovernorCancelledException, RecommendRequestGovernor;
 import 'tag_engine.dart';
 
 /// Maximum number of positive profile tags selected for one discovery batch.
@@ -443,18 +445,48 @@ String buildDiscoveryProfileFingerprint(RecommendViewSnapshot snapshot) {
 /// Executes a bounded batch (at most [maxDiscoverySelectedTags] requests) where
 /// each tag settles independently so partial failures never discard sibling
 /// results.
+///
+/// When [governor] is supplied, requests execute strictly sequentially under
+/// the shared origin-scoped governor and circuit breaker.
 Future<List<DiscoveryTagFetchOutcome>> fetchDiscoveryTagBatch(
   List<({String tag, int page})> requests,
-  DiscoveryTagPageLoader loader,
-) {
+  DiscoveryTagPageLoader loader, {
+  RecommendRequestGovernor? governor,
+  String? origin,
+  bool Function()? isCurrent,
+}) async {
   final bounded = requests
       .where((req) => req.tag.trim().isNotEmpty && req.page >= 1)
       .take(maxDiscoverySelectedTags)
       .toList(growable: false);
   if (bounded.isEmpty) {
-    return Future<List<DiscoveryTagFetchOutcome>>.value(
-      const <DiscoveryTagFetchOutcome>[],
-    );
+    return const <DiscoveryTagFetchOutcome>[];
+  }
+  if (governor != null) {
+    final outcomes = <DiscoveryTagFetchOutcome>[];
+    final resolvedOrigin = origin ?? '';
+    for (final req in bounded) {
+      if (isCurrent != null && !isCurrent()) {
+        break;
+      }
+      try {
+        final result = await governor.run(
+          origin: resolvedOrigin,
+          action: () => loader(req.tag, req.page),
+          isCurrent: isCurrent,
+        );
+        outcomes.add(
+          DiscoveryTagFetchOutcome(tag: req.tag, page: req.page, result: result),
+        );
+      } on RecommendGovernorCancelledException {
+        break;
+      } catch (error) {
+        outcomes.add(
+          DiscoveryTagFetchOutcome(tag: req.tag, page: req.page, error: error),
+        );
+      }
+    }
+    return outcomes;
   }
   return Future.wait<DiscoveryTagFetchOutcome>(
     bounded.map((req) async {

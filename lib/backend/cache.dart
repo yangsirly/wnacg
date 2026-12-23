@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection' show SplayTreeSet;
 import 'dart:convert';
 import 'dart:io' hide BytesBuilder;
 import 'dart:typed_data' show BytesBuilder, Uint8List;
@@ -35,10 +36,7 @@ const int defaultMaxPrefetchDownloads = 2;
 ///
 /// [visible] requests always preempt queued [prefetch] requests and can use
 /// reserved download permits that [prefetch] cannot consume.
-enum ImageLoadPriority {
-  visible,
-  prefetch,
-}
+enum ImageLoadPriority { visible, prefetch }
 
 /// Cooperative cancellation token for queued background image prefetch tasks.
 class ImageRequestCancelToken {
@@ -281,14 +279,13 @@ _AsyncSemaphore _downloadSemaphore = _AsyncSemaphore(
   defaultMaxConcurrentDownloads,
 );
 
-final Map<String, _InFlightEntry> _inFlight =
-    <String, _InFlightEntry>{};
+final Map<String, _InFlightEntry> _inFlight = <String, _InFlightEntry>{};
 Future<void> _maintenanceLock = Future<void>.value();
 int _tempFileSequence = 0;
 
-// Only maintenance mutates the estimate. Keep one directory at a time, and
-// publish a new total only after the entire mutation succeeds.
-({String path, int bytes})? _payloadBudget;
+// Only maintenance mutates the index. Keep one directory at a time, and
+// publish updates only after disk mutations succeed.
+_CacheIndex? _cacheIndex;
 
 // Only defer hits within one second of a durable access. Scans consult the
 // latest hit and capacity pressure writes back the oldest pending entry.
@@ -312,8 +309,8 @@ final List<_PooledHttpClientEntry> _idleHttpClients =
 
 Duration get _effectiveKeepAliveIdleTimeout =>
     _connectionTimeout < defaultKeepAliveIdleTimeout
-        ? _connectionTimeout
-        : defaultKeepAliveIdleTimeout;
+    ? _connectionTimeout
+    : defaultKeepAliveIdleTimeout;
 
 void _closeIdleHttpClients({bool force = false}) {
   if (_idleHttpClients.isEmpty) {
@@ -354,10 +351,7 @@ void closeImageCacheHttpClients() {
   _closeIdleHttpClients();
 }
 
-_LeasedHttpClient _borrowHttpClient(
-  String poolKey, {
-  bool allowReuse = true,
-}) {
+_LeasedHttpClient _borrowHttpClient(String poolKey, {bool allowReuse = true}) {
   final now = _clock();
   final idleTimeout = _effectiveKeepAliveIdleTimeout;
   if (_activeHttpClientPoolKey != null && _activeHttpClientPoolKey != poolKey) {
@@ -412,10 +406,7 @@ _LeasedHttpClient _borrowHttpClient(
   );
 }
 
-void _releaseHttpClient(
-  _LeasedHttpClient lease, {
-  required bool reusable,
-}) {
+void _releaseHttpClient(_LeasedHttpClient lease, {required bool reusable}) {
   if (!reusable) {
     try {
       lease.client.close(force: true);
@@ -509,7 +500,7 @@ void resetImageCacheForTest() {
   _inFlight.clear();
   _maintenanceLock = Future<void>.value();
   _tempFileSequence = 0;
-  _payloadBudget = null;
+  _cacheIndex = null;
   _pendingTouches.clear();
   _activeExpireMs = null;
   _cleanupEpoch++;
@@ -569,6 +560,7 @@ Future<CacheImageResult> cacheImage({
   required String host,
   required String url,
   bool ignoreFormat = false,
+
   /// Explicitly scopes the public-HTTPS host policy relaxation to a URL
   /// supplied by the official AI color result. Ordinary image callers retain
   /// the site/CDN allowlist.
@@ -752,9 +744,9 @@ Future<void> autoClean({required int expire}) async {
   _cleanupEpoch++;
   await _runMaintenance(() async {
     _cacheMutationSeq++;
-    _payloadBudget = null;
+    _cacheIndex = null;
     if (!await cacheDir.exists()) {
-      _payloadBudget = (path: cacheDir.path, bytes: 0);
+      _cacheIndex = _CacheIndex(cacheDir.path);
       return;
     }
     final cutoffMs = _clock().millisecondsSinceEpoch - expire;
@@ -807,7 +799,7 @@ Future<bool> autoCleanStartupBounded({
       if (isActive() &&
           _cacheMutationSeq == startMutationSeq &&
           !await cacheDir.exists()) {
-        _payloadBudget = (path: expectedPath, bytes: 0);
+        _cacheIndex = _CacheIndex(expectedPath);
       }
     });
     return isActive();
@@ -839,14 +831,14 @@ Future<bool> autoCleanStartupBounded({
   }
 
   final referencedFiles = <String>{};
-  var retainedBytes = 0;
+  final retainedEntries = <_CacheIndexEntry>[];
   var allExpiredDeleted = true;
   var batchIndex = 0;
 
   if (metaNames.isEmpty) {
     await _runMaintenance(() async {
       if (isActive() && _cacheMutationSeq == startMutationSeq) {
-        _payloadBudget = (path: expectedPath, bytes: 0);
+        _cacheIndex = _CacheIndex(expectedPath);
       }
     });
   }
@@ -870,7 +862,6 @@ Future<bool> autoCleanStartupBounded({
       if (!isActive()) {
         return;
       }
-      var mutated = false;
       for (var i = start; i < end; i++) {
         if (!isActive()) {
           return;
@@ -882,19 +873,19 @@ Future<bool> autoCleanStartupBounded({
         if (meta == null) {
           if (await metaFile.exists()) {
             await _deleteFileQuietly(metaFile);
-            mutated = true;
+            _activeIndexFor(cacheDir)?.remove(cacheKey);
           }
           continue;
         }
         if (cacheKey.isEmpty || p.basename(meta.fileName) != meta.fileName) {
           await _deleteFileQuietly(metaFile);
-          mutated = true;
+          _activeIndexFor(cacheDir)?.remove(cacheKey);
           continue;
         }
         final dataPath = p.normalize(p.join(expectedPath, meta.fileName));
         if (!p.isWithin(expectedPath, dataPath)) {
           await _deleteFileQuietly(metaFile);
-          mutated = true;
+          _activeIndexFor(cacheDir)?.remove(cacheKey);
           continue;
         }
         final dataFile = File(dataPath);
@@ -904,7 +895,7 @@ Future<bool> autoCleanStartupBounded({
           if (stat.type == FileSystemEntityType.file) {
             await _deleteFileQuietly(dataFile);
           }
-          mutated = true;
+          _activeIndexFor(cacheDir)?.remove(cacheKey);
           continue;
         }
         final effectiveAccessedAt = _effectiveAccessedAt(
@@ -915,24 +906,49 @@ Future<bool> autoCleanStartupBounded({
         );
         if (effectiveAccessedAt <= cutoffMs) {
           if (await _deleteEntryFilesSafe(cacheDir, cacheKey, dataFile)) {
-            mutated = true;
+            _activeIndexFor(cacheDir)?.remove(cacheKey);
           } else {
             allExpiredDeleted = false;
-            retainedBytes += stat.size;
+            _cacheIndex = null;
           }
         } else {
           referencedFiles.add(dataPath);
-          retainedBytes += stat.size;
+          retainedEntries.add(
+            _CacheIndexEntry(
+              cacheKey: cacheKey,
+              fileName: meta.fileName,
+              size: stat.size,
+              updatedAt: meta.updatedAt,
+              accessedAt: effectiveAccessedAt,
+              fileMtime: meta.fileMtime,
+            ),
+          );
         }
-      }
-      if (mutated) {
-        _payloadBudget = null;
       }
       if (end == metaNames.length &&
           isActive() &&
           allExpiredDeleted &&
           _cacheMutationSeq == startMutationSeq) {
-        _payloadBudget = (path: expectedPath, bytes: retainedBytes);
+        final existingIndex = _activeIndexFor(cacheDir);
+        final nextIndex = _CacheIndex(expectedPath);
+        for (final entry in retainedEntries) {
+          final existing = existingIndex?[entry.cacheKey];
+          if (existing != null &&
+              existing.fileName == entry.fileName &&
+              existing.updatedAt == entry.updatedAt &&
+              existing.size == entry.size &&
+              existing.accessedAt > entry.accessedAt) {
+            nextIndex.upsert(
+              entry.copyWith(
+                accessedAt: existing.accessedAt,
+                fileMtime: existing.fileMtime,
+              ),
+            );
+          } else {
+            nextIndex.upsert(entry);
+          }
+        }
+        _cacheIndex = nextIndex;
       }
     });
   }
@@ -993,15 +1009,15 @@ Future<void> cleanAllCache() async {
   _cleanupEpoch++;
   await _runMaintenance(() async {
     _cacheMutationSeq++;
-    _payloadBudget = null;
+    _cacheIndex = null;
     _pendingTouches.removeWhere((key, _) => key.$1 == cacheDir.path);
     if (!await cacheDir.exists()) {
-      _payloadBudget = (path: cacheDir.path, bytes: 0);
+      _cacheIndex = _CacheIndex(cacheDir.path);
       return;
     }
     final allRemoved = await _cleanAllUnlocked(cacheDir);
     if (allRemoved) {
-      _payloadBudget = (path: cacheDir.path, bytes: 0);
+      _cacheIndex = _CacheIndex(cacheDir.path);
     }
   });
 }
@@ -1069,8 +1085,12 @@ Future<bool> evictUnusableCachedImage({
         return false;
       }
       _cacheMutationSeq++;
-      _payloadBudget = null;
-      await _deleteEntryFilesSafe(cacheDir, cacheKey, null);
+      final removed = await _deleteEntryFilesSafe(cacheDir, cacheKey, null);
+      if (removed) {
+        _activeIndexFor(cacheDir)?.remove(cacheKey);
+      } else {
+        _cacheIndex = null;
+      }
       return true;
     });
   }
@@ -1143,12 +1163,19 @@ Future<bool> evictUnusableCachedImage({
       return false;
     }
     _cacheMutationSeq++;
-    _payloadBudget = null;
-    await _deleteEntryFilesSafe(
+    final removed = await _deleteEntryFilesSafe(
       cacheDir,
       cacheKey,
-      currentType == FileSystemEntityType.file ? File(currentPath) : null,
+      currentType == FileSystemEntityType.file ||
+              currentType == FileSystemEntityType.notFound
+          ? File(currentPath)
+          : null,
     );
+    if (removed) {
+      _activeIndexFor(cacheDir)?.remove(cacheKey);
+    } else {
+      _cacheIndex = null;
+    }
     return true;
   });
 }
@@ -1263,7 +1290,7 @@ Future<CacheImageResult> _storeDownloadedImage({
 
   return _runMaintenance(() async {
     if (!await cacheDir.exists()) {
-      _payloadBudget = null;
+      _cacheIndex = null;
       await cacheDir.create(recursive: true);
     }
 
@@ -1279,9 +1306,9 @@ Future<CacheImageResult> _storeDownloadedImage({
     final nowMs = now.millisecondsSinceEpoch;
     final metaPath = _metaFilePath(cacheDir, cacheKey);
     final previousMeta = await _readMetaFile(File(metaPath));
-    final budget = _payloadBudget;
+    final index = _activeIndexFor(cacheDir);
     _cacheMutationSeq++;
-    _payloadBudget = null; // A partial file pair needs reconciliation.
+    _cacheIndex = null; // A partial file pair needs reconciliation.
     _pendingTouches.remove((cacheDir.path, cacheKey));
 
     final actualFileMtimeMs = await _writeFileAtomically(
@@ -1320,18 +1347,24 @@ Future<CacheImageResult> _storeDownloadedImage({
       }
     }
 
-    // Only a new key has a known delta. Reconcile replacements and overflow
-    // from disk so the scan includes the committed pair exactly once.
-    final int total;
-    if (budget != null &&
-        budget.path == cacheDir.path &&
-        previousMeta == null &&
-        budget.bytes + bytes.length <= _maxCacheBytes) {
-      total = budget.bytes + bytes.length;
+    if (index != null) {
+      index.upsert(
+        _CacheIndexEntry(
+          cacheKey: cacheKey,
+          fileName: fileName,
+          size: bytes.length,
+          updatedAt: nowMs,
+          accessedAt: nowMs,
+          fileMtime: actualFileMtimeMs,
+        ),
+      );
+      _cacheIndex = index;
+      if (index.totalBytes > _maxCacheBytes) {
+        await _evictOverflowUnlocked(cacheDir, protectedKey: cacheKey);
+      }
     } else {
-      total = await _evictOverflowUnlocked(cacheDir, protectedKey: cacheKey);
+      await _evictOverflowUnlocked(cacheDir, protectedKey: cacheKey);
     }
-    _payloadBudget = (path: cacheDir.path, bytes: total);
 
     return CacheImageResult(
       localPath: targetPath,
@@ -1384,6 +1417,9 @@ Future<CacheImageResult> _ensureResultMeetsFormatPolicy({
       bytes: utf8.encode(jsonEncode(updated.toJson())),
       timestamp: now,
     );
+    _activeIndexFor(
+      cacheDir,
+    )?.updateAccess(cacheKey: cacheKey, accessedAt: updated.accessedAt);
   });
 
   return CacheImageResult(
@@ -1478,7 +1514,8 @@ Future<CacheImageResult?> _readValidCacheEntry({
 
   final nowMs = _clock().millisecondsSinceEpoch;
   final elapsed = nowMs - meta.accessedAt;
-  final canDefer = width == meta.width &&
+  final canDefer =
+      width == meta.width &&
       height == meta.height &&
       stat.modified.millisecondsSinceEpoch == meta.fileMtime &&
       elapsed >= 0 &&
@@ -1516,6 +1553,14 @@ Future<void> _touchEntrySafe({
       return;
     }
     _pendingTouches[key] = updated;
+    final activeIndex = _activeIndexFor(cacheDir);
+    final indexed = activeIndex?[cacheKey];
+    if (indexed != null && _matchesIndexTouch(updated, indexed)) {
+      activeIndex!.updateAccess(
+        cacheKey: cacheKey,
+        accessedAt: updated.accessedAt,
+      );
+    }
     if (_pendingTouches.length > _maxPendingTouches) {
       final oldest = _pendingTouches.keys.first;
       final pending = _pendingTouches.remove(oldest)!;
@@ -1602,6 +1647,11 @@ Future<void> _writeTouchUnlocked(
       bytes: utf8.encode(jsonEncode(updated.toJson())),
       timestamp: access,
     );
+    _activeIndexFor(cacheDir)?.updateAccess(
+      cacheKey: cacheKey,
+      accessedAt: updated.accessedAt,
+      fileMtime: updated.fileMtime,
+    );
   } catch (_) {
     // Best-effort LRU touch. Never fail a valid cache read.
   }
@@ -1680,7 +1730,8 @@ Future<Uint8List> _downloadImageBytes({
             throw ImageCacheException('Redirect loop detected.', uri: nextUri);
           }
 
-          final drained = contentLength >= 0 &&
+          final drained =
+              contentLength >= 0 &&
               contentLength <= _maxRedirectDrainBytes &&
               await _drainBoundedQuietly(
                 response,
@@ -1713,8 +1764,11 @@ Future<Uint8List> _downloadImageBytes({
             if (rawContentType.trim().isEmpty) {
               continue;
             }
-            final mediaType =
-                rawContentType.split(';').first.trim().toLowerCase();
+            final mediaType = rawContentType
+                .split(';')
+                .first
+                .trim()
+                .toLowerCase();
             if (_rejectedContentTypes.contains(mediaType) ||
                 mediaType.startsWith('text/')) {
               throw ImageCacheException(
@@ -1805,8 +1859,9 @@ Future<bool> _drainBoundedQuietly(
   if (remaining <= Duration.zero) {
     return false;
   }
-  final drainTimeout =
-      remaining < _redirectDrainTimeout ? remaining : _redirectDrainTimeout;
+  final drainTimeout = remaining < _redirectDrainTimeout
+      ? remaining
+      : _redirectDrainTimeout;
   final completer = Completer<bool>();
   var totalBytes = 0;
   late final StreamSubscription<List<int>> subscription;
@@ -1865,10 +1920,7 @@ Future<Uint8List> _readResponseBytes({
 
   timer = Timer(timeout, () {
     finishError(
-      TimeoutException(
-        'Timed out reading image response body.',
-        timeout,
-      ),
+      TimeoutException('Timed out reading image response body.', timeout),
     );
   });
 
@@ -2128,52 +2180,110 @@ Future<int> _evictOverflowUnlocked(
   Directory cacheDir, {
   required String protectedKey,
 }) async {
-  final snapshot = await _scanCacheDirectory(cacheDir);
-  var totalBytes = 0;
-  for (final entry in snapshot.entries) {
-    totalBytes += entry.size;
+  if (!await cacheDir.exists()) {
+    _cacheIndex = null;
+    return 0;
   }
 
-  if (totalBytes <= _maxCacheBytes) {
-    return totalBytes;
+  var hydratedNow = false;
+  _CacheIndex index;
+  final activeIndex = _activeIndexFor(cacheDir);
+  if (activeIndex != null) {
+    index = activeIndex;
+  } else {
+    final snapshot = await _scanCacheDirectory(cacheDir);
+    index = _buildIndexFromSnapshot(cacheDir.path, snapshot);
+    _cacheIndex = index;
+    hydratedNow = true;
   }
 
-  final evictable = snapshot.entries
-      .where((entry) => entry.cacheKey != protectedKey)
-      .toList()
-    ..sort((a, b) {
-      final byAccess = a.effectiveAccessedAt.compareTo(b.effectiveAccessedAt);
-      if (byAccess != 0) {
-        return byAccess;
-      }
-      final byUpdated = a.meta.updatedAt.compareTo(b.meta.updatedAt);
-      if (byUpdated != 0) {
-        return byUpdated;
-      }
-      return a.cacheKey.compareTo(b.cacheKey);
-    });
+  if (index.totalBytes <= _maxCacheBytes) {
+    return index.totalBytes;
+  }
 
-  for (final entry in evictable) {
-    if (totalBytes <= _maxCacheBytes) {
+  final failedKeys = <String>{};
+  while (index.totalBytes > _maxCacheBytes) {
+    final candidate = index.peekOldestEvictable(
+      protectedKey,
+      skipKeys: failedKeys,
+    );
+    if (candidate == null) {
       break;
     }
-    if (await _deleteEntryFilesSafe(cacheDir, entry.cacheKey, entry.dataFile)) {
-      totalBytes -= entry.size;
+
+    final pending = _pendingTouches[(cacheDir.path, candidate.cacheKey)];
+    if (pending != null && _matchesIndexTouch(pending, candidate)) {
+      index.updateAccess(
+        cacheKey: candidate.cacheKey,
+        accessedAt: pending.accessedAt,
+      );
+      continue;
     }
+
+    File? dataFile;
+    if (candidate.fileName.isNotEmpty &&
+        p.basename(candidate.fileName) == candidate.fileName) {
+      final dataPath = p.normalize(p.join(cacheDir.path, candidate.fileName));
+      if (p.isWithin(cacheDir.path, dataPath)) {
+        final entityType = await FileSystemEntity.type(
+          dataPath,
+          followLinks: false,
+        );
+        if (entityType == FileSystemEntityType.file ||
+            entityType == FileSystemEntityType.notFound) {
+          dataFile = File(dataPath);
+        }
+      }
+    }
+
+    final deleted = await _deleteEntryFilesSafe(
+      cacheDir,
+      candidate.cacheKey,
+      dataFile,
+    );
+    if (deleted) {
+      index.remove(candidate.cacheKey);
+      continue;
+    }
+
+    if (!hydratedNow) {
+      _cacheIndex = null;
+      if (!await cacheDir.exists()) {
+        return 0;
+      }
+      final snapshot = await _scanCacheDirectory(cacheDir);
+      index = _buildIndexFromSnapshot(cacheDir.path, snapshot);
+      _cacheIndex = index;
+      hydratedNow = true;
+      failedKeys.clear();
+      continue;
+    }
+
+    failedKeys.add(candidate.cacheKey);
   }
-  return totalBytes;
+
+  return index.totalBytes;
 }
 
 Future<void> _cleanExpiredUnlocked(Directory cacheDir, int cutoffMs) async {
   final snapshot = await _scanCacheDirectory(cacheDir);
+  final index = _CacheIndex(cacheDir.path);
 
-  var retainedBytes = 0;
   for (final entry in snapshot.entries) {
     if (entry.effectiveAccessedAt <= cutoffMs &&
         await _deleteEntryFilesSafe(cacheDir, entry.cacheKey, entry.dataFile)) {
       continue;
     }
-    retainedBytes += entry.size;
+    index.upsert(
+      _CacheIndexEntry(
+        cacheKey: entry.cacheKey,
+        fileName: entry.meta.fileName,
+        size: entry.size,
+        updatedAt: entry.meta.updatedAt,
+        accessedAt: entry.effectiveAccessedAt,
+        fileMtime: entry.meta.fileMtime,
+      ),
+    );
   }
 
   for (final orphan in snapshot.orphanFiles) {
@@ -2187,7 +2297,7 @@ Future<void> _cleanExpiredUnlocked(Directory cacheDir, int cutoffMs) async {
   for (final brokenMeta in snapshot.corruptMetaFiles) {
     await _deleteFileQuietly(brokenMeta);
   }
-  _payloadBudget = (path: cacheDir.path, bytes: retainedBytes);
+  _cacheIndex = index;
 }
 
 Future<bool> _cleanAllUnlocked(Directory cacheDir) async {
@@ -2385,8 +2495,12 @@ Future<void> _discardInvalidEntry(
       return;
     }
     _cacheMutationSeq++;
-    _payloadBudget = null;
-    await _deleteEntryFilesSafe(cacheDir, cacheKey, dataFile);
+    final removed = await _deleteEntryFilesSafe(cacheDir, cacheKey, dataFile);
+    if (removed) {
+      _activeIndexFor(cacheDir)?.remove(cacheKey);
+    } else {
+      _cacheIndex = null;
+    }
   });
 }
 
@@ -2399,7 +2513,8 @@ Future<bool> _deleteEntryFilesSafe(
 ) async {
   _pendingTouches.remove((cacheDir.path, cacheKey));
   var removed = false;
-  if (dataFile != null && p.isWithin(cacheDir.path, p.normalize(dataFile.path))) {
+  if (dataFile != null &&
+      p.isWithin(cacheDir.path, p.normalize(dataFile.path))) {
     removed = await _deleteFileQuietly(dataFile);
   }
   final metaFile = File(_metaFilePath(cacheDir, cacheKey));
@@ -2480,8 +2595,9 @@ Uri _resolveAndValidateRedirectUri({
     );
   }
 
-  final String normalizedLocation =
-      trimmed.startsWith('//') ? 'https:$trimmed' : trimmed;
+  final String normalizedLocation = trimmed.startsWith('//')
+      ? 'https:$trimmed'
+      : trimmed;
 
   final Uri parsed;
   try {
@@ -2636,10 +2752,7 @@ Uri _sanitizeUriForError(Uri uri) {
       path: uri.path,
     );
   }
-  return Uri(
-    scheme: uri.scheme.isEmpty ? null : uri.scheme,
-    path: uri.path,
-  );
+  return Uri(scheme: uri.scheme.isEmpty ? null : uri.scheme, path: uri.path);
 }
 
 Object? _sanitizeCauseForError(Object? cause) {
@@ -2924,6 +3037,157 @@ class _CacheDirectorySnapshot {
   });
 }
 
+class _CacheIndexEntry {
+  final String cacheKey;
+  final String fileName;
+  final int size;
+  final int updatedAt;
+  final int accessedAt;
+  final int fileMtime;
+
+  const _CacheIndexEntry({
+    required this.cacheKey,
+    required this.fileName,
+    required this.size,
+    required this.updatedAt,
+    required this.accessedAt,
+    required this.fileMtime,
+  });
+
+  _CacheIndexEntry copyWith({int? accessedAt, int? fileMtime}) {
+    return _CacheIndexEntry(
+      cacheKey: cacheKey,
+      fileName: fileName,
+      size: size,
+      updatedAt: updatedAt,
+      accessedAt: accessedAt ?? this.accessedAt,
+      fileMtime: fileMtime ?? this.fileMtime,
+    );
+  }
+}
+
+int _compareCacheIndexEntries(_CacheIndexEntry a, _CacheIndexEntry b) {
+  final byAccess = a.accessedAt.compareTo(b.accessedAt);
+  if (byAccess != 0) {
+    return byAccess;
+  }
+  final byUpdated = a.updatedAt.compareTo(b.updatedAt);
+  if (byUpdated != 0) {
+    return byUpdated;
+  }
+  return a.cacheKey.compareTo(b.cacheKey);
+}
+
+class _CacheIndex {
+  final String path;
+  final Map<String, _CacheIndexEntry> _byKey = <String, _CacheIndexEntry>{};
+  final SplayTreeSet<_CacheIndexEntry> _ordered =
+      SplayTreeSet<_CacheIndexEntry>(_compareCacheIndexEntries);
+  int _totalBytes = 0;
+
+  _CacheIndex(this.path);
+
+  int get totalBytes => _totalBytes;
+
+  _CacheIndexEntry? operator [](String cacheKey) => _byKey[cacheKey];
+
+  void upsert(_CacheIndexEntry entry) {
+    final existing = _byKey[entry.cacheKey];
+    if (existing != null) {
+      _ordered.remove(existing);
+      _totalBytes -= existing.size;
+    }
+    _byKey[entry.cacheKey] = entry;
+    _ordered.add(entry);
+    _totalBytes += entry.size;
+  }
+
+  _CacheIndexEntry? remove(String cacheKey) {
+    final existing = _byKey.remove(cacheKey);
+    if (existing == null) {
+      return null;
+    }
+    _ordered.remove(existing);
+    _totalBytes -= existing.size;
+    return existing;
+  }
+
+  void updateAccess({
+    required String cacheKey,
+    required int accessedAt,
+    int? fileMtime,
+  }) {
+    final existing = _byKey[cacheKey];
+    if (existing == null) {
+      return;
+    }
+    final nextAccessedAt = accessedAt > existing.accessedAt
+        ? accessedAt
+        : existing.accessedAt;
+    final nextFileMtime = fileMtime ?? existing.fileMtime;
+    if (nextAccessedAt == existing.accessedAt &&
+        nextFileMtime == existing.fileMtime) {
+      return;
+    }
+    _ordered.remove(existing);
+    final updated = existing.copyWith(
+      accessedAt: nextAccessedAt,
+      fileMtime: nextFileMtime,
+    );
+    _byKey[cacheKey] = updated;
+    _ordered.add(updated);
+  }
+
+  _CacheIndexEntry? peekOldestEvictable(
+    String protectedKey, {
+    Set<String> skipKeys = const <String>{},
+  }) {
+    for (final entry in _ordered) {
+      if (entry.cacheKey != protectedKey &&
+          !skipKeys.contains(entry.cacheKey)) {
+        return entry;
+      }
+    }
+    return null;
+  }
+}
+
+_CacheIndex? _activeIndexFor(Directory cacheDir) {
+  final index = _cacheIndex;
+  if (index == null || index.path != cacheDir.path) {
+    return null;
+  }
+  return index;
+}
+
+_CacheIndex _buildIndexFromSnapshot(
+  String dirPath,
+  _CacheDirectorySnapshot snapshot,
+) {
+  final index = _CacheIndex(dirPath);
+  for (final entry in snapshot.entries) {
+    index.upsert(
+      _CacheIndexEntry(
+        cacheKey: entry.cacheKey,
+        fileName: entry.meta.fileName,
+        size: entry.size,
+        updatedAt: entry.meta.updatedAt,
+        accessedAt: entry.effectiveAccessedAt,
+        fileMtime: entry.meta.fileMtime,
+      ),
+    );
+  }
+  return index;
+}
+
+bool _matchesIndexTouch(_CacheEntryMeta hit, _CacheIndexEntry entry) {
+  return hit.fileName == entry.fileName &&
+      hit.updatedAt == entry.updatedAt &&
+      hit.size == entry.size &&
+      hit.fileMtime == entry.fileMtime &&
+      hit.accessedAt > entry.accessedAt;
+}
+
 class _InFlightEntry {
   late final Future<CacheImageResult> future;
   ImageLoadPriority priority;
@@ -2983,8 +3247,7 @@ class _LeasedHttpClient {
 class _SemaphoreWaiter {
   final _AsyncSemaphore _owner;
   final String? cacheKey;
-  final Completer<ImageLoadPriority> completer =
-      Completer<ImageLoadPriority>();
+  final Completer<ImageLoadPriority> completer = Completer<ImageLoadPriority>();
   ImageLoadPriority priority;
   final int maxPrefetchConcurrency;
   bool _settled = false;

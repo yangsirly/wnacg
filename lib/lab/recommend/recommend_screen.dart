@@ -66,6 +66,7 @@ const Key recommendStyleDeleteConfirmKey = Key(
 );
 const Key recommendShareCopyButtonKey = Key('RECOMMEND_SHARE_COPY_BUTTON');
 const Key recommendShareImportButtonKey = Key('RECOMMEND_SHARE_IMPORT_BUTTON');
+const Key recommendManageSheetButtonKey = Key('RECOMMEND_MANAGE_SHEET_BUTTON');
 
 const String _defaultStyleId = 'default';
 const int _maxStyleNameCodePoints = 24;
@@ -152,9 +153,6 @@ const Key recommendJmImportReplaceOptionKey = Key(
 const Key recommendJmImportCancelKey = Key('RECOMMEND_JM_IMPORT_CANCEL');
 const Key recommendJmImportConfirmKey = Key('RECOMMEND_JM_IMPORT_CONFIRM');
 
-/// Whether the optional Android-only jmcomic-next import entry is available.
-bool isJmImportEntryAvailable() => const JmPreferenceImporter().isAvailable;
-
 /// Compact opt-in local reading preference experiment screen (`EXP-04` +
 /// minimal `EXP-05`).
 ///
@@ -211,6 +209,7 @@ class _RecommendScreenState extends State<RecommendScreen>
   bool _busyFolderPage = false;
   bool _folderDialogOpen = false;
   bool _jmImportInProgress = false;
+  final ValueNotifier<int> _manageSheetRevision = ValueNotifier<int>(0);
   Object? _loadError;
 
   JmPreferenceImporter get _jmImporter =>
@@ -253,6 +252,7 @@ class _RecommendScreenState extends State<RecommendScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _controller.removeListener(_onControllerChanged);
+    _manageSheetRevision.dispose();
     super.dispose();
   }
 
@@ -853,6 +853,7 @@ class _RecommendScreenState extends State<RecommendScreen>
     setState(() {
       _jmImportInProgress = true;
     });
+    _manageSheetRevision.value++;
     TagImport? picked;
     Object? failure;
     try {
@@ -866,6 +867,7 @@ class _RecommendScreenState extends State<RecommendScreen>
     setState(() {
       _jmImportInProgress = false;
     });
+    _manageSheetRevision.value++;
     if (!_controller.isEnabled ||
         _controller.isSwitchingStyle ||
         _controller.styleEpoch != styleEpoch) {
@@ -1115,10 +1117,7 @@ class _RecommendScreenState extends State<RecommendScreen>
     final isCompact =
         MediaQuery.sizeOf(context).width < 360 ||
         MediaQuery.textScalerOf(context).scale(14) >= 21;
-    final dataset = snap.dataset ?? RecommendLocalDataset.empty;
     final ranking = snap.ranking;
-    final folder = snap.stored.folderSnapshot;
-    final imported = snap.stored.importedTags;
     final switchingStyle = _controller.isSwitchingStyle;
     final styleLocked = _loading || switchingStyle;
 
@@ -1136,49 +1135,6 @@ class _RecommendScreenState extends State<RecommendScreen>
       icon: isCompact ? null : const Icon(Icons.analytics_outlined, size: 18),
       label: const Text('偏好分析'),
     );
-    final folderAnalysisButton = SizedBox(
-      width: double.infinity,
-      child: OutlinedButton.icon(
-        key: recommendOfficialFolderButtonKey,
-        style: _folderActionStyle(context),
-        onPressed: styleLocked
-            ? null
-            : () => unawaited(_openOfficialFolderDialog()),
-        icon: isCompact ? null : const Icon(Icons.folder_outlined, size: 18),
-        label: const Text('选择收藏夹'),
-      ),
-    );
-    final importButtons = <Widget>[
-      if (_jmImporter.isAvailable)
-        TextButton.icon(
-          key: recommendJmImportButtonKey,
-          style: _actionTextStyle(),
-          onPressed: (_jmImportInProgress || styleLocked)
-              ? null
-              : () => unawaited(_openJmImportFlow()),
-          icon: _jmImportInProgress
-              ? const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : isCompact
-              ? null
-              : const Icon(Icons.download_outlined, size: 18),
-          label: Text(_jmImportInProgress ? '导入中…' : '从 jmcomic-next 导入'),
-        ),
-      TextButton.icon(
-        key: recommendPasteImportButtonKey,
-        style: _actionTextStyle(),
-        onPressed: styleLocked
-            ? null
-            : () => unawaited(_openPasteImportDialog()),
-        icon: isCompact
-            ? null
-            : const Icon(Icons.content_paste_outlined, size: 18),
-        label: const Text('粘贴标签'),
-      ),
-    ];
 
     final cardMargin = EdgeInsets.only(bottom: isCompact ? 10 : 12);
     final cardShape = RoundedRectangleBorder(
@@ -1198,293 +1154,85 @@ class _RecommendScreenState extends State<RecommendScreen>
         shape: cardShape,
         child: Padding(
           padding: EdgeInsets.fromLTRB(
-            isCompact ? 12 : 16,
-            isCompact ? 6 : 8,
-            isCompact ? 12 : 16,
             isCompact ? 10 : 12,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SwitchListTile.adaptive(
-                key: recommendEnableSwitchKey,
-                contentPadding: EdgeInsets.zero,
-                title: Text(
-                  '本地阅读偏好',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                subtitle: Text(
-                  '默认离线排序 · 联网前会确认',
-                  style: theme.textTheme.bodySmall?.copyWith(color: muted),
-                ),
-                value: true,
-                onChanged: _loading ? null : (v) => unawaited(_setEnabled(v)),
-              ),
-              Divider(height: 16, color: border),
-              _buildStyleSwitcher(context, theme, muted, border),
-            ],
-          ),
-        ),
-      ),
-      Padding(
-        padding: cardMargin,
-        child: isCompact
-            ? Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  discoveryButton,
-                  const SizedBox(height: 8),
-                  insightsButton,
-                ],
-              )
-            : Row(
-                children: [
-                  Expanded(child: discoveryButton),
-                  const SizedBox(width: 10),
-                  Expanded(child: insightsButton),
-                ],
-              ),
-      ),
-      Card(
-        key: recommendSummaryCardKey,
-        margin: cardMargin,
-        elevation: 0,
-        shape: cardShape,
-        child: Padding(
-          padding: EdgeInsets.all(isCompact ? 12 : 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '收藏夹分析',
-                style: theme.textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 4),
-              if (folder == null)
-                Text(
-                  '选择收藏夹后开始分析',
-                  style: theme.textTheme.bodySmall?.copyWith(color: muted),
-                )
-              else
-                SizedBox(
-                  key: recommendFolderSnapshotCardKey,
-                  width: double.infinity,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        !folder.wholeFolder
-                            ? '部分分析'
-                            : folder.maxBooks != null
-                            ? '限量分析 · 最近 ${folder.totalFetchedCount} 本'
-                            : '已完成分析',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: muted,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        folder.wholeFolder && folder.maxBooks == null
-                            ? '${ccConvert(folder.folderName)} · 共 ${folder.maxPage} 页'
-                            : folder.wholeFolder
-                            ? '${ccConvert(folder.folderName)} · 最近 ${folder.totalFetchedCount} 本'
-                            : '${ccConvert(folder.folderName)} · '
-                                  '第 ${folder.fetchedPages}/${folder.maxPage} 页',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        folder.wholeFolder && folder.totalFetchedCount == 0
-                            ? '收藏夹为空'
-                            : folder.wholeFolder &&
-                                  folder.fetchedTags.isNotEmpty
-                            ? '已分析 ${snap.activeFolderMatchedCount} 本 · '
-                                  '补充标签 ${folder.fetchedTags.length} 本 · '
-                                  '缺标签 ${snap.totalFolderMissingTagCount} 本'
-                            : '已分析 ${snap.activeFolderMatchedCount} 本 · '
-                                  '缺标签 ${snap.totalFolderMissingTagCount} 本',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: muted,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 4,
-                        children: [
-                          if (!folder.wholeFolder && folder.hasMorePages)
-                            TextButton(
-                              key: recommendFolderNextPageButtonKey,
-                              style: _actionTextStyle(),
-                              onPressed: (_busyFolderPage || styleLocked)
-                                  ? null
-                                  : () =>
-                                        unawaited(_fetchNextFolderPage(folder)),
-                              child: Text(
-                                _busyFolderPage
-                                    ? '读取中…'
-                                    : isCompact
-                                    ? '下一页'
-                                    : '读取下一页（${folder.fetchedPages + 1}/${folder.maxPage}）',
-                              ),
-                            ),
-                          TextButton(
-                            key: recommendFolderClearButtonKey,
-                            style: _actionTextStyle(foreground: muted),
-                            onPressed: styleLocked
-                                ? null
-                                : () => unawaited(_clearFolderSnapshot()),
-                            child: const Text('清除分析'),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              if (_controller.folderAnalysisTask != null) ...[
-                const SizedBox(height: 8),
-                _FolderAnalysisTaskCard(
-                  task: _controller.folderAnalysisTask!,
-                  isRunning: _controller.isFolderAnalysisRunning,
-                  isAwaitingConfirmation:
-                      _controller.isFolderAnalysisAwaitingConfirmation,
-                  persistenceIssue: _controller.folderAnalysisPersistenceIssue,
-                  onCancel: () =>
-                      unawaited(_controller.cancelFolderAnalysisTask()),
-                  onResume: () =>
-                      unawaited(_controller.resumeFolderAnalysisTask()),
-                  onDismiss: () =>
-                      unawaited(_controller.dismissFolderAnalysisTask()),
-                  onConfirmLargeTags: () =>
-                      _controller.respondToLargeTagLookup(true),
-                  onSkipLargeTags: () =>
-                      _controller.respondToLargeTagLookup(false),
-                ),
-              ],
-              const SizedBox(height: 10),
-              folderAnalysisButton,
-              Divider(height: 24, color: border),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: [
-                  _StatPill(label: '已标注 ${dataset.taggedWorks.length}'),
-                  _StatPill(label: '历史 ${dataset.taggedHistoryCount}'),
-                  _StatPill(label: '反馈 ${snap.stored.feedback.length}'),
-                  if (ranking != null && ranking.excludedCount > 0)
-                    _StatPill(label: '排除 ${ranking.excludedCount}'),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '未标注本地作品：${dataset.untaggedLocalCount} 条'
-                '（其中历史 ${dataset.untaggedHistoryCount} 条），不参与排序',
-                style: theme.textTheme.bodySmall?.copyWith(color: muted),
-              ),
-              if (imported.isNotEmpty) ...[
-                Divider(height: 24, color: border),
-                SizedBox(
-                  key: recommendImportedTagsCardKey,
-                  width: double.infinity,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '导入标签',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: muted,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      if (imported.orderedTags.isNotEmpty)
-                        Text(
-                          '导入优先标签：${imported.orderedTags.take(8).join('、')}'
-                          '${imported.orderedTags.length > 8 ? ' 等${imported.orderedTags.length}项' : ''}',
-                          style: theme.textTheme.bodySmall,
-                        ),
-                      if (imported.excludedTags.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          '导入排除标签：${imported.excludedTags.take(8).join('、')}'
-                          '${imported.excludedTags.length > 8 ? ' 等${imported.excludedTags.length}项' : ''}',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: colorScheme.error,
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 4),
-                      TextButton(
-                        key: recommendImportClearButtonKey,
-                        style: _actionTextStyle(foreground: muted),
-                        onPressed: styleLocked
-                            ? null
-                            : () => unawaited(_clearImportedTags()),
-                        child: const Text('清除导入标签'),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      Card(
-        margin: cardMargin,
-        elevation: 0,
-        color: colorScheme.onSurface.withValues(alpha: 0.03),
-        shape: cardShape,
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            isCompact ? 12 : 16,
+            isCompact ? 8 : 10,
             isCompact ? 10 : 12,
-            isCompact ? 12 : 16,
             isCompact ? 8 : 10,
           ),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(
-                '导入与分享',
-                style: theme.textTheme.labelLarge?.copyWith(
-                  color: muted,
-                  fontWeight: FontWeight.w600,
-                ),
+              Row(
+                children: [
+                  Expanded(
+                    child: _buildCompactStyleDropdown(
+                      context,
+                      theme,
+                      muted,
+                      border,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    key: recommendManageSheetButtonKey,
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 10,
+                      ),
+                    ),
+                    onPressed: styleLocked
+                        ? null
+                        : () => _openManageSheet(context),
+                    icon: const Icon(Icons.tune, size: 16),
+                    label: const Text('管理与导入'),
+                  ),
+                ],
               ),
-              const SizedBox(height: 4),
-              Wrap(spacing: 8, runSpacing: 4, children: importButtons),
-              Divider(height: 12, color: border),
-              _buildShareActions(
-                context,
-                snap,
-                isCompact: isCompact,
-                locked: styleLocked,
-              ),
+              const SizedBox(height: 8),
+              isCompact
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        discoveryButton,
+                        const SizedBox(height: 6),
+                        insightsButton,
+                      ],
+                    )
+                  : Row(
+                      children: [
+                        Expanded(child: discoveryButton),
+                        const SizedBox(width: 8),
+                        Expanded(child: insightsButton),
+                      ],
+                    ),
             ],
           ),
         ),
       ),
-      Padding(
-        padding: EdgeInsets.only(bottom: isCompact ? 10 : 14),
-        child: Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            key: recommendClearDisableButtonKey,
-            style: _actionTextStyle(foreground: colorScheme.error),
-            onPressed: styleLocked
-                ? null
-                : () => unawaited(_confirmClearAndDisable()),
-            icon: isCompact ? null : const Icon(Icons.delete_outline, size: 18),
-            label: const Text('清空并关闭'),
+      if (_controller.folderAnalysisTask != null)
+        Padding(
+          padding: cardMargin,
+          child: _FolderAnalysisTaskCard(
+            task: _controller.folderAnalysisTask!,
+            isRunning: _controller.isFolderAnalysisRunning,
+            isAwaitingConfirmation:
+                _controller.isFolderAnalysisAwaitingConfirmation,
+            persistenceIssue: _controller.folderAnalysisPersistenceIssue,
+            onCancel: () =>
+                unawaited(_controller.cancelFolderAnalysisTask()),
+            onResume: () =>
+                unawaited(_controller.resumeFolderAnalysisTask()),
+            onDismiss: () =>
+                unawaited(_controller.dismissFolderAnalysisTask()),
+            onConfirmLargeTags: () =>
+                _controller.respondToLargeTagLookup(true),
+            onSkipLargeTags: () =>
+                _controller.respondToLargeTagLookup(false),
           ),
         ),
-      ),
       if (snap.rankedItems.isEmpty)
         Card(
           key: recommendEmptyListKey,
@@ -1508,7 +1256,7 @@ class _RecommendScreenState extends State<RecommendScreen>
       key: recommendRankedListKey,
       padding: EdgeInsets.fromLTRB(
         isCompact ? 12 : 16,
-        isCompact ? 10 : 14,
+        isCompact ? 10 : 12,
         isCompact ? 12 : 16,
         24,
       ),
@@ -1537,7 +1285,7 @@ class _RecommendScreenState extends State<RecommendScreen>
     );
   }
 
-  Widget _buildStyleSwitcher(
+  Widget _buildCompactStyleDropdown(
     BuildContext context,
     ThemeData theme,
     Color muted,
@@ -1554,7 +1302,6 @@ class _RecommendScreenState extends State<RecommendScreen>
         : styleNames.containsKey(_defaultStyleId)
         ? _defaultStyleId
         : (entries.isNotEmpty ? entries.first.key : _defaultStyleId);
-    final isCustom = activeStyleId != _defaultStyleId;
     final colorScheme = theme.colorScheme;
     final dropdownItems = entries.isEmpty
         ? <DropdownMenuItem<String>>[
@@ -1568,117 +1315,495 @@ class _RecommendScreenState extends State<RecommendScreen>
               DropdownMenuItem<String>(
                 key: Key('RECOMMEND_STYLE_OPTION_${entry.key}'),
                 value: entry.key,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Text(
-                    entry.value,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+                child: Text(
+                  entry.value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
           ];
 
-    return Padding(
+    return Row(
       key: recommendStylePickerKey,
-      padding: const EdgeInsets.only(top: 2),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            '偏好风格',
-            style: theme.textTheme.labelMedium?.copyWith(color: muted),
+      children: [
+        Expanded(
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 40),
+            decoration: BoxDecoration(
+              color: colorScheme.onSurface.withValues(alpha: 0.04),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: border),
+            ),
+            alignment: Alignment.centerLeft,
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                key: recommendStyleDropdownKey,
+                isExpanded: true,
+                isDense: true,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                value: selectedId,
+                iconSize: 20,
+                borderRadius: BorderRadius.circular(10),
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: colorScheme.onSurface,
+                  fontWeight: FontWeight.w600,
+                ),
+                items: dropdownItems,
+                onChanged: locked
+                    ? null
+                    : (id) {
+                        if (id == null || id == activeStyleId) {
+                          return;
+                        }
+                        unawaited(_switchStyle(id));
+                      },
+              ),
+            ),
           ),
-          const SizedBox(height: 6),
-          Row(
-            children: [
-              Expanded(
-                child: Container(
-                  constraints: const BoxConstraints(minHeight: 48),
-                  decoration: BoxDecoration(
-                    color: colorScheme.onSurface.withValues(alpha: 0.04),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: border),
-                  ),
-                  alignment: Alignment.centerLeft,
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String>(
-                      key: recommendStyleDropdownKey,
-                      isExpanded: true,
-                      itemHeight: null,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      value: selectedId,
-                      iconSize: 22,
-                      borderRadius: BorderRadius.circular(10),
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: colorScheme.onSurface,
+        ),
+        if (switching)
+          const Padding(
+            padding: EdgeInsets.only(left: 8),
+            child: SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          ),
+      ],
+    );
+  }
+
+  void _openManageSheet(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => AnimatedBuilder(
+        animation: Listenable.merge(<Listenable>[
+          _controller,
+          _manageSheetRevision,
+        ]),
+        builder: (sheetContext, _) {
+          final snap = _controller.snapshot;
+          final theme = Theme.of(sheetContext);
+          final colorScheme = theme.colorScheme;
+          final muted = colorScheme.onSurface.withValues(alpha: 0.72);
+          final border = colorScheme.onSurface.withValues(alpha: 0.14);
+          final isCompact =
+              MediaQuery.sizeOf(sheetContext).width < 360 ||
+              MediaQuery.textScalerOf(sheetContext).scale(14) >= 21;
+          final dataset = snap.dataset ?? RecommendLocalDataset.empty;
+          final ranking = snap.ranking;
+          final folder = snap.stored.folderSnapshot;
+          final imported = snap.stored.importedTags;
+          final switchingStyle = _controller.isSwitchingStyle;
+          final styleLocked = _loading || switchingStyle;
+          final isCustomStyle = _controller.activeStyleId != _defaultStyleId;
+          final cardShape = RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: border),
+          );
+          final folderAnalysisButton = SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              key: recommendOfficialFolderButtonKey,
+              style: _folderActionStyle(sheetContext),
+              onPressed: styleLocked
+                  ? null
+                  : () {
+                      Navigator.of(sheetContext).pop();
+                      unawaited(_openOfficialFolderDialog());
+                    },
+              icon: isCompact
+                  ? null
+                  : const Icon(Icons.folder_outlined, size: 18),
+              label: const Text('选择收藏夹'),
+            ),
+          );
+          final importButtons = <Widget>[
+            if (_jmImporter.isAvailable)
+              TextButton.icon(
+                key: recommendJmImportButtonKey,
+                style: _actionTextStyle(),
+                onPressed: (_jmImportInProgress || styleLocked)
+                    ? null
+                    : _openJmImportFlow,
+                icon: _jmImportInProgress
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : isCompact
+                    ? null
+                    : const Icon(Icons.download_outlined, size: 18),
+                label: Text(_jmImportInProgress ? '导入中…' : '从其他应用导入标签'),
+              ),
+            TextButton.icon(
+              key: recommendPasteImportButtonKey,
+              style: _actionTextStyle(),
+              onPressed: styleLocked
+                  ? null
+                  : () {
+                      Navigator.of(sheetContext).pop();
+                      unawaited(_openPasteImportDialog());
+                    },
+              icon: isCompact
+                  ? null
+                  : const Icon(Icons.content_paste_outlined, size: 18),
+              label: const Text('粘贴标签'),
+            ),
+          ];
+
+          return SafeArea(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.85,
+              ),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '管理与导入',
+                      style: theme.textTheme.titleMedium?.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
-                      items: dropdownItems,
-                      onChanged: locked
+                    ),
+                    const SizedBox(height: 8),
+                    SwitchListTile.adaptive(
+                      key: recommendEnableSwitchKey,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        '本地阅读偏好',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      subtitle: Text(
+                        '默认离线排序 · 联网前会确认',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: muted,
+                        ),
+                      ),
+                      value: snap.isEnabled,
+                      onChanged: _loading
                           ? null
-                          : (id) {
-                              if (id == null || id == activeStyleId) {
-                                return;
+                          : (v) {
+                              if (!v) {
+                                Navigator.of(sheetContext).pop();
                               }
-                              unawaited(_switchStyle(id));
+                              unawaited(_setEnabled(v));
                             },
                     ),
-                  ),
+                    Wrap(
+                      spacing: 4,
+                      runSpacing: 0,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        TextButton(
+                          key: recommendStyleCreateButtonKey,
+                          style: _actionTextStyle(),
+                          onPressed: styleLocked
+                              ? null
+                              : () {
+                                  Navigator.of(sheetContext).pop();
+                                  unawaited(_openCreateStyleDialog());
+                                },
+                          child: const Text('新建风格'),
+                        ),
+                        if (isCustomStyle) ...[
+                          TextButton(
+                            key: recommendStyleRenameButtonKey,
+                            style: _actionTextStyle(foreground: muted),
+                            onPressed: styleLocked
+                                ? null
+                                : () {
+                                    Navigator.of(sheetContext).pop();
+                                    unawaited(_openRenameStyleDialog());
+                                  },
+                            child: const Text('重命名风格'),
+                          ),
+                          TextButton(
+                            key: recommendStyleDeleteButtonKey,
+                            style: _actionTextStyle(
+                              foreground: colorScheme.error,
+                            ),
+                            onPressed: styleLocked
+                                ? null
+                                : () {
+                                    Navigator.of(sheetContext).pop();
+                                    unawaited(_confirmDeleteStyle());
+                                  },
+                            child: const Text('删除风格'),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Card(
+                      key: recommendSummaryCardKey,
+                      margin: const EdgeInsets.only(bottom: 10),
+                      elevation: 0,
+                      shape: cardShape,
+                      child: Padding(
+                        padding: EdgeInsets.all(isCompact ? 12 : 14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '收藏夹分析',
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            if (folder == null)
+                              Text(
+                                '选择收藏夹后开始分析',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: muted,
+                                ),
+                              )
+                            else
+                              SizedBox(
+                                key: recommendFolderSnapshotCardKey,
+                                width: double.infinity,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      !folder.wholeFolder
+                                          ? '部分分析'
+                                          : folder.maxBooks != null
+                                          ? '限量分析 · 最近 ${folder.totalFetchedCount} 本'
+                                          : '已完成分析',
+                                      style: theme.textTheme.labelSmall
+                                          ?.copyWith(color: muted),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      folder.wholeFolder &&
+                                              folder.maxBooks == null
+                                          ? '${ccConvert(folder.folderName)} · 共 ${folder.maxPage} 页'
+                                          : folder.wholeFolder
+                                          ? '${ccConvert(folder.folderName)} · 最近 ${folder.totalFetchedCount} 本'
+                                          : '${ccConvert(folder.folderName)} · '
+                                                '第 ${folder.fetchedPages}/${folder.maxPage} 页',
+                                      style: theme.textTheme.bodySmall
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      folder.wholeFolder &&
+                                              folder.totalFetchedCount == 0
+                                          ? '收藏夹为空'
+                                          : folder.wholeFolder &&
+                                                folder.fetchedTags.isNotEmpty
+                                          ? '已分析 ${snap.activeFolderMatchedCount} 本 · '
+                                                '补充标签 ${folder.fetchedTags.length} 本 · '
+                                                '缺标签 ${snap.totalFolderMissingTagCount} 本'
+                                          : '已分析 ${snap.activeFolderMatchedCount} 本 · '
+                                                '缺标签 ${snap.totalFolderMissingTagCount} 本',
+                                      style: theme.textTheme.bodySmall
+                                          ?.copyWith(color: muted),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 4,
+                                      children: [
+                                        if (!folder.wholeFolder &&
+                                            folder.hasMorePages)
+                                          TextButton(
+                                            key:
+                                                recommendFolderNextPageButtonKey,
+                                            style: _actionTextStyle(),
+                                            onPressed:
+                                                (_busyFolderPage || styleLocked)
+                                                ? null
+                                                : () => unawaited(
+                                                    _fetchNextFolderPage(
+                                                      folder,
+                                                    ),
+                                                  ),
+                                            child: Text(
+                                              _busyFolderPage
+                                                  ? '读取中…'
+                                                  : isCompact
+                                                  ? '下一页'
+                                                  : '读取下一页（${folder.fetchedPages + 1}/${folder.maxPage}）',
+                                            ),
+                                          ),
+                                        TextButton(
+                                          key: recommendFolderClearButtonKey,
+                                          style: _actionTextStyle(
+                                            foreground: muted,
+                                          ),
+                                          onPressed: styleLocked
+                                              ? null
+                                              : () => unawaited(
+                                                  _clearFolderSnapshot(),
+                                                ),
+                                          child: const Text('清除分析'),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            const SizedBox(height: 10),
+                            folderAnalysisButton,
+                            Divider(height: 20, color: border),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                _StatPill(
+                                  label: '已标注 ${dataset.taggedWorks.length}',
+                                ),
+                                _StatPill(
+                                  label: '历史 ${dataset.taggedHistoryCount}',
+                                ),
+                                _StatPill(
+                                  label: '反馈 ${snap.stored.feedback.length}',
+                                ),
+                                if (ranking != null &&
+                                    ranking.excludedCount > 0)
+                                  _StatPill(
+                                    label: '排除 ${ranking.excludedCount}',
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              '未标注本地作品：${dataset.untaggedLocalCount} 条'
+                              '（其中历史 ${dataset.untaggedHistoryCount} 条），不参与排序',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: muted,
+                              ),
+                            ),
+                            if (imported.isNotEmpty) ...[
+                              Divider(height: 20, color: border),
+                              SizedBox(
+                                key: recommendImportedTagsCardKey,
+                                width: double.infinity,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '导入标签',
+                                      style: theme.textTheme.labelSmall
+                                          ?.copyWith(color: muted),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    if (imported.orderedTags.isNotEmpty)
+                                      Text(
+                                        '导入优先标签：${imported.orderedTags.take(8).join('、')}'
+                                        '${imported.orderedTags.length > 8 ? ' 等${imported.orderedTags.length}项' : ''}',
+                                        style: theme.textTheme.bodySmall,
+                                      ),
+                                    if (imported.excludedTags.isNotEmpty) ...[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        '导入排除标签：${imported.excludedTags.take(8).join('、')}'
+                                        '${imported.excludedTags.length > 8 ? ' 等${imported.excludedTags.length}项' : ''}',
+                                        style: theme.textTheme.bodySmall
+                                            ?.copyWith(
+                                              color: colorScheme.error,
+                                            ),
+                                      ),
+                                    ],
+                                    const SizedBox(height: 4),
+                                    TextButton(
+                                      key: recommendImportClearButtonKey,
+                                      style: _actionTextStyle(
+                                        foreground: muted,
+                                      ),
+                                      onPressed: styleLocked
+                                          ? null
+                                          : () =>
+                                                unawaited(_clearImportedTags()),
+                                      child: const Text('清除导入标签'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                    Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      elevation: 0,
+                      color: colorScheme.onSurface.withValues(alpha: 0.03),
+                      shape: cardShape,
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          isCompact ? 12 : 14,
+                          10,
+                          isCompact ? 12 : 14,
+                          8,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '导入与分享',
+                              style: theme.textTheme.labelLarge?.copyWith(
+                                color: muted,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              children: importButtons,
+                            ),
+                            Divider(height: 12, color: border),
+                            _buildShareActions(
+                              sheetContext,
+                              snap,
+                              isCompact: isCompact,
+                              locked: styleLocked,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        key: recommendClearDisableButtonKey,
+                        style: _actionTextStyle(foreground: colorScheme.error),
+                        onPressed: styleLocked
+                            ? null
+                            : () {
+                                Navigator.of(sheetContext).pop();
+                                unawaited(_confirmClearAndDisable());
+                              },
+                        icon: isCompact
+                            ? null
+                            : const Icon(Icons.delete_outline, size: 18),
+                        label: const Text('清空并关闭'),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              if (switching)
-                const Padding(
-                  padding: EdgeInsets.only(left: 10),
-                  child: SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Wrap(
-            spacing: 4,
-            runSpacing: 0,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              TextButton(
-                key: recommendStyleCreateButtonKey,
-                style: _actionTextStyle(),
-                onPressed: locked
-                    ? null
-                    : () => unawaited(_openCreateStyleDialog()),
-                child: const Text('新建'),
-              ),
-              if (isCustom) ...[
-                TextButton(
-                  key: recommendStyleRenameButtonKey,
-                  style: _actionTextStyle(foreground: muted),
-                  onPressed: locked
-                      ? null
-                      : () => unawaited(_openRenameStyleDialog()),
-                  child: const Text('重命名'),
-                ),
-                TextButton(
-                  key: recommendStyleDeleteButtonKey,
-                  style: _actionTextStyle(foreground: colorScheme.error),
-                  onPressed: locked
-                      ? null
-                      : () => unawaited(_confirmDeleteStyle()),
-                  child: const Text('删除'),
-                ),
-              ],
-            ],
-          ),
-          const SizedBox(height: 2),
-          if (switching)
-            Text(
-              '正在切换风格…',
-              style: theme.textTheme.labelSmall?.copyWith(color: muted),
             ),
-        ],
+          );
+        },
       ),
     );
   }

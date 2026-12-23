@@ -196,6 +196,25 @@ Finder _recommendScrollable() => find
     )
     .first;
 
+Future<void> _openManageSheet(WidgetTester tester) async {
+  if (find.byKey(recommendEnableSwitchKey).evaluate().isNotEmpty) {
+    return;
+  }
+  final button = find.byKey(recommendManageSheetButtonKey);
+  await _reveal(tester, button, delta: -200);
+  await tester.tap(button);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _closeManageSheet(WidgetTester tester) async {
+  final switchFinder = find.byKey(recommendEnableSwitchKey);
+  if (switchFinder.evaluate().isEmpty) {
+    return;
+  }
+  Navigator.of(tester.element(switchFinder)).pop();
+  await tester.pumpAndSettle();
+}
+
 Future<void> _reveal(
   WidgetTester tester,
   Finder target, {
@@ -207,6 +226,16 @@ Future<void> _reveal(
       delta,
       scrollable: _recommendScrollable(),
     );
+  }
+  await tester.ensureVisible(target);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _revealInSheet(WidgetTester tester, Finder target) async {
+  await _openManageSheet(tester);
+  final sheetScrollable = find.byType(Scrollable).last;
+  if (target.evaluate().isEmpty) {
+    await tester.scrollUntilVisible(target, 200, scrollable: sheetScrollable);
   }
   await tester.ensureVisible(target);
   await tester.pumpAndSettle();
@@ -357,7 +386,9 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
+      await _openManageSheet(tester);
       _expectFolderSnapshot(tester, '默认目录');
+      await _closeManageSheet(tester);
 
       final like101 = find.byKey(const Key('RECOMMEND_LIKE_101'));
       await _reveal(tester, like101, delta: 200);
@@ -374,7 +405,7 @@ void main() {
       );
 
       final createButton = find.byKey(recommendStyleCreateButtonKey);
-      await _reveal(tester, createButton, delta: -200);
+      await _revealInSheet(tester, createButton);
       await tester.tap(createButton);
       await tester.pumpAndSettle();
       expect(find.text('新建风格'), findsOneWidget);
@@ -393,6 +424,7 @@ void main() {
       expect(controller.styleNames.length, 1);
       expect(kv.writeCalls, writesBeforeInvalidCreate);
 
+      await _revealInSheet(tester, createButton);
       await tester.tap(createButton);
       await tester.pumpAndSettle();
       await tester.enterText(find.byKey(recommendStyleNameFieldKey), ' 奇幻 ');
@@ -404,6 +436,7 @@ void main() {
       expect(controller.styleNames[styleId], '奇幻');
       expect(controller.activeStyleName, '奇幻');
       _expectVisibleStyle(tester, '奇幻');
+      await _openManageSheet(tester);
       expect(find.byKey(recommendStyleRenameButtonKey), findsOneWidget);
       expect(find.byKey(recommendStyleDeleteButtonKey), findsOneWidget);
       expect(controller.storedState.feedback, isEmpty);
@@ -417,6 +450,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       _expectFolderSnapshot(tester, '奇幻目录');
+      await _closeManageSheet(tester);
 
       final dislike102 = find.byKey(const Key('RECOMMEND_DISLIKE_102'));
       await _reveal(tester, dislike102, delta: 200);
@@ -442,8 +476,10 @@ void main() {
       expect(controller.activeVoteFor(101), TagFeedbackVote.like);
       expect(controller.activeVoteFor(102), isNull);
       _expectVisibleStyle(tester, '综合');
+      await _openManageSheet(tester);
       _expectFolderSnapshot(tester, '默认目录');
       expect(find.text('奇幻目录 · 第 1/1 页'), findsNothing);
+      await _closeManageSheet(tester);
 
       await _reveal(
         tester,
@@ -464,11 +500,12 @@ void main() {
       expect(controller.activeVoteFor(102), TagFeedbackVote.dislike);
       expect(controller.activeVoteFor(101), isNull);
       _expectVisibleStyle(tester, '奇幻');
+      await _openManageSheet(tester);
       _expectFolderSnapshot(tester, '奇幻目录');
       expect(find.text('默认目录 · 第 1/1 页'), findsNothing);
 
       final renameButton = find.byKey(recommendStyleRenameButtonKey);
-      await _reveal(tester, renameButton, delta: -200);
+      await _revealInSheet(tester, renameButton);
       await tester.tap(renameButton);
       await tester.pumpAndSettle();
       expect(find.text('重命名风格'), findsOneWidget);
@@ -489,11 +526,12 @@ void main() {
       expect(controller.styleNames[styleId], '新奇幻');
       expect(controller.activeStyleName, '新奇幻');
       _expectVisibleStyle(tester, '新奇幻');
+      await _openManageSheet(tester);
       _expectFolderSnapshot(tester, '奇幻目录');
       expect(controller.activeVoteFor(102), TagFeedbackVote.dislike);
 
       final deleteButton = find.byKey(recommendStyleDeleteButtonKey);
-      await _reveal(tester, deleteButton, delta: -200);
+      await _revealInSheet(tester, deleteButton);
       await tester.tap(deleteButton);
       await tester.pumpAndSettle();
       expect(find.text('删除风格「新奇幻」？'), findsOneWidget);
@@ -506,6 +544,7 @@ void main() {
       expect(controller.activeStyleId, styleId);
       expect(kv.writeCalls, writesBeforeDeleteCancel);
 
+      await _revealInSheet(tester, deleteButton);
       await tester.tap(deleteButton);
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(recommendStyleDeleteConfirmKey));
@@ -519,10 +558,12 @@ void main() {
       );
       expect(controller.storedState.feedback[102], isNull);
       expect(controller.activeVoteFor(101), TagFeedbackVote.like);
+      _expectVisibleStyle(tester, '综合');
+      await _openManageSheet(tester);
       expect(find.byKey(recommendStyleRenameButtonKey), findsNothing);
       expect(find.byKey(recommendStyleDeleteButtonKey), findsNothing);
-      _expectVisibleStyle(tester, '综合');
       _expectFolderSnapshot(tester, '默认目录');
+      await _closeManageSheet(tester);
     },
   );
 
@@ -553,19 +594,19 @@ void main() {
       expect(find.byKey(recommendEmptyListKey), findsOneWidget);
 
       final copyButton = find.byKey(recommendShareCopyButtonKey);
-      await _reveal(tester, copyButton, delta: 200);
+      await _revealInSheet(tester, copyButton);
       expect(tester.widget<TextButton>(copyButton).onPressed, isNull);
 
       final writesBefore = kv.writeCalls;
       final createButton = find.byKey(recommendStyleCreateButtonKey);
-      await _reveal(tester, createButton, delta: -200);
+      await _revealInSheet(tester, createButton);
       await tester.tap(createButton);
       await tester.pumpAndSettle();
       expect(find.text('新建风格'), findsOneWidget);
       await tester.tap(find.text('取消').last);
       await tester.pumpAndSettle();
       expect(find.text('新建风格'), findsNothing);
-      await _reveal(tester, copyButton, delta: 200);
+      await _revealInSheet(tester, copyButton);
       expect(tester.widget<TextButton>(copyButton).onPressed, isNull);
       expect(kv.writeCalls, writesBefore);
     },
@@ -635,6 +676,7 @@ void main() {
       expect(kv.writeCalls, writesBefore);
 
       final createButton = find.byKey(recommendStyleCreateButtonKey);
+      await _revealInSheet(tester, createButton);
       await tester.tap(createButton);
       await tester.pumpAndSettle();
       expect(find.text('新建风格'), findsOneWidget);
@@ -643,7 +685,9 @@ void main() {
       expect(find.text('新建风格'), findsNothing);
       expect(kv.writeCalls, writesBefore);
 
-      await tester.tap(find.byKey(recommendStyleRenameButtonKey));
+      final renameButton = find.byKey(recommendStyleRenameButtonKey);
+      await _revealInSheet(tester, renameButton);
+      await tester.tap(renameButton);
       await tester.pumpAndSettle();
       expect(find.text('重命名风格'), findsOneWidget);
       await tester.tap(find.text('取消').last);
@@ -651,7 +695,9 @@ void main() {
       expect(find.text('重命名风格'), findsNothing);
       expect(kv.writeCalls, writesBefore);
 
-      await tester.tap(find.byKey(recommendStyleDeleteButtonKey));
+      final deleteButton = find.byKey(recommendStyleDeleteButtonKey);
+      await _revealInSheet(tester, deleteButton);
+      await tester.tap(deleteButton);
       await tester.pumpAndSettle();
       expect(find.text('删除风格「预览」？'), findsOneWidget);
       await tester.tap(find.text('取消').last);
@@ -662,7 +708,7 @@ void main() {
       expect(kv.writeCalls, writesBefore);
 
       final copyFinder = find.byKey(recommendShareCopyButtonKey);
-      await _reveal(tester, copyFinder, delta: 200);
+      await _revealInSheet(tester, copyFinder);
       expect(tester.widget<TextButton>(copyFinder).onPressed, isNotNull);
       final clipboard = _ClipboardSpy()..install(tester);
       addTearDown(() => clipboard.uninstall(tester));
@@ -747,11 +793,12 @@ void main() {
       _expectTextScale(tester, find.byKey(recommendStylePickerKey), 2.0);
       expect(tester.takeException(), isNull);
       expect(find.byKey(recommendStylePickerKey), findsOneWidget);
+      await _openManageSheet(tester);
       expect(find.byKey(recommendStyleRenameButtonKey), findsOneWidget);
       expect(find.byKey(recommendStyleDeleteButtonKey), findsOneWidget);
 
       final createButton = find.byKey(recommendStyleCreateButtonKey);
-      await _reveal(tester, createButton, delta: -200);
+      await _revealInSheet(tester, createButton);
       await tester.tap(createButton);
       await tester.pumpAndSettle();
       expect(find.text('新建风格'), findsOneWidget);
@@ -767,7 +814,7 @@ void main() {
       expect(tester.takeException(), isNull);
 
       final renameButton = find.byKey(recommendStyleRenameButtonKey);
-      await _reveal(tester, renameButton, delta: -200);
+      await _revealInSheet(tester, renameButton);
       await tester.tap(renameButton);
       await tester.pumpAndSettle();
       expect(find.text('重命名风格'), findsOneWidget);
@@ -779,7 +826,7 @@ void main() {
       expect(tester.takeException(), isNull);
 
       final deleteButton = find.byKey(recommendStyleDeleteButtonKey);
-      await _reveal(tester, deleteButton, delta: -200);
+      await _revealInSheet(tester, deleteButton);
       await tester.tap(deleteButton);
       await tester.pumpAndSettle();
       expect(find.text('删除风格「窄屏风格」？'), findsOneWidget);
@@ -792,7 +839,7 @@ void main() {
       expect(tester.takeException(), isNull);
 
       final copyFinder = find.byKey(recommendShareCopyButtonKey);
-      await _reveal(tester, copyFinder, delta: 200);
+      await _revealInSheet(tester, copyFinder);
       expect(tester.widget<TextButton>(copyFinder).onPressed, isNotNull);
       expect(tester.takeException(), isNull);
       final clipboard = _ClipboardSpy()..install(tester);

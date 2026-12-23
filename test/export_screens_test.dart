@@ -1,11 +1,11 @@
 import 'dart:async';
 import 'dart:convert' show base64Decode, latin1, utf8;
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/export.dart'
@@ -337,7 +337,7 @@ void main() {
       await tester.tap(find.text('open_export'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('导出到*.cbz'));
+      await tester.tap(find.text('CBZ 漫画包'));
       await tester.pump();
       gate.complete(outDir.path);
       await tester.pump();
@@ -445,7 +445,7 @@ void main() {
       await tester.tap(find.text('open_export'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('导出到*.pdf'));
+      await tester.tap(find.text('PDF 文档'));
       await tester.pump();
       gate.complete(outDir.path);
       await tester.pump();
@@ -509,7 +509,7 @@ void main() {
       // 1. Pre-start picker cancel -> stays idle, immediate back pops cleanly.
       FilePicker.platform = _FakeFilePicker(() async => null);
       await pushExporting(const <int>[401]);
-      await tester.tap(find.text('导出到*.jpegs.zip'));
+      await tester.tap(find.text('ZIP 图片压缩包'));
       await tester.pump();
       expect(find.text('导出中...'), findsNothing);
       await navKey.currentState!.maybePop();
@@ -519,7 +519,7 @@ void main() {
       // 2. Normal completion -> transitions to 导出完成 and immediate back pops.
       FilePicker.platform = _FakeFilePicker(() async => outDir.path);
       await pushExporting(const <int>[401]);
-      await tester.tap(find.text('导出到*.cbz'));
+      await tester.tap(find.text('CBZ 漫画包'));
       await tester.pump();
       for (var i = 0; i < 400; i++) {
         await tester.runAsync(
@@ -544,7 +544,7 @@ void main() {
 
       // 3. Error state (missing comic ID) -> transitions to 导出失败 and back pops.
       await pushExporting(const <int>[999999]);
-      await tester.tap(find.text('导出到*.pdf'));
+      await tester.tap(find.text('PDF 文档'));
       await tester.pump();
       for (var i = 0; i < 400; i++) {
         await tester.runAsync(
@@ -566,17 +566,18 @@ void main() {
   testWidgets(
     'ExportingScreen maps PDF decode and compress failures without leaking raw exceptions or paths',
     (WidgetTester tester) async {
-      const expectedImageError = '导出过程中发现图片格式异常或损坏，无法完成转换。所选文件夹中可能已有部分文件，请先核对。';
+      const expectedImageErrorBase =
+          '导出过程中发现图片格式异常或损坏，无法完成转换。所选文件夹中可能已有部分文件，请先核对。';
       final compressMsg = formatExportError(
         const ExportException(
           'Failed to compress image for comic 99 page 2.',
           'RAW_ZLIB_SECRET',
         ),
       );
-      expect(compressMsg, expectedImageError);
+      expect(compressMsg, contains(expectedImageErrorBase));
+      expect(compressMsg, contains('漫画 #99 第 3 页'));
       expect(compressMsg, isNot(contains('RAW_ZLIB_SECRET')));
       expect(compressMsg, isNot(contains('ExportException')));
-      expect(compressMsg, isNot(contains('99')));
 
       final fsMsg = formatExportError(
         const FileSystemException('Access denied', r'C:\secret\folder\a.pdf'),
@@ -626,7 +627,7 @@ void main() {
       await tester.pumpWidget(
         const MaterialApp(home: ExportingScreen(<int>[501])),
       );
-      await tester.tap(find.text('导出到*.pdf'));
+      await tester.tap(find.text('PDF 文档'));
       await tester.pump();
 
       for (var i = 0; i < 400; i++) {
@@ -640,11 +641,11 @@ void main() {
       }
 
       expect(find.text('导出失败'), findsOneWidget);
-      expect(find.text(expectedImageError), findsOneWidget);
+      expect(find.textContaining(expectedImageErrorBase), findsOneWidget);
+      expect(find.textContaining('漫画 #501 第 1 页'), findsOneWidget);
       expect(find.textContaining('ExportException'), findsNothing);
       expect(find.textContaining('Failed to decode'), findsNothing);
       expect(find.textContaining('Failed to compress'), findsNothing);
-      expect(find.textContaining('501'), findsNothing);
       expect(find.textContaining(outDir.path), findsNothing);
       expect(find.textContaining(dataDir.path), findsNothing);
       expect(offlineGuard.blockedRequests, 0);
@@ -674,7 +675,7 @@ void main() {
       await tester.pumpWidget(
         const MaterialApp(home: ExportingScreen(<int>[451])),
       );
-      await tester.tap(find.text('导出到*.pdf'));
+      await tester.tap(find.text('PDF 文档'));
       await tester.pump();
       await tester.pump();
 
@@ -776,7 +777,7 @@ void main() {
         await tester.pumpWidget(
           const MaterialApp(home: ExportingScreen(<int>[502, 503])),
         );
-        await tester.tap(find.text('导出到*.pdf'));
+        await tester.tap(find.text('PDF 文档'));
         await tester.pump();
         pickerGate.complete(outDir.path);
         await tester.pump();
@@ -901,6 +902,168 @@ void main() {
         }
         IOOverrides.global = previousIoOverrides;
       }
+    },
+  );
+
+  testWidgets(
+    'ExportingScreen renders clear format cards, determinate progress, completion summary with copy path, and error recovery actions',
+    (WidgetTester tester) async {
+      final storageRoot = createTempDirSync('ui_redesign_storage_');
+      final outDir1 = createTempDirSync('ui_redesign_out1_');
+      final outDir2 = createTempDirSync('ui_redesign_out2_');
+      await tester.runAsync(() async {
+        await initStorage(root: storageRoot.path);
+        await seedDownload(
+          id: 601,
+          title: 'Redesigned Export Comic',
+          pageCount: 2,
+          pageDown: 2,
+        );
+      });
+
+      final navKey = GlobalKey<NavigatorState>();
+      var pickerCalls = 0;
+      String? nextPickedPath = outDir1.path;
+      FilePicker.platform = _FakeFilePicker(() async {
+        pickerCalls++;
+        return nextPickedPath;
+      });
+
+      String? copiedText;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              final args = call.arguments as Map<dynamic, dynamic>;
+              copiedText = args['text'] as String?;
+            }
+            return null;
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => const ExportingScreen(<int>[601]),
+                    ),
+                  );
+                },
+                child: const Text('open_redesign'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('open_redesign'));
+      await tester.pumpAndSettle();
+
+      // Clear Material format cards replace raw glob labels.
+      expect(find.byKey(exportingZipFormatCardKey), findsOneWidget);
+      expect(find.byKey(exportingCbzFormatCardKey), findsOneWidget);
+      expect(find.byKey(exportingPdfFormatCardKey), findsOneWidget);
+      expect(find.text('ZIP 图片压缩包'), findsOneWidget);
+      expect(find.text('CBZ 漫画包'), findsOneWidget);
+      expect(find.text('PDF 文档'), findsOneWidget);
+      expect(find.textContaining('导出到*.'), findsNothing);
+
+      // Start CBZ export and verify determinate progress indicator appears.
+      await tester.tap(find.byKey(exportingCbzFormatCardKey));
+      await tester.pump();
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+
+      for (var i = 0; i < 400; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 5));
+        if (find.text('导出完成').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      expect(find.text('导出完成'), findsOneWidget);
+      expect(find.textContaining('CBZ 漫画包'), findsOneWidget);
+      expect(find.textContaining(outDir1.path), findsOneWidget);
+      expect(find.byKey(exportingCopyPathButtonKey), findsOneWidget);
+      expect(find.byKey(exportingDoneButtonKey), findsOneWidget);
+
+      await tester.tap(find.byKey(exportingCopyPathButtonKey));
+      await tester.pump();
+      expect(copiedText, outDir1.path);
+
+      await tester.tap(find.byKey(exportingDoneButtonKey));
+      await tester.pumpAndSettle();
+      expect(find.byType(ExportingScreen), findsNothing);
+
+      // Error recovery: missing comic fails -> Retry (same folder) and Change Folder work.
+      pickerCalls = 0;
+      nextPickedPath = outDir1.path;
+      navKey.currentState!.push(
+        MaterialPageRoute<void>(
+          builder: (_) => const ExportingScreen(<int>[999888]),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(exportingZipFormatCardKey));
+      await tester.pump();
+      for (var i = 0; i < 400; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 5));
+        if (find.text('导出失败').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(pickerCalls, 1);
+      expect(find.byKey(exportingRetryButtonKey), findsOneWidget);
+      expect(find.byKey(exportingChangeFolderButtonKey), findsOneWidget);
+      expect(find.byKey(exportingErrorBackButtonKey), findsOneWidget);
+
+      // Retry reuses previously chosen folder without reopening picker.
+      await tester.tap(find.byKey(exportingRetryButtonKey));
+      await tester.pump();
+      for (var i = 0; i < 400; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 5));
+        if (find.text('导出失败').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(pickerCalls, 1);
+
+      // Change folder re-opens picker.
+      nextPickedPath = outDir2.path;
+      await tester.tap(find.byKey(exportingChangeFolderButtonKey));
+      await tester.pump();
+      for (var i = 0; i < 400; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 5));
+        if (find.text('导出失败').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(pickerCalls, 2);
+
+      // Back button pops cleanly.
+      await tester.tap(find.byKey(exportingErrorBackButtonKey));
+      await tester.pumpAndSettle();
+      expect(find.byType(ExportingScreen), findsNothing);
     },
   );
 }

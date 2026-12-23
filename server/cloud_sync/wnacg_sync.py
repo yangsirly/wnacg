@@ -33,8 +33,12 @@ import site_verify
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DEFAULT_TRUSTED_PROXIES = "127.0.0.1,::1"
+DEFAULT_ALLOWED_ORIGINS = ""
+DEFAULT_MAX_DB_BYTES = 512 * 1024 * 1024
+DEFAULT_MAX_USERS = 1000
 TOKEN_BYTES = 32
 TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
+TOKEN_REFRESH_INTERVAL_SECONDS = 24 * 60 * 60
 PAIR_TTL_SECONDS = 300
 PAIR_CODE_LIMIT = 5
 PAIR_CODE_WINDOW = 600
@@ -43,7 +47,13 @@ REDEEM_WINDOW = 600
 REDEEM_IP_LIMIT = 30
 SESSION_IP_LIMIT = 20
 SESSION_IP_WINDOW = 600
+UPLOAD_USER_LIMIT = 30
+UPLOAD_IP_LIMIT = 60
+UPLOAD_WINDOW = 600
 REQUEST_TIMEOUT_SECONDS = 5
+UPLOAD_BODY_DEADLINE_SECONDS = 30.0
+WORKER_ACQUIRE_TIMEOUT_SECONDS = 1.0
+UPLOAD_GATE_TIMEOUT_SECONDS = 5.0
 MAX_CONCURRENT_CONNECTIONS = 16
 HISTORY_UPLOAD_CONCURRENCY = 1
 BUCKET_UPLOAD_CONCURRENCY = 2
@@ -76,6 +86,7 @@ VERIFY_STATUS = {
     "bad_origin": 400,
     "cookie_missing": 400,
     "not_logged_in": 401,
+    "origin_not_allowed": 403,
     "cloudflare": 403,
     "cross_origin": 403,
     "redirect_rejected": 403,
@@ -83,6 +94,10 @@ VERIFY_STATUS = {
     "upstream_too_large": 502,
     "upstream": 502,
 }
+
+
+class UserLimitError(Exception):
+    pass
 
 
 def now_ms(clock) -> int:
@@ -108,10 +123,21 @@ def code_hash(code: str) -> str:
 
 
 class Store:
-    def __init__(self, data_dir: str) -> None:
+    def __init__(
+        self,
+        data_dir: str,
+        max_db_bytes: int = DEFAULT_MAX_DB_BYTES,
+        max_users: int = DEFAULT_MAX_USERS,
+    ) -> None:
+        if int(max_db_bytes) < 0:
+            raise ValueError("bad_max_db_bytes")
+        if int(max_users) < 0:
+            raise ValueError("bad_max_users")
         ensure_private_dir(data_dir)
         self.data_dir = data_dir
         self.path = os.path.join(data_dir, "sync.db")
+        self.max_db_bytes = int(max_db_bytes)
+        self.max_users = int(max_users)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
@@ -122,6 +148,22 @@ class Store:
         self._conn.execute("PRAGMA cache_size=-256")
         self._conn.execute("PRAGMA mmap_size=0")
         self._migrate()
+        if self.max_db_bytes > 0:
+            page_size = int(self._conn.execute("PRAGMA page_size").fetchone()[0])
+            current_pages = int(self._conn.execute("PRAGMA page_count").fetchone()[0])
+            target_pages = max(
+                current_pages + 32,
+                (self.max_db_bytes + page_size - 1) // page_size,
+            )
+            self._conn.execute(f"PRAGMA max_page_count = {target_pages}")
+        self._blob_sizes: dict[tuple[str, str], int] = {}
+        self._total_blob_bytes = 0
+        for row in self._conn.execute(
+            "SELECT sync_user_id, name, LENGTH(ciphertext) AS size FROM blobs"
+        ):
+            size = int(row["size"])
+            self._blob_sizes[(row["sync_user_id"], row["name"])] = size
+            self._total_blob_bytes += size
         if os.name != "nt":
             os.chmod(self.path, 0o600)
 
@@ -176,10 +218,22 @@ class Store:
         cleaned = nicename.strip()
         if not cleaned or cleaned == _RETIRED_FALLBACK_NICENAME:
             raise ValueError("invalid nicename")
-        user_id = hashlib.sha256(f"{origin}\n{nicename}".encode("utf-8")).hexdigest()
+        user_id = hashlib.sha256(f"{origin}\n{nicename}".encode()).hexdigest()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if self.max_users > 0:
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM users WHERE sync_user_id = ?",
+                        (user_id,),
+                    ).fetchone()
+                    if exists is None:
+                        user_count = int(
+                            self._conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                        )
+                        if user_count >= self.max_users:
+                            self._conn.execute("ROLLBACK")
+                            raise UserLimitError("user_limit_reached")
                 self._conn.execute(
                     """
                     INSERT INTO users (sync_user_id, origin, nicename, created_at)
@@ -191,6 +245,8 @@ class Store:
                     (user_id, origin, nicename, moment_ms),
                 )
                 self._conn.execute("COMMIT")
+            except UserLimitError:
+                raise
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -213,7 +269,7 @@ class Store:
                 self._conn.execute("ROLLBACK")
                 raise
 
-    def authenticate(self, token: str, moment_ms: int):
+    def authenticate(self, token: str, moment_ms: int, refresh: bool = True):
         digest = token_hash(token)
         with self._lock:
             row = self._conn.execute(
@@ -222,7 +278,8 @@ class Store:
             ).fetchone()
             if row is None:
                 return None
-            if int(row["expires_at"]) <= moment_ms:
+            expires = int(row["expires_at"])
+            if expires <= moment_ms:
                 self._conn.execute("BEGIN IMMEDIATE")
                 try:
                     self._conn.execute("DELETE FROM tokens WHERE token_hash = ?", (digest,))
@@ -231,17 +288,19 @@ class Store:
                     self._conn.execute("ROLLBACK")
                     raise
                 return None
-            expires = moment_ms + TOKEN_TTL_SECONDS * 1000
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute(
-                    "UPDATE tokens SET expires_at = ? WHERE token_hash = ?",
-                    (expires, digest),
-                )
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+            refresh_threshold_ms = (TOKEN_TTL_SECONDS - TOKEN_REFRESH_INTERVAL_SECONDS) * 1000
+            if refresh and expires - moment_ms <= refresh_threshold_ms:
+                expires = moment_ms + TOKEN_TTL_SECONDS * 1000
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    self._conn.execute(
+                        "UPDATE tokens SET expires_at = ? WHERE token_hash = ?",
+                        (expires, digest),
+                    )
+                    self._conn.execute("COMMIT")
+                except Exception:
+                    self._conn.execute("ROLLBACK")
+                    raise
             return {"token_hash": digest, "sync_user_id": row["sync_user_id"], "expires_at": expires}
 
     def delete_token(self, token: str) -> bool:
@@ -275,6 +334,7 @@ class Store:
         }
 
     def put_blob(self, user_id: str, name: str, if_match: int, ciphertext: bytes, digest: str, moment_ms: int):
+        new_size = len(ciphertext)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -289,6 +349,11 @@ class Store:
                     if if_match != 0:
                         self._conn.execute("ROLLBACK")
                         return "missing", None
+                    old_size = 0
+                    projected = self._total_blob_bytes + new_size
+                    if self.max_db_bytes > 0 and projected > self.max_db_bytes:
+                        self._conn.execute("ROLLBACK")
+                        return "quota_exceeded", None
                     rev = 1
                     self._conn.execute(
                         """
@@ -320,6 +385,11 @@ class Store:
                         }
                         self._conn.execute("ROLLBACK")
                         return "conflict", current
+                    old_size = self._blob_sizes.get((user_id, name), 0)
+                    projected = self._total_blob_bytes - old_size + new_size
+                    if self.max_db_bytes > 0 and new_size > old_size and projected > self.max_db_bytes:
+                        self._conn.execute("ROLLBACK")
+                        return "quota_exceeded", None
                     rev = current_rev + 1
                     self._conn.execute(
                         """
@@ -335,6 +405,13 @@ class Store:
                         "updated_at": moment_ms,
                     }
                 self._conn.execute("COMMIT")
+                self._blob_sizes[(user_id, name)] = new_size
+                self._total_blob_bytes = projected
+            except sqlite3.OperationalError as exc:
+                self._conn.execute("ROLLBACK")
+                if "full" in str(exc).lower():
+                    return "quota_exceeded", None
+                raise
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -497,6 +574,9 @@ class App:
         timeout: float = site_verify.FETCH_TIMEOUT_SECONDS,
         verify_proxy: str | None = None,
         trusted_proxies=None,
+        allowed_origins=None,
+        max_db_bytes: int = DEFAULT_MAX_DB_BYTES,
+        max_users: int = DEFAULT_MAX_USERS,
     ) -> None:
         chosen = transport or site_verify.HttpsTransport(verify_proxy)
         if trusted_proxies is None:
@@ -510,11 +590,21 @@ class App:
                 else ipaddress.ip_network(item, strict=False)
                 for item in trusted_proxies
             )
-        self.store = Store(data_dir)
+        if allowed_origins is None:
+            parsed_allowed_origins = ()
+        elif isinstance(allowed_origins, str):
+            parsed_allowed_origins = site_verify.parse_allowed_origins(allowed_origins)
+        else:
+            items = list(allowed_origins)
+            parsed_allowed_origins = (
+                site_verify.parse_allowed_origins(",".join(items)) if items else ()
+            )
+        self.store = Store(data_dir, max_db_bytes=max_db_bytes, max_users=max_users)
         self.transport = chosen
         self.now = now or time.time
         self.timeout = timeout
         self.trusted_proxies = parsed_proxies
+        self.allowed_origins = parsed_allowed_origins
         self.limiter = RateLimiter()
         self.log = AuditLog()
 
@@ -530,6 +620,7 @@ class App:
             cookie,
             self.transport,
             timeout=self.timeout,
+            allowed_origins=self.allowed_origins,
         )
         moment = self.moment_ms()
         user_id = self.store.ensure_user(verified.origin, verified.nicename, moment)
@@ -557,9 +648,13 @@ class SyncHTTPServer(ThreadingHTTPServer):
         max_workers: int = MAX_CONCURRENT_CONNECTIONS,
         history_upload_concurrency: int = HISTORY_UPLOAD_CONCURRENCY,
         bucket_upload_concurrency: int = BUCKET_UPLOAD_CONCURRENCY,
+        worker_acquire_timeout: float = WORKER_ACQUIRE_TIMEOUT_SECONDS,
+        upload_gate_timeout: float = UPLOAD_GATE_TIMEOUT_SECONDS,
     ) -> None:
         self.app = app
         self.max_workers = max(1, int(max_workers))
+        self.worker_acquire_timeout = max(0.0, float(worker_acquire_timeout))
+        self.upload_gate_timeout = max(0.0, float(upload_gate_timeout))
         self._worker_slots = threading.BoundedSemaphore(self.max_workers)
         self.history_upload_gate = threading.BoundedSemaphore(
             max(1, int(history_upload_concurrency))
@@ -570,11 +665,42 @@ class SyncHTTPServer(ThreadingHTTPServer):
         self._closing = threading.Event()
         super().__init__(address, Handler)
 
+    def _reject_overloaded(self, request) -> None:
+        body = b'{"error":"overloaded"}'
+        response = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: application/json; charset=utf-8\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode("ascii")
+            + b"Connection: close\r\n"
+            b"Cache-Control: no-store\r\n"
+            b"X-Content-Type-Options: nosniff\r\n\r\n"
+            + body
+        )
+        try:
+            request.settimeout(0.5)
+            request.sendall(response)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
     def process_request(self, request, client_address) -> None:
-        while not self._worker_slots.acquire(timeout=0.1):
+        deadline = time.monotonic() + self.worker_acquire_timeout
+        acquired = False
+        while True:
             if self._closing.is_set():
                 self.shutdown_request(request)
                 return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                acquired = self._worker_slots.acquire(blocking=False)
+                break
+            if self._worker_slots.acquire(timeout=min(0.1, remaining)):
+                acquired = True
+                break
+        if not acquired:
+            self._reject_overloaded(request)
+            return
         try:
             super().process_request(request, client_address)
         except Exception:
@@ -601,16 +727,67 @@ class SyncHTTPServer(ThreadingHTTPServer):
         return
 
 
+class _DeadlineFile:
+    """Wrap rfile so header and body reads tighten the socket timeout to a wall-clock deadline."""
+
+    def __init__(self, raw, conn, get_deadline) -> None:
+        self._raw = raw
+        self._conn = conn
+        self._get_deadline = get_deadline
+
+    def _apply(self) -> None:
+        deadline = self._get_deadline()
+        if deadline is None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request_timeout")
+        self._conn.settimeout(remaining)
+
+    def readline(self, size: int = -1) -> bytes:
+        self._apply()
+        return self._raw.readline(size)
+
+    def read(self, size: int = -1) -> bytes:
+        self._apply()
+        return self._raw.read(size)
+
+    def read1(self, size: int = -1) -> bytes:
+        self._apply()
+        read_fn = getattr(self._raw, "read1", self._raw.read)
+        return read_fn(size)
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "wnacg-sync"
     sys_version = ""
     timeout = REQUEST_TIMEOUT_SECONDS
+    upload_timeout = UPLOAD_BODY_DEADLINE_SECONDS
 
     def setup(self) -> None:
+        self._request_deadline: float | None = None
+        self._body_deadline: float | None = None
         super().setup()
         if self.timeout is not None:
             self.connection.settimeout(self.timeout)
+        self.rfile = _DeadlineFile(self.rfile, self.connection, self._active_deadline)
+
+    def _active_deadline(self) -> float | None:
+        if self._body_deadline is not None:
+            return self._body_deadline
+        return self._request_deadline
+
+    def _apply_deadline(self, deadline: float | None) -> None:
+        if deadline is None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request_timeout")
+        self.connection.settimeout(remaining)
 
     def log_message(self, fmt, *args):
         return
@@ -620,7 +797,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self._sent = False
+        self._body_deadline = None
+        base_timeout = (
+            float(self.timeout)
+            if self.timeout is not None
+            else float(REQUEST_TIMEOUT_SECONDS)
+        )
+        self._request_deadline = time.monotonic() + base_timeout
         try:
+            self._apply_deadline(self._request_deadline)
             super().handle_one_request()
         except (ConnectionError, TimeoutError):
             self.close_connection = True
@@ -698,12 +883,42 @@ class Handler(BaseHTTPRequestHandler):
         session = self._session(close_on_fail=True)
         if session is None:
             return
+        app = self.server.app
+        moment = app.now()
+        ip = self._client_ip()
+        if not app.limiter.allow(
+            f"put-user:{session['sync_user_id']}",
+            UPLOAD_USER_LIMIT,
+            UPLOAD_WINDOW,
+            moment,
+        ) or not app.limiter.allow(
+            f"put-ip:{ip}",
+            UPLOAD_IP_LIMIT,
+            UPLOAD_WINDOW,
+            moment,
+        ):
+            self.close_connection = True
+            self._json(429, {"error": "rate_limited"})
+            return
+        if_match = _parse_if_match(self.headers.get("If-Match"))
+        if if_match is None:
+            self.close_connection = True
+            if self.headers.get("If-Match") is None:
+                self._json(428, {"error": "if_match_required"})
+            else:
+                self._json(400, {"error": "bad_if_match"})
+            return
         gate = (
             self.server.history_upload_gate
             if name == "history"
             else self.server.bucket_upload_gate
         )
-        with gate:
+        if not gate.acquire(timeout=self.server.upload_gate_timeout):
+            self.close_connection = True
+            self._json(503, {"error": "upload_busy"})
+            return
+        try:
+            self._body_deadline = time.monotonic() + float(self.upload_timeout)
             raw = self._read_limited(json_body_limit(limit))
             if raw is None:
                 return
@@ -719,22 +934,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(status, {"error": parsed})
                 return
             ciphertext, digest = parsed
-            if_match = _parse_if_match(self.headers.get("If-Match"))
-            if if_match is None:
-                if self.headers.get("If-Match") is None:
-                    self._json(428, {"error": "if_match_required"})
-                else:
-                    self._json(400, {"error": "bad_if_match"})
-                return
-            outcome, row = self.server.app.store.put_blob(
+            outcome, row = app.store.put_blob(
                 session["sync_user_id"],
                 name,
                 if_match,
                 ciphertext,
                 digest,
-                self.server.app.moment_ms(),
+                app.moment_ms(),
             )
             del ciphertext
+            if outcome == "quota_exceeded":
+                self._json(507, {"error": "storage_quota_exceeded"})
+                return
             if outcome == "conflict":
                 self._json(409, _bucket_json(row))
                 return
@@ -742,6 +953,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(412, {"error": "precondition_failed"})
                 return
             self._json(200, _bucket_meta_json(row))
+        finally:
+            self._body_deadline = None
+            gate.release()
 
     def _post(self) -> None:
         path = self._route()
@@ -767,7 +981,11 @@ class Handler(BaseHTTPRequestHandler):
         if token is None:
             self._json(401, {"error": "unauthorized"})
             return
-        session = self.server.app.store.authenticate(token, self.server.app.moment_ms())
+        session = self.server.app.store.authenticate(
+            token,
+            self.server.app.moment_ms(),
+            refresh=False,
+        )
         if session is None:
             self._json(401, {"error": "unauthorized"})
             return
@@ -804,6 +1022,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.server.app.open_session(origin, cookie)
             except site_verify.VerifyError as exc:
                 self._json(VERIFY_STATUS.get(exc.code, 502), {"error": exc.code})
+                return
+            except UserLimitError:
+                self._json(503, {"error": "user_limit_reached"})
                 return
             self._json(200, body)
         finally:
@@ -959,7 +1180,28 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._json(413, {"error": "too_large"})
             return None
-        data = self.rfile.read(length)
+        deadline = self._active_deadline()
+        chunks: list[bytes] = []
+        remaining_bytes = length
+        read_fn = getattr(self.rfile, "read1", self.rfile.read)
+        try:
+            while remaining_bytes > 0:
+                self._apply_deadline(deadline)
+                chunk = read_fn(min(65536, remaining_bytes))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining_bytes -= len(chunk)
+        except TimeoutError:
+            self.close_connection = True
+            if not self._sent:
+                try:
+                    self.connection.settimeout(1.0)
+                    self._json(408, {"error": "request_timeout"})
+                except OSError:
+                    pass
+            return None
+        data = b"".join(chunks)
         if len(data) != length:
             self.close_connection = True
             self._json(400, {"error": "bad_length"})
@@ -1155,15 +1397,39 @@ def main(argv: list[str] | None = None) -> int:
         "--trusted-proxies",
         default=os.environ.get("WNACG_SYNC_TRUSTED_PROXIES", DEFAULT_TRUSTED_PROXIES),
     )
+    parser.add_argument(
+        "--allowed-origins",
+        default=os.environ.get("WNACG_SYNC_ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS),
+    )
+    parser.add_argument(
+        "--max-db-bytes",
+        default=os.environ.get("WNACG_SYNC_MAX_DB_BYTES", str(DEFAULT_MAX_DB_BYTES)),
+    )
+    parser.add_argument(
+        "--max-users",
+        default=os.environ.get("WNACG_SYNC_MAX_USERS", str(DEFAULT_MAX_USERS)),
+    )
     args = parser.parse_args(argv)
     if args.port < 1 or args.port > 65535:
         return 2
     try:
         verify_proxy = site_verify.parse_verify_proxy(os.environ.get("WNACG_SYNC_VERIFY_PROXY"))
         trusted_proxies = parse_trusted_proxies(args.trusted_proxies)
+        allowed_origins = site_verify.parse_allowed_origins(args.allowed_origins)
+        max_db_bytes = int(args.max_db_bytes)
+        max_users = int(args.max_users)
+        if max_db_bytes < 0 or max_users < 0:
+            raise ValueError("negative_limit")
     except ValueError:
         return 2
-    app = App(args.data_dir, verify_proxy=verify_proxy, trusted_proxies=trusted_proxies)
+    app = App(
+        args.data_dir,
+        verify_proxy=verify_proxy,
+        trusted_proxies=trusted_proxies,
+        allowed_origins=allowed_origins,
+        max_db_bytes=max_db_bytes,
+        max_users=max_users,
+    )
     httpd = SyncHTTPServer((args.host, args.port), app)
     try:
         httpd.serve_forever()

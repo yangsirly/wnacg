@@ -11,11 +11,7 @@ const String contentConvertPropertyKey = 'contentConvertMode';
 const String contentConvertLoadFailedMessage = '繁简转换词典加载失败，已回退原文';
 const String contentConvertSaveFailedMessage = '繁简转换设置保存失败，请重试';
 
-enum ContentConvertMode {
-  off,
-  s2t,
-  t2s,
-}
+enum ContentConvertMode { off, s2t, t2s }
 
 final contentConvertEvent = Event<EventArgs>();
 
@@ -80,10 +76,7 @@ Future<({bool ok, String? errorMessage})> _persistContentConvertMode(
   int seq,
 ) async {
   try {
-    await methods.saveProperty(
-      k: contentConvertPropertyKey,
-      v: mode.name,
-    );
+    await methods.saveProperty(k: contentConvertPropertyKey, v: mode.name);
     return (ok: seq == _loadSeq, errorMessage: null);
   } catch (error) {
     if (seq != _loadSeq) {
@@ -275,34 +268,6 @@ class CcText extends StatelessWidget {
         overflow: overflow,
         softWrap: softWrap,
         strutStyle: strutStyle,
-      ),
-    );
-  }
-}
-
-/// 与 SelectableText 用法一致, 选择复制得到转换后的文本
-class CcSelectableText extends StatelessWidget {
-  final String data;
-  final TextStyle? style;
-  final TextAlign? textAlign;
-  final int? maxLines;
-
-  const CcSelectableText(
-    this.data, {
-    super.key,
-    this.style,
-    this.textAlign,
-    this.maxLines,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return CcBuilder(
-      (context) => SelectableText(
-        ccConvert(data),
-        style: style,
-        textAlign: textAlign,
-        maxLines: maxLines,
       ),
     );
   }

@@ -377,42 +377,6 @@ void main() {
     PaintingBinding.instance.imageCache.clearLiveImages();
   });
 
-  group('computeComicDetailPopTransition', () {
-    test(
-      'fades non-cover detail content out in place before cover begins gliding',
-      () {
-        final start = computeComicDetailPopTransition(routeAnimationValue: 1.0);
-        expect(start.contentOpacity, closeTo(1.0, 0.001));
-        expect(start.coverGlideProgress, closeTo(0.0, 0.001));
-
-        // Early pop (20% elapsed): non-cover content is mostly gone while the
-        // cover has not started moving off its detail position yet.
-        final early = computeComicDetailPopTransition(routeAnimationValue: 0.8);
-        expect(early.contentOpacity, lessThan(0.25));
-        expect(early.contentOpacity, greaterThan(0.0));
-        expect(early.coverGlideProgress, closeTo(0.0, 0.001));
-
-        // At content fade completion (28% elapsed): content is fully invisible
-        // while the cover has barely launched its glide.
-        final handoff = computeComicDetailPopTransition(
-          routeAnimationValue: 1.0 - kComicDetailPopContentFadeEnd,
-        );
-        expect(handoff.contentOpacity, closeTo(0.0, 0.001));
-        expect(handoff.coverGlideProgress, lessThan(0.05));
-
-        // Midpoint (50% elapsed): content remains fully hidden while only the
-        // cover glides cleanly across the revealed list.
-        final mid = computeComicDetailPopTransition(routeAnimationValue: 0.5);
-        expect(mid.contentOpacity, closeTo(0.0, 0.001));
-        expect(mid.coverGlideProgress, inExclusiveRange(0.4, 0.8));
-
-        final end = computeComicDetailPopTransition(routeAnimationValue: 0.0);
-        expect(end.contentOpacity, closeTo(0.0, 0.001));
-        expect(end.coverGlideProgress, closeTo(1.0, 0.001));
-      },
-    );
-  });
-
   group('phone viewport motion and navigation races', () {
     testWidgets('keeps source and target image state mounted through flights', (
       tester,

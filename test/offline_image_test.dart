@@ -933,9 +933,11 @@ void main() {
 
         expect(find.byType(Image), findsOneWidget);
         final cardImage = tester.widget<Image>(find.byType(Image));
-        expect(cardImage.image, isA<FileImage>());
+        expect(cardImage.image, isA<ResizeImage>());
+        final cardProvider = (cardImage.image as ResizeImage).imageProvider;
+        expect(cardProvider, isA<FileImage>());
         expect(
-          p.normalize((cardImage.image as FileImage).file.path),
+          p.normalize((cardProvider as FileImage).file.path),
           equals(canonicalCoverPath),
         );
 
@@ -953,9 +955,11 @@ void main() {
         );
         expect(find.byType(Image), findsOneWidget);
         final exportImage = tester.widget<Image>(find.byType(Image));
-        expect(exportImage.image, isA<FileImage>());
+        expect(exportImage.image, isA<ResizeImage>());
+        final exportProvider = (exportImage.image as ResizeImage).imageProvider;
+        expect(exportProvider, isA<FileImage>());
         expect(
-          p.normalize((exportImage.image as FileImage).file.path),
+          p.normalize((exportProvider as FileImage).file.path),
           equals(canonicalCoverPath),
         );
 
@@ -992,9 +996,11 @@ void main() {
         expect(find.byKey(const Key('CONTINUE_READ_BUTTON')), findsOneWidget);
         expect(find.byType(Image), findsOneWidget);
         final detailImage = tester.widget<Image>(find.byType(Image));
-        expect(detailImage.image, isA<FileImage>());
+        expect(detailImage.image, isA<ResizeImage>());
+        final detailProvider = (detailImage.image as ResizeImage).imageProvider;
+        expect(detailProvider, isA<FileImage>());
         expect(
-          p.normalize((detailImage.image as FileImage).file.path),
+          p.normalize((detailProvider as FileImage).file.path),
           equals(canonicalCoverPath),
         );
 

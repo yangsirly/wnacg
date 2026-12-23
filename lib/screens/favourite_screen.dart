@@ -3,8 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wnacg/backend/account.dart' as account;
+import 'package:wnacg/backend/downloads.dart' as downloads;
 import 'package:wnacg/backend/favorite_membership.dart' as fm;
+import 'package:wnacg/backend/history.dart' as history;
 import 'package:wnacg/basic/commons.dart';
+import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/login_state.dart';
@@ -53,8 +56,16 @@ const Key favouriteManageWriteProgressKey = Key(
 );
 const Key favouriteFilterInputKey = Key('FAVOURITE_FILTER_INPUT');
 const Key favouriteFilterClearButtonKey = Key('FAVOURITE_FILTER_CLEAR_BUTTON');
+const Key favouriteFilterAllChipKey = Key('FAVOURITE_FILTER_ALL_CHIP');
+const Key favouriteFilterDownloadedChipKey = Key(
+  'FAVOURITE_FILTER_DOWNLOADED_CHIP',
+);
+const Key favouriteFilterUnreadChipKey = Key('FAVOURITE_FILTER_UNREAD_CHIP');
+const Key favouriteFilterReadChipKey = Key('FAVOURITE_FILTER_READ_CHIP');
 
 enum _FavouriteShareAction { copyLoaded }
+
+enum _FavouriteReadFilter { all, unread, read }
 
 class _PagerLists {
   final List<ComicSimple> data;
@@ -157,7 +168,7 @@ class FavouriteScreen extends StatefulWidget {
 }
 
 class _FavouriteScreenState extends State<FavouriteScreen>
-    with AutomaticKeepAliveClientMixin, RouteAware {
+    with AutomaticKeepAliveClientMixin, RouteAware, WidgetsBindingObserver {
   @override
   bool get wantKeepAlive => true;
 
@@ -165,6 +176,13 @@ class _FavouriteScreenState extends State<FavouriteScreen>
   final ComicPagerController _pagerController = ComicPagerController();
   final TextEditingController _filterController = TextEditingController();
   String _filterQuery = '';
+  bool _filterDownloadedOnly = false;
+  _FavouriteReadFilter _readFilter = _FavouriteReadFilter.all;
+  final Set<int> _loadedComicIds = <int>{};
+  Set<int> _viewedIds = <int>{};
+  Set<int> _downloadedIds = <int>{};
+  int _localStatusLoadSeq = 0;
+  StreamSubscription<void>? _historySub;
   int _partitionId = 0;
   int _pagerGeneration = 0;
   Key _pagerKey = UniqueKey();
@@ -206,6 +224,8 @@ class _FavouriteScreenState extends State<FavouriteScreen>
 
   void _resetPager() {
     _shareCapture = null;
+    _loadedComicIds.clear();
+    _viewedIds = <int>{};
     _pagerGeneration++;
     _pagerKey = UniqueKey();
     _pagerSession = _capturePagerSession();
@@ -259,6 +279,12 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     loginEvent.subscribe(_onAuthOrHostChanged);
     hostEvent.subscribe(_onAuthOrHostChanged);
     fm.favorites.addListener(_onFavoritesMembershipChanged);
+    WidgetsBinding.instance.addObserver(this);
+    _historySub = history.historyChanges.listen((_) {
+      unawaited(_refreshLocalStatuses());
+    });
+    downloads.downloadBusy.addListener(_onDownloadBusyChanged);
+    unawaited(_refreshLocalStatuses());
     if (_observedLoginState == LoginState.success) {
       unawaited(_refreshPartitions());
     }
@@ -278,9 +304,19 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     final nextTabActive = FeedVisibilityScope.isActiveOf(context);
     if (_tabActive != nextTabActive) {
       _tabActive = nextTabActive;
+      if (_isShelfVisible) {
+        unawaited(_refreshLocalStatuses());
+      }
       if (_isShelfVisible && _pendingMembershipRefresh) {
         _scheduleMembershipRefreshIfReady();
       }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshLocalStatuses());
     }
   }
 
@@ -295,6 +331,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       return;
     }
     _routeCovered = false;
+    unawaited(_refreshLocalStatuses());
     if (_isShelfVisible && _pendingMembershipRefresh) {
       _scheduleMembershipRefreshIfReady();
     }
@@ -303,6 +340,10 @@ class _FavouriteScreenState extends State<FavouriteScreen>
   @override
   void dispose() {
     _partitionLoadSeq++;
+    _localStatusLoadSeq++;
+    _historySub?.cancel();
+    downloads.downloadBusy.removeListener(_onDownloadBusyChanged);
+    WidgetsBinding.instance.removeObserver(this);
     fm.favorites.removeListener(_onFavoritesMembershipChanged);
     loginEvent.unsubscribe(_onAuthOrHostChanged);
     hostEvent.unsubscribe(_onAuthOrHostChanged);
@@ -315,15 +356,69 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     super.dispose();
   }
 
+  void _onDownloadBusyChanged() {
+    unawaited(_refreshLocalStatuses());
+  }
+
+  Future<void> _refreshLocalStatuses({
+    Iterable<int> extraComicIds = const <int>[],
+  }) async {
+    final seq = ++_localStatusLoadSeq;
+    final idsToCheck = <int>{..._loadedComicIds, ...extraComicIds};
+    try {
+      final downloaded = await Zone.root.run(
+        () => methods.completedDownloadIds().catchError((_) => <int>{}),
+      );
+      Map<String, bool> viewLogs = const <String, bool>{};
+      if (idsToCheck.isNotEmpty) {
+        final idList = idsToCheck.toList(growable: false);
+        viewLogs = await Zone.root.run(
+          () => methods.hasViewLogs(idList).catchError((_) => <String, bool>{}),
+        );
+      }
+      if (!mounted || seq != _localStatusLoadSeq) {
+        return;
+      }
+      final nextViewed = <int>{};
+      for (final entry in viewLogs.entries) {
+        if (entry.value) {
+          final parsed = int.tryParse(entry.key);
+          if (parsed != null) {
+            nextViewed.add(parsed);
+          }
+        }
+      }
+      final downloadedChanged =
+          downloaded.length != _downloadedIds.length ||
+          !_downloadedIds.containsAll(downloaded);
+      final viewedChanged =
+          nextViewed.length != _viewedIds.length ||
+          !_viewedIds.containsAll(nextViewed);
+      if (downloadedChanged || viewedChanged) {
+        setState(() {
+          _downloadedIds = downloaded;
+          _viewedIds = nextViewed;
+        });
+      }
+    } catch (_) {}
+  }
+
+  bool get _hasActiveStatusFilter =>
+      _filterDownloadedOnly || _readFilter != _FavouriteReadFilter.all;
+
   void _clearLocalFilterState() {
     if (_filterQuery.isNotEmpty || _filterController.text.isNotEmpty) {
       _filterController.clear();
       _filterQuery = '';
     }
+    _filterDownloadedOnly = false;
+    _readFilter = _FavouriteReadFilter.all;
   }
 
   void _clearFilterAndRebuild() {
-    if (_filterQuery.isEmpty && _filterController.text.isEmpty) {
+    if (_filterQuery.isEmpty &&
+        _filterController.text.isEmpty &&
+        !_hasActiveStatusFilter) {
       return;
     }
     setState(() {
@@ -333,11 +428,34 @@ class _FavouriteScreenState extends State<FavouriteScreen>
 
   bool Function(ComicSimple item)? _buildLocalItemFilter() {
     final normalizedQuery = _filterQuery.trim().toLowerCase();
-    if (normalizedQuery.isEmpty) {
+    final hasTextFilter = normalizedQuery.isNotEmpty;
+    final filterDownloadedOnly = _filterDownloadedOnly;
+    final readFilter = _readFilter;
+    if (!hasTextFilter &&
+        !filterDownloadedOnly &&
+        readFilter == _FavouriteReadFilter.all) {
       return null;
     }
-    final convertedQuery = ccConvert(normalizedQuery).toLowerCase();
+    final convertedQuery = hasTextFilter
+        ? ccConvert(normalizedQuery).toLowerCase()
+        : '';
+    final downloadedIds = _downloadedIds;
+    final viewedIds = _viewedIds;
     return (ComicSimple item) {
+      if (filterDownloadedOnly && !downloadedIds.contains(item.id)) {
+        return false;
+      }
+      if (readFilter == _FavouriteReadFilter.read &&
+          !viewedIds.contains(item.id)) {
+        return false;
+      }
+      if (readFilter == _FavouriteReadFilter.unread &&
+          viewedIds.contains(item.id)) {
+        return false;
+      }
+      if (!hasTextFilter) {
+        return true;
+      }
       final rawTitle = item.title.toLowerCase();
       if (rawTitle.contains(normalizedQuery) ||
           rawTitle.contains(convertedQuery)) {
@@ -988,68 +1106,145 @@ class _FavouriteScreenState extends State<FavouriteScreen>
 
   Widget _buildLocalFilterBar(BuildContext context) {
     final theme = Theme.of(context);
-    final hasQuery = _filterQuery.isNotEmpty;
+    final hasActiveFilter = _filterQuery.isNotEmpty || _hasActiveStatusFilter;
+    final allSelected = !_hasActiveStatusFilter;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
-      child: TextField(
-        key: favouriteFilterInputKey,
-        controller: _filterController,
-        textInputAction: TextInputAction.search,
-        style: theme.textTheme.bodyMedium,
-        onChanged: (value) {
-          if (value == _filterQuery) {
-            return;
-          }
-          setState(() {
-            _filterQuery = value;
-          });
-        },
-        decoration: InputDecoration(
-          hintText: '筛选当前已加载标题',
-          isDense: true,
-          filled: true,
-          fillColor: theme.colorScheme.surfaceContainerHighest.withValues(
-            alpha: 0.45,
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            key: favouriteFilterInputKey,
+            controller: _filterController,
+            textInputAction: TextInputAction.search,
+            style: theme.textTheme.bodyMedium,
+            onChanged: (value) {
+              if (value == _filterQuery) {
+                return;
+              }
+              setState(() {
+                _filterQuery = value;
+              });
+            },
+            decoration: InputDecoration(
+              hintText: '筛选当前已加载标题',
+              isDense: true,
+              filled: true,
+              fillColor: theme.colorScheme.surfaceContainerHighest.withValues(
+                alpha: 0.45,
+              ),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 8,
+              ),
+              prefixIcon: const Icon(Icons.search, size: 18),
+              prefixIconConstraints: const BoxConstraints(
+                minWidth: 36,
+                minHeight: 36,
+              ),
+              suffixIcon: hasActiveFilter
+                  ? IconButton(
+                      key: favouriteFilterClearButtonKey,
+                      tooltip: '清除筛选',
+                      onPressed: _clearFilterAndRebuild,
+                      icon: const Icon(Icons.close, size: 18),
+                      visualDensity: VisualDensity.compact,
+                    )
+                  : null,
+              suffixIconConstraints: const BoxConstraints(
+                minWidth: 36,
+                minHeight: 36,
+              ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(
+                  color: theme.colorScheme.outlineVariant.withValues(
+                    alpha: 0.7,
+                  ),
+                ),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(
+                  color: theme.colorScheme.outlineVariant.withValues(
+                    alpha: 0.7,
+                  ),
+                ),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(color: theme.colorScheme.primary),
+              ),
+            ),
           ),
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 10,
-            vertical: 8,
-          ),
-          prefixIcon: const Icon(Icons.search, size: 18),
-          prefixIconConstraints: const BoxConstraints(
-            minWidth: 36,
-            minHeight: 36,
-          ),
-          suffixIcon: hasQuery
-              ? IconButton(
-                  key: favouriteFilterClearButtonKey,
-                  tooltip: '清除筛选',
-                  onPressed: _clearFilterAndRebuild,
-                  icon: const Icon(Icons.close, size: 18),
+          const SizedBox(height: 2),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                FilterChip(
+                  key: favouriteFilterAllChipKey,
+                  label: const Text('全部'),
+                  selected: allSelected,
                   visualDensity: VisualDensity.compact,
-                )
-              : null,
-          suffixIconConstraints: const BoxConstraints(
-            minWidth: 36,
-            minHeight: 36,
-          ),
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(8),
-            borderSide: BorderSide(
-              color: theme.colorScheme.outlineVariant.withValues(alpha: 0.7),
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                  onSelected: (_) {
+                    if (allSelected) {
+                      return;
+                    }
+                    setState(() {
+                      _filterDownloadedOnly = false;
+                      _readFilter = _FavouriteReadFilter.all;
+                    });
+                  },
+                ),
+                const SizedBox(width: 8),
+                FilterChip(
+                  key: favouriteFilterDownloadedChipKey,
+                  label: const Text('已下载'),
+                  selected: _filterDownloadedOnly,
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                  onSelected: (selected) {
+                    setState(() {
+                      _filterDownloadedOnly = selected;
+                    });
+                  },
+                ),
+                const SizedBox(width: 8),
+                FilterChip(
+                  key: favouriteFilterUnreadChipKey,
+                  label: const Text('未读'),
+                  selected: _readFilter == _FavouriteReadFilter.unread,
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                  onSelected: (selected) {
+                    setState(() {
+                      _readFilter = selected
+                          ? _FavouriteReadFilter.unread
+                          : _FavouriteReadFilter.all;
+                    });
+                  },
+                ),
+                const SizedBox(width: 8),
+                FilterChip(
+                  key: favouriteFilterReadChipKey,
+                  label: const Text('已读'),
+                  selected: _readFilter == _FavouriteReadFilter.read,
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                  onSelected: (selected) {
+                    setState(() {
+                      _readFilter = selected
+                          ? _FavouriteReadFilter.read
+                          : _FavouriteReadFilter.all;
+                    });
+                  },
+                ),
+              ],
             ),
           ),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(8),
-            borderSide: BorderSide(
-              color: theme.colorScheme.outlineVariant.withValues(alpha: 0.7),
-            ),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(8),
-            borderSide: BorderSide(color: theme.colorScheme.primary),
-          ),
-        ),
+        ],
       ),
     );
   }
@@ -1064,7 +1259,10 @@ class _FavouriteScreenState extends State<FavouriteScreen>
           controller: _pagerController,
           onPage: (page) => _fetch(page, session),
           showViewedMark: true,
+          showDownloadedMark: true,
+          downloadedIds: _downloadedIds,
           emptyTitle: '暂无收藏',
+          filterEmptyTitle: '没有符合筛选条件的已加载作品',
           onDeleteItems: (items) => _deleteFavourites(items, session),
           onMoveItems: (items) => _moveFavourites(items, session),
           itemFilter: localFilter,
@@ -1328,6 +1526,11 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       final token = session.sessionToken;
       if (token != null && result.comics.isNotEmpty) {
         fm.favorites.recordPage(token, result.comics.map((comic) => comic.id));
+      }
+      if (result.comics.isNotEmpty) {
+        final comicIds = result.comics.map((comic) => comic.id);
+        _loadedComicIds.addAll(comicIds);
+        unawaited(_refreshLocalStatuses(extraComicIds: comicIds));
       }
       return result;
     } on account.AccountSessionChangedException {

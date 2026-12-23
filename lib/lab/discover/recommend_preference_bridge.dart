@@ -15,12 +15,13 @@ import 'discover_store.dart';
 /// Always [empty] when Recommend is disabled, reset, corrupt, or suspended
 /// across an account/session switch.
 class BridgedRecommendPreferences {
-  static const BridgedRecommendPreferences empty = BridgedRecommendPreferences._(
-    active: false,
-    excludedTags: <String>{},
-    tagWeights: <String, double>{},
-    dismissedWorkIds: <int>{},
-  );
+  static const BridgedRecommendPreferences empty =
+      BridgedRecommendPreferences._(
+        active: false,
+        excludedTags: <String>{},
+        tagWeights: <String, double>{},
+        dismissedWorkIds: <int>{},
+      );
 
   final bool active;
 
@@ -127,6 +128,28 @@ class BridgedRecommendPreferences {
       ...toExclusionRules(),
     ]);
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    return other is BridgedRecommendPreferences &&
+        other.active == active &&
+        setEquals(other.excludedTags, excludedTags) &&
+        mapEquals(other.tagWeights, tagWeights) &&
+        setEquals(other.dismissedWorkIds, dismissedWorkIds);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    active,
+    Object.hashAllUnordered(excludedTags),
+    Object.hashAllUnordered(
+      tagWeights.entries.map((entry) => Object.hash(entry.key, entry.value)),
+    ),
+    Object.hashAllUnordered(dismissedWorkIds),
+  );
 }
 
 /// Lightweight snapshot of the active account/origin session used to enforce
@@ -236,8 +259,7 @@ class RecommendPreferenceBridge {
       _boundLoginVersion = 0;
       _boundCustomKey = '';
       _suspendedForSessionSwitch = false;
-    } else if (!_lastObservedEnabled ||
-        styleEpoch != _lastObservedStyleEpoch) {
+    } else if (!_lastObservedEnabled || styleEpoch != _lastObservedStyleEpoch) {
       // Explicit enable or style mutation in the current session re-binds.
       _bindCurrentSession();
     }

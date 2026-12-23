@@ -28,6 +28,7 @@ class BrowserScreen extends StatefulWidget {
   final Uploader? uploader;
   final String? uploaderOrigin;
   final bool inMainTab;
+  final VoidCallback? onOpenUpdates;
 
   const BrowserScreen({
     this.tag = "",
@@ -35,6 +36,7 @@ class BrowserScreen extends StatefulWidget {
     this.uploader,
     this.uploaderOrigin,
     this.inMainTab = false,
+    this.onOpenUpdates,
     super.key,
   });
 
@@ -65,7 +67,8 @@ class _BrowserScreenState extends State<BrowserScreen>
   @override
   void didUpdateWidget(covariant BrowserScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final uploaderChanged = oldWidget.uploader != widget.uploader ||
+    final uploaderChanged =
+        oldWidget.uploader != widget.uploader ||
         oldWidget.uploaderOrigin != widget.uploaderOrigin;
     if (oldWidget.tag != widget.tag || uploaderChanged) {
       _feedGeneration++;
@@ -116,7 +119,8 @@ class _BrowserScreenState extends State<BrowserScreen>
     final reqCate = _cate;
     final reqGeneration = _feedGeneration;
     final uploader = widget.uploader;
-    final updatesScope = uploader == null &&
+    final updatesScope =
+        uploader == null &&
             widget.inMainTab &&
             reqTag.isEmpty &&
             reqCate.isEmpty
@@ -126,11 +130,7 @@ class _BrowserScreenState extends State<BrowserScreen>
       appBar: buildMainTabAppBar(
         context: context,
         automaticallyImplyLeading: !widget.inMainTab,
-        title: CcText(
-          _title(),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
+        title: CcText(_title(), maxLines: 1, overflow: TextOverflow.ellipsis),
         extraPrimaryActions: [
           if (_tag.isEmpty && !_hasUploader) chooseCateAction(context),
         ],
@@ -139,19 +139,22 @@ class _BrowserScreenState extends State<BrowserScreen>
       body: uploader != null && reqHost != _uploaderOrigin
           ? const Center(child: Text('作品列表属于原分流，请返回详情或切回原分流。'))
           : ComicPager(
-              key: Key(updatesScope ?? (uploader == null
-                  ? '$reqHost:$reqTag:$reqCate'
-                  : '$reqHost:uploader:${uploader.listPath}')),
+              key: Key(
+                updatesScope ??
+                    (uploader == null
+                        ? '$reqHost:$reqTag:$reqCate'
+                        : '$reqHost:uploader:${uploader.listPath}'),
+              ),
               updatePositionScope: updatesScope,
               onPage: uploader == null
                   ? (page) => _fetchFor(
-                        tag: reqTag,
-                        cate: reqCate,
-                        requestOrigin: reqHost,
-                        generation: reqGeneration,
-                        page: page,
-                        updatesFeed: updatesScope != null,
-                      )
+                      tag: reqTag,
+                      cate: reqCate,
+                      requestOrigin: reqHost,
+                      generation: reqGeneration,
+                      page: page,
+                      updatesFeed: updatesScope != null,
+                    )
                   : (page) => _fetchUploaderPage(uploader, page),
               showViewedMark: true,
               emptyTitle: uploader != null
@@ -192,21 +195,14 @@ class _BrowserScreenState extends State<BrowserScreen>
     final activeOrigin = shouldCapture ? currentDiscoverOrigin() : '';
     final FetchComicResult result;
     if (tag != "") {
-      result = await methods.fetchComic(
-        "tag",
-        tag,
-        page,
-      );
+      result = await methods.fetchComic("tag", tag, page);
     } else if (cate != "") {
-      result = await methods.fetchComic(
-        "cate",
-        cate,
-        page,
-      );
+      result = await methods.fetchComic("cate", cate, page);
     } else {
       result = await methods.fetchComic("", "", page);
     }
-    final fresh = mounted &&
+    final fresh =
+        mounted &&
         generation == _feedGeneration &&
         tag == _tag &&
         cate == _cate &&
@@ -231,18 +227,26 @@ class _BrowserScreenState extends State<BrowserScreen>
       );
     }
     if (fresh) {
-      unawaited(observeLoadedCreatorPage(result.comics).catchError((Object _) {}));
+      unawaited(
+        observeLoadedCreatorPage(result.comics).catchError((Object _) {}),
+      );
     }
     if (!updatesFeed || !discoverFeedExclusionsEnabled) return result;
     final rules = await discoverFeedRuleCache.load(
       DiscoverSource.updates,
       () => discoverRuleRepository.load(DiscoverSource.updates),
     );
-    if (!mounted || generation != _feedGeneration || tag != _tag || cate != _cate) {
+    if (!mounted ||
+        generation != _feedGeneration ||
+        tag != _tag ||
+        cate != _cate) {
       return result;
     }
     final bridged = await recommendPreferenceBridge.loadForFiltering();
-    if (!mounted || generation != _feedGeneration || tag != _tag || cate != _cate) {
+    if (!mounted ||
+        generation != _feedGeneration ||
+        tag != _tag ||
+        cate != _cate) {
       return result;
     }
     final visible = await filterLoadedFeed(
@@ -253,43 +257,57 @@ class _BrowserScreenState extends State<BrowserScreen>
       rules: rules,
       matcher: discoverMatcherProvider.current,
       bridgedPreferences: bridged,
-      channelKey: tag.isNotEmpty ? 'tag:$tag' : (cate.isNotEmpty ? 'cate:$cate' : 'all'),
+      channelKey: tag.isNotEmpty
+          ? 'tag:$tag'
+          : (cate.isNotEmpty ? 'cate:$cate' : 'all'),
       channelLabel: tag.isNotEmpty
           ? '标签:$tag'
           : (cate.isNotEmpty ? (catesVnMap[cate] ?? '分类:$cate') : '全部更新'),
       page: page,
     );
-    return FetchComicResult(comics: visible, currentPage: result.currentPage, maxPage: result.maxPage);
+    return FetchComicResult(
+      comics: visible,
+      currentPage: result.currentPage,
+      maxPage: result.maxPage,
+    );
   }
 
-  Future<FetchComicResult> _fetchUploaderPage(Uploader uploader, int page) async {
+  Future<FetchComicResult> _fetchUploaderPage(
+    Uploader uploader,
+    int page,
+  ) async {
     final origin = _uploaderOrigin;
-    if (uploader != widget.uploader || host != origin || !uploader.hasValidListRoute) {
+    if (uploader != widget.uploader ||
+        host != origin ||
+        !uploader.hasValidListRoute) {
       throw const site.SiteParseException('无效或已失效的上传者作品列表链接。');
     }
     final initial = uploader.listPath!.trim();
     final path = switch (page) {
       1 => initial,
-      _ when page > 1 &&
-          (page == _loadedUploaderPage ||
-              page == _loadedUploaderPage + 1 ||
-              page == _loadedUploaderPage - 1) =>
+      _
+          when page > 1 &&
+              (page == _loadedUploaderPage ||
+                  page == _loadedUploaderPage + 1 ||
+                  page == _loadedUploaderPage - 1) =>
         _uploaderPagePaths[page],
       _ => null,
     };
     if (path == null) {
       throw site.SiteParseException(
-        page < _loadedUploaderPage
-            ? '没有已验证的上一页链接。'
-            : '没有已验证的下一页链接。',
+        page < _loadedUploaderPage ? '没有已验证的上一页链接。' : '没有已验证的下一页链接。',
       );
     }
     final request = ++_uploaderGeneration;
     final result = await site.fetchUploaderComicPage(
-      host: origin, initialListPath: initial, pageNumber: page,
+      host: origin,
+      initialListPath: initial,
+      pageNumber: page,
       pagePath: page == 1 ? null : path,
     );
-    if (!mounted || request != _uploaderGeneration || host != origin ||
+    if (!mounted ||
+        request != _uploaderGeneration ||
+        host != origin ||
         uploader != widget.uploader) {
       throw const site.SiteParseException('上传者作品列表已切换。');
     }
@@ -320,7 +338,8 @@ class _BrowserScreenState extends State<BrowserScreen>
       _uploaderPagePaths.remove(oldest);
     }
     final next = result.nextPagePath;
-    final canAdvance = result.page.comics.isNotEmpty &&
+    final canAdvance =
+        result.page.comics.isNotEmpty &&
         next != null &&
         next != initial &&
         !_uploaderPagePaths.values.contains(next);
@@ -336,18 +355,41 @@ class _BrowserScreenState extends State<BrowserScreen>
   }
 
   Future<void> _chooseCategory() async {
-    final c = await chooseCate(context);
+    final c = await chooseCate(context, currentCate: _cate);
     if (!mounted || c == null) {
       return;
     }
-    final nextCate = sanitizeCateValue('$c');
+    final nextCate = sanitizeCateValue(c);
     if (widget.inMainTab) {
       if (nextCate.isEmpty) {
         return;
       }
       Navigator.of(context).push(
         MaterialPageRoute<void>(
-          builder: (BuildContext context) => BrowserScreen(cate: nextCate),
+          builder: (BuildContext context) => BrowserScreen(
+            cate: nextCate,
+            onOpenUpdates: widget.onOpenUpdates,
+          ),
+        ),
+      );
+      return;
+    }
+    if (nextCate.isEmpty) {
+      if (widget.onOpenUpdates != null) {
+        widget.onOpenUpdates!.call();
+        if (Navigator.of(context).canPop()) {
+          Navigator.of(context).pop();
+        }
+        return;
+      }
+      if (Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+        return;
+      }
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute<void>(
+          builder: (BuildContext context) =>
+              const BrowserScreen(inMainTab: true),
         ),
       );
       return;
@@ -369,5 +411,4 @@ class _BrowserScreenState extends State<BrowserScreen>
       icon: const Icon(Icons.category_outlined),
     );
   }
-
 }

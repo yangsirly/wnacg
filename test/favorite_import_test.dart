@@ -228,36 +228,36 @@ void main() {
 
     test('grades unique exact, several exacts, a short list and a miss', () {
       TitleMatch match(List<({int id, String title})> hits) {
-        return rankSearchHits(
-          externalTitle: '春の旅',
-          hits: hits,
-        );
+        return rankSearchHits(externalTitle: '春の旅', hits: hits);
       }
 
-      final unique = match(<( {int id, String title})>[
+      final unique = match(<({int id, String title})>[
         (id: 10, title: '春の旅'),
         (id: 11, title: '别的书'),
       ]);
       expect(unique.confidence, MatchConfidence.high);
       expect(unique.hits.first.exact, isTrue);
 
-      final tied = match(<( {int id, String title})>[
+      final tied = match(<({int id, String title})>[
         (id: 10, title: '春の旅'),
         (id: 12, title: '春の旅'),
       ]);
       expect(tied.confidence, MatchConfidence.review);
 
-      final review = match(<( {int id, String title})>[
+      final review = match(<({int id, String title})>[
         (id: 1, title: '甲'),
         (id: 2, title: '乙'),
       ]);
       expect(review.confidence, MatchConfidence.review);
 
-      final crowded = match(<( {int id, String title})>[
+      final crowded = match(<({int id, String title})>[
         for (var i = 1; i <= 6; i++) (id: i, title: '其他$i'),
       ]);
       expect(crowded.confidence, MatchConfidence.miss);
-      expect(match(const <({int id, String title})>[]).confidence, MatchConfidence.miss);
+      expect(
+        match(const <({int id, String title})>[]).confidence,
+        MatchConfidence.miss,
+      );
     });
 
     test('stores an author retry and does not search it automatically', () {
@@ -300,16 +300,13 @@ void main() {
         <int>{11},
       );
       expect(plan.toSave.map((e) => e.externalId), ['a', 'd']);
-      expect(
-        plan.items.map((e) => e.phase),
-        [
-          ImportItemPhase.high,
-          ImportItemPhase.skipped,
-          ImportItemPhase.skipped,
-          ImportItemPhase.review,
-          ImportItemPhase.review,
-        ],
-      );
+      expect(plan.items.map((e) => e.phase), [
+        ImportItemPhase.high,
+        ImportItemPhase.skipped,
+        ImportItemPhase.skipped,
+        ImportItemPhase.review,
+        ImportItemPhase.review,
+      ]);
       final saved = markSaved(plan.items, <int>{10, 12});
       expect(saved[0].phase, ImportItemPhase.saved);
       expect(saved[3].phase, ImportItemPhase.saved);
@@ -365,48 +362,51 @@ void main() {
       expect(jsonText, isNot(contains('email')));
     });
 
-    test('moves pending items through match results and pauses in place', () async {
-      final checkpoint = ImportCheckpoint(
-        source: 'eh',
-        listName: '外部收藏',
-        nextPage: 0,
-        items: const <ImportItem>[
-          ImportItem(externalId: '1', title: '春の旅'),
-          ImportItem(externalId: '2', title: '下一本'),
-        ],
-      );
-      final waits = <Duration>[];
-      final challenged = await matchPending(
-        checkpoint: checkpoint,
-        search: (query) async {
-          throw const SiteChallengeException('cloudflare');
-        },
-        wait: (delay) async => waits.add(delay),
-      );
-      expect(challenged.paused, isTrue);
-      expect(challenged.checkpoint.items[0].phase, ImportItemPhase.pending);
-      expect(challenged.checkpoint.items[1].phase, ImportItemPhase.pending);
-      expect(challenged.checkpoint.pauseReason, contains('暂停'));
+    test(
+      'moves pending items through match results and pauses in place',
+      () async {
+        final checkpoint = ImportCheckpoint(
+          source: 'eh',
+          listName: '外部收藏',
+          nextPage: 0,
+          items: const <ImportItem>[
+            ImportItem(externalId: '1', title: '春の旅'),
+            ImportItem(externalId: '2', title: '下一本'),
+          ],
+        );
+        final waits = <Duration>[];
+        final challenged = await matchPending(
+          checkpoint: checkpoint,
+          search: (query) async {
+            throw const SiteChallengeException('cloudflare');
+          },
+          wait: (delay) async => waits.add(delay),
+        );
+        expect(challenged.paused, isTrue);
+        expect(challenged.checkpoint.items[0].phase, ImportItemPhase.pending);
+        expect(challenged.checkpoint.items[1].phase, ImportItemPhase.pending);
+        expect(challenged.checkpoint.pauseReason, contains('暂停'));
 
-      final matched = await matchPending(
-        checkpoint: checkpoint,
-        search: (query) async => <({int id, String title})>[
-          (id: 10, title: query),
-        ],
-        wait: (delay) async => waits.add(delay),
-        gap: const Duration(milliseconds: 1200),
-      );
-      expect(matched.paused, isFalse);
-      expect(matched.checkpoint.items[0].phase, ImportItemPhase.high);
-      expect(matched.checkpoint.items[0].wnacgId, 10);
-      expect(matched.checkpoint.items[1].phase, ImportItemPhase.high);
-      expect(waits, [favoriteImportGap]);
+        final matched = await matchPending(
+          checkpoint: checkpoint,
+          search: (query) async => <({int id, String title})>[
+            (id: 10, title: query),
+          ],
+          wait: (delay) async => waits.add(delay),
+          gap: const Duration(milliseconds: 1200),
+        );
+        expect(matched.paused, isFalse);
+        expect(matched.checkpoint.items[0].phase, ImportItemPhase.high);
+        expect(matched.checkpoint.items[0].wnacgId, 10);
+        expect(matched.checkpoint.items[1].phase, ImportItemPhase.high);
+        expect(waits, [favoriteImportGap]);
 
-      final retried = retryWithQuery(matched.checkpoint.items[1], '手改词');
-      expect(retried.phase, ImportItemPhase.pending);
-      expect(retried.queryOverride, '手改词');
-      expect(retried.wnacgId, isNull);
-    });
+        final retried = retryWithQuery(matched.checkpoint.items[1], '手改词');
+        expect(retried.phase, ImportItemPhase.pending);
+        expect(retried.queryOverride, '手改词');
+        expect(retried.wnacgId, isNull);
+      },
+    );
   });
 
   group('batch favorite dedup', () {
@@ -434,10 +434,7 @@ void main() {
       expect(result.added, 1);
       expect(
         isAlreadyFavoritedSignal(
-          const AccountException(
-            AccountErrorKind.invalidResponse,
-            '请勿重复',
-          ),
+          const AccountException(AccountErrorKind.invalidResponse, '请勿重复'),
         ),
         isTrue,
       );
@@ -466,215 +463,226 @@ void main() {
       expect(result.steps.single.kind, BatchWriteKind.paused);
     });
 
-    test('waits for the larger of the gap and Retry-After, then continues', () async {
-      final waits = <Duration>[];
-      var attempts = 0;
-      final result = await runBatchFavorite(
-        comicIds: const <int>[7, 8],
-        existingIds: <int>{},
-        favorite: (id) async {
-          attempts++;
-          if (id == 7 && attempts == 1) {
-            throw const SiteHttpException(
-              'slow',
-              statusCode: 429,
-              retryAfter: Duration(seconds: 3),
-            );
-          }
-        },
-        wait: (delay) async => waits.add(delay),
-      );
-      expect(result.added, 2);
-      expect(result.failed, 0);
-      expect(waits, <Duration>[
-        const Duration(seconds: 3),
-        favoriteImportGap,
-      ]);
-      expect(
-        paceDelay(retryAfter: const Duration(milliseconds: 200)),
-        favoriteImportGap,
-      );
-    });
-
-    test('stops immediately when cancelled during gap or Retry-After wait', () async {
-      final calls = <int>[];
-      var cancelled = false;
-      final afterGap = await runBatchFavorite(
-        comicIds: const <int>[1, 2, 3],
-        existingIds: <int>{},
-        cancelled: () => cancelled,
-        favorite: (id) async => calls.add(id),
-        wait: (_) async {
-          cancelled = true;
-        },
-      );
-      expect(calls, [1]);
-      expect(afterGap.paused, isTrue);
-      expect(afterGap.nextIndex, 1);
-      expect(afterGap.failed, 0);
-      expect(afterGap.added, 1);
-
-      calls.clear();
-      cancelled = false;
-      final afterRetry = await runBatchFavorite(
-        comicIds: const <int>[10, 11],
-        existingIds: <int>{},
-        cancelled: () => cancelled,
-        favorite: (id) async {
-          calls.add(id);
-          throw const SiteHttpException(
-            'rate limit',
-            statusCode: 429,
-            retryAfter: Duration(seconds: 2),
-          );
-        },
-        wait: (_) async {
-          cancelled = true;
-        },
-      );
-      expect(calls, [10]);
-      expect(afterRetry.paused, isTrue);
-      expect(afterRetry.nextIndex, 0);
-      expect(afterRetry.failed, 0);
-      expect(afterRetry.steps, isEmpty);
-    });
-
-    test('collectFavoriteIds checks cancellation and truncation at maxPages', () async {
-      var pagesRead = 0;
-      var cancelled = false;
-      await expectLater(
-        () => collectFavoriteIds(
-          (page) async {
-            pagesRead++;
-            cancelled = true;
-            return (ids: <int>[page], maxPage: 3);
+    test(
+      'waits for the larger of the gap and Retry-After, then continues',
+      () async {
+        final waits = <Duration>[];
+        var attempts = 0;
+        final result = await runBatchFavorite(
+          comicIds: const <int>[7, 8],
+          existingIds: <int>{},
+          favorite: (id) async {
+            attempts++;
+            if (id == 7 && attempts == 1) {
+              throw const SiteHttpException(
+                'slow',
+                statusCode: 429,
+                retryAfter: Duration(seconds: 3),
+              );
+            }
           },
+          wait: (delay) async => waits.add(delay),
+        );
+        expect(result.added, 2);
+        expect(result.failed, 0);
+        expect(waits, <Duration>[
+          const Duration(seconds: 3),
+          favoriteImportGap,
+        ]);
+        expect(
+          paceDelay(retryAfter: const Duration(milliseconds: 200)),
+          favoriteImportGap,
+        );
+      },
+    );
+
+    test(
+      'stops immediately when cancelled during gap or Retry-After wait',
+      () async {
+        final calls = <int>[];
+        var cancelled = false;
+        final afterGap = await runBatchFavorite(
+          comicIds: const <int>[1, 2, 3],
+          existingIds: <int>{},
           cancelled: () => cancelled,
-        ),
-        throwsA(isA<FavoriteIdsIncompleteException>()),
-      );
-      expect(pagesRead, 1);
+          favorite: (id) async => calls.add(id),
+          wait: (_) async {
+            cancelled = true;
+          },
+        );
+        expect(calls, [1]);
+        expect(afterGap.paused, isTrue);
+        expect(afterGap.nextIndex, 1);
+        expect(afterGap.failed, 0);
+        expect(afterGap.added, 1);
 
-      await expectLater(
-        () => collectFavoriteIds(
-          (page) async => (ids: <int>[page], maxPage: 5),
-          maxPages: 2,
-        ),
-        throwsA(isA<FavoriteIdsIncompleteException>()),
-      );
-
-      final exact = await collectFavoriteIds(
-        (page) async => (ids: <int>[page], maxPage: 2),
-        maxPages: 2,
-      );
-      expect(exact, {1, 2});
-    });
-  });
-
-  group('matchPending cancellation and folded retry', () {
-    test('retries the folded query once when the folded query hits Retry-After', () async {
-      final queries = <String>[];
-      var foldedAttempts = 0;
-      var foldCalls = 0;
-      String stepFold(String text) {
-        foldCalls++;
-        if (foldCalls <= 1) {
-          return text;
-        }
-        return text.replaceAll('測', '测').replaceAll('試', '试');
-      }
-
-      final checkpoint = ImportCheckpoint(
-        source: 'eh',
-        listName: '外部收藏',
-        items: const <ImportItem>[
-          ImportItem(externalId: '1', title: '測試'),
-        ],
-      );
-      final run = await matchPending(
-        checkpoint: checkpoint,
-        fold: stepFold,
-        wait: (_) async {},
-        search: (query) async {
-          queries.add(query);
-          if (query == '測試') {
-            return const <({int id, String title})>[];
-          }
-          foldedAttempts++;
-          if (foldedAttempts == 1) {
+        calls.clear();
+        cancelled = false;
+        final afterRetry = await runBatchFavorite(
+          comicIds: const <int>[10, 11],
+          existingIds: <int>{},
+          cancelled: () => cancelled,
+          favorite: (id) async {
+            calls.add(id);
             throw const SiteHttpException(
-              '429',
+              'rate limit',
               statusCode: 429,
               retryAfter: Duration(seconds: 2),
             );
+          },
+          wait: (_) async {
+            cancelled = true;
+          },
+        );
+        expect(calls, [10]);
+        expect(afterRetry.paused, isTrue);
+        expect(afterRetry.nextIndex, 0);
+        expect(afterRetry.failed, 0);
+        expect(afterRetry.steps, isEmpty);
+      },
+    );
+
+    test(
+      'collectFavoriteIds checks cancellation and truncation at maxPages',
+      () async {
+        var pagesRead = 0;
+        var cancelled = false;
+        await expectLater(
+          () => collectFavoriteIds((page) async {
+            pagesRead++;
+            cancelled = true;
+            return (ids: <int>[page], maxPage: 3);
+          }, cancelled: () => cancelled),
+          throwsA(isA<FavoriteIdsIncompleteException>()),
+        );
+        expect(pagesRead, 1);
+
+        await expectLater(
+          () => collectFavoriteIds(
+            (page) async => (ids: <int>[page], maxPage: 5),
+            maxPages: 2,
+          ),
+          throwsA(isA<FavoriteIdsIncompleteException>()),
+        );
+
+        final exact = await collectFavoriteIds(
+          (page) async => (ids: <int>[page], maxPage: 2),
+          maxPages: 2,
+        );
+        expect(exact, {1, 2});
+      },
+    );
+  });
+
+  group('matchPending cancellation and folded retry', () {
+    test(
+      'retries the folded query once when the folded query hits Retry-After',
+      () async {
+        final queries = <String>[];
+        var foldedAttempts = 0;
+        var foldCalls = 0;
+        String stepFold(String text) {
+          foldCalls++;
+          if (foldCalls <= 1) {
+            return text;
           }
-          return const <({int id, String title})>[(id: 42, title: '测试')];
-        },
-      );
-      expect(queries, ['測試', '测试', '测试']);
-      expect(run.paused, isFalse);
-      expect(run.checkpoint.items.single.phase, ImportItemPhase.high);
-      expect(run.checkpoint.items.single.wnacgId, 42);
-    });
-
-    test('pauses before folded query and after Retry-After when cancelled', () async {
-      final queries = <String>[];
-      var cancelled = false;
-      var foldCalls = 0;
-      String stepFold(String text) {
-        foldCalls++;
-        if (foldCalls <= 1) {
-          return text;
+          return text.replaceAll('測', '测').replaceAll('試', '试');
         }
-        return text.replaceAll('測', '测').replaceAll('試', '试');
-      }
 
-      final checkpoint = ImportCheckpoint(
-        source: 'pica',
-        listName: '外部收藏',
-        items: const <ImportItem>[
-          ImportItem(externalId: '1', title: '測試'),
-        ],
-      );
-      final run = await matchPending(
-        checkpoint: checkpoint,
-        fold: stepFold,
-        cancelled: () => cancelled,
-        search: (query) async {
-          queries.add(query);
-          return const <({int id, String title})>[];
-        },
-        wait: (_) async {
-          cancelled = true;
-        },
-      );
-      expect(queries, ['測試']);
-      expect(run.paused, isTrue);
-      expect(run.checkpoint.items.single.phase, ImportItemPhase.pending);
+        final checkpoint = ImportCheckpoint(
+          source: 'eh',
+          listName: '外部收藏',
+          items: const <ImportItem>[ImportItem(externalId: '1', title: '測試')],
+        );
+        final run = await matchPending(
+          checkpoint: checkpoint,
+          fold: stepFold,
+          wait: (_) async {},
+          search: (query) async {
+            queries.add(query);
+            if (query == '測試') {
+              return const <({int id, String title})>[];
+            }
+            foldedAttempts++;
+            if (foldedAttempts == 1) {
+              throw const SiteHttpException(
+                '429',
+                statusCode: 429,
+                retryAfter: Duration(seconds: 2),
+              );
+            }
+            return const <({int id, String title})>[(id: 42, title: '测试')];
+          },
+        );
+        expect(queries, ['測試', '测试', '测试']);
+        expect(run.paused, isFalse);
+        expect(run.checkpoint.items.single.phase, ImportItemPhase.high);
+        expect(run.checkpoint.items.single.wnacgId, 42);
+      },
+    );
 
-      queries.clear();
-      cancelled = false;
-      foldCalls = 0;
-      final afterRetry = await matchPending(
-        checkpoint: checkpoint,
-        fold: stepFold,
-        cancelled: () => cancelled,
-        search: (query) async {
-          queries.add(query);
-          throw const SiteHttpException(
-            '429',
-            statusCode: 429,
-            retryAfter: Duration(seconds: 1),
-          );
-        },
-        wait: (_) async {
-          cancelled = true;
-        },
-      );
-      expect(queries, ['測試']);
-      expect(afterRetry.paused, isTrue);
-      expect(afterRetry.checkpoint.items.single.phase, ImportItemPhase.pending);
-    });
+    test(
+      'pauses before folded query and after Retry-After when cancelled',
+      () async {
+        final queries = <String>[];
+        var cancelled = false;
+        var foldCalls = 0;
+        String stepFold(String text) {
+          foldCalls++;
+          if (foldCalls <= 1) {
+            return text;
+          }
+          return text.replaceAll('測', '测').replaceAll('試', '试');
+        }
+
+        final checkpoint = ImportCheckpoint(
+          source: 'pica',
+          listName: '外部收藏',
+          items: const <ImportItem>[ImportItem(externalId: '1', title: '測試')],
+        );
+        final run = await matchPending(
+          checkpoint: checkpoint,
+          fold: stepFold,
+          cancelled: () => cancelled,
+          search: (query) async {
+            queries.add(query);
+            return const <({int id, String title})>[];
+          },
+          wait: (_) async {
+            cancelled = true;
+          },
+        );
+        expect(queries, ['測試']);
+        expect(run.paused, isTrue);
+        expect(run.checkpoint.items.single.phase, ImportItemPhase.pending);
+
+        queries.clear();
+        cancelled = false;
+        foldCalls = 0;
+        final afterRetry = await matchPending(
+          checkpoint: checkpoint,
+          fold: stepFold,
+          cancelled: () => cancelled,
+          search: (query) async {
+            queries.add(query);
+            throw const SiteHttpException(
+              '429',
+              statusCode: 429,
+              retryAfter: Duration(seconds: 1),
+            );
+          },
+          wait: (_) async {
+            cancelled = true;
+          },
+        );
+        expect(queries, ['測試']);
+        expect(afterRetry.paused, isTrue);
+        expect(
+          afterRetry.checkpoint.items.single.phase,
+          ImportItemPhase.pending,
+        );
+      },
+    );
   });
 
   group('import_http, clients and credential store', () {
@@ -684,308 +692,473 @@ void main() {
         const Duration(seconds: 5),
       );
       expect(parseImportRetryAfter({'Retry-After': '-1'}), isNull);
-      expect(parseImportRetryAfter({'Retry-After': 'Wed, 21 Oct 2026'}), isNull);
+      expect(
+        parseImportRetryAfter({'Retry-After': 'Wed, 21 Oct 2026'}),
+        isNull,
+      );
     });
 
-    test('preserves injected client ownership and times out slow responses', () async {
-      final injected = _TrackingClient((request) async {
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-        return http.Response('{}', 200);
-      });
-      final pica = PicaClient(
-        client: injected,
-        timeout: const Duration(milliseconds: 20),
-      );
-      await expectLater(
-        () => pica.favorites(token: 'tok', page: 1),
-        throwsA(
-          isA<PicaException>().having((e) => e.message, 'message', contains('超时')),
-        ),
-      );
-      expect(injected.closed, isFalse);
-
-      final eh = EhFavoritesClient(
-        client: injected,
-        timeout: const Duration(milliseconds: 20),
-      );
-      await expectLater(
-        () => eh.fetch(cookie: 'ipb_member_id=1; ipb_pass_hash=x'),
-        throwsA(
-          isA<EhFavoritesException>().having(
-            (e) => e.message,
-            'message',
-            contains('超时'),
+    test(
+      'preserves injected client ownership and times out slow responses',
+      () async {
+        final injected = _TrackingClient((request) async {
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+          return http.Response('{}', 200);
+        });
+        final pica = PicaClient(
+          client: injected,
+          timeout: const Duration(milliseconds: 20),
+        );
+        await expectLater(
+          () => pica.favorites(token: 'tok', page: 1),
+          throwsA(
+            isA<PicaException>().having(
+              (e) => e.message,
+              'message',
+              contains('超时'),
+            ),
           ),
-        ),
-      );
-      expect(injected.closed, isFalse);
-      injected.close();
-    });
+        );
+        expect(injected.closed, isFalse);
 
-    test('distinguishes login form, challenge, unknown HTML, empty state and 403', () async {
-      final loginPage = parseEhFavoritesHtml(
-        '<form action="login.php"><input type="password" name="PassWord"></form>',
-      );
-      expect(loginPage.authExpired, isTrue);
+        final eh = EhFavoritesClient(
+          client: injected,
+          timeout: const Duration(milliseconds: 20),
+        );
+        await expectLater(
+          () => eh.fetch(cookie: 'ipb_member_id=1; ipb_pass_hash=x'),
+          throwsA(
+            isA<EhFavoritesException>().having(
+              (e) => e.message,
+              'message',
+              contains('超时'),
+            ),
+          ),
+        );
+        expect(injected.closed, isFalse);
+        injected.close();
+      },
+    );
 
-      final challengePage = parseEhFavoritesHtml(
-        '<html><body>Just a moment... cf-challenge</body></html>',
-      );
-      expect(challengePage.challenge, isTrue);
+    test(
+      'distinguishes login form, challenge, unknown HTML, empty state and 403',
+      () async {
+        final loginPage = parseEhFavoritesHtml(
+          '<form action="login.php"><input type="password" name="PassWord"></form>',
+        );
+        expect(loginPage.authExpired, isTrue);
 
-      final unknown = parseEhFavoritesHtml(
-        '<html><body>Unexpected maintenance text</body></html>',
-      );
-      expect(unknown.recognized, isFalse);
-      expect(unknown.authExpired, isFalse);
+        final challengePage = parseEhFavoritesHtml(
+          '<html><body>Just a moment... cf-challenge</body></html>',
+        );
+        expect(challengePage.challenge, isTrue);
 
-      final empty = parseEhFavoritesHtml(
-        '<html><body><div class="itg">No hits found</div></body></html>',
-      );
-      expect(empty.recognized, isTrue);
-      expect(empty.galleries, isEmpty);
+        final unknown = parseEhFavoritesHtml(
+          '<html><body>Unexpected maintenance text</body></html>',
+        );
+        expect(unknown.recognized, isFalse);
+        expect(unknown.authExpired, isFalse);
 
-      final client403 = MockClient(
-        (_) async => http.Response('forbidden', 403),
-      );
-      final eh = EhFavoritesClient(client: client403);
-      await expectLater(
-        () => eh.fetch(cookie: 'ipb_member_id=1; ipb_pass_hash=x'),
-        throwsA(
-          isA<EhFavoritesException>()
-              .having((e) => e.statusCode, 'statusCode', 403)
-              .having((e) => e.authExpired, 'authExpired', isFalse),
-        ),
-      );
-    });
+        final empty = parseEhFavoritesHtml(
+          '<html><body><div class="itg">No hits found</div></body></html>',
+        );
+        expect(empty.recognized, isTrue);
+        expect(empty.galleries, isEmpty);
 
-    test('credential store supports EhCredentials, igneous, legacy JSON and corrupt JSON', () async {
-      final storage = _MemorySecureStorage();
-      final store = ExternalCredentialStore(storage: storage);
+        final client403 = MockClient(
+          (_) async => http.Response('forbidden', 403),
+        );
+        final eh = EhFavoritesClient(client: client403);
+        await expectLater(
+          () => eh.fetch(cookie: 'ipb_member_id=1; ipb_pass_hash=x'),
+          throwsA(
+            isA<EhFavoritesException>()
+                .having((e) => e.statusCode, 'statusCode', 403)
+                .having((e) => e.authExpired, 'authExpired', isFalse),
+          ),
+        );
+      },
+    );
 
-      await store.writePicaToken('  pica-tok  ');
-      await store.writeEhCookie('ipb_member_id=1; ipb_pass_hash=abc');
-      expect(storage.data[ExternalCredentialStore.picaKey], '{"token":"pica-tok"}');
-      expect(
-        storage.data[ExternalCredentialStore.ehKey],
-        '{"ipb_member_id":"1","ipb_pass_hash":"abc"}',
-      );
-      expect(await store.readPicaToken(), 'pica-tok');
-      expect(await store.readEhCookie(), 'ipb_member_id=1; ipb_pass_hash=abc');
+    test(
+      'credential store supports EhCredentials, igneous, legacy JSON and corrupt JSON',
+      () async {
+        final storage = _MemorySecureStorage();
+        final store = ExternalCredentialStore(storage: storage);
 
-      // Backward compatible with legacy {"cookie": "..."} format without igneous.
-      storage.data[ExternalCredentialStore.ehKey] =
-          '{"cookie":"ipb_member_id=42; ipb_pass_hash=legacyhash"}';
-      final legacy = await store.readEhCredentials();
-      expect(legacy, isNotNull);
-      expect(legacy!.ipbMemberId, '42');
-      expect(legacy.ipbPassHash, 'legacyhash');
-      expect(legacy.igneous, isNull);
-      expect(await store.readEhCookie(), 'ipb_member_id=42; ipb_pass_hash=legacyhash');
+        await store.writePicaToken('  pica-tok  ');
+        await store.writeEhCookie('ipb_member_id=1; ipb_pass_hash=abc');
+        expect(
+          storage.data[ExternalCredentialStore.picaKey],
+          '{"token":"pica-tok"}',
+        );
+        expect(
+          storage.data[ExternalCredentialStore.ehKey],
+          '{"ipb_member_id":"1","ipb_pass_hash":"abc"}',
+        );
+        expect(await store.readPicaToken(), 'pica-tok');
+        expect(
+          await store.readEhCookie(),
+          'ipb_member_id=1; ipb_pass_hash=abc',
+        );
 
-      // Empty igneous is treated as unset.
-      await store.writeEhCredentials(
-        const EhCredentials(
-          ipbMemberId: '7',
-          ipbPassHash: 'hash7',
-          igneous: '   ',
-        ),
-      );
-      expect(await store.readEhCookie(), 'ipb_member_id=7; ipb_pass_hash=hash7');
-      expect((await store.readEhCredentials())!.igneous, isNull);
+        // Backward compatible with legacy {"cookie": "..."} format without igneous.
+        storage.data[ExternalCredentialStore.ehKey] =
+            '{"cookie":"ipb_member_id=42; ipb_pass_hash=legacyhash"}';
+        final legacy = await store.readEhCredentials();
+        expect(legacy, isNotNull);
+        expect(legacy!.ipbMemberId, '42');
+        expect(legacy.ipbPassHash, 'legacyhash');
+        expect(legacy.igneous, isNull);
+        expect(
+          await store.readEhCookie(),
+          'ipb_member_id=42; ipb_pass_hash=legacyhash',
+        );
 
-      // Non-empty igneous is stored and included in the Cookie header.
-      await store.writeEhCredentials(
-        const EhCredentials(
-          ipbMemberId: '7',
-          ipbPassHash: 'hash7',
-          igneous: 'ig777',
-        ),
-      );
-      expect(
-        await store.readEhCookie(),
-        'ipb_member_id=7; ipb_pass_hash=hash7; igneous=ig777',
-      );
-      expect((await store.readEhCredentials())!.igneous, 'ig777');
+        // Empty igneous is treated as unset.
+        await store.writeEhCredentials(
+          const EhCredentials(
+            ipbMemberId: '7',
+            ipbPassHash: 'hash7',
+            igneous: '   ',
+          ),
+        );
+        expect(
+          await store.readEhCookie(),
+          'ipb_member_id=7; ipb_pass_hash=hash7',
+        );
+        expect((await store.readEhCredentials())!.igneous, isNull);
 
-      // Corrupt JSON safely returns null.
-      storage.data[ExternalCredentialStore.picaKey] = '{not-json';
-      expect(await store.readPicaToken(), isNull);
-      storage.data[ExternalCredentialStore.ehKey] = '{not-json';
-      expect(await store.readEhCredentials(), isNull);
+        // Non-empty igneous is stored and included in the Cookie header.
+        await store.writeEhCredentials(
+          const EhCredentials(
+            ipbMemberId: '7',
+            ipbPassHash: 'hash7',
+            igneous: 'ig777',
+          ),
+        );
+        expect(
+          await store.readEhCookie(),
+          'ipb_member_id=7; ipb_pass_hash=hash7; igneous=ig777',
+        );
+        expect((await store.readEhCredentials())!.igneous, 'ig777');
 
-      // Clearing removes both required fields and igneous.
-      await store.writeEhCredentials(
-        const EhCredentials(
-          ipbMemberId: '7',
-          ipbPassHash: 'hash7',
-          igneous: 'ig777',
-        ),
-      );
-      await store.clearEhCredentials();
-      expect(storage.data.containsKey(ExternalCredentialStore.ehKey), isFalse);
-      expect(await store.readEhCookie(), isNull);
+        // Corrupt JSON safely returns null.
+        storage.data[ExternalCredentialStore.picaKey] = '{not-json';
+        expect(await store.readPicaToken(), isNull);
+        storage.data[ExternalCredentialStore.ehKey] = '{not-json';
+        expect(await store.readEhCredentials(), isNull);
 
-      await store.writeEhCookie('   ');
-      expect(storage.data.containsKey(ExternalCredentialStore.ehKey), isFalse);
-    });
+        // Clearing removes both required fields and igneous.
+        await store.writeEhCredentials(
+          const EhCredentials(
+            ipbMemberId: '7',
+            ipbPassHash: 'hash7',
+            igneous: 'ig777',
+          ),
+        );
+        await store.clearEhCredentials();
+        expect(
+          storage.data.containsKey(ExternalCredentialStore.ehKey),
+          isFalse,
+        );
+        expect(await store.readEhCookie(), isNull);
 
-    test('parses multi-line key:value and semicolon key=value cookie formats', () {
-      const multiline = '''
+        await store.writeEhCookie('   ');
+        expect(
+          storage.data.containsKey(ExternalCredentialStore.ehKey),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'parses multi-line key:value and semicolon key=value cookie formats',
+      () {
+        const multiline = '''
         IPB_MEMBER_ID： "12345"
         ipb_pass_hash: 'abcdef123456'
         igneous : “ig_val”
         unrelated_field: ignore_me
       ''';
-      final fromLines = EhCredentials.tryParse(multiline);
-      expect(fromLines, isNotNull);
-      expect(fromLines!.ipbMemberId, '12345');
-      expect(fromLines.ipbPassHash, 'abcdef123456');
-      expect(fromLines.igneous, 'ig_val');
-      expect(
-        fromLines.toCookieHeader(),
-        'ipb_member_id=12345; ipb_pass_hash=abcdef123456; igneous=ig_val',
-      );
+        final fromLines = EhCredentials.tryParse(multiline);
+        expect(fromLines, isNotNull);
+        expect(fromLines!.ipbMemberId, '12345');
+        expect(fromLines.ipbPassHash, 'abcdef123456');
+        expect(fromLines.igneous, 'ig_val');
+        expect(
+          fromLines.toCookieHeader(),
+          'ipb_member_id=12345; ipb_pass_hash=abcdef123456; igneous=ig_val',
+        );
 
-      const semicolon =
-          'foo=bar; ipb_member_id=98765; IPB_PASS_HASH=xyz789; igneous=ig99; other=1';
-      final fromSemi = EhCredentials.tryParse(semicolon);
-      expect(fromSemi, isNotNull);
-      expect(fromSemi!.ipbMemberId, '98765');
-      expect(fromSemi.ipbPassHash, 'xyz789');
-      expect(fromSemi.igneous, 'ig99');
+        const semicolon =
+            'foo=bar; ipb_member_id=98765; IPB_PASS_HASH=xyz789; igneous=ig99; other=1';
+        final fromSemi = EhCredentials.tryParse(semicolon);
+        expect(fromSemi, isNotNull);
+        expect(fromSemi!.ipbMemberId, '98765');
+        expect(fromSemi.ipbPassHash, 'xyz789');
+        expect(fromSemi.igneous, 'ig99');
 
-      // Missing required field returns null.
-      expect(EhCredentials.tryParse('ipb_member_id: 12345\nigneous: abc'), isNull);
-      expect(EhCredentials.tryParse('ipb_pass_hash=abc; igneous=xyz'), isNull);
-      expect(EhCredentials.tryFromFields(ipbMemberId: '', ipbPassHash: 'x'), isNull);
-      expect(EhCredentials.tryFromFields(ipbMemberId: '1', ipbPassHash: ' '), isNull);
-    });
+        // Missing required field returns null.
+        expect(
+          EhCredentials.tryParse('ipb_member_id: 12345\nigneous: abc'),
+          isNull,
+        );
+        expect(
+          EhCredentials.tryParse('ipb_pass_hash=abc; igneous=xyz'),
+          isNull,
+        );
+        expect(
+          EhCredentials.tryFromFields(ipbMemberId: '', ipbPassHash: 'x'),
+          isNull,
+        );
+        expect(
+          EhCredentials.tryFromFields(ipbMemberId: '1', ipbPassHash: ' '),
+          isNull,
+        );
+      },
+    );
   });
 
   group('bilingual title split and fallback search', () {
     String fold(String text) => text.replaceAll('測', '测').replaceAll('試', '试');
 
-    test('splits half-width and full-width bars and prioritizes CJK segments', () {
-      expect(
-        favoriteSearchQueries('[作者] Romaji Title | 測試標題 [汉化]', fold: fold),
-        ['测试標題', 'Romaji Title'],
-      );
-      expect(
-        favoriteSearchQueries('[作者] 中文标题｜Romaji Title [汉化]', fold: fold),
-        ['中文标题', 'Romaji Title'],
-      );
-      expect(
-        favoriteSearchQueries('Single Title [汉化]', fold: fold),
-        ['Single Title'],
-      );
-      expect(
-        favoriteSearchQueries('A | English One | 中文标题 | 中文标题 |  ', fold: fold),
-        ['中文标题', 'English One'],
-      );
-      expect(
-        favoriteSearchQueries('Part One | Part Two', fold: fold),
-        ['Part One', 'Part Two'],
-      );
-    });
-
-    test('ranks bilingual E-Hentai title as high confidence against monolingual WNACG title', () {
-      final match = rankSearchHits(
-        externalTitle: '[Author] Haru no Tabi | 測試之春 [汉化]',
-        hits: const <({int id, String title})>[
-          (id: 101, title: '[汉化] 测试之春'),
-          (id: 102, title: '无关作品'),
-        ],
-        fold: fold,
-      );
-      expect(match.confidence, MatchConfidence.high);
-      expect(match.query, '测试之春');
-      expect(match.hits.first.exact, isTrue);
-      expect(match.hits.last.exact, isFalse);
-    });
-
-    test('matchPending stops on first hit and falls back serially on empty hits', () async {
-      final searches = <String>[];
-      final waits = <Duration>[];
-      final checkpoint = ImportCheckpoint(
-        source: 'eh',
-        listName: '外部收藏',
-        nextPage: 0,
-        items: const <ImportItem>[
-          ImportItem(
-            externalId: '1/aaaaaaaaaa',
-            title: '[Author] Romaji Name | 中文作品 [汉化]',
+    test(
+      'splits half-width and full-width bars and prioritizes CJK segments',
+      () {
+        expect(
+          favoriteSearchQueries('[作者] Romaji Title | 測試標題 [汉化]', fold: fold),
+          ['测试標題', 'Romaji Title'],
+        );
+        expect(
+          favoriteSearchQueries('[作者] 中文标题｜Romaji Title [汉化]', fold: fold),
+          ['中文标题', 'Romaji Title'],
+        );
+        expect(favoriteSearchQueries('Single Title [汉化]', fold: fold), [
+          'Single Title',
+        ]);
+        expect(
+          favoriteSearchQueries(
+            'A | English One | 中文标题 | 中文标题 |  ',
+            fold: fold,
           ),
-        ],
-      );
+          ['中文标题', 'English One'],
+        );
+        expect(favoriteSearchQueries('Part One | Part Two', fold: fold), [
+          'Part One',
+          'Part Two',
+        ]);
+      },
+    );
 
-      // First query (CJK) hits -> no fallback request issued.
-      final firstHit = await matchPending(
-        checkpoint: checkpoint,
-        search: (query) async {
-          searches.add(query);
-          return <({int id, String title})>[(id: 55, title: '中文作品')];
-        },
-        wait: (delay) async => waits.add(delay),
-        fold: fold,
-      );
-      expect(firstHit.paused, isFalse);
-      expect(searches, ['中文作品']);
-      expect(waits, isEmpty);
-      expect(firstHit.checkpoint.items.single.phase, ImportItemPhase.high);
-      expect(firstHit.checkpoint.items.single.wnacgId, 55);
+    test(
+      'ranks bilingual E-Hentai title as high confidence against monolingual WNACG title',
+      () {
+        final match = rankSearchHits(
+          externalTitle: '[Author] Haru no Tabi | 測試之春 [汉化]',
+          hits: const <({int id, String title})>[
+            (id: 101, title: '[汉化] 测试之春'),
+            (id: 102, title: '无关作品'),
+          ],
+          fold: fold,
+        );
+        expect(match.confidence, MatchConfidence.high);
+        expect(match.query, '测试之春');
+        expect(match.hits.first.exact, isTrue);
+        expect(match.hits.last.exact, isFalse);
+      },
+    );
 
-      // First query misses -> falls back to second segment after gap.
-      searches.clear();
-      final fallbackHit = await matchPending(
-        checkpoint: checkpoint,
-        search: (query) async {
-          searches.add(query);
-          if (query == '中文作品') {
+    test(
+      'matchPending stops on first hit and falls back serially on empty hits',
+      () async {
+        final searches = <String>[];
+        final waits = <Duration>[];
+        final checkpoint = ImportCheckpoint(
+          source: 'eh',
+          listName: '外部收藏',
+          nextPage: 0,
+          items: const <ImportItem>[
+            ImportItem(
+              externalId: '1/aaaaaaaaaa',
+              title: '[Author] Romaji Name | 中文作品 [汉化]',
+            ),
+          ],
+        );
+
+        // First query (CJK) hits -> no fallback request issued.
+        final firstHit = await matchPending(
+          checkpoint: checkpoint,
+          search: (query) async {
+            searches.add(query);
+            return <({int id, String title})>[(id: 55, title: '中文作品')];
+          },
+          wait: (delay) async => waits.add(delay),
+          fold: fold,
+        );
+        expect(firstHit.paused, isFalse);
+        expect(searches, ['中文作品']);
+        expect(waits, isEmpty);
+        expect(firstHit.checkpoint.items.single.phase, ImportItemPhase.high);
+        expect(firstHit.checkpoint.items.single.wnacgId, 55);
+
+        // First query misses -> falls back to second segment after gap.
+        searches.clear();
+        final fallbackHit = await matchPending(
+          checkpoint: checkpoint,
+          search: (query) async {
+            searches.add(query);
+            if (query == '中文作品') {
+              return const <({int id, String title})>[];
+            }
+            return <({int id, String title})>[(id: 66, title: 'Romaji Name')];
+          },
+          wait: (delay) async => waits.add(delay),
+          fold: fold,
+        );
+        expect(fallbackHit.paused, isFalse);
+        expect(searches, ['中文作品', 'Romaji Name']);
+        expect(waits, [favoriteImportGap]);
+        expect(fallbackHit.checkpoint.items.single.phase, ImportItemPhase.high);
+        expect(fallbackHit.checkpoint.items.single.wnacgId, 66);
+      },
+    );
+
+    test(
+      'matchPending pauses before bilingual fallback search when cancelled',
+      () async {
+        final searches = <String>[];
+        var cancel = false;
+        final checkpoint = ImportCheckpoint(
+          source: 'eh',
+          listName: '外部收藏',
+          nextPage: 0,
+          items: const <ImportItem>[
+            ImportItem(
+              externalId: '2/bbbbbbbbbb',
+              title: '[Author] Romaji Name | 中文作品 [汉化]',
+            ),
+          ],
+        );
+
+        final result = await matchPending(
+          checkpoint: checkpoint,
+          search: (query) async {
+            searches.add(query);
             return const <({int id, String title})>[];
-          }
-          return <({int id, String title})>[(id: 66, title: 'Romaji Name')];
-        },
-        wait: (delay) async => waits.add(delay),
-        fold: fold,
-      );
-      expect(fallbackHit.paused, isFalse);
-      expect(searches, ['中文作品', 'Romaji Name']);
-      expect(waits, [favoriteImportGap]);
-      expect(fallbackHit.checkpoint.items.single.phase, ImportItemPhase.high);
-      expect(fallbackHit.checkpoint.items.single.wnacgId, 66);
-    });
+          },
+          wait: (_) async {
+            cancel = true;
+          },
+          cancelled: () => cancel,
+          fold: fold,
+        );
+        expect(result.paused, isTrue);
+        expect(searches, ['中文作品']);
+        expect(result.checkpoint.items.single.phase, ImportItemPhase.pending);
+      },
+    );
+  });
 
-    test('matchPending pauses before bilingual fallback search when cancelled', () async {
-      final searches = <String>[];
-      var cancel = false;
-      final checkpoint = ImportCheckpoint(
-        source: 'eh',
-        listName: '外部收藏',
-        nextPage: 0,
-        items: const <ImportItem>[
-          ImportItem(
-            externalId: '2/bbbbbbbbbb',
-            title: '[Author] Romaji Name | 中文作品 [汉化]',
-          ),
-        ],
-      );
+  group('streaming progress callbacks', () {
+    test(
+      'matchPending emits per-item MatchProgress snapshots for pending items',
+      () async {
+        final checkpoint = ImportCheckpoint(
+          source: 'pica',
+          listName: '外部收藏',
+          items: const <ImportItem>[
+            ImportItem(
+              externalId: '0',
+              title: '已匹配作品',
+              phase: ImportItemPhase.high,
+              wnacgId: 100,
+            ),
+            ImportItem(externalId: '1', title: '第一本'),
+            ImportItem(externalId: '2', title: '第二本'),
+            ImportItem(externalId: '3', title: '失败本'),
+          ],
+        );
+        final events = <MatchProgress>[];
+        final run = await matchPending(
+          checkpoint: checkpoint,
+          wait: (_) async {},
+          search: (query) async {
+            if (query == '失败本') {
+              throw Exception('network boom');
+            }
+            return <({int id, String title})>[
+              (id: query.length * 10, title: query),
+            ];
+          },
+          onProgress: (progress) {
+            events.add(progress);
+          },
+        );
 
-      final result = await matchPending(
-        checkpoint: checkpoint,
-        search: (query) async {
-          searches.add(query);
-          return const <({int id, String title})>[];
-        },
-        wait: (_) async {
-          cancel = true;
-        },
-        cancelled: () => cancel,
-        fold: fold,
-      );
-      expect(result.paused, isTrue);
-      expect(searches, ['中文作品']);
-      expect(result.checkpoint.items.single.phase, ImportItemPhase.pending);
-    });
+        expect(run.paused, isFalse);
+        expect(events.length, 3);
+        expect(events.map((e) => e.completed), [1, 2, 3]);
+        expect(events.map((e) => e.total), [3, 3, 3]);
+        expect(events.map((e) => e.currentTitle), ['第一本', '第二本', '失败本']);
+
+        // Earlier snapshots are isolated from later mutations.
+        expect(events[0].checkpoint.items[1].phase, ImportItemPhase.high);
+        expect(events[0].checkpoint.items[2].phase, ImportItemPhase.pending);
+        expect(events[1].checkpoint.items[2].phase, ImportItemPhase.high);
+        expect(events[1].checkpoint.items[3].phase, ImportItemPhase.pending);
+        expect(events[2].checkpoint.items[3].phase, ImportItemPhase.failed);
+      },
+    );
+
+    test(
+      'runBatchFavorite emits per-item BatchFavoriteProgress including resume',
+      () async {
+        final events = <BatchFavoriteProgress>[];
+        final result = await runBatchFavorite(
+          comicIds: const <int>[10, 20, 30, 40],
+          existingIds: <int>{10},
+          wait: (_) async {},
+          favorite: (id) async {
+            if (id == 30) {
+              throw const AccountException(
+                AccountErrorKind.invalidResponse,
+                '已收藏',
+              );
+            }
+            if (id == 40) {
+              throw Exception('write error');
+            }
+          },
+          onProgress: (progress) => events.add(progress),
+        );
+
+        expect(result.paused, isFalse);
+        expect(events.length, 4);
+        expect(events.map((e) => e.comicId), [10, 20, 30, 40]);
+        expect(events.map((e) => e.completed), [1, 2, 3, 4]);
+        expect(events.map((e) => e.total), [4, 4, 4, 4]);
+        expect(events.map((e) => e.step.kind), [
+          BatchWriteKind.skippedExisting,
+          BatchWriteKind.added,
+          BatchWriteKind.alreadyExists,
+          BatchWriteKind.failed,
+        ]);
+
+        // Resumed run emits completed counts relative to full list length.
+        final resumedEvents = <BatchFavoriteProgress>[];
+        await runBatchFavorite(
+          comicIds: const <int>[10, 20, 30],
+          existingIds: <int>{},
+          startIndex: 1,
+          wait: (_) async {},
+          favorite: (_) async {},
+          onProgress: (progress) => resumedEvents.add(progress),
+        );
+        expect(resumedEvents.map((e) => e.completed), [2, 3]);
+        expect(resumedEvents.map((e) => e.total), [3, 3]);
+        expect(resumedEvents.map((e) => e.comicId), [20, 30]);
+      },
+    );
   });
 }

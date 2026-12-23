@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/configs/login_state.dart' as login_state;
 import 'package:wnacg/screens/components/official_webview_scaffold.dart';
 import 'package:wnacg/screens/site_login_screen.dart';
 import 'package:wnacg/lab/comments/official_comment_screen.dart';
@@ -16,6 +17,9 @@ const Key officialAccountEditProfileButtonKey = ValueKey(
 const Key officialAccountStatusBarKey = ValueKey('official_account_status_bar');
 const Key officialAccountReturnButtonKey = ValueKey(
   'official_account_return_button',
+);
+const Key officialAccountReloginButtonKey = ValueKey(
+  'official_account_relogin_button',
 );
 const Key officialAccountRetryButtonKey = ValueKey(
   'official_account_retry_button',
@@ -236,12 +240,15 @@ class OfficialAccountScreen extends StatefulWidget {
     OfficialAccountWebViewTestBridge bridge,
   )?
   webViewBuilderForTest;
+  @visibleForTesting
+  final Future<bool?> Function(BuildContext context)? reloginOpenerForTest;
 
   const OfficialAccountScreen({
     super.key,
     this.hostOverride,
     this.operatingSystemOverride,
     this.webViewBuilderForTest,
+    this.reloginOpenerForTest,
   });
 
   @override
@@ -259,6 +266,7 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
   late final String _os;
   Uri? _allowedProfileSaveLoad;
   bool _isOpeningOfficialComments = false;
+  bool _reloggingIn = false;
   _AccountNotice _notice = _AccountNotice.hint;
 
   bool get _webViewSupported =>
@@ -646,6 +654,32 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
     return _buildWebView(origin);
   }
 
+  Future<void> _reloginAndReload() async {
+    if (_reloggingIn || !mounted) return;
+    _reloggingIn = true;
+    try {
+      final opener = widget.reloginOpenerForTest;
+      final bool? reloggedIn;
+      if (opener != null) {
+        reloggedIn = await opener(context);
+      } else {
+        reloggedIn = await Navigator.of(context).push<bool>(
+          MaterialPageRoute<bool>(
+            builder: (_) =>
+                const SiteLoginScreen(path: account.verifiedLoginPath),
+          ),
+        );
+      }
+      if (!mounted || reloggedIn != true) return;
+      if (opener == null) {
+        unawaited(login_state.reloadLogin());
+      }
+      await _loadAccountPage();
+    } finally {
+      _reloggingIn = false;
+    }
+  }
+
   Widget _buildStatusBar(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
@@ -654,10 +688,11 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
     final Color fg;
     final IconData icon;
     Widget? trailing;
+    var actions = const <Widget>[];
 
     switch (_notice) {
       case _AccountNotice.hint:
-        text = '官网账户中心：资料与表单由官网处理；如提示未登录，请返回设置重新验证';
+        text = '官网账户中心：资料与表单由官网处理；如提示未登录，请重新登录验证';
         bg = Colors.blueGrey.withAlpha(22);
         fg = theme.textTheme.bodySmall?.color ?? Colors.blueGrey;
         icon = Icons.lock_outline;
@@ -676,7 +711,7 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
         );
         break;
       case _AccountNotice.security:
-        text = '已拦截跨站、非 HTTPS 请求或弹窗';
+        text = '已拦截非当前站点的不安全跳转或弹窗';
         bg = isDark ? Colors.red.shade900.withAlpha(140) : Colors.red.shade50;
         fg = isDark ? Colors.red.shade200 : Colors.red.shade800;
         icon = Icons.shield_outlined;
@@ -687,17 +722,31 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
         );
         break;
       case _AccountNotice.sessionLost:
-        text = '官网会话可能已失效或页面不受支持，请返回设置重新验证登录；未执行退出登录';
+        text = '当前登录状态可能已失效，可直接重新登录以恢复页面；未执行退出登录';
         bg = isDark
             ? Colors.amber.shade900.withAlpha(110)
             : Colors.amber.shade50;
         fg = isDark ? Colors.amber.shade200 : Colors.orange.shade900;
         icon = Icons.person_off_outlined;
-        trailing = OfficialWebViewBannerButton(
-          key: officialAccountReturnButtonKey,
-          label: '关闭',
-          onPressed: () => Navigator.of(context).maybePop(),
-        );
+        actions = <Widget>[
+          OutlinedButton(
+            key: officialAccountReloginButtonKey,
+            onPressed: () => unawaited(_reloginAndReload()),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: fg,
+              side: BorderSide(color: fg.withValues(alpha: 0.45)),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              minimumSize: const Size(0, 34),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: const Text('重新登录', style: TextStyle(fontSize: 12.5)),
+          ),
+          OfficialWebViewBannerButton(
+            key: officialAccountReturnButtonKey,
+            label: '关闭',
+            onPressed: () => Navigator.of(context).maybePop(),
+          ),
+        ];
         break;
       case _AccountNotice.loadError:
         text = '页面加载失败，请检查网络后重试';
@@ -719,6 +768,7 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
       icon: icon,
       text: text,
       trailing: trailing,
+      actions: actions,
     );
   }
 

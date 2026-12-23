@@ -42,4 +42,11 @@ curl -fsS http://127.0.0.1:8787/healthz
 
 配对认领的按 IP 限流通过 `WNACG_SYNC_TRUSTED_PROXIES`（或命令行 `--trusted-proxies`）识别反代来源，默认信任本机回环 `127.0.0.1,::1`，支持逗号分隔的 IP 或 CIDR；设为空字符串则忽略转发头、直接使用对端地址。只有对端属于受信任反代时才会从右向左读取 `X-Forwarded-For` 中第一个非受信任代理地址（否则回退到 `X-Real-IP` 和对端地址）。启动时若配置了非法 IP/CIDR，进程会以退出码 `2` 立即退出。
 
+存储与登录防护可通过以下环境变量或命令行参数调整（非法值启动时返回退出码 `2`）：
+
+- `WNACG_SYNC_ALLOWED_ORIGINS`（`--allowed-origins`）：逗号分隔的允许登录来源域名或后缀（例如 `wnacg.com,*.wnacg.com` 或 `.wnacg.com`），不在白名单内的 `POST /v1/session` 会在发起上游请求前返回 `403`（`origin_not_allowed`）。留空则允许任意规范公网 HTTPS 来源。
+- `WNACG_SYNC_MAX_DB_BYTES`（`--max-db-bytes`）：全局密文存储配额（默认 `536870912`，即 512 MiB；`0` 表示不限制），同时设置 SQLite `PRAGMA max_page_count`。超出配额的写入返回 `507`（`storage_quota_exceeded`），但覆盖已有桶且净体积不增加时仍允许更新或缩容。
+- `WNACG_SYNC_MAX_USERS`（`--max-users`）：最大同步账号数上限（默认 `1000`；`0` 表示不限制），达到上限后新账号登录返回 `503`（`user_limit_reached`），已有账号不受影响。
+- `PUT /v1/buckets/<name>` 额外施加按用户与按 IP 的上传频率限制，触发后返回 `429`（`rate_limited`）。
+
 配对短码 6 位、5 分钟、用一次。同一账号 10 分钟内最多发 5 个短码，每个 Token 10 分钟内最多试 10 次认领。认领方必须先用自己的官网登录换成 Sync Token，成功后这个 Token 并到发码设备的 `sync_user_id`。

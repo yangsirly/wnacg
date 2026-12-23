@@ -2,10 +2,16 @@ const ERROR_TYPE_NETWORK = "NETWORK_ERROR";
 const ERROR_TYPE_PERMISSION = "PERMISSION_ERROR";
 const ERROR_TYPE_TIME = "TIME_ERROR";
 const ERROR_TYPE_UNDER_REVIEW = "UNDER_VIEW_ERROR";
+const ERROR_TYPE_CHALLENGE = "CHALLENGE_ERROR";
 
 // 错误的类型, 方便照展示和谐的提示
 String errorType(String error) {
   final lower = error.toLowerCase();
+  if (lower.contains("sitechallengeexception") ||
+      lower.contains("sitehttpexception(403") ||
+      lower.contains("sitehttpexception(503")) {
+    return ERROR_TYPE_CHALLENGE;
+  }
   if (lower.contains("socketexception") ||
       lower.contains("clientexception") ||
       lower.contains("handshakeexception") ||

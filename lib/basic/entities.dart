@@ -35,6 +35,9 @@ class ComicDownloadDto {
   final int pageDown;
   final bool deleting;
   final String coverPath;
+  final String lastErrorCode;
+  final String lastErrorMessage;
+  final String lastErrorHost;
 
   const ComicDownloadDto({
     required this.host,
@@ -49,6 +52,9 @@ class ComicDownloadDto {
     required this.pageDown,
     required this.deleting,
     required this.coverPath,
+    this.lastErrorCode = '',
+    this.lastErrorMessage = '',
+    this.lastErrorHost = '',
   });
 
   @override
@@ -64,7 +70,10 @@ class ComicDownloadDto {
       pageCount.hashCode ^
       pageDown.hashCode ^
       deleting.hashCode ^
-      coverPath.hashCode;
+      coverPath.hashCode ^
+      lastErrorCode.hashCode ^
+      lastErrorMessage.hashCode ^
+      lastErrorHost.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -82,7 +91,10 @@ class ComicDownloadDto {
           pageCount == other.pageCount &&
           pageDown == other.pageDown &&
           deleting == other.deleting &&
-          coverPath == other.coverPath;
+          coverPath == other.coverPath &&
+          lastErrorCode == other.lastErrorCode &&
+          lastErrorMessage == other.lastErrorMessage &&
+          lastErrorHost == other.lastErrorHost;
 }
 
 class ComicDownloadInfoDto {
@@ -98,6 +110,9 @@ class ComicDownloadInfoDto {
   final List<String> labels;
   final List<String> tags;
   final String description;
+  final String lastErrorCode;
+  final String lastErrorMessage;
+  final String lastErrorHost;
 
   const ComicDownloadInfoDto({
     required this.host,
@@ -112,6 +127,9 @@ class ComicDownloadInfoDto {
     required this.labels,
     required this.tags,
     required this.description,
+    this.lastErrorCode = '',
+    this.lastErrorMessage = '',
+    this.lastErrorHost = '',
   });
 
   @override
@@ -127,7 +145,10 @@ class ComicDownloadInfoDto {
       deleting.hashCode ^
       labels.hashCode ^
       tags.hashCode ^
-      description.hashCode;
+      description.hashCode ^
+      lastErrorCode.hashCode ^
+      lastErrorMessage.hashCode ^
+      lastErrorHost.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -145,7 +166,10 @@ class ComicDownloadInfoDto {
           deleting == other.deleting &&
           labels == other.labels &&
           tags == other.tags &&
-          description == other.description;
+          description == other.description &&
+          lastErrorCode == other.lastErrorCode &&
+          lastErrorMessage == other.lastErrorMessage &&
+          lastErrorHost == other.lastErrorHost;
 }
 
 class ComicDownloadsRes {

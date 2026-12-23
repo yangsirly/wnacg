@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:photo_view/photo_view_gallery.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
@@ -34,7 +35,7 @@ import 'package:wnacg/configs/volume_controller.dart';
 import 'package:wnacg/configs/webtoon_scroll_mode.dart';
 import 'package:wnacg/screens/comic_reader_screen.dart';
 import 'package:wnacg/screens/components/images.dart'
-    show clearResolvedImageMemoryCache;
+    show ReaderPageLoading, buildError, clearResolvedImageMemoryCache;
 
 final class _BlockAllHttpOverrides extends HttpOverrides {
   @override
@@ -817,6 +818,222 @@ void main() {
           expect(currentAppOrientation, AppOrientation.landscape);
         } finally {
           debugDefaultTargetPlatformOverride = null;
+          await teardownStorage(tester);
+        }
+      },
+    );
+  });
+
+  group('Reader canvas palette & live background updates', () {
+    testWidgets(
+      'single-page and two-page galleries update canvas background live without recreating PhotoViewGallery',
+      (tester) async {
+        await setupFreshStorage(tester);
+        await tester.runAsync(
+          () => _initAllReaderConfigs(readerType: ReaderType.gallery),
+        );
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: ThemeData.light(),
+              home: ComicReaderScreen(
+                comic: _sampleComic(601),
+                initRank: 1,
+                loadResult: () async => _samplePages(),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          final beforeGallery = tester.widget<PhotoViewGallery>(
+            find.byType(PhotoViewGallery),
+          );
+          expect(
+            tester
+                .widget<ColoredBox>(
+                  find.byKey(
+                    const ValueKey<String>('reader_gallery_canvas_bg'),
+                  ),
+                )
+                .color,
+            Colors.black,
+          );
+
+          await tester.runAsync(
+            () => setReaderBackground(ReaderBackgroundColor.white),
+          );
+          await tester.pump();
+          await tester.pump();
+
+          final afterGallery = tester.widget<PhotoViewGallery>(
+            find.byType(PhotoViewGallery),
+          );
+          expect(identical(beforeGallery, afterGallery), isTrue);
+          expect(
+            tester
+                .widget<ColoredBox>(
+                  find.byKey(
+                    const ValueKey<String>('reader_gallery_canvas_bg'),
+                  ),
+                )
+                .color,
+            Colors.white,
+          );
+          expect(find.text('2/4'), findsOneWidget);
+
+          // Also verify automatic resolves to light scaffold color.
+          await tester.runAsync(
+            () => setReaderBackground(ReaderBackgroundColor.automatic),
+          );
+          await tester.pump();
+          expect(
+            tester
+                .widget<ColoredBox>(
+                  find.byKey(
+                    const ValueKey<String>('reader_gallery_canvas_bg'),
+                  ),
+                )
+                .color,
+            ThemeData.light().scaffoldBackgroundColor,
+          );
+        } finally {
+          await teardownStorage(tester);
+        }
+
+        // Two-page gallery live background switch without recreating gallery.
+        await setupFreshStorage(tester);
+        await tester.runAsync(() async {
+          await _initAllReaderConfigs(readerType: ReaderType.twoPageGallery);
+          await setReaderType(ReaderType.twoPageGallery);
+        });
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: ThemeData.light(),
+              home: ComicReaderScreen(
+                comic: _sampleComic(602),
+                initRank: 0,
+                loadResult: () async => _samplePages(),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          final beforeTwoPage = tester.widget<PhotoViewGallery>(
+            find.byType(PhotoViewGallery),
+          );
+          await tester.runAsync(
+            () => setReaderBackground(ReaderBackgroundColor.gray),
+          );
+          await tester.pump();
+
+          final afterTwoPage = tester.widget<PhotoViewGallery>(
+            find.byType(PhotoViewGallery),
+          );
+          expect(identical(beforeTwoPage, afterTwoPage), isTrue);
+          expect(
+            tester
+                .widget<ColoredBox>(
+                  find.byKey(
+                    const ValueKey<String>('reader_two_page_gallery_canvas_bg'),
+                  ),
+                )
+                .color,
+            readerBackgroundGrayColor,
+          );
+        } finally {
+          await teardownStorage(tester);
+        }
+      },
+    );
+
+    testWidgets(
+      'ReaderCanvasScope adapts WebToon next-ep button, ReaderPageLoading, and reader-mode buildError contrast for light vs dark backgrounds',
+      (tester) async {
+        final lightPalette = ReaderCanvasPalette.fromBackground(Colors.white);
+        final darkPalette = ReaderCanvasPalette.fromBackground(Colors.black);
+        expect(lightPalette.isLight, isTrue);
+        expect(darkPalette.isLight, isFalse);
+        expect(lightPalette.foreground.computeLuminance(), lessThan(0.2));
+        expect(darkPalette.foreground.computeLuminance(), greaterThan(0.8));
+
+        // Verify ReaderPageLoading & reader-mode buildError read ReaderCanvasScope.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ReaderCanvasScope(
+              palette: lightPalette,
+              child: Scaffold(
+                body: Column(
+                  children: [
+                    const SizedBox(
+                      height: 80,
+                      child: ReaderPageLoading(pageNumber: 3),
+                    ),
+                    SizedBox(
+                      height: 100,
+                      child: buildError(
+                        120,
+                        100,
+                        readerPageNumber: 3,
+                        onRetry: () {},
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final loadingText = tester.widget<Text>(
+          find.descendant(
+            of: find.byType(ReaderPageLoading),
+            matching: find.text('第 3 页'),
+          ),
+        );
+        expect(loadingText.style?.color, lightPalette.placeholderForeground);
+
+        final errorIcon = tester.widget<Icon>(find.byIcon(Icons.error_outline));
+        expect(errorIcon.color, lightPalette.placeholderForeground);
+
+        // Verify WebToon next-ep pill button adapts on white background.
+        await setupFreshStorage(tester);
+        await tester.runAsync(
+          () => _initAllReaderConfigs(
+            readerType: ReaderType.webtoon,
+            direction: ReaderDirection.topToBottom,
+            background: ReaderBackgroundColor.white,
+          ),
+        );
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: ThemeData.light(),
+              home: ComicReaderScreen(
+                comic: _sampleComic(603),
+                initRank: 0,
+                loadResult: () async => _samplePages(1),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          final nextBtn = find.byKey(
+            const ValueKey<String>('reader_webtoon_next_ep_button'),
+          );
+          for (var i = 0; i < 6 && nextBtn.evaluate().isEmpty; i++) {
+            await tester.drag(
+              find.byType(ComicReaderScreen),
+              const Offset(0, -400),
+            );
+            await tester.pumpAndSettle();
+          }
+          expect(nextBtn, findsOneWidget);
+          final label = tester.widget<Text>(
+            find.descendant(of: nextBtn, matching: find.byType(Text)),
+          );
+          expect(label.style?.color, lightPalette.foreground);
+        } finally {
           await teardownStorage(tester);
         }
       },

@@ -8,10 +8,11 @@
 // - Corrupt or unsupported payloads are preserved and never silently
 //   overwritten.
 
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:wnacg/basic/serial_async_queue.dart';
+import 'package:wnacg/backend/account.dart' as account;
 
 import 'recommend_store.dart';
 
@@ -22,6 +23,24 @@ const String labDiscoveryStatePropertyKey = 'lab_discovery_state_v1';
 /// discovery mode choice across sessions without altering
 /// `lab_discovery_state_v1` or `lab_tag_recommend_v1`.
 const String labDiscoveryWideModePropertyKey = 'lab_discovery_wide_mode_v1';
+
+/// Derives the per-account `properties` KV key for [DiscoveryStateStore].
+String discoveryStateStorageKeyForScope(String? verifiedAccountScope) {
+  final scopeId = recommendAccountScopeId(verifiedAccountScope);
+  if (scopeId == recommendGuestAccountScope) {
+    return labDiscoveryStatePropertyKey;
+  }
+  return '${labDiscoveryStatePropertyKey}_$scopeId';
+}
+
+/// Derives the per-account `properties` KV key for [DiscoveryModePreferenceStore].
+String discoveryWideModeStorageKeyForScope(String? verifiedAccountScope) {
+  final scopeId = recommendAccountScopeId(verifiedAccountScope);
+  if (scopeId == recommendGuestAccountScope) {
+    return labDiscoveryWideModePropertyKey;
+  }
+  return '${labDiscoveryWideModePropertyKey}_$scopeId';
+}
 
 const int _discoveryStateSchemaVersion = 1;
 
@@ -103,12 +122,21 @@ class DiscoveryPersistentState {
 /// Serialized KV store for [DiscoveryPersistentState].
 class DiscoveryStateStore {
   final RecommendKvStore _kv;
-  Future<void>? _mutationLock;
+  final String? Function() _scopeProvider;
+  final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
+  String? _cachedStorageKey;
   DiscoveryPersistentState _cached = DiscoveryPersistentState.empty;
   bool _corruptDetected = false;
 
-  DiscoveryStateStore({RecommendKvStore? kv})
-    : _kv = kv ?? const StorageRecommendKvStore();
+  DiscoveryStateStore({
+    RecommendKvStore? kv,
+    String? Function()? scopeProvider,
+  }) : _kv = kv ?? const StorageRecommendKvStore(),
+       _scopeProvider = scopeProvider ?? account.activeAccountScope;
+
+  /// Active account-scoped `properties` KV key.
+  String get currentStorageKey =>
+      discoveryStateStorageKeyForScope(_scopeProvider());
 
   /// True when the last load encountered a corrupt or unsupported payload.
   bool get hasCorruption => _corruptDetected;
@@ -116,30 +144,10 @@ class DiscoveryStateStore {
   /// Latest in-memory snapshot.
   DiscoveryPersistentState get current => _cached;
 
-  Future<T> _runSerialized<T>(Future<T> Function() action) async {
-    final previous = _mutationLock;
-    final current = Completer<void>();
-    final currentFuture = current.future;
-    _mutationLock = currentFuture;
-    try {
-      if (previous != null) {
-        await previous;
-      }
-      return await action();
-    } finally {
-      if (identical(_mutationLock, currentFuture)) {
-        _mutationLock = null;
-      }
-      if (!current.isCompleted) {
-        current.complete();
-      }
-    }
-  }
-
-  Future<DiscoveryPersistentState> load() => _runSerialized(_loadUnlocked);
+  Future<DiscoveryPersistentState> load() => _mutationQueue.run(_loadUnlocked);
 
   Future<DiscoveryPersistentState> recordSeen(Iterable<int> ids) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadUnlocked();
       if (_corruptDetected) {
         return current;
@@ -154,7 +162,7 @@ class DiscoveryStateStore {
   }
 
   Future<DiscoveryPersistentState> dismiss(Iterable<int> ids) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadUnlocked();
       if (_corruptDetected) {
         return current;
@@ -169,7 +177,7 @@ class DiscoveryStateStore {
   }
 
   Future<DiscoveryPersistentState> undismiss(Iterable<int> ids) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadUnlocked();
       if (_corruptDetected) {
         return current;
@@ -184,7 +192,13 @@ class DiscoveryStateStore {
   }
 
   Future<DiscoveryPersistentState> _loadUnlocked() async {
-    final raw = await _kv.read(labDiscoveryStatePropertyKey);
+    final storageKey = currentStorageKey;
+    if (_cachedStorageKey != storageKey) {
+      _cachedStorageKey = storageKey;
+      _cached = DiscoveryPersistentState.empty;
+      _corruptDetected = false;
+    }
+    final raw = await _kv.read(storageKey);
     if (raw.trim().isEmpty) {
       _corruptDetected = false;
       _cached = DiscoveryPersistentState.empty;
@@ -231,8 +245,10 @@ class DiscoveryStateStore {
   }
 
   Future<void> _saveUnlocked(DiscoveryPersistentState next) async {
+    final storageKey = currentStorageKey;
     final encoded = jsonEncode(next.toJson());
-    await _kv.write(labDiscoveryStatePropertyKey, encoded);
+    await _kv.write(storageKey, encoded);
+    _cachedStorageKey = storageKey;
     _cached = next;
   }
 }
@@ -283,35 +299,24 @@ bool _sameList(List<int> a, List<int> b) {
 /// - `'manual'` (or `'false'`): user selected Manual mode (`false`).
 class DiscoveryModePreferenceStore {
   final RecommendKvStore _kv;
-  Future<void>? _mutationLock;
+  final String? Function() _scopeProvider;
+  final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
+  String? _cachedStorageKey;
   bool _loaded = false;
   bool? _cachedWideMode;
 
-  DiscoveryModePreferenceStore({RecommendKvStore? kv})
-    : _kv = kv ?? const StorageRecommendKvStore();
+  DiscoveryModePreferenceStore({
+    RecommendKvStore? kv,
+    String? Function()? scopeProvider,
+  }) : _kv = kv ?? const StorageRecommendKvStore(),
+       _scopeProvider = scopeProvider ?? account.activeAccountScope;
 
-  bool get isLoaded => _loaded;
-  bool? get cachedWideMode => _cachedWideMode;
+  String get currentStorageKey =>
+      discoveryWideModeStorageKeyForScope(_scopeProvider());
 
-  Future<T> _runSerialized<T>(Future<T> Function() action) async {
-    final previous = _mutationLock;
-    final current = Completer<void>();
-    final currentFuture = current.future;
-    _mutationLock = currentFuture;
-    try {
-      if (previous != null) {
-        await previous;
-      }
-      return await action();
-    } finally {
-      if (identical(_mutationLock, currentFuture)) {
-        _mutationLock = null;
-      }
-      if (!current.isCompleted) {
-        current.complete();
-      }
-    }
-  }
+  bool get isLoaded => _loaded && _cachedStorageKey == currentStorageKey;
+  bool? get cachedWideMode =>
+      _cachedStorageKey == currentStorageKey ? _cachedWideMode : null;
 
   static bool? parseValue(String raw) {
     switch (raw.trim().toLowerCase()) {
@@ -327,15 +332,22 @@ class DiscoveryModePreferenceStore {
   }
 
   Future<bool?> load({bool forceReload = false}) {
-    if (_loaded && !forceReload) {
+    final key = currentStorageKey;
+    if (_loaded && !forceReload && _cachedStorageKey == key) {
       return Future<bool?>.value(_cachedWideMode);
     }
-    return _runSerialized(() async {
-      if (_loaded && !forceReload) {
+    return _mutationQueue.run(() async {
+      final storageKey = currentStorageKey;
+      if (_loaded && !forceReload && _cachedStorageKey == storageKey) {
         return _cachedWideMode;
       }
+      if (_cachedStorageKey != storageKey) {
+        _cachedStorageKey = storageKey;
+        _cachedWideMode = null;
+        _loaded = false;
+      }
       try {
-        final raw = await _kv.read(labDiscoveryWideModePropertyKey);
+        final raw = await _kv.read(storageKey);
         _cachedWideMode = parseValue(raw);
         _loaded = true;
       } catch (_) {
@@ -346,12 +358,11 @@ class DiscoveryModePreferenceStore {
   }
 
   Future<bool> save(bool wide) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
+      final storageKey = currentStorageKey;
       try {
-        await _kv.write(
-          labDiscoveryWideModePropertyKey,
-          wide ? 'wide' : 'manual',
-        );
+        await _kv.write(storageKey, wide ? 'wide' : 'manual');
+        _cachedStorageKey = storageKey;
         _cachedWideMode = wide;
         _loaded = true;
         return true;
@@ -368,8 +379,12 @@ DiscoveryModePreferenceStore discoveryModePreferenceStore =
 @visibleForTesting
 void configureDiscoveryModePreferenceForTest({
   RecommendKvStore? kv,
+  String? Function()? scopeProvider,
 }) {
-  discoveryModePreferenceStore = DiscoveryModePreferenceStore(kv: kv);
+  discoveryModePreferenceStore = DiscoveryModePreferenceStore(
+    kv: kv,
+    scopeProvider: scopeProvider,
+  );
 }
 
 @visibleForTesting

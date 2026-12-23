@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/cloud_sync/cloud_sync_buckets.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
 
@@ -108,11 +109,28 @@ class MemoryCloudSyncLocalStore implements CloudSyncLocalStore {
 }
 
 class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
+  final String? Function() _scopeProvider;
+
+  StorageCloudSyncLocalStore({String? Function()? scopeProvider})
+    : _scopeProvider = scopeProvider ?? account.activeAccountScope;
+
   @override
   Future<CloudSyncLocalSnapshot> read() async {
-    final properties = await storage.readBackupProperties(
-      cloudSyncReadablePropertyKeys,
+    final activeScope = _scopeProvider();
+    final physicalToLogical = <String, String>{
+      for (final logicalKey in cloudSyncReadablePropertyKeys)
+        cloudSyncPhysicalPropertyKeyForLogical(
+          logicalKey,
+          accountScope: activeScope,
+        ): logicalKey,
+    };
+    final rawProperties = await storage.readBackupProperties(
+      physicalToLogical.keys.toSet(),
     );
+    final properties = <String, String>{
+      for (final entry in rawProperties.entries)
+        physicalToLogical[entry.key] ?? entry.key: entry.value,
+    };
     final history = await storage.readBackupHistory();
     return CloudSyncLocalSnapshot(
       properties: properties,
@@ -130,8 +148,13 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
 
   @override
   Future<void> writeProperties(Map<String, String> properties) async {
+    final activeScope = _scopeProvider();
     for (final entry in properties.entries) {
-      await storage.writeProperty(entry.key, entry.value);
+      final physicalKey = cloudSyncPhysicalPropertyKeyForLogical(
+        entry.key,
+        accountScope: activeScope,
+      );
+      await storage.writeProperty(physicalKey, entry.value);
     }
   }
 

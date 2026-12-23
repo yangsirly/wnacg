@@ -12,6 +12,7 @@ import ipaddress
 import re
 import socket
 import ssl
+import time
 import urllib.parse
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -150,11 +151,22 @@ class _Fetched:
     body: bytes
 
 
-def read_capped(read, limit: int) -> bytes:
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("timeout")
+    return remaining
+
+
+def read_capped(read, limit: int, deadline: float | None = None, sock=None) -> bytes:
     """Read at most limit bytes. One extra byte distinguishes overflow."""
     chunks: list[bytes] = []
     left = limit + 1
     while left > 0:
+        if deadline is not None:
+            remaining = _remaining_timeout(deadline)
+            if sock is not None:
+                sock.settimeout(remaining)
         chunk = read(min(65536, left))
         if not chunk:
             break
@@ -166,8 +178,61 @@ def read_capped(read, limit: int) -> bytes:
     return data
 
 
-def parse_origin(raw: object) -> str:
-    """Return a canonical https origin, or raise VerifyError('bad_origin')."""
+def parse_allowed_origins(raw: str | None) -> tuple[str, ...]:
+    """Parse comma-separated hostnames or domain suffixes (.example.com / *.example.com)."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, str):
+        raise ValueError("bad_allowed_origins")
+    stripped = raw.strip()
+    if stripped == "":
+        return ()
+    rules: list[str] = []
+    for part in stripped.split(","):
+        entry = part.strip().lower()
+        if entry == "":
+            raise ValueError("bad_allowed_origins")
+        if any(ch.isspace() for ch in entry) or any(ch in entry for ch in "/\\:?#@"):
+            raise ValueError("bad_allowed_origins")
+        if entry.startswith("*."):
+            suffix = entry[2:]
+            if not suffix or "*" in suffix or suffix.startswith(".") or suffix.endswith(".") or ".." in suffix:
+                raise ValueError("bad_allowed_origins")
+            rules.append(f"*.{suffix}")
+        elif entry.startswith("."):
+            suffix = entry[1:]
+            if not suffix or "*" in suffix or suffix.startswith(".") or suffix.endswith(".") or ".." in suffix:
+                raise ValueError("bad_allowed_origins")
+            rules.append(f".{suffix}")
+        else:
+            if "*" in entry or entry.startswith(".") or entry.endswith(".") or ".." in entry:
+                raise ValueError("bad_allowed_origins")
+            rules.append(entry)
+    return tuple(rules)
+
+
+def is_origin_allowed(origin: str, allowed_origins: tuple[str, ...] | None) -> bool:
+    """Return True if origin matches the allowlist, or if no allowlist is configured."""
+    if not allowed_origins:
+        return True
+    parts = urllib.parse.urlsplit(origin)
+    host = (parts.hostname or "").lower()
+    if not host:
+        return False
+    for rule in allowed_origins:
+        if rule.startswith("*."):
+            if host.endswith(rule[1:]):
+                return True
+        elif rule.startswith("."):
+            if host == rule[1:] or host.endswith(rule):
+                return True
+        elif host == rule:
+            return True
+    return False
+
+
+def parse_origin(raw: object, allowed_origins: tuple[str, ...] | None = None) -> str:
+    """Return a canonical https origin, or raise VerifyError('bad_origin' / 'origin_not_allowed')."""
     if not isinstance(raw, str):
         raise VerifyError("bad_origin")
     trimmed = raw.strip()
@@ -189,7 +254,10 @@ def parse_origin(raw: object) -> str:
         raise VerifyError("bad_origin") from exc
     if port is not None and port != 443:
         raise VerifyError("bad_origin")
-    return f"https://{host}"
+    canonical = f"https://{host}"
+    if allowed_origins and not is_origin_allowed(canonical, allowed_origins):
+        raise VerifyError("origin_not_allowed")
+    return canonical
 
 
 def origin_key(url: str) -> tuple[str, str, int]:
@@ -243,17 +311,27 @@ def parse_verify_proxy(raw: object) -> str | None:
     return f"http://{auth}{display}:{port}"
 
 
-def open_http_tunnel(proxy_url: str, host: str, port: int, timeout: float) -> socket.socket:
+def open_http_tunnel(
+    proxy_url: str,
+    host: str,
+    port: int,
+    timeout: float,
+    deadline: float | None = None,
+) -> socket.socket:
     """Open a CONNECT tunnel. The cookie is not sent on this hop."""
     parts = urllib.parse.urlsplit(proxy_url)
     if parts.scheme != "http" or not parts.hostname:
         raise OSError("bad proxy")
+    effective_deadline = time.monotonic() + float(timeout) if deadline is None else deadline
     try:
-        sock = socket.create_connection((parts.hostname, parts.port or 80), timeout)
-    except socket.timeout as exc:
+        sock = socket.create_connection(
+            (parts.hostname, parts.port or 80),
+            _remaining_timeout(effective_deadline),
+        )
+    except TimeoutError as exc:
         raise TimeoutError("proxy") from exc
     try:
-        sock.settimeout(timeout)
+        sock.settimeout(_remaining_timeout(effective_deadline))
         target = _authority(host, port)
         lines = [f"CONNECT {target} HTTP/1.1", f"Host: {target}"]
         if parts.username is not None:
@@ -262,7 +340,7 @@ def open_http_tunnel(proxy_url: str, host: str, port: int, timeout: float) -> so
             ).decode("ascii")
             lines.append(f"Proxy-Authorization: Basic {token}")
         sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
-        head = _read_until(sock, b"\r\n\r\n", 8192)
+        head = _read_until(sock, b"\r\n\r\n", 8192, deadline=effective_deadline)
         if _proxy_status(head) != 200:
             raise OSError("proxy rejected tunnel")
         return sock
@@ -278,11 +356,18 @@ def _authority(host: str, port: int) -> str:
     return f"{bare}:{port}"
 
 
-def _read_until(sock: socket.socket, marker: bytes, limit: int) -> bytes:
+def _read_until(
+    sock: socket.socket,
+    marker: bytes,
+    limit: int,
+    deadline: float | None = None,
+) -> bytes:
     data = b""
     while marker not in data:
         if len(data) >= limit:
             raise OSError("proxy response too large")
+        if deadline is not None:
+            sock.settimeout(_remaining_timeout(deadline))
         chunk = sock.recv(min(1024, limit - len(data)))
         if not chunk:
             raise OSError("proxy closed")
@@ -307,8 +392,9 @@ def verify_login(
     transport,
     timeout: float = FETCH_TIMEOUT_SECONDS,
     max_bytes: int = MAX_PAGE_BYTES,
+    allowed_origins: tuple[str, ...] | None = None,
 ) -> VerifiedLogin:
-    canonical = parse_origin(origin)
+    canonical = parse_origin(origin, allowed_origins=allowed_origins)
     if not isinstance(cookie, str) or cookie.strip() == "":
         raise VerifyError("cookie_missing")
     try:
@@ -323,12 +409,19 @@ def verify_login(
 def fetch_users_page(origin, cookie, transport, timeout, max_bytes) -> _Fetched:
     url = origin.rstrip("/") + "/users.html"
     seen: set[str] = set()
+    deadline = time.monotonic() + float(timeout)
     for hop in range(MAX_REDIRECTS + 1):
         if url in seen:
             raise VerifyError("redirect_rejected")
         seen.add(url)
+        if hop == 0:
+            hop_timeout = timeout
+        else:
+            hop_timeout = deadline - time.monotonic()
+            if hop_timeout <= 0:
+                raise VerifyError("timeout")
         try:
-            exchange = transport.exchange(url, cookie, timeout)
+            exchange = transport.exchange(url, cookie, hop_timeout)
         except TimeoutError:
             raise VerifyError("timeout")
         except VerifyError:
@@ -481,12 +574,15 @@ class HttpsTransport:
         if parts.scheme != "https" or not parts.hostname:
             raise VerifyError("cross_origin")
         port = parts.port or 443
+        deadline = time.monotonic() + float(timeout)
         conn = None
         try:
-            conn = self._connection(parts.hostname, port, timeout)
+            conn = self._connection(parts.hostname, port, timeout, deadline=deadline)
             path = parts.path or "/"
             if parts.query:
                 path = f"{path}?{parts.query}"
+            if conn.sock is not None:
+                conn.sock.settimeout(_remaining_timeout(deadline))
             conn.request(
                 "GET",
                 path,
@@ -497,29 +593,33 @@ class HttpsTransport:
                     "Cookie": cookie,
                 },
             )
+            if conn.sock is not None:
+                conn.sock.settimeout(_remaining_timeout(deadline))
             resp = conn.getresponse()
             headers = {key.lower(): value for key, value in resp.getheaders()}
             status = resp.status
+            read_fn = getattr(resp, "read1", resp.read)
             if 300 <= status < 400:
                 try:
-                    read_capped(resp.read, 65536)
+                    read_capped(read_fn, 65536, deadline=deadline, sock=conn.sock)
                 except VerifyError:
                     pass
                 return Exchange(status, headers, b"")
-            body = read_capped(resp.read, MAX_PAGE_BYTES)
+            body = read_capped(read_fn, MAX_PAGE_BYTES, deadline=deadline, sock=conn.sock)
             return Exchange(status, headers, body)
-        except socket.timeout as exc:
+        except TimeoutError as exc:
             raise TimeoutError(str(exc.__class__.__name__)) from None
         finally:
             if conn is not None:
                 conn.close()
 
-    def _connection(self, host: str, port: int, timeout: float):
+    def _connection(self, host: str, port: int, timeout: float, deadline: float | None = None):
+        effective_deadline = time.monotonic() + float(timeout) if deadline is None else deadline
         if self.proxy is None:
             endpoints = _reject_private_host(host, port)
-            return self._open_direct(host, endpoints, port, timeout)
+            return self._open_direct(host, endpoints, port, timeout, deadline=effective_deadline)
         assert_proxy_hostname(host, port)
-        return self._open_tunneled(host, host, port, timeout)
+        return self._open_tunneled(host, host, port, timeout, deadline=effective_deadline)
 
     def _open_direct(
         self,
@@ -527,14 +627,18 @@ class HttpsTransport:
         endpoints: list[tuple[int, str, int]],
         port: int,
         timeout: float,
+        deadline: float | None = None,
     ):
-        sock = self._dial_pinned(endpoints, timeout)
+        effective_deadline = time.monotonic() + float(timeout) if deadline is None else deadline
+        sock = self._dial_pinned(endpoints, timeout, deadline=effective_deadline)
         try:
+            sock.settimeout(_remaining_timeout(effective_deadline))
             tls = self._wrap_tls(sock, host)
         except Exception:
             sock.close()
             raise
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+        remaining = _remaining_timeout(effective_deadline)
+        conn = http.client.HTTPSConnection(host, port, timeout=remaining)
         conn.sock = tls
         return conn
 
@@ -542,12 +646,15 @@ class HttpsTransport:
         self,
         endpoints: list[tuple[int, str, int]],
         timeout: float,
+        deadline: float | None = None,
     ) -> socket.socket:
+        effective_deadline = time.monotonic() + float(timeout) if deadline is None else deadline
         last_error: OSError | None = None
         for family, ip, ep_port in endpoints:
+            remaining = _remaining_timeout(effective_deadline)
             sock = socket.socket(family, socket.SOCK_STREAM)
             try:
-                sock.settimeout(timeout)
+                sock.settimeout(remaining)
                 sock.connect((ip, ep_port))
                 return sock
             except OSError as exc:
@@ -556,14 +663,24 @@ class HttpsTransport:
         assert last_error is not None
         raise last_error
 
-    def _open_tunneled(self, host: str, target: str, port: int, timeout: float):
-        sock = open_http_tunnel(self.proxy, target, port, timeout)
+    def _open_tunneled(
+        self,
+        host: str,
+        target: str,
+        port: int,
+        timeout: float,
+        deadline: float | None = None,
+    ):
+        effective_deadline = time.monotonic() + float(timeout) if deadline is None else deadline
+        sock = open_http_tunnel(self.proxy, target, port, timeout, deadline=effective_deadline)
         try:
+            sock.settimeout(_remaining_timeout(effective_deadline))
             tls = self._wrap_tls(sock, host)
         except Exception:
             sock.close()
             raise
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+        remaining = _remaining_timeout(effective_deadline)
+        conn = http.client.HTTPSConnection(host, port, timeout=remaining)
         conn.sock = tls
         return conn
 

@@ -1,7 +1,7 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:wnacg/backend/storage.dart' as storage;
+import 'package:wnacg/basic/serial_async_queue.dart';
 
 import 'shelf_models.dart';
 
@@ -153,7 +153,7 @@ class ShelfMarkerStore {
   final ShelfKvStore _kv;
   final int Function() _nowMs;
 
-  Future<void>? _mutationLock;
+  final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
   int _lastLaterTimestamp = 0;
 
   ShelfMarkerStore({
@@ -175,26 +175,6 @@ class ShelfMarkerStore {
     final next = now > floor ? now : floor + 1;
     _lastLaterTimestamp = next;
     return next;
-  }
-
-  Future<T> _runSerialized<T>(Future<T> Function() action) async {
-    final previous = _mutationLock;
-    final current = Completer<void>();
-    final currentFuture = current.future;
-    _mutationLock = currentFuture;
-    try {
-      if (previous != null) {
-        await previous;
-      }
-      return await action();
-    } finally {
-      if (identical(_mutationLock, currentFuture)) {
-        _mutationLock = null;
-      }
-      if (!current.isCompleted) {
-        current.complete();
-      }
-    }
   }
 
   /// Inspects raw KV payload and returns both readable valid markers and any
@@ -233,7 +213,7 @@ class ShelfMarkerStore {
   }
 
   Future<Map<int, ShelfMarker>> saveMarkers(Map<int, ShelfMarker> markers) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       // Refuse to overwrite corrupted, unknown-version, or partially corrupted
       // KV data with a brand-new map.
       await _loadValidatedForWriteUnlocked();
@@ -285,7 +265,7 @@ class ShelfMarkerStore {
     bool readLater, {
     String? titleSnapshot,
   }) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       final existing = current[comicId] ?? ShelfMarker.empty;
       final now = _nowMs();
@@ -337,7 +317,7 @@ class ShelfMarkerStore {
     int comicId, {
     String? titleSnapshot,
   }) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       final existing = current[comicId] ?? ShelfMarker.empty;
       final target = !existing.readLater;
@@ -386,7 +366,7 @@ class ShelfMarkerStore {
   Future<Map<int, ShelfMarker>> undoLaterMutation(
     ShelfLaterMutationResult mutation,
   ) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       final latest = current[mutation.comicId] ?? ShelfMarker.empty;
       final prev = mutation.previousMarker;
@@ -422,7 +402,7 @@ class ShelfMarkerStore {
     int comicId,
     Iterable<String> tags,
   ) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       final existing = current[comicId] ?? ShelfMarker.empty;
       final next = existing.copyWith(
@@ -439,7 +419,7 @@ class ShelfMarkerStore {
   }
 
   Future<Map<int, ShelfMarker>> removeMarker(int comicId) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       current.remove(comicId);
       return _saveMarkersUnlocked(current);
@@ -449,7 +429,7 @@ class ShelfMarkerStore {
   /// Clears only the "稍后再看" flag and title snapshot from all entries while
   /// preserving custom tags. Refuses to overwrite damaged or unknown-version KV.
   Future<Map<int, ShelfMarker>> clearAllReadLater() {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       final now = _nowMs();
       final next = <int, ShelfMarker>{};
@@ -471,7 +451,7 @@ class ShelfMarkerStore {
   /// Clears all local shelf markers when KV is healthy. Refuses to silently
   /// wipe corrupted, partially corrupted, or unsupported-version KV data.
   Future<Map<int, ShelfMarker>> clearAllMarkers() {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       await _loadValidatedForWriteUnlocked();
       await _kv.write(labShelfMarkersPropertyKey, '');
       return <int, ShelfMarker>{};

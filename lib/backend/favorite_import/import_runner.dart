@@ -1,9 +1,24 @@
+import 'dart:async';
+
 import 'import_checkpoint.dart';
 import 'title_match.dart';
 
-typedef ImportSearch = Future<List<({int id, String title})>> Function(
-  String query,
-);
+typedef ImportSearch =
+    Future<List<({int id, String title})>> Function(String query);
+
+class MatchProgress {
+  const MatchProgress({
+    required this.checkpoint,
+    required this.completed,
+    required this.total,
+    required this.currentTitle,
+  });
+
+  final ImportCheckpoint checkpoint;
+  final int completed;
+  final int total;
+  final String currentTitle;
+}
 
 class MatchRun {
   const MatchRun({required this.checkpoint, required this.paused});
@@ -21,8 +36,13 @@ Future<MatchRun> matchPending({
   String Function(String text)? fold,
   Duration gap = favoriteImportGap,
   bool Function()? cancelled,
+  FutureOr<void> Function(MatchProgress progress)? onProgress,
 }) async {
   final items = List<ImportItem>.of(checkpoint.items);
+  final total = items
+      .where((item) => item.phase == ImportItemPhase.pending)
+      .length;
+  var completed = 0;
   var searched = false;
   for (var i = 0; i < items.length; i++) {
     final item = items[i];
@@ -155,6 +175,21 @@ Future<MatchRun> matchPending({
         );
         break;
       }
+    }
+    completed++;
+    if (onProgress != null) {
+      await onProgress(
+        MatchProgress(
+          checkpoint: checkpoint.copyWith(
+            items: List<ImportItem>.of(items),
+            paused: false,
+            pauseReason: '',
+          ),
+          completed: completed,
+          total: total,
+          currentTitle: item.title,
+        ),
+      );
     }
   }
   return MatchRun(

@@ -14,10 +14,12 @@
 
 import 'dart:async';
 
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/site.dart' as site;
 
 import 'comic_tag_cache.dart' show normalizeComicTagCacheOrigin;
-import 'folder_analysis_task.dart' show folderAnalysisRetryAfter;
+import 'recommend_helpers.dart' show clampRetryAfter, formatRetryAfterLabel;
+import 'recommend_retry_after.dart' show folderAnalysisRetryAfter;
 
 /// Default minimum sequential spacing between consecutive recommendation
 /// upstream requests.
@@ -170,10 +172,6 @@ class RecommendRequestGovernor {
   bool isCircuitOpen(String origin) =>
       _activeCircuit(_normalizeOriginKey(origin)) != null;
 
-  /// Active circuit trip reason for [origin], or `null` if closed.
-  RecommendCircuitTripReason? circuitReason(String origin) =>
-      _activeCircuit(_normalizeOriginKey(origin))?.reason;
-
   /// Remaining cooldown duration for [origin], or `null` if closed.
   Duration? remainingCooldown(String origin) {
     final state = _activeCircuit(_normalizeOriginKey(origin));
@@ -190,7 +188,8 @@ class RecommendRequestGovernor {
     final originKey = _normalizeOriginKey(origin);
     final retryAfter = folderAnalysisRetryAfter(error);
     final isHttp429 =
-        error is site.SiteHttpException && error.statusCode == 429;
+        (error is site.SiteHttpException && error.statusCode == 429) ||
+        (error is account.AccountException && error.statusCode == 429);
     if (isHttp429 || retryAfter != null) {
       var cooldown = defaultCooldown;
       if (retryAfter != null && retryAfter > cooldown) {
@@ -206,17 +205,15 @@ class RecommendRequestGovernor {
       return;
     }
     if (error is site.SiteChallengeException ||
-        error is site.SiteCrossOriginException) {
+        error is site.SiteCrossOriginException ||
+        (error is account.AccountException &&
+            (error.stage == account.AccountFailureStage.challengeOrBlocked ||
+                error.kind == account.AccountErrorKind.crossOriginBlocked))) {
       _circuits[originKey] = _OriginCircuitState(
         reason: RecommendCircuitTripReason.siteBlocked,
         opensUntil: _now().add(defaultCooldown),
       );
     }
-  }
-
-  /// Clears circuit-breaker state for [origin].
-  void resetOrigin(String origin) {
-    _circuits.remove(_normalizeOriginKey(origin));
   }
 
   /// Clears all circuit-breaker and pacing state (primarily for tests/reset).
@@ -289,3 +286,46 @@ class RecommendRequestGovernor {
 /// enrichment, and whole-folder tag fetching.
 final RecommendRequestGovernor recommendRequestGovernor =
     RecommendRequestGovernor();
+
+/// Formats upstream site errors into concise Chinese status messages shared
+/// across wide discovery scanning and Stage-2 detail enrichment.
+String sanitizeWideSiteError(
+  Object error, {
+  required Duration retryAfterCap,
+  required String challengeMessage,
+  required String crossOriginMessage,
+  required String parseMessage,
+  required String timeoutMessage,
+  required String fallbackMessage,
+}) {
+  if (error is site.SiteHttpException) {
+    final safeCap = retryAfterCap.isNegative ? Duration.zero : retryAfterCap;
+    final clampedRetryAfter = clampRetryAfter(error.retryAfter, safeCap);
+    final hasWait =
+        clampedRetryAfter != null && clampedRetryAfter > Duration.zero;
+    if (error.statusCode == 429) {
+      if (hasWait) {
+        return '上游限流（HTTP 429，建议等待 ${formatRetryAfterLabel(clampedRetryAfter)}）';
+      }
+      return '上游限流（HTTP 429）';
+    }
+    if (hasWait) {
+      return '站点响应异常（HTTP ${error.statusCode}，建议等待 ${formatRetryAfterLabel(clampedRetryAfter)}）';
+    }
+    return '站点响应异常（HTTP ${error.statusCode}）';
+  }
+  if (error is site.SiteChallengeException) {
+    return challengeMessage;
+  }
+  if (error is site.SiteCrossOriginException) {
+    return crossOriginMessage;
+  }
+  if (error is site.SiteParseException || error is FormatException) {
+    return parseMessage;
+  }
+  if (error is TimeoutException ||
+      error.runtimeType.toString() == 'TimeoutException') {
+    return timeoutMessage;
+  }
+  return fallbackMessage;
+}

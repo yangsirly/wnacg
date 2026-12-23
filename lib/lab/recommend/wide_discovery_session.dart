@@ -10,6 +10,7 @@
 
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/lab/discover/creator_watch.dart' show WatchedArtist;
 
 import 'discovery_mixer.dart';
 import 'discovery_session.dart';
@@ -102,6 +103,7 @@ class WideDiscoveryScanProgress {
 class WideDiscoverySession {
   final TagPreferenceProfile _profile;
   final int _seed;
+  final List<WatchedArtist> _watchedArtists;
   late final Set<int> _profileKnownIds;
   late final List<String> _tags;
   late final WideDiscoveryPlan _plan;
@@ -120,9 +122,13 @@ class WideDiscoverySession {
   bool _loading = false;
   int _sequence = 0;
 
-  WideDiscoverySession({required TagPreferenceProfile profile, int seed = 0})
-    : _profile = profile,
-      _seed = seed {
+  WideDiscoverySession({
+    required TagPreferenceProfile profile,
+    int seed = 0,
+    List<WatchedArtist> watchedArtists = const <WatchedArtist>[],
+  }) : _profile = profile,
+       _seed = seed,
+       _watchedArtists = List<WatchedArtist>.unmodifiable(watchedArtists) {
     _profileKnownIds = Set<int>.unmodifiable(
       profile.resolvedWorkSources.keys.where((id) => id > 0),
     );
@@ -239,8 +245,13 @@ class WideDiscoverySession {
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
     Set<int> displayedDeeperIds = const <int>{},
+    List<WatchedArtist> watchedArtists = const <WatchedArtist>[],
   }) {
-    final session = WideDiscoverySession(profile: profile, seed: seed);
+    final session = WideDiscoverySession(
+      profile: profile,
+      seed: seed,
+      watchedArtists: watchedArtists,
+    );
     session._updatePreferenceSets(
       priorSeenIds: priorSeenIds,
       explicitlySelectedIds: explicitlySelectedIds,
@@ -304,6 +315,7 @@ class WideDiscoverySession {
             resolvedPageCountById: resolvedPageCountById,
             minPageCount: minPageCount,
             limit: safePrevious.length,
+            watchedArtists: session._watchedArtists,
           );
     final placed = <int>{};
     for (final pick in reranked) {
@@ -333,117 +345,6 @@ class WideDiscoverySession {
       }
     }
     return session;
-  }
-
-  /// Re-scores currently displayed picks locally against [nextProfile] without
-  /// issuing network requests, pruning [excludedIds], [hardExcludedIds],
-  /// newly excluded tags, non-positive scores, and sub-threshold page counts.
-  List<DiscoveryPick> rerankDisplayedWithProfile(
-    TagPreferenceProfile nextProfile, {
-    Set<int> excludedIds = const <int>{},
-    Set<int> hardExcludedIds = const <int>{},
-    Map<int, List<String>> resolvedTagsById = const <int, List<String>>{},
-    Map<int, int> resolvedPageCountById = const <int, int>{},
-    int minPageCount = defaultWideMinPageCount,
-  }) {
-    if (_picks.isEmpty) {
-      return const <DiscoveryPick>[];
-    }
-    if (hardExcludedIds.isNotEmpty) {
-      for (final id in hardExcludedIds) {
-        if (id > 0) {
-          _hardExcludedIds.add(id);
-          _explicitlySelectedIds.remove(id);
-          _hiddenIds.add(id);
-        }
-      }
-    }
-    final effectiveExcluded = _effectiveExcluded(excludedIds);
-    _pruneExcluded(effectiveExcluded);
-    if (_picks.isEmpty) {
-      return const <DiscoveryPick>[];
-    }
-    final byTag = <String, List<ComicSimple>>{};
-    final sourceTagsById = <int, List<String>>{};
-    for (final pick in _picks) {
-      final id = pick.comic.id;
-      if (id <= 0 || effectiveExcluded.contains(id)) {
-        continue;
-      }
-      final resolved = resolvedTagsById[id];
-      final tags = (resolved != null && resolved.isNotEmpty)
-          ? resolved
-          : pick.matchedTags;
-      final resolvedPageCount = resolveCandidatePageCount(
-        id,
-        resolvedPageCountById: resolvedPageCountById,
-        comicPageCount: pick.comic.pageCount,
-      );
-      if (!passesStrictWideFeedGate(
-        workId: id,
-        score: 1.0,
-        tags: tags,
-        profile: nextProfile,
-        excludedIds: effectiveExcluded,
-        hardExcludedIds: _hardExcludedIds,
-        pageCount: resolvedPageCount,
-        minPageCount: minPageCount,
-        requirePositiveScore: false,
-      )) {
-        continue;
-      }
-      sourceTagsById[id] = tags;
-      for (final tag in tags) {
-        final key = nextProfile.tagKey(tag);
-        if (key.isEmpty) continue;
-        byTag.putIfAbsent(key, () => <ComicSimple>[]).add(pick.comic);
-      }
-    }
-    final reranked = byTag.isEmpty
-        ? const <DiscoveryPick>[]
-        : rankWidePicks(
-            profile: nextProfile,
-            byTag: byTag,
-            excludedIds: Set<int>.unmodifiable(effectiveExcluded),
-            seenIds: const <int>{},
-            deeperIds: Set<int>.unmodifiable(_displayedDeeperIds),
-            priorSeenIds: Set<int>.unmodifiable(_priorSeenIds),
-            explicitlySelectedIds: Set<int>.unmodifiable(
-              _explicitlySelectedIds,
-            ),
-            hardExcludedIds: Set<int>.unmodifiable(_hardExcludedIds),
-            resolvedPageCountById: resolvedPageCountById,
-            minPageCount: minPageCount,
-            limit: _picks.length,
-          );
-    final placed = <int>{};
-    final nextPicks = <DiscoveryPick>[];
-    for (final pick in reranked) {
-      final id = pick.comic.id;
-      final tags = sourceTagsById[id] ?? pick.matchedTags;
-      final resolvedPageCount = resolveCandidatePageCount(
-        id,
-        resolvedPageCountById: resolvedPageCountById,
-        comicPageCount: pick.comic.pageCount,
-      );
-      if (passesStrictWideFeedGate(
-            workId: id,
-            score: pick.score,
-            tags: tags,
-            profile: nextProfile,
-            excludedIds: effectiveExcluded,
-            hardExcludedIds: _hardExcludedIds,
-            pageCount: resolvedPageCount,
-            minPageCount: minPageCount,
-          ) &&
-          placed.add(id)) {
-        nextPicks.add(pick);
-      }
-    }
-    _picks
-      ..clear()
-      ..addAll(nextPicks);
-    return List<DiscoveryPick>.unmodifiable(_picks);
   }
 
   /// Runs one explicit bounded planner step and appends up to 18 unseen picks.
@@ -629,6 +530,8 @@ class WideDiscoverySession {
     Set<int> explicitlySelectedIds = const <int>{},
     Set<int> hardExcludedIds = const <int>{},
     Set<int> savedListIds = const <int>{},
+    bool ensureOlderStratum = true,
+    int maxOlderStratumRequests = defaultMaxOlderStratumRequests,
     void Function(WideDiscoveryScanProgress progress)? onProgress,
   }) async {
     final effectiveBudget = maxRequests <= 0
@@ -739,9 +642,14 @@ class WideDiscoverySession {
               : '触发站点安全限制，已停止扫描并保留已有结果';
           rethrow;
         }
-        lastErrorMessage = _sanitizeScanError(
+        lastErrorMessage = sanitizeWideSiteError(
           error,
           retryAfterCap: safeRetryCap,
+          challengeMessage: '触发站点验证，已停止深度查找',
+          crossOriginMessage: '发生跨站重定向，已停止深度查找',
+          parseMessage: '页面格式异常，已保留已获取结果',
+          timeoutMessage: '请求超时，已保留已获取结果',
+          fallbackMessage: '请求失败，已保留已获取结果',
         );
         final serverRetryAfter = folderAnalysisRetryAfter(error);
         final isHttp429 =
@@ -872,6 +780,52 @@ class WideDiscoverySession {
           break;
         }
         if (outcomes.isEmpty && addedNow <= 0) {
+          break;
+        }
+
+        final maxOlderAttempts = maxOlderStratumRequests <= 0
+            ? 0
+            : (maxOlderStratumRequests > maxOlderStratumRequestsCeiling
+                  ? maxOlderStratumRequestsCeiling
+                  : maxOlderStratumRequests);
+        var olderAttempts = 0;
+        var olderIngested = false;
+        while (ensureOlderStratum &&
+            canContinue() &&
+            olderAttempts < maxOlderAttempts &&
+            requestsUsed < effectiveBudget &&
+            !_hasOlderStratumCandidate() &&
+            _observedTagMaxPages.values.any((maxPage) => maxPage >= 4)) {
+          olderAttempts++;
+          final olderOutcome = await _plan.loadOlderStratum(
+            budgetedLoader,
+            isCurrent: canContinue,
+          );
+          if (!isCurrent()) {
+            cancelled = true;
+            break;
+          }
+          if (olderOutcome == null) {
+            break;
+          }
+          if (olderOutcome.succeeded) {
+            olderIngested = true;
+            _ingestOutcomes(<DiscoveryTagFetchOutcome>[
+              olderOutcome,
+            ], excludedNow);
+          } else if (rateLimited || siteBlocked || cancelled) {
+            break;
+          }
+        }
+        if (olderIngested) {
+          final beforeOlderReveal = _picks.length;
+          _reveal(excludedNow);
+          final olderAdded = _picks.length - beforeOlderReveal;
+          if (olderAdded > 0) {
+            addedTotal += olderAdded;
+          }
+        }
+        if (rateLimited || siteBlocked || cancelled) {
           break;
         }
       }
@@ -1171,6 +1125,7 @@ class WideDiscoverySession {
       tagMaxPages: _observedTagMaxPages.isEmpty
           ? null
           : Map<String, int>.unmodifiable(_observedTagMaxPages),
+      watchedArtists: _watchedArtists,
     );
     for (final pick in ranked) {
       if (_picks.length >= _wideMaxDisplayed) {
@@ -1352,42 +1307,6 @@ List<String> _buildWideTags(TagPreferenceProfile profile) {
     }
   }
   return tags;
-}
-
-String _sanitizeScanError(
-  Object error, {
-  Duration retryAfterCap = maxWideQualityScanRetryAfter,
-}) {
-  if (error is site.SiteHttpException) {
-    final safeCap = retryAfterCap.isNegative ? Duration.zero : retryAfterCap;
-    final clampedRetryAfter = clampRetryAfter(error.retryAfter, safeCap);
-    final hasWait =
-        clampedRetryAfter != null && clampedRetryAfter > Duration.zero;
-    if (error.statusCode == 429) {
-      if (hasWait) {
-        return '上游限流（HTTP 429，建议等待 ${formatRetryAfterLabel(clampedRetryAfter)}）';
-      }
-      return '上游限流（HTTP 429）';
-    }
-    if (hasWait) {
-      return '站点响应异常（HTTP ${error.statusCode}，建议等待 ${formatRetryAfterLabel(clampedRetryAfter)}）';
-    }
-    return '站点响应异常（HTTP ${error.statusCode}）';
-  }
-  if (error is site.SiteChallengeException) {
-    return '触发站点验证，已停止深度查找';
-  }
-  if (error is site.SiteCrossOriginException) {
-    return '发生跨站重定向，已停止深度查找';
-  }
-  if (error is site.SiteParseException || error is FormatException) {
-    return '页面格式异常，已保留已获取结果';
-  }
-  final typeName = error.runtimeType.toString();
-  if (typeName == 'TimeoutException') {
-    return '请求超时，已保留已获取结果';
-  }
-  return '请求失败，已保留已获取结果';
 }
 
 class _WidePoolEntry {

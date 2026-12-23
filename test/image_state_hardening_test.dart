@@ -739,38 +739,6 @@ void main() {
     );
 
     testWidgets(
-      'pathFutureImage shows loading placeholder on replaced pending or cancelled future',
-      (WidgetTester tester) async {
-        final failed = Completer<String>();
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(body: pathFutureImage(failed.future, 100, 140)),
-          ),
-        );
-        failed.completeError(StateError('boom'));
-        await tester.pump();
-        await tester.pump();
-        expect(find.byIcon(Icons.error_outline), findsOneWidget);
-
-        final pending = Completer<String>();
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(body: pathFutureImage(pending.future, 100, 140)),
-          ),
-        );
-        await tester.pump();
-        expect(find.byIcon(Icons.downloading), findsOneWidget);
-        expect(find.byIcon(Icons.error_outline), findsNothing);
-
-        pending.completeError(const cache.ImageRequestCancelledException());
-        await tester.pump();
-        await tester.pump();
-        expect(find.byIcon(Icons.downloading), findsOneWidget);
-        expect(find.byIcon(Icons.error_outline), findsNothing);
-      },
-    );
-
-    testWidgets(
       'enabling cancelWhenInactive inside inactive FeedVisibilityScope does not fire a premature request',
       (WidgetTester tester) async {
         const urlA = '$_cdnBase/toggle_a.png';

@@ -1,13 +1,22 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:wnacg/backend/account.dart' as account;
+import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/configs/host.dart' show chooseHost;
+import 'package:wnacg/configs/login_state.dart' as login_state;
+import 'package:wnacg/screens/site_challenge_screen.dart';
+import 'package:wnacg/screens/site_login_screen.dart';
 import 'error_types.dart';
 
 const Key contentErrorSwitchMirrorButtonKey = Key(
   'CONTENT_ERROR_SWITCH_MIRROR_BUTTON',
 );
+const Key contentErrorVerifyWebViewButtonKey = Key(
+  'CONTENT_ERROR_VERIFY_WEBVIEW_BUTTON',
+);
+const Key contentErrorReloginButtonKey = Key('CONTENT_ERROR_RELOGIN_BUTTON');
 
 const int _maxErrorDetailLength = 160;
 
@@ -35,18 +44,52 @@ String? _favoriteListFailureMessage(account.AccountException error) {
   return '${_favoriteListIssueReason(code)}（$code）';
 }
 
+/// Returns true when [error] represents a Cloudflare/WAF challenge or HTTP
+/// 403/503 block that can be resolved in an inline same-origin WebView.
+bool isChallengeOrBlockError(Object? error) {
+  if (error == null) return false;
+  if (error is site.SiteChallengeException) return true;
+  if (error is site.SiteHttpException) {
+    return error.statusCode == 403 || error.statusCode == 503;
+  }
+  if (error is account.AccountException &&
+      error.stage == account.AccountFailureStage.challengeOrBlocked) {
+    return true;
+  }
+  return errorType('$error') == ERROR_TYPE_CHALLENGE;
+}
+
+/// Returns true when [error] indicates an expired or changed login session
+/// that can be recovered by re-authenticating in [SiteLoginScreen].
+bool isReloginRecoverableError(Object? error) {
+  if (error == null) return false;
+  if (error is account.AccountSessionChangedException) return true;
+  if (error is account.AccountException &&
+      error.kind == account.AccountErrorKind.noLogin) {
+    return true;
+  }
+  return false;
+}
+
 /// Fixed, data-safe first-load failure copy. Never derives text from the raw
 /// error, stack trace, page content, host, id or credentials.
 ({bool isNetwork, String message})? firstLoadFailureCopy(Object? error) {
+  if (error is site.SiteChallengeException) {
+    return (isNetwork: false, message: '站点触发安全验证，请先完成验证或切换分流后重试');
+  }
+  if (error is site.SiteHttpException &&
+      (error.statusCode == 403 || error.statusCode == 503)) {
+    return (isNetwork: false, message: '站点拒绝访问或触发安全验证，请先完成验证或切换分流后重试');
+  }
   if (error is account.AccountSessionChangedException) {
-    return (isNetwork: false, message: '登录状态已变化，请重新加载');
+    return (isNetwork: false, message: '登录状态已变化，请重新登录或重新加载');
   }
   if (error is account.AccountStorageException) {
     return (isNetwork: false, message: '本机会话存储读写失败，请重试');
   }
   if (error is account.AccountException) {
     if (error.stage == account.AccountFailureStage.challengeOrBlocked) {
-      return (isNetwork: false, message: '站点返回验证拦截，请稍后重试');
+      return (isNetwork: false, message: '站点返回验证拦截，请先完成验证或切换分流后重试');
     }
     return switch (error.kind) {
       account.AccountErrorKind.network => (
@@ -67,8 +110,7 @@ String? _favoriteListFailureMessage(account.AccountException error) {
       ),
       account.AccountErrorKind.invalidResponse => (
         isNetwork: false,
-        message:
-            _favoriteListFailureMessage(error) ?? '页面结构无法确认，请稍后重试',
+        message: _favoriteListFailureMessage(error) ?? '页面结构无法确认，请稍后重试',
       ),
       account.AccountErrorKind.invalidHost => (
         isNetwork: false,
@@ -76,7 +118,11 @@ String? _favoriteListFailureMessage(account.AccountException error) {
       ),
     };
   }
-  if (errorType('${error ?? ''}') == ERROR_TYPE_NETWORK) {
+  final classified = errorType('${error ?? ''}');
+  if (classified == ERROR_TYPE_CHALLENGE) {
+    return (isNetwork: false, message: '站点触发安全验证，请先完成验证或切换分流后重试');
+  }
+  if (classified == ERROR_TYPE_NETWORK) {
     return (isNetwork: true, message: '连接不上啦, 请检查网络');
   }
   return null;
@@ -134,8 +180,9 @@ String _formatErrorDetail(Object? error) {
   return sanitized;
 }
 
-/// Returns true when [error] indicates a network failure, cross-origin
-/// redirect block, or invalid mirror host where switching mirrors can help.
+/// Returns true when [error] indicates a network failure, anti-bot challenge /
+/// HTTP 403 or 503 block, cross-origin redirect block, or invalid mirror host
+/// where switching mirrors can help.
 /// Returns false for local-only errors (permissions, storage, parsing, etc.).
 bool isMirrorSwitchableError(Object? error) {
   if (error == null ||
@@ -143,10 +190,10 @@ bool isMirrorSwitchableError(Object? error) {
       error is account.AccountSessionChangedException) {
     return false;
   }
+  if (isChallengeOrBlockError(error)) {
+    return true;
+  }
   if (error is account.AccountException) {
-    if (error.stage == account.AccountFailureStage.challengeOrBlocked) {
-      return false;
-    }
     return error.kind == account.AccountErrorKind.network ||
         error.kind == account.AccountErrorKind.crossOriginBlocked ||
         error.kind == account.AccountErrorKind.invalidHost;
@@ -160,8 +207,14 @@ class ContentError extends StatelessWidget {
   final Future<void> Function() onRefresh;
   final bool showDetail;
   final bool allowSwitchMirror;
+  final bool allowChallengeRecovery;
+  final bool allowReloginRecovery;
   final bool refreshOnHostChange;
   final Future<void> Function(BuildContext context)? onSwitchMirror;
+  final Future<bool?> Function(BuildContext context)? onVerifyChallenge;
+  final Future<bool?> Function(BuildContext context)? onRelogin;
+  @visibleForTesting
+  final String? operatingSystemOverride;
 
   const ContentError({
     super.key,
@@ -170,8 +223,13 @@ class ContentError extends StatelessWidget {
     required this.onRefresh,
     this.showDetail = true,
     this.allowSwitchMirror = true,
+    this.allowChallengeRecovery = true,
+    this.allowReloginRecovery = true,
     this.refreshOnHostChange = true,
     this.onSwitchMirror,
+    this.onVerifyChallenge,
+    this.onRelogin,
+    this.operatingSystemOverride,
   });
 
   Future<void> _handleSwitchMirror(BuildContext context) async {
@@ -187,13 +245,55 @@ class ContentError extends StatelessWidget {
     await onRefresh();
   }
 
+  Future<void> _handleVerifyChallenge(BuildContext context) async {
+    final handler = onVerifyChallenge;
+    final bool? verified;
+    if (handler != null) {
+      verified = await handler(context);
+    } else {
+      verified = await Navigator.of(context).push<bool>(
+        MaterialPageRoute<bool>(builder: (_) => const SiteChallengeScreen()),
+      );
+    }
+    if (verified != true || !context.mounted) {
+      return;
+    }
+    await onRefresh();
+  }
+
+  Future<void> _handleRelogin(BuildContext context) async {
+    final handler = onRelogin;
+    final bool? loggedIn;
+    if (handler != null) {
+      loggedIn = await handler(context);
+    } else {
+      loggedIn = await Navigator.of(context).push<bool>(
+        MaterialPageRoute<bool>(
+          builder: (_) =>
+              const SiteLoginScreen(path: account.verifiedLoginPath),
+        ),
+      );
+      if (loggedIn == true) {
+        unawaited(login_state.reloadLogin());
+      }
+    }
+    if (loggedIn != true || !context.mounted) {
+      return;
+    }
+    await onRefresh();
+  }
+
   @override
   Widget build(BuildContext context) {
     final mapped = firstLoadFailureCopy(error);
     final type = errorType('$error');
     final (IconData iconData, String message) = mapped != null
         ? (
-            mapped.isNetwork ? Icons.wifi_off_rounded : Icons.highlight_off,
+            mapped.isNetwork
+                ? Icons.wifi_off_rounded
+                : (isChallengeOrBlockError(error)
+                      ? Icons.verified_user_outlined
+                      : Icons.highlight_off),
             mapped.message,
           )
         : switch (type) {
@@ -201,13 +301,50 @@ class ContentError extends StatelessWidget {
             ERROR_TYPE_PERMISSION => (Icons.highlight_off, '没有权限或路径不可用'),
             ERROR_TYPE_TIME => (Icons.timer_off, '请检查设备时间'),
             ERROR_TYPE_UNDER_REVIEW => (Icons.highlight_off, '资源未审核或不可用'),
+            ERROR_TYPE_CHALLENGE => (
+              Icons.verified_user_outlined,
+              '站点触发安全验证，请先完成验证或切换分流后重试',
+            ),
             _ => (Icons.highlight_off, '啊哦, 被玩坏了'),
           };
     final detail = showDetail && type.isEmpty && mapped == null
         ? _formatErrorDetail(error)
         : '';
+    final os = operatingSystemOverride ?? Platform.operatingSystem;
+    final showVerifyWebView =
+        allowChallengeRecovery &&
+        isChallengeOrBlockError(error) &&
+        LoginWebViewPolicy.isSupportedOperatingSystem(os);
+    final showRelogin =
+        allowReloginRecovery && isReloginRecoverableError(error);
     final showSwitchMirror =
         allowSwitchMirror && isMirrorSwitchableError(error);
+    final actionButtons = <Widget>[
+      if (showVerifyWebView)
+        FilledButton.icon(
+          key: contentErrorVerifyWebViewButtonKey,
+          onPressed: () => unawaited(_handleVerifyChallenge(context)),
+          style: FilledButton.styleFrom(minimumSize: const Size(48, 44)),
+          icon: const Icon(Icons.verified_user_outlined, size: 18),
+          label: const Text('前往验证'),
+        ),
+      if (showRelogin)
+        FilledButton.icon(
+          key: contentErrorReloginButtonKey,
+          onPressed: () => unawaited(_handleRelogin(context)),
+          style: FilledButton.styleFrom(minimumSize: const Size(48, 44)),
+          icon: const Icon(Icons.login_rounded, size: 18),
+          label: const Text('重新登录'),
+        ),
+      if (showSwitchMirror)
+        OutlinedButton.icon(
+          key: contentErrorSwitchMirrorButtonKey,
+          onPressed: () => unawaited(_handleSwitchMirror(context)),
+          style: OutlinedButton.styleFrom(minimumSize: const Size(48, 44)),
+          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+          label: const Text('切换分流'),
+        ),
+    ];
     final theme = Theme.of(context);
     final iconColor = Colors.grey.shade600;
     return Semantics(
@@ -268,20 +405,13 @@ class ContentError extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                           ),
                         ],
-                        if (showSwitchMirror) ...[
+                        if (actionButtons.isNotEmpty) ...[
                           const SizedBox(height: 16),
-                          OutlinedButton.icon(
-                            key: contentErrorSwitchMirrorButtonKey,
-                            onPressed: () =>
-                                unawaited(_handleSwitchMirror(context)),
-                            style: OutlinedButton.styleFrom(
-                              minimumSize: const Size(48, 44),
-                            ),
-                            icon: const Icon(
-                              Icons.swap_horiz_rounded,
-                              size: 18,
-                            ),
-                            label: const Text('切换分流'),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 10,
+                            alignment: WrapAlignment.center,
+                            children: actionButtons,
                           ),
                         ],
                       ],

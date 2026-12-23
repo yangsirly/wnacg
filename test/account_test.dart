@@ -46,11 +46,7 @@ http.Response _utf8Response(
   int statusCode, {
   Map<String, String> headers = const <String, String>{},
 }) {
-  return http.Response.bytes(
-    utf8.encode(body),
-    statusCode,
-    headers: headers,
-  );
+  return http.Response.bytes(utf8.encode(body), statusCode, headers: headers);
 }
 
 const String _loginFormHtml = '''
@@ -360,8 +356,11 @@ void main() {
       await expectLater(
         service.setCookies(host: _mirrorA, cookie: '   '),
         throwsA(
-          isA<account.AccountException>()
-              .having((e) => e.kind, 'kind', account.AccountErrorKind.noLogin),
+          isA<account.AccountException>().having(
+            (e) => e.kind,
+            'kind',
+            account.AccountErrorKind.noLogin,
+          ),
         ),
       );
       expect(observedCookies, isEmpty);
@@ -415,129 +414,145 @@ void main() {
       expect(user.nicename, 'AliceTester');
     });
 
-    test('distinguishes network/5xx errors from NO_LOGIN and keeps stored cookie',
-        () async {
-      final store = InMemorySessionStore();
-      await store.writeCookie(_mirrorA, 'sid=persisted_token');
+    test(
+      'distinguishes network/5xx errors from NO_LOGIN and keeps stored cookie',
+      () async {
+        final store = InMemorySessionStore();
+        await store.writeCookie(_mirrorA, 'sid=persisted_token');
 
-      var mode = 'socket';
-      final service = account.AccountService(
-        store: store,
-        client: MockClient((request) async {
-          switch (mode) {
-            case 'socket':
-              throw const SocketException('Connection refused');
-            case '503':
-              return _utf8Response('Service Unavailable', 503);
-            case 'waf403':
-              return _utf8Response('<html><body>Just a moment...</body></html>', 403);
-            case 'expired':
-              return _utf8Response(_loginFormHtml, 200);
-            default:
-              return _utf8Response('ok', 200);
-          }
-        }),
-      );
+        var mode = 'socket';
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            switch (mode) {
+              case 'socket':
+                throw const SocketException('Connection refused');
+              case '503':
+                return _utf8Response('Service Unavailable', 503);
+              case 'waf403':
+                return _utf8Response(
+                  '<html><body>Just a moment...</body></html>',
+                  403,
+                );
+              case 'expired':
+                return _utf8Response(_loginFormHtml, 200);
+              default:
+                return _utf8Response('ok', 200);
+            }
+          }),
+        );
 
-      for (final currentMode in const <String>['socket', '503', 'waf403']) {
-        mode = currentMode;
+        for (final currentMode in const <String>['socket', '503', 'waf403']) {
+          mode = currentMode;
+          await expectLater(
+            service.loginUser(host: _mirrorA),
+            throwsA(
+              isA<account.AccountException>()
+                  .having(
+                    (e) => e.kind,
+                    'kind',
+                    account.AccountErrorKind.network,
+                  )
+                  .having(
+                    (e) => '$e',
+                    'no NO_LOGIN',
+                    isNot(contains('NO_LOGIN')),
+                  )
+                  .having(
+                    (e) => '$e',
+                    'no cookie leak',
+                    isNot(contains('persisted_token')),
+                  ),
+            ),
+          );
+          // Stored session must remain intact during offline/network errors.
+          expect(await service.hasSession(host: _mirrorA), isTrue);
+        }
+
+        mode = 'expired';
         await expectLater(
           service.loginUser(host: _mirrorA),
           throwsA(
             isA<account.AccountException>()
-                .having((e) => e.kind, 'kind', account.AccountErrorKind.network)
-                .having((e) => '$e', 'no NO_LOGIN', isNot(contains('NO_LOGIN')))
-                .having(
-                  (e) => '$e',
-                  'no cookie leak',
-                  isNot(contains('persisted_token')),
-                ),
+                .having((e) => e.kind, 'kind', account.AccountErrorKind.noLogin)
+                .having((e) => '$e', 'has NO_LOGIN', contains('NO_LOGIN')),
           ),
         );
-        // Stored session must remain intact during offline/network errors.
-        expect(await service.hasSession(host: _mirrorA), isTrue);
-      }
-
-      mode = 'expired';
-      await expectLater(
-        service.loginUser(host: _mirrorA),
-        throwsA(
-          isA<account.AccountException>()
-              .having((e) => e.kind, 'kind', account.AccountErrorKind.noLogin)
-              .having((e) => '$e', 'has NO_LOGIN', contains('NO_LOGIN')),
-        ),
-      );
-    });
+      },
+    );
   });
 
   group('Anti-leakage: redirect blocking & cross-origin isolation', () {
-    test('blocks cross-origin and HTTP-downgrade redirects without forwarding cookies',
-        () async {
-      final store = InMemorySessionStore();
-      await store.writeCookie(_mirrorA, 'sid=secret_cookie_value');
+    test(
+      'blocks cross-origin and HTTP-downgrade redirects without forwarding cookies',
+      () async {
+        final store = InMemorySessionStore();
+        await store.writeCookie(_mirrorA, 'sid=secret_cookie_value');
 
-      final requestedUris = <Uri>[];
-      var redirectLocation = 'https://evil.example/steal';
+        final requestedUris = <Uri>[];
+        var redirectLocation = 'https://evil.example/steal';
 
-      final service = account.AccountService(
-        store: store,
-        client: MockClient((request) async {
-          requestedUris.add(request.url);
-          expect(request.followRedirects, isFalse);
-          return _utf8Response(
-            '',
-            302,
-            headers: <String, String>{'location': redirectLocation},
-          );
-        }),
-      );
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            requestedUris.add(request.url);
+            expect(request.followRedirects, isFalse);
+            return _utf8Response(
+              '',
+              302,
+              headers: <String, String>{'location': redirectLocation},
+            );
+          }),
+        );
 
-      await expectLater(
-        service.loginUser(host: _mirrorA),
-        throwsA(
-          isA<account.AccountException>()
-              .having(
-                (e) => e.kind,
-                'kind',
-                account.AccountErrorKind.crossOriginBlocked,
-              )
-              .having(
-                (e) => '$e',
-                'no cookie leak',
-                isNot(contains('secret_cookie_value')),
-              ),
-        ),
-      );
-      expect(requestedUris.length, 1);
-      expect(requestedUris.single.host, 'mirror-a.example');
-
-      // HTTP downgrade to the same host must also be blocked.
-      requestedUris.clear();
-      redirectLocation = 'http://mirror-a.example/users.html';
-      await expectLater(
-        service.loginUser(host: _mirrorA),
-        throwsA(
-          isA<account.AccountException>().having(
-            (e) => e.kind,
-            'kind',
-            account.AccountErrorKind.crossOriginBlocked,
+        await expectLater(
+          service.loginUser(host: _mirrorA),
+          throwsA(
+            isA<account.AccountException>()
+                .having(
+                  (e) => e.kind,
+                  'kind',
+                  account.AccountErrorKind.crossOriginBlocked,
+                )
+                .having(
+                  (e) => '$e',
+                  'no cookie leak',
+                  isNot(contains('secret_cookie_value')),
+                ),
           ),
-        ),
-      );
-      expect(requestedUris.length, 1);
-    });
+        );
+        expect(requestedUris.length, 1);
+        expect(requestedUris.single.host, 'mirror-a.example');
 
-    test('blocks cross-origin form action on verified save_fav route', () async {
-      final store = InMemorySessionStore();
-      await store.writeCookie(_mirrorA, 'sid=secret_cookie_value');
+        // HTTP downgrade to the same host must also be blocked.
+        requestedUris.clear();
+        redirectLocation = 'http://mirror-a.example/users.html';
+        await expectLater(
+          service.loginUser(host: _mirrorA),
+          throwsA(
+            isA<account.AccountException>().having(
+              (e) => e.kind,
+              'kind',
+              account.AccountErrorKind.crossOriginBlocked,
+            ),
+          ),
+        );
+        expect(requestedUris.length, 1);
+      },
+    );
 
-      final requestedUris = <Uri>[];
-      final service = account.AccountService(
-        store: store,
-        client: MockClient((request) async {
-          requestedUris.add(request.url);
-          return _utf8Response(
-            '''
+    test(
+      'blocks cross-origin form action on verified save_fav route',
+      () async {
+        final store = InMemorySessionStore();
+        await store.writeCookie(_mirrorA, 'sid=secret_cookie_value');
+
+        final requestedUris = <Uri>[];
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            requestedUris.add(request.url);
+            return _utf8Response('''
             <html><body>
               <a href="/users-logout.html">退出</a>
               <form action="https://attacker.example/collect" method="post">
@@ -545,995 +560,1013 @@ void main() {
                 <button type="submit">保存</button>
               </form>
             </body></html>
-            ''',
-            200,
-          );
-        }),
-      );
+            ''', 200);
+          }),
+        );
 
-      await expectLater(
-        service.favoriteComic(host: _mirrorA, comicId: 1001, partitionId: 10),
-        throwsA(
-          isA<account.AccountException>().having(
-            (e) => e.kind,
-            'kind',
-            account.AccountErrorKind.crossOriginBlocked,
+        await expectLater(
+          service.favoriteComic(host: _mirrorA, comicId: 1001, partitionId: 10),
+          throwsA(
+            isA<account.AccountException>().having(
+              (e) => e.kind,
+              'kind',
+              account.AccountErrorKind.crossOriginBlocked,
+            ),
           ),
-        ),
-      );
-      expect(requestedUris.length, 1);
-      expect(requestedUris.single.path, '/users-save_fav-id-1001.html');
-    });
+        );
+        expect(requestedUris.length, 1);
+        expect(requestedUris.single.path, '/users-save_fav-id-1001.html');
+      },
+    );
   });
 
   group('Favorites flow (verified & page-confirmed routes)', () {
-    test('loads partitions, paginated favorites, save_fav, and fav_del', () async {
-      final store = InMemorySessionStore();
-      await store.writeCookie(_mirrorA, 'sid=ok_token');
+    test(
+      'loads partitions, paginated favorites, save_fav, and fav_del',
+      () async {
+        final store = InMemorySessionStore();
+        await store.writeCookie(_mirrorA, 'sid=ok_token');
 
-      final submittedForms = <Map<String, Object?>>[];
-      final requestedPaths = <String>[];
+        final submittedForms = <Map<String, Object?>>[];
+        final requestedPaths = <String>[];
 
-      final service = account.AccountService(
-        store: store,
-        client: MockClient((request) async {
-          expect(request.url.host, 'mirror-a.example');
-          expect(request.headers['Cookie'], 'sid=ok_token');
-          expect(request.followRedirects, isFalse);
-          requestedPaths.add('${request.method} ${request.url.path}');
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            expect(request.url.host, 'mirror-a.example');
+            expect(request.headers['Cookie'], 'sid=ok_token');
+            expect(request.followRedirects, isFalse);
+            requestedPaths.add('${request.method} ${request.url.path}');
 
-          if (request.url.path == '/users-login.html') {
-            return _utf8Response(
-              '',
-              302,
-              headers: const <String, String>{'location': '/users.html'},
-            );
-          }
-          if (request.url.path == '/users.html') {
-            return _utf8Response(_userCenterHtml, 200);
-          }
-          if (request.url.path == '/users-users_fav.html') {
-            return _utf8Response(_favoritesPage1Html, 200);
-          }
-          if (request.url.path == '/users-users_fav-page-2.html') {
-            return _utf8Response(_favoritesPage2Html, 200);
-          }
-          if (request.url.path == '/users-users_fav-c-10.html') {
-            return _utf8Response(_partition10Html, 200);
-          }
-          if (request.url.path == '/users-save_fav-id-1001.html' &&
-              request.method == 'GET') {
-            return _utf8Response(_saveFavFormHtml, 200);
-          }
-          if (request.url.path == '/users-save_fav-id-1001.html' &&
-              request.method == 'POST') {
-            submittedForms.add(<String, Object?>{
-              'path': request.url.path,
-              'fields': request.bodyFields,
-            });
-            return _utf8Response('{"ret": true}', 200);
-          }
-          if (request.url.path == '/users-fav_del-aid-9001.html') {
-            return _utf8Response('{"ret": true}', 200);
-          }
-          return _utf8Response('not found', 404);
-        }),
-      );
+            if (request.url.path == '/users-login.html') {
+              return _utf8Response(
+                '',
+                302,
+                headers: const <String, String>{'location': '/users.html'},
+              );
+            }
+            if (request.url.path == '/users.html') {
+              return _utf8Response(_userCenterHtml, 200);
+            }
+            if (request.url.path == '/users-users_fav.html') {
+              return _utf8Response(_favoritesPage1Html, 200);
+            }
+            if (request.url.path == '/users-users_fav-page-2.html') {
+              return _utf8Response(_favoritesPage2Html, 200);
+            }
+            if (request.url.path == '/users-users_fav-c-10.html') {
+              return _utf8Response(_partition10Html, 200);
+            }
+            if (request.url.path == '/users-save_fav-id-1001.html' &&
+                request.method == 'GET') {
+              return _utf8Response(_saveFavFormHtml, 200);
+            }
+            if (request.url.path == '/users-save_fav-id-1001.html' &&
+                request.method == 'POST') {
+              submittedForms.add(<String, Object?>{
+                'path': request.url.path,
+                'fields': request.bodyFields,
+              });
+              return _utf8Response('{"ret": true}', 200);
+            }
+            if (request.url.path == '/users-fav_del-aid-9001.html') {
+              return _utf8Response('{"ret": true}', 200);
+            }
+            return _utf8Response('not found', 404);
+          }),
+        );
 
-      final partitionsRes = await service.favoritesPartitions(host: _mirrorA);
-      expect(partitionsRes.partitionList.length, 2);
-      expect(partitionsRes.partitionList[0].id, 10);
-      expect(partitionsRes.partitionList[0].name, '精选本子');
-      expect(partitionsRes.partitionList[1].id, 20);
-      expect(partitionsRes.partitionList[1].name, '待看列表');
+        final partitionsRes = await service.favoritesPartitions(host: _mirrorA);
+        expect(partitionsRes.partitionList.length, 2);
+        expect(partitionsRes.partitionList[0].id, 10);
+        expect(partitionsRes.partitionList[0].name, '精选本子');
+        expect(partitionsRes.partitionList[1].id, 20);
+        expect(partitionsRes.partitionList[1].name, '待看列表');
 
-      // Page 1 all favorites (ad banner filtered out, fav_del ID extracted).
-      final listPage1 = await service.favoriteList(
-        host: _mirrorA,
-        partitionId: 0,
-        page: 1,
-      );
-      expect(listPage1.currentPage, 1);
-      expect(listPage1.maxPage, 3);
-      expect(listPage1.comics.length, 2);
-      expect(listPage1.comics[0].id, 1001);
-      expect(listPage1.comics[0].title, 'Comic One');
-      expect(listPage1.comics[0].cover, 'https://img.cdn.example/1001.jpg');
-      expect(listPage1.comics[0].favouriteId, 9001);
-      expect(listPage1.comics[1].id, 1002);
-      expect(listPage1.comics[1].cover, '$_mirrorA/covers/1002.jpg');
-      expect(listPage1.comics[1].favouriteId, 9002);
+        // Page 1 all favorites (ad banner filtered out, fav_del ID extracted).
+        final listPage1 = await service.favoriteList(
+          host: _mirrorA,
+          partitionId: 0,
+          page: 1,
+        );
+        expect(listPage1.currentPage, 1);
+        expect(listPage1.maxPage, 3);
+        expect(listPage1.comics.length, 2);
+        expect(listPage1.comics[0].id, 1001);
+        expect(listPage1.comics[0].title, 'Comic One');
+        expect(listPage1.comics[0].cover, 'https://img.cdn.example/1001.jpg');
+        expect(listPage1.comics[0].favouriteId, 9001);
+        expect(listPage1.comics[1].id, 1002);
+        expect(listPage1.comics[1].cover, '$_mirrorA/covers/1002.jpg');
+        expect(listPage1.comics[1].favouriteId, 9002);
 
-      // Page 2 via confirmed pagination link.
-      final listPage2 = await service.favoriteList(
-        host: _mirrorA,
-        partitionId: 0,
-        page: 2,
-      );
-      expect(listPage2.currentPage, 2);
-      expect(listPage2.comics.length, 1);
-      expect(listPage2.comics.single.id, 1003);
-      expect(listPage2.comics.single.favouriteId, 9003);
+        // Page 2 via confirmed pagination link.
+        final listPage2 = await service.favoriteList(
+          host: _mirrorA,
+          partitionId: 0,
+          page: 2,
+        );
+        expect(listPage2.currentPage, 2);
+        expect(listPage2.comics.length, 1);
+        expect(listPage2.comics.single.id, 1003);
+        expect(listPage2.comics.single.favouriteId, 9003);
 
-      // Partition 10 via confirmed partition link.
-      final part10 = await service.favoriteList(
-        host: _mirrorA,
-        partitionId: 10,
-        page: 1,
-      );
-      expect(part10.comics.length, 1);
-      expect(part10.comics.single.id, 2001);
-      expect(part10.comics.single.favouriteId, 9201);
+        // Partition 10 via confirmed partition link.
+        final part10 = await service.favoriteList(
+          host: _mirrorA,
+          partitionId: 10,
+          page: 1,
+        );
+        expect(part10.comics.length, 1);
+        expect(part10.comics.single.id, 2001);
+        expect(part10.comics.single.favouriteId, 9201);
 
-      // Verified save_fav route submits confirmed form with hidden fields.
-      await service.favoriteComic(
-        host: _mirrorA,
-        comicId: 1001,
-        partitionId: 20,
-      );
-      expect(submittedForms.length, 1);
-      expect(submittedForms.single['path'], '/users-save_fav-id-1001.html');
-      expect(
-        submittedForms.single['fields'],
-        equals(<String, String>{
-          'csrf_token': 'tok_abc',
-          'aid': '1001',
-          'favc_id': '20',
-        }),
-      );
+        // Verified save_fav route submits confirmed form with hidden fields.
+        await service.favoriteComic(
+          host: _mirrorA,
+          comicId: 1001,
+          partitionId: 20,
+        );
+        expect(submittedForms.length, 1);
+        expect(submittedForms.single['path'], '/users-save_fav-id-1001.html');
+        expect(
+          submittedForms.single['fields'],
+          equals(<String, String>{
+            'csrf_token': 'tok_abc',
+            'aid': '1001',
+            'favc_id': '20',
+          }),
+        );
 
-      // Verified fav_del route.
-      await service.deleteFavourite(host: _mirrorA, favouriteId: 9001);
-      expect(requestedPaths, contains('GET /users-fav_del-aid-9001.html'));
-    });
+        // Verified fav_del route.
+        await service.deleteFavourite(host: _mirrorA, favouriteId: 9001);
+        expect(requestedPaths, contains('GET /users-fav_del-aid-9001.html'));
+      },
+    );
 
-    test('executes partition create/rename/delete only when confirmed on page',
-        () async {
-      final store = InMemorySessionStore();
-      await store.writeCookie(_mirrorA, 'sid=ok_token');
+    test(
+      'executes partition create/rename/delete only when confirmed on page',
+      () async {
+        final store = InMemorySessionStore();
+        await store.writeCookie(_mirrorA, 'sid=ok_token');
 
-      final mutations = <String>[];
-      final service = account.AccountService(
-        store: store,
-        client: MockClient((request) async {
-          if (request.url.path == '/users-login.html') {
-            return _utf8Response(
-              '',
-              302,
-              headers: const <String, String>{'location': '/users-users_fav.html'},
-            );
-          }
-          if (request.url.path == '/users-users_fav.html') {
-            return _utf8Response(_favoritesPage1Html, 200);
-          }
-          if (request.url.path == '/users-fav_class.html') {
-            return _utf8Response(_managePartitionsConfirmedHtml, 200);
-          }
-          if (request.url.path == '/users-fav_class_add.html' &&
-              request.method == 'POST') {
-            mutations.add(
-              'CREATE:${request.bodyFields['csrf']}:${request.bodyFields['class_name']}',
-            );
-            return _utf8Response('{"ret": true}', 200);
-          }
-          if (request.url.path == '/users-fav_class_edit-id-10.html' &&
-              request.method == 'POST') {
-            mutations.add(
-              'RENAME:${request.bodyFields['id']}:${request.bodyFields['class_name']}',
-            );
-            return _utf8Response('{"ret": true}', 200);
-          }
-          if (request.url.path == '/users-fav_class_del-id-20.html' &&
-              request.method == 'GET') {
-            mutations.add('DELETE:20');
-            return _utf8Response('{"ret": true}', 200);
-          }
-          return _utf8Response('not found', 404);
-        }),
-      );
+        final mutations = <String>[];
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            if (request.url.path == '/users-login.html') {
+              return _utf8Response(
+                '',
+                302,
+                headers: const <String, String>{
+                  'location': '/users-users_fav.html',
+                },
+              );
+            }
+            if (request.url.path == '/users-users_fav.html') {
+              return _utf8Response(_favoritesPage1Html, 200);
+            }
+            if (request.url.path == '/users-fav_class.html') {
+              return _utf8Response(_managePartitionsConfirmedHtml, 200);
+            }
+            if (request.url.path == '/users-fav_class_add.html' &&
+                request.method == 'POST') {
+              mutations.add(
+                'CREATE:${request.bodyFields['csrf']}:${request.bodyFields['class_name']}',
+              );
+              return _utf8Response('{"ret": true}', 200);
+            }
+            if (request.url.path == '/users-fav_class_edit-id-10.html' &&
+                request.method == 'POST') {
+              mutations.add(
+                'RENAME:${request.bodyFields['id']}:${request.bodyFields['class_name']}',
+              );
+              return _utf8Response('{"ret": true}', 200);
+            }
+            if (request.url.path == '/users-fav_class_del-id-20.html' &&
+                request.method == 'GET') {
+              mutations.add('DELETE:20');
+              return _utf8Response('{"ret": true}', 200);
+            }
+            return _utf8Response('not found', 404);
+          }),
+        );
 
-      await service.createFavoritesPartition(host: _mirrorA, name: '新分类');
-      await service.renameFavoritesPartition(
-        host: _mirrorA,
-        id: 10,
-        name: '已改名',
-      );
-      await service.deleteFavoritesPartition(host: _mirrorA, id: 20);
+        await service.createFavoritesPartition(host: _mirrorA, name: '新分类');
+        await service.renameFavoritesPartition(
+          host: _mirrorA,
+          id: 10,
+          name: '已改名',
+        );
+        await service.deleteFavoritesPartition(host: _mirrorA, id: 20);
 
-      expect(
-        mutations,
-        equals(<String>['CREATE:c1:新分类', 'RENAME:10:已改名', 'DELETE:20']),
-      );
-    });
+        expect(
+          mutations,
+          equals(<String>['CREATE:c1:新分类', 'RENAME:10:已改名', 'DELETE:20']),
+        );
+      },
+    );
 
-    test('refuses unconfirmed partition write routes without guessing requests',
-        () async {
-      final store = InMemorySessionStore();
-      await store.writeCookie(_mirrorA, 'sid=ok_token');
+    test(
+      'refuses unconfirmed partition write routes without guessing requests',
+      () async {
+        final store = InMemorySessionStore();
+        await store.writeCookie(_mirrorA, 'sid=ok_token');
 
-      final writeRequests = <String>[];
-      final service = account.AccountService(
-        store: store,
-        client: MockClient((request) async {
-          if (request.method != 'GET' ||
-              request.url.path.contains('del') ||
-              request.url.path.contains('add') ||
-              request.url.path.contains('edit')) {
-            writeRequests.add('${request.method} ${request.url.path}');
-          }
-          if (request.url.path == '/users-login.html') {
-            return _utf8Response(
-              '',
-              302,
-              headers: const <String, String>{'location': '/users-users_fav.html'},
-            );
-          }
-          if (request.url.path == '/users-users_fav.html') {
-            return _utf8Response(_favoritesWithoutManageFormsHtml, 200);
-          }
-          return _utf8Response('not found', 404);
-        }),
-      );
+        final writeRequests = <String>[];
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            if (request.method != 'GET' ||
+                request.url.path.contains('del') ||
+                request.url.path.contains('add') ||
+                request.url.path.contains('edit')) {
+              writeRequests.add('${request.method} ${request.url.path}');
+            }
+            if (request.url.path == '/users-login.html') {
+              return _utf8Response(
+                '',
+                302,
+                headers: const <String, String>{
+                  'location': '/users-users_fav.html',
+                },
+              );
+            }
+            if (request.url.path == '/users-users_fav.html') {
+              return _utf8Response(_favoritesWithoutManageFormsHtml, 200);
+            }
+            return _utf8Response('not found', 404);
+          }),
+        );
 
-      await expectLater(
-        service.createFavoritesPartition(host: _mirrorA, name: 'Guess'),
-        throwsA(
-          isA<account.AccountException>().having(
-            (e) => e.kind,
-            'kind',
-            account.AccountErrorKind.unsupportedRoute,
+        await expectLater(
+          service.createFavoritesPartition(host: _mirrorA, name: 'Guess'),
+          throwsA(
+            isA<account.AccountException>().having(
+              (e) => e.kind,
+              'kind',
+              account.AccountErrorKind.unsupportedRoute,
+            ),
           ),
-        ),
-      );
-      await expectLater(
-        service.renameFavoritesPartition(host: _mirrorA, id: 10, name: 'Guess'),
-        throwsA(
-          isA<account.AccountException>().having(
-            (e) => e.kind,
-            'kind',
-            account.AccountErrorKind.unsupportedRoute,
+        );
+        await expectLater(
+          service.renameFavoritesPartition(
+            host: _mirrorA,
+            id: 10,
+            name: 'Guess',
           ),
-        ),
-      );
-      await expectLater(
-        service.deleteFavoritesPartition(host: _mirrorA, id: 10),
-        throwsA(
-          isA<account.AccountException>().having(
-            (e) => e.kind,
-            'kind',
-            account.AccountErrorKind.unsupportedRoute,
+          throwsA(
+            isA<account.AccountException>().having(
+              (e) => e.kind,
+              'kind',
+              account.AccountErrorKind.unsupportedRoute,
+            ),
           ),
-        ),
-      );
+        );
+        await expectLater(
+          service.deleteFavoritesPartition(host: _mirrorA, id: 10),
+          throwsA(
+            isA<account.AccountException>().having(
+              (e) => e.kind,
+              'kind',
+              account.AccountErrorKind.unsupportedRoute,
+            ),
+          ),
+        );
 
-      expect(writeRequests, isEmpty);
-    });
+        expect(writeRequests, isEmpty);
+      },
+    );
   });
 
   group('login_state: async initLogin, broadcast, mirror switch & logout', () {
-    test('initLogin broadcasts completion, handles mirror switch, and isolates logout',
-        () async {
-      final store = InMemorySessionStore();
-      await store.writeCookie(_mirrorA, 'sid=token_a');
+    test(
+      'initLogin broadcasts completion, handles mirror switch, and isolates logout',
+      () async {
+        final store = InMemorySessionStore();
+        await store.writeCookie(_mirrorA, 'sid=token_a');
 
-      final requestedHosts = <String>[];
-      final service = account.AccountService(
-        store: store,
-        client: MockClient((request) async {
-          requestedHosts.add(request.url.host);
-          if (request.url.host == 'mirror-a.example') {
-            expect(request.headers['Cookie'], 'sid=token_a');
-            return _utf8Response(_userCenterHtml, 200);
-          }
-          return _utf8Response('unexpected', 500);
-        }),
-      );
-      account.configureAccountServiceForTest(service);
-      login_state.resetLoginStateForTest();
+        final requestedHosts = <String>[];
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            requestedHosts.add(request.url.host);
+            if (request.url.host == 'mirror-a.example') {
+              expect(request.headers['Cookie'], 'sid=token_a');
+              return _utf8Response(_userCenterHtml, 200);
+            }
+            return _utf8Response('unexpected', 500);
+          }),
+        );
+        account.configureAccountServiceForTest(service);
+        login_state.resetLoginStateForTest();
 
-      final observedStates = <login_state.LoginState>[];
-      void listener(Object? _) => observedStates.add(login_state.loginState);
-      login_state.loginEvent.subscribe(listener);
-      addTearDown(() => login_state.loginEvent.unsubscribe(listener));
+        final observedStates = <login_state.LoginState>[];
+        void listener(Object? _) => observedStates.add(login_state.loginState);
+        login_state.loginEvent.subscribe(listener);
+        addTearDown(() => login_state.loginEvent.unsubscribe(listener));
 
-      // 1. Start on mirror B (no session): async initLogin resolves to noLogin
-      //    with 0 HTTP requests and broadcasts transitions.
-      host_config.host = _mirrorB;
-      final initFuture = login_state.initLogin();
-      expect(login_state.loginState, login_state.LoginState.logging);
-      await initFuture;
-      expect(login_state.loginState, login_state.LoginState.noLogin);
-      expect(requestedHosts, isEmpty);
-      expect(
-        observedStates,
-        equals(<login_state.LoginState>[
-          login_state.LoginState.logging,
-          login_state.LoginState.noLogin,
-        ]),
-      );
+        // 1. Start on mirror B (no session): async initLogin resolves to noLogin
+        //    with 0 HTTP requests and broadcasts transitions.
+        host_config.host = _mirrorB;
+        final initFuture = login_state.initLogin();
+        expect(login_state.loginState, login_state.LoginState.logging);
+        await initFuture;
+        expect(login_state.loginState, login_state.LoginState.noLogin);
+        expect(requestedHosts, isEmpty);
+        expect(
+          observedStates,
+          equals(<login_state.LoginState>[
+            login_state.LoginState.logging,
+            login_state.LoginState.noLogin,
+          ]),
+        );
 
-      // 2. Switch mirror to mirror A -> hostEvent triggers automatic re-verify.
-      observedStates.clear();
-      host_config.host = _mirrorA;
-      host_config.hostEvent.broadcast();
-      await login_state.activeLoginCheckFuture;
-      expect(login_state.loginState, login_state.LoginState.success);
-      expect(login_state.loginUserInfo?.nicename, 'AliceTester');
-      expect(requestedHosts, equals(<String>['mirror-a.example']));
-      expect(
-        observedStates,
-        equals(<login_state.LoginState>[
-          login_state.LoginState.logging,
-          login_state.LoginState.success,
-        ]),
-      );
+        // 2. Switch mirror to mirror A -> hostEvent triggers automatic re-verify.
+        observedStates.clear();
+        host_config.host = _mirrorA;
+        host_config.hostEvent.broadcast();
+        await login_state.activeLoginCheckFuture;
+        expect(login_state.loginState, login_state.LoginState.success);
+        expect(login_state.loginUserInfo?.nicename, 'AliceTester');
+        expect(requestedHosts, equals(<String>['mirror-a.example']));
+        expect(
+          observedStates,
+          equals(<login_state.LoginState>[
+            login_state.LoginState.logging,
+            login_state.LoginState.success,
+          ]),
+        );
 
-      // 3. Switch back to mirror B -> no session on mirror B -> noLogin (no leak!).
-      requestedHosts.clear();
-      host_config.host = _mirrorB;
-      host_config.hostEvent.broadcast();
-      await login_state.activeLoginCheckFuture;
-      expect(login_state.loginState, login_state.LoginState.noLogin);
-      expect(login_state.loginUserInfo, isNull);
-      expect(requestedHosts, isEmpty);
+        // 3. Switch back to mirror B -> no session on mirror B -> noLogin (no leak!).
+        requestedHosts.clear();
+        host_config.host = _mirrorB;
+        host_config.hostEvent.broadcast();
+        await login_state.activeLoginCheckFuture;
+        expect(login_state.loginState, login_state.LoginState.noLogin);
+        expect(login_state.loginUserInfo, isNull);
+        expect(requestedHosts, isEmpty);
 
-      // 4. Logout on mirror A clears only mirror A's session.
-      await store.writeCookie(_mirrorB, 'sid=token_b');
-      host_config.host = _mirrorA;
-      await login_state.logout();
-      expect(login_state.loginState, login_state.LoginState.noLogin);
-      expect(await service.hasSession(host: _mirrorA), isFalse);
-      expect(await service.hasSession(host: _mirrorB), isTrue);
-    });
+        // 4. Logout on mirror A clears only mirror A's session.
+        await store.writeCookie(_mirrorB, 'sid=token_b');
+        host_config.host = _mirrorA;
+        await login_state.logout();
+        expect(login_state.loginState, login_state.LoginState.noLogin);
+        expect(await service.hasSession(host: _mirrorA), isFalse);
+        expect(await service.hasSession(host: _mirrorB), isTrue);
+      },
+    );
 
-    test('supersedes stale in-flight verification when mirror switches mid-flight',
-        () async {
-      final store = InMemorySessionStore();
-      await store.writeCookie(_mirrorA, 'sid=token_a');
+    test(
+      'supersedes stale in-flight verification when mirror switches mid-flight',
+      () async {
+        final store = InMemorySessionStore();
+        await store.writeCookie(_mirrorA, 'sid=token_a');
 
-      final slowMirrorACompleter = Completer<http.Response>();
-      final service = account.AccountService(
-        store: store,
-        client: MockClient((request) async {
-          if (request.url.host == 'mirror-a.example') {
-            return slowMirrorACompleter.future;
-          }
-          return _utf8Response('unexpected', 500);
-        }),
-      );
-      account.configureAccountServiceForTest(service);
-      login_state.resetLoginStateForTest();
+        final slowMirrorACompleter = Completer<http.Response>();
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            if (request.url.host == 'mirror-a.example') {
+              return slowMirrorACompleter.future;
+            }
+            return _utf8Response('unexpected', 500);
+          }),
+        );
+        account.configureAccountServiceForTest(service);
+        login_state.resetLoginStateForTest();
 
-      host_config.host = _mirrorA;
-      final staleFuture = login_state.initLogin();
-      expect(login_state.loginState, login_state.LoginState.logging);
+        host_config.host = _mirrorA;
+        final staleFuture = login_state.initLogin();
+        expect(login_state.loginState, login_state.LoginState.logging);
 
-      // Switch to mirror B (no session) before mirror A responds.
-      host_config.host = _mirrorB;
-      host_config.hostEvent.broadcast();
-      await login_state.activeLoginCheckFuture;
-      expect(login_state.loginState, login_state.LoginState.noLogin);
+        // Switch to mirror B (no session) before mirror A responds.
+        host_config.host = _mirrorB;
+        host_config.hostEvent.broadcast();
+        await login_state.activeLoginCheckFuture;
+        expect(login_state.loginState, login_state.LoginState.noLogin);
 
-      // Now mirror A finishes late with a valid user page; it must be ignored.
-      slowMirrorACompleter.complete(_utf8Response(_userCenterHtml, 200));
-      await staleFuture;
-      expect(login_state.loginState, login_state.LoginState.noLogin);
-      expect(login_state.loginUserInfo, isNull);
-    });
+        // Now mirror A finishes late with a valid user page; it must be ignored.
+        slowMirrorACompleter.complete(_utf8Response(_userCenterHtml, 200));
+        await staleFuture;
+        expect(login_state.loginState, login_state.LoginState.noLogin);
+        expect(login_state.loginUserInfo, isNull);
+      },
+    );
   });
 
   group('SiteLoginScreen WebView security policy', () {
     final origin = Uri.parse(_mirrorA);
 
-    test('restricts top-level navigation to same-origin HTTPS and blocks popups/schemes',
-        () {
-      expect(
-        LoginWebViewPolicy.evaluateTopLevelNavigation(
-          origin: origin,
-          target: Uri.parse('$_mirrorA/users-login.html'),
-        ),
-        WebViewRequestDecision.allow,
-      );
-      expect(
-        LoginWebViewPolicy.evaluateTopLevelNavigation(
-          origin: origin,
-          target: Uri.parse('$_mirrorA/users.html'),
-        ),
-        WebViewRequestDecision.allow,
-      );
-      expect(
-        LoginWebViewPolicy.evaluateTopLevelNavigation(
-          origin: origin,
-          target: Uri.parse('$_mirrorB/users-login.html'),
-        ),
-        WebViewRequestDecision.blockCrossOriginTopLevel,
-      );
-      expect(
-        LoginWebViewPolicy.evaluateTopLevelNavigation(
-          origin: origin,
-          target: Uri.parse('http://mirror-a.example/users-login.html'),
-        ),
-        WebViewRequestDecision.blockNonHttpsOrExternalScheme,
-      );
-      for (final external in const <String>[
-        'intent://open#Intent;scheme=app;end',
-        'tel:123456',
-        'mailto:test@example.com',
-        'weixin://dl/business',
-        'javascript:alert(1)',
-      ]) {
+    test(
+      'restricts top-level navigation to same-origin HTTPS and blocks popups/schemes',
+      () {
         expect(
           LoginWebViewPolicy.evaluateTopLevelNavigation(
             origin: origin,
-            target: Uri.parse(external),
-          ),
-          WebViewRequestDecision.blockNonHttpsOrExternalScheme,
-        );
-      }
-      expect(
-        LoginWebViewPolicy.evaluatePopupWindow(
-          origin: origin,
-          target: Uri.parse('$_mirrorA/users-login.html'),
-        ),
-        WebViewRequestDecision.blockPopup,
-      );
-    });
-
-    test('allows necessary login verification resources and blocks ads/trackers',
-        () {
-      for (final allowed in const <String>[
-        '$_mirrorA/static/login.js',
-        'https://challenges.cloudflare.com/turnstile/v0/api.js',
-        'https://static.geetest.com/v4/gt4.js',
-        'https://api.geetest.com/get.php',
-        'https://js.hcaptcha.com/1/api.js',
-        'https://www.google.com/recaptcha/api.js',
-        'https://www.gstatic.com/recaptcha/releases/v1/recaptcha.js',
-        'https://turing.captcha.qcloud.com/TCaptcha.js',
-        'https://g.alicdn.com/AWSC/AWSC/awsc.js',
-      ]) {
-        expect(
-          LoginWebViewPolicy.evaluateSubresource(
-            origin: origin,
-            target: Uri.parse(allowed),
+            target: Uri.parse('$_mirrorA/users-login.html'),
           ),
           WebViewRequestDecision.allow,
-          reason: 'Should allow verification/same-origin resource: $allowed',
         );
-      }
-
-      for (final adOrTracker in const <String>[
-        'https://www.google-analytics.com/analytics.js',
-        'https://www.googletagmanager.com/gtm.js',
-        'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js',
-        'https://www.google.com/pagead/conversion.js',
-        'https://hm.baidu.com/hm.js',
-        'https://a.exoclick.com/ad-provider.js',
-        'https://cdn.popads.net/pop.js',
-      ]) {
-        expect(
-          LoginWebViewPolicy.evaluateSubresource(
-            origin: origin,
-            target: Uri.parse(adOrTracker),
-          ),
-          WebViewRequestDecision.blockAdOrTracker,
-          reason: 'Should block ad/tracker: $adOrTracker',
-        );
-      }
-
-      expect(
-        LoginWebViewPolicy.evaluateSubresource(
-          origin: origin,
-          target: Uri.parse('https://unknown-thirdparty.example/widget.js'),
-        ),
-        WebViewRequestDecision.blockUnapprovedThirdParty,
-      );
-
-      expect(
-        LoginWebViewPolicy.evaluateSubframeNavigation(
-          origin: origin,
-          target: Uri.parse('about:blank'),
-        ),
-        WebViewRequestDecision.allow,
-      );
-      expect(
-        LoginWebViewPolicy.evaluateSubframeNavigation(
-          origin: origin,
-          target: Uri.parse('https://challenges.cloudflare.com/cdn-cgi/challenge'),
-        ),
-        WebViewRequestDecision.allow,
-      );
-      expect(
-        LoginWebViewPolicy.evaluateSubframeNavigation(
-          origin: origin,
-          target: Uri.parse('https://unknown-iframe.example/ad.html'),
-        ),
-        WebViewRequestDecision.blockUnapprovedThirdParty,
-      );
-    });
-
-    test('builds valid WKContentRuleList blockers and filters origin cookies',
-        () {
-      final blockers = LoginWebViewPolicy.buildIosMacOsContentBlockers();
-      expect(blockers, isNotEmpty);
-      for (final blocker in blockers) {
-        final hasIf = blocker.trigger.ifDomain.isNotEmpty;
-        final hasUnless = blocker.trigger.unlessDomain.isNotEmpty;
-        expect(
-          hasIf && hasUnless,
-          isFalse,
-          reason: 'WKContentRuleList forbids both ifDomain and unlessDomain',
-        );
-      }
-
-      final filtered = LoginWebViewPolicy.filterOriginCookies(
-        <Cookie>[
-          Cookie(name: 'sid', value: 'abc123', domain: '.mirror-a.example'),
-          Cookie(name: 'pref', value: '1', domain: 'mirror-a.example'),
-          Cookie(name: 'track', value: 'evil', domain: 'ads.other.example'),
-          Cookie(name: 'empty', value: '', domain: 'mirror-a.example'),
-        ],
-        origin: origin,
-      );
-      expect(filtered, 'sid=abc123; pref=1');
-    });
-
-    test(
-        'enables Windows WebView2 dartRequestInterception policy and truthful scope notice',
-        () {
-      expect(LoginWebViewPolicy.isSupportedOperatingSystem('android'), isTrue);
-      expect(LoginWebViewPolicy.isSupportedOperatingSystem('ios'), isTrue);
-      expect(LoginWebViewPolicy.isSupportedOperatingSystem('macos'), isTrue);
-      expect(LoginWebViewPolicy.isSupportedOperatingSystem('windows'), isTrue);
-      expect(LoginWebViewPolicy.isSupportedOperatingSystem('Windows'), isTrue);
-      expect(LoginWebViewPolicy.isSupportedOperatingSystem('linux'), isFalse);
-      expect(LoginWebViewPolicy.isSupportedOperatingSystem('fuchsia'), isFalse);
-      expect(LoginWebViewPolicy.isSupportedOperatingSystem(''), isFalse);
-
-      expect(
-        LoginWebViewPolicy.subresourceProtectionFor('android'),
-        LoginWebViewSubresourceProtection.dartRequestInterception,
-      );
-      expect(
-        LoginWebViewPolicy.subresourceProtectionFor('ios'),
-        LoginWebViewSubresourceProtection.contentBlockers,
-      );
-      expect(
-        LoginWebViewPolicy.subresourceProtectionFor('macos'),
-        LoginWebViewSubresourceProtection.contentBlockers,
-      );
-      expect(
-        LoginWebViewPolicy.subresourceProtectionFor('windows'),
-        LoginWebViewSubresourceProtection.dartRequestInterception,
-      );
-      expect(
-        LoginWebViewPolicy.subresourceProtectionFor('Windows'),
-        LoginWebViewSubresourceProtection.dartRequestInterception,
-      );
-      expect(
-        LoginWebViewPolicy.subresourceProtectionFor(' windows '),
-        LoginWebViewSubresourceProtection.dartRequestInterception,
-      );
-      expect(
-        LoginWebViewPolicy.subresourceProtectionFor('linux'),
-        LoginWebViewSubresourceProtection.unsupported,
-      );
-
-      expect(
-        LoginWebViewPolicy.supportsSubresourceInterception('android'),
-        isTrue,
-      );
-      expect(
-        LoginWebViewPolicy.supportsSubresourceInterception('ios'),
-        isTrue,
-      );
-      expect(
-        LoginWebViewPolicy.supportsSubresourceInterception('macos'),
-        isTrue,
-      );
-      expect(
-        LoginWebViewPolicy.supportsSubresourceInterception('windows'),
-        isTrue,
-      );
-      expect(
-        LoginWebViewPolicy.supportsSubresourceInterception('Windows'),
-        isTrue,
-      );
-      expect(
-        LoginWebViewPolicy.supportsSubresourceInterception('linux'),
-        isFalse,
-      );
-
-      expect(
-        LoginWebViewPolicy.usesDartRequestInterception('android'),
-        isTrue,
-      );
-      expect(
-        LoginWebViewPolicy.usesDartRequestInterception('windows'),
-        isTrue,
-      );
-      expect(
-        LoginWebViewPolicy.usesDartRequestInterception('Windows'),
-        isTrue,
-      );
-      expect(
-        LoginWebViewPolicy.usesDartRequestInterception('ios'),
-        isFalse,
-      );
-      expect(
-        LoginWebViewPolicy.usesDartRequestInterception('macos'),
-        isFalse,
-      );
-      expect(
-        LoginWebViewPolicy.usesDartRequestInterception('linux'),
-        isFalse,
-      );
-
-      expect(
-        LoginWebViewPolicy.usesContentBlockers('android'),
-        isFalse,
-      );
-      expect(
-        LoginWebViewPolicy.usesContentBlockers('windows'),
-        isFalse,
-      );
-      expect(
-        LoginWebViewPolicy.usesContentBlockers('ios'),
-        isTrue,
-      );
-      expect(
-        LoginWebViewPolicy.usesContentBlockers('macos'),
-        isTrue,
-      );
-      expect(
-        LoginWebViewPolicy.usesContentBlockers('linux'),
-        isFalse,
-      );
-
-      // Platform disclosure must accurately document Windows WebView2
-      // dartRequestInterception support, scoped cookie cleanup/isolation,
-      // and real capability boundaries without obsolete "cannot intercept" text.
-      expect(
-        LoginWebViewPolicy.platformRestrictionNotice,
-        allOf([
-          contains('Windows（WebView2）'),
-          contains('shouldInterceptRequest'),
-          contains('WebResourceRequested'),
-          contains('403'),
-          contains('禁止清空全部 Cookie'),
-          contains('当前分流同源 Cookie'),
-          contains('无法拦截内联脚本'),
-          contains('亦无法关闭第三方 Cookie'),
-          contains('Linux：当前未启用内置登录 WebView'),
-          isNot(contains('无法拦截页面子资源请求')),
-        ]),
-      );
-
-      final windowsInlineNotice =
-          LoginWebViewPolicy.interceptionScopeNoticeFor('windows');
-      expect(
-        windowsInlineNotice,
-        allOf(
-          isNotNull,
-          contains('子资源白名单拦截'),
-          contains('当前分流同源 Cookie'),
-          contains('内联脚本'),
-          isNot(contains('无法拦截页面广告')),
-          isNot(contains('无法拦截页面子资源')),
-        ),
-      );
-      expect(
-        LoginWebViewPolicy.interceptionScopeNoticeFor('android'),
-        equals(windowsInlineNotice),
-      );
-      expect(
-        LoginWebViewPolicy.interceptionScopeNoticeFor('ios'),
-        allOf(
-          isNotNull,
-          contains('内容规则拦截'),
-          contains('当前分流同源 Cookie'),
-        ),
-      );
-      expect(
-        LoginWebViewPolicy.interceptionScopeNoticeFor('macos'),
-        allOf(
-          isNotNull,
-          contains('内容规则拦截'),
-          contains('当前分流同源 Cookie'),
-        ),
-      );
-      expect(
-        LoginWebViewPolicy.interceptionScopeNoticeFor('linux'),
-        isNull,
-      );
-
-      // Windows-specific external schemes are blocked on top-level, subframes,
-      // and subresource interception.
-      for (final winExternal in const <String>[
-        'ms-windows-store://pdp/?ProductId=9NBLGGH4NNS1',
-        'file:///C:/Windows/win.ini',
-        'edge://settings',
-      ]) {
-        final uri = Uri.parse(winExternal);
         expect(
           LoginWebViewPolicy.evaluateTopLevelNavigation(
             origin: origin,
-            target: uri,
+            target: Uri.parse('$_mirrorA/users.html'),
+          ),
+          WebViewRequestDecision.allow,
+        );
+        expect(
+          LoginWebViewPolicy.evaluateTopLevelNavigation(
+            origin: origin,
+            target: Uri.parse('$_mirrorB/users-login.html'),
+          ),
+          WebViewRequestDecision.blockCrossOriginTopLevel,
+        );
+        expect(
+          LoginWebViewPolicy.evaluateTopLevelNavigation(
+            origin: origin,
+            target: Uri.parse('http://mirror-a.example/users-login.html'),
           ),
           WebViewRequestDecision.blockNonHttpsOrExternalScheme,
+        );
+        for (final external in const <String>[
+          'intent://open#Intent;scheme=app;end',
+          'tel:123456',
+          'mailto:test@example.com',
+          'weixin://dl/business',
+          'javascript:alert(1)',
+        ]) {
+          expect(
+            LoginWebViewPolicy.evaluateTopLevelNavigation(
+              origin: origin,
+              target: Uri.parse(external),
+            ),
+            WebViewRequestDecision.blockNonHttpsOrExternalScheme,
+          );
+        }
+        expect(
+          LoginWebViewPolicy.evaluatePopupWindow(
+            origin: origin,
+            target: Uri.parse('$_mirrorA/users-login.html'),
+          ),
+          WebViewRequestDecision.blockPopup,
+        );
+      },
+    );
+
+    test(
+      'allows necessary login verification resources and blocks ads/trackers',
+      () {
+        for (final allowed in const <String>[
+          '$_mirrorA/static/login.js',
+          'https://challenges.cloudflare.com/turnstile/v0/api.js',
+          'https://static.geetest.com/v4/gt4.js',
+          'https://api.geetest.com/get.php',
+          'https://js.hcaptcha.com/1/api.js',
+          'https://www.google.com/recaptcha/api.js',
+          'https://www.gstatic.com/recaptcha/releases/v1/recaptcha.js',
+          'https://turing.captcha.qcloud.com/TCaptcha.js',
+          'https://g.alicdn.com/AWSC/AWSC/awsc.js',
+        ]) {
+          expect(
+            LoginWebViewPolicy.evaluateSubresource(
+              origin: origin,
+              target: Uri.parse(allowed),
+            ),
+            WebViewRequestDecision.allow,
+            reason: 'Should allow verification/same-origin resource: $allowed',
+          );
+        }
+
+        for (final adOrTracker in const <String>[
+          'https://www.google-analytics.com/analytics.js',
+          'https://www.googletagmanager.com/gtm.js',
+          'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js',
+          'https://www.google.com/pagead/conversion.js',
+          'https://hm.baidu.com/hm.js',
+          'https://a.exoclick.com/ad-provider.js',
+          'https://cdn.popads.net/pop.js',
+        ]) {
+          expect(
+            LoginWebViewPolicy.evaluateSubresource(
+              origin: origin,
+              target: Uri.parse(adOrTracker),
+            ),
+            WebViewRequestDecision.blockAdOrTracker,
+            reason: 'Should block ad/tracker: $adOrTracker',
+          );
+        }
+
+        expect(
+          LoginWebViewPolicy.evaluateSubresource(
+            origin: origin,
+            target: Uri.parse('https://unknown-thirdparty.example/widget.js'),
+          ),
+          WebViewRequestDecision.blockUnapprovedThirdParty,
+        );
+
+        expect(
+          LoginWebViewPolicy.evaluateSubframeNavigation(
+            origin: origin,
+            target: Uri.parse('about:blank'),
+          ),
+          WebViewRequestDecision.allow,
         );
         expect(
           LoginWebViewPolicy.evaluateSubframeNavigation(
             origin: origin,
+            target: Uri.parse(
+              'https://challenges.cloudflare.com/cdn-cgi/challenge',
+            ),
+          ),
+          WebViewRequestDecision.allow,
+        );
+        expect(
+          LoginWebViewPolicy.evaluateSubframeNavigation(
+            origin: origin,
+            target: Uri.parse('https://unknown-iframe.example/ad.html'),
+          ),
+          WebViewRequestDecision.blockUnapprovedThirdParty,
+        );
+      },
+    );
+
+    test(
+      'builds valid WKContentRuleList blockers and filters origin cookies',
+      () {
+        final blockers = LoginWebViewPolicy.buildIosMacOsContentBlockers();
+        expect(blockers, isNotEmpty);
+        for (final blocker in blockers) {
+          final hasIf = blocker.trigger.ifDomain.isNotEmpty;
+          final hasUnless = blocker.trigger.unlessDomain.isNotEmpty;
+          expect(
+            hasIf && hasUnless,
+            isFalse,
+            reason: 'WKContentRuleList forbids both ifDomain and unlessDomain',
+          );
+        }
+
+        final filtered = LoginWebViewPolicy.filterOriginCookies(<Cookie>[
+          Cookie(name: 'sid', value: 'abc123', domain: '.mirror-a.example'),
+          Cookie(name: 'pref', value: '1', domain: 'mirror-a.example'),
+          Cookie(name: 'track', value: 'evil', domain: 'ads.other.example'),
+          Cookie(name: 'empty', value: '', domain: 'mirror-a.example'),
+        ], origin: origin);
+        expect(filtered, 'sid=abc123; pref=1');
+      },
+    );
+
+    test(
+      'enables Windows WebView2 dartRequestInterception policy and truthful scope notice',
+      () {
+        expect(
+          LoginWebViewPolicy.isSupportedOperatingSystem('android'),
+          isTrue,
+        );
+        expect(LoginWebViewPolicy.isSupportedOperatingSystem('ios'), isTrue);
+        expect(LoginWebViewPolicy.isSupportedOperatingSystem('macos'), isTrue);
+        expect(
+          LoginWebViewPolicy.isSupportedOperatingSystem('windows'),
+          isTrue,
+        );
+        expect(
+          LoginWebViewPolicy.isSupportedOperatingSystem('Windows'),
+          isTrue,
+        );
+        expect(LoginWebViewPolicy.isSupportedOperatingSystem('linux'), isFalse);
+        expect(
+          LoginWebViewPolicy.isSupportedOperatingSystem('fuchsia'),
+          isFalse,
+        );
+        expect(LoginWebViewPolicy.isSupportedOperatingSystem(''), isFalse);
+
+        expect(
+          LoginWebViewPolicy.subresourceProtectionFor('android'),
+          LoginWebViewSubresourceProtection.dartRequestInterception,
+        );
+        expect(
+          LoginWebViewPolicy.subresourceProtectionFor('ios'),
+          LoginWebViewSubresourceProtection.contentBlockers,
+        );
+        expect(
+          LoginWebViewPolicy.subresourceProtectionFor('macos'),
+          LoginWebViewSubresourceProtection.contentBlockers,
+        );
+        expect(
+          LoginWebViewPolicy.subresourceProtectionFor('windows'),
+          LoginWebViewSubresourceProtection.dartRequestInterception,
+        );
+        expect(
+          LoginWebViewPolicy.subresourceProtectionFor('Windows'),
+          LoginWebViewSubresourceProtection.dartRequestInterception,
+        );
+        expect(
+          LoginWebViewPolicy.subresourceProtectionFor(' windows '),
+          LoginWebViewSubresourceProtection.dartRequestInterception,
+        );
+        expect(
+          LoginWebViewPolicy.subresourceProtectionFor('linux'),
+          LoginWebViewSubresourceProtection.unsupported,
+        );
+
+        expect(
+          LoginWebViewPolicy.supportsSubresourceInterception('android'),
+          isTrue,
+        );
+        expect(
+          LoginWebViewPolicy.supportsSubresourceInterception('ios'),
+          isTrue,
+        );
+        expect(
+          LoginWebViewPolicy.supportsSubresourceInterception('macos'),
+          isTrue,
+        );
+        expect(
+          LoginWebViewPolicy.supportsSubresourceInterception('windows'),
+          isTrue,
+        );
+        expect(
+          LoginWebViewPolicy.supportsSubresourceInterception('Windows'),
+          isTrue,
+        );
+        expect(
+          LoginWebViewPolicy.supportsSubresourceInterception('linux'),
+          isFalse,
+        );
+
+        expect(
+          LoginWebViewPolicy.usesDartRequestInterception('android'),
+          isTrue,
+        );
+        expect(
+          LoginWebViewPolicy.usesDartRequestInterception('windows'),
+          isTrue,
+        );
+        expect(
+          LoginWebViewPolicy.usesDartRequestInterception('Windows'),
+          isTrue,
+        );
+        expect(LoginWebViewPolicy.usesDartRequestInterception('ios'), isFalse);
+        expect(
+          LoginWebViewPolicy.usesDartRequestInterception('macos'),
+          isFalse,
+        );
+        expect(
+          LoginWebViewPolicy.usesDartRequestInterception('linux'),
+          isFalse,
+        );
+
+        expect(LoginWebViewPolicy.usesContentBlockers('android'), isFalse);
+        expect(LoginWebViewPolicy.usesContentBlockers('windows'), isFalse);
+        expect(LoginWebViewPolicy.usesContentBlockers('ios'), isTrue);
+        expect(LoginWebViewPolicy.usesContentBlockers('macos'), isTrue);
+        expect(LoginWebViewPolicy.usesContentBlockers('linux'), isFalse);
+
+        // Platform disclosure must use plain Chinese guidance without raw
+        // WebView API names while keeping isolation and platform boundaries clear.
+        expect(
+          LoginWebViewPolicy.platformRestrictionNotice,
+          allOf([
+            contains('当前分流隔离'),
+            contains('广告与弹窗拦截'),
+            contains('登录信息隔离'),
+            contains('不会清空其他分流的缓存'),
+            contains('无法拦截页面本身内嵌的推广内容'),
+            contains('Linux 暂不支持内置登录页'),
+            isNot(contains('shouldInterceptRequest')),
+            isNot(contains('WKWebView')),
+            isNot(contains('WKContentRuleList')),
+            isNot(contains('contentBlockers')),
+            isNot(contains('WebResourceRequested')),
+            isNot(contains('403')),
+            isNot(contains('Service Worker')),
+            isNot(contains('WebSocket')),
+            isNot(contains('about:blank')),
+          ]),
+        );
+
+        final windowsInlineNotice =
+            LoginWebViewPolicy.interceptionScopeNoticeFor('windows');
+        expect(
+          windowsInlineNotice,
+          allOf(
+            isNotNull,
+            contains('弹窗与广告拦截'),
+            contains('当前分流的登录状态'),
+            isNot(contains('WebSocket')),
+            isNot(contains('shouldInterceptRequest')),
+          ),
+        );
+        expect(
+          LoginWebViewPolicy.interceptionScopeNoticeFor('android'),
+          equals(windowsInlineNotice),
+        );
+        expect(
+          LoginWebViewPolicy.interceptionScopeNoticeFor('ios'),
+          allOf(isNotNull, contains('弹窗与内容过滤'), contains('当前分流的登录状态')),
+        );
+        expect(
+          LoginWebViewPolicy.interceptionScopeNoticeFor('macos'),
+          allOf(isNotNull, contains('弹窗与内容过滤'), contains('当前分流的登录状态')),
+        );
+        expect(LoginWebViewPolicy.interceptionScopeNoticeFor('linux'), isNull);
+
+        // Windows-specific external schemes are blocked on top-level, subframes,
+        // and subresource interception.
+        for (final winExternal in const <String>[
+          'ms-windows-store://pdp/?ProductId=9NBLGGH4NNS1',
+          'file:///C:/Windows/win.ini',
+          'edge://settings',
+        ]) {
+          final uri = Uri.parse(winExternal);
+          expect(
+            LoginWebViewPolicy.evaluateTopLevelNavigation(
+              origin: origin,
+              target: uri,
+            ),
+            WebViewRequestDecision.blockNonHttpsOrExternalScheme,
+          );
+          expect(
+            LoginWebViewPolicy.evaluateSubframeNavigation(
+              origin: origin,
+              target: uri,
+            ),
+            WebViewRequestDecision.blockNonHttpsOrExternalScheme,
+          );
+          expect(
+            LoginWebViewPolicy.evaluateSubresource(origin: origin, target: uri),
+            WebViewRequestDecision.blockNonHttpsOrExternalScheme,
+          );
+          final intercepted = LoginWebViewPolicy.interceptSubresourceRequest(
+            origin: origin,
             target: uri,
+          );
+          expect(intercepted, isA<WebResourceResponse>());
+          expect(intercepted!.statusCode, 403);
+        }
+      },
+    );
+
+    test(
+      'passes through allowed requests for normal 200 and returns WebView2-compatible 403 for blocked requests',
+      () {
+        // Allowed requests return null so WebView2 / Android WebView executes
+        // the normal network request (e.g. HTTP 200) without synthetic override.
+        for (final allowed in const <String>[
+          '$_mirrorA/users-login.html',
+          '$_mirrorA/static/login.js',
+          'https://MIRROR-A.EXAMPLE:443/users.html?from=login',
+          'https://challenges.cloudflare.com/turnstile/v0/api.js',
+          'https://static.geetest.com/v4/gt4.js',
+          'https://www.google.com/recaptcha/api.js',
+          'data:image/gif;base64,R0lGODlhAQABAAAAACw=',
+        ]) {
+          expect(
+            LoginWebViewPolicy.interceptSubresourceRequest(
+              origin: origin,
+              target: Uri.parse(allowed),
+            ),
+            isNull,
+            reason:
+                'Allowed request should pass through for normal 200: $allowed',
+          );
+        }
+
+        // Blocked requests return a WebView2-compatible 403 response with
+        // non-empty short UTF-8 body, explicit headers, and HTTP reason phrase.
+        final blockedTargets = <Uri?>[
+          null,
+          Uri.parse('https://www.google-analytics.com/analytics.js'),
+          Uri.parse(
+            'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js',
           ),
-          WebViewRequestDecision.blockNonHttpsOrExternalScheme,
-        );
-        expect(
-          LoginWebViewPolicy.evaluateSubresource(
+          Uri.parse('https://unknown-thirdparty.example/widget.js'),
+          Uri.parse('http://mirror-a.example/static/login.js'),
+          Uri.parse('edge://settings'),
+        ];
+
+        for (final target in blockedTargets) {
+          final response = LoginWebViewPolicy.interceptSubresourceRequest(
             origin: origin,
-            target: uri,
-          ),
-          WebViewRequestDecision.blockNonHttpsOrExternalScheme,
+            target: target,
+          );
+          expect(
+            response,
+            isA<WebResourceResponse>(),
+            reason:
+                'Blocked target must return 403 WebResourceResponse: $target',
+          );
+          expect(response!.statusCode, 403);
+          expect(response.reasonPhrase, isNotNull);
+          expect(response.reasonPhrase!.trim(), isNotEmpty);
+          expect(
+            response.reasonPhrase,
+            LoginWebViewPolicy.blockedSubresourceReasonPhrase,
+          );
+          expect(response.contentType, 'text/plain');
+          expect(response.contentEncoding, 'utf-8');
+          expect(response.headers, isNotNull);
+          expect(response.headers, isNotEmpty);
+          expect(
+            response.headers!['Content-Type'],
+            'text/plain; charset=utf-8',
+          );
+          expect(response.headers!['Cache-Control'], 'no-store');
+          expect(response.data, isNotNull);
+          expect(response.data, isNotEmpty);
+          expect(
+            utf8.decode(response.data!),
+            LoginWebViewPolicy.blockedSubresourceBodyText,
+          );
+        }
+
+        // Each response returns fresh mutable headers and data buffers.
+        final first = LoginWebViewPolicy.buildBlockedSubresourceResponse();
+        final second = LoginWebViewPolicy.buildBlockedSubresourceResponse();
+        expect(identical(first.headers, second.headers), isFalse);
+        expect(identical(first.data, second.data), isFalse);
+        first.headers!['X-Test'] = '1';
+        expect(second.headers!.containsKey('X-Test'), isFalse);
+      },
+    );
+
+    test(
+      'LoginWebViewPopupGuard injects document_start all-frame blocker and cancels native fallback',
+      () {
+        final scripts = LoginWebViewPopupGuard.buildInitialUserScripts();
+        expect(scripts.length, 1);
+        final script = scripts.single;
+        expect(script.injectionTime, UserScriptInjectionTime.AT_DOCUMENT_START);
+        expect(script.forMainFrameOnly, isFalse);
+        expect(
+          script.source,
+          allOf([
+            contains("Object.defineProperty(window, 'open'"),
+            contains("addEventListener('click'"),
+            contains("addEventListener('submit'"),
+            contains('HTMLFormElement.prototype'),
+            contains('formtarget'),
+            contains('base[target]'),
+          ]),
         );
-        final intercepted = LoginWebViewPolicy.interceptSubresourceRequest(
+
+        var now = DateTime.utc(2026, 12, 13, 12, 0, 0);
+        final guard = LoginWebViewPopupGuard(
           origin: origin,
-          target: uri,
+          fallbackBlockWindow: const Duration(seconds: 2),
+          now: () => now,
         );
-        expect(intercepted, isA<WebResourceResponse>());
-        expect(intercepted!.statusCode, 403);
-      }
-    });
+
+        // onCreateWindow always returns false (never hangs WebView2 deferral)
+        // and arms a short-lived fallback block even for same-origin popups.
+        expect(
+          guard.handleCreateWindow(
+            Uri.parse('https://MIRROR-A.EXAMPLE:443/popup#ad'),
+          ),
+          isFalse,
+        );
+        expect(guard.isBlockedFallback(Uri.parse('$_mirrorA/popup')), isTrue);
+        expect(
+          guard.evaluateNavigationAction(
+            target: Uri.parse('$_mirrorA/popup'),
+            isForMainFrame: true,
+          ),
+          NavigationActionPolicy.CANCEL,
+        );
+        // After consuming the blocked fallback, genuine same-origin nav is allowed.
+        expect(
+          guard.evaluateNavigationAction(
+            target: Uri.parse('$_mirrorA/popup'),
+            isForMainFrame: true,
+          ),
+          NavigationActionPolicy.ALLOW,
+        );
+
+        // Expired fallback blocks do not linger indefinitely.
+        expect(
+          guard.handleCreateWindow(Uri.parse('$_mirrorA/users.html')),
+          isFalse,
+        );
+        now = now.add(const Duration(seconds: 3));
+        expect(
+          guard.isBlockedFallback(Uri.parse('$_mirrorA/users.html')),
+          isFalse,
+        );
+        expect(
+          guard.evaluateNavigationAction(
+            target: Uri.parse('$_mirrorA/users.html'),
+            isForMainFrame: true,
+          ),
+          NavigationActionPolicy.ALLOW,
+        );
+
+        // Navigation-layer restrictions remain intact for cross-origin and subframes.
+        expect(
+          guard.evaluateNavigationAction(
+            target: Uri.parse('$_mirrorB/users-login.html'),
+            isForMainFrame: true,
+          ),
+          NavigationActionPolicy.CANCEL,
+        );
+        expect(
+          guard.evaluateNavigationAction(
+            target: Uri.parse(
+              'https://challenges.cloudflare.com/cdn-cgi/challenge',
+            ),
+            isForMainFrame: false,
+          ),
+          NavigationActionPolicy.ALLOW,
+        );
+        expect(
+          guard.evaluateNavigationAction(
+            target: Uri.parse('https://unknown-iframe.example/ad.html'),
+            isForMainFrame: false,
+          ),
+          NavigationActionPolicy.CANCEL,
+        );
+      },
+    );
 
     test(
-        'passes through allowed requests for normal 200 and returns WebView2-compatible 403 for blocked requests',
-        () {
-      // Allowed requests return null so WebView2 / Android WebView executes
-      // the normal network request (e.g. HTTP 200) without synthetic override.
-      for (final allowed in const <String>[
-        '$_mirrorA/users-login.html',
-        '$_mirrorA/static/login.js',
-        'https://MIRROR-A.EXAMPLE:443/users.html?from=login',
-        'https://challenges.cloudflare.com/turnstile/v0/api.js',
-        'https://static.geetest.com/v4/gt4.js',
-        'https://www.google.com/recaptcha/api.js',
-        'data:image/gif;base64,R0lGODlhAQABAAAAACw=',
-      ]) {
-        expect(
-          LoginWebViewPolicy.interceptSubresourceRequest(
-            origin: origin,
-            target: Uri.parse(allowed),
-          ),
-          isNull,
-          reason: 'Allowed request should pass through for normal 200: $allowed',
-        );
-      }
+      'evaluateLoginPageScope restricts login WebView to login/challenge paths and separates post-login landing from browsing',
+      () {
+        for (final loginUrl in const <String>[
+          '$_mirrorA/users-login.html',
+          '$_mirrorA/users-login.html?referer=%2F',
+          '$_mirrorA/users-login_check.html',
+          '$_mirrorA/users-reg.html',
+          '$_mirrorA/users-forget_pwd.html',
+          '$_mirrorA/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1',
+          '$_mirrorA/?__cf_chl_tk=token123',
+          '$_mirrorA/index.php?m=users&a=login',
+        ]) {
+          expect(
+            LoginWebViewPolicy.evaluateLoginPageScope(
+              origin: origin,
+              target: Uri.parse(loginUrl),
+            ),
+            LoginPageNavigationScope.loginFlow,
+            reason: 'Expected loginFlow for $loginUrl',
+          );
+        }
 
-      // Blocked requests return a WebView2-compatible 403 response with
-      // non-empty short UTF-8 body, explicit headers, and HTTP reason phrase.
-      final blockedTargets = <Uri?>[
-        null,
-        Uri.parse('https://www.google-analytics.com/analytics.js'),
-        Uri.parse('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js'),
-        Uri.parse('https://unknown-thirdparty.example/widget.js'),
-        Uri.parse('http://mirror-a.example/static/login.js'),
-        Uri.parse('edge://settings'),
-      ];
+        for (final landingUrl in const <String>[
+          '$_mirrorA/',
+          _mirrorA,
+          '$_mirrorA/index.html',
+          '$_mirrorA/index.php',
+          '$_mirrorA/users.html',
+          '$_mirrorA/users-index.html',
+          '$_mirrorA/users-users_fav.html',
+          '$_mirrorA/users-users_fav-page-2.html',
+        ]) {
+          expect(
+            LoginWebViewPolicy.evaluateLoginPageScope(
+              origin: origin,
+              target: Uri.parse(landingUrl),
+            ),
+            LoginPageNavigationScope.postLoginLanding,
+            reason: 'Expected postLoginLanding for $landingUrl',
+          );
+        }
 
-      for (final target in blockedTargets) {
-        final response = LoginWebViewPolicy.interceptSubresourceRequest(
-          origin: origin,
-          target: target,
-        );
-        expect(
-          response,
-          isA<WebResourceResponse>(),
-          reason: 'Blocked target must return 403 WebResourceResponse: $target',
-        );
-        expect(response!.statusCode, 403);
-        expect(response.reasonPhrase, isNotNull);
-        expect(response.reasonPhrase!.trim(), isNotEmpty);
-        expect(response.reasonPhrase, LoginWebViewPolicy.blockedSubresourceReasonPhrase);
-        expect(response.contentType, 'text/plain');
-        expect(response.contentEncoding, 'utf-8');
-        expect(response.headers, isNotNull);
-        expect(response.headers, isNotEmpty);
-        expect(
-          response.headers!['Content-Type'],
-          'text/plain; charset=utf-8',
-        );
-        expect(response.headers!['Cache-Control'], 'no-store');
-        expect(response.data, isNotNull);
-        expect(response.data, isNotEmpty);
-        expect(
-          utf8.decode(response.data!),
-          LoginWebViewPolicy.blockedSubresourceBodyText,
-        );
-      }
+        for (final browsingUrl in const <String>[
+          '$_mirrorA/albums.html',
+          '$_mirrorA/albums-index-page-2.html',
+          '$_mirrorA/albums-favorite_ranking.html',
+          '$_mirrorA/photos-index-aid-1001.html',
+          '$_mirrorA/photos-slide-aid-1001.html',
+          '$_mirrorA/search/?q=test',
+          '$_mirrorA/download-index-aid-1001.html',
+          '$_mirrorA/users-fav_class.html',
+          '$_mirrorA/users-save_fav-id-1001.html',
+        ]) {
+          expect(
+            LoginWebViewPolicy.evaluateLoginPageScope(
+              origin: origin,
+              target: Uri.parse(browsingUrl),
+            ),
+            LoginPageNavigationScope.disallowedBrowsing,
+            reason: 'Expected disallowedBrowsing for $browsingUrl',
+          );
+        }
 
-      // Each response returns fresh mutable headers and data buffers.
-      final first = LoginWebViewPolicy.buildBlockedSubresourceResponse();
-      final second = LoginWebViewPolicy.buildBlockedSubresourceResponse();
-      expect(identical(first.headers, second.headers), isFalse);
-      expect(identical(first.data, second.data), isFalse);
-      first.headers!['X-Test'] = '1';
-      expect(second.headers!.containsKey('X-Test'), isFalse);
-    });
-
-    test(
-        'LoginWebViewPopupGuard injects document_start all-frame blocker and cancels native fallback',
-        () {
-      final scripts = LoginWebViewPopupGuard.buildInitialUserScripts();
-      expect(scripts.length, 1);
-      final script = scripts.single;
-      expect(script.injectionTime, UserScriptInjectionTime.AT_DOCUMENT_START);
-      expect(script.forMainFrameOnly, isFalse);
-      expect(
-        script.source,
-        allOf([
-          contains("Object.defineProperty(window, 'open'"),
-          contains("addEventListener('click'"),
-          contains("addEventListener('submit'"),
-          contains('HTMLFormElement.prototype'),
-          contains('formtarget'),
-          contains('base[target]'),
-        ]),
-      );
-
-      var now = DateTime.utc(2026, 12, 13, 12, 0, 0);
-      final guard = LoginWebViewPopupGuard(
-        origin: origin,
-        fallbackBlockWindow: const Duration(seconds: 2),
-        now: () => now,
-      );
-
-      // onCreateWindow always returns false (never hangs WebView2 deferral)
-      // and arms a short-lived fallback block even for same-origin popups.
-      expect(
-        guard.handleCreateWindow(Uri.parse('https://MIRROR-A.EXAMPLE:443/popup#ad')),
-        isFalse,
-      );
-      expect(
-        guard.isBlockedFallback(Uri.parse('$_mirrorA/popup')),
-        isTrue,
-      );
-      expect(
-        guard.evaluateNavigationAction(
-          target: Uri.parse('$_mirrorA/popup'),
-          isForMainFrame: true,
-        ),
-        NavigationActionPolicy.CANCEL,
-      );
-      // After consuming the blocked fallback, genuine same-origin nav is allowed.
-      expect(
-        guard.evaluateNavigationAction(
-          target: Uri.parse('$_mirrorA/popup'),
-          isForMainFrame: true,
-        ),
-        NavigationActionPolicy.ALLOW,
-      );
-
-      // Expired fallback blocks do not linger indefinitely.
-      expect(
-        guard.handleCreateWindow(Uri.parse('$_mirrorA/users.html')),
-        isFalse,
-      );
-      now = now.add(const Duration(seconds: 3));
-      expect(
-        guard.isBlockedFallback(Uri.parse('$_mirrorA/users.html')),
-        isFalse,
-      );
-      expect(
-        guard.evaluateNavigationAction(
-          target: Uri.parse('$_mirrorA/users.html'),
-          isForMainFrame: true,
-        ),
-        NavigationActionPolicy.ALLOW,
-      );
-
-      // Navigation-layer restrictions remain intact for cross-origin and subframes.
-      expect(
-        guard.evaluateNavigationAction(
-          target: Uri.parse('$_mirrorB/users-login.html'),
-          isForMainFrame: true,
-        ),
-        NavigationActionPolicy.CANCEL,
-      );
-      expect(
-        guard.evaluateNavigationAction(
-          target: Uri.parse('https://challenges.cloudflare.com/cdn-cgi/challenge'),
-          isForMainFrame: false,
-        ),
-        NavigationActionPolicy.ALLOW,
-      );
-      expect(
-        guard.evaluateNavigationAction(
-          target: Uri.parse('https://unknown-iframe.example/ad.html'),
-          isForMainFrame: false,
-        ),
-        NavigationActionPolicy.CANCEL,
-      );
-    });
-
-    test(
-        'evaluateLoginPageScope restricts login WebView to login/challenge paths and separates post-login landing from browsing',
-        () {
-      for (final loginUrl in const <String>[
-        '$_mirrorA/users-login.html',
-        '$_mirrorA/users-login.html?referer=%2F',
-        '$_mirrorA/users-login_check.html',
-        '$_mirrorA/users-reg.html',
-        '$_mirrorA/users-forget_pwd.html',
-        '$_mirrorA/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1',
-        '$_mirrorA/?__cf_chl_tk=token123',
-        '$_mirrorA/index.php?m=users&a=login',
-      ]) {
-        expect(
-          LoginWebViewPolicy.evaluateLoginPageScope(
-            origin: origin,
-            target: Uri.parse(loginUrl),
-          ),
-          LoginPageNavigationScope.loginFlow,
-          reason: 'Expected loginFlow for $loginUrl',
-        );
-      }
-
-      for (final landingUrl in const <String>[
-        '$_mirrorA/',
-        _mirrorA,
-        '$_mirrorA/index.html',
-        '$_mirrorA/index.php',
-        '$_mirrorA/users.html',
-        '$_mirrorA/users-index.html',
-        '$_mirrorA/users-users_fav.html',
-        '$_mirrorA/users-users_fav-page-2.html',
-      ]) {
-        expect(
-          LoginWebViewPolicy.evaluateLoginPageScope(
-            origin: origin,
-            target: Uri.parse(landingUrl),
-          ),
-          LoginPageNavigationScope.postLoginLanding,
-          reason: 'Expected postLoginLanding for $landingUrl',
-        );
-      }
-
-      for (final browsingUrl in const <String>[
-        '$_mirrorA/albums.html',
-        '$_mirrorA/albums-index-page-2.html',
-        '$_mirrorA/albums-favorite_ranking.html',
-        '$_mirrorA/photos-index-aid-1001.html',
-        '$_mirrorA/photos-slide-aid-1001.html',
-        '$_mirrorA/search/?q=test',
-        '$_mirrorA/download-index-aid-1001.html',
-        '$_mirrorA/users-fav_class.html',
-        '$_mirrorA/users-save_fav-id-1001.html',
-      ]) {
-        expect(
-          LoginWebViewPolicy.evaluateLoginPageScope(
-            origin: origin,
-            target: Uri.parse(browsingUrl),
-          ),
-          LoginPageNavigationScope.disallowedBrowsing,
-          reason: 'Expected disallowedBrowsing for $browsingUrl',
-        );
-      }
-
-      for (final blockedUrl in const <String>[
-        '$_mirrorB/users-login.html',
-        'http://mirror-a.example/users-login.html',
-        'javascript:alert(1)',
-        '$_mirrorA/analytics.js',
-      ]) {
-        expect(
-          LoginWebViewPolicy.evaluateLoginPageScope(
-            origin: origin,
-            target: Uri.parse(blockedUrl),
-          ),
-          LoginPageNavigationScope.blockedBySecurityPolicy,
-          reason: 'Expected blockedBySecurityPolicy for $blockedUrl',
-        );
-      }
-    });
+        for (final blockedUrl in const <String>[
+          '$_mirrorB/users-login.html',
+          'http://mirror-a.example/users-login.html',
+          'javascript:alert(1)',
+          '$_mirrorA/analytics.js',
+        ]) {
+          expect(
+            LoginWebViewPolicy.evaluateLoginPageScope(
+              origin: origin,
+              target: Uri.parse(blockedUrl),
+            ),
+            LoginPageNavigationScope.blockedBySecurityPolicy,
+            reason: 'Expected blockedBySecurityPolicy for $blockedUrl',
+          );
+        }
+      },
+    );
   });
 }

@@ -89,8 +89,8 @@ Future initHost() async {
     resolvedSource = savedSource.isNotEmpty
         ? savedSource
         : (presetHostMap.containsKey(resolved)
-            ? _hostSourcePreset
-            : _hostSourceCustom);
+              ? _hostSourcePreset
+              : _hostSourceCustom);
   }
 
   if (fcHost != "true") {
@@ -128,12 +128,48 @@ Future<bool> applyHostSelection(
   return true;
 }
 
+/// Returns the current initialized active mirror origin, or `null` if [host]
+/// has not yet been initialized (for example in isolated unit tests).
+String? activeHostOrNull() {
+  try {
+    final trimmed = host.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Formats a mirror origin or host string into a concise display label.
+String formatMirrorHostLabel(String rawHost) {
+  final trimmed = rawHost.trim();
+  if (trimmed.isEmpty) {
+    return '';
+  }
+  final preset = presetHostMap[trimmed];
+  if (preset != null) {
+    final parsed = Uri.tryParse(trimmed);
+    if (parsed != null && parsed.host.isNotEmpty) {
+      return '$preset (${parsed.host})';
+    }
+    return preset;
+  }
+  final parsed = Uri.tryParse(trimmed);
+  if (parsed != null && parsed.host.isNotEmpty) {
+    return parsed.host;
+  }
+  return trimmed;
+}
+
 String currentHost() {
-  final preset = presetHostMap[host];
+  final active = activeHostOrNull();
+  if (active == null) {
+    return "未设置";
+  }
+  final preset = presetHostMap[active];
   if (preset != null) {
     return preset;
   }
-  final parsed = Uri.tryParse(host);
+  final parsed = Uri.tryParse(active);
   if (parsed != null && parsed.host.isNotEmpty) {
     return "自定义 (${parsed.host})";
   }

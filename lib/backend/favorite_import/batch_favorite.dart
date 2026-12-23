@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'import_checkpoint.dart';
 
 enum BatchWriteKind { added, alreadyExists, skippedExisting, failed, paused }
@@ -14,6 +16,20 @@ class BatchWriteStep {
   final String message;
 }
 
+class BatchFavoriteProgress {
+  const BatchFavoriteProgress({
+    required this.step,
+    required this.completed,
+    required this.total,
+    required this.comicId,
+  });
+
+  final BatchWriteStep step;
+  final int completed;
+  final int total;
+  final int comicId;
+}
+
 class BatchFavoriteResult {
   const BatchFavoriteResult({
     required this.steps,
@@ -27,21 +43,16 @@ class BatchFavoriteResult {
   final bool paused;
   final String pauseReason;
 
-  int get added =>
-      steps.where((s) => s.kind == BatchWriteKind.added).length;
+  int get added => steps.where((s) => s.kind == BatchWriteKind.added).length;
   int get alreadyExists =>
       steps.where((s) => s.kind == BatchWriteKind.alreadyExists).length;
   int get skippedExisting =>
       steps.where((s) => s.kind == BatchWriteKind.skippedExisting).length;
-  int get failed =>
-      steps.where((s) => s.kind == BatchWriteKind.failed).length;
+  int get failed => steps.where((s) => s.kind == BatchWriteKind.failed).length;
 }
 
 class FavoriteIdsIncompleteException implements Exception {
-  const FavoriteIdsIncompleteException(
-    this.message, {
-    this.cancelled = false,
-  });
+  const FavoriteIdsIncompleteException(this.message, {this.cancelled = false});
 
   final String message;
   final bool cancelled;
@@ -66,9 +77,7 @@ Future<Set<int>> collectFavoriteIds(
       throw const FavoriteIdsIncompleteException('已暂停', cancelled: true);
     }
     if (page > maxPages) {
-      throw const FavoriteIdsIncompleteException(
-        '收藏夹页数超过安全上限，未能确认完整已有列表',
-      );
+      throw const FavoriteIdsIncompleteException('收藏夹页数超过安全上限，未能确认完整已有列表');
     }
     final result = await readPage(page);
     if (cancelled?.call() == true) {
@@ -102,6 +111,7 @@ Future<BatchFavoriteResult> runBatchFavorite({
   int startIndex = 0,
   Duration gap = favoriteImportGap,
   bool Function()? cancelled,
+  FutureOr<void> Function(BatchFavoriteProgress progress)? onProgress,
 }) async {
   final steps = <BatchWriteStep>[];
   var wroteNetwork = false;
@@ -116,9 +126,21 @@ Future<BatchFavoriteResult> runBatchFavorite({
     }
     final id = comicIds[index];
     if (id <= 0 || existingIds.contains(id)) {
-      steps.add(
-        BatchWriteStep(comicId: id, kind: BatchWriteKind.skippedExisting),
+      final step = BatchWriteStep(
+        comicId: id,
+        kind: BatchWriteKind.skippedExisting,
       );
+      steps.add(step);
+      if (onProgress != null) {
+        await onProgress(
+          BatchFavoriteProgress(
+            step: step,
+            completed: index + 1,
+            total: comicIds.length,
+            comicId: id,
+          ),
+        );
+      }
       continue;
     }
     if (wroteNetwork) {
@@ -162,6 +184,16 @@ Future<BatchFavoriteResult> runBatchFavorite({
       existingIds.add(id);
     }
     steps.add(outcome);
+    if (onProgress != null) {
+      await onProgress(
+        BatchFavoriteProgress(
+          step: outcome,
+          completed: index + 1,
+          total: comicIds.length,
+          comicId: id,
+        ),
+      );
+    }
   }
   return BatchFavoriteResult(
     steps: steps,

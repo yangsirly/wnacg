@@ -16,10 +16,19 @@ import 'dart:io' show HandshakeException, HttpException, SocketException;
 import 'package:sqflite/sqflite.dart' show DatabaseException;
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/site.dart' as site;
+import 'package:wnacg/basic/serial_async_queue.dart';
 
 import 'recommend_models.dart';
 import 'recommend_repository.dart' show AccountOfficialFolderSource;
+import 'recommend_request_governor.dart'
+    show
+        RecommendGovernorBudgetExhaustedException,
+        RecommendGovernorCancelledException,
+        RecommendGovernorCircuitOpenException;
+import 'recommend_retry_after.dart' show folderAnalysisRetryAfter;
 import 'recommend_store.dart';
+
+export 'recommend_retry_after.dart' show folderAnalysisRetryAfter;
 
 /// Independent SQLite `properties` key for recoverable folder analysis task
 /// state. Isolated from `lab_tag_recommend_v1` and `lab_folder_tags_v52`.
@@ -376,29 +385,22 @@ const Duration folderAnalysisMaxRetryDelay = Duration(seconds: 8);
 /// Granularity used when polling cancellation during backoff waits.
 const Duration _backoffPollStep = Duration(milliseconds: 100);
 
-/// Extracts a safe server-provided `Retry-After` duration when available.
-Duration? folderAnalysisRetryAfter(Object error) {
-  if (error is site.SiteHttpException) {
-    return error.retryAfter;
-  }
-  if (error is account.AccountException) {
-    return error.retryAfter;
-  }
-  return null;
-}
-
 /// Returns whether [error] is a transient, read-only retryable failure
-/// (transport errors, timeouts, HTTP 429, or HTTP 5xx).
+/// (transport errors, timeouts, or HTTP 5xx).
 ///
-/// Never retries auth/session changes, anti-bot challenges, cross-origin
-/// redirects, parse/format errors, 4xx other than 429, storage errors,
-/// cancellation, or state errors.
+/// Never retries HTTP 429 (which trips the shared governor cooldown), open
+/// governor circuits, auth/session changes, anti-bot challenges, cross-origin
+/// redirects, parse/format errors, 4xx, storage errors, cancellation, or state
+/// errors.
 bool isRetryableFolderAnalysisError(Object error) {
   final typeName = error.runtimeType.toString();
   if (typeName == 'RecommendFolderNotLoggedInException' ||
       typeName == 'RecommendFolderSessionChangedException' ||
       typeName == 'WholeFolderTagLookupCancelledException' ||
       typeName == 'RecommendStorageException' ||
+      error is RecommendGovernorCircuitOpenException ||
+      error is RecommendGovernorCancelledException ||
+      error is RecommendGovernorBudgetExhaustedException ||
       error is account.AccountRequestCancelledException ||
       error is account.AccountSessionChangedException ||
       error is account.AccountStorageException ||
@@ -411,7 +413,7 @@ bool isRetryableFolderAnalysisError(Object error) {
     return false;
   }
   if (error is site.SiteHttpException) {
-    return error.statusCode == 429 || error.statusCode >= 500;
+    return error.statusCode >= 500;
   }
   if (error is account.AccountException) {
     if (error.kind == account.AccountErrorKind.noLogin ||
@@ -424,7 +426,7 @@ bool isRetryableFolderAnalysisError(Object error) {
     }
     final status = error.statusCode;
     if (status != null) {
-      return status == 429 || status >= 500;
+      return status >= 500;
     }
     return error.kind == account.AccountErrorKind.network &&
         error.stage == account.AccountFailureStage.networkError;
@@ -488,6 +490,7 @@ Future<T> runWithFolderAnalysisRetry<T>(
   Future<T> Function() action, {
   required bool Function() isCancelled,
   void Function()? onCancelled,
+  bool Function()? shouldStopRetrying,
   int maxAttempts = folderAnalysisMaxRequestAttempts,
   Duration baseDelay = folderAnalysisBaseRetryDelay,
   Duration maxDelay = folderAnalysisMaxRetryDelay,
@@ -507,7 +510,9 @@ Future<T> runWithFolderAnalysisRetry<T>(
         onCancelled?.call();
         rethrow;
       }
-      if (attempt >= effectiveMax || !isRetryableFolderAnalysisError(error)) {
+      if (attempt >= effectiveMax ||
+          (shouldStopRetrying != null && shouldStopRetrying()) ||
+          !isRetryableFolderAnalysisError(error)) {
         rethrow;
       }
       final delay = computeFolderAnalysisRetryDelay(
@@ -537,6 +542,25 @@ Future<T> runWithFolderAnalysisRetry<T>(
   final text = error.toString();
   final lower = text.toLowerCase();
 
+  if (error is RecommendGovernorCancelledException) {
+    return (kind: FolderAnalysisFailureKind.cancelled, reason: '已取消分析');
+  }
+  if (error is RecommendGovernorCircuitOpenException) {
+    final retryAfter = error.retryAfter;
+    final waitHint = retryAfter != null && retryAfter.inSeconds > 0
+        ? '（约 ${retryAfter.inSeconds} 秒后可继续）'
+        : '';
+    if (error.isSiteBlocked) {
+      return (
+        kind: FolderAnalysisFailureKind.network,
+        reason: '官网触发验证或暂时限制访问，已暂停请求并保留进度$waitHint，请稍后继续分析',
+      );
+    }
+    return (
+      kind: FolderAnalysisFailureKind.network,
+      reason: '官网限流冷却中，已暂停请求并保留进度$waitHint，请稍后继续分析',
+    );
+  }
   if (error is account.AccountRequestCancelledException) {
     return (kind: FolderAnalysisFailureKind.cancelled, reason: '已取消分析');
   }
@@ -766,7 +790,7 @@ Future<T> runWithFolderAnalysisRetry<T>(
 class FolderAnalysisTaskStore {
   final RecommendKvStore _kv;
   final String? Function()? _scopeProvider;
-  Future<void> _tail = Future<void>.value();
+  final SerialAsyncQueue _queue = SerialAsyncQueue();
 
   FolderAnalysisTaskStore({
     RecommendKvStore? kv,
@@ -778,13 +802,7 @@ class FolderAnalysisTaskStore {
   String get currentStorageKey =>
       folderAnalysisTaskStorageKeyForScope(_scopeProvider?.call());
 
-  Future<T> _serialized<T>(Future<T> Function() action) {
-    final result = _tail.then((_) => action());
-    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return result;
-  }
-
-  Future<FolderAnalysisTaskState?> load() => _serialized(() async {
+  Future<FolderAnalysisTaskState?> load() => _queue.run(() async {
     final raw = await _kv.read(currentStorageKey);
     if (raw.isEmpty || raw.length > _taskPayloadByteLimit) {
       return null;
@@ -796,7 +814,7 @@ class FolderAnalysisTaskStore {
     }
   });
 
-  Future<void> save(FolderAnalysisTaskState state) => _serialized(() async {
+  Future<void> save(FolderAnalysisTaskState state) => _queue.run(() async {
     final payload = jsonEncode(state.toJson());
     if (utf8.encode(payload).length > _taskPayloadByteLimit) {
       return;
@@ -804,7 +822,7 @@ class FolderAnalysisTaskStore {
     await _kv.write(currentStorageKey, payload);
   });
 
-  Future<void> clear() => _serialized(() async {
+  Future<void> clear() => _queue.run(() async {
     await _kv.write(currentStorageKey, '');
   });
 }

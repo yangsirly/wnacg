@@ -10,6 +10,7 @@ import '../configs/auto_clean.dart';
 import '../configs/config_reload.dart';
 import '../configs/download_foreground_notice.dart';
 import '../configs/download_thread_count.dart';
+import '../configs/feed_network.dart';
 import '../configs/comic_reader_override.dart';
 import '../configs/login_state.dart';
 import '../configs/versions.dart';
@@ -58,6 +59,7 @@ class _InitScreenState extends State<InitScreen> {
     );
     unawaited(
       Future<void>.sync(() async {
+        await feedNetwork.ensureInitialized();
         await resumeDownloads();
       }).catchError((Object error) {
         debugPrint('Download recovery failed: ${error.runtimeType}');

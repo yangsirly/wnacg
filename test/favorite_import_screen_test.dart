@@ -10,6 +10,7 @@ import 'package:wnacg/backend/favorite_import/credential_store.dart';
 import 'package:wnacg/backend/favorite_import/eh_favorites.dart';
 import 'package:wnacg/backend/favorite_import/import_checkpoint.dart';
 import 'package:wnacg/backend/favorite_import/pica_client.dart';
+import 'package:wnacg/lab/share/reading_list_store.dart';
 import 'package:wnacg/screens/eh_cookie_login_screen.dart';
 import 'package:wnacg/screens/favorite_import_screen.dart';
 
@@ -98,45 +99,48 @@ void main() {
     expect(enabledButton.onPressed, isNotNull);
   });
 
-  testWidgets('hides other-source items on switch and forgets only current source', (tester) async {
-    final storage = _MemorySecureStorage();
-    storage.data[ExternalCredentialStore.picaKey] = '{"token":"p-tok"}';
-    storage.data[ExternalCredentialStore.ehKey] =
-        '{"cookie":"ipb_member_id=1; ipb_pass_hash=x"}';
-    final initial = ImportCheckpoint(
-      source: 'pica',
-      listName: '外部收藏',
-      items: const <ImportItem>[
-        ImportItem(externalId: 'p1', title: '哔咔作品A'),
-      ],
-    ).encode();
+  testWidgets(
+    'hides other-source items on switch and forgets only current source',
+    (tester) async {
+      final storage = _MemorySecureStorage();
+      storage.data[ExternalCredentialStore.picaKey] = '{"token":"p-tok"}';
+      storage.data[ExternalCredentialStore.ehKey] =
+          '{"cookie":"ipb_member_id=1; ipb_pass_hash=x"}';
+      final initial = ImportCheckpoint(
+        source: 'pica',
+        listName: '外部收藏',
+        items: const <ImportItem>[ImportItem(externalId: 'p1', title: '哔咔作品A')],
+      ).encode();
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: FavoriteImportScreen(
-          store: _memoryCheckpointStore(initial: initial),
-          credentials: ExternalCredentialStore(storage: storage),
-          wait: (_) async {},
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: _memoryCheckpointStore(initial: initial),
+            credentials: ExternalCredentialStore(storage: storage),
+            wait: (_) async {},
+          ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('哔咔作品A'), findsOneWidget);
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('哔咔作品A'), findsOneWidget);
 
-    await tester.tap(find.text('E-Hentai'));
-    await tester.pumpAndSettle();
-    expect(find.text('哔咔作品A'), findsNothing);
+      await tester.tap(find.text('E-Hentai'));
+      await tester.pumpAndSettle();
+      expect(find.text('哔咔作品A'), findsNothing);
 
-    await tester.tap(find.text('忘记当前来源登录信息'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('仅忘记凭据'));
-    await tester.pumpAndSettle();
+      await tester.tap(find.text('忘记当前来源登录信息'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅忘记凭据'));
+      await tester.pumpAndSettle();
 
-    expect(storage.data.containsKey(ExternalCredentialStore.ehKey), isFalse);
-    expect(storage.data.containsKey(ExternalCredentialStore.picaKey), isTrue);
-  });
+      expect(storage.data.containsKey(ExternalCredentialStore.ehKey), isFalse);
+      expect(storage.data.containsKey(ExternalCredentialStore.picaKey), isTrue);
+    },
+  );
 
-  testWidgets('pauses on pica page mismatch without overwriting checkpoint', (tester) async {
+  testWidgets('pauses on pica page mismatch without overwriting checkpoint', (
+    tester,
+  ) async {
     final storage = _MemorySecureStorage();
     storage.data[ExternalCredentialStore.picaKey] = '{"token":"p-tok"}';
     final saved = <ImportCheckpoint>[];
@@ -214,7 +218,9 @@ void main() {
     expect(saved.last.items.length, 1);
   });
 
-  testWidgets('EH page 0 resume and consecutive duplicate page pause', (tester) async {
+  testWidgets('EH page 0 resume and consecutive duplicate page pause', (
+    tester,
+  ) async {
     final storage = _MemorySecureStorage();
     storage.data[ExternalCredentialStore.ehKey] =
         '{"cookie":"ipb_member_id=1; ipb_pass_hash=x"}';
@@ -257,7 +263,9 @@ void main() {
     expect(find.textContaining('连续拉取到重复整页'), findsOneWidget);
   });
 
-  testWidgets('renders 1000-item list and handles retry dialog cleanly', (tester) async {
+  testWidgets('renders 1000-item list and handles retry dialog cleanly', (
+    tester,
+  ) async {
     final items = <ImportItem>[
       for (var i = 0; i < 1000; i++)
         ImportItem(
@@ -300,87 +308,433 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('E-Hentai manual cookie import parses multiline text and saves igneous', (tester) async {
+  testWidgets(
+    'E-Hentai manual cookie import parses multiline text and saves igneous',
+    (tester) async {
+      final storage = _MemorySecureStorage();
+      final credentials = ExternalCredentialStore(storage: storage);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: _memoryCheckpointStore(),
+            credentials: credentials,
+            wait: (_) async {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('E-Hentai'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(ehOpenWebViewLoginKey), findsOneWidget);
+      expect(find.byKey(ehOpenManualCookieKey), findsOneWidget);
+
+      await tester.tap(find.byKey(ehOpenManualCookieKey));
+      await tester.pumpAndSettle();
+
+      // Missing required fields shows validation error.
+      await tester.tap(find.byKey(ehManualCookieSaveKey));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('请填写必填项'), findsOneWidget);
+
+      // Paste multi-line text with full-width colon, quotes, and unrelated key.
+      await tester.enterText(
+        find.byKey(ehManualCookiePasteKey),
+        'ipb_member_id： "112233"\nipb_pass_hash: \'hash_abc\'\nigneous: ig_999\nfoo: bar',
+      );
+      await tester.tap(find.byKey(ehManualCookieParseTextKey));
+      await tester.pumpAndSettle();
+
+      expect(
+        tester
+            .widget<TextField>(find.byKey(ehManualMemberIdKey))
+            .controller!
+            .text,
+        '112233',
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(ehManualPassHashKey))
+            .controller!
+            .text,
+        'hash_abc',
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(ehManualIgneousKey))
+            .controller!
+            .text,
+        'ig_999',
+      );
+
+      await tester.tap(find.byKey(ehManualCookieSaveKey));
+      await tester.pumpAndSettle();
+
+      expect(
+        await credentials.readEhCookie(),
+        'ipb_member_id=112233; ipb_pass_hash=hash_abc; igneous=ig_999',
+      );
+      final saved = await credentials.readEhCredentials();
+      expect(saved?.igneous, 'ig_999');
+
+      // Forgetting current source clears igneous too.
+      await tester.tap(find.text('忘记当前来源登录信息'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅忘记凭据'));
+      await tester.pumpAndSettle();
+
+      expect(await credentials.readEhCredentials(), isNull);
+      expect(storage.data.containsKey(ExternalCredentialStore.ehKey), isFalse);
+    },
+  );
+
+  test(
+    'E-Hentai WebView helper avoids wv token and allows Cloudflare challenges',
+    () {
+      final androidUa = buildEhWebViewUserAgent(
+        platform: TargetPlatform.android,
+      );
+      expect(androidUa, isNot(contains('; wv)')));
+      expect(androidUa, contains('Chrome/'));
+
+      final iosUa = buildEhWebViewUserAgent(platform: TargetPlatform.iOS);
+      expect(iosUa, contains('Mobile/'));
+
+      expect(
+        isAllowedEhLoginUrl(Uri.parse('https://e-hentai.org/favorites.php')),
+        isTrue,
+      );
+      expect(
+        isAllowedEhLoginUrl(Uri.parse('https://forums.e-hentai.org/index.php')),
+        isTrue,
+      );
+      expect(
+        isAllowedEhLoginUrl(
+          Uri.parse('https://challenges.cloudflare.com/turnstile'),
+        ),
+        isTrue,
+      );
+      expect(
+        isAllowedEhLoginUrl(Uri.parse('https://evil.example.com/')),
+        isFalse,
+      );
+      expect(isAllowedEhLoginUrl(Uri.parse('http://e-hentai.org/')), isFalse);
+    },
+  );
+
+  testWidgets('only the active action button displays its busy label', (
+    tester,
+  ) async {
     final storage = _MemorySecureStorage();
-    final credentials = ExternalCredentialStore(storage: storage);
+    storage.data[ExternalCredentialStore.picaKey] = '{"token":"p-tok"}';
+
+    final pullCompleter = Completer<http.Response>();
+    final pullClient = MockClient((_) => pullCompleter.future);
+    final matchCompleter = Completer<List<({int id, String title})>>();
+    final saveReadCompleter = Completer<String?>();
+    final listStore = ReadingListStore(
+      read: (_) => saveReadCompleter.future,
+      write: (_, _) async {},
+    );
+
+    final initial = ImportCheckpoint(
+      source: 'pica',
+      listName: '外部收藏',
+      items: const <ImportItem>[
+        ImportItem(
+          externalId: 'p1',
+          title: '测试漫画',
+          phase: ImportItemPhase.pending,
+        ),
+      ],
+    ).encode();
 
     await tester.pumpWidget(
       MaterialApp(
         home: FavoriteImportScreen(
-          store: _memoryCheckpointStore(),
-          credentials: credentials,
+          store: _memoryCheckpointStore(initial: initial),
+          credentials: ExternalCredentialStore(storage: storage),
+          lists: listStore,
+          picaClient: PicaClient(client: pullClient),
+          search: (_) => matchCompleter.future,
+          fold: (text) => text,
           wait: (_) async {},
         ),
       ),
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('E-Hentai'));
-    await tester.pumpAndSettle();
-    expect(find.byKey(ehOpenWebViewLoginKey), findsOneWidget);
-    expect(find.byKey(ehOpenManualCookieKey), findsOneWidget);
+    // 1) Pull active -> only pull button shows 拉取中…
+    await tester.tap(find.text('拉取收藏'));
+    await tester.pump();
+    expect(find.text('拉取中…'), findsOneWidget);
+    expect(find.text('匹配 WNACG'), findsOneWidget);
+    expect(find.text('保存到我的清单'), findsOneWidget);
+    expect(find.text('匹配中…'), findsNothing);
+    expect(find.text('保存中…'), findsNothing);
 
-    await tester.tap(find.byKey(ehOpenManualCookieKey));
-    await tester.pumpAndSettle();
-
-    // Missing required fields shows validation error.
-    await tester.tap(find.byKey(ehManualCookieSaveKey));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('请填写必填项'), findsOneWidget);
-
-    // Paste multi-line text with full-width colon, quotes, and unrelated key.
-    await tester.enterText(
-      find.byKey(ehManualCookiePasteKey),
-      'ipb_member_id： "112233"\nipb_pass_hash: \'hash_abc\'\nigneous: ig_999\nfoo: bar',
+    pullCompleter.complete(
+      http.Response.bytes(
+        utf8.encode(
+          jsonEncode({
+            'code': 200,
+            'data': {
+              'comics': {
+                'page': 1,
+                'pages': 1,
+                'docs': [
+                  {'_id': 'p1', 'title': '测试漫画'},
+                ],
+              },
+            },
+          }),
+        ),
+        200,
+        headers: const {'content-type': 'application/json; charset=utf-8'},
+      ),
     );
-    await tester.tap(find.byKey(ehManualCookieParseTextKey));
     await tester.pumpAndSettle();
 
-    expect(
-      tester.widget<TextField>(find.byKey(ehManualMemberIdKey)).controller!.text,
-      '112233',
-    );
-    expect(
-      tester.widget<TextField>(find.byKey(ehManualPassHashKey)).controller!.text,
-      'hash_abc',
-    );
-    expect(
-      tester.widget<TextField>(find.byKey(ehManualIgneousKey)).controller!.text,
-      'ig_999',
-    );
+    // 2) Match active -> only match button shows 匹配中…
+    await tester.tap(find.text('匹配 WNACG'));
+    await tester.pump();
+    expect(find.text('匹配中…'), findsOneWidget);
+    expect(find.text('拉取收藏'), findsOneWidget);
+    expect(find.text('保存到我的清单'), findsOneWidget);
+    expect(find.text('拉取中…'), findsNothing);
+    expect(find.text('保存中…'), findsNothing);
 
-    await tester.tap(find.byKey(ehManualCookieSaveKey));
+    matchCompleter.complete(const <({int id, String title})>[
+      (id: 101, title: '测试漫画'),
+    ]);
     await tester.pumpAndSettle();
 
-    expect(
-      await credentials.readEhCookie(),
-      'ipb_member_id=112233; ipb_pass_hash=hash_abc; igneous=ig_999',
-    );
-    final saved = await credentials.readEhCredentials();
-    expect(saved?.igneous, 'ig_999');
+    // 3) Save active -> only save button shows 保存中…
+    await tester.tap(find.text('保存到我的清单'));
+    await tester.pump();
+    expect(find.text('保存中…'), findsOneWidget);
+    expect(find.text('拉取收藏'), findsOneWidget);
+    expect(find.text('匹配 WNACG'), findsOneWidget);
+    expect(find.text('拉取中…'), findsNothing);
+    expect(find.text('匹配中…'), findsNothing);
 
-    // Forgetting current source clears igneous too.
-    await tester.tap(find.text('忘记当前来源登录信息'));
+    saveReadCompleter.complete(null);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('仅忘记凭据'));
-    await tester.pumpAndSettle();
-
-    expect(await credentials.readEhCredentials(), isNull);
-    expect(storage.data.containsKey(ExternalCredentialStore.ehKey), isFalse);
+    expect(find.text('保存到我的清单'), findsOneWidget);
   });
 
-  test('E-Hentai WebView helper avoids wv token and allows Cloudflare challenges', () {
-    final androidUa = buildEhWebViewUserAgent(platform: TargetPlatform.android);
-    expect(androidUa, isNot(contains('; wv)')));
-    expect(androidUa, contains('Chrome/'));
+  testWidgets(
+    'matching streams live progress, saves every 5 items, and supports pause',
+    (tester) async {
+      final items = <ImportItem>[
+        for (var i = 1; i <= 7; i++)
+          ImportItem(externalId: 'id_$i', title: '漫画标题 $i'),
+      ];
+      final initial = ImportCheckpoint(
+        source: 'pica',
+        listName: '外部收藏',
+        items: items,
+        pullComplete: true,
+      ).encode();
 
-    final iosUa = buildEhWebViewUserAgent(platform: TargetPlatform.iOS);
-    expect(iosUa, contains('Mobile/'));
+      var raw = initial;
+      final savedSnapshots = <ImportCheckpoint>[];
+      final store = ImportCheckpointStore(
+        read: (_) async => raw,
+        write: (_, value) async {
+          raw = value;
+          final decoded = ImportCheckpoint.decode(value);
+          if (decoded != null) {
+            savedSnapshots.add(decoded);
+          }
+        },
+      );
 
-    expect(isAllowedEhLoginUrl(Uri.parse('https://e-hentai.org/favorites.php')), isTrue);
-    expect(isAllowedEhLoginUrl(Uri.parse('https://forums.e-hentai.org/index.php')), isTrue);
-    expect(isAllowedEhLoginUrl(Uri.parse('https://challenges.cloudflare.com/turnstile')), isTrue);
-    expect(isAllowedEhLoginUrl(Uri.parse('https://evil.example.com/')), isFalse);
-    expect(isAllowedEhLoginUrl(Uri.parse('http://e-hentai.org/')), isFalse);
-  });
+      final completers = <Completer<List<({int id, String title})>>>[
+        for (var i = 0; i < 7; i++) Completer<List<({int id, String title})>>(),
+      ];
+      var searchIndex = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: store,
+            credentials: ExternalCredentialStore(
+              storage: _MemorySecureStorage(),
+            ),
+            fold: (text) => text,
+            wait: (_) async {},
+            search: (_) => completers[searchIndex++].future,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('匹配 WNACG'));
+      await tester.pump();
+
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      expect(find.text('正在匹配 0 / 7'), findsOneWidget);
+      expect(find.textContaining('当前：漫画标题 1'), findsOneWidget);
+      expect(find.text('暂停'), findsOneWidget);
+
+      // Complete first 5 items -> should trigger incremental checkpoint save at item 5.
+      for (var i = 0; i < 5; i++) {
+        completers[i].complete(<({int id, String title})>[
+          (id: 200 + i, title: '漫画标题 ${i + 1}'),
+        ]);
+        await tester.pump();
+      }
+      expect(find.text('正在匹配 5 / 7'), findsOneWidget);
+      expect(find.textContaining('当前：漫画标题 5'), findsOneWidget);
+      expect(savedSnapshots.length, 1);
+      expect(
+        savedSnapshots.first.items
+            .where((item) => item.phase == ImportItemPhase.high)
+            .length,
+        5,
+      );
+      expect(
+        savedSnapshots.first.items
+            .where((item) => item.phase == ImportItemPhase.pending)
+            .length,
+        2,
+      );
+
+      // Pause while item 6 is in flight -> finishes item 6 and pauses before item 7.
+      await tester.tap(find.text('暂停'));
+      await tester.pump();
+      completers[5].complete(const <({int id, String title})>[
+        (id: 205, title: '漫画标题 6'),
+      ]);
+      await tester.pumpAndSettle();
+
+      expect(savedSnapshots.length, 2);
+      expect(savedSnapshots.last.paused, isTrue);
+      expect(
+        savedSnapshots.last.items
+            .where((item) => item.phase == ImportItemPhase.high)
+            .length,
+        6,
+      );
+      expect(
+        savedSnapshots.last.items
+            .where((item) => item.phase == ImportItemPhase.pending)
+            .length,
+        1,
+      );
+    },
+  );
+
+  testWidgets(
+    'phase filter chips filter items and preserve original indices for choose and retry',
+    (tester) async {
+      final initial = ImportCheckpoint(
+        source: 'pica',
+        listName: '外部收藏',
+        pullComplete: true,
+        items: const <ImportItem>[
+          ImportItem(
+            externalId: 'h1',
+            title: '高置信漫画',
+            phase: ImportItemPhase.high,
+            wnacgId: 10,
+          ),
+          ImportItem(
+            externalId: 'r1',
+            title: '待确认漫画',
+            phase: ImportItemPhase.review,
+            candidates: <ImportCandidate>[
+              ImportCandidate(id: 21, title: '候选一'),
+              ImportCandidate(id: 22, title: '候选二'),
+            ],
+          ),
+          ImportItem(
+            externalId: 'm1',
+            title: '未命中漫画',
+            phase: ImportItemPhase.miss,
+            query: '旧关键词',
+          ),
+          ImportItem(
+            externalId: 'f1',
+            title: '失败漫画',
+            phase: ImportItemPhase.failed,
+            query: '失败词',
+          ),
+          ImportItem(
+            externalId: 's1',
+            title: '已保存漫画',
+            phase: ImportItemPhase.saved,
+            wnacgId: 30,
+          ),
+        ],
+      ).encode();
+
+      var raw = initial;
+      final store = ImportCheckpointStore(
+        read: (_) async => raw,
+        write: (_, value) async => raw = value,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: store,
+            credentials: ExternalCredentialStore(
+              storage: _MemorySecureStorage(),
+            ),
+            wait: (_) async {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('全部 5'), findsOneWidget);
+      expect(find.text('待确认 1'), findsOneWidget);
+      expect(find.text('未命中/失败 2'), findsOneWidget);
+      expect(find.text('已就绪 2'), findsOneWidget);
+
+      // Filter to 待确认 and choose candidate 22 on original index 1.
+      await tester.tap(find.text('待确认 1'));
+      await tester.pumpAndSettle();
+      expect(find.text('待确认漫画'), findsOneWidget);
+      expect(find.text('高置信漫画'), findsNothing);
+      expect(find.text('未命中漫画'), findsNothing);
+
+      await tester.ensureVisible(find.text('选择').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选择').last);
+      await tester.pumpAndSettle();
+
+      var persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.items[1].wnacgId, 22);
+      expect(persisted.items[0].wnacgId, 10);
+
+      // Filter to 未命中/失败 and retry original index 2.
+      await tester.tap(find.text('未命中/失败 2'));
+      await tester.pumpAndSettle();
+      expect(find.text('未命中漫画'), findsOneWidget);
+      expect(find.text('待确认漫画'), findsNothing);
+
+      await tester.ensureVisible(find.text('改词重试').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('改词重试').first);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '新关键词');
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+
+      persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.items[2].phase, ImportItemPhase.pending);
+      expect(persisted.items[2].queryOverride, '新关键词');
+      expect(find.text('未命中/失败 1'), findsOneWidget);
+
+      // Filter to 已就绪 -> shows high and saved items.
+      await tester.tap(find.text('已就绪 2'));
+      await tester.pumpAndSettle();
+      expect(find.text('高置信漫画'), findsOneWidget);
+      expect(find.text('失败漫画'), findsNothing);
+    },
+  );
 }

@@ -333,13 +333,13 @@ void main() {
           expect(await File(w1.localPath).exists(), isTrue);
           expect(await File(w2.localPath).exists(), isTrue);
 
-          // 4th entry exceeds 3x limit -> 1 eviction scan removes oldest (keep_1).
+          // 4th entry exceeds 3x limit -> indexed eviction removes oldest (keep_1) with 0 extra scans.
           fakeNow = fakeNow.add(const Duration(seconds: 2));
           final w3 = await cache.cacheImage(
             host: _siteHost,
             url: 'https://img4.wnimg2.cfd/clh/w3.png',
           );
-          expect(counted.listings, listingsAfterSweep + 1);
+          expect(counted.listings, listingsAfterSweep);
           expect(await kept.dataFile.exists(), isFalse);
           expect(await File(w3.localPath).exists(), isTrue);
         },

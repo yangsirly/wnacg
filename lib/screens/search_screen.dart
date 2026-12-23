@@ -18,7 +18,6 @@ import 'components/jm_search_metadata.dart';
 
 const Key searchJmBridgeActionKey = Key('SEARCH_JM_BRIDGE_ACTION');
 const Key searchJmHintBannerKey = Key('SEARCH_JM_HINT_BANNER');
-const Key searchJmHintButtonKey = Key('SEARCH_JM_HINT_BUTTON');
 const Key searchJmLookupErrorKey = Key('SEARCH_JM_LOOKUP_ERROR');
 const Key searchJmLookupRetryKey = Key('SEARCH_JM_LOOKUP_RETRY');
 const Key searchJmResolvedBannerKey = Key('SEARCH_JM_RESOLVED_BANNER');
@@ -105,7 +104,8 @@ class _SearchScreenState extends State<SearchScreen> {
     return jm.parseJmId(widget.keyword);
   }
 
-  bool get _both => !_manualBridge &&
+  bool get _both =>
+      !_manualBridge &&
       jm.parseExplicitJmQuery(widget.keyword) == null &&
       _jmId != null &&
       _numericSearchSource == numeric_source.NumericSearchSource.both;
@@ -116,7 +116,9 @@ class _SearchScreenState extends State<SearchScreen> {
     _host = _readCurrentHost();
     _numericSearchSource = numeric_source.numericSearchSource;
     host_config.hostEvent.subscribe(_onHostChanged);
-    numeric_source.numericSearchSourceEvent.subscribe(_onNumericSearchSourceChanged);
+    numeric_source.numericSearchSourceEvent.subscribe(
+      _onNumericSearchSourceChanged,
+    );
     if (_isLanding) {
       unawaited(_loadSearchHistory());
     }
@@ -243,8 +245,9 @@ class _SearchScreenState extends State<SearchScreen> {
     });
   }
 
-  late final TextEditingController _textEditController =
-      TextEditingController(text: widget.keyword);
+  late final TextEditingController _textEditController = TextEditingController(
+    text: widget.keyword,
+  );
   late final sb.SearchBar _searchBar = sb.SearchBar(
     hintText: '搜索漫画、作者或禁漫号',
     controller: _textEditController,
@@ -301,13 +304,15 @@ class _SearchScreenState extends State<SearchScreen> {
         }
       });
     },
-    itemBuilder: (context) => searchSortOptions.map((option) =>
-      CheckedPopupMenuItem<String>(
-        value: option.value,
-        checked: option.value == _sort,
-        child: Text(option.label),
-      ),
-    ).toList(),
+    itemBuilder: (context) => searchSortOptions
+        .map(
+          (option) => CheckedPopupMenuItem<String>(
+            value: option.value,
+            checked: option.value == _sort,
+            child: Text(option.label),
+          ),
+        )
+        .toList(),
   );
 
   @override
@@ -315,7 +320,9 @@ class _SearchScreenState extends State<SearchScreen> {
     _requestGeneration++;
     _lookupGeneration++;
     host_config.hostEvent.unsubscribe(_onHostChanged);
-    numeric_source.numericSearchSourceEvent.unsubscribe(_onNumericSearchSourceChanged);
+    numeric_source.numericSearchSourceEvent.unsubscribe(
+      _onNumericSearchSourceChanged,
+    );
     _textEditController.dispose();
     _titleController.dispose();
     _landingFocusNode.dispose();
@@ -329,8 +336,10 @@ class _SearchScreenState extends State<SearchScreen> {
       initialId: jm.parseJmId(widget.keyword) ?? '',
       fetchMetadata: widget.jmMetadataFetcher,
     );
-    if (!mounted || generation != _requestGeneration ||
-        title == null || title.trim().isEmpty) {
+    if (!mounted ||
+        generation != _requestGeneration ||
+        title == null ||
+        title.trim().isEmpty) {
       return;
     }
     setState(() {
@@ -342,11 +351,19 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   bool _scopeCurrent(int generation, String sort, String activeHost) =>
-      mounted && !_leaving && generation == _requestGeneration && sort == _sort &&
-      activeHost == _host && activeHost == _readCurrentHost();
+      mounted &&
+      !_leaving &&
+      generation == _requestGeneration &&
+      sort == _sort &&
+      activeHost == _host &&
+      activeHost == _readCurrentHost();
 
   void _ensureJmResolved(String id) {
-    if (_leaving || _jmResolving || _resolvedJmMetadata != null || _jmLookupError != null) return;
+    if (_leaving ||
+        _jmResolving ||
+        _resolvedJmMetadata != null ||
+        _jmLookupError != null)
+      return;
     _jmResolving = true;
     final generation = _requestGeneration;
     final lookup = ++_lookupGeneration;
@@ -355,22 +372,25 @@ class _SearchScreenState extends State<SearchScreen> {
     // A synchronous injected failure must not call setState during build.
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       bool current() {
-        final valid = _scopeCurrent(generation, sort, activeHost) &&
+        final valid =
+            _scopeCurrent(generation, sort, activeHost) &&
             lookup == _lookupGeneration;
-        if (!valid && generation == _requestGeneration && lookup == _lookupGeneration) {
+        if (!valid &&
+            generation == _requestGeneration &&
+            lookup == _lookupGeneration) {
           _jmResolving = false;
         }
         return valid;
       }
+
       if (!current()) return;
       try {
         final fetcher = widget.jmMetadataFetcher ?? jm.fetchJmAlbumMetadata;
         final metadata = await fetcher(id);
         if (!current()) return;
-        final title = jm_query.jmTitleQuery(
-          metadata.title,
-          author: metadata.author,
-        ).trim();
+        final title = jm_query
+            .jmTitleQuery(metadata.title, author: metadata.author)
+            .trim();
         if (title.isEmpty) throw const jm.JmBridgeException('Missing title');
         setState(() {
           _jmResolving = false;
@@ -415,7 +435,8 @@ class _SearchScreenState extends State<SearchScreen> {
         _titleRevision++;
         if (changed) _titlePageLoading = false;
         _titleResultCount = _both && query == widget.keyword.trim()
-            ? _digitResultCount : null;
+            ? _digitResultCount
+            : null;
         _titleQuery = query;
         _pageCursors.remove('title');
       }
@@ -459,21 +480,19 @@ class _SearchScreenState extends State<SearchScreen> {
     final summaryText = _jmLookupError != null
         ? 'JM 解析失败'
         : _jmResolving
-            ? '正在解析 JM 标题…'
-            : metadata != null
-                ? (_jmBannerExpanded
-                    ? (_titleResultCount == 0 && !_titlePageLoading
-                        ? 'JM ${metadata.jmId} · 暂无标题匹配'
-                        : 'JM ${metadata.jmId} 匹配信息')
-                    : 'JM ${metadata.jmId} · ${metadata.title.trim()}')
-                : (_jmBannerExpanded
-                    ? 'JM 标题搜索'
-                    : 'JM 标题 · ${_titleQuery ?? ''}');
+        ? '正在解析 JM 标题…'
+        : metadata != null
+        ? (_jmBannerExpanded
+              ? (_titleResultCount == 0 && !_titlePageLoading
+                    ? 'JM ${metadata.jmId} · 暂无标题匹配'
+                    : 'JM ${metadata.jmId} 匹配信息')
+              : 'JM ${metadata.jmId} · ${metadata.title.trim()}')
+        : (_jmBannerExpanded ? 'JM 标题搜索' : 'JM 标题 · ${_titleQuery ?? ''}');
     final bannerKey = metadata == null
         ? null
         : (_titleResultCount == 0
-            ? searchJmEmptyWnacgKey
-            : searchJmResolvedBannerKey);
+              ? searchJmEmptyWnacgKey
+              : searchJmResolvedBannerKey);
     return Material(
       key: bannerKey,
       color: theme.scaffoldBackgroundColor,
@@ -517,9 +536,7 @@ class _SearchScreenState extends State<SearchScreen> {
                     ),
                   ),
                   Icon(
-                    _jmBannerExpanded
-                        ? Icons.expand_less
-                        : Icons.expand_more,
+                    _jmBannerExpanded ? Icons.expand_less : Icons.expand_more,
                     size: 20,
                     color: onSurface.withValues(alpha: 0.72),
                   ),
@@ -532,14 +549,9 @@ class _SearchScreenState extends State<SearchScreen> {
               constraints: BoxConstraints(
                 maxHeight: MediaQuery.sizeOf(context).height * 0.4,
               ),
-              child: SingleChildScrollView(
-                child: _buildJmHeader(),
-              ),
+              child: SingleChildScrollView(child: _buildJmHeader()),
             ),
-          Divider(
-            height: 1,
-            color: theme.dividerColor.withValues(alpha: 0.5),
-          ),
+          Divider(height: 1, color: theme.dividerColor.withValues(alpha: 0.5)),
         ],
       ),
     );
@@ -548,8 +560,13 @@ class _SearchScreenState extends State<SearchScreen> {
   Widget _buildJmHeader() {
     final metadata = _resolvedJmMetadata;
     final author = metadata?.author?.trim() ?? '';
-    final related = metadata == null || _jmQueryMode != _JmQueryMode.title || _titlePageLoading || _titleResultCount != 0
-        ? null : jm_query.jmRelatedQuery(metadata.title, metadata.author);
+    final related =
+        metadata == null ||
+            _jmQueryMode != _JmQueryMode.title ||
+            _titlePageLoading ||
+            _titleResultCount != 0
+        ? null
+        : jm_query.jmRelatedQuery(metadata.title, metadata.author);
     return Material(
       color: Theme.of(context).scaffoldBackgroundColor,
       child: Padding(
@@ -579,7 +596,8 @@ class _SearchScreenState extends State<SearchScreen> {
                 author: metadata.author,
                 titleController: _titleController,
               ),
-            if (_titleResultCount == 0 && !_titlePageLoading) Text(_jmEmptyLabel),
+            if (_titleResultCount == 0 && !_titlePageLoading)
+              Text(_jmEmptyLabel),
             if (_jmQueryMode == _JmQueryMode.related)
               const Text('正在按相关系列搜索，结果可能包含其他卷。'),
             if (related != null && related != _titleQuery)
@@ -655,9 +673,13 @@ class _SearchScreenState extends State<SearchScreen> {
       backgroundColor: background,
       selectedColor: selectedFill,
       surfaceTintColor: Colors.transparent,
-      color: WidgetStateProperty.resolveWith((states) =>
-          states.contains(WidgetState.selected) ? selectedFill : background),
-      side: BorderSide(color: onSurface.withValues(alpha: selected ? 0.32 : 0.16)),
+      color: WidgetStateProperty.resolveWith(
+        (states) =>
+            states.contains(WidgetState.selected) ? selectedFill : background,
+      ),
+      side: BorderSide(
+        color: onSurface.withValues(alpha: selected ? 0.32 : 0.16),
+      ),
       onSelected: (_) => setState(() {
         _showTitle = title;
         _sourceChosen = true;
@@ -675,12 +697,14 @@ class _SearchScreenState extends State<SearchScreen> {
     final sort = _sort;
     final activeHost = _host;
     return ComicPager(
-      key: ValueKey<String>('search:$title:$query:$sort:$activeHost:$generation:${title ? revision : 0}'),
+      key: ValueKey<String>(
+        'search:$title:$query:$sort:$activeHost:$generation:${title ? revision : 0}',
+      ),
       emptyTitle: !title
           ? 'WNACG 暂无匹配结果'
           : _jmQueryMode == _JmQueryMode.author
-              ? 'WNACG 暂无作者匹配结果「$query」'
-              : 'WNACG 暂无匹配「$query」的结果',
+          ? 'WNACG 暂无作者匹配结果「$query」'
+          : 'WNACG 暂无匹配「$query」的结果',
       onPage: (page) => _fetch(
         page,
         query: query,
@@ -766,9 +790,8 @@ class _SearchScreenState extends State<SearchScreen> {
             overflow: TextOverflow.ellipsis,
           ),
           trailing: const Icon(Icons.chevron_right),
-          onTap: () => unawaited(
-            numeric_source.chooseNumericSearchSource(context),
-          ),
+          onTap: () =>
+              unawaited(numeric_source.chooseNumericSearchSource(context)),
         ),
         const Divider(height: 16),
         Padding(
@@ -811,11 +834,7 @@ class _SearchScreenState extends State<SearchScreen> {
               dense: true,
               contentPadding: const EdgeInsets.only(left: 8, right: 0),
               leading: Icon(Icons.history, size: 20, color: mutedColor),
-              title: Text(
-                item,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
+              title: Text(item, maxLines: 1, overflow: TextOverflow.ellipsis),
               trailing: IconButton(
                 key: ValueKey<String>('SEARCH_HISTORY_REMOVE_$item'),
                 tooltip: '删除',
@@ -847,21 +866,24 @@ class _SearchScreenState extends State<SearchScreen> {
           if (_both)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              child: Wrap(spacing: 8, children: [
-                _sourceChip(title: false),
-                _sourceChip(title: true),
-              ]),
+              child: Wrap(
+                spacing: 8,
+                children: [_sourceChip(title: false), _sourceChip(title: true)],
+              ),
             ),
           Expanded(
             child: _both
                 // Keep both pagers mounted: switching sources retains results,
                 // scroll position and independent pagination without refetching.
                 ? IndexedStack(
-                    index: _showTitle && _titleQuery != widget.keyword.trim() ? 1 : 0,
+                    index: _showTitle && _titleQuery != widget.keyword.trim()
+                        ? 1
+                        : 0,
                     children: [
                       _pager(title: false),
                       _titleQuery == widget.keyword.trim()
-                          ? const SizedBox.shrink() : _pager(title: true),
+                          ? const SizedBox.shrink()
+                          : _pager(title: true),
                     ],
                   )
                 : _pager(title: bridge),
@@ -880,30 +902,41 @@ class _SearchScreenState extends State<SearchScreen> {
     required String sort,
     required String activeHost,
   }) async {
-    bool current() => _scopeCurrent(generation, sort, activeHost) &&
+    bool current() =>
+        _scopeCurrent(generation, sort, activeHost) &&
         (!title || (revision == _titleRevision && query == _titleQuery));
     if (!current()) throw const site.SiteException('搜索已更新，请重试。');
     final source = title ? 'title' : 'digits';
     if (title && page == 1) _titlePageLoading = true;
     final cursors = _pageCursors.putIfAbsent(source, () => <int, String>{});
     // Share only current in-flight page loads; explicit refreshes stay fresh.
-    final flightKey = '$generation:$source:${title ? revision : 0}:$query:$page:${page > 1 ? cursors[page] : ''}';
+    final flightKey =
+        '$generation:$source:${title ? revision : 0}:$query:$page:${page > 1 ? cursors[page] : ''}';
     final existing = _pageFlights[flightKey];
-    final future = existing ?? () async {
-      try {
-        final result = await methods.searchComicPage(
-          query, page, sort: sort, cursor: page > 1 ? cursors[page] : null,
-        );
-        if (!current()) throw const site.SiteException('搜索已更新，请重试。');
-        cursors.addAll(result.pageCursors);
-        unawaited(observeLoadedCreatorPage(result.page.comics).catchError((Object _) {}));
-        return result.page;
-      } on site.SiteException {
-        rethrow;
-      } catch (_) {
-        throw const site.SiteException('搜索暂时不可用，请稍后重试。');
-      }
-    }();
+    final future =
+        existing ??
+        () async {
+          try {
+            final result = await methods.searchComicPage(
+              query,
+              page,
+              sort: sort,
+              cursor: page > 1 ? cursors[page] : null,
+            );
+            if (!current()) throw const site.SiteException('搜索已更新，请重试。');
+            cursors.addAll(result.pageCursors);
+            unawaited(
+              observeLoadedCreatorPage(
+                result.page.comics,
+              ).catchError((Object _) {}),
+            );
+            return result.page;
+          } on site.SiteException {
+            rethrow;
+          } catch (_) {
+            throw const site.SiteException('搜索暂时不可用，请稍后重试。');
+          }
+        }();
     _pageFlights[flightKey] = future;
     try {
       final result = await future;
@@ -924,7 +957,8 @@ class _SearchScreenState extends State<SearchScreen> {
                 _jmBannerExpanded = true;
               }
             }
-            if (_both && result.comics.isEmpty && !_sourceChosen) _showTitle = true;
+            if (_both && result.comics.isEmpty && !_sourceChosen)
+              _showTitle = true;
           }
         });
       }
@@ -933,7 +967,8 @@ class _SearchScreenState extends State<SearchScreen> {
       if (title && page == 1 && _titlePageLoading && current()) {
         setState(() => _titlePageLoading = false);
       }
-      if (identical(_pageFlights[flightKey], future)) _pageFlights.remove(flightKey);
+      if (identical(_pageFlights[flightKey], future))
+        _pageFlights.remove(flightKey);
     }
   }
 }

@@ -1,14 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:wnacg/backend/downloads.dart'
-    show
-        downloadStatusFailed,
-        downloadStatusPaused,
-        downloadStatusSuccess;
+    show downloadStatusFailed, downloadStatusPaused, downloadStatusSuccess;
 import 'package:wnacg/basic/entities.dart';
 
 import '../../basic/commons.dart';
 import '../../basic/methods.dart';
 import '../../configs/content_convert.dart';
+import '../../configs/host.dart' show formatMirrorHostLabel;
 import 'images.dart';
 
 class DownloadInfoCard extends StatelessWidget {
@@ -39,7 +37,8 @@ class DownloadInfoCard extends StatelessWidget {
     final bool isFailed = !isDeleting && comic.status == downloadStatusFailed;
     final bool isSuccess = !isDeleting && comic.status == downloadStatusSuccess;
     final bool isPaused = !isDeleting && comic.status == downloadStatusPaused;
-    final bool isPreparing = !isDeleting &&
+    final bool isPreparing =
+        !isDeleting &&
         !isFailed &&
         !isSuccess &&
         !isPaused &&
@@ -48,32 +47,40 @@ class DownloadInfoCard extends StatelessWidget {
     final String statusText = isDeleting
         ? "删除中"
         : isFailed
-            ? "下载失败"
-            : isSuccess
-                ? "下载成功"
-                : isPaused
-                    ? "已暂停"
-                    : isPreparing
-                        ? "准备中"
-                        : "下载中";
+        ? "下载失败"
+        : isSuccess
+        ? "下载成功"
+        : isPaused
+        ? "已暂停"
+        : isPreparing
+        ? "准备中"
+        : "下载中";
 
     final Color statusColor = (isDeleting || isFailed)
         ? colorScheme.error
         : isSuccess
-            ? (theme.brightness == Brightness.dark
-                ? Colors.green.shade300
-                : Colors.green.shade700)
-            : isPaused
-                ? (theme.brightness == Brightness.dark
-                    ? Colors.amber.shade300
-                    : Colors.amber.shade800)
-                : colorScheme.primary;
+        ? (theme.brightness == Brightness.dark
+              ? Colors.green.shade300
+              : Colors.green.shade700)
+        : isPaused
+        ? (theme.brightness == Brightness.dark
+              ? Colors.amber.shade300
+              : Colors.amber.shade800)
+        : colorScheme.primary;
 
     final bool hasDeterminateProgress =
         showProgressBar && !isDeleting && !isSuccess && comic.pageCount > 0;
     final double progressValue = hasDeterminateProgress
         ? (comic.pageDown / comic.pageCount).clamp(0.0, 1.0)
         : 0.0;
+    final String errorReason = isFailed ? comic.lastErrorMessage.trim() : '';
+    final String errorHostLabel = isFailed
+        ? formatMirrorHostLabel(
+            comic.lastErrorHost.trim().isNotEmpty
+                ? comic.lastErrorHost
+                : comic.host,
+          )
+        : '';
 
     final Widget titleWidget = CcText(
       comic.title,
@@ -85,14 +92,8 @@ class DownloadInfoCard extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
       decoration: BoxDecoration(
-        color: selected
-            ? colorScheme.primaryContainer.withAlpha(72)
-            : null,
-        border: Border(
-          bottom: BorderSide(
-            color: theme.dividerColor,
-          ),
-        ),
+        color: selected ? colorScheme.primaryContainer.withAlpha(72) : null,
+        border: Border(bottom: BorderSide(color: theme.dividerColor)),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
@@ -107,6 +108,7 @@ class DownloadInfoCard extends StatelessWidget {
               url: methods.offlineDownloadCoverUri(comic.id),
               width: 100 * coverWidth / coverHeight,
               height: 100,
+              resizeToDisplay: true,
             ),
           ),
           const SizedBox(width: 10),
@@ -142,6 +144,28 @@ class DownloadInfoCard extends StatelessWidget {
                     ),
                   ],
                 ),
+                if (isFailed &&
+                    (errorReason.isNotEmpty || errorHostLabel.isNotEmpty)) ...[
+                  const SizedBox(height: 4),
+                  if (errorReason.isNotEmpty)
+                    Text(
+                      errorReason,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colorScheme.error,
+                      ),
+                    ),
+                  if (errorHostLabel.isNotEmpty)
+                    Text(
+                      '失败分流：$errorHostLabel',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                ],
                 if (hasDeterminateProgress) ...[
                   const SizedBox(height: 6),
                   ClipRRect(
@@ -152,23 +176,17 @@ class DownloadInfoCard extends StatelessWidget {
                       color: isFailed
                           ? colorScheme.error
                           : isPaused
-                              ? colorScheme.outline
-                              : colorScheme.primary,
+                          ? colorScheme.outline
+                          : colorScheme.primary,
                       backgroundColor: colorScheme.surfaceContainerHighest,
                     ),
                   ),
                 ],
-                if (footer != null) ...[
-                  const SizedBox(height: 6),
-                  footer!,
-                ],
+                if (footer != null) ...[const SizedBox(height: 6), footer!],
               ],
             ),
           ),
-          if (trailing != null) ...[
-            const SizedBox(width: 4),
-            trailing!,
-          ],
+          if (trailing != null) ...[const SizedBox(width: 4), trailing!],
         ],
       ),
     );

@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   flutter_channel: 'stable'
@@ -18,6 +18,7 @@ jobs:
   ci-pass:
     name: CI is green
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs:
       - verify
       - build_release_assets
@@ -27,6 +28,7 @@ jobs:
   verify:
     name: Verify analyze and tests
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -127,6 +129,7 @@ jobs:
 
   build_release_assets:
     name: Build release assets
+    timeout-minutes: 45
     permissions:
       contents: read
     needs:

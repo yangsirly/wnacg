@@ -666,3 +666,23 @@ ComicPreviewResult _detailPreviewMetadata(
     coverUrl: cover,
   );
 }
+
+ComicPreviewResult _reconcileDetailPreviewMetadata(
+  ComicPreviewResult initialPreview, {
+  required int chapterCount,
+}) {
+  final isSeries = initialPreview.isSeries || chapterCount > 0;
+  if (initialPreview.chapterCount == chapterCount &&
+      initialPreview.isSeries == isSeries) {
+    return initialPreview;
+  }
+  return ComicPreviewResult(
+    comicId: initialPreview.comicId,
+    thumbnails: isSeries
+        ? const <ComicPreviewThumbnail>[]
+        : initialPreview.thumbnails,
+    isSeries: isSeries,
+    chapterCount: chapterCount,
+    coverUrl: initialPreview.coverUrl,
+  );
+}

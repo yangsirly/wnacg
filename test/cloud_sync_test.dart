@@ -80,9 +80,14 @@ void main() {
       final code = generateRecoveryCode(random: Random(1));
       expect(code, startsWith('WNCG-'));
       expect(code.split('-'), hasLength(9));
-      final secret = decodeRecoveryCode(code.toLowerCase().replaceAll('-', ' '));
+      final secret = decodeRecoveryCode(
+        code.toLowerCase().replaceAll('-', ' '),
+      );
       expect(formatRecoveryCode(secret), code);
-      final messy = code.replaceAll('0', 'O').replaceAll('1', 'L').toLowerCase();
+      final messy = code
+          .replaceAll('0', 'O')
+          .replaceAll('1', 'L')
+          .toLowerCase();
       expect(decodeRecoveryCode(messy), secret);
       final key = generateDataKey(random: Random(2));
       final wrapped = wrapDataKey(
@@ -91,7 +96,10 @@ void main() {
         random: Random(3),
       );
       expect(
-        unwrapDataKey(wrapped: wrapped, recoveryCode: formatRecoveryCode(secret)),
+        unwrapDataKey(
+          wrapped: wrapped,
+          recoveryCode: formatRecoveryCode(secret),
+        ),
         key,
       );
       final flipped = Uint8List.fromList(wrapped)..[wrapped.length - 1] ^= 0x01;
@@ -137,10 +145,7 @@ void main() {
         code: '123456',
         random: Random(5),
       );
-      expect(
-        unwrapDataKeyForPairCode(wrapped: wrapped, code: '123456'),
-        key,
-      );
+      expect(unwrapDataKeyForPairCode(wrapped: wrapped, code: '123456'), key);
       expect(
         () => unwrapDataKeyForPairCode(wrapped: wrapped, code: '000000'),
         throwsA(
@@ -165,7 +170,8 @@ void main() {
       );
       expect(utf8.decode(opened.plaintext), '{"v":1}');
       expect(peekCloudSyncWrappedKey(envelope), wrapped);
-      final tampered = Uint8List.fromList(envelope)..[envelope.length - 1] ^= 0x01;
+      final tampered = Uint8List.fromList(envelope)
+        ..[envelope.length - 1] ^= 0x01;
       expect(
         () => openCloudSyncEnvelope(
           bucket: 'settings',
@@ -183,36 +189,36 @@ void main() {
     });
 
     test('sync secrets use their own prefix', () {
-      expect(
-        cloudSyncStorageKey('data_key'),
-        'wnacg.cloud_sync.v1.data_key',
-      );
+      expect(cloudSyncStorageKey('data_key'), 'wnacg.cloud_sync.v1.data_key');
       expect(
         cloudSyncStorageKey('data_key').startsWith('wnacg.account.session'),
         isFalse,
       );
     });
 
-    test('openCloudSyncEnvelope rejects oversized gzip payload during decode', () {
-      final key = generateDataKey(random: Random(10));
-      final bomb = Uint8List.fromList(
-        gzip.encode(Uint8List(9 * 1024 * 1024)),
-      );
-      expect(
-        () => openCloudSyncEnvelope(
-          bucket: 'settings',
-          gzipped: bomb,
-          dataKey: key,
-        ),
-        throwsA(
-          isA<CloudSyncCryptoException>().having(
-            (error) => error.message,
-            'message',
-            '密文已被篡改或密钥不正确',
+    test(
+      'openCloudSyncEnvelope rejects oversized gzip payload during decode',
+      () {
+        final key = generateDataKey(random: Random(10));
+        final bomb = Uint8List.fromList(
+          gzip.encode(Uint8List(9 * 1024 * 1024)),
+        );
+        expect(
+          () => openCloudSyncEnvelope(
+            bucket: 'settings',
+            gzipped: bomb,
+            dataKey: key,
           ),
-        ),
-      );
-    });
+          throwsA(
+            isA<CloudSyncCryptoException>().having(
+              (error) => error.message,
+              'message',
+              '密文已被篡改或密钥不正确',
+            ),
+          ),
+        );
+      },
+    );
 
     test('pair code wrap uses version 2 salted PBKDF2 and rejects v1', () {
       final key = generateDataKey(random: Random(11));
@@ -241,6 +247,159 @@ void main() {
         ),
       );
     });
+
+    test(
+      'AEAD round-trips empty, boundary, and multi-block payloads with empty and non-empty AAD and rejects single-bit tampering',
+      () {
+        final rng = Random(77);
+        final key = generateDataKey(random: rng);
+        final nonce12 = cloudSyncRandomBytes(12, random: rng);
+        final nonce24 = cloudSyncRandomBytes(24, random: rng);
+        const lengths = <int>[0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 513];
+        final aads = <Uint8List?>[
+          null,
+          Uint8List(0),
+          Uint8List.fromList(utf8.encode('a')),
+          Uint8List.fromList(utf8.encode('0123456789abcdef')),
+          Uint8List.fromList(utf8.encode('0123456789abcdef+')),
+        ];
+
+        for (final length in lengths) {
+          final plaintext = Uint8List(length);
+          for (var i = 0; i < length; i++) {
+            plaintext[i] = (i * 37 + 13) & 0xff;
+          }
+          for (final aad in aads) {
+            final sealed12 = aeadChaCha20Poly1305Encrypt(
+              key: key,
+              nonce: nonce12,
+              plaintext: plaintext,
+              aad: aad,
+            );
+            expect(sealed12.length, length + 16);
+            expect(
+              aeadChaCha20Poly1305Decrypt(
+                key: key,
+                nonce: nonce12,
+                sealed: sealed12,
+                aad: aad,
+              ),
+              plaintext,
+            );
+
+            final sealed24 = aeadXChaCha20Poly1305Encrypt(
+              key: key,
+              nonce: nonce24,
+              plaintext: plaintext,
+              aad: aad,
+            );
+            expect(sealed24.length, length + 16);
+            expect(
+              aeadXChaCha20Poly1305Decrypt(
+                key: key,
+                nonce: nonce24,
+                sealed: sealed24,
+                aad: aad,
+              ),
+              plaintext,
+            );
+
+            // Single-bit tag tamper must fail closed.
+            final badTag = Uint8List.fromList(sealed24)
+              ..[sealed24.length - 1] ^= 0x01;
+            expect(
+              () => aeadXChaCha20Poly1305Decrypt(
+                key: key,
+                nonce: nonce24,
+                sealed: badTag,
+                aad: aad,
+              ),
+              throwsA(isA<CloudSyncCryptoException>()),
+            );
+
+            // Single-bit ciphertext tamper must fail closed.
+            if (length > 0) {
+              final badCipher = Uint8List.fromList(sealed24)..[0] ^= 0x80;
+              expect(
+                () => aeadXChaCha20Poly1305Decrypt(
+                  key: key,
+                  nonce: nonce24,
+                  sealed: badCipher,
+                  aad: aad,
+                ),
+                throwsA(isA<CloudSyncCryptoException>()),
+              );
+            }
+          }
+        }
+      },
+    );
+
+    test(
+      'Poly1305 matches RFC 8439 vector and BigInt reference on carry-edge cases near 2^130 - 5',
+      () {
+        // RFC 8439 Section 2.5.2 test vector.
+        final rfcKey = _hex(
+          '85d6be7857556d337f4452fe42d506a8'
+          '0103808afb0db2fd4abff6af4149f51b',
+        );
+        final rfcMsg = Uint8List.fromList(
+          utf8.encode('Cryptographic Forum Research Group'),
+        );
+        expect(
+          poly1305Mac(rfcMsg, rfcKey),
+          _hex('a8061dc1305136c6c22b8baf0c0127a9'),
+        );
+
+        // Carry-edge cases near 2^130 - 5 and s overflow mod 2^128.
+        final maxRMaxS = _hex(
+          'ffffffffffffffffffffffffffffffff'
+          'ffffffffffffffffffffffffffffffff',
+        );
+        final maxRZeroS = _hex(
+          'ffffffffffffffffffffffffffffffff'
+          '00000000000000000000000000000000',
+        );
+        final oneRMaxS = _hex(
+          '01000000000000000000000000000000'
+          'ffffffffffffffffffffffffffffffff',
+        );
+        final edgeMessages = <Uint8List>[
+          Uint8List(0),
+          Uint8List.fromList(List<int>.filled(16, 0xff)),
+          Uint8List.fromList(List<int>.filled(32, 0xff)),
+          Uint8List.fromList(List<int>.filled(64, 0xff)),
+          // Crafted block where h = 2^130 - 5 after r=1 multiplication + carry:
+          _hex(
+            'fbffffffffffffffffffffffffffffff'
+            'fbffffffffffffffffffffffffffffff'
+            'fbffffffffffffffffffffffffffffff'
+            'fbffffffffffffffffffffffffffffff',
+          ),
+          _hex(
+            'fcffffffffffffffffffffffffffffff'
+            'ffffffffffffffffffffffffffffffff'
+            'ffffffffffffffffffffffffffffffff'
+            'ffffffffffffffffffffffffffffffff',
+          ),
+          _hex(
+            'faffffffffffffffffffffffffffffff'
+            'ffffffffffffffffffffffffffffffff'
+            'ffffffffffffffffffffffffffffffff'
+            'ffffffffffffffffffffffffffffffff',
+          ),
+          Uint8List.fromList(
+            List<int>.generate(47, (i) => (i * 19 + 7) & 0xff),
+          ),
+        ];
+
+        for (final key in <Uint8List>[rfcKey, maxRMaxS, maxRZeroS, oneRMaxS]) {
+          for (final msg in edgeMessages) {
+            expect(poly1305Mac(msg, key), _referencePoly1305BigInt(msg, key));
+          }
+        }
+      },
+    );
   });
 
   group('buckets', () {
@@ -334,7 +493,10 @@ void main() {
         cloudSyncCreatorWatchKey: jsonEncode(<String, Object?>{
           'v': 1,
           'authors': <Map<String, Object?>>[
-            <String, Object?>{'name': 'Ada', 'aliases': <String>['A']},
+            <String, Object?>{
+              'name': 'Ada',
+              'aliases': <String>['A'],
+            },
           ],
           'hits': <Map<String, Object?>>[
             <String, Object?>{'id': 9, 'title': 'hit', 'artist': 'Ada'},
@@ -361,7 +523,8 @@ void main() {
       expect(settings.contains('host'), isFalse);
       expect(settings.contains('window_width'), isFalse);
       expect(settings.contains('showViewedMark'), isTrue);
-      final clean = (exported.buckets['settings']!['keys'] as Map)['viewLog_clean'];
+      final clean =
+          (exported.buckets['settings']!['keys'] as Map)['viewLog_clean'];
       expect((clean as Map)['clearsHistory'], isTrue);
       final recommend = jsonEncode(exported.buckets['recommend']);
       expect(recommend.contains('ftags'), isFalse);
@@ -398,24 +561,28 @@ void main() {
       final remoteWorks = encodeReadingList(<SharedWork>[
         const SharedWork(id: 2, title: 'two'),
       ]);
-      final settings = mergeCloudSyncBucket('settings', <String, Object?>{
-        'v': 1,
-        'keys': <String, Object?>{
-          'showViewedMark': <String, Object?>{'value': 'true', 'at': 10},
-          'viewLog_clean': <String, Object?>{'value': '100', 'at': 10},
-          'host': <String, Object?>{'value': 'nope', 'at': 99},
-        },
-      }, <String, Object?>{
-        'v': 1,
-        'keys': <String, Object?>{
-          'showViewedMark': <String, Object?>{'value': 'false', 'at': 10},
-          'viewLog_clean': <String, Object?>{
-            'value': '200',
-            'at': 30,
-            'clearsHistory': true,
+      final settings = mergeCloudSyncBucket(
+        'settings',
+        <String, Object?>{
+          'v': 1,
+          'keys': <String, Object?>{
+            'showViewedMark': <String, Object?>{'value': 'true', 'at': 10},
+            'viewLog_clean': <String, Object?>{'value': '100', 'at': 10},
+            'host': <String, Object?>{'value': 'nope', 'at': 99},
           },
         },
-      });
+        <String, Object?>{
+          'v': 1,
+          'keys': <String, Object?>{
+            'showViewedMark': <String, Object?>{'value': 'false', 'at': 10},
+            'viewLog_clean': <String, Object?>{
+              'value': '200',
+              'at': 30,
+              'clearsHistory': true,
+            },
+          },
+        },
+      );
       final keys = settings.document['keys'] as Map;
       expect((keys['showViewedMark'] as Map)['value'], 'true');
       expect((keys['viewLog_clean'] as Map)['value'], '200');
@@ -425,67 +592,81 @@ void main() {
       expect(settings.warnings.single, cloudSyncViewLogCleanNotice);
       expect(cloudSyncViewLogCleanNotice, isNot(contains('viewLog_clean')));
 
-      final themes = mergeCloudSyncBucket('themes', <String, Object?>{
-        'v': 1,
-        'at': 5,
-        'light': 'local',
-      }, <String, Object?>{
-        'v': 1,
-        'at': 6,
-        'light': 'remote',
-      });
+      final themes = mergeCloudSyncBucket(
+        'themes',
+        <String, Object?>{'v': 1, 'at': 5, 'light': 'local'},
+        <String, Object?>{'v': 1, 'at': 6, 'light': 'remote'},
+      );
       expect(themes.document['light'], 'remote');
 
-      final recommend = mergeCloudSyncBucket('recommend', <String, Object?>{
-        'v': 2,
-        'enabled': true,
-        'activeStyleId': 'default',
-        'seq': 1,
-        'styles': <Map<String, Object?>>[
-          <String, Object?>{
-            'id': 'default',
-            'name': '综合',
-            'at': 10,
-            'feedback': <String, Object?>{
-              '10': <String, Object?>{'v': 1, 'tags': <String>['keep'], 'at': 200},
+      final recommend = mergeCloudSyncBucket(
+        'recommend',
+        <String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'seq': 1,
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'default',
+              'name': '综合',
+              'at': 10,
+              'feedback': <String, Object?>{
+                '10': <String, Object?>{
+                  'v': 1,
+                  'tags': <String>['keep'],
+                  'at': 200,
+                },
+              },
+              'folder': <String, Object?>{
+                'fid': 1,
+                'name': 'old',
+                'ids': <int>[1],
+                'at': 1,
+              },
             },
-            'folder': <String, Object?>{
-              'fid': 1,
-              'name': 'old',
-              'ids': <int>[1],
-              'at': 1,
+          ],
+        },
+        <String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'seq': 1,
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'default',
+              'name': '综合',
+              'at': 11,
+              'feedback': <String, Object?>{
+                '10': <String, Object?>{
+                  'v': -1,
+                  'tags': <String>['old'],
+                  'at': 100,
+                },
+                '11': <String, Object?>{
+                  'v': 1,
+                  'tags': <String>['new'],
+                  'at': 300,
+                },
+              },
+              'imported': <String, Object?>{
+                'ord': <String>['remote-tag'],
+                'exc': <String>['skip'],
+              },
+              'folder': <String, Object?>{
+                'fid': 1,
+                'name': 'new',
+                'ids': <int>[2],
+                'at': 20,
+                'ftags': <String, Object?>{
+                  '2': <String>['gone'],
+                },
+              },
             },
-          },
-        ],
-      }, <String, Object?>{
-        'v': 2,
-        'enabled': true,
-        'activeStyleId': 'default',
-        'seq': 1,
-        'styles': <Map<String, Object?>>[
-          <String, Object?>{
-            'id': 'default',
-            'name': '综合',
-            'at': 11,
-            'feedback': <String, Object?>{
-              '10': <String, Object?>{'v': -1, 'tags': <String>['old'], 'at': 100},
-              '11': <String, Object?>{'v': 1, 'tags': <String>['new'], 'at': 300},
-            },
-            'imported': <String, Object?>{
-              'ord': <String>['remote-tag'],
-              'exc': <String>['skip'],
-            },
-            'folder': <String, Object?>{
-              'fid': 1,
-              'name': 'new',
-              'ids': <int>[2],
-              'at': 20,
-              'ftags': <String, Object?>{'2': <String>['gone']},
-            },
-          },
-          <String, Object?>{'id': 's9', 'name': '额外', 'at': 1},
-        ],
-      });
+            <String, Object?>{'id': 's9', 'name': '额外', 'at': 1},
+          ],
+        },
+      );
       final feedback = _defaultFeedback(recommend.document);
       expect((feedback['10'] as Map)['v'], 1);
       expect((feedback['11'] as Map)['tags'], <String>['new']);
@@ -493,8 +674,15 @@ void main() {
       expect(recommendJson.contains('ftags'), isFalse);
       expect(recommendJson.contains('remote-tag'), isTrue);
       final styles = recommend.document['styles'] as List;
-      expect(styles.map((style) => (style as Map)['id']), containsAll(<String>['default', 's9']));
-      final folder = styles.cast<Map>().firstWhere((style) => style['id'] == 'default')['folder'] as Map;
+      expect(
+        styles.map((style) => (style as Map)['id']),
+        containsAll(<String>['default', 's9']),
+      );
+      final folder =
+          styles.cast<Map>().firstWhere(
+                (style) => style['id'] == 'default',
+              )['folder']
+              as Map;
       expect(folder['ids'], <int>[2]);
       expect(folder['name'], 'new');
 
@@ -527,97 +715,120 @@ void main() {
         'recommend_folder',
         <String, Object?>{
           'v': 1,
-          'styles': <String, List<int>>{'default': <int>[3, 1]},
+          'styles': <String, List<int>>{
+            'default': <int>[3, 1],
+          },
         },
         <String, Object?>{
           'v': 1,
-          'styles': <String, List<int>>{'default': <int>[2, 1, 4]},
+          'styles': <String, List<int>>{
+            'default': <int>[2, 1, 4],
+          },
         },
         limits: const CloudSyncMergeLimits(maxFolderIdsPerStyle: 2),
       );
       expect((folders.document['styles'] as Map)['default'], <int>[1, 3]);
       expect(folders.warnings, isNotEmpty);
 
-      final listsResult = mergeCloudSyncBucket('lists', <String, Object?>{
-        'v': 1,
-        'lists': <Map<String, String>>[
-          <String, String>{'id': 'l1', 'name': 'mine', 'works': localWorks},
-        ],
-        'meta': <String, Object?>{
+      final listsResult = mergeCloudSyncBucket(
+        'lists',
+        <String, Object?>{
           'v': 1,
-          'lists': <String, Object?>{
-            'l1': <String, Object?>{
-              'works': <String, Object?>{
-                '1': <String, Object?>{'owned': true},
+          'lists': <Map<String, String>>[
+            <String, String>{'id': 'l1', 'name': 'mine', 'works': localWorks},
+          ],
+          'meta': <String, Object?>{
+            'v': 1,
+            'lists': <String, Object?>{
+              'l1': <String, Object?>{
+                'works': <String, Object?>{
+                  '1': <String, Object?>{'owned': true},
+                },
               },
             },
           },
         },
-      }, <String, Object?>{
-        'v': 1,
-        'lists': <Map<String, String>>[
-          <String, String>{'id': 'l1', 'name': 'remote', 'works': remoteWorks},
-          <String, String>{'id': 'l2', 'name': 'other', 'works': localWorks},
-        ],
-      });
+        <String, Object?>{
+          'v': 1,
+          'lists': <Map<String, String>>[
+            <String, String>{
+              'id': 'l1',
+              'name': 'remote',
+              'works': remoteWorks,
+            },
+            <String, String>{'id': 'l2', 'name': 'other', 'works': localWorks},
+          ],
+        },
+      );
       final mergedLists = listsResult.document['lists'] as List;
       expect(mergedLists, hasLength(2));
       expect((mergedLists.first as Map)['name'], 'mine');
-      final decodedWorks = decodeReadingList((mergedLists.first as Map)['works'] as String);
+      final decodedWorks = decodeReadingList(
+        (mergedLists.first as Map)['works'] as String,
+      );
       expect(decodedWorks.map((work) => work.id), <int>[1, 2]);
 
-      final shelf = mergeCloudSyncBucket('shelf', <String, Object?>{
-        'v': 1,
-        'items': <String, Object?>{
-          '9': <String, Object?>{
-            't': 'local title',
-            'tags': <String>['a'],
-            'at': 5,
+      final shelf = mergeCloudSyncBucket(
+        'shelf',
+        <String, Object?>{
+          'v': 1,
+          'items': <String, Object?>{
+            '9': <String, Object?>{
+              't': 'local title',
+              'tags': <String>['a'],
+              'at': 5,
+            },
           },
         },
-      }, <String, Object?>{
-        'v': 1,
-        'items': <String, Object?>{
-          '9': <String, Object?>{
-            't': 'remote title',
-            'tags': <String>['b'],
-            'at': 8,
+        <String, Object?>{
+          'v': 1,
+          'items': <String, Object?>{
+            '9': <String, Object?>{
+              't': 'remote title',
+              'tags': <String>['b'],
+              'at': 8,
+            },
           },
         },
-      });
+      );
       final item = ((shelf.document['items'] as Map)['9'] as Map);
       expect(item['t'], 'remote title');
       expect(item['tags'], <String>['a', 'b']);
       expect(item['at'], 8);
 
-      final history = mergeCloudSyncBucket('history', <String, Object?>{
-        'v': 1,
-        'items': <Map<String, Object?>>[
-          <String, Object?>{
-            'id': 1,
-            'title': 'local',
-            'page': 1,
-            'at': 10,
-            'cover': 'secret',
-            'favourite_id': 4,
-          },
-        ],
-      }, <String, Object?>{
-        'v': 1,
-        'items': <Map<String, Object?>>[
-          <String, Object?>{'id': 1, 'title': 'older', 'page': 2, 'at': 9},
-          <String, Object?>{'id': 2, 'title': 'remote', 'page': 0, 'at': 4},
-        ],
-      });
+      final history = mergeCloudSyncBucket(
+        'history',
+        <String, Object?>{
+          'v': 1,
+          'items': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 1,
+              'title': 'local',
+              'page': 1,
+              'at': 10,
+              'cover': 'secret',
+              'favourite_id': 4,
+            },
+          ],
+        },
+        <String, Object?>{
+          'v': 1,
+          'items': <Map<String, Object?>>[
+            <String, Object?>{'id': 1, 'title': 'older', 'page': 2, 'at': 9},
+            <String, Object?>{'id': 2, 'title': 'remote', 'page': 0, 'at': 4},
+          ],
+        },
+      );
       final rows = history.document['items'] as List;
       expect(jsonEncode(rows).contains('cover'), isFalse);
       expect(jsonEncode(rows).contains('favourite_id'), isFalse);
       expect((rows.first as Map)['title'], 'local');
       expect(rows, hasLength(2));
-      final kept = mergeCloudSyncBucket('history', history.document, <String, Object?>{
-        'v': 1,
-        'items': <Object>[],
-      });
+      final kept = mergeCloudSyncBucket(
+        'history',
+        history.document,
+        <String, Object?>{'v': 1, 'items': <Object>[]},
+      );
       expect(kept.document['items'], isNotEmpty);
 
       final discover = mergeCloudSyncBucket(
@@ -636,7 +847,10 @@ void main() {
           'creators': <String, Object?>{
             'v': 1,
             'authors': <Map<String, Object?>>[
-              <String, Object?>{'name': 'Ada', 'aliases': <String>['a1']},
+              <String, Object?>{
+                'name': 'Ada',
+                'aliases': <String>['a1'],
+              },
             ],
             'hits': <Map<String, Object?>>[
               <String, Object?>{'id': 5, 'title': 'one', 'artist': 'Ada'},
@@ -663,7 +877,10 @@ void main() {
           'creators': <String, Object?>{
             'v': 1,
             'authors': <Map<String, Object?>>[
-              <String, Object?>{'name': 'ada', 'aliases': <String>['a2']},
+              <String, Object?>{
+                'name': 'ada',
+                'aliases': <String>['a2'],
+              },
               <String, Object?>{'name': 'Bea', 'aliases': <String>[]},
             ],
             'hits': <Map<String, Object?>>[
@@ -685,10 +902,13 @@ void main() {
         limits: const CloudSyncMergeLimits(maxSeen: 3),
       );
       expect((discover.document['enabled'] as Map)['value'], 'false');
-      final rules = (((discover.document['rules'] as Map)['updates'] as Map)['rules'] as List);
+      final rules =
+          (((discover.document['rules'] as Map)['updates'] as Map)['rules']
+              as List);
       expect(rules.map((rule) => (rule as Map)['id']), <String>['u1', 'u2']);
       expect((rules.first as Map)['name'], 'local');
-      final authors = ((discover.document['creators'] as Map)['authors'] as List);
+      final authors =
+          ((discover.document['creators'] as Map)['authors'] as List);
       expect(authors, hasLength(2));
       expect((authors.first as Map)['aliases'], <String>['a1', 'a2']);
       final hits = ((discover.document['creators'] as Map)['hits'] as List);
@@ -711,305 +931,333 @@ void main() {
       );
       expect(exported.bucketErrors['recommend'], isNotNull);
       expect(exported.bucketErrors['recommend_folder'], isNotNull);
-      expect(cloudSyncBucketIsEmpty('settings', exported.buckets['settings']), isFalse);
-      expect(cloudSyncBucketIsEmpty('history', exported.buckets['history']), isFalse);
-      expect(cloudSyncBucketIsEmpty('recommend', exported.buckets['recommend']), isTrue);
+      expect(
+        cloudSyncBucketIsEmpty('settings', exported.buckets['settings']),
+        isFalse,
+      );
+      expect(
+        cloudSyncBucketIsEmpty('history', exported.buckets['history']),
+        isFalse,
+      );
+      expect(
+        cloudSyncBucketIsEmpty('recommend', exported.buckets['recommend']),
+        isTrue,
+      );
     });
 
-    test('shelf trim preserves exact jsonEncode boundaries, ordering, and tiny limits', () {
-      final localItems = <String, Object?>{
-        '101': <String, Object?>{
-          't': 'ASCII "quoted" \\ title\nline2',
-          'tags': <String>['a"b', 'c\\d'],
-          'at': 300,
-        },
-        '102': <String, Object?>{
-          't': '中文标题「稍后再看」— 日本語テスト',
-          'tags': <String>['标记', '长标签"带引号"'],
-          'at': 200,
-        },
-      };
-      final remoteItems = <String, Object?>{
-        '103': <String, Object?>{
-          'rl': true,
-          'la': 42,
-          't': 'emoji / unicode テスト \\ "end"',
-          'tags': <String>['x'],
-          'at': 100,
-        },
-      };
-
-      final rankedEntries = <MapEntry<String, Object?>>[
-        MapEntry<String, Object?>('101', localItems['101']),
-        MapEntry<String, Object?>('102', localItems['102']),
-        MapEntry<String, Object?>('103', remoteItems['103']),
-      ];
-
-      int prefixLength(int count) {
-        final map = <String, Object?>{
-          for (var i = 0; i < count; i++)
-            rankedEntries[i].key: rankedEntries[i].value,
+    test(
+      'shelf trim preserves exact jsonEncode boundaries, ordering, and tiny limits',
+      () {
+        final localItems = <String, Object?>{
+          '101': <String, Object?>{
+            't': 'ASCII "quoted" \\ title\nline2',
+            'tags': <String>['a"b', 'c\\d'],
+            'at': 300,
+          },
+          '102': <String, Object?>{
+            't': '中文标题「稍后再看」— 日本語テスト',
+            'tags': <String>['标记', '长标签"带引号"'],
+            'at': 200,
+          },
         };
-        return jsonEncode(<String, Object?>{'v': 1, 'items': map}).length;
-      }
+        final remoteItems = <String, Object?>{
+          '103': <String, Object?>{
+            'rl': true,
+            'la': 42,
+            't': 'emoji / unicode テスト \\ "end"',
+            'tags': <String>['x'],
+            'at': 100,
+          },
+        };
 
-      for (var k = 1; k < rankedEntries.length; k++) {
-        final exactLimit = prefixLength(k);
-        final exactResult = mergeCloudSyncBucket(
-          'shelf',
-          <String, Object?>{'v': 1, 'items': localItems},
-          <String, Object?>{'v': 1, 'items': remoteItems},
-          limits: CloudSyncMergeLimits(maxShelfBytes: exactLimit),
-        );
-        final exactKept = exactResult.document['items'] as Map;
-        expect(
-          exactKept.keys.toList(),
-          rankedEntries.take(k).map((entry) => entry.key).toList(),
-        );
-        expect(jsonEncode(exactResult.document).length, exactLimit);
-        expect(exactResult.warnings, <String>['稍后再看超过 1MB，已去掉较早的标记']);
+        final rankedEntries = <MapEntry<String, Object?>>[
+          MapEntry<String, Object?>('101', localItems['101']),
+          MapEntry<String, Object?>('102', localItems['102']),
+          MapEntry<String, Object?>('103', remoteItems['103']),
+        ];
 
-        final minusOneResult = mergeCloudSyncBucket(
-          'shelf',
-          <String, Object?>{'v': 1, 'items': localItems},
-          <String, Object?>{'v': 1, 'items': remoteItems},
-          limits: CloudSyncMergeLimits(maxShelfBytes: exactLimit - 1),
-        );
-        final minusOneKept = minusOneResult.document['items'] as Map;
-        expect(
-          minusOneKept.keys.toList(),
-          rankedEntries.take(k - 1).map((entry) => entry.key).toList(),
-        );
-        expect(jsonEncode(minusOneResult.document).length, prefixLength(k - 1));
-        expect(
-          jsonEncode(minusOneResult.document).length,
-          lessThanOrEqualTo(exactLimit - 1),
-        );
-      }
+        int prefixLength(int count) {
+          final map = <String, Object?>{
+            for (var i = 0; i < count; i++)
+              rankedEntries[i].key: rankedEntries[i].value,
+          };
+          return jsonEncode(<String, Object?>{'v': 1, 'items': map}).length;
+        }
 
-      // A later smaller item must not be added after an earlier larger item exceeds the limit.
-      final orderedLocal = <String, Object?>{
-        '1': <String, Object?>{'t': 'first', 'at': 300},
-        '2': <String, Object?>{
-          't': 'second-${'x' * 120}',
-          'at': 200,
-        },
-      };
-      final orderedRemote = <String, Object?>{
-        '3': <String, Object?>{'t': 's', 'at': 100},
-      };
-      final firstAndThirdLength = jsonEncode(<String, Object?>{
-        'v': 1,
-        'items': <String, Object?>{
-          '1': orderedLocal['1'],
-          '3': orderedRemote['3'],
-        },
-      }).length;
-      final orderedResult = mergeCloudSyncBucket(
-        'shelf',
-        <String, Object?>{'v': 1, 'items': orderedLocal},
-        <String, Object?>{'v': 1, 'items': orderedRemote},
-        limits: CloudSyncMergeLimits(maxShelfBytes: firstAndThirdLength + 10),
-      );
-      expect((orderedResult.document['items'] as Map).keys.toList(), <String>['1']);
+        for (var k = 1; k < rankedEntries.length; k++) {
+          final exactLimit = prefixLength(k);
+          final exactResult = mergeCloudSyncBucket(
+            'shelf',
+            <String, Object?>{'v': 1, 'items': localItems},
+            <String, Object?>{'v': 1, 'items': remoteItems},
+            limits: CloudSyncMergeLimits(maxShelfBytes: exactLimit),
+          );
+          final exactKept = exactResult.document['items'] as Map;
+          expect(
+            exactKept.keys.toList(),
+            rankedEntries.take(k).map((entry) => entry.key).toList(),
+          );
+          expect(jsonEncode(exactResult.document).length, exactLimit);
+          expect(exactResult.warnings, <String>['稍后再看超过 1MB，已去掉较早的标记']);
 
-      // Tiny limit smaller than empty wrapper returns empty items map.
-      final tinyResult = mergeCloudSyncBucket(
-        'shelf',
-        <String, Object?>{'v': 1, 'items': localItems},
-        <String, Object?>{'v': 1, 'items': remoteItems},
-        limits: const CloudSyncMergeLimits(maxShelfBytes: 5),
-      );
-      expect(tinyResult.document['items'], isEmpty);
-      expect(tinyResult.warnings, <String>['稍后再看超过 1MB，已去掉较早的标记']);
-    });
+          final minusOneResult = mergeCloudSyncBucket(
+            'shelf',
+            <String, Object?>{'v': 1, 'items': localItems},
+            <String, Object?>{'v': 1, 'items': remoteItems},
+            limits: CloudSyncMergeLimits(maxShelfBytes: exactLimit - 1),
+          );
+          final minusOneKept = minusOneResult.document['items'] as Map;
+          expect(
+            minusOneKept.keys.toList(),
+            rankedEntries.take(k - 1).map((entry) => entry.key).toList(),
+          );
+          expect(
+            jsonEncode(minusOneResult.document).length,
+            prefixLength(k - 1),
+          );
+          expect(
+            jsonEncode(minusOneResult.document).length,
+            lessThanOrEqualTo(exactLimit - 1),
+          );
+        }
 
-    test('lists trim preserves exact jsonEncode boundaries across ASCII, CJK, escaped chars, and WNACG1/WNACG3', () {
-      int listsPayloadLength(Map<String, Object?> document) {
-        return jsonEncode(<String, Object?>{
+        // A later smaller item must not be added after an earlier larger item exceeds the limit.
+        final orderedLocal = <String, Object?>{
+          '1': <String, Object?>{'t': 'first', 'at': 300},
+          '2': <String, Object?>{'t': 'second-${'x' * 120}', 'at': 200},
+        };
+        final orderedRemote = <String, Object?>{
+          '3': <String, Object?>{'t': 's', 'at': 100},
+        };
+        final firstAndThirdLength = jsonEncode(<String, Object?>{
           'v': 1,
-          'lists': document['lists'],
+          'items': <String, Object?>{
+            '1': orderedLocal['1'],
+            '3': orderedRemote['3'],
+          },
         }).length;
-      }
+        final orderedResult = mergeCloudSyncBucket(
+          'shelf',
+          <String, Object?>{'v': 1, 'items': orderedLocal},
+          <String, Object?>{'v': 1, 'items': orderedRemote},
+          limits: CloudSyncMergeLimits(maxShelfBytes: firstAndThirdLength + 10),
+        );
+        expect((orderedResult.document['items'] as Map).keys.toList(), <String>[
+          '1',
+        ]);
 
-      final list1Works = <SharedWork>[
-        const SharedWork(id: 1, title: 'ASCII "quoted" \\ work 1'),
-        const SharedWork(id: 2, title: 'ASCII work 2'),
-      ];
-      final list2Works = <SharedWork>[
-        const SharedWork(id: 10, title: '中文作品一'),
-        const SharedWork(id: 11, title: '日本語「作品二」'),
-        const SharedWork(id: 12, title: '无域名作品三'),
-        const SharedWork(
-          id: 13,
-          title: '跨站作品四',
-          sourceHost: 'https://www.wnacg.buzz',
-        ),
-      ];
-      final list3Works = <SharedWork>[
-        const SharedWork(
-          id: 20,
-          title: '单作品清单',
-          sourceHost: 'mirror.example',
-        ),
-      ];
-      final list4Works = <SharedWork>[
-        for (var i = 0; i < 8; i++)
-          SharedWork(
-            id: 30 + i,
-            title: '跨站作品 #$i "引用" \\ 测试',
-            sourceHost: i.isEven ? 'site-a.example' : 'site-b.example',
+        // Tiny limit smaller than empty wrapper returns empty items map.
+        final tinyResult = mergeCloudSyncBucket(
+          'shelf',
+          <String, Object?>{'v': 1, 'items': localItems},
+          <String, Object?>{'v': 1, 'items': remoteItems},
+          limits: const CloudSyncMergeLimits(maxShelfBytes: 5),
+        );
+        expect(tinyResult.document['items'], isEmpty);
+        expect(tinyResult.warnings, <String>['稍后再看超过 1MB，已去掉较早的标记']);
+      },
+    );
+
+    test(
+      'lists trim preserves exact jsonEncode boundaries across ASCII, CJK, escaped chars, and WNACG1/WNACG3',
+      () {
+        int listsPayloadLength(Map<String, Object?> document) {
+          return jsonEncode(<String, Object?>{
+            'v': 1,
+            'lists': document['lists'],
+          }).length;
+        }
+
+        final list1Works = <SharedWork>[
+          const SharedWork(id: 1, title: 'ASCII "quoted" \\ work 1'),
+          const SharedWork(id: 2, title: 'ASCII work 2'),
+        ];
+        final list2Works = <SharedWork>[
+          const SharedWork(id: 10, title: '中文作品一'),
+          const SharedWork(id: 11, title: '日本語「作品二」'),
+          const SharedWork(id: 12, title: '无域名作品三'),
+          const SharedWork(
+            id: 13,
+            title: '跨站作品四',
+            sourceHost: 'https://www.wnacg.buzz',
           ),
-      ];
+        ];
+        final list3Works = <SharedWork>[
+          const SharedWork(
+            id: 20,
+            title: '单作品清单',
+            sourceHost: 'mirror.example',
+          ),
+        ];
+        final list4Works = <SharedWork>[
+          for (var i = 0; i < 8; i++)
+            SharedWork(
+              id: 30 + i,
+              title: '跨站作品 #$i "引用" \\ 测试',
+              sourceHost: i.isEven ? 'site-a.example' : 'site-b.example',
+            ),
+        ];
 
-      final localDoc = <String, Object?>{
-        'v': 1,
-        'lists': <Map<String, String>>[
-          <String, String>{
-            'id': 'l1-ascii',
-            'name': 'List "1" \\ ASCII',
-            'works': encodeReadingList(list1Works),
-          },
-          <String, String>{
-            'id': 'l2-cjk',
-            'name': '清单「中文」\\ 混合',
-            'works': encodeReadingList(list2Works),
-          },
-        ],
-        'meta': <String, Object?>{
+        final localDoc = <String, Object?>{
           'v': 1,
-          'lists': <String, Object?>{
-            'l1-ascii': <String, Object?>{
-              'works': <String, Object?>{'1': <String, Object?>{'owned': true}},
+          'lists': <Map<String, String>>[
+            <String, String>{
+              'id': 'l1-ascii',
+              'name': 'List "1" \\ ASCII',
+              'works': encodeReadingList(list1Works),
             },
-            'l2-cjk': <String, Object?>{
-              'works': <String, Object?>{'10': <String, Object?>{'owned': true}},
+            <String, String>{
+              'id': 'l2-cjk',
+              'name': '清单「中文」\\ 混合',
+              'works': encodeReadingList(list2Works),
+            },
+          ],
+          'meta': <String, Object?>{
+            'v': 1,
+            'lists': <String, Object?>{
+              'l1-ascii': <String, Object?>{
+                'works': <String, Object?>{
+                  '1': <String, Object?>{'owned': true},
+                },
+              },
+              'l2-cjk': <String, Object?>{
+                'works': <String, Object?>{
+                  '10': <String, Object?>{'owned': true},
+                },
+              },
             },
           },
-        },
-      };
-      final remoteDoc = <String, Object?>{
-        'v': 1,
-        'lists': <Map<String, String>>[
-          <String, String>{
-            'id': 'l3-single',
-            'name': '单作品',
-            'works': encodeReadingList(list3Works),
-          },
-          <String, String>{
-            'id': 'l4-v3',
-            'name': '跨站列表',
-            'works': encodeReadingList(list4Works),
-          },
-        ],
-        'meta': <String, Object?>{
+        };
+        final remoteDoc = <String, Object?>{
           'v': 1,
-          'lists': <String, Object?>{
-            'l3-single': <String, Object?>{
-              'works': <String, Object?>{'20': <String, Object?>{'owned': true}},
+          'lists': <Map<String, String>>[
+            <String, String>{
+              'id': 'l3-single',
+              'name': '单作品',
+              'works': encodeReadingList(list3Works),
             },
-            'l4-v3': <String, Object?>{
-              'works': <String, Object?>{'30': <String, Object?>{'owned': true}},
+            <String, String>{
+              'id': 'l4-v3',
+              'name': '跨站列表',
+              'works': encodeReadingList(list4Works),
+            },
+          ],
+          'meta': <String, Object?>{
+            'v': 1,
+            'lists': <String, Object?>{
+              'l3-single': <String, Object?>{
+                'works': <String, Object?>{
+                  '20': <String, Object?>{'owned': true},
+                },
+              },
+              'l4-v3': <String, Object?>{
+                'works': <String, Object?>{
+                  '30': <String, Object?>{'owned': true},
+                },
+              },
             },
           },
-        },
-      };
+        };
 
-      // Case 1: Boundary inside list 4 (WNACG3:) - exact match for 4 works and off-by-one.
-      final list4FourWorksDoc = <String, Object?>{
-        'v': 1,
-        'lists': <Map<String, String>>[
-          ...(localDoc['lists'] as List<Map<String, String>>),
-          (remoteDoc['lists'] as List<Map<String, String>>).first,
-          <String, String>{
-            'id': 'l4-v3',
-            'name': '跨站列表',
-            'works': encodeReadingList(list4Works.sublist(0, 4)),
-          },
-        ],
-      };
-      final exactFourLimit = jsonEncode(list4FourWorksDoc).length;
-      final fourResult = mergeCloudSyncBucket(
-        'lists',
-        localDoc,
-        remoteDoc,
-        limits: CloudSyncMergeLimits(maxListChars: exactFourLimit),
-      );
-      final fourLists = (fourResult.document['lists'] as List).cast<Map>();
-      expect(fourLists, hasLength(4));
-      expect(
-        decodeReadingList(fourLists.last['works'] as String).map((w) => w.id),
-        <int>[30, 31, 32, 33],
-      );
-      expect(listsPayloadLength(fourResult.document), exactFourLimit);
-      expect(fourResult.warnings, <String>['清单体积超过上限，已从末尾减掉作品']);
+        // Case 1: Boundary inside list 4 (WNACG3:) - exact match for 4 works and off-by-one.
+        final list4FourWorksDoc = <String, Object?>{
+          'v': 1,
+          'lists': <Map<String, String>>[
+            ...(localDoc['lists'] as List<Map<String, String>>),
+            (remoteDoc['lists'] as List<Map<String, String>>).first,
+            <String, String>{
+              'id': 'l4-v3',
+              'name': '跨站列表',
+              'works': encodeReadingList(list4Works.sublist(0, 4)),
+            },
+          ],
+        };
+        final exactFourLimit = jsonEncode(list4FourWorksDoc).length;
+        final fourResult = mergeCloudSyncBucket(
+          'lists',
+          localDoc,
+          remoteDoc,
+          limits: CloudSyncMergeLimits(maxListChars: exactFourLimit),
+        );
+        final fourLists = (fourResult.document['lists'] as List).cast<Map>();
+        expect(fourLists, hasLength(4));
+        expect(
+          decodeReadingList(fourLists.last['works'] as String).map((w) => w.id),
+          <int>[30, 31, 32, 33],
+        );
+        expect(listsPayloadLength(fourResult.document), exactFourLimit);
+        expect(fourResult.warnings, <String>['清单体积超过上限，已从末尾减掉作品']);
 
-      final threeResult = mergeCloudSyncBucket(
-        'lists',
-        localDoc,
-        remoteDoc,
-        limits: CloudSyncMergeLimits(maxListChars: exactFourLimit - 1),
-      );
-      final threeLists = (threeResult.document['lists'] as List).cast<Map>();
-      expect(threeLists, hasLength(4));
-      expect(
-        decodeReadingList(threeLists.last['works'] as String).map((w) => w.id),
-        <int>[30, 31, 32],
-      );
-      expect(
-        listsPayloadLength(threeResult.document),
-        lessThanOrEqualTo(exactFourLimit - 1),
-      );
-      expect(threeResult.warnings, <String>['清单体积超过上限，已从末尾减掉作品']);
+        final threeResult = mergeCloudSyncBucket(
+          'lists',
+          localDoc,
+          remoteDoc,
+          limits: CloudSyncMergeLimits(maxListChars: exactFourLimit - 1),
+        );
+        final threeLists = (threeResult.document['lists'] as List).cast<Map>();
+        expect(threeLists, hasLength(4));
+        expect(
+          decodeReadingList(
+            threeLists.last['works'] as String,
+          ).map((w) => w.id),
+          <int>[30, 31, 32],
+        );
+        expect(
+          listsPayloadLength(threeResult.document),
+          lessThanOrEqualTo(exactFourLimit - 1),
+        );
+        expect(threeResult.warnings, <String>['清单体积超过上限，已从末尾减掉作品']);
 
-      // Case 2: Drop list 4 and single-work list 3, and trim list 2's trailing host work
-      // so list 2 switches from WNACG3: to WNACG1:.
-      final list2V1Encoded = encodeReadingList(list2Works.sublist(0, 3));
-      expect(encodeReadingList(list2Works), startsWith('WNACG3:'));
-      expect(list2V1Encoded, startsWith('WNACG1:'));
-      final list2V1Limit = jsonEncode(<String, Object?>{
-        'v': 1,
-        'lists': <Map<String, String>>[
-          (localDoc['lists'] as List<Map<String, String>>).first,
-          <String, String>{
-            'id': 'l2-cjk',
-            'name': '清单「中文」\\ 混合',
-            'works': list2V1Encoded,
-          },
-        ],
-      }).length;
-      final v1TransitionResult = mergeCloudSyncBucket(
-        'lists',
-        localDoc,
-        remoteDoc,
-        limits: CloudSyncMergeLimits(maxListChars: list2V1Limit),
-      );
-      final v1Lists = (v1TransitionResult.document['lists'] as List).cast<Map>();
-      expect(v1Lists.map((entry) => entry['id']), <String>['l1-ascii', 'l2-cjk']);
-      expect(v1Lists.last['works'], startsWith('WNACG1:'));
-      expect(
-        decodeReadingList(v1Lists.last['works'] as String).map((w) => w.id),
-        <int>[10, 11, 12],
-      );
-      expect(listsPayloadLength(v1TransitionResult.document), list2V1Limit);
-      expect(
-        v1TransitionResult.warnings,
-        <String>['清单体积超过上限，已从末尾减掉作品'],
-      );
-      final metaLists =
-          (v1TransitionResult.document['meta'] as Map)['lists'] as Map;
-      expect(metaLists.keys.toSet(), <String>{'l1-ascii', 'l2-cjk'});
+        // Case 2: Drop list 4 and single-work list 3, and trim list 2's trailing host work
+        // so list 2 switches from WNACG3: to WNACG1:.
+        final list2V1Encoded = encodeReadingList(list2Works.sublist(0, 3));
+        expect(encodeReadingList(list2Works), startsWith('WNACG3:'));
+        expect(list2V1Encoded, startsWith('WNACG1:'));
+        final list2V1Limit = jsonEncode(<String, Object?>{
+          'v': 1,
+          'lists': <Map<String, String>>[
+            (localDoc['lists'] as List<Map<String, String>>).first,
+            <String, String>{
+              'id': 'l2-cjk',
+              'name': '清单「中文」\\ 混合',
+              'works': list2V1Encoded,
+            },
+          ],
+        }).length;
+        final v1TransitionResult = mergeCloudSyncBucket(
+          'lists',
+          localDoc,
+          remoteDoc,
+          limits: CloudSyncMergeLimits(maxListChars: list2V1Limit),
+        );
+        final v1Lists = (v1TransitionResult.document['lists'] as List)
+            .cast<Map>();
+        expect(v1Lists.map((entry) => entry['id']), <String>[
+          'l1-ascii',
+          'l2-cjk',
+        ]);
+        expect(v1Lists.last['works'], startsWith('WNACG1:'));
+        expect(
+          decodeReadingList(v1Lists.last['works'] as String).map((w) => w.id),
+          <int>[10, 11, 12],
+        );
+        expect(listsPayloadLength(v1TransitionResult.document), list2V1Limit);
+        expect(v1TransitionResult.warnings, <String>['清单体积超过上限，已从末尾减掉作品']);
+        final metaLists =
+            (v1TransitionResult.document['meta'] as Map)['lists'] as Map;
+        expect(metaLists.keys.toSet(), <String>{'l1-ascii', 'l2-cjk'});
 
-      // Case 3: Tiny limit smaller than empty wrapper returns empty lists array.
-      final tinyResult = mergeCloudSyncBucket(
-        'lists',
-        localDoc,
-        remoteDoc,
-        limits: const CloudSyncMergeLimits(maxListChars: 5),
-      );
-      expect(tinyResult.document['lists'], isEmpty);
-      expect(tinyResult.warnings, <String>['清单体积超过上限，已从末尾减掉作品']);
-    });
+        // Case 3: Tiny limit smaller than empty wrapper returns empty lists array.
+        final tinyResult = mergeCloudSyncBucket(
+          'lists',
+          localDoc,
+          remoteDoc,
+          limits: const CloudSyncMergeLimits(maxListChars: 5),
+        );
+        expect(tinyResult.document['lists'], isEmpty);
+        expect(tinyResult.warnings, <String>['清单体积超过上限，已从末尾减掉作品']);
+      },
+    );
   });
 
   group('client and scheduler', () {
@@ -1066,7 +1314,10 @@ void main() {
       clock.advance(const Duration(minutes: 1));
       expect(scheduler.dueBuckets(), <String>['settings']);
       expect(
-        scheduler.shouldPull(lastSuccess: DateTime.utc(2026, 1, 1), localAhead: false),
+        scheduler.shouldPull(
+          lastSuccess: DateTime.utc(2026, 1, 1),
+          localAhead: false,
+        ),
         isFalse,
       );
       clock.advance(const Duration(hours: 6));
@@ -1106,50 +1357,59 @@ void main() {
       expect(low.allowsUpload('settings'), isTrue);
     });
 
-    test('putBucket accepts metadata-only 200 response and detects sha256 mismatch', () async {
-      final server = _FakeSyncServer();
-      final client = CloudSyncClient(
-        baseUrl: 'https://sync.example',
-        httpClient: _RecordingClient(server),
-        tokenReader: () async => 'sync-token-1',
-      );
-      final payload = Uint8List.fromList(utf8.encode('opaque-ciphertext'));
-      final expectedSha = sha256.convert(payload).toString();
+    test(
+      'putBucket accepts metadata-only 200 response and detects sha256 mismatch',
+      () async {
+        final server = _FakeSyncServer();
+        final client = CloudSyncClient(
+          baseUrl: 'https://sync.example',
+          httpClient: _RecordingClient(server),
+          tokenReader: () async => 'sync-token-1',
+        );
+        final payload = Uint8List.fromList(utf8.encode('opaque-ciphertext'));
+        final expectedSha = sha256.convert(payload).toString();
 
-      final saved = await client.putBucket(
-        name: 'settings',
-        ciphertext: payload,
-        ifMatch: 0,
-      );
-      expect(saved.rev, 1);
-      expect(saved.ciphertext, payload);
-      expect(saved.sha256, expectedSha);
-      expect(saved.updatedAt, 1700000000000);
-
-      server.putResponseSha256Override = '0' * 64;
-      await expectLater(
-        () => client.putBucket(
+        final saved = await client.putBucket(
           name: 'settings',
           ciphertext: payload,
-          ifMatch: 1,
-        ),
-        throwsA(
-          isA<CloudSyncProtocolException>().having(
-            (error) => error.message,
-            'message',
-            '云端密文校验失败',
+          ifMatch: 0,
+        );
+        expect(saved.rev, 1);
+        expect(saved.ciphertext, payload);
+        expect(saved.sha256, expectedSha);
+        expect(saved.updatedAt, 1700000000000);
+
+        server.putResponseSha256Override = '0' * 64;
+        await expectLater(
+          () => client.putBucket(
+            name: 'settings',
+            ciphertext: payload,
+            ifMatch: 1,
           ),
-        ),
-      );
-    });
+          throwsA(
+            isA<CloudSyncProtocolException>().having(
+              (error) => error.message,
+              'message',
+              '云端密文校验失败',
+            ),
+          ),
+        );
+      },
+    );
   });
 
   group('controller', () {
     test('merges a 409 and retries with the new revision', () async {
       final rig = _Rig();
-      rig.local.properties[cloudSyncRecommendKey] = _recommend(<String, Object?>{
-        '10': <String, Object?>{'v': 1, 'tags': <String>['keep'], 'at': 200},
-      });
+      rig.local.properties[cloudSyncRecommendKey] = _recommend(
+        <String, Object?>{
+          '10': <String, Object?>{
+            'v': 1,
+            'tags': <String>['keep'],
+            'at': 200,
+          },
+        },
+      );
       await rig.enable();
       final code = rig.controller.recoveryCode!;
       await rig.controller.confirmRecoverySaved();
@@ -1160,8 +1420,16 @@ void main() {
           bucket: 'recommend',
           plaintext: utf8.encode(
             _recommend(<String, Object?>{
-              '10': <String, Object?>{'v': -1, 'tags': <String>['old'], 'at': 100},
-              '11': <String, Object?>{'v': 1, 'tags': <String>['new'], 'at': 300},
+              '10': <String, Object?>{
+                'v': -1,
+                'tags': <String>['old'],
+                'at': 100,
+              },
+              '11': <String, Object?>{
+                'v': 1,
+                'tags': <String>['new'],
+                'at': 300,
+              },
             }),
           ),
           dataKey: key,
@@ -1186,16 +1454,21 @@ void main() {
       expect(session.body.contains(_cookie), isTrue);
       expect(session.body.contains('password'), isFalse);
       _expectCookieAbsent(rig);
-      expect(rig.local.properties[cloudSyncDeviceMetaKey]!.contains(code), isFalse);
-      final uploaded = jsonDecode(
-        utf8.decode(
-          openCloudSyncEnvelope(
-            bucket: 'recommend',
-            gzipped: rig.server.buckets['recommend']!.bytes,
-            dataKey: key,
-          ).plaintext,
-        ),
-      ) as Map<String, dynamic>;
+      expect(
+        rig.local.properties[cloudSyncDeviceMetaKey]!.contains(code),
+        isFalse,
+      );
+      final uploaded =
+          jsonDecode(
+                utf8.decode(
+                  openCloudSyncEnvelope(
+                    bucket: 'recommend',
+                    gzipped: rig.server.buckets['recommend']!.bytes,
+                    dataKey: key,
+                  ).plaintext,
+                ),
+              )
+              as Map<String, dynamic>;
       final feedback = _defaultFeedback(uploaded.cast<String, Object?>());
       expect((feedback['10'] as Map)['v'], 1);
       expect(feedback.containsKey('11'), isTrue);
@@ -1205,9 +1478,15 @@ void main() {
 
     test('stops after two automatic conflict retries', () async {
       final rig = _Rig();
-      rig.local.properties[cloudSyncRecommendKey] = _recommend(<String, Object?>{
-        '10': <String, Object?>{'v': 1, 'tags': <String>['keep'], 'at': 200},
-      });
+      rig.local.properties[cloudSyncRecommendKey] = _recommend(
+        <String, Object?>{
+          '10': <String, Object?>{
+            'v': 1,
+            'tags': <String>['keep'],
+            'at': 200,
+          },
+        },
+      );
       await rig.enable();
       await rig.controller.confirmRecoverySaved();
       rig.server.alwaysConflict = true;
@@ -1217,7 +1496,11 @@ void main() {
           bucket: 'recommend',
           plaintext: utf8.encode(
             _recommend(<String, Object?>{
-              '11': <String, Object?>{'v': 1, 'tags': <String>['extra'], 'at': 1},
+              '11': <String, Object?>{
+                'v': 1,
+                'tags': <String>['extra'],
+                'at': 1,
+              },
             }),
           ),
           dataKey: _dataKey(rig.secrets),
@@ -1258,47 +1541,68 @@ void main() {
       rig.clock.advance(const Duration(seconds: 45));
       rig.server.failPuts = 1;
       await rig.controller.flushAutomatic();
-      expect(rig.server.calls.where((call) => call.method == 'PUT'), hasLength(2));
+      expect(
+        rig.server.calls.where((call) => call.method == 'PUT'),
+        hasLength(2),
+      );
       rig.clock.advance(const Duration(minutes: 14));
       await rig.controller.flushAutomatic();
-      expect(rig.server.calls.where((call) => call.method == 'PUT'), hasLength(2));
+      expect(
+        rig.server.calls.where((call) => call.method == 'PUT'),
+        hasLength(2),
+      );
       rig.clock.advance(const Duration(minutes: 1));
       await rig.controller.flushAutomatic();
-      expect(rig.server.calls.where((call) => call.method == 'PUT'), hasLength(3));
+      expect(
+        rig.server.calls.where((call) => call.method == 'PUT'),
+        hasLength(3),
+      );
     });
 
-    test('skips large buckets off wifi and can restore with the recovery code', () async {
-      final rig = _Rig(onWifi: false);
-      rig.local.properties['showViewedMark'] = 'true';
-      rig.local.history.add(
-        const CloudSyncHistoryRow(id: 15, title: 'read', page: 2, at: 50),
-      );
-      await rig.enable();
-      final code = rig.controller.recoveryCode!;
-      await rig.controller.confirmRecoverySaved();
-      await rig.controller.syncNow();
-      expect(rig.server.buckets.containsKey('settings'), isTrue);
-      expect(rig.server.buckets.containsKey('history'), isFalse);
-      expect(
-        rig.controller.buckets
-            .firstWhere((bucket) => bucket.name == 'history')
-            .detail,
-        '等待 Wi-Fi 且电量充足后再同步',
-      );
-      final other = _Rig(server: rig.server);
-      await other.controller.load();
-      await other.controller.setServerUrl('https://sync.example');
-      await other.controller.restoreWithRecoveryCode(code);
-      expect(other.local.properties['showViewedMark'], 'true');
-      expect(other.secrets.values.values.join('\n').contains(_cookie), isFalse);
-      expect(other.controller.message, '已用恢复码解开云端数据');
-    });
+    test(
+      'skips large buckets off wifi and can restore with the recovery code',
+      () async {
+        final rig = _Rig(onWifi: false);
+        rig.local.properties['showViewedMark'] = 'true';
+        rig.local.history.add(
+          const CloudSyncHistoryRow(id: 15, title: 'read', page: 2, at: 50),
+        );
+        await rig.enable();
+        final code = rig.controller.recoveryCode!;
+        await rig.controller.confirmRecoverySaved();
+        await rig.controller.syncNow();
+        expect(rig.server.buckets.containsKey('settings'), isTrue);
+        expect(rig.server.buckets.containsKey('history'), isFalse);
+        expect(
+          rig.controller.buckets
+              .firstWhere((bucket) => bucket.name == 'history')
+              .detail,
+          '等待 Wi-Fi 且电量充足后再同步',
+        );
+        final other = _Rig(server: rig.server);
+        await other.controller.load();
+        await other.controller.setServerUrl('https://sync.example');
+        await other.controller.restoreWithRecoveryCode(code);
+        expect(other.local.properties['showViewedMark'], 'true');
+        expect(
+          other.secrets.values.values.join('\n').contains(_cookie),
+          isFalse,
+        );
+        expect(other.controller.message, '已用恢复码解开云端数据');
+      },
+    );
 
     test('pairs a second device and sign-out keeps reading data', () async {
       final rig = _Rig();
-      rig.local.properties[cloudSyncRecommendKey] = _recommend(<String, Object?>{
-        '10': <String, Object?>{'v': 1, 'tags': <String>['keep'], 'at': 5},
-      });
+      rig.local.properties[cloudSyncRecommendKey] = _recommend(
+        <String, Object?>{
+          '10': <String, Object?>{
+            'v': 1,
+            'tags': <String>['keep'],
+            'at': 5,
+          },
+        },
+      );
       await rig.enable();
       await rig.controller.confirmRecoverySaved();
       await rig.controller.syncNow();
@@ -1317,37 +1621,44 @@ void main() {
       expect(rig.local.properties['showViewedMark'], isNull);
     });
 
-    test('corrupt recommend JSON does not block syncing other buckets', () async {
-      final rig = _Rig();
-      rig.local.properties['showViewedMark'] = 'true';
-      rig.local.properties[cloudSyncRecommendKey] = '{not valid json';
-      await rig.enable();
-      await rig.controller.confirmRecoverySaved();
-      await rig.controller.syncNow();
-      expect(rig.server.buckets.containsKey('settings'), isTrue);
-      expect(rig.server.buckets.containsKey('recommend'), isFalse);
-      final recStatus = rig.controller.buckets
-          .firstWhere((bucket) => bucket.name == 'recommend');
-      expect(recStatus.state, 'error');
-    });
+    test(
+      'corrupt recommend JSON does not block syncing other buckets',
+      () async {
+        final rig = _Rig();
+        rig.local.properties['showViewedMark'] = 'true';
+        rig.local.properties[cloudSyncRecommendKey] = '{not valid json';
+        await rig.enable();
+        await rig.controller.confirmRecoverySaved();
+        await rig.controller.syncNow();
+        expect(rig.server.buckets.containsKey('settings'), isTrue);
+        expect(rig.server.buckets.containsKey('recommend'), isFalse);
+        final recStatus = rig.controller.buckets.firstWhere(
+          (bucket) => bucket.name == 'recommend',
+        );
+        expect(recStatus.state, 'error');
+      },
+    );
 
-    test('flushAutomatic is single-flight while a push is in progress', () async {
-      final rig = _Rig();
-      rig.local.properties['showViewedMark'] = 'true';
-      final gate = Completer<void>();
-      rig.server.putGate = gate;
-      await rig.enable();
-      await rig.controller.confirmRecoverySaved();
-      rig.clock.advance(const Duration(seconds: 45));
-      final first = rig.controller.flushAutomatic();
-      await Future<void>.delayed(Duration.zero);
-      final second = rig.controller.flushAutomatic();
-      await Future<void>.delayed(Duration.zero);
-      gate.complete();
-      await Future.wait(<Future<void>>[first, second]);
-      final puts = rig.server.calls.where((call) => call.method == 'PUT');
-      expect(puts, hasLength(1));
-    });
+    test(
+      'flushAutomatic is single-flight while a push is in progress',
+      () async {
+        final rig = _Rig();
+        rig.local.properties['showViewedMark'] = 'true';
+        final gate = Completer<void>();
+        rig.server.putGate = gate;
+        await rig.enable();
+        await rig.controller.confirmRecoverySaved();
+        rig.clock.advance(const Duration(seconds: 45));
+        final first = rig.controller.flushAutomatic();
+        await Future<void>.delayed(Duration.zero);
+        final second = rig.controller.flushAutomatic();
+        await Future<void>.delayed(Duration.zero);
+        gate.complete();
+        await Future.wait(<Future<void>>[first, second]);
+        final puts = rig.server.calls.where((call) => call.method == 'PUT');
+        expect(puts, hasLength(1));
+      },
+    );
 
     test(
       'flushAutomatic sanitizes domain and unexpected errors instead of storing raw exception strings',
@@ -1537,7 +1848,9 @@ void main() {
         expect(controller.error, isNotNull);
         expect(local.readCount, 1);
         expect(local.metaWriteCount, 1);
-        final meta = decodeCloudSyncMeta(local.properties[cloudSyncDeviceMetaKey]);
+        final meta = decodeCloudSyncMeta(
+          local.properties[cloudSyncDeviceMetaKey],
+        );
         final revs = meta['revs'] as Map<String, Object?>;
         final digests = meta['digests'] as Map<String, Object?>;
         final syncedAt = meta['syncedAt'] as Map<String, Object?>;
@@ -1583,7 +1896,9 @@ void main() {
 
         expect(local.readCount, 1);
         expect(local.metaWriteCount, 1);
-        final meta = decodeCloudSyncMeta(local.properties[cloudSyncDeviceMetaKey]);
+        final meta = decodeCloudSyncMeta(
+          local.properties[cloudSyncDeviceMetaKey],
+        );
         final revs = meta['revs'] as Map<String, Object?>;
         final errors = meta['errors'] as Map<String, Object?>;
         expect(revs['settings'], 1);
@@ -1591,6 +1906,297 @@ void main() {
         expect(revs['history'], 1);
         expect(revs.containsKey('recommend'), isFalse);
         expect(errors['recommend'], isA<String>());
+      },
+    );
+
+    test(
+      'syncNow and restoreFromCloud batch crypto runner calls and read session token once per cycle',
+      () async {
+        final local = _CountingLocalStore();
+        _populateAllEightBuckets(local);
+        final secrets = _CountingSecretStore();
+        final server = _FakeSyncServer();
+        var runnerCalls = 0;
+        final worker = CloudSyncCryptoWorker(
+          runner: <Q, R>(R Function(Q message) callback, Q message) async {
+            runnerCalls++;
+            return callback(message);
+          },
+        );
+        final controller = CloudSyncController(
+          secrets: secrets,
+          local: local,
+          clock: ManualCloudSyncClock(DateTime.utc(2026, 1, 1)),
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: worker,
+        );
+        await controller.load();
+        await controller.setServerUrl('https://sync.example');
+        await controller.setEnabled(true);
+        await controller.confirmRecoverySaved();
+
+        // First syncNow (obtains session token and pushes all 8 buckets).
+        runnerCalls = 0;
+        secrets.resetCounts();
+        await controller.syncNow();
+        expect(controller.error, isNull);
+        expect(server.buckets.keys.toSet(), cloudSyncBucketNames.toSet());
+        expect(runnerCalls, 1);
+        expect(secrets.readCounts[cloudSyncTokenName], 1);
+
+        // Second syncNow with existing token and modified buckets.
+        local.properties['showViewedMark'] = 'false';
+        runnerCalls = 0;
+        secrets.resetCounts();
+        await controller.syncNow();
+        expect(controller.error, isNull);
+        expect(runnerCalls, 1);
+        expect(secrets.readCounts[cloudSyncTokenName], 1);
+
+        // restoreFromCloud with uploadMerged=true: 1 open batch + 1 seal batch, 1 token read.
+        runnerCalls = 0;
+        secrets.resetCounts();
+        await controller.restoreFromCloud();
+        expect(controller.error, isNull);
+        expect(runnerCalls, lessThanOrEqualTo(2));
+        expect(runnerCalls, 2);
+        expect(secrets.readCounts[cloudSyncTokenName], 1);
+      },
+    );
+
+    test(
+      'bounded concurrency caps PUTs to 2 non-history + 1 history and GETs to 4 in-flight',
+      () async {
+        final local = _CountingLocalStore();
+        _populateAllEightBuckets(local);
+        final server = _FakeSyncServer()
+          ..requestDelay = const Duration(milliseconds: 12);
+        final controller = CloudSyncController(
+          secrets: MemoryCloudSyncSecretStore(),
+          local: local,
+          clock: ManualCloudSyncClock(DateTime.utc(2026, 1, 1)),
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+        );
+        await controller.load();
+        await controller.setServerUrl('https://sync.example');
+        await controller.setEnabled(true);
+        await controller.confirmRecoverySaved();
+
+        server.resetConcurrencyStats();
+        await controller.syncNow();
+        expect(controller.error, isNull);
+        expect(server.buckets.keys.toSet(), cloudSyncBucketNames.toSet());
+        expect(server.maxConcurrentNonHistoryPuts, 2);
+        expect(server.maxConcurrentHistoryPuts, 1);
+        expect(server.maxConcurrentTotalPuts, lessThanOrEqualTo(3));
+
+        server.resetConcurrencyStats();
+        await controller.restoreFromCloud();
+        expect(controller.error, isNull);
+        expect(server.maxConcurrentGets, lessThanOrEqualTo(4));
+        expect(server.maxConcurrentGets, greaterThanOrEqualTo(2));
+        expect(server.maxConcurrentNonHistoryPuts, lessThanOrEqualTo(2));
+        expect(server.maxConcurrentHistoryPuts, lessThanOrEqualTo(1));
+      },
+    );
+
+    test(
+      'concurrent 409 conflicts on multiple buckets merge without losing local writes and respect retry cap',
+      () async {
+        final rig = _Rig();
+        rig.local.properties['showViewedMark'] = 'true';
+        rig.local.properties['viewLog_clean'] = '100';
+        rig.local.properties[cloudSyncRecommendKey] = _recommend(
+          <String, Object?>{
+            '10': <String, Object?>{
+              'v': 1,
+              'tags': <String>['keep'],
+              'at': 200,
+            },
+          },
+        );
+        await rig.enable();
+        await rig.controller.confirmRecoverySaved();
+        final key = _dataKey(rig.secrets);
+
+        rig.server.buckets['settings'] = _Stored(
+          5,
+          sealCloudSyncEnvelope(
+            bucket: 'settings',
+            plaintext: utf8.encode(
+              jsonEncode(<String, Object?>{
+                'v': 1,
+                'keys': <String, Object?>{
+                  'showViewedMark': <String, Object?>{
+                    'value': 'false',
+                    'at': 1,
+                  },
+                  'viewLog_clean': <String, Object?>{
+                    'value': '250',
+                    'at': 9999999999999,
+                    'clearsHistory': true,
+                  },
+                },
+              }),
+            ),
+            dataKey: key,
+            wrappedKey: _wrapped(rig.secrets),
+            random: Random(81),
+          ),
+        );
+        rig.server.buckets['recommend'] = _Stored(
+          7,
+          sealCloudSyncEnvelope(
+            bucket: 'recommend',
+            plaintext: utf8.encode(
+              _recommend(<String, Object?>{
+                '11': <String, Object?>{
+                  'v': 1,
+                  'tags': <String>['remote'],
+                  'at': 300,
+                },
+              }),
+            ),
+            dataKey: key,
+            wrappedKey: _wrapped(rig.secrets),
+            random: Random(82),
+          ),
+        );
+        rig.server.requestDelay = const Duration(milliseconds: 5);
+        await rig.controller.syncNow();
+        expect(rig.controller.error, isNull);
+        expect(rig.controller.viewLogCleanNotice, cloudSyncViewLogCleanNotice);
+        expect(rig.local.properties['viewLog_clean'], '250');
+        expect(rig.local.properties[cloudSyncRecommendKey], contains('keep'));
+        expect(rig.local.properties[cloudSyncRecommendKey], contains('remote'));
+
+        // Exhausting retries on persistent 409 surfaces CloudSyncConflictExhausted message.
+        rig.server.alwaysConflict = true;
+        rig.local.properties['showViewedMark'] = 'false';
+        await rig.controller.syncNow();
+        expect(rig.controller.error, '连续冲突已停止，本地修改还在');
+      },
+    );
+
+    test(
+      'HTTP 401 clears token cache and cancels queued transfers while flushAutomatic isolates non-auth errors',
+      () async {
+        // Direct CloudSyncClient cache clear on 401.
+        final authServer = _FakeSyncServer()..failAllWithStatus = 401;
+        var tokenReads = 0;
+        final directClient = CloudSyncClient(
+          baseUrl: 'https://sync.example',
+          httpClient: _RecordingClient(authServer),
+          tokenReader: () async {
+            tokenReads++;
+            return 'tok-$tokenReads';
+          },
+        );
+        await expectLater(
+          () => directClient.getBucket('settings'),
+          throwsA(
+            isA<CloudSyncProtocolException>().having(
+              (e) => e.statusCode,
+              'statusCode',
+              401,
+            ),
+          ),
+        );
+        expect(tokenReads, 1);
+        // Next request must re-read token because 401 cleared cache.
+        authServer.failAllWithStatus = null;
+        await directClient.getBucket('settings');
+        expect(tokenReads, 2);
+        // Subsequent request reuses cached token.
+        await directClient.getBucket('themes');
+        expect(tokenReads, 2);
+
+        // Controller syncNow on 401 deletes token once and stops queued PUTs.
+        final local = _CountingLocalStore();
+        _populateAllEightBuckets(local);
+        final secrets = _CountingSecretStore();
+        final server = _FakeSyncServer()
+          ..requestDelay = const Duration(milliseconds: 5);
+        final controller = CloudSyncController(
+          secrets: secrets,
+          local: local,
+          clock: ManualCloudSyncClock(DateTime.utc(2026, 1, 1)),
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+        );
+        await controller.load();
+        await controller.setServerUrl('https://sync.example');
+        await controller.setEnabled(true);
+        await controller.confirmRecoverySaved();
+        await secrets.write(cloudSyncTokenName, 'expired-token');
+
+        server.failAllWithStatus = 401;
+        secrets.resetCounts();
+        await controller.syncNow();
+        expect(controller.error, '同步凭证已失效');
+        expect(secrets.deleteCounts[cloudSyncTokenName], 1);
+        final attemptedPuts = server.calls
+            .where((c) => c.method == 'PUT')
+            .length;
+        // At most 3 initial in-flight PUTs (2 non-history + 1 history); queued buckets cancelled.
+        expect(attemptedPuts, lessThanOrEqualTo(3));
+
+        // flushAutomatic isolates non-auth errors per bucket without blocking siblings.
+        server.calls.clear();
+        server.failAllWithStatus = null;
+        server.failPutBucket = 'themes';
+        await secrets.write(cloudSyncTokenName, 'fresh-token');
+        final clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1));
+        final flushController = CloudSyncController(
+          secrets: secrets,
+          local: local,
+          clock: clock,
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+        );
+        await flushController.load();
+        await flushController.setServerUrl('https://sync.example');
+        await flushController.setEnabled(true);
+        await flushController.confirmRecoverySaved();
+        clock.advance(const Duration(seconds: 45));
+        await flushController.flushAutomatic();
+        expect(server.buckets.containsKey('settings'), isTrue);
+        expect(server.buckets.containsKey('history'), isTrue);
+        expect(server.buckets.containsKey('themes'), isFalse);
+        // Failed bucket is backed off while succeeded buckets are cleared.
+        clock.advance(const Duration(minutes: 14));
+        expect(flushController.scheduler.dueBuckets(), isEmpty);
+        clock.advance(const Duration(minutes: 1));
+        expect(flushController.scheduler.dueBuckets(), <String>['themes']);
       },
     );
   });
@@ -1626,10 +2232,7 @@ void main() {
         expect(skippedDoc.skippedUnchanged, isTrue);
         expect(skippedDoc.ciphertext, isNull);
 
-        expect(
-          await worker.peekWrappedKey(sealedDoc.ciphertext!),
-          wrappedKey,
-        );
+        expect(await worker.peekWrappedKey(sealedDoc.ciphertext!), wrappedKey);
         final openedDoc = await worker.openDocument(
           bucket: 'settings',
           ciphertext: sealedDoc.ciphertext!,
@@ -1730,7 +2333,7 @@ void main() {
         Future<int> countTicksDuring(Future<void> Function() work) async {
           var ticks = 0;
           final timer = Timer.periodic(
-            const Duration(milliseconds: 8),
+            const Duration(milliseconds: 2),
             (_) => ticks++,
           );
           try {
@@ -1782,14 +2385,99 @@ void main() {
         expect(openTicks, greaterThanOrEqualTo(3));
       },
     );
+
+    test(
+      'sealDocuments and openDocuments process batches in one runner call with skipIfDigestMatches and error propagation',
+      () async {
+        const worker = CloudSyncCryptoWorker();
+        final key = generateDataKey(random: Random(61));
+        final wrappedKey = wrapDataKey(
+          dataKey: key,
+          recoveryCode: generateRecoveryCode(random: Random(62)),
+          random: Random(63),
+        );
+        final sealed = await worker.sealDocuments(
+          documents: <CloudSyncSealDocumentInput>[
+            const CloudSyncSealDocumentInput(
+              bucket: 'settings',
+              document: <String, Object?>{'v': 1, 'a': 1},
+            ),
+            const CloudSyncSealDocumentInput(
+              bucket: 'themes',
+              document: <String, Object?>{'v': 1, 'light': 'x'},
+            ),
+          ],
+          dataKey: key,
+          wrappedKey: wrappedKey,
+        );
+        expect(sealed.keys.toSet(), <String>{'settings', 'themes'});
+        expect(sealed['settings']!.skippedUnchanged, isFalse);
+        expect(sealed['themes']!.skippedUnchanged, isFalse);
+
+        // Second seal skips settings when digest matches, seals themes when changed.
+        final secondSeal = await worker.sealDocuments(
+          documents: <CloudSyncSealDocumentInput>[
+            CloudSyncSealDocumentInput(
+              bucket: 'settings',
+              document: const <String, Object?>{'v': 1, 'a': 1},
+              skipIfDigestMatches: sealed['settings']!.digest,
+            ),
+            const CloudSyncSealDocumentInput(
+              bucket: 'themes',
+              document: <String, Object?>{'v': 1, 'light': 'y'},
+              skipIfDigestMatches: 'different-digest',
+            ),
+          ],
+          dataKey: key,
+          wrappedKey: wrappedKey,
+        );
+        expect(secondSeal['settings']!.skippedUnchanged, isTrue);
+        expect(secondSeal['themes']!.skippedUnchanged, isFalse);
+
+        final opened = await worker.openDocuments(
+          documents: <CloudSyncOpenDocumentInput>[
+            CloudSyncOpenDocumentInput(
+              bucket: 'settings',
+              ciphertext: sealed['settings']!.ciphertext!,
+            ),
+            CloudSyncOpenDocumentInput(
+              bucket: 'themes',
+              ciphertext: secondSeal['themes']!.ciphertext!,
+            ),
+          ],
+          dataKey: key,
+        );
+        expect(opened['settings']!.document['a'], 1);
+        expect(opened['settings']!.wrappedKey, wrappedKey);
+        expect(opened['themes']!.document['light'], 'y');
+
+        final tampered = Uint8List.fromList(sealed['settings']!.ciphertext!)
+          ..[sealed['settings']!.ciphertext!.length - 1] ^= 0x01;
+        await expectLater(
+          () => worker.openDocuments(
+            documents: <CloudSyncOpenDocumentInput>[
+              CloudSyncOpenDocumentInput(
+                bucket: 'settings',
+                ciphertext: tampered,
+              ),
+            ],
+            dataKey: key,
+          ),
+          throwsA(
+            isA<CloudSyncCryptoException>().having(
+              (error) => error.message,
+              'message',
+              '密文已被篡改或密钥不正确',
+            ),
+          ),
+        );
+      },
+    );
   });
 
   group('screen', () {
     test('requires an injected model', () {
-      expect(
-        () => CloudSyncScreen(),
-        throwsA(isA<StateError>()),
-      );
+      expect(() => CloudSyncScreen(), throwsA(isA<StateError>()));
     });
 
     testWidgets(
@@ -1816,16 +2504,28 @@ void main() {
             return true;
           },
         );
-        expect(find.byKey(const Key('cloud_sync_signed_out_card')), findsOneWidget);
+        expect(
+          find.byKey(const Key('cloud_sync_signed_out_card')),
+          findsOneWidget,
+        );
         expect(find.text('请先登录'), findsOneWidget);
         expect(find.textContaining('请先登录 wnacg 官网'), findsOneWidget);
         expect(find.byKey(const Key('cloud_sync_login')), findsOneWidget);
         expect(find.byKey(const Key('cloud_sync_server_url')), findsNothing);
         expect(find.byKey(const Key('cloud_sync_enabled')), findsNothing);
-        expect(find.byKey(const Key('cloud_sync_pairing_section')), findsNothing);
-        expect(find.byKey(const Key('cloud_sync_recovery_input')), findsNothing);
+        expect(
+          find.byKey(const Key('cloud_sync_pairing_section')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const Key('cloud_sync_recovery_input')),
+          findsNothing,
+        );
         expect(find.byKey(const Key('cloud_sync_pair_input')), findsNothing);
-        expect(find.byKey(const Key('cloud_sync_bucket_settings')), findsNothing);
+        expect(
+          find.byKey(const Key('cloud_sync_bucket_settings')),
+          findsNothing,
+        );
         expect(find.byKey(const Key('cloud_sync_now')), findsNothing);
         expect(find.byKey(const Key('cloud_sync_restore')), findsNothing);
         expect(find.byKey(const Key('cloud_sync_sign_out')), findsNothing);
@@ -1835,7 +2535,10 @@ void main() {
         await tester.pumpAndSettle();
         expect(loginCalls, 1);
         expect(model.loadCalls, loadCountBefore + 1);
-        expect(find.byKey(const Key('cloud_sync_signed_out_card')), findsNothing);
+        expect(
+          find.byKey(const Key('cloud_sync_signed_out_card')),
+          findsNothing,
+        );
         expect(find.byKey(const Key('cloud_sync_server_url')), findsOneWidget);
         expect(find.byKey(const Key('cloud_sync_enabled')), findsOneWidget);
         expect(find.text('reader'), findsOneWidget);
@@ -1857,7 +2560,10 @@ void main() {
         ];
       await _pump(tester, model);
       expect(find.text('reader'), findsOneWidget);
-      expect(find.byKey(const Key('cloud_sync_pairing_section')), findsOneWidget);
+      expect(
+        find.byKey(const Key('cloud_sync_pairing_section')),
+        findsOneWidget,
+      );
       await tester.enterText(
         find.byKey(const Key('cloud_sync_server_url')),
         'http://bad.example',
@@ -1901,7 +2607,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('cloud_sync_sign_out_confirm')));
       await tester.pumpAndSettle();
-      expect(model.calls, containsAll(<String>['syncNow', 'restore', 'signOut']));
+      expect(
+        model.calls,
+        containsAll(<String>['syncNow', 'restore', 'signOut']),
+      );
     });
 
     testWidgets('busy state renders progress indicator and disables controls', (
@@ -1910,7 +2619,10 @@ void main() {
       final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
         ..busy = true;
       await _pump(tester, model);
-      expect(find.byKey(const Key('cloud_sync_busy_indicator')), findsOneWidget);
+      expect(
+        find.byKey(const Key('cloud_sync_busy_indicator')),
+        findsOneWidget,
+      );
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
       expect(
         tester
@@ -2008,15 +2720,19 @@ Uint8List _wrapped(MemoryCloudSyncSecretStore secrets) {
 }
 
 void _setRev(MemoryCloudSyncLocalStore local, String bucket, int rev) {
-  final meta = jsonDecode(local.properties[cloudSyncDeviceMetaKey]!)
-      as Map<String, dynamic>;
+  final meta =
+      jsonDecode(local.properties[cloudSyncDeviceMetaKey]!)
+          as Map<String, dynamic>;
   meta['revs'] = <String, int>{bucket: rev};
   local.properties[cloudSyncDeviceMetaKey] = jsonEncode(meta);
 }
 
 void _expectCookieAbsent(_Rig rig) {
   expect(rig.secrets.values.values.join('\n').contains(_cookie), isFalse);
-  expect(rig.local.properties[cloudSyncDeviceMetaKey]!.contains(_cookie), isFalse);
+  expect(
+    rig.local.properties[cloudSyncDeviceMetaKey]!.contains(_cookie),
+    isFalse,
+  );
 }
 
 class _Stored {
@@ -2049,9 +2765,28 @@ class _FakeSyncServer {
   bool alwaysConflict = false;
   int failPuts = 0;
   String? failPutBucket;
+  int? failAllWithStatus;
   bool failDelete = false;
   String? putResponseSha256Override;
   Completer<void>? putGate;
+  Duration? requestDelay;
+  int _activeGets = 0;
+  int _activeHistoryPuts = 0;
+  int _activeNonHistoryPuts = 0;
+  int maxConcurrentGets = 0;
+  int maxConcurrentHistoryPuts = 0;
+  int maxConcurrentNonHistoryPuts = 0;
+  int maxConcurrentTotalPuts = 0;
+
+  void resetConcurrencyStats() {
+    _activeGets = 0;
+    _activeHistoryPuts = 0;
+    _activeNonHistoryPuts = 0;
+    maxConcurrentGets = 0;
+    maxConcurrentHistoryPuts = 0;
+    maxConcurrentNonHistoryPuts = 0;
+    maxConcurrentTotalPuts = 0;
+  }
 
   Future<http.StreamedResponse> handle(http.BaseRequest request) async {
     final body = request is http.Request ? request.body : '';
@@ -2070,7 +2805,8 @@ class _FakeSyncServer {
         'nicename': 'reader',
       });
     }
-    if (request.method == 'DELETE' && request.url.path.endsWith('/v1/session')) {
+    if (request.method == 'DELETE' &&
+        request.url.path.endsWith('/v1/session')) {
       if (failDelete) {
         return _json(500, const <String, Object?>{});
       }
@@ -2097,35 +2833,80 @@ class _FakeSyncServer {
     }
     final name = request.url.path.split('/').last;
     if (request.method == 'GET') {
-      final stored = buckets[name];
-      if (stored == null) {
-        return _json(404, const <String, Object?>{});
+      _activeGets++;
+      if (_activeGets > maxConcurrentGets) {
+        maxConcurrentGets = _activeGets;
       }
-      return _json(200, _bucketJson(stored));
+      try {
+        if (requestDelay != null) {
+          await Future<void>.delayed(requestDelay!);
+        }
+        if (failAllWithStatus != null) {
+          return _json(failAllWithStatus!, const <String, Object?>{});
+        }
+        final stored = buckets[name];
+        if (stored == null) {
+          return _json(404, const <String, Object?>{});
+        }
+        return _json(200, _bucketJson(stored));
+      } finally {
+        _activeGets--;
+      }
     }
     if (request.method == 'PUT') {
-      if (putGate != null) {
-        final pending = putGate!;
-        putGate = null;
-        await pending.future;
+      if (name == 'history') {
+        _activeHistoryPuts++;
+        if (_activeHistoryPuts > maxConcurrentHistoryPuts) {
+          maxConcurrentHistoryPuts = _activeHistoryPuts;
+        }
+      } else {
+        _activeNonHistoryPuts++;
+        if (_activeNonHistoryPuts > maxConcurrentNonHistoryPuts) {
+          maxConcurrentNonHistoryPuts = _activeNonHistoryPuts;
+        }
       }
-      if (failPuts > 0) {
-        failPuts -= 1;
-        return _json(500, const <String, Object?>{});
+      final totalPuts = _activeHistoryPuts + _activeNonHistoryPuts;
+      if (totalPuts > maxConcurrentTotalPuts) {
+        maxConcurrentTotalPuts = totalPuts;
       }
-      if (failPutBucket == name) {
-        return _json(500, const <String, Object?>{});
+      try {
+        if (putGate != null) {
+          final pending = putGate!;
+          putGate = null;
+          await pending.future;
+        }
+        if (requestDelay != null) {
+          await Future<void>.delayed(requestDelay!);
+        }
+        if (failAllWithStatus != null) {
+          return _json(failAllWithStatus!, const <String, Object?>{});
+        }
+        if (failPuts > 0) {
+          failPuts -= 1;
+          return _json(500, const <String, Object?>{});
+        }
+        if (failPutBucket == name) {
+          return _json(500, const <String, Object?>{});
+        }
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        final bytes = Uint8List.fromList(
+          base64Decode(decoded['ciphertext'] as String),
+        );
+        final current = buckets[name];
+        final sent = int.tryParse(call.ifMatch ?? '');
+        if (current != null && (alwaysConflict || sent != current.rev)) {
+          return _json(409, _bucketJson(current));
+        }
+        final saved = _Stored((current?.rev ?? 0) + 1, bytes);
+        buckets[name] = saved;
+        return _json(200, _bucketMetaJson(saved));
+      } finally {
+        if (name == 'history') {
+          _activeHistoryPuts--;
+        } else {
+          _activeNonHistoryPuts--;
+        }
       }
-      final decoded = jsonDecode(body) as Map<String, dynamic>;
-      final bytes = Uint8List.fromList(base64Decode(decoded['ciphertext'] as String));
-      final current = buckets[name];
-      final sent = int.tryParse(call.ifMatch ?? '');
-      if (current != null && (alwaysConflict || sent != current.rev)) {
-        return _json(409, _bucketJson(current));
-      }
-      final saved = _Stored((current?.rev ?? 0) + 1, bytes);
-      buckets[name] = saved;
-      return _json(200, _bucketMetaJson(saved));
     }
     return _json(404, const <String, Object?>{});
   }
@@ -2142,7 +2923,8 @@ class _FakeSyncServer {
   Map<String, Object?> _bucketMetaJson(_Stored stored) {
     return <String, Object?>{
       'rev': stored.rev,
-      'sha256': putResponseSha256Override ?? sha256.convert(stored.bytes).toString(),
+      'sha256':
+          putResponseSha256Override ?? sha256.convert(stored.bytes).toString(),
       'updated_at': 1700000000000,
     };
   }
@@ -2215,6 +2997,69 @@ class _CountingLocalStore extends MemoryCloudSyncLocalStore {
     }
     return super.writeProperties(values);
   }
+}
+
+class _CountingSecretStore extends MemoryCloudSyncSecretStore {
+  final Map<String, int> readCounts = <String, int>{};
+  final Map<String, int> deleteCounts = <String, int>{};
+
+  void resetCounts() {
+    readCounts.clear();
+    deleteCounts.clear();
+  }
+
+  @override
+  Future<String?> read(String name) {
+    readCounts[name] = (readCounts[name] ?? 0) + 1;
+    return super.read(name);
+  }
+
+  @override
+  Future<void> delete(String name) {
+    deleteCounts[name] = (deleteCounts[name] ?? 0) + 1;
+    return super.delete(name);
+  }
+}
+
+Uint8List _referencePoly1305BigInt(Uint8List message, Uint8List key) {
+  final polyP = (BigInt.one << 130) - BigInt.from(5);
+  final two128 = BigInt.one << 128;
+  final rBytes = Uint8List.fromList(key.sublist(0, 16));
+  rBytes[3] &= 15;
+  rBytes[7] &= 15;
+  rBytes[11] &= 15;
+  rBytes[15] &= 15;
+  rBytes[4] &= 252;
+  rBytes[8] &= 252;
+  rBytes[12] &= 252;
+
+  BigInt leBigInt(Uint8List bytes) {
+    var value = BigInt.zero;
+    for (var i = bytes.length - 1; i >= 0; i--) {
+      value = (value << 8) | BigInt.from(bytes[i]);
+    }
+    return value;
+  }
+
+  final r = leBigInt(rBytes);
+  final s = leBigInt(Uint8List.fromList(key.sublist(16, 32)));
+  var acc = BigInt.zero;
+  for (var offset = 0; offset < message.length; offset += 16) {
+    final take = message.length - offset < 16 ? message.length - offset : 16;
+    final block = Uint8List(take + 1);
+    block.setRange(0, take, message, offset);
+    block[take] = 1;
+    acc = ((acc + leBigInt(block)) * r) % polyP;
+  }
+  acc = (acc + s) % two128;
+  final out = Uint8List(16);
+  var current = acc;
+  final mask = BigInt.from(0xff);
+  for (var i = 0; i < 16; i++) {
+    out[i] = (current & mask).toInt();
+    current = current >> 8;
+  }
+  return out;
 }
 
 void _populateAllEightBuckets(MemoryCloudSyncLocalStore local) {

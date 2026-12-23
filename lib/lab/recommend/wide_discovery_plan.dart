@@ -544,18 +544,33 @@ class WideDiscoveryPlan {
       state.attempts[page] = previousAttempts + 1;
     }
 
+    void rollbackAttempt() {
+      if (previousAttempts == 0) {
+        state.attemptedPages.remove(page);
+        state.attempts.remove(page);
+      } else {
+        if (state.retryAttemptsUsed > 0) {
+          state.retryAttemptsUsed--;
+        }
+        state.attempts[page] = previousAttempts;
+      }
+    }
+
     FetchComicResult? result;
     Object? error;
     try {
       result = await loader(request.tag, page);
     } on RecommendGovernorCancelledException {
+      rollbackAttempt();
       return null;
     } on RecommendGovernorBudgetExhaustedException {
+      rollbackAttempt();
       return null;
     } catch (caught) {
       error = caught;
     }
     if (!isCurrent()) {
+      rollbackAttempt();
       return null;
     }
 

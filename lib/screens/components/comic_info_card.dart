@@ -11,6 +11,7 @@ class ComicInfoCard extends StatelessWidget {
   final ComicSimple comic;
   final bool allowErrorRetry;
   final bool enableCoverLongPressMenu;
+  final Widget? coverBadge;
   final Widget? trailing;
   final void Function(ImageDownloadMetric metric)? onCoverNetworkMetric;
   final VoidCallback? onCoverNetworkError;
@@ -20,15 +21,29 @@ class ComicInfoCard extends StatelessWidget {
     this.link = false,
     this.allowErrorRetry = false,
     this.enableCoverLongPressMenu = true,
+    this.coverBadge,
     this.trailing,
     this.onCoverNetworkMetric,
     this.onCoverNetworkError,
-    Key? key,
-  }) : super(key: key);
+    super.key,
+  });
 
   @override
   Widget build(BuildContext context) {
     const titleStyle = TextStyle(fontWeight: FontWeight.bold);
+    final coverCard = Card(
+      child: ComicImage(
+        url: comic.cover,
+        width: 100 * coverWidth / coverHeight,
+        height: 100,
+        enableLongPressMenu: enableCoverLongPressMenu,
+        resizeToDisplay: true,
+        allowErrorRetry: allowErrorRetry,
+        cancelWhenInactive: true,
+        onNetworkMetric: onCoverNetworkMetric,
+        onNetworkError: onCoverNetworkError,
+      ),
+    );
     return Container(
       padding: const EdgeInsets.only(top: 5, bottom: 5, left: 10, right: 10),
       decoration: BoxDecoration(
@@ -38,19 +53,15 @@ class ComicInfoCard extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Card(
-            child: ComicImage(
-              url: comic.cover,
-              width: 100 * coverWidth / coverHeight,
-              height: 100,
-              enableLongPressMenu: enableCoverLongPressMenu,
-              resizeToDisplay: true,
-              allowErrorRetry: allowErrorRetry,
-              cancelWhenInactive: true,
-              onNetworkMetric: onCoverNetworkMetric,
-              onNetworkError: onCoverNetworkError,
-            ),
-          ),
+          if (coverBadge != null)
+            Stack(
+              children: [
+                coverCard,
+                Positioned(top: 6, left: 6, child: coverBadge!),
+              ],
+            )
+          else
+            coverCard,
           Container(width: 10),
           Expanded(
             child: Column(

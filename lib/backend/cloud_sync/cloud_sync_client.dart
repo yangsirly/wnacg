@@ -99,10 +99,22 @@ class CloudSyncClient {
   final bool _ownsClient;
   final Future<String?> Function()? _tokenReader;
   final Duration timeout;
+  String? _cachedToken;
+  Future<String?>? _tokenReadInFlight;
 
   static String validateAndReturn(String raw) {
     validateCloudSyncBaseUrl(raw);
     return raw.trim();
+  }
+
+  void cacheToken(String? token) {
+    _cachedToken = (token != null && token.isNotEmpty) ? token : null;
+    _tokenReadInFlight = null;
+  }
+
+  void clearCachedToken() {
+    _cachedToken = null;
+    _tokenReadInFlight = null;
   }
 
   void close() {
@@ -128,6 +140,7 @@ class CloudSyncClient {
     if (token is! String || token.isEmpty) {
       throw const CloudSyncProtocolException('同步服务没有返回 Token');
     }
+    cacheToken(token);
     return CloudSyncSessionGrant(
       token: token,
       syncUserId: _string(response.json['sync_user_id']),
@@ -136,7 +149,11 @@ class CloudSyncClient {
   }
 
   Future<void> deleteSession() async {
-    await _send('DELETE', '/v1/session');
+    try {
+      await _send('DELETE', '/v1/session');
+    } finally {
+      clearCachedToken();
+    }
   }
 
   Future<String> createPairCode() async {
@@ -189,7 +206,11 @@ class CloudSyncClient {
   }
 
   Future<CloudSyncRemoteBucket?> getBucket(String name) async {
-    final response = await _send('GET', '/v1/buckets/$name', allowNotFound: true);
+    final response = await _send(
+      'GET',
+      '/v1/buckets/$name',
+      allowNotFound: true,
+    );
     if (response.statusCode == 404) {
       return null;
     }
@@ -239,7 +260,7 @@ class CloudSyncClient {
       request.headers['if-match'] = '$ifMatch';
     }
     if (authenticated) {
-      final token = await _tokenReader?.call();
+      final token = await _readToken();
       if (token == null || token.isEmpty) {
         throw const CloudSyncProtocolException('还没有同步凭证，请先登录官网并开启同步');
       }
@@ -262,7 +283,11 @@ class CloudSyncClient {
       throw const CloudSyncProtocolException('同步服务拒绝跳转到其他地址');
     }
     if (response.statusCode == 401 || response.statusCode == 403) {
-      throw CloudSyncProtocolException('同步凭证已失效', statusCode: response.statusCode);
+      clearCachedToken();
+      throw CloudSyncProtocolException(
+        '同步凭证已失效',
+        statusCode: response.statusCode,
+      );
     }
     if (allowNotFound && response.statusCode == 404) {
       return const _JsonResponse(404, <String, Object?>{});
@@ -280,6 +305,36 @@ class CloudSyncClient {
       return _JsonResponse(response.statusCode, const <String, Object?>{});
     }
     return _JsonResponse(response.statusCode, _decodeObject(response.body));
+  }
+
+  Future<String?> _readToken() async {
+    final cached = _cachedToken;
+    if (cached != null && cached.isNotEmpty) {
+      return cached;
+    }
+    final reader = _tokenReader;
+    if (reader == null) {
+      return null;
+    }
+    final inFlight = _tokenReadInFlight;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final future = reader();
+    _tokenReadInFlight = future;
+    try {
+      final token = await future;
+      if (token != null &&
+          token.isNotEmpty &&
+          identical(_tokenReadInFlight, future)) {
+        _cachedToken = token;
+      }
+      return token;
+    } finally {
+      if (identical(_tokenReadInFlight, future)) {
+        _tokenReadInFlight = null;
+      }
+    }
   }
 
   Uri _resolve(String path) {
@@ -334,12 +389,15 @@ CloudSyncRemoteBucket _bucketFromJson(
     digest = sha256.convert(ciphertext).toString();
   } else if (ciphertextFallback != null) {
     ciphertext = ciphertextFallback;
-    digest = sha256Fallback?.toLowerCase() ?? sha256.convert(ciphertext).toString();
+    digest =
+        sha256Fallback?.toLowerCase() ?? sha256.convert(ciphertext).toString();
   } else {
     throw const CloudSyncProtocolException('云端密文为空');
   }
   final claimed = json['sha256'];
-  if (claimed is String && claimed.isNotEmpty && claimed.toLowerCase() != digest) {
+  if (claimed is String &&
+      claimed.isNotEmpty &&
+      claimed.toLowerCase() != digest) {
     throw const CloudSyncProtocolException('云端密文校验失败');
   }
   final updated = json['updated_at'];

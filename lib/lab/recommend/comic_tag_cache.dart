@@ -11,12 +11,12 @@
 // - Automatically recovers from single-entry or top-level corruption instead of
 //   permanently locking cache writes.
 
-import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
 import 'package:sqflite/sqflite.dart' show Database;
 import 'package:wnacg/backend/storage.dart' as storage;
+import 'package:wnacg/basic/serial_async_queue.dart';
 
 import 'recommend_helpers.dart';
 import 'recommend_store.dart';
@@ -47,6 +47,10 @@ const Duration _expiredPruneInterval = Duration(hours: 1);
 
 /// Maximum number of tags persisted per single work entry.
 const int _maxTagsPerWork = 80;
+
+/// Maximum number of hot entries retained in memory when SQLite is the source
+/// of truth.
+const int _defaultSqliteHotCacheEntries = 512;
 
 /// Normalizes a site URL or origin to lowercase `scheme://host[:port]`.
 ///
@@ -88,6 +92,13 @@ class ComicTagCacheEntry {
          sanitizeRecommendTags(tags, maxCount: _maxTagsPerWork),
        );
 
+  ComicTagCacheEntry._sanitized({
+    required List<String> tags,
+    required this.fetchedAtMs,
+    this.pageCount,
+    this.favoriteCount,
+  }) : tags = List<String>.unmodifiable(tags);
+
   bool isExpired({required int nowMs, required Duration ttl}) {
     if (ttl.isNegative) {
       return true;
@@ -118,7 +129,7 @@ class ComicTagCache {
   final Duration emptyTtl;
   final LinkedHashMap<String, ComicTagCacheEntry> _lru =
       LinkedHashMap<String, ComicTagCacheEntry>();
-  Future<void>? _mutationLock;
+  final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
   Database? _boundDb;
   bool _loaded = false;
   bool _corruptDetected = false;
@@ -135,6 +146,55 @@ class ComicTagCache {
        _allowSqlite = kv == null || kv is StorageRecommendKvStore;
 
   bool get _useSqlite => _allowSqlite && storage.isStorageReady;
+
+  int get _hotCacheLimit {
+    if (!_useSqlite) {
+      return maxEntries;
+    }
+    if (maxEntries <= 0) {
+      return 0;
+    }
+    return maxEntries < _defaultSqliteHotCacheEntries
+        ? maxEntries
+        : _defaultSqliteHotCacheEntries;
+  }
+
+  Duration _effectiveTtlFor(ComicTagCacheEntry entry, Duration? ttlOverride) =>
+      ttlOverride ??
+      (entry.tags.isEmpty && entry.pageCount == null ? emptyTtl : ttl);
+
+  ComicTagCacheEntry? _decodeSqliteRow(storage.RecommendTagCacheRow row) {
+    final origin = normalizeComicTagCacheOrigin(row.origin);
+    if (origin.isEmpty || row.workId <= 0 || row.fetchedAt <= 0) {
+      return null;
+    }
+    final Object? decodedTags;
+    try {
+      decodedTags = jsonDecode(row.tagsJson);
+    } catch (_) {
+      return null;
+    }
+    if (decodedTags is! List) {
+      return null;
+    }
+    final tags = <String>[];
+    for (final tag in decodedTags) {
+      if (tag is! String) {
+        return null;
+      }
+      tags.add(tag);
+    }
+    return ComicTagCacheEntry(
+      tags: tags,
+      fetchedAtMs: row.fetchedAt,
+      pageCount: row.pageCount != null && row.pageCount! > 0
+          ? row.pageCount
+          : null,
+      favoriteCount: row.favoriteCount != null && row.favoriteCount! >= 0
+          ? row.favoriteCount
+          : null,
+    );
+  }
 
   void _syncDbBinding() {
     if (!_allowSqlite) {
@@ -172,30 +232,16 @@ class ComicTagCache {
   static int _estimateRowBytes(String origin, String tagsJson) =>
       64 + utf8.encode(origin).length + utf8.encode(tagsJson).length;
 
-  Future<T> _runSerialized<T>(Future<T> Function() action) async {
-    final previous = _mutationLock;
-    final current = Completer<void>();
-    final currentFuture = current.future;
-    _mutationLock = currentFuture;
-    try {
-      if (previous != null) {
-        await previous;
-      }
-      return await action();
-    } finally {
-      if (identical(_mutationLock, currentFuture)) {
-        _mutationLock = null;
-      }
-      if (!current.isCompleted) {
-        current.complete();
-      }
-    }
-  }
-
   /// Loads cached entries from SQLite or KV store (safe on missing or corrupt
   /// payload; auto-recovering when backed by SQLite).
-  Future<void> load({bool force = false}) => _runSerialized(() async {
+  ///
+  /// When SQLite is active, only verifies initialization (and performs one-time
+  /// legacy KV import if empty) without hydrating the full table into memory.
+  Future<void> load({bool force = false}) => _mutationQueue.run(() async {
     _syncDbBinding();
+    if (force && _useSqlite) {
+      _lru.clear();
+    }
     if (!force && _loaded) {
       return;
     }
@@ -204,7 +250,7 @@ class ComicTagCache {
 
   /// Clears all cached entries from memory and persistent storage.
   Future<void> clear() {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       _syncDbBinding();
       _lru.clear();
       _corruptDetected = false;
@@ -320,28 +366,164 @@ class ComicTagCache {
     return result;
   }
 
+  /// Async targeted lookup for a single [workId] under [siteOrigin].
+  ///
+  /// Uses the bounded in-memory hot cache first and queries SQLite only for
+  /// misses when SQLite storage is active.
+  Future<ComicTagCacheEntry?> lookupEntryAsync(
+    String siteOrigin,
+    int workId, {
+    int? nowMs,
+    Duration? ttlOverride,
+  }) async {
+    if (workId <= 0) {
+      return null;
+    }
+    final hits = await lookupEntryBatchAsync(
+      siteOrigin,
+      <int>[workId],
+      nowMs: nowMs,
+      ttlOverride: ttlOverride,
+    );
+    return hits[workId];
+  }
+
+  /// Async targeted batch lookup returning `workId -> ComicTagCacheEntry` for
+  /// fresh hits under [siteOrigin].
+  ///
+  /// Uses the bounded in-memory hot cache first and queries SQLite only for
+  /// missing work IDs under [siteOrigin].
+  Future<Map<int, ComicTagCacheEntry>> lookupEntryBatchAsync(
+    String siteOrigin,
+    Iterable<int> workIds, {
+    int? nowMs,
+    Duration? ttlOverride,
+  }) async {
+    _syncDbBinding();
+    final origin = normalizeComicTagCacheOrigin(siteOrigin);
+    if (origin.isEmpty) {
+      return const <int, ComicTagCacheEntry>{};
+    }
+    final uniqueIds = <int>[
+      for (final id in workIds.toSet())
+        if (id > 0) id,
+    ];
+    if (uniqueIds.isEmpty) {
+      return const <int, ComicTagCacheEntry>{};
+    }
+    final effectiveNow = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (!_loaded) {
+      await load();
+    }
+    final result = <int, ComicTagCacheEntry>{};
+    final missingIds = <int>[];
+    for (final id in uniqueIds) {
+      final hit = lookupEntry(
+        origin,
+        id,
+        nowMs: effectiveNow,
+        ttlOverride: ttlOverride,
+      );
+      if (hit != null) {
+        result[id] = hit;
+      } else if (_useSqlite) {
+        missingIds.add(id);
+      }
+    }
+    if (missingIds.isEmpty || !_useSqlite) {
+      return result;
+    }
+    final rows = await storage.readRecommendTagCacheRowsByOriginAndWorkIds(
+      origin,
+      missingIds,
+    );
+    if (rows.isEmpty) {
+      return result;
+    }
+    var inserted = false;
+    for (final row in rows) {
+      final entry = _decodeSqliteRow(row);
+      if (entry == null) {
+        continue;
+      }
+      final effectiveTtl = _effectiveTtlFor(entry, ttlOverride);
+      if (entry.isExpired(nowMs: effectiveNow, ttl: effectiveTtl)) {
+        _dirty = true;
+        continue;
+      }
+      final key = _entryKey(origin, row.workId);
+      _lru.remove(key);
+      _lru[key] = entry;
+      inserted = true;
+      result[row.workId] = entry;
+    }
+    if (inserted) {
+      _evictOverflow();
+    }
+    return result;
+  }
+
+  /// Async targeted lookup returning fresh tags for [workId] under [siteOrigin].
+  Future<List<String>?> lookupAsync(
+    String siteOrigin,
+    int workId, {
+    int? nowMs,
+    Duration? ttlOverride,
+  }) async {
+    final entry = await lookupEntryAsync(
+      siteOrigin,
+      workId,
+      nowMs: nowMs,
+      ttlOverride: ttlOverride,
+    );
+    return entry?.tags;
+  }
+
+  /// Async targeted batch lookup returning `workId -> tags` for fresh hits
+  /// under [siteOrigin].
+  Future<Map<int, List<String>>> lookupBatchAsync(
+    String siteOrigin,
+    Iterable<int> workIds, {
+    int? nowMs,
+    Duration? ttlOverride,
+  }) async {
+    final entries = await lookupEntryBatchAsync(
+      siteOrigin,
+      workIds,
+      nowMs: nowMs,
+      ttlOverride: ttlOverride,
+    );
+    return <int, List<String>>{
+      for (final item in entries.entries) item.key: item.value.tags,
+    };
+  }
+
   /// Safely removes expired entries from memory and optionally persists.
   ///
   /// Intended to run outside first-screen rendering paths.
   Future<int> pruneExpired({int? nowMs, bool persist = true}) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       _syncDbBinding();
       if (!_loaded) {
         await _loadUnlocked();
       }
       final timestamp = nowMs ?? DateTime.now().millisecondsSinceEpoch;
       final removed = _pruneExpiredUnlocked(nowMs: timestamp);
-      if (persist && (removed > 0 || _dirty)) {
-        if (_useSqlite) {
+      if (_useSqlite) {
+        if (persist) {
           final nonEmptyCutoff = timestamp - ttl.inMilliseconds;
           final emptyCutoff = timestamp - emptyTtl.inMilliseconds;
-          await storage.deleteExpiredRecommendTagCacheRows(
+          final dbRemoved = await storage.deleteExpiredRecommendTagCacheRows(
             nonEmptyCutoffMs: nonEmptyCutoff,
             emptyCutoffMs: emptyCutoff,
           );
-        } else {
-          await _saveKvUnlocked();
+          _dirty = false;
+          return dbRemoved > removed ? dbRemoved : removed;
         }
+        return removed;
+      }
+      if (persist && (removed > 0 || _dirty)) {
+        await _saveKvUnlocked();
         _dirty = false;
       }
       return removed;
@@ -375,7 +557,7 @@ class ComicTagCache {
     entries, {
     int? nowMs,
   }) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       _syncDbBinding();
       final origin = normalizeComicTagCacheOrigin(siteOrigin);
       if (origin.isEmpty || entries.isEmpty || maxEntries <= 0) {
@@ -401,6 +583,47 @@ class ComicTagCache {
           changed = true;
         }
       }
+      final sqliteExistingById = <int, ComicTagCacheEntry>{};
+      if (_useSqlite) {
+        final idsNeedingExisting = <int>[];
+        for (final item in entries.entries) {
+          final workId = item.key;
+          if (workId <= 0) {
+            continue;
+          }
+          final key = _entryKey(origin, workId);
+          if (_lru.containsKey(key)) {
+            continue;
+          }
+          final rawPageCount = item.value.pageCount;
+          final rawFavoriteCount = item.value.favoriteCount;
+          final omitsPageCount = rawPageCount == null || rawPageCount <= 0;
+          final omitsFavoriteCount =
+              rawFavoriteCount == null || rawFavoriteCount < 0;
+          if (omitsPageCount || omitsFavoriteCount) {
+            idsNeedingExisting.add(workId);
+          }
+        }
+        if (idsNeedingExisting.isNotEmpty) {
+          final existingRows = await storage
+              .readRecommendTagCacheRowsByOriginAndWorkIds(
+                origin,
+                idsNeedingExisting,
+              );
+          for (final row in existingRows) {
+            final decoded = _decodeSqliteRow(row);
+            if (decoded == null) {
+              continue;
+            }
+            if (!decoded.isExpired(
+              nowMs: timestamp,
+              ttl: _effectiveTtlFor(decoded, null),
+            )) {
+              sqliteExistingById[row.workId] = decoded;
+            }
+          }
+        }
+      }
       final sqliteRows = <storage.RecommendTagCacheRow>[];
       for (final item in entries.entries) {
         final workId = item.key;
@@ -412,7 +635,15 @@ class ComicTagCache {
           maxCount: _maxTagsPerWork,
         );
         final key = _entryKey(origin, workId);
-        final existing = _lru.remove(key);
+        var existing = _lru.remove(key);
+        if (existing != null &&
+            existing.isExpired(
+              nowMs: timestamp,
+              ttl: _effectiveTtlFor(existing, null),
+            )) {
+          existing = null;
+        }
+        existing ??= sqliteExistingById[workId];
         final rawPageCount = item.value.pageCount;
         final rawFavoriteCount = item.value.favoriteCount;
         final pageCount = (rawPageCount != null && rawPageCount > 0)
@@ -422,7 +653,7 @@ class ComicTagCache {
             (rawFavoriteCount != null && rawFavoriteCount >= 0)
             ? rawFavoriteCount
             : existing?.favoriteCount;
-        _lru[key] = ComicTagCacheEntry(
+        _lru[key] = ComicTagCacheEntry._sanitized(
           tags: sanitized,
           fetchedAtMs: timestamp,
           pageCount: pageCount,
@@ -478,7 +709,7 @@ class ComicTagCache {
     int pageCount, {
     int? nowMs,
   }) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       _syncDbBinding();
       final origin = normalizeComicTagCacheOrigin(siteOrigin);
       if (origin.isEmpty || workId <= 0 || pageCount <= 0 || maxEntries <= 0) {
@@ -492,18 +723,28 @@ class ComicTagCache {
       }
       final timestamp = nowMs ?? DateTime.now().millisecondsSinceEpoch;
       final key = _entryKey(origin, workId);
-      final existing = _lru[key];
+      var existing = _lru[key];
+      if (existing == null && _useSqlite) {
+        final rows = await storage.readRecommendTagCacheRowsByOriginAndWorkIds(
+          origin,
+          <int>[workId],
+        );
+        if (rows.isNotEmpty) {
+          existing = _decodeSqliteRow(rows.first);
+        }
+      }
       ComicTagCacheEntry updated;
       if (existing != null) {
-        final existingTtl = existing.tags.isEmpty && existing.pageCount == null
-            ? emptyTtl
-            : ttl;
+        final existingTtl = _effectiveTtlFor(existing, null);
         if (!existing.isExpired(nowMs: timestamp, ttl: existingTtl)) {
           if (existing.pageCount != null && existing.pageCount! > 0) {
+            _lru.remove(key);
+            _lru[key] = existing;
+            _evictOverflow();
             return;
           }
           _lru.remove(key);
-          updated = ComicTagCacheEntry(
+          updated = ComicTagCacheEntry._sanitized(
             tags: existing.tags,
             fetchedAtMs: existing.fetchedAtMs,
             pageCount: pageCount,
@@ -512,7 +753,7 @@ class ComicTagCache {
           _lru[key] = updated;
         } else {
           _lru.remove(key);
-          updated = ComicTagCacheEntry(
+          updated = ComicTagCacheEntry._sanitized(
             tags: const <String>[],
             fetchedAtMs: timestamp,
             pageCount: pageCount,
@@ -520,7 +761,7 @@ class ComicTagCache {
           _lru[key] = updated;
         }
       } else {
-        updated = ComicTagCacheEntry(
+        updated = ComicTagCacheEntry._sanitized(
           tags: const <String>[],
           fetchedAtMs: timestamp,
           pageCount: pageCount,
@@ -555,12 +796,12 @@ class ComicTagCache {
 
   /// Removes cached metadata for [workId] across all origins.
   Future<void> removeWork(int workId) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       _syncDbBinding();
       if (workId <= 0) {
         return;
       }
-      if (!_loaded) {
+      if (!_useSqlite && !_loaded) {
         await _loadUnlocked();
       }
       if (_corruptDetected) {
@@ -607,7 +848,8 @@ class ComicTagCache {
   }
 
   void _evictOverflow() {
-    while (_lru.length > maxEntries) {
+    final limit = _hotCacheLimit;
+    while (_lru.length > limit) {
       _lru.remove(_lru.keys.first);
     }
   }
@@ -617,51 +859,9 @@ class ComicTagCache {
     _loaded = true;
     _corruptDetected = false;
     if (_useSqlite) {
-      final rows = await storage.readAllRecommendTagCacheRows();
-      final restored = <String, ComicTagCacheEntry>{};
-      for (final row in rows) {
-        final origin = normalizeComicTagCacheOrigin(row.origin);
-        if (origin.isEmpty || row.workId <= 0 || row.fetchedAt <= 0) {
-          continue;
-        }
-        final Object? decodedTags;
-        try {
-          decodedTags = jsonDecode(row.tagsJson);
-        } catch (_) {
-          continue;
-        }
-        if (decodedTags is! List) {
-          continue;
-        }
-        final tags = <String>[];
-        var invalidTag = false;
-        for (final tag in decodedTags) {
-          if (tag is! String) {
-            invalidTag = true;
-            break;
-          }
-          tags.add(tag);
-        }
-        if (invalidTag) {
-          continue;
-        }
-        restored[_entryKey(origin, row.workId)] = ComicTagCacheEntry(
-          tags: sanitizeRecommendTags(tags, maxCount: _maxTagsPerWork),
-          fetchedAtMs: row.fetchedAt,
-          pageCount: row.pageCount != null && row.pageCount! > 0
-              ? row.pageCount
-              : null,
-          favoriteCount: row.favoriteCount != null && row.favoriteCount! >= 0
-              ? row.favoriteCount
-              : null,
-        );
-      }
-      if (restored.isNotEmpty) {
+      final hasRows = await storage.hasAnyRecommendTagCacheRows();
+      if (hasRows) {
         _dirty = false;
-        _lru
-          ..clear()
-          ..addAll(restored);
-        _evictOverflow();
         return;
       }
       // One-time non-destructive import from legacy KV key if SQLite table is
@@ -738,12 +938,8 @@ class ComicTagCache {
           final favoriteCount = favoriteCountRaw is int && favoriteCountRaw >= 0
               ? favoriteCountRaw
               : null;
-          final sanitized = sanitizeRecommendTags(
-            tags,
-            maxCount: _maxTagsPerWork,
-          );
           restored[_entryKey(origin, workId)] = ComicTagCacheEntry(
-            tags: sanitized,
+            tags: tags,
             fetchedAtMs: fetchedAtRaw,
             pageCount: pageCount,
             favoriteCount: favoriteCount,
@@ -752,13 +948,9 @@ class ComicTagCache {
       }
       _corruptDetected = false;
       _dirty = skippedInvalid;
-      _lru
-        ..clear()
-        ..addAll(restored);
-      _evictOverflow();
-      if (importIntoSqlite && _useSqlite && _lru.isNotEmpty) {
+      if (importIntoSqlite && _useSqlite && restored.isNotEmpty) {
         final sqliteRows = <storage.RecommendTagCacheRow>[];
-        for (final entry in _lru.entries) {
+        for (final entry in restored.entries) {
           final sep = entry.key.indexOf('\x00');
           if (sep <= 0) continue;
           final origin = entry.key.substring(0, sep);
@@ -786,6 +978,10 @@ class ComicTagCache {
           );
         }
       }
+      _lru
+        ..clear()
+        ..addAll(restored);
+      _evictOverflow();
     } catch (_) {
       await _recoverTopLevelCorruptionUnlocked();
     }

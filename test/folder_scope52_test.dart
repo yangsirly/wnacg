@@ -167,12 +167,10 @@ void main() {
         .setMockMethodCallHandler(_storageChannel, null);
   });
 
-  test('production scope survives restart, not same-name login or mirror switch',
-      () async {
+  test('production scope survives restart and mirror switch', () async {
     const source = AccountOfficialFolderSource();
     expect(source, isA<FolderTagCheckpointScopeSource>());
     await service.setCookies(host: _origin, cookie: _cookie);
-    expect(source.verifiedFolderTagCheckpointScope, isNull);
     final beforeVerify = requests;
     await bindAndVerify(service);
     expect(requests - beforeVerify, 2); // Existing verification only.
@@ -197,31 +195,31 @@ void main() {
     await checkpoint.record(1, ['tag-a'], checkScope: () {});
     await checkpoint.flush(checkScope: () {});
 
-    service = newService(); // Restart: no inherited verified RAM state.
+    service = newService(); // Restart: hydrate persisted scope before verify.
     account.configureAccountServiceForTest(service);
-    expect(source.verifiedFolderTagCheckpointScope, isNull);
+    expect(await service.loadPersistedAccountScope(), scopeA);
+    expect(source.verifiedFolderTagCheckpointScope, scopeA);
     await bindAndVerify(service);
     expect(source.verifiedFolderTagCheckpointScope, scopeA);
     expect((await open(scopeA)).lookup(_comic), ['tag-a']);
 
-    // A committed re-login rotates the opaque local nonce even with the same
-    // display name and cookie; the verified-origin API remains stable.
+    // A committed re-login clears the disposable checkpoint cache while
+    // keeping the mirror-independent account scope stable for the same account.
     await service.setCookies(host: _origin, cookie: _cookie);
-    expect(source.verifiedFolderTagCheckpointScope, isNull);
     await bindAndVerify(service);
     final scopeB = source.verifiedFolderTagCheckpointScope!;
     expect(scopeB, scopeA);
     expect((await open(scopeB)).lookup(_comic), isNull);
 
+    // Switching mirrors preserves the mirror-independent account scope.
     const otherOriginStore = account.SecureSessionStore();
     await otherOriginStore.writeCookie(_otherOrigin, _cookie);
     host_config.host = _otherOrigin;
-    expect(source.verifiedFolderTagCheckpointScope, isNull);
     await bindAndVerify(service);
-    expect(source.verifiedFolderTagCheckpointScope, isNot(scopeB));
-    expect(source.verifiedFolderTagCheckpointScope, isNot(scopeA));
+    expect(source.verifiedFolderTagCheckpointScope, scopeB);
+    expect(source.verifiedFolderTagCheckpointScope, scopeA);
     host_config.host = _origin;
-    expect(source.verifiedFolderTagCheckpointScope, isNull);
+    expect(source.verifiedFolderTagCheckpointScope, scopeA);
   });
 
   test('legacy verified session keeps the credential envelope byte-for-byte',
@@ -236,15 +234,19 @@ void main() {
     await service.loginUser(host: _origin);
     final scope = service.verifiedSessionCheckpointScope(host: _origin)!;
     expect(scope, matches(RegExp(r'^[0-9a-f]{64}$')));
+    // Credential envelope stays untouched byte-for-byte; account scope is persisted separately.
     expect(storage.values[storage.key()], original);
-    expect(storage.writes, 0);
+    expect(
+      storage.values[account.SecureSessionStore.accountScopeStorageKey],
+      scope,
+    );
     expect(requests, 2);
     final restarted = newService();
-    expect(restarted.verifiedSessionCheckpointScope(host: _origin), isNull);
+    expect(await restarted.loadPersistedAccountScope(), scope);
+    expect(restarted.verifiedSessionCheckpointScope(host: _origin), scope);
     await restarted.loginUser(host: _origin);
     expect(restarted.verifiedSessionCheckpointScope(host: _origin), scope);
     expect(storage.values[storage.key()], original);
-    expect(storage.writes, 0);
   });
 
   test('failed verification never creates or exposes a scope', () async {
@@ -276,7 +278,6 @@ void main() {
     expect(user.nicename, 'SameName');
     expect(service.verifiedSessionCheckpointScope(host: _origin), isNotNull);
     expect(storage.values[storage.key()], original);
-    expect(storage.writes, 0);
     expect(await service.hasSession(host: _origin), isTrue);
 
     final legacyService = newService(store: _LegacyStore());
@@ -303,7 +304,7 @@ void main() {
       service.setCookies(host: _origin, cookie: _cookie),
       throwsA(isA<account.AccountStorageException>()),
     );
-    expect(service.verifiedSessionCheckpointScope(host: _origin), isNull);
+    expect(service.verifiedSessionCheckpointScope(host: _origin), oldScope);
     expect(storage.values[storage.key()], original);
     storage.failWrites = false;
     await service.loginUser(host: _origin);

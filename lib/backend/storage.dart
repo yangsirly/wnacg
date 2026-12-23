@@ -7,9 +7,10 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show databaseFactoryFfi, sqfliteFfiInit;
+import 'package:wnacg/basic/serial_async_queue.dart';
 
 /// Current SQLite schema version for the pure-Dart storage layer.
-const int storageSchemaVersion = 2;
+const int storageSchemaVersion = 3;
 
 /// Isolated versioned directory name created inside the root storage directory
 /// so unknown legacy files from earlier app versions are never modified,
@@ -125,8 +126,8 @@ Directory? _dataDir;
 String? _activeDataDirPath;
 bool _ffiInitialized = false;
 
-Future<void>? _lifecycleLock;
-Future<void>? _writeLock;
+final SerialAsyncQueue _lifecycleQueue = SerialAsyncQueue();
+final SerialAsyncQueue _writeQueue = SerialAsyncQueue();
 final Map<Database, _PendingDbWrites> _pendingDbWrites =
     Map<Database, _PendingDbWrites>.identity();
 final Set<Database> _closingDatabases = Set<Database>.identity();
@@ -209,7 +210,7 @@ Directory get dataDir {
 /// overwritten, or deleted. Calling [initStorage] with a different [root]
 /// cleanly closes the previous database before opening the new directory.
 Future<void> initStorage({String? root}) {
-  return _runLifecycle(() async {
+  return _lifecycleQueue.run(() async {
     final basePath = await _resolveBasePath(root);
     final versionedPath = p.normalize(p.join(basePath, storageVersionDirName));
 
@@ -259,7 +260,7 @@ Future<String> readProperty(String key) async {
 Future<void> writeProperty(String key, String value) async {
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -335,10 +336,12 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
   required Map<String, String> properties,
   Map<String, String? Function(String?, String)> mergeProperties =
       const <String, String? Function(String?, String)>{},
+  String recommendPropertyKey = _backupRecommendPropertyKey,
+  String recommendAccountScope = _guestAccountScope,
 }) async {
   final database = registerStorageWrite(db);
   try {
-    return await _runWrite(() async {
+    return await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError(
           'Storage database was closed before restore completed.',
@@ -455,7 +458,7 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
               value = merged;
             }
             propertiesToWrite.add(MapEntry<String, String>(entry.key, value));
-            if (entry.key == _backupRecommendPropertyKey) {
+            if (entry.key == recommendPropertyKey) {
               recommendBackupPayload = value;
             }
             replaced++;
@@ -515,7 +518,7 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
           await _syncBackupRecommendFeedbackToSqlite(
             txn,
             recommendBackupPayload,
-            accountScope: _guestAccountScope,
+            accountScope: recommendAccountScope,
           );
         }
 
@@ -533,7 +536,7 @@ int _backupInt(Object? value) => value is int && value >= 0 ? value : 0;
 ///
 /// Safe to call multiple times or when storage is not initialized.
 Future<void> closeStorage() {
-  return _runLifecycle(_closeUnlocked);
+  return _lifecycleQueue.run(_closeUnlocked);
 }
 
 Future<void> _closeUnlocked() async {
@@ -553,7 +556,7 @@ Future<void> _closeUnlocked() async {
     }
   }
 
-  final pendingWrite = _writeLock;
+  final pendingWrite = _writeQueue.pending;
   if (pendingWrite != null) {
     await pendingWrite;
   }
@@ -591,6 +594,9 @@ bool _useFfiDatabaseFactory() {
   return false;
 }
 
+const int _recommendTagCacheQueryChunkSize = 500;
+const int _recommendTagCachePruneChunkSize = 256;
+
 Future<Database> _openDatabaseFile(String dbPath) async {
   if (_useFfiDatabaseFactory()) {
     if (!_ffiInitialized) {
@@ -604,6 +610,7 @@ Future<Database> _openDatabaseFile(String dbPath) async {
         onConfigure: _onConfigure,
         onCreate: _onCreate,
         onUpgrade: _onUpgrade,
+        onOpen: _onOpen,
       ),
     );
   }
@@ -614,6 +621,7 @@ Future<Database> _openDatabaseFile(String dbPath) async {
     onConfigure: _onConfigure,
     onCreate: _onCreate,
     onUpgrade: _onUpgrade,
+    onOpen: _onOpen,
   );
 }
 
@@ -624,17 +632,50 @@ Future<void> _onConfigure(Database database) async {
   } catch (_) {
     // Ignore if busy_timeout is unavailable on the current platform.
   }
+  var walEnabled = false;
   try {
-    await database.rawQuery('PRAGMA journal_mode = WAL');
+    final rows = await database.rawQuery('PRAGMA journal_mode = WAL');
+    if (rows.isNotEmpty) {
+      final mode = rows.first.values.first?.toString().trim().toLowerCase();
+      walEnabled = mode == 'wal';
+    }
   } catch (_) {
     // Fall back to default journal mode if WAL cannot be enabled.
   }
+  if (walEnabled) {
+    try {
+      await database.execute('PRAGMA synchronous = NORMAL');
+    } catch (_) {
+      // Keep default FULL sync if synchronous pragma cannot be applied.
+    }
+  }
+}
+
+Future<void> _onOpen(Database database) async {
+  await _ensureRecommendTagCacheWorkIdIndex(database);
+}
+
+Future<void> _ensureRecommendTagCacheWorkIdIndex(Database database) async {
+  final tables = await database.rawQuery(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+    <Object?>[recommendTagCacheTable],
+  );
+  if (tables.isEmpty) {
+    return;
+  }
+  await database.execute('''
+    CREATE INDEX IF NOT EXISTS idx_recommend_tag_cache_work_id
+    ON $recommendTagCacheTable (work_id)
+  ''');
 }
 
 Future<void> _onCreate(Database database, int version) async {
   await _createSchemaV1(database);
   if (version >= 2) {
     await _createSchemaV2(database);
+  }
+  if (version >= 3) {
+    await _createSchemaV3(database);
   }
 }
 
@@ -648,6 +689,9 @@ Future<void> _onUpgrade(
   }
   if (oldVersion < 2) {
     await _createSchemaV2(database);
+  }
+  if (oldVersion < 3) {
+    await _createSchemaV3(database);
   }
   // Future milestones should increment [storageSchemaVersion] and append
   // incremental migration steps here without mutating legacy data outside
@@ -748,6 +792,7 @@ Future<void> _createSchemaV2(Database database) async {
     CREATE INDEX IF NOT EXISTS idx_recommend_tag_cache_origin_fetched
     ON $recommendTagCacheTable (origin, fetched_at DESC)
   ''');
+  await _ensureRecommendTagCacheWorkIdIndex(database);
 
   await database.execute('''
     CREATE TABLE IF NOT EXISTS $recommendFeedbackTable (
@@ -788,32 +833,122 @@ Future<void> _createSchemaV2(Database database) async {
   ''');
 }
 
+RecommendTagCacheRow? _parseRecommendTagCacheRow(Map<String, Object?> row) {
+  final origin = row['origin'];
+  final workId = row['work_id'];
+  final tagsJson = row['tags_json'];
+  final fetchedAt = row['fetched_at'];
+  final lastAccessAt = row['last_access_at'];
+  if (origin is! String ||
+      workId is! int ||
+      tagsJson is! String ||
+      fetchedAt is! int ||
+      lastAccessAt is! int) {
+    return null;
+  }
+  return RecommendTagCacheRow(
+    origin: origin,
+    workId: workId,
+    tagsJson: tagsJson,
+    pageCount: row['page_count'] is int ? row['page_count'] as int : null,
+    favoriteCount: row['favorite_count'] is int
+        ? row['favorite_count'] as int
+        : null,
+    fetchedAt: fetchedAt,
+    lastAccessAt: lastAccessAt,
+    byteSize: row['byte_size'] is int ? row['byte_size'] as int : 0,
+  );
+}
+
+/// Returns true if `recommend_tag_cache` contains at least one row.
+Future<bool> hasAnyRecommendTagCacheRows() async {
+  final rows = await db.rawQuery(
+    'SELECT 1 FROM $recommendTagCacheTable LIMIT 1',
+  );
+  return rows.isNotEmpty;
+}
+
+/// Reads targeted rows from `recommend_tag_cache` for [origin] and [workIds],
+/// chunked below SQLite's bind parameter limit.
+Future<List<RecommendTagCacheRow>> readRecommendTagCacheRowsByOriginAndWorkIds(
+  String origin,
+  Iterable<int> workIds,
+) async {
+  if (origin.isEmpty) {
+    return const <RecommendTagCacheRow>[];
+  }
+  final uniqueIds = <int>[
+    for (final id in workIds.toSet())
+      if (id > 0) id,
+  ];
+  if (uniqueIds.isEmpty) {
+    return const <RecommendTagCacheRow>[];
+  }
+  final database = db;
+  final result = <RecommendTagCacheRow>[];
+  for (
+    var offset = 0;
+    offset < uniqueIds.length;
+    offset += _recommendTagCacheQueryChunkSize
+  ) {
+    final end = offset + _recommendTagCacheQueryChunkSize;
+    final chunk = uniqueIds.sublist(
+      offset,
+      end < uniqueIds.length ? end : uniqueIds.length,
+    );
+    final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+    final rows = await database.query(
+      recommendTagCacheTable,
+      where: 'origin = ? AND work_id IN ($placeholders)',
+      whereArgs: <Object?>[origin, ...chunk],
+    );
+    for (final row in rows) {
+      final parsed = _parseRecommendTagCacheRow(row);
+      if (parsed != null) {
+        result.add(parsed);
+      }
+    }
+  }
+  return result;
+}
+
+/// Non-destructive, idempotent schema v3 migration adding failure diagnostic
+/// columns (`last_error_code`, `last_error_message`, `last_error_host`) to the
+/// `downloads` table.
+Future<void> _createSchemaV3(Database database) async {
+  final info = await database.rawQuery('PRAGMA table_info($_downloadsTable)');
+  final existingColumns = <String>{
+    for (final row in info)
+      if (row['name'] is String) row['name']! as String,
+  };
+  const additions = <String, String>{
+    'last_error_code': "TEXT NOT NULL DEFAULT ''",
+    'last_error_message': "TEXT NOT NULL DEFAULT ''",
+    'last_error_host': "TEXT NOT NULL DEFAULT ''",
+  };
+  for (final entry in additions.entries) {
+    if (!existingColumns.contains(entry.key)) {
+      await database.execute(
+        'ALTER TABLE $_downloadsTable ADD COLUMN ${entry.key} ${entry.value}',
+      );
+    }
+  }
+}
+
 /// Reads all rows from `recommend_tag_cache` ordered from oldest to newest LRU.
 Future<List<RecommendTagCacheRow>> readAllRecommendTagCacheRows() async {
   final rows = await db.query(
     recommendTagCacheTable,
     orderBy: 'last_access_at ASC, fetched_at ASC',
   );
-  return <RecommendTagCacheRow>[
-    for (final row in rows)
-      if (row['origin'] is String &&
-          row['work_id'] is int &&
-          row['tags_json'] is String &&
-          row['fetched_at'] is int &&
-          row['last_access_at'] is int)
-        RecommendTagCacheRow(
-          origin: row['origin'] as String,
-          workId: row['work_id'] as int,
-          tagsJson: row['tags_json'] as String,
-          pageCount: row['page_count'] is int ? row['page_count'] as int : null,
-          favoriteCount: row['favorite_count'] is int
-              ? row['favorite_count'] as int
-              : null,
-          fetchedAt: row['fetched_at'] as int,
-          lastAccessAt: row['last_access_at'] as int,
-          byteSize: row['byte_size'] is int ? row['byte_size'] as int : 0,
-        ),
-  ];
+  final result = <RecommendTagCacheRow>[];
+  for (final row in rows) {
+    final parsed = _parseRecommendTagCacheRow(row);
+    if (parsed != null) {
+      result.add(parsed);
+    }
+  }
+  return result;
 }
 
 /// Upserts [rows] into `recommend_tag_cache` and applies deterministic LRU
@@ -829,13 +964,14 @@ Future<void> upsertRecommendTagCacheRows(
   }
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
       await database.transaction((txn) async {
+        final batch = txn.batch();
         for (final row in rows) {
-          await txn.insert(recommendTagCacheTable, <String, Object?>{
+          batch.insert(recommendTagCacheTable, <String, Object?>{
             'origin': row.origin,
             'work_id': row.workId,
             'tags_json': row.tagsJson,
@@ -846,6 +982,7 @@ Future<void> upsertRecommendTagCacheRows(
             'byte_size': row.byteSize,
           }, conflictAlgorithm: ConflictAlgorithm.replace);
         }
+        await batch.commit(noResult: true);
         await _pruneRecommendTagCacheInTxn(
           txn,
           maxEntries: maxEntries,
@@ -863,6 +1000,10 @@ Future<void> _pruneRecommendTagCacheInTxn(
   required int maxEntries,
   required int maxBytes,
 }) async {
+  if (maxEntries <= 0 || maxBytes <= 0) {
+    await txn.delete(recommendTagCacheTable);
+    return;
+  }
   final summary = await txn.rawQuery(
     'SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes '
     'FROM $recommendTagCacheTable',
@@ -875,28 +1016,67 @@ Future<void> _pruneRecommendTagCacheInTxn(
   if (totalCount <= maxEntries && totalBytes <= maxBytes) {
     return;
   }
-  final candidates = await txn.query(
-    recommendTagCacheTable,
-    columns: const <String>['origin', 'work_id', 'byte_size'],
-    orderBy: 'last_access_at ASC, fetched_at ASC',
-  );
-  for (final row in candidates) {
-    if (totalCount <= maxEntries && totalBytes <= maxBytes) {
+
+  if (totalCount > maxEntries) {
+    final excessCount = totalCount - maxEntries;
+    await txn.rawDelete(
+      'DELETE FROM $recommendTagCacheTable '
+      'WHERE rowid IN ('
+      '  SELECT rowid FROM $recommendTagCacheTable '
+      '  ORDER BY last_access_at ASC, fetched_at ASC '
+      '  LIMIT ?'
+      ')',
+      <Object?>[excessCount],
+    );
+    if (totalBytes <= maxBytes) {
+      return;
+    }
+    final refreshed = await txn.rawQuery(
+      'SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes '
+      'FROM $recommendTagCacheTable',
+    );
+    if (refreshed.isEmpty) {
+      return;
+    }
+    totalCount = (refreshed.first['cnt'] as int?) ?? 0;
+    totalBytes = (refreshed.first['total_bytes'] as int?) ?? 0;
+  }
+
+  while (totalBytes > maxBytes && totalCount > 0) {
+    final candidates = await txn.rawQuery(
+      'SELECT rowid, byte_size FROM $recommendTagCacheTable '
+      'ORDER BY last_access_at ASC, fetched_at ASC '
+      'LIMIT ?',
+      <Object?>[_recommendTagCachePruneChunkSize],
+    );
+    if (candidates.isEmpty) {
       break;
     }
-    final origin = row['origin'] as String?;
-    final workId = row['work_id'] as int?;
-    final byteSize = (row['byte_size'] as int?) ?? 0;
-    if (origin == null || workId == null) {
-      continue;
+    final victimRowIds = <int>[];
+    for (final row in candidates) {
+      if (totalBytes <= maxBytes) {
+        break;
+      }
+      final rowId = row['rowid'] as int?;
+      final byteSize = (row['byte_size'] as int?) ?? 0;
+      if (rowId == null) {
+        continue;
+      }
+      victimRowIds.add(rowId);
+      totalCount--;
+      totalBytes -= byteSize;
     }
-    await txn.delete(
-      recommendTagCacheTable,
-      where: 'origin = ? AND work_id = ?',
-      whereArgs: <Object?>[origin, workId],
+    if (victimRowIds.isEmpty) {
+      break;
+    }
+    final placeholders = List<String>.filled(
+      victimRowIds.length,
+      '?',
+    ).join(', ');
+    await txn.rawDelete(
+      'DELETE FROM $recommendTagCacheTable WHERE rowid IN ($placeholders)',
+      victimRowIds,
     );
-    totalCount--;
-    totalBytes -= byteSize;
   }
 }
 
@@ -908,15 +1088,15 @@ Future<int> deleteExpiredRecommendTagCacheRows({
 }) async {
   final database = registerStorageWrite(db);
   try {
-    return await _runWrite(() async {
+    return await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
       return database.delete(
         recommendTagCacheTable,
         where:
-            "(tags_json = '[]' AND fetched_at <= ?) OR "
-            "(tags_json != '[]' AND fetched_at <= ?)",
+            "(tags_json = '[]' AND (page_count IS NULL OR page_count <= 0) AND fetched_at <= ?) OR "
+            "((tags_json != '[]' OR (page_count IS NOT NULL AND page_count > 0)) AND fetched_at <= ?)",
         whereArgs: <Object?>[emptyCutoffMs, nonEmptyCutoffMs],
       );
     });
@@ -929,7 +1109,7 @@ Future<int> deleteExpiredRecommendTagCacheRows({
 Future<void> clearRecommendTagCache() async {
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -948,7 +1128,7 @@ Future<void> deleteRecommendTagCacheByWorkId(int workId) async {
   }
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -996,7 +1176,7 @@ Future<List<RecommendFeedbackRow>> readRecommendFeedbackRows(
 Future<void> upsertRecommendFeedbackRow(RecommendFeedbackRow row) async {
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -1022,7 +1202,7 @@ Future<void> deleteRecommendFeedbackRow({
 }) async {
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -1045,7 +1225,7 @@ Future<void> replaceRecommendFeedbackScope(
 ) async {
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -1083,7 +1263,7 @@ Future<void> deleteRecommendFeedbackForStyle({
 }) async {
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -1102,7 +1282,7 @@ Future<void> deleteRecommendFeedbackForStyle({
 Future<void> deleteRecommendFeedbackForScope(String accountScope) async {
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -1132,7 +1312,7 @@ Future<void> upsertRecommendFolderSnapshotRow(
 ) async {
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -1163,7 +1343,7 @@ Future<void> deleteRecommendFolderSnapshotForStyle({
 }) async {
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -1182,7 +1362,7 @@ Future<void> deleteRecommendFolderSnapshotForStyle({
 Future<void> deleteRecommendFolderSnapshotsForScope(String accountScope) async {
   final database = registerStorageWrite(db);
   try {
-    await _runWrite(() async {
+    await _writeQueue.run(() async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
@@ -1371,43 +1551,5 @@ Future<void> _syncBackupRecommendFeedbackToSqlite(
       'k': '$recommendFeedbackMigratedKeyPrefix$accountScope',
       'v': '1',
     }, conflictAlgorithm: ConflictAlgorithm.replace);
-  }
-}
-
-Future<T> _runLifecycle<T>(Future<T> Function() action) async {
-  final previous = _lifecycleLock;
-  final current = Completer<void>();
-  final currentFuture = current.future;
-  _lifecycleLock = currentFuture;
-
-  try {
-    if (previous != null) {
-      await previous;
-    }
-    return await action();
-  } finally {
-    if (identical(_lifecycleLock, currentFuture)) {
-      _lifecycleLock = null;
-    }
-    current.complete();
-  }
-}
-
-Future<T> _runWrite<T>(Future<T> Function() action) async {
-  final previous = _writeLock;
-  final current = Completer<void>();
-  final currentFuture = current.future;
-  _writeLock = currentFuture;
-
-  try {
-    if (previous != null) {
-      await previous;
-    }
-    return await action();
-  } finally {
-    if (identical(_writeLock, currentFuture)) {
-      _writeLock = null;
-    }
-    current.complete();
   }
 }

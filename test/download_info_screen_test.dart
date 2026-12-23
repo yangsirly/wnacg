@@ -125,14 +125,16 @@ Future<void> _drainDbBarrier(WidgetTester tester, {int passes = 2}) async {
     Object? error;
     StackTrace? stackTrace;
     unawaited(
-      db.rawQuery('SELECT 1').then<void>(
-        (_) => done = true,
-        onError: (Object e, StackTrace s) {
-          error = e;
-          stackTrace = s;
-          done = true;
-        },
-      ),
+      db
+          .rawQuery('SELECT 1')
+          .then<void>(
+            (_) => done = true,
+            onError: (Object e, StackTrace s) {
+              error = e;
+              stackTrace = s;
+              done = true;
+            },
+          ),
     );
     final sw = Stopwatch()..start();
     while (!done) {
@@ -510,7 +512,10 @@ void main() {
       );
 
       // Duplicate tap while loading is ignored.
-      await tester.tap(find.byKey(const Key('READ_BUTTON')), warnIfMissed: false);
+      await tester.tap(
+        find.byKey(const Key('READ_BUTTON')),
+        warnIfMissed: false,
+      );
       await tester.pump();
       expect(pagesCalls, 1);
 
@@ -544,10 +549,7 @@ void main() {
       pagesCompleter.complete(
         const ComicPagesResult(
           pages: <ComicPage>[
-            ComicPage(
-              caption: '1',
-              url: 'wnacg-download://page/810004/0',
-            ),
+            ComicPage(caption: '1', url: 'wnacg-download://page/810004/0'),
           ],
         ),
       );
@@ -572,14 +574,15 @@ void main() {
 
       String? copiedText;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(SystemChannels.platform,
-              (MethodCall call) async {
-        if (call.method == 'Clipboard.setData') {
-          final args = call.arguments as Map<Object?, Object?>;
-          copiedText = args['text'] as String?;
-        }
-        return null;
-      });
+          .setMockMethodCallHandler(SystemChannels.platform, (
+            MethodCall call,
+          ) async {
+            if (call.method == 'Clipboard.setData') {
+              final args = call.arguments as Map<Object?, Object?>;
+              copiedText = args['text'] as String?;
+            }
+            return null;
+          });
       addTearDown(() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(SystemChannels.platform, null);
@@ -701,6 +704,69 @@ void main() {
       await tester.tap(find.byKey(const Key('READ_BUTTON')));
       expect(primaryTaps, 1);
       expect(restartTaps, 1);
+    },
+  );
+
+  testWidgets(
+    'failed status card displays sanitized error message, failing mirror host, and inline switch mirror button',
+    (WidgetTester tester) async {
+      final busy = ValueNotifier<bool>(false);
+      addTearDown(busy.dispose);
+      var switchMirrorCalls = 0;
+
+      final failedInfo = ComicDownloadInfoDto(
+        host: 'https://old-mirror.invalid',
+        id: 810099,
+        cover: '',
+        title: '诊断展示测试漫画',
+        status: downloads_backend.downloadStatusFailed,
+        coverDownload: false,
+        pageCount: 10,
+        pageDown: 3,
+        deleting: false,
+        labels: const <String>[],
+        tags: const <String>[],
+        description: '',
+        lastErrorCode: 'timeout',
+        lastErrorMessage: '连接超时，请稍后重试或切换分流',
+        lastErrorHost: 'https://old-mirror.invalid',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: <NavigatorObserver>[routeObserver],
+          home: DownloadInfoScreen(
+            _makeDownloadDto(
+              id: 810099,
+              title: '诊断展示测试漫画',
+              status: downloads_backend.downloadStatusFailed,
+              pageCount: 10,
+              pageDown: 3,
+            ),
+            downloadBusyForTest: busy,
+            loadDownloadInfoForTest: (int comicId) async => failedInfo,
+            chooseHostForTest: (context) async {
+              switchMirrorCalls++;
+              return true;
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(downloadInfoStatusBannerKey), findsOneWidget);
+      expect(find.textContaining('连接超时，请稍后重试或切换分流'), findsOneWidget);
+      expect(find.textContaining('old-mirror.invalid'), findsOneWidget);
+      expect(find.byKey(downloadInfoSwitchMirrorButtonKey), findsOneWidget);
+
+      await tester.ensureVisible(find.byKey(downloadInfoSwitchMirrorButtonKey));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadInfoSwitchMirrorButtonKey));
+      await tester.pump();
+      expect(switchMirrorCalls, 1);
+
+      await _unmountAndDrain(tester);
     },
   );
 }

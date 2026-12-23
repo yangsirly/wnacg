@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -209,13 +210,9 @@ class AccountUnrecognizedFavoritesListException extends AccountException {
     : super(AccountErrorKind.invalidResponse, '无法确认返回的是收藏夹列表');
 
   const AccountUnrecognizedFavoritesListException._({
-    _FavoriteListIssue? issue,
-    _FavoriteListIssue? desktopIssue,
-  }) : super._invalidResponseWithDiagnostic(
-         '无法确认返回的是收藏夹列表',
-         issue: issue,
-         desktopIssue: desktopIssue,
-       );
+    super.issue,
+    super.desktopIssue,
+  }) : super._invalidResponseWithDiagnostic('无法确认返回的是收藏夹列表');
 }
 
 /// Returns a fixed, privacy-safe diagnostic code for `invalidResponse`
@@ -304,6 +301,14 @@ abstract class SessionStore {
   Future<void> deleteCookie(String origin);
 }
 
+/// Optional extension of [SessionStore] that persists a mirror-independent
+/// SHA-256 account scope digest separately from per-origin cookie envelopes.
+abstract class AccountScopeSessionStore implements SessionStore {
+  Future<String?> readAccountScope();
+  Future<void> writeAccountScope(String scopeHash);
+  Future<void> deleteAccountScope();
+}
+
 Future<void> Function()? _sessionCheckpointInvalidator;
 final Map<String, Future<void> Function()> _extraSessionCheckpointInvalidators =
     <String, Future<void> Function()>{};
@@ -367,8 +372,10 @@ Future<void> _clearSessionCheckpoints() async {
 
 /// Platform secure storage backed by `flutter_secure_storage`, keyed by the
 /// SHA-256 hash of the canonical HTTPS origin.
-class SecureSessionStore implements SessionStore {
+class SecureSessionStore implements AccountScopeSessionStore {
   static const String _keyPrefix = 'wnacg.account.session.v1.';
+  static const String accountScopeStorageKey = 'wnacg.account.scope.v1';
+  static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
 
   final FlutterSecureStorage _storage;
 
@@ -424,6 +431,30 @@ class SecureSessionStore implements SessionStore {
   Future<void> deleteCookie(String origin) async {
     final canonical = normalizeHttpsOrigin(origin);
     await _storage.delete(key: storageKeyForOrigin(canonical));
+  }
+
+  @override
+  Future<String?> readAccountScope() async {
+    final raw = await _storage.read(key: accountScopeStorageKey);
+    if (raw == null) {
+      return null;
+    }
+    final trimmed = raw.trim().toLowerCase();
+    return _sha256HexPattern.hasMatch(trimmed) ? trimmed : null;
+  }
+
+  @override
+  Future<void> writeAccountScope(String scopeHash) async {
+    final trimmed = scopeHash.trim().toLowerCase();
+    if (!_sha256HexPattern.hasMatch(trimmed)) {
+      return;
+    }
+    await _storage.write(key: accountScopeStorageKey, value: trimmed);
+  }
+
+  @override
+  Future<void> deleteAccountScope() async {
+    await _storage.delete(key: accountScopeStorageKey);
   }
 }
 
@@ -631,7 +662,14 @@ class AccountService {
   final Map<String, _DiscoveredOriginRoutes> _routeCache =
       <String, _DiscoveredOriginRoutes>{};
   final Map<String, int> _sessionEpochs = <String, int>{};
-  String? _verifiedCheckpointOrigin;
+  String? _persistedAccountScopeHash;
+
+  static const String _placeholderLoginNicename = '已登录用户';
+  static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
+  static final RegExp _userIdHrefPattern = RegExp(
+    r'(?:[?&]uid=|users-(?:index|space|profile)-id-)(\d+)',
+    caseSensitive: false,
+  );
 
   AccountService({
     SessionStore? store,
@@ -672,16 +710,92 @@ class AccountService {
   void _bumpSession(String origin) {
     _sessionEpochs[origin] = _epochOf(origin) + 1;
     _routeCache.remove(origin);
-    _verifiedCheckpointOrigin = null;
   }
 
-  /// Only the currently verified site, not account identity. No storage I/O;
-  /// the cache owner adds its app-local nonce when an explicit scan opens it.
+  /// Active mirror-independent SHA-256 account scope hash, or `null` when
+  /// logged out (guest). Performs zero storage I/O.
+  String? get activeAccountScope => _persistedAccountScopeHash;
+
+  /// Loads the persisted mirror-independent account scope from secure storage
+  /// during startup so cold starts and offline launches bind immediately before
+  /// network verification runs.
+  Future<String?> loadPersistedAccountScope() async {
+    if (_persistedAccountScopeHash != null) {
+      return _persistedAccountScopeHash;
+    }
+    final store = _store;
+    if (store is! AccountScopeSessionStore) {
+      return null;
+    }
+    try {
+      final loaded = await store.readAccountScope();
+      if (loaded != null && _sha256HexPattern.hasMatch(loaded)) {
+        _persistedAccountScopeHash ??= loaded;
+      }
+    } catch (_) {
+      // Best-effort hydration; never block startup on secure storage errors.
+    }
+    return _persistedAccountScopeHash;
+  }
+
+  /// Clears the persisted mirror-independent account scope (called on explicit
+  /// logout or confirmed `NO_LOGIN`).
+  Future<void> clearPersistedAccountScope() async {
+    _persistedAccountScopeHash = null;
+    final store = _store;
+    if (store is! AccountScopeSessionStore) {
+      return;
+    }
+    try {
+      await store.deleteAccountScope();
+    } catch (_) {
+      // Best-effort cleanup; never block logout or login state transitions.
+    }
+  }
+
+  Future<void> _persistAccountScope(String scopeHash) async {
+    final store = _store;
+    if (store is! AccountScopeSessionStore) {
+      return;
+    }
+    try {
+      await store.writeAccountScope(scopeHash);
+    } catch (_) {
+      // Local scope persistence failure must never block valid login/browsing.
+    }
+  }
+
+  String _deriveAccountScopeHash(_VerifiedSession verified) {
+    final rawName = verified.user.nicename.trim();
+    if (rawName.isNotEmpty && rawName != _placeholderLoginNicename) {
+      return sha256
+          .convert(utf8.encode('wnacg-account:v1:${rawName.toLowerCase()}'))
+          .toString();
+    }
+    final doc = verified.landingPage.doc;
+    for (final anchor in doc.querySelectorAll('a[href]')) {
+      final href = anchor.attributes['href'] ?? '';
+      final match = _userIdHrefPattern.firstMatch(href);
+      final uid = match?.group(1);
+      if (uid != null && uid.isNotEmpty && uid != '0') {
+        return sha256.convert(utf8.encode('wnacg-account-uid:v1:$uid')).toString();
+      }
+    }
+    final existing = _persistedAccountScopeHash;
+    if (existing != null && _sha256HexPattern.hasMatch(existing)) {
+      return existing;
+    }
+    final rng = math.Random.secure();
+    final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
+    final token = base64UrlEncode(bytes);
+    return sha256.convert(utf8.encode('wnacg-account-local:v1:$token')).toString();
+  }
+
+  /// Mirror-independent SHA-256 account scope hash for the active verified or
+  /// persisted session. No storage I/O.
   String? verifiedSessionCheckpointScope({required String host}) {
-    final origin = normalizeHttpsOrigin(host);
-    return _verifiedCheckpointOrigin == origin
-        ? sha256.convert(utf8.encode(origin)).toString()
-        : null;
+    normalizeHttpsOrigin(host);
+    return _persistedAccountScopeHash;
   }
 
   /// Runs [body] with the current session epoch of [host] pinned: stale
@@ -765,8 +879,10 @@ class AccountService {
   Future<void> clearSession({required String host}) async {
     final origin = normalizeHttpsOrigin(host);
     _bumpSession(origin);
+    _persistedAccountScopeHash = null;
     try {
       await _store.deleteCookie(origin);
+      await clearPersistedAccountScope();
     } on AccountException {
       rethrow;
     } catch (_) {
@@ -807,7 +923,12 @@ class AccountService {
       throw const AccountStorageException();
     } finally {
       _bumpSession(origin);
-      if (saved) await _clearSessionCheckpoints();
+      if (saved) {
+        final nextScope = _deriveAccountScopeHash(verified);
+        _persistedAccountScopeHash = nextScope;
+        await _persistAccountScope(nextScope);
+        await _clearSessionCheckpoints();
+      }
     }
   }
 
@@ -822,15 +943,32 @@ class AccountService {
 
   Future<LoginUser> _loginUser({required String host}) async {
     final origin = normalizeHttpsOrigin(host);
-    _verifiedCheckpointOrigin = null;
-    final cookie = await _requireStoredCookie(origin);
+    final String cookie;
+    try {
+      cookie = await _requireStoredCookie(origin);
+    } on AccountException catch (e) {
+      if (e.kind == AccountErrorKind.noLogin) {
+        await clearPersistedAccountScope();
+      }
+      rethrow;
+    }
     final originUri = Uri.parse(origin);
-    final verified = await _verifySession(
-      originUri: originUri,
-      cookieHeader: cookie,
-    );
+    final _VerifiedSession verified;
+    try {
+      verified = await _verifySession(
+        originUri: originUri,
+        cookieHeader: cookie,
+      );
+    } on AccountException catch (e) {
+      if (e.kind == AccountErrorKind.noLogin) {
+        await clearPersistedAccountScope();
+      }
+      rethrow;
+    }
     _ensurePinnedSessionCurrent();
-    _verifiedCheckpointOrigin = origin;
+    final nextScope = _deriveAccountScopeHash(verified);
+    _persistedAccountScopeHash = nextScope;
+    await _persistAccountScope(nextScope);
     return verified.user;
   }
 
@@ -7752,6 +7890,17 @@ Future<LoginUser> loginUser({required String host}) {
 /// See [AccountService.verifiedSessionCheckpointScope].
 String? verifiedSessionCheckpointScope({required String host}) =>
     _service.verifiedSessionCheckpointScope(host: host);
+
+/// See [AccountService.activeAccountScope].
+String? activeAccountScope() => _service.activeAccountScope;
+
+/// See [AccountService.loadPersistedAccountScope].
+Future<String?> loadPersistedAccountScope() =>
+    _service.loadPersistedAccountScope();
+
+/// See [AccountService.clearPersistedAccountScope].
+Future<void> clearPersistedAccountScope() =>
+    _service.clearPersistedAccountScope();
 
 /// See [AccountService.currentSessionToken].
 AccountSessionToken currentSessionToken({required String host}) {

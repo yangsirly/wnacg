@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../basic/methods.dart';
 import 'reader_direction.dart';
 import 'reader_type.dart';
+import 'two_page_single_cover.dart';
 
 const String comicReaderOverridesPropertyName = 'comicReaderOverridesV1';
 const int comicReaderOverridesSchemaVersion = 1;
@@ -11,15 +12,18 @@ const int maxComicReaderOverrides = 500;
 class ComicReaderOverride {
   final ReaderDirection? direction;
   final ReaderType? type;
+  final bool? twoPageSingleCover;
   final int updatedAt;
 
   const ComicReaderOverride({
     this.direction,
     this.type,
+    this.twoPageSingleCover,
     required this.updatedAt,
   });
 
-  bool get isEmpty => direction == null && type == null;
+  bool get isEmpty =>
+      direction == null && type == null && twoPageSingleCover == null;
 
   Map<String, Object> toJson() {
     final map = <String, Object>{'updatedAt': updatedAt};
@@ -29,6 +33,9 @@ class ComicReaderOverride {
     if (type != null) {
       map['type'] = type!.name;
     }
+    if (twoPageSingleCover != null) {
+      map['twoPageSingleCover'] = twoPageSingleCover!;
+    }
     return map;
   }
 }
@@ -36,11 +43,13 @@ class ComicReaderOverride {
 class EffectiveReaderSettings {
   final ReaderDirection direction;
   final ReaderType type;
+  final bool twoPageSingleCover;
   final bool hasOverride;
 
   const EffectiveReaderSettings({
     required this.direction,
     required this.type,
+    this.twoPageSingleCover = false,
     required this.hasOverride,
   });
 }
@@ -93,7 +102,9 @@ Map<int, ComicReaderOverride> _decodeOverrides(
       if (value is! Map) continue;
       final direction = _parseDirectionValue(value['direction']);
       final type = _parseTypeValue(value['type']);
-      if (direction == null && type == null) continue;
+      final rawSingleCover = value['twoPageSingleCover'];
+      final singleCover = rawSingleCover is bool ? rawSingleCover : null;
+      if (direction == null && type == null && singleCover == null) continue;
       final rawUpdatedAt = value['updatedAt'];
       final updatedAt = rawUpdatedAt is int ? rawUpdatedAt : orderIndex;
       parsed.add(
@@ -102,6 +113,7 @@ Map<int, ComicReaderOverride> _decodeOverrides(
           ComicReaderOverride(
             direction: direction,
             type: type,
+            twoPageSingleCover: singleCover,
             updatedAt: updatedAt,
           ),
         ),
@@ -158,8 +170,6 @@ bool hasComicReaderOverride(int comicId) => _overrides.containsKey(comicId);
 
 int get comicReaderOverrideCount => _overrides.length;
 
-ComicReaderOverride? comicReaderOverrideFor(int comicId) => _overrides[comicId];
-
 EffectiveReaderSettings resolveReaderSettingsForComic(int comicId) {
   final override = _overrides.remove(comicId);
   if (override != null) {
@@ -167,9 +177,11 @@ EffectiveReaderSettings resolveReaderSettingsForComic(int comicId) {
   }
   final direction = override?.direction ?? currentReaderDirection;
   final type = override?.type ?? readerTypeForDirection(direction);
+  final singleCover = override?.twoPageSingleCover ?? twoPageSingleCover;
   return EffectiveReaderSettings(
     direction: direction,
     type: type,
+    twoPageSingleCover: singleCover,
     hasOverride: override != null,
   );
 }
@@ -182,10 +194,7 @@ Future<void> _enqueueMutation(
     mutate(draft);
     _evictOverflow(draft);
     final encoded = _encodeOverrides(draft);
-    await methods.saveProperty(
-      k: comicReaderOverridesPropertyName,
-      v: encoded,
-    );
+    await methods.saveProperty(k: comicReaderOverridesPropertyName, v: encoded);
     _overrides
       ..clear()
       ..addAll(draft);
@@ -206,6 +215,7 @@ Future<void> setComicReaderDirectionOverride(
     draft[comicId] = ComicReaderOverride(
       direction: direction,
       type: nextType,
+      twoPageSingleCover: existing?.twoPageSingleCover,
       updatedAt: nowMs ?? DateTime.now().millisecondsSinceEpoch,
     );
   });
@@ -224,6 +234,23 @@ Future<void> setComicReaderTypeOverride(
     draft[comicId] = ComicReaderOverride(
       direction: resolvedDirection,
       type: type,
+      twoPageSingleCover: existing?.twoPageSingleCover,
+      updatedAt: nowMs ?? DateTime.now().millisecondsSinceEpoch,
+    );
+  });
+}
+
+Future<void> setComicReaderTwoPageSingleCoverOverride(
+  int comicId,
+  bool singleCover, {
+  int? nowMs,
+}) {
+  return _enqueueMutation((draft) {
+    final existing = draft.remove(comicId);
+    draft[comicId] = ComicReaderOverride(
+      direction: existing?.direction,
+      type: existing?.type,
+      twoPageSingleCover: singleCover,
       updatedAt: nowMs ?? DateTime.now().millisecondsSinceEpoch,
     );
   });

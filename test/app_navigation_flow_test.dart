@@ -165,10 +165,7 @@ void main() {
     );
   }
 
-  Future<void> drainAsyncAndPump(
-    WidgetTester tester, {
-    int cycles = 5,
-  }) async {
+  Future<void> drainAsyncAndPump(WidgetTester tester, {int cycles = 5}) async {
     for (var i = 0; i < cycles; i++) {
       await tester.pump();
       await tester.runAsync(
@@ -376,7 +373,9 @@ void main() {
               return _utf8Html(_syntheticHomeHtml(label: '甲源首页'));
             }
             if (request.url.path == '/albums.html') {
-              return _utf8Html(_syntheticListHtml(prefix: '更新项', startId: 2100));
+              return _utf8Html(
+                _syntheticListHtml(prefix: '更新项', startId: 2100),
+              );
             }
             throw SocketException(
               'Offline-first quick resume must not request ${request.url}',
@@ -502,13 +501,20 @@ void main() {
           tester,
           () =>
               find.byType(ComicHistoriesScreen).evaluate().isNotEmpty &&
-              find.byKey(shelfMoreMenuButtonKey).hitTestable().evaluate().isNotEmpty,
+              find
+                  .byKey(shelfMoreMenuButtonKey)
+                  .hitTestable()
+                  .evaluate()
+                  .isNotEmpty,
           debugLabel: 'ComicHistoriesScreen opened from Bookshelf',
         );
         // Allow MaterialPageRoute push transition to settle into viewport bounds.
         await tester.pump(const Duration(milliseconds: 450));
 
-        expect(find.byKey(shelfMoreMenuButtonKey).hitTestable(), findsOneWidget);
+        expect(
+          find.byKey(shelfMoreMenuButtonKey).hitTestable(),
+          findsOneWidget,
+        );
         expect(find.byKey(shelfClearHistoryButtonKey), findsNothing);
         expect(find.byIcon(Icons.delete_forever), findsNothing);
         await tester.tap(find.byKey(shelfMoreMenuButtonKey).hitTestable());
@@ -547,9 +553,11 @@ void main() {
         );
         await pumpUntil(
           tester,
-          () => find.byType(FavouriteScreen).evaluate().isNotEmpty &&
+          () =>
+              find.byType(FavouriteScreen).evaluate().isNotEmpty &&
               homeTab.hitTestable().evaluate().isNotEmpty,
-          debugLabel: 'Bookshelf restored and Home tab hit-testable after history clear',
+          debugLabel:
+              'Bookshelf restored and Home tab hit-testable after history clear',
         );
         await tapMainTab(tester, '首页');
         await pumpUntil(
@@ -832,924 +840,996 @@ void main() {
   });
 
   group(
-      'AppScreen 4-tab kept-alive Bookshelf session isolation, host switch, logout, and stale async guards',
-      () {
-    testWidgets(
-      'kept-alive Bookshelf tab resets to guest prompt after Settings UI logout while offstage on Home tab, with no stale content or post-logout requests',
-      (tester) async {
-        await initIsolatedAppStorage(tester, 'bookshelf_logout_');
-        final store = _MemorySessionStore();
-        await store.writeCookie(_originA, _cookieA);
+    'AppScreen 4-tab kept-alive Bookshelf session isolation, host switch, logout, and stale async guards',
+    () {
+      testWidgets(
+        'kept-alive Bookshelf tab resets to guest prompt after Settings UI logout while offstage on Home tab, with no stale content or post-logout requests',
+        (tester) async {
+          await initIsolatedAppStorage(tester, 'bookshelf_logout_');
+          final store = _MemorySessionStore();
+          await store.writeCookie(_originA, _cookieA);
 
-        site.setSiteHttpClient(
-          MockClient((request) async {
-            siteRequests.add(request.url);
-            if (request.url.path == '/') {
-              return _utf8Html(_syntheticHomeHtml(label: '甲源首页'));
-            }
-            return _utf8Html('not found', statusCode: 404);
-          }),
-        );
-
-        account.configureAccountServiceForTest(
-          account.AccountService(
-            store: store,
-            client: MockClient((request) async {
-              expect(request.method, 'GET');
-              expect(request.url.origin, _originA);
-              final cookie = request.headers['cookie'] ?? '';
-              accountRequests.add(
-                _RecordedAccountRequest(url: request.url, cookieHeader: cookie),
-              );
-              return _routeAccountResponse(
-                request: request,
-                cookieHeader: cookie,
-                includeNumericFolderFixture: true,
-              );
-            }),
-          ),
-        );
-
-        await runRealAsync<void>(tester, () => login_state.initLogin());
-        expect(login_state.loginState, login_state.LoginState.success);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            navigatorObservers: [routeObserver],
-            home: const AppScreen(),
-          ),
-        );
-        await pumpUntil(
-          tester,
-          () => find.text('甲源首页作品-41000').evaluate().isNotEmpty,
-          debugLabel: 'Home loaded on Origin A',
-        );
-
-        // Open Bookshelf tab -> kept alive in AppScreen's IndexedStack.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () =>
-              find.byType(FavouriteScreen).evaluate().isNotEmpty &&
-              find.text('甲源收藏-1').evaluate().isNotEmpty,
-          debugLabel: 'Bookshelf loaded Origin A favorites',
-        );
-
-        // Authenticated Bookshelf and Detail use the same verified route for
-        // the real numeric folder, not the similarly labeled pagination link.
-        const numericFolderPath = '/users-users_fav-c-42.html';
-        final selector = find
-            .descendant(
-              of: find.byType(AppBar),
-              matching: find.byKey(favouritePartitionSelectorKey),
-            )
-            .hitTestable();
-        final picker = find.byType(BottomSheet);
-        Finder choice(String title) => find.ancestor(
-          of: find.descendant(of: picker, matching: find.text(title)),
-          matching: find.byType(ListTile),
-        );
-        final requestedNumericFolder = accountRequests.where(
-          (request) => request.url.path == numericFolderPath,
-        );
-        expect(find.byKey(favouritePartitionSelectorKey), findsOneWidget);
-        expect(find.byKey(favouritePartitionManageButtonKey), findsNothing);
-        expect(find.descendant(of: selector, matching: find.text('全部')), findsOneWidget);
-        expect(requestedNumericFolder, isEmpty);
-        await tester.tap(selector);
-        await pumpUntil(
-          tester,
-          () => choice('1').evaluate().isNotEmpty,
-          debugLabel: 'authenticated numeric partition choice is loaded',
-        );
-        // Loaded elements can precede the end of the sheet's slide animation.
-        // Settle that transition, then hit the actual ListTile, not its label.
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 400));
-        expect(picker, findsOneWidget);
-        await tester.ensureVisible(choice('1'));
-        await tester.pump();
-        expect(choice('全部').hitTestable(), findsOneWidget);
-        expect(choice('甲源精选').hitTestable(), findsOneWidget);
-        expect(choice('1').hitTestable(), findsOneWidget);
-        expect(choice('2'), findsNothing);
-        expect(requestedNumericFolder, isEmpty);
-        await tester.tap(choice('1').hitTestable());
-        await pumpUntil(
-          tester,
-          () => find.text('甲源数字收藏本-42').evaluate().isNotEmpty,
-          debugLabel: 'display-name 1 loads canonical Origin A partition 42',
-        );
-        expect(find.descendant(of: selector, matching: find.text('1')), findsOneWidget);
-        expect(find.text('甲源收藏-1'), findsNothing);
-        expect(requestedNumericFolder, hasLength(1));
-        expect(requestedNumericFolder.single.url.origin, _originA);
-        expect(requestedNumericFolder.single.cookieHeader, _cookieA);
-        expect(accountRequests.where((request) => const {
-          '/users-users_fav-c-1.html', '/users-users_fav-c-99.html',
-        }.contains(request.url.path)), isEmpty);
-
-        await tester.pump(const Duration(milliseconds: 400));
-        await tester.tap(selector);
-        await pumpUntil(
-          tester,
-          () => choice('全部').evaluate().isNotEmpty,
-          debugLabel: 'All option available after opening numeric folder',
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 400));
-        expect(choice('全部').hitTestable(), findsOneWidget);
-        await tester.tap(choice('全部').hitTestable());
-        await pumpUntil(
-          tester,
-          () => find.text('甲源收藏-1').evaluate().isNotEmpty,
-          debugLabel: 'return from numeric folder to authenticated All shelf',
-        );
-        expect(find.text('甲源数字收藏本-42'), findsNothing);
-        expect(requestedNumericFolder, hasLength(1));
-
-        // Select Origin A partition 11 ("甲源精选") to ensure partition state
-        // is also cleared on logout.
-        await tester.tap(selector);
-        await pumpUntil(
-          tester,
-          () => choice('甲源精选').hitTestable().evaluate().isNotEmpty,
-          debugLabel: 'Origin A partition picker opened',
-        );
-        await tester.tap(choice('甲源精选').hitTestable());
-        await pumpUntil(
-          tester,
-          () => find.text('甲源精选本-11').evaluate().isNotEmpty,
-          debugLabel: 'Origin A partition 11 list loaded',
-        );
-
-        // Switch back to Home tab; Bookshelf remains alive offstage.
-        await tapMainTab(tester, '首页');
-        await tester.pumpAndSettle();
-        expect(find.byType(FavouriteScreen, skipOffstage: false), findsOneWidget);
-
-        // Log out via real Settings -> LoginStateSetting -> 退出登录 UI flow.
-        await tester.tap(find.byIcon(Icons.settings));
-        await pumpUntil(
-          tester,
-          () =>
-              find.byType(SettingsScreen).evaluate().isNotEmpty &&
-              find.text('登录成功').evaluate().isNotEmpty,
-          debugLabel: 'SettingsScreen opened showing logged-in state',
-        );
-        await tester.tap(find.text('登录成功'));
-        await pumpUntil(
-          tester,
-          () => find.text('退出登录').evaluate().isNotEmpty,
-          debugLabel: 'Account session dialog opened',
-        );
-
-        final accountCountAtLogout = accountRequests.length;
-        await tester.tap(find.text('退出登录'));
-        await pumpUntil(
-          tester,
-          () =>
-              login_state.loginState == login_state.LoginState.noLogin &&
-              find.text('未登录').evaluate().isNotEmpty,
-          debugLabel: 'logout completed in Settings',
-        );
-
-        await tester.pageBack();
-        await pumpUntil(
-          tester,
-          () => find.byType(SettingsScreen).evaluate().isEmpty,
-          debugLabel: 'returned from Settings to AppScreen',
-        );
-
-        // Switch back to the kept-alive Bookshelf tab -> must show guest prompt,
-        // zero stale Origin A items/partitions, and zero post-logout requests.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => find.byKey(favouriteGuestLoginPromptKey).evaluate().isNotEmpty,
-          debugLabel: 'kept-alive Bookshelf switched to guest prompt',
-        );
-
-        expect(find.text('登录后查看我的书架'), findsOneWidget);
-        expect(find.byKey(favouriteLoginButtonKey), findsOneWidget);
-        expect(find.text('甲源收藏-1'), findsNothing);
-        expect(find.text('甲源精选本-11'), findsNothing);
-        expect(find.text('甲源精选'), findsNothing);
-        expect(find.byKey(favouritePartitionSelectorKey), findsNothing);
-        expect(accountRequests.length, accountCountAtLogout);
-        expect(
-          await runRealAsync<String?>(tester, () => store.readCookie(_originA)),
-          isNull,
-        );
-        expect(rawHttpRequests, isEmpty);
-        expect(tester.takeException(), isNull);
-
-        await unmountAndDrain(tester);
-      },
-    );
-
-    testWidgets(
-      'kept-alive Bookshelf tab switching from logged-in Origin A to unauthenticated Origin B shows guest prompt with zero cross-origin requests or stale content',
-      (tester) async {
-        await initIsolatedAppStorage(tester, 'bookshelf_switch_guest_');
-        final store = _MemorySessionStore();
-        await store.writeCookie(_originA, _cookieA);
-        // Intentionally NO cookie for _originB.
-
-        site.setSiteHttpClient(
-          MockClient((request) async {
-            siteRequests.add(request.url);
-            if (request.url.path == '/') {
-              final label = request.url.host == _hostB ? '乙源首页' : '甲源首页';
-              return _utf8Html(_syntheticHomeHtml(label: label));
-            }
-            return _utf8Html('not found', statusCode: 404);
-          }),
-        );
-
-        account.configureAccountServiceForTest(
-          account.AccountService(
-            store: store,
-            client: MockClient((request) async {
-              final cookie = request.headers['cookie'] ?? '';
-              accountRequests.add(
-                _RecordedAccountRequest(url: request.url, cookieHeader: cookie),
-              );
-              return _routeAccountResponse(
-                request: request,
-                cookieHeader: cookie,
-              );
-            }),
-          ),
-        );
-
-        await runRealAsync<void>(tester, () => login_state.initLogin());
-        expect(login_state.loginState, login_state.LoginState.success);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            navigatorObservers: [routeObserver],
-            home: const AppScreen(),
-          ),
-        );
-        await pumpUntil(
-          tester,
-          () => find.text('甲源首页作品-41000').evaluate().isNotEmpty,
-          debugLabel: 'Home loaded Origin A',
-        );
-
-        // Mount and load Bookshelf on Origin A, then keep it alive offstage.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => find.text('甲源收藏-1').evaluate().isNotEmpty,
-          debugLabel: 'Bookshelf loaded Origin A',
-        );
-        await tapMainTab(tester, '首页');
-        await tester.pumpAndSettle();
-
-        final accountBeforeSwitch = accountRequests.length;
-        final siteBeforeSwitch = siteRequests.length;
-
-        // Switch mirror to unauthenticated Origin B while Bookshelf is kept alive offstage.
-        final switched = await runRealAsync<bool>(
-          tester,
-          () => host_config.applyHostSelection(_originB, isCustom: false),
-        );
-        expect(switched, isTrue);
-
-        await pumpUntil(
-          tester,
-          () =>
-              login_state.loginState == login_state.LoginState.noLogin &&
-              find.text('乙源首页作品-41000').evaluate().isNotEmpty,
-          debugLabel: 'Origin B guest state & Home reloaded',
-        );
-
-        // Switch back to kept-alive Bookshelf tab.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => find.byKey(favouriteGuestLoginPromptKey).evaluate().isNotEmpty,
-          debugLabel: 'Bookshelf shows guest prompt on Origin B',
-        );
-
-        expect(find.text('登录后查看我的书架'), findsOneWidget);
-        expect(find.text('甲源收藏-1'), findsNothing);
-        expect(find.text('甲源精选'), findsNothing);
-        expect(find.byKey(favouritePartitionSelectorKey), findsNothing);
-
-        // Zero account requests fired after switching to unauthenticated Origin B.
-        final postSwitchAccount = accountRequests.sublist(accountBeforeSwitch);
-        expect(postSwitchAccount, isEmpty);
-
-        // All post-switch site requests target ONLY Origin B (zero Origin A calls).
-        final postSwitchSite = siteRequests.sublist(siteBeforeSwitch);
-        expect(postSwitchSite, isNotEmpty);
-        expect(postSwitchSite.every((u) => u.host == _hostB), isTrue);
-
-        // Strict origin cookie isolation across entire run.
-        expect(
-          accountRequests.every(
-            (r) =>
-                r.url.host == _hostA &&
-                r.cookieHeader.contains(_cookieA) &&
-                !r.cookieHeader.contains(_cookieB),
-          ),
-          isTrue,
-        );
-        expect(rawHttpRequests, isEmpty);
-        expect(tester.takeException(), isNull);
-
-        await unmountAndDrain(tester);
-      },
-    );
-
-    testWidgets(
-      'kept-alive Bookshelf tab switching from logged-in Origin A to logged-in Origin B reloads Origin B, resets partition, and sends zero cross-origin requests',
-      (tester) async {
-        await initIsolatedAppStorage(tester, 'bookshelf_switch_authed_');
-        final store = _MemorySessionStore();
-        await store.writeCookie(_originA, _cookieA);
-        await store.writeCookie(_originB, _cookieB);
-
-        site.setSiteHttpClient(
-          MockClient((request) async {
-            siteRequests.add(request.url);
-            if (request.url.path == '/') {
-              final label = request.url.host == _hostB ? '乙源首页' : '甲源首页';
-              return _utf8Html(_syntheticHomeHtml(label: label));
-            }
-            return _utf8Html('not found', statusCode: 404);
-          }),
-        );
-
-        account.configureAccountServiceForTest(
-          account.AccountService(
-            store: store,
-            client: MockClient((request) async {
-              final cookie = request.headers['cookie'] ?? '';
-              accountRequests.add(
-                _RecordedAccountRequest(url: request.url, cookieHeader: cookie),
-              );
-              return _routeAccountResponse(
-                request: request,
-                cookieHeader: cookie,
-              );
-            }),
-          ),
-        );
-
-        await runRealAsync<void>(tester, () => login_state.initLogin());
-        expect(login_state.loginState, login_state.LoginState.success);
-        expect(login_state.loginUserInfo?.nicename, 'AlphaReader');
-
-        await tester.pumpWidget(
-          MaterialApp(
-            navigatorObservers: [routeObserver],
-            home: const AppScreen(),
-          ),
-        );
-        await pumpUntil(
-          tester,
-          () => find.text('甲源首页作品-41000').evaluate().isNotEmpty,
-          debugLabel: 'Home loaded Origin A',
-        );
-
-        // Open Bookshelf on Origin A and choose Origin A partition 11.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => find.text('甲源收藏-1').evaluate().isNotEmpty,
-          debugLabel: 'Bookshelf loaded Origin A all',
-        );
-        await tester.tap(find.byKey(favouritePartitionSelectorKey).hitTestable());
-        await pumpUntil(
-          tester,
-          () => find
-              .descendant(
-                of: find.byType(BottomSheet),
-                matching: find.text('甲源精选'),
-              )
-              .hitTestable()
-              .evaluate()
-              .isNotEmpty,
-          debugLabel: 'Origin A partition sheet opened',
-        );
-        await tester.tap(
-          find
-              .descendant(
-                of: find.byType(BottomSheet),
-                matching: find.text('甲源精选'),
-              )
-              .hitTestable(),
-        );
-        await pumpUntil(
-          tester,
-          () => find.text('甲源精选本-11').evaluate().isNotEmpty,
-          debugLabel: 'Origin A partition 11 loaded',
-        );
-
-        // Move back to Home tab so Bookshelf is kept alive offstage.
-        await tapMainTab(tester, '首页');
-        await tester.pumpAndSettle();
-
-        final accountBeforeSwitch = accountRequests.length;
-        final siteBeforeSwitch = siteRequests.length;
-
-        // Switch mirror to logged-in Origin B.
-        final switched = await runRealAsync<bool>(
-          tester,
-          () => host_config.applyHostSelection(_originB, isCustom: false),
-        );
-        expect(switched, isTrue);
-
-        await pumpUntil(
-          tester,
-          () =>
-              login_state.loginState == login_state.LoginState.success &&
-              login_state.loginUserInfo?.nicename == 'BetaReader' &&
-              find.text('乙源首页作品-41000').evaluate().isNotEmpty,
-          debugLabel: 'Origin B authenticated and Home reloaded',
-        );
-
-        // Switch back to Bookshelf tab -> must show Origin B default ("全部")
-        // list without any Origin A content or stale partition id 11.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => find.text('乙源收藏-1').evaluate().isNotEmpty,
-          debugLabel: 'Bookshelf reloaded Origin B favorites',
-        );
-
-        expect(find.text('全部'), findsOneWidget);
-        expect(find.text('乙源收藏-1'), findsOneWidget);
-        expect(find.text('甲源收藏-1'), findsNothing);
-        expect(find.text('甲源精选本-11'), findsNothing);
-        expect(find.text('甲源精选'), findsNothing);
-
-        // Partition selector must list ONLY Origin B partitions.
-        await tester.tap(find.byKey(favouritePartitionSelectorKey).hitTestable());
-        await pumpUntil(
-          tester,
-          () => find
-              .descendant(
-                of: find.byType(BottomSheet),
-                matching: find.text('乙源书单'),
-              )
-              .hitTestable()
-              .evaluate()
-              .isNotEmpty,
-          debugLabel: 'Origin B partition sheet opened',
-        );
-        expect(find.text('甲源精选'), findsNothing);
-        await tester.tap(
-          find
-              .descendant(
-                of: find.byType(BottomSheet),
-                matching: find.text('乙源书单'),
-              )
-              .hitTestable(),
-        );
-        await pumpUntil(
-          tester,
-          () => find.text('乙源书单本-22').evaluate().isNotEmpty,
-          debugLabel: 'Origin B partition 22 loaded',
-        );
-
-        // Verify zero cross-origin requests and zero cross-origin cookies.
-        final postSwitchAccount = accountRequests.sublist(accountBeforeSwitch);
-        final postSwitchSite = siteRequests.sublist(siteBeforeSwitch);
-        expect(postSwitchAccount, isNotEmpty);
-        expect(postSwitchSite, isNotEmpty);
-        expect(postSwitchAccount.every((r) => r.url.host == _hostB), isTrue);
-        expect(postSwitchSite.every((u) => u.host == _hostB), isTrue);
-        expect(
-          postSwitchAccount.every(
-            (r) =>
-                r.cookieHeader.contains(_cookieB) &&
-                !r.cookieHeader.contains(_cookieA),
-          ),
-          isTrue,
-        );
-        // Origin B must never be requested with Origin A's old partition id 11.
-        expect(
-          postSwitchAccount.any((r) => r.url.path.contains('-c-11')),
-          isFalse,
-        );
-        expect(rawHttpRequests, isEmpty);
-        expect(tester.takeException(), isNull);
-
-        await unmountAndDrain(tester);
-      },
-    );
-
-    testWidgets(
-      'async stale Origin A favorites and partitions resolving after logout while Bookshelf is kept alive must not backfill',
-      (tester) async {
-        await initIsolatedAppStorage(tester, 'stale_after_logout_');
-        final store = _MemorySessionStore();
-        await store.writeCookie(_originA, _cookieA);
-
-        final pendingOriginAFavCompleters = <Completer<http.Response>>[];
-
-        site.setSiteHttpClient(
-          MockClient((request) async {
-            siteRequests.add(request.url);
-            if (request.url.path == '/') {
-              return _utf8Html(_syntheticHomeHtml(label: '甲源首页'));
-            }
-            return _utf8Html('not found', statusCode: 404);
-          }),
-        );
-
-        account.configureAccountServiceForTest(
-          account.AccountService(
-            store: store,
-            client: MockClient((request) async {
-              final cookie = request.headers['cookie'] ?? '';
-              accountRequests.add(
-                _RecordedAccountRequest(url: request.url, cookieHeader: cookie),
-              );
-              if (request.url.host == _hostA &&
-                  request.url.path == '/users-users_fav.html') {
-                final completer = Completer<http.Response>();
-                pendingOriginAFavCompleters.add(completer);
-                return completer.future;
+          site.setSiteHttpClient(
+            MockClient((request) async {
+              siteRequests.add(request.url);
+              if (request.url.path == '/') {
+                return _utf8Html(_syntheticHomeHtml(label: '甲源首页'));
               }
-              return _routeAccountResponse(
-                request: request,
-                cookieHeader: cookie,
-              );
+              return _utf8Html('not found', statusCode: 404);
             }),
-          ),
-        );
+          );
 
-        await runRealAsync<void>(tester, () => login_state.initLogin());
-        expect(login_state.loginState, login_state.LoginState.success);
+          account.configureAccountServiceForTest(
+            account.AccountService(
+              store: store,
+              client: MockClient((request) async {
+                expect(request.method, 'GET');
+                expect(request.url.origin, _originA);
+                final cookie = request.headers['cookie'] ?? '';
+                accountRequests.add(
+                  _RecordedAccountRequest(
+                    url: request.url,
+                    cookieHeader: cookie,
+                  ),
+                );
+                return _routeAccountResponse(
+                  request: request,
+                  cookieHeader: cookie,
+                  includeNumericFolderFixture: true,
+                );
+              }),
+            ),
+          );
 
-        await tester.pumpWidget(
-          MaterialApp(
-            navigatorObservers: [routeObserver],
-            home: const AppScreen(),
-          ),
-        );
-        await pumpUntil(
-          tester,
-          () => find.text('甲源首页作品-41000').evaluate().isNotEmpty,
-          debugLabel: 'Home loaded before delayed Bookshelf',
-        );
+          await runRealAsync<void>(tester, () => login_state.initLogin());
+          expect(login_state.loginState, login_state.LoginState.success);
 
-        // Visit Bookshelf -> both _refreshPartitions() and ComicPager._fetch(1)
-        // issue in-flight requests to Origin A and stay pending.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => pendingOriginAFavCompleters.length >= 2,
-          debugLabel: 'Origin A partitions & list requests in-flight',
-        );
+          await tester.pumpWidget(
+            MaterialApp(
+              navigatorObservers: [routeObserver],
+              home: const AppScreen(),
+            ),
+          );
+          await pumpUntil(
+            tester,
+            () => find.text('甲源首页作品-41000').evaluate().isNotEmpty,
+            debugLabel: 'Home loaded on Origin A',
+          );
 
-        // Switch back to Home tab while Bookshelf stays alive with pending requests.
-        await tapMainTab(tester, '首页');
-        await tester.pump();
+          // Open Bookshelf tab -> kept alive in AppScreen's IndexedStack.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () =>
+                find.byType(FavouriteScreen).evaluate().isNotEmpty &&
+                find.text('甲源收藏-1').evaluate().isNotEmpty,
+            debugLabel: 'Bookshelf loaded Origin A favorites',
+          );
 
-        // Log out while Origin A requests are still pending.
-        await runRealAsync<void>(tester, () => login_state.logout());
-        expect(login_state.loginState, login_state.LoginState.noLogin);
-        await drainAsyncAndPump(tester, cycles: 2);
+          // Authenticated Bookshelf and Detail use the same verified route for
+          // the real numeric folder, not the similarly labeled pagination link.
+          const numericFolderPath = '/users-users_fav-c-42.html';
+          final selector = find
+              .descendant(
+                of: find.byType(AppBar),
+                matching: find.byKey(favouritePartitionSelectorKey),
+              )
+              .hitTestable();
+          final picker = find.byType(BottomSheet);
+          Finder choice(String title) => find.ancestor(
+            of: find.descendant(of: picker, matching: find.text(title)),
+            matching: find.byType(ListTile),
+          );
+          final requestedNumericFolder = accountRequests.where(
+            (request) => request.url.path == numericFolderPath,
+          );
+          expect(find.byKey(favouritePartitionSelectorKey), findsOneWidget);
+          expect(find.byKey(favouritePartitionManageButtonKey), findsNothing);
+          expect(
+            find.descendant(of: selector, matching: find.text('全部')),
+            findsOneWidget,
+          );
+          expect(requestedNumericFolder, isEmpty);
+          await tester.tap(selector);
+          await pumpUntil(
+            tester,
+            () => choice('1').evaluate().isNotEmpty,
+            debugLabel: 'authenticated numeric partition choice is loaded',
+          );
+          // Loaded elements can precede the end of the sheet's slide animation.
+          // Settle that transition, then hit the actual ListTile, not its label.
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(picker, findsOneWidget);
+          await tester.ensureVisible(choice('1'));
+          await tester.pump();
+          expect(choice('全部').hitTestable(), findsOneWidget);
+          expect(choice('甲源精选').hitTestable(), findsOneWidget);
+          expect(choice('1').hitTestable(), findsOneWidget);
+          expect(choice('2'), findsNothing);
+          expect(requestedNumericFolder, isEmpty);
+          await tester.tap(choice('1').hitTestable());
+          await pumpUntil(
+            tester,
+            () => find.text('甲源数字收藏本-42').evaluate().isNotEmpty,
+            debugLabel: 'display-name 1 loads canonical Origin A partition 42',
+          );
+          expect(
+            find.descendant(of: selector, matching: find.text('1')),
+            findsOneWidget,
+          );
+          expect(find.text('甲源收藏-1'), findsNothing);
+          expect(requestedNumericFolder, hasLength(1));
+          expect(requestedNumericFolder.single.url.origin, _originA);
+          expect(requestedNumericFolder.single.cookieHeader, _cookieA);
+          expect(
+            accountRequests.where(
+              (request) => const {
+                '/users-users_fav-c-1.html',
+                '/users-users_fav-c-99.html',
+              }.contains(request.url.path),
+            ),
+            isEmpty,
+          );
 
-        // Complete all stale Origin A requests AFTER logout.
-        for (final completer in pendingOriginAFavCompleters) {
-          if (!completer.isCompleted) {
-            completer.complete(
-              _utf8Html(
-                _favoritesHtml(
-                  userName: 'AlphaReader',
-                  partitionId: 91,
-                  partitionName: '甲源迟到分区',
-                  comicId: 79001,
-                  comicTitle: '甲源迟到旧漫-99',
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.tap(selector);
+          await pumpUntil(
+            tester,
+            () => choice('全部').evaluate().isNotEmpty,
+            debugLabel: 'All option available after opening numeric folder',
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(choice('全部').hitTestable(), findsOneWidget);
+          await tester.tap(choice('全部').hitTestable());
+          await pumpUntil(
+            tester,
+            () => find.text('甲源收藏-1').evaluate().isNotEmpty,
+            debugLabel: 'return from numeric folder to authenticated All shelf',
+          );
+          expect(find.text('甲源数字收藏本-42'), findsNothing);
+          expect(requestedNumericFolder, hasLength(1));
+
+          // Select Origin A partition 11 ("甲源精选") to ensure partition state
+          // is also cleared on logout.
+          await tester.tap(selector);
+          await pumpUntil(
+            tester,
+            () => choice('甲源精选').hitTestable().evaluate().isNotEmpty,
+            debugLabel: 'Origin A partition picker opened',
+          );
+          await tester.tap(choice('甲源精选').hitTestable());
+          await pumpUntil(
+            tester,
+            () => find.text('甲源精选本-11').evaluate().isNotEmpty,
+            debugLabel: 'Origin A partition 11 list loaded',
+          );
+
+          // Switch back to Home tab; Bookshelf remains alive offstage.
+          await tapMainTab(tester, '首页');
+          await tester.pumpAndSettle();
+          expect(
+            find.byType(FavouriteScreen, skipOffstage: false),
+            findsOneWidget,
+          );
+
+          // Log out via real Settings -> LoginStateSetting -> 退出登录 UI flow.
+          await tester.tap(find.byIcon(Icons.settings));
+          await pumpUntil(
+            tester,
+            () =>
+                find.byType(SettingsScreen).evaluate().isNotEmpty &&
+                find.text('登录成功').evaluate().isNotEmpty,
+            debugLabel: 'SettingsScreen opened showing logged-in state',
+          );
+          await tester.tap(find.text('登录成功'));
+          await pumpUntil(
+            tester,
+            () => find.text('退出登录').evaluate().isNotEmpty,
+            debugLabel: 'Account session dialog opened',
+          );
+
+          final accountCountAtLogout = accountRequests.length;
+          await tester.tap(find.text('退出登录'));
+          await pumpUntil(
+            tester,
+            () => find
+                .byKey(login_state.logoutConfirmSubmitKey)
+                .evaluate()
+                .isNotEmpty,
+            debugLabel: 'logout confirmation dialog opened',
+          );
+          await tester.tap(find.byKey(login_state.logoutConfirmSubmitKey));
+          await pumpUntil(
+            tester,
+            () =>
+                login_state.loginState == login_state.LoginState.noLogin &&
+                find.text('未登录').evaluate().isNotEmpty,
+            debugLabel: 'logout completed in Settings',
+          );
+
+          await tester.pageBack();
+          await pumpUntil(
+            tester,
+            () => find.byType(SettingsScreen).evaluate().isEmpty,
+            debugLabel: 'returned from Settings to AppScreen',
+          );
+
+          // Switch back to the kept-alive Bookshelf tab -> must show guest prompt,
+          // zero stale Origin A items/partitions, and zero post-logout requests.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () =>
+                find.byKey(favouriteGuestLoginPromptKey).evaluate().isNotEmpty,
+            debugLabel: 'kept-alive Bookshelf switched to guest prompt',
+          );
+
+          expect(find.text('登录后查看我的书架'), findsOneWidget);
+          expect(find.byKey(favouriteLoginButtonKey), findsOneWidget);
+          expect(find.text('甲源收藏-1'), findsNothing);
+          expect(find.text('甲源精选本-11'), findsNothing);
+          expect(find.text('甲源精选'), findsNothing);
+          expect(find.byKey(favouritePartitionSelectorKey), findsNothing);
+          expect(accountRequests.length, accountCountAtLogout);
+          expect(
+            await runRealAsync<String?>(
+              tester,
+              () => store.readCookie(_originA),
+            ),
+            isNull,
+          );
+          expect(rawHttpRequests, isEmpty);
+          expect(tester.takeException(), isNull);
+
+          await unmountAndDrain(tester);
+        },
+      );
+
+      testWidgets(
+        'kept-alive Bookshelf tab switching from logged-in Origin A to unauthenticated Origin B shows guest prompt with zero cross-origin requests or stale content',
+        (tester) async {
+          await initIsolatedAppStorage(tester, 'bookshelf_switch_guest_');
+          final store = _MemorySessionStore();
+          await store.writeCookie(_originA, _cookieA);
+          // Intentionally NO cookie for _originB.
+
+          site.setSiteHttpClient(
+            MockClient((request) async {
+              siteRequests.add(request.url);
+              if (request.url.path == '/') {
+                final label = request.url.host == _hostB ? '乙源首页' : '甲源首页';
+                return _utf8Html(_syntheticHomeHtml(label: label));
+              }
+              return _utf8Html('not found', statusCode: 404);
+            }),
+          );
+
+          account.configureAccountServiceForTest(
+            account.AccountService(
+              store: store,
+              client: MockClient((request) async {
+                final cookie = request.headers['cookie'] ?? '';
+                accountRequests.add(
+                  _RecordedAccountRequest(
+                    url: request.url,
+                    cookieHeader: cookie,
+                  ),
+                );
+                return _routeAccountResponse(
+                  request: request,
+                  cookieHeader: cookie,
+                );
+              }),
+            ),
+          );
+
+          await runRealAsync<void>(tester, () => login_state.initLogin());
+          expect(login_state.loginState, login_state.LoginState.success);
+
+          await tester.pumpWidget(
+            MaterialApp(
+              navigatorObservers: [routeObserver],
+              home: const AppScreen(),
+            ),
+          );
+          await pumpUntil(
+            tester,
+            () => find.text('甲源首页作品-41000').evaluate().isNotEmpty,
+            debugLabel: 'Home loaded Origin A',
+          );
+
+          // Mount and load Bookshelf on Origin A, then keep it alive offstage.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () => find.text('甲源收藏-1').evaluate().isNotEmpty,
+            debugLabel: 'Bookshelf loaded Origin A',
+          );
+          await tapMainTab(tester, '首页');
+          await tester.pumpAndSettle();
+
+          final accountBeforeSwitch = accountRequests.length;
+          final siteBeforeSwitch = siteRequests.length;
+
+          // Switch mirror to unauthenticated Origin B while Bookshelf is kept alive offstage.
+          final switched = await runRealAsync<bool>(
+            tester,
+            () => host_config.applyHostSelection(_originB, isCustom: false),
+          );
+          expect(switched, isTrue);
+
+          await pumpUntil(
+            tester,
+            () =>
+                login_state.loginState == login_state.LoginState.noLogin &&
+                find.text('乙源首页作品-41000').evaluate().isNotEmpty,
+            debugLabel: 'Origin B guest state & Home reloaded',
+          );
+
+          // Switch back to kept-alive Bookshelf tab.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () =>
+                find.byKey(favouriteGuestLoginPromptKey).evaluate().isNotEmpty,
+            debugLabel: 'Bookshelf shows guest prompt on Origin B',
+          );
+
+          expect(find.text('登录后查看我的书架'), findsOneWidget);
+          expect(find.text('甲源收藏-1'), findsNothing);
+          expect(find.text('甲源精选'), findsNothing);
+          expect(find.byKey(favouritePartitionSelectorKey), findsNothing);
+
+          // Zero account requests fired after switching to unauthenticated Origin B.
+          final postSwitchAccount = accountRequests.sublist(
+            accountBeforeSwitch,
+          );
+          expect(postSwitchAccount, isEmpty);
+
+          // All post-switch site requests target ONLY Origin B (zero Origin A calls).
+          final postSwitchSite = siteRequests.sublist(siteBeforeSwitch);
+          expect(postSwitchSite, isNotEmpty);
+          expect(postSwitchSite.every((u) => u.host == _hostB), isTrue);
+
+          // Strict origin cookie isolation across entire run.
+          expect(
+            accountRequests.every(
+              (r) =>
+                  r.url.host == _hostA &&
+                  r.cookieHeader.contains(_cookieA) &&
+                  !r.cookieHeader.contains(_cookieB),
+            ),
+            isTrue,
+          );
+          expect(rawHttpRequests, isEmpty);
+          expect(tester.takeException(), isNull);
+
+          await unmountAndDrain(tester);
+        },
+      );
+
+      testWidgets(
+        'kept-alive Bookshelf tab switching from logged-in Origin A to logged-in Origin B reloads Origin B, resets partition, and sends zero cross-origin requests',
+        (tester) async {
+          await initIsolatedAppStorage(tester, 'bookshelf_switch_authed_');
+          final store = _MemorySessionStore();
+          await store.writeCookie(_originA, _cookieA);
+          await store.writeCookie(_originB, _cookieB);
+
+          site.setSiteHttpClient(
+            MockClient((request) async {
+              siteRequests.add(request.url);
+              if (request.url.path == '/') {
+                final label = request.url.host == _hostB ? '乙源首页' : '甲源首页';
+                return _utf8Html(_syntheticHomeHtml(label: label));
+              }
+              return _utf8Html('not found', statusCode: 404);
+            }),
+          );
+
+          account.configureAccountServiceForTest(
+            account.AccountService(
+              store: store,
+              client: MockClient((request) async {
+                final cookie = request.headers['cookie'] ?? '';
+                accountRequests.add(
+                  _RecordedAccountRequest(
+                    url: request.url,
+                    cookieHeader: cookie,
+                  ),
+                );
+                return _routeAccountResponse(
+                  request: request,
+                  cookieHeader: cookie,
+                );
+              }),
+            ),
+          );
+
+          await runRealAsync<void>(tester, () => login_state.initLogin());
+          expect(login_state.loginState, login_state.LoginState.success);
+          expect(login_state.loginUserInfo?.nicename, 'AlphaReader');
+
+          await tester.pumpWidget(
+            MaterialApp(
+              navigatorObservers: [routeObserver],
+              home: const AppScreen(),
+            ),
+          );
+          await pumpUntil(
+            tester,
+            () => find.text('甲源首页作品-41000').evaluate().isNotEmpty,
+            debugLabel: 'Home loaded Origin A',
+          );
+
+          // Open Bookshelf on Origin A and choose Origin A partition 11.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () => find.text('甲源收藏-1').evaluate().isNotEmpty,
+            debugLabel: 'Bookshelf loaded Origin A all',
+          );
+          await tester.tap(
+            find.byKey(favouritePartitionSelectorKey).hitTestable(),
+          );
+          await pumpUntil(
+            tester,
+            () => find
+                .descendant(
+                  of: find.byType(BottomSheet),
+                  matching: find.text('甲源精选'),
+                )
+                .hitTestable()
+                .evaluate()
+                .isNotEmpty,
+            debugLabel: 'Origin A partition sheet opened',
+          );
+          await tester.tap(
+            find
+                .descendant(
+                  of: find.byType(BottomSheet),
+                  matching: find.text('甲源精选'),
+                )
+                .hitTestable(),
+          );
+          await pumpUntil(
+            tester,
+            () => find.text('甲源精选本-11').evaluate().isNotEmpty,
+            debugLabel: 'Origin A partition 11 loaded',
+          );
+
+          // Move back to Home tab so Bookshelf is kept alive offstage.
+          await tapMainTab(tester, '首页');
+          await tester.pumpAndSettle();
+
+          final accountBeforeSwitch = accountRequests.length;
+          final siteBeforeSwitch = siteRequests.length;
+
+          // Switch mirror to logged-in Origin B.
+          final switched = await runRealAsync<bool>(
+            tester,
+            () => host_config.applyHostSelection(_originB, isCustom: false),
+          );
+          expect(switched, isTrue);
+
+          await pumpUntil(
+            tester,
+            () =>
+                login_state.loginState == login_state.LoginState.success &&
+                login_state.loginUserInfo?.nicename == 'BetaReader' &&
+                find.text('乙源首页作品-41000').evaluate().isNotEmpty,
+            debugLabel: 'Origin B authenticated and Home reloaded',
+          );
+
+          // Switch back to Bookshelf tab -> must show Origin B default ("全部")
+          // list without any Origin A content or stale partition id 11.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () => find.text('乙源收藏-1').evaluate().isNotEmpty,
+            debugLabel: 'Bookshelf reloaded Origin B favorites',
+          );
+
+          expect(
+            find.descendant(
+              of: find.byKey(favouritePartitionSelectorKey),
+              matching: find.text('全部'),
+            ),
+            findsOneWidget,
+          );
+          expect(find.text('乙源收藏-1'), findsOneWidget);
+          expect(find.text('甲源收藏-1'), findsNothing);
+          expect(find.text('甲源精选本-11'), findsNothing);
+          expect(find.text('甲源精选'), findsNothing);
+
+          // Partition selector must list ONLY Origin B partitions.
+          await tester.tap(
+            find.byKey(favouritePartitionSelectorKey).hitTestable(),
+          );
+          await pumpUntil(
+            tester,
+            () => find
+                .descendant(
+                  of: find.byType(BottomSheet),
+                  matching: find.text('乙源书单'),
+                )
+                .hitTestable()
+                .evaluate()
+                .isNotEmpty,
+            debugLabel: 'Origin B partition sheet opened',
+          );
+          expect(find.text('甲源精选'), findsNothing);
+          await tester.tap(
+            find
+                .descendant(
+                  of: find.byType(BottomSheet),
+                  matching: find.text('乙源书单'),
+                )
+                .hitTestable(),
+          );
+          await pumpUntil(
+            tester,
+            () => find.text('乙源书单本-22').evaluate().isNotEmpty,
+            debugLabel: 'Origin B partition 22 loaded',
+          );
+
+          // Verify zero cross-origin requests and zero cross-origin cookies.
+          final postSwitchAccount = accountRequests.sublist(
+            accountBeforeSwitch,
+          );
+          final postSwitchSite = siteRequests.sublist(siteBeforeSwitch);
+          expect(postSwitchAccount, isNotEmpty);
+          expect(postSwitchSite, isNotEmpty);
+          expect(postSwitchAccount.every((r) => r.url.host == _hostB), isTrue);
+          expect(postSwitchSite.every((u) => u.host == _hostB), isTrue);
+          expect(
+            postSwitchAccount.every(
+              (r) =>
+                  r.cookieHeader.contains(_cookieB) &&
+                  !r.cookieHeader.contains(_cookieA),
+            ),
+            isTrue,
+          );
+          // Origin B must never be requested with Origin A's old partition id 11.
+          expect(
+            postSwitchAccount.any((r) => r.url.path.contains('-c-11')),
+            isFalse,
+          );
+          expect(rawHttpRequests, isEmpty);
+          expect(tester.takeException(), isNull);
+
+          await unmountAndDrain(tester);
+        },
+      );
+
+      testWidgets(
+        'async stale Origin A favorites and partitions resolving after logout while Bookshelf is kept alive must not backfill',
+        (tester) async {
+          await initIsolatedAppStorage(tester, 'stale_after_logout_');
+          final store = _MemorySessionStore();
+          await store.writeCookie(_originA, _cookieA);
+
+          final pendingOriginAFavCompleters = <Completer<http.Response>>[];
+
+          site.setSiteHttpClient(
+            MockClient((request) async {
+              siteRequests.add(request.url);
+              if (request.url.path == '/') {
+                return _utf8Html(_syntheticHomeHtml(label: '甲源首页'));
+              }
+              return _utf8Html('not found', statusCode: 404);
+            }),
+          );
+
+          account.configureAccountServiceForTest(
+            account.AccountService(
+              store: store,
+              client: MockClient((request) async {
+                final cookie = request.headers['cookie'] ?? '';
+                accountRequests.add(
+                  _RecordedAccountRequest(
+                    url: request.url,
+                    cookieHeader: cookie,
+                  ),
+                );
+                if (request.url.host == _hostA &&
+                    request.url.path == '/users-users_fav.html') {
+                  final completer = Completer<http.Response>();
+                  pendingOriginAFavCompleters.add(completer);
+                  return completer.future;
+                }
+                return _routeAccountResponse(
+                  request: request,
+                  cookieHeader: cookie,
+                );
+              }),
+            ),
+          );
+
+          await runRealAsync<void>(tester, () => login_state.initLogin());
+          expect(login_state.loginState, login_state.LoginState.success);
+
+          await tester.pumpWidget(
+            MaterialApp(
+              navigatorObservers: [routeObserver],
+              home: const AppScreen(),
+            ),
+          );
+          await pumpUntil(
+            tester,
+            () => find.text('甲源首页作品-41000').evaluate().isNotEmpty,
+            debugLabel: 'Home loaded before delayed Bookshelf',
+          );
+
+          // Visit Bookshelf -> both _refreshPartitions() and ComicPager._fetch(1)
+          // issue in-flight requests to Origin A and stay pending.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () => pendingOriginAFavCompleters.length >= 2,
+            debugLabel: 'Origin A partitions & list requests in-flight',
+          );
+
+          // Switch back to Home tab while Bookshelf stays alive with pending requests.
+          await tapMainTab(tester, '首页');
+          await tester.pump();
+
+          // Log out while Origin A requests are still pending.
+          await runRealAsync<void>(tester, () => login_state.logout());
+          expect(login_state.loginState, login_state.LoginState.noLogin);
+          await drainAsyncAndPump(tester, cycles: 2);
+
+          // Complete all stale Origin A requests AFTER logout.
+          for (final completer in pendingOriginAFavCompleters) {
+            if (!completer.isCompleted) {
+              completer.complete(
+                _utf8Html(
+                  _favoritesHtml(
+                    userName: 'AlphaReader',
+                    partitionId: 91,
+                    partitionName: '甲源迟到分区',
+                    comicId: 79001,
+                    comicTitle: '甲源迟到旧漫-99',
+                  ),
                 ),
-              ),
-            );
-          }
-        }
-        await drainAsyncAndPump(tester, cycles: 5);
-
-        // Return to Bookshelf -> stale Origin A response must NOT backfill.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => find.byKey(favouriteGuestLoginPromptKey).evaluate().isNotEmpty,
-          debugLabel: 'Bookshelf stays on guest prompt after stale resolve',
-        );
-        expect(find.text('登录后查看我的书架'), findsOneWidget);
-        expect(find.text('甲源迟到旧漫-99'), findsNothing);
-        expect(find.text('甲源迟到分区'), findsNothing);
-        expect(find.byKey(favouritePartitionSelectorKey), findsNothing);
-        expect(rawHttpRequests, isEmpty);
-        expect(tester.takeException(), isNull);
-
-        await unmountAndDrain(tester);
-      },
-    );
-
-    testWidgets(
-      'async stale Origin A Home, favorites, and partition responses resolving after switching to Origin B must not backfill',
-      (tester) async {
-        await initIsolatedAppStorage(tester, 'stale_after_host_switch_');
-        final store = _MemorySessionStore();
-        await store.writeCookie(_originA, _cookieA);
-        await store.writeCookie(_originB, _cookieB);
-
-        final originAHomeCompleter = Completer<http.Response>();
-        final pendingOriginAFavCompleters = <Completer<http.Response>>[];
-
-        site.setSiteHttpClient(
-          MockClient((request) async {
-            siteRequests.add(request.url);
-            if (request.url.path == '/') {
-              if (request.url.host == _hostA &&
-                  !originAHomeCompleter.isCompleted) {
-                return originAHomeCompleter.future;
-              }
-              return _utf8Html(_syntheticHomeHtml(label: '乙源首页新品'));
+              );
             }
-            return _utf8Html('not found', statusCode: 404);
-          }),
-        );
+          }
+          await drainAsyncAndPump(tester, cycles: 5);
 
-        account.configureAccountServiceForTest(
-          account.AccountService(
-            store: store,
-            client: MockClient((request) async {
-              final cookie = request.headers['cookie'] ?? '';
-              accountRequests.add(
-                _RecordedAccountRequest(url: request.url, cookieHeader: cookie),
-              );
-              if (request.url.host == _hostA &&
-                  request.url.path == '/users-users_fav.html') {
-                final completer = Completer<http.Response>();
-                pendingOriginAFavCompleters.add(completer);
-                return completer.future;
+          // Return to Bookshelf -> stale Origin A response must NOT backfill.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () =>
+                find.byKey(favouriteGuestLoginPromptKey).evaluate().isNotEmpty,
+            debugLabel: 'Bookshelf stays on guest prompt after stale resolve',
+          );
+          expect(find.text('登录后查看我的书架'), findsOneWidget);
+          expect(find.text('甲源迟到旧漫-99'), findsNothing);
+          expect(find.text('甲源迟到分区'), findsNothing);
+          expect(find.byKey(favouritePartitionSelectorKey), findsNothing);
+          expect(rawHttpRequests, isEmpty);
+          expect(tester.takeException(), isNull);
+
+          await unmountAndDrain(tester);
+        },
+      );
+
+      testWidgets(
+        'async stale Origin A Home, favorites, and partition responses resolving after switching to Origin B must not backfill',
+        (tester) async {
+          await initIsolatedAppStorage(tester, 'stale_after_host_switch_');
+          final store = _MemorySessionStore();
+          await store.writeCookie(_originA, _cookieA);
+          await store.writeCookie(_originB, _cookieB);
+
+          final originAHomeCompleter = Completer<http.Response>();
+          final pendingOriginAFavCompleters = <Completer<http.Response>>[];
+
+          site.setSiteHttpClient(
+            MockClient((request) async {
+              siteRequests.add(request.url);
+              if (request.url.path == '/') {
+                if (request.url.host == _hostA &&
+                    !originAHomeCompleter.isCompleted) {
+                  return originAHomeCompleter.future;
+                }
+                return _utf8Html(_syntheticHomeHtml(label: '乙源首页新品'));
               }
-              return _routeAccountResponse(
-                request: request,
-                cookieHeader: cookie,
-              );
+              return _utf8Html('not found', statusCode: 404);
             }),
-          ),
-        );
+          );
 
-        await runRealAsync<void>(tester, () => login_state.initLogin());
-        expect(login_state.loginState, login_state.LoginState.success);
+          account.configureAccountServiceForTest(
+            account.AccountService(
+              store: store,
+              client: MockClient((request) async {
+                final cookie = request.headers['cookie'] ?? '';
+                accountRequests.add(
+                  _RecordedAccountRequest(
+                    url: request.url,
+                    cookieHeader: cookie,
+                  ),
+                );
+                if (request.url.host == _hostA &&
+                    request.url.path == '/users-users_fav.html') {
+                  final completer = Completer<http.Response>();
+                  pendingOriginAFavCompleters.add(completer);
+                  return completer.future;
+                }
+                return _routeAccountResponse(
+                  request: request,
+                  cookieHeader: cookie,
+                );
+              }),
+            ),
+          );
 
-        await tester.pumpWidget(
-          MaterialApp(
-            navigatorObservers: [routeObserver],
-            home: const AppScreen(),
-          ),
-        );
-        await pumpUntil(
-          tester,
-          () => siteRequests.any((u) => u.host == _hostA && u.path == '/'),
-          debugLabel: 'Origin A Home request in-flight',
-        );
+          await runRealAsync<void>(tester, () => login_state.initLogin());
+          expect(login_state.loginState, login_state.LoginState.success);
 
-        // Open Bookshelf tab -> Origin A partitions & list requests hang in-flight.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => pendingOriginAFavCompleters.length >= 2,
-          debugLabel: 'Origin A Bookshelf requests in-flight',
-        );
+          await tester.pumpWidget(
+            MaterialApp(
+              navigatorObservers: [routeObserver],
+              home: const AppScreen(),
+            ),
+          );
+          await pumpUntil(
+            tester,
+            () => siteRequests.any((u) => u.host == _hostA && u.path == '/'),
+            debugLabel: 'Origin A Home request in-flight',
+          );
 
-        // Switch back to Home tab while both Home `/` and Bookshelf requests on
-        // Origin A are still pending.
-        await tapMainTab(tester, '首页');
-        await tester.pump();
+          // Open Bookshelf tab -> Origin A partitions & list requests hang in-flight.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () => pendingOriginAFavCompleters.length >= 2,
+            debugLabel: 'Origin A Bookshelf requests in-flight',
+          );
 
-        final accountBeforeSwitch = accountRequests.length;
-        final siteBeforeSwitch = siteRequests.length;
+          // Switch back to Home tab while both Home `/` and Bookshelf requests on
+          // Origin A are still pending.
+          await tapMainTab(tester, '首页');
+          await tester.pump();
 
-        // Switch to Origin B -> Origin B Home, login, partitions & list resolve promptly.
-        final switched = await runRealAsync<bool>(
-          tester,
-          () => host_config.applyHostSelection(_originB, isCustom: false),
-        );
-        expect(switched, isTrue);
+          final accountBeforeSwitch = accountRequests.length;
+          final siteBeforeSwitch = siteRequests.length;
 
-        await pumpUntil(
-          tester,
-          () =>
-              login_state.loginState == login_state.LoginState.success &&
-              login_state.loginUserInfo?.nicename == 'BetaReader' &&
-              find.text('乙源首页新品作品-41000').evaluate().isNotEmpty,
-          debugLabel: 'Origin B Home and auth resolved',
-        );
+          // Switch to Origin B -> Origin B Home, login, partitions & list resolve promptly.
+          final switched = await runRealAsync<bool>(
+            tester,
+            () => host_config.applyHostSelection(_originB, isCustom: false),
+          );
+          expect(switched, isTrue);
 
-        // Wait until Origin B favorites requests have also completed offstage.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => find.text('乙源收藏-1').evaluate().isNotEmpty,
-          debugLabel: 'Origin B Bookshelf resolved before stale responses arrive',
-        );
-        await tapMainTab(tester, '首页');
-        await tester.pump();
+          await pumpUntil(
+            tester,
+            () =>
+                login_state.loginState == login_state.LoginState.success &&
+                login_state.loginUserInfo?.nicename == 'BetaReader' &&
+                find.text('乙源首页新品作品-41000').evaluate().isNotEmpty,
+            debugLabel: 'Origin B Home and auth resolved',
+          );
 
-        // NOW resolve all delayed Origin A responses (Home + Bookshelf partitions & list).
-        originAHomeCompleter.complete(
-          _utf8Html(_syntheticHomeHtml(label: '甲源迟到首页')),
-        );
-        for (final completer in pendingOriginAFavCompleters) {
-          if (!completer.isCompleted) {
-            completer.complete(
-              _utf8Html(
-                _favoritesHtml(
-                  userName: 'AlphaReader',
-                  partitionId: 92,
-                  partitionName: '甲源迟到书单',
-                  comicId: 79002,
-                  comicTitle: '甲源迟到收藏-99',
+          // Wait until Origin B favorites requests have also completed offstage.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () => find.text('乙源收藏-1').evaluate().isNotEmpty,
+            debugLabel:
+                'Origin B Bookshelf resolved before stale responses arrive',
+          );
+          await tapMainTab(tester, '首页');
+          await tester.pump();
+
+          // NOW resolve all delayed Origin A responses (Home + Bookshelf partitions & list).
+          originAHomeCompleter.complete(
+            _utf8Html(_syntheticHomeHtml(label: '甲源迟到首页')),
+          );
+          for (final completer in pendingOriginAFavCompleters) {
+            if (!completer.isCompleted) {
+              completer.complete(
+                _utf8Html(
+                  _favoritesHtml(
+                    userName: 'AlphaReader',
+                    partitionId: 92,
+                    partitionName: '甲源迟到书单',
+                    comicId: 79002,
+                    comicTitle: '甲源迟到收藏-99',
+                  ),
                 ),
-              ),
-            );
-          }
-        }
-        await drainAsyncAndPump(tester, cycles: 6);
-
-        // Home tab must still display ONLY Origin B content (no Origin A backfill).
-        expect(find.text('乙源首页新品作品-41000'), findsOneWidget);
-        expect(find.textContaining('甲源迟到首页'), findsNothing);
-
-        // Bookshelf tab must still display ONLY Origin B comics & partitions.
-        await tapMainTab(tester, '我的书架');
-        await tester.pumpAndSettle();
-        expect(find.text('乙源收藏-1'), findsOneWidget);
-        expect(find.text('甲源迟到收藏-99'), findsNothing);
-
-        await tester.tap(find.byKey(favouritePartitionSelectorKey).hitTestable());
-        await pumpUntil(
-          tester,
-          () => find
-              .descendant(
-                of: find.byType(BottomSheet),
-                matching: find.text('乙源书单'),
-              )
-              .hitTestable()
-              .evaluate()
-              .isNotEmpty,
-          debugLabel: 'Origin B partition picker after stale resolve',
-        );
-        expect(find.text('甲源迟到书单'), findsNothing);
-        expect(find.text('甲源精选'), findsNothing);
-
-        // Dismiss sheet cleanly.
-        await tester.tap(
-          find
-              .descendant(
-                of: find.byType(BottomSheet),
-                matching: find.text('全部'),
-              )
-              .hitTestable(),
-        );
-        await tester.pumpAndSettle();
-
-        // Strict post-switch origin & cookie checks.
-        final postSwitchAccount = accountRequests.sublist(accountBeforeSwitch);
-        final postSwitchSite = siteRequests.sublist(siteBeforeSwitch);
-        expect(postSwitchAccount.every((r) => r.url.host == _hostB), isTrue);
-        expect(postSwitchSite.every((u) => u.host == _hostB), isTrue);
-        expect(
-          postSwitchAccount.every(
-            (r) =>
-                r.cookieHeader.contains(_cookieB) &&
-                !r.cookieHeader.contains(_cookieA),
-          ),
-          isTrue,
-        );
-        expect(rawHttpRequests, isEmpty);
-        expect(tester.takeException(), isNull);
-
-        await unmountAndDrain(tester);
-      },
-    );
-
-    testWidgets(
-      'async stale Origin A login verification resolving after switching to unauthenticated Origin B must not overwrite guest Bookshelf or fire favorites requests',
-      (tester) async {
-        await initIsolatedAppStorage(tester, 'stale_login_verify_');
-        final store = _MemorySessionStore();
-        await store.writeCookie(_originA, _cookieA);
-        // No cookie for Origin B.
-
-        final originALoginCompleter = Completer<http.Response>();
-
-        site.setSiteHttpClient(
-          MockClient((request) async {
-            siteRequests.add(request.url);
-            if (request.url.path == '/') {
-              final label = request.url.host == _hostB ? '乙源首页' : '甲源首页';
-              return _utf8Html(_syntheticHomeHtml(label: label));
+              );
             }
-            return _utf8Html('not found', statusCode: 404);
-          }),
-        );
+          }
+          await drainAsyncAndPump(tester, cycles: 6);
 
-        account.configureAccountServiceForTest(
-          account.AccountService(
-            store: store,
-            client: MockClient((request) async {
-              final cookie = request.headers['cookie'] ?? '';
-              accountRequests.add(
-                _RecordedAccountRequest(url: request.url, cookieHeader: cookie),
-              );
-              if (request.url.host == _hostA &&
-                  (request.url.path == '/users-login.html' ||
-                      request.url.path == '/users.html')) {
-                return originALoginCompleter.future;
+          // Home tab must still display ONLY Origin B content (no Origin A backfill).
+          expect(find.text('乙源首页新品作品-41000'), findsOneWidget);
+          expect(find.textContaining('甲源迟到首页'), findsNothing);
+
+          // Bookshelf tab must still display ONLY Origin B comics & partitions.
+          await tapMainTab(tester, '我的书架');
+          await tester.pumpAndSettle();
+          expect(find.text('乙源收藏-1'), findsOneWidget);
+          expect(find.text('甲源迟到收藏-99'), findsNothing);
+
+          await tester.tap(
+            find.byKey(favouritePartitionSelectorKey).hitTestable(),
+          );
+          await pumpUntil(
+            tester,
+            () => find
+                .descendant(
+                  of: find.byType(BottomSheet),
+                  matching: find.text('乙源书单'),
+                )
+                .hitTestable()
+                .evaluate()
+                .isNotEmpty,
+            debugLabel: 'Origin B partition picker after stale resolve',
+          );
+          expect(find.text('甲源迟到书单'), findsNothing);
+          expect(find.text('甲源精选'), findsNothing);
+
+          // Dismiss sheet cleanly.
+          await tester.tap(
+            find
+                .descendant(
+                  of: find.byType(BottomSheet),
+                  matching: find.text('全部'),
+                )
+                .hitTestable(),
+          );
+          await tester.pumpAndSettle();
+
+          // Strict post-switch origin & cookie checks.
+          final postSwitchAccount = accountRequests.sublist(
+            accountBeforeSwitch,
+          );
+          final postSwitchSite = siteRequests.sublist(siteBeforeSwitch);
+          expect(postSwitchAccount.every((r) => r.url.host == _hostB), isTrue);
+          expect(postSwitchSite.every((u) => u.host == _hostB), isTrue);
+          expect(
+            postSwitchAccount.every(
+              (r) =>
+                  r.cookieHeader.contains(_cookieB) &&
+                  !r.cookieHeader.contains(_cookieA),
+            ),
+            isTrue,
+          );
+          expect(rawHttpRequests, isEmpty);
+          expect(tester.takeException(), isNull);
+
+          await unmountAndDrain(tester);
+        },
+      );
+
+      testWidgets(
+        'async stale Origin A login verification resolving after switching to unauthenticated Origin B must not overwrite guest Bookshelf or fire favorites requests',
+        (tester) async {
+          await initIsolatedAppStorage(tester, 'stale_login_verify_');
+          final store = _MemorySessionStore();
+          await store.writeCookie(_originA, _cookieA);
+          // No cookie for Origin B.
+
+          final originALoginCompleter = Completer<http.Response>();
+
+          site.setSiteHttpClient(
+            MockClient((request) async {
+              siteRequests.add(request.url);
+              if (request.url.path == '/') {
+                final label = request.url.host == _hostB ? '乙源首页' : '甲源首页';
+                return _utf8Html(_syntheticHomeHtml(label: label));
               }
-              return _routeAccountResponse(
-                request: request,
-                cookieHeader: cookie,
-              );
+              return _utf8Html('not found', statusCode: 404);
             }),
-          ),
-        );
+          );
 
-        // Start Origin A login verification without awaiting; it hangs in-flight.
-        unawaited(login_state.initLogin());
-        await tester.pumpWidget(
-          MaterialApp(
-            navigatorObservers: [routeObserver],
-            home: const AppScreen(),
-          ),
-        );
-        await pumpUntil(
-          tester,
-          () =>
-              login_state.loginState == login_state.LoginState.logging &&
-              accountRequests.any((r) => r.url.host == _hostA),
-          debugLabel: 'Origin A login verification in-flight',
-        );
+          account.configureAccountServiceForTest(
+            account.AccountService(
+              store: store,
+              client: MockClient((request) async {
+                final cookie = request.headers['cookie'] ?? '';
+                accountRequests.add(
+                  _RecordedAccountRequest(
+                    url: request.url,
+                    cookieHeader: cookie,
+                  ),
+                );
+                if (request.url.host == _hostA &&
+                    (request.url.path == '/users-login.html' ||
+                        request.url.path == '/users.html')) {
+                  return originALoginCompleter.future;
+                }
+                return _routeAccountResponse(
+                  request: request,
+                  cookieHeader: cookie,
+                );
+              }),
+            ),
+          );
 
-        // Visit Bookshelf while verification is in-flight -> shows loading indicator.
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => find.text('正在校验当前分流登录态...').evaluate().isNotEmpty,
-          debugLabel: 'Bookshelf shows verifying state',
-        );
+          // Start Origin A login verification without awaiting; it hangs in-flight.
+          unawaited(login_state.initLogin());
+          await tester.pumpWidget(
+            MaterialApp(
+              navigatorObservers: [routeObserver],
+              home: const AppScreen(),
+            ),
+          );
+          await pumpUntil(
+            tester,
+            () =>
+                login_state.loginState == login_state.LoginState.logging &&
+                accountRequests.any((r) => r.url.host == _hostA),
+            debugLabel: 'Origin A login verification in-flight',
+          );
 
-        // Switch back to Home tab while Bookshelf is kept alive offstage.
-        await tapMainTab(tester, '首页');
-        await tester.pump();
+          // Visit Bookshelf while verification is in-flight -> shows loading indicator.
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () => find.text('正在校验当前分流登录态...').evaluate().isNotEmpty,
+            debugLabel: 'Bookshelf shows verifying state',
+          );
 
-        final accountBeforeSwitch = accountRequests.length;
+          // Switch back to Home tab while Bookshelf is kept alive offstage.
+          await tapMainTab(tester, '首页');
+          await tester.pump();
 
-        // Switch to unauthenticated Origin B -> immediately settles to noLogin.
-        final switched = await runRealAsync<bool>(
-          tester,
-          () => host_config.applyHostSelection(_originB, isCustom: false),
-        );
-        expect(switched, isTrue);
-        await pumpUntil(
-          tester,
-          () => login_state.loginState == login_state.LoginState.noLogin,
-          debugLabel: 'Origin B settled to noLogin',
-        );
+          final accountBeforeSwitch = accountRequests.length;
 
-        // Now complete Origin A's stale login verification with a 200 logged-in page.
-        originALoginCompleter.complete(_utf8Html(_loggedInUserHtml('AlphaReader')));
-        await drainAsyncAndPump(tester, cycles: 5);
+          // Switch to unauthenticated Origin B -> immediately settles to noLogin.
+          final switched = await runRealAsync<bool>(
+            tester,
+            () => host_config.applyHostSelection(_originB, isCustom: false),
+          );
+          expect(switched, isTrue);
+          await pumpUntil(
+            tester,
+            () => login_state.loginState == login_state.LoginState.noLogin,
+            debugLabel: 'Origin B settled to noLogin',
+          );
 
-        // Stale login response must NOT overwrite Origin B guest state.
-        expect(login_state.loginState, login_state.LoginState.noLogin);
-        expect(login_state.loginUserInfo, isNull);
+          // Now complete Origin A's stale login verification with a 200 logged-in page.
+          originALoginCompleter.complete(
+            _utf8Html(_loggedInUserHtml('AlphaReader')),
+          );
+          await drainAsyncAndPump(tester, cycles: 5);
 
-        await tapMainTab(tester, '我的书架');
-        await pumpUntil(
-          tester,
-          () => find.byKey(favouriteGuestLoginPromptKey).evaluate().isNotEmpty,
-          debugLabel: 'Bookshelf stays guest after stale login verification resolves',
-        );
-        expect(find.text('登录后查看我的书架'), findsOneWidget);
-        expect(find.text('甲源收藏-1'), findsNothing);
+          // Stale login response must NOT overwrite Origin B guest state.
+          expect(login_state.loginState, login_state.LoginState.noLogin);
+          expect(login_state.loginUserInfo, isNull);
 
-        // Zero post-switch account requests and zero favorites requests overall.
-        expect(accountRequests.sublist(accountBeforeSwitch), isEmpty);
-        expect(
-          accountRequests.where((r) => r.url.path.contains('users_fav')),
-          isEmpty,
-        );
-        expect(rawHttpRequests, isEmpty);
-        expect(tester.takeException(), isNull);
+          await tapMainTab(tester, '我的书架');
+          await pumpUntil(
+            tester,
+            () =>
+                find.byKey(favouriteGuestLoginPromptKey).evaluate().isNotEmpty,
+            debugLabel:
+                'Bookshelf stays guest after stale login verification resolves',
+          );
+          expect(find.text('登录后查看我的书架'), findsOneWidget);
+          expect(find.text('甲源收藏-1'), findsNothing);
 
-        await unmountAndDrain(tester);
-      },
-    );
-  });
+          // Zero post-switch account requests and zero favorites requests overall.
+          expect(accountRequests.sublist(accountBeforeSwitch), isEmpty);
+          expect(
+            accountRequests.where((r) => r.url.path.contains('users_fav')),
+            isEmpty,
+          );
+          expect(rawHttpRequests, isEmpty);
+          expect(tester.takeException(), isNull);
+
+          await unmountAndDrain(tester);
+        },
+      );
+    },
+  );
 }
 
 http.Response _routeAccountResponse({
@@ -1954,10 +2034,7 @@ String _syntheticListHtml({required String prefix, required int startId}) {
 ''';
 }
 
-String _readerPagesHtml({
-  required int aid,
-  required List<String> urls,
-}) {
+String _readerPagesHtml({required int aid, required List<String> urls}) {
   final captions = List<String>.generate(
     urls.length,
     (i) => '${(i + 1).toString().padLeft(3, '0')}.png',
@@ -2038,7 +2115,9 @@ Future<void> _seedCompletedOfflineDownload({
   required int pageCount,
   required String host,
 }) async {
-  final downloadsRoot = Directory(p.join(dataDir.path, 'downloads', '$comicId'));
+  final downloadsRoot = Directory(
+    p.join(dataDir.path, 'downloads', '$comicId'),
+  );
   await downloadsRoot.create(recursive: true);
 
   final coverRel = p.join('downloads', '$comicId', 'cover.png');
@@ -2132,8 +2211,8 @@ class _MemorySessionStore implements account.SessionStore {
 
   @override
   Future<void> writeCookie(String origin, String cookieHeader) async {
-    _entries[account.normalizeHttpsOrigin(origin)] =
-        account.sanitizeCookieHeader(cookieHeader);
+    _entries[account.normalizeHttpsOrigin(origin)] = account
+        .sanitizeCookieHeader(cookieHeader);
   }
 
   @override

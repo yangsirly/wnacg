@@ -261,6 +261,7 @@ void main() {
   MockClient buildLongSeriesClient({
     int totalChapters = 300,
     List<String>? pageRequests,
+    VoidCallback? onChapterApiCall,
   }) {
     final list = List<Map<String, dynamic>>.generate(
       totalChapters,
@@ -280,6 +281,7 @@ void main() {
       if (request.url.path == '/' &&
           request.url.queryParameters['act'] == 'chapters' &&
           request.url.queryParameters['sid'] == '880000') {
+        onChapterApiCall?.call();
         return _utf8Json(<String, dynamic>{
           'code': 0,
           'total': totalChapters,
@@ -410,13 +412,12 @@ void main() {
           greaterThanOrEqualTo(tester.getRect(title).bottom),
         );
 
-        Finder chapterRows({bool skipOffstage = true}) => find.byWidgetPredicate(
-          (widget) {
-            final key = widget.key;
-            return key is ValueKey<String> && key.value.startsWith('CHAPTER_ROW_');
-          },
-          skipOffstage: skipOffstage,
-        );
+        Finder chapterRows({bool skipOffstage = true}) =>
+            find.byWidgetPredicate((widget) {
+              final key = widget.key;
+              return key is ValueKey<String> &&
+                  key.value.startsWith('CHAPTER_ROW_');
+            }, skipOffstage: skipOffstage);
 
         // Detail body no longer mounts an inline chapter section; directory button opens modal dialog.
         expect(find.text('300 话'), findsNothing);
@@ -535,11 +536,28 @@ void main() {
 
         await tester.tap(directory);
         await tester.pumpAndSettle();
-        expect(find.text('第1話'), findsOneWidget);
+        expect(find.text('第300話'), findsOneWidget);
+        expect(find.text('第1話'), findsNothing);
         final reExpandedTiles = chapterRows().evaluate().length;
         expect(reExpandedTiles, greaterThan(0));
         expect(reExpandedTiles, lessThanOrEqualTo(40));
+
+        // Manually scroll to Chapter 1, then tap the resume banner to jump back to Chapter 300.
+        final reopenedScroll = find
+            .descendant(
+              of: find.byKey(comicInfoChapterSheetKey),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        tester.state<ScrollableState>(reopenedScroll).position.jumpTo(0.0);
+        await tester.pumpAndSettle();
+        expect(find.text('第1話'), findsOneWidget);
         expect(find.text('第300話'), findsNothing);
+
+        await tester.tap(find.byKey(comicInfoChapterSheetResumeKey));
+        await tester.pumpAndSettle();
+        expect(find.text('第300話'), findsOneWidget);
+
         await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
         await tester.pumpAndSettle();
 
@@ -595,13 +613,12 @@ void main() {
           () => find.text('上传者：长连载上传者').evaluate().isNotEmpty,
         );
 
-        Finder chapterRows({bool skipOffstage = true}) => find.byWidgetPredicate(
-          (widget) {
-            final key = widget.key;
-            return key is ValueKey<String> && key.value.startsWith('CHAPTER_ROW_');
-          },
-          skipOffstage: skipOffstage,
-        );
+        Finder chapterRows({bool skipOffstage = true}) =>
+            find.byWidgetPredicate((widget) {
+              final key = widget.key;
+              return key is ValueKey<String> &&
+                  key.value.startsWith('CHAPTER_ROW_');
+            }, skipOffstage: skipOffstage);
 
         expect(find.text('300 话'), findsNothing);
         expect(chapterRows(), findsNothing);
@@ -795,6 +812,382 @@ void main() {
         expect(find.byType(ComicInfoScreen), findsOneWidget);
         expect(directory, findsOneWidget);
         expect(directory.hitTestable(), findsOneWidget);
+
+        await unmountAndDrain(tester);
+        drained = true;
+        expect(tester.takeException(), isNull);
+        expect(offlineGuard.blockedRequests, 0);
+      } finally {
+        if (!drained) {
+          await drainDbBarrier(tester, rounds: 2);
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'L05: compact (360x220) and narrow (220x640) viewports open cleanly within safe areas and expose >= 48x48dp M2 touch targets',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(360, 220);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      site.setSiteHttpClient(
+        buildLongSeriesClient(totalChapters: 300, pageRequests: <String>[]),
+      );
+
+      var drained = false;
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.light(useMaterial3: false),
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            builder: (context, child) {
+              return MediaQuery(
+                data: MediaQuery.of(
+                  context,
+                ).copyWith(padding: const EdgeInsets.only(top: 24, bottom: 16)),
+                child: child!,
+              );
+            },
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: 880000,
+                cover: '',
+                title: '紧凑视口测试',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await pumpUntil(
+          tester,
+          () => find.byKey(comicInfoDirectoryButtonKey).evaluate().isNotEmpty,
+        );
+
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        final sheetFinder = find.byKey(comicInfoChapterSheetKey);
+        expect(sheetFinder, findsOneWidget);
+        final compactRect = tester.getRect(sheetFinder);
+        expect(compactRect.top, greaterThanOrEqualTo(24.0));
+        expect(compactRect.bottom, lessThanOrEqualTo(220.0 - 16.0));
+        expect(compactRect.left, greaterThanOrEqualTo(0.0));
+        expect(compactRect.right, lessThanOrEqualTo(360.0));
+
+        // Verify >= 48x48dp touch targets under Material 2 theme.
+        final closeSize = tester.getSize(
+          find.byKey(comicInfoChapterSheetCloseKey),
+        );
+        expect(closeSize.width, greaterThanOrEqualTo(48.0));
+        expect(closeSize.height, greaterThanOrEqualTo(48.0));
+
+        final downloadBtnFinder = find.byKey(
+          const ValueKey('CHAPTER_DOWNLOAD_ACTION_880001'),
+        );
+        await pumpUntil(
+          tester,
+          () => downloadBtnFinder.evaluate().isNotEmpty,
+          reason: 'Per-chapter download button did not appear',
+        );
+        final downloadSize = tester.getSize(downloadBtnFinder);
+        expect(downloadSize.width, greaterThanOrEqualTo(48.0));
+        expect(downloadSize.height, greaterThanOrEqualTo(48.0));
+
+        await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+        await tester.pumpAndSettle();
+        expect(sheetFinder, findsNothing);
+
+        // Resize to narrow 220x640 viewport and verify zero horizontal overflow.
+        tester.view.physicalSize = const Size(220, 640);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(sheetFinder, findsOneWidget);
+        final narrowRect = tester.getRect(sheetFinder);
+        expect(narrowRect.left, greaterThanOrEqualTo(0.0));
+        expect(narrowRect.right, lessThanOrEqualTo(220.0));
+
+        await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+        await tester.pumpAndSettle();
+
+        await unmountAndDrain(tester);
+        drained = true;
+        expect(tester.takeException(), isNull);
+        expect(offlineGuard.blockedRequests, 0);
+      } finally {
+        if (!drained) {
+          await drainDbBarrier(tester, rounds: 2);
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'L05: chapter popover sort, filter chips, empty reset, and jump-to-last-read work locally without extra network calls',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await awaitFutureInZone<void>(
+        tester,
+        () => methods.saveChapterProgress(880001, 1),
+        reason: 'Timed out seeding chapter 1 progress',
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await awaitFutureInZone<void>(
+        tester,
+        () => methods.saveChapterProgress(880300, 4),
+        reason: 'Timed out seeding chapter 300 progress',
+      );
+
+      final pageRequests = <String>[];
+      var chapterApiCalls = 0;
+      site.setSiteHttpClient(
+        buildLongSeriesClient(
+          totalChapters: 300,
+          pageRequests: pageRequests,
+          onChapterApiCall: () => chapterApiCalls++,
+        ),
+      );
+
+      var drained = false;
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: 880000,
+                cover: '',
+                title: '排序筛选测试',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await pumpUntil(
+          tester,
+          () => find.byKey(comicInfoDirectoryButtonKey).evaluate().isNotEmpty,
+        );
+
+        // Initially collapsed per PRODUCT.md:14.
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+        final apiCallsBeforeOpen = chapterApiCalls;
+
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
+        await tester.pumpAndSettle();
+        await pumpUntil(
+          tester,
+          () => find.text('上次读到：第 300 章 · 第 5 页').evaluate().isNotEmpty,
+        );
+        expect(find.text('第300話'), findsOneWidget);
+
+        // Toggle sort to descending -> Chapter 300 keeps badge '300' and opens at chapterIndex 299.
+        await tester.tap(find.byKey(comicInfoChapterSheetSortKey));
+        await tester.pumpAndSettle();
+        expect(find.text('倒序'), findsOneWidget);
+        await tester.tap(find.byKey(comicInfoChapterSheetResumeKey));
+        await tester.pumpAndSettle();
+        expect(find.text('第300話'), findsOneWidget);
+        expect(find.text('300'), findsOneWidget);
+
+        // Filter to Unread -> hides read chapters (1 and 300), shows 298/300 count.
+        await tester.tap(find.byKey(comicInfoChapterSheetFilterUnreadKey));
+        await tester.pumpAndSettle();
+        expect(find.text('298/300 话'), findsOneWidget);
+        expect(find.text('第300話'), findsNothing);
+
+        // Tapping resume banner while last-read chapter is filtered out clears filter and jumps to Chapter 300.
+        await tester.tap(find.byKey(comicInfoChapterSheetResumeKey));
+        await tester.pumpAndSettle();
+        expect(find.text('300 话'), findsOneWidget);
+        expect(find.text('第300話'), findsOneWidget);
+
+        // Filter to Downloaded (none seeded) -> empty filtered state with Reset filters button.
+        await tester.tap(find.byKey(comicInfoChapterSheetFilterDownloadedKey));
+        await tester.pumpAndSettle();
+        expect(find.text('0/300 话'), findsOneWidget);
+        expect(find.text('当前筛选下暂无章节'), findsOneWidget);
+        expect(
+          find.byKey(comicInfoChapterSheetResetFiltersKey),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byKey(comicInfoChapterSheetResetFiltersKey));
+        await tester.pumpAndSettle();
+        expect(find.text('300 话'), findsOneWidget);
+
+        // Verify zero extra network calls during sort, filter, and jump.
+        expect(chapterApiCalls, apiCallsBeforeOpen);
+
+        // Opening Chapter 300 in descending mode still passes original chapterIndex 299.
+        await tester.tap(find.byKey(comicInfoChapterSheetResumeKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('第300話'));
+        await pumpUntil(
+          tester,
+          () => find.byType(ComicReaderScreen).evaluate().isNotEmpty,
+        );
+        final reader = tester.widget<ComicReaderScreen>(
+          find.byType(ComicReaderScreen),
+        );
+        expect(reader.chapterIndex, 299);
+        expect(reader.comic.id, 880300);
+
+        await unmountAndDrain(tester);
+        drained = true;
+        expect(tester.takeException(), isNull);
+        expect(offlineGuard.blockedRequests, 0);
+      } finally {
+        if (!drained) {
+          await drainDbBarrier(tester, rounds: 2);
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'L05: multi-select mode filters covered chapters, confirms and queues exact subset, and resets on close',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      // Seed chapter 1 (880001) as already downloaded (covered).
+      await awaitFutureInZone<void>(tester, () async {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await db.insert('downloads', <String, Object?>{
+          'id': 880001,
+          'host': _testHost,
+          'cover': '',
+          'title': '第1話',
+          'status': downloads.downloadStatusSuccess,
+          'cover_download': 0,
+          'fetched_info': 1,
+          'fetch_page': 1,
+          'page_count': 2,
+          'page_down': 2,
+          'deleting': 0,
+          'cover_path': '',
+          'labels_json': '[]',
+          'tags_json': '[]',
+          'description': '',
+          'created_at': now,
+          'updated_at': now,
+        });
+      }, reason: 'Timed out seeding completed download for chapter 1');
+
+      final queuedBatches = <List<int>>[];
+      site.setSiteHttpClient(
+        buildLongSeriesClient(totalChapters: 300, pageRequests: <String>[]),
+      );
+
+      var drained = false;
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            home: ComicInfoScreen(
+              const ComicSimple(
+                id: 880000,
+                cover: '',
+                title: '多选批量下载测试',
+                favouriteId: 0,
+              ),
+              pushToDownloadsForTest: (targets) async {
+                queuedBatches.add(targets.map((c) => c.id).toList());
+              },
+            ),
+          ),
+        );
+        await pumpUntil(
+          tester,
+          () => find.byKey(comicInfoDirectoryButtonKey).evaluate().isNotEmpty,
+        );
+
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
+        await tester.pumpAndSettle();
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(const ValueKey('CHAPTER_DOWNLOAD_BADGE_880001'))
+              .evaluate()
+              .isNotEmpty,
+          reason: 'Completed download badge for chapter 1 did not appear',
+        );
+
+        // Long-press Chapter 2 to enter multi-select mode.
+        await tester.longPress(
+          find.byKey(const ValueKey('CHAPTER_ROW_880002')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(comicInfoChapterSheetSelectionBarKey),
+          findsOneWidget,
+        );
+        expect(find.text('已选 1 话'), findsOneWidget);
+
+        // Select Chapter 1 (covered) and Chapter 3 (uncovered).
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880001')));
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880003')));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 3 话'), findsOneWidget);
+
+        // Test Clear and re-select.
+        await tester.tap(find.byKey(comicInfoChapterSheetClearSelectionKey));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 0 话'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880001')));
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880002')));
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880003')));
+        await tester.pumpAndSettle();
+
+        // Tap Download selected -> confirm dialog -> queues only uncovered [880002, 880003].
+        await tester.tap(find.byKey(comicInfoChapterSheetDownloadSelectedKey));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('下载剩余 2 话'), findsOneWidget);
+        await tester.tap(find.text('确定'));
+        await tester.pumpAndSettle();
+
+        expect(
+          queuedBatches,
+          equals(<List<int>>[
+            <int>[880002, 880003],
+          ]),
+        );
+        expect(find.byKey(comicInfoChapterSheetSelectionBarKey), findsNothing);
+
+        // Filter by Downloaded -> only seeded Chapter 1 appears with 1/300 count.
+        await tester.tap(find.byKey(comicInfoChapterSheetFilterDownloadedKey));
+        await tester.pumpAndSettle();
+        expect(find.text('1/300 话'), findsOneWidget);
+        expect(find.text('第1話'), findsOneWidget);
+        expect(find.text('第2話'), findsNothing);
+        await tester.tap(find.byKey(comicInfoChapterSheetFilterAllKey));
+        await tester.pumpAndSettle();
+
+        // Re-enter via toolbar Select toggle, tap Select all visible, then close -> state resets.
+        await tester.tap(find.byKey(comicInfoChapterSheetSelectToggleKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(comicInfoChapterSheetSelectAllVisibleKey));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 300 话'), findsOneWidget);
+
+        await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(comicInfoChapterSheetSelectionBarKey), findsNothing);
 
         await unmountAndDrain(tester);
         drained = true;

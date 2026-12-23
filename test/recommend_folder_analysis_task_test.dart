@@ -636,7 +636,7 @@ void main() {
         isRetryableFolderAnalysisError(
           const site.SiteHttpException('rate limited', statusCode: 429),
         ),
-        isTrue,
+        isFalse,
       );
       expect(
         isRetryableFolderAnalysisError(
@@ -651,7 +651,7 @@ void main() {
             statusCode: 429,
           ),
         ),
-        isTrue,
+        isFalse,
       );
       expect(
         isRetryableFolderAnalysisError(
@@ -857,8 +857,8 @@ void main() {
           attempts++;
           if (attempts == 1) {
             throw const site.SiteHttpException(
-              'rate limit',
-              statusCode: 429,
+              'service unavailable',
+              statusCode: 503,
               retryAfter: Duration(seconds: 2),
             );
           }

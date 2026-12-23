@@ -723,6 +723,232 @@ void main() {
         expect(res.resolvedTagsById[502], contains('SciFi'));
       },
     );
+
+    test(
+      'targeted ComicTagCache lookups, passive writes, backfill, and removeWork avoid full-table hydration on 4,000 rows',
+      () async {
+        final root = await createTempRoot('targeted_4k_');
+        await initStorage(root: root.path);
+        const originA = 'https://www.wnacg.buzz';
+        const originB = 'https://mirror.example.test';
+        const nowMs = 1700000000000;
+
+        final seedRows = <RecommendTagCacheRow>[
+          for (var i = 1; i <= 3900; i++)
+            RecommendTagCacheRow(
+              origin: originA,
+              workId: i,
+              tagsJson: jsonEncode(<String>['Tag$i', 'Common']),
+              pageCount: i.isEven ? 24 : null,
+              favoriteCount: i % 10,
+              fetchedAt: nowMs - 1000 + i,
+              lastAccessAt: nowMs - 1000 + i,
+              byteSize: 120,
+            ),
+          for (var i = 1; i <= 100; i++)
+            RecommendTagCacheRow(
+              origin: originB,
+              workId: i,
+              tagsJson: jsonEncode(<String>['Other$i']),
+              pageCount: 16,
+              favoriteCount: 3,
+              fetchedAt: nowMs - 1000 + i,
+              lastAccessAt: nowMs - 1000 + i,
+              byteSize: 120,
+            ),
+        ];
+        await upsertRecommendTagCacheRows(
+          seedRows,
+          maxEntries: maxUnifiedComicTagCacheEntries,
+          maxBytes: maxComicTagCacheBytes,
+        );
+
+        final coldCache = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        final targetIds = <int>[for (var i = 100; i < 120; i++) i];
+        final hits = await coldCache.lookupEntryBatchAsync(
+          originA,
+          targetIds,
+          nowMs: nowMs + 5000,
+        );
+        expect(hits.length, 20);
+        expect(coldCache.length, 20);
+        expect(hits[100]?.tags, equals(const <String>['Tag100', 'Common']));
+        expect(hits[100]?.pageCount, 24);
+        expect(hits[100]?.favoriteCount, 0);
+        expect(hits[101]?.pageCount, isNull);
+
+        // Passive putMetadataBatch on a non-hot work preserves existing
+        // pageCount/favoriteCount without hydrating all 4,000 rows.
+        final writerCache = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        await writerCache.putMetadataBatch(originA, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          200: (
+            tags: <String>['UpdatedTag'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+        }, nowMs: nowMs + 6000);
+        expect(writerCache.length, 1);
+        final updated200 = await coldCache.lookupEntryAsync(
+          originA,
+          200,
+          nowMs: nowMs + 7000,
+        );
+        expect(updated200?.tags, equals(const <String>['UpdatedTag']));
+        expect(updated200?.pageCount, 24);
+        expect(updated200?.favoriteCount, 0);
+
+        // Passive backfillPageCount on a non-hot work lacking pageCount preserves
+        // existing tags and favoriteCount without hydrating all 4,000 rows.
+        final backfillCache = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        await backfillCache.backfillPageCount(
+          originA,
+          201,
+          36,
+          nowMs: nowMs + 8000,
+        );
+        expect(backfillCache.length, 1);
+        final backfilled201 = await coldCache.lookupEntryAsync(
+          originA,
+          201,
+          nowMs: nowMs + 9000,
+        );
+        expect(backfilled201?.tags, equals(const <String>['Tag201', 'Common']));
+        expect(backfilled201?.pageCount, 36);
+        expect(backfilled201?.favoriteCount, 1);
+
+        // removeWork deletes across all origins without hydrating all 4,000 rows.
+        final removerCache = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        await removerCache.removeWork(50);
+        expect(removerCache.length, 0);
+        expect(
+          await coldCache.lookupEntryAsync(originA, 50, nowMs: nowMs + 9000),
+          isNull,
+        );
+        expect(
+          await coldCache.lookupEntryAsync(originB, 50, nowMs: nowMs + 9000),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'bounded LRU eviction enforces 4,000-entry and 4 MiB byte caps and work_id delete uses idx_recommend_tag_cache_work_id',
+      () async {
+        final root = await createTempRoot('evict_index_');
+        await initStorage(root: root.path);
+        const origin = 'https://www.wnacg.buzz';
+        const baseTs = 1700000000000;
+
+        // Verify EXPLAIN QUERY PLAN for DELETE WHERE work_id = ? uses the work_id index.
+        final planRows = await db.rawQuery(
+          'EXPLAIN QUERY PLAN DELETE FROM $recommendTagCacheTable WHERE work_id = ?',
+          const <Object?>[12345],
+        );
+        final planText = planRows
+            .map((r) => r.values.map((v) => '$v').join(' '))
+            .join('\n')
+            .toUpperCase();
+        expect(planText, contains('IDX_RECOMMEND_TAG_CACHE_WORK_ID'));
+        expect(
+          planText,
+          isNot(contains('SCAN $recommendTagCacheTable'.toUpperCase())),
+        );
+
+        // Drop the index and reopen existing v2 DB to confirm idempotent recreation on open.
+        await db.execute('DROP INDEX idx_recommend_tag_cache_work_id');
+        await closeStorage();
+        await initStorage(root: root.path);
+        final planAfterReopen = (await db.rawQuery(
+          'EXPLAIN QUERY PLAN DELETE FROM $recommendTagCacheTable WHERE work_id = ?',
+          const <Object?>[12345],
+        )).map((r) => r.values.map((v) => '$v').join(' ')).join('\n').toUpperCase();
+        expect(planAfterReopen, contains('IDX_RECOMMEND_TAG_CACHE_WORK_ID'));
+
+        // Seed 4,000 rows and upsert 100 newer rows at capacity.
+        final initialRows = <RecommendTagCacheRow>[
+          for (var i = 1; i <= 4000; i++)
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: i,
+              tagsJson: jsonEncode(<String>['Tag$i']),
+              fetchedAt: baseTs + i,
+              lastAccessAt: baseTs + i,
+              byteSize: 120,
+            ),
+        ];
+        await upsertRecommendTagCacheRows(
+          initialRows,
+          maxEntries: maxUnifiedComicTagCacheEntries,
+          maxBytes: maxComicTagCacheBytes,
+        );
+
+        final overflowRows = <RecommendTagCacheRow>[
+          for (var i = 4001; i <= 4100; i++)
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: i,
+              tagsJson: jsonEncode(<String>['Tag$i']),
+              fetchedAt: baseTs + i,
+              lastAccessAt: baseTs + i,
+              byteSize: 120,
+            ),
+        ];
+        await upsertRecommendTagCacheRows(
+          overflowRows,
+          maxEntries: maxUnifiedComicTagCacheEntries,
+          maxBytes: maxComicTagCacheBytes,
+        );
+
+        final countRows = await db.rawQuery(
+          'SELECT COUNT(*) AS cnt, MIN(work_id) AS min_id, MAX(work_id) AS max_id '
+          'FROM $recommendTagCacheTable',
+        );
+        expect(countRows.first['cnt'], 4000);
+        expect(countRows.first['min_id'], 101);
+        expect(countRows.first['max_id'], 4100);
+
+        // Also verify byte-cap bounded eviction when totalBytes exceeds maxBytes.
+        await upsertRecommendTagCacheRows(
+          <RecommendTagCacheRow>[
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 4101,
+              tagsJson: jsonEncode(<String>['Huge']),
+              fetchedAt: baseTs + 4101,
+              lastAccessAt: baseTs + 4101,
+              byteSize: 200000,
+            ),
+          ],
+          maxEntries: maxUnifiedComicTagCacheEntries,
+          maxBytes: 250000,
+        );
+        final byteSummary = await db.rawQuery(
+          'SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes '
+          'FROM $recommendTagCacheTable',
+        );
+        expect(
+          (byteSummary.first['total_bytes'] as int),
+          lessThanOrEqualTo(250000),
+        );
+        expect(
+          await readRecommendTagCacheRowsByOriginAndWorkIds(origin, const <int>[
+            4101,
+          ]),
+          hasLength(1),
+        );
+      },
+    );
   });
 
   group('Central RecommendRequestGovernor & scan pacing', () {
@@ -852,6 +1078,168 @@ void main() {
           defaultWideQualityScanRequestDelay,
           greaterThanOrEqualTo(const Duration(milliseconds: 300)),
         );
+      },
+    );
+  });
+
+  group('SQLite history overlay, tag cache TTL, and folder snapshot hygiene', () {
+    test(
+      'preserves includeImplicitHistory on both default and named styles across SQLite feedback overlay cold loads',
+      () async {
+        final root = await createTempRoot('implicit_overlay_');
+        await initStorage(root: root.path);
+
+        final store = RecommendStore();
+        await store.setEnabled(true);
+        // Flip default style from true -> false.
+        await store.setIncludeImplicitHistory(false);
+        await store.setFeedback(
+          workId: 101,
+          vote: TagFeedbackVote.like,
+          tags: const <String>['TagA'],
+        );
+
+        // Create named style and flip from false -> true.
+        final created = await store.createStyle('Custom Style');
+        final namedStyleId = created.activeStyleId;
+        await store.setIncludeImplicitHistory(true);
+        await store.setFeedback(
+          workId: 202,
+          vote: TagFeedbackVote.like,
+          tags: const <String>['TagB'],
+        );
+
+        // Cold load from a fresh RecommendStore instance (triggers SQLite overlay).
+        final reloadedStore = RecommendStore();
+        final reloadedNamed = await reloadedStore.loadState();
+        expect(reloadedNamed.activeStyleId, namedStyleId);
+        expect(reloadedNamed.includeImplicitHistory, isTrue);
+        expect(
+          reloadedNamed
+              .otherStyles[recommendDefaultStyleId]
+              ?.includeImplicitHistory,
+          isFalse,
+        );
+
+        // Switch back to default style and reload again.
+        await reloadedStore.switchStyle(recommendDefaultStyleId);
+        final reloadedDefault = await RecommendStore().loadState();
+        expect(reloadedDefault.activeStyleId, recommendDefaultStyleId);
+        expect(reloadedDefault.includeImplicitHistory, isFalse);
+        expect(
+          reloadedDefault.otherStyles[namedStyleId]?.includeImplicitHistory,
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'deleteExpiredRecommendTagCacheRows expires empty rows at 24h while retaining page-count-only rows until 14d',
+      () async {
+        final root = await createTempRoot('tag_cache_ttl_');
+        await initStorage(root: root.path);
+
+        final nowMs = DateTime.utc(2026, 12, 23, 12).millisecondsSinceEpoch;
+        final emptyCutoffMs = nowMs - const Duration(hours: 24).inMilliseconds;
+        final nonEmptyCutoffMs =
+            nowMs - const Duration(days: 14).inMilliseconds;
+        final twoDaysAgoMs = nowMs - const Duration(days: 2).inMilliseconds;
+        final fifteenDaysAgoMs =
+            nowMs - const Duration(days: 15).inMilliseconds;
+
+        await upsertRecommendTagCacheRows(
+          <RecommendTagCacheRow>[
+            // 1: empty tags, null page_count, 2d old -> MUST expire at 24h
+            RecommendTagCacheRow(
+              origin: 'https://www.wnacg.buzz',
+              workId: 1,
+              tagsJson: '[]',
+              fetchedAt: twoDaysAgoMs,
+              lastAccessAt: twoDaysAgoMs,
+              byteSize: 16,
+            ),
+            // 2: empty tags, page_count == 0, 2d old -> MUST expire at 24h
+            RecommendTagCacheRow(
+              origin: 'https://www.wnacg.buzz',
+              workId: 2,
+              tagsJson: '[]',
+              fetchedAt: twoDaysAgoMs,
+              lastAccessAt: twoDaysAgoMs,
+              byteSize: 16,
+              pageCount: 0,
+            ),
+            // 3: empty tags, page_count == 28, 2d old -> MUST survive past 24h
+            RecommendTagCacheRow(
+              origin: 'https://www.wnacg.buzz',
+              workId: 3,
+              tagsJson: '[]',
+              fetchedAt: twoDaysAgoMs,
+              lastAccessAt: twoDaysAgoMs,
+              byteSize: 16,
+              pageCount: 28,
+            ),
+            // 4: empty tags, page_count == 32, 15d old -> MUST expire at 14d
+            RecommendTagCacheRow(
+              origin: 'https://www.wnacg.buzz',
+              workId: 4,
+              tagsJson: '[]',
+              fetchedAt: fifteenDaysAgoMs,
+              lastAccessAt: fifteenDaysAgoMs,
+              byteSize: 16,
+              pageCount: 32,
+            ),
+            // 5: non-empty tags, 2d old -> MUST survive
+            RecommendTagCacheRow(
+              origin: 'https://www.wnacg.buzz',
+              workId: 5,
+              tagsJson: '["TagKeep"]',
+              fetchedAt: twoDaysAgoMs,
+              lastAccessAt: twoDaysAgoMs,
+              byteSize: 32,
+            ),
+          ],
+          maxEntries: 100,
+          maxBytes: 100000,
+        );
+
+        final deleted = await deleteExpiredRecommendTagCacheRows(
+          nonEmptyCutoffMs: nonEmptyCutoffMs,
+          emptyCutoffMs: emptyCutoffMs,
+        );
+        expect(deleted, 3);
+        final remaining = await readAllRecommendTagCacheRows();
+        expect(remaining.map((r) => r.workId).toSet(), equals(<int>{3, 5}));
+      },
+    );
+
+    test(
+      'saveFolderSnapshot persists complete snapshot in properties without writing duplicate rows to recommend_folder_snapshots',
+      () async {
+        final root = await createTempRoot('folder_snapshot_no_dup_');
+        await initStorage(root: root.path);
+
+        final store = RecommendStore();
+        await store.setEnabled(true);
+        await store.saveFolderSnapshot(
+          RecommendFolderSnapshot(
+            folderId: 7,
+            folderName: 'Favorites',
+            taggedWorkIds: const <int>[10, 20],
+            untaggedWorkIds: const <int>[30],
+            missingTagCount: 1,
+            fetchedPages: 1,
+            maxPage: 1,
+            capturedAtMs: 1000,
+          ),
+        );
+
+        final rows = await db.query(recommendFolderSnapshotsTable);
+        expect(rows, isEmpty);
+
+        final reloaded = await RecommendStore().loadState();
+        expect(reloaded.folderSnapshot?.folderId, 7);
+        expect(reloaded.folderSnapshot?.taggedWorkIds, <int>[10, 20]);
+        expect(reloaded.folderSnapshot?.untaggedWorkIds, <int>[30]);
       },
     );
   });

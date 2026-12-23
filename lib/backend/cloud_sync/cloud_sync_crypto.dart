@@ -23,8 +23,7 @@ const String _pairAadText = 'wnacg.cloud_sync.pair.v1';
 /// Crockford Base32 without I, L, O, U. Thirty-two symbols, five bits each.
 const String cloudSyncRecoveryAlphabet = '0123456789ABCDEFGHJKMNPQRSTUVWXYZ';
 
-final BigInt _polyP = (BigInt.one << 130) - BigInt.from(5);
-final BigInt _two128 = BigInt.one << 128;
+final Uint8List _emptyBytes = Uint8List(0);
 
 Uint8List cloudSyncRandomBytes(int length, {Random? random}) {
   final source = random ?? Random.secure();
@@ -41,9 +40,7 @@ Uint8List generateDataKey({Random? random}) {
 
 /// Human-readable recovery code: `WNCG-XXXX-XXXX-...` (8 groups, 160 bits).
 String generateRecoveryCode({Random? random}) {
-  return formatRecoveryCode(
-    cloudSyncRandomBytes(20, random: random),
-  );
+  return formatRecoveryCode(cloudSyncRandomBytes(20, random: random));
 }
 
 String formatRecoveryCode(Uint8List secret) {
@@ -172,7 +169,8 @@ Uint8List unwrapDataKeyForPairCode({
   required Uint8List wrapped,
   required String code,
 }) {
-  if (wrapped.length < 1 + cloudSyncPairSaltLength + 24 + 16 || wrapped[0] != 2) {
+  if (wrapped.length < 1 + cloudSyncPairSaltLength + 24 + 16 ||
+      wrapped[0] != 2) {
     throw CloudSyncCryptoException('配对数据已损坏');
   }
   final saltEnd = 1 + cloudSyncPairSaltLength;
@@ -262,7 +260,9 @@ Uint8List hkdfSha256({
   int length = 32,
 }) {
   final effectiveSalt = salt.isEmpty ? Uint8List(32) : Uint8List.fromList(salt);
-  final prk = Uint8List.fromList(Hmac(sha256, effectiveSalt).convert(ikm).bytes);
+  final prk = Uint8List.fromList(
+    Hmac(sha256, effectiveSalt).convert(ikm).bytes,
+  );
   final out = BytesBuilder(copy: false);
   var previous = Uint8List(0);
   var counter = 1;
@@ -295,12 +295,22 @@ Uint8List aeadChaCha20Poly1305Encrypt({
   if (nonce.length != 12) {
     throw CloudSyncCryptoException('ChaCha20-Poly1305 nonce 必须是 12 字节');
   }
-  final polyKey = _chacha20Xor(key, 0, nonce, Uint8List(32));
-  final ciphertext = _chacha20Xor(key, 1, nonce, plaintext);
-  final tag = _poly1305(_macData(aad ?? Uint8List(0), ciphertext), polyKey);
-  final out = Uint8List(ciphertext.length + 16);
-  out.setRange(0, ciphertext.length, ciphertext);
-  out.setRange(ciphertext.length, out.length, tag);
+  final base = _chachaBaseState(key, 0, nonce);
+  final block = Uint8List(64);
+  _chacha20BlockInto(base, block);
+  final polyKey = Uint8List.fromList(Uint8List.sublistView(block, 0, 32));
+
+  final out = Uint8List(plaintext.length + 16);
+  base[12] = 1;
+  _chacha20XorInto(base, block, plaintext, out);
+  final ciphertextView = Uint8List.sublistView(out, 0, plaintext.length);
+  _poly1305AeadTagInto(
+    aad ?? _emptyBytes,
+    ciphertextView,
+    polyKey,
+    out,
+    plaintext.length,
+  );
   return out;
 }
 
@@ -310,20 +320,31 @@ Uint8List aeadChaCha20Poly1305Decrypt({
   required Uint8List sealed,
   Uint8List? aad,
 }) {
+  _requireDataKey(key);
+  if (nonce.length != 12) {
+    throw CloudSyncCryptoException('ChaCha20-Poly1305 nonce 必须是 12 字节');
+  }
   if (sealed.length < 16) {
     throw CloudSyncCryptoException('密文已被篡改或密钥不正确');
   }
-  final ciphertext = sealed.sublist(0, sealed.length - 16);
-  final tag = sealed.sublist(sealed.length - 16);
-  final polyKey = _chacha20Xor(key, 0, nonce, Uint8List(32));
-  final expected = _poly1305(
-    _macData(aad ?? Uint8List(0), ciphertext),
-    polyKey,
-  );
+  final ciphertextLength = sealed.length - 16;
+  final ciphertext = Uint8List.sublistView(sealed, 0, ciphertextLength);
+  final tag = Uint8List.sublistView(sealed, ciphertextLength);
+
+  final base = _chachaBaseState(key, 0, nonce);
+  final block = Uint8List(64);
+  _chacha20BlockInto(base, block);
+  final polyKey = Uint8List.sublistView(block, 0, 32);
+
+  final expected = Uint8List(16);
+  _poly1305AeadTagInto(aad ?? _emptyBytes, ciphertext, polyKey, expected, 0);
   if (!_fixedEquals(tag, expected)) {
     throw CloudSyncCryptoException('密文已被篡改或密钥不正确');
   }
-  return _chacha20Xor(key, 1, nonce, ciphertext);
+  final plaintext = Uint8List(ciphertextLength);
+  base[12] = 1;
+  _chacha20XorInto(base, block, ciphertext, plaintext);
+  return plaintext;
 }
 
 /// Encrypts with a 24-byte nonce. Returns `nonce || ciphertext || tag`
@@ -380,7 +401,7 @@ Uint8List bucketAad(String bucket) {
 }
 
 Uint8List _xchachaSubkey(Uint8List key, Uint8List nonce24) {
-  return _hchacha20(key, nonce24.sublist(0, 16));
+  return _hchacha20(key, Uint8List.sublistView(nonce24, 0, 16));
 }
 
 Uint8List _xchachaNonce(Uint8List nonce24) {
@@ -390,34 +411,32 @@ Uint8List _xchachaNonce(Uint8List nonce24) {
 }
 
 Uint8List _hchacha20(Uint8List key, Uint8List nonce16) {
-  final state = _stateWithNonceWords(key, nonce16);
-  final working = List<int>.from(state);
-  _rounds(working);
-  final out = Uint8List(32);
-  const words = <int>[0, 1, 2, 3, 12, 13, 14, 15];
-  for (var i = 0; i < words.length; i++) {
-    _writeU32(out, i * 4, working[words[i]]);
+  final working = Uint32List(16);
+  working[0] = 0x61707865;
+  working[1] = 0x3320646e;
+  working[2] = 0x79622d32;
+  working[3] = 0x6b206574;
+  for (var i = 0; i < 8; i++) {
+    working[4 + i] = _readU32(key, i * 4);
   }
+  for (var i = 0; i < 4; i++) {
+    working[12 + i] = _readU32(nonce16, i * 4);
+  }
+  _chachaRounds(working);
+  final out = Uint8List(32);
+  _writeU32(out, 0, working[0]);
+  _writeU32(out, 4, working[1]);
+  _writeU32(out, 8, working[2]);
+  _writeU32(out, 12, working[3]);
+  _writeU32(out, 16, working[12]);
+  _writeU32(out, 20, working[13]);
+  _writeU32(out, 24, working[14]);
+  _writeU32(out, 28, working[15]);
   return out;
 }
 
-List<int> _stateWithNonceWords(Uint8List key, Uint8List nonce16) {
-  final state = List<int>.filled(16, 0);
-  state[0] = 0x61707865;
-  state[1] = 0x3320646e;
-  state[2] = 0x79622d32;
-  state[3] = 0x6b206574;
-  for (var i = 0; i < 8; i++) {
-    state[4 + i] = _readU32(key, i * 4);
-  }
-  for (var i = 0; i < 4; i++) {
-    state[12 + i] = _readU32(nonce16, i * 4);
-  }
-  return state;
-}
-
-List<int> _chachaState(Uint8List key, int counter, Uint8List nonce12) {
-  final state = List<int>.filled(16, 0);
+Uint32List _chachaBaseState(Uint8List key, int counter, Uint8List nonce12) {
+  final state = Uint32List(16);
   state[0] = 0x61707865;
   state[1] = 0x3320646e;
   state[2] = 0x79622d32;
@@ -432,130 +451,784 @@ List<int> _chachaState(Uint8List key, int counter, Uint8List nonce12) {
   return state;
 }
 
-Uint8List _chacha20Block(Uint8List key, int counter, Uint8List nonce12) {
-  final init = _chachaState(key, counter, nonce12);
-  final working = List<int>.from(init);
-  _rounds(working);
-  final out = Uint8List(64);
-  for (var i = 0; i < 16; i++) {
-    _writeU32(out, i * 4, (working[i] + init[i]) & 0xffffffff);
-  }
-  return out;
-}
+void _chachaRounds(Uint32List s) {
+  var x0 = s[0];
+  var x1 = s[1];
+  var x2 = s[2];
+  var x3 = s[3];
+  var x4 = s[4];
+  var x5 = s[5];
+  var x6 = s[6];
+  var x7 = s[7];
+  var x8 = s[8];
+  var x9 = s[9];
+  var x10 = s[10];
+  var x11 = s[11];
+  var x12 = s[12];
+  var x13 = s[13];
+  var x14 = s[14];
+  var x15 = s[15];
 
-void _rounds(List<int> state) {
   for (var i = 0; i < 10; i++) {
-    _quarter(state, 0, 4, 8, 12);
-    _quarter(state, 1, 5, 9, 13);
-    _quarter(state, 2, 6, 10, 14);
-    _quarter(state, 3, 7, 11, 15);
-    _quarter(state, 0, 5, 10, 15);
-    _quarter(state, 1, 6, 11, 12);
-    _quarter(state, 2, 7, 8, 13);
-    _quarter(state, 3, 4, 9, 14);
+    // Column rounds
+    x0 = (x0 + x4) & 0xffffffff;
+    x12 ^= x0;
+    x12 = ((x12 << 16) | (x12 >> 16)) & 0xffffffff;
+    x8 = (x8 + x12) & 0xffffffff;
+    x4 ^= x8;
+    x4 = ((x4 << 12) | (x4 >> 20)) & 0xffffffff;
+    x0 = (x0 + x4) & 0xffffffff;
+    x12 ^= x0;
+    x12 = ((x12 << 8) | (x12 >> 24)) & 0xffffffff;
+    x8 = (x8 + x12) & 0xffffffff;
+    x4 ^= x8;
+    x4 = ((x4 << 7) | (x4 >> 25)) & 0xffffffff;
+
+    x1 = (x1 + x5) & 0xffffffff;
+    x13 ^= x1;
+    x13 = ((x13 << 16) | (x13 >> 16)) & 0xffffffff;
+    x9 = (x9 + x13) & 0xffffffff;
+    x5 ^= x9;
+    x5 = ((x5 << 12) | (x5 >> 20)) & 0xffffffff;
+    x1 = (x1 + x5) & 0xffffffff;
+    x13 ^= x1;
+    x13 = ((x13 << 8) | (x13 >> 24)) & 0xffffffff;
+    x9 = (x9 + x13) & 0xffffffff;
+    x5 ^= x9;
+    x5 = ((x5 << 7) | (x5 >> 25)) & 0xffffffff;
+
+    x2 = (x2 + x6) & 0xffffffff;
+    x14 ^= x2;
+    x14 = ((x14 << 16) | (x14 >> 16)) & 0xffffffff;
+    x10 = (x10 + x14) & 0xffffffff;
+    x6 ^= x10;
+    x6 = ((x6 << 12) | (x6 >> 20)) & 0xffffffff;
+    x2 = (x2 + x6) & 0xffffffff;
+    x14 ^= x2;
+    x14 = ((x14 << 8) | (x14 >> 24)) & 0xffffffff;
+    x10 = (x10 + x14) & 0xffffffff;
+    x6 ^= x10;
+    x6 = ((x6 << 7) | (x6 >> 25)) & 0xffffffff;
+
+    x3 = (x3 + x7) & 0xffffffff;
+    x15 ^= x3;
+    x15 = ((x15 << 16) | (x15 >> 16)) & 0xffffffff;
+    x11 = (x11 + x15) & 0xffffffff;
+    x7 ^= x11;
+    x7 = ((x7 << 12) | (x7 >> 20)) & 0xffffffff;
+    x3 = (x3 + x7) & 0xffffffff;
+    x15 ^= x3;
+    x15 = ((x15 << 8) | (x15 >> 24)) & 0xffffffff;
+    x11 = (x11 + x15) & 0xffffffff;
+    x7 ^= x11;
+    x7 = ((x7 << 7) | (x7 >> 25)) & 0xffffffff;
+
+    // Diagonal rounds
+    x0 = (x0 + x5) & 0xffffffff;
+    x15 ^= x0;
+    x15 = ((x15 << 16) | (x15 >> 16)) & 0xffffffff;
+    x10 = (x10 + x15) & 0xffffffff;
+    x5 ^= x10;
+    x5 = ((x5 << 12) | (x5 >> 20)) & 0xffffffff;
+    x0 = (x0 + x5) & 0xffffffff;
+    x15 ^= x0;
+    x15 = ((x15 << 8) | (x15 >> 24)) & 0xffffffff;
+    x10 = (x10 + x15) & 0xffffffff;
+    x5 ^= x10;
+    x5 = ((x5 << 7) | (x5 >> 25)) & 0xffffffff;
+
+    x1 = (x1 + x6) & 0xffffffff;
+    x12 ^= x1;
+    x12 = ((x12 << 16) | (x12 >> 16)) & 0xffffffff;
+    x11 = (x11 + x12) & 0xffffffff;
+    x6 ^= x11;
+    x6 = ((x6 << 12) | (x6 >> 20)) & 0xffffffff;
+    x1 = (x1 + x6) & 0xffffffff;
+    x12 ^= x1;
+    x12 = ((x12 << 8) | (x12 >> 24)) & 0xffffffff;
+    x11 = (x11 + x12) & 0xffffffff;
+    x6 ^= x11;
+    x6 = ((x6 << 7) | (x6 >> 25)) & 0xffffffff;
+
+    x2 = (x2 + x7) & 0xffffffff;
+    x13 ^= x2;
+    x13 = ((x13 << 16) | (x13 >> 16)) & 0xffffffff;
+    x8 = (x8 + x13) & 0xffffffff;
+    x7 ^= x8;
+    x7 = ((x7 << 12) | (x7 >> 20)) & 0xffffffff;
+    x2 = (x2 + x7) & 0xffffffff;
+    x13 ^= x2;
+    x13 = ((x13 << 8) | (x13 >> 24)) & 0xffffffff;
+    x8 = (x8 + x13) & 0xffffffff;
+    x7 ^= x8;
+    x7 = ((x7 << 7) | (x7 >> 25)) & 0xffffffff;
+
+    x3 = (x3 + x4) & 0xffffffff;
+    x14 ^= x3;
+    x14 = ((x14 << 16) | (x14 >> 16)) & 0xffffffff;
+    x9 = (x9 + x14) & 0xffffffff;
+    x4 ^= x9;
+    x4 = ((x4 << 12) | (x4 >> 20)) & 0xffffffff;
+    x3 = (x3 + x4) & 0xffffffff;
+    x14 ^= x3;
+    x14 = ((x14 << 8) | (x14 >> 24)) & 0xffffffff;
+    x9 = (x9 + x14) & 0xffffffff;
+    x4 ^= x9;
+    x4 = ((x4 << 7) | (x4 >> 25)) & 0xffffffff;
   }
+
+  s[0] = x0;
+  s[1] = x1;
+  s[2] = x2;
+  s[3] = x3;
+  s[4] = x4;
+  s[5] = x5;
+  s[6] = x6;
+  s[7] = x7;
+  s[8] = x8;
+  s[9] = x9;
+  s[10] = x10;
+  s[11] = x11;
+  s[12] = x12;
+  s[13] = x13;
+  s[14] = x14;
+  s[15] = x15;
 }
 
-void _quarter(List<int> s, int a, int b, int c, int d) {
-  s[a] = (s[a] + s[b]) & 0xffffffff;
-  s[d] = _rotl(s[d] ^ s[a], 16);
-  s[c] = (s[c] + s[d]) & 0xffffffff;
-  s[b] = _rotl(s[b] ^ s[c], 12);
-  s[a] = (s[a] + s[b]) & 0xffffffff;
-  s[d] = _rotl(s[d] ^ s[a], 8);
-  s[c] = (s[c] + s[d]) & 0xffffffff;
-  s[b] = _rotl(s[b] ^ s[c], 7);
+void _chacha20BlockInto(Uint32List base, Uint8List out) {
+  final b0 = base[0];
+  final b1 = base[1];
+  final b2 = base[2];
+  final b3 = base[3];
+  final b4 = base[4];
+  final b5 = base[5];
+  final b6 = base[6];
+  final b7 = base[7];
+  final b8 = base[8];
+  final b9 = base[9];
+  final b10 = base[10];
+  final b11 = base[11];
+  final b12 = base[12];
+  final b13 = base[13];
+  final b14 = base[14];
+  final b15 = base[15];
+
+  var x0 = b0;
+  var x1 = b1;
+  var x2 = b2;
+  var x3 = b3;
+  var x4 = b4;
+  var x5 = b5;
+  var x6 = b6;
+  var x7 = b7;
+  var x8 = b8;
+  var x9 = b9;
+  var x10 = b10;
+  var x11 = b11;
+  var x12 = b12;
+  var x13 = b13;
+  var x14 = b14;
+  var x15 = b15;
+
+  for (var i = 0; i < 10; i++) {
+    // Column rounds
+    x0 = (x0 + x4) & 0xffffffff;
+    x12 ^= x0;
+    x12 = ((x12 << 16) | (x12 >> 16)) & 0xffffffff;
+    x8 = (x8 + x12) & 0xffffffff;
+    x4 ^= x8;
+    x4 = ((x4 << 12) | (x4 >> 20)) & 0xffffffff;
+    x0 = (x0 + x4) & 0xffffffff;
+    x12 ^= x0;
+    x12 = ((x12 << 8) | (x12 >> 24)) & 0xffffffff;
+    x8 = (x8 + x12) & 0xffffffff;
+    x4 ^= x8;
+    x4 = ((x4 << 7) | (x4 >> 25)) & 0xffffffff;
+
+    x1 = (x1 + x5) & 0xffffffff;
+    x13 ^= x1;
+    x13 = ((x13 << 16) | (x13 >> 16)) & 0xffffffff;
+    x9 = (x9 + x13) & 0xffffffff;
+    x5 ^= x9;
+    x5 = ((x5 << 12) | (x5 >> 20)) & 0xffffffff;
+    x1 = (x1 + x5) & 0xffffffff;
+    x13 ^= x1;
+    x13 = ((x13 << 8) | (x13 >> 24)) & 0xffffffff;
+    x9 = (x9 + x13) & 0xffffffff;
+    x5 ^= x9;
+    x5 = ((x5 << 7) | (x5 >> 25)) & 0xffffffff;
+
+    x2 = (x2 + x6) & 0xffffffff;
+    x14 ^= x2;
+    x14 = ((x14 << 16) | (x14 >> 16)) & 0xffffffff;
+    x10 = (x10 + x14) & 0xffffffff;
+    x6 ^= x10;
+    x6 = ((x6 << 12) | (x6 >> 20)) & 0xffffffff;
+    x2 = (x2 + x6) & 0xffffffff;
+    x14 ^= x2;
+    x14 = ((x14 << 8) | (x14 >> 24)) & 0xffffffff;
+    x10 = (x10 + x14) & 0xffffffff;
+    x6 ^= x10;
+    x6 = ((x6 << 7) | (x6 >> 25)) & 0xffffffff;
+
+    x3 = (x3 + x7) & 0xffffffff;
+    x15 ^= x3;
+    x15 = ((x15 << 16) | (x15 >> 16)) & 0xffffffff;
+    x11 = (x11 + x15) & 0xffffffff;
+    x7 ^= x11;
+    x7 = ((x7 << 12) | (x7 >> 20)) & 0xffffffff;
+    x3 = (x3 + x7) & 0xffffffff;
+    x15 ^= x3;
+    x15 = ((x15 << 8) | (x15 >> 24)) & 0xffffffff;
+    x11 = (x11 + x15) & 0xffffffff;
+    x7 ^= x11;
+    x7 = ((x7 << 7) | (x7 >> 25)) & 0xffffffff;
+
+    // Diagonal rounds
+    x0 = (x0 + x5) & 0xffffffff;
+    x15 ^= x0;
+    x15 = ((x15 << 16) | (x15 >> 16)) & 0xffffffff;
+    x10 = (x10 + x15) & 0xffffffff;
+    x5 ^= x10;
+    x5 = ((x5 << 12) | (x5 >> 20)) & 0xffffffff;
+    x0 = (x0 + x5) & 0xffffffff;
+    x15 ^= x0;
+    x15 = ((x15 << 8) | (x15 >> 24)) & 0xffffffff;
+    x10 = (x10 + x15) & 0xffffffff;
+    x5 ^= x10;
+    x5 = ((x5 << 7) | (x5 >> 25)) & 0xffffffff;
+
+    x1 = (x1 + x6) & 0xffffffff;
+    x12 ^= x1;
+    x12 = ((x12 << 16) | (x12 >> 16)) & 0xffffffff;
+    x11 = (x11 + x12) & 0xffffffff;
+    x6 ^= x11;
+    x6 = ((x6 << 12) | (x6 >> 20)) & 0xffffffff;
+    x1 = (x1 + x6) & 0xffffffff;
+    x12 ^= x1;
+    x12 = ((x12 << 8) | (x12 >> 24)) & 0xffffffff;
+    x11 = (x11 + x12) & 0xffffffff;
+    x6 ^= x11;
+    x6 = ((x6 << 7) | (x6 >> 25)) & 0xffffffff;
+
+    x2 = (x2 + x7) & 0xffffffff;
+    x13 ^= x2;
+    x13 = ((x13 << 16) | (x13 >> 16)) & 0xffffffff;
+    x8 = (x8 + x13) & 0xffffffff;
+    x7 ^= x8;
+    x7 = ((x7 << 12) | (x7 >> 20)) & 0xffffffff;
+    x2 = (x2 + x7) & 0xffffffff;
+    x13 ^= x2;
+    x13 = ((x13 << 8) | (x13 >> 24)) & 0xffffffff;
+    x8 = (x8 + x13) & 0xffffffff;
+    x7 ^= x8;
+    x7 = ((x7 << 7) | (x7 >> 25)) & 0xffffffff;
+
+    x3 = (x3 + x4) & 0xffffffff;
+    x14 ^= x3;
+    x14 = ((x14 << 16) | (x14 >> 16)) & 0xffffffff;
+    x9 = (x9 + x14) & 0xffffffff;
+    x4 ^= x9;
+    x4 = ((x4 << 12) | (x4 >> 20)) & 0xffffffff;
+    x3 = (x3 + x4) & 0xffffffff;
+    x14 ^= x3;
+    x14 = ((x14 << 8) | (x14 >> 24)) & 0xffffffff;
+    x9 = (x9 + x14) & 0xffffffff;
+    x4 ^= x9;
+    x4 = ((x4 << 7) | (x4 >> 25)) & 0xffffffff;
+  }
+
+  _writeU32(out, 0, (x0 + b0) & 0xffffffff);
+  _writeU32(out, 4, (x1 + b1) & 0xffffffff);
+  _writeU32(out, 8, (x2 + b2) & 0xffffffff);
+  _writeU32(out, 12, (x3 + b3) & 0xffffffff);
+  _writeU32(out, 16, (x4 + b4) & 0xffffffff);
+  _writeU32(out, 20, (x5 + b5) & 0xffffffff);
+  _writeU32(out, 24, (x6 + b6) & 0xffffffff);
+  _writeU32(out, 28, (x7 + b7) & 0xffffffff);
+  _writeU32(out, 32, (x8 + b8) & 0xffffffff);
+  _writeU32(out, 36, (x9 + b9) & 0xffffffff);
+  _writeU32(out, 40, (x10 + b10) & 0xffffffff);
+  _writeU32(out, 44, (x11 + b11) & 0xffffffff);
+  _writeU32(out, 48, (x12 + b12) & 0xffffffff);
+  _writeU32(out, 52, (x13 + b13) & 0xffffffff);
+  _writeU32(out, 56, (x14 + b14) & 0xffffffff);
+  _writeU32(out, 60, (x15 + b15) & 0xffffffff);
 }
 
-int _rotl(int value, int bits) {
-  final v = value & 0xffffffff;
-  return ((v << bits) | (v >> (32 - bits))) & 0xffffffff;
-}
-
-Uint8List _chacha20Xor(
-  Uint8List key,
-  int counter,
-  Uint8List nonce12,
+void _chacha20XorInto(
+  Uint32List base,
+  Uint8List block,
   Uint8List input,
+  Uint8List out,
 ) {
-  final out = Uint8List(input.length);
+  final length = input.length;
   var offset = 0;
-  var blockCounter = counter & 0xffffffff;
-  while (offset < input.length) {
-    final block = _chacha20Block(key, blockCounter, nonce12);
-    final n = input.length - offset < 64 ? input.length - offset : 64;
-    for (var i = 0; i < n; i++) {
-      out[offset + i] = input[offset + i] ^ block[i];
+  var blockCounter = base[12];
+  final b0 = base[0];
+  final b1 = base[1];
+  final b2 = base[2];
+  final b3 = base[3];
+  final b4 = base[4];
+  final b5 = base[5];
+  final b6 = base[6];
+  final b7 = base[7];
+  final b8 = base[8];
+  final b9 = base[9];
+  final b10 = base[10];
+  final b11 = base[11];
+  final b13 = base[13];
+  final b14 = base[14];
+  final b15 = base[15];
+
+  while (offset + 64 <= length) {
+    final b12 = blockCounter;
+    var x0 = b0;
+    var x1 = b1;
+    var x2 = b2;
+    var x3 = b3;
+    var x4 = b4;
+    var x5 = b5;
+    var x6 = b6;
+    var x7 = b7;
+    var x8 = b8;
+    var x9 = b9;
+    var x10 = b10;
+    var x11 = b11;
+    var x12 = b12;
+    var x13 = b13;
+    var x14 = b14;
+    var x15 = b15;
+
+    for (var i = 0; i < 10; i++) {
+      x0 = (x0 + x4) & 0xffffffff;
+      x12 ^= x0;
+      x12 = ((x12 << 16) | (x12 >> 16)) & 0xffffffff;
+      x8 = (x8 + x12) & 0xffffffff;
+      x4 ^= x8;
+      x4 = ((x4 << 12) | (x4 >> 20)) & 0xffffffff;
+      x0 = (x0 + x4) & 0xffffffff;
+      x12 ^= x0;
+      x12 = ((x12 << 8) | (x12 >> 24)) & 0xffffffff;
+      x8 = (x8 + x12) & 0xffffffff;
+      x4 ^= x8;
+      x4 = ((x4 << 7) | (x4 >> 25)) & 0xffffffff;
+
+      x1 = (x1 + x5) & 0xffffffff;
+      x13 ^= x1;
+      x13 = ((x13 << 16) | (x13 >> 16)) & 0xffffffff;
+      x9 = (x9 + x13) & 0xffffffff;
+      x5 ^= x9;
+      x5 = ((x5 << 12) | (x5 >> 20)) & 0xffffffff;
+      x1 = (x1 + x5) & 0xffffffff;
+      x13 ^= x1;
+      x13 = ((x13 << 8) | (x13 >> 24)) & 0xffffffff;
+      x9 = (x9 + x13) & 0xffffffff;
+      x5 ^= x9;
+      x5 = ((x5 << 7) | (x5 >> 25)) & 0xffffffff;
+
+      x2 = (x2 + x6) & 0xffffffff;
+      x14 ^= x2;
+      x14 = ((x14 << 16) | (x14 >> 16)) & 0xffffffff;
+      x10 = (x10 + x14) & 0xffffffff;
+      x6 ^= x10;
+      x6 = ((x6 << 12) | (x6 >> 20)) & 0xffffffff;
+      x2 = (x2 + x6) & 0xffffffff;
+      x14 ^= x2;
+      x14 = ((x14 << 8) | (x14 >> 24)) & 0xffffffff;
+      x10 = (x10 + x14) & 0xffffffff;
+      x6 ^= x10;
+      x6 = ((x6 << 7) | (x6 >> 25)) & 0xffffffff;
+
+      x3 = (x3 + x7) & 0xffffffff;
+      x15 ^= x3;
+      x15 = ((x15 << 16) | (x15 >> 16)) & 0xffffffff;
+      x11 = (x11 + x15) & 0xffffffff;
+      x7 ^= x11;
+      x7 = ((x7 << 12) | (x7 >> 20)) & 0xffffffff;
+      x3 = (x3 + x7) & 0xffffffff;
+      x15 ^= x3;
+      x15 = ((x15 << 8) | (x15 >> 24)) & 0xffffffff;
+      x11 = (x11 + x15) & 0xffffffff;
+      x7 ^= x11;
+      x7 = ((x7 << 7) | (x7 >> 25)) & 0xffffffff;
+
+      x0 = (x0 + x5) & 0xffffffff;
+      x15 ^= x0;
+      x15 = ((x15 << 16) | (x15 >> 16)) & 0xffffffff;
+      x10 = (x10 + x15) & 0xffffffff;
+      x5 ^= x10;
+      x5 = ((x5 << 12) | (x5 >> 20)) & 0xffffffff;
+      x0 = (x0 + x5) & 0xffffffff;
+      x15 ^= x0;
+      x15 = ((x15 << 8) | (x15 >> 24)) & 0xffffffff;
+      x10 = (x10 + x15) & 0xffffffff;
+      x5 ^= x10;
+      x5 = ((x5 << 7) | (x5 >> 25)) & 0xffffffff;
+
+      x1 = (x1 + x6) & 0xffffffff;
+      x12 ^= x1;
+      x12 = ((x12 << 16) | (x12 >> 16)) & 0xffffffff;
+      x11 = (x11 + x12) & 0xffffffff;
+      x6 ^= x11;
+      x6 = ((x6 << 12) | (x6 >> 20)) & 0xffffffff;
+      x1 = (x1 + x6) & 0xffffffff;
+      x12 ^= x1;
+      x12 = ((x12 << 8) | (x12 >> 24)) & 0xffffffff;
+      x11 = (x11 + x12) & 0xffffffff;
+      x6 ^= x11;
+      x6 = ((x6 << 7) | (x6 >> 25)) & 0xffffffff;
+
+      x2 = (x2 + x7) & 0xffffffff;
+      x13 ^= x2;
+      x13 = ((x13 << 16) | (x13 >> 16)) & 0xffffffff;
+      x8 = (x8 + x13) & 0xffffffff;
+      x7 ^= x8;
+      x7 = ((x7 << 12) | (x7 >> 20)) & 0xffffffff;
+      x2 = (x2 + x7) & 0xffffffff;
+      x13 ^= x2;
+      x13 = ((x13 << 8) | (x13 >> 24)) & 0xffffffff;
+      x8 = (x8 + x13) & 0xffffffff;
+      x7 ^= x8;
+      x7 = ((x7 << 7) | (x7 >> 25)) & 0xffffffff;
+
+      x3 = (x3 + x4) & 0xffffffff;
+      x14 ^= x3;
+      x14 = ((x14 << 16) | (x14 >> 16)) & 0xffffffff;
+      x9 = (x9 + x14) & 0xffffffff;
+      x4 ^= x9;
+      x4 = ((x4 << 12) | (x4 >> 20)) & 0xffffffff;
+      x3 = (x3 + x4) & 0xffffffff;
+      x14 ^= x3;
+      x14 = ((x14 << 8) | (x14 >> 24)) & 0xffffffff;
+      x9 = (x9 + x14) & 0xffffffff;
+      x4 ^= x9;
+      x4 = ((x4 << 7) | (x4 >> 25)) & 0xffffffff;
     }
-    offset += n;
+
+    _xorU32(input, out, offset, (x0 + b0) & 0xffffffff);
+    _xorU32(input, out, offset + 4, (x1 + b1) & 0xffffffff);
+    _xorU32(input, out, offset + 8, (x2 + b2) & 0xffffffff);
+    _xorU32(input, out, offset + 12, (x3 + b3) & 0xffffffff);
+    _xorU32(input, out, offset + 16, (x4 + b4) & 0xffffffff);
+    _xorU32(input, out, offset + 20, (x5 + b5) & 0xffffffff);
+    _xorU32(input, out, offset + 24, (x6 + b6) & 0xffffffff);
+    _xorU32(input, out, offset + 28, (x7 + b7) & 0xffffffff);
+    _xorU32(input, out, offset + 32, (x8 + b8) & 0xffffffff);
+    _xorU32(input, out, offset + 36, (x9 + b9) & 0xffffffff);
+    _xorU32(input, out, offset + 40, (x10 + b10) & 0xffffffff);
+    _xorU32(input, out, offset + 44, (x11 + b11) & 0xffffffff);
+    _xorU32(input, out, offset + 48, (x12 + b12) & 0xffffffff);
+    _xorU32(input, out, offset + 52, (x13 + b13) & 0xffffffff);
+    _xorU32(input, out, offset + 56, (x14 + b14) & 0xffffffff);
+    _xorU32(input, out, offset + 60, (x15 + b15) & 0xffffffff);
+
+    offset += 64;
     blockCounter = (blockCounter + 1) & 0xffffffff;
   }
-  return out;
-}
-
-Uint8List _macData(Uint8List aad, Uint8List ciphertext) {
-  final out = BytesBuilder(copy: false);
-  out.add(aad);
-  out.add(Uint8List(_padLength(aad.length)));
-  out.add(ciphertext);
-  out.add(Uint8List(_padLength(ciphertext.length)));
-  out.add(_le64(aad.length));
-  out.add(_le64(ciphertext.length));
-  return out.toBytes();
-}
-
-int _padLength(int length) => (16 - (length % 16)) % 16;
-
-Uint8List _poly1305(Uint8List message, Uint8List key) {
-  final rBytes = Uint8List.fromList(key.sublist(0, 16));
-  rBytes[3] &= 15;
-  rBytes[7] &= 15;
-  rBytes[11] &= 15;
-  rBytes[15] &= 15;
-  rBytes[4] &= 252;
-  rBytes[8] &= 252;
-  rBytes[12] &= 252;
-  final r = _leBigInt(rBytes);
-  final s = _leBigInt(Uint8List.fromList(key.sublist(16, 32)));
-  var acc = BigInt.zero;
-  for (var offset = 0; offset < message.length; offset += 16) {
-    final take = message.length - offset < 16 ? message.length - offset : 16;
-    final block = Uint8List(take + 1);
-    block.setRange(0, take, message, offset);
-    block[take] = 1;
-    acc = ((acc + _leBigInt(block)) * r) % _polyP;
+  if (offset < length) {
+    base[12] = blockCounter;
+    _chacha20BlockInto(base, block);
+    final remaining = length - offset;
+    for (var i = 0; i < remaining; i++) {
+      out[offset + i] = input[offset + i] ^ block[i];
+    }
   }
-  acc = (acc + s) % _two128;
-  return _bigIntToLe(acc, 16);
 }
 
-BigInt _leBigInt(Uint8List bytes) {
-  var value = BigInt.zero;
-  for (var i = bytes.length - 1; i >= 0; i--) {
-    value = (value << 8) | BigInt.from(bytes[i]);
+void _xorU32(Uint8List input, Uint8List out, int offset, int word) {
+  out[offset] = input[offset] ^ (word & 0xff);
+  out[offset + 1] = input[offset + 1] ^ ((word >> 8) & 0xff);
+  out[offset + 2] = input[offset + 2] ^ ((word >> 16) & 0xff);
+  out[offset + 3] = input[offset + 3] ^ ((word >> 24) & 0xff);
+}
+
+/// Computes a 16-byte Poly1305 authenticator using 26-bit limb arithmetic.
+/// Exposed so tests can verify RFC 8439 and carry-edge vectors directly.
+Uint8List poly1305Mac(Uint8List message, Uint8List key) {
+  final state = _Poly1305State(key);
+  final fullLength = message.length & ~15;
+  for (var offset = 0; offset < fullLength; offset += 16) {
+    state.processBlock(message, offset, 1 << 24);
   }
-  return value;
-}
-
-Uint8List _bigIntToLe(BigInt value, int length) {
-  final out = Uint8List(length);
-  var current = value;
-  final mask = BigInt.from(0xff);
-  for (var i = 0; i < length; i++) {
-    out[i] = (current & mask).toInt();
-    current = current >> 8;
+  final remaining = message.length - fullLength;
+  if (remaining > 0) {
+    final tail = Uint8List(16);
+    for (var i = 0; i < remaining; i++) {
+      tail[i] = message[fullLength + i];
+    }
+    tail[remaining] = 1;
+    state.processBlock(tail, 0, 0);
   }
-  return out;
+  final tag = Uint8List(16);
+  state.finishInto(tag, 0);
+  return tag;
 }
 
-Uint8List _le64(int value) {
-  final out = Uint8List(8);
+void _poly1305AeadTagInto(
+  Uint8List aad,
+  Uint8List ciphertext,
+  Uint8List polyKey,
+  Uint8List out,
+  int outOffset,
+) {
+  final state = _Poly1305State(polyKey);
+  final tail = Uint8List(16);
+  state.updatePadded(aad, tail);
+  state.updatePadded(ciphertext, tail);
+  _writeU64Le(tail, 0, aad.length);
+  _writeU64Le(tail, 8, ciphertext.length);
+  state.processBlock(tail, 0, 1 << 24);
+  state.finishInto(out, outOffset);
+}
+
+class _Poly1305State {
+  _Poly1305State(Uint8List key) {
+    final t0 = _readU32(key, 0);
+    final t1 = _readU32(key, 4);
+    final t2 = _readU32(key, 8);
+    final t3 = _readU32(key, 12);
+
+    _r0 = t0 & 0x3ffffff;
+    _r1 = ((t0 >> 26) | (t1 << 6)) & 0x3ffff03;
+    _r2 = ((t1 >> 20) | (t2 << 12)) & 0x3ffc0ff;
+    _r3 = ((t2 >> 14) | (t3 << 18)) & 0x3f03fff;
+    _r4 = (t3 >> 8) & 0x00fffff;
+
+    _s1 = _r1 * 5;
+    _s2 = _r2 * 5;
+    _s3 = _r3 * 5;
+    _s4 = _r4 * 5;
+
+    _pad0 = _readU32(key, 16);
+    _pad1 = _readU32(key, 20);
+    _pad2 = _readU32(key, 24);
+    _pad3 = _readU32(key, 28);
+  }
+
+  late final int _r0;
+  late final int _r1;
+  late final int _r2;
+  late final int _r3;
+  late final int _r4;
+  late final int _s1;
+  late final int _s2;
+  late final int _s3;
+  late final int _s4;
+  late final int _pad0;
+  late final int _pad1;
+  late final int _pad2;
+  late final int _pad3;
+
+  int _h0 = 0;
+  int _h1 = 0;
+  int _h2 = 0;
+  int _h3 = 0;
+  int _h4 = 0;
+
+  void updatePadded(Uint8List data, Uint8List tail) {
+    final fullLength = data.length & ~15;
+    if (fullLength > 0) {
+      final r0 = _r0;
+      final r1 = _r1;
+      final r2 = _r2;
+      final r3 = _r3;
+      final r4 = _r4;
+      final s1 = _s1;
+      final s2 = _s2;
+      final s3 = _s3;
+      final s4 = _s4;
+      var h0 = _h0;
+      var h1 = _h1;
+      var h2 = _h2;
+      var h3 = _h3;
+      var h4 = _h4;
+      for (var offset = 0; offset < fullLength; offset += 16) {
+        final m0 =
+            data[offset] |
+            (data[offset + 1] << 8) |
+            (data[offset + 2] << 16) |
+            (data[offset + 3] << 24);
+        final m1 =
+            data[offset + 4] |
+            (data[offset + 5] << 8) |
+            (data[offset + 6] << 16) |
+            (data[offset + 7] << 24);
+        final m2 =
+            data[offset + 8] |
+            (data[offset + 9] << 8) |
+            (data[offset + 10] << 16) |
+            (data[offset + 11] << 24);
+        final m3 =
+            data[offset + 12] |
+            (data[offset + 13] << 8) |
+            (data[offset + 14] << 16) |
+            (data[offset + 15] << 24);
+
+        h0 += m0 & 0x3ffffff;
+        h1 += ((m0 >> 26) | (m1 << 6)) & 0x3ffffff;
+        h2 += ((m1 >> 20) | (m2 << 12)) & 0x3ffffff;
+        h3 += ((m2 >> 14) | (m3 << 18)) & 0x3ffffff;
+        h4 += (m3 >> 8) | (1 << 24);
+
+        final d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        final d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        final d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        final d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        final d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+        var c = d0 >> 26;
+        h0 = d0 & 0x3ffffff;
+        final d1c = d1 + c;
+        c = d1c >> 26;
+        h1 = d1c & 0x3ffffff;
+        final d2c = d2 + c;
+        c = d2c >> 26;
+        h2 = d2c & 0x3ffffff;
+        final d3c = d3 + c;
+        c = d3c >> 26;
+        h3 = d3c & 0x3ffffff;
+        final d4c = d4 + c;
+        c = d4c >> 26;
+        h4 = d4c & 0x3ffffff;
+        h0 += c * 5;
+        c = h0 >> 26;
+        h0 &= 0x3ffffff;
+        h1 += c;
+      }
+      _h0 = h0;
+      _h1 = h1;
+      _h2 = h2;
+      _h3 = h3;
+      _h4 = h4;
+    }
+    final remaining = data.length - fullLength;
+    if (remaining > 0) {
+      for (var i = 0; i < remaining; i++) {
+        tail[i] = data[fullLength + i];
+      }
+      for (var i = remaining; i < 16; i++) {
+        tail[i] = 0;
+      }
+      processBlock(tail, 0, 1 << 24);
+    }
+  }
+
+  void processBlock(Uint8List bytes, int offset, int hibit) {
+    final m0 = _readU32(bytes, offset);
+    final m1 = _readU32(bytes, offset + 4);
+    final m2 = _readU32(bytes, offset + 8);
+    final m3 = _readU32(bytes, offset + 12);
+
+    final h0 = _h0 + (m0 & 0x3ffffff);
+    final h1 = _h1 + (((m0 >> 26) | (m1 << 6)) & 0x3ffffff);
+    final h2 = _h2 + (((m1 >> 20) | (m2 << 12)) & 0x3ffffff);
+    final h3 = _h3 + (((m2 >> 14) | (m3 << 18)) & 0x3ffffff);
+    final h4 = _h4 + ((m3 >> 8) | hibit);
+
+    final d0 = h0 * _r0 + h1 * _s4 + h2 * _s3 + h3 * _s2 + h4 * _s1;
+    final d1 = h0 * _r1 + h1 * _r0 + h2 * _s4 + h3 * _s3 + h4 * _s2;
+    final d2 = h0 * _r2 + h1 * _r1 + h2 * _r0 + h3 * _s4 + h4 * _s3;
+    final d3 = h0 * _r3 + h1 * _r2 + h2 * _r1 + h3 * _r0 + h4 * _s4;
+    final d4 = h0 * _r4 + h1 * _r3 + h2 * _r2 + h3 * _r1 + h4 * _r0;
+
+    var c = d0 >> 26;
+    var nh0 = d0 & 0x3ffffff;
+    final d1c = d1 + c;
+    c = d1c >> 26;
+    var nh1 = d1c & 0x3ffffff;
+    final d2c = d2 + c;
+    c = d2c >> 26;
+    final nh2 = d2c & 0x3ffffff;
+    final d3c = d3 + c;
+    c = d3c >> 26;
+    final nh3 = d3c & 0x3ffffff;
+    final d4c = d4 + c;
+    c = d4c >> 26;
+    final nh4 = d4c & 0x3ffffff;
+    nh0 += c * 5;
+    c = nh0 >> 26;
+    nh0 &= 0x3ffffff;
+    nh1 += c;
+
+    _h0 = nh0;
+    _h1 = nh1;
+    _h2 = nh2;
+    _h3 = nh3;
+    _h4 = nh4;
+  }
+
+  void finishInto(Uint8List out, int outOffset) {
+    var h0 = _h0;
+    var h1 = _h1;
+    var h2 = _h2;
+    var h3 = _h3;
+    var h4 = _h4;
+
+    var c = h1 >> 26;
+    h1 &= 0x3ffffff;
+    h2 += c;
+    c = h2 >> 26;
+    h2 &= 0x3ffffff;
+    h3 += c;
+    c = h3 >> 26;
+    h3 &= 0x3ffffff;
+    h4 += c;
+    c = h4 >> 26;
+    h4 &= 0x3ffffff;
+    h0 += c * 5;
+    c = h0 >> 26;
+    h0 &= 0x3ffffff;
+    h1 += c;
+
+    var g0 = h0 + 5;
+    c = g0 >> 26;
+    g0 &= 0x3ffffff;
+    var g1 = h1 + c;
+    c = g1 >> 26;
+    g1 &= 0x3ffffff;
+    var g2 = h2 + c;
+    c = g2 >> 26;
+    g2 &= 0x3ffffff;
+    var g3 = h3 + c;
+    c = g3 >> 26;
+    g3 &= 0x3ffffff;
+    final g4 = h4 + c - (1 << 26);
+
+    final mask = ~(g4 >> 63);
+    h0 = (h0 & ~mask) | (g0 & mask);
+    h1 = (h1 & ~mask) | (g1 & mask);
+    h2 = (h2 & ~mask) | (g2 & mask);
+    h3 = (h3 & ~mask) | (g3 & mask);
+    h4 = (h4 & ~mask) | (g4 & mask);
+
+    final w0 = (h0 | (h1 << 26)) & 0xffffffff;
+    final w1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffff;
+    final w2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffff;
+    final w3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffff;
+
+    var f = w0 + _pad0;
+    final f0 = f & 0xffffffff;
+    f = w1 + _pad1 + (f >> 32);
+    final f1 = f & 0xffffffff;
+    f = w2 + _pad2 + (f >> 32);
+    final f2 = f & 0xffffffff;
+    f = w3 + _pad3 + (f >> 32);
+    final f3 = f & 0xffffffff;
+
+    _writeU32(out, outOffset, f0);
+    _writeU32(out, outOffset + 4, f1);
+    _writeU32(out, outOffset + 8, f2);
+    _writeU32(out, outOffset + 12, f3);
+  }
+}
+
+void _writeU64Le(Uint8List bytes, int offset, int value) {
   var current = value;
   for (var i = 0; i < 8; i++) {
-    out[i] = current & 0xff;
+    bytes[offset + i] = current & 0xff;
     current >>= 8;
   }
-  return out;
 }
 
 int _readU32(Uint8List bytes, int offset) {

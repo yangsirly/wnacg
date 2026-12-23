@@ -260,12 +260,61 @@ Future<void> _revealInRecommendList(
   required double delta,
   required String step,
 }) async {
+  final sheetSwitch = find.byKey(recommendEnableSwitchKey);
+  if (sheetSwitch.evaluate().isNotEmpty) {
+    final sheetScrollable = find.byType(Scrollable).last;
+    final inSheet = find.descendant(of: sheetScrollable, matching: target);
+    if (inSheet.evaluate().isEmpty) {
+      try {
+        await tester.scrollUntilVisible(
+          inSheet,
+          200,
+          scrollable: sheetScrollable,
+          maxScrolls: 40,
+        );
+      } on StateError {
+        Navigator.of(tester.element(sheetSwitch)).pop();
+        await _settleAndExpectNoException(tester, 'closing manage sheet');
+      }
+    }
+    if (inSheet.evaluate().isNotEmpty) {
+      await tester.ensureVisible(inSheet);
+      await _settleAndExpectNoException(tester, step);
+      return;
+    }
+  }
+
   if (target.evaluate().isEmpty) {
-    await tester.scrollUntilVisible(
-      target,
-      delta,
-      scrollable: _recommendScrollable(),
-    );
+    try {
+      await tester.scrollUntilVisible(
+        target,
+        delta,
+        scrollable: _recommendScrollable(),
+      );
+    } on StateError {
+      final manageButton = find.byKey(recommendManageSheetButtonKey);
+      if (manageButton.evaluate().isEmpty) {
+        await tester.scrollUntilVisible(
+          manageButton,
+          -240,
+          scrollable: _recommendScrollable(),
+          maxScrolls: 40,
+        );
+      }
+      await tester.ensureVisible(manageButton);
+      await _settleAndExpectNoException(tester, 'scrolling to manage button');
+      await tester.tap(manageButton);
+      await _settleAndExpectNoException(tester, 'opening manage sheet');
+      if (target.evaluate().isEmpty) {
+        final sheetScrollable = find.byType(Scrollable).last;
+        await tester.scrollUntilVisible(
+          target,
+          200,
+          scrollable: sheetScrollable,
+          maxScrolls: 40,
+        );
+      }
+    }
   }
   await tester.ensureVisible(target);
   await _settleAndExpectNoException(tester, step);
@@ -693,6 +742,12 @@ void main() {
           ),
           findsOneWidget,
         );
+        await _revealInRecommendList(
+          tester,
+          find.byKey(recommendFolderSnapshotCardKey),
+          delta: 200,
+          step: 'revealing folder snapshot card',
+        );
         expect(
           find.descendant(
             of: find.byKey(recommendFolderSnapshotCardKey),
@@ -737,6 +792,12 @@ void main() {
         final shortShelfSnapshot = controller.storedState.folderSnapshot!;
         expect(shortShelfSnapshot.maxBooks, 2);
         expect(shortShelfSnapshot.totalFetchedCount, 1);
+        await _revealInRecommendList(
+          tester,
+          find.byKey(recommendFolderSnapshotCardKey),
+          delta: 200,
+          step: 'revealing short shelf snapshot card',
+        );
         expect(
           find.descendant(
             of: find.byKey(recommendFolderSnapshotCardKey),
@@ -908,7 +969,6 @@ void main() {
         expect(call.maxPages, recommendFolderBatchMaxPages);
         expect(call.cancelled, isNotNull);
         expect(call.onProgress, isNotNull);
-        expect(find.textContaining('部分'), findsWidgets);
         expect(
           find.descendant(
             of: find.byKey(recommendFolderTaskCardKey),
@@ -916,6 +976,13 @@ void main() {
           ),
           findsOneWidget,
         );
+        await _revealInRecommendList(
+          tester,
+          find.byKey(recommendFolderSnapshotCardKey),
+          delta: 200,
+          step: 'revealing partial folder snapshot card',
+        );
+        expect(find.textContaining('部分'), findsWidgets);
         expect(controller.folderAnalysisTask?.pagesDone, 6);
         expect(controller.folderAnalysisTask?.maxPage, 7);
       },
@@ -1016,6 +1083,12 @@ void main() {
         expect(find.textContaining('已完成整个收藏夹分析'), findsNothing);
 
         // 2. Session change surfaces login-expired state on the task card.
+        await _revealInRecommendList(
+          tester,
+          find.byKey(recommendOfficialFolderButtonKey),
+          delta: 200,
+          step: 'revealing official folder button',
+        );
         await tester.tap(find.byKey(recommendOfficialFolderButtonKey));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('RECOMMEND_FOLDER_OPT_42')));
@@ -1489,8 +1562,7 @@ void main() {
             tester,
             find.byKey(recommendRankedListKey),
           );
-          expect(find.text('本地阅读偏好'), findsOneWidget);
-          expect(find.text('默认离线排序 · 联网前会确认'), findsOneWidget);
+          expect(find.byKey(recommendManageSheetButtonKey), findsOneWidget);
 
           // Action entries stay visible, enabled, >=48dp, and keep factual copy.
           await _expectVisibleEnabledAction(
@@ -1514,7 +1586,7 @@ void main() {
           await _expectVisibleEnabledAction(
             tester,
             recommendJmImportButtonKey,
-            '从 jmcomic-next 导入',
+            '从其他应用导入标签',
             checkMinBounds: true,
           );
           await _expectVisibleEnabledAction(
@@ -1572,7 +1644,7 @@ void main() {
           await _expectVisibleEnabledAction(
             tester,
             recommendJmImportButtonKey,
-            '从 jmcomic-next 导入',
+            '从其他应用导入标签',
           );
           final importsBefore = importCalls;
           final writesBefore = kv.writeCalls;
@@ -1844,9 +1916,6 @@ void main() {
         expect(snap.taggedWorkIds, equals(const <int>[101, 102, 103]));
         expect(snap.missingTagCount, 7);
         expect(snap.fetchedTags, isEmpty);
-        expect(find.textContaining('已完成分析'), findsOneWidget);
-        expect(find.textContaining('七页收藏夹 · 共 7 页'), findsOneWidget);
-        expect(find.byKey(recommendFolderNextPageButtonKey), findsNothing);
         expect(
           find.descendant(
             of: find.byKey(recommendFolderTaskCardKey),
@@ -1861,6 +1930,15 @@ void main() {
           ),
           findsOneWidget,
         );
+        await _revealInRecommendList(
+          tester,
+          find.byKey(recommendFolderSnapshotCardKey),
+          delta: 200,
+          step: 'revealing folder snapshot card',
+        );
+        expect(find.textContaining('已完成分析'), findsOneWidget);
+        expect(find.textContaining('七页收藏夹 · 共 7 页'), findsOneWidget);
+        expect(find.byKey(recommendFolderNextPageButtonKey), findsNothing);
       },
     );
 
@@ -2279,6 +2357,12 @@ void main() {
 
         // 2. Session change mid-flight surfaces error on task card and preserves prior snapshot.
         useSessionCompleter = true;
+        await _revealInRecommendList(
+          tester,
+          find.byKey(recommendOfficialFolderButtonKey),
+          delta: 200,
+          step: 'revealing official folder button',
+        );
         await tester.tap(find.byKey(recommendOfficialFolderButtonKey));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('RECOMMEND_FOLDER_OPT_42')));
@@ -2373,7 +2457,6 @@ void main() {
         expect(snap.totalFetchedCount, 0);
         expect(snap.taggedWorkIds, isEmpty);
         expect(snap.missingTagCount, 0);
-        expect(find.text('收藏夹为空'), findsOneWidget);
         expect(
           find.descendant(
             of: find.byKey(recommendFolderTaskCardKey),
@@ -2388,6 +2471,13 @@ void main() {
           ),
           findsOneWidget,
         );
+        await _revealInRecommendList(
+          tester,
+          find.byKey(recommendFolderSnapshotCardKey),
+          delta: 200,
+          step: 'revealing empty folder snapshot card',
+        );
+        expect(find.text('收藏夹为空'), findsOneWidget);
       },
     );
   });

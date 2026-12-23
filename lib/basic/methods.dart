@@ -251,6 +251,10 @@ class Methods {
     return queue.hasDownload(id: comicId);
   }
 
+  Future<Set<int>> completedDownloadIds({Iterable<int>? ids}) {
+    return queue.completedDownloadIds(ids: ids);
+  }
+
   Future updateViewLog(int id, int initRank) {
     return history.updateViewLog(id, initRank);
   }

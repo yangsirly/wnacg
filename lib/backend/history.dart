@@ -81,7 +81,7 @@ Future<void> saveViewInfo(ComicSimple simple, {int? initialRank}) async {
             'favourite_id': offlineCover
                 ? rows.first['favourite_id']
                 : simple.favouriteId,
-            if (rank != null) 'last_page': rank,
+            'last_page': ?rank,
             'viewed_at': nowMs,
           },
           where: 'comic_id = ?',

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -13,55 +14,77 @@ final FeedNetworkPolicy feedNetwork = FeedNetworkPolicy();
 /// Unknown networks and unreadable preferences never opt mobile data in.
 class FeedNetworkPolicy extends ChangeNotifier with WidgetsBindingObserver {
   FeedNetworkPolicy({@visibleForTesting bool? monitorNetwork})
-      : this._(
-          load: () => methods.loadProperty(k: _propertyKey),
-          save: (value) async {
-            await methods.saveProperty(k: _propertyKey, v: value.toString());
-          },
-          networkEvents: _nativeNetworkEvents,
-          monitorNetwork: monitorNetwork ??
-              (!kIsWeb && defaultTargetPlatform == TargetPlatform.android),
-        );
+    : this._(
+        load: () => methods.loadProperty(k: _propertyKey),
+        save: (value) async {
+          await methods.saveProperty(k: _propertyKey, v: value.toString());
+        },
+        loadDownloadOnlyWifi: () =>
+            methods.loadProperty(k: _downloadOnlyWifiKey),
+        saveDownloadOnlyWifi: (value) async {
+          await methods.saveProperty(
+            k: _downloadOnlyWifiKey,
+            v: value.toString(),
+          );
+        },
+        networkEvents: _nativeNetworkEvents,
+        monitorNetwork: monitorNetwork ?? (!kIsWeb && Platform.isAndroid),
+      );
 
   /// In-memory storage/streams keep tests away from real files and devices.
   @visibleForTesting
   FeedNetworkPolicy.forTesting({
     required Future<String> Function() loadProperty,
     required Future<void> Function(bool value) saveProperty,
+    Future<String> Function()? loadDownloadOnlyWifi,
+    Future<void> Function(bool value)? saveDownloadOnlyWifi,
     Stream<Object?> Function()? networkEvents,
     bool monitorNetwork = true,
   }) : this._(
-          load: loadProperty,
-          save: saveProperty,
-          networkEvents: networkEvents ?? _nativeNetworkEvents,
-          monitorNetwork: monitorNetwork,
-        );
+         load: loadProperty,
+         save: saveProperty,
+         loadDownloadOnlyWifi: loadDownloadOnlyWifi ?? (() async => ''),
+         saveDownloadOnlyWifi: saveDownloadOnlyWifi ?? ((_) async {}),
+         networkEvents: networkEvents ?? _nativeNetworkEvents,
+         monitorNetwork: monitorNetwork,
+       );
 
   FeedNetworkPolicy._({
     required Future<String> Function() load,
     required Future<void> Function(bool value) save,
+    required Future<String> Function() loadDownloadOnlyWifi,
+    required Future<void> Function(bool value) saveDownloadOnlyWifi,
     required Stream<Object?> Function() networkEvents,
     required bool monitorNetwork,
-  })  : _load = load,
-        _save = save,
-        _networkEvents = networkEvents,
-        _monitorNetwork = monitorNetwork;
+  }) : _load = load,
+       _save = save,
+       _loadDownloadOnlyWifi = loadDownloadOnlyWifi,
+       _saveDownloadOnlyWifi = saveDownloadOnlyWifi,
+       _networkEvents = networkEvents,
+       _monitorNetwork = monitorNetwork;
 
   static const String _propertyKey = 'allow_mobile_preload';
+  static const String _downloadOnlyWifiKey = 'download_only_wifi';
 
   final Future<String> Function() _load;
   final Future<void> Function(bool value) _save;
+  final Future<String> Function() _loadDownloadOnlyWifi;
+  final Future<void> Function(bool value) _saveDownloadOnlyWifi;
   final Stream<Object?> Function() _networkEvents;
   final bool _monitorNetwork;
   WidgetsBinding? _binding;
   Future<void>? _initialization;
   Future<void> _writes = Future<void>.value();
+  Future<void> _downloadWifiWrites = Future<void>.value();
   Future<void> _monitoring = Future<void>.value();
   StreamSubscription<Object?>? _subscription;
   FeedNetworkKind _nativeKind = FeedNetworkKind.other;
+  FeedNetworkKind _lastKnownForegroundKind = FeedNetworkKind.other;
   FeedNetworkKind? _debugKind;
   bool _allowMobilePreload = false;
   bool _userChangedPreference = false;
+  bool _downloadOnlyWifi = true;
+  bool _userChangedDownloadOnlyWifi = false;
   bool _foreground = false;
   bool _disposed = false;
   int _initGeneration = 0;
@@ -69,7 +92,36 @@ class FeedNetworkPolicy extends ChangeNotifier with WidgetsBindingObserver {
 
   bool get allowMobilePreload => _allowMobilePreload;
 
+  /// Whether offline comic downloads are restricted to Wi-Fi networks.
+  /// Defaults to `true` (`saved != 'false'`) to protect metered cellular data.
+  bool get downloadOnlyWifi => _downloadOnlyWifi;
+
   FeedNetworkKind get kind => _debugKind ?? _nativeKind;
+
+  /// Whether offline comic downloads may dispatch network work right now.
+  ///
+  /// Non-Android/desktop/test builds without an explicit debug network override
+  /// (`!_monitorNetwork && _debugKind == null`) are allowed so they never stall.
+  /// On Android (or when a debug kind override is active), `mobile` is blocked
+  /// while [downloadOnlyWifi] is `true`, `offline` is blocked, and `wifi` is
+  /// allowed. While backgrounded on Android (where `MainActivity.onStop` pauses
+  /// the foreground event stream and resets `_nativeKind` to `other`), an active
+  /// Wi-Fi session continues cleanly unless the network was not Wi-Fi.
+  bool get canRunDownloads {
+    if (_disposed) return false;
+    if (_debugKind == null && !_monitorNetwork) {
+      return true;
+    }
+    final effectiveKind = kind;
+    return switch (effectiveKind) {
+      FeedNetworkKind.wifi => true,
+      FeedNetworkKind.mobile => !_downloadOnlyWifi,
+      FeedNetworkKind.offline => false,
+      FeedNetworkKind.other =>
+        !_downloadOnlyWifi ||
+            (!_foreground && _lastKnownForegroundKind == FeedNetworkKind.wifi),
+    };
+  }
 
   /// Backgrounding closes the gate immediately, including for test overrides.
   bool get eager =>
@@ -92,6 +144,24 @@ class FeedNetworkPolicy extends ChangeNotifier with WidgetsBindingObserver {
       _userChangedPreference = false;
       if (_allowMobilePreload != value) {
         _allowMobilePreload = value;
+        notifyListeners();
+      }
+    } catch (_) {
+      // Keep current in-memory value on transient storage error.
+    }
+  }
+
+  /// Reloads the persisted `download_only_wifi` setting from storage without
+  /// touching platform observers, notifying listeners if the value changed.
+  Future<void> reloadDownloadOnlyWifi() async {
+    if (_disposed) return;
+    try {
+      final saved = await _loadDownloadOnlyWifi();
+      if (_disposed) return;
+      final value = saved != 'false';
+      _userChangedDownloadOnlyWifi = false;
+      if (_downloadOnlyWifi != value) {
+        _downloadOnlyWifi = value;
         notifyListeners();
       }
     } catch (_) {
@@ -126,29 +196,70 @@ class FeedNetworkPolicy extends ChangeNotifier with WidgetsBindingObserver {
       binding.addObserver(this);
       _setForeground(binding.lifecycleState == AppLifecycleState.resumed);
     }
-    if (_userChangedPreference) return;
-    try {
-      final saved = await _load();
-      // A late read, even one begun before a toggle, must never undo the user.
-      if (!_disposed &&
-          generation == _initGeneration &&
-          !_userChangedPreference) {
-        final value = saved == 'true';
-        if (_allowMobilePreload != value) {
-          _allowMobilePreload = value;
-          notifyListeners();
+    var preloadFailed = false;
+    if (!_userChangedPreference) {
+      try {
+        final saved = await _load();
+        // A late read, even one begun before a toggle, must never undo the user.
+        if (!_disposed &&
+            generation == _initGeneration &&
+            !_userChangedPreference) {
+          final value = saved == 'true';
+          if (_allowMobilePreload != value) {
+            _allowMobilePreload = value;
+            notifyListeners();
+          }
         }
-      }
-    } catch (_) {
-      // Leave the default false (or an explicit user choice) untouched, and
-      // clear the failed attempt so a later ensureInitialized() call can retry.
-      if (!_disposed &&
-          generation == _initGeneration &&
-          identical(_initialization, attempt) &&
-          !_userChangedPreference) {
-        _initialization = null;
+      } catch (_) {
+        preloadFailed = true;
       }
     }
+
+    var downloadWifiFailed = false;
+    if (!_userChangedDownloadOnlyWifi) {
+      try {
+        final saved = await _loadDownloadOnlyWifi();
+        if (!_disposed &&
+            generation == _initGeneration &&
+            !_userChangedDownloadOnlyWifi) {
+          final value = saved != 'false';
+          if (_downloadOnlyWifi != value) {
+            _downloadOnlyWifi = value;
+            notifyListeners();
+          }
+        }
+      } catch (_) {
+        downloadWifiFailed = true;
+      }
+    }
+
+    if ((preloadFailed || downloadWifiFailed) &&
+        !_disposed &&
+        generation == _initGeneration &&
+        identical(_initialization, attempt) &&
+        (!_userChangedPreference || !_userChangedDownloadOnlyWifi)) {
+      _initialization = null;
+    }
+  }
+
+  /// Updates [downloadOnlyWifi] synchronously and persists the preference.
+  Future<void> setDownloadOnlyWifi(bool value) {
+    if (_disposed) return Future<void>.value();
+    _userChangedDownloadOnlyWifi = true;
+    final write = _downloadWifiWrites.then((_) async {
+      try {
+        await _saveDownloadOnlyWifi(value);
+      } catch (_) {
+        // No retry loop or unhandled async error if storage is unavailable.
+      }
+    });
+    _downloadWifiWrites = write;
+    unawaited(ensureInitialized());
+    if (_downloadOnlyWifi != value) {
+      _downloadOnlyWifi = value;
+      notifyListeners();
+    }
+    return write;
   }
 
   /// Updates synchronously; completion means this save attempt has finished.
@@ -193,8 +304,11 @@ class FeedNetworkPolicy extends ChangeNotifier with WidgetsBindingObserver {
     _debugKind = null;
     _allowMobilePreload = false;
     _userChangedPreference = false;
+    _downloadOnlyWifi = true;
+    _userChangedDownloadOnlyWifi = false;
     _foreground = false;
     _nativeKind = FeedNetworkKind.other;
+    _lastKnownForegroundKind = FeedNetworkKind.other;
     _binding?.removeObserver(this);
     _binding = null;
     _queueMonitoringChange();
@@ -202,6 +316,7 @@ class FeedNetworkPolicy extends ChangeNotifier with WidgetsBindingObserver {
       await pendingInit;
     }
     await _writes;
+    await _downloadWifiWrites;
     await _monitoring;
   }
 
@@ -213,6 +328,11 @@ class FeedNetworkPolicy extends ChangeNotifier with WidgetsBindingObserver {
 
   void _setForeground(bool value) {
     if (_foreground == value) return;
+    if (!value) {
+      _lastKnownForegroundKind = _nativeKind;
+    } else {
+      _lastKnownForegroundKind = FeedNetworkKind.other;
+    }
     _foreground = value;
     // Never reuse a stale Wi-Fi result on resume before the fresh event arrives.
     _nativeKind = FeedNetworkKind.other;

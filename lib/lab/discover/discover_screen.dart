@@ -2,10 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/basic/serial_async_queue.dart';
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart';
+import 'package:wnacg/configs/login_state.dart' show loginEvent;
 import 'package:wnacg/screens/comic_info_screen.dart';
 
+import 'creator_watch.dart' show WatchedArtist, creatorWatchController;
 import 'discover_filter.dart';
 import 'feed_exclusions.dart';
 import 'discover_matcher.dart';
@@ -15,39 +18,101 @@ import 'discover_view_evaluation.dart';
 import 'recommend_preference_bridge.dart';
 import '../recommend/recommend_controller.dart' show labTagRecommendController;
 
-enum _DiscoverViewTab {
-  filtered,
-  subscriptions,
-  rules,
+enum _DiscoverViewTab { filtered, subscriptions, rules }
+
+class _RecommendPreferenceSignature {
+  final bool isEnabled;
+  final int styleEpoch;
+  final Object? storageIssue;
+  final Object storedState;
+  final Object? ranking;
+
+  const _RecommendPreferenceSignature({
+    required this.isEnabled,
+    required this.styleEpoch,
+    required this.storageIssue,
+    required this.storedState,
+    required this.ranking,
+  });
+
+  factory _RecommendPreferenceSignature.capture() {
+    final snapshot = labTagRecommendController.snapshot;
+    return _RecommendPreferenceSignature(
+      isEnabled: snapshot.isEnabled,
+      styleEpoch: labTagRecommendController.styleEpoch,
+      storageIssue: snapshot.storageIssue,
+      storedState: snapshot.stored,
+      ranking: snapshot.ranking,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    return other is _RecommendPreferenceSignature &&
+        other.isEnabled == isEnabled &&
+        other.styleEpoch == styleEpoch &&
+        identical(other.storageIssue, storageIssue) &&
+        identical(other.storedState, storedState) &&
+        identical(other.ranking, ranking);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    isEnabled,
+    styleEpoch,
+    identityHashCode(storageIssue),
+    identityHashCode(storedState),
+    identityHashCode(ranking),
+  );
+}
+
+class _DiscoverRecommendationEntry {
+  final DiscoverEvaluatedItem evaluated;
+  final DiscoverRecommendation recommendation;
+
+  const _DiscoverRecommendationEntry({
+    required this.evaluated,
+    required this.recommendation,
+  });
 }
 
 /// Standalone Lab Discover screen for keyword subscriptions and lightweight
 /// filtering over already-loaded public Updates / Rank pages.
 class DiscoverScreen extends StatefulWidget {
-  const DiscoverScreen({super.key});
+  @visibleForTesting
+  final DiscoverViewEvaluation? viewEvaluationForTest;
+
+  const DiscoverScreen({super.key, this.viewEvaluationForTest});
 
   @override
   State<DiscoverScreen> createState() => _DiscoverScreenState();
 }
 
 class _DiscoverScreenState extends State<DiscoverScreen> {
-  final _viewEvaluation = DiscoverViewEvaluation();
+  late final DiscoverViewEvaluation _viewEvaluation =
+      widget.viewEvaluationForTest ?? DiscoverViewEvaluation();
   DiscoverSource _source = DiscoverSource.updates;
   _DiscoverViewTab _tab = _DiscoverViewTab.filtered;
   // Opt-in, screen-local results; null restores the unchanged current tab.
-  List<DiscoverEvaluatedItem>? _recommendations;
+  List<_DiscoverRecommendationEntry>? _recommendations;
   int _ruleIdCounter = 0;
+  DiscoverRuleSet? _cachedEffectiveRulesSource;
+  BridgedRecommendPreferences? _cachedEffectiveRulesBridge;
+  DiscoverRuleSet? _cachedEffectiveRules;
 
   final Map<DiscoverSource, DiscoverRuleSet> _rulesBySource =
       <DiscoverSource, DiscoverRuleSet>{
-    DiscoverSource.updates: DiscoverRuleSet.empty,
-    DiscoverSource.rank: DiscoverRuleSet.empty,
-  };
+        DiscoverSource.updates: DiscoverRuleSet.empty,
+        DiscoverSource.rank: DiscoverRuleSet.empty,
+      };
   final Map<DiscoverSource, DiscoverRuleSet?> _undoBySource =
       <DiscoverSource, DiscoverRuleSet?>{
-    DiscoverSource.updates: null,
-    DiscoverSource.rank: null,
-  };
+        DiscoverSource.updates: null,
+        DiscoverSource.rank: null,
+      };
   final Map<DiscoverSource, bool> _showAllBySource = <DiscoverSource, bool>{
     DiscoverSource.updates: false,
     DiscoverSource.rank: false,
@@ -62,20 +127,21 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   };
   final Map<DiscoverSource, String?> _saveErrorBySource =
       <DiscoverSource, String?>{
-    DiscoverSource.updates: null,
-    DiscoverSource.rank: null,
-  };
+        DiscoverSource.updates: null,
+        DiscoverSource.rank: null,
+      };
   final Map<DiscoverSource, int> _pendingWritesBySource = <DiscoverSource, int>{
     DiscoverSource.updates: 0,
     DiscoverSource.rank: 0,
   };
-  final Map<DiscoverSource, Future<void>> _sourceQueues =
-      <DiscoverSource, Future<void>>{};
-  final Map<DiscoverSource, Map<String, DiscoverDetailMetadata>> _metadataBySource =
-      <DiscoverSource, Map<String, DiscoverDetailMetadata>>{};
+  final KeyedSerialAsyncQueue<DiscoverSource> _sourceQueues =
+      KeyedSerialAsyncQueue<DiscoverSource>();
+  final Map<DiscoverSource, Map<String, DiscoverDetailMetadata>>
+  _metadataBySource = <DiscoverSource, Map<String, DiscoverDetailMetadata>>{};
   final Map<DiscoverSource, int> _metadataGeneration = <DiscoverSource, int>{};
   BridgedRecommendPreferences _bridgedPreferences =
       BridgedRecommendPreferences.empty;
+  _RecommendPreferenceSignature? _lastRecommendSignature;
   int _bridgedLoadGen = 0;
   bool _savingFeedExclusions = false;
 
@@ -94,10 +160,13 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     if (updatesSnap.isEmpty && rankSnap.isNotEmpty) {
       _source = DiscoverSource.rank;
     }
+    _lastRecommendSignature = _RecommendPreferenceSignature.capture();
     discoverStore.addListener(_onStoreChanged);
     discoverFeedExclusionsOptIn.addListener(_onFeedExclusionsChanged);
     labTagRecommendController.addListener(_onRecommendChanged);
+    creatorWatchController.addListener(_onCreatorWatchChanged);
     hostEvent.subscribe(_onHostChanged);
+    loginEvent.subscribe(_onLoginChanged);
     unawaited(_initAsync());
   }
 
@@ -106,7 +175,9 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     discoverStore.removeListener(_onStoreChanged);
     discoverFeedExclusionsOptIn.removeListener(_onFeedExclusionsChanged);
     labTagRecommendController.removeListener(_onRecommendChanged);
+    creatorWatchController.removeListener(_onCreatorWatchChanged);
     hostEvent.unsubscribe(_onHostChanged);
+    loginEvent.unsubscribe(_onLoginChanged);
     super.dispose();
   }
 
@@ -117,7 +188,41 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       _loadMatcher(),
       loadDiscoverFeedExclusionsEnabled(),
       _loadBridgedPreferences(),
+      _loadCreatorWatchesBestEffort(),
     ]);
+  }
+
+  Future<void> _loadCreatorWatchesBestEffort({bool reloadScope = false}) async {
+    try {
+      if (reloadScope) {
+        await creatorWatchController.reloadForScopeChange();
+      } else {
+        await creatorWatchController.load();
+      }
+    } catch (_) {
+      // Missing or uninitialized local KV degrades safely to no creator boost.
+    }
+  }
+
+  void _onCreatorWatchChanged() {
+    if (mounted) {
+      setState(() {
+        _recommendations = null;
+      });
+    }
+  }
+
+  void _onLoginChanged(_) {
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _recommendations = null;
+    });
+    unawaited(_loadBridgedPreferences());
+    unawaited(_loadSourceRules(DiscoverSource.updates));
+    unawaited(_loadSourceRules(DiscoverSource.rank));
+    unawaited(_loadCreatorWatchesBestEffort(reloadScope: true));
   }
 
   void _onFeedExclusionsChanged() {
@@ -127,18 +232,29 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   }
 
   void _onRecommendChanged() {
-    if (mounted) {
-      unawaited(_loadBridgedPreferences());
+    if (!mounted) {
+      return;
     }
+    final nextSignature = _RecommendPreferenceSignature.capture();
+    if (nextSignature == _lastRecommendSignature) {
+      return;
+    }
+    _lastRecommendSignature = nextSignature;
+    unawaited(_loadBridgedPreferences());
   }
 
   Future<void> _loadBridgedPreferences() async {
     final gen = ++_bridgedLoadGen;
+    _lastRecommendSignature = _RecommendPreferenceSignature.capture();
     final bridged = await recommendPreferenceBridge.loadForRanking();
     if (!mounted || gen != _bridgedLoadGen) {
       return;
     }
+    _lastRecommendSignature = _RecommendPreferenceSignature.capture();
     discoverFilterMetadata.setBridgedNeedsMetadata(bridged.needsTagMetadata);
+    if (bridged == _bridgedPreferences) {
+      return;
+    }
     setState(() {
       _bridgedPreferences = bridged;
       _recommendations = null;
@@ -165,9 +281,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     if (!ok) {
       final messenger = ScaffoldMessenger.maybeOf(context);
       messenger?.hideCurrentSnackBar();
-      messenger?.showSnackBar(
-        const SnackBar(content: Text('保存排除开关失败，请稍后重试')),
-      );
+      messenger?.showSnackBar(const SnackBar(content: Text('保存排除开关失败，请稍后重试')));
     }
   }
 
@@ -180,29 +294,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     }
   }
 
-  Future<T> _runInSourceQueue<T>(
-    DiscoverSource source,
-    Future<T> Function() action,
-  ) async {
-    final previous = _sourceQueues[source];
-    final current = Completer<void>();
-    final currentFuture = current.future;
-    _sourceQueues[source] = currentFuture;
-    try {
-      if (previous != null) {
-        await previous;
-      }
-      return await action();
-    } finally {
-      if (identical(_sourceQueues[source], currentFuture)) {
-        _sourceQueues.remove(source);
-      }
-      current.complete();
-    }
-  }
-
   Future<void> _loadSourceRules(DiscoverSource source) {
-    return _runInSourceQueue(source, () async {
+    return _sourceQueues.run(source, () async {
       if (mounted) {
         setState(() {
           _loadingBySource[source] = true;
@@ -256,19 +349,36 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       setState(() {
         _recommendations = null;
       });
+      unawaited(_loadBridgedPreferences());
+      unawaited(_loadSourceRules(DiscoverSource.updates));
+      unawaited(_loadSourceRules(DiscoverSource.rank));
+      unawaited(_loadCreatorWatchesBestEffort(reloadScope: true));
       unawaited(_refreshFilterMetadata(_source));
     }
   }
 
   static bool _hasMetadataRules(DiscoverRuleSet rules) => rules.rules.any(
-        (rule) => rule.target == DiscoverRuleTarget.tag ||
-            rule.target == DiscoverRuleTarget.uploader ||
-            rule.target == DiscoverRuleTarget.completed,
-      );
+    (rule) =>
+        rule.target == DiscoverRuleTarget.tag ||
+        rule.target == DiscoverRuleTarget.uploader ||
+        rule.target == DiscoverRuleTarget.completed,
+  );
+  DiscoverRuleSet _resolveEffectiveRules(DiscoverRuleSet rules) {
+    if (identical(_cachedEffectiveRulesSource, rules) &&
+        identical(_cachedEffectiveRulesBridge, _bridgedPreferences) &&
+        _cachedEffectiveRules != null) {
+      return _cachedEffectiveRules!;
+    }
+    final merged = _bridgedPreferences.mergeExclusionsInto(rules);
+    _cachedEffectiveRulesSource = rules;
+    _cachedEffectiveRulesBridge = _bridgedPreferences;
+    _cachedEffectiveRules = merged;
+    return merged;
+  }
 
   Future<void> _refreshFilterMetadata(DiscoverSource source) async {
     final rules = _rulesBySource[source] ?? DiscoverRuleSet.empty;
-    final effectiveRules = _bridgedPreferences.mergeExclusionsInto(rules);
+    final effectiveRules = _resolveEffectiveRules(rules);
     final needsBridgedTags = _bridgedPreferences.needsTagMetadata;
     discoverFilterMetadata.setRules(source, rules);
     discoverFilterMetadata.setBridgedNeedsMetadata(needsBridgedTags);
@@ -321,10 +431,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
 
   bool get _currentSourceSaving => (_pendingWritesBySource[_source] ?? 0) > 0;
 
-  void _showFeedbackSnackBar(
-    String message, {
-    SnackBarAction? action,
-  }) {
+  void _showFeedbackSnackBar(String message, {SnackBarAction? action}) {
     if (!mounted) {
       return;
     }
@@ -333,12 +440,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       return;
     }
     messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(message),
-        action: action,
-      ),
-    );
+    messenger.showSnackBar(SnackBar(content: Text(message), action: action));
   }
 
   String _nextRuleId(DiscoverRuleKind kind) {
@@ -351,19 +453,17 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     required DiscoverSource source,
     required DiscoverRuleSet? Function(DiscoverRuleSet current) transform,
     required String Function(DiscoverRuleSet previous, DiscoverRuleSet next)
-        successMessage,
+    successMessage,
     required String failureMessage,
     bool recordUndo = true,
     bool isUndo = false,
   }) {
-    return _runInSourceQueue(source, () async {
+    return _sourceQueues.run(source, () async {
       if (!mounted) {
         return false;
       }
       if (!_canMutateSource(source)) {
-        _showFeedbackSnackBar(
-          '「${source.fullLabel}」规则读取失败，已暂停修改，请先重试读取',
-        );
+        _showFeedbackSnackBar('「${source.fullLabel}」规则读取失败，已暂停修改，请先重试读取');
         return false;
       }
       final previous = _rulesBySource[source] ?? DiscoverRuleSet.empty;
@@ -526,8 +626,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         }
         return current.withRemoved(rule.id);
       },
-      successMessage: (_, _) =>
-          '已删除${rule.kind.shortLabel}「${rule.keyword}」',
+      successMessage: (_, _) => '已删除${rule.kind.shortLabel}「${rule.keyword}」',
       failureMessage: '删除规则失败：无法写入本地规则，已保留原规则',
     );
   }
@@ -553,23 +652,31 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     if (currentEvaluation == null) {
       return;
     }
+    final watchedArtists = _bridgedPreferences.active
+        ? (creatorWatchController.state?.authors ?? const <WatchedArtist>[])
+        : const <WatchedArtist>[];
     // Only this explicit action ranks candidates. Never use the temporary
     // show-all override: excluded items must remain absent from recommendations.
-    final ranked = DiscoverRecommendationMatcher(textMatcher: matcher).recommend(
-      items: snapshot.items,
-      rules: rules,
-      metadata: _metadataBySource[_source],
-      bridgedPreferences: _bridgedPreferences,
-    );
+    final ranked = DiscoverRecommendationMatcher(textMatcher: matcher)
+        .recommend(
+          items: snapshot.items,
+          rules: rules,
+          metadata: _metadataBySource[_source],
+          bridgedPreferences: _bridgedPreferences,
+          watchedArtists: watchedArtists,
+        );
     final eligibleByItem = <DiscoverLoadedItem, DiscoverEvaluatedItem>{
       for (final evaluated in currentEvaluation.visibleFilteredItems)
         evaluated.item: evaluated,
     };
     setState(() {
-      _recommendations = List<DiscoverEvaluatedItem>.unmodifiable([
+      _recommendations = List<_DiscoverRecommendationEntry>.unmodifiable([
         for (final recommendation in ranked)
           if (eligibleByItem[recommendation.item] case final evaluated?)
-            evaluated,
+            _DiscoverRecommendationEntry(
+              evaluated: evaluated,
+              recommendation: recommendation,
+            ),
       ]);
     });
   }
@@ -593,10 +700,11 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       origin: origin,
       source: DiscoverSource.rank,
     );
-    final activeSnapshot =
-        _source == DiscoverSource.updates ? updatesSnapshot : rankSnapshot;
+    final activeSnapshot = _source == DiscoverSource.updates
+        ? updatesSnapshot
+        : rankSnapshot;
     final rules = _currentRules;
-    final effectiveRules = _bridgedPreferences.mergeExclusionsInto(rules);
+    final effectiveRules = _resolveEffectiveRules(rules);
     final matcher = discoverMatcherProvider.current;
     final filterMetadata = _metadataBySource[_source];
     final evaluation = _viewEvaluation.evaluate(
@@ -610,7 +718,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('发现与过滤'),
+        title: const Text('发现筛选'),
         actions: [
           IconButton(
             key: const Key('DISCOVER_ADD_RULE_ACTION'),
@@ -619,15 +727,14 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
             onPressed: () => unawaited(_openRuleDialog()),
           ),
           IconButton(
-            key: const Key('DISCOVER_MANAGE_RULES_ACTION'),
-            tooltip: '管理规则',
+            key: const Key('DISCOVER_SETTINGS_ACTION'),
+            tooltip: '筛选设置',
             icon: const Icon(Icons.tune),
-            onPressed: () {
-              setState(() {
-                _tab = _DiscoverViewTab.rules;
-                _recommendations = null;
-              });
-            },
+            onPressed: () => _openSettingsSheet(
+              context: context,
+              activeSnapshot: activeSnapshot,
+              rules: rules,
+            ),
           ),
         ],
       ),
@@ -657,14 +764,10 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     );
   }
 
-  Widget _buildHeaderControls({
+  void _openSettingsSheet({
     required BuildContext context,
-    required int updatesCount,
-    required int rankCount,
     required DiscoverSourceSnapshot activeSnapshot,
     required DiscoverRuleSet rules,
-    required DiscoverEvaluationResult evaluation,
-    required int rescuedCount,
   }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
@@ -674,179 +777,278 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     final zhNote = discoverMatcherProvider.current.supportsZhScriptFolding
         ? '支持繁简标题匹配'
         : (discoverMatcherProvider.loadFailed
-            ? '当前只按标题原文匹配，不区分大小写'
-            : '繁简匹配准备中，当前按标题原文匹配');
-    final evictedNote = activeSnapshot.evictedCount > 0
-        ? '，较早内容未全部显示'
-        : '';
+              ? '当前只按标题原文匹配，不区分大小写'
+              : '繁简匹配准备中，当前按标题原文匹配');
+    final evictedNote = activeSnapshot.evictedCount > 0 ? '，较早内容未全部显示' : '';
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (sheetContext, setSheetState) {
+          return SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '筛选设置',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Container(
+                    key: const Key('DISCOVER_SCOPE_BANNER'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: subtleSurface,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: theme.dividerColor.withValues(alpha: 0.8),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '仅对本次已加载页面生效（${activeSnapshot.loadedPageCount}页·${activeSnapshot.items.length}条$evictedNote），不抓取不轮询，退出不留内容。',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '$zhNote · 规则按来源本地保存；已知标签/上传者按本地详情、已读完按本地阅读历史判定；未知信息不隐藏',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontSize: 11.5,
+                            color: colorScheme.onSurface.withValues(
+                              alpha: 0.72,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  ValueListenableBuilder<bool>(
+                    valueListenable: discoverFeedExclusionsOptIn,
+                    builder: (context, enabled, _) => SwitchListTile.adaptive(
+                      key: const Key('DISCOVER_FEED_EXCLUSIONS_OPT_IN'),
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text('在更新和排行中隐藏排除项'),
+                      subtitle: Text(
+                        _savingFeedExclusions
+                            ? '正在保存...'
+                            : '仅对已接入的页面生效；持久保存，关闭发现筛选时自动停用',
+                      ),
+                      value: enabled,
+                      onChanged: _savingFeedExclusions
+                          ? null
+                          : (next) async {
+                              await _toggleFeedExclusions(next);
+                              if (sheetContext.mounted) {
+                                setSheetState(() {});
+                              }
+                            },
+                    ),
+                  ),
+                  const Divider(height: 16),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      OutlinedButton.icon(
+                        key: const Key('DISCOVER_MANAGE_RULES_ACTION'),
+                        onPressed: () {
+                          Navigator.of(sheetContext).pop();
+                          setState(() {
+                            _tab = _DiscoverViewTab.rules;
+                            _recommendations = null;
+                          });
+                        },
+                        icon: const Icon(Icons.rule_outlined, size: 18),
+                        label: Text('管理规则 (${rules.rules.length})'),
+                      ),
+                      if (_currentUndo != null)
+                        ActionChip(
+                          key: const Key('DISCOVER_UNDO_ACTION'),
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          avatar: const Icon(Icons.undo, size: 15),
+                          label: const Text('撤销'),
+                          onPressed: () {
+                            Navigator.of(sheetContext).pop();
+                            unawaited(_undoRuleChange(_source));
+                          },
+                        ),
+                      if (rules.isNotEmpty)
+                        ActionChip(
+                          key: const Key('DISCOVER_CLEAR_RULES_ACTION'),
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          avatar: const Icon(
+                            Icons.delete_sweep_outlined,
+                            size: 15,
+                          ),
+                          label: const Text('清除规则'),
+                          onPressed: () {
+                            Navigator.of(sheetContext).pop();
+                            unawaited(_clearRulesFor(_source));
+                          },
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildHeaderControls({
+    required BuildContext context,
+    required int updatesCount,
+    required int rankCount,
+    required DiscoverSourceSnapshot activeSnapshot,
+    required DiscoverRuleSet rules,
+    required DiscoverEvaluationResult evaluation,
+    required int rescuedCount,
+  }) {
+    final showStatus =
+        _tab != _DiscoverViewTab.rules &&
+        (evaluation.excludedCount > 0 ||
+            rescuedCount > 0 ||
+            _showAll ||
+            _currentUndo != null ||
+            rules.isNotEmpty ||
+            _currentSourceSaving);
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          Row(
             children: [
-              ChoiceChip(
-                key: const Key('DISCOVER_SOURCE_UPDATES'),
-                visualDensity: VisualDensity.compact,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                label: Text('公开更新 ($updatesCount)'),
-                selected: _source == DiscoverSource.updates,
-                onSelected: (_) {
-                  if (_source != DiscoverSource.updates) {
-                    setState(() {
-                      _source = DiscoverSource.updates;
-                      _recommendations = null;
-                    });
-                  }
-                },
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    ChoiceChip(
+                      key: const Key('DISCOVER_SOURCE_UPDATES'),
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      label: Text('公开更新 ($updatesCount)'),
+                      selected: _source == DiscoverSource.updates,
+                      onSelected: (_) {
+                        if (_source != DiscoverSource.updates) {
+                          setState(() {
+                            _source = DiscoverSource.updates;
+                            _recommendations = null;
+                          });
+                        }
+                      },
+                    ),
+                    ChoiceChip(
+                      key: const Key('DISCOVER_SOURCE_RANK'),
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      label: Text('排行榜 ($rankCount)'),
+                      selected: _source == DiscoverSource.rank,
+                      onSelected: (_) {
+                        if (_source != DiscoverSource.rank) {
+                          setState(() {
+                            _source = DiscoverSource.rank;
+                            _recommendations = null;
+                          });
+                        }
+                      },
+                    ),
+                  ],
+                ),
               ),
-              ChoiceChip(
-                key: const Key('DISCOVER_SOURCE_RANK'),
-                visualDensity: VisualDensity.compact,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                label: Text('排行榜 ($rankCount)'),
-                selected: _source == DiscoverSource.rank,
-                onSelected: (_) {
-                  if (_source != DiscoverSource.rank) {
-                    setState(() {
-                      _source = DiscoverSource.rank;
-                      _recommendations = null;
-                    });
-                  }
-                },
-              ),
+              if (_tab == _DiscoverViewTab.filtered)
+                TextButton(
+                  key: const Key('DISCOVER_RECOMMENDATIONS_TOGGLE'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    minimumSize: const Size(0, 30),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed:
+                      activeSnapshot.isEmpty ||
+                          _currentSourceLoading ||
+                          _currentSourceLoadFailed ||
+                          _currentSourceSaving
+                      ? null
+                      : () => _toggleRecommendations(evaluation),
+                  child: Text(
+                    _recommendations == null ? '兴趣推荐' : '恢复原列表',
+                  ),
+                ),
             ],
           ),
           const SizedBox(height: 6),
-          Container(
-            key: const Key('DISCOVER_SCOPE_BANNER'),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: subtleSurface,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: theme.dividerColor.withValues(alpha: 0.8),
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
               children: [
-                Text(
-                  '仅对本次已加载页面生效（${activeSnapshot.loadedPageCount}页·${activeSnapshot.items.length}条$evictedNote），不抓取不轮询，退出不留内容。',
-                  style: theme.textTheme.bodySmall,
+                _buildViewTabButton(
+                  context: context,
+                  key: const Key('DISCOVER_TAB_FILTERED'),
+                  label: '过滤列表 (${evaluation.visibleFilteredItems.length})',
+                  selected: _tab == _DiscoverViewTab.filtered,
+                  onTap: () {
+                    setState(() {
+                      _tab = _DiscoverViewTab.filtered;
+                    });
+                  },
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  '$zhNote · 规则按来源本地保存；已知标签/上传者按本地详情、completed 按本地阅读历史判定；未知信息不隐藏',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    fontSize: 11.5,
-                    color: colorScheme.onSurface.withValues(alpha: 0.72),
-                  ),
+                const SizedBox(width: 10),
+                _buildViewTabButton(
+                  context: context,
+                  key: const Key('DISCOVER_TAB_SUBSCRIPTIONS'),
+                  label: '订阅命中 (${evaluation.visibleSubscriptionItems.length})',
+                  selected: _tab == _DiscoverViewTab.subscriptions,
+                  onTap: () {
+                    setState(() {
+                      _tab = _DiscoverViewTab.subscriptions;
+                    });
+                  },
+                ),
+                const SizedBox(width: 10),
+                _buildViewTabButton(
+                  context: context,
+                  key: const Key('DISCOVER_TAB_RULES'),
+                  label: '规则 (${rules.rules.length})',
+                  selected: _tab == _DiscoverViewTab.rules,
+                  onTap: () {
+                    setState(() {
+                      _tab = _DiscoverViewTab.rules;
+                      _recommendations = null;
+                    });
+                  },
                 ),
               ],
             ),
           ),
-          SwitchListTile.adaptive(
-            key: const Key('DISCOVER_FEED_EXCLUSIONS_OPT_IN'),
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            title: const Text('在更新和排行中隐藏排除项'),
-            subtitle: Text(
-              _savingFeedExclusions
-                  ? '正在保存...'
-                  : '仅对已接入的页面生效；持久保存，关闭发现筛选时自动停用',
-            ),
-            value: discoverFeedExclusionsOptIn.value,
-            onChanged: _savingFeedExclusions
-                ? null
-                : (enabled) => unawaited(_toggleFeedExclusions(enabled)),
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            children: [
-              ChoiceChip(
-                key: const Key('DISCOVER_TAB_FILTERED'),
-                visualDensity: VisualDensity.compact,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                label: Text('过滤列表 (${evaluation.visibleFilteredItems.length})'),
-                selected: _tab == _DiscoverViewTab.filtered,
-                onSelected: (_) {
-                  setState(() {
-                    _tab = _DiscoverViewTab.filtered;
-                  });
-                },
-              ),
-              ChoiceChip(
-                key: const Key('DISCOVER_TAB_SUBSCRIPTIONS'),
-                visualDensity: VisualDensity.compact,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                label: Text(
-                  '订阅命中 (${evaluation.visibleSubscriptionItems.length})',
-                ),
-                selected: _tab == _DiscoverViewTab.subscriptions,
-                onSelected: (_) {
-                  setState(() {
-                    _tab = _DiscoverViewTab.subscriptions;
-                  });
-                },
-              ),
-              ChoiceChip(
-                key: const Key('DISCOVER_TAB_RULES'),
-                visualDensity: VisualDensity.compact,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                label: Text('规则 (${rules.rules.length})'),
-                selected: _tab == _DiscoverViewTab.rules,
-                onSelected: (_) {
-                  setState(() {
-                    _tab = _DiscoverViewTab.rules;
-                _recommendations = null;
-                  });
-                },
-              ),
-            ],
-          ),
-          if (_tab == _DiscoverViewTab.filtered) ...[
-            const SizedBox(height: 2),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton(
-                key: const Key('DISCOVER_RECOMMENDATIONS_TOGGLE'),
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  minimumSize: const Size(0, 30),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                onPressed: activeSnapshot.isEmpty ||
-                        _currentSourceLoading ||
-                        _currentSourceLoadFailed ||
-                        _currentSourceSaving
-                    ? null
-                    : () => _toggleRecommendations(evaluation),
-                child: Text(
-                  _recommendations == null ? '兴趣推荐' : '关闭推荐，恢复原列表',
-                ),
-              ),
-            ),
-          ],
           if (_currentSourceLoadFailed || _currentSaveError != null) ...[
             const SizedBox(height: 6),
             _buildStorageErrorBanner(context),
           ],
-          if (_tab != _DiscoverViewTab.rules &&
-              (evaluation.excludedCount > 0 ||
-                  rescuedCount > 0 ||
-                  _showAll ||
-                  _currentUndo != null ||
-                  rules.isNotEmpty ||
-                  _currentSourceSaving)) ...[
+          if (showStatus) ...[
             const SizedBox(height: 6),
             _buildStatusStrip(
               context: context,
@@ -856,6 +1058,43 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildViewTabButton({
+    required BuildContext context,
+    required Key key,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final color = selected
+        ? cs.onSurface
+        : cs.onSurface.withValues(alpha: 0.62);
+    return InkWell(
+      key: key,
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(4),
+      child: Container(
+        padding: const EdgeInsets.only(bottom: 6, top: 2),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(
+              color: selected ? cs.onSurface : Colors.transparent,
+              width: 2,
+            ),
+          ),
+        ),
+        child: Text(
+          label,
+          style: theme.textTheme.labelLarge?.copyWith(
+            color: color,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          ),
+        ),
       ),
     );
   }
@@ -928,6 +1167,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     required int rescuedCount,
   }) {
     final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurface.withValues(alpha: 0.72);
     final statusParts = <String>[
       if (rules.isEmpty)
         '无规则（原序显示）'
@@ -939,48 +1179,32 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       if (_currentSourceSaving) '保存中…',
     ];
 
-    return Wrap(
-      spacing: 6,
-      runSpacing: 4,
-      crossAxisAlignment: WrapCrossAlignment.center,
+    return Row(
       children: [
-        Text(
-          statusParts.join(' · '),
-          key: const Key('DISCOVER_FILTER_SUMMARY'),
-          style: theme.textTheme.bodySmall?.copyWith(
-            fontWeight: FontWeight.w600,
+        Expanded(
+          child: Text(
+            statusParts.join(' · '),
+            key: const Key('DISCOVER_FILTER_SUMMARY'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(color: muted),
           ),
         ),
         if (evaluation.excludedCount > 0 || _showAll)
-          FilterChip(
+          TextButton(
             key: const Key('DISCOVER_SHOW_ALL_TOGGLE'),
-            visualDensity: VisualDensity.compact,
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            label: Text(_showAll ? '恢复过滤' : '暂看全部'),
-            selected: _showAll,
-            onSelected: (bool next) {
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              minimumSize: const Size(0, 28),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: () {
               setState(() {
-                _showAllBySource[_source] = next;
+                _showAllBySource[_source] = !_showAll;
               });
             },
-          ),
-        if (_currentUndo != null)
-          ActionChip(
-            key: const Key('DISCOVER_UNDO_ACTION'),
-            visualDensity: VisualDensity.compact,
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            avatar: const Icon(Icons.undo, size: 15),
-            label: const Text('撤销'),
-            onPressed: () => unawaited(_undoRuleChange(_source)),
-          ),
-        if (rules.isNotEmpty)
-          ActionChip(
-            key: const Key('DISCOVER_CLEAR_RULES_ACTION'),
-            visualDensity: VisualDensity.compact,
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            avatar: const Icon(Icons.delete_sweep_outlined, size: 15),
-            label: const Text('清除规则'),
-            onPressed: () => unawaited(_clearRulesFor(_source)),
+            child: Text(_showAll ? '恢复过滤' : '暂看全部'),
           ),
       ],
     );
@@ -991,7 +1215,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     required DiscoverSourceSnapshot snapshot,
     required DiscoverRuleSet rules,
     required DiscoverEvaluationResult evaluation,
-    required List<DiscoverEvaluatedItem>? recommendations,
+    required List<_DiscoverRecommendationEntry>? recommendations,
   }) {
     if (_currentSourceLoading) {
       return const Center(
@@ -1029,7 +1253,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     required DiscoverSourceSnapshot snapshot,
     required DiscoverRuleSet rules,
     required DiscoverEvaluationResult evaluation,
-    required List<DiscoverEvaluatedItem>? recommendations,
+    required List<_DiscoverRecommendationEntry>? recommendations,
   }) {
     if (snapshot.isEmpty) {
       return _buildNoLoadedDataEmptyState(context);
@@ -1042,7 +1266,9 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
           key: const Key('DISCOVER_RECOMMENDATIONS_EMPTY'),
           icon: Icons.explore_outlined,
           title: '当前没有可推荐的已加载内容',
-          subtitle: '可先加载公开更新或排行榜页面；推荐仅按本地订阅规则和标题规则排序。',
+          subtitle: _bridgedPreferences.active
+              ? '可先加载公开更新或排行榜页面；推荐会结合本地订阅/标题规则与已启用的阅读偏好进行排序和过滤。'
+              : '可先加载公开更新或排行榜页面；推荐仅按本地订阅规则和标题规则排序。',
           actions: [
             TextButton(
               onPressed: _toggleRecommendations,
@@ -1056,12 +1282,15 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 20),
         itemCount: recommendations.length,
         separatorBuilder: (_, _) => const SizedBox(height: 8),
-        itemBuilder: (BuildContext context, int index) =>
-            _buildComicResultCard(
-          context: context,
-          evaluated: recommendations[index],
-          orderIndex: index + 1,
-        ),
+        itemBuilder: (BuildContext context, int index) {
+          final entry = recommendations[index];
+          return _buildComicResultCard(
+            context: context,
+            evaluated: entry.evaluated,
+            recommendation: entry.recommendation,
+            orderIndex: index + 1,
+          );
+        },
       );
     }
 
@@ -1071,8 +1300,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         key: const Key('DISCOVER_FILTERED_EMPTY'),
         icon: Icons.filter_alt_off_outlined,
         title: '已加载的 ${evaluation.totalCount} 条均被当前规则过滤',
-        subtitle:
-            '这不是站点故障或无内容，仅表示当前已加载页面全部命中排除规则。可临时查看全部，或撤销/清除规则。',
+        subtitle: '这不是站点故障或无内容，仅表示当前已加载页面全部命中排除规则。可临时查看全部，或撤销/清除规则。',
         actions: [
           ElevatedButton(
             key: const Key('DISCOVER_EMPTY_SHOW_ALL'),
@@ -1130,8 +1358,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         key: const Key('DISCOVER_SUBSCRIPTION_NO_RULES'),
         icon: Icons.bookmarks_outlined,
         title: '尚未设置${_source.fullLabel}关键词订阅',
-        subtitle:
-            '添加作者、汉化组、系列或标题关键词后，会在已加载页面中匹配并说明命中原因；规则为空不改变官网原列表。',
+        subtitle: '添加作者、汉化组、系列或标题关键词后，会在已加载页面中匹配并说明命中原因；规则为空不改变官网原列表。',
         actions: [
           ElevatedButton.icon(
             onPressed: () => unawaited(
@@ -1154,10 +1381,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
           context: context,
           key: const Key('DISCOVER_SUBSCRIPTION_HIDDEN_EMPTY'),
           icon: Icons.visibility_off_outlined,
-          title:
-              '有 ${evaluation.hiddenSubscriptionHitCount} 条订阅命中被排除规则隐藏',
-          subtitle:
-              '可点击「暂看全部」临时查看被隐藏的命中项，或为其添加「优先保留例外」关键词。',
+          title: '有 ${evaluation.hiddenSubscriptionHitCount} 条订阅命中被排除规则隐藏',
+          subtitle: '可点击「暂看全部」临时查看被隐藏的命中项，或为其添加「优先保留例外」关键词。',
           actions: [
             ElevatedButton(
               onPressed: () {
@@ -1182,8 +1407,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         key: const Key('DISCOVER_SUBSCRIPTION_NO_HITS'),
         icon: Icons.search_off_outlined,
         title: '已加载的 ${evaluation.totalCount} 条中暂无订阅命中',
-        subtitle:
-            '当前仅检查本次已加载的 ${snapshot.loadedPageCount} 页，未加载的后续分页不代表没有更新。',
+        subtitle: '当前仅检查本次已加载的 ${snapshot.loadedPageCount} 页，未加载的后续分页不代表没有更新。',
         actions: [
           OutlinedButton.icon(
             onPressed: () => unawaited(
@@ -1205,7 +1429,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     return ListView.separated(
       key: Key('DISCOVER_SUBSCRIPTION_LIST_${_source.id}'),
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 20),
-      itemCount: items.length +
+      itemCount:
+          items.length +
           (evaluation.hiddenSubscriptionHitCount > 0 && !_showAll ? 1 : 0),
       separatorBuilder: (_, _) => const SizedBox(height: 8),
       itemBuilder: (BuildContext context, int index) {
@@ -1269,8 +1494,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         key: const Key('DISCOVER_RULES_EMPTY'),
         icon: Icons.rule_folder_outlined,
         title: '「${_source.fullLabel}」暂无规则',
-        subtitle:
-            '规则为空时不会改变官网原列表。规则仅保存在本地，分别为「公开更新」和「排行榜」保存。',
+        subtitle: '规则为空时不会改变官网原列表。规则仅保存在本地，分别为「公开更新」和「排行榜」保存。',
         actions: [
           ElevatedButton.icon(
             onPressed: () => unawaited(_openRuleDialog()),
@@ -1357,16 +1581,14 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   ),
                 ),
                 TextButton.icon(
-                  onPressed: () => unawaited(_openRuleDialog(initialKind: kind)),
+                  onPressed: () =>
+                      unawaited(_openRuleDialog(initialKind: kind)),
                   icon: const Icon(Icons.add, size: 16),
                   label: const Text('添加'),
                 ),
               ],
             ),
-            Text(
-              kind.helperText,
-              style: theme.textTheme.bodySmall,
-            ),
+            Text(kind.helperText, style: theme.textTheme.bodySmall),
             if (rules.isEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 8, bottom: 2),
@@ -1403,7 +1625,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                         key: Key('DISCOVER_RULE_EDIT_${rule.id}'),
                         tooltip: '编辑',
                         icon: const Icon(Icons.edit_outlined, size: 18),
-                        onPressed: () => unawaited(_openRuleDialog(editing: rule)),
+                        onPressed: () =>
+                            unawaited(_openRuleDialog(editing: rule)),
                       ),
                       IconButton(
                         key: Key('DISCOVER_RULE_DELETE_${rule.id}'),
@@ -1421,10 +1644,26 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     );
   }
 
+  static String? _preferenceReasonLabel(
+    DiscoverRecommendation? recommendation,
+  ) {
+    if (recommendation == null || recommendation.preferenceScore <= 0.0) {
+      return null;
+    }
+    final tags = recommendation.matchedPreferenceTags;
+    if (tags.isEmpty) {
+      return '阅读偏好加权';
+    }
+    final shown = tags.take(2).join('、');
+    final suffix = tags.length > 2 ? ' 等' : '';
+    return '偏好匹配：$shown$suffix';
+  }
+
   Widget _buildComicResultCard({
     required BuildContext context,
     required DiscoverEvaluatedItem evaluated,
     required int orderIndex,
+    DiscoverRecommendation? recommendation,
   }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
@@ -1432,12 +1671,13 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     final comic = item.comic;
     final subReason = evaluated.subscriptionExplanation;
     final filterReason = evaluated.filterExplanation;
+    final preferenceReason = _preferenceReasonLabel(recommendation);
 
     final borderColor = evaluated.isExcluded
         ? colorScheme.error.withValues(alpha: 0.45)
         : (evaluated.hasSubscriptionHit
-            ? colorScheme.secondary.withValues(alpha: 0.55)
-            : theme.dividerColor);
+              ? colorScheme.secondary.withValues(alpha: 0.55)
+              : theme.dividerColor);
 
     return Card(
       key: Key('DISCOVER_ITEM_${comic.id}'),
@@ -1491,7 +1731,9 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                         color: colorScheme.onSurface.withValues(alpha: 0.68),
                       ),
                     ),
-                    if (subReason != null || filterReason != null) ...[
+                    if (subReason != null ||
+                        filterReason != null ||
+                        preferenceReason != null) ...[
                       const SizedBox(height: 6),
                       Wrap(
                         spacing: 6,
@@ -1510,6 +1752,15 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                               accent: evaluated.isExcluded
                                   ? colorScheme.error
                                   : Colors.teal,
+                            ),
+                          if (preferenceReason != null)
+                            _buildReasonBadge(
+                              key: Key(
+                                'DISCOVER_PREFERENCE_REASON_${comic.id}',
+                              ),
+                              context: context,
+                              text: preferenceReason,
+                              accent: colorScheme.primary,
                             ),
                         ],
                       ),
@@ -1531,6 +1782,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   }
 
   Widget _buildReasonBadge({
+    Key? key,
     required BuildContext context,
     required String text,
     required Color accent,
@@ -1538,6 +1790,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     final theme = Theme.of(context);
     final bgAlpha = theme.brightness == Brightness.dark ? 0.22 : 0.12;
     return Container(
+      key: key,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
         color: accent.withValues(alpha: bgAlpha),
@@ -1612,7 +1865,10 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
           padding: const EdgeInsets.fromLTRB(20, 16, 20, 72),
           child: ConstrainedBox(
             constraints: BoxConstraints(
-              minHeight: (constraints.maxHeight - 88).clamp(0.0, double.infinity),
+              minHeight: (constraints.maxHeight - 88).clamp(
+                0.0,
+                double.infinity,
+              ),
             ),
             child: Center(
               child: Column(
@@ -1634,7 +1890,9 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                     subtitle,
                     textAlign: TextAlign.center,
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurface.withValues(alpha: 0.72),
+                      color: theme.colorScheme.onSurface.withValues(
+                        alpha: 0.72,
+                      ),
                     ),
                   ),
                   if (actions.isNotEmpty) ...[
@@ -1687,10 +1945,13 @@ class _DiscoverRuleEditorDialogState extends State<_DiscoverRuleEditorDialog> {
   void initState() {
     super.initState();
     _selectedKind =
-        widget.editing?.kind ?? widget.initialKind ?? DiscoverRuleKind.subscribe;
+        widget.editing?.kind ??
+        widget.initialKind ??
+        DiscoverRuleKind.subscribe;
     _selectedTarget = widget.editing?.target ?? DiscoverRuleTarget.title;
-    _keywordController =
-        TextEditingController(text: widget.editing?.keyword ?? '');
+    _keywordController = TextEditingController(
+      text: widget.editing?.keyword ?? '',
+    );
     _noteController = TextEditingController(text: widget.editing?.note ?? '');
   }
 
@@ -1794,9 +2055,10 @@ class _DiscoverRuleEditorDialogState extends State<_DiscoverRuleEditorDialog> {
                   DiscoverRuleTarget.tag => '输入详情中已知的标签文本',
                   DiscoverRuleTarget.uploader => '输入已知上传者名称或 UID',
                   DiscoverRuleTarget.seriesDislike => '输入作品标题中的系列关键词',
-                  DiscoverRuleTarget.title => _selectedKind == DiscoverRuleKind.exclude
-                      ? '例如：生肉、无修正、AI'
-                      : '例如：汉化、作者名、社团名',
+                  DiscoverRuleTarget.title =>
+                    _selectedKind == DiscoverRuleKind.exclude
+                        ? '例如：生肉、无修正、AI'
+                        : '例如：汉化、作者名、社团名',
                 },
                 errorText: _errorText,
               ),

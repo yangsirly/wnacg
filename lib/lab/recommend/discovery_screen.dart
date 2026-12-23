@@ -14,6 +14,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/content_convert.dart';
@@ -22,6 +23,8 @@ import 'package:wnacg/configs/login_state.dart' as login_config;
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/components/images.dart';
 
+import '../discover/creator_watch.dart'
+    show WatchedArtist, creatorWatchController;
 import '../share/reading_list_codec.dart';
 import '../share/reading_list_store.dart';
 import '../share/reading_lists_screen.dart';
@@ -32,6 +35,8 @@ import 'discovery_state_store.dart';
 import 'preference_insights.dart';
 import 'recommend_controller.dart';
 import 'recommend_request_governor.dart';
+import 'recommend_store.dart'
+    show RecommendFeedbackMutationResult, recommendAccountScopeId;
 import 'tag_engine.dart';
 import 'wide_detail_enrichment.dart';
 import 'wide_discovery_session.dart';
@@ -53,6 +58,9 @@ const Key wideDiscoveryControlCardKey = Key(
 );
 const Key wideDiscoveryDisclosureTextKey = Key(
   'RECOMMEND_WIDE_DISCOVERY_DISCLOSURE',
+);
+const Key wideDiscoveryInfoButtonKey = Key(
+  'RECOMMEND_WIDE_DISCOVERY_INFO_BUTTON',
 );
 const Key wideDiscoveryPoolCountKey = Key(
   'RECOMMEND_WIDE_DISCOVERY_POOL_COUNT',
@@ -174,6 +182,9 @@ Key discoveryPageCountKey(int comicId) =>
 Key discoveryDismissKey(int comicId) =>
     Key('RECOMMEND_DISCOVERY_DISMISS_$comicId');
 
+Key discoveryDislikeDismissKey(int comicId) =>
+    Key('RECOMMEND_DISCOVERY_DISLIKE_DISMISS_$comicId');
+
 String? _formatListedYearMonth(DateTime? listedDate) {
   if (listedDate == null) {
     return null;
@@ -225,6 +236,8 @@ class RecommendDiscoveryScreen extends StatefulWidget {
   final bool? _autoFirstStageEnrichForTest;
   final int? _manualEnrichBudgetForTest;
   final ReadingListStore? _readingListStoreForTest;
+  final RecommendRequestGovernor? _requestGovernorForTest;
+  final List<WatchedArtist> Function()? _watchedArtistsForTest;
 
   const RecommendDiscoveryScreen({
     super.key,
@@ -242,6 +255,8 @@ class RecommendDiscoveryScreen extends StatefulWidget {
     @visibleForTesting bool? autoFirstStageEnrichForTest,
     @visibleForTesting int? manualEnrichBudgetForTest,
     @visibleForTesting ReadingListStore? readingListStoreForTest,
+    @visibleForTesting RecommendRequestGovernor? requestGovernorForTest,
+    @visibleForTesting List<WatchedArtist> Function()? watchedArtistsForTest,
   }) : _tagPageLoaderForTest = tagPageLoaderForTest,
        _onOpenComicForTest = onOpenComicForTest,
        _currentSiteOriginForTest = currentSiteOriginForTest,
@@ -253,7 +268,9 @@ class RecommendDiscoveryScreen extends StatefulWidget {
        _detailEnrichDelayForTest = detailEnrichDelayForTest,
        _autoFirstStageEnrichForTest = autoFirstStageEnrichForTest,
        _manualEnrichBudgetForTest = manualEnrichBudgetForTest,
-       _readingListStoreForTest = readingListStoreForTest;
+       _readingListStoreForTest = readingListStoreForTest,
+       _requestGovernorForTest = requestGovernorForTest,
+       _watchedArtistsForTest = watchedArtistsForTest;
 
   @override
   State<RecommendDiscoveryScreen> createState() =>
@@ -281,6 +298,52 @@ class _PendingDismissSnapshot {
     required this.wideListGen,
     this.wideDeeper = false,
     this.wasSelected = false,
+  });
+}
+
+class _WideOperationContext {
+  final TagRecommendController controller;
+  final RecommendViewSnapshot snapBefore;
+  final TagPreferenceProfile profile;
+  final String originBefore;
+  final String styleBefore;
+  final int styleEpochBefore;
+  final String fpBefore;
+  final WideDiscoverySession session;
+  final bool Function(bool Function() epochMatches) _isCurrentFor;
+
+  const _WideOperationContext({
+    required this.controller,
+    required this.snapBefore,
+    required this.profile,
+    required this.originBefore,
+    required this.styleBefore,
+    required this.styleEpochBefore,
+    required this.fpBefore,
+    required this.session,
+    required bool Function(bool Function() epochMatches) isCurrentFor,
+  }) : _isCurrentFor = isCurrentFor;
+
+  bool isCurrent(bool Function() epochMatches) => _isCurrentFor(epochMatches);
+}
+
+class _WideLoadInputs {
+  final int statsGeneration;
+  final Set<int> previousPickIds;
+  final int epoch;
+  final Set<int> hardExcludedIds;
+  final Set<int> excludedIds;
+  final Set<int> priorSeenIds;
+  final Set<int> explicitlySelectedIds;
+
+  const _WideLoadInputs({
+    required this.statsGeneration,
+    required this.previousPickIds,
+    required this.epoch,
+    required this.hardExcludedIds,
+    required this.excludedIds,
+    required this.priorSeenIds,
+    required this.explicitlySelectedIds,
   });
 }
 
@@ -316,6 +379,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   String _profileExcludedKey = '';
   bool _profileInitialized = false;
   bool _lastLoggedIn = false;
+  String _lastAccountScope = '';
   List<String> _candidateTags = const <String>[];
   List<String> _selectedTags = const <String>[];
   String _selectionStyleId = '';
@@ -396,6 +460,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _currentSiteOrigin = _safeReadSiteOrigin();
     _syncRecommendStatsScope();
     _lastLoggedIn = _safeIsLoggedIn();
+    _lastAccountScope = _safeAccountScopeKey();
     _activeStyleId = widget.controller.activeStyleId;
     _activeStyleEpoch = widget.controller.styleEpoch;
     widget.controller.addListener(_onControllerChanged);
@@ -406,6 +471,13 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     unawaited(_loadDiscoveryModePreference());
     unawaited(_loadDiscoveryState());
     unawaited(_loadSavedListIds());
+    if (widget._watchedArtistsForTest == null) {
+      unawaited(() async {
+        try {
+          await creatorWatchController.load();
+        } catch (_) {}
+      }());
+    }
     if (!widget.controller.isOptInLoaded ||
         (widget.controller.isEnabled &&
             widget.controller.snapshot.ranking == null)) {
@@ -717,11 +789,42 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _wideSession?.hideKnown(<int>{id});
   }
 
-  void _dismissPick(ComicSimple comic) {
+  List<WatchedArtist> _activeWatchedArtists(RecommendViewSnapshot snap) {
+    if (!snap.isEnabled) {
+      return const <WatchedArtist>[];
+    }
+    final testOverride = widget._watchedArtistsForTest;
+    if (testOverride != null) {
+      return testOverride();
+    }
+    return creatorWatchController.state?.authors ?? const <WatchedArtist>[];
+  }
+
+  List<String> _knownTagsForPick(DiscoveryPick pick) {
+    if (pick.matchedTags.isNotEmpty) {
+      return pick.matchedTags;
+    }
+    if (_currentSiteOrigin.isNotEmpty) {
+      final cached = _tagCache.lookup(_currentSiteOrigin, pick.comic.id);
+      if (cached != null && cached.isNotEmpty) {
+        return cached;
+      }
+    }
+    return const <String>[];
+  }
+
+  void _dismissPick(ComicSimple comic, {List<String>? dislikeTags}) {
     final id = comic.id;
     if (id <= 0 || !mounted) {
       return;
     }
+    final tagsToDislike =
+        (dislikeTags != null &&
+            dislikeTags.isNotEmpty &&
+            widget.controller.isEnabled)
+        ? List<String>.unmodifiable(dislikeTags)
+        : const <String>[];
+    final withDislike = tagsToDislike.isNotEmpty;
     final manualIndex = _session.picks.indexWhere((p) => p.comic.id == id);
     final widePicks = _wideSession?.picks ?? const <DiscoveryPick>[];
     final wideIndex = widePicks.indexWhere((p) => p.comic.id == id);
@@ -754,6 +857,16 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     setState(() {
       _reapplyPendingDismiss(snapshot);
     });
+    final Future<RecommendFeedbackMutationResult?> feedbackFuture = withDislike
+        ? widget.controller
+              .setFeedback(
+                workId: id,
+                vote: TagFeedbackVote.dislike,
+                tags: tagsToDislike,
+              )
+              .then<RecommendFeedbackMutationResult?>((result) => result)
+              .catchError((_) => null)
+        : Future<RecommendFeedbackMutationResult?>.value(null);
     unawaited(
       _stateStore
           .dismiss(<int>[id])
@@ -785,7 +898,11 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     messenger?.hideCurrentSnackBar();
     final snackController = messenger?.showSnackBar(
       SnackBar(
-        content: const Text('已忽略该作品，后续发现中将尽量隐藏'),
+        content: Text(
+          withDislike
+              ? '已标记不喜欢相关标签并忽略该作品'
+              : '已忽略该作品，后续发现中将尽量隐藏',
+        ),
         action: SnackBarAction(
           label: '撤销',
           onPressed: () {
@@ -795,9 +912,34 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
             final undoSeq = ++_dismissOpSeq;
             _latestDismissOpById[id] = undoSeq;
             final saved = _pendingDismissals.remove(id) ?? snapshot;
-            setState(() {
-              _restorePendingDismiss(saved);
-            });
+            if (withDislike) {
+              setState(() {
+                _discoveryState = _discoveryState.withoutDismissed(<int>[id]);
+              });
+              unawaited(
+                feedbackFuture.then((mutation) async {
+                  if (mutation != null) {
+                    try {
+                      await widget.controller.undoFeedbackMutation(mutation);
+                    } catch (_) {
+                      // Style or scope may have changed before undo; ignore safely.
+                    }
+                  }
+                  if (!mounted ||
+                      (_latestDismissOpById.containsKey(id) &&
+                          _latestDismissOpById[id] != undoSeq)) {
+                    return;
+                  }
+                  setState(() {
+                    _restorePendingDismiss(saved);
+                  });
+                }),
+              );
+            } else {
+              setState(() {
+                _restorePendingDismiss(saved);
+              });
+            }
             unawaited(
               _stateStore
                   .undismiss(<int>[id])
@@ -899,6 +1041,14 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     return sorted.join('\u0000');
   }
 
+  String _safeAccountScopeKey() {
+    try {
+      return recommendAccountScopeId(account.activeAccountScope());
+    } catch (_) {
+      return recommendAccountScopeId(null);
+    }
+  }
+
   void _onLoginChanged(_) {
     if (!mounted) {
       return;
@@ -906,17 +1056,34 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _syncRecommendStatsScope();
     final nowLoggedIn = _safeIsLoggedIn();
     final wasLoggedIn = _lastLoggedIn;
+    final nextScope = _safeAccountScopeKey();
+    final prevScope = _lastAccountScope;
     _lastLoggedIn = nowLoggedIn;
-    if (!wasLoggedIn || nowLoggedIn) {
+    _lastAccountScope = nextScope;
+    final scopeChanged = nextScope != prevScope;
+    final loggedOut = wasLoggedIn && !nowLoggedIn;
+    if (!scopeChanged && !loggedOut) {
       return;
+    }
+    unawaited(_loadDiscoveryState());
+    unawaited(_loadDiscoveryModePreference());
+    if (widget._watchedArtistsForTest == null) {
+      unawaited(() async {
+        try {
+          await creatorWatchController.reloadForScopeChange();
+        } catch (_) {}
+      }());
     }
     final hadWork =
         _loadingBatch || _session.hasSearched || _session.hasResults;
     final hadWideWork = _wideHasWork();
+    final noticeText = loggedOut
+        ? '已退出登录，已清空旧结果，请重新查找'
+        : '账号已切换，已清空旧结果，请重新查找';
     setState(() {
       _invalidateSession(
-        notice: hadWork ? '已退出登录，已清空旧结果，请重新查找' : null,
-        wideNotice: hadWideWork ? '已退出登录，已清空旧结果，请重新查找' : null,
+        notice: hadWork ? noticeText : null,
+        wideNotice: hadWideWork ? noticeText : null,
       );
     });
   }
@@ -1047,6 +1214,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       priorSeenIds: Set<int>.of(_discoveryState.seenIds),
       explicitlySelectedIds: Set<int>.of(_sessionSelectedIds),
       displayedDeeperIds: oldSession.deeperIds,
+      watchedArtists: _activeWatchedArtists(snap),
     );
     setState(() {
       _wideEpoch++;
@@ -1505,9 +1673,19 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       return;
     }
 
+    final isProductionTagLoader = widget._tagPageLoaderForTest == null;
     final loader =
         widget._tagPageLoaderForTest ?? _defaultDiscoveryTagPageLoader;
-    final outcomes = await fetchDiscoveryTagBatch(requests, loader);
+    final governor =
+        widget._requestGovernorForTest ??
+        (isProductionTagLoader ? recommendRequestGovernor : null);
+    final outcomes = await fetchDiscoveryTagBatch(
+      requests,
+      loader,
+      governor: governor,
+      origin: originBefore,
+      isCurrent: () => mounted && epoch == _requestEpoch,
+    );
 
     if (!mounted || epoch != _requestEpoch) {
       return;
@@ -1611,12 +1789,34 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _recordStatsExposure(newlyAddedPicks, generation: statsGeneration);
     _persistSeenIds(newlyAddedPicks.map((pick) => pick.comic.id));
 
+    RecommendGovernorCircuitOpenException? circuitOpenError;
+    for (final outcome in outcomes) {
+      if (outcome.error is RecommendGovernorCircuitOpenException) {
+        circuitOpenError =
+            outcome.error as RecommendGovernorCircuitOpenException;
+        break;
+      }
+    }
+    String? circuitPauseNotice;
+    if (circuitOpenError != null) {
+      final retryAfter = circuitOpenError.retryAfter;
+      final waitHint = retryAfter != null && retryAfter.inSeconds > 0
+          ? '（约 ${retryAfter.inSeconds} 秒后可重试）'
+          : '';
+      circuitPauseNotice = circuitOpenError.isSiteBlocked
+          ? '官网触发验证或暂时限制访问，已暂停请求$waitHint，请稍后重试'
+          : '官网限流冷却中，已暂停请求$waitHint，请稍后重试';
+    }
+
     setState(() {
       _loadingBatch = false;
       _loadingFreshBatch = false;
       _inFlightTags = const <String>[];
       if (isFreshSearch) {
         _manualListGen++;
+      }
+      if (circuitPauseNotice != null) {
+        _resetNotice = circuitPauseNotice;
       }
       _session = nextSession;
     });
@@ -1685,7 +1885,11 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _widePendingRerankResult = null;
     _wideHasDeferredRerank = false;
     _wideUnenrichedAppendedCount = 0;
-    final session = WideDiscoverySession(profile: profile, seed: 0);
+    final session = WideDiscoverySession(
+      profile: profile,
+      seed: 0,
+      watchedArtists: _activeWatchedArtists(snap),
+    );
     _wideSession = session;
     _wideSessionKey = key;
     _wideSessionExcludedKey = excludedKey;
@@ -1695,15 +1899,15 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     return session;
   }
 
-  Future<void> _loadWide({required bool retryOnly}) async {
+  _WideOperationContext? _captureWideOperationContext() {
     if (_wideLoading || _wideEnriching) {
-      return;
+      return null;
     }
     final controller = widget.controller;
     final snapBefore = controller.snapshot;
     final profile = snapBefore.ranking?.profile;
     if (!snapBefore.isEnabled || profile == null) {
-      return;
+      return null;
     }
     final originBefore = _safeReadSiteOrigin();
     final styleBefore = controller.activeStyleId;
@@ -1711,16 +1915,49 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final fpBefore = buildDiscoveryProfileFingerprint(snapBefore);
     _currentSiteOrigin = originBefore;
     final session = _wideSessionFor(profile, snapBefore);
-    if (session.tags.isEmpty) {
-      return;
-    }
-    if (retryOnly) {
-      if (session.failedCount == 0 || !session.hasMore) {
-        return;
-      }
-    } else if (_wideAttempted && !session.hasMore) {
-      return;
-    }
+    return _WideOperationContext(
+      controller: controller,
+      snapBefore: snapBefore,
+      profile: profile,
+      originBefore: originBefore,
+      styleBefore: styleBefore,
+      styleEpochBefore: styleEpochBefore,
+      fpBefore: fpBefore,
+      session: session,
+      isCurrentFor: (bool Function() epochMatches) {
+        if (!mounted ||
+            !epochMatches() ||
+            !_wideMode ||
+            !identical(widget.controller, controller) ||
+            !identical(_wideSession, session)) {
+          return false;
+        }
+        if (!controller.isEnabled) {
+          return false;
+        }
+        final snapNow = controller.snapshot;
+        if (snapNow.ranking?.profile == null) {
+          return false;
+        }
+        if (_safeReadSiteOrigin() != originBefore) {
+          return false;
+        }
+        if (controller.activeStyleId != styleBefore ||
+            controller.styleEpoch != styleEpochBefore) {
+          return false;
+        }
+        if (buildDiscoveryProfileFingerprint(snapNow) != fpBefore) {
+          return false;
+        }
+        return true;
+      },
+    );
+  }
+
+  _WideLoadInputs _prepareWideLoadInputs(
+    RecommendViewSnapshot snapBefore,
+    WideDiscoverySession session,
+  ) {
     final statsGeneration = _recommendStats.generation;
     final previousPickIds = <int>{
       for (final pick in session.picks) pick.comic.id,
@@ -1731,38 +1968,58 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final excludedIds = _effectiveExcludedIds(snapBefore);
     final priorSeenIds = Set<int>.of(_discoveryState.seenIds);
     final explicitlySelectedIds = Set<int>.of(_sessionSelectedIds);
+    return _WideLoadInputs(
+      statsGeneration: statsGeneration,
+      previousPickIds: previousPickIds,
+      epoch: epoch,
+      hardExcludedIds: hardExcludedIds,
+      excludedIds: excludedIds,
+      priorSeenIds: priorSeenIds,
+      explicitlySelectedIds: explicitlySelectedIds,
+    );
+  }
+
+  void _resetStaleWideOperation({
+    required bool clearScanning,
+    required bool resetSessionIfWideMode,
+  }) {
+    setState(() {
+      if (resetSessionIfWideMode && _wideMode) {
+        _resetWideSession(clearNotice: true);
+        _wideResetNotice = '上下文已变化，已清空综合发现结果，请重新查找';
+      } else {
+        _wideLoading = false;
+        if (clearScanning) {
+          _wideScanning = false;
+        }
+      }
+    });
+  }
+
+  Future<void> _loadWide({required bool retryOnly}) async {
+    final ctx = _captureWideOperationContext();
+    if (ctx == null) {
+      return;
+    }
+    final session = ctx.session;
+    if (session.tags.isEmpty) {
+      return;
+    }
+    if (retryOnly) {
+      if (session.failedCount == 0 || !session.hasMore) {
+        return;
+      }
+    } else if (_wideAttempted && !session.hasMore) {
+      return;
+    }
+    final inputs = _prepareWideLoadInputs(ctx.snapBefore, session);
+    final epoch = inputs.epoch;
     setState(() {
       _wideLoading = true;
       _wideResetNotice = null;
     });
 
-    bool isCurrent() {
-      if (!mounted ||
-          epoch != _wideEpoch ||
-          !_wideMode ||
-          !identical(widget.controller, controller) ||
-          !identical(_wideSession, session)) {
-        return false;
-      }
-      if (!controller.isEnabled) {
-        return false;
-      }
-      final snapNow = controller.snapshot;
-      if (snapNow.ranking?.profile == null) {
-        return false;
-      }
-      if (_safeReadSiteOrigin() != originBefore) {
-        return false;
-      }
-      if (controller.activeStyleId != styleBefore ||
-          controller.styleEpoch != styleEpochBefore) {
-        return false;
-      }
-      if (buildDiscoveryProfileFingerprint(snapNow) != fpBefore) {
-        return false;
-      }
-      return true;
-    }
+    bool isCurrent() => ctx.isCurrent(() => epoch == _wideEpoch);
 
     final loader =
         widget._tagPageLoaderForTest ?? _defaultDiscoveryTagPageLoader;
@@ -1772,9 +2029,10 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       return;
     }
     if (!isCurrent()) {
-      setState(() {
-        _wideLoading = false;
-      });
+      _resetStaleWideOperation(
+        clearScanning: false,
+        resetSessionIfWideMode: false,
+      );
       return;
     }
     final tapBudget = isProductionTagLoader
@@ -1783,7 +2041,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     try {
       await session.load(
         loader,
-        excludedIds: excludedIds,
+        excludedIds: inputs.excludedIds,
         isCurrent: isCurrent,
         retryOnly: retryOnly,
         ensureOlderStratum: isProductionTagLoader && !retryOnly,
@@ -1791,11 +2049,11 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
             ? defaultWideQualityScanRequestDelay
             : Duration.zero,
         governor: isProductionTagLoader ? recommendRequestGovernor : null,
-        siteOrigin: originBefore,
+        siteOrigin: ctx.originBefore,
         tapBudget: tapBudget,
-        priorSeenIds: priorSeenIds,
-        explicitlySelectedIds: explicitlySelectedIds,
-        hardExcludedIds: hardExcludedIds,
+        priorSeenIds: inputs.priorSeenIds,
+        explicitlySelectedIds: inputs.explicitlySelectedIds,
+        hardExcludedIds: inputs.hardExcludedIds,
         savedListIds: savedListIdsNow,
       );
     } catch (_) {
@@ -1806,20 +2064,16 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       return;
     }
     if (!isCurrent()) {
-      setState(() {
-        if (_wideMode) {
-          _resetWideSession(clearNotice: true);
-          _wideResetNotice = '上下文已变化，已清空综合发现结果，请重新查找';
-        } else {
-          _wideLoading = false;
-        }
-      });
+      _resetStaleWideOperation(
+        clearScanning: false,
+        resetSessionIfWideMode: true,
+      );
       return;
     }
     final newlyAddedPicks = session.picks
-        .where((pick) => !previousPickIds.contains(pick.comic.id))
+        .where((pick) => !inputs.previousPickIds.contains(pick.comic.id))
         .toList(growable: false);
-    _recordStatsExposure(newlyAddedPicks, generation: statsGeneration);
+    _recordStatsExposure(newlyAddedPicks, generation: inputs.statsGeneration);
     _persistSeenIds(newlyAddedPicks.map((pick) => pick.comic.id));
     setState(() {
       _wideLoading = false;
@@ -1960,21 +2214,14 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     bool fromDeepScan = false,
     RecommendTapBudget? tapBudget,
   }) async {
-    if (_wideLoading || _wideEnriching) {
+    final ctx = _captureWideOperationContext();
+    if (ctx == null) {
       return;
     }
-    final controller = widget.controller;
-    final snapBefore = controller.snapshot;
-    final profile = snapBefore.ranking?.profile;
-    if (!snapBefore.isEnabled || profile == null) {
-      return;
-    }
-    final originBefore = _safeReadSiteOrigin();
-    final styleBefore = controller.activeStyleId;
-    final styleEpochBefore = controller.styleEpoch;
-    final fpBefore = buildDiscoveryProfileFingerprint(snapBefore);
-    _currentSiteOrigin = originBefore;
-    final session = _wideSessionFor(profile, snapBefore);
+    final snapBefore = ctx.snapBefore;
+    final profile = ctx.profile;
+    final originBefore = ctx.originBefore;
+    final session = ctx.session;
     final coarsePicks = _currentWidePicks(session, snapBefore);
     if (coarsePicks.isEmpty) {
       return;
@@ -2001,33 +2248,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       _wideEnrichStage = '读取本地缓存';
     });
 
-    bool isCurrent() {
-      if (!mounted ||
-          enrichEpoch != _wideEnrichEpoch ||
-          !_wideMode ||
-          !identical(widget.controller, controller) ||
-          !identical(_wideSession, session)) {
-        return false;
-      }
-      if (!controller.isEnabled) {
-        return false;
-      }
-      final snapNow = controller.snapshot;
-      if (snapNow.ranking?.profile == null) {
-        return false;
-      }
-      if (_safeReadSiteOrigin() != originBefore) {
-        return false;
-      }
-      if (controller.activeStyleId != styleBefore ||
-          controller.styleEpoch != styleEpochBefore) {
-        return false;
-      }
-      if (buildDiscoveryProfileFingerprint(snapNow) != fpBefore) {
-        return false;
-      }
-      return true;
-    }
+    bool isCurrent() => ctx.isCurrent(() => enrichEpoch == _wideEnrichEpoch);
 
     final isFakeLoader = widget._comicTagLoaderForTest != null;
     final tagLoader =
@@ -2177,34 +2398,17 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   }
 
   Future<void> _runWideQualityScan() async {
-    if (_wideLoading || _wideEnriching) {
+    final ctx = _captureWideOperationContext();
+    if (ctx == null) {
       return;
     }
-    final controller = widget.controller;
-    final snapBefore = controller.snapshot;
-    final profile = snapBefore.ranking?.profile;
-    if (!snapBefore.isEnabled || profile == null) {
-      return;
-    }
-    final originBefore = _safeReadSiteOrigin();
-    final styleBefore = controller.activeStyleId;
-    final styleEpochBefore = controller.styleEpoch;
-    final fpBefore = buildDiscoveryProfileFingerprint(snapBefore);
-    _currentSiteOrigin = originBefore;
-    final session = _wideSessionFor(profile, snapBefore);
+    final session = ctx.session;
     if (session.tags.isEmpty || !session.hasMore) {
       return;
     }
-    final statsGeneration = _recommendStats.generation;
-    var previousPickIds = <int>{
-      for (final pick in session.picks) pick.comic.id,
-    };
-    final epoch = ++_wideEpoch;
-    final hardExcludedIds = _hardExcludedIds(snapBefore);
-    _sessionSelectedIds.removeAll(hardExcludedIds);
-    final excludedIds = _effectiveExcludedIds(snapBefore);
-    final priorSeenIds = Set<int>.of(_discoveryState.seenIds);
-    final explicitlySelectedIds = Set<int>.of(_sessionSelectedIds);
+    final inputs = _prepareWideLoadInputs(ctx.snapBefore, session);
+    var previousPickIds = inputs.previousPickIds;
+    final epoch = inputs.epoch;
     setState(() {
       _wideLoading = true;
       _wideScanning = true;
@@ -2212,33 +2416,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       _wideResetNotice = null;
     });
 
-    bool isCurrent() {
-      if (!mounted ||
-          epoch != _wideEpoch ||
-          !_wideMode ||
-          !identical(widget.controller, controller) ||
-          !identical(_wideSession, session)) {
-        return false;
-      }
-      if (!controller.isEnabled) {
-        return false;
-      }
-      final snapNow = controller.snapshot;
-      if (snapNow.ranking?.profile == null) {
-        return false;
-      }
-      if (_safeReadSiteOrigin() != originBefore) {
-        return false;
-      }
-      if (controller.activeStyleId != styleBefore ||
-          controller.styleEpoch != styleEpochBefore) {
-        return false;
-      }
-      if (buildDiscoveryProfileFingerprint(snapNow) != fpBefore) {
-        return false;
-      }
-      return true;
-    }
+    bool isCurrent() => ctx.isCurrent(() => epoch == _wideEpoch);
 
     final loader =
         widget._tagPageLoaderForTest ?? _defaultDiscoveryTagPageLoader;
@@ -2250,10 +2428,10 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       return;
     }
     if (!isCurrent()) {
-      setState(() {
-        _wideLoading = false;
-        _wideScanning = false;
-      });
+      _resetStaleWideOperation(
+        clearScanning: true,
+        resetSessionIfWideMode: false,
+      );
       return;
     }
     WideDiscoveryScanProgress? finalProgress;
@@ -2261,17 +2439,17 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     try {
       finalProgress = await session.runBudgetedScan(
         loader,
-        excludedIds: excludedIds,
+        excludedIds: inputs.excludedIds,
         isCurrent: isCurrent,
         maxRequests: defaultWideQualityScanRequestBudget,
         requestDelay: delay,
         governor: widget._tagPageLoaderForTest == null
             ? recommendRequestGovernor
             : null,
-        siteOrigin: originBefore,
-        priorSeenIds: priorSeenIds,
-        explicitlySelectedIds: explicitlySelectedIds,
-        hardExcludedIds: hardExcludedIds,
+        siteOrigin: ctx.originBefore,
+        priorSeenIds: inputs.priorSeenIds,
+        explicitlySelectedIds: inputs.explicitlySelectedIds,
+        hardExcludedIds: inputs.hardExcludedIds,
         savedListIds: savedListIdsNow,
         onProgress: (progress) {
           if (!mounted || epoch != _wideEpoch || !isCurrent()) {
@@ -2280,7 +2458,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
           final newlyAdded = session.picks
               .where((pick) => !previousPickIds.contains(pick.comic.id))
               .toList(growable: false);
-          _recordStatsExposure(newlyAdded, generation: statsGeneration);
+          _recordStatsExposure(newlyAdded, generation: inputs.statsGeneration);
           _persistSeenIds(newlyAdded.map((pick) => pick.comic.id));
           previousPickIds = <int>{
             for (final pick in session.picks) pick.comic.id,
@@ -2301,21 +2479,16 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       return;
     }
     if (!isCurrent()) {
-      setState(() {
-        if (_wideMode) {
-          _resetWideSession(clearNotice: true);
-          _wideResetNotice = '上下文已变化，已清空综合发现结果，请重新查找';
-        } else {
-          _wideLoading = false;
-          _wideScanning = false;
-        }
-      });
+      _resetStaleWideOperation(
+        clearScanning: true,
+        resetSessionIfWideMode: true,
+      );
       return;
     }
     final newlyAdded = session.picks
         .where((pick) => !previousPickIds.contains(pick.comic.id))
         .toList(growable: false);
-    _recordStatsExposure(newlyAdded, generation: statsGeneration);
+    _recordStatsExposure(newlyAdded, generation: inputs.statsGeneration);
     _persistSeenIds(newlyAdded.map((pick) => pick.comic.id));
     final notice = scanFailureNotice ?? _formatScanStopNotice(finalProgress);
     setState(() {
@@ -2661,6 +2834,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         final pickIndex = index - headerWidgets.length;
         if (pickIndex < visibleManualPicks.length) {
           final pick = visibleManualPicks[pickIndex];
+          final knownTags = widget.controller.isEnabled
+              ? _knownTagsForPick(pick)
+              : const <String>[];
           return _DiscoveryPickCard(
             key: ValueKey<String>(
               'discovery_pick_card_manual_${pick.comic.id}',
@@ -2677,6 +2853,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
             },
             onOpen: () => _openComic(pick.comic),
             onDismiss: () => _dismissPick(pick.comic),
+            onDislikeAndDismiss: knownTags.isNotEmpty
+                ? () => _dismissPick(pick.comic, dislikeTags: knownTags)
+                : null,
           );
         }
         return _buildFooter(context);
@@ -2839,20 +3018,15 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final total = _wideEnrichTargetCount > 0
         ? _wideEnrichTargetCount
         : (current?.budget ?? 0);
-    final cacheHits = current?.cacheHits ?? 0;
     final modeLabel = _wideEnrichFromDeepScan
         ? '深度查找 · 正在精选详情标签'
         : (_wideEnrichIsAuto ? '自动整理结果' : '精准重排');
     final stage = _wideEnrichStage.isNotEmpty
         ? _wideEnrichStage
         : (current?.stageLabel ?? '准备中');
-    final cacheText = cacheHits > 0 ? ' · 缓存命中 $cacheHits 本' : '';
-    final olderText = (current?.olderEnrichedCount ?? 0) > 0
-        ? ' · 含 ≥90 天老作品 ${current!.olderEnrichedCount} 本'
-        : '';
     final headline = _wideEnrichFromDeepScan
-        ? '$modeLabel · $stage · 已完成 $completed/$total 本$cacheText$olderText（结果会逐步更新）'
-        : '$modeLabel进行中 · $stage · 已完成 $completed/$total 本$cacheText$olderText（结果会逐步更新）';
+        ? '$modeLabel · $stage · 已完成 $completed/$total 本（结果会逐步更新）'
+        : '$modeLabel进行中 · $stage · 已完成 $completed/$total 本（结果会逐步更新）';
     return Card(
       key: wideDiscoveryEnrichProgressKey,
       margin: const EdgeInsets.only(bottom: 10),
@@ -3015,6 +3189,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         final pickIndex = index - headerWidgets.length;
         if (pickIndex < picks.length) {
           final pick = picks[pickIndex];
+          final knownTags = widget.controller.isEnabled
+              ? _knownTagsForPick(pick)
+              : const <String>[];
           return _DiscoveryPickCard(
             key: ValueKey<String>('discovery_pick_card_wide_${pick.comic.id}'),
             pick: pick,
@@ -3034,6 +3211,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
             },
             onOpen: () => _openComic(pick.comic),
             onDismiss: () => _dismissPick(pick.comic),
+            onDislikeAndDismiss: knownTags.isNotEmpty
+                ? () => _dismissPick(pick.comic, dislikeTags: knownTags)
+                : null,
           );
         }
         return _buildWideFooter(context, session);
@@ -3078,35 +3258,27 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       key: wideDiscoveryControlCardKey,
       margin: const EdgeInsets.only(bottom: 10),
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              '综合发现',
-              style: theme.textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '点击下方按钮时，仅按你的偏好标签向当前站点（$siteLabel）请求，不会自动发起。「查找」每次查看最多 3 个标签；「深度查找」会先广泛查找（最多 $defaultWideQualityScanRequestBudget 次页面请求），再自动补充详情标签并优化排序（默认最多 $defaultAutoFirstStageEnrichBudget 本，最多 $maxAutoFirstStageEnrichBudget 本，也会覆盖较早作品）。「精准重排」可手动补充更多详情标签（默认最多 $defaultManualHighBudgetEnrichBudget 本，最多 $maxManualHighBudgetEnrichBudget 本）；遇限流、验证或跨站会立即停止。',
-              key: wideDiscoveryDisclosureTextKey,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: muted,
-                height: 1.4,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            Row(
               children: [
                 Text(
-                  '正向标签池共 ${tags.length} 个',
-                  key: wideDiscoveryPoolCountKey,
-                  style: theme.textTheme.bodySmall?.copyWith(color: muted),
+                  '综合发现',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '正向标签池共 ${tags.length} 个',
+                    key: wideDiscoveryPoolCountKey,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(color: muted),
+                  ),
                 ),
                 if (tags.isNotEmpty)
                   TextButton(
@@ -3122,8 +3294,20 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                         _wideTagsExpanded = !_wideTagsExpanded;
                       });
                     },
-                    child: Text(_wideTagsExpanded ? '收起标签池' : '展开查看标签'),
+                    child: Text(_wideTagsExpanded ? '收起标签池' : '查看标签'),
                   ),
+                IconButton(
+                  key: wideDiscoveryInfoButtonKey,
+                  tooltip: '综合发现说明',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(
+                    minWidth: 36,
+                    minHeight: 36,
+                  ),
+                  icon: Icon(Icons.info_outline, size: 18, color: muted),
+                  onPressed: () =>
+                      _showWideDiscoveryInfoSheet(context, siteLabel),
+                ),
               ],
             ),
             if (tags.isNotEmpty && _wideTagsExpanded) ...[
@@ -3142,7 +3326,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                 ),
               ),
             ],
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             if (_wideScanning)
               Wrap(
                 spacing: 8,
@@ -3156,8 +3340,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                   ),
                   Text(
                     _wideScanProgress == null
-                        ? '深度查找中…（最多 $defaultWideQualityScanRequestBudget 次请求，完成后自动补充详情标签）'
-                        : '深度查找：已请求 ${_wideScanProgress!.requestsUsed}/${_wideScanProgress!.maxRequests} 次，完成后自动补充详情标签',
+                        ? '深度查找中…，完成后自动补充详情标签'
+                        : '深度查找：已完成 ${_wideScanProgress!.requestsUsed}/${_wideScanProgress!.maxRequests} 步，完成后自动补充详情标签',
                     key: wideDiscoveryScanProgressKey,
                     style: theme.textTheme.bodySmall?.copyWith(color: muted),
                   ),
@@ -3302,15 +3486,64 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     );
   }
 
-  Widget _buildWideResultsHeader(
-    BuildContext context,
-    List<DiscoveryPick> picks,
-  ) {
+  void _showWideDiscoveryInfoSheet(BuildContext context, String siteLabel) {
     final theme = Theme.of(context);
     final muted = theme.colorScheme.onSurface.withValues(alpha: 0.72);
-    final scanBusy = _wideLoading || _wideScanning || _wideEnriching;
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '综合发现说明',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                '仅在你点击按钮时，按本地偏好标签向当前站点（$siteLabel）查询，不会在后台自动发起。',
+                key: wideDiscoveryDisclosureTextKey,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: muted,
+                  height: 1.5,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '「查找」按偏好获取一批新作品；「深度查找」扩大范围并自动整理详情标签；「精准重排」可为当前结果补充更多标签信息。遇到限流、验证或跨站时会立即停止并保留已有结果。',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: muted,
+                  height: 1.5,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSharedResultsHeader(
+    BuildContext context, {
+    Key? headerKey,
+    required List<DiscoveryPick> picks,
+    required String countText,
+    required Key saveButtonKey,
+    required Key shareButtonKey,
+    required bool isWide,
+    bool blockedByScan = false,
+    String? footerNote,
+  }) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurface.withValues(alpha: 0.72);
     return Padding(
-      key: wideDiscoveryResultsHeaderKey,
+      key: headerKey,
       padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -3325,33 +3558,47 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text(
-                '已显示 ${picks.length} 本未看过作品',
+                countText,
                 style: theme.textTheme.bodySmall?.copyWith(color: muted),
               ),
               _buildSaveToListButton(
                 context,
                 picks,
-                key: wideDiscoverySaveToListButtonKey,
-                isWide: true,
-                blockedByScan: scanBusy,
+                key: saveButtonKey,
+                isWide: isWide,
+                blockedByScan: blockedByScan,
               ),
-              _buildShareCopyButton(
-                context,
-                picks,
-                key: wideDiscoveryShareCopyButtonKey,
-              ),
+              _buildShareCopyButton(context, picks, key: shareButtonKey),
             ],
           ),
-          if (scanBusy && picks.isNotEmpty)
+          if (footerNote != null)
             Padding(
               padding: const EdgeInsets.only(top: 2),
               child: Text(
-                '扫描进行中，完成后可保存完整结果',
+                footerNote,
                 style: theme.textTheme.bodySmall?.copyWith(color: muted),
               ),
             ),
         ],
       ),
+    );
+  }
+
+  Widget _buildWideResultsHeader(
+    BuildContext context,
+    List<DiscoveryPick> picks,
+  ) {
+    final scanBusy = _wideLoading || _wideScanning || _wideEnriching;
+    return _buildSharedResultsHeader(
+      context,
+      headerKey: wideDiscoveryResultsHeaderKey,
+      picks: picks,
+      countText: '已显示 ${picks.length} 本未看过作品',
+      saveButtonKey: wideDiscoverySaveToListButtonKey,
+      shareButtonKey: wideDiscoveryShareCopyButtonKey,
+      isWide: true,
+      blockedByScan: scanBusy,
+      footerNote: scanBusy && picks.isNotEmpty ? '扫描进行中，完成后可保存完整结果' : null,
     );
   }
 
@@ -3708,8 +3955,6 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   }
 
   Widget _buildResultsHeader(BuildContext context) {
-    final theme = Theme.of(context);
-    final muted = theme.colorScheme.onSurface.withValues(alpha: 0.72);
     final last = _session.lastSummary;
     final String extraNote;
     if (last != null && !last.replacedPrevious && last.allFilteredOut) {
@@ -3722,39 +3967,13 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       extraNote = '';
     }
     final picks = _session.picks;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (_savedListReadError != null) ...[
-            _buildSavedListWarningBanner(context),
-            const SizedBox(height: 6),
-          ],
-          Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                '已发现 ${picks.length} 本新作$extraNote',
-                style: theme.textTheme.bodySmall?.copyWith(color: muted),
-              ),
-              _buildSaveToListButton(
-                context,
-                picks,
-                key: discoverySaveToListButtonKey,
-                isWide: false,
-              ),
-              _buildShareCopyButton(
-                context,
-                picks,
-                key: discoveryShareCopyButtonKey,
-              ),
-            ],
-          ),
-        ],
-      ),
+    return _buildSharedResultsHeader(
+      context,
+      picks: picks,
+      countText: '已发现 ${picks.length} 本新作$extraNote',
+      saveButtonKey: discoverySaveToListButtonKey,
+      shareButtonKey: discoveryShareCopyButtonKey,
+      isWide: false,
     );
   }
 
@@ -3882,6 +4101,7 @@ class _DiscoveryPickCard extends StatelessWidget {
   final VoidCallback onToggleReason;
   final VoidCallback onOpen;
   final VoidCallback? onDismiss;
+  final VoidCallback? onDislikeAndDismiss;
 
   const _DiscoveryPickCard({
     super.key,
@@ -3894,6 +4114,7 @@ class _DiscoveryPickCard extends StatelessWidget {
     required this.onToggleReason,
     required this.onOpen,
     this.onDismiss,
+    this.onDislikeAndDismiss,
   });
 
   bool _hasVisibleContribution(double value) =>
@@ -4103,22 +4324,45 @@ class _DiscoveryPickCard extends StatelessWidget {
                   ],
                 ),
               ),
-              if (onDismiss != null)
-                IconButton(
-                  key: discoveryDismissKey(comic.id),
-                  tooltip: '忽略',
-                  icon: Icon(
-                    Icons.visibility_off_outlined,
-                    size: 18,
-                    color: cs.onSurface.withValues(alpha: 0.55),
-                  ),
-                  constraints: const BoxConstraints(
-                    minWidth: 36,
-                    minHeight: 36,
-                  ),
-                  padding: EdgeInsets.zero,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: onDismiss,
+              if (onDislikeAndDismiss != null || onDismiss != null)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (onDislikeAndDismiss != null)
+                      IconButton(
+                        key: discoveryDislikeDismissKey(comic.id),
+                        tooltip: '不喜欢这些标签并忽略',
+                        icon: Icon(
+                          Icons.thumb_down_off_alt_outlined,
+                          size: 18,
+                          color: cs.onSurface.withValues(alpha: 0.55),
+                        ),
+                        constraints: const BoxConstraints(
+                          minWidth: 36,
+                          minHeight: 36,
+                        ),
+                        padding: EdgeInsets.zero,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: onDislikeAndDismiss,
+                      ),
+                    if (onDismiss != null)
+                      IconButton(
+                        key: discoveryDismissKey(comic.id),
+                        tooltip: '忽略',
+                        icon: Icon(
+                          Icons.visibility_off_outlined,
+                          size: 18,
+                          color: cs.onSurface.withValues(alpha: 0.55),
+                        ),
+                        constraints: const BoxConstraints(
+                          minWidth: 36,
+                          minHeight: 36,
+                        ),
+                        padding: EdgeInsets.zero,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: onDismiss,
+                      ),
+                  ],
                 ),
             ],
           ),

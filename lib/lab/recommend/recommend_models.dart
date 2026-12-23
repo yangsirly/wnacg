@@ -119,21 +119,6 @@ final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1F\x7F]+');
 final RegExp _styleControlCharsPattern = RegExp(r'[\x00-\x1F\x7F-\x9F]');
 final RegExp _collapseWhitespacePattern = RegExp(r'\s+');
 
-/// Returns [raw] trimmed when it is a valid style name, otherwise `null`.
-///
-/// Valid names are non-blank, contain no control characters, and contain at
-/// most [maxRecommendStyleNameCodePoints] Unicode code points.
-String? normalizeRecommendStyleName(String raw) {
-  final trimmed = raw.trim();
-  if (trimmed.isEmpty || _styleControlCharsPattern.hasMatch(trimmed)) {
-    return null;
-  }
-  if (trimmed.runes.length > maxRecommendStyleNameCodePoints) {
-    return null;
-  }
-  return trimmed;
-}
-
 /// Whether [value] is an already-trimmed, valid style name.
 bool isValidRecommendStyleName(String value) {
   return value == value.trim() &&

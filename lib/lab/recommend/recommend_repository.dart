@@ -82,10 +82,7 @@ class ShelfBackedRecommendLocalDataSource implements RecommendLocalDataSource {
     if (origin.isNotEmpty && snapshot.items.isNotEmpty) {
       try {
         final cache = _tagCache ?? sharedComicTagCache;
-        if (!cache.isLoaded) {
-          await cache.load();
-        }
-        cachedMetadataById = cache.lookupEntryBatch(
+        cachedMetadataById = await cache.lookupEntryBatchAsync(
           origin,
           snapshot.items.map((item) => item.comicId),
         );
@@ -178,17 +175,23 @@ class AccountOfficialFolderSource
     return 'account-session|${loginState.name}|$loginSessionVersion|$sessionGen';
   }
 
-  /// Persistable scope is ONLY the backend's verified random local nonce.
-  /// Reading this getter does no storage/network work or legacy migration.
+  /// Mirror-independent persisted account scope hash. Reading this getter
+  /// performs zero storage/network I/O and binds immediately on cold start or
+  /// offline launch once startup hydration has run.
   @override
   String? get verifiedFolderTagCheckpointScope {
+    final active = account.activeAccountScope();
+    if (active != null && active.isNotEmpty) {
+      return active;
+    }
     if (!isLoggedIn) return null;
     final token = loginSessionToken;
     if (token == null || !account.isCurrentSession(token)) return null;
     try {
       final currentHost = host_config.host;
-      if (token.origin != account.normalizeHttpsOrigin(currentHost))
+      if (token.origin != account.normalizeHttpsOrigin(currentHost)) {
         return null;
+      }
       return account.verifiedSessionCheckpointScope(host: currentHost);
     } catch (_) {
       return null;
@@ -250,98 +253,6 @@ class FolderSnapshotCaptureResult {
     required this.snapshot,
     required this.seenUntaggedWorkIdsInMemory,
   });
-}
-
-/// Intersects a single fetched official folder page with [localTaggedWorkIds].
-///
-/// Only matched local tagged IDs are retained; untagged online works are
-/// counted as [RecommendFolderSnapshot.missingTagCount] and never persisted.
-FolderSnapshotCaptureResult intersectOfficialFolderPage({
-  required int folderId,
-  required String folderName,
-  required FetchComicResult pageResult,
-  required Set<int> localTaggedWorkIds,
-  required int capturedAtMs,
-  RecommendFolderSnapshot? existingSnapshot,
-  Set<int> previousSeenUntaggedIds = const <int>{},
-}) {
-  final normalizedFolderId = folderId < 0 ? 0 : folderId;
-  final sameFolder =
-      existingSnapshot != null &&
-      existingSnapshot.folderId == normalizedFolderId;
-  final matchedIds = <int>{
-    if (sameFolder)
-      ...existingSnapshot.taggedWorkIds
-          .where((id) => id > 0)
-          .take(maxRecommendFolderWorkIds),
-  };
-  final seenUntagged = <int>{
-    if (sameFolder)
-      ...existingSnapshot.untaggedWorkIds
-          .where((id) => id > 0 && !matchedIds.contains(id))
-          .take(maxRecommendUntaggedFolderExclusionIds),
-    if (sameFolder)
-      ...previousSeenUntaggedIds
-          .where((id) => id > 0 && !matchedIds.contains(id))
-          .take(maxRecommendSeenUntaggedInMemory),
-  };
-  final extraMissingWithoutHistory =
-      (sameFolder && existingSnapshot.missingTagCount > seenUntagged.length)
-      ? existingSnapshot.missingTagCount - seenUntagged.length
-      : 0;
-  var overflowUntaggedCount = 0;
-  final seenPageUntaggedOverflow = <int>{};
-
-  for (final comic in pageResult.comics) {
-    final id = comic.id;
-    if (id <= 0) {
-      continue;
-    }
-    if (localTaggedWorkIds.contains(id)) {
-      if (matchedIds.length < maxRecommendFolderWorkIds) {
-        matchedIds.add(id);
-      }
-      seenUntagged.remove(id);
-    } else if (!seenUntagged.contains(id)) {
-      if (seenUntagged.length < maxRecommendSeenUntaggedInMemory) {
-        seenUntagged.add(id);
-      } else if (seenPageUntaggedOverflow.add(id)) {
-        overflowUntaggedCount++;
-      }
-    }
-  }
-
-  final sortedMatched = matchedIds.toList()..sort();
-  final sortedUntagged =
-      (seenUntagged.where((id) => id > 0 && !matchedIds.contains(id)).toList()
-            ..sort())
-          .take(maxRecommendUntaggedFolderExclusionIds)
-          .toList(growable: false);
-  final resolvedPage = pageResult.currentPage >= 1
-      ? pageResult.currentPage
-      : (sameFolder ? existingSnapshot.fetchedPages + 1 : 1);
-  final resolvedMaxPage = pageResult.maxPage >= resolvedPage
-      ? pageResult.maxPage
-      : resolvedPage;
-  final missingCount =
-      seenUntagged.length + extraMissingWithoutHistory + overflowUntaggedCount;
-
-  return FolderSnapshotCaptureResult(
-    snapshot: RecommendFolderSnapshot(
-      folderId: normalizedFolderId,
-      folderName: sanitizeRecommendFolderName(
-        folderName,
-        folderId: normalizedFolderId,
-      ),
-      taggedWorkIds: List<int>.unmodifiable(sortedMatched),
-      untaggedWorkIds: List<int>.unmodifiable(sortedUntagged),
-      missingTagCount: missingCount,
-      fetchedPages: resolvedPage,
-      maxPage: resolvedMaxPage,
-      capturedAtMs: capturedAtMs,
-    ),
-    seenUntaggedWorkIdsInMemory: Set<int>.unmodifiable(seenUntagged),
-  );
 }
 
 /// Outcome category for applying a single fetched page inside an explicit

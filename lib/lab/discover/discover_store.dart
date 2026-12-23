@@ -1,9 +1,12 @@
-import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/basic/methods.dart';
+import 'package:wnacg/basic/serial_async_queue.dart';
+import 'package:wnacg/lab/recommend/recommend_store.dart'
+    show recommendAccountScopeId, recommendGuestAccountScope;
 import 'package:wnacg/configs/host.dart';
 
 import 'discover_matcher.dart';
@@ -277,22 +280,38 @@ class DiscoverRuleRepository {
 
   final DiscoverKvReader _readProperty;
   final DiscoverKvWriter _writeProperty;
-  final Map<DiscoverSource, Future<void>> _sourceLocks =
-      <DiscoverSource, Future<void>>{};
+  final String? Function() _scopeProvider;
+  final KeyedSerialAsyncQueue<DiscoverSource> _sourceQueues =
+      KeyedSerialAsyncQueue<DiscoverSource>();
 
   DiscoverRuleRepository({
     DiscoverKvReader? readProperty,
     DiscoverKvWriter? writeProperty,
+    String? Function()? scopeProvider,
   })  : _readProperty = readProperty ?? ((key) => methods.loadProperty(k: key)),
         _writeProperty =
-            writeProperty ?? ((key, value) => methods.saveProperty(k: key, v: value));
+            writeProperty ?? ((key, value) => methods.saveProperty(k: key, v: value)),
+        _scopeProvider = scopeProvider ?? account.activeAccountScope;
 
-  static String storageKeyFor(DiscoverSource source) => '$keyPrefix${source.id}';
+  static String storageKeyFor(
+    DiscoverSource source, {
+    String? accountScope,
+  }) {
+    final base = '$keyPrefix${source.id}';
+    final scopeId = recommendAccountScopeId(accountScope);
+    if (scopeId == recommendGuestAccountScope) {
+      return base;
+    }
+    return '${base}_$scopeId';
+  }
+
+  String currentStorageKeyFor(DiscoverSource source) =>
+      storageKeyFor(source, accountScope: _scopeProvider());
 
   Future<DiscoverRuleSet> load(DiscoverSource source) {
-    return _runSerialized(source, () async {
+    return _sourceQueues.run(source, () async {
       try {
-        final raw = await _readProperty(storageKeyFor(source));
+        final raw = await _readProperty(currentStorageKeyFor(source));
         return DiscoverRuleSet.parseJsonStrict(raw);
       } catch (error, stackTrace) {
         Error.throwWithStackTrace(
@@ -308,9 +327,9 @@ class DiscoverRuleRepository {
   }
 
   Future<void> save(DiscoverSource source, DiscoverRuleSet ruleSet) {
-    return _runSerialized(source, () async {
+    return _sourceQueues.run(source, () async {
       try {
-        await _writeProperty(storageKeyFor(source), ruleSet.encodeJson());
+        await _writeProperty(currentStorageKeyFor(source), ruleSet.encodeJson());
       } catch (error, stackTrace) {
         Error.throwWithStackTrace(
           DiscoverRuleStorageException(
@@ -322,27 +341,6 @@ class DiscoverRuleRepository {
         );
       }
     });
-  }
-
-  Future<T> _runSerialized<T>(
-    DiscoverSource source,
-    Future<T> Function() action,
-  ) async {
-    final previous = _sourceLocks[source];
-    final current = Completer<void>();
-    final currentFuture = current.future;
-    _sourceLocks[source] = currentFuture;
-    try {
-      if (previous != null) {
-        await previous;
-      }
-      return await action();
-    } finally {
-      if (identical(_sourceLocks[source], currentFuture)) {
-        _sourceLocks.remove(source);
-      }
-      current.complete();
-    }
   }
 }
 

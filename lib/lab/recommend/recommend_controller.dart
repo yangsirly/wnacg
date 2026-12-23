@@ -962,7 +962,25 @@ class TagRecommendController extends ChangeNotifier {
       throw const RecommendFolderNotLoggedInException();
     }
     final scopeBefore = _folderSource.sessionScopeKey;
-    final folders = await _folderSource.listFolders();
+    final governor = _folderSource is AccountOfficialFolderSource
+        ? _requestGovernor
+        : null;
+    final List<FavoritesPartitionDto> folders;
+    if (governor != null) {
+      try {
+        folders = await governor.run(
+          origin: _currentNormalizedSiteOrigin(),
+          action: () => _folderSource.listFolders(),
+          isCurrent: () =>
+              _folderSource.isLoggedIn &&
+              _folderSource.sessionScopeKey == scopeBefore,
+        );
+      } on RecommendGovernorCancelledException {
+        throw const RecommendFolderSessionChangedException();
+      }
+    } else {
+      folders = await _folderSource.listFolders();
+    }
     if (!_folderSource.isLoggedIn ||
         _folderSource.sessionScopeKey != scopeBefore) {
       throw const RecommendFolderSessionChangedException();
@@ -1222,13 +1240,49 @@ class TagRecommendController extends ChangeNotifier {
       return sameFolderExisting;
     }
 
+    final batchGovernor = ctx.expectedFolderSource is AccountOfficialFolderSource
+        ? _requestGovernor
+        : null;
+    final batchSiteOrigin = _currentNormalizedSiteOrigin();
+    bool isBatchInactive() {
+      try {
+        ensureContextValid();
+        return false;
+      } catch (_) {
+        return true;
+      }
+    }
+
     final fetchedComicsById = <int, ComicSimple>{};
     for (var offset = 0; offset < pageBudget; offset++) {
       ensureContextValid();
       final requestedPage = startPage + offset;
       final pageResult = await _runFolderRequestWithRetry(
-        () => ctx.expectedFolderSource.fetchFolderPage(folderId, requestedPage),
+        () async {
+          try {
+            if (batchGovernor != null) {
+              return await batchGovernor.run(
+                origin: batchSiteOrigin,
+                action: () => ctx.expectedFolderSource.fetchFolderPage(
+                  folderId,
+                  requestedPage,
+                ),
+                isCurrent: () => !isBatchInactive(),
+              );
+            }
+            return await ctx.expectedFolderSource.fetchFolderPage(
+              folderId,
+              requestedPage,
+            );
+          } on RecommendGovernorCancelledException {
+            ensureContextValid();
+            rethrow;
+          }
+        },
         ensureContextValid,
+        shouldStopRetrying: batchGovernor != null
+            ? () => batchGovernor.isCircuitOpen(batchSiteOrigin)
+            : null,
       );
       ensureContextValid();
 
@@ -1424,8 +1478,25 @@ class TagRecommendController extends ChangeNotifier {
                 )
               : rawReadPage(page),
           ensureContextValid,
+          shouldStopRetrying: governor != null
+              ? () => governor.isCircuitOpen(siteOrigin)
+              : null,
         );
         ensureContextValid();
+        if (sharedCache != null &&
+            siteOrigin.isNotEmpty &&
+            result.comics.isNotEmpty) {
+          try {
+            await sharedCache.lookupEntryBatchAsync(
+              siteOrigin,
+              result.comics.map((comic) => comic.id),
+              nowMs: _now().millisecondsSinceEpoch,
+            );
+          } catch (_) {
+            // Disposable tag cache lookup failure must not abort folder scan.
+          }
+          ensureContextValid();
+        }
         return result;
       } catch (_) {
         ensureContextValid();
@@ -1846,8 +1917,9 @@ class TagRecommendController extends ChangeNotifier {
 
   Future<T> _runFolderRequestWithRetry<T>(
     Future<T> Function() action,
-    void Function() ensureContextValid,
-  ) {
+    void Function() ensureContextValid, {
+    bool Function()? shouldStopRetrying,
+  }) {
     bool isInactive() {
       try {
         ensureContextValid();
@@ -1861,6 +1933,7 @@ class TagRecommendController extends ChangeNotifier {
       action,
       isCancelled: isInactive,
       onCancelled: ensureContextValid,
+      shouldStopRetrying: shouldStopRetrying,
       baseDelay: _retryBaseDelay,
     );
   }
@@ -2707,7 +2780,11 @@ class TagRecommendController extends ChangeNotifier {
     // Reset invalidates every old capture and must also drain/remove its
     // resumability data so a delayed callback cannot repopulate it.
     unawaited(_clearFolderTagCheckpointBestEffort());
-    unawaited(_folderTaskStore?.clear() ?? Future<void>.value());
+    unawaited(
+      (_folderTaskStore?.clear() ?? Future<void>.value()).catchError(
+        (Object _) {},
+      ),
+    );
     notifyListeners();
   }
 }

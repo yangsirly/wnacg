@@ -1,11 +1,10 @@
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 import 'package:wnacg/basic/entities.dart';
-import 'package:wnacg/basic/methods.dart';
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 
 import 'discover_access.dart';
 import 'discover_filter.dart';
+import 'discover_kv_toggle.dart';
 import 'discover_matcher.dart';
 import 'discover_models.dart';
 import 'discover_store.dart';
@@ -16,8 +15,9 @@ const String discoverFeedExclusionsEnabledPropertyKey =
 
 /// Persisted user opt-in for optional exclusion filtering in Updates / Rank
 /// feeds. Defaults to `false` for new users.
-final ValueNotifier<bool> discoverFeedExclusionsOptIn =
-    ValueNotifier<bool>(false);
+final ValueNotifier<bool> discoverFeedExclusionsOptIn = ValueNotifier<bool>(
+  false,
+);
 
 /// Effective exclusion filtering flag for Updates / Rank feeds.
 ///
@@ -26,122 +26,21 @@ final ValueNotifier<bool> discoverFeedExclusionsOptIn =
 bool get discoverFeedExclusionsEnabled =>
     discoverEnabled.value && discoverFeedExclusionsOptIn.value;
 
-DiscoverKvReader _readFeedExclusionsProperty = (key) =>
-    methods.loadProperty(k: key);
-DiscoverKvWriter _writeFeedExclusionsProperty = (key, value) =>
-    methods.saveProperty(k: key, v: value);
-
-bool _feedExclusionsLoaded = false;
-Future<void>? _inFlightFeedExclusionsLoad;
-Future<void>? _feedExclusionsWriteLock;
-int _feedExclusionsMutationGen = 0;
-int _feedExclusionsResetEpoch = 0;
-
-bool _parseFeedExclusionsEnabled(String raw) =>
-    raw.trim().toLowerCase() == 'true';
+final DiscoverKvToggle _feedExclusionsToggle = DiscoverKvToggle(
+  propertyKey: discoverFeedExclusionsEnabledPropertyKey,
+  notifier: discoverFeedExclusionsOptIn,
+);
 
 /// Lazily loads the persisted feed exclusion opt-in once and caches it in
 /// memory. Never triggers any network request.
-Future<void> loadDiscoverFeedExclusionsEnabled() {
-  if (_feedExclusionsLoaded) {
-    return Future<void>.value();
-  }
-  final existing = _inFlightFeedExclusionsLoad;
-  if (existing != null) {
-    return existing;
-  }
-
-  final loadGen = _feedExclusionsMutationGen;
-  final loadResetEpoch = _feedExclusionsResetEpoch;
-  final reader = _readFeedExclusionsProperty;
-  final pendingWrites = _feedExclusionsWriteLock;
-
-  final completion = Completer<void>();
-  final current = completion.future;
-  _inFlightFeedExclusionsLoad = current;
-  unawaited(() async {
-    try {
-      if (pendingWrites != null) {
-        await pendingWrites;
-      }
-      if (_feedExclusionsResetEpoch != loadResetEpoch ||
-          _feedExclusionsMutationGen != loadGen ||
-          _feedExclusionsLoaded) {
-        return;
-      }
-      final raw = await reader(discoverFeedExclusionsEnabledPropertyKey);
-      if (_feedExclusionsResetEpoch != loadResetEpoch ||
-          _feedExclusionsMutationGen != loadGen) {
-        return;
-      }
-      final enabled = _parseFeedExclusionsEnabled(raw);
-      _feedExclusionsLoaded = true;
-      if (discoverFeedExclusionsOptIn.value != enabled) {
-        discoverFeedExclusionsOptIn.value = enabled;
-      }
-    } catch (_) {
-      // Local storage failures degrade safely to opt-out and remain retryable.
-    } finally {
-      if (identical(_inFlightFeedExclusionsLoad, current)) {
-        _inFlightFeedExclusionsLoad = null;
-      }
-      completion.complete();
-    }
-  }());
-
-  return current;
-}
+Future<void> loadDiscoverFeedExclusionsEnabled() =>
+    _feedExclusionsToggle.load();
 
 /// Persists the feed exclusion opt-in toggle and updates
 /// [discoverFeedExclusionsOptIn]. Returns `true` on success, `false` on
 /// storage failure.
-Future<bool> setDiscoverFeedExclusionsEnabled(bool value) {
-  final mutationResetEpoch = _feedExclusionsResetEpoch;
-  _feedExclusionsMutationGen++;
-  final writer = _writeFeedExclusionsProperty;
-
-  return _runFeedExclusionsWriteSerialized(() async {
-    if (_feedExclusionsResetEpoch != mutationResetEpoch) {
-      return false;
-    }
-    try {
-      await writer(
-        discoverFeedExclusionsEnabledPropertyKey,
-        value ? 'true' : 'false',
-      );
-    } catch (_) {
-      return false;
-    }
-    if (_feedExclusionsResetEpoch != mutationResetEpoch) {
-      return false;
-    }
-    _feedExclusionsLoaded = true;
-    if (discoverFeedExclusionsOptIn.value != value) {
-      discoverFeedExclusionsOptIn.value = value;
-    }
-    return true;
-  });
-}
-
-Future<T> _runFeedExclusionsWriteSerialized<T>(
-  Future<T> Function() action,
-) async {
-  final previous = _feedExclusionsWriteLock;
-  final current = Completer<void>();
-  final currentFuture = current.future;
-  _feedExclusionsWriteLock = currentFuture;
-  try {
-    if (previous != null) {
-      await previous;
-    }
-    return await action();
-  } finally {
-    if (identical(_feedExclusionsWriteLock, currentFuture)) {
-      _feedExclusionsWriteLock = null;
-    }
-    current.complete();
-  }
-}
+Future<bool> setDiscoverFeedExclusionsEnabled(bool value) =>
+    _feedExclusionsToggle.setEnabled(value);
 
 /// Configures fake KV dependencies for isolated offline unit tests.
 @visibleForTesting
@@ -151,16 +50,13 @@ void configureDiscoverFeedExclusionsForTest({
   bool initialOptIn = false,
   bool markLoaded = false,
 }) {
-  _feedExclusionsResetEpoch++;
-  _feedExclusionsMutationGen++;
-  _feedExclusionsLoaded = markLoaded;
-  _inFlightFeedExclusionsLoad = null;
-  _feedExclusionsWriteLock = null;
-  _readFeedExclusionsProperty =
-      readProperty ?? ((key) => methods.loadProperty(k: key));
-  _writeFeedExclusionsProperty =
-      writeProperty ?? ((key, value) => methods.saveProperty(k: key, v: value));
-  discoverFeedExclusionsOptIn.value = initialOptIn;
+  // ignore: invalid_use_of_visible_for_testing_member
+  _feedExclusionsToggle.configureForTest(
+    readProperty: readProperty,
+    writeProperty: writeProperty,
+    initialValue: initialOptIn,
+    markLoaded: markLoaded,
+  );
 }
 
 /// Restores default feed exclusion state and dependencies after tests.
@@ -209,23 +105,26 @@ Future<List<ComicSimple>> filterLoadedFeed({
   required DiscoverTextMatcher matcher,
   BridgedRecommendPreferences? bridgedPreferences,
   DiscoverFilterMetadataIndex? metadataIndex,
+  ComicTagCache? tagCache,
   String channelKey = '',
   String channelLabel = '',
   int page = 1,
 }) async {
-  final bridgedRules = bridgedPreferences?.toExclusionRules() ??
-      const <DiscoverRule>[];
+  final bridgedRules =
+      bridgedPreferences?.toExclusionRules() ?? const <DiscoverRule>[];
   if (!enabled ||
       comics.isEmpty ||
       (!rules.hasExcludes && bridgedRules.isEmpty)) {
     return comics;
   }
 
-  final exclusions = DiscoverRuleSet(List<DiscoverRule>.unmodifiable([
-    ...rules.excludes,
-    ...bridgedRules,
-    ...rules.keepExceptions,
-  ]));
+  final exclusions = DiscoverRuleSet(
+    List<DiscoverRule>.unmodifiable([
+      ...rules.excludes,
+      ...bridgedRules,
+      ...rules.keepExceptions,
+    ]),
+  );
   final items = <DiscoverLoadedItem>[
     for (final comic in comics)
       DiscoverLoadedItem(
@@ -243,6 +142,7 @@ Future<List<ComicSimple>> filterLoadedFeed({
     items: items,
     rules: exclusions,
     index: metadataIndex,
+    tagCache: tagCache,
   );
   final evaluation = matcher.evaluateWithMetadata(
     items: items,

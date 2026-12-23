@@ -203,13 +203,6 @@ class ComicPagerController {
       await _delegate?.restorePosition(target, reduceMotion: reduceMotion) ??
       false;
 
-  Future<void> scrollToFirstPageTop({bool reduceMotion = false}) async {
-    await restorePosition(
-      const ComicPagerRestoreTarget(page: 1),
-      reduceMotion: reduceMotion,
-    );
-  }
-
   Future<void> refreshFirstPage({bool silent = false}) async {
     await _delegate?.refreshFirstPage(silent: silent);
   }
@@ -908,6 +901,8 @@ class ComicPager extends StatefulWidget {
   final List<PagerMenu> menus;
   final Future<FetchComicResult> Function(int page) onPage;
   final bool showViewedMark;
+  final bool showDownloadedMark;
+  final Set<int> downloadedIds;
   final ValueChanged<bool>? onSelectionModeChanged;
   final FeedPrefetchConfig prefetchConfig;
   final String emptyTitle;
@@ -934,6 +929,8 @@ class ComicPager extends StatefulWidget {
     this.updatePositionScope,
     this.menus = defaultPagerMenus,
     this.showViewedMark = false,
+    this.showDownloadedMark = false,
+    this.downloadedIds = const <int>{},
     this.onSelectionModeChanged,
     this.prefetchConfig = const FeedPrefetchConfig(),
     this.emptyTitle = '暂无内容',
@@ -952,8 +949,8 @@ class ComicPager extends StatefulWidget {
     this.movingActionLabel,
     this.refreshOnHostChange = true,
     this.testDependencies,
-    Key? key,
-  }) : super(key: key);
+    super.key,
+  });
 
   @override
   State<StatefulWidget> createState() => _ComicPagerState();
@@ -1109,6 +1106,8 @@ class _ComicPagerState extends State<ComicPager>
           onPage: widget.onPage,
           menus: _menus,
           showViewedMark: widget.showViewedMark,
+          showDownloadedMark: widget.showDownloadedMark,
+          downloadedIds: widget.downloadedIds,
           onSelectionModeChanged: widget.onSelectionModeChanged,
           prefetchConfig: widget.prefetchConfig,
           emptyTitle: widget.emptyTitle,
@@ -1134,6 +1133,8 @@ class _ComicPagerState extends State<ComicPager>
           onPage: widget.onPage,
           menus: _menus,
           showViewedMark: widget.showViewedMark,
+          showDownloadedMark: widget.showDownloadedMark,
+          downloadedIds: widget.downloadedIds,
           onSelectionModeChanged: widget.onSelectionModeChanged,
           prefetchConfig: widget.prefetchConfig,
           emptyTitle: widget.emptyTitle,
@@ -1188,6 +1189,8 @@ abstract class _ComicPagerModeWidget extends StatefulWidget {
   final List<PagerMenu> menus;
   final Future<FetchComicResult> Function(int page) onPage;
   final bool showViewedMark;
+  final bool showDownloadedMark;
+  final Set<int> downloadedIds;
   final ValueChanged<bool>? onSelectionModeChanged;
   final FeedPrefetchConfig prefetchConfig;
   final String emptyTitle;
@@ -1213,6 +1216,8 @@ abstract class _ComicPagerModeWidget extends StatefulWidget {
     required this.onPage,
     required this.menus,
     required this.showViewedMark,
+    this.showDownloadedMark = false,
+    this.downloadedIds = const <int>{},
     this.onSelectionModeChanged,
     this.prefetchConfig = const FeedPrefetchConfig(),
     this.emptyTitle = '暂无内容',
@@ -1853,6 +1858,8 @@ class _StreamPager extends _ComicPagerModeWidget {
     required super.onPage,
     required super.menus,
     required super.showViewedMark,
+    super.showDownloadedMark,
+    super.downloadedIds,
     super.onSelectionModeChanged,
     super.prefetchConfig,
     super.emptyTitle,
@@ -3181,6 +3188,8 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
           selected: _selected,
           showViewedMark: _enableViewedMark,
           viewedMap: _viewedMap,
+          showDownloadedMark: widget.showDownloadedMark,
+          downloadedIds: widget.downloadedIds,
           append: _buildLoadingCard(),
           menus: _effectiveMenus,
           onComicInfoClosed: _refreshViewedMarkFor,
@@ -3309,6 +3318,8 @@ class _PagerPager extends _ComicPagerModeWidget {
     required super.onPage,
     required super.menus,
     required super.showViewedMark,
+    super.showDownloadedMark,
+    super.downloadedIds,
     super.onSelectionModeChanged,
     super.prefetchConfig,
     super.emptyTitle,
@@ -4039,6 +4050,8 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
                   selected: _selected,
                   showViewedMark: _enableViewedMark,
                   viewedMap: _viewedMap,
+                  showDownloadedMark: widget.showDownloadedMark,
+                  downloadedIds: widget.downloadedIds,
                   menus: _effectiveMenus,
                   onScrollMetrics: _onScrollMetrics,
                   onCoverNetworkMetric: _networkEstimator.recordCoverMetric,

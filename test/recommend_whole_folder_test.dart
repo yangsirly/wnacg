@@ -784,7 +784,7 @@ void main() {
           }),
         );
         final folder = _FakeFolderSource(
-          onFetchPage: (_, __) async => _page(1, 1, const <int>[101, 202]),
+          onFetchPage: (_, _) async => _page(1, 1, const <int>[101, 202]),
         );
         final tagLoader = _FakeTagLoader((_) async => const <String>['既有标签']);
         final controller = _makeController(
@@ -803,7 +803,7 @@ void main() {
         final rawBefore = kv.values[labTagRecommendPropertyKey];
         tagLoader.calls.clear();
         var promptedWith = 0;
-        folder.onFetchPage = (_, __) async =>
+        folder.onFetchPage = (_, _) async =>
             _page(1, 1, List<int>.generate(100, (index) => index + 1000));
 
         await expectLater(
@@ -1224,7 +1224,7 @@ void main() {
         final gate = Completer<FetchComicResult>();
         final started = Completer<void>();
         final folder = _FakeFolderSource(
-          onFetchPage: (_, __) {
+          onFetchPage: (_, _) {
             if (!started.isCompleted) started.complete();
             return gate.future;
           },
@@ -1358,7 +1358,7 @@ void main() {
         final tagLoader = _FakeTagLoader((_) async => const <String>['远端独有']);
         final folder = _FakeFolderSource(
           sessionScopeKey: 'https://example.invalid|success|user_a',
-          onFetchPage: (_, __) async => _page(1, 1, const <int>[101, 901]),
+          onFetchPage: (_, _) async => _page(1, 1, const <int>[101, 901]),
         );
         final controller = _makeController(
           kv: kv,

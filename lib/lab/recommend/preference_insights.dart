@@ -2450,8 +2450,8 @@ class _TagAffinityCard extends StatelessWidget {
                           runSpacing: 4,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            if (rankBadge != null) rankBadge,
-                            if (orderedBadge != null) orderedBadge,
+                            ?rankBadge,
+                            ?orderedBadge,
                             Text(
                               scoreLabel,
                               style: theme.textTheme.labelMedium?.copyWith(

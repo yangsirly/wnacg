@@ -545,7 +545,7 @@ class ServerTest(unittest.TestCase):
         for name in BUCKETS:
             status, missing = self.call("GET", f"/v1/buckets/{name}", token=token)
             self.assertEqual(status, 404, missing)
-            raw = f"cipher-{name}".encode("utf-8")
+            raw = f"cipher-{name}".encode()
             status, saved = self.call(
                 "PUT",
                 f"/v1/buckets/{name}",
@@ -748,6 +748,139 @@ class ServerTest(unittest.TestCase):
         self.clock["now"] = expires / 1000
         status, payload = self.call("GET", "/v1/buckets/discover", token=fresh["token"])
         self.assertEqual(status, 401, payload)
+
+    def test_authenticate_throttles_expiry_writes_until_refresh_interval(self) -> None:
+        grant = self.login()
+        token = grant["token"]
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        started = self.clock["now"]
+        initial_expires = (started + wnacg_sync.TOKEN_TTL_SECONDS) * 1000
+
+        # Active session uploading all 8 buckets within the refresh window commits once per bucket.
+        put_queries: list[str] = []
+        self.app.store._conn.set_trace_callback(put_queries.append)
+        try:
+            for name in BUCKETS:
+                status, saved = self.call(
+                    "PUT",
+                    f"/v1/buckets/{name}",
+                    bucket_body(f"payload-{name}".encode("utf-8")),
+                    token=token,
+                    if_match=0,
+                )
+                self.assertEqual(status, 200, saved)
+        finally:
+            self.app.store._conn.set_trace_callback(None)
+        put_commits = [q for q in put_queries if q.strip().upper() == "COMMIT"]
+        self.assertEqual(len(put_commits), len(BUCKETS), put_queries)
+        self.assertFalse(any("UPDATE tokens" in q for q in put_queries), put_queries)
+
+        # Repeated GETs within the refresh window trigger zero SQLite write commits.
+        self.clock["now"] = started + wnacg_sync.TOKEN_REFRESH_INTERVAL_SECONDS - 1
+        read_queries: list[str] = []
+        self.app.store._conn.set_trace_callback(read_queries.append)
+        try:
+            for name in ("settings", "discover", "history"):
+                status, loaded = self.call("GET", f"/v1/buckets/{name}", token=token)
+                self.assertEqual(status, 200, loaded)
+            session = self.app.store.authenticate(token, self.app.moment_ms())
+        finally:
+            self.app.store._conn.set_trace_callback(None)
+        self.assertIsNotNone(session)
+        self.assertEqual(session["expires_at"], initial_expires)
+        self.assertFalse(
+            any(q.lstrip().upper().startswith(("BEGIN", "UPDATE", "COMMIT")) for q in read_queries),
+            read_queries,
+        )
+        stored_expires = self.query(
+            "SELECT expires_at FROM tokens WHERE token_hash = ?",
+            (digest,),
+        )[0][0]
+        self.assertEqual(stored_expires, initial_expires)
+
+        # Once the refresh interval elapses, authentication extends expires_at in a single commit.
+        self.clock["now"] = started + wnacg_sync.TOKEN_REFRESH_INTERVAL_SECONDS
+        expected_renewed = (self.clock["now"] + wnacg_sync.TOKEN_TTL_SECONDS) * 1000
+        renew_queries: list[str] = []
+        self.app.store._conn.set_trace_callback(renew_queries.append)
+        try:
+            session = self.app.store.authenticate(token, self.app.moment_ms())
+        finally:
+            self.app.store._conn.set_trace_callback(None)
+        self.assertIsNotNone(session)
+        self.assertEqual(session["expires_at"], expected_renewed)
+        renew_commits = [q for q in renew_queries if q.strip().upper() == "COMMIT"]
+        self.assertEqual(len(renew_commits), 1, renew_queries)
+        self.assertEqual(
+            self.query("SELECT expires_at FROM tokens WHERE token_hash = ?", (digest,))[0][0],
+            expected_renewed,
+        )
+
+        # Immediate follow-up GET after renewal skips writes again.
+        followup_queries: list[str] = []
+        self.app.store._conn.set_trace_callback(followup_queries.append)
+        try:
+            status, loaded = self.call("GET", "/v1/buckets/settings", token=token)
+            self.assertEqual(status, 200, loaded)
+        finally:
+            self.app.store._conn.set_trace_callback(None)
+        self.assertFalse(
+            any(q.lstrip().upper().startswith(("BEGIN", "UPDATE", "COMMIT")) for q in followup_queries),
+            followup_queries,
+        )
+
+    def test_delete_session_skips_expiry_refresh_and_commits_once(self) -> None:
+        grant = self.login()
+        token = grant["token"]
+        digest = hashlib.sha256(token.encode()).hexdigest()
+
+        # Advance past the refresh interval so a regular authenticated request would update expires_at.
+        self.clock["now"] += wnacg_sync.TOKEN_REFRESH_INTERVAL_SECONDS + 60
+        delete_queries: list[str] = []
+        self.app.store._conn.set_trace_callback(delete_queries.append)
+        try:
+            status, payload = self.call("DELETE", "/v1/session", token=token)
+        finally:
+            self.app.store._conn.set_trace_callback(None)
+        self.assertEqual(status, 204, payload)
+        delete_commits = [q for q in delete_queries if q.strip().upper() == "COMMIT"]
+        self.assertEqual(len(delete_commits), 1, delete_queries)
+        self.assertFalse(any("UPDATE tokens" in q for q in delete_queries), delete_queries)
+        self.assertEqual(
+            self.query("SELECT COUNT(*) FROM tokens WHERE token_hash = ?", (digest,))[0][0],
+            0,
+        )
+
+        # Deleting an invalid token triggers zero write commits and returns 401.
+        invalid_queries: list[str] = []
+        self.app.store._conn.set_trace_callback(invalid_queries.append)
+        try:
+            status, payload = self.call("DELETE", "/v1/session", token=token)
+        finally:
+            self.app.store._conn.set_trace_callback(None)
+        self.assertEqual(status, 401, payload)
+        self.assertFalse(
+            any(q.lstrip().upper().startswith(("BEGIN", "DELETE", "UPDATE", "COMMIT")) for q in invalid_queries),
+            invalid_queries,
+        )
+
+        # Deleting an expired token cleans it up in one write commit and returns 401.
+        expiring = self.login()
+        expiring_digest = hashlib.sha256(expiring["token"].encode()).hexdigest()
+        self.clock["now"] += wnacg_sync.TOKEN_TTL_SECONDS
+        expired_queries: list[str] = []
+        self.app.store._conn.set_trace_callback(expired_queries.append)
+        try:
+            status, payload = self.call("DELETE", "/v1/session", token=expiring["token"])
+        finally:
+            self.app.store._conn.set_trace_callback(None)
+        self.assertEqual(status, 401, payload)
+        expired_commits = [q for q in expired_queries if q.strip().upper() == "COMMIT"]
+        self.assertEqual(len(expired_commits), 1, expired_queries)
+        self.assertEqual(
+            self.query("SELECT COUNT(*) FROM tokens WHERE token_hash = ?", (expiring_digest,))[0][0],
+            0,
+        )
 
     def test_unauthenticated_put_rejected_before_body_read(self) -> None:
         status, payload = self.call(
@@ -1311,6 +1444,414 @@ class ServerTest(unittest.TestCase):
                 serve_thread.join(5.0)
                 app.close()
 
+    def test_allowed_origins_rejects_untrusted_before_upstream_and_supports_suffixes(self) -> None:
+        self.app.allowed_origins = site_verify.parse_allowed_origins(
+            "wnacg.com, *.wnacg.com, .mirror.example"
+        )
+        for bad in (
+            "https://untrusted-probe.example",
+            "https://evilwnacg.com",
+            "https://notmirror.example",
+        ):
+            status, payload = self.call(
+                "POST",
+                "/v1/session",
+                {"origin": bad, "cookie": SENTINEL},
+            )
+            self.assertEqual(status, 403, (bad, payload))
+            self.assertEqual(payload, {"error": "origin_not_allowed"})
+        self.assertEqual(self.transport.calls, [])
+
+        for ok in (
+            "https://wnacg.com",
+            "https://www.wnacg.com",
+            "https://mirror.example",
+            "https://sub.mirror.example",
+        ):
+            grant = self.login(origin=ok, name="alice")
+            self.assertEqual(grant["nicename"], "alice")
+
+    def test_storage_quota_enforced_with_net_delta_and_max_page_count(self) -> None:
+        with self.app.store._lock:
+            page_cap = self.app.store._conn.execute("PRAGMA max_page_count").fetchone()[0]
+        self.assertLess(page_cap, 1_000_000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = ScriptedTransport()
+            transport.add(users_url(ORIGIN), 200, {}, logged_in_html("quota-user"))
+            app = wnacg_sync.App(tmp, transport=transport, max_db_bytes=2048)
+            server = wnacg_sync.SyncHTTPServer(("127.0.0.1", 0), app)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def call_local(method, path, body=None, token=None, if_match=None):
+                    data = None if body is None else json.dumps(body).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=data,
+                        method=method,
+                    )
+                    if data is not None:
+                        req.add_header("Content-Type", "application/json")
+                    if token is not None:
+                        req.add_header("Authorization", f"Bearer {token}")
+                    if if_match is not None:
+                        req.add_header("If-Match", str(if_match))
+                    try:
+                        with urllib.request.urlopen(req, timeout=5.0) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        return err.code, json.loads(err.read().decode("utf-8"))
+
+                status, session = call_local(
+                    "POST",
+                    "/v1/session",
+                    {"origin": ORIGIN, "cookie": SENTINEL},
+                )
+                self.assertEqual(status, 200, session)
+                token = session["token"]
+
+                status, payload = call_local(
+                    "PUT",
+                    "/v1/buckets/settings",
+                    bucket_body(b"a" * 1500),
+                    token=token,
+                    if_match=0,
+                )
+                self.assertEqual(status, 200, payload)
+
+                # Exceeds global 2048-byte quota (1500 + 1000 = 2500).
+                status, payload = call_local(
+                    "PUT",
+                    "/v1/buckets/themes",
+                    bucket_body(b"b" * 1000),
+                    token=token,
+                    if_match=0,
+                )
+                self.assertEqual(status, 507, payload)
+                self.assertEqual(payload, {"error": "storage_quota_exceeded"})
+
+                # Updating existing bucket within net delta (1800 <= 2048) succeeds.
+                status, payload = call_local(
+                    "PUT",
+                    "/v1/buckets/settings",
+                    bucket_body(b"c" * 1800),
+                    token=token,
+                    if_match=1,
+                )
+                self.assertEqual(status, 200, payload)
+
+                # Growing existing bucket past quota (2100 > 2048) fails with 507.
+                status, payload = call_local(
+                    "PUT",
+                    "/v1/buckets/settings",
+                    bucket_body(b"d" * 2100),
+                    token=token,
+                    if_match=2,
+                )
+                self.assertEqual(status, 507, payload)
+
+                # Shrinking existing bucket always succeeds.
+                status, payload = call_local(
+                    "PUT",
+                    "/v1/buckets/settings",
+                    bucket_body(b"e" * 500),
+                    token=token,
+                    if_match=2,
+                )
+                self.assertEqual(status, 200, payload)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(5.0)
+                app.close()
+
+            reopened = wnacg_sync.Store(tmp, max_db_bytes=2048)
+            try:
+                self.assertEqual(reopened._total_blob_bytes, 500)
+            finally:
+                reopened.close()
+
+    def test_max_users_cap_rejects_new_users_but_allows_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = ScriptedTransport()
+            transport.add(users_url("https://u1.example"), 200, {}, logged_in_html("u1"))
+            transport.add(users_url("https://u2.example"), 200, {}, logged_in_html("u2"))
+            transport.add(users_url("https://u3.example"), 200, {}, logged_in_html("u3"))
+            app = wnacg_sync.App(tmp, transport=transport, max_users=2)
+            server = wnacg_sync.SyncHTTPServer(("127.0.0.1", 0), app)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def post_session(origin: str):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/session",
+                        data=json.dumps({"origin": origin, "cookie": SENTINEL}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5.0) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        return err.code, json.loads(err.read().decode("utf-8"))
+
+                self.assertEqual(post_session("https://u1.example")[0], 200)
+                self.assertEqual(post_session("https://u2.example")[0], 200)
+                status, payload = post_session("https://u3.example")
+                self.assertEqual(status, 503, payload)
+                self.assertEqual(payload, {"error": "user_limit_reached"})
+                # Existing user can still log in.
+                self.assertEqual(post_session("https://u1.example")[0], 200)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(5.0)
+                app.close()
+
+    def test_put_upload_rate_limited_per_user_and_per_ip(self) -> None:
+        u1 = self.login(origin="https://up1.example", name="up1")
+        u2 = self.login(origin="https://up2.example", name="up2")
+        u3 = self.login(origin="https://up3.example", name="up3")
+
+        with (
+            mock.patch.object(wnacg_sync, "UPLOAD_USER_LIMIT", 3),
+            mock.patch.object(wnacg_sync, "UPLOAD_IP_LIMIT", 5),
+        ):
+            for rev in range(3):
+                status, payload = self.call(
+                    "PUT",
+                    "/v1/buckets/settings",
+                    bucket_body(f"v{rev}".encode()),
+                    token=u1["token"],
+                    if_match=rev,
+                    headers={"X-Forwarded-For": "198.51.100.50"},
+                )
+                self.assertEqual(status, 200, payload)
+
+            # 4th upload by same user hits per-user limit.
+            status, payload = self.call(
+                "PUT",
+                "/v1/buckets/settings",
+                bucket_body(b"v3"),
+                token=u1["token"],
+                if_match=3,
+                headers={"X-Forwarded-For": "198.51.100.50"},
+            )
+            self.assertEqual(status, 429, payload)
+            self.assertEqual(payload, {"error": "rate_limited"})
+
+            # 2 more uploads from u2 on the same IP reach the per-IP limit (5).
+            for rev in range(2):
+                status, payload = self.call(
+                    "PUT",
+                    "/v1/buckets/settings",
+                    bucket_body(f"u2-{rev}".encode()),
+                    token=u2["token"],
+                    if_match=rev,
+                    headers={"X-Forwarded-For": "198.51.100.50"},
+                )
+                self.assertEqual(status, 200, payload)
+
+            # u3 from the same IP is blocked by per-IP limit.
+            status, payload = self.call(
+                "PUT",
+                "/v1/buckets/settings",
+                bucket_body(b"u3-0"),
+                token=u3["token"],
+                if_match=0,
+                headers={"X-Forwarded-For": "198.51.100.50"},
+            )
+            self.assertEqual(status, 429, payload)
+            self.assertEqual(payload, {"error": "rate_limited"})
+
+            # u3 from a different IP succeeds.
+            status, payload = self.call(
+                "PUT",
+                "/v1/buckets/settings",
+                bucket_body(b"u3-other-ip"),
+                token=u3["token"],
+                if_match=0,
+                headers={"X-Forwarded-For": "203.0.113.51"},
+            )
+            self.assertEqual(status, 200, payload)
+
+            # Advancing window restores u1.
+            self.clock["now"] += wnacg_sync.UPLOAD_WINDOW
+            status, payload = self.call(
+                "PUT",
+                "/v1/buckets/settings",
+                bucket_body(b"after-window"),
+                token=u1["token"],
+                if_match=3,
+                headers={"X-Forwarded-For": "198.51.100.50"},
+            )
+            self.assertEqual(status, 200, payload)
+
+    def test_slow_trickle_session_sockets_time_out_without_blocking_healthz(self) -> None:
+        header = (
+            b"POST /v1/session HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Length: 64\r\n\r\n"
+        )
+        with mock.patch.object(wnacg_sync.Handler, "timeout", 0.35):
+            sockets = [
+                socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+                for _ in range(wnacg_sync.MAX_CONCURRENT_CONNECTIONS)
+            ]
+            try:
+                for sock in sockets:
+                    sock.sendall(header)
+                for _ in range(5):
+                    time.sleep(0.1)
+                    for sock in sockets:
+                        try:
+                            sock.sendall(b" ")
+                        except OSError:
+                            pass
+                started = time.monotonic()
+                status, payload = self.call("GET", "/healthz", timeout=2.0)
+                elapsed = time.monotonic() - started
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(payload, {"ok": True})
+                self.assertLess(elapsed, 1.5)
+            finally:
+                for sock in sockets:
+                    sock.close()
+
+    def test_worker_exhaustion_fails_fast_with_503_instead_of_stalling_accept_loop(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingTransport:
+            def exchange(self, url, cookie, timeout):
+                entered.set()
+                release.wait(5.0)
+                return site_verify.Exchange(200, {}, logged_in_html("one").encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = wnacg_sync.App(tmp, transport=BlockingTransport())
+            server = wnacg_sync.SyncHTTPServer(
+                ("127.0.0.1", 0),
+                app,
+                max_workers=1,
+                worker_acquire_timeout=0.15,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                first_result: list[int] = []
+
+                def run_first() -> None:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/session",
+                        data=json.dumps({"origin": ORIGIN, "cookie": SENTINEL}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        first_result.append(resp.status)
+
+                worker = threading.Thread(target=run_first, daemon=True)
+                worker.start()
+                self.assertTrue(entered.wait(2.0))
+
+                started = time.monotonic()
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2.0)
+                    self.fail("expected HTTP 503 when worker pool is saturated")
+                except urllib.error.HTTPError as err:
+                    elapsed = time.monotonic() - started
+                    body = json.loads(err.read().decode("utf-8"))
+                    self.assertEqual(err.code, 503)
+                    self.assertEqual(body, {"error": "overloaded"})
+                    self.assertLess(elapsed, 1.0)
+                finally:
+                    release.set()
+                    worker.join(5.0)
+                self.assertEqual(first_result, [200])
+            finally:
+                release.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(5.0)
+                app.close()
+
+    def test_slow_history_upload_does_not_starve_other_upload_indefinitely(self) -> None:
+        u1 = self.login(origin="https://slow1.example", name="slow1")
+        u2 = self.login(origin="https://slow2.example", name="slow2")
+        with (
+            mock.patch.object(wnacg_sync.Handler, "upload_timeout", 0.45),
+            mock.patch.object(self.httpd, "upload_gate_timeout", 0.15),
+        ):
+            slow = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+            try:
+                slow.sendall(
+                    (
+                        "PUT /v1/buckets/history HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\n"
+                        f"Authorization: Bearer {u1['token']}\r\n"
+                        "If-Match: 0\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: 256\r\n\r\n{"
+                    ).encode("ascii")
+                )
+                time.sleep(0.05)
+
+                # Second upload fails fast with 503 instead of hanging indefinitely.
+                started = time.monotonic()
+                status, payload = self.call(
+                    "PUT",
+                    "/v1/buckets/history",
+                    bucket_body(b"from-u2"),
+                    token=u2["token"],
+                    if_match=0,
+                    timeout=2.0,
+                )
+                elapsed = time.monotonic() - started
+                self.assertEqual(status, 503, payload)
+                self.assertEqual(payload, {"error": "upload_busy"})
+                self.assertLess(elapsed, 0.8)
+
+                # Keep trickling slow client until upload_timeout expires.
+                import select
+
+                response = b""
+                for _ in range(6):
+                    readable, _, _ = select.select([slow], [], [], 0.09)
+                    if readable:
+                        break
+                    try:
+                        slow.sendall(b" ")
+                    except OSError:
+                        break
+                slow.settimeout(1.0)
+                try:
+                    while True:
+                        chunk = slow.recv(4096)
+                        if not chunk:
+                            break
+                        response += chunk
+                except OSError:
+                    pass
+                self.assertIn(b"408", response)
+            finally:
+                slow.close()
+
+            # Once the slow upload times out and releases the gate, u2 succeeds.
+            status, payload = self.call(
+                "PUT",
+                "/v1/buckets/history",
+                bucket_body(b"from-u2-after-timeout"),
+                token=u2["token"],
+                if_match=0,
+                timeout=2.0,
+            )
+            self.assertEqual(status, 200, payload)
+
 
 class HelperTest(unittest.TestCase):
     def test_rate_limiter_prunes_expired_and_bounds_keys(self) -> None:
@@ -1377,6 +1918,106 @@ class HelperTest(unittest.TestCase):
             code = wnacg_sync.main(["--host", "127.0.0.1", "--port", "9", "--data-dir", "unused"])
         self.assertEqual(code, 2)
 
+    def test_allowed_origins_and_quota_startup_validation(self) -> None:
+        self.assertEqual(site_verify.parse_allowed_origins(None), ())
+        self.assertEqual(site_verify.parse_allowed_origins(""), ())
+        self.assertEqual(
+            site_verify.parse_allowed_origins("WNACG.com, *.wnacg.org, .mirror.net"),
+            ("wnacg.com", "*.wnacg.org", ".mirror.net"),
+        )
+        for bad in ("*", "*.", ".", "a.*.com", "https://wnacg.com", "wnacg.com/path", "wnacg.com,"):
+            with self.assertRaises(ValueError, msg=bad):
+                site_verify.parse_allowed_origins(bad)
+        self.assertEqual(
+            wnacg_sync.main(
+                ["--host", "127.0.0.1", "--port", "9", "--data-dir", "unused", "--allowed-origins", "*"]
+            ),
+            2,
+        )
+        self.assertEqual(
+            wnacg_sync.main(
+                ["--host", "127.0.0.1", "--port", "9", "--data-dir", "unused", "--max-db-bytes", "-1"]
+            ),
+            2,
+        )
+        self.assertEqual(
+            wnacg_sync.main(
+                ["--host", "127.0.0.1", "--port", "9", "--data-dir", "unused", "--max-users", "abc"]
+            ),
+            2,
+        )
+
+    def test_site_verify_enforces_wall_clock_deadline_on_trickling_body_and_redirects(self) -> None:
+        def slow_reader(size: int) -> bytes:
+            time.sleep(0.08)
+            return b"a"
+
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            site_verify.read_capped(slow_reader, 1024, deadline=time.monotonic() + 0.2)
+        self.assertLess(time.monotonic() - started, 0.8)
+
+        # Redirect hops must share one total deadline instead of multiplying timeout.
+        class SlowRedirectTransport:
+            def __init__(self) -> None:
+                self.timeouts: list[float] = []
+
+            def exchange(self, url, cookie, timeout):
+                self.timeouts.append(timeout)
+                time.sleep(0.12)
+                if url.endswith("/users.html"):
+                    return site_verify.Exchange(302, {"location": "/r1"}, b"")
+                if url.endswith("/r1"):
+                    return site_verify.Exchange(302, {"location": "/r2"}, b"")
+                return site_verify.Exchange(200, {}, logged_in_html("late").encode("utf-8"))
+
+        redirect_transport = SlowRedirectTransport()
+        with self.assertRaises(site_verify.VerifyError) as raised:
+            site_verify.fetch_users_page(ORIGIN, SENTINEL, redirect_transport, 0.2, 65536)
+        self.assertEqual(raised.exception.code, "timeout")
+        self.assertEqual(len(redirect_transport.timeouts), 2)
+        self.assertLess(redirect_transport.timeouts[1], redirect_transport.timeouts[0])
+
+        # Slow-trickling upstream body over a real socket aborts at the total deadline.
+        listener = _REAL_SOCKET(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+
+        def trickle_proxy() -> None:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                conn.settimeout(2.0)
+                _recv_headers(conn)
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                _recv_headers(conn)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                for _ in range(20):
+                    time.sleep(0.06)
+                    try:
+                        conn.sendall(b"x")
+                    except OSError:
+                        break
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=trickle_proxy, daemon=True)
+        thread.start()
+        try:
+            transport = _PlainTunnel(f"http://127.0.0.1:{port}")
+            started = time.monotonic()
+            with mock.patch("site_verify.socket.getaddrinfo", _public_and_special):
+                with self.assertRaises(TimeoutError):
+                    transport.exchange("https://example.com/users.html", PROXY_COOKIE, 0.25)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.0)
+        finally:
+            listener.close()
+            thread.join(3.0)
+
 
 class DeployTemplateTest(unittest.TestCase):
     def test_templates_pin_loopback_and_memory(self) -> None:
@@ -1403,8 +2044,14 @@ class DeployTemplateTest(unittest.TestCase):
         self.assertIn("MemoryMax", readme)
         self.assertIn("# Environment=WNACG_SYNC_VERIFY_PROXY=http://127.0.0.1:8080", service)
         self.assertIn("# Environment=WNACG_SYNC_TRUSTED_PROXIES=127.0.0.1,::1", service)
+        self.assertIn("# Environment=WNACG_SYNC_ALLOWED_ORIGINS=wnacg.com,*.wnacg.com", service)
+        self.assertIn("# Environment=WNACG_SYNC_MAX_DB_BYTES=536870912", service)
+        self.assertIn("# Environment=WNACG_SYNC_MAX_USERS=1000", service)
         self.assertIn("WNACG_SYNC_VERIFY_PROXY", readme)
         self.assertIn("WNACG_SYNC_TRUSTED_PROXIES", readme)
+        self.assertIn("WNACG_SYNC_ALLOWED_ORIGINS", readme)
+        self.assertIn("WNACG_SYNC_MAX_DB_BYTES", readme)
+        self.assertIn("WNACG_SYNC_MAX_USERS", readme)
         self.assertIn("CONNECT", readme)
         self.assertIn("proxy_set_header X-Real-IP $remote_addr;", nginx)
         self.assertIn("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;", nginx)

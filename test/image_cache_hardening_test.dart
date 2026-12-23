@@ -171,7 +171,7 @@ void main() {
 
           now = start.add(const Duration(milliseconds: 400));
           final d = await load('d');
-          expect(counted.listings, initialListings + 1);
+          expect(counted.listings, initialListings);
           expect(await b.exists(), isFalse);
           for (final file in <File>[a, c, d]) {
             expect(await file.readAsBytes(), _png);
@@ -223,10 +223,10 @@ void main() {
           final next2 = await load('next2');
           expect(counted.listings, afterCleanListings);
 
-          // 4th total entry exceeds 3x budget and triggers 1 scan + eviction of oldest (after).
+          // 4th total entry exceeds 3x budget and evicts oldest (after) from index with 0 extra scans.
           now = now.add(const Duration(seconds: 1));
           final next3 = await load('next3');
-          expect(counted.listings, afterCleanListings + 1);
+          expect(counted.listings, afterCleanListings);
           expect(await after.exists(), isFalse);
           expect(await next1.exists(), isTrue);
           expect(await next2.exists(), isTrue);
@@ -691,6 +691,256 @@ void main() {
       expect(await downloadFile.readAsBytes(), originalBytes);
     },
   );
+
+  test(
+    'in-memory cache index performs zero directory scans across 10 consecutive full-cache writes',
+    () async {
+      configureImageCacheForTest(maxCacheBytes: 3 * _png.length);
+      final counted = _CountedDirectory(cacheDir);
+      final outer = Zone.current;
+      await IOOverrides.runZoned(
+        () async {
+          final files = <File>[];
+          for (var i = 0; i < 3; i++) {
+            now = start.add(Duration(seconds: i + 1));
+            files.add(await load('fill_$i'));
+          }
+          final listingsAfterHydration = counted.listings;
+          expect(listingsAfterHydration, 1);
+
+          for (var i = 0; i < 10; i++) {
+            now = start.add(Duration(seconds: 10 + i));
+            files.add(await load('overflow_$i'));
+          }
+
+          // Zero extra directory listings across all 10 full-cache writes.
+          expect(counted.listings, listingsAfterHydration);
+
+          // Exactly the 3 most recent entries survive in LRU order.
+          for (var i = 0; i < files.length - 3; i++) {
+            expect(await files[i].exists(), isFalse);
+          }
+          for (var i = files.length - 3; i < files.length; i++) {
+            expect(await files[i].exists(), isTrue);
+          }
+        },
+        createDirectory: (path) => p.normalize(path) == cacheDir.path
+            ? counted
+            : outer.run(() => Directory(path)),
+      );
+    },
+  );
+
+  test(
+    'in-memory cache index preserves LRU tie-breakers, protectedKey, and key replacement without rescan',
+    () async {
+      final largePng = _encodeSolidGrayPng(width: 16, height: 16);
+      expect(largePng.length, greaterThan(_png.length));
+
+      // Allow 2 small PNGs, or test replacement + single oversized protectedKey.
+      configureImageCacheForTest(maxCacheBytes: 2 * _png.length);
+      final counted = _CountedDirectory(cacheDir);
+      final outer = Zone.current;
+      await IOOverrides.runZoned(
+        () async {
+          // Insert two entries at the exact same timestamp so tie-breaker is cacheKey.
+          now = start.add(const Duration(seconds: 1));
+          final first = await load('tie_a');
+          final second = await load('tie_b');
+          final listingsAfterHydration = counted.listings;
+          expect(listingsAfterHydration, 1);
+
+          // Determine lexicographically smaller cacheKey (stem of filename).
+          final firstKey = p.basenameWithoutExtension(first.path);
+          final secondKey = p.basenameWithoutExtension(second.path);
+          final expectedEvicted = firstKey.compareTo(secondKey) < 0
+              ? first
+              : second;
+          final expectedKept = identical(expectedEvicted, first)
+              ? second
+              : first;
+
+          // Overflow evicts the lexicographically smaller cacheKey with 0 extra scans.
+          now = start.add(const Duration(seconds: 2));
+          final third = await load('tie_c');
+          expect(counted.listings, listingsAfterHydration);
+          expect(await expectedEvicted.exists(), isFalse);
+          expect(await expectedKept.exists(), isTrue);
+          expect(await third.exists(), isTrue);
+
+          // Replace an existing key (after expiry forces re-download) without rescan.
+          configureAutoCleanExpireMs(const Duration(seconds: 5).inMilliseconds);
+          now = start.add(const Duration(seconds: 10));
+          respond = (uri) {
+            if (uri.path == '/tie_c.png') {
+              return _Response(contentLength: _png.length, bodyBytes: _png);
+            }
+            return _Response(
+              contentLength: largePng.length,
+              bodyBytes: largePng,
+            );
+          };
+          final replaced = await load('tie_c');
+          expect(counted.listings, listingsAfterHydration);
+          expect(await replaced.exists(), isTrue);
+
+          // Writing an entry larger than maxCacheBytes evicts others but keeps protectedKey.
+          configureAutoCleanExpireMs(null);
+          now = start.add(const Duration(seconds: 12));
+          final oversized = await load('oversized_protected');
+          expect(counted.listings, listingsAfterHydration);
+          expect(await oversized.exists(), isTrue);
+          expect(await expectedKept.exists(), isFalse);
+          expect(await replaced.exists(), isFalse);
+        },
+        createDirectory: (path) => p.normalize(path) == cacheDir.path
+            ? counted
+            : outer.run(() => Directory(path)),
+      );
+    },
+  );
+
+  test(
+    'in-memory cache index removes corrupt entries without rescan on subsequent writes',
+    () async {
+      configureImageCacheForTest(maxCacheBytes: 2 * _png.length);
+      final counted = _CountedDirectory(cacheDir);
+      final outer = Zone.current;
+      await IOOverrides.runZoned(
+        () async {
+          now = start.add(const Duration(seconds: 1));
+          final a = await load('a');
+          now = start.add(const Duration(seconds: 2));
+          final b = await load('b');
+          final listingsAfterHydration = counted.listings;
+          expect(listingsAfterHydration, 1);
+
+          // 1. Corrupt b in place and evict via evictUnusableCachedImage.
+          await b.writeAsBytes(_corruptSameSizePng(), flush: true);
+          expect(
+            await evictUnusableCachedImage(
+              host: _testHost,
+              url: '/b.png',
+              expectedLocalPath: b.path,
+            ),
+            isTrue,
+          );
+          expect(await b.exists(), isFalse);
+
+          // Writing c fills the freed slot with 0 extra scans and keeps a.
+          now = start.add(const Duration(seconds: 3));
+          final c = await load('c');
+          expect(counted.listings, listingsAfterHydration);
+          expect(await a.exists(), isTrue);
+          expect(await c.exists(), isTrue);
+
+          // 2. Truncate c to 0 bytes so read-time _discardInvalidEntry removes it,
+          //    then re-downloading c succeeds with 0 extra scans and keeps a.
+          await c.writeAsBytes(const <int>[], flush: true);
+          now = start.add(const Duration(seconds: 4));
+          final cRecovered = await load('c');
+          expect(counted.listings, listingsAfterHydration);
+          expect(await a.exists(), isTrue);
+          expect(await cRecovered.exists(), isTrue);
+        },
+        createDirectory: (path) => p.normalize(path) == cacheDir.path
+            ? counted
+            : outer.run(() => Directory(path)),
+      );
+    },
+  );
+
+  test(
+    'in-memory cache index reconciles safely on external deletion, unexpected delete failure, and storage root switch',
+    () async {
+      configureImageCacheForTest(maxCacheBytes: 2 * _png.length);
+      final counted = _CountedDirectory(cacheDir);
+      final outer = Zone.current;
+      final blockedPaths = <String>{};
+
+      await IOOverrides.runZoned(
+        () async {
+          now = start.add(const Duration(seconds: 1));
+          final a = await load('a');
+          now = start.add(const Duration(seconds: 2));
+          final b = await load('b');
+          final listingsAfterHydration = counted.listings;
+          expect(listingsAfterHydration, 1);
+
+          // 1. External deletion of oldest entry (a) self-heals cleanly on overflow.
+          await a.delete();
+          await File(p.setExtension(a.path, '.meta.json')).delete();
+          now = start.add(const Duration(seconds: 3));
+          final c = await load('c');
+          expect(counted.listings, listingsAfterHydration);
+          expect(await b.exists(), isTrue);
+          expect(await c.exists(), isTrue);
+
+          // 2. Unexpected delete failure on both data and meta files of oldest (b)
+          //    triggers a single fallback reconciliation scan without looping.
+          final bMetaPath = p.normalize(p.setExtension(b.path, '.meta.json'));
+          blockedPaths.add(p.normalize(b.path));
+          blockedPaths.add(bMetaPath);
+          now = start.add(const Duration(seconds: 4));
+          final d = await load('d');
+          blockedPaths.clear();
+
+          expect(counted.listings, listingsAfterHydration + 1);
+          expect(await d.exists(), isTrue);
+          // b could not be deleted, so fallback evicted c instead to satisfy quota.
+          expect(await b.exists(), isTrue);
+          expect(await c.exists(), isFalse);
+        },
+        createDirectory: (path) => p.normalize(path) == cacheDir.path
+            ? counted
+            : outer.run(() => Directory(path)),
+        createFile: (path) {
+          final real = outer.run(() => File(path));
+          if (blockedPaths.contains(p.normalize(path))) {
+            return _FailingDeleteFile(real);
+          }
+          return real;
+        },
+      );
+
+      // 3. Switching storage root invalidates the old directory index and hydrates the new one.
+      final secondRoot = await Directory.systemTemp.createTemp(
+        'wnacg_q2root2_',
+      );
+      addTearDown(() async {
+        resetImageCacheForTest();
+        await closeStorage();
+        if (await secondRoot.exists()) {
+          await secondRoot.delete(recursive: true);
+        }
+      });
+      await closeStorage();
+      await initStorage(root: secondRoot.path);
+      final secondCacheDir = await Directory(
+        p.normalize(p.join(dataDir.path, imageCacheDirName)),
+      ).create(recursive: true);
+      final counted2 = _CountedDirectory(secondCacheDir);
+
+      await IOOverrides.runZoned(
+        () async {
+          now = start.add(const Duration(seconds: 10));
+          final x = await load('x');
+          expect(counted2.listings, 1);
+          now = start.add(const Duration(seconds: 11));
+          final y = await load('y');
+          now = start.add(const Duration(seconds: 12));
+          final z = await load('z');
+          expect(counted2.listings, 1);
+          expect(await x.exists(), isFalse);
+          expect(await y.exists(), isTrue);
+          expect(await z.exists(), isTrue);
+        },
+        createDirectory: (path) => p.normalize(path) == secondCacheDir.path
+            ? counted2
+            : outer.run(() => Directory(path)),
+      );
+    },
+  );
 }
 
 class _RejectAllNetworkOverrides extends HttpOverrides {
@@ -723,6 +973,32 @@ class _CountedDirectory extends Fake implements Directory {
   }) {
     listings++;
     return real.list(recursive: recursive, followLinks: followLinks);
+  }
+}
+
+class _FailingDeleteFile extends Fake implements File {
+  _FailingDeleteFile(this._inner);
+
+  final File _inner;
+
+  @override
+  String get path => _inner.path;
+
+  @override
+  Future<bool> exists() => _inner.exists();
+
+  @override
+  Future<FileStat> stat() => _inner.stat();
+
+  @override
+  Future<String> readAsString({Encoding encoding = utf8}) =>
+      _inner.readAsString(encoding: encoding);
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) {
+    return Future<FileSystemEntity>.error(
+      FileSystemException('Simulated locked file delete failure', _inner.path),
+    );
   }
 }
 

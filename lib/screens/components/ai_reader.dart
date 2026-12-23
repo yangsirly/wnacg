@@ -1961,10 +1961,12 @@ class _AiReaderController extends ChangeNotifier {
     );
   }
 
-  /// Captures an immutable snapshot of the current fresh color crowdfunding
-  /// status right before displaying the secondary confirmation dialog.
-  _ColorPoolConfirmationSnapshot? captureColorPoolSnapshot() {
-    if (_disposed || isWriteInFlightFor(AiKind.color)) return null;
+  ({
+    String? liveHost,
+    int? liveVersion,
+    account.AccountSessionToken? liveToken,
+  })?
+  _captureValidatedSession() {
     final liveHost = _siteHostFn();
     if (_state.siteHost != liveHost) {
       resetForHostChange();
@@ -1983,6 +1985,143 @@ class _AiReaderController extends ChangeNotifier {
       }
       return null;
     }
+    return (liveHost: liveHost, liveVersion: liveVersion, liveToken: liveToken);
+  }
+
+  Future<void> _submitWriteRequest({
+    required AiKind kind,
+    required int epoch,
+    required int workEpoch,
+    required int expectedAid,
+    required String? expectedSiteHost,
+    required int expectedSessionEpoch,
+    required int? expectedSessionVersion,
+    required account.AccountSessionToken? expectedSessionToken,
+    required String? style,
+    bool pool = false,
+    bool allowDisabledColor = false,
+    bool clearColorSnapshotCache = false,
+    required String unknownOutcomeError,
+    required String failureFallbackError,
+    String? Function(AiFeatureStatus parsedResponse)? buildFeedbackMessage,
+  }) async {
+    try {
+      final response = await _sendRequest(
+        kind,
+        style: style,
+        pool: pool,
+        expectedSession: expectedSessionToken,
+      );
+      if (!_writeSessionStillValid(
+        workEpoch: workEpoch,
+        expectedAid: expectedAid,
+        expectedSiteHost: expectedSiteHost,
+        expectedSessionEpoch: expectedSessionEpoch,
+        expectedSessionVersion: expectedSessionVersion,
+        expectedSessionToken: expectedSessionToken,
+      )) {
+        return;
+      }
+      if (_handleWriteStaleAfterPost(
+        kind,
+        epoch,
+        workEpoch,
+        error: unknownOutcomeError,
+      )) {
+        return;
+      }
+      final payload = _unwrapPayload(response);
+      final parsedResponse = AiFeatureStatus.fromJson(response, kind: kind);
+      final explicitState = parseAiTaskState(payload['state']);
+      if (parsedResponse.state == AiTaskState.login) {
+        if (!_isSessionTokenValid(
+          expectedSessionToken,
+          expectedSiteHost: expectedSiteHost,
+        )) {
+          resetForBook(_state.aid, force: true);
+          return;
+        }
+        await _applyStatusJson(
+          kind,
+          response,
+          epoch,
+          allowDisabledColor: allowDisabledColor,
+        );
+      } else if (!parsedResponse.ok || parsedResponse.error != null) {
+        if (explicitState != AiTaskState.idle || parsedResponse.isMaintenance) {
+          await _applyStatusJson(
+            kind,
+            response,
+            epoch,
+            allowDisabledColor: allowDisabledColor,
+          );
+        } else {
+          _cancelTimer(kind);
+          if (clearColorSnapshotCache) {
+            _invalidateColorPoolSnapshot();
+          }
+          _emit(
+            _withFeature(
+              kind,
+              status: _state
+                  .statusFor(kind)
+                  .copyWith(
+                    ok: false,
+                    loading: false,
+                    requesting: false,
+                    error: parsedResponse.error ?? failureFallbackError,
+                  ),
+            ).copyWith(clearColorStatusFetchedAt: clearColorSnapshotCache),
+          );
+        }
+      } else if (explicitState != AiTaskState.idle ||
+          parsedResponse.isMaintenance) {
+        final feedback = buildFeedbackMessage?.call(parsedResponse);
+        await _applyStatusJson(
+          kind,
+          response,
+          epoch,
+          allowDisabledColor: allowDisabledColor,
+          feedbackMessage: feedback,
+        );
+      } else {
+        _emit(
+          _withFeature(
+            kind,
+            status: _state
+                .statusFor(kind)
+                .copyWith(
+                  ok: false,
+                  state: AiTaskState.unknown,
+                  loading: true,
+                  requesting: false,
+                  clearError: true,
+                ),
+          ).copyWith(clearColorStatusFetchedAt: clearColorSnapshotCache),
+        );
+        await _pollOnce(kind, epoch, allowDisabledColor: allowDisabledColor);
+      }
+    } catch (_) {
+      if (!_writeSessionStillValid(
+        workEpoch: workEpoch,
+        expectedAid: expectedAid,
+        expectedSiteHost: expectedSiteHost,
+        expectedSessionEpoch: expectedSessionEpoch,
+        expectedSessionVersion: expectedSessionVersion,
+        expectedSessionToken: expectedSessionToken,
+      )) {
+        return;
+      }
+      _emitWriteUnknown(kind, error: unknownOutcomeError);
+    }
+  }
+
+  /// Captures an immutable snapshot of the current fresh color crowdfunding
+  /// status right before displaying the secondary confirmation dialog.
+  _ColorPoolConfirmationSnapshot? captureColorPoolSnapshot() {
+    if (_disposed || isWriteInFlightFor(AiKind.color)) return null;
+    final session = _captureValidatedSession();
+    if (session == null) return null;
     final status = _state.colorStatus;
     if (!status.canContributeColorPool) return null;
     if (isColorStatusExpired) return null;
@@ -1996,10 +2135,10 @@ class _AiReaderController extends ChangeNotifier {
     final styleToSend = status.isStyleLocked ? null : activeStyle;
     return _ColorPoolConfirmationSnapshot(
       aid: _state.aid,
-      siteHost: liveHost,
+      siteHost: session.liveHost,
       sessionEpoch: _sessionEpoch,
-      sessionVersion: liveVersion,
-      sessionToken: liveToken,
+      sessionVersion: session.liveVersion,
+      sessionToken: session.liveToken,
       colorEpoch: _epochs[AiKind.color] ?? 0,
       snapshotId: _colorStatusSnapshotId,
       fetchedAt: fetchedAt,
@@ -2217,121 +2356,37 @@ class _AiReaderController extends ChangeNotifier {
       }
 
       // Step 2: Verified unchanged -> issue single non-retried POST.
-      final response = await _sendRequest(
-        AiKind.color,
+      await _submitWriteRequest(
+        kind: AiKind.color,
+        epoch: epoch,
+        workEpoch: workEpoch,
+        expectedAid: snapshot.aid,
+        expectedSiteHost: snapshot.siteHost,
+        expectedSessionEpoch: snapshot.sessionEpoch,
+        expectedSessionVersion: snapshot.sessionVersion,
+        expectedSessionToken: snapshot.sessionToken,
         style: snapshot.styleToSend,
         pool: true,
-        expectedSession: snapshot.sessionToken,
+        allowDisabledColor: true,
+        clearColorSnapshotCache: true,
+        unknownOutcomeError: '投入结果未知，请刷新确认当前众筹状态',
+        failureFallbackError: '投入众筹失败，请刷新确认当前状态',
+        buildFeedbackMessage: (parsedResponse) {
+          if (parsedResponse.state == AiTaskState.pool) {
+            return parsedResponse.poolContributed != null
+                ? '已投入 ${parsedResponse.poolContributed} 页至众筹上色'
+                : '已提交众筹上色投入';
+          }
+          if (parsedResponse.state == AiTaskState.queued ||
+              parsedResponse.state == AiTaskState.running ||
+              parsedResponse.state == AiTaskState.done) {
+            return parsedResponse.poolFinished
+                ? '已凑满额度，已自动加入 AI 上色队列'
+                : '已加入 AI 上色队列';
+          }
+          return null;
+        },
       );
-      if (!_writeSessionStillValid(
-        workEpoch: workEpoch,
-        expectedAid: snapshot.aid,
-        expectedSiteHost: snapshot.siteHost,
-        expectedSessionEpoch: snapshot.sessionEpoch,
-        expectedSessionVersion: snapshot.sessionVersion,
-        expectedSessionToken: snapshot.sessionToken,
-      )) {
-        return;
-      }
-      if (_handleWriteStaleAfterPost(
-        AiKind.color,
-        epoch,
-        workEpoch,
-        error: '投入结果未知，请刷新确认当前众筹状态',
-      )) {
-        return;
-      }
-      final payload = _unwrapPayload(response);
-      final parsedResponse = AiFeatureStatus.fromJson(
-        response,
-        kind: AiKind.color,
-      );
-      final explicitState = parseAiTaskState(payload['state']);
-      if (parsedResponse.state == AiTaskState.login) {
-        if (!_isSessionTokenValid(
-          snapshot.sessionToken,
-          expectedSiteHost: snapshot.siteHost,
-        )) {
-          resetForBook(_state.aid, force: true);
-          return;
-        }
-        await _applyStatusJson(
-          AiKind.color,
-          response,
-          epoch,
-          allowDisabledColor: true,
-        );
-      } else if (!parsedResponse.ok || parsedResponse.error != null) {
-        if (explicitState != AiTaskState.idle || parsedResponse.isMaintenance) {
-          await _applyStatusJson(
-            AiKind.color,
-            response,
-            epoch,
-            allowDisabledColor: true,
-          );
-        } else {
-          _cancelTimer(AiKind.color);
-          _invalidateColorPoolSnapshot();
-          _emit(
-            _withFeature(
-              AiKind.color,
-              status: _state.colorStatus.copyWith(
-                ok: false,
-                loading: false,
-                requesting: false,
-                error: parsedResponse.error ?? '投入众筹失败，请刷新确认当前状态',
-              ),
-            ).copyWith(clearColorStatusFetchedAt: true),
-          );
-        }
-      } else if (explicitState != AiTaskState.idle ||
-          parsedResponse.isMaintenance) {
-        String? feedback;
-        if (parsedResponse.state == AiTaskState.pool) {
-          feedback = parsedResponse.poolContributed != null
-              ? '已投入 ${parsedResponse.poolContributed} 页至众筹上色'
-              : '已提交众筹上色投入';
-        } else if (parsedResponse.state == AiTaskState.queued ||
-            parsedResponse.state == AiTaskState.running ||
-            parsedResponse.state == AiTaskState.done) {
-          feedback = parsedResponse.poolFinished
-              ? '已凑满额度，已自动加入 AI 上色队列'
-              : '已加入 AI 上色队列';
-        }
-        await _applyStatusJson(
-          AiKind.color,
-          response,
-          epoch,
-          allowDisabledColor: true,
-          feedbackMessage: feedback,
-        );
-      } else {
-        _emit(
-          _withFeature(
-            AiKind.color,
-            status: _state.colorStatus.copyWith(
-              ok: false,
-              state: AiTaskState.unknown,
-              loading: true,
-              requesting: false,
-              clearError: true,
-            ),
-          ).copyWith(clearColorStatusFetchedAt: true),
-        );
-        await _pollOnce(AiKind.color, epoch, allowDisabledColor: true);
-      }
-    } catch (_) {
-      if (!_writeSessionStillValid(
-        workEpoch: workEpoch,
-        expectedAid: snapshot.aid,
-        expectedSiteHost: snapshot.siteHost,
-        expectedSessionEpoch: snapshot.sessionEpoch,
-        expectedSessionVersion: snapshot.sessionVersion,
-        expectedSessionToken: snapshot.sessionToken,
-      )) {
-        return;
-      }
-      _emitWriteUnknown(AiKind.color, error: '投入结果未知，请刷新确认当前众筹状态');
     } finally {
       _colorPoolRequestInFlight = false;
     }
@@ -2343,24 +2398,8 @@ class _AiReaderController extends ChangeNotifier {
     if (_disposed || isWriteInFlightFor(kind)) return null;
     if (!_state.isEnabled(kind)) return null;
     if (kind == AiKind.translation && !_state.translationAvailable) return null;
-    final liveHost = _siteHostFn();
-    if (_state.siteHost != liveHost) {
-      resetForHostChange();
-      return null;
-    }
-    final liveLoggedIn = _isLoggedInFn();
-    final liveVersion = _sessionVersionFn?.call();
-    final liveToken = _sessionTokenFn?.call();
-    if (!_state.loggedIn ||
-        !liveLoggedIn ||
-        liveVersion != _observedSessionVersion ||
-        liveToken != _observedSessionToken ||
-        !_isSessionTokenValid(liveToken, expectedSiteHost: liveHost)) {
-      if (_state.loggedIn) {
-        resetForBook(_state.aid, force: true);
-      }
-      return null;
-    }
+    final session = _captureValidatedSession();
+    if (session == null) return null;
     final status = _state.statusFor(kind);
     if (!status.canRequest) return null;
     final activeColorStyle = _state.activeColorStyle;
@@ -2370,10 +2409,10 @@ class _AiReaderController extends ChangeNotifier {
     return _AiRequestConfirmationSnapshot(
       kind: kind,
       aid: _state.aid,
-      siteHost: liveHost,
+      siteHost: session.liveHost,
       sessionEpoch: _sessionEpoch,
-      sessionVersion: liveVersion,
-      sessionToken: liveToken,
+      sessionVersion: session.liveVersion,
+      sessionToken: session.liveToken,
       featureEpoch: _epochs[kind] ?? 0,
       taskState: status.state,
       requiredCost: status.requiredCost,
@@ -2431,92 +2470,19 @@ class _AiReaderController extends ChangeNotifier {
       ).copyWith(clearColorStatusFetchedAt: kind == AiKind.color),
     );
     try {
-      final response = await _sendRequest(
-        kind,
+      await _submitWriteRequest(
+        kind: kind,
+        epoch: epoch,
+        workEpoch: workEpoch,
+        expectedAid: snapshot.aid,
+        expectedSiteHost: snapshot.siteHost,
+        expectedSessionEpoch: snapshot.sessionEpoch,
+        expectedSessionVersion: snapshot.sessionVersion,
+        expectedSessionToken: snapshot.sessionToken,
         style: snapshot.styleToSend,
-        expectedSession: snapshot.sessionToken,
+        unknownOutcomeError: '提交结果未知，请刷新确认当前状态',
+        failureFallbackError: '发起任务失败，请稍后重试',
       );
-      if (!_writeSessionStillValid(
-        workEpoch: workEpoch,
-        expectedAid: snapshot.aid,
-        expectedSiteHost: snapshot.siteHost,
-        expectedSessionEpoch: snapshot.sessionEpoch,
-        expectedSessionVersion: snapshot.sessionVersion,
-        expectedSessionToken: snapshot.sessionToken,
-      )) {
-        return;
-      }
-      if (_handleWriteStaleAfterPost(
-        kind,
-        epoch,
-        workEpoch,
-        error: '提交结果未知，请刷新确认当前状态',
-      )) {
-        return;
-      }
-      final payload = _unwrapPayload(response);
-      final parsedResponse = AiFeatureStatus.fromJson(response, kind: kind);
-      final explicitState = parseAiTaskState(payload['state']);
-      if (parsedResponse.state == AiTaskState.login) {
-        if (!_isSessionTokenValid(
-          snapshot.sessionToken,
-          expectedSiteHost: snapshot.siteHost,
-        )) {
-          resetForBook(_state.aid, force: true);
-          return;
-        }
-        await _applyStatusJson(kind, response, epoch);
-      } else if (!parsedResponse.ok || parsedResponse.error != null) {
-        if (explicitState != AiTaskState.idle || parsedResponse.isMaintenance) {
-          await _applyStatusJson(kind, response, epoch);
-        } else {
-          _cancelTimer(kind);
-          _emit(
-            _withFeature(
-              kind,
-              status: _state
-                  .statusFor(kind)
-                  .copyWith(
-                    ok: false,
-                    loading: false,
-                    requesting: false,
-                    error: parsedResponse.error ?? '发起任务失败，请稍后重试',
-                  ),
-            ),
-          );
-        }
-      } else if (explicitState != AiTaskState.idle ||
-          parsedResponse.isMaintenance) {
-        await _applyStatusJson(kind, response, epoch);
-      } else {
-        _emit(
-          _withFeature(
-            kind,
-            status: _state
-                .statusFor(kind)
-                .copyWith(
-                  ok: false,
-                  state: AiTaskState.unknown,
-                  loading: true,
-                  requesting: false,
-                  clearError: true,
-                ),
-          ),
-        );
-        await _pollOnce(kind, epoch);
-      }
-    } catch (_) {
-      if (!_writeSessionStillValid(
-        workEpoch: workEpoch,
-        expectedAid: snapshot.aid,
-        expectedSiteHost: snapshot.siteHost,
-        expectedSessionEpoch: snapshot.sessionEpoch,
-        expectedSessionVersion: snapshot.sessionVersion,
-        expectedSessionToken: snapshot.sessionToken,
-      )) {
-        return;
-      }
-      _emitWriteUnknown(kind, error: '提交结果未知，请刷新确认当前状态');
     } finally {
       _requestInFlight.remove(kind);
     }

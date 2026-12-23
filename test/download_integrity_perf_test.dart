@@ -162,7 +162,11 @@ void main() {
         },
       );
 
-      expect(statSyncCalls, 0, reason: 'Restore must not run sync stat on pages');
+      expect(
+        statSyncCalls,
+        0,
+        reason: 'Restore must not run sync stat on pages',
+      );
       expect(statCalls, greaterThanOrEqualTo(seededDone));
       expect(peakInFlightStats, greaterThan(1));
       expect(peakInFlightStats, lessThanOrEqualTo(16));
@@ -208,13 +212,13 @@ void main() {
         dataSource: DownloadDataSource(
           fetchComicInfo: ({required host, required id}) async =>
               const ComicInfoResult(
-            comicInfo: ComicInfo(
-              labels: <String>[],
-              tags: <String>[],
-              description: '',
-            ),
-            uploader: Uploader(name: 'u'),
-          ),
+                comicInfo: ComicInfo(
+                  labels: <String>[],
+                  tags: <String>[],
+                  description: '',
+                ),
+                uploader: Uploader(name: 'u'),
+              ),
           fetchComicPages: ({required host, required id}) async =>
               ComicPagesResult(pages: pages),
           cacheImage: ({required host, required url}) async {
@@ -262,10 +266,10 @@ void main() {
       await resetDownload().timeout(_deadline);
       await waitForDownloadsIdle().timeout(_deadline);
 
-      expect(
-        requestedUrls,
-        <String>['$_host/$comicId/p58.png', '$_host/$comicId/p59.png'],
-      );
+      expect(requestedUrls, <String>[
+        '$_host/$comicId/p58.png',
+        '$_host/$comicId/p59.png',
+      ]);
 
       final afterRetry = await downloadInfo(id: comicId);
       expect(afterRetry.status, downloadStatusSuccess);
@@ -343,18 +347,15 @@ void main() {
       });
 
       final initialActive = await activeDownloads();
-      expect(
-        initialActive.downloads.map((d) => d.id).toList(),
-        <int>[deletingId, pendingId],
-      );
+      expect(initialActive.downloads.map((d) => d.id).toList(), <int>[
+        deletingId,
+        pendingId,
+      ]);
 
       // Simulate pending comic finishing while another entry remains active.
       await db.update(
         'downloads',
-        <String, Object?>{
-          'status': downloadStatusSuccess,
-          'page_down': 10,
-        },
+        <String, Object?>{'status': downloadStatusSuccess, 'page_down': 10},
         where: 'id = ?',
         whereArgs: <Object?>[pendingId],
       );
@@ -362,10 +363,10 @@ void main() {
       final trackedActive = await activeDownloads(
         includeIds: const <int>[pendingId],
       );
-      expect(
-        trackedActive.downloads.map((d) => d.id).toList(),
-        <int>[deletingId, pendingId],
-      );
+      expect(trackedActive.downloads.map((d) => d.id).toList(), <int>[
+        deletingId,
+        pendingId,
+      ]);
       final updatedPending = trackedActive.downloads.singleWhere(
         (d) => d.id == pendingId,
       );
@@ -373,15 +374,34 @@ void main() {
       expect(updatedPending.pageDown, 10);
 
       final remainingActive = await activeDownloads();
-      expect(
-        remainingActive.downloads.map((d) => d.id).toList(),
-        <int>[deletingId],
-      );
+      expect(remainingActive.downloads.map((d) => d.id).toList(), <int>[
+        deletingId,
+      ]);
 
       final all = await downloads();
       expect(all.downloads.length, completedCount + 2);
       expect(all.downloads.first.id, deletingId);
       expect(all.downloads.last.id, 80001);
+    },
+  );
+
+  test(
+    'D07 storage enables PRAGMA synchronous = NORMAL when WAL journal mode is active',
+    () async {
+      final root = await createTempDir('wnacg_d07_wal_');
+      await initStorage(root: root.path);
+
+      final journalRows = await db.rawQuery('PRAGMA journal_mode');
+      final journalMode = journalRows.first.values.first
+          ?.toString()
+          .trim()
+          .toLowerCase();
+      expect(journalMode, 'wal');
+
+      final syncRows = await db.rawQuery('PRAGMA synchronous');
+      final syncMode = syncRows.first.values.first;
+      // SQLite synchronous = 1 corresponds to NORMAL.
+      expect(syncMode, 1);
     },
   );
 }

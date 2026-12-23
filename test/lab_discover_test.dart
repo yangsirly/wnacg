@@ -830,8 +830,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(find.byKey(const Key('DISCOVER_SCOPE_BANNER')), findsNothing);
+      await tester.tap(find.byKey(const Key('DISCOVER_SETTINGS_ACTION')));
+      await tester.pumpAndSettle();
       expect(find.byKey(const Key('DISCOVER_SCOPE_BANNER')), findsOneWidget);
       expect(find.textContaining('仅对本次已加载页面生效'), findsOneWidget);
+      Navigator.of(tester.element(find.byKey(const Key('DISCOVER_SCOPE_BANNER')))).pop();
+      await tester.pumpAndSettle();
       expect(find.byKey(const Key('DISCOVER_NO_DATA_updates')), findsOneWidget);
       expect(networkRequests, 0);
 
@@ -898,7 +903,12 @@ void main() {
       expect(find.textContaining('已按排除隐藏：森林'), findsWidgets);
 
       // Undo last rule change (removes exclude "森林") -> list restored automatically.
-      await tester.tap(find.byKey(const Key('DISCOVER_UNDO_ACTION')));
+      await tester.tap(find.byKey(const Key('DISCOVER_SETTINGS_ACTION')));
+      await tester.pumpAndSettle();
+      final undoAction = find.byKey(const Key('DISCOVER_UNDO_ACTION'));
+      await tester.ensureVisible(undoAction);
+      await tester.pumpAndSettle();
+      await tester.tap(undoAction);
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('DISCOVER_ITEM_701')), findsOneWidget);
       expect(find.byKey(const Key('DISCOVER_ITEM_702')), findsOneWidget);

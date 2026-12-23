@@ -1,10 +1,10 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:sqflite/sqflite.dart' show Database;
 import 'package:wnacg/backend/storage.dart' as storage;
+import 'package:wnacg/basic/serial_async_queue.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart'
     show maxShelfTagLength, maxShelfTagsPerItem;
 
@@ -189,7 +189,7 @@ class RecommendStore {
   final int Function() _nowMs;
   final String? Function()? _scopeProvider;
 
-  Future<void>? _mutationLock;
+  final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
   String? _cachedRaw;
   String? _cachedStorageKey;
   Database? _cachedDb;
@@ -219,26 +219,6 @@ class RecommendStore {
 
   /// Clears in-memory cached snapshots (e.g. on logout or account switch).
   void invalidateMemoryCache() => _clearCachedSnapshot();
-
-  Future<T> _runSerialized<T>(Future<T> Function() action) async {
-    final previous = _mutationLock;
-    final current = Completer<void>();
-    final currentFuture = current.future;
-    _mutationLock = currentFuture;
-    try {
-      if (previous != null) {
-        await previous;
-      }
-      return await action();
-    } finally {
-      if (identical(_mutationLock, currentFuture)) {
-        _mutationLock = null;
-      }
-      if (!current.isCompleted) {
-        current.complete();
-      }
-    }
-  }
 
   Future<RecommendStateInspection> inspectState() => _readInspectedPayload();
 
@@ -365,6 +345,7 @@ class RecommendStore {
         folderSnapshot: entry.value.folderSnapshot,
         importedTags: entry.value.importedTags,
         updatedAtMs: entry.value.updatedAtMs,
+        includeImplicitHistory: entry.value.includeImplicitHistory,
       );
     }
     return RecommendStoredState(
@@ -381,6 +362,7 @@ class RecommendStore {
       styleSequence: state.styleSequence,
       rev: state.rev,
       usesStyleProfiles: state.usesStyleProfiles,
+      includeImplicitHistory: state.includeImplicitHistory,
     );
   }
 
@@ -647,7 +629,7 @@ class RecommendStore {
 
   /// Explicitly enables or disables the local reading preference experiment.
   Future<RecommendStoredState> setEnabled(bool enabled) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       final next = current.copyWith(enabled: enabled, updatedAtMs: _nowMs());
       return _writeStateUnlocked(next);
@@ -678,7 +660,7 @@ class RecommendStore {
         'cannot record explicit feedback for an untagged work',
       );
     }
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
       final previousEntry = current.feedback[workId];
       final nextFeedback = Map<int, RecommendFeedbackEntry>.of(
@@ -763,7 +745,7 @@ class RecommendStore {
   Future<RecommendStoredState> undoFeedbackMutation(
     RecommendFeedbackMutationResult mutation,
   ) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
       if (mutation.state.activeStyleId != current.activeStyleId) {
         throw StateError('当前风格已切换，已阻止撤销旧风格的反馈');
@@ -831,7 +813,7 @@ class RecommendStore {
     if (limitError != null) {
       throw ArgumentError(limitError);
     }
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
       if (expectedStyleId != null && current.activeStyleId != expectedStyleId) {
         throw StateError('当前风格已切换，已阻止跨风格写入收藏夹快照');
@@ -855,31 +837,13 @@ class RecommendStore {
       final saved = await _writeStateUnlocked(
         current.copyWith(folderSnapshot: stamped, updatedAtMs: now),
       );
-      if (_useSqliteTables && saved.folderSnapshot != null) {
-        final fs = saved.folderSnapshot!;
-        await storage.upsertRecommendFolderSnapshotRow(
-          storage.RecommendFolderSnapshotRow(
-            accountScope: currentAccountScope,
-            styleId: saved.activeStyleId,
-            folderId: fs.folderId,
-            folderName: fs.folderName,
-            taggedWorkIdsJson: jsonEncode(fs.taggedWorkIds),
-            missingTagCount: fs.missingTagCount,
-            fetchedPages: fs.fetchedPages,
-            maxPage: fs.maxPage,
-            capturedAt: fs.capturedAtMs,
-            wholeFolder: fs.wholeFolder,
-            maxBooks: fs.maxBooks,
-          ),
-        );
-      }
       return saved;
     });
   }
 
   /// Clears only the saved official folder snapshot.
   Future<RecommendStoredState> clearFolderSnapshot() {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       final saved = await _writeStateUnlocked(
         current.copyWith(clearFolderSnapshot: true, updatedAtMs: _nowMs()),
@@ -899,7 +863,7 @@ class RecommendStore {
     required Iterable<String> orderedTags,
     required Iterable<String> excludedTags,
   }) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
       final now = _nowMs();
       final normalized = RecommendImportedTags.normalized(
@@ -915,7 +879,7 @@ class RecommendStore {
 
   /// Clears only the confirmed imported tags.
   Future<RecommendStoredState> clearImportedTags() {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       return _writeStateUnlocked(
         current.copyWith(
@@ -957,7 +921,7 @@ class RecommendStore {
   /// Updates whether the active style includes local implicit reading history
   /// and completed download signals.
   Future<RecommendStoredState> setIncludeImplicitHistory(bool include) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
       if (current.includeImplicitHistory == include) {
         return current;
@@ -985,7 +949,7 @@ class RecommendStore {
   /// Creates a new empty named taste style and activates it in one write.
   Future<RecommendStoredState> createStyle(String name) {
     final trimmedName = _validatedStyleName(name);
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
       _ensureUniqueStyleName(current, trimmedName);
       if (current.styleNames.length >= maxRecommendStyles) {
@@ -1024,7 +988,7 @@ class RecommendStore {
 
   /// Switches the active style to [id] without touching any style's data.
   Future<RecommendStoredState> switchStyle(String id) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
       if (!current.styleNames.containsKey(id)) {
         throw StateError('风格不存在');
@@ -1058,7 +1022,7 @@ class RecommendStore {
   /// Renames a non-default style. The reserved default style keeps `综合`.
   Future<RecommendStoredState> renameStyle(String id, String name) {
     final trimmedName = _validatedStyleName(name);
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
       if (id == recommendDefaultStyleId) {
         throw StateError('默认风格不可重命名');
@@ -1091,7 +1055,7 @@ class RecommendStore {
 
   /// Deletes a non-default style; deleting the active style returns to default.
   Future<RecommendStoredState> deleteStyle(String id) {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
       if (id == recommendDefaultStyleId) {
         throw StateError('默认风格不可删除');
@@ -1161,7 +1125,7 @@ class RecommendStore {
   /// Clears all persisted reading preference state (feedback, folder snapshot,
   /// imported tags) and disables the experiment back to default OFF.
   Future<RecommendStoredState> clearAndDisable() {
-    return _runSerialized(() async {
+    return _mutationQueue.run(() async {
       if (_useSqliteTables) {
         final accountScope = currentAccountScope;
         await storage.deleteRecommendFeedbackForScope(accountScope);

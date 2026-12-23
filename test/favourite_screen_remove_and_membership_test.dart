@@ -1409,5 +1409,266 @@ void main() {
         },
       );
     }
+
+    for (final mode in PagerViewMode.values) {
+      testWidgets(
+        '${mode.name}: separates viewed/downloaded badges from 48x48 remove hit target without overlap',
+        (tester) async {
+          await initTestEnv(
+            tester,
+            'badge_target_${mode.name}_',
+            viewMode: mode,
+          );
+          await runRealAsync<void>(tester, () async {
+            await writeProperty('showViewedMark', 'true');
+            await initShowViewedMark();
+            await methods.updateViewLog(611, 1);
+            await db.insert('downloads', <String, Object?>{
+              'id': 611,
+              'host': _originA,
+              'cover': '',
+              'title': '已读已下载作品',
+              'status': downloads.downloadStatusSuccess,
+              'cover_download': 1,
+              'fetched_info': 1,
+              'fetch_page': 1,
+              'page_count': 10,
+              'page_down': 10,
+              'deleting': 0,
+              'cover_path': '',
+              'created_at': 1000,
+            });
+          });
+
+          final store = _MemorySessionStore();
+          await store.writeCookie(_originA, 'MPIC_AUTH=tok_bt_${mode.name}');
+          final service = account.AccountService(
+            store: store,
+            client: MockClient((request) async {
+              if (request.url.path == '/users-login.html' ||
+                  request.url.path == '/users.html') {
+                return _utf8Html(_userCenterHtml('BadgeUser'));
+              }
+              if (request.url.path == '/users-users_fav.html') {
+                return _utf8Html(
+                  _favoritesHtml(
+                    username: 'BadgeUser',
+                    folders: const [(id: 11, name: '常用')],
+                    items: const [
+                      (comicId: 611, favId: 9611, title: '已读已下载作品'),
+                      (comicId: 612, favId: 9612, title: '普通未读作品'),
+                    ],
+                  ),
+                );
+              }
+              return _utf8Html('not found', statusCode: 404);
+            }),
+          );
+          account.configureAccountServiceForTest(service);
+          await runRealAsync<void>(tester, () => login_state.initLogin());
+
+          await tester.pumpWidget(
+            const MaterialApp(home: FavouriteScreen(inMainTab: true)),
+          );
+          const item611 = ComicSimple(
+            id: 611,
+            cover: '',
+            title: '已读已下载作品',
+            favouriteId: 9611,
+          );
+          final removeFinder = find.byKey(
+            comicListShelfRemoveButtonKey(item611),
+          );
+          await pumpUntil(
+            tester,
+            () =>
+                find.byIcon(Icons.visibility).evaluate().isNotEmpty &&
+                find
+                    .byIcon(Icons.download_done_rounded)
+                    .evaluate()
+                    .isNotEmpty &&
+                removeFinder.evaluate().isNotEmpty,
+          );
+
+          final viewedRect = tester.getRect(find.byIcon(Icons.visibility));
+          final downloadedRect = tester.getRect(
+            find.byIcon(Icons.download_done_rounded),
+          );
+          final removeRect = tester.getRect(removeFinder);
+
+          expect(removeRect.width, greaterThanOrEqualTo(48));
+          expect(removeRect.height, greaterThanOrEqualTo(48));
+          expect(viewedRect.overlaps(removeRect), isFalse);
+          expect(downloadedRect.overlaps(removeRect), isFalse);
+          expect(viewedRect.overlaps(downloadedRect), isFalse);
+
+          if (mode == PagerViewMode.info) {
+            final coverCardRect = tester.getRect(find.byType(Card).first);
+            expect(viewedRect.left, greaterThanOrEqualTo(coverCardRect.left));
+            expect(viewedRect.right, lessThanOrEqualTo(coverCardRect.right));
+            expect(viewedRect.top, greaterThanOrEqualTo(coverCardRect.top));
+            expect(viewedRect.bottom, lessThanOrEqualTo(coverCardRect.bottom));
+          } else {
+            expect(viewedRect.left, lessThan(removeRect.left));
+          }
+
+          expect(tester.takeException(), isNull);
+          await unmountAndDrain(tester);
+        },
+      );
+    }
+
+    testWidgets(
+      'inline downloaded/read/unread status chips filter locally, combine with title search, refresh on historyChanges, and reset via clear actions',
+      (tester) async {
+        tester.view.physicalSize = const Size(400, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+        await initTestEnv(tester, 'status_chips_');
+        await runRealAsync<void>(tester, () async {
+          await writeProperty('showViewedMark', 'true');
+          await initShowViewedMark();
+          // 811: downloaded + read
+          // 812: downloaded + unread
+          // 813: not downloaded (pending only) + read
+          // 814: not downloaded + unread
+          await methods.updateViewLog(811, 1);
+          await methods.updateViewLog(813, 1);
+          for (final entry in const [
+            (id: 811, status: downloads.downloadStatusSuccess, deleting: 0),
+            (id: 812, status: downloads.downloadStatusSuccess, deleting: 0),
+            (id: 813, status: downloads.downloadStatusPending, deleting: 0),
+          ]) {
+            await db.insert('downloads', <String, Object?>{
+              'id': entry.id,
+              'host': _originA,
+              'cover': '',
+              'title': 'Comic ${entry.id}',
+              'status': entry.status,
+              'cover_download': 1,
+              'fetched_info': 1,
+              'fetch_page': 1,
+              'page_count': 10,
+              'page_down': 10,
+              'deleting': entry.deleting,
+              'cover_path': '',
+              'created_at': 1000 + entry.id,
+            });
+          }
+        });
+
+        final store = _MemorySessionStore();
+        await store.writeCookie(_originA, 'MPIC_AUTH=tok_chips');
+        var favListGets = 0;
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            final path = request.url.path;
+            if (path == '/users-login.html' || path == '/users.html') {
+              return _utf8Html(_userCenterHtml('ChipUser'));
+            }
+            if (path == '/users-users_fav.html') {
+              favListGets++;
+              return _utf8Html(
+                _favoritesHtml(
+                  username: 'ChipUser',
+                  folders: const [(id: 11, name: '常用')],
+                  items: const [
+                    (comicId: 811, favId: 9811, title: 'Alpha 已下已读'),
+                    (comicId: 812, favId: 9812, title: 'Alpha 已下未读'),
+                    (comicId: 813, favId: 9813, title: 'Beta 未下已读'),
+                    (comicId: 814, favId: 9814, title: 'Beta 未下未读'),
+                  ],
+                ),
+              );
+            }
+            return _utf8Html('not found', statusCode: 404);
+          }),
+        );
+        account.configureAccountServiceForTest(service);
+        await runRealAsync<void>(tester, () => login_state.initLogin());
+
+        await tester.pumpWidget(
+          const MaterialApp(home: FavouriteScreen(inMainTab: true)),
+        );
+        await pumpUntil(
+          tester,
+          () => find.text('Beta 未下未读').evaluate().isNotEmpty,
+        );
+        final getsAfterLoad = favListGets;
+
+        // Downloaded chip shows only completed local downloads (811, 812).
+        await tester.tap(find.byKey(favouriteFilterDownloadedChipKey));
+        await tester.pump();
+        expect(find.text('Alpha 已下已读'), findsOneWidget);
+        expect(find.text('Alpha 已下未读'), findsOneWidget);
+        expect(find.text('Beta 未下已读'), findsNothing);
+        expect(find.text('Beta 未下未读'), findsNothing);
+        expect(favListGets, getsAfterLoad);
+
+        // Combine Downloaded + Unread -> only 812.
+        await tester.tap(find.byKey(favouriteFilterUnreadChipKey));
+        await tester.pump();
+        expect(find.text('Alpha 已下已读'), findsNothing);
+        expect(find.text('Alpha 已下未读'), findsOneWidget);
+        expect(favListGets, getsAfterLoad);
+
+        // Switching to Read deselects Unread while keeping Downloaded -> only 811.
+        await tester.tap(find.byKey(favouriteFilterReadChipKey));
+        await tester.pump();
+        expect(find.text('Alpha 已下已读'), findsOneWidget);
+        expect(find.text('Alpha 已下未读'), findsNothing);
+        expect(favListGets, getsAfterLoad);
+
+        // Combine with title search that matches nothing -> empty-state clear resets both text and chips.
+        await tester.enterText(find.byKey(favouriteFilterInputKey), 'Beta');
+        await tester.pump();
+        expect(find.byKey(comicPagerClearFilterButtonKey), findsOneWidget);
+        await tester.tap(find.byKey(comicPagerClearFilterButtonKey));
+        await tester.pump();
+        expect(find.text('Alpha 已下已读'), findsOneWidget);
+        expect(find.text('Beta 未下未读'), findsOneWidget);
+        expect(
+          tester
+              .widget<FilterChip>(find.byKey(favouriteFilterAllChipKey))
+              .selected,
+          isTrue,
+        );
+        expect(favListGets, getsAfterLoad);
+
+        // Reactive refresh: marking 814 as read via methods.updateViewLog updates Unread filter without network calls.
+        await tester.tap(find.byKey(favouriteFilterUnreadChipKey));
+        await tester.pump();
+        expect(find.text('Beta 未下未读'), findsOneWidget);
+        await runRealAsync<void>(tester, () => methods.updateViewLog(814, 1));
+        await pumpUntil(
+          tester,
+          () => find.text('Beta 未下未读').evaluate().isEmpty,
+        );
+        expect(find.text('Alpha 已下未读'), findsOneWidget);
+        expect(favListGets, getsAfterLoad);
+
+        // Batch selection operates safely on visible filtered item (only 1 item visible).
+        await tester.tap(find.text('选择'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('全选'));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 1'), findsOneWidget);
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+
+        // Filter bar clear button resets status chips as well.
+        await tester.tap(find.byKey(favouriteFilterClearButtonKey));
+        await tester.pump();
+        expect(find.text('Beta 未下未读'), findsOneWidget);
+        expect(favListGets, getsAfterLoad);
+
+        expect(tester.takeException(), isNull);
+        await unmountAndDrain(tester);
+      },
+    );
   });
 }

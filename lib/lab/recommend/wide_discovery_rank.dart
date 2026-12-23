@@ -38,12 +38,22 @@
 import 'dart:math' as math;
 
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/lab/discover/creator_watch.dart'
+    show CreatorTitleEvidence, WatchedArtist, matchCreatorTitle;
 
 import 'discovery_mixer.dart';
 import 'recommend_helpers.dart';
 import 'tag_engine.dart';
 import 'tag_exposure.dart';
 import 'wide_feed_gate.dart';
+
+/// Bounded additive creator boost for a positive wide candidate matching a
+/// user-confirmed [WatchedArtist] via explicit artist marker.
+const double wideCreatorWatchMarkerBoost = 0.35;
+
+/// Bounded additive creator boost for a positive wide candidate matching a
+/// user-confirmed [WatchedArtist] via unstructured title text.
+const double wideCreatorWatchTitleBoost = 0.20;
 
 /// Hard upper bound on distinct unseen candidates passed to [mixDiscovery].
 const int _maxWideCandidates = 360;
@@ -95,9 +105,10 @@ List<DiscoveryPick> rankWidePicks({
   int minPageCount = defaultWideMinPageCount,
   int limit = 18,
   int? maxPerTag,
-  bool applyTagRarity = true,
+  bool applyTagRarity = false,
   Map<String, int>? tagMaxPages,
   List<DiscoveryPick> priorPicks = const <DiscoveryPick>[],
+  List<WatchedArtist> watchedArtists = const <WatchedArtist>[],
 }) {
   if (limit <= 0 || byTag.isEmpty) {
     return const <DiscoveryPick>[];
@@ -168,8 +179,12 @@ List<DiscoveryPick> rankWidePicks({
     final isPriorSeen =
         priorSeenIds.contains(pick.comic.id) &&
         !effectiveSelected.contains(pick.comic.id);
+    final creatorBoost = watchedArtists.isEmpty
+        ? 0.0
+        : _wideCreatorBoost(pick.comic.title, watchedArtists);
     final candidate = _WideCandidate(
       pick: pick,
+      rankingScore: quantizeRecommendScore(pick.score + creatorBoost),
       canonicalTags: canonicalTags,
       tagSetKey: canonicalTags.join('\x00'),
       baseOrder: i,
@@ -331,7 +346,7 @@ void _selectDiversifiedPositives({
         continue;
       }
       final factor = _diversityFactor(candidate, state);
-      final effective = quantizeRecommendScore(candidate.pick.score * factor);
+      final effective = quantizeRecommendScore(candidate.rankingScore * factor);
       if (best == null ||
           effective > bestEffective ||
           (effective == bestEffective &&
@@ -451,11 +466,17 @@ _WideCandidate? _selectDeepToPromote(
   Set<_WideCandidate> exclude = const <_WideCandidate>{},
 }) {
   var strongestPositiveScore = double.negativeInfinity;
+  var strongestSingleTagScore = double.negativeInfinity;
   DateTime? newestPositiveDate;
   for (final candidate in positives) {
     final score = candidate.pick.score;
     if (score > strongestPositiveScore) {
       strongestPositiveScore = score;
+    }
+    final tagCount = candidate.canonicalTags.length;
+    final singleTagEquiv = tagCount > 1 ? score / tagCount : score;
+    if (singleTagEquiv > strongestSingleTagScore) {
+      strongestSingleTagScore = singleTagEquiv;
     }
     final date = candidate.listedDate;
     if (date != null &&
@@ -463,8 +484,11 @@ _WideCandidate? _selectDeepToPromote(
       newestPositiveDate = date;
     }
   }
-  final relevanceFloor = strongestPositiveScore > 0.0
+  final multiTagFloor = strongestPositiveScore > 0.0
       ? strongestPositiveScore * _olderDeepRelevanceFloorRatio
+      : 0.0;
+  final singleTagFloor = strongestSingleTagScore > 0.0
+      ? strongestSingleTagScore * _olderDeepRelevanceFloorRatio
       : 0.0;
 
   _WideCandidate? bestDeep;
@@ -474,6 +498,9 @@ _WideCandidate? _selectDeepToPromote(
     if (!candidate.isPositiveDeep || exclude.contains(candidate)) {
       continue;
     }
+    final relevanceFloor = candidate.canonicalTags.length <= 1
+        ? singleTagFloor
+        : multiTagFloor;
     if (candidate.pick.score < relevanceFloor) {
       continue;
     }
@@ -539,8 +566,31 @@ DateTime? _utcCalendarDate(DateTime? value) {
   return DateTime.utc(utc.year, utc.month, utc.day);
 }
 
+double _wideCreatorBoost(String title, List<WatchedArtist> watchedArtists) {
+  if (title.isEmpty || watchedArtists.isEmpty) {
+    return 0.0;
+  }
+  var best = 0.0;
+  for (final artist in watchedArtists) {
+    final match = matchCreatorTitle(title, artist);
+    if (match == null) {
+      continue;
+    }
+    final boost = match.evidence == CreatorTitleEvidence.artistMarker
+        ? wideCreatorWatchMarkerBoost
+        : wideCreatorWatchTitleBoost;
+    if (boost > best) {
+      best = boost;
+      if (best >= wideCreatorWatchMarkerBoost) {
+        break;
+      }
+    }
+  }
+  return best;
+}
+
 int _compareWideCandidates(_WideCandidate a, _WideCandidate b) {
-  final byScore = b.pick.score.compareTo(a.pick.score);
+  final byScore = b.rankingScore.compareTo(a.rankingScore);
   if (byScore != 0) {
     return byScore;
   }
@@ -570,6 +620,7 @@ Map<String, int> _buildWidePriorTagExposure(
 
 class _WideCandidate {
   final DiscoveryPick pick;
+  final double rankingScore;
   final List<String> canonicalTags;
   final String tagSetKey;
   final int baseOrder;
@@ -583,6 +634,7 @@ class _WideCandidate {
 
   _WideCandidate({
     required this.pick,
+    required this.rankingScore,
     required this.canonicalTags,
     required this.tagSetKey,
     required this.baseOrder,

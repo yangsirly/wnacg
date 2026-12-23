@@ -8,6 +8,7 @@ import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/download_thread_count.dart';
 import 'package:wnacg/screens/components/download_info_card.dart';
 import 'package:wnacg/screens/downloads_screen.dart';
+import 'package:wnacg/screens/exporting_screen.dart';
 
 ComicDownloadDto _dto({
   required int id,
@@ -18,6 +19,9 @@ ComicDownloadDto _dto({
   bool deleting = false,
   bool fetchedInfo = true,
   bool fetchPage = true,
+  String lastErrorCode = '',
+  String lastErrorMessage = '',
+  String lastErrorHost = '',
 }) {
   return ComicDownloadDto(
     host: 'https://offline.invalid',
@@ -32,6 +36,9 @@ ComicDownloadDto _dto({
     pageDown: pageDown,
     deleting: deleting,
     coverPath: '',
+    lastErrorCode: lastErrorCode,
+    lastErrorMessage: lastErrorMessage,
+    lastErrorHost: lastErrorHost,
   );
 }
 
@@ -80,12 +87,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: theme,
-          home: Scaffold(
-            body: DownloadInfoCard(
-              pausedComic,
-              selected: true,
-            ),
-          ),
+          home: Scaffold(body: DownloadInfoCard(pausedComic, selected: true)),
         ),
       );
       await tester.pump();
@@ -100,10 +102,12 @@ void main() {
       expect(progress.color, theme.colorScheme.outline);
 
       final container = tester.widget<Container>(
-        find.descendant(
-          of: find.byType(DownloadInfoCard),
-          matching: find.byType(Container),
-        ).first,
+        find
+            .descendant(
+              of: find.byType(DownloadInfoCard),
+              matching: find.byType(Container),
+            )
+            .first,
       );
       final decoration = container.decoration! as BoxDecoration;
       expect(
@@ -268,7 +272,9 @@ void main() {
             progressThrottleForTest: const Duration(milliseconds: 100),
             loadDownloadsForTest: () async {
               loadCalls++;
-              return ComicDownloadsRes(downloads: List<ComicDownloadDto>.of(items));
+              return ComicDownloadsRes(
+                downloads: List<ComicDownloadDto>.of(items),
+              );
             },
           ),
         ),
@@ -454,6 +460,82 @@ void main() {
       await tester.tap(find.byKey(downloadsClearFiltersButtonKey));
       await tester.pump();
       expect(find.text('Other Completed'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 5));
+    },
+  );
+
+  testWidgets(
+    'failed banner shows diagnostics and inline switch mirror, Wi-Fi banner triggers mobile override, and bulk export filters incomplete items',
+    (tester) async {
+      final waitingForWifi = ValueNotifier<bool>(true);
+      addTearDown(waitingForWifi.dispose);
+      var switchMirrorCalls = 0;
+      var allowMobileCalls = 0;
+
+      final items = <ComicDownloadDto>[
+        _dto(
+          id: 11,
+          title: 'Failed Mirror Item',
+          status: downloads_backend.downloadStatusFailed,
+          lastErrorCode: 'network',
+          lastErrorMessage: '网络连接失败，请检查网络或切换分流',
+          lastErrorHost: 'https://old-mirror.invalid',
+        ),
+        _dto(
+          id: 12,
+          title: 'Ready Export Item',
+          status: downloads_backend.downloadStatusSuccess,
+          pageDown: 10,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            downloadWaitingForWifiForTest: waitingForWifi,
+            allowMobileDownloadsOnceForTest: () {
+              allowMobileCalls++;
+              waitingForWifi.value = false;
+            },
+            chooseHostForTest: (context) async {
+              switchMirrorCalls++;
+              return true;
+            },
+            loadDownloadsForTest: () async =>
+                ComicDownloadsRes(downloads: items),
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      // Wi-Fi waiting banner is shown and one-tap button invokes override.
+      expect(find.byKey(downloadsWifiWaitingBannerKey), findsOneWidget);
+      expect(find.byKey(downloadsAllowMobileOnceButtonKey), findsOneWidget);
+      await tester.tap(find.byKey(downloadsAllowMobileOnceButtonKey));
+      await tester.pump();
+      expect(allowMobileCalls, 1);
+      expect(find.byKey(downloadsWifiWaitingBannerKey), findsNothing);
+
+      // Failed banner shows diagnostic reason, failing host, and inline switch mirror.
+      expect(find.textContaining('网络连接失败，请检查网络或切换分流'), findsWidgets);
+      expect(find.textContaining('old-mirror.invalid'), findsWidgets);
+      expect(find.byKey(downloadsSwitchMirrorButtonKey), findsOneWidget);
+      await tester.tap(find.byKey(downloadsSwitchMirrorButtonKey));
+      await tester.pump();
+      expect(switchMirrorCalls, 1);
+
+      // Multi-select both failed + completed -> bulk export filters out failed item and opens ExportingScreen([12]).
+      await tester.longPress(find.text('Failed Mirror Item'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
+      await tester.pump();
+      expect(find.byKey(downloadsBulkExportButtonKey), findsOneWidget);
+
+      await tester.tap(find.byKey(downloadsBulkExportButtonKey));
+      await tester.pumpAndSettle();
+      expect(find.byType(ExportingScreen), findsOneWidget);
+      expect(find.text('您一共选择了 1 部漫画'), findsOneWidget);
 
       await tester.pump(const Duration(seconds: 5));
     },

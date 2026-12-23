@@ -72,7 +72,7 @@ class _FakeWebViewWidget extends PlatformInAppWebViewWidget {
 
 class _FakeWebViewController extends PlatformInAppWebViewController {
   _FakeWebViewController(super.params, {this.currentUrl})
-      : super.implementation();
+    : super.implementation();
 
   WebUri? currentUrl;
 
@@ -189,10 +189,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(
-          fakeCookieManager.deletedUrls,
-          equals(<String>['$_originStr/']),
-        );
+        expect(fakeCookieManager.deletedUrls, equals(<String>['$_originStr/']));
         expect(fakeCookieManager.deleteAllCount, 0);
         expect(fakePlatform.serviceWorkerControllerCreations, 0);
         expect(fakePlatform.createdWidgets.length, 1);
@@ -260,7 +257,9 @@ void main() {
           await winIntercept(
             fakeController,
             WebResourceRequest(
-              url: WebUri('https://challenges.cloudflare.com/turnstile/v0/api.js'),
+              url: WebUri(
+                'https://challenges.cloudflare.com/turnstile/v0/api.js',
+              ),
               method: 'GET',
               isForMainFrame: true,
             ),
@@ -275,8 +274,7 @@ void main() {
               method: 'GET',
               isForMainFrame: true,
             ),
-          ))
-              ?.statusCode,
+          ))?.statusCode,
           403,
         );
 
@@ -554,8 +552,7 @@ void main() {
               method: 'GET',
               isForMainFrame: false,
             ),
-          ))
-              ?.statusCode,
+          ))?.statusCode,
           403,
         );
       },
@@ -616,8 +613,7 @@ void main() {
               method: 'GET',
               isForMainFrame: true,
             ),
-          ))
-              ?.statusCode,
+          ))?.statusCode,
           403,
         );
         expect(
@@ -705,13 +701,15 @@ void main() {
           );
         }
 
-        // Platform disclosure accurately separates unattached ServiceWorker from WebView limits.
+        // Platform disclosure stays in plain Chinese without raw WebView API names.
         expect(
           LoginWebViewPolicy.platformRestrictionNotice,
           allOf([
-            contains('当前未接入进程级 Service Worker 拦截'),
-            contains('无法拦截内联脚本'),
-            isNot(contains('无法拦截已注册的 Service Worker')),
+            contains('当前分流隔离'),
+            contains('广告与弹窗拦截'),
+            contains('无法拦截页面本身内嵌的推广内容'),
+            isNot(contains('Service Worker')),
+            isNot(contains('shouldInterceptRequest')),
           ]),
         );
 
@@ -741,14 +739,13 @@ void main() {
           ),
         ];
 
-        await tester.tap(find.byKey(const ValueKey('site_login_complete_button')));
+        await tester.tap(
+          find.byKey(const ValueKey('site_login_complete_button')),
+        );
         await tester.pumpAndSettle();
 
         expect(savedCookies, equals(<String>['MPIC_AUTH=subpath_val']));
-        expect(
-          fakeCookieManager.queriedUrls,
-          contains('$_originStr/users/'),
-        );
+        expect(fakeCookieManager.queriedUrls, contains('$_originStr/users/'));
       },
     );
   });

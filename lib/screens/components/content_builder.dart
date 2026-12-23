@@ -11,14 +11,14 @@ class ContentBuilder<T> extends StatelessWidget {
   final bool refreshOnHostChange;
 
   const ContentBuilder({
-    Key? key,
+    super.key,
     required this.future,
     required this.onRefresh,
     required this.successBuilder,
     this.loadingBuilder,
     this.loadingLabel = '加载中',
     this.refreshOnHostChange = true,
-  }) : super(key: key);
+  });
 
   @override
   Widget build(BuildContext context) {

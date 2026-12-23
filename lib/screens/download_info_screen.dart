@@ -10,6 +10,7 @@ import '../backend/offline.dart';
 import '../basic/commons.dart';
 import '../basic/methods.dart';
 import '../configs/content_convert.dart';
+import '../configs/host.dart' as host_config;
 import 'browser_screen.dart';
 import 'comic_info_screen.dart';
 import 'comic_reader_screen.dart';
@@ -23,6 +24,9 @@ import 'components/quick_resume.dart';
 
 const Key downloadInfoStatusBannerKey = Key('DOWNLOAD_INFO_STATUS_BANNER');
 const Key downloadInfoRetryButtonKey = Key('DOWNLOAD_INFO_RETRY_BUTTON');
+const Key downloadInfoSwitchMirrorButtonKey = Key(
+  'DOWNLOAD_INFO_SWITCH_MIRROR_BUTTON',
+);
 const Key downloadInfoOnlineDetailButtonKey = Key(
   'DOWNLOAD_INFO_ONLINE_DETAIL_BUTTON',
 );
@@ -37,12 +41,13 @@ class DownloadInfoScreen extends StatefulWidget {
   _retryFailedDownloadForTest;
   final Future<ComicPagesResult> Function(int comicId)?
   _loadOfflinePagesForTest;
+  final Future<bool> Function(BuildContext context)? _chooseHostForTest;
   final ValueListenable<bool>? _downloadBusyForTest;
   final Duration? _progressThrottleForTest;
 
   const DownloadInfoScreen(
     this.e, {
-    Key? key,
+    super.key,
     @visibleForTesting
     Future<ComicDownloadInfoDto> Function(int comicId)? loadDownloadInfoForTest,
     @visibleForTesting
@@ -50,14 +55,16 @@ class DownloadInfoScreen extends StatefulWidget {
     retryFailedDownloadForTest,
     @visibleForTesting
     Future<ComicPagesResult> Function(int comicId)? loadOfflinePagesForTest,
+    @visibleForTesting
+    Future<bool> Function(BuildContext context)? chooseHostForTest,
     @visibleForTesting ValueListenable<bool>? downloadBusyForTest,
     @visibleForTesting Duration? progressThrottleForTest,
   }) : _loadDownloadInfoForTest = loadDownloadInfoForTest,
        _retryFailedDownloadForTest = retryFailedDownloadForTest,
        _loadOfflinePagesForTest = loadOfflinePagesForTest,
+       _chooseHostForTest = chooseHostForTest,
        _downloadBusyForTest = downloadBusyForTest,
-       _progressThrottleForTest = progressThrottleForTest,
-       super(key: key);
+       _progressThrottleForTest = progressThrottleForTest;
 
   @override
   State<StatefulWidget> createState() => _DownloadInfoScreenState();
@@ -124,13 +131,23 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
         a.pageDown == b.pageDown &&
         a.deleting == b.deleting &&
         a.description == b.description &&
+        a.lastErrorCode == b.lastErrorCode &&
+        a.lastErrorMessage == b.lastErrorMessage &&
+        a.lastErrorHost == b.lastErrorHost &&
         listEquals(a.labels, b.labels) &&
         listEquals(a.tags, b.tags);
+  }
+
+  void _onHostChanged(_) {
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   @override
   void initState() {
     super.initState();
+    host_config.hostEvent.subscribe(_onHostChanged);
     unawaited(_loadInitial());
     unawaited(_reloadViewPosition());
   }
@@ -227,12 +244,22 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
 
   @override
   void dispose() {
+    host_config.hostEvent.unsubscribe(_onHostChanged);
     _loadSeq++;
     _positionLoadSeq++;
     _openReaderSeq++;
     _openingReader = false;
     _positionNotifier.dispose();
     super.dispose();
+  }
+
+  Future<void> _switchMirror() async {
+    final picker = widget._chooseHostForTest ?? host_config.chooseHost;
+    final changed = await picker(context);
+    if (!mounted) return;
+    if (changed) {
+      setState(() {});
+    }
   }
 
   Future<void> _retryFailedDownload(ComicDownloadInfoDto info) async {
@@ -249,8 +276,9 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
       if (retryFn != null) {
         await retryFn(info);
       } else {
+        final targetHost = host_config.activeHostOrNull() ?? info.host;
         await downloads_backend.pushToDownloads(
-          host: info.host,
+          host: targetHost,
           comics: <ComicSimple>[
             ComicSimple(
               id: info.id,
@@ -531,10 +559,20 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
         : isPending
         ? '下载中'
         : '下载未完成';
+    final String errorReason = isFailed ? info.lastErrorMessage.trim() : '';
+    final String failingHostLabel = isFailed
+        ? host_config.formatMirrorHostLabel(
+            info.lastErrorHost.trim().isNotEmpty
+                ? info.lastErrorHost
+                : info.host,
+          )
+        : '';
+    final String activeMirrorLabel = host_config.currentHost();
+
     final String statusHint = isDeleting
         ? '该下载正在删除中，暂不可离线阅读或重试'
         : isFailed
-        ? '部分页面下载失败，重试将保留已下载的页面'
+        ? (errorReason.isNotEmpty ? errorReason : '部分页面下载失败，重试将保留已下载的页面')
         : isPaused
         ? '下载已暂停，已下载的页面会保留，点击继续下载可恢复任务'
         : isPending
@@ -586,9 +624,29 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
           Text(
             statusHint,
             style: theme.textTheme.bodySmall?.copyWith(
-              color: colorScheme.onSurfaceVariant,
+              color: isFailed
+                  ? colorScheme.error
+                  : colorScheme.onSurfaceVariant,
             ),
           ),
+          if (isFailed) ...[
+            if (failingHostLabel.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                '失败分流：$failingHostLabel',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+            const SizedBox(height: 2),
+            Text(
+              '当前分流：$activeMirrorLabel（重试将自动使用当前分流并保留已下页面）',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
           if (showProgressBar) ...[
             const SizedBox(height: 8),
             ClipRRect(
@@ -621,6 +679,13 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
                           )
                         : const Icon(Icons.refresh, size: 18),
                     label: Text(_retrying ? '正在重试…' : '重试下载'),
+                  ),
+                if (isFailed)
+                  OutlinedButton.icon(
+                    key: downloadInfoSwitchMirrorButtonKey,
+                    onPressed: _retrying ? null : _switchMirror,
+                    icon: const Icon(Icons.swap_horiz, size: 18),
+                    label: const Text('切换分流'),
                   ),
                 if (isPaused)
                   FilledButton.icon(

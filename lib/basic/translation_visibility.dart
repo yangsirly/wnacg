@@ -1,9 +1,9 @@
-import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/basic/serial_async_queue.dart';
 
 /// Classification of whether a comic is already Chinese-translated.
 enum ComicTranslationStatus {
@@ -67,7 +67,7 @@ final LinkedHashMap<int, ComicTranslationStatus> _memoryCache =
     LinkedHashMap<int, ComicTranslationStatus>();
 String? _loadedDataDirPath;
 Future<bool>? _diskLoadFuture;
-Future<void>? _cacheWriteLock;
+final SerialAsyncQueue _cacheWriteQueue = SerialAsyncQueue();
 int _invalidationEpoch = 0;
 
 /// Monotonic counter bumped on clear/remove/reset to cancel stale async writes.
@@ -115,7 +115,7 @@ Future<void> saveCachedComicTranslationStatus(
   final startEpoch = expectedEpoch ?? _invalidationEpoch;
   if (_invalidationEpoch != startEpoch) return;
 
-  await _runCacheWrite(() async {
+  await _cacheWriteQueue.run(() async {
     if (_invalidationEpoch != startEpoch) return;
     await _ensureDiskCacheLoaded();
     if (_invalidationEpoch != startEpoch) return;
@@ -158,7 +158,7 @@ Future<void> removeCachedComicTranslationStatus(int comicId) async {
   if (comicId <= 0) return;
   _invalidationEpoch++;
   final removedSync = _memoryCache.remove(comicId) != null;
-  await _runCacheWrite(() async {
+  await _cacheWriteQueue.run(() async {
     await _ensureDiskCacheLoaded();
     final removedAfterLoad = _memoryCache.remove(comicId) != null;
     if (removedSync || removedAfterLoad) {
@@ -169,7 +169,7 @@ Future<void> removeCachedComicTranslationStatus(int comicId) async {
 
 /// Prunes cached IDs that no longer exist in `view_log` (e.g. after auto-expiry).
 Future<void> pruneCachedComicTranslationStatusesAgainstViewLog() async {
-  await _runCacheWrite(() async {
+  await _cacheWriteQueue.run(() async {
     if (_currentDataDirPath() == null) return;
     final trimmedOnLoad = await _ensureDiskCacheLoaded();
     if (_memoryCache.isEmpty) {
@@ -208,7 +208,7 @@ Future<void> pruneCachedComicTranslationStatusesAgainstViewLog() async {
 Future<void> clearCachedComicTranslationStatuses() async {
   _invalidationEpoch++;
   _memoryCache.clear();
-  await _runCacheWrite(() async {
+  await _cacheWriteQueue.run(() async {
     _memoryCache.clear();
     _diskLoadFuture = null;
     _loadedDataDirPath = _currentDataDirPath();
@@ -217,19 +217,6 @@ Future<void> clearCachedComicTranslationStatuses() async {
       await storage.writeProperty(comicTranslationStatusCachePropertyKey, '');
     } catch (_) {}
   });
-}
-
-Future<void> _runCacheWrite(Future<void> Function() action) async {
-  final previous = _cacheWriteLock;
-  final current = Completer<void>();
-  _cacheWriteLock = current.future;
-  try {
-    if (previous != null) await previous;
-    await action();
-  } finally {
-    if (identical(_cacheWriteLock, current.future)) _cacheWriteLock = null;
-    if (!current.isCompleted) current.complete();
-  }
 }
 
 String? _currentDataDirPath() {

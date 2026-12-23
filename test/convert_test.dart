@@ -608,54 +608,48 @@ void main() {
       },
     );
 
-    testWidgets(
-      'CcText, CcSelectableText, and CcBuilder rebuild on mode change',
-      (WidgetTester tester) async {
-        resetContentConvertForTest();
+    testWidgets('CcText and CcBuilder rebuild on mode change', (
+      WidgetTester tester,
+    ) async {
+      resetContentConvertForTest();
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: Column(
-                children: [
-                  const CcText('发现头发 / 乾燥的乾隆'),
-                  const CcSelectableText('皇后以后'),
-                  CcBuilder((context) => Text(ccConvert('😀简体中文🔥'))),
-                ],
-              ),
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                const CcText('发现头发 / 乾燥的乾隆'),
+                CcBuilder((context) => Text(ccConvert('😀简体中文🔥'))),
+              ],
             ),
           ),
-        );
+        ),
+      );
 
-        expect(find.text('发现头发 / 乾燥的乾隆'), findsOneWidget);
-        expect(find.text('皇后以后'), findsOneWidget);
-        expect(find.text('😀简体中文🔥'), findsOneWidget);
+      expect(find.text('发现头发 / 乾燥的乾隆'), findsOneWidget);
+      expect(find.text('😀简体中文🔥'), findsOneWidget);
 
-        await tester.runAsync(
-          () => setContentConvertMode(ContentConvertMode.s2t, persist: false),
-        );
-        await tester.pump();
+      await tester.runAsync(
+        () => setContentConvertMode(ContentConvertMode.s2t, persist: false),
+      );
+      await tester.pump();
 
-        expect(find.text('發現頭髮 / 乾燥的乾隆'), findsOneWidget);
-        expect(find.text('皇后以後'), findsOneWidget);
-        expect(find.text('😀簡體中文🔥'), findsOneWidget);
+      expect(find.text('發現頭髮 / 乾燥的乾隆'), findsOneWidget);
+      expect(find.text('😀簡體中文🔥'), findsOneWidget);
 
-        await tester.runAsync(
-          () => setContentConvertMode(ContentConvertMode.t2s, persist: false),
-        );
-        await tester.pump();
+      await tester.runAsync(
+        () => setContentConvertMode(ContentConvertMode.t2s, persist: false),
+      );
+      await tester.pump();
 
-        expect(find.text('发现头发 / 干燥的乾隆'), findsOneWidget);
-        expect(find.text('皇后以后'), findsOneWidget);
-        expect(find.text('😀简体中文🔥'), findsOneWidget);
+      expect(find.text('发现头发 / 干燥的乾隆'), findsOneWidget);
+      expect(find.text('😀简体中文🔥'), findsOneWidget);
 
-        await setContentConvertMode(ContentConvertMode.off, persist: false);
-        await tester.pump();
+      await setContentConvertMode(ContentConvertMode.off, persist: false);
+      await tester.pump();
 
-        expect(find.text('发现头发 / 乾燥的乾隆'), findsOneWidget);
-        expect(find.text('皇后以后'), findsOneWidget);
-        expect(find.text('😀简体中文🔥'), findsOneWidget);
-      },
-    );
+      expect(find.text('发现头发 / 乾燥的乾隆'), findsOneWidget);
+      expect(find.text('😀简体中文🔥'), findsOneWidget);
+    });
   });
 }

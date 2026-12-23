@@ -11,6 +11,10 @@ import 'package:wnacg/backend/cloud_sync/cloud_sync_model.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_scheduler.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_store.dart';
 
+const int cloudSyncBucketUploadConcurrency = 2;
+const int cloudSyncHistoryUploadConcurrency = 1;
+const int cloudSyncBucketDownloadConcurrency = 4;
+
 class CloudSyncController extends CloudSyncScreenModel {
   CloudSyncController({
     required this.secrets,
@@ -26,10 +30,7 @@ class CloudSyncController extends CloudSyncScreenModel {
        _httpClient = httpClient,
        _httpClientFactory = httpClientFactory,
        _cryptoWorker = cryptoWorker ?? const CloudSyncCryptoWorker(),
-       scheduler = CloudSyncScheduler(
-         clock: clock,
-         connectivity: connectivity,
-       );
+       scheduler = CloudSyncScheduler(clock: clock, connectivity: connectivity);
 
   final CloudSyncSecretStore secrets;
   final CloudSyncLocalStore local;
@@ -43,6 +44,7 @@ class CloudSyncController extends CloudSyncScreenModel {
 
   Timer? _timer;
   bool _flushing = false;
+  Future<void> _applyLock = Future<void>.value();
   Uint8List? _dataKey;
   Uint8List _wrappedKey = Uint8List(0);
   final Map<String, int> _revs = <String, int>{};
@@ -264,18 +266,16 @@ class CloudSyncController extends CloudSyncScreenModel {
         );
         _stamps = exported.stamps;
         try {
-          for (final name in cloudSyncBucketNames) {
-            if (!scheduler.allowsUpload(name)) {
-              _errors[name] = '等待 Wi-Fi 且电量充足后再同步';
-              continue;
-            }
-            await _pushBucket(
-              name,
-              document: exported.buckets[name] ?? <String, Object?>{},
-              exportError: exported.bucketErrors[name],
-              client: client,
-            );
-          }
+          await _pushBucketsBatch(
+            bucketNames: cloudSyncBucketNames,
+            documents: exported.buckets,
+            exportErrors: exported.bucketErrors,
+            client: client,
+            checkScheduler: true,
+            clearDigestsBeforeSeal: false,
+            isolateNonAuthErrors: false,
+            reportScheduler: false,
+          );
         } finally {
           await _persistMeta();
         }
@@ -299,7 +299,8 @@ class CloudSyncController extends CloudSyncScreenModel {
   @override
   Future<void> signOut() async {
     try {
-      if (serverUrl.isNotEmpty && await secrets.read(cloudSyncTokenName) != null) {
+      if (serverUrl.isNotEmpty &&
+          await secrets.read(cloudSyncTokenName) != null) {
         await _withClient((client) => client.deleteSession());
       }
     } catch (_) {
@@ -355,20 +356,16 @@ class CloudSyncController extends CloudSyncScreenModel {
         );
         _stamps = exported.stamps;
         metaDirty = true;
-        for (final name in due) {
-          try {
-            await _pushBucket(
-              name,
-              document: exported.buckets[name] ?? <String, Object?>{},
-              exportError: exported.bucketErrors[name],
-              client: client,
-            );
-            scheduler.noteSuccess(name);
-          } catch (error) {
-            scheduler.noteFailure(name);
-            _errors[name] = await _handleError(error);
-          }
-        }
+        await _pushBucketsBatch(
+          bucketNames: due,
+          documents: exported.buckets,
+          exportErrors: exported.bucketErrors,
+          client: client,
+          checkScheduler: false,
+          clearDigestsBeforeSeal: false,
+          isolateNonAuthErrors: true,
+          reportScheduler: true,
+        );
       });
     } catch (error) {
       final message = await _handleError(error);
@@ -431,11 +428,15 @@ class CloudSyncController extends CloudSyncScreenModel {
   }
 
   Future<String> _handleError(Object error) async {
-    if (error is CloudSyncProtocolException &&
-        (error.statusCode == 401 || error.statusCode == 403)) {
+    if (_isAuthError(error)) {
       await secrets.delete(cloudSyncTokenName);
     }
     return _describeError(error);
+  }
+
+  bool _isAuthError(Object error) {
+    return error is CloudSyncProtocolException &&
+        (error.statusCode == 401 || error.statusCode == 403);
   }
 
   String _describeError(Object error) {
@@ -478,6 +479,7 @@ class CloudSyncController extends CloudSyncScreenModel {
   Future<void> _ensureSession({CloudSyncClient? client}) async {
     final existing = await secrets.read(cloudSyncTokenName);
     if (existing != null && existing.isNotEmpty) {
+      client?.cacheToken(existing);
       return;
     }
     final login = await loginReader();
@@ -494,38 +496,158 @@ class CloudSyncController extends CloudSyncScreenModel {
     }
 
     final grant = client != null ? await open(client) : await _withClient(open);
+    client?.cacheToken(grant.token);
     await secrets.write(cloudSyncTokenName, grant.token);
   }
 
-  Future<void> _pushBucket(
-    String name, {
-    required Map<String, Object?> document,
+  Future<void> _pushBucketsBatch({
+    required List<String> bucketNames,
+    required Map<String, Map<String, Object?>> documents,
+    required Map<String, String> exportErrors,
     required CloudSyncClient client,
-    String? exportError,
+    required bool checkScheduler,
+    required bool clearDigestsBeforeSeal,
+    required bool isolateNonAuthErrors,
+    required bool reportScheduler,
   }) async {
-    if (exportError != null) {
-      _errors[name] = exportError;
+    final toSeal = <CloudSyncSealDocumentInput>[];
+    final docsByBucket = <String, Map<String, Object?>>{};
+    for (final name in bucketNames) {
+      if (checkScheduler && !scheduler.allowsUpload(name)) {
+        _errors[name] = '等待 Wi-Fi 且电量充足后再同步';
+        continue;
+      }
+      if (clearDigestsBeforeSeal) {
+        _digests.remove(name);
+      }
+      final exportError = exportErrors[name];
+      if (exportError != null) {
+        _errors[name] = exportError;
+        if (reportScheduler) {
+          scheduler.noteSuccess(name);
+        }
+        continue;
+      }
+      final doc = documents[name] ?? <String, Object?>{};
+      if (cloudSyncBucketIsEmpty(name, doc)) {
+        _errors.remove(name);
+        if (reportScheduler) {
+          scheduler.noteSuccess(name);
+        }
+        continue;
+      }
+      final rev = _revs[name] ?? 0;
+      docsByBucket[name] = doc;
+      toSeal.add(
+        CloudSyncSealDocumentInput(
+          bucket: name,
+          document: doc,
+          skipIfDigestMatches: rev > 0 ? _digests[name] : null,
+        ),
+      );
+    }
+    if (toSeal.isEmpty) {
       return;
     }
-    var currentDocument = document;
-    if (cloudSyncBucketIsEmpty(name, currentDocument)) {
-      _errors.remove(name);
+
+    final sealedMap = await _cryptoWorker.sealDocuments(
+      documents: toSeal,
+      dataKey: _dataKey!,
+      wrappedKey: _wrappedKey,
+    );
+
+    final toUpload = <String>[];
+    for (final input in toSeal) {
+      final prepared = sealedMap[input.bucket]!;
+      if (prepared.skippedUnchanged) {
+        _errors.remove(input.bucket);
+        if (reportScheduler) {
+          scheduler.noteSuccess(input.bucket);
+        }
+      } else {
+        toUpload.add(input.bucket);
+      }
+    }
+    if (toUpload.isEmpty) {
       return;
     }
+
+    final historyUploads = <String>[];
+    final otherUploads = <String>[];
+    for (final name in toUpload) {
+      if (name == 'history') {
+        historyUploads.add(name);
+      } else {
+        otherUploads.add(name);
+      }
+    }
+
+    Object? firstError;
+    var stopRequested = false;
+    var tokenDeleted = false;
+
+    Future<void> runBucket(String name) async {
+      try {
+        await _uploadPreparedBucket(
+          name,
+          initialDocument: docsByBucket[name]!,
+          initialSealed: sealedMap[name]!,
+          client: client,
+        );
+        if (reportScheduler) {
+          scheduler.noteSuccess(name);
+        }
+      } catch (error) {
+        if (isolateNonAuthErrors) {
+          if (reportScheduler) {
+            scheduler.noteFailure(name);
+          }
+          if (_isAuthError(error)) {
+            stopRequested = true;
+            if (!tokenDeleted) {
+              tokenDeleted = true;
+              await secrets.delete(cloudSyncTokenName);
+            }
+          }
+          _errors[name] = _describeError(error);
+        } else {
+          firstError ??= error;
+          stopRequested = true;
+        }
+      }
+    }
+
+    await Future.wait(<Future<void>>[
+      _runBoundedPool(
+        otherUploads,
+        concurrency: cloudSyncBucketUploadConcurrency,
+        shouldStop: () => stopRequested,
+        task: runBucket,
+      ),
+      _runBoundedPool(
+        historyUploads,
+        concurrency: cloudSyncHistoryUploadConcurrency,
+        shouldStop: () => stopRequested,
+        task: runBucket,
+      ),
+    ]);
+
+    if (firstError != null) {
+      throw firstError!;
+    }
+  }
+
+  Future<void> _uploadPreparedBucket(
+    String name, {
+    required Map<String, Object?> initialDocument,
+    required SealedCloudSyncDocument initialSealed,
+    required CloudSyncClient client,
+  }) async {
+    var currentDocument = initialDocument;
+    var prepared = initialSealed;
     var rev = _revs[name] ?? 0;
     var retries = 0;
     while (true) {
-      final prepared = await _cryptoWorker.sealDocument(
-        bucket: name,
-        document: currentDocument,
-        dataKey: _dataKey!,
-        wrappedKey: _wrappedKey,
-        skipIfDigestMatches: rev > 0 && retries == 0 ? _digests[name] : null,
-      );
-      if (prepared.skippedUnchanged) {
-        _errors.remove(name);
-        return;
-      }
       try {
         final saved = await client.putBucket(
           name: name,
@@ -553,9 +675,15 @@ class CloudSyncController extends CloudSyncScreenModel {
         if (merged.viewLogCleanChanged) {
           viewLogCleanNotice = cloudSyncViewLogCleanNotice;
         }
-        await _applyDocuments(<String, Map<String, Object?>>{
+        await _applyDocumentsSerialized(<String, Map<String, Object?>>{
           name: currentDocument,
         });
+        prepared = await _cryptoWorker.sealDocument(
+          bucket: name,
+          document: currentDocument,
+          dataKey: _dataKey!,
+          wrappedKey: _wrappedKey,
+        );
       }
     }
   }
@@ -576,21 +704,68 @@ class CloudSyncController extends CloudSyncScreenModel {
       final merged = <String, Map<String, Object?>>{};
       var notice = false;
       try {
+        final fetchBuckets = <String>[];
         for (final name in cloudSyncBucketNames) {
           final exportError = exported.bucketErrors[name];
           if (exportError != null) {
             _errors[name] = exportError;
             continue;
           }
-          final remoteBucket = await activeClient.getBucket(name);
-          if (remoteBucket == null) {
-            continue;
+          fetchBuckets.add(name);
+        }
+
+        final fetched = <String, CloudSyncRemoteBucket>{};
+        Object? firstFetchError;
+        var stopFetch = false;
+        await _runBoundedPool(
+          fetchBuckets,
+          concurrency: cloudSyncBucketDownloadConcurrency,
+          shouldStop: () => stopFetch,
+          task: (name) async {
+            try {
+              final remoteBucket = await activeClient.getBucket(name);
+              if (remoteBucket != null) {
+                fetched[name] = remoteBucket;
+              }
+            } catch (error) {
+              firstFetchError ??= error;
+              stopFetch = true;
+            }
+          },
+        );
+        if (firstFetchError != null) {
+          throw firstFetchError!;
+        }
+
+        final openInputs = <CloudSyncOpenDocumentInput>[
+          for (final name in fetchBuckets)
+            if (fetched.containsKey(name))
+              CloudSyncOpenDocumentInput(
+                bucket: name,
+                ciphertext: fetched[name]!.ciphertext,
+              ),
+        ];
+        final openedMap = await _cryptoWorker.openDocuments(
+          documents: openInputs,
+          dataKey: _dataKey!,
+        );
+        for (final input in openInputs) {
+          final name = input.bucket;
+          final opened = openedMap[name]!;
+          if (_wrappedKey.isEmpty && opened.wrappedKey.isNotEmpty) {
+            _wrappedKey = opened.wrappedKey;
+            unawaited(
+              secrets.write(
+                cloudSyncWrappedKeyName,
+                base64Encode(opened.wrappedKey),
+              ),
+            );
           }
-          final remote = await _openDocument(name, remoteBucket.ciphertext);
+          final remoteBucket = fetched[name]!;
           final result = mergeCloudSyncBucket(
             name,
             exported.buckets[name],
-            remote,
+            opened.document,
           );
           merged[name] = result.document;
           _revs[name] = remoteBucket.rev;
@@ -603,21 +778,19 @@ class CloudSyncController extends CloudSyncScreenModel {
           viewLogCleanNotice = cloudSyncViewLogCleanNotice;
         }
         if (merged.isNotEmpty) {
-          await _applyDocuments(merged, snapshot: snapshot);
+          await _applyDocumentsSerialized(merged, snapshot: snapshot);
         }
-        if (uploadMerged) {
-          for (final name in merged.keys) {
-            if (!scheduler.allowsUpload(name)) {
-              _errors[name] = '等待 Wi-Fi 且电量充足后再同步';
-              continue;
-            }
-            _digests.remove(name);
-            await _pushBucket(
-              name,
-              document: merged[name]!,
-              client: activeClient,
-            );
-          }
+        if (uploadMerged && merged.isNotEmpty) {
+          await _pushBucketsBatch(
+            bucketNames: merged.keys.toList(),
+            documents: merged,
+            exportErrors: const <String, String>{},
+            client: activeClient,
+            checkScheduler: true,
+            clearDigestsBeforeSeal: true,
+            isolateNonAuthErrors: false,
+            reportScheduler: false,
+          );
         }
       } finally {
         await _persistMeta();
@@ -668,13 +841,26 @@ class CloudSyncController extends CloudSyncScreenModel {
     if (_wrappedKey.isEmpty && opened.wrappedKey.isNotEmpty) {
       _wrappedKey = opened.wrappedKey;
       unawaited(
-        secrets.write(
-          cloudSyncWrappedKeyName,
-          base64Encode(opened.wrappedKey),
-        ),
+        secrets.write(cloudSyncWrappedKeyName, base64Encode(opened.wrappedKey)),
       );
     }
     return opened.document;
+  }
+
+  Future<void> _applyDocumentsSerialized(
+    Map<String, Map<String, Object?>> documents, {
+    CloudSyncLocalSnapshot? snapshot,
+  }) {
+    final previous = _applyLock;
+    final completer = Completer<void>();
+    _applyLock = completer.future;
+    return previous.catchError((_) {}).then((_) async {
+      try {
+        await _applyDocuments(documents, snapshot: snapshot);
+      } finally {
+        completer.complete();
+      }
+    });
   }
 
   Future<void> _applyDocuments(
@@ -793,8 +979,7 @@ class CloudSyncController extends CloudSyncScreenModel {
           name: name,
           label: cloudSyncBucketLabels[name] ?? name,
           state: _errors.containsKey(name) ? 'error' : 'idle',
-          detail: _errors[name] ??
-              (_syncedAt[name] == null ? '尚未同步' : '已同步'),
+          detail: _errors[name] ?? (_syncedAt[name] == null ? '尚未同步' : '已同步'),
           syncedAtMs: _syncedAt[name],
         ),
     ];
@@ -850,4 +1035,35 @@ Map<String, String> _stringMap(Object? raw) {
     }
   }
   return out;
+}
+
+Future<void> _runBoundedPool<T>(
+  List<T> items, {
+  required int concurrency,
+  required bool Function() shouldStop,
+  required Future<void> Function(T item) task,
+}) async {
+  if (items.isEmpty) {
+    return;
+  }
+  var nextIndex = 0;
+  final workerCount = concurrency < items.length ? concurrency : items.length;
+
+  Future<void> worker() async {
+    while (true) {
+      if (shouldStop()) {
+        return;
+      }
+      final index = nextIndex;
+      if (index >= items.length) {
+        return;
+      }
+      nextIndex++;
+      await task(items[index]);
+    }
+  }
+
+  await Future.wait(<Future<void>>[
+    for (var i = 0; i < workerCount; i++) worker(),
+  ]);
 }

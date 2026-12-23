@@ -1,25 +1,30 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:wnacg/lab/discover/creator_watch_screen.dart';
 import 'package:wnacg/lab/discover/discover_access.dart';
 import 'package:wnacg/lab/discover/discover_screen.dart';
 import 'package:wnacg/lab/recommend/recommend_screen.dart';
 
 const Key labRecommendEntryKey = Key('LAB_RECOMMEND_ENTRY');
 const Key labDiscoverEntryKey = Key('LAB_DISCOVER_ENTRY');
+const Key labCreatorWatchEntryKey = Key('LAB_CREATOR_WATCH_ENTRY');
 const Key labDiscoverSwitchKey = Key('LAB_DISCOVER_SWITCH');
 const Key labDiscoverErrorKey = Key('LAB_DISCOVER_ERROR');
 
 class LabScreen extends StatefulWidget {
   final WidgetBuilder? _recommendBuilderForTest;
   final WidgetBuilder? _discoverBuilderForTest;
+  final WidgetBuilder? _creatorWatchBuilderForTest;
 
   const LabScreen({
     super.key,
     @visibleForTesting WidgetBuilder? recommendBuilderForTest,
     @visibleForTesting WidgetBuilder? discoverBuilderForTest,
+    @visibleForTesting WidgetBuilder? creatorWatchBuilderForTest,
   }) : _recommendBuilderForTest = recommendBuilderForTest,
-       _discoverBuilderForTest = discoverBuilderForTest;
+       _discoverBuilderForTest = discoverBuilderForTest,
+       _creatorWatchBuilderForTest = creatorWatchBuilderForTest;
 
   @override
   State<LabScreen> createState() => _LabScreenState();
@@ -100,6 +105,16 @@ class _LabScreenState extends State<LabScreen> {
       MaterialPageRoute<void>(
         builder:
             widget._discoverBuilderForTest ?? (_) => const DiscoverScreen(),
+      ),
+    );
+  }
+
+  void _openCreatorWatch(BuildContext context) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder:
+            widget._creatorWatchBuilderForTest ??
+            (_) => const CreatorWatchScreen(),
       ),
     );
   }
@@ -211,6 +226,18 @@ class _LabScreenState extends State<LabScreen> {
                         ),
                       ),
                     ),
+                  const Divider(height: 1),
+                  Semantics(
+                    container: true,
+                    child: ListTile(
+                      key: labCreatorWatchEntryKey,
+                      leading: const Icon(Icons.people_outline),
+                      title: const Text('画师关注'),
+                      subtitle: const Text('关注画师名称与别名，查看标题匹配候选'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => _openCreatorWatch(context),
+                    ),
+                  ),
                 ],
               ),
             ),

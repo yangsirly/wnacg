@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:wnacg/basic/commons.dart';
+import 'package:wnacg/screens/category_picker_sheet.dart'
+    show showCategoryPickerSheet;
 
 const catesNvMap = {
   "全部漫画": "",
@@ -46,6 +47,6 @@ String sanitizeCateValue(String cate) {
   return catesVnMap.containsKey(trimmed) ? trimmed : "";
 }
 
-Future chooseCate(BuildContext context) async {
-  return chooseMapDialog(context, title: "选择分类", values: catesNvMap);
+Future<String?> chooseCate(BuildContext context, {String? currentCate}) {
+  return showCategoryPickerSheet(context: context, currentCate: currentCate);
 }

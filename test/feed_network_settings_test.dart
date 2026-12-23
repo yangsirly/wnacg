@@ -46,8 +46,9 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('mobile preload setting persists and applies on mobile data',
-      (WidgetTester tester) async {
+  testWidgets('mobile preload setting persists and applies on mobile data', (
+    WidgetTester tester,
+  ) async {
     final scratch = await tester.runAsync(() async {
       final base = Directory('build/coord43');
       await base.create(recursive: true);
@@ -76,10 +77,7 @@ void main() {
       await host_config.initHost();
       await initTheme();
       await initVersion();
-      await writeProperty(
-        'pager_view_mode',
-        PagerViewMode.info.toString(),
-      );
+      await writeProperty('pager_view_mode', PagerViewMode.info.toString());
       await writeProperty(
         'pager_controller_mode',
         PagerControllerMode.stream.toString(),
@@ -110,9 +108,7 @@ void main() {
     tester.view.physicalSize = const Size(420, 800);
     tester.view.devicePixelRatio = 1;
 
-    await tester.pumpWidget(
-      const MaterialApp(home: SettingsScreen()),
-    );
+    await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
     await tester.pumpAndSettle();
 
     expect(find.textContaining('feed-settings.invalid'), findsOneWidget);
@@ -127,9 +123,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(setting, findsOneWidget);
     expect(
-      find.text(
-        'Wi-Fi 下自动预加载。开启后，使用移动数据时也会提前加载列表和封面，可能增加流量消耗。',
-      ),
+      find.text('Wi-Fi 下自动预加载。开启后，使用移动数据时也会提前加载列表和封面，可能增加流量消耗。'),
       findsOneWidget,
     );
     expect(feedNetwork.eager, isFalse);
@@ -150,5 +144,52 @@ void main() {
     feedNetwork.debugSetKind(FeedNetworkKind.wifi);
     expect(feedNetwork.eager, isTrue);
     expect(feedNetwork.allowMobilePreload, isFalse);
+
+    // Download Wi-Fi-only setting defaults to true, persists false/true, and gates canRunDownloads.
+    feedNetwork.debugSetKind(FeedNetworkKind.mobile);
+    final downloadWifiSetting = find.byKey(
+      const Key('download_only_wifi_setting'),
+    );
+    await tester.scrollUntilVisible(
+      downloadWifiSetting,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(downloadWifiSetting);
+    await tester.pumpAndSettle();
+    expect(downloadWifiSetting, findsOneWidget);
+    expect(feedNetwork.downloadOnlyWifi, isTrue);
+    expect(feedNetwork.canRunDownloads, isFalse);
+
+    await tester.tap(downloadWifiSetting);
+    await tester.pumpAndSettle();
+    expect(feedNetwork.downloadOnlyWifi, isFalse);
+    expect(feedNetwork.canRunDownloads, isTrue);
+    await tester.runAsync(() async {
+      for (var i = 0; i < 40; i++) {
+        if (await readProperty('download_only_wifi') == 'false') break;
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    expect(
+      await tester.runAsync(() => readProperty('download_only_wifi')),
+      'false',
+    );
+
+    await tester.tap(downloadWifiSetting);
+    await tester.pumpAndSettle();
+    expect(feedNetwork.downloadOnlyWifi, isTrue);
+    expect(feedNetwork.canRunDownloads, isFalse);
+    await tester.runAsync(() async {
+      for (var i = 0; i < 40; i++) {
+        if (await readProperty('download_only_wifi') == 'true') break;
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    expect(
+      await tester.runAsync(() => readProperty('download_only_wifi')),
+      'true',
+    );
   });
 }

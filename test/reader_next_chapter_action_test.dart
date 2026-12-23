@@ -38,10 +38,13 @@ import 'package:wnacg/configs/webtoon_scroll_mode.dart';
 import 'package:wnacg/screens/comic_reader_screen.dart';
 import 'package:wnacg/screens/components/images.dart';
 
-const Key _kNextChapterButtonKey =
-    ValueKey<String>('reader_bottom_next_chapter');
-const Key _kPageIndicatorKey =
-    ValueKey<String>('reader_bottom_page_indicator');
+const Key _kPrevChapterButtonKey = ValueKey<String>(
+  'reader_bottom_prev_chapter',
+);
+const Key _kNextChapterButtonKey = ValueKey<String>(
+  'reader_bottom_next_chapter',
+);
+const Key _kPageIndicatorKey = ValueKey<String>('reader_bottom_page_indicator');
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -323,9 +326,7 @@ void main() {
 
         // End-of-chapter '结束阅读' button in WebToon footer is preserved & exits.
         // Scroll down past the pages to reveal the WebToon footer button.
-        for (var i = 0;
-            i < 16 && find.text('结束阅读').evaluate().isEmpty;
-            i++) {
+        for (var i = 0; i < 16 && find.text('结束阅读').evaluate().isEmpty; i++) {
           await tester.drag(
             find.byType(ComicReaderScreen),
             const Offset(0, -400),
@@ -408,8 +409,9 @@ void main() {
           MockClient((request) async {
             requestedPaths.add(request.url.path);
             if (request.url.path == '/photos-item-aid-${ch2.id}.html') {
-              final urlsJson =
-                  jsonEncode(ch2Pages.map((e) => e.url).toList(growable: false));
+              final urlsJson = jsonEncode(
+                ch2Pages.map((e) => e.url).toList(growable: false),
+              );
               return http.Response.bytes(
                 utf8.encode('mReader.initData({"page_url":$urlsJson});'),
                 200,
@@ -450,85 +452,89 @@ void main() {
         final semanticsHandle = tester.ensureSemantics();
         try {
           await _pumpHostAndOpenReader(
-          tester,
-          readerBuilder: () => ComicReaderScreen(
-            comic: ch1,
-            series: series,
-            chapters: const <ComicSimple>[ch1, ch2],
-            chapterIndex: 0,
-            initRank: 0,
-            loadResult: () async => const ComicPagesResult(pages: ch1Pages),
-          ),
-        );
+            tester,
+            readerBuilder: () => ComicReaderScreen(
+              comic: ch1,
+              series: series,
+              chapters: const <ComicSimple>[ch1, ch2],
+              chapterIndex: 0,
+              initRank: 0,
+              loadResult: () async => const ComicPagesResult(pages: ch1Pages),
+            ),
+          );
 
-        await _waitForReaderReady(tester);
+          await _waitForReaderReady(tester);
 
-        // Clearly labeled next-chapter button is visible in the bottom bar.
-        final nextBtn = find.byKey(_kNextChapterButtonKey);
-        expect(nextBtn, findsOneWidget);
-        expect(
-          find.descendant(
-            of: nextBtn,
-            matching: find.byIcon(Icons.skip_next_outlined),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: nextBtn, matching: find.text('下一章')),
-          findsOneWidget,
-        );
-        expect(find.byTooltip('下一章'), findsOneWidget);
-        final nextSemantics = tester.getSemantics(nextBtn);
-        final semanticsData = nextSemantics.getSemanticsData();
-        expect(semanticsData.label, equals('下一章'));
-        expect(semanticsData.flagsCollection.isButton, isTrue);
-        expect(semanticsData.hasAction(SemanticsAction.tap), isTrue);
+          // Clearly labeled next-chapter button is visible in the bottom bar.
+          final nextBtn = find.byKey(_kNextChapterButtonKey);
+          expect(nextBtn, findsOneWidget);
+          expect(
+            find.descendant(
+              of: nextBtn,
+              matching: find.byIcon(Icons.skip_next_outlined),
+            ),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(of: nextBtn, matching: find.text('下一章')),
+            findsOneWidget,
+          );
+          expect(find.byTooltip('下一章'), findsOneWidget);
+          final nextSemantics = tester.getSemantics(nextBtn);
+          final semanticsData = nextSemantics.getSemanticsData();
+          expect(semanticsData.label, equals('下一章'));
+          expect(semanticsData.flagsCollection.isButton, isTrue);
+          expect(semanticsData.hasAction(SemanticsAction.tap), isTrue);
 
-        // Measure slider width while next-chapter button is shown.
-        final sliderWidthWithNext =
-            tester.getSize(find.byType(FlutterSlider)).width;
+          // Measure slider width while next-chapter button is shown.
+          final sliderWidthWithNext = tester
+              .getSize(find.byType(FlutterSlider))
+              .width;
 
-        // Tapping fullscreen hides the bottom bar including next-chapter button.
-        await tester.tap(find.byIcon(Icons.fullscreen));
-        await _pumpUntil(
-          tester,
-          () => find.byKey(_kNextChapterButtonKey).evaluate().isEmpty,
-        );
-        await tester.tap(find.byIcon(Icons.fullscreen_exit));
-        await _pumpUntil(
-          tester,
-          () => find.byKey(_kNextChapterButtonKey).evaluate().isNotEmpty,
-        );
+          // Tapping fullscreen hides the bottom bar including next-chapter button.
+          await tester.tap(find.byIcon(Icons.fullscreen));
+          await _pumpUntil(
+            tester,
+            () => find.byKey(_kNextChapterButtonKey).evaluate().isEmpty,
+          );
+          await tester.tap(find.byIcon(Icons.fullscreen_exit));
+          await _pumpUntil(
+            tester,
+            () => find.byKey(_kNextChapterButtonKey).evaluate().isNotEmpty,
+          );
 
-        // Tap bottom next-chapter button -> navigates to ch2 without exiting.
-        await tester.tap(nextBtn);
-        await _pumpUntil(
-          tester,
-          () =>
-              find.text(ch2.title).evaluate().isNotEmpty &&
-              find.text(ch1.title).evaluate().isEmpty &&
-              find.byKey(_kPageIndicatorKey).evaluate().isNotEmpty &&
-              _noLoadingIconsInReader(tester),
-        );
+          // Tap bottom next-chapter button -> navigates to ch2 without exiting.
+          await tester.tap(nextBtn);
+          await _pumpUntil(
+            tester,
+            () =>
+                find.text(ch2.title).evaluate().isNotEmpty &&
+                find.text(ch1.title).evaluate().isEmpty &&
+                find.byKey(_kPageIndicatorKey).evaluate().isNotEmpty &&
+                _noLoadingIconsInReader(tester),
+          );
 
-        expect(requestedPaths, contains('/photos-item-aid-${ch2.id}.html'));
-        expect(find.text(ch1.title), findsNothing);
-        expect(find.text(ch2.title), findsOneWidget);
-        expect(find.text('DETAIL_HOME'), findsNothing);
-        expect(_pageIndicatorText(tester), equals('1/2'));
+          expect(requestedPaths, contains('/photos-item-aid-${ch2.id}.html'));
+          expect(find.text(ch1.title), findsNothing);
+          expect(find.text(ch2.title), findsOneWidget);
+          expect(find.text('DETAIL_HOME'), findsNothing);
+          expect(_pageIndicatorText(tester), equals('1/2'));
 
-        // On ch2 (the last chapter), bottom next-chapter button is hidden &
-        // placeholder removed, so slider expands into the reclaimed width.
-        expect(find.byKey(_kNextChapterButtonKey), findsNothing);
-        expect(find.byIcon(Icons.skip_next_outlined), findsNothing);
-        expect(find.byTooltip('下一章'), findsNothing);
+          // On ch2 (the last chapter), bottom next-chapter button is hidden while
+          // previous-chapter button is shown, keeping a clean slider width.
+          expect(find.byKey(_kNextChapterButtonKey), findsNothing);
+          expect(find.byIcon(Icons.skip_next_outlined), findsNothing);
+          expect(find.byTooltip('下一章'), findsNothing);
+          expect(find.byKey(_kPrevChapterButtonKey), findsOneWidget);
+          expect(find.byTooltip('上一章'), findsOneWidget);
 
-        final sliderWidthWithoutNext =
-            tester.getSize(find.byType(FlutterSlider)).width;
-        expect(
-          sliderWidthWithoutNext - sliderWidthWithNext,
-          greaterThanOrEqualTo(44.0),
-        );
+          final sliderWidthOnLastChapter = tester
+              .getSize(find.byType(FlutterSlider))
+              .width;
+          expect(
+            (sliderWidthOnLastChapter - sliderWidthWithNext).abs(),
+            lessThanOrEqualTo(8.0),
+          );
 
           // AppBar Back pops directly to DETAIL_HOME (pushReplacement worked).
           await tester.tap(find.byType(BackButton));
@@ -627,8 +633,9 @@ void main() {
 
           await _pumpHostAndOpenReader(
             tester,
-            theme: ThemeData.dark(useMaterial3: useMaterial3)
-                .copyWith(platform: TargetPlatform.android),
+            theme: ThemeData.dark(
+              useMaterial3: useMaterial3,
+            ).copyWith(platform: TargetPlatform.android),
             textScale: 1.6,
             readerBuilder: () => ComicReaderScreen(
               comic: ch1,
@@ -655,8 +662,9 @@ void main() {
           expect(nextSize.width, lessThanOrEqualTo(56.0));
           expect(nextSize.height, lessThanOrEqualTo(45.0));
 
-          final sliderWidthWithNext =
-              tester.getSize(find.byType(FlutterSlider)).width;
+          final sliderWidthWithNext = tester
+              .getSize(find.byType(FlutterSlider))
+              .width;
           expect(sliderWidthWithNext, greaterThanOrEqualTo(110.0));
 
           // Tap next chapter on narrow screen -> switches to ch2 cleanly.
@@ -673,12 +681,15 @@ void main() {
           expect(tester.takeException(), isNull);
           expect(find.byKey(_kNextChapterButtonKey), findsNothing);
           expect(find.byIcon(Icons.skip_next_outlined), findsNothing);
+          expect(find.byKey(_kPrevChapterButtonKey), findsOneWidget);
 
-          final sliderWidthLastChapter =
-              tester.getSize(find.byType(FlutterSlider)).width;
+          final sliderWidthLastChapter = tester
+              .getSize(find.byType(FlutterSlider))
+              .width;
+          expect(sliderWidthLastChapter, greaterThanOrEqualTo(110.0));
           expect(
-            sliderWidthLastChapter - sliderWidthWithNext,
-            greaterThanOrEqualTo(44.0),
+            (sliderWidthLastChapter - sliderWidthWithNext).abs(),
+            lessThanOrEqualTo(8.0),
           );
 
           await unmountAndFlush(tester);
@@ -696,14 +707,15 @@ Future<void> _pumpHostAndOpenReader(
 }) async {
   await tester.pumpWidget(
     MaterialApp(
-      theme: theme ?? ThemeData.dark().copyWith(platform: TargetPlatform.android),
+      theme:
+          theme ?? ThemeData.dark().copyWith(platform: TargetPlatform.android),
       navigatorObservers: <NavigatorObserver>[routeObserver],
       builder: (context, child) {
         if (textScale == 1.0) return child!;
         return MediaQuery(
-          data: MediaQuery.of(context).copyWith(
-            textScaler: TextScaler.linear(textScale),
-          ),
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: TextScaler.linear(textScale)),
           child: child!,
         );
       },
@@ -714,9 +726,7 @@ Future<void> _pumpHostAndOpenReader(
               child: ElevatedButton(
                 onPressed: () {
                   Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => readerBuilder(),
-                    ),
+                    MaterialPageRoute<void>(builder: (_) => readerBuilder()),
                   );
                 },
                 child: const Text('DETAIL_HOME'),
@@ -886,11 +896,11 @@ Uint8List _pngChunk(String type, Uint8List data) {
 }
 
 Uint8List _be32(int v) => Uint8List.fromList(<int>[
-      (v >> 24) & 0xFF,
-      (v >> 16) & 0xFF,
-      (v >> 8) & 0xFF,
-      v & 0xFF,
-    ]);
+  (v >> 24) & 0xFF,
+  (v >> 16) & 0xFF,
+  (v >> 8) & 0xFF,
+  v & 0xFF,
+]);
 
 int _crc32(Uint8List bytes) {
   var crc = 0xFFFFFFFF;

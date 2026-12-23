@@ -670,7 +670,7 @@ void main() {
     );
 
     test(
-      'WideDiscoverySession.fromRerankedPicks and rerankDisplayedWithProfile drop excluded tags & low-page works without re-appending',
+      'WideDiscoverySession.fromRerankedPicks drops excluded tags & low-page works without re-appending',
       () async {
         final profile = _profile(
           scores: const <String, double>{'alpha': 1.2, 'beta': 1.0},
@@ -692,21 +692,27 @@ void main() {
           containsAll(<int>[11, 12, 21]),
         );
 
-        // Exclude 'alpha' in updated profile and rerank displayed: 11 & 12 must NOT be re-appended.
+        // Exclude 'alpha' in updated profile via fromRerankedPicks: 11 & 12 must NOT be re-appended.
         final updatedProfile = _profile(
           scores: const <String, double>{'beta': 1.0},
           excludedTags: const <String>{'alpha'},
         );
-        final reranked = session.rerankDisplayedWithProfile(
-          updatedProfile,
+        final rerankedSession = WideDiscoverySession.fromRerankedPicks(
+          profile: updatedProfile,
+          previousPicks: session.picks,
+          excludedIds: const <int>{},
+          hardExcludedIds: const <int>{},
           resolvedPageCountById: const <int, int>{21: 16},
         );
-        expect(reranked.map((p) => p.comic.id).toList(), equals(<int>[21]));
+        expect(
+          rerankedSession.picks.map((p) => p.comic.id).toList(),
+          equals(<int>[21]),
+        );
 
         // fromRerankedPicks drops sub-threshold page count work (21 has 3 pages < 4).
         final filtered = WideDiscoverySession.fromRerankedPicks(
           profile: updatedProfile,
-          previousPicks: reranked,
+          previousPicks: rerankedSession.picks,
           excludedIds: const <int>{},
           hardExcludedIds: const <int>{},
           resolvedPageCountById: const <int, int>{21: 3},

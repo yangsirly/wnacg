@@ -62,16 +62,11 @@ class AutoBackupSnapshotInfo {
 AutoBackupInterval _autoBackupInterval = AutoBackupInterval.off;
 int _autoBackupRetention = defaultAutoBackupRetention;
 int _autoBackupGeneration = 0;
-Future<bool>? _activeStartupAutoBackupFuture;
 DateTime Function() _clock = DateTime.now;
 LocalBackupEngine _defaultEngine = const LocalBackupEngine();
 
 AutoBackupInterval get autoBackupInterval => _autoBackupInterval;
 int get autoBackupRetention => _autoBackupRetention;
-
-/// In-flight startup auto-backup task, if any.
-Future<bool>? get activeStartupAutoBackupFuture =>
-    _activeStartupAutoBackupFuture;
 
 int _parseRetention(String raw) {
   final parsed = int.tryParse(raw.trim());
@@ -116,10 +111,7 @@ Future<void> setAutoBackupRetention(int retention) async {
     throw ArgumentError.value(retention, 'retention', '保留份数仅支持 2、5 或 10');
   }
   final generation = ++_autoBackupGeneration;
-  await methods.saveProperty(
-    k: autoBackupRetentionProperty,
-    v: '$retention',
-  );
+  await methods.saveProperty(k: autoBackupRetentionProperty, v: '$retention');
   if (generation != _autoBackupGeneration) {
     return;
   }
@@ -143,20 +135,13 @@ Future<bool> runStartupAutoBackupIfDue({
   final startGeneration = _autoBackupGeneration;
   final interval = _autoBackupInterval;
   final retention = _autoBackupRetention;
-  late final Future<bool> run;
-  run = _runStartupAutoBackupIfDueInternal(
+  return _runStartupAutoBackupIfDueInternal(
     startGeneration: startGeneration,
     interval: interval,
     retention: retention,
     force: force,
     engine: engine ?? _defaultEngine,
-  ).whenComplete(() {
-    if (identical(_activeStartupAutoBackupFuture, run)) {
-      _activeStartupAutoBackupFuture = null;
-    }
-  });
-  _activeStartupAutoBackupFuture = run;
-  return run;
+  );
 }
 
 Future<bool> _runStartupAutoBackupIfDueInternal({
@@ -323,7 +308,6 @@ void configureAutoBackupForTest({
   int? retention,
 }) {
   _autoBackupGeneration++;
-  _activeStartupAutoBackupFuture = null;
   _clock = clock ?? DateTime.now;
   _defaultEngine = engine ?? const LocalBackupEngine();
   if (interval != null) {
@@ -337,7 +321,6 @@ void configureAutoBackupForTest({
 @visibleForTesting
 void resetAutoBackupForTest() {
   _autoBackupGeneration++;
-  _activeStartupAutoBackupFuture = null;
   _clock = DateTime.now;
   _defaultEngine = const LocalBackupEngine();
   _autoBackupInterval = AutoBackupInterval.off;

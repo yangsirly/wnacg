@@ -2,8 +2,19 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show compute;
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/configs/config_reload.dart';
+import 'package:wnacg/lab/discover/creator_watch.dart'
+    show creatorWatchStorageKeyForScope;
+import 'package:wnacg/lab/discover/discover_models.dart' show DiscoverSource;
+import 'package:wnacg/lab/discover/discover_store.dart'
+    show DiscoverRuleRepository;
+import 'package:wnacg/lab/recommend/recommend_store.dart'
+    show
+        labTagRecommendPropertyKey,
+        recommendAccountScopeId,
+        recommendStorageKeyForScope;
 
 /// Portable, versioned and deliberately narrow local backup format.
 const int localBackupFormatVersion = 1;
@@ -38,9 +49,7 @@ String formatLocalBackupFilename(DateTime timestamp) {
       '${two(local.hour)}${two(local.minute)}${two(local.second)}.json';
 }
 
-const Set<String> _shelfMarkerProperties = <String>{
-  'lab_shelf_markers_v1',
-};
+const Set<String> _shelfMarkerProperties = <String>{'lab_shelf_markers_v1'};
 
 const Set<String> _readingListProperties = <String>{
   'lab_shared_reading_lists_v1',
@@ -50,11 +59,10 @@ const Set<String> _discoverRuleProperties = <String>{
   'lab_discover_enabled_v1',
   'lab_discover_rules_v1:updates',
   'lab_discover_rules_v1:rank',
+  'lab_creator_watch_v1',
 };
 
-const Set<String> _recommendStyleProperties = <String>{
-  'lab_tag_recommend_v1',
-};
+const Set<String> _recommendStyleProperties = <String>{'lab_tag_recommend_v1'};
 
 const Set<String> _allowedProperties = <String>{
   'appearance.simple_mode',
@@ -97,6 +105,7 @@ const Set<String> _allowedProperties = <String>{
   'readerType.rightToLeft',
   'showViewedMark',
   'twoPageDirection',
+  'twoPageSingleCover',
   'volumeController',
   'webtoonScrollMode',
   'viewLog_clean',
@@ -105,6 +114,7 @@ const Set<String> _allowedProperties = <String>{
   'lab_discover_enabled_v1',
   'lab_discover_rules_v1:updates',
   'lab_discover_rules_v1:rank',
+  'lab_creator_watch_v1',
   'lab_tag_recommend_v1',
 };
 
@@ -113,6 +123,7 @@ const Set<String> _labJsonProperties = <String>{
   'lab_shared_reading_lists_v1',
   'lab_discover_rules_v1:updates',
   'lab_discover_rules_v1:rank',
+  'lab_creator_watch_v1',
 };
 
 const int _maxPropertyChars = 512 * 1024;
@@ -154,15 +165,39 @@ bool _isLocalPreferenceKey(String key) =>
     !_discoverRuleProperties.contains(key) &&
     !_recommendStyleProperties.contains(key);
 
+String _physicalBackupKeyForLogical(String logicalKey, String? accountScope) {
+  switch (logicalKey) {
+    case labTagRecommendPropertyKey:
+      return recommendStorageKeyForScope(accountScope);
+    case 'lab_discover_rules_v1:updates':
+      return DiscoverRuleRepository.storageKeyFor(
+        DiscoverSource.updates,
+        accountScope: accountScope,
+      );
+    case 'lab_discover_rules_v1:rank':
+      return DiscoverRuleRepository.storageKeyFor(
+        DiscoverSource.rank,
+        accountScope: accountScope,
+      );
+    case 'lab_creator_watch_v1':
+      return creatorWatchStorageKeyForScope(accountScope);
+    default:
+      return logicalKey;
+  }
+}
+
 /// One explicit user action is required between preview and restore.
 class LocalBackupEngine {
-  const LocalBackupEngine();
+  final String? Function()? _scopeProvider;
+
+  const LocalBackupEngine({String? Function()? scopeProvider})
+    : _scopeProvider = scopeProvider;
+
+  String? _activeScope() => (_scopeProvider ?? account.activeAccountScope)();
 
   static const int maxBackupBytes = 8 * 1024 * 1024;
 
-  Future<Uint8List> exportBackup({
-    Set<LocalBackupCategory>? categories,
-  }) async {
+  Future<Uint8List> exportBackup({Set<LocalBackupCategory>? categories}) async {
     final selected = categories ?? allLocalBackupCategories;
     if (selected.isEmpty) {
       throw ArgumentError.value(categories, 'categories', '至少选择一个备份分类');
@@ -175,22 +210,28 @@ class LocalBackupEngine {
       throw const FormatException('本地阅读历史过大，无法备份');
     }
 
-    final propertyKeys = _propertyKeysForCategories(selected);
-    final rawProperties = propertyKeys.isEmpty
+    final activeScope = _activeScope();
+    final logicalKeys = _propertyKeysForCategories(selected);
+    final physicalToLogical = <String, String>{
+      for (final logicalKey in logicalKeys)
+        _physicalBackupKeyForLogical(logicalKey, activeScope): logicalKey,
+    };
+    final rawProperties = physicalToLogical.isEmpty
         ? const <String, String>{}
-        : await storage.readBackupProperties(propertyKeys);
+        : await storage.readBackupProperties(physicalToLogical.keys.toSet());
     final properties = <String, String>{};
     for (final entry in rawProperties.entries) {
       if (entry.value.length > _maxPropertyChars) {
         continue;
       }
-      if (entry.key == 'lab_tag_recommend_v1') {
+      final logicalKey = physicalToLogical[entry.key] ?? entry.key;
+      if (logicalKey == 'lab_tag_recommend_v1') {
         final sanitized = _sanitizeRecommend(entry.value);
         if (sanitized != null && sanitized.isNotEmpty) {
-          properties[entry.key] = sanitized;
+          properties[logicalKey] = sanitized;
         }
-      } else if (_isSafePropertyPayload(entry.key, entry.value)) {
-        properties[entry.key] = entry.value;
+      } else if (_isSafePropertyPayload(logicalKey, entry.value)) {
+        properties[logicalKey] = entry.value;
       }
     }
 
@@ -236,8 +277,12 @@ class LocalBackupEngine {
     final snapshot = _validateBackup(decoded);
     final counts = <String, int>{
       'history': snapshot.history.length,
-      'properties': snapshot.properties.keys.where(_isLocalPreferenceKey).length,
-      'shelfItems': _countJsonItems(snapshot.properties['lab_shelf_markers_v1']),
+      'properties': snapshot.properties.keys
+          .where(_isLocalPreferenceKey)
+          .length,
+      'shelfItems': _countJsonItems(
+        snapshot.properties['lab_shelf_markers_v1'],
+      ),
       'readingLists': _countJsonItems(
         snapshot.properties['lab_shared_reading_lists_v1'],
       ),
@@ -273,23 +318,28 @@ class LocalBackupEngine {
       throw ArgumentError.value(categories, 'categories', '至少选择一个恢复分类');
     }
 
-    final selectedHistory = selected.contains(LocalBackupCategory.readingHistory)
+    final selectedHistory =
+        selected.contains(LocalBackupCategory.readingHistory)
         ? preview._snapshot.history
-            .map(
-              (row) => storage.StorageBackupHistoryEntry(
-                comicId: row.id,
-                title: row.title,
-                lastPage: row.page,
-                viewedAt: row.at,
-              ),
-            )
-            .toList(growable: false)
+              .map(
+                (row) => storage.StorageBackupHistoryEntry(
+                  comicId: row.id,
+                  title: row.title,
+                  lastPage: row.page,
+                  viewedAt: row.at,
+                ),
+              )
+              .toList(growable: false)
         : const <storage.StorageBackupHistoryEntry>[];
 
+    final activeScope = _activeScope();
+    final activeScopeId = recommendAccountScopeId(activeScope);
+    final activeRecommendKey = recommendStorageKeyForScope(activeScope);
     final allowedKeys = _propertyKeysForCategories(selected);
     final selectedProperties = <String, String>{
       for (final entry in preview._snapshot.properties.entries)
-        if (allowedKeys.contains(entry.key)) entry.key: entry.value,
+        if (allowedKeys.contains(entry.key))
+          _physicalBackupKeyForLogical(entry.key, activeScope): entry.value,
     };
 
     final result = await storage.applyBackup(
@@ -297,13 +347,17 @@ class LocalBackupEngine {
       properties: selectedProperties,
       mergeProperties: selected.contains(LocalBackupCategory.recommendStyles)
           ? <String, String? Function(String?, String)>{
-              'lab_tag_recommend_v1': _mergeRecommendForRestore,
+              activeRecommendKey: _mergeRecommendForRestore,
             }
           : const <String, String? Function(String?, String)>{},
+      recommendPropertyKey: activeRecommendKey,
+      recommendAccountScope: activeScopeId,
     );
 
     await reloadRestoredConfigs(
-      reloadPreferences: selected.contains(LocalBackupCategory.localPreferences),
+      reloadPreferences: selected.contains(
+        LocalBackupCategory.localPreferences,
+      ),
       reloadDiscover: selected.contains(LocalBackupCategory.discoverRules),
     );
 
@@ -388,7 +442,13 @@ _BackupSnapshot _validateBackup(Object? decoded) {
   if (decoded is! Map || decoded.length != 5) {
     throw const FormatException('本地备份结构无效，已拒绝读取');
   }
-  const rootKeys = <String>{'format', 'v', 'createdAt', 'history', 'properties'};
+  const rootKeys = <String>{
+    'format',
+    'v',
+    'createdAt',
+    'history',
+    'properties',
+  };
   if (decoded.keys.any((key) => key is! String || !rootKeys.contains(key))) {
     throw const FormatException('本地备份含未知字段，已拒绝读取');
   }
@@ -407,17 +467,27 @@ _BackupSnapshot _validateBackup(Object? decoded) {
   final history = <_BackupHistoryRow>[];
   final seenIds = <int>{};
   for (final raw in rawHistory) {
-    if (raw is! Map || raw.length != 4 ||
-        raw.keys.any((key) => key is! String || !{'id', 'title', 'page', 'at'}.contains(key))) {
+    if (raw is! Map ||
+        raw.length != 4 ||
+        raw.keys.any(
+          (key) =>
+              key is! String || !{'id', 'title', 'page', 'at'}.contains(key),
+        )) {
       throw const FormatException('本地备份历史记录无效，已拒绝读取');
     }
     final id = raw['id'];
     final title = raw['title'];
     final page = raw['page'];
     final at = raw['at'];
-    if (id is! int || id <= 0 || !seenIds.add(id) ||
-        title is! String || title.length > _maxHistoryTitleChars ||
-        page is! int || page < 0 || at is! int || at < 0) {
+    if (id is! int ||
+        id <= 0 ||
+        !seenIds.add(id) ||
+        title is! String ||
+        title.length > _maxHistoryTitleChars ||
+        page is! int ||
+        page < 0 ||
+        at is! int ||
+        at < 0) {
       throw const FormatException('本地备份历史记录无效，已拒绝读取');
     }
     history.add(_BackupHistoryRow(id: id, title: title, page: page, at: at));
@@ -429,8 +499,10 @@ _BackupSnapshot _validateBackup(Object? decoded) {
   }
   final properties = <String, String>{};
   for (final entry in rawProperties.entries) {
-    if (entry.key is! String || !_allowedProperties.contains(entry.key) ||
-        entry.value is! String || (entry.value as String).length > _maxPropertyChars) {
+    if (entry.key is! String ||
+        !_allowedProperties.contains(entry.key) ||
+        entry.value is! String ||
+        (entry.value as String).length > _maxPropertyChars) {
       throw const FormatException('本地备份含未知或危险设置，已拒绝读取');
     }
     final key = entry.key as String;
@@ -469,14 +541,18 @@ bool _isSafePropertyPayload(String key, String value) {
     if (decoded is! Map || decoded['v'] != 1) return false;
     if (key == 'lab_shelf_markers_v1') {
       final items = decoded['items'];
-      if (decoded.keys.any((item) => item is! String ||
-          !{'v', 'items'}.contains(item)) || items is! Map ||
+      if (decoded.keys.any(
+            (item) => item is! String || !{'v', 'items'}.contains(item),
+          ) ||
+          items is! Map ||
           items.length > 10000) {
         return false;
       }
       for (final entry in items.entries) {
-        if (entry.key is! String || int.tryParse(entry.key as String) == null ||
-            entry.value is! Map || !_safeShelfItem(entry.value as Map)) {
+        if (entry.key is! String ||
+            int.tryParse(entry.key as String) == null ||
+            entry.value is! Map ||
+            !_safeShelfItem(entry.value as Map)) {
           return false;
         }
       }
@@ -484,35 +560,84 @@ bool _isSafePropertyPayload(String key, String value) {
     }
     if (key == 'lab_shared_reading_lists_v1') {
       final lists = decoded['lists'];
-      if (decoded.keys.any((item) => item is! String ||
-          !{'v', 'lists'}.contains(item)) || lists is! List ||
+      if (decoded.keys.any(
+            (item) => item is! String || !{'v', 'lists'}.contains(item),
+          ) ||
+          lists is! List ||
           lists.length > 100) {
         return false;
       }
-      return lists.every((item) => item is Map && item.length == 3 &&
-          item.keys.every((field) => {'id', 'name', 'works'}.contains(field)) &&
-          item['id'] is String && (item['id'] as String).length <= 100 &&
-          item['name'] is String && (item['name'] as String).length <= 80 &&
-          item['works'] is String && (item['works'] as String).length <= 550000);
+      return lists.every(
+        (item) =>
+            item is Map &&
+            item.length == 3 &&
+            item.keys.every(
+              (field) => {'id', 'name', 'works'}.contains(field),
+            ) &&
+            item['id'] is String &&
+            (item['id'] as String).length <= 100 &&
+            item['name'] is String &&
+            (item['name'] as String).length <= 80 &&
+            item['works'] is String &&
+            (item['works'] as String).length <= 550000,
+      );
+    }
+    if (key == 'lab_creator_watch_v1') {
+      final authors = decoded['authors'];
+      final hits = decoded['hits'];
+      if (decoded.keys.any((item) => item is! String ||
+          !{'v', 'authors', 'hits'}.contains(item)) ||
+          authors is! List ||
+          authors.length > 40 ||
+          (hits != null && (hits is! List || hits.length > 240))) {
+        return false;
+      }
+      return authors.every((item) =>
+          item is Map &&
+          item['name'] is String &&
+          (item['name'] as String).trim().isNotEmpty &&
+          (item['name'] as String).length <= 100 &&
+          (!item.containsKey('aliases') ||
+              (item['aliases'] is List &&
+                  (item['aliases'] as List).length <= 12 &&
+                  (item['aliases'] as List).every(
+                    (a) => a is String && a.length <= 100,
+                  ))));
     }
     final rules = decoded['rules'];
-    if (decoded.keys.any((item) => item is! String ||
-        !{'v', 'rules'}.contains(item)) || rules is! List ||
+    if (decoded.keys.any(
+          (item) => item is! String || !{'v', 'rules'}.contains(item),
+        ) ||
+        rules is! List ||
         rules.length > 500) {
       return false;
     }
-    return rules.every((item) => item is Map && item.length >= 3 &&
-        item.keys.every((field) =>
-            {'id', 'kind', 'keyword', 'note', 'target'}.contains(field)) &&
-        item['id'] is String && (item['id'] as String).length <= 128 &&
-        item['kind'] is String &&
-        {'subscribe', 'exclude', 'keep_exception'}.contains(item['kind']) &&
-        item['keyword'] is String && (item['keyword'] as String).length <= 200 &&
-        (!item.containsKey('note') || item['note'] is String) &&
-        (!item.containsKey('target') ||
-            (item['target'] is String &&
-                {'title', 'tag', 'uploader', 'completed', 'work_dislike',
-                  'series_dislike'}.contains(item['target']))));
+    return rules.every(
+      (item) =>
+          item is Map &&
+          item.length >= 3 &&
+          item.keys.every(
+            (field) =>
+                {'id', 'kind', 'keyword', 'note', 'target'}.contains(field),
+          ) &&
+          item['id'] is String &&
+          (item['id'] as String).length <= 128 &&
+          item['kind'] is String &&
+          {'subscribe', 'exclude', 'keep_exception'}.contains(item['kind']) &&
+          item['keyword'] is String &&
+          (item['keyword'] as String).length <= 200 &&
+          (!item.containsKey('note') || item['note'] is String) &&
+          (!item.containsKey('target') ||
+              (item['target'] is String &&
+                  {
+                    'title',
+                    'tag',
+                    'uploader',
+                    'completed',
+                    'work_dislike',
+                    'series_dislike',
+                  }.contains(item['target']))),
+    );
   } on FormatException {
     return false;
   }
@@ -538,7 +663,8 @@ bool _safeShelfItem(Map item) {
   }
   if (item.containsKey('tags')) {
     final tags = item['tags'];
-    if (tags is! List || tags.length > 20 ||
+    if (tags is! List ||
+        tags.length > 20 ||
         !tags.every((tag) => tag is String && tag.length <= 24)) {
       return false;
     }
@@ -553,7 +679,8 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
   try {
     final current = jsonDecode(currentRaw);
     final incoming = jsonDecode(incomingRaw);
-    if (current is! Map || incoming is! Map ||
+    if (current is! Map ||
+        incoming is! Map ||
         (current['v'] != 1 && current['v'] != 2) ||
         (incoming['v'] != 1 && incoming['v'] != 2)) {
       return incomingRaw;
@@ -567,14 +694,29 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
 
     final backupStyles = (incoming['styles'] as List).cast<Map>();
     if (current['v'] == 1) {
-      if (current.keys.any((key) => key is! String ||
-          !{'v', 'enabled', 'feedback', 'folder', 'imported', 'at'}.contains(key))) {
+      if (current.keys.any(
+        (key) =>
+            key is! String ||
+            !{
+              'v',
+              'enabled',
+              'feedback',
+              'folder',
+              'imported',
+              'at',
+            }.contains(key),
+      )) {
         return incomingRaw;
       }
       final defaultStyle = <String, Object?>{
         'id': 'default',
         'name': '综合',
-        for (final key in const <String>['feedback', 'folder', 'imported', 'at'])
+        for (final key in const <String>[
+          'feedback',
+          'folder',
+          'imported',
+          'at',
+        ])
           if (current.containsKey(key)) key: current[key],
       };
       final styles = <Map<String, Object?>>[];
@@ -594,7 +736,8 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
         'v': 2,
         'enabled': incoming['enabled'] == true,
         'activeStyleId': incoming['activeStyleId'],
-        'seq': (serials.isEmpty ? 0 : serials.reduce((a, b) => a > b ? a : b)) + 1,
+        'seq':
+            (serials.isEmpty ? 0 : serials.reduce((a, b) => a > b ? a : b)) + 1,
         if (current.containsKey('at')) 'at': current['at'],
         'styles': styles,
       };
@@ -603,10 +746,17 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
     }
 
     const rootKeys = <String>{
-      'v', 'enabled', 'activeStyleId', 'styles', 'at', 'rev', 'seq',
+      'v',
+      'enabled',
+      'activeStyleId',
+      'styles',
+      'at',
+      'rev',
+      'seq',
     };
     if (current.keys.any((key) => key is! String || !rootKeys.contains(key)) ||
-        current['styles'] is! List || (current['styles'] as List).isEmpty ||
+        current['styles'] is! List ||
+        (current['styles'] as List).isEmpty ||
         (current['styles'] as List).length > 12) {
       return incomingRaw;
     }
@@ -614,10 +764,22 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
     final byId = <String, Map<String, Object?>>{};
     final names = <String, String>{};
     for (final style in localStyles) {
-      if (style.keys.any((key) => key is! String ||
-              !{'id', 'name', 'feedback', 'folder', 'imported', 'at'}.contains(key)) ||
-          style['id'] is! String || !_validRecommendStyleId(style['id'] as String) ||
-          style['name'] is! String || !_validRecommendStyleName(style['name'] as String)) {
+      if (style.keys.any(
+            (key) =>
+                key is! String ||
+                !{
+                  'id',
+                  'name',
+                  'feedback',
+                  'folder',
+                  'imported',
+                  'at',
+                }.contains(key),
+          ) ||
+          style['id'] is! String ||
+          !_validRecommendStyleId(style['id'] as String) ||
+          style['name'] is! String ||
+          !_validRecommendStyleName(style['name'] as String)) {
         return incomingRaw;
       }
       final id = style['id'] as String;
@@ -672,7 +834,8 @@ String? _sanitizeRecommend(String raw) {
   try {
     if (raw.isEmpty) return null;
     final decoded = jsonDecode(raw);
-    if (decoded is! Map || decoded['v'] is! int ||
+    if (decoded is! Map ||
+        decoded['v'] is! int ||
         (decoded['v'] != 1 && decoded['v'] != 2)) {
       return null;
     }
@@ -686,8 +849,11 @@ String? _sanitizeRecommend(String raw) {
 
     final active = decoded['activeStyleId'];
     final styles = decoded['styles'];
-    if (active is! String || !_validRecommendStyleId(active) ||
-        styles is! List || styles.isEmpty || styles.length > 12) {
+    if (active is! String ||
+        !_validRecommendStyleId(active) ||
+        styles is! List ||
+        styles.isEmpty ||
+        styles.length > 12) {
       return null;
     }
     final safeStyles = <Map<String, String>>[];
@@ -700,8 +866,10 @@ String? _sanitizeRecommend(String raw) {
       }
       final id = style['id'] as String;
       final name = style['name'] as String;
-      if (!_validRecommendStyleId(id) || !_validRecommendStyleName(name) ||
-          !seenIds.add(id) || !seenNames.add(name.toLowerCase())) {
+      if (!_validRecommendStyleId(id) ||
+          !_validRecommendStyleName(name) ||
+          !seenIds.add(id) ||
+          !seenNames.add(name.toLowerCase())) {
         return null;
       }
       if (id == 'default') {
@@ -723,11 +891,15 @@ String? _sanitizeRecommend(String raw) {
 }
 
 bool _validRecommendStyleId(String id) =>
-    id.isNotEmpty && id == id.trim() && id.length <= 64 &&
+    id.isNotEmpty &&
+    id == id.trim() &&
+    id.length <= 64 &&
     !RegExp(r'[\x00-\x1F\x7F-\x9F]').hasMatch(id);
 
 bool _validRecommendStyleName(String name) =>
-    name.isNotEmpty && name == name.trim() && name.runes.length <= 24 &&
+    name.isNotEmpty &&
+    name == name.trim() &&
+    name.runes.length <= 24 &&
     !RegExp(r'[\x00-\x1F\x7F-\x9F]').hasMatch(name);
 
 int _countJsonItems(String? raw) {

@@ -142,6 +142,8 @@ class ComicList extends StatefulWidget {
   final List<ComicSimple>? selected;
   final bool showViewedMark;
   final Map<String, bool> viewedMap;
+  final bool showDownloadedMark;
+  final Set<int> downloadedIds;
   final Widget? append;
   final ScrollController? controller;
   final Function? onScroll;
@@ -157,11 +159,13 @@ class ComicList extends StatefulWidget {
   final bool deleting;
 
   const ComicList({
-    Key? key,
+    super.key,
     required this.data,
     this.selected,
     this.showViewedMark = false,
     this.viewedMap = const {},
+    this.showDownloadedMark = false,
+    this.downloadedIds = const <int>{},
     this.append,
     this.controller,
     this.inScroll = false,
@@ -176,7 +180,7 @@ class ComicList extends StatefulWidget {
     this.onSelectionChanged,
     this.onRequestRemoveFavourite,
     this.deleting = false,
-  }) : super(key: key);
+  });
 
   @override
   State<StatefulWidget> createState() => _ComicListState();
@@ -355,8 +359,11 @@ class _ComicListState extends State<ComicList> {
     return IconButton(
       key: comicListShelfRemoveButtonKey(comic),
       tooltip: '移除收藏',
-      visualDensity: VisualDensity.compact,
-      constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+      constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+      style: IconButton.styleFrom(
+        minimumSize: const Size(48, 48),
+        tapTargetSize: MaterialTapTargetSize.padded,
+      ),
       icon: Icon(Icons.bookmark_remove_outlined, size: 20, color: color),
       onPressed: widget.deleting
           ? null
@@ -373,31 +380,42 @@ class _ComicListState extends State<ComicList> {
     }
     return [
       Positioned(
-        top: 6,
-        right: 6,
+        top: 0,
+        right: 0,
         child: Tooltip(
           message: '移除收藏',
           child: Semantics(
             button: true,
             enabled: !widget.deleting,
             label: '移除收藏',
-            child: Material(
+            child: SizedBox(
               key: comicListShelfRemoveButtonKey(comic),
-              color: Colors.black.withValues(alpha: 0.56),
-              shape: const CircleBorder(),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                customBorder: const CircleBorder(),
-                onTap: widget.deleting
-                    ? null
-                    : () => unawaited(widget.onRequestRemoveFavourite!(comic)),
-                child: const SizedBox(
-                  width: 28,
-                  height: 28,
-                  child: Icon(
-                    Icons.bookmark_remove_outlined,
-                    size: 16,
-                    color: Colors.white,
+              width: 48,
+              height: 48,
+              child: Material(
+                type: MaterialType.transparency,
+                shape: const CircleBorder(),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: widget.deleting
+                      ? null
+                      : () =>
+                            unawaited(widget.onRequestRemoveFavourite!(comic)),
+                  child: Center(
+                    child: Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.56),
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(
+                        Icons.bookmark_remove_outlined,
+                        size: 16,
+                        color: Colors.white,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -421,7 +439,10 @@ class _ComicListState extends State<ComicList> {
       final identity = (comic.id, comic.shelfTargetKey, comic.cover);
       final occurrence = occurrences[identity] ?? 0;
       occurrences[identity] = occurrence + 1;
-      final key = ValueKey<((int, String, String), int)>((identity, occurrence));
+      final key = ValueKey<((int, String, String), int)>((
+        identity,
+        occurrence,
+      ));
       _tileKeys.add(key);
       _tileIndices[key] = index;
     }
@@ -449,18 +470,20 @@ class _ComicListState extends State<ComicList> {
     ];
   }
 
-  List<Widget> _viewedBadge(ComicSimple comic) {
-    if (!widget.showViewedMark || widget.selected != null) {
-      return [];
+  Widget? _buildCoverStatusBadges(ComicSimple comic) {
+    if (widget.selected != null) {
+      return null;
     }
-    if (widget.viewedMap[comic.id.toString()] != true) {
-      return [];
+    final showViewed =
+        widget.showViewedMark && widget.viewedMap[comic.id.toString()] == true;
+    final showDownloaded =
+        widget.showDownloadedMark && widget.downloadedIds.contains(comic.id);
+    if (!showViewed && !showDownloaded) {
+      return null;
     }
-    return [
-      Positioned(
-        top: 6,
-        right: 6,
-        child: Container(
+    final badges = <Widget>[
+      if (showViewed)
+        Container(
           decoration: const BoxDecoration(
             color: Colors.orange,
             shape: BoxShape.circle,
@@ -468,8 +491,35 @@ class _ComicListState extends State<ComicList> {
           padding: const EdgeInsets.all(4),
           child: const Icon(Icons.visibility, color: Colors.white, size: 14),
         ),
-      ),
+      if (showDownloaded)
+        Container(
+          decoration: const BoxDecoration(
+            color: Colors.teal,
+            shape: BoxShape.circle,
+          ),
+          padding: const EdgeInsets.all(4),
+          child: const Icon(
+            Icons.download_done_rounded,
+            color: Colors.white,
+            size: 14,
+          ),
+        ),
     ];
+    if (badges.length == 1) {
+      return badges.first;
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [badges.first, const SizedBox(width: 4), badges.last],
+    );
+  }
+
+  List<Widget> _coverStatusBadgeOverlay(ComicSimple comic) {
+    final badges = _buildCoverStatusBadges(comic);
+    if (badges == null) {
+      return const [];
+    }
+    return [Positioned(top: 6, left: 6, child: badges)];
   }
 
   @override
@@ -477,17 +527,193 @@ class _ComicListState extends State<ComicList> {
     _updateTileKeys();
     switch (currentPagerViewMode) {
       case PagerViewMode.cover:
-        return _buildCoverMode();
+        const double childAspectRatio = coverWidth / coverHeight;
+        final columnWidth =
+            MediaQuery.sizeOf(context).width / pagerColumnNumber;
+        final tileHeight = columnWidth / childAspectRatio;
+        return _buildGridMode(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: pagerColumnNumber,
+            childAspectRatio: childAspectRatio,
+          ),
+          inScrollTileSize: Size(columnWidth, tileHeight),
+          tileBuilder: (BuildContext context, ComicSimple comic, Key tileKey) {
+            return _buildGridTileShell(
+              context,
+              comic,
+              tileKey,
+              contentBuilder: (context, coverHandle, deleteMenus) {
+                return _buildCoverCard(
+                  comic: comic,
+                  coverHandle: coverHandle,
+                  deleteMenus: deleteMenus,
+                  clipBehavior: Clip.antiAlias,
+                  ignoreFormat: true,
+                );
+              },
+            );
+          },
+        );
       case PagerViewMode.info:
         return _buildInfoMode();
       case PagerViewMode.titleInCover:
-        return _buildTitleInCoverMode();
+        const double childAspectRatio = coverWidth / coverHeight;
+        final columnWidth =
+            MediaQuery.sizeOf(context).width / pagerColumnNumber;
+        final tileHeight = columnWidth / childAspectRatio;
+        return _buildGridMode(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: pagerColumnNumber,
+            childAspectRatio: childAspectRatio,
+          ),
+          inScrollTileSize: Size(columnWidth, tileHeight),
+          tileBuilder: (BuildContext context, ComicSimple comic, Key tileKey) {
+            return _buildGridTileShell(
+              context,
+              comic,
+              tileKey,
+              contentBuilder: (context, coverHandle, deleteMenus) {
+                return _buildCoverCard(
+                  comic: comic,
+                  coverHandle: coverHandle,
+                  deleteMenus: deleteMenus,
+                  overlayBuilder: (context, constraints, image) {
+                    return Stack(
+                      children: [
+                        image,
+                        Align(
+                          alignment: Alignment.bottomCenter,
+                          child: Container(
+                            padding: const EdgeInsets.all(3),
+                            color: Colors.black.withAlpha(180),
+                            width: constraints.maxWidth,
+                            child: CcText(
+                              "${comic.title}\n",
+                              maxLines: 2,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                height: 1.3,
+                              ),
+                              strutStyle: const StrutStyle(height: 1.3),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                );
+              },
+            );
+          },
+        );
       case PagerViewMode.titleAndCover:
-        return _buildTitleAndCoverMode();
+        final screenWidth = MediaQuery.sizeOf(context).width;
+        final width = (screenWidth - 20) / pagerColumnNumber;
+        final double height = width * coverHeight / coverWidth;
+        return _buildGridMode(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: pagerColumnNumber,
+            mainAxisExtent: height + 50,
+          ),
+          gridPadding: const EdgeInsets.all(10.0),
+          tileBuilder: (BuildContext context, ComicSimple comic, Key tileKey) {
+            return _buildGridTileShell(
+              context,
+              comic,
+              tileKey,
+              contentBuilder: (context, coverHandle, deleteMenus) {
+                return Column(
+                  children: [
+                    SizedBox(
+                      width: width,
+                      height: height,
+                      child: _buildCoverCard(
+                        comic: comic,
+                        coverHandle: coverHandle,
+                        deleteMenus: deleteMenus,
+                        ignoreFormat: true,
+                      ),
+                    ),
+                    Container(
+                      width: width,
+                      height: 50,
+                      padding: const EdgeInsets.only(
+                        left: 5,
+                        right: 5,
+                        bottom: 10,
+                      ),
+                      child: CcText(
+                        "${comic.title}\n",
+                        maxLines: 2,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(height: 1.3),
+                        strutStyle: const StrutStyle(height: 1.3),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            );
+          },
+        );
     }
   }
 
-  Widget _buildCoverTile(BuildContext context, ComicSimple comic, Key tileKey) {
+  Widget _buildCoverCard({
+    required ComicSimple comic,
+    required ComicDetailCoverSourceHandle coverHandle,
+    required List<TextMenu>? deleteMenus,
+    Clip? clipBehavior,
+    bool ignoreFormat = false,
+    Widget Function(
+      BuildContext context,
+      BoxConstraints constraints,
+      Widget image,
+    )?
+    overlayBuilder,
+  }) {
+    return Card(
+      clipBehavior: clipBehavior,
+      child: LayoutBuilder(
+        builder: (BuildContext context, BoxConstraints constraints) {
+          final Widget image = ComicDetailCoverSource(
+            handle: coverHandle,
+            borderRadius: kComicDetailCoverTargetRadius,
+            child: ComicImage(
+              url: comic.cover,
+              width: constraints.maxWidth,
+              height: constraints.maxHeight,
+              addLongPressMenus: deleteMenus,
+              enableLongPressMenu: deleteMenus != null,
+              ignoreFormat: ignoreFormat,
+              resizeToDisplay: true,
+              allowErrorRetry: widget.selected == null,
+              cancelWhenInactive: true,
+              onNetworkMetric: widget.onCoverNetworkMetric,
+              onNetworkError: widget.onCoverNetworkError,
+            ),
+          );
+          if (overlayBuilder != null) {
+            return overlayBuilder(context, constraints, image);
+          }
+          return image;
+        },
+      ),
+    );
+  }
+
+  Widget _buildGridTileShell(
+    BuildContext context,
+    ComicSimple comic,
+    Key tileKey, {
+    required Widget Function(
+      BuildContext context,
+      ComicDetailCoverSourceHandle coverHandle,
+      List<TextMenu>? deleteMenus,
+    )
+    contentBuilder,
+  }) {
     return ComicDetailCoverRegion(
       key: tileKey,
       builder:
@@ -495,30 +721,6 @@ class _ComicListState extends State<ComicList> {
             final deleteMenus = !_useLongPressSelect && widget.selected == null
                 ? _buildDeleteMenu(comic)
                 : null;
-            final card = Card(
-              clipBehavior: Clip.antiAlias,
-              child: LayoutBuilder(
-                builder: (BuildContext context, BoxConstraints constraints) {
-                  return ComicDetailCoverSource(
-                    handle: coverHandle,
-                    borderRadius: kComicDetailCoverTargetRadius,
-                    child: ComicImage(
-                      url: comic.cover,
-                      width: constraints.maxWidth,
-                      height: constraints.maxHeight,
-                      addLongPressMenus: deleteMenus,
-                      enableLongPressMenu: deleteMenus != null,
-                      ignoreFormat: true,
-                      resizeToDisplay: true,
-                      allowErrorRetry: widget.selected == null,
-                      cancelWhenInactive: true,
-                      onNetworkMetric: widget.onCoverNetworkMetric,
-                      onNetworkError: widget.onCoverNetworkError,
-                    ),
-                  );
-                },
-              ),
-            );
             return GestureDetector(
               behavior: HitTestBehavior.opaque,
               onLongPress: deleteMenus == null
@@ -527,8 +729,8 @@ class _ComicListState extends State<ComicList> {
               onTap: _tapCallbackFor(comic, coverHandle: coverHandle),
               child: Stack(
                 children: [
-                  card,
-                  ..._viewedBadge(comic),
+                  contentBuilder(context, coverHandle, deleteMenus),
+                  ..._coverStatusBadgeOverlay(comic),
                   ..._shelfCoverRemoveOverlay(context, comic),
                   ..._selectionOverlay(context, comic),
                 ],
@@ -538,30 +740,39 @@ class _ComicListState extends State<ComicList> {
     );
   }
 
-  Widget _buildCoverMode() {
-    const double childAspectRatio = coverWidth / coverHeight;
+  Widget _buildGridMode({
+    required SliverGridDelegate gridDelegate,
+    required Widget Function(
+      BuildContext context,
+      ComicSimple comic,
+      Key tileKey,
+    )
+    tileBuilder,
+    EdgeInsetsGeometry? gridPadding,
+    Size? inScrollTileSize,
+  }) {
     final itemCount = widget.data.length + (widget.append != null ? 1 : 0);
     if (widget.inScroll) {
-      final columnWidth = MediaQuery.sizeOf(context).width / pagerColumnNumber;
-      final tileHeight = columnWidth / childAspectRatio;
       final children = <Widget>[
         for (var index = 0; index < widget.data.length; index++)
-          SizedBox(
-            key: _tileKeys[index],
-            width: columnWidth,
-            height: tileHeight,
-            child: _buildCoverTile(
-              context,
-              widget.data[index],
-              _tileKeys[index],
-            ),
-          ),
+          if (inScrollTileSize != null)
+            SizedBox(
+              key: _tileKeys[index],
+              width: inScrollTileSize.width,
+              height: inScrollTileSize.height,
+              child: tileBuilder(context, widget.data[index], _tileKeys[index]),
+            )
+          else
+            tileBuilder(context, widget.data[index], _tileKeys[index]),
         if (widget.append != null)
-          SizedBox(
-            width: columnWidth,
-            height: tileHeight,
-            child: widget.append!,
-          ),
+          if (inScrollTileSize != null)
+            SizedBox(
+              width: inScrollTileSize.width,
+              height: inScrollTileSize.height,
+              child: widget.append!,
+            )
+          else
+            widget.append!,
       ];
       return Wrap(
         alignment: WrapAlignment.spaceAround,
@@ -571,19 +782,17 @@ class _ComicListState extends State<ComicList> {
       );
     }
     final view = GridView.builder(
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: pagerColumnNumber,
-        childAspectRatio: childAspectRatio,
-      ),
       controller: widget.controller,
       physics: const AlwaysScrollableScrollPhysics(),
+      padding: gridPadding,
+      gridDelegate: gridDelegate,
       itemCount: itemCount,
       findChildIndexCallback: _comicIndexForKey,
       itemBuilder: (BuildContext context, int index) {
         if (index == widget.data.length) {
           return widget.append!;
         }
-        return _buildCoverTile(context, widget.data[index], _tileKeys[index]);
+        return tileBuilder(context, widget.data[index], _tileKeys[index]);
       },
     );
     return _wrapScrollListener(view);
@@ -607,11 +816,11 @@ class _ComicListState extends State<ComicList> {
                     // info 模式统一由外层长按处理：普通卡切换稍后再看，
                     // 菜单/收藏/多选保留既有逻辑，已加载封面不再抢占为预览。
                     enableCoverLongPressMenu: false,
+                    coverBadge: _buildCoverStatusBadges(comic),
                     trailing: _buildInfoShelfRemoveButton(context, comic),
                     onCoverNetworkMetric: widget.onCoverNetworkMetric,
                     onCoverNetworkError: widget.onCoverNetworkError,
                   ),
-                  ..._viewedBadge(comic),
                   ..._selectionOverlay(context, comic),
                 ],
               ),
@@ -643,272 +852,6 @@ class _ComicListState extends State<ComicList> {
           return SizedBox(height: 100, child: widget.append!);
         }
         return _buildInfoTile(context, widget.data[index], _tileKeys[index]);
-      },
-    );
-    return _wrapScrollListener(view);
-  }
-
-  Widget _buildTitleInCoverTile(
-    BuildContext context,
-    ComicSimple comic,
-    Key tileKey,
-  ) {
-    return ComicDetailCoverRegion(
-      key: tileKey,
-      builder:
-          (BuildContext context, ComicDetailCoverSourceHandle coverHandle) {
-            final deleteMenus = !_useLongPressSelect && widget.selected == null
-                ? _buildDeleteMenu(comic)
-                : null;
-            return GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onLongPress: deleteMenus == null
-                  ? _longPressCallbackFor(comic)
-                  : null,
-              onTap: _tapCallbackFor(comic, coverHandle: coverHandle),
-              child: Stack(
-                children: [
-                  Card(
-                    child: LayoutBuilder(
-                      builder:
-                          (BuildContext context, BoxConstraints constraints) {
-                            final Widget image = ComicDetailCoverSource(
-                              handle: coverHandle,
-                              borderRadius: kComicDetailCoverTargetRadius,
-                              child: ComicImage(
-                                url: comic.cover,
-                                width: constraints.maxWidth,
-                                height: constraints.maxHeight,
-                                addLongPressMenus: deleteMenus,
-                                enableLongPressMenu: deleteMenus != null,
-                                resizeToDisplay: true,
-                                allowErrorRetry: widget.selected == null,
-                                cancelWhenInactive: true,
-                                onNetworkMetric: widget.onCoverNetworkMetric,
-                                onNetworkError: widget.onCoverNetworkError,
-                              ),
-                            );
-                            return Stack(
-                              children: [
-                                image,
-                                Align(
-                                  alignment: Alignment.bottomCenter,
-                                  child: Container(
-                                    padding: const EdgeInsets.all(3),
-                                    color: Colors.black.withAlpha(180),
-                                    width: constraints.maxWidth,
-                                    child: CcText(
-                                      "${comic.title}\n",
-                                      maxLines: 2,
-                                      textAlign: TextAlign.center,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        height: 1.3,
-                                      ),
-                                      strutStyle: const StrutStyle(height: 1.3),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            );
-                          },
-                    ),
-                  ),
-                  ..._viewedBadge(comic),
-                  ..._shelfCoverRemoveOverlay(context, comic),
-                  ..._selectionOverlay(context, comic),
-                ],
-              ),
-            );
-          },
-    );
-  }
-
-  Widget _buildTitleInCoverMode() {
-    const double childAspectRatio = coverWidth / coverHeight;
-    final itemCount = widget.data.length + (widget.append != null ? 1 : 0);
-    if (widget.inScroll) {
-      final columnWidth = MediaQuery.sizeOf(context).width / pagerColumnNumber;
-      final tileHeight = columnWidth / childAspectRatio;
-      final children = <Widget>[
-        for (var index = 0; index < widget.data.length; index++)
-          SizedBox(
-            key: _tileKeys[index],
-            width: columnWidth,
-            height: tileHeight,
-            child: _buildTitleInCoverTile(
-              context,
-              widget.data[index],
-              _tileKeys[index],
-            ),
-          ),
-        if (widget.append != null)
-          SizedBox(
-            width: columnWidth,
-            height: tileHeight,
-            child: widget.append!,
-          ),
-      ];
-      return Wrap(
-        alignment: WrapAlignment.spaceAround,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        runAlignment: WrapAlignment.spaceBetween,
-        children: children,
-      );
-    }
-    final view = GridView.builder(
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: pagerColumnNumber,
-        childAspectRatio: childAspectRatio,
-      ),
-      controller: widget.controller,
-      physics: const AlwaysScrollableScrollPhysics(),
-      itemCount: itemCount,
-      findChildIndexCallback: _comicIndexForKey,
-      itemBuilder: (BuildContext context, int index) {
-        if (index == widget.data.length) {
-          return widget.append!;
-        }
-        return _buildTitleInCoverTile(
-          context,
-          widget.data[index],
-          _tileKeys[index],
-        );
-      },
-    );
-    return _wrapScrollListener(view);
-  }
-
-  Widget _buildTitleAndCoverTile(
-    BuildContext context,
-    ComicSimple comic,
-    double width,
-    double height,
-    Key tileKey,
-  ) {
-    return ComicDetailCoverRegion(
-      key: tileKey,
-      builder:
-          (BuildContext context, ComicDetailCoverSourceHandle coverHandle) {
-            final deleteMenus = !_useLongPressSelect && widget.selected == null
-                ? _buildDeleteMenu(comic)
-                : null;
-            return GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onLongPress: deleteMenus == null
-                  ? _longPressCallbackFor(comic)
-                  : null,
-              onTap: _tapCallbackFor(comic, coverHandle: coverHandle),
-              child: Stack(
-                children: [
-                  Column(
-                    children: [
-                      SizedBox(
-                        width: width,
-                        height: height,
-                        child: Card(
-                          child: LayoutBuilder(
-                            builder:
-                                (
-                                  BuildContext context,
-                                  BoxConstraints constraints,
-                                ) {
-                                  return ComicDetailCoverSource(
-                                    handle: coverHandle,
-                                    borderRadius: kComicDetailCoverTargetRadius,
-                                    child: ComicImage(
-                                      url: comic.cover,
-                                      width: constraints.maxWidth,
-                                      height: constraints.maxHeight,
-                                      addLongPressMenus: deleteMenus,
-                                      enableLongPressMenu: deleteMenus != null,
-                                      ignoreFormat: true,
-                                      resizeToDisplay: true,
-                                      allowErrorRetry: widget.selected == null,
-                                      cancelWhenInactive: true,
-                                      onNetworkMetric:
-                                          widget.onCoverNetworkMetric,
-                                      onNetworkError:
-                                          widget.onCoverNetworkError,
-                                    ),
-                                  );
-                                },
-                          ),
-                        ),
-                      ),
-                      Container(
-                        width: width,
-                        height: 50,
-                        padding: const EdgeInsets.only(
-                          left: 5,
-                          right: 5,
-                          bottom: 10,
-                        ),
-                        child: CcText(
-                          "${comic.title}\n",
-                          maxLines: 2,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(height: 1.3),
-                          strutStyle: const StrutStyle(height: 1.3),
-                        ),
-                      ),
-                    ],
-                  ),
-                  ..._viewedBadge(comic),
-                  ..._shelfCoverRemoveOverlay(context, comic),
-                  ..._selectionOverlay(context, comic),
-                ],
-              ),
-            );
-          },
-    );
-  }
-
-  Widget _buildTitleAndCoverMode() {
-    final screenWidth = MediaQuery.sizeOf(context).width;
-    final width = (screenWidth - 20) / pagerColumnNumber;
-    final double height = width * coverHeight / coverWidth;
-    final itemCount = widget.data.length + (widget.append != null ? 1 : 0);
-    if (widget.inScroll) {
-      final widgets = <Widget>[
-        for (var index = 0; index < widget.data.length; index++)
-          _buildTitleAndCoverTile(
-            context,
-            widget.data[index],
-            width,
-            height,
-            _tileKeys[index],
-          ),
-        if (widget.append != null) widget.append!,
-      ];
-      return Wrap(
-        alignment: WrapAlignment.spaceAround,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        runAlignment: WrapAlignment.spaceBetween,
-        children: widgets,
-      );
-    }
-    final view = GridView.builder(
-      controller: widget.controller,
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.all(10.0),
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: pagerColumnNumber,
-        mainAxisExtent: height + 50,
-      ),
-      itemCount: itemCount,
-      findChildIndexCallback: _comicIndexForKey,
-      itemBuilder: (BuildContext context, int index) {
-        if (index == widget.data.length) {
-          return widget.append!;
-        }
-        return _buildTitleAndCoverTile(
-          context,
-          widget.data[index],
-          width,
-          height,
-          _tileKeys[index],
-        );
       },
     );
     return _wrapScrollListener(view);

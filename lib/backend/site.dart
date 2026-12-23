@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show HttpDate;
+import 'dart:isolate';
 import 'dart:typed_data' show BytesBuilder;
 
 import 'package:html/dom.dart' as dom;
@@ -25,11 +26,103 @@ const int defaultSiteMaxResponseBytes = 4 * 1024 * 1024; // 4 MiB
 /// Maximum number of paginated chapter pages fetched by [comicChapters].
 const int defaultMaxChapterPages = 20;
 
+/// Payload byte threshold at or above which comic detail and chapter HTML
+/// parsing is offloaded to a background isolate via [Isolate.run].
+const int defaultSiteHtmlIsolateOffloadBytes = 32 * 1024; // 32 KiB
+
 /// Default desktop-like User-Agent sent for guest browsing requests.
 const String defaultSiteUserAgent =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
     'AppleWebKit/537.36 (KHTML, like Gecko) '
     'Chrome/131.0.0.0 Safari/537.36';
+
+class _OriginClearanceEntry {
+  final String cookie;
+  final String? userAgent;
+
+  const _OriginClearanceEntry({required this.cookie, this.userAgent});
+}
+
+final Map<String, _OriginClearanceEntry> _originClearanceStore =
+    <String, _OriginClearanceEntry>{};
+
+String _sanitizeClearanceCookieHeader(String raw) {
+  final cleaned = raw.replaceAll(RegExp(r'[\r\n\x00-\x1F\x7F]'), '').trim();
+  if (cleaned.isEmpty) return '';
+  final parts = <String>[];
+  for (final segment in cleaned.split(';')) {
+    final trimmed = segment.trim();
+    if (trimmed.isEmpty) continue;
+    final eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    final name = trimmed.substring(0, eq).trim();
+    final value = trimmed.substring(eq + 1).trim();
+    if (name.isEmpty) continue;
+    parts.add('$name=$value');
+  }
+  return parts.join('; ');
+}
+
+String? _normalizeClearanceOrigin(String origin) {
+  try {
+    final uri = normalizeSiteHost(origin);
+    if (uri.scheme.toLowerCase() != 'https') return null;
+    return uri.origin;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Stores user-confirmed challenge clearance cookies for a single canonical
+/// HTTPS origin. Never shares cookies across origins.
+void setSiteClearanceCookies({
+  required String origin,
+  required String cookie,
+  String? userAgent,
+}) {
+  final key = _normalizeClearanceOrigin(origin);
+  if (key == null) return;
+  final sanitized = _sanitizeClearanceCookieHeader(cookie);
+  if (sanitized.isEmpty) {
+    _originClearanceStore.remove(key);
+    return;
+  }
+  final cleanUa = userAgent
+      ?.replaceAll(RegExp(r'[\r\n\x00-\x1F\x7F]'), '')
+      .trim();
+  _originClearanceStore[key] = _OriginClearanceEntry(
+    cookie: sanitized,
+    userAgent: (cleanUa == null || cleanUa.isEmpty) ? null : cleanUa,
+  );
+}
+
+/// Returns stored challenge clearance cookies for [origin], or `null` if none.
+String? getSiteClearanceCookies(String origin) {
+  final key = _normalizeClearanceOrigin(origin);
+  if (key == null) return null;
+  return _originClearanceStore[key]?.cookie;
+}
+
+/// Returns the WebView-aligned User-Agent stored with clearance cookies for
+/// [origin], or `null` if none.
+String? getSiteClearanceUserAgent(String origin) {
+  final key = _normalizeClearanceOrigin(origin);
+  if (key == null) return null;
+  return _originClearanceStore[key]?.userAgent;
+}
+
+/// Clears stored challenge clearance cookies for [origin], or all origins when
+/// [origin] is omitted (for test cleanup).
+void clearSiteClearanceCookies([String? origin]) {
+  if (origin == null) {
+    _originClearanceStore.clear();
+    return;
+  }
+  final key = _normalizeClearanceOrigin(origin);
+  if (key != null) {
+    _originClearanceStore.remove(key);
+  }
+}
 
 const Set<int> _redirectStatusCodes = <int>{301, 302, 303, 307, 308};
 
@@ -211,6 +304,11 @@ class SiteTimeoutException extends SiteException implements TimeoutException {
 /// instead of comic content.
 class SiteChallengeException extends SiteException {
   const SiteChallengeException(super.message, {super.uri});
+
+  @override
+  String toString() => uri == null
+      ? 'SiteChallengeException: $message'
+      : 'SiteChallengeException($uri): $message';
 }
 
 /// Exception thrown when response HTML or script structure does not match
@@ -406,12 +504,19 @@ Future<SiteResponse> siteGet({
     );
   }
 
-  final requestHeaders = _mergeHeaders(<String, String>{
-    'User-Agent': defaultSiteUserAgent,
+  final clearance = baseUri.scheme.toLowerCase() == 'https'
+      ? _originClearanceStore[baseUri.origin]
+      : null;
+  final defaultHeaders = <String, String>{
+    'User-Agent': clearance?.userAgent ?? defaultSiteUserAgent,
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
     'Referer': '${baseUri.origin}/',
-  }, headers);
+  };
+  if (clearance != null && clearance.cookie.isNotEmpty) {
+    defaultHeaders['Cookie'] = clearance.cookie;
+  }
+  final requestHeaders = _mergeHeaders(defaultHeaders, headers);
 
   final httpClient = _resolveClient(client);
   final deadline = DateTime.now().add(timeout);
@@ -875,6 +980,241 @@ Future<ComicInfoResult> comicInfo({
   );
 }
 
+/// Executes a pure-Dart HTML parse task, offloading to a background isolate
+/// when [offload] is true.
+typedef SiteHtmlParseRunner =
+    Future<R> Function<Q, R>(
+      R Function(Q request) task,
+      Q request, {
+      required bool offload,
+    });
+
+SiteHtmlParseRunner? _htmlParseRunner;
+
+/// Sets a test override for how site HTML parse tasks are dispatched (inline vs
+/// background isolate). Passing `null` restores the default [Isolate.run]
+/// runner.
+void setSiteHtmlParseRunnerForTest(SiteHtmlParseRunner? runner) {
+  _htmlParseRunner = runner;
+}
+
+Future<R> _defaultSiteHtmlParseRunner<Q, R>(
+  R Function(Q request) task,
+  Q request, {
+  required bool offload,
+}) async {
+  if (offload) {
+    return Isolate.run(() => task(request));
+  }
+  return task(request);
+}
+
+bool _shouldOffloadHtmlParse(String html, int thresholdBytes) {
+  if (thresholdBytes <= 0) {
+    return true;
+  }
+  if (html.length >= thresholdBytes) {
+    return true;
+  }
+  if (html.length * 3 < thresholdBytes) {
+    return false;
+  }
+  var bytes = 0;
+  for (var i = 0; i < html.length; i++) {
+    final codeUnit = html.codeUnitAt(i);
+    if (codeUnit <= 0x7F) {
+      bytes += 1;
+    } else if (codeUnit <= 0x7FF) {
+      bytes += 2;
+    } else if (codeUnit >= 0xD800 &&
+        codeUnit <= 0xDBFF &&
+        i + 1 < html.length &&
+        html.codeUnitAt(i + 1) >= 0xDC00 &&
+        html.codeUnitAt(i + 1) <= 0xDFFF) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+    if (bytes >= thresholdBytes) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Future<R> _runSiteHtmlParse<Q, R>(
+  R Function(Q request) task,
+  Q request, {
+  required String html,
+}) {
+  final offload = _shouldOffloadHtmlParse(
+    html,
+    defaultSiteHtmlIsolateOffloadBytes,
+  );
+  final runner = _htmlParseRunner ?? _defaultSiteHtmlParseRunner;
+  return runner(task, request, offload: offload);
+}
+
+class _SrPubMetadata {
+  final bool hasSrPub;
+  final int? expectedTotal;
+  final String? rawPageUrlTemplate;
+
+  const _SrPubMetadata({
+    required this.hasSrPub,
+    required this.expectedTotal,
+    required this.rawPageUrlTemplate,
+  });
+}
+
+class _ComicDetailFirstPageParseRequest {
+  final String html;
+  final int comicId;
+  final Uri baseUri;
+  final Uri requestUri;
+
+  const _ComicDetailFirstPageParseRequest({
+    required this.html,
+    required this.comicId,
+    required this.baseUri,
+    required this.requestUri,
+  });
+}
+
+class _ComicDetailFirstPageParseResult {
+  final ComicInfoResult info;
+  final FetchComicResult firstPageChapters;
+  final _SrPubMetadata srPub;
+  final ComicPreviewResult initialPreview;
+
+  const _ComicDetailFirstPageParseResult({
+    required this.info,
+    required this.firstPageChapters,
+    required this.srPub,
+    required this.initialPreview,
+  });
+}
+
+class _ComicChaptersFirstPageParseRequest {
+  final String html;
+  final int comicId;
+  final Uri baseUri;
+  final Uri requestUri;
+
+  const _ComicChaptersFirstPageParseRequest({
+    required this.html,
+    required this.comicId,
+    required this.baseUri,
+    required this.requestUri,
+  });
+}
+
+class _ComicChaptersFirstPageParseResult {
+  final FetchComicResult firstPageChapters;
+  final _SrPubMetadata srPub;
+
+  const _ComicChaptersFirstPageParseResult({
+    required this.firstPageChapters,
+    required this.srPub,
+  });
+}
+
+class _ComicChaptersPageParseRequest {
+  final String html;
+  final int comicId;
+  final Uri baseUri;
+  final Uri requestUri;
+  final int pageNumber;
+
+  const _ComicChaptersPageParseRequest({
+    required this.html,
+    required this.comicId,
+    required this.baseUri,
+    required this.requestUri,
+    required this.pageNumber,
+  });
+}
+
+_SrPubMetadata _parseSrPubMetadata(dom.Document document) {
+  final srPub = document.querySelector('#sr_pub');
+  final hasSrPub = srPub != null;
+  final dataTotalRaw = srPub?.attributes['data-total']?.trim();
+  final parsedDataTotal = dataTotalRaw == null
+      ? null
+      : int.tryParse(dataTotalRaw);
+  final expectedTotal = (parsedDataTotal != null && parsedDataTotal > 0)
+      ? parsedDataTotal
+      : null;
+  final rawPageUrlTemplate = srPub?.attributes['data-pageurl']?.trim();
+  return _SrPubMetadata(
+    hasSrPub: hasSrPub,
+    expectedTotal: expectedTotal,
+    rawPageUrlTemplate: rawPageUrlTemplate,
+  );
+}
+
+_ComicDetailFirstPageParseResult _parseComicDetailFirstPageTask(
+  _ComicDetailFirstPageParseRequest request,
+) {
+  _ensureNotBlankOrChallenge(request.html, requestUri: request.requestUri);
+  final document = html_parser.parse(request.html);
+  final info = _parseComicInfoDocument(
+    document,
+    baseUri: request.baseUri,
+    requestUri: request.requestUri,
+  );
+  final firstPageChapters = _parseComicChaptersDocument(
+    document,
+    comicId: request.comicId,
+    baseUri: request.baseUri,
+    requestUri: request.requestUri,
+  );
+  final srPub = _parseSrPubMetadata(document);
+  final initialPreview = _detailPreviewMetadata(
+    document,
+    comicId: request.comicId,
+    baseUri: request.baseUri,
+    chapterCount: firstPageChapters.comics.length,
+  );
+  return _ComicDetailFirstPageParseResult(
+    info: info,
+    firstPageChapters: firstPageChapters,
+    srPub: srPub,
+    initialPreview: initialPreview,
+  );
+}
+
+_ComicChaptersFirstPageParseResult _parseComicChaptersFirstPageTask(
+  _ComicChaptersFirstPageParseRequest request,
+) {
+  _ensureNotBlankOrChallenge(request.html, requestUri: request.requestUri);
+  final document = html_parser.parse(request.html);
+  final firstPageChapters = _parseComicChaptersDocument(
+    document,
+    comicId: request.comicId,
+    baseUri: request.baseUri,
+    requestUri: request.requestUri,
+  );
+  final srPub = _parseSrPubMetadata(document);
+  return _ComicChaptersFirstPageParseResult(
+    firstPageChapters: firstPageChapters,
+    srPub: srPub,
+  );
+}
+
+FetchComicResult _parseComicChaptersPageTask(
+  _ComicChaptersPageParseRequest request,
+) {
+  return parseComicChaptersHtml(
+    request.html,
+    comicId: request.comicId,
+    baseUri: request.baseUri,
+    requestUri: request.requestUri,
+    pageNumber: request.pageNumber,
+  );
+}
+
 /// Fetches both comic metadata and optional series chapters starting from a
 /// single GET to `/photos-index-aid-<id>.html`.
 ///
@@ -900,29 +1240,31 @@ Future<ComicDetailResult> comicDetail({
     client: client,
   );
   final baseUri = normalizeSiteHost(host);
-  _ensureNotBlankOrChallenge(firstResponse.body, requestUri: firstResponse.uri);
-  final document = html_parser.parse(firstResponse.body);
-  final info = _parseComicInfoDocument(
-    document,
-    baseUri: baseUri,
-    requestUri: firstResponse.uri,
+  final parsedFirstPage = await _runSiteHtmlParse(
+    _parseComicDetailFirstPageTask,
+    _ComicDetailFirstPageParseRequest(
+      html: firstResponse.body,
+      comicId: id,
+      baseUri: baseUri,
+      requestUri: firstResponse.uri,
+    ),
+    html: firstResponse.body,
   );
   final chapters = await _resolveComicChaptersFromFirstPage(
     host: host,
     id: id,
-    firstHtml: firstResponse.body,
+    firstPage: parsedFirstPage.firstPageChapters,
+    srPub: parsedFirstPage.srPub,
     baseUri: baseUri,
     firstRequestUri: firstResponse.uri,
     maxPages: maxPages,
     client: client,
   );
   return ComicDetailResult(
-    info: info,
+    info: parsedFirstPage.info,
     chapters: chapters,
-    preview: _detailPreviewMetadata(
-      document,
-      comicId: id,
-      baseUri: baseUri,
+    preview: _reconcileDetailPreviewMetadata(
+      parsedFirstPage.initialPreview,
       chapterCount: chapters.comics.length,
     ),
   );
@@ -952,10 +1294,21 @@ Future<FetchComicResult> comicChapters({
     client: client,
   );
   final baseUri = normalizeSiteHost(host);
+  final parsedFirstPage = await _runSiteHtmlParse(
+    _parseComicChaptersFirstPageTask,
+    _ComicChaptersFirstPageParseRequest(
+      html: firstResponse.body,
+      comicId: id,
+      baseUri: baseUri,
+      requestUri: firstResponse.uri,
+    ),
+    html: firstResponse.body,
+  );
   return _resolveComicChaptersFromFirstPage(
     host: host,
     id: id,
-    firstHtml: firstResponse.body,
+    firstPage: parsedFirstPage.firstPageChapters,
+    srPub: parsedFirstPage.srPub,
     baseUri: baseUri,
     firstRequestUri: firstResponse.uri,
     maxPages: maxPages,
@@ -966,29 +1319,15 @@ Future<FetchComicResult> comicChapters({
 Future<FetchComicResult> _resolveComicChaptersFromFirstPage({
   required String host,
   required int id,
-  required String firstHtml,
+  required FetchComicResult firstPage,
+  required _SrPubMetadata srPub,
   required Uri baseUri,
   required Uri firstRequestUri,
   required int maxPages,
   http.Client? client,
 }) async {
-  final firstPage = parseComicChaptersHtml(
-    firstHtml,
-    comicId: id,
-    baseUri: baseUri,
-    requestUri: firstRequestUri,
-  );
-
-  final firstDoc = html_parser.parse(firstHtml);
-  final srPub = firstDoc.querySelector('#sr_pub');
-  final hasSrPub = srPub != null;
-  final dataTotalRaw = srPub?.attributes['data-total']?.trim();
-  final parsedDataTotal = dataTotalRaw == null
-      ? null
-      : int.tryParse(dataTotalRaw);
-  final expectedTotal = (parsedDataTotal != null && parsedDataTotal > 0)
-      ? parsedDataTotal
-      : null;
+  final hasSrPub = srPub.hasSrPub;
+  final expectedTotal = srPub.expectedTotal;
 
   // Standalone comic (no #sr_pub and no HTML chapters).
   if (!hasSrPub && firstPage.comics.isEmpty) {
@@ -1048,7 +1387,7 @@ Future<FetchComicResult> _resolveComicChaptersFromFirstPage({
     );
   }
 
-  final rawPageUrlTemplate = srPub?.attributes['data-pageurl']?.trim();
+  final rawPageUrlTemplate = srPub.rawPageUrlTemplate;
   final merged = <ComicSimple>[...firstPage.comics];
   final seenIds = merged.map((c) => c.id).toSet();
 
@@ -1064,12 +1403,16 @@ Future<FetchComicResult> _resolveComicChaptersFromFirstPage({
       path: nextPath,
       client: client,
     );
-    final parsedPage = parseComicChaptersHtml(
-      pageResponse.body,
-      comicId: id,
-      baseUri: baseUri,
-      requestUri: pageResponse.uri,
-      pageNumber: page,
+    final parsedPage = await _runSiteHtmlParse(
+      _parseComicChaptersPageTask,
+      _ComicChaptersPageParseRequest(
+        html: pageResponse.body,
+        comicId: id,
+        baseUri: baseUri,
+        requestUri: pageResponse.uri,
+        pageNumber: page,
+      ),
+      html: pageResponse.body,
     );
 
     var added = 0;
@@ -1516,7 +1859,22 @@ FetchComicResult parseComicChaptersHtml(
   _requireValidPageNumber(pageNumber);
   _ensureNotBlankOrChallenge(html, requestUri: requestUri ?? baseUri);
 
-  final document = html_parser.parse(html);
+  return _parseComicChaptersDocument(
+    html_parser.parse(html),
+    comicId: comicId,
+    baseUri: baseUri,
+    requestUri: requestUri,
+    pageNumber: pageNumber,
+  );
+}
+
+FetchComicResult _parseComicChaptersDocument(
+  dom.Document document, {
+  required int comicId,
+  required Uri baseUri,
+  Uri? requestUri,
+  int pageNumber = 1,
+}) {
   if (document.querySelector('.uwconn') == null) {
     throw SiteParseException(
       'Comic chapters page is missing .uwconn detail container.',

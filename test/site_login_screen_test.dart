@@ -177,7 +177,7 @@ void main() {
         find.byKey(const ValueKey('site_login_status_bar')),
         findsOneWidget,
       );
-      expect(find.textContaining('未读取到同源会话 Cookie'), findsOneWidget);
+      expect(find.textContaining('未检测到当前分流的登录状态'), findsOneWidget);
       expect(
         errors,
         isEmpty,
@@ -246,7 +246,7 @@ void main() {
       );
       await bridge!.handleLoadStart(Uri.parse('$_testOrigin/users.html'));
       await tester.pump();
-      expect(find.textContaining('同源落地页'), findsOneWidget);
+      expect(find.textContaining('已跳转到站点页面'), findsOneWidget);
       expect(readCount, 0);
       expect(saveCount, 0);
       expect(reloadCount, 0);
@@ -342,7 +342,7 @@ void main() {
         find.byKey(const ValueKey('site_login_complete_button')),
       );
       await tester.pumpAndSettle();
-      expect(find.textContaining('未读取到同源会话 Cookie'), findsOneWidget);
+      expect(find.textContaining('未检测到当前分流的登录状态'), findsOneWidget);
       expect(routeResult, isNull);
 
       cookieToReturn = 'sid=guest_secret_123';

@@ -53,9 +53,7 @@ http.Response _utf8Html(String body, {int statusCode = 200}) {
   return http.Response.bytes(
     utf8.encode(body),
     statusCode,
-    headers: const <String, String>{
-      'content-type': 'text/html; charset=utf-8',
-    },
+    headers: const <String, String>{'content-type': 'text/html; charset=utf-8'},
   );
 }
 
@@ -69,9 +67,7 @@ void main() {
   HttpOverrides? previousHttpOverrides;
   late Zone testZone;
 
-  MockClient mockClient(
-    Future<http.Response> Function(http.Request) handler,
-  ) {
+  MockClient mockClient(Future<http.Response> Function(http.Request) handler) {
     final client = MockClient(handler);
     clients.add(client);
     return client;
@@ -183,13 +179,10 @@ void main() {
       }
       await runRealAsync<void>(tester, () => downloads.stopDownloads());
     });
-    final dir = await runRealAsync<Directory>(
-      tester,
-      () async {
-        final parent = await Directory('build/coord43').create(recursive: true);
-        return parent.createTemp('nav48_$suffix');
-      },
-    );
+    final dir = await runRealAsync<Directory>(tester, () async {
+      final parent = await Directory('build/coord43').create(recursive: true);
+      return parent.createTemp('nav48_$suffix');
+    });
     tempDirs.add(dir);
     await runRealAsync<void>(tester, () async {
       await initStorage(root: dir.path);
@@ -245,10 +238,12 @@ void main() {
         }),
       ),
     );
-    site.setSiteHttpClient(mockClient((request) async {
-      siteRequests.add(request.url);
-      throw const SocketException('Offline site fixture in nav48 test');
-    }));
+    site.setSiteHttpClient(
+      mockClient((request) async {
+        siteRequests.add(request.url);
+        throw const SocketException('Offline site fixture in nav48 test');
+      }),
+    );
     resetContentConvertForTest();
     resetDiscoverAccessForTest();
     resetDiscoverForTest();
@@ -332,13 +327,19 @@ void main() {
       // Old account operations remain intact inside SettingsScreen.
       await tester.ensureVisible(find.text('登录成功'));
       await tester.tap(find.text('登录成功'));
-      await pumpUntil(
-        tester,
-        () => find.text('账号会话').evaluate().isNotEmpty,
-      );
+      await pumpUntil(tester, () => find.text('账号会话').evaluate().isNotEmpty);
       await tester.pumpAndSettle();
       expect(find.text('账号会话'), findsOneWidget);
       await tester.tap(find.text('退出登录'));
+      await pumpUntil(
+        tester,
+        () => find
+            .byKey(login_state.logoutConfirmSubmitKey)
+            .evaluate()
+            .isNotEmpty,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(login_state.logoutConfirmSubmitKey));
       await pumpUntil(
         tester,
         () =>
@@ -434,14 +435,18 @@ void main() {
         // These joins happen only in cleanup, never before the immediate back.
         if (pageType == RecommendScreen) {
           final pending = labTagRecommendController.ensureOptInLoaded();
-          addTearDown(() => runRealAsync<void>(tester, () async {
-                await pending;
-              }));
+          addTearDown(
+            () => runRealAsync<void>(tester, () async {
+              await pending;
+            }),
+          );
         } else {
           final pending = discoverMatcherProvider.ensureLoaded();
-          addTearDown(() => runRealAsync<void>(tester, () async {
-                await pending;
-              }));
+          addTearDown(
+            () => runRealAsync<void>(tester, () async {
+              await pending;
+            }),
+          );
         }
         await tester.binding.handlePopRoute();
         await tester.pump();
@@ -514,8 +519,9 @@ void main() {
         () => find.text('RECOMMEND_ROUTE_STUB').evaluate().isNotEmpty,
       );
       await tester.pumpAndSettle();
-      final recommendContext =
-          tester.element(find.text('RECOMMEND_ROUTE_STUB'));
+      final recommendContext = tester.element(
+        find.text('RECOMMEND_ROUTE_STUB'),
+      );
       final recommendFocus = Focus.of(recommendContext);
       recommendFocus.requestFocus();
       await tester.pump();
@@ -651,27 +657,33 @@ void main() {
           ),
         );
         final expectedEnabled = persisted == 'true';
-        site.setSiteHttpClient(mockClient((request) async {
-          siteRequests.add(request.url);
-          expect(preferenceReads, 1);
-          expect(discoverEnabled.value, expectedEnabled);
-          if (request.url.path == '/') return _utf8Html(_homeHtml());
-          if (request.url.path == '/albums.html') {
-            return _utf8Html(_listHtml(prefix: '冷启动更新', startId: 8100));
-          }
-          if (request.url.path.startsWith('/albums-favorite_ranking-')) {
-            return _utf8Html(_listHtml(prefix: '冷启动排行', startId: 9100));
-          }
-          throw StateError('Unexpected offline fixture request: ${request.url}');
-        }));
+        site.setSiteHttpClient(
+          mockClient((request) async {
+            siteRequests.add(request.url);
+            expect(preferenceReads, 1);
+            expect(discoverEnabled.value, expectedEnabled);
+            if (request.url.path == '/') return _utf8Html(_homeHtml());
+            if (request.url.path == '/albums.html') {
+              return _utf8Html(_listHtml(prefix: '冷启动更新', startId: 8100));
+            }
+            if (request.url.path.startsWith('/albums-favorite_ranking-')) {
+              return _utf8Html(_listHtml(prefix: '冷启动排行', startId: 9100));
+            }
+            throw StateError(
+              'Unexpected offline fixture request: ${request.url}',
+            );
+          }),
+        );
 
         // Exercise the real entry widget and InitScreen, not manual hydration.
         expect(discoverEnabled.value, isFalse);
-        await tester.pumpWidget(app.MyApp(
-          key: UniqueKey(),
-          manageDesktopWindow: false,
-          ensureStorage: () async {},
-        ));
+        await tester.pumpWidget(
+          app.MyApp(
+            key: UniqueKey(),
+            manageDesktopWindow: false,
+            ensureStorage: () async {},
+          ),
+        );
         await pumpUntil(
           tester,
           () => find.byType(AppScreen).evaluate().isNotEmpty,
@@ -684,19 +696,20 @@ void main() {
         for (final tab in <String>['更新', '排行']) {
           await tapMainTab(tester, tab);
           final isUpdates = tab == '更新';
-          await pumpUntil(tester, () => find
-              .text(isUpdates ? '冷启动更新-1' : '冷启动排行-1')
-              .evaluate()
-              .isNotEmpty);
+          await pumpUntil(
+            tester,
+            () => find
+                .text(isUpdates ? '冷启动更新-1' : '冷启动排行-1')
+                .evaluate()
+                .isNotEmpty,
+          );
           final snapshot = discoverStore.snapshotFor(
             origin: host_config.host,
             source: isUpdates ? DiscoverSource.updates : DiscoverSource.rank,
           );
           expect(
             snapshot.items.map((item) => item.comic.id),
-            expectedEnabled
-                ? <int>[isUpdates ? 8101 : 9101]
-                : isEmpty,
+            expectedEnabled ? <int>[isUpdates ? 8101 : 9101] : isEmpty,
           );
           expect(find.byType(LabScreen, skipOffstage: false), findsNothing);
         }
@@ -760,18 +773,12 @@ void main() {
             }
             if (request.url.path == '/users-users_fav.html') {
               return _utf8Html(
-                _favoritesHtml(
-                  comicId: 71001,
-                  comicTitle: '书架全部本-1',
-                ),
+                _favoritesHtml(comicId: 71001, comicTitle: '书架全部本-1'),
               );
             }
             if (request.url.path == '/users-users_fav-c-11.html') {
               return _utf8Html(
-                _favoritesHtml(
-                  comicId: 71011,
-                  comicTitle: '精选书架本-11',
-                ),
+                _favoritesHtml(comicId: 71011, comicTitle: '精选书架本-11'),
               );
             }
             return _utf8Html('not found', statusCode: 404);
@@ -795,10 +802,7 @@ void main() {
           ),
         ),
       );
-      await pumpUntil(
-        tester,
-        () => find.text('最新更新').evaluate().isNotEmpty,
-      );
+      await pumpUntil(tester, () => find.text('最新更新').evaluate().isNotEmpty);
 
       // Experiments stay disabled and unlinked on Home.
       expect(discoverEnabled.value, isFalse);
@@ -1022,8 +1026,8 @@ class _MemorySessionStore implements account.SessionStore {
 
   @override
   Future<void> writeCookie(String origin, String cookieHeader) async {
-    _entries[account.normalizeHttpsOrigin(origin)] =
-        account.sanitizeCookieHeader(cookieHeader);
+    _entries[account.normalizeHttpsOrigin(origin)] = account
+        .sanitizeCookieHeader(cookieHeader);
   }
 
   @override

@@ -71,19 +71,10 @@ class LoginWebViewPolicy {
   LoginWebViewPolicy._();
 
   static const String platformRestrictionNotice =
-      '登录页安全限制与平台边界：\n'
-      '• 仅在用户主动触发登录时创建 WebView，且仅尝试清理当前登录分流来源的 Cookie（禁止清空全部 Cookie），登录后仅采集并保存当前分流同源 Cookie。\n'
-      '• 顶层导航限制为当前分流同源 HTTPS，允许必要登录及登录后同源落地跳转，拦截普通网页浏览、跨站跳转、弹窗/新窗口及外部协议；子框架仅放行同源 HTTPS、about:blank 及必要登录验证域名。\n'
-      '• Android：通过 shouldInterceptRequest 按主框架导航范围与“同源 + 必要登录验证（滑块/人机校验）”子资源白名单拦截广告、跟踪及未授权第三方请求，'
-      '并启用多窗口拦截与子框架外部协议阻断；当前未接入进程级 Service Worker 拦截，且受系统 WebView 能力限制，无法拦截内联脚本、WebSocket 或同源页面内嵌推广。\n'
-      '• iOS / macOS：WKWebView 不支持逐请求 Dart 层 shouldInterceptRequest，'
-      '改用原生 WKContentRuleList（contentBlockers）拦截第三方与广告跟踪子资源并放行必要验证域名；'
-      '受限于规则粒度，无法逐路径审查第三方验证域下的非广告资源，亦无法拦截内联脚本、WebSocket 或同源内嵌推广。\n'
-      '• Windows（WebView2）：复用与 Android 一致的请求级 shouldInterceptRequest（WebResourceRequested）策略，'
-      '按“同源 + 必要登录验证（滑块/人机校验）”白名单放行正常请求，并以 403 响应拦截广告、跟踪及未授权第三方子资源，'
-      '同时保留顶层/子框架导航限制、弹窗拦截与当前分流同源 Cookie 隔离；'
-      '受 WebView2 与插件能力边界限制，无法拦截内联脚本、WebSocket、Service Worker 或同源页面内嵌推广，亦无法关闭第三方 Cookie。\n'
-      '• Linux：当前未启用内置登录 WebView。';
+      '安全保护说明：\n'
+      '• 当前分流隔离：登录页面仅限于当前所选分流的加密站点内完成，不跳转到其他网站，也不允许打开普通网页或新窗口。\n'
+      '• 广告与弹窗拦截：自动拦截常见广告、统计脚本、第三方跳转和弹窗，仅放行必要的人机验证，但无法拦截页面本身内嵌的推广内容。\n'
+      '• 登录信息隔离：仅在您主动点击完成后读取并保存当前分流的登录状态，不同分流之间互不共享，也不会清空其他分流的缓存；Linux 暂不支持内置登录页。';
 
   static const String blockedSubresourceReasonPhrase = 'Forbidden';
   static const String blockedSubresourceBodyText = 'Blocked';
@@ -95,9 +86,9 @@ class LoginWebViewPolicy {
   static String? interceptionScopeNoticeFor(String operatingSystem) {
     switch (subresourceProtectionFor(operatingSystem)) {
       case LoginWebViewSubresourceProtection.dartRequestInterception:
-        return '已启用同源导航、弹窗与子资源白名单拦截（仅放行同源与必要登录验证），仅读取当前分流同源 Cookie；内联脚本、WebSocket 与同源内嵌内容无法拦截。';
+        return '当前设备已开启同源限制、弹窗与广告拦截，仅放行必要验证，并仅保存当前分流的登录状态。';
       case LoginWebViewSubresourceProtection.contentBlockers:
-        return '已启用同源导航、弹窗与内容规则拦截（仅放行同源与必要登录验证），仅读取当前分流同源 Cookie；内联脚本、WebSocket 与同源内嵌内容无法拦截。';
+        return '当前设备已开启同源限制、弹窗与内容过滤，仅放行必要验证，并仅保存当前分流的登录状态。';
       case LoginWebViewSubresourceProtection.navigationAndPopupOnly:
       case LoginWebViewSubresourceProtection.unsupported:
         return null;
@@ -1312,6 +1303,8 @@ class SiteLoginScreen extends StatefulWidget {
     SiteLoginWebViewTestBridge bridge,
   )?
   webViewBuilderForTest;
+  @visibleForTesting
+  final Future<bool> Function(BuildContext context)? chooseMirrorForTest;
 
   const SiteLoginScreen({
     super.key,
@@ -1323,6 +1316,7 @@ class SiteLoginScreen extends StatefulWidget {
     this.saveCookiesForTest,
     this.onCoveredSave,
     this.webViewBuilderForTest,
+    this.chooseMirrorForTest,
   });
 
   @override
@@ -1337,6 +1331,9 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
   bool _webViewReady = false;
   LoginPageNavigationScope? _navScope;
   String? _errorMessage;
+  account.AccountFailureStage? _errorStage;
+  bool _switchingMirror = false;
+  int _webViewGeneration = 0;
   InAppWebViewController? _controller;
   VoidCallback? _testReloadHandler;
   Uri? _originUri;
@@ -1407,11 +1404,63 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
     bool clearError = false,
   }) {
     if (!mounted) return;
-    if (_navScope == scope && (!clearError || _errorMessage == null)) return;
+    if (_navScope == scope &&
+        (!clearError || (_errorMessage == null && _errorStage == null))) {
+      return;
+    }
     setState(() {
       _navScope = scope;
-      if (clearError) _errorMessage = null;
+      if (clearError) {
+        _errorMessage = null;
+        _errorStage = null;
+      }
     });
+  }
+
+  bool get _isErrorMirrorRecoverable {
+    return switch (_errorStage) {
+      account.AccountFailureStage.siteSessionUnconfirmed ||
+      account.AccountFailureStage.challengeOrBlocked ||
+      account.AccountFailureStage.networkError ||
+      account.AccountFailureStage.crossOriginBlocked => true,
+      _ => false,
+    };
+  }
+
+  Future<void> _switchMirrorAndReload() async {
+    if (_saving || _switchingMirror || !mounted) return;
+    _switchingMirror = true;
+    try {
+      final chooser = widget.chooseMirrorForTest ?? chooseHost;
+      final changed = await chooser(context);
+      if (!mounted || !changed) return;
+      String rawHost;
+      try {
+        rawHost = host;
+      } catch (_) {
+        rawHost = _originUri?.toString() ?? '';
+      }
+      final nextOrigin =
+          LoginWebViewPolicy.tryNormalizeOrigin(rawHost) ?? _originUri;
+      if (nextOrigin == null) return;
+      setState(() {
+        _originUri = nextOrigin;
+        _popupGuard = LoginWebViewPopupGuard(origin: nextOrigin);
+        _errorMessage = null;
+        _errorStage = null;
+        _navScope = null;
+        _saved = false;
+        _ready = false;
+        _webViewReady = false;
+        _controller = null;
+        _webViewGeneration++;
+      });
+      _progress.value = 0;
+      await _prepare();
+      _testReloadHandler?.call();
+    } finally {
+      _switchingMirror = false;
+    }
   }
 
   Future<void> _loadLoginEntryPage(
@@ -1591,6 +1640,7 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
     setState(() {
       _saving = true;
       _errorMessage = null;
+      _errorStage = null;
     });
     try {
       final String cookieString;
@@ -1633,6 +1683,7 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
         setState(() {
           _saved = true;
           _errorMessage = null;
+          _errorStage = null;
         });
       }
       if (matchesHost) {
@@ -1644,26 +1695,58 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
         }
       }
     } catch (e) {
-      if (mounted) setState(() => _errorMessage = _loginError(e));
+      if (mounted) {
+        setState(() {
+          _errorStage = _loginErrorStage(e);
+          _errorMessage = _loginError(e);
+        });
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
   }
 
+  account.AccountFailureStage? _loginErrorStage(Object error) {
+    if (error is account.AccountException) {
+      if (error.stage != null) return error.stage;
+      return switch (error.kind) {
+        account.AccountErrorKind.noLogin =>
+          error.message.contains('NO_COOKIE')
+              ? account.AccountFailureStage.cookieReadEmpty
+              : account.AccountFailureStage.siteRejectedUnauthenticated,
+        account.AccountErrorKind.network =>
+          account.AccountFailureStage.networkError,
+        account.AccountErrorKind.crossOriginBlocked =>
+          account.AccountFailureStage.crossOriginBlocked,
+        account.AccountErrorKind.invalidHost ||
+        account.AccountErrorKind.unsupportedRoute ||
+        account.AccountErrorKind.invalidResponse => null,
+      };
+    }
+    final text = '$error';
+    if (text.contains('NO_COOKIE')) {
+      return account.AccountFailureStage.cookieReadEmpty;
+    }
+    if (text.contains('NO_LOGIN')) {
+      return account.AccountFailureStage.siteRejectedUnauthenticated;
+    }
+    return null;
+  }
+
   String _stageHint(account.AccountFailureStage stage) {
     return switch (stage) {
       account.AccountFailureStage.cookieReadEmpty =>
-        '未采集到当前分流的有效登录态，请先完成登录和验证后再点「$_completeLabel」（阶段：未读取到同源会话 Cookie）',
+        '未检测到当前分流的登录状态，请先完成登录和验证后再点「$_completeLabel」。',
       account.AccountFailureStage.siteRejectedUnauthenticated =>
-        '还没有登录成功，请先完成登录和滑块验证后再点「$_completeLabel」（阶段：站点返回未登录状态）',
+        '还没有登录成功，请先完成登录和滑块验证后再点「$_completeLabel」。',
       account.AccountFailureStage.siteSessionUnconfirmed =>
-        '站点已响应但未能识别登录态，未保存凭据，请重试或切换分流（阶段：响应态无法确认）',
+        '站点已响应但未能确认登录状态，未保存登录信息，请重试或切换其他分流。',
       account.AccountFailureStage.challengeOrBlocked =>
-        '站点返回风控或人机校验拦截，未保存凭据，请稍后重试或切换分流（阶段：风控校验拦截）',
+        '站点返回风控或人机校验拦截，未保存登录信息。请稍后重试或切换其他分流后继续登录。',
       account.AccountFailureStage.networkError =>
-        '网络或站点校验失败，未保存凭据，请稍后重试（阶段：网络或服务异常）',
+        '网络或站点校验失败，未保存登录信息，请稍后重试或切换其他分流。',
       account.AccountFailureStage.crossOriginBlocked =>
-        '检测到跨站或非 HTTPS 跳转，已拦截且未保存凭据（阶段：同源安全拦截）',
+        '检测到非当前分流的安全跳转，已拦截且未保存登录信息，请重试或切换其他分流。',
     };
   }
 
@@ -1744,33 +1827,42 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
     BuildContext context, {
     required bool canOpenWebView,
   }) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
     final String text;
     final Color bg;
     final Color fg;
     final IconData icon;
     Widget? trailing;
+    var showErrorActionRow = false;
 
     if (_errorMessage != null) {
       text = _errorMessage!;
       bg = isDark ? Colors.red.shade900.withAlpha(140) : Colors.red.shade50;
       fg = isDark ? Colors.red.shade200 : Colors.red.shade800;
       icon = Icons.error_outline;
-      trailing = IconButton(
-        key: const ValueKey('site_login_status_close'),
-        tooltip: '关闭提示',
-        padding: EdgeInsets.zero,
-        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-        onPressed: () => setState(() => _errorMessage = null),
-        icon: Icon(Icons.close, size: 16, color: fg),
-      );
+      if (_isErrorMirrorRecoverable) {
+        showErrorActionRow = true;
+      } else {
+        trailing = IconButton(
+          key: const ValueKey('site_login_status_close'),
+          tooltip: '关闭提示',
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          onPressed: () => setState(() {
+            _errorMessage = null;
+            _errorStage = null;
+          }),
+          icon: Icon(Icons.close, size: 16, color: fg),
+        );
+      }
     } else if (_saved) {
       text = '当前分流登录态已保存，可直接返回';
       bg = isDark ? Colors.teal.shade900.withAlpha(140) : Colors.teal.shade50;
       fg = isDark ? Colors.teal.shade200 : Colors.teal.shade800;
       icon = Icons.check_circle_outline;
     } else if (_navScope == LoginPageNavigationScope.postLoginLanding) {
-      text = '已进入同源落地页，如已完成请点「$_completeLabel」';
+      text = '已跳转到站点页面，如已完成请点「$_completeLabel」';
       bg = isDark ? Colors.teal.shade900.withAlpha(140) : Colors.teal.shade50;
       fg = isDark ? Colors.teal.shade200 : Colors.teal.shade800;
       icon = Icons.check_circle_outline;
@@ -1801,9 +1893,9 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
         icon: Icon(Icons.close, size: 16, color: fg),
       );
     } else if (canOpenWebView && _ready) {
-      text = '仅限当前分流 HTTPS 登录，完成后点「$_completeLabel」';
+      text = '仅限当前分流加密登录，完成后点「$_completeLabel」';
       bg = Colors.blueGrey.withAlpha(22);
-      fg = Theme.of(context).textTheme.bodySmall?.color ?? Colors.blueGrey;
+      fg = theme.textTheme.bodySmall?.color ?? Colors.blueGrey;
       icon = Icons.lock_outline;
     } else {
       return null;
@@ -1813,20 +1905,83 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
       key: const ValueKey('site_login_status_bar'),
       width: double.infinity,
       color: bg,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      padding: EdgeInsets.symmetric(
+        horizontal: 12,
+        vertical: showErrorActionRow ? 10 : 8,
+      ),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon, size: 15, color: fg),
-          const SizedBox(width: 6),
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(icon, size: 16, color: fg),
+          ),
+          const SizedBox(width: 8),
           Expanded(
-            child: Text(
-              text,
-              maxLines: _errorMessage != null ? 3 : 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12, color: fg, height: 1.3),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  text,
+                  style: TextStyle(fontSize: 12.5, color: fg, height: 1.4),
+                ),
+                if (showErrorActionRow) ...[
+                  const SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      OutlinedButton.icon(
+                        key: const ValueKey('site_login_switch_mirror_button'),
+                        onPressed: _saving
+                            ? null
+                            : () => unawaited(_switchMirrorAndReload()),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: fg,
+                          backgroundColor: isDark
+                              ? theme.colorScheme.surface
+                              : Colors.white,
+                          side: BorderSide(color: fg.withValues(alpha: 0.45)),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          minimumSize: const Size(0, 36),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        icon: const Icon(Icons.swap_horiz, size: 16),
+                        label: const Text(
+                          '切换分流',
+                          style: TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                      TextButton(
+                        key: const ValueKey('site_login_status_close'),
+                        onPressed: () => setState(() {
+                          _errorMessage = null;
+                          _errorStage = null;
+                        }),
+                        style: TextButton.styleFrom(
+                          foregroundColor: fg,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          minimumSize: const Size(0, 36),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: const Text(
+                          '关闭',
+                          style: TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
             ),
           ),
-          ?trailing,
+          if (!showErrorActionRow) ?trailing,
         ],
       ),
     );
@@ -1993,7 +2148,10 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
                     ),
                   )
                 : _ready
-                ? _buildWebView(origin)
+                ? KeyedSubtree(
+                    key: ValueKey('site_login_webview_$_webViewGeneration'),
+                    child: _buildWebView(origin),
+                  )
                 : const Center(child: CircularProgressIndicator()),
           ),
         ],

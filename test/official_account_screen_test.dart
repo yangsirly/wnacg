@@ -135,7 +135,11 @@ void main() {
       OfficialAccountNavigationScope.sessionLost,
     );
     expect(
-      scope(Uri.parse('$_origin/users.html'), method: 'POST', userInitiated: true),
+      scope(
+        Uri.parse('$_origin/users.html'),
+        method: 'POST',
+        userInitiated: true,
+      ),
       OfficialAccountNavigationScope.disallowedBrowsing,
     );
     expect(
@@ -158,7 +162,10 @@ void main() {
           target: raw == null ? null : Uri.parse(raw),
         );
 
-    expect(scope('$_origin/users.html'), OfficialAccountNavigationScope.accountHome);
+    expect(
+      scope('$_origin/users.html'),
+      OfficialAccountNavigationScope.accountHome,
+    );
     expect(
       scope('$_origin/users-users_fav.html'),
       OfficialAccountNavigationScope.accountMenu,
@@ -220,7 +227,10 @@ void main() {
     );
 
     expect(bridge.initialUri.toString(), '$_origin/users.html');
-    expect(find.byKey(const ValueKey('mock_official_account_webview')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('mock_official_account_webview')),
+      findsOneWidget,
+    );
     expect(find.textContaining('资料与表单由官网处理'), findsOneWidget);
 
     expect(
@@ -229,7 +239,9 @@ void main() {
       ),
       NavigationActionPolicy.ALLOW,
     );
-    final profileSaveUri = Uri.parse('$_origin/users-save_useredit-id-123.html');
+    final profileSaveUri = Uri.parse(
+      '$_origin/users-save_useredit-id-123.html',
+    );
     expect(
       await bridge.handleAndroidMainFrameRequest(
         profileSaveUri,
@@ -267,7 +279,8 @@ void main() {
         hasGesture: true,
       ),
       isNull,
-      reason: 'load start may precede the request guard for a valid profile POST',
+      reason:
+          'load start may precede the request guard for a valid profile POST',
     );
     await bridge.handleLoadStop(profileSaveUri);
     expect(
@@ -304,12 +317,15 @@ void main() {
       NavigationActionPolicy.ALLOW,
     );
     expect(
-      await bridge.handleNavigationAction(Uri.parse('$_origin/users-login.html')),
+      await bridge.handleNavigationAction(
+        Uri.parse('$_origin/users-login.html'),
+      ),
       NavigationActionPolicy.CANCEL,
     );
     await tester.pump();
-    expect(find.textContaining('会话可能已失效'), findsOneWidget);
+    expect(find.textContaining('登录状态可能已失效'), findsOneWidget);
     expect(find.textContaining('未执行退出登录'), findsOneWidget);
+    expect(find.byKey(officialAccountReloginButtonKey), findsOneWidget);
 
     expect(
       await bridge.handleNavigationAction(
@@ -318,7 +334,7 @@ void main() {
       NavigationActionPolicy.CANCEL,
     );
     await tester.pump();
-    expect(find.textContaining('已拦截跨站'), findsOneWidget);
+    expect(find.textContaining('已拦截非当前站点的不安全跳转或弹窗'), findsOneWidget);
     await tester.tap(find.byKey(officialAccountReturnButtonKey));
     await tester.pumpAndSettle();
     expect(reloads, 1);
@@ -337,10 +353,7 @@ void main() {
       }),
     );
 
-    expect(
-      find.byTooltip('修改资料（昵称、密码）'),
-      findsOneWidget,
-    );
+    expect(find.byTooltip('修改资料（昵称、密码）'), findsOneWidget);
     await tester.tap(find.byKey(officialAccountEditProfileButtonKey));
     await tester.pump();
 

@@ -6,7 +6,7 @@ use --check to compare the checked-in artwork without touching the tree.
 """
 
 import argparse
-from functools import lru_cache
+from functools import cache
 from math import ceil, cos, pi, sin
 from pathlib import Path
 from struct import pack, unpack
@@ -80,7 +80,7 @@ def intersections(edges, y):
     return sorted(values)
 
 
-@lru_cache(maxsize=None)
+@cache
 def render(side, opaque):
     """Straight RGBA pixels after 4x4 area supersampling in premultiplied form."""
     tile = ((0, 0), (1024, 0), (1024, 1024), (0, 1024)) if opaque else rounded_tile()
