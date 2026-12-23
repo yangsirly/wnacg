@@ -823,6 +823,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._guard(self._get)
 
+    def do_HEAD(self):
+        self._guard(self._head)
+
     def do_PUT(self):
         self._guard(self._put)
 
@@ -831,6 +834,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self._guard(self._delete)
+
+    def _head(self) -> None:
+        path = self._route()
+        if path is None:
+            return
+        if path == "/healthz":
+            self._write(200, b"", "application/json; charset=utf-8")
+            return
+        self._write(404, b"", "application/json; charset=utf-8")
 
     def _guard(self, method) -> None:
         try:

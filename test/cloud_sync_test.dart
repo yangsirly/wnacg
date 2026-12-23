@@ -2201,6 +2201,59 @@ void main() {
     );
   });
 
+  group('client diagnostics', () {
+    test('reports distinct transport and session auth errors', () async {
+      Future<Object> capture(http.Client httpClient) async {
+        final client = CloudSyncClient(
+          baseUrl: 'https://sync.example',
+          httpClient: httpClient,
+        );
+        try {
+          await client.openSession(
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          );
+          fail('expected CloudSyncProtocolException');
+        } on CloudSyncProtocolException catch (error) {
+          return error.message;
+        } finally {
+          client.close();
+        }
+      }
+
+      expect(
+        await capture(_ThrowingClient(TimeoutException('timeout'))),
+        '连接同步服务超时',
+      );
+      expect(
+        await capture(_ThrowingClient(const HandshakeException('tls boom'))),
+        '同步服务 TLS 握手失败',
+      );
+      expect(
+        await capture(
+          _ThrowingClient(
+            const SocketException('Failed host lookup: sync.example'),
+          ),
+        ),
+        '无法解析同步服务域名',
+      );
+      expect(
+        await capture(_FixedResponseClient(401, '{"error":"not_logged_in"}')),
+        '官网登录状态已失效，请重新登录官网',
+      );
+      expect(
+        await capture(_FixedResponseClient(403, '{"error":"cloudflare"}')),
+        '同步服务校验官网登录时被拦截，请稍后重试',
+      );
+      expect(
+        await capture(
+          _FixedResponseClient(403, '{"error":"origin_not_allowed"}'),
+        ),
+        '同步服务不允许当前官网分流域名',
+      );
+    });
+  });
+
   group('crypto worker', () {
     test(
       'preserves wire compatibility and CloudSyncCryptoException messages across isolate boundary',
@@ -3313,4 +3366,31 @@ Future<void> _pump(
     ),
   );
   await tester.pump();
+}
+
+class _ThrowingClient extends http.BaseClient {
+  _ThrowingClient(this.error);
+
+  final Object error;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    throw error;
+  }
+}
+
+class _FixedResponseClient extends http.BaseClient {
+  _FixedResponseClient(this.statusCode, this.body);
+
+  final int statusCode;
+  final String body;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    return http.StreamedResponse(
+      Stream<List<int>>.value(utf8.encode(body)),
+      statusCode,
+      headers: const <String, String>{'content-type': 'application/json'},
+    );
+  }
 }

@@ -199,6 +199,15 @@ class ServerTest(unittest.TestCase):
         status, payload = self.call("GET", "/healthz")
         self.assertEqual(status, 200)
         self.assertEqual(payload, {"ok": True})
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/healthz", method="HEAD")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.read(), b"")
+        req_missing = urllib.request.Request(f"http://127.0.0.1:{self.port}/missing", method="HEAD")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req_missing, timeout=5)
+        self.assertEqual(ctx.exception.code, 404)
+        ctx.exception.close()
 
     def test_login_success_stores_token_hash_only(self) -> None:
         payload = self.login()

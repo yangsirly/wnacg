@@ -382,6 +382,57 @@ const Duration folderAnalysisBaseRetryDelay = Duration(milliseconds: 500);
 /// Hard upper bound for a single backoff wait (including server Retry-After).
 const Duration folderAnalysisMaxRetryDelay = Duration(seconds: 8);
 
+/// Maximum automatic task-level retries after HTTP 429 / governor rate-limit
+/// cooldown during async folder analysis.
+const int folderAnalysisMaxRateLimitAutoRetries = 3;
+
+/// Base exponential backoff delay for task-level HTTP 429 auto-retry.
+const Duration folderAnalysisRateLimitBaseDelay = Duration(seconds: 5);
+
+/// Hard upper bound for a single task-level HTTP 429 cooldown wait.
+const Duration folderAnalysisMaxRateLimitAutoRetryDelay = Duration(minutes: 2);
+
+/// Returns whether [error] represents an upstream rate limit (HTTP 429 or a
+/// rate-limited governor circuit breaker).
+bool isRateLimitedFolderAnalysisError(Object error) {
+  if (error is RecommendGovernorCircuitOpenException) {
+    return error.isRateLimited;
+  }
+  if (error is site.SiteHttpException) {
+    return error.statusCode == 429;
+  }
+  if (error is account.AccountException) {
+    return error.statusCode == 429;
+  }
+  return false;
+}
+
+/// Computes the task-level cooldown wait before auto-retrying after a 429,
+/// honoring the larger of exponential backoff, server `Retry-After`, and the
+/// governor's remaining cooldown (clamped to [maxDelay]).
+Duration computeFolderAnalysisRateLimitWait({
+  required int failedAttempt,
+  Duration? retryAfter,
+  Duration? governorRemaining,
+  Duration baseDelay = folderAnalysisRateLimitBaseDelay,
+  Duration maxDelay = folderAnalysisMaxRateLimitAutoRetryDelay,
+}) {
+  final safeBase = baseDelay.isNegative ? Duration.zero : baseDelay;
+  final safeMax = maxDelay.isNegative ? Duration.zero : maxDelay;
+  final shift = failedAttempt <= 1 ? 0 : (failedAttempt - 1).clamp(0, 10);
+  var wait = Duration(milliseconds: safeBase.inMilliseconds << shift);
+  if (retryAfter != null && retryAfter > wait) {
+    wait = retryAfter;
+  }
+  if (governorRemaining != null && governorRemaining > wait) {
+    wait = governorRemaining;
+  }
+  if (wait > safeMax) {
+    wait = safeMax;
+  }
+  return wait;
+}
+
 /// Granularity used when polling cancellation during backoff waits.
 const Duration _backoffPollStep = Duration(milliseconds: 100);
 

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show compute;
 import 'package:sqflite/sqflite.dart' show Database;
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/serial_async_queue.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/lab/shelf/shelf_models.dart'
     show maxShelfTagLength, maxShelfTagsPerItem;
 
@@ -17,6 +18,45 @@ const String labTagRecommendPropertyKey = 'lab_tag_recommend_v1';
 
 /// Isolated scope identifier used when logged out (guest mode).
 const String recommendGuestAccountScope = 'guest';
+
+/// Property key prefix recording that a legacy v1.2.0 origin-scoped
+/// [RecommendStore] payload has been claimed by a specific v1.3.0 account scope.
+const String recommendLegacyOriginClaimedKeyPrefix =
+    'recommend_legacy_origin_claimed_v1_';
+
+/// Computes the legacy v1.2.0 origin-based `RecommendStore` scope ID
+/// (`sha256(sha256(canonicalOrigin))`) for an HTTPS [origin].
+String recommendLegacyOriginScopeId(String origin) {
+  final originHash = sha256.convert(utf8.encode(origin)).toString();
+  return recommendAccountScopeId(originHash);
+}
+
+/// Returns candidate v1.2.0 origin-based scope IDs derived from the active
+/// host (first), active presets, and retired preset hosts.
+List<String> defaultLegacyRecommendOriginScopes() {
+  final origins = <String>{
+    ...host_config.presetHostMap.keys,
+    ...host_config.retiredPresetHosts,
+  };
+  final ordered = <String>[];
+  try {
+    final normalized = host_config.normalizeValidHttpsHost(host_config.host);
+    if (normalized != null) {
+      ordered.add(normalized);
+    }
+  } catch (_) {
+    // Late `host_config.host` may be uninitialized in headless unit tests.
+  }
+  for (final origin in origins) {
+    if (!ordered.contains(origin)) {
+      ordered.add(origin);
+    }
+  }
+  return ordered
+      .map(recommendLegacyOriginScopeId)
+      .toSet()
+      .toList(growable: false);
+}
 
 /// Returns `'guest'` when [verifiedAccountScope] is null/blank, or its
 /// SHA-256 hex digest when verified. Never returns raw scope strings, cookies,
@@ -188,6 +228,7 @@ class RecommendStore {
   final RecommendKvStore _kv;
   final int Function() _nowMs;
   final String? Function()? _scopeProvider;
+  final List<String> Function()? _legacyOriginScopesProvider;
 
   final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
   String? _cachedRaw;
@@ -195,14 +236,22 @@ class RecommendStore {
   Database? _cachedDb;
   RecommendStoredState? _cachedState;
   bool _cachedStateIsCanonical = false;
+  Database? _legacyCheckedDb;
+  final Set<String> _legacyCheckedScopes = <String>{};
 
   RecommendStore({
     RecommendKvStore? kv,
     int Function()? nowMs,
     String? Function()? scopeProvider,
+    List<String> Function()? legacyOriginScopesProvider,
   }) : _kv = kv ?? const StorageRecommendKvStore(),
        _nowMs = nowMs ?? _defaultNowMs,
-       _scopeProvider = scopeProvider;
+       _scopeProvider = scopeProvider,
+       _legacyOriginScopesProvider =
+           legacyOriginScopesProvider ??
+           ((kv == null || kv is StorageRecommendKvStore)
+               ? defaultLegacyRecommendOriginScopes
+               : null);
 
   static int _defaultNowMs() => DateTime.now().millisecondsSinceEpoch;
 
@@ -218,7 +267,11 @@ class RecommendStore {
       recommendStorageKeyForScope(_scopeProvider?.call());
 
   /// Clears in-memory cached snapshots (e.g. on logout or account switch).
-  void invalidateMemoryCache() => _clearCachedSnapshot();
+  void invalidateMemoryCache() {
+    _clearCachedSnapshot();
+    _legacyCheckedDb = null;
+    _legacyCheckedScopes.clear();
+  }
 
   Future<RecommendStateInspection> inspectState() => _readInspectedPayload();
 
@@ -235,10 +288,34 @@ class RecommendStore {
     _cachedStateIsCanonical = false;
   }
 
+  bool _isEmptyRecommendShell(RecommendStoredState state) =>
+      state.feedback.isEmpty &&
+      state.folderSnapshot == null &&
+      state.importedTags.isEmpty &&
+      !state.usesStyleProfiles &&
+      state.styleSequence <= 1 &&
+      state.styleNames.length <= 1 &&
+      state.otherStyles.isEmpty &&
+      state.activeStyleId == recommendDefaultStyleId;
+
+  bool _canAttemptLegacyMigration(String accountScope, Database? currentDb) {
+    if (_legacyOriginScopesProvider == null ||
+        accountScope == recommendGuestAccountScope) {
+      return false;
+    }
+    if (!identical(currentDb, _legacyCheckedDb)) {
+      _legacyCheckedDb = currentDb;
+      _legacyCheckedScopes.clear();
+    }
+    return !_legacyCheckedScopes.contains(accountScope);
+  }
+
   /// Always reads KV; reuses the single immutable snapshot only when the exact
   /// raw payload, storage key, and database handle are unchanged. External
   /// writes and read errors stay visible.
-  Future<RecommendStateInspection> _readInspectedPayload() async {
+  Future<RecommendStateInspection> _readInspectedPayload({
+    bool allowLegacyMigration = true,
+  }) async {
     final storageKey = currentStorageKey;
     final accountScope = currentAccountScope;
     final currentDb = _useSqliteTables ? storage.db : null;
@@ -250,6 +327,20 @@ class RecommendStore {
       rethrow;
     }
     if (raw.trim().isEmpty) {
+      if (allowLegacyMigration &&
+          _canAttemptLegacyMigration(accountScope, currentDb)) {
+        final migrated = await _mutationQueue.run(
+          () => _tryMigrateLegacyOriginStateUnlocked(
+            accountScope: accountScope,
+            storageKey: storageKey,
+            currentDb: currentDb,
+            currentState: RecommendStoredState.disabledEmpty,
+          ),
+        );
+        if (migrated != null) {
+          return RecommendStateInspection(state: migrated, issue: null);
+        }
+      }
       _clearCachedSnapshot();
       return const RecommendStateInspection(
         state: RecommendStoredState.disabledEmpty,
@@ -278,6 +369,21 @@ class RecommendStore {
           effectiveState,
           accountScope: accountScope,
         );
+      }
+      if (allowLegacyMigration &&
+          _isEmptyRecommendShell(effectiveState) &&
+          _canAttemptLegacyMigration(accountScope, currentDb)) {
+        final migrated = await _mutationQueue.run(
+          () => _tryMigrateLegacyOriginStateUnlocked(
+            accountScope: accountScope,
+            storageKey: storageKey,
+            currentDb: currentDb,
+            currentState: effectiveState,
+          ),
+        );
+        if (migrated != null) {
+          return RecommendStateInspection(state: migrated, issue: null);
+        }
       }
       _cachedRaw = raw;
       _cachedStorageKey = storageKey;
@@ -403,6 +509,133 @@ class RecommendStore {
     await storage.replaceRecommendFeedbackScope(accountScope, rows);
   }
 
+  /// One-time, idempotent, non-destructive recovery of v1.2.0 origin-scoped
+  /// [RecommendStore] state (`sha256(sha256(origin))`) into the active v1.3.0
+  /// mirror-independent account scope.
+  ///
+  /// Only runs when the active account scope has no data yet (or only an empty
+  /// shell left by toggling the switch back on after upgrading). Never touches
+  /// the guest key, never steals a bucket already claimed by another account,
+  /// and leaves the legacy row intact.
+  Future<RecommendStoredState?> _tryMigrateLegacyOriginStateUnlocked({
+    required String accountScope,
+    required String storageKey,
+    required Database? currentDb,
+    required RecommendStoredState currentState,
+  }) async {
+    final provider = _legacyOriginScopesProvider;
+    if (provider == null ||
+        accountScope == recommendGuestAccountScope ||
+        currentAccountScope != accountScope ||
+        currentStorageKey != storageKey) {
+      return null;
+    }
+    if (!identical(currentDb, _legacyCheckedDb)) {
+      _legacyCheckedDb = currentDb;
+      _legacyCheckedScopes.clear();
+    }
+    if (_legacyCheckedScopes.contains(accountScope)) {
+      return null;
+    }
+
+    final latestRaw = await _kv.read(storageKey);
+    var latestState = currentState;
+    if (latestRaw.trim().isNotEmpty) {
+      final latestInspection = latestRaw.length >= _largePayloadComputeThreshold
+          ? await compute(_inspectRawPayload, latestRaw)
+          : _inspectRawPayload(latestRaw);
+      if (latestInspection.issue != null) {
+        _legacyCheckedScopes.add(accountScope);
+        return null;
+      }
+      latestState = latestInspection.state;
+      if (_useSqliteTables) {
+        latestState = await _overlaySqliteFeedbackIfMigrated(
+          latestState,
+          accountScope: accountScope,
+        );
+      }
+      if (!_isEmptyRecommendShell(latestState)) {
+        _legacyCheckedScopes.add(accountScope);
+        return latestState;
+      }
+    }
+
+    for (final legacyScopeId in provider()) {
+      if (legacyScopeId.isEmpty ||
+          legacyScopeId == recommendGuestAccountScope ||
+          legacyScopeId == accountScope) {
+        continue;
+      }
+      final claimKey = '$recommendLegacyOriginClaimedKeyPrefix$legacyScopeId';
+      final claimedBy = (await _kv.read(claimKey)).trim();
+      if (claimedBy.isNotEmpty) {
+        continue;
+      }
+      final legacyKey = '${labTagRecommendPropertyKey}_$legacyScopeId';
+      final legacyRaw = await _kv.read(legacyKey);
+      if (legacyRaw.trim().isEmpty) {
+        continue;
+      }
+      final legacyInspection = legacyRaw.length >= _largePayloadComputeThreshold
+          ? await compute(_inspectRawPayload, legacyRaw)
+          : _inspectRawPayload(legacyRaw);
+      if (legacyInspection.issue != null) {
+        continue;
+      }
+      var legacyState = legacyInspection.state;
+      if (_useSqliteTables) {
+        legacyState = await _overlaySqliteFeedbackIfMigrated(
+          legacyState,
+          accountScope: legacyScopeId,
+        );
+      }
+      if (!legacyState.hasAnyData) {
+        continue;
+      }
+      final restored = legacyState.copyWith(
+        enabled: latestState.enabled || legacyState.enabled,
+        updatedAtMs: legacyState.updatedAtMs > 0
+            ? legacyState.updatedAtMs
+            : _nowMs(),
+      );
+      final saved = await _writeStateUnlocked(restored);
+      if (_useSqliteTables) {
+        final rows = <storage.RecommendFeedbackRow>[];
+        void collectStyle(
+          String styleId,
+          Map<int, RecommendFeedbackEntry> feedback,
+        ) {
+          for (final entry in feedback.values) {
+            if (!entry.isValid) continue;
+            rows.add(
+              storage.RecommendFeedbackRow(
+                accountScope: accountScope,
+                styleId: styleId,
+                workId: entry.workId,
+                vote: entry.vote == TagFeedbackVote.like ? 1 : -1,
+                tagsJson: jsonEncode(entry.tags),
+                updatedAt: entry.updatedAtMs,
+              ),
+            );
+          }
+        }
+
+        collectStyle(saved.activeStyleId, saved.feedback);
+        for (final other in saved.otherStyles.values) {
+          collectStyle(other.id, other.feedback);
+        }
+        await storage.replaceRecommendFeedbackScope(accountScope, rows);
+      }
+      await _kv.write(claimKey, accountScope);
+      _legacyCheckedScopes.add(accountScope);
+      return saved;
+    }
+
+    _legacyCheckedScopes.add(accountScope);
+    return null;
+  }
+
   /// Writes the single KV row. Cache updates happen only after a successful
   /// write and only for a caller-verified canonical round-trip snapshot.
   Future<void> _writePayloadUnlocked(
@@ -429,11 +662,28 @@ class RecommendStore {
   }
 
   Future<RecommendStoredState> _loadValidatedForWriteUnlocked() async {
-    final inspection = await _readInspectedPayload();
+    final inspection = await _readInspectedPayload(
+      allowLegacyMigration: false,
+    );
     if (inspection.issue != null) {
       throw inspection.issue!;
     }
-    return inspection.state;
+    var state = inspection.state;
+    final accountScope = currentAccountScope;
+    final currentDb = _useSqliteTables ? storage.db : null;
+    if (_isEmptyRecommendShell(state) &&
+        _canAttemptLegacyMigration(accountScope, currentDb)) {
+      final migrated = await _tryMigrateLegacyOriginStateUnlocked(
+        accountScope: accountScope,
+        storageKey: currentStorageKey,
+        currentDb: currentDb,
+        currentState: state,
+      );
+      if (migrated != null) {
+        state = migrated;
+      }
+    }
+    return state;
   }
 
   /// Re-checks enabled state inside the serialized lock before persisting

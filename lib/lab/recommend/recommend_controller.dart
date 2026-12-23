@@ -121,6 +121,10 @@ class TagRecommendController extends ChangeNotifier {
   final ComicTagCache? _tagCache;
   final RecommendRequestGovernor? _requestGovernor;
   final Duration _retryBaseDelay;
+  final Duration _rateLimitAutoRetryBaseDelay;
+  final int _maxRateLimitAutoRetries;
+  final Future<void> Function(Duration delay) _sleep;
+  _FolderPageResumeCache? _cachedFolderPageResume;
   FolderAnalysisTaskState? _folderTask;
   bool _folderTaskLoaded = false;
   bool _folderTaskRunning = false;
@@ -178,6 +182,9 @@ class TagRecommendController extends ChangeNotifier {
     ComicTagCache? tagCache,
     RecommendRequestGovernor? requestGovernor,
     Duration retryBaseDelay = folderAnalysisBaseRetryDelay,
+    Duration rateLimitAutoRetryBaseDelay = folderAnalysisRateLimitBaseDelay,
+    int maxRateLimitAutoRetries = folderAnalysisMaxRateLimitAutoRetries,
+    Future<void> Function(Duration delay)? sleep,
     DateTime Function()? now,
   }) : _localDataSource =
            localDataSource ?? ShelfBackedRecommendLocalDataSource(),
@@ -209,6 +216,11 @@ class TagRecommendController extends ChangeNotifier {
                ? recommendRequestGovernor
                : null),
        _retryBaseDelay = retryBaseDelay,
+       _rateLimitAutoRetryBaseDelay = rateLimitAutoRetryBaseDelay,
+       _maxRateLimitAutoRetries = maxRateLimitAutoRetries < 0
+           ? 0
+           : maxRateLimitAutoRetries,
+       _sleep = sleep ?? Future<void>.delayed,
        _now = now ?? DateTime.now,
        _tracksDefaultStorage = store == null && localDataSource == null {
     _store =
@@ -429,6 +441,7 @@ class TagRecommendController extends ChangeNotifier {
     _lastWholeFolderScopeKey = null;
     _lastWholeFolderStyleId = null;
     _lastWholeFolderId = null;
+    _cachedFolderPageResume = null;
   }
 
   void _clearStyleComputation() {
@@ -1466,8 +1479,37 @@ class TagRecommendController extends ChangeNotifier {
         ? source.favoritePageReader(folderId, cancelled: isCaptureInactive)
         : (int page) => source.fetchFolderPage(folderId, page);
 
+    final nowAtStart = _now();
+    _FolderPageResumeCache? pageCache;
+    if (ctx.scopeBefore.isNotEmpty) {
+      final existingCache = _cachedFolderPageResume;
+      if (existingCache != null &&
+          existingCache.matches(
+            scopeKey: ctx.scopeBefore,
+            styleId: ctx.activeStyleId,
+            folderId: folderId,
+            maxBooks: maxBooks,
+            now: nowAtStart,
+          )) {
+        pageCache = existingCache;
+      } else {
+        pageCache = _FolderPageResumeCache(
+          scopeKey: ctx.scopeBefore,
+          styleId: ctx.activeStyleId,
+          folderId: folderId,
+          maxBooks: maxBooks,
+          createdAt: nowAtStart,
+        );
+        _cachedFolderPageResume = pageCache;
+      }
+    }
+
     Future<FetchComicResult> readPage(int page) async {
       ensureContextValid();
+      final cachedPage = pageCache?.pages[page];
+      if (cachedPage != null) {
+        return cachedPage;
+      }
       try {
         final result = await _runFolderRequestWithRetry(
           () => governor != null
@@ -1483,6 +1525,10 @@ class TagRecommendController extends ChangeNotifier {
               : null,
         );
         ensureContextValid();
+        if (result.currentPage == page &&
+            (page == 1 || result.comics.isNotEmpty)) {
+          pageCache?.pages[page] = result;
+        }
         if (sharedCache != null &&
             siteOrigin.isNotEmpty &&
             result.comics.isNotEmpty) {
@@ -1626,7 +1672,7 @@ class TagRecommendController extends ChangeNotifier {
       throw StateError(limitError);
     }
 
-    return _commitFolderSnapshot(
+    final committed = await _commitFolderSnapshot(
       snapshot: stamped,
       activeDataset: activeDataset,
       seenUntaggedInMemory: const <int>{},
@@ -1639,6 +1685,10 @@ class TagRecommendController extends ChangeNotifier {
       wholeFolderScopeKey: ctx.scopeBefore,
       wholeFolderStyleId: ctx.activeStyleId,
     );
+    if (identical(_cachedFolderPageResume, pageCache)) {
+      _cachedFolderPageResume = null;
+    }
+    return committed;
   }
 
   Future<({RecommendFolderSnapshot snapshot, Set<int> remainingUntagged})>
@@ -2302,39 +2352,93 @@ class TagRecommendController extends ChangeNotifier {
         }
       }
 
-      final snapshot = isWhole
-          ? await captureEntireOfficialFolder(
-              folderId: state.folderId,
-              folderName: state.folderName,
-              maxBooks: state.mode == FolderAnalysisScopeMode.latestWorks
-                  ? state.maxBooks
-                  : null,
-              fetchMissingTags: state.fetchMissingTags,
-              confirmLargeTagLookup: state.fetchMissingTags
-                  ? confirmLarge
-                  : null,
-              cancelled: isCancelled,
-              onProgress: onPageProgress,
-              onTagProgress: onTagProgress,
-            )
-          : await captureOfficialFolderBatch(
-              folderId: state.folderId,
-              folderName: state.folderName,
-              startPage: state.startPage,
-              appendToExisting: state.appendToExisting,
-              maxPages:
-                  state.maxPages ??
-                  (state.mode == FolderAnalysisScopeMode.batchUpTo5
-                      ? maxRecommendFolderBatchPages
-                      : 1),
-              fetchMissingTags: state.fetchMissingTags,
-              confirmLargeTagLookup: state.fetchMissingTags
-                  ? confirmLarge
-                  : null,
-              cancelled: isCancelled,
-              onProgress: onPageProgress,
-              onTagProgress: onTagProgress,
-            );
+      var rateLimitRetries = 0;
+      late final RecommendFolderSnapshot snapshot;
+      while (true) {
+        try {
+          snapshot = isWhole
+              ? await captureEntireOfficialFolder(
+                  folderId: state.folderId,
+                  folderName: state.folderName,
+                  maxBooks: state.mode == FolderAnalysisScopeMode.latestWorks
+                      ? state.maxBooks
+                      : null,
+                  fetchMissingTags: state.fetchMissingTags,
+                  confirmLargeTagLookup: state.fetchMissingTags
+                      ? confirmLarge
+                      : null,
+                  cancelled: isCancelled,
+                  onProgress: onPageProgress,
+                  onTagProgress: onTagProgress,
+                )
+              : await captureOfficialFolderBatch(
+                  folderId: state.folderId,
+                  folderName: state.folderName,
+                  startPage: state.startPage,
+                  appendToExisting: state.appendToExisting,
+                  maxPages:
+                      state.maxPages ??
+                      (state.mode == FolderAnalysisScopeMode.batchUpTo5
+                          ? maxRecommendFolderBatchPages
+                          : 1),
+                  fetchMissingTags: state.fetchMissingTags,
+                  confirmLargeTagLookup: state.fetchMissingTags
+                      ? confirmLarge
+                      : null,
+                  cancelled: isCancelled,
+                  onProgress: onPageProgress,
+                  onTagProgress: onTagProgress,
+                );
+          break;
+        } catch (error) {
+          if (isCancelled() ||
+              error is WholeFolderTagLookupCancelledException ||
+              !isRateLimitedFolderAnalysisError(error) ||
+              rateLimitRetries >= _maxRateLimitAutoRetries) {
+            rethrow;
+          }
+          final govRemaining = _requestGovernor?.remainingCooldown(
+            _currentNormalizedSiteOrigin(),
+          );
+          if (govRemaining != null &&
+              govRemaining > folderAnalysisMaxRateLimitAutoRetryDelay) {
+            rethrow;
+          }
+          rateLimitRetries++;
+          final wait = computeFolderAnalysisRateLimitWait(
+            failedAttempt: rateLimitRetries,
+            retryAfter: folderAnalysisRetryAfter(error),
+            governorRemaining: govRemaining,
+            baseDelay: _rateLimitAutoRetryBaseDelay,
+          );
+          final completedWait = await _waitForRateLimitAutoRetry(
+            wait: wait,
+            attempt: rateLimitRetries,
+            maxAttempts: _maxRateLimitAutoRetries,
+            isCancelled: isCancelled,
+            onCountdown: (int remainingSeconds) {
+              state = state.copyWith(
+                failureKind: FolderAnalysisFailureKind.none,
+                failureReason: remainingSeconds > 0
+                    ? '触发限流（HTTP 429），$remainingSeconds 秒后自动续传（第 $rateLimitRetries/$_maxRateLimitAutoRetries 次）'
+                    : '限流冷却结束，正在断点续传（第 $rateLimitRetries/$_maxRateLimitAutoRetries 次）',
+                updatedAtMs: _now().millisecondsSinceEpoch,
+              );
+              _folderTask = state;
+              notifyListeners();
+            },
+          );
+          if (!completedWait) {
+            throw const WholeFolderTagLookupCancelledException();
+          }
+          state = state.copyWith(
+            failureKind: FolderAnalysisFailureKind.none,
+            failureReason: '',
+            updatedAtMs: _now().millisecondsSinceEpoch,
+          );
+          await updateTask(state);
+        }
+      }
 
       if (isCancelled()) {
         await updateTask(
@@ -2731,6 +2835,33 @@ class TagRecommendController extends ChangeNotifier {
     _rankedItems = List<RecommendRankedEntry>.unmodifiable(entries);
   }
 
+  Future<bool> _waitForRateLimitAutoRetry({
+    required Duration wait,
+    required int attempt,
+    required int maxAttempts,
+    required bool Function() isCancelled,
+    required void Function(int remainingSeconds) onCountdown,
+  }) async {
+    if (isCancelled()) return false;
+    var remaining = wait;
+    var lastSeconds = -1;
+    const step = Duration(milliseconds: 100);
+    while (remaining > Duration.zero) {
+      if (isCancelled()) return false;
+      final seconds = (remaining.inMilliseconds / 1000).ceil();
+      if (seconds != lastSeconds) {
+        lastSeconds = seconds;
+        onCountdown(seconds);
+      }
+      final slice = remaining > step ? step : remaining;
+      await _sleep(slice);
+      remaining -= slice;
+    }
+    if (isCancelled()) return false;
+    onCountdown(0);
+    return true;
+  }
+
   /// Resets in-memory state (and optionally replaces dependencies) for tests.
   @visibleForTesting
   void resetForTest({
@@ -2921,5 +3052,41 @@ Future<void> toggleRecommendFeedbackWithUndo(
         persist: false,
       ),
     );
+  }
+}
+
+const Duration _folderPageResumeCacheTtl = Duration(minutes: 30);
+
+class _FolderPageResumeCache {
+  final String scopeKey;
+  final String styleId;
+  final int folderId;
+  final int? maxBooks;
+  final DateTime createdAt;
+  final Map<int, FetchComicResult> pages = <int, FetchComicResult>{};
+
+  _FolderPageResumeCache({
+    required this.scopeKey,
+    required this.styleId,
+    required this.folderId,
+    required this.maxBooks,
+    required this.createdAt,
+  });
+
+  bool matches({
+    required String scopeKey,
+    required String styleId,
+    required int folderId,
+    required int? maxBooks,
+    required DateTime now,
+  }) {
+    if (this.scopeKey != scopeKey ||
+        this.styleId != styleId ||
+        this.folderId != folderId ||
+        this.maxBooks != maxBooks) {
+      return false;
+    }
+    final age = now.difference(createdAt);
+    return !age.isNegative && age <= _folderPageResumeCacheTtl;
   }
 }

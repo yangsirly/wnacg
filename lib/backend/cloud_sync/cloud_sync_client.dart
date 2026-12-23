@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -272,20 +274,28 @@ class CloudSyncClient {
     }
     final http.Response response;
     try {
-      final streamed = await _http.send(request).timeout(timeout);
-      response = await http.Response.fromStream(streamed);
+      response = await _http
+          .send(request)
+          .then(http.Response.fromStream)
+          .timeout(timeout);
     } on CloudSyncProtocolException {
       rethrow;
-    } catch (_) {
-      throw const CloudSyncProtocolException('无法连接同步服务');
+    } catch (error) {
+      throw CloudSyncProtocolException(_describeTransportError(error));
     }
     if (response.statusCode >= 300 && response.statusCode < 400) {
       throw const CloudSyncProtocolException('同步服务拒绝跳转到其他地址');
     }
     if (response.statusCode == 401 || response.statusCode == 403) {
-      clearCachedToken();
+      if (authenticated) {
+        clearCachedToken();
+        throw CloudSyncProtocolException(
+          '同步凭证已失效',
+          statusCode: response.statusCode,
+        );
+      }
       throw CloudSyncProtocolException(
-        '同步凭证已失效',
+        _describeSessionAuthError(response.statusCode, response.body),
         statusCode: response.statusCode,
       );
     }
@@ -410,3 +420,53 @@ CloudSyncRemoteBucket _bucketFromJson(
 }
 
 String _string(Object? value) => value is String ? value : '';
+
+String _describeTransportError(Object error) {
+  if (error is TimeoutException) {
+    return '连接同步服务超时';
+  }
+  if (error is HandshakeException || error is TlsException) {
+    return '同步服务 TLS 握手失败';
+  }
+  if (error is SocketException) {
+    final msg = error.message.toLowerCase();
+    final osMsg = (error.osError?.message ?? '').toLowerCase();
+    final combined = '$msg $osMsg';
+    if (combined.contains('failed host lookup') ||
+        combined.contains('name or service not known') ||
+        combined.contains('no address associated')) {
+      return '无法解析同步服务域名';
+    }
+    if (combined.contains('connection refused')) {
+      return '同步服务拒绝连接';
+    }
+    final code = error.osError?.errorCode;
+    if (code != null) {
+      return '无法连接同步服务（OS $code）';
+    }
+    return '无法连接同步服务（网络异常）';
+  }
+  if (error is http.ClientException) {
+    return '无法连接同步服务（网络请求异常）';
+  }
+  return '无法连接同步服务（${error.runtimeType}）';
+}
+
+String _describeSessionAuthError(int statusCode, String rawBody) {
+  String code = '';
+  try {
+    final decoded = jsonDecode(rawBody);
+    if (decoded is Map && decoded['error'] is String) {
+      code = decoded['error'] as String;
+    }
+  } on FormatException {
+    // Fall back to status-based message below.
+  }
+  return switch (code) {
+    'not_logged_in' => '官网登录状态已失效，请重新登录官网',
+    'cloudflare' => '同步服务校验官网登录时被拦截，请稍后重试',
+    'origin_not_allowed' => '同步服务不允许当前官网分流域名',
+    'cross_origin' || 'redirect_rejected' => '官网登录校验跳转异常，请检查分流设置',
+    _ => '同步服务拒绝登录校验（$statusCode）',
+  };
+}

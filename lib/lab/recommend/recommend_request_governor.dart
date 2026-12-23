@@ -21,10 +21,10 @@ import 'comic_tag_cache.dart' show normalizeComicTagCacheOrigin;
 import 'recommend_helpers.dart' show clampRetryAfter, formatRetryAfterLabel;
 import 'recommend_retry_after.dart' show folderAnalysisRetryAfter;
 
-/// Default minimum sequential spacing between consecutive recommendation
-/// upstream requests.
+/// Default minimum sequential idle spacing between finishing one recommendation
+/// upstream request and starting the next.
 const Duration defaultRecommendGovernorMinInterval = Duration(
-  milliseconds: 300,
+  milliseconds: 500,
 );
 
 /// Default cooldown window when an origin trips the circuit breaker without an
@@ -134,7 +134,7 @@ class RecommendRequestGovernor {
   final Future<void> Function(Duration delay) _sleep;
 
   Future<void> _tail = Future<void>.value();
-  DateTime? _lastRequestStartedAt;
+  DateTime? _lastRequestFinishedAt;
   final Map<String, _OriginCircuitState> _circuits =
       <String, _OriginCircuitState>{};
 
@@ -219,7 +219,7 @@ class RecommendRequestGovernor {
   /// Clears all circuit-breaker and pacing state (primarily for tests/reset).
   void resetAll() {
     _circuits.clear();
-    _lastRequestStartedAt = null;
+    _lastRequestFinishedAt = null;
   }
 
   /// Executes [action] sequentially under the governor's pacing, per-tap
@@ -251,8 +251,8 @@ class RecommendRequestGovernor {
         );
       }
       final effectiveInterval = minIntervalOverride ?? minInterval;
-      if (effectiveInterval > Duration.zero && _lastRequestStartedAt != null) {
-        final elapsed = _now().difference(_lastRequestStartedAt!);
+      if (effectiveInterval > Duration.zero && _lastRequestFinishedAt != null) {
+        final elapsed = _now().difference(_lastRequestFinishedAt!);
         final remaining = effectiveInterval - elapsed;
         if (remaining > Duration.zero) {
           await _sleep(remaining);
@@ -269,12 +269,13 @@ class RecommendRequestGovernor {
           }
         }
       }
-      _lastRequestStartedAt = _now();
       try {
         return await action();
       } catch (error) {
         recordError(originKey, error);
         rethrow;
+      } finally {
+        _lastRequestFinishedAt = _now();
       }
     });
     _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
