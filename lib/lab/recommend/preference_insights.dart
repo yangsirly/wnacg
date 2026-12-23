@@ -320,6 +320,16 @@ String _formatRelativeDisplayScore(
   return normalized > 0.0 ? '+$formatted' : '-$formatted';
 }
 
+/// Formats a concise source breakdown for a [TagAffinity] reusing the same
+/// channel labels shown in [PreferenceInsightsScreen].
+List<({String label, double value})> describeTagAffinitySources(
+  TagAffinity affinity,
+) {
+  return _extractSourceContributions(affinity)
+      .map((entry) => (label: entry.shortLabel, value: entry.value))
+      .toList(growable: false);
+}
+
 List<_SourceContribution> _extractSourceContributions(TagAffinity affinity) {
   final list = <_SourceContribution>[];
   if (affinity.explicitContribution != 0.0) {

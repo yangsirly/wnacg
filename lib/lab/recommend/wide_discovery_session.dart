@@ -104,6 +104,7 @@ class WideDiscoverySession {
   late final List<String> _tags;
   late final WideDiscoveryPlan _plan;
   final Set<int> _hiddenIds = <int>{};
+  final Set<int> _hardExcludedIds = <int>{};
   final Set<int> _savedListIds = <int>{};
   final Set<int> _displayedIds = <int>{};
   final Set<int> _priorSeenIds = <int>{};
@@ -188,6 +189,183 @@ class WideDiscoverySession {
     }
   }
 
+  /// Unhides a previously dismissed [pick] and restores it at [index] (clamped
+  /// to bounds) unless it is currently in [_hardExcludedIds].
+  bool unhideAndRestore(
+    DiscoveryPick pick,
+    int index, {
+    bool isDeeper = false,
+  }) {
+    final id = pick.comic.id;
+    if (id <= 0 || _hardExcludedIds.contains(id)) {
+      return false;
+    }
+    _hiddenIds.remove(id);
+    if (_picks.any((existing) => existing.comic.id == id)) {
+      return false;
+    }
+    final insertAt = index.clamp(0, _picks.length);
+    _picks.insert(insertAt, pick);
+    _displayedIds.add(id);
+    if (isDeeper) {
+      _displayedDeeperIds.add(id);
+    }
+    return true;
+  }
+
+  /// Builds a new session using [nextProfile] (and its fresh tag pool) while
+  /// carrying over and locally re-scoring [previousPicks] without issuing any
+  /// network requests. Works in [hardExcludedIds] or [excludedIds] are pruned
+  /// and never flow back in.
+  factory WideDiscoverySession.fromRerankedPicks({
+    required TagPreferenceProfile profile,
+    int seed = 0,
+    required List<DiscoveryPick> previousPicks,
+    required Set<int> excludedIds,
+    required Set<int> hardExcludedIds,
+    Map<int, List<String>> resolvedTagsById = const <int, List<String>>{},
+    Set<int> priorSeenIds = const <int>{},
+    Set<int> explicitlySelectedIds = const <int>{},
+    Set<int> displayedDeeperIds = const <int>{},
+  }) {
+    final session = WideDiscoverySession(profile: profile, seed: seed);
+    session._updatePreferenceSets(
+      priorSeenIds: priorSeenIds,
+      explicitlySelectedIds: explicitlySelectedIds,
+      hardExcludedIds: hardExcludedIds,
+    );
+    final effectiveExcluded = session._effectiveExcluded(excludedIds);
+    if (previousPicks.isEmpty) {
+      return session;
+    }
+    final byTag = <String, List<ComicSimple>>{};
+    final safePrevious = <DiscoveryPick>[];
+    for (final pick in previousPicks) {
+      final id = pick.comic.id;
+      if (id <= 0 || effectiveExcluded.contains(id)) {
+        continue;
+      }
+      safePrevious.add(pick);
+      final resolved = resolvedTagsById[id];
+      final sourceTags = (resolved != null && resolved.isNotEmpty)
+          ? resolved
+          : pick.matchedTags;
+      for (final tag in sourceTags) {
+        final key = profile.tagKey(tag);
+        if (key.isEmpty) continue;
+        byTag.putIfAbsent(key, () => <ComicSimple>[]).add(pick.comic);
+      }
+    }
+    final reranked = byTag.isEmpty
+        ? const <DiscoveryPick>[]
+        : rankWidePicks(
+            profile: profile,
+            byTag: byTag,
+            excludedIds: Set<int>.unmodifiable(effectiveExcluded),
+            seenIds: const <int>{},
+            deeperIds: Set<int>.unmodifiable(displayedDeeperIds),
+            priorSeenIds: Set<int>.unmodifiable(session._priorSeenIds),
+            explicitlySelectedIds:
+                Set<int>.unmodifiable(session._explicitlySelectedIds),
+            hardExcludedIds: Set<int>.unmodifiable(session._hardExcludedIds),
+            limit: safePrevious.length,
+          );
+    final placed = <int>{};
+    for (final pick in reranked) {
+      final id = pick.comic.id;
+      if (id > 0 && !effectiveExcluded.contains(id) && placed.add(id)) {
+        session._picks.add(pick);
+        session._displayedIds.add(id);
+        if (displayedDeeperIds.contains(id)) {
+          session._displayedDeeperIds.add(id);
+        }
+      }
+    }
+    for (final pick in safePrevious) {
+      final id = pick.comic.id;
+      if (id > 0 && !effectiveExcluded.contains(id) && placed.add(id)) {
+        session._picks.add(pick);
+        session._displayedIds.add(id);
+        if (displayedDeeperIds.contains(id)) {
+          session._displayedDeeperIds.add(id);
+        }
+      }
+    }
+    return session;
+  }
+
+  /// Re-scores currently displayed picks locally against [nextProfile] without
+  /// issuing network requests, pruning [excludedIds] and [hardExcludedIds].
+  List<DiscoveryPick> rerankDisplayedWithProfile(
+    TagPreferenceProfile nextProfile, {
+    Set<int> excludedIds = const <int>{},
+    Set<int> hardExcludedIds = const <int>{},
+  }) {
+    if (_picks.isEmpty) {
+      return const <DiscoveryPick>[];
+    }
+    if (hardExcludedIds.isNotEmpty) {
+      for (final id in hardExcludedIds) {
+        if (id > 0) {
+          _hardExcludedIds.add(id);
+          _explicitlySelectedIds.remove(id);
+          _hiddenIds.add(id);
+        }
+      }
+    }
+    final effectiveExcluded = _effectiveExcluded(excludedIds);
+    _pruneExcluded(effectiveExcluded);
+    if (_picks.isEmpty) {
+      return const <DiscoveryPick>[];
+    }
+    final byTag = <String, List<ComicSimple>>{};
+    for (final pick in _picks) {
+      final id = pick.comic.id;
+      if (id <= 0 || effectiveExcluded.contains(id)) {
+        continue;
+      }
+      final tags = pick.matchedTags.isNotEmpty
+          ? pick.matchedTags
+          : const <String>[];
+      for (final tag in tags) {
+        final key = nextProfile.tagKey(tag);
+        if (key.isEmpty) continue;
+        byTag.putIfAbsent(key, () => <ComicSimple>[]).add(pick.comic);
+      }
+    }
+    final reranked = byTag.isEmpty
+        ? const <DiscoveryPick>[]
+        : rankWidePicks(
+            profile: nextProfile,
+            byTag: byTag,
+            excludedIds: Set<int>.unmodifiable(effectiveExcluded),
+            seenIds: const <int>{},
+            deeperIds: Set<int>.unmodifiable(_displayedDeeperIds),
+            priorSeenIds: Set<int>.unmodifiable(_priorSeenIds),
+            explicitlySelectedIds: Set<int>.unmodifiable(_explicitlySelectedIds),
+            hardExcludedIds: Set<int>.unmodifiable(_hardExcludedIds),
+            limit: _picks.length,
+          );
+    final placed = <int>{};
+    final nextPicks = <DiscoveryPick>[];
+    for (final pick in reranked) {
+      if (!effectiveExcluded.contains(pick.comic.id) &&
+          placed.add(pick.comic.id)) {
+        nextPicks.add(pick);
+      }
+    }
+    for (final pick in _picks) {
+      if (!effectiveExcluded.contains(pick.comic.id) &&
+          placed.add(pick.comic.id)) {
+        nextPicks.add(pick);
+      }
+    }
+    _picks
+      ..clear()
+      ..addAll(nextPicks);
+    return List<DiscoveryPick>.unmodifiable(_picks);
+  }
+
   /// Runs one explicit bounded planner step and appends up to 18 unseen picks.
   ///
   /// Reentrant or stale calls return without starting new loader work. Results
@@ -203,6 +381,7 @@ class WideDiscoverySession {
     Duration olderStratumDelay = defaultWideQualityScanRequestDelay,
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
+    Set<int> hardExcludedIds = const <int>{},
     Set<int> savedListIds = const <int>{},
   }) async {
     if (_loading || !isCurrent() || _picks.length >= _wideMaxDisplayed) {
@@ -214,6 +393,7 @@ class WideDiscoverySession {
       _updatePreferenceSets(
         priorSeenIds: priorSeenIds,
         explicitlySelectedIds: explicitlySelectedIds,
+        hardExcludedIds: hardExcludedIds,
       );
       _pruneExcluded(_effectiveExcluded(excludedIds));
       if (_picks.length >= _wideMaxDisplayed) {
@@ -350,6 +530,7 @@ class WideDiscoverySession {
     bool waitOnRetryAfter = true,
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
+    Set<int> hardExcludedIds = const <int>{},
     Set<int> savedListIds = const <int>{},
     void Function(WideDiscoveryScanProgress progress)? onProgress,
   }) async {
@@ -472,6 +653,7 @@ class WideDiscoverySession {
       _updatePreferenceSets(
         priorSeenIds: priorSeenIds,
         explicitlySelectedIds: explicitlySelectedIds,
+        hardExcludedIds: hardExcludedIds,
       );
       _updateSavedListIds(savedListIds);
       _pruneExcluded(_effectiveExcluded(excludedIds));
@@ -607,7 +789,17 @@ class WideDiscoverySession {
   void _updatePreferenceSets({
     required Set<int> priorSeenIds,
     required Set<int> explicitlySelectedIds,
+    Set<int> hardExcludedIds = const <int>{},
   }) {
+    if (hardExcludedIds.isNotEmpty) {
+      for (final id in hardExcludedIds) {
+        if (id > 0) {
+          _hardExcludedIds.add(id);
+          _explicitlySelectedIds.remove(id);
+          _hiddenIds.add(id);
+        }
+      }
+    }
     if (priorSeenIds.isNotEmpty) {
       for (final id in priorSeenIds) {
         if (id > 0) {
@@ -617,7 +809,7 @@ class WideDiscoverySession {
     }
     if (explicitlySelectedIds.isNotEmpty) {
       for (final id in explicitlySelectedIds) {
-        if (id > 0) {
+        if (id > 0 && !_hardExcludedIds.contains(id)) {
           _explicitlySelectedIds.add(id);
           _hiddenIds.remove(id);
         }
@@ -626,19 +818,23 @@ class WideDiscoverySession {
   }
 
   Set<int> _effectiveExcluded(Set<int> excludedIds) {
-    final excluded = <int>{};
+    final excluded = <int>{..._hardExcludedIds};
     for (final id in excludedIds) {
-      if (id > 0 && !_explicitlySelectedIds.contains(id)) {
+      if (id > 0 &&
+          (_hardExcludedIds.contains(id) ||
+              !_explicitlySelectedIds.contains(id))) {
         excluded.add(id);
       }
     }
     for (final id in _profileKnownIds) {
-      if (!_explicitlySelectedIds.contains(id)) {
+      if (_hardExcludedIds.contains(id) ||
+          !_explicitlySelectedIds.contains(id)) {
         excluded.add(id);
       }
     }
     for (final id in _hiddenIds) {
-      if (!_explicitlySelectedIds.contains(id)) {
+      if (_hardExcludedIds.contains(id) ||
+          !_explicitlySelectedIds.contains(id)) {
         excluded.add(id);
       }
     }
@@ -832,6 +1028,7 @@ class WideDiscoverySession {
       deeperIds: Set<int>.unmodifiable(pendingDeeperIds),
       priorSeenIds: Set<int>.unmodifiable(_priorSeenIds),
       explicitlySelectedIds: Set<int>.unmodifiable(_explicitlySelectedIds),
+      hardExcludedIds: Set<int>.unmodifiable(_hardExcludedIds),
       priorPicks: List<DiscoveryPick>.unmodifiable(_picks),
       limit: limit,
       tagMaxPages: _observedTagMaxPages.isEmpty

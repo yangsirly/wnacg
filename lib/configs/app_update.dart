@@ -105,20 +105,30 @@ class AppUpdateException implements Exception {
   String toString() => message;
 }
 
+class AppUpdateDownloadResult {
+  const AppUpdateDownloadResult({required this.path, required this.reused});
+
+  final String path;
+  final bool reused;
+}
+
 class AppUpdateService {
   AppUpdateService({
     http.Client? client,
     MethodChannel? channel,
     Future<ReleaseVersion> Function()? currentVersion,
+    Future<Directory> Function()? updateDirectory,
   }) : _ownsClient = client == null,
        _client = client ?? http.Client(),
        _channel = channel ?? const MethodChannel('methods'),
-       _versionReader = currentVersion;
+       _versionReader = currentVersion,
+       _updateDirectoryProvider = updateDirectory;
 
   final bool _ownsClient;
   final http.Client _client;
   final MethodChannel _channel;
   final Future<ReleaseVersion> Function()? _versionReader;
+  final Future<Directory> Function()? _updateDirectoryProvider;
 
   void close() {
     if (_ownsClient) {
@@ -157,10 +167,19 @@ class AppUpdateService {
     AppUpdateRelease release, {
     void Function(int received, int? total)? onProgress,
   }) async {
-    final temporaryDirectory = await getTemporaryDirectory();
-    final updateDirectory = Directory(
-      '${temporaryDirectory.path}${Platform.pathSeparator}wnacg-updates',
+    final result = await downloadOrReuseVerifiedApk(
+      release,
+      onProgress: onProgress,
     );
+    return result.path;
+  }
+
+  Future<AppUpdateDownloadResult> downloadOrReuseVerifiedApk(
+    AppUpdateRelease release, {
+    void Function(int received, int? total)? onProgress,
+    void Function()? onReused,
+  }) async {
+    final updateDirectory = await _resolveUpdateDirectory();
     await updateDirectory.create(recursive: true);
 
     final safeName = release.apkName.split('/').last;
@@ -170,14 +189,35 @@ class AppUpdateService {
         safeName.contains('..')) {
       throw const AppUpdateException('更新文件名无效');
     }
+
+    // Clean up any partial temp files and stale APKs from older releases while
+    // keeping the target APK so we can verify and reuse it before downloading.
+    await _cleanupUpdateDirectory(updateDirectory, keepApkName: safeName);
+
     final partial = File(
       '${updateDirectory.path}${Platform.pathSeparator}$safeName.part',
     );
     final apk = File(
       '${updateDirectory.path}${Platform.pathSeparator}$safeName',
     );
-    if (await partial.exists()) await partial.delete();
-    if (await apk.exists()) await apk.delete();
+
+    String? expectedChecksum;
+    if (await apk.exists()) {
+      final length = await apk.length();
+      if (length <= 0 || length > maxUpdateApkBytes) {
+        await apk.delete();
+      } else {
+        final checksumText = await _downloadChecksum(release.checksumUri);
+        expectedChecksum = parseSha256Text(checksumText, release.apkName);
+        final cachedDigest = await sha256.bind(apk.openRead()).first;
+        if (cachedDigest.toString().toLowerCase() ==
+            expectedChecksum.toLowerCase()) {
+          onReused?.call();
+          return AppUpdateDownloadResult(path: apk.path, reused: true);
+        }
+        await apk.delete();
+      }
+    }
 
     final request = http.Request('GET', release.apkUri);
     final response = await _client.send(request);
@@ -208,13 +248,58 @@ class AppUpdateService {
     }
 
     final digest = await sha256.bind(partial.openRead()).first;
-    final checksumText = await _downloadChecksum(release.checksumUri);
-    final expected = parseSha256Text(checksumText, release.apkName);
+    final expected =
+        expectedChecksum ??
+        parseSha256Text(
+          await _downloadChecksum(release.checksumUri),
+          release.apkName,
+        );
     if (digest.toString().toLowerCase() != expected.toLowerCase()) {
       await partial.delete();
       throw const AppUpdateException('更新文件校验失败，已停止安装');
     }
-    return (await partial.rename(apk.path)).path;
+    final verifiedPath = (await partial.rename(apk.path)).path;
+    return AppUpdateDownloadResult(path: verifiedPath, reused: false);
+  }
+
+  Future<bool> canInstallPackages() async {
+    if (!Platform.isAndroid) return false;
+    return await _channel.invokeMethod<bool>('androidCanInstallPackages') ??
+        false;
+  }
+
+  Future<Directory> _resolveUpdateDirectory() async {
+    final provider = _updateDirectoryProvider;
+    if (provider != null) {
+      return provider();
+    }
+    final temporaryDirectory = await getTemporaryDirectory();
+    return Directory(
+      '${temporaryDirectory.path}${Platform.pathSeparator}wnacg-updates',
+    );
+  }
+
+  Future<void> _cleanupUpdateDirectory(
+    Directory updateDirectory, {
+    required String keepApkName,
+  }) async {
+    await for (final entity in updateDirectory.list(followLinks: false)) {
+      if (entity is! File) continue;
+      final name = entity.uri.pathSegments.isEmpty
+          ? ''
+          : entity.uri.pathSegments.last;
+      if (name.isEmpty) continue;
+      final lower = name.toLowerCase();
+      final isPartial = lower.endsWith('.part');
+      final isStaleApk = lower.endsWith('.apk') && name != keepApkName;
+      if (isPartial || isStaleApk) {
+        try {
+          await entity.delete();
+        } catch (_) {
+          // Best-effort cleanup of stale update artifacts.
+        }
+      }
+    }
   }
 
   Future<AppInstallResult> installApk(String path) async {

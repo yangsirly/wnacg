@@ -86,6 +86,7 @@ List<DiscoveryPick> rankWidePicks({
   required Set<int> deeperIds,
   Set<int> priorSeenIds = const <int>{},
   Set<int> explicitlySelectedIds = const <int>{},
+  Set<int> hardExcludedIds = const <int>{},
   int limit = 18,
   int? maxPerTag,
   bool applyTagRarity = true,
@@ -96,17 +97,23 @@ List<DiscoveryPick> rankWidePicks({
     return const <DiscoveryPick>[];
   }
 
-  final effectiveExcluded = explicitlySelectedIds.isEmpty
-      ? excludedIds
+  final effectiveSelected = hardExcludedIds.isEmpty
+      ? explicitlySelectedIds
       : <int>{
-          for (final id in excludedIds)
-            if (!explicitlySelectedIds.contains(id)) id,
+          for (final id in explicitlySelectedIds)
+            if (!hardExcludedIds.contains(id)) id,
         };
-  final effectiveSeen = explicitlySelectedIds.isEmpty
+  final effectiveExcluded = <int>{
+    for (final id in excludedIds)
+      if (!effectiveSelected.contains(id)) id,
+    for (final id in hardExcludedIds)
+      if (id > 0) id,
+  };
+  final effectiveSeen = effectiveSelected.isEmpty
       ? seenIds
       : <int>{
           for (final id in seenIds)
-            if (!explicitlySelectedIds.contains(id)) id,
+            if (!effectiveSelected.contains(id)) id,
         };
 
   final base = mixDiscovery(
@@ -139,7 +146,7 @@ List<DiscoveryPick> rankWidePicks({
     }
     final isPriorSeen =
         priorSeenIds.contains(pick.comic.id) &&
-        !explicitlySelectedIds.contains(pick.comic.id);
+        !effectiveSelected.contains(pick.comic.id);
     final candidate = _WideCandidate(
       pick: pick,
       canonicalTags: canonicalTags,

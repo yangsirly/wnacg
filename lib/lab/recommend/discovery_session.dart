@@ -182,6 +182,28 @@ class DiscoverySessionState {
       failedActiveTags.isEmpty &&
       failedFreshTags.isEmpty;
 
+  /// Restores a previously dismissed [pick] at [index] (clamped to bounds)
+  /// if it is not already present in [picks].
+  DiscoverySessionState restorePickAt(DiscoveryPick pick, int index) {
+    final id = pick.comic.id;
+    if (id <= 0 || picks.any((existing) => existing.comic.id == id)) {
+      return this;
+    }
+    final nextPicks = List<DiscoveryPick>.of(picks);
+    final insertAt = index.clamp(0, nextPicks.length);
+    nextPicks.insert(insertAt, pick);
+    return DiscoverySessionState(
+      activeTags: activeTags,
+      tagCursors: tagCursors,
+      picks: List<DiscoveryPick>.unmodifiable(nextPicks),
+      pendingPicks: pendingPicks,
+      shownIds: Set<int>.unmodifiable(<int>{...shownIds, id}),
+      hasSearched: hasSearched,
+      failedFreshTags: failedFreshTags,
+      lastSummary: lastSummary,
+    );
+  }
+
   /// Removes any displayed or buffered picks whose IDs entered [excludedIds].
   DiscoverySessionState withoutExcludedIds(Set<int> excludedIds) {
     if ((picks.isEmpty && pendingPicks.isEmpty) || excludedIds.isEmpty) {
@@ -327,6 +349,27 @@ List<String> initialSelectedDiscoveryTags(
     candidates: List<String>.unmodifiable(merged),
     selected: List<String>.unmodifiable(keptSelected),
   );
+}
+
+/// Collects work IDs that must remain unconditionally excluded even when the
+/// user previously opened the work's detail page during the session (explicit
+/// dislikes and engine-excluded works).
+Set<int> collectHardExcludedWorkIds(RecommendViewSnapshot snapshot) {
+  final ids = <int>{};
+  for (final entry in snapshot.stored.feedback.entries) {
+    if (entry.key > 0 && entry.value.vote == TagFeedbackVote.dislike) {
+      ids.add(entry.key);
+    }
+  }
+  final rankingExcluded = snapshot.ranking?.excludedWorkIds;
+  if (rankingExcluded != null) {
+    for (final id in rankingExcluded) {
+      if (id > 0) {
+        ids.add(id);
+      }
+    }
+  }
+  return Set<int>.unmodifiable(ids);
 }
 
 /// Collects all known local, feedback, negative, and folder-snapshot work IDs
@@ -523,6 +566,7 @@ DiscoverySessionState applyDiscoveryBatchOutcomes({
   required bool isFreshSearch,
   Set<int> priorSeenIds = const <int>{},
   Set<int> explicitlySelectedIds = const <int>{},
+  Set<int> hardExcludedIds = const <int>{},
   int? maxPerTag,
   bool applyTagRarity = true,
 }) {
@@ -680,12 +724,20 @@ DiscoverySessionState applyDiscoveryBatchOutcomes({
 
   // The session threshold limits future requests, not already-fetched results.
   // Keep the complete final batch instead of advancing cursors past lost picks.
-  final effectiveExcluded = explicitlySelectedIds.isEmpty
-      ? excludedIds
+  // Hard exclusions (explicit dislike, excluded tags, dismissed) always win
+  // over detail-open click exemptions.
+  final effectiveSelected = hardExcludedIds.isEmpty
+      ? explicitlySelectedIds
       : <int>{
-          for (final id in excludedIds)
-            if (!explicitlySelectedIds.contains(id)) id,
+          for (final id in explicitlySelectedIds)
+            if (!hardExcludedIds.contains(id)) id,
         };
+  final effectiveExcluded = <int>{
+    for (final id in excludedIds)
+      if (!effectiveSelected.contains(id)) id,
+    for (final id in hardExcludedIds)
+      if (id > 0) id,
+  };
   final effectiveMaxPerTag = (maxPerTag != null && maxPerTag > 0)
       ? maxPerTag
       : defaultManualDiscoveryMaxPerTag(rawComicCount);
@@ -713,7 +765,7 @@ DiscoverySessionState applyDiscoveryBatchOutcomes({
   final orderedMixed = _demotePriorSeenByTier(
     mixed,
     priorSeenIds: priorSeenIds,
-    explicitlySelectedIds: explicitlySelectedIds,
+    explicitlySelectedIds: effectiveSelected,
   );
 
   final addedPicks = <DiscoveryPick>[];

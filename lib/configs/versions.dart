@@ -6,7 +6,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'app_update.dart';
 
 const _versionAssets = 'lib/assets/version.txt';
-const _fallbackVersion = 'v1.1.0';
+const _fallbackVersion = 'v1.1.1';
 
 String _version = _fallbackVersion;
 
@@ -30,16 +30,53 @@ class VersionInfo extends StatefulWidget {
   State<VersionInfo> createState() => _VersionInfoState();
 }
 
-class _VersionInfoState extends State<VersionInfo> {
+class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
   AppUpdateService? _updateService;
   bool _checking = false;
+  String? _pendingInstallPath;
 
   AppUpdateService _service() => _updateService ??= AppUpdateService();
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _updateService?.close();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _resumePendingInstall();
+    }
+  }
+
+  Future<void> _resumePendingInstall() async {
+    final path = _pendingInstallPath;
+    if (path == null || _checking || !Platform.isAndroid) return;
+    _pendingInstallPath = null;
+    try {
+      if (!await File(path).exists()) return;
+      final canInstall = await _service().canInstallPackages();
+      if (!canInstall || !mounted) return;
+      final result = await _service().installApk(path);
+      if (!mounted) return;
+      if (result == AppInstallResult.started) {
+        _showMessage('已复用本地安装包，已交给系统安装，请按提示确认');
+      } else {
+        _pendingInstallPath = path;
+      }
+    } on AppUpdateException catch (error) {
+      if (mounted) _showMessage(error.message);
+    } catch (_) {
+      if (mounted) _showMessage('拉起安装失败，请稍后重试');
+    }
   }
 
   Future<void> _checkForUpdate() async {
@@ -63,7 +100,7 @@ class _VersionInfoState extends State<VersionInfo> {
           content: Text(
             release.releaseName.isEmpty
                 ? '可以下载并安装最新版本。'
-                : '${release.releaseName}\n\n下载后会由 Android 系统确认安装。',
+                : '${release.releaseName}\n\n若本地已有有效安装包会直接复用，并由 Android 系统确认安装。',
           ),
           actions: <Widget>[
             TextButton(
@@ -90,32 +127,43 @@ class _VersionInfoState extends State<VersionInfo> {
 
   Future<void> _downloadAndInstall(AppUpdateRelease release) async {
     final progress = ValueNotifier<double?>(null);
+    final status = ValueNotifier<String>('正在校验本地更新包');
     var dialogVisible = true;
     final dialog = showDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (dialogContext) => ValueListenableBuilder<double?>(
         valueListenable: progress,
-        builder: (context, value, child) => AlertDialog(
-          title: const Text('正在下载更新'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              LinearProgressIndicator(value: value),
-              const SizedBox(height: 12),
-              Text(value == null ? '正在连接 GitHub' : '${(value * 100).round()}%'),
-            ],
+        builder: (context, value, child) => ValueListenableBuilder<String>(
+          valueListenable: status,
+          builder: (context, statusText, child) => AlertDialog(
+            title: const Text('正在准备更新'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                LinearProgressIndicator(value: value),
+                const SizedBox(height: 12),
+                Text(
+                  value == null ? statusText : '${(value * 100).round()}%',
+                ),
+              ],
+            ),
           ),
         ),
       ),
     );
     try {
-      final path = await _service().downloadAndVerify(
+      final downloadResult = await _service().downloadOrReuseVerifiedApk(
         release,
         onProgress: (received, total) {
           if (total != null && total > 0) {
             progress.value = received / total;
+          } else {
+            status.value = '正在下载更新';
           }
+        },
+        onReused: () {
+          status.value = '已找到有效安装包，正在打开安装器';
         },
       );
       if (mounted && dialogVisible) {
@@ -123,15 +171,26 @@ class _VersionInfoState extends State<VersionInfo> {
         dialogVisible = false;
       }
       if (!mounted) return;
-      final result = await _service().installApk(path);
+      final installResult = await _service().installApk(downloadResult.path);
       if (!mounted) return;
-      _showMessage(
-        result == AppInstallResult.needsUnknownSourcesPermission
-            ? '请在系统设置中允许安装未知应用，然后回到这里再次检查更新'
-            : '已交给系统安装，请按提示确认',
-      );
+      if (installResult == AppInstallResult.needsUnknownSourcesPermission) {
+        _pendingInstallPath = downloadResult.path;
+        _showMessage(
+          downloadResult.reused
+              ? '已复用本地安装包，请在系统设置中允许安装未知应用，返回后将自动继续安装'
+              : '请在系统设置中允许安装未知应用，返回后将自动继续安装',
+        );
+      } else {
+        _pendingInstallPath = null;
+        _showMessage(
+          downloadResult.reused
+              ? '已复用本地安装包，已交给系统安装，请按提示确认'
+              : '已交给系统安装，请按提示确认',
+        );
+      }
     } finally {
       progress.dispose();
+      status.dispose();
       if (dialogVisible && mounted) {
         Navigator.of(context, rootNavigator: true).pop();
       }

@@ -1,5 +1,7 @@
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -201,6 +203,233 @@ void main() {
     expect(response.statusCode, 200);
     sharedClient.close();
     expect(sharedClient.closed, isTrue);
+  });
+
+  group('cached APK verification, reuse, and cleanup', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('wnacg_update_test_');
+    });
+
+    tearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    AppUpdateRelease makeRelease({
+      String tag = 'v1.0.3+66',
+      String apkName = 'wnacg-v1.0.3-arm64.apk',
+    }) {
+      final base =
+          'https://github.com/$githubRepositoryOwner/$githubRepositoryName/releases/download/$tag';
+      return AppUpdateRelease(
+        version: ReleaseVersion.parse(tag),
+        tagName: tag,
+        releaseName: '1.0.3',
+        apkUri: Uri.parse('$base/$apkName'),
+        checksumUri: Uri.parse('$base/SHA256SUMS.txt'),
+        apkName: apkName,
+        apkSize: 1024,
+      );
+    }
+
+    test('reuses valid cached APK without downloading APK again', () async {
+      final release = makeRelease();
+      final payload = utf8.encode('valid-apk-bytes-v1.0.3');
+      final hash = sha256.convert(payload).toString();
+      final cachedApk = File(
+        '${tempDir.path}${Platform.pathSeparator}${release.apkName}',
+      );
+      await cachedApk.writeAsBytes(payload);
+      final stalePart = File(
+        '${tempDir.path}${Platform.pathSeparator}${release.apkName}.part',
+      );
+      await stalePart.writeAsString('half-downloaded');
+
+      var apkRequests = 0;
+      var checksumRequests = 0;
+      var reusedCallbackCalled = false;
+      final client = MockClient((request) async {
+        if (request.url == release.apkUri) {
+          apkRequests += 1;
+          return http.Response('should not be downloaded', 500);
+        }
+        if (request.url == release.checksumUri) {
+          checksumRequests += 1;
+          return http.Response('$hash  ${release.apkName}\n', 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final service = AppUpdateService(
+        client: client,
+        updateDirectory: () async => tempDir,
+      );
+      try {
+        final result = await service.downloadOrReuseVerifiedApk(
+          release,
+          onReused: () => reusedCallbackCalled = true,
+        );
+        expect(result.reused, isTrue);
+        expect(result.path, cachedApk.path);
+        expect(reusedCallbackCalled, isTrue);
+        expect(apkRequests, 0);
+        expect(checksumRequests, 1);
+        expect(await stalePart.exists(), isFalse);
+        expect(await cachedApk.exists(), isTrue);
+      } finally {
+        service.close();
+      }
+    });
+
+    test(
+      'deletes corrupted cached APK, re-downloads, and verifies against release checksum',
+      () async {
+        final release = makeRelease();
+        final validPayload = utf8.encode('fresh-valid-apk-bytes');
+        final validHash = sha256.convert(validPayload).toString();
+        final cachedApk = File(
+          '${tempDir.path}${Platform.pathSeparator}${release.apkName}',
+        );
+        await cachedApk.writeAsBytes(utf8.encode('corrupted-apk-bytes'));
+
+        var apkRequests = 0;
+        var checksumRequests = 0;
+        final client = MockClient((request) async {
+          if (request.url == release.apkUri) {
+            apkRequests += 1;
+            return http.Response.bytes(validPayload, 200);
+          }
+          if (request.url == release.checksumUri) {
+            checksumRequests += 1;
+            return http.Response('$validHash  ${release.apkName}\n', 200);
+          }
+          return http.Response('not found', 404);
+        });
+
+        final service = AppUpdateService(
+          client: client,
+          updateDirectory: () async => tempDir,
+        );
+        try {
+          final result = await service.downloadOrReuseVerifiedApk(release);
+          expect(result.reused, isFalse);
+          expect(result.path, cachedApk.path);
+          expect(apkRequests, 1);
+          expect(checksumRequests, 1);
+          expect(await cachedApk.readAsBytes(), validPayload);
+        } finally {
+          service.close();
+        }
+      },
+    );
+
+    test('cleans up stale old-version APKs and partial files', () async {
+      final release = makeRelease();
+      final payload = utf8.encode('current-version-apk');
+      final hash = sha256.convert(payload).toString();
+      final currentApk = File(
+        '${tempDir.path}${Platform.pathSeparator}${release.apkName}',
+      );
+      final oldApk = File(
+        '${tempDir.path}${Platform.pathSeparator}wnacg-v1.0.2-arm64.apk',
+      );
+      final oldPart = File(
+        '${tempDir.path}${Platform.pathSeparator}wnacg-v1.0.1-arm64.apk.part',
+      );
+      await currentApk.writeAsBytes(payload);
+      await oldApk.writeAsString('old-apk');
+      await oldPart.writeAsString('old-part');
+
+      final client = MockClient((request) async {
+        if (request.url == release.checksumUri) {
+          return http.Response('$hash  ${release.apkName}\n', 200);
+        }
+        return http.Response('unexpected', 500);
+      });
+
+      final service = AppUpdateService(
+        client: client,
+        updateDirectory: () async => tempDir,
+      );
+      try {
+        final result = await service.downloadOrReuseVerifiedApk(release);
+        expect(result.reused, isTrue);
+        expect(await currentApk.exists(), isTrue);
+        expect(await oldApk.exists(), isFalse);
+        expect(await oldPart.exists(), isFalse);
+      } finally {
+        service.close();
+      }
+    });
+
+    test('deletes empty cached APK and re-downloads', () async {
+      final release = makeRelease();
+      final validPayload = utf8.encode('non-empty-apk');
+      final validHash = sha256.convert(validPayload).toString();
+      final cachedApk = File(
+        '${tempDir.path}${Platform.pathSeparator}${release.apkName}',
+      );
+      await cachedApk.writeAsBytes(const <int>[]);
+
+      var apkRequests = 0;
+      final client = MockClient((request) async {
+        if (request.url == release.apkUri) {
+          apkRequests += 1;
+          return http.Response.bytes(validPayload, 200);
+        }
+        if (request.url == release.checksumUri) {
+          return http.Response('$validHash  ${release.apkName}\n', 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final service = AppUpdateService(
+        client: client,
+        updateDirectory: () async => tempDir,
+      );
+      try {
+        final result = await service.downloadOrReuseVerifiedApk(release);
+        expect(result.reused, isFalse);
+        expect(apkRequests, 1);
+        expect(await cachedApk.readAsBytes(), validPayload);
+      } finally {
+        service.close();
+      }
+    });
+
+    test('keeps cached APK when checksum fetch fails transiently', () async {
+      final release = makeRelease();
+      final payload = utf8.encode('valid-apk-bytes');
+      final cachedApk = File(
+        '${tempDir.path}${Platform.pathSeparator}${release.apkName}',
+      );
+      await cachedApk.writeAsBytes(payload);
+
+      final client = MockClient((request) async {
+        if (request.url == release.checksumUri) {
+          return http.Response('error', 503);
+        }
+        return http.Response('unexpected', 500);
+      });
+
+      final service = AppUpdateService(
+        client: client,
+        updateDirectory: () async => tempDir,
+      );
+      try {
+        await expectLater(
+          service.downloadOrReuseVerifiedApk(release),
+          throwsA(isA<AppUpdateException>()),
+        );
+        expect(await cachedApk.exists(), isTrue);
+        expect(await cachedApk.readAsBytes(), payload);
+      } finally {
+        service.close();
+      }
+    });
   });
 }
 

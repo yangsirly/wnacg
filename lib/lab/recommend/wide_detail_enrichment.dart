@@ -155,6 +155,7 @@ class DetailEnrichProgress {
   final String? lastErrorMessage;
   final DetailEnrichPhase phase;
   final DetailEnrichStopReason stopReason;
+  final bool isProgressOnly;
   final List<DiscoveryPick> picks;
   final Set<int> enrichedIds;
   final Set<int> excludedIds;
@@ -183,6 +184,7 @@ class DetailEnrichProgress {
     this.lastErrorMessage,
     this.phase = DetailEnrichPhase.finished,
     required this.stopReason,
+    this.isProgressOnly = false,
     required this.picks,
     required this.enrichedIds,
     required this.excludedIds,
@@ -294,6 +296,8 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
   Duration retryAfterCap = maxDetailEnrichRetryAfter,
   TagRecommendationEngine engine = const TagRecommendationEngine(),
   int? nowMs,
+  int rerankBatchSize = 4,
+  bool rerankOnEachItem = false,
   void Function(DetailEnrichProgress progress)? onProgress,
 }) async {
   final budgetCeiling = (maxBudget == null || maxBudget <= 0)
@@ -489,6 +493,63 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     );
   }
 
+  DetailEnrichProgress? lastReranked;
+  var itemsSinceLastRerank = 0;
+
+  DetailEnrichProgress buildProgressOnlySnapshot(
+    DetailEnrichProgress base, {
+    required Set<int> extraExcludedIds,
+    DetailEnrichPhase phase = DetailEnrichPhase.fetchingDetails,
+  }) {
+    var olderEnrichedCount = 0;
+    for (final pick in coarsePicks) {
+      if (resolvedTagsById.containsKey(pick.comic.id) &&
+          isOlderCandidate(pick)) {
+        olderEnrichedCount++;
+      }
+    }
+    final mergedExcluded = extraExcludedIds.isEmpty
+        ? base.excludedIds
+        : Set<int>.unmodifiable(<int>{...base.excludedIds, ...extraExcludedIds});
+    final filteredPicks = extraExcludedIds.isEmpty
+        ? base.picks
+        : List<DiscoveryPick>.unmodifiable(
+            base.picks.where((p) => !mergedExcluded.contains(p.comic.id)),
+          );
+    return DetailEnrichProgress(
+      cacheHits: cacheHits,
+      fetchedCount: fetchedCount,
+      emptyTagCount: emptyTagCount,
+      fetchAttempted: fetchAttempted,
+      budget: effectiveBudget,
+      totalTargets: targetsToFetch.length,
+      olderCandidateCount: olderCandidateCount,
+      olderEnrichedCount: olderEnrichedCount,
+      failedCount: failedCount,
+      excludedCount: mergedExcluded.length,
+      filteredLowScoreCount: base.filteredLowScoreCount,
+      rateLimited: rateLimited,
+      cancelled: cancelled,
+      cacheCorrupted: cacheCorrupted,
+      cacheErrorMessage: cacheErrorMessage,
+      retryAfterApplied: retryAfterApplied,
+      lastErrorMessage: lastErrorMessage,
+      phase: phase,
+      stopReason: DetailEnrichStopReason.completed,
+      isProgressOnly: true,
+      picks: filteredPicks,
+      enrichedIds: base.enrichedIds,
+      excludedIds: mergedExcluded,
+      filteredLowScoreIds: base.filteredLowScoreIds,
+      resolvedTagsById: base.resolvedTagsById,
+      resolvedPageCountById: base.resolvedPageCountById,
+      resolvedFavoriteCountById: base.resolvedFavoriteCountById,
+    );
+  }
+
+  final immediateExcludedIds = <int>{};
+  final effectiveBatchSize = rerankBatchSize <= 0 ? 1 : rerankBatchSize;
+
   for (final target in targetsToFetch) {
     if (!isCurrent()) {
       cancelled = true;
@@ -574,12 +635,43 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       failedCount++;
     }
 
-    onProgress?.call(
-      buildSnapshot(
+    var hitsExcludedTag = false;
+    final latestTags = resolvedTagsById[workId];
+    if (latestTags != null &&
+        latestTags.isNotEmpty &&
+        profile.excludedTags.isNotEmpty) {
+      for (final rawTag in latestTags) {
+        if (profile.excludedTags.contains(profile.tagKey(rawTag))) {
+          hitsExcludedTag = true;
+          immediateExcludedIds.add(workId);
+          break;
+        }
+      }
+    }
+
+    itemsSinceLastRerank++;
+    final shouldRerankNow =
+        rerankOnEachItem ||
+        lastReranked == null ||
+        hitsExcludedTag ||
+        itemsSinceLastRerank >= effectiveBatchSize;
+    if (shouldRerankNow) {
+      final snap = buildSnapshot(
         DetailEnrichStopReason.completed,
         phase: DetailEnrichPhase.fetchingDetails,
-      ),
-    );
+      );
+      lastReranked = snap;
+      itemsSinceLastRerank = 0;
+      onProgress?.call(snap);
+    } else {
+      onProgress?.call(
+        buildProgressOnlySnapshot(
+          lastReranked,
+          extraExcludedIds: immediateExcludedIds,
+          phase: DetailEnrichPhase.fetchingDetails,
+        ),
+      );
+    }
   }
 
   if (cache != null && newlyFetched.isNotEmpty) {
