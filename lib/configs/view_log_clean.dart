@@ -11,11 +11,15 @@ Map<String, String> _nameMap(BuildContext context) => {
       (1000 * 3600 * 24 * 30 * 12).toString(): "一年",
     };
 
-Future initViewLogClean() async {
+Future<void> reloadViewLogCleanConfig() async {
   viewLogClean = await methods.loadProperty(k: _propertyName);
   if (viewLogClean == "") {
     viewLogClean = "${(1000 * 3600 * 24 * 30)}";
   }
+}
+
+Future initViewLogClean() async {
+  await reloadViewLogCleanConfig();
   await methods.autoClearViewLog(time: int.parse(viewLogClean));
 }
 

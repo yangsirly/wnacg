@@ -399,7 +399,13 @@ void main() {
           find.descendant(of: sheet, matching: find.text('新建收藏夹')),
         );
         await tester.pumpAndSettle();
-        await tester.enterText(find.byType(TextField), '2026');
+        await tester.enterText(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.byType(TextField),
+          ),
+          '2026',
+        );
         await tester.tap(find.text('确认'));
         await pumpUntil(
           tester,
@@ -544,9 +550,7 @@ void main() {
         expect(mutationCalls, 0);
 
         // "全部" remains selectable even when partition fetch failed.
-        await tester.tap(
-          find.descendant(of: sheet, matching: find.text('全部')),
-        );
+        await tester.tap(find.descendant(of: sheet, matching: find.text('全部')));
         await tester.pumpAndSettle();
         expect(find.byType(BottomSheet), findsNothing);
 
@@ -657,9 +661,7 @@ void main() {
           findsNothing,
         );
         expect(find.byKey(favouriteManageRetryButtonKey), findsNothing);
-        await tester.tap(
-          find.descendant(of: sheet, matching: find.text('全部')),
-        );
+        await tester.tap(find.descendant(of: sheet, matching: find.text('全部')));
         await tester.pumpAndSettle();
 
         final getsBeforeReopen = favRootGets;
@@ -1058,10 +1060,9 @@ void main() {
           await tester.pumpWidget(
             MaterialApp(
               builder: (context, child) => MediaQuery(
-                data: MediaQuery.of(context).copyWith(
-                  disableAnimations: true,
-                  accessibleNavigation: true,
-                ),
+                data: MediaQuery.of(
+                  context,
+                ).copyWith(disableAnimations: true, accessibleNavigation: true),
                 child: child!,
               ),
               home: const FavouriteScreen(inMainTab: true),
@@ -1092,7 +1093,10 @@ void main() {
           // Single-row local shortcuts without duplicates, and share menu omits
           // legacy reading-lists import item.
           expect(find.byKey(favouriteHistoryEntryKey), findsOneWidget);
-          expect(find.byKey(favouriteLocalReadingListsEntryKey), findsOneWidget);
+          expect(
+            find.byKey(favouriteLocalReadingListsEntryKey),
+            findsOneWidget,
+          );
           expect(find.byKey(favouriteDownloadsEntryKey), findsOneWidget);
           for (final entry in <(Key, String)>[
             (favouriteHistoryEntryKey, '阅读历史'),
@@ -1106,7 +1110,9 @@ void main() {
               findsOneWidget,
             );
           }
-          final historyRect = tester.getRect(find.byKey(favouriteHistoryEntryKey));
+          final historyRect = tester.getRect(
+            find.byKey(favouriteHistoryEntryKey),
+          );
           final listsRect = tester.getRect(
             find.byKey(favouriteLocalReadingListsEntryKey),
           );
@@ -1162,7 +1168,13 @@ void main() {
             find.descendant(of: sheet, matching: find.text('新建收藏夹')),
           );
           await tester.pumpAndSettle();
-          await tester.enterText(find.byType(TextField), '新书架');
+          await tester.enterText(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.byType(TextField),
+            ),
+            '新书架',
+          );
           await tester.tap(find.text('确认'));
           await pumpUntil(
             tester,
@@ -1188,7 +1200,13 @@ void main() {
           await tester.pumpAndSettle();
           await tester.tap(find.text('编辑名称'));
           await tester.pumpAndSettle();
-          await tester.enterText(find.byType(TextField), '精选书架');
+          await tester.enterText(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.byType(TextField),
+            ),
+            '精选书架',
+          );
           await tester.tap(find.text('确认'));
           await pumpUntil(
             tester,
@@ -1310,10 +1328,7 @@ void main() {
 
         await tester.pumpWidget(
           const MediaQuery(
-            data: MediaQueryData(
-              size: Size(320, 568),
-              disableAnimations: true,
-            ),
+            data: MediaQueryData(size: Size(320, 568), disableAnimations: true),
             child: MaterialApp(home: FavouriteScreen(inMainTab: true)),
           ),
         );
@@ -1389,11 +1404,10 @@ void main() {
         expect(find.byKey(favouriteManageRetryButtonKey), findsNothing);
         expect(mutationCalls, 0);
 
-        await tester.tap(find.descendant(of: sheet, matching: find.text('恢复夹')));
-        await pumpUntil(
-          tester,
-          () => find.text('恢复夹作品').evaluate().isNotEmpty,
+        await tester.tap(
+          find.descendant(of: sheet, matching: find.text('恢复夹')),
         );
+        await pumpUntil(tester, () => find.text('恢复夹作品').evaluate().isNotEmpty);
         expect(
           find.descendant(
             of: find.byKey(favouritePartitionSelectorKey),

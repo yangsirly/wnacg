@@ -15,9 +15,11 @@ import 'discovery_mixer.dart';
 import 'discovery_session.dart';
 import 'folder_analysis_task.dart' show folderAnalysisRetryAfter;
 import 'recommend_helpers.dart';
+import 'recommend_request_governor.dart';
 import 'tag_engine.dart';
 import 'wide_discovery_plan.dart';
 import 'wide_discovery_rank.dart';
+import 'wide_feed_gate.dart';
 
 const int _wideBatchLimit = 18;
 const int _wideMaxDisplayed = 150;
@@ -146,14 +148,22 @@ class WideDiscoverySession {
   }
 
   /// Number of currently visible picks sourced beyond page 1.
-  int get deeperCount =>
-      _picks.where((pick) => _displayedDeeperIds.contains(pick.comic.id)).length;
+  int get deeperCount => _picks
+      .where((pick) => _displayedDeeperIds.contains(pick.comic.id))
+      .length;
 
   /// Currently visible pick IDs sourced beyond page 1; page position only.
   Set<int> get deeperIds => Set<int>.unmodifiable(<int>{
     for (final pick in _picks)
       if (_displayedDeeperIds.contains(pick.comic.id)) pick.comic.id,
   });
+
+  /// Observed tag page-count hints collected during this session.
+  Map<String, int> get observedTagMaxPages =>
+      Map<String, int>.unmodifiable(_observedTagMaxPages);
+
+  /// Cross-session prior-seen work IDs tracked by this session.
+  Set<int> get priorSeenIds => Set<int>.unmodifiable(_priorSeenIds);
 
   /// Removes [excludedIds] from displayed picks and buffered candidates, and
   /// keeps them hidden from future explicit loads.
@@ -224,6 +234,8 @@ class WideDiscoverySession {
     required Set<int> excludedIds,
     required Set<int> hardExcludedIds,
     Map<int, List<String>> resolvedTagsById = const <int, List<String>>{},
+    Map<int, int> resolvedPageCountById = const <int, int>{},
+    int minPageCount = defaultWideMinPageCount,
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
     Set<int> displayedDeeperIds = const <int>{},
@@ -240,16 +252,36 @@ class WideDiscoverySession {
     }
     final byTag = <String, List<ComicSimple>>{};
     final safePrevious = <DiscoveryPick>[];
+    final sourceTagsById = <int, List<String>>{};
     for (final pick in previousPicks) {
       final id = pick.comic.id;
       if (id <= 0 || effectiveExcluded.contains(id)) {
         continue;
       }
-      safePrevious.add(pick);
       final resolved = resolvedTagsById[id];
       final sourceTags = (resolved != null && resolved.isNotEmpty)
           ? resolved
           : pick.matchedTags;
+      final resolvedPageCount = resolveCandidatePageCount(
+        id,
+        resolvedPageCountById: resolvedPageCountById,
+        comicPageCount: pick.comic.pageCount,
+      );
+      if (!passesStrictWideFeedGate(
+        workId: id,
+        score: 1.0,
+        tags: sourceTags,
+        profile: profile,
+        excludedIds: effectiveExcluded,
+        hardExcludedIds: session._hardExcludedIds,
+        pageCount: resolvedPageCount,
+        minPageCount: minPageCount,
+        requirePositiveScore: false,
+      )) {
+        continue;
+      }
+      safePrevious.add(pick);
+      sourceTagsById[id] = sourceTags;
       for (final tag in sourceTags) {
         final key = profile.tagKey(tag);
         if (key.isEmpty) continue;
@@ -265,25 +297,34 @@ class WideDiscoverySession {
             seenIds: const <int>{},
             deeperIds: Set<int>.unmodifiable(displayedDeeperIds),
             priorSeenIds: Set<int>.unmodifiable(session._priorSeenIds),
-            explicitlySelectedIds:
-                Set<int>.unmodifiable(session._explicitlySelectedIds),
+            explicitlySelectedIds: Set<int>.unmodifiable(
+              session._explicitlySelectedIds,
+            ),
             hardExcludedIds: Set<int>.unmodifiable(session._hardExcludedIds),
+            resolvedPageCountById: resolvedPageCountById,
+            minPageCount: minPageCount,
             limit: safePrevious.length,
           );
     final placed = <int>{};
     for (final pick in reranked) {
       final id = pick.comic.id;
-      if (id > 0 && !effectiveExcluded.contains(id) && placed.add(id)) {
-        session._picks.add(pick);
-        session._displayedIds.add(id);
-        if (displayedDeeperIds.contains(id)) {
-          session._displayedDeeperIds.add(id);
-        }
-      }
-    }
-    for (final pick in safePrevious) {
-      final id = pick.comic.id;
-      if (id > 0 && !effectiveExcluded.contains(id) && placed.add(id)) {
+      final sourceTags = sourceTagsById[id] ?? pick.matchedTags;
+      final resolvedPageCount = resolveCandidatePageCount(
+        id,
+        resolvedPageCountById: resolvedPageCountById,
+        comicPageCount: pick.comic.pageCount,
+      );
+      if (passesStrictWideFeedGate(
+            workId: id,
+            score: pick.score,
+            tags: sourceTags,
+            profile: profile,
+            excludedIds: effectiveExcluded,
+            hardExcludedIds: session._hardExcludedIds,
+            pageCount: resolvedPageCount,
+            minPageCount: minPageCount,
+          ) &&
+          placed.add(id)) {
         session._picks.add(pick);
         session._displayedIds.add(id);
         if (displayedDeeperIds.contains(id)) {
@@ -295,11 +336,15 @@ class WideDiscoverySession {
   }
 
   /// Re-scores currently displayed picks locally against [nextProfile] without
-  /// issuing network requests, pruning [excludedIds] and [hardExcludedIds].
+  /// issuing network requests, pruning [excludedIds], [hardExcludedIds],
+  /// newly excluded tags, non-positive scores, and sub-threshold page counts.
   List<DiscoveryPick> rerankDisplayedWithProfile(
     TagPreferenceProfile nextProfile, {
     Set<int> excludedIds = const <int>{},
     Set<int> hardExcludedIds = const <int>{},
+    Map<int, List<String>> resolvedTagsById = const <int, List<String>>{},
+    Map<int, int> resolvedPageCountById = const <int, int>{},
+    int minPageCount = defaultWideMinPageCount,
   }) {
     if (_picks.isEmpty) {
       return const <DiscoveryPick>[];
@@ -319,14 +364,35 @@ class WideDiscoverySession {
       return const <DiscoveryPick>[];
     }
     final byTag = <String, List<ComicSimple>>{};
+    final sourceTagsById = <int, List<String>>{};
     for (final pick in _picks) {
       final id = pick.comic.id;
       if (id <= 0 || effectiveExcluded.contains(id)) {
         continue;
       }
-      final tags = pick.matchedTags.isNotEmpty
-          ? pick.matchedTags
-          : const <String>[];
+      final resolved = resolvedTagsById[id];
+      final tags = (resolved != null && resolved.isNotEmpty)
+          ? resolved
+          : pick.matchedTags;
+      final resolvedPageCount = resolveCandidatePageCount(
+        id,
+        resolvedPageCountById: resolvedPageCountById,
+        comicPageCount: pick.comic.pageCount,
+      );
+      if (!passesStrictWideFeedGate(
+        workId: id,
+        score: 1.0,
+        tags: tags,
+        profile: nextProfile,
+        excludedIds: effectiveExcluded,
+        hardExcludedIds: _hardExcludedIds,
+        pageCount: resolvedPageCount,
+        minPageCount: minPageCount,
+        requirePositiveScore: false,
+      )) {
+        continue;
+      }
+      sourceTagsById[id] = tags;
       for (final tag in tags) {
         final key = nextProfile.tagKey(tag);
         if (key.isEmpty) continue;
@@ -342,21 +408,35 @@ class WideDiscoverySession {
             seenIds: const <int>{},
             deeperIds: Set<int>.unmodifiable(_displayedDeeperIds),
             priorSeenIds: Set<int>.unmodifiable(_priorSeenIds),
-            explicitlySelectedIds: Set<int>.unmodifiable(_explicitlySelectedIds),
+            explicitlySelectedIds: Set<int>.unmodifiable(
+              _explicitlySelectedIds,
+            ),
             hardExcludedIds: Set<int>.unmodifiable(_hardExcludedIds),
+            resolvedPageCountById: resolvedPageCountById,
+            minPageCount: minPageCount,
             limit: _picks.length,
           );
     final placed = <int>{};
     final nextPicks = <DiscoveryPick>[];
     for (final pick in reranked) {
-      if (!effectiveExcluded.contains(pick.comic.id) &&
-          placed.add(pick.comic.id)) {
-        nextPicks.add(pick);
-      }
-    }
-    for (final pick in _picks) {
-      if (!effectiveExcluded.contains(pick.comic.id) &&
-          placed.add(pick.comic.id)) {
+      final id = pick.comic.id;
+      final tags = sourceTagsById[id] ?? pick.matchedTags;
+      final resolvedPageCount = resolveCandidatePageCount(
+        id,
+        resolvedPageCountById: resolvedPageCountById,
+        comicPageCount: pick.comic.pageCount,
+      );
+      if (passesStrictWideFeedGate(
+            workId: id,
+            score: pick.score,
+            tags: tags,
+            profile: nextProfile,
+            excludedIds: effectiveExcluded,
+            hardExcludedIds: _hardExcludedIds,
+            pageCount: resolvedPageCount,
+            minPageCount: minPageCount,
+          ) &&
+          placed.add(id)) {
         nextPicks.add(pick);
       }
     }
@@ -379,6 +459,9 @@ class WideDiscoverySession {
     bool ensureOlderStratum = false,
     int maxOlderStratumRequests = defaultMaxOlderStratumRequests,
     Duration olderStratumDelay = defaultWideQualityScanRequestDelay,
+    RecommendRequestGovernor? governor,
+    String siteOrigin = '',
+    RecommendTapBudget? tapBudget,
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
     Set<int> hardExcludedIds = const <int>{},
@@ -406,6 +489,9 @@ class WideDiscoverySession {
           loader,
           isCurrent: isCurrent,
           retryOnly: retryOnly,
+          governor: governor,
+          siteOrigin: siteOrigin,
+          tapBudget: tapBudget,
         );
       } else {
         outcomes = const <DiscoveryTagFetchOutcome>[];
@@ -441,9 +527,10 @@ class WideDiscoverySession {
           !batchBlocked &&
           olderAttempts < maxOlderAttempts &&
           isCurrent() &&
+          (tapBudget == null || !tapBudget.isExhausted) &&
           !_hasOlderStratumCandidate() &&
           _observedTagMaxPages.values.any((maxPage) => maxPage >= 4)) {
-        final ok = olderStratumDelay > Duration.zero
+        final ok = governor == null && olderStratumDelay > Duration.zero
             ? await _cancellableDelay(olderStratumDelay, isCurrent)
             : isCurrent();
         if (!ok) {
@@ -453,15 +540,20 @@ class WideDiscoverySession {
         final olderOutcome = await _plan.loadOlderStratum(
           loader,
           isCurrent: isCurrent,
+          governor: governor,
+          siteOrigin: siteOrigin,
+          tapBudget: tapBudget,
         );
         if (!isCurrent() || olderOutcome == null) {
           break;
         }
         if (olderOutcome.succeeded) {
-          _ingestOutcomes(<DiscoveryTagFetchOutcome>[olderOutcome], excludedNow);
-        } else if (_hasRateLimitOrSiteBlock(
-          <DiscoveryTagFetchOutcome>[olderOutcome],
-        )) {
+          _ingestOutcomes(<DiscoveryTagFetchOutcome>[
+            olderOutcome,
+          ], excludedNow);
+        } else if (_hasRateLimitOrSiteBlock(<DiscoveryTagFetchOutcome>[
+          olderOutcome,
+        ])) {
           batchBlocked = true;
           break;
         }
@@ -478,6 +570,9 @@ class WideDiscoverySession {
       final error = outcome.error;
       if (error == null) {
         continue;
+      }
+      if (error is RecommendGovernorCircuitOpenException) {
+        return true;
       }
       if (error is site.SiteHttpException && error.statusCode == 429) {
         return true;
@@ -525,9 +620,11 @@ class WideDiscoverySession {
     required Set<int> excludedIds,
     required bool Function() isCurrent,
     int maxRequests = defaultWideQualityScanRequestBudget,
-    Duration requestDelay = Duration.zero,
+    Duration requestDelay = defaultWideQualityScanRequestDelay,
     Duration retryAfterCap = maxWideQualityScanRetryAfter,
     bool waitOnRetryAfter = true,
+    RecommendRequestGovernor? governor,
+    String siteOrigin = '',
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
     Set<int> hardExcludedIds = const <int>{},
@@ -573,7 +670,9 @@ class WideDiscoverySession {
     String? lastErrorMessage;
     var stopReason = WideDiscoveryScanStopReason.completed;
     final delay = requestDelay.isNegative ? Duration.zero : requestDelay;
-    final safeRetryCap = retryAfterCap.isNegative ? Duration.zero : retryAfterCap;
+    final safeRetryCap = retryAfterCap.isNegative
+        ? Duration.zero
+        : retryAfterCap;
 
     Future<bool> cancellableSleep(Duration duration) async {
       var remaining = duration;
@@ -602,7 +701,7 @@ class WideDiscoverySession {
         budgetHit = true;
         throw StateError('Wide discovery scan request budget exhausted');
       }
-      if (requestsUsed > 0 && delay > Duration.zero) {
+      if (governor == null && requestsUsed > 0 && delay > Duration.zero) {
         final ok = await cancellableSleep(delay);
         if (!ok) {
           cancelled = true;
@@ -611,8 +710,35 @@ class WideDiscoverySession {
       }
       requestsUsed++;
       try {
+        if (governor != null) {
+          return await governor.run(
+            origin: siteOrigin,
+            action: () => loader(tag, page),
+            isCurrent: isCurrent,
+            minIntervalOverride: delay,
+          );
+        }
         return await loader(tag, page);
       } catch (error) {
+        if (error is RecommendGovernorCancelledException) {
+          cancelled = true;
+          rethrow;
+        }
+        if (error is RecommendGovernorCircuitOpenException) {
+          if (error.isRateLimited) {
+            rateLimited = true;
+            final clamped = clampRetryAfter(error.retryAfter, safeRetryCap);
+            if (clamped != null) {
+              retryAfterApplied = clamped;
+            }
+          } else {
+            siteBlocked = true;
+          }
+          lastErrorMessage = error.isRateLimited
+              ? '触发上游限流（HTTP 429），已暂停请求并保留已有结果'
+              : '触发站点安全限制，已停止扫描并保留已有结果';
+          rethrow;
+        }
         lastErrorMessage = _sanitizeScanError(
           error,
           retryAfterCap: safeRetryCap,
@@ -973,27 +1099,38 @@ class WideDiscoverySession {
     }
   }
 
-  bool _hasOlderStratumCandidate({int minDays = 90}) {
-    final nowUtc = DateTime.now().toUtc();
-    DateTime? newest = nowUtc;
+  static const int _minUnseenOlderStratumCandidates = 2;
+
+  bool _hasOlderStratumCandidate({
+    int minDays = 90,
+    int minCount = _minUnseenOlderStratumCandidates,
+  }) {
+    final requiredCount = minCount <= 0 ? 1 : minCount;
+    var newest = DateTime.now().toUtc();
     for (final pick in _picks) {
       final d = pick.comic.listedDate?.toUtc();
-      if (d != null && d.isAfter(newest!)) {
+      if (d != null && d.isAfter(newest)) {
         newest = d;
       }
     }
+    var unseenOlderCount = 0;
     for (final entry in _pool.values) {
+      if (_displayedIds.contains(entry.id)) {
+        continue;
+      }
+      var isOlder = false;
       for (final placement in entry.placements.values) {
         final d = placement.comic.listedDate?.toUtc();
-        if (d != null && newest!.difference(d).inDays >= minDays) {
-          return true;
+        if (d != null && newest.difference(d).inDays >= minDays) {
+          isOlder = true;
+          break;
         }
       }
-    }
-    for (final pick in _picks) {
-      final d = pick.comic.listedDate?.toUtc();
-      if (d != null && newest!.difference(d).inDays >= minDays) {
-        return true;
+      if (isOlder) {
+        unseenOlderCount++;
+        if (unseenOlderCount >= requiredCount) {
+          return true;
+        }
       }
     }
     return false;
@@ -1085,9 +1222,9 @@ List<ComicSimple> _interleaveWideTagPlacements(
   }
   final byPage = <int, List<_WidePlacedComic>>{};
   for (final item in items) {
-    byPage.putIfAbsent(item.placement.page, () => <_WidePlacedComic>[]).add(
-      item,
-    );
+    byPage
+        .putIfAbsent(item.placement.page, () => <_WidePlacedComic>[])
+        .add(item);
   }
   final pages = byPage.keys.toList()..sort();
   if (pages.length > 2 && seed != 0) {
@@ -1148,7 +1285,10 @@ List<ComicSimple> _interleaveWideTagPlacements(
   return List<ComicSimple>.unmodifiable(merged);
 }
 
-ComicSimple _mergeMoreCompleteComic(ComicSimple existing, ComicSimple incoming) {
+ComicSimple _mergeMoreCompleteComic(
+  ComicSimple existing,
+  ComicSimple incoming,
+) {
   final cover = existing.cover.trim().isNotEmpty
       ? existing.cover
       : incoming.cover;
@@ -1254,8 +1394,7 @@ class _WidePoolEntry {
   final int id;
   final Map<String, _WideTagPlacement> placements =
       <String, _WideTagPlacement>{};
-  bool get isDeeper =>
-      placements.values.any((placement) => placement.page > 1);
+  bool get isDeeper => placements.values.any((placement) => placement.page > 1);
 
   _WidePoolEntry(this.id);
 }

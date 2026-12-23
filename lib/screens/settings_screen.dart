@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:wnacg/configs/host.dart';
@@ -21,6 +23,8 @@ import '../configs/numeric_search_source.dart';
 import '../configs/pager_column_number.dart';
 import '../configs/pager_controller_mode.dart';
 import '../configs/pager_view_mode.dart';
+import '../configs/reader_background.dart';
+import '../configs/reader_keep_screen_on.dart';
 import '../configs/show_viewed_mark.dart';
 import '../configs/third_party_licenses.dart';
 import '../configs/view_log_clean.dart';
@@ -32,10 +36,12 @@ import 'local_backup_screen.dart';
 enum _SettingsEntry {
   divider,
   versionInfo,
+  accountAndNetworkHeader,
   loginState,
   host,
   numericSearchSource,
   lab,
+  appearanceAndDisplayHeader,
   lightTheme,
   darkTheme,
   contentConvert,
@@ -49,9 +55,12 @@ enum _SettingsEntry {
   pagerColumnNumber,
   readingHeader,
   volumeController,
+  readerKeepScreenOn,
+  readerBackground,
   fullScreenPageNumber,
   showViewedMark,
   appOrientation,
+  storageAndSyncHeader,
   viewLogClean,
   autoClean,
   imageCacheClean,
@@ -59,6 +68,7 @@ enum _SettingsEntry {
   cloudSync,
   downloadForegroundNotice,
   feedPreload,
+  aboutAndLicensesHeader,
   thirdPartyLicenses,
 }
 
@@ -93,15 +103,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   static List<_SettingsEntry> _buildEntries() {
     return <_SettingsEntry>[
-      _SettingsEntry.divider,
       _SettingsEntry.versionInfo,
       _SettingsEntry.divider,
+      _SettingsEntry.accountAndNetworkHeader,
       _SettingsEntry.loginState,
       _SettingsEntry.host,
       _SettingsEntry.numericSearchSource,
-      _SettingsEntry.divider,
       _SettingsEntry.lab,
       _SettingsEntry.divider,
+      _SettingsEntry.appearanceAndDisplayHeader,
       _SettingsEntry.lightTheme,
       _SettingsEntry.darkTheme,
       _SettingsEntry.customAccentColor,
@@ -116,11 +126,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _SettingsEntry.pagerColumnNumber,
       _SettingsEntry.divider,
       _SettingsEntry.readingHeader,
-      if (Platform.isAndroid) _SettingsEntry.volumeController,
+      if (defaultTargetPlatform == TargetPlatform.android)
+        _SettingsEntry.volumeController,
+      if (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS)
+        _SettingsEntry.readerKeepScreenOn,
+      _SettingsEntry.readerBackground,
       _SettingsEntry.fullScreenPageNumber,
       _SettingsEntry.showViewedMark,
-      if (Platform.isAndroid || Platform.isIOS) _SettingsEntry.appOrientation,
+      if (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS)
+        _SettingsEntry.appOrientation,
       _SettingsEntry.divider,
+      _SettingsEntry.storageAndSyncHeader,
       _SettingsEntry.viewLogClean,
       _SettingsEntry.autoClean,
       _SettingsEntry.imageCacheClean,
@@ -129,8 +147,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (Platform.isAndroid) _SettingsEntry.downloadForegroundNotice,
       _SettingsEntry.feedPreload,
       _SettingsEntry.divider,
+      _SettingsEntry.aboutAndLicensesHeader,
       _SettingsEntry.thirdPartyLicenses,
-      _SettingsEntry.divider,
     ];
   }
 
@@ -196,6 +214,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return const Divider();
       case _SettingsEntry.versionInfo:
         return const VersionInfo();
+      case _SettingsEntry.accountAndNetworkHeader:
+        return const _SettingsSectionHeader(title: '账号与网络');
       case _SettingsEntry.loginState:
         return const LoginStateSetting();
       case _SettingsEntry.host:
@@ -204,6 +224,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return numericSearchSourceSetting();
       case _SettingsEntry.lab:
         return const _LabSettingTile();
+      case _SettingsEntry.appearanceAndDisplayHeader:
+        return const _SettingsSectionHeader(title: '外观与显示');
       case _SettingsEntry.lightTheme:
         return lightThemeSetting();
       case _SettingsEntry.darkTheme:
@@ -219,16 +241,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       case _SettingsEntry.reduceAnimations:
         return reduceAnimationsSetting();
       case _SettingsEntry.listLayoutHeader:
-        return const Padding(
-          padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: Text(
-              '列表与排版',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ),
-        );
+        return const _SettingsSectionHeader(title: '列表与排版');
       case _SettingsEntry.pagerViewMode:
         return pagerViewModeSetting();
       case _SettingsEntry.pagerControllerMode:
@@ -236,21 +249,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
       case _SettingsEntry.pagerColumnNumber:
         return pagerColumnNumberSetting();
       case _SettingsEntry.readingHeader:
-        return const Padding(
-          padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: Text('阅读', style: TextStyle(fontWeight: FontWeight.w600)),
-          ),
-        );
+        return const _SettingsSectionHeader(title: '阅读');
       case _SettingsEntry.volumeController:
         return volumeControllerSetting();
+      case _SettingsEntry.readerKeepScreenOn:
+        return readerKeepScreenOnSetting();
+      case _SettingsEntry.readerBackground:
+        return readerBackgroundSetting();
       case _SettingsEntry.fullScreenPageNumber:
         return fullScreenPageNumberSetting();
       case _SettingsEntry.showViewedMark:
         return showViewedMarkSetting();
       case _SettingsEntry.appOrientation:
         return appOrientationWidget();
+      case _SettingsEntry.storageAndSyncHeader:
+        return const _SettingsSectionHeader(title: '存储与同步');
       case _SettingsEntry.viewLogClean:
         return viewLogCleanSetting();
       case _SettingsEntry.autoClean:
@@ -265,6 +278,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return downloadForegroundNoticeSetting();
       case _SettingsEntry.feedPreload:
         return const _FeedPreloadSettingTile();
+      case _SettingsEntry.aboutAndLicensesHeader:
+        return const _SettingsSectionHeader(title: '关于与许可');
       case _SettingsEntry.thirdPartyLicenses:
         return const _ThirdPartyLicensesTile();
     }
@@ -282,6 +297,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
         itemBuilder: (BuildContext context, int index) {
           return _builtEntries[index] ??= _buildEntry(_entries[index]);
         },
+      ),
+    );
+  }
+}
+
+class _SettingsSectionHeader extends StatelessWidget {
+  final String title;
+
+  const _SettingsSectionHeader({required this.title});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
       ),
     );
   }
@@ -311,9 +343,7 @@ class _FeedPreloadSettingTileState extends State<_FeedPreloadSettingTile> {
           key: const Key('allow_mobile_preload_setting'),
           dense: true,
           title: const Text('允许使用移动数据预加载'),
-          subtitle: const Text(
-            'Wi-Fi 下自动预加载。开启后，使用移动数据时也会提前加载列表和封面，可能增加流量消耗。',
-          ),
+          subtitle: const Text('Wi-Fi 下自动预加载。开启后，使用移动数据时也会提前加载列表和封面，可能增加流量消耗。'),
           value: feedNetwork.allowMobilePreload,
           onChanged: (bool value) async {
             await feedNetwork.setAllowMobilePreload(value);
@@ -381,6 +411,7 @@ class _CloudSyncSettingTile extends StatelessWidget {
           MaterialPageRoute<void>(
             builder: (BuildContext context) => CloudSyncScreen(
               model: createCloudSyncScreenModel(),
+              onLogin: loginDialog,
             ),
           ),
         );

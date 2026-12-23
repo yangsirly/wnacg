@@ -400,6 +400,7 @@ class DetailPreview extends StatefulWidget {
   final ValueListenable<bool> coverSettled;
   final bool enabled;
   final ValueChanged<site.ComicPreviewThumbnail> onOpenPage;
+  final Object? openingTileId;
   final Future<ComicPagesResult> Function()? loadOriginalPages;
   final void Function(ComicPagesResult, int)? onOpenOriginalPage;
   final DetailPreviewImageLoader? imageLoaderForTest;
@@ -410,6 +411,7 @@ class DetailPreview extends StatefulWidget {
     required this.preview,
     required this.coverSettled,
     required this.onOpenPage,
+    this.openingTileId,
     this.enabled = true,
     this.loadOriginalPages,
     this.onOpenOriginalPage,
@@ -424,6 +426,7 @@ class DetailPreview extends StatefulWidget {
     required this.preview,
     required this.coverSettled,
     required this.onOpenPage,
+    this.openingTileId,
     this.enabled = true,
     this.loadOriginalPages,
     this.onOpenOriginalPage,
@@ -932,6 +935,8 @@ class _DetailPreviewState extends State<DetailPreview> {
 
   Widget _buildTile(_Tile tile, int index, int decode) {
     final path = _files[tile.url];
+    final isOpening =
+        widget.openingTileId != null && widget.openingTileId == tile.id;
     final label = tile.pageNumber != null
         ? '第 ${tile.pageNumber} 页'
         : '预览 ${index + 1}';
@@ -956,7 +961,9 @@ class _DetailPreviewState extends State<DetailPreview> {
                   return const SizedBox.expand();
                 },
               ),
-            InkWell(onTap: _active ? tile.open : null),
+            InkWell(
+              onTap: _active && widget.openingTileId == null ? tile.open : null,
+            ),
             if (_failed.contains(tile.url))
               Center(
                 child: IconButton(
@@ -969,6 +976,24 @@ class _DetailPreviewState extends State<DetailPreview> {
                           _scheduleVisibilityCheck();
                         },
                   icon: const Icon(Icons.refresh, size: 20),
+                ),
+              ),
+            if (isOpening)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: Container(
+                    key: ValueKey('DETAIL_PREVIEW_OPENING_${tile.id}'),
+                    color: Colors.black38,
+                    alignment: Alignment.center,
+                    child: const SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.5,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
                 ),
               ),
             Align(

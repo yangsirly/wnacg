@@ -119,9 +119,12 @@ String readerTypeDescription(ReaderType type, BuildContext context) {
   }
 }
 
-Future<void> chooseReaderType(BuildContext context) async {
-  final direction = currentReaderDirection;
-  final newReaderType = await showDialog<ReaderType>(
+Future<ReaderType?> pickReaderType(
+  BuildContext context, {
+  ReaderDirection? direction,
+}) {
+  final resolvedDirection = direction ?? currentReaderDirection;
+  return showDialog<ReaderType>(
     context: context,
     builder: (BuildContext dialogContext) {
       final subtitleStyle = Theme.of(dialogContext)
@@ -130,7 +133,7 @@ Future<void> chooseReaderType(BuildContext context) async {
           ?.copyWith(color: Theme.of(dialogContext).hintColor);
       return SimpleDialog(
         title: Text(
-          "请选择阅读模式（${readerDirectionName(direction, dialogContext)}）",
+          "请选择阅读模式（${readerDirectionName(resolvedDirection, dialogContext)}）",
         ),
         children: ReaderType.values
             .map(
@@ -156,6 +159,11 @@ Future<void> chooseReaderType(BuildContext context) async {
       );
     },
   );
+}
+
+Future<void> chooseReaderType(BuildContext context) async {
+  final direction = currentReaderDirection;
+  final newReaderType = await pickReaderType(context, direction: direction);
   if (newReaderType != null) {
     await setReaderTypeForDirection(direction, newReaderType);
   }

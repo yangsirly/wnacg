@@ -128,7 +128,7 @@ class ServerTest(unittest.TestCase):
         self.thread.join(5)
         self.app.close()
 
-    def call(self, method, path, body=None, token=None, if_match=None, timeout=30):
+    def call(self, method, path, body=None, token=None, if_match=None, timeout=30, headers=None):
         url = f"http://127.0.0.1:{self.port}{path}"
         data = None if body is None else json.dumps(body).encode("utf-8")
         request = urllib.request.Request(url, data=data, method=method)
@@ -139,6 +139,9 @@ class ServerTest(unittest.TestCase):
             request.add_header("Authorization", f"Bearer {token}")
         if if_match is not None:
             request.add_header("If-Match", str(if_match))
+        if headers:
+            for key, value in headers.items():
+                request.add_header(key, value)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read()
@@ -363,6 +366,10 @@ class ServerTest(unittest.TestCase):
             "https://example.com?a=1",
             "https://example.com#frag",
             "https://example.com/extra",
+            "https://example.com:8443",
+            "https://example.com:80",
+            "https://example.com:notaport",
+            "https://rebind-port.invalid:8443",
         ]
         for origin in rejected:
             status, payload = self.call(
@@ -551,7 +558,9 @@ class ServerTest(unittest.TestCase):
             self.assertIsInstance(saved["rev"], int)
             self.assertNotIsInstance(saved["rev"], bool)
             self.assertEqual(saved["updated_at"], int(self.clock["now"] * 1000))
-            self.assertEqual(base64.b64decode(saved["ciphertext"]), raw)
+            self.assertEqual(saved["sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertNotIn("ciphertext", saved)
+            self.assertEqual(set(saved.keys()), {"rev", "sha256", "updated_at"})
             status, loaded = self.call("GET", f"/v1/buckets/{name}", token=token)
             self.assertEqual(loaded["rev"], 1)
             self.assertEqual(base64.b64decode(loaded["ciphertext"]), raw)
@@ -582,6 +591,10 @@ class ServerTest(unittest.TestCase):
         )
         self.assertEqual(status, 200, saved)
         self.assertEqual(saved["rev"], 2)
+        self.assertEqual(saved["sha256"], hashlib.sha256(b"newer").hexdigest())
+        self.assertEqual(saved["updated_at"], int(self.clock["now"] * 1000))
+        self.assertNotIn("ciphertext", saved)
+        self.assertEqual(set(saved.keys()), {"rev", "sha256", "updated_at"})
 
         status, payload = self.call(
             "PUT",
@@ -594,6 +607,50 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(payload["error"], "sha256_mismatch")
         status, missing = self.call("GET", "/v1/buckets/discover", token=token)
         self.assertEqual(status, 200, missing)
+
+    def test_put_blob_lazy_conflict_read(self) -> None:
+        grant = self.login()
+        user_id = grant["sync_user_id"]
+        first = b"initial-ciphertext"
+        first_sha = hashlib.sha256(first).hexdigest()
+        outcome, saved = self.app.store.put_blob(user_id, "history", 0, first, first_sha, 1000)
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(saved, {"rev": 1, "sha256": first_sha, "updated_at": 1000})
+
+        second = b"updated-ciphertext"
+        second_sha = hashlib.sha256(second).hexdigest()
+        queries: list[str] = []
+        self.app.store._conn.set_trace_callback(queries.append)
+        try:
+            outcome, saved = self.app.store.put_blob(user_id, "history", 1, second, second_sha, 2000)
+        finally:
+            self.app.store._conn.set_trace_callback(None)
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(saved, {"rev": 2, "sha256": second_sha, "updated_at": 2000})
+        selects = [q for q in queries if q.lstrip().upper().startswith("SELECT")]
+        self.assertTrue(selects)
+        self.assertTrue(all("ciphertext" not in q.lower() for q in selects), selects)
+
+        conflict_queries: list[str] = []
+        self.app.store._conn.set_trace_callback(conflict_queries.append)
+        try:
+            outcome, current = self.app.store.put_blob(user_id, "history", 1, b"stale", hashlib.sha256(b"stale").hexdigest(), 3000)
+        finally:
+            self.app.store._conn.set_trace_callback(None)
+        self.assertEqual(outcome, "conflict")
+        self.assertEqual(
+            current,
+            {
+                "rev": 2,
+                "ciphertext": second,
+                "sha256": second_sha,
+                "updated_at": 2000,
+            },
+        )
+        conflict_selects = [q for q in conflict_queries if q.lstrip().upper().startswith("SELECT")]
+        self.assertEqual(len(conflict_selects), 2, conflict_selects)
+        self.assertNotIn("ciphertext", conflict_selects[0].lower())
+        self.assertIn("ciphertext", conflict_selects[1].lower())
 
     def test_oversize_ciphertext_is_rejected(self) -> None:
         grant = self.login()
@@ -706,13 +763,570 @@ class ServerTest(unittest.TestCase):
                 site_verify._reject_private_host(host, 443)
             self.assertEqual(raised.exception.code, "bad_origin")
 
-    def test_logout_only_page_uses_fallback_name(self) -> None:
-        payload = self.login(html="<html><body><a href=\"/users-logout\">退出</a></body></html>")
-        self.assertEqual(payload["nicename"], "已登录用户")
-        self.assert_secret_absent(SENTINEL, payload["token"])
+    def test_logout_only_page_fails_closed(self) -> None:
+        self.transport.add(
+            users_url(ORIGIN),
+            200,
+            {},
+            "<html><body><a href=\"/users-logout\">退出</a></body></html>",
+        )
+        status, payload = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": SENTINEL},
+        )
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"], "not_logged_in")
+        self.assertEqual(self.query("SELECT COUNT(*) FROM users")[0][0], 0)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM tokens")[0][0], 0)
+        self.assert_secret_absent(SENTINEL)
+
+        self.transport.add(
+            users_url(ORIGIN),
+            200,
+            {},
+            logged_in_html("已登录用户"),
+        )
+        status, payload = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": SENTINEL},
+        )
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"], "not_logged_in")
+        self.assertEqual(self.query("SELECT COUNT(*) FROM users")[0][0], 0)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM tokens")[0][0], 0)
+        self.assert_secret_absent(SENTINEL)
+
+    def test_logout_only_distinct_cookies_cannot_collide_or_overwrite_buckets(self) -> None:
+        logout_only = "<!DOCTYPE html><html><body><a href=\"/users-logout.html\">退出</a></body></html>"
+        self.transport.add(users_url(ORIGIN), 200, {}, logout_only)
+        cookie_a = "session=user_a_inert"
+        cookie_b = "session=user_b_inert"
+
+        status_a, res_a = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": cookie_a},
+        )
+        status_b, res_b = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": cookie_b},
+        )
+        self.assertEqual(status_a, 401, res_a)
+        self.assertEqual(res_a["error"], "not_logged_in")
+        self.assertEqual(status_b, 401, res_b)
+        self.assertEqual(res_b["error"], "not_logged_in")
+        self.assertNotIn("sync_user_id", res_a)
+        self.assertNotIn("sync_user_id", res_b)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM users")[0][0], 0)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM tokens")[0][0], 0)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM blobs")[0][0], 0)
+        self.assert_secret_absent(cookie_a, cookie_b)
+
+    def test_ensure_user_rejects_empty_and_retired_fallback_nicename(self) -> None:
+        for bad_name in ("", "   ", "已登录用户", " 已登录用户 "):
+            with self.assertRaises(ValueError):
+                self.app.store.ensure_user(ORIGIN, bad_name, self.app.moment_ms())
+        self.assertEqual(self.query("SELECT COUNT(*) FROM users")[0][0], 0)
+
+    def test_partial_body_times_out_and_does_not_hang_server(self) -> None:
+        self.assertIsNotNone(wnacg_sync.Handler.timeout)
+        self.assertGreater(wnacg_sync.Handler.timeout, 0)
+        self.assertLessEqual(wnacg_sync.Handler.timeout, 5)
+        with mock.patch.object(wnacg_sync.Handler, "timeout", 0.2):
+            stalled = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+            try:
+                stalled.sendall(
+                    b"POST /v1/session HTTP/1.1\r\n"
+                    b"Host: localhost\r\n"
+                    b"Content-Length: 64\r\n\r\n"
+                )
+                started = time.monotonic()
+                status, payload = self.call("GET", "/healthz", timeout=2.0)
+                elapsed = time.monotonic() - started
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(payload, {"ok": True})
+                self.assertLess(elapsed, 1.5)
+            finally:
+                stalled.close()
+        self.assert_secret_absent(SENTINEL)
+
+    def test_http11_closes_connection_after_response(self) -> None:
+        client = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+        try:
+            client.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            response = b""
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+            self.assertIn(b"HTTP/1.1 200 OK\r\n", response)
+            self.assertIn(b"Connection: close\r\n", response)
+            self.assertIn(b'{"ok":true}', response)
+            status, payload = self.call("GET", "/healthz", timeout=1.0)
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(payload, {"ok": True})
+        finally:
+            client.close()
+
+    def test_audit_log_is_bounded(self) -> None:
+        total = wnacg_sync.AUDIT_LOG_MAX_LINES + 250
+        for index in range(total):
+            self.app.log.event("GET", f"/healthz/{index}", 200)
+        self.assertEqual(len(self.app.log.lines), wnacg_sync.AUDIT_LOG_MAX_LINES)
+        text = self.app.log.text()
+        self.assertNotIn("GET /healthz/0 200", text)
+        self.assertIn(f"GET /healthz/{total - 1} 200", text)
+
+    def test_session_endpoint_rate_limited_per_ip(self) -> None:
+        self.transport.add(users_url(ORIGIN), 200, {}, logged_in_html())
+        for _ in range(wnacg_sync.SESSION_IP_LIMIT):
+            status, payload = self.call(
+                "POST",
+                "/v1/session",
+                {"origin": ORIGIN, "cookie": SENTINEL},
+            )
+            self.assertEqual(status, 200, payload)
+        calls_before = len(self.transport.calls)
+        with mock.patch("site_verify.verify_login", wraps=site_verify.verify_login) as verify_spy:
+            status, payload = self.call(
+                "POST",
+                "/v1/session",
+                {"origin": ORIGIN, "cookie": SENTINEL},
+            )
+            self.assertEqual(status, 429, payload)
+            self.assertEqual(payload, {"error": "rate_limited"})
+            verify_spy.assert_not_called()
+        self.assertEqual(len(self.transport.calls), calls_before)
+        self.assert_secret_absent(SENTINEL)
+
+        self.clock["now"] += wnacg_sync.SESSION_IP_WINDOW
+        status, payload = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": SENTINEL},
+        )
+        self.assertEqual(status, 200, payload)
+
+    def test_session_rate_limit_isolates_clients_behind_trusted_proxy(self) -> None:
+        self.transport.add(users_url(ORIGIN), 200, {}, logged_in_html())
+        client_a = {"X-Forwarded-For": "198.51.100.21"}
+        client_b = {"X-Forwarded-For": "198.51.100.22"}
+        for _ in range(wnacg_sync.SESSION_IP_LIMIT):
+            status, payload = self.call(
+                "POST",
+                "/v1/session",
+                {"origin": ORIGIN, "cookie": SENTINEL},
+                headers=client_a,
+            )
+            self.assertEqual(status, 200, payload)
+        status, payload = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": SENTINEL},
+            headers=client_a,
+        )
+        self.assertEqual(status, 429, payload)
+        self.assertEqual(payload, {"error": "rate_limited"})
+        status, payload = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": SENTINEL},
+            headers=client_b,
+        )
+        self.assertEqual(status, 200, payload)
+        self.assert_secret_absent(SENTINEL)
+
+    def test_pair_rate_limit_isolates_clients_behind_trusted_proxy(self) -> None:
+        attacker_tokens = [self.login(name="attacker")["token"] for _ in range(4)]
+        victim_owner = self.login(origin="https://victim-a.example", name="victim-a")
+        victim_device = self.login(origin="https://victim-b.example", name="victim-b")
+
+        status, created = self.call(
+            "POST",
+            "/v1/pair",
+            {"action": "create"},
+            token=victim_owner["token"],
+        )
+        self.assertEqual(status, 200, created)
+        code = created["code"]
+        blob = b"victim-wrapped-key"
+        status, offered = self.call(
+            "POST",
+            "/v1/pair",
+            {
+                "action": "offer",
+                "code": code,
+                "blob": base64.b64encode(blob).decode("ascii"),
+            },
+            token=victim_owner["token"],
+        )
+        self.assertEqual(status, 200, offered)
+
+        attacker_headers = {
+            "X-Forwarded-For": "198.51.100.10",
+            "X-Real-IP": "198.51.100.10",
+        }
+        guess = 0
+        for token in attacker_tokens[:3]:
+            for _ in range(wnacg_sync.REDEEM_LIMIT):
+                candidate = f"{guess:06d}"
+                guess += 1
+                if candidate == code:
+                    candidate = f"{guess:06d}"
+                    guess += 1
+                status, payload = self.call(
+                    "POST",
+                    "/v1/pair",
+                    {"action": "redeem", "code": candidate},
+                    token=token,
+                    headers=attacker_headers,
+                )
+                self.assertEqual(status, 404, payload)
+
+        status, blocked = self.call(
+            "POST",
+            "/v1/pair",
+            {"action": "redeem", "code": "999999"},
+            token=attacker_tokens[3],
+            headers=attacker_headers,
+        )
+        self.assertEqual(status, 429, blocked)
+        self.assertEqual(blocked["error"], "rate_limited")
+
+        victim_headers = {
+            "X-Forwarded-For": "203.0.113.20",
+            "X-Real-IP": "203.0.113.20",
+        }
+        status, redeemed = self.call(
+            "POST",
+            "/v1/pair",
+            {"action": "redeem", "code": code},
+            token=victim_device["token"],
+            headers=victim_headers,
+        )
+        self.assertEqual(status, 200, redeemed)
+        self.assertTrue(redeemed["ok"])
+        self.assertEqual(base64.b64decode(redeemed["blob"]), blob)
+        self.assertEqual(redeemed["sync_user_id"], victim_owner["sync_user_id"])
+
+    def test_pair_rate_limit_ignores_spoofed_headers_from_untrusted_peer(self) -> None:
+        self.app.trusted_proxies = ()
+        tokens = [self.login()["token"] for _ in range(4)]
+        attempt = 0
+        for token in tokens[:3]:
+            for _ in range(wnacg_sync.REDEEM_LIMIT):
+                spoofed = f"198.51.100.{attempt + 1}"
+                attempt += 1
+                status, payload = self.call(
+                    "POST",
+                    "/v1/pair",
+                    {"action": "redeem", "code": f"{attempt:06d}"},
+                    token=token,
+                    headers={"X-Forwarded-For": spoofed, "X-Real-IP": spoofed},
+                )
+                self.assertEqual(status, 404, payload)
+
+        status, blocked = self.call(
+            "POST",
+            "/v1/pair",
+            {"action": "redeem", "code": "999999"},
+            token=tokens[3],
+            headers={"X-Forwarded-For": "203.0.113.99", "X-Real-IP": "203.0.113.99"},
+        )
+        self.assertEqual(status, 429, blocked)
+        self.assertEqual(blocked["error"], "rate_limited")
+
+    def test_pair_rate_limit_walks_xff_right_to_left_and_normalizes_ipv6(self) -> None:
+        self.app.trusted_proxies = wnacg_sync.parse_trusted_proxies("127.0.0.1,10.0.0.0/8")
+        tokens = [self.login()["token"] for _ in range(4)]
+        attempt = 0
+        for token in tokens[:3]:
+            for _ in range(wnacg_sync.REDEEM_LIMIT):
+                attempt += 1
+                xff = f"1.2.3.{attempt}, 198.51.100.10, 10.0.0.5"
+                status, payload = self.call(
+                    "POST",
+                    "/v1/pair",
+                    {"action": "redeem", "code": f"{attempt:06d}"},
+                    token=token,
+                    headers={"X-Forwarded-For": xff},
+                )
+                self.assertEqual(status, 404, payload)
+
+        status, blocked = self.call(
+            "POST",
+            "/v1/pair",
+            {"action": "redeem", "code": "999999"},
+            token=tokens[3],
+            headers={"X-Forwarded-For": "9.9.9.9, 198.51.100.10"},
+        )
+        self.assertEqual(status, 429, blocked)
+        self.assertEqual(blocked["error"], "rate_limited")
+
+        ipv6_tokens = [self.login()["token"] for _ in range(4)]
+        forms = ("2001:0db8:0000:0000::0001", "2001:db8::1")
+        for idx, token in enumerate(ipv6_tokens[:3]):
+            for j in range(wnacg_sync.REDEEM_LIMIT):
+                status, payload = self.call(
+                    "POST",
+                    "/v1/pair",
+                    {"action": "redeem", "code": f"{idx * 100 + j:06d}"},
+                    token=token,
+                    headers={"X-Forwarded-For": forms[(idx + j) % 2]},
+                )
+                self.assertEqual(status, 404, payload)
+
+        status, blocked_v6 = self.call(
+            "POST",
+            "/v1/pair",
+            {"action": "redeem", "code": "888888"},
+            token=ipv6_tokens[3],
+            headers={"X-Forwarded-For": "2001:0db8::1"},
+        )
+        self.assertEqual(status, 429, blocked_v6)
+        self.assertEqual(blocked_v6["error"], "rate_limited")
+
+    def test_pair_rate_limit_malformed_forwarded_headers_fall_back_to_peer_ip(self) -> None:
+        tokens = [self.login()["token"] for _ in range(5)]
+        attempt = 0
+        for token in tokens[:3]:
+            for _ in range(wnacg_sync.REDEEM_LIMIT):
+                attempt += 1
+                status, payload = self.call(
+                    "POST",
+                    "/v1/pair",
+                    {"action": "redeem", "code": f"{attempt:06d}"},
+                    token=token,
+                    headers={"X-Forwarded-For": "not-an-ip"},
+                )
+                self.assertEqual(status, 404, payload)
+
+        status, blocked = self.call(
+            "POST",
+            "/v1/pair",
+            {"action": "redeem", "code": "999999"},
+            token=tokens[3],
+            headers={"X-Real-IP": "also-not-an-ip"},
+        )
+        self.assertEqual(status, 429, blocked)
+        self.assertEqual(blocked["error"], "rate_limited")
+
+        status, fallback_real_ip = self.call(
+            "POST",
+            "/v1/pair",
+            {"action": "redeem", "code": "777777"},
+            token=tokens[4],
+            headers={"X-Forwarded-For": "garbage", "X-Real-IP": "203.0.113.20"},
+        )
+        self.assertEqual(status, 404, fallback_real_ip)
+
+    def test_healthz_responsive_during_slow_session_login(self) -> None:
+        self.transport.add(users_url(ORIGIN), 200, {}, logged_in_html())
+        entered = threading.Event()
+        original_exchange = self.transport.exchange
+
+        def slow_exchange(url, cookie, timeout):
+            entered.set()
+            time.sleep(0.3)
+            return original_exchange(url, cookie, timeout)
+
+        session_result: dict = {}
+
+        def run_session() -> None:
+            session_result["status"], session_result["payload"] = self.call(
+                "POST",
+                "/v1/session",
+                {"origin": ORIGIN, "cookie": SENTINEL},
+                timeout=5.0,
+            )
+
+        with mock.patch.object(self.transport, "exchange", side_effect=slow_exchange):
+            worker = threading.Thread(target=run_session, daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(2.0), "POST /v1/session did not start")
+            started = time.perf_counter()
+            status, payload = self.call("GET", "/healthz", timeout=1.0)
+            elapsed = time.perf_counter() - started
+            worker.join(5.0)
+
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload, {"ok": True})
+        self.assertLess(elapsed, 0.05)
+        self.assertEqual(session_result.get("status"), 200, session_result)
+        self.assertEqual(session_result["payload"]["nicename"], "alice")
+        self.assert_secret_absent(SENTINEL)
+
+    def test_idle_keepalive_connection_does_not_block_healthz(self) -> None:
+        idle = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+        try:
+            idle.sendall(b"GET /healthz HTTP/1.1\r\nConnection: keep-alive\r\n")
+            time.sleep(0.05)
+            started = time.perf_counter()
+            status, payload = self.call("GET", "/healthz", timeout=0.5)
+            elapsed = time.perf_counter() - started
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(payload, {"ok": True})
+            self.assertLess(elapsed, 0.2)
+        finally:
+            idle.close()
+
+    def test_idle_connection_closes_after_socket_timeout(self) -> None:
+        with mock.patch.object(wnacg_sync.Handler, "timeout", 0.2):
+            idle = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+            try:
+                idle.settimeout(1.5)
+                started = time.perf_counter()
+                data = idle.recv(16)
+                elapsed = time.perf_counter() - started
+                self.assertEqual(data, b"")
+                self.assertGreaterEqual(elapsed, 0.15)
+                self.assertLess(elapsed, 1.2)
+            finally:
+                idle.close()
+        status, payload = self.call("GET", "/healthz", timeout=1.0)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload, {"ok": True})
+
+    def test_concurrent_history_uploads_are_serialized_by_upload_gate(self) -> None:
+        u1 = self.login(origin="https://u1.example", name="user1")
+        u2 = self.login(origin="https://u2.example", name="user2")
+        tracker_lock = threading.Lock()
+        active_reads = 0
+        max_active_reads = 0
+        first_entered = threading.Event()
+        original_read_limited = wnacg_sync.Handler._read_limited
+
+        def tracked_read_limited(handler_self, limit):
+            nonlocal active_reads, max_active_reads
+            is_history = handler_self.path == "/v1/buckets/history"
+            if is_history:
+                with tracker_lock:
+                    active_reads += 1
+                    if active_reads > max_active_reads:
+                        max_active_reads = active_reads
+                first_entered.set()
+                time.sleep(0.15)
+            try:
+                return original_read_limited(handler_self, limit)
+            finally:
+                if is_history:
+                    with tracker_lock:
+                        active_reads -= 1
+
+        results: dict[str, tuple[int, dict]] = {}
+
+        def do_put(label: str, token: str, payload_bytes: bytes) -> None:
+            results[label] = self.call(
+                "PUT",
+                "/v1/buckets/history",
+                bucket_body(payload_bytes),
+                token=token,
+                if_match=0,
+                timeout=10.0,
+            )
+
+        with mock.patch.object(wnacg_sync.Handler, "_read_limited", tracked_read_limited):
+            t1 = threading.Thread(target=do_put, args=("u1", u1["token"], b"hist-1" * 1024), daemon=True)
+            t2 = threading.Thread(target=do_put, args=("u2", u2["token"], b"hist-2" * 1024), daemon=True)
+            t1.start()
+            t2.start()
+            self.assertTrue(first_entered.wait(2.0), "first history upload did not reach _read_limited")
+            hz_status, hz_payload = self.call("GET", "/healthz", timeout=1.0)
+            t1.join(10.0)
+            t2.join(10.0)
+
+        self.assertEqual(hz_status, 200, hz_payload)
+        self.assertEqual(hz_payload, {"ok": True})
+        self.assertEqual(max_active_reads, 1)
+        self.assertEqual(results["u1"][0], 200, results["u1"])
+        self.assertEqual(results["u2"][0], 200, results["u2"])
+
+    def test_worker_pool_bounds_concurrent_connections_and_shuts_down_cleanly(self) -> None:
+        entered_count = 0
+        entered_lock = threading.Lock()
+        both_entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingTransport:
+            def exchange(self, url, cookie, timeout):
+                nonlocal entered_count
+                with entered_lock:
+                    entered_count += 1
+                    if entered_count == 2:
+                        both_entered.set()
+                release.wait(5.0)
+                return site_verify.Exchange(200, {}, logged_in_html("bounded").encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = wnacg_sync.App(tmp, transport=BlockingTransport())
+            server = wnacg_sync.SyncHTTPServer(("127.0.0.1", 0), app, max_workers=2)
+            port = server.server_address[1]
+            serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            serve_thread.start()
+            try:
+                def post_session(out: list) -> None:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/session",
+                        data=json.dumps({"origin": ORIGIN, "cookie": SENTINEL}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        out.append(resp.status)
+
+                def get_healthz(out: list) -> None:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5.0) as resp:
+                        out.append(resp.status)
+
+                s1: list[int] = []
+                s2: list[int] = []
+                hz: list[int] = []
+                t1 = threading.Thread(target=post_session, args=(s1,), daemon=True)
+                t2 = threading.Thread(target=post_session, args=(s2,), daemon=True)
+                t1.start()
+                t2.start()
+                self.assertTrue(both_entered.wait(2.0), "worker slots did not fill")
+                self.assertFalse(server._worker_slots.acquire(blocking=False))
+
+                t3 = threading.Thread(target=get_healthz, args=(hz,), daemon=True)
+                t3.start()
+                time.sleep(0.05)
+                self.assertEqual(hz, [])
+
+                release.set()
+                t1.join(5.0)
+                t2.join(5.0)
+                t3.join(5.0)
+                self.assertEqual(s1, [200])
+                self.assertEqual(s2, [200])
+                self.assertEqual(hz, [200])
+            finally:
+                release.set()
+                server.shutdown()
+                server.server_close()
+                serve_thread.join(5.0)
+                app.close()
 
 
 class HelperTest(unittest.TestCase):
+    def test_rate_limiter_prunes_expired_and_bounds_keys(self) -> None:
+        limiter = wnacg_sync.RateLimiter(max_keys=64)
+        for index in range(64):
+            self.assertTrue(limiter.allow(f"old:{index}", 5, 60.0, 100.0))
+        self.assertEqual(len(limiter._hits), 64)
+        # After the window expires, inserting a new key prunes expired entries.
+        self.assertTrue(limiter.allow("fresh:0", 5, 60.0, 200.0))
+        self.assertEqual(len(limiter._hits), 1)
+        self.assertIn("fresh:0", limiter._hits)
+        # Even when all keys are active within the same window, key count stays capped.
+        for index in range(1, 200):
+            self.assertTrue(limiter.allow(f"active:{index}", 5, 60.0, 200.0))
+        self.assertLessEqual(len(limiter._hits), 64)
+
     def test_read_capped_and_origin(self) -> None:
         exact = site_verify.read_capped(io.BytesIO(b"abc").read, 3)
         self.assertEqual(exact, b"abc")
@@ -720,8 +1334,48 @@ class HelperTest(unittest.TestCase):
             site_verify.read_capped(io.BytesIO(b"abcd").read, 3)
         self.assertEqual(raised.exception.code, "upstream_too_large")
         self.assertEqual(site_verify.parse_origin("https://Example.COM:443/"), "https://example.com")
-        with self.assertRaises(site_verify.VerifyError):
-            site_verify.parse_origin("https://example.com/users.html")
+        self.assertEqual(
+            site_verify.parse_origin("https://[2606:2800:220:1:248:1893:25c8:1946]:443/"),
+            "https://[2606:2800:220:1:248:1893:25c8:1946]",
+        )
+        for bad in (
+            "https://example.com/users.html",
+            "https://example.com:8443",
+            "https://example.com:80",
+            "https://example.com:0",
+            "https://example.com:abc",
+            "https://example.com:99999",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]:8443",
+        ):
+            with self.assertRaises(site_verify.VerifyError) as bad_origin:
+                site_verify.parse_origin(bad)
+            self.assertEqual(bad_origin.exception.code, "bad_origin", bad)
+
+    def test_trusted_proxies_parsing_and_startup_validation(self) -> None:
+        self.assertEqual(wnacg_sync.parse_trusted_proxies(None), ())
+        self.assertEqual(wnacg_sync.parse_trusted_proxies(""), ())
+        self.assertEqual(wnacg_sync.parse_trusted_proxies("   "), ())
+        parsed = wnacg_sync.parse_trusted_proxies("127.0.0.1, ::1, 10.0.0.0/8")
+        self.assertEqual([str(net) for net in parsed], ["127.0.0.1/32", "::1/128", "10.0.0.0/8"])
+        for bad in ("not-an-ip", "127.0.0.1/33", "127.0.0.1,", ",", "::1/129"):
+            with self.assertRaises(ValueError):
+                wnacg_sync.parse_trusted_proxies(bad)
+        code = wnacg_sync.main(
+            [
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "9",
+                "--data-dir",
+                "unused",
+                "--trusted-proxies",
+                "not-an-ip",
+            ]
+        )
+        self.assertEqual(code, 2)
+        with mock.patch.dict(os.environ, {"WNACG_SYNC_TRUSTED_PROXIES": "127.0.0.1/33"}):
+            code = wnacg_sync.main(["--host", "127.0.0.1", "--port", "9", "--data-dir", "unused"])
+        self.assertEqual(code, 2)
 
 
 class DeployTemplateTest(unittest.TestCase):
@@ -748,8 +1402,12 @@ class DeployTemplateTest(unittest.TestCase):
         self.assertIn("python3", readme.lower())
         self.assertIn("MemoryMax", readme)
         self.assertIn("# Environment=WNACG_SYNC_VERIFY_PROXY=http://127.0.0.1:8080", service)
+        self.assertIn("# Environment=WNACG_SYNC_TRUSTED_PROXIES=127.0.0.1,::1", service)
         self.assertIn("WNACG_SYNC_VERIFY_PROXY", readme)
+        self.assertIn("WNACG_SYNC_TRUSTED_PROXIES", readme)
         self.assertIn("CONNECT", readme)
+        self.assertIn("proxy_set_header X-Real-IP $remote_addr;", nginx)
+        self.assertIn("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;", nginx)
 
 
 PROXY_COOKIE = "proxy_cookie=SENTINEL_b7e1"
@@ -885,6 +1543,287 @@ class ProxyTest(unittest.TestCase):
             other.close()
             other_thread.join(2)
         self.assertEqual(blocked["accepted"], 0)
+
+    def test_proxy_blocks_cgnat_and_reserved_ips(self) -> None:
+        for ip in ("100.64.0.1", "240.0.0.1"):
+            with self.assertRaises(site_verify.VerifyError) as raised:
+                site_verify.assert_proxy_hostname(ip, 443)
+            self.assertEqual(raised.exception.code, "bad_origin", ip)
+            with self.assertRaises(site_verify.VerifyError) as direct_raised:
+                site_verify._reject_private_host(ip, 443)
+            self.assertEqual(direct_raised.exception.code, "bad_origin", ip)
+
+        for blocked_ip in ("100.64.0.1", "240.0.0.1"):
+            def stub_dns(host, port, *args, _blocked=blocked_ip, **kwargs):
+                return _answered(
+                    host,
+                    port,
+                    [
+                        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port)),
+                        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (_blocked, port)),
+                    ],
+                )
+
+            with mock.patch("site_verify.socket.getaddrinfo", stub_dns):
+                with self.assertRaises(site_verify.VerifyError) as raised:
+                    site_verify.assert_proxy_hostname("example.com", 443)
+            self.assertEqual(raised.exception.code, "bad_origin", blocked_ip)
+
+
+_REAL_SOCKET = socket.socket
+
+
+def _real_socketpair() -> tuple[socket.socket, socket.socket]:
+    listener = _REAL_SOCKET(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        addr = listener.getsockname()
+        client = _REAL_SOCKET(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            client.connect(addr)
+            server, _ = listener.accept()
+            return client, server
+        except Exception:
+            client.close()
+            raise
+    finally:
+        listener.close()
+
+
+class _PinnedSocketHarness:
+    """Intercepts socket.socket() in site_verify so direct connects use a local socketpair."""
+
+    def __init__(self, fail_first: int = 0, passthrough_port: int | None = None) -> None:
+        self.fail_first = fail_first
+        self.passthrough_port = passthrough_port
+        self.dialed: list[tuple[int, tuple]] = []
+        self.requests: list[bytes] = []
+        self._threads: list[threading.Thread] = []
+
+    def make_socket(self, family=socket.AF_INET, sock_type=socket.SOCK_STREAM, *args, **kwargs):
+        if len(args) >= 2 or "fileno" in kwargs:
+            return _REAL_SOCKET(family, sock_type, *args, **kwargs)
+        harness = self
+
+        class _SocketProxy:
+            def __init__(self) -> None:
+                self._family = family
+                self._sock_type = sock_type
+                self._timeout = None
+                self._client = None
+
+            def settimeout(self, value) -> None:
+                self._timeout = value
+                if self._client is not None:
+                    self._client.settimeout(value)
+
+            def setsockopt(self, *opt_args, **opt_kwargs) -> None:
+                if self._client is not None:
+                    self._client.setsockopt(*opt_args, **opt_kwargs)
+
+            def connect(self, address) -> None:
+                if (
+                    harness.passthrough_port is not None
+                    and address == ("127.0.0.1", harness.passthrough_port)
+                ):
+                    real = _REAL_SOCKET(self._family, self._sock_type)
+                    if self._timeout is not None:
+                        real.settimeout(self._timeout)
+                    real.connect(address)
+                    self._client = real
+                    return
+                harness.dialed.append((self._family, address))
+                if harness.fail_first > 0:
+                    harness.fail_first -= 1
+                    raise OSError("simulated connect failure")
+                client, server = _real_socketpair()
+                if self._timeout is not None:
+                    client.settimeout(self._timeout)
+                self._client = client
+
+                def serve() -> None:
+                    try:
+                        server.settimeout(4)
+                        raw = _recv_headers(server)
+                        harness.requests.append(raw)
+                        body = logged_in_html("ada").encode("utf-8")
+                        server.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: "
+                            + str(len(body)).encode("ascii")
+                            + b"\r\n\r\n"
+                            + body
+                        )
+                    finally:
+                        server.close()
+
+                thread = threading.Thread(target=serve, daemon=True)
+                harness._threads.append(thread)
+                thread.start()
+
+            def close(self) -> None:
+                if self._client is not None:
+                    self._client.close()
+
+            def __getattr__(self, name):
+                return getattr(self._client, name)
+
+        return _SocketProxy()
+
+    def join(self) -> None:
+        for thread in self._threads:
+            thread.join(3)
+
+
+class DirectTransportPinningTest(unittest.TestCase):
+    def test_direct_exchange_pins_validated_ip_against_dns_rebinding(self) -> None:
+        calls: dict[str, int] = {}
+        sni_hosts: list[str] = []
+        harness = _PinnedSocketHarness()
+
+        def stub_getaddrinfo(host, port, *args, **kwargs):
+            calls[host] = calls.get(host, 0) + 1
+            ip = PUBLIC_IP if calls[host] == 1 else "127.0.0.1"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, int(port)))]
+
+        class _FakeContext:
+            def wrap_socket(self, sock, server_hostname=None):
+                sni_hosts.append(server_hostname)
+                return sock
+
+        transport = site_verify.HttpsTransport()
+        try:
+            with (
+                mock.patch("site_verify.socket.getaddrinfo", stub_getaddrinfo),
+                mock.patch("site_verify.socket.socket", harness.make_socket),
+                mock.patch("site_verify.ssl.create_default_context", return_value=_FakeContext()),
+            ):
+                exchange = transport.exchange("https://rebind-443.invalid/users.html", SENTINEL, 3)
+        finally:
+            harness.join()
+
+        self.assertEqual(exchange.status, 200)
+        self.assertIn(b"ada", exchange.body)
+        self.assertEqual(calls, {"rebind-443.invalid": 1})
+        self.assertEqual(harness.dialed, [(socket.AF_INET, (PUBLIC_IP, 443))])
+        self.assertEqual(sni_hosts, ["rebind-443.invalid"])
+        self.assertEqual(len(harness.requests), 1)
+        self.assertIn(b"Host: rebind-443.invalid\r\n", harness.requests[0])
+
+    def test_direct_exchange_dual_stack_fallback_and_ipv6_literal(self) -> None:
+        ipv6_public = "2606:2800:220:1:248:1893:25c8:1946"
+        calls: dict[str, int] = {}
+        sni_hosts: list[str] = []
+        harness = _PinnedSocketHarness(fail_first=1)
+
+        def stub_dual_stack(host, port, *args, **kwargs):
+            calls[host] = calls.get(host, 0) + 1
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ipv6_public, int(port), 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, int(port))),
+            ]
+
+        class _FakeContext:
+            def wrap_socket(self, sock, server_hostname=None):
+                sni_hosts.append(server_hostname)
+                return sock
+
+        transport = site_verify.HttpsTransport()
+        try:
+            with (
+                mock.patch("site_verify.socket.getaddrinfo", stub_dual_stack),
+                mock.patch("site_verify.socket.socket", harness.make_socket),
+                mock.patch("site_verify.ssl.create_default_context", return_value=_FakeContext()),
+            ):
+                exchange = transport.exchange("https://dual.invalid/users.html", SENTINEL, 3)
+        finally:
+            harness.join()
+
+        self.assertEqual(exchange.status, 200)
+        self.assertEqual(calls, {"dual.invalid": 1})
+        self.assertEqual(
+            harness.dialed,
+            [
+                (socket.AF_INET6, (ipv6_public, 443)),
+                (socket.AF_INET, (PUBLIC_IP, 443)),
+            ],
+        )
+        self.assertEqual(sni_hosts, ["dual.invalid"])
+
+        sni_hosts.clear()
+        v6_harness = _PinnedSocketHarness()
+        try:
+            with (
+                mock.patch("site_verify.socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")),
+                mock.patch("site_verify.socket.socket", v6_harness.make_socket),
+                mock.patch("site_verify.ssl.create_default_context", return_value=_FakeContext()),
+            ):
+                v6_exchange = transport.exchange(f"https://[{ipv6_public}]/users.html", SENTINEL, 3)
+        finally:
+            v6_harness.join()
+
+        self.assertEqual(v6_exchange.status, 200)
+        self.assertEqual(v6_harness.dialed, [(socket.AF_INET6, (ipv6_public, 443))])
+        self.assertEqual(sni_hosts, [ipv6_public])
+        self.assertIn(f"Host: [{ipv6_public}]\r\n".encode("ascii"), v6_harness.requests[0])
+
+    def test_post_session_pins_ip_and_rejects_non_443_port(self) -> None:
+        calls: dict[str, int] = {}
+
+        def stub_getaddrinfo(host, port, *args, **kwargs):
+            if host == "127.0.0.1":
+                return _REAL_GETADDRINFO(host, port, *args, **kwargs)
+            calls[host] = calls.get(host, 0) + 1
+            ip = PUBLIC_IP if calls[host] == 1 else "127.0.0.1"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, int(port)))]
+
+        class _FakeContext:
+            def wrap_socket(self, sock, server_hostname=None):
+                return sock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = wnacg_sync.App(tmp, transport=site_verify.HttpsTransport())
+            server = wnacg_sync.SyncHTTPServer(("127.0.0.1", 0), app)
+            port = server.server_address[1]
+            harness = _PinnedSocketHarness(passthrough_port=port)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def post_session(origin: str):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/session",
+                        data=json.dumps({"origin": origin, "cookie": SENTINEL}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        return err.code, json.loads(err.read().decode("utf-8"))
+
+                with (
+                    mock.patch("site_verify.socket.getaddrinfo", stub_getaddrinfo),
+                    mock.patch("site_verify.socket.socket", harness.make_socket),
+                    mock.patch("site_verify.ssl.create_default_context", return_value=_FakeContext()),
+                ):
+                    status_bad, body_bad = post_session("https://rebind-port.invalid:8443")
+                    self.assertEqual(status_bad, 400, body_bad)
+                    self.assertEqual(body_bad["error"], "bad_origin")
+                    self.assertEqual(calls, {})
+                    self.assertEqual(harness.dialed, [])
+
+                    status_ok, body_ok = post_session("https://rebind-443.invalid")
+                    self.assertEqual(status_ok, 200, body_ok)
+                    self.assertEqual(body_ok["nicename"], "ada")
+                    self.assertEqual(calls, {"rebind-443.invalid": 1})
+                    self.assertEqual(harness.dialed, [(socket.AF_INET, (PUBLIC_IP, 443))])
+            finally:
+                harness.join()
+                server.shutdown()
+                server.server_close()
+                thread.join(3)
+                app.close()
 
 
 class _PlainTunnel(site_verify.HttpsTransport):

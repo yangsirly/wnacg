@@ -87,7 +87,7 @@ const String cloudSyncThemeCustomsKey = 'theme.customs';
 const String cloudSyncDeviceMetaKey = 'cloud_sync_device_meta_v1';
 
 const String cloudSyncViewLogCleanNotice =
-    '已同步阅读记录保存时长（viewLog_clean）。新设备会按这个周期清理本地阅读历史，请确认这是你想要的。';
+    '已同步阅读记录保存时长。新设备会按这个周期清理本地阅读历史，请确认这是你想要的。';
 
 /// Quick folder snapshots stay inside the recommend document and are capped
 /// here. Whole-folder ids move to the recommend_folder bucket instead.
@@ -1110,38 +1110,93 @@ _ListEntry _mergeListEntry(
   );
 }
 
+int _encodedListEntryLength(_ListEntry entry, String encodedWorks) {
+  return jsonEncode(<String, String>{
+    'id': entry.id,
+    'name': entry.name,
+    'works': encodedWorks,
+  }).length;
+}
+
 List<_ListEntry> _fitLists(
   List<_ListEntry> entries,
   CloudSyncMergeLimits limits,
   List<String> warnings,
 ) {
-  var current = entries;
-  var guard = 0;
-  while (guard < 10000) {
-    guard++;
-    final encoded = jsonEncode(<String, Object?>{
-      'v': 1,
-      'lists': <Map<String, String>>[
-        for (final entry in current)
-          <String, String>{
-            'id': entry.id,
-            'name': entry.name,
-            'works': entry.encoded,
-          },
-      ],
-    });
-    if (encoded.length <= limits.maxListChars || current.isEmpty) {
-      return current;
-    }
-    warnings.add('清单体积超过上限，已从末尾减掉作品');
+  final current = List<_ListEntry>.of(entries);
+  if (current.isEmpty) {
+    return current;
+  }
+  final wrapperLength = jsonEncode(<String, Object?>{
+    'v': 1,
+    'lists': const <Object?>[],
+  }).length;
+  final entryLengths = <int>[
+    for (final entry in current) _encodedListEntryLength(entry, entry.encoded),
+  ];
+  var totalLength = wrapperLength;
+  for (var i = 0; i < entryLengths.length; i++) {
+    totalLength += entryLengths[i] + (i == 0 ? 0 : 1);
+  }
+  if (totalLength <= limits.maxListChars) {
+    return current;
+  }
+  warnings.add('清单体积超过上限，已从末尾减掉作品');
+  while (current.isNotEmpty && totalLength > limits.maxListChars) {
     final last = current.last;
+    final lastLength = entryLengths.last;
+    final commaBeforeLast = current.length == 1 ? 0 : 1;
+    final prefixLength = current.length == 1
+        ? wrapperLength
+        : totalLength - lastLength - 1;
     if (last.works.length <= 1) {
-      current = current.sublist(0, current.length - 1);
+      current.removeLast();
+      entryLengths.removeLast();
+      totalLength = prefixLength;
       continue;
     }
-    final nextWorks = last.works.sublist(0, last.works.length - 1);
-    last.works = nextWorks;
-    last.encoded = _encodeWorks(nextWorks) ?? last.encoded;
+    final singleEncoded = _encodeWorks(last.works.sublist(0, 1));
+    final singleEntryLength = singleEncoded == null
+        ? null
+        : _encodedListEntryLength(last, singleEncoded);
+    if (singleEncoded == null ||
+        singleEntryLength == null ||
+        prefixLength + commaBeforeLast + singleEntryLength >
+            limits.maxListChars) {
+      current.removeLast();
+      entryLengths.removeLast();
+      totalLength = prefixLength;
+      continue;
+    }
+    var low = 2;
+    var high = last.works.length - 1;
+    var bestCount = 1;
+    var bestEncoded = singleEncoded;
+    var bestEntryLength = singleEntryLength;
+    while (low <= high) {
+      final mid = low + ((high - low) >> 1);
+      final candidateEncoded = _encodeWorks(last.works.sublist(0, mid));
+      if (candidateEncoded != null) {
+        final candidateEntryLength = _encodedListEntryLength(
+          last,
+          candidateEncoded,
+        );
+        if (prefixLength + commaBeforeLast + candidateEntryLength <=
+            limits.maxListChars) {
+          bestCount = mid;
+          bestEncoded = candidateEncoded;
+          bestEntryLength = candidateEntryLength;
+          low = mid + 1;
+          continue;
+        }
+      }
+      high = mid - 1;
+    }
+    last.works = last.works.sublist(0, bestCount);
+    last.encoded = bestEncoded;
+    entryLengths[entryLengths.length - 1] = bestEntryLength;
+    totalLength = prefixLength + commaBeforeLast + bestEntryLength;
+    break;
   }
   return current;
 }
@@ -1229,21 +1284,28 @@ CloudSyncMergeResult _mergeShelf(
     };
   }
   var document = <String, Object?>{'v': 1, 'items': items};
-  var encoded = jsonEncode(document);
+  final encoded = jsonEncode(document);
   if (encoded.length > limits.maxShelfBytes) {
     warnings.add('稍后再看超过 1MB，已去掉较早的标记');
     final ranked = items.entries.toList()
       ..sort((a, b) => _asInt((b.value as Map)['at']).compareTo(_asInt((a.value as Map)['at'])));
+    final baseLength = jsonEncode(<String, Object?>{
+      'v': 1,
+      'items': <String, Object?>{},
+    }).length;
+    var currentLength = baseLength;
     final kept = <String, Object?>{};
     for (final entry in ranked) {
-      kept[entry.key] = entry.value;
-      document = <String, Object?>{'v': 1, 'items': kept};
-      if (jsonEncode(document).length > limits.maxShelfBytes) {
-        kept.remove(entry.key);
-        document = <String, Object?>{'v': 1, 'items': kept};
+      final entryLength =
+          jsonEncode(entry.key).length + 1 + jsonEncode(entry.value).length;
+      final nextLength = currentLength + (kept.isEmpty ? 0 : 1) + entryLength;
+      if (nextLength > limits.maxShelfBytes) {
         break;
       }
+      kept[entry.key] = entry.value;
+      currentLength = nextLength;
     }
+    document = <String, Object?>{'v': 1, 'items': kept};
   }
   return CloudSyncMergeResult(document: document, warnings: warnings);
 }

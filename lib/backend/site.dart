@@ -6,6 +6,7 @@ import 'dart:typed_data' show BytesBuilder;
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/html_parsing_helpers.dart';
 import 'package:wnacg/basic/entities.dart';
 
 part 'site_frontend.dart';
@@ -110,28 +111,6 @@ const Set<String> _blockedAdPathSegments = <String>{
   'tracker',
   'tracking',
 };
-
-const Set<String> _blockedAdClassTokens = <String>{
-  'ad',
-  'ads',
-  'adv',
-  'advert',
-  'ad_item',
-  'ad-item',
-  'banner',
-  'promo',
-  'sponsor',
-};
-
-const List<String> _challengeMarkers = <String>[
-  'cf-browser-verification',
-  'challenge-platform',
-  'attention required! | cloudflare',
-  'just a moment...',
-  'checking your browser before accessing',
-  '_cf_chl_opt',
-  'cf-turnstile',
-];
 
 final RegExp _digitsOnlyPattern = RegExp(r'^\d+$');
 final RegExp _comicAidPathPattern = RegExp(r'^/photos-index-aid-(\d+)\.html$');
@@ -419,7 +398,7 @@ Future<SiteResponse> siteGet({
     currentUri = currentUri.replace(queryParameters: mergedQuery);
   }
 
-  if (!_isAllowedSameOrigin(baseUri, currentUri)) {
+  if (!isAllowedSameOrigin(baseUri, currentUri)) {
     throw SiteCrossOriginException(
       'Resolved request URI escaped the configured site origin.',
       uri: baseUri,
@@ -533,7 +512,7 @@ Future<SiteResponse> siteGet({
       }
 
       final nextUri = currentUri.resolveUri(parsedLocation);
-      if (!_isAllowedSameOrigin(baseUri, nextUri)) {
+      if (!isAllowedSameOrigin(baseUri, nextUri)) {
         throw SiteCrossOriginException(
           'Blocked cross-origin or unsafe redirect.',
           uri: currentUri,
@@ -556,7 +535,9 @@ Future<SiteResponse> siteGet({
     }
 
     if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
-      final retryAfter = _parseRetryAfterHeader(streamed.headers['retry-after']);
+      final retryAfter = _parseRetryAfterHeader(
+        streamed.headers['retry-after'],
+      );
       abortRequest();
       _cancelByteStream(streamed.stream);
       throw SiteHttpException(
@@ -855,8 +836,9 @@ Future<FetchComicResult> rankComic({
     );
   }
 
-  final cateSegment =
-      normalizedCategory.isEmpty ? 'cate' : 'cate-$normalizedCategory';
+  final cateSegment = normalizedCategory.isEmpty
+      ? 'cate'
+      : 'cate-$normalizedCategory';
   final path = pageNumber == 1
       ? '/albums-favorite_ranking-type-$rankType-$cateSegment.html'
       : '/albums-favorite_ranking-page-$pageNumber-type-$rankType-$cateSegment.html';
@@ -1377,7 +1359,7 @@ ComicChaptersJsonResult parseComicChaptersJson(
     }
     final idx = _parseJsonInt(item['idx']);
     final rawName = item['name'];
-    var title = rawName is String ? _cleanText(rawName) : '';
+    var title = rawName is String ? cleanHtmlText(rawName) : '';
     if (title.isEmpty && idx != null && idx > 0) {
       title = '第 $idx 話';
     }
@@ -1470,7 +1452,7 @@ ComicInfoResult _parseComicInfoDocument(
     if (!_isSameOriginTagHref(href, baseUri: baseUri)) {
       continue;
     }
-    final text = _cleanText(anchor.text);
+    final text = cleanHtmlText(anchor.text);
     if (text.isEmpty || text == '+' || _editTagLabel.hasMatch(text)) {
       continue;
     }
@@ -1551,7 +1533,7 @@ FetchComicResult parseComicChaptersHtml(
     '.sr_compact, #chapter_list, .chapter_list, .chapters, .episode_list, .series_list',
   );
   for (final container in explicitContainers) {
-    if (_isInsideBlockedAdNode(container)) {
+    if (isInsideBlockedAdNode(container)) {
       continue;
     }
     for (final anchor in container.querySelectorAll('a[href]')) {
@@ -1656,7 +1638,7 @@ ComicPagesResult parseComicPagesScript(
       if (rawCaptions != null && i < rawCaptions.length) {
         final rawCaption = rawCaptions[i];
         if (rawCaption is String) {
-          caption = _cleanText(rawCaption);
+          caption = cleanHtmlText(rawCaption);
         }
       }
     } else if (entry is Map) {
@@ -1666,7 +1648,7 @@ ComicPagesResult parseComicPagesScript(
       }
       final mapCaption = entry['caption'];
       if (mapCaption is String) {
-        caption = _cleanText(mapCaption);
+        caption = cleanHtmlText(mapCaption);
       }
     }
 
@@ -1831,7 +1813,7 @@ ComicSimple? _parseComicListItem(
   required Uri baseUri,
   bool includeListedDate = false,
 }) {
-  if (_isInsideBlockedAdNode(item)) {
+  if (isInsideBlockedAdNode(item)) {
     return null;
   }
 
@@ -1854,7 +1836,7 @@ ComicSimple? _parseComicListItem(
     return null;
   }
 
-  final rawCover = _extractImgSource(img);
+  final rawCover = extractImgSource(img);
   if (rawCover == null) {
     return null;
   }
@@ -1863,7 +1845,7 @@ ComicSimple? _parseComicListItem(
     return null;
   }
 
-  final title = _extractComicTitle(item, picAnchor: picAnchor, img: img);
+  final title = extractComicTitle(item, picAnchor: picAnchor, img: img);
   if (title.isEmpty) {
     return null;
   }
@@ -1883,7 +1865,7 @@ ComicSimple? _parseChapterGalleryItem(
   required int parentComicId,
   required Uri baseUri,
 }) {
-  if (_isInsideBlockedAdNode(item)) {
+  if (isInsideBlockedAdNode(item)) {
     return null;
   }
 
@@ -1915,7 +1897,7 @@ ComicSimple? _parseChapterGalleryItem(
       picAnchor.querySelector('img') ?? item.querySelector('.pic_box img');
   var cover = '';
   if (img != null) {
-    final rawCover = _extractImgSource(img);
+    final rawCover = extractImgSource(img);
     if (rawCover == null) {
       return null;
     }
@@ -1945,26 +1927,26 @@ String _extractChapterGalleryTitle(
 }) {
   final infoAnchor = item.querySelector('.info .title a, .title a');
   if (infoAnchor != null) {
-    final textTitle = _cleanText(infoAnchor.text);
+    final textTitle = cleanHtmlText(infoAnchor.text);
     if (textTitle.isNotEmpty) {
       return textTitle;
     }
-    final attrTitle = _cleanText(infoAnchor.attributes['title'] ?? '');
+    final attrTitle = cleanHtmlText(infoAnchor.attributes['title'] ?? '');
     if (attrTitle.isNotEmpty) {
       return attrTitle;
     }
   }
-  final picTitle = _cleanText(picAnchor.attributes['title'] ?? '');
+  final picTitle = cleanHtmlText(picAnchor.attributes['title'] ?? '');
   if (picTitle.isNotEmpty) {
     return picTitle;
   }
   if (img != null) {
-    final altTitle = _cleanText(img.attributes['alt'] ?? '');
+    final altTitle = cleanHtmlText(img.attributes['alt'] ?? '');
     if (altTitle.isNotEmpty) {
       return altTitle;
     }
   }
-  return _cleanText(picAnchor.text);
+  return cleanHtmlText(picAnchor.text);
 }
 
 ComicSimple? _parseChapterAnchor(
@@ -1972,7 +1954,7 @@ ComicSimple? _parseChapterAnchor(
   required int parentComicId,
   required Uri baseUri,
 }) {
-  if (_isInsideBlockedAdNode(anchor)) {
+  if (isInsideBlockedAdNode(anchor)) {
     return null;
   }
   final id = _parseChapterAidFromHref(
@@ -1995,15 +1977,17 @@ ComicSimple? _parseChapterAnchor(
   final img = anchor.querySelector('img');
   var cover = '';
   if (img != null) {
-    final rawCover = _extractImgSource(img);
+    final rawCover = extractImgSource(img);
     if (rawCover != null) {
       cover = normalizeSiteImageUrl(rawCover, baseUri: baseUri) ?? '';
     }
   }
 
-  final visibleText = _cleanText(anchor.text);
-  final attrTitle = _cleanText(anchor.attributes['title'] ?? '');
-  final altTitle = img == null ? '' : _cleanText(img.attributes['alt'] ?? '');
+  final visibleText = cleanHtmlText(anchor.text);
+  final attrTitle = cleanHtmlText(anchor.attributes['title'] ?? '');
+  final altTitle = img == null
+      ? ''
+      : cleanHtmlText(img.attributes['alt'] ?? '');
   final title = visibleText.isNotEmpty
       ? visibleText
       : (attrTitle.isNotEmpty ? attrTitle : altTitle);
@@ -2019,7 +2003,7 @@ int? _parseChapterAidFromHref(
   required Uri baseUri,
   int? expectedSeriesId,
 }) {
-  final resolved = _resolveSameOriginHref(rawHref, baseUri: baseUri);
+  final resolved = resolveSameOriginHref(rawHref, baseUri: baseUri);
   if (resolved == null || resolved.hasQuery || resolved.hasFragment) {
     return null;
   }
@@ -2113,7 +2097,7 @@ String _buildSeriesChapterPagePath({
     _seriesPagePlaceholderPattern,
     '$pageNumber',
   );
-  final resolved = _resolveSameOriginHref(candidate, baseUri: baseUri);
+  final resolved = resolveSameOriginHref(candidate, baseUri: baseUri);
   if (resolved == null || resolved.hasQuery || resolved.hasFragment) {
     return fallback;
   }
@@ -2129,7 +2113,7 @@ String _buildSeriesChapterPagePath({
 }
 
 int? _parseComicAidFromHref(String? rawHref, {required Uri baseUri}) {
-  final resolved = _resolveSameOriginHref(rawHref, baseUri: baseUri);
+  final resolved = resolveSameOriginHref(rawHref, baseUri: baseUri);
   if (resolved == null || resolved.hasQuery || resolved.hasFragment) {
     return null;
   }
@@ -2144,86 +2128,12 @@ int? _parseComicAidFromHref(String? rawHref, {required Uri baseUri}) {
   return id;
 }
 
-Uri? _resolveSameOriginHref(String? rawHref, {required Uri baseUri}) {
-  if (rawHref == null) {
-    return null;
-  }
-  final trimmed = rawHref.trim();
-  if (trimmed.isEmpty ||
-      trimmed.startsWith('#') ||
-      _controlCharPattern.hasMatch(trimmed) ||
-      trimmed.contains('\\')) {
-    return null;
-  }
-
-  final lower = trimmed.toLowerCase();
-  if (lower.startsWith('javascript:') ||
-      lower.startsWith('data:') ||
-      lower.startsWith('mailto:') ||
-      lower.startsWith('tel:')) {
-    return null;
-  }
-
-  final parsed = Uri.tryParse(trimmed);
-  if (parsed == null) {
-    return null;
-  }
-  final resolved = baseUri.resolveUri(parsed);
-  if (!_isAllowedSameOrigin(baseUri, resolved)) {
-    return null;
-  }
-  return resolved;
-}
-
 bool _isSameOriginTagHref(String rawHref, {required Uri baseUri}) {
-  final resolved = _resolveSameOriginHref(rawHref, baseUri: baseUri);
+  final resolved = resolveSameOriginHref(rawHref, baseUri: baseUri);
   if (resolved == null) {
     return false;
   }
   return _tagPathPattern.hasMatch(resolved.path);
-}
-
-String? _extractImgSource(dom.Element img) {
-  final src = img.attributes['src']?.trim() ?? '';
-  if (src.isNotEmpty && !src.toLowerCase().startsWith('data:')) {
-    return src;
-  }
-  final dataOriginal = img.attributes['data-original']?.trim() ?? '';
-  if (dataOriginal.isNotEmpty) {
-    return dataOriginal;
-  }
-  final dataSrc = img.attributes['data-src']?.trim() ?? '';
-  if (dataSrc.isNotEmpty) {
-    return dataSrc;
-  }
-  return src.isEmpty ? null : src;
-}
-
-String _extractComicTitle(
-  dom.Element item, {
-  required dom.Element picAnchor,
-  required dom.Element img,
-}) {
-  final picTitle = _cleanText(picAnchor.attributes['title'] ?? '');
-  if (picTitle.isNotEmpty) {
-    return picTitle;
-  }
-  final infoAnchor = item.querySelector('.info .title a, .title a');
-  if (infoAnchor != null) {
-    final attrTitle = _cleanText(infoAnchor.attributes['title'] ?? '');
-    if (attrTitle.isNotEmpty) {
-      return attrTitle;
-    }
-    final textTitle = _cleanText(infoAnchor.text);
-    if (textTitle.isNotEmpty) {
-      return textTitle;
-    }
-  }
-  final altTitle = _cleanText(img.attributes['alt'] ?? '');
-  if (altTitle.isNotEmpty) {
-    return altTitle;
-  }
-  return _cleanText(picAnchor.text);
 }
 
 int _parseMaxPage(
@@ -2236,14 +2146,14 @@ int _parseMaxPage(
 
   for (final paginator in document.querySelectorAll('.paginator')) {
     for (final current in paginator.querySelectorAll('.thispage')) {
-      final page = int.tryParse(_cleanText(current.text));
+      final page = int.tryParse(cleanHtmlText(current.text));
       if (page != null && page > maxPage) {
         maxPage = page;
       }
     }
 
     for (final anchor in paginator.querySelectorAll('a[href]')) {
-      final resolved = _resolveSameOriginHref(
+      final resolved = resolveSameOriginHref(
         anchor.attributes['href'],
         baseUri: baseUri,
       );
@@ -2251,7 +2161,7 @@ int _parseMaxPage(
         continue;
       }
 
-      final textPage = int.tryParse(_cleanText(anchor.text));
+      final textPage = int.tryParse(cleanHtmlText(anchor.text));
       if (textPage != null && textPage > maxPage) {
         maxPage = textPage;
       }
@@ -2437,42 +2347,13 @@ void _ensureNotBlankOrChallenge(String body, {required Uri requestUri}) {
   if (body.trim().isEmpty) {
     throw SiteParseException('Received empty response body.', uri: requestUri);
   }
-  final lower = body.toLowerCase();
-  for (final marker in _challengeMarkers) {
-    if (lower.contains(marker)) {
-      throw SiteChallengeException(
-        'Received anti-bot challenge response ($marker).',
-        uri: requestUri,
-      );
-    }
+  final marker = findChallengeMarker(body);
+  if (marker != null) {
+    throw SiteChallengeException(
+      'Received anti-bot challenge response ($marker).',
+      uri: requestUri,
+    );
   }
-}
-
-bool _isBlockedAdNode(dom.Element element) {
-  if (element.attributes.containsKey('data-adxad-v3')) {
-    return true;
-  }
-  final id = element.id.toLowerCase();
-  if (id.startsWith('ad-') || id.startsWith('ad_')) {
-    return true;
-  }
-  for (final cls in element.classes) {
-    if (_blockedAdClassTokens.contains(cls.toLowerCase())) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool _isInsideBlockedAdNode(dom.Element element) {
-  dom.Element? current = element;
-  while (current != null) {
-    if (_isBlockedAdNode(current)) {
-      return true;
-    }
-    current = current.parent;
-  }
-  return false;
 }
 
 bool _isBlockedAdImageUri(Uri uri) {
@@ -2503,34 +2384,6 @@ bool _hasAllowedImageExtension(String lowerPath) {
     }
   }
   return false;
-}
-
-bool _isAllowedSameOrigin(Uri base, Uri candidate) {
-  if (candidate.userInfo.isNotEmpty) {
-    return false;
-  }
-  final candidateScheme = candidate.scheme.toLowerCase();
-  if (candidateScheme != 'https' && candidateScheme != 'http') {
-    return false;
-  }
-  if (base.scheme == 'https' && candidateScheme != 'https') {
-    return false;
-  }
-  if (candidate.host.toLowerCase() != base.host.toLowerCase()) {
-    return false;
-  }
-  if (candidateScheme == base.scheme) {
-    return _effectivePort(candidate) == _effectivePort(base);
-  }
-  // Allow http -> https upgrade only on default ports.
-  return _effectivePort(base) == 80 && _effectivePort(candidate) == 443;
-}
-
-int _effectivePort(Uri uri) {
-  if (uri.hasPort) {
-    return uri.port;
-  }
-  return uri.scheme.toLowerCase() == 'https' ? 443 : 80;
 }
 
 Map<String, String> _mergeHeaders(
@@ -2568,10 +2421,6 @@ String? _findHeaderCaseInsensitive(Map<String, String> headers, String name) {
   return null;
 }
 
-String _cleanText(String raw) {
-  return raw.replaceAll(_whitespacePattern, ' ').trim();
-}
-
 String _extractParagraphText(dom.Element paragraph) {
   final buffer = StringBuffer();
   void visit(dom.Node node) {
@@ -2596,7 +2445,7 @@ String _extractParagraphText(dom.Element paragraph) {
   final lines = buffer
       .toString()
       .split('\n')
-      .map(_cleanText)
+      .map(cleanHtmlText)
       .where((line) => line.isNotEmpty)
       .toList();
   return lines.join('\n');
@@ -2622,7 +2471,7 @@ Map<int, String> _parseSearchPaginatorCursors(
   final cursors = <int, String>{};
   for (final paginator in document.querySelectorAll('.paginator')) {
     for (final anchor in paginator.querySelectorAll('a[href]')) {
-      final resolved = _resolveSameOriginHref(
+      final resolved = resolveSameOriginHref(
         anchor.attributes['href'],
         baseUri: baseUri,
       );
@@ -2721,7 +2570,7 @@ bool _isIgnoredListedDateAncestor(dom.Element element, dom.Element item) {
   dom.Element? current = element;
   while (current != null) {
     if (_isHiddenOrUnrelatedListedDateElement(current) ||
-        _isInsideBlockedAdNode(current)) {
+        isInsideBlockedAdNode(current)) {
       return true;
     }
     if (identical(current, item)) {
@@ -2752,7 +2601,7 @@ String? _collectListedDateText(dom.Element root) {
       return;
     }
     if (!identical(node, root) &&
-        (_isBlockedAdNode(node) ||
+        (isBlockedAdNode(node) ||
             _isHiddenOrUnrelatedListedDateElement(node))) {
       return;
     }
@@ -2836,7 +2685,7 @@ int? _extractListPageCount(dom.Element item) {
 int? _extractPageCountFromLabels(List<String> labels) {
   int? resolved;
   for (final raw in labels) {
-    final cleaned = _cleanText(raw);
+    final cleaned = cleanHtmlText(raw);
     final match = _detailPageCountLabelPattern.firstMatch(cleaned);
     if (match == null) {
       continue;
@@ -2856,7 +2705,7 @@ int? _extractPageCountFromLabels(List<String> labels) {
 int? _extractFavoriteCountFromLabels(List<String> labels) {
   int? resolved;
   for (final raw in labels) {
-    final cleaned = _cleanText(raw);
+    final cleaned = cleanHtmlText(raw);
     final match = _detailFavoriteCountLabelPattern.firstMatch(cleaned);
     if (match == null) {
       continue;
@@ -2923,10 +2772,10 @@ int _resolveTagListCurrentPage(
 
   for (final paginator in document.querySelectorAll('.paginator')) {
     for (final current in paginator.querySelectorAll('.thispage')) {
-      if (_isInsideBlockedAdNode(current)) {
+      if (isInsideBlockedAdNode(current)) {
         continue;
       }
-      final page = int.tryParse(_cleanText(current.text));
+      final page = int.tryParse(cleanHtmlText(current.text));
       if (page == null || page < 1) {
         continue;
       }
@@ -2963,7 +2812,7 @@ int? _tagListPageFromResponseUri(
   required String expectedTag,
 }) {
   if (uri == null ||
-      !_isAllowedSameOrigin(baseUri, uri) ||
+      !isAllowedSameOrigin(baseUri, uri) ||
       uri.hasQuery ||
       uri.hasFragment) {
     return null;

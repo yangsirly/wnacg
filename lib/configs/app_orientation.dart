@@ -1,7 +1,7 @@
 // AppOrientation.dart
 
-import 'dart:io';
-
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wnacg/basic/methods.dart';
@@ -9,13 +9,11 @@ import 'package:wnacg/basic/methods.dart';
 import '../basic/commons.dart';
 
 const _propertyName = "appOrientation";
-late AppOrientation _appOrientation;
 
-enum AppOrientation {
-  normal,
-  landscape,
-  portrait,
-}
+final ValueNotifier<AppOrientation> appOrientationNotifier =
+    ValueNotifier<AppOrientation>(AppOrientation.normal);
+
+enum AppOrientation { normal, landscape, portrait }
 
 String appOrientationName(AppOrientation type) {
   switch (type) {
@@ -31,9 +29,9 @@ String appOrientationName(AppOrientation type) {
 Future initAppOrientation() async {
   var v = await methods.loadProperty(k: _propertyName);
   if (v.isEmpty) {
-    _appOrientation = AppOrientation.normal;
+    appOrientationNotifier.value = AppOrientation.normal;
   } else {
-    _appOrientation = _fromString(v);
+    appOrientationNotifier.value = _fromString(v);
   }
   _set();
 }
@@ -47,7 +45,13 @@ AppOrientation _fromString(String valueForm) {
   return AppOrientation.values.first;
 }
 
-AppOrientation get currentAppOrientation => _appOrientation;
+AppOrientation get currentAppOrientation => appOrientationNotifier.value;
+
+Future<void> setAppOrientation(AppOrientation value) async {
+  await methods.saveProperty(k: _propertyName, v: "$value");
+  appOrientationNotifier.value = value;
+  _set();
+}
 
 Future chooseAppOrientation(BuildContext context) async {
   final Map<String, AppOrientation> map = {};
@@ -57,27 +61,27 @@ Future chooseAppOrientation(BuildContext context) async {
   final newAppOrientation = await chooseMapDialog(
     context,
     values: map,
-   title: "请选择APP方向",
+    title: "请选择APP方向",
   );
   if (newAppOrientation != null) {
-    await methods.saveProperty(k: _propertyName, v: "$newAppOrientation");
-    _appOrientation = newAppOrientation;
-    _set();
+    await setAppOrientation(newAppOrientation);
   }
 }
 
 Widget appOrientationWidget() {
-  if (!Platform.isAndroid && !Platform.isIOS) {
+  if (defaultTargetPlatform != TargetPlatform.android &&
+      defaultTargetPlatform != TargetPlatform.iOS) {
     return const SizedBox.shrink();
   }
-  return StatefulBuilder(
-    builder: (BuildContext context, void Function(void Function()) setState) {
+  return ValueListenableBuilder<AppOrientation>(
+    valueListenable: appOrientationNotifier,
+    builder: (BuildContext context, AppOrientation orientation, Widget? child) {
       return ListTile(
+        key: const ValueKey<String>('settings_app_orientation'),
         title: const Text("APP方向"),
-        subtitle: Text(appOrientationName(_appOrientation)),
+        subtitle: Text(appOrientationName(orientation)),
         onTap: () async {
           await chooseAppOrientation(context);
-          setState(() {});
         },
       );
     },
@@ -85,8 +89,9 @@ Widget appOrientationWidget() {
 }
 
 void _set() {
-  if (Platform.isAndroid || Platform.isIOS) {
-    switch (_appOrientation) {
+  if (defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS) {
+    switch (appOrientationNotifier.value) {
       case AppOrientation.normal:
         SystemChrome.setPreferredOrientations([]);
         break;

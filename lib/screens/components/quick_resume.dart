@@ -210,8 +210,10 @@ Future<QuickResumeSnapshot?> loadQuickResumeSnapshot() async {
     String? progressOnlyDownloadTitle;
     if (progressOnly != null &&
         (history == null || progressOnly.viewedAt >= history.viewedAt)) {
-      progressOnlyDownloadTitle =
-          await _queryCompletedDownloadTitle(database, progressOnly.comicId);
+      progressOnlyDownloadTitle = await _queryCompletedDownloadTitle(
+        database,
+        progressOnly.comicId,
+      );
     }
 
     final snapshot = QuickResumeSnapshot(
@@ -234,9 +236,12 @@ Future<QuickResumeResolvedTarget?> tryResolveOfflineQuickResume(
     final progress = snapshot.progressOnly!;
     final offlinePages = await _tryLoadOfflinePages(progress.comicId);
     if (offlinePages != null) {
-      final title = snapshot.progressOnlyDownloadTitle ??
+      final title =
+          snapshot.progressOnlyDownloadTitle ??
           await _loadDownloadTitleBestEffort(progress.comicId);
-      final comicInfo = await _loadDownloadComicInfoBestEffort(progress.comicId);
+      final comicInfo = await _loadDownloadComicInfoBestEffort(
+        progress.comicId,
+      );
       final cachedStatus = comicInfo == null
           ? await _loadCachedTranslationStatusBestEffort(progress.comicId)
           : null;
@@ -252,7 +257,8 @@ Future<QuickResumeResolvedTarget?> tryResolveOfflineQuickResume(
         // A zero-page history row may be an unrelated standalone, not this
         // download's parent. Keep the legacy progress row metadata-less until
         // identity is known, without transferring series metadata/preferences.
-        preserveProgressOnly: snapshot.history?.lastPage == 0 &&
+        preserveProgressOnly:
+            snapshot.history?.lastPage == 0 &&
             snapshot.history!.comicId != progress.comicId,
         comicInfo: comicInfo,
         cachedTranslationStatus: cachedStatus,
@@ -317,8 +323,9 @@ Future<QuickResumeResolvedTarget> resolveOnlineQuickResume(
     try {
       final pages = await methods.comicPages(history.comicId);
       if (pages.pages.isNotEmpty) {
-        final localInfo =
-            await _loadDownloadComicInfoBestEffort(history.comicId);
+        final localInfo = await _loadDownloadComicInfoBestEffort(
+          history.comicId,
+        );
         final cachedStatus = localInfo == null
             ? await _loadCachedTranslationStatusBestEffort(history.comicId)
             : null;
@@ -401,8 +408,9 @@ Future<QuickResumeResolvedTarget> resolveOnlineQuickResume(
     snapshot: snapshot,
   );
   final targetChapter = normalizedChapters[selected.index];
-  final chapterLocalInfo =
-      await _loadDownloadComicInfoBestEffort(targetChapter.id);
+  final chapterLocalInfo = await _loadDownloadComicInfoBestEffort(
+    targetChapter.id,
+  );
   final chapterCachedStatus = chapterLocalInfo == null
       ? await _loadCachedTranslationStatusBestEffort(targetChapter.id)
       : null;
@@ -516,17 +524,15 @@ Future<void> launchQuickResume(
 
   await Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (BuildContext context) => QuickResumeLoadingScreen(
-        initialSnapshot: snapshot,
-      ),
+      builder: (BuildContext context) =>
+          QuickResumeLoadingScreen(initialSnapshot: snapshot),
     ),
   );
 }
 
 /// Optional test override for visibility-gated quick-resume availability probes.
-typedef QuickResumeSnapshotLoader = Future<QuickResumeSnapshot?> Function(
-  String owner,
-);
+typedef QuickResumeSnapshotLoader =
+    Future<QuickResumeSnapshot?> Function(String owner);
 
 QuickResumeSnapshotLoader? _quickResumeSnapshotLoaderForTest;
 
@@ -543,7 +549,8 @@ class QuickResumeRefreshController with RouteAware {
   final Future<void> Function(
     BuildContext context, {
     VoidCallback? onUnavailable,
-  }) _launchQuickResume;
+  })
+  _launchQuickResume;
 
   ModalRoute<void>? _subscribedRoute;
   StreamSubscription<void>? _historySub;
@@ -565,11 +572,9 @@ class QuickResumeRefreshController with RouteAware {
     required this.owner,
     required VoidCallback onStateChanged,
     bool initiallySupported = true,
-    Future<void> Function(
-      BuildContext context, {
-      VoidCallback? onUnavailable,
-    })
-    launchAction = launchQuickResume,
+    Future<void> Function(BuildContext context, {VoidCallback? onUnavailable})
+        launchAction =
+        launchQuickResume,
   }) : _onStateChanged = onStateChanged,
        _supported = initiallySupported,
        _launchQuickResume = launchAction {
@@ -590,7 +595,11 @@ class QuickResumeRefreshController with RouteAware {
       _inFlightSeq != null && _inFlightSeq == _loadSeq;
 
   bool get _isVisible =>
-      !_disposed && _supported && _routeVisible && _tickerEnabled && _feedActive;
+      !_disposed &&
+      _supported &&
+      _routeVisible &&
+      _tickerEnabled &&
+      _feedActive;
 
   void _notify() {
     if (!_disposed) {
@@ -826,10 +835,7 @@ class QuickResumeRefreshController with RouteAware {
 class QuickResumeLoadingScreen extends StatefulWidget {
   final QuickResumeSnapshot initialSnapshot;
 
-  const QuickResumeLoadingScreen({
-    super.key,
-    required this.initialSnapshot,
-  });
+  const QuickResumeLoadingScreen({super.key, required this.initialSnapshot});
 
   @override
   State<QuickResumeLoadingScreen> createState() =>
@@ -906,10 +912,7 @@ class _QuickResumeLoadingScreenState extends State<QuickResumeLoadingScreen> {
   @override
   Widget build(BuildContext context) {
     if (_loading) {
-      return Scaffold(
-        appBar: AppBar(),
-        body: const ContentLoading(),
-      );
+      return Scaffold(appBar: AppBar(), body: const ContentLoading());
     }
     return Scaffold(
       appBar: AppBar(),
@@ -941,17 +944,14 @@ class QuickResumeTitleBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (!showQuickResume) {
-      return Text(
-        title,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      );
+      return Text(title, maxLines: 1, overflow: TextOverflow.ellipsis);
     }
 
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-        final showLabel = constraints.maxWidth >= _quickResumeLabelMinTitleWidth &&
+        final showLabel =
+            constraints.maxWidth >= _quickResumeLabelMinTitleWidth &&
             textScale <= _quickResumeLabelMaxTextScale;
         final gap = showLabel ? 6.0 : 4.0;
         return Row(
@@ -994,7 +994,8 @@ class QuickResumeButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final fgColor = IconTheme.of(context).color ??
+    final fgColor =
+        IconTheme.of(context).color ??
         DefaultTextStyle.of(context).style.color ??
         Theme.of(context).colorScheme.onPrimary;
     final bgColor = fgColor.withValues(alpha: 0.14);
@@ -1010,33 +1011,25 @@ class QuickResumeButton extends StatelessWidget {
             ),
           )
         : compact
-            ? Icon(
-                Icons.auto_stories_rounded,
-                size: 17,
-                color: fgColor,
-              )
-            : Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.auto_stories_rounded,
-                    size: 15,
-                    color: fgColor,
-                  ),
-                  const SizedBox(width: 3),
-                  Text(
-                    '续读',
-                    maxLines: 1,
-                    softWrap: false,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      height: 1.1,
-                      color: fgColor,
-                    ),
-                  ),
-                ],
-              );
+        ? Icon(Icons.auto_stories_rounded, size: 17, color: fgColor)
+        : Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.auto_stories_rounded, size: 15, color: fgColor),
+              const SizedBox(width: 3),
+              Text(
+                '续读',
+                maxLines: 1,
+                softWrap: false,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  height: 1.1,
+                  color: fgColor,
+                ),
+              ),
+            ],
+          );
 
     return Tooltip(
       message: '继续上次阅读',
@@ -1088,6 +1081,8 @@ class DetailReadingActionGroup extends StatelessWidget {
   final VoidCallback onPrimaryPressed;
   final VoidCallback? onRestartPressed;
   final double reservedLeftWidth;
+  final bool enabled;
+  final bool loading;
 
   const DetailReadingActionGroup({
     super.key,
@@ -1097,6 +1092,8 @@ class DetailReadingActionGroup extends StatelessWidget {
     required this.onPrimaryPressed,
     this.onRestartPressed,
     this.reservedLeftWidth = 0,
+    this.enabled = true,
+    this.loading = false,
   });
 
   @override
@@ -1104,28 +1101,58 @@ class DetailReadingActionGroup extends StatelessWidget {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final availableWidth = screenWidth - reservedLeftWidth - 40;
     final maxLabelWidth = (availableWidth - 72).clamp(88.0, 220.0);
+    final colorScheme = Theme.of(context).colorScheme;
+    final bool interactive = enabled && !loading;
+    final Color? disabledBg = !enabled
+        ? colorScheme.surfaceContainerHighest
+        : null;
+    final Color? disabledFg = !enabled
+        ? colorScheme.onSurface.withValues(alpha: 0.38)
+        : null;
+    final double? disabledElevation = !enabled ? 0 : null;
 
     Widget buildLabel(String text) => ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: maxLabelWidth),
-          child: Text(
-            text,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            softWrap: false,
-          ),
-        );
+      constraints: BoxConstraints(maxWidth: maxLabelWidth),
+      child: Text(
+        text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        softWrap: false,
+      ),
+    );
+
+    Widget buildPrimaryIcon(IconData idleIcon) {
+      if (!loading) {
+        return Icon(idleIcon);
+      }
+      return SizedBox(
+        width: 18,
+        height: 18,
+        child: CircularProgressIndicator(
+          strokeWidth: 2.2,
+          color: disabledFg ?? colorScheme.onPrimaryContainer,
+        ),
+      );
+    }
 
     if (!hasProgress) {
       return FloatingActionButton.extended(
         key: const Key('READ_BUTTON'),
         heroTag: heroTag,
-        onPressed: onPrimaryPressed,
-        icon: const Icon(Icons.menu_book),
+        onPressed: interactive ? onPrimaryPressed : null,
+        backgroundColor: disabledBg,
+        foregroundColor: disabledFg,
+        elevation: disabledElevation,
+        highlightElevation: disabledElevation,
+        icon: buildPrimaryIcon(Icons.menu_book),
         label: buildLabel(primaryLabel),
       );
     }
 
-    final colorScheme = Theme.of(context).colorScheme;
+    final Color restartContentColor = interactive
+        ? colorScheme.onSurfaceVariant
+        : colorScheme.onSurface.withValues(alpha: 0.38);
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.end,
@@ -1134,23 +1161,25 @@ class DetailReadingActionGroup extends StatelessWidget {
           Material(
             key: const Key('READ_BUTTON'),
             color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.94),
-            elevation: 2,
+            elevation: enabled ? 2 : 0,
             shape: StadiumBorder(
               side: BorderSide(color: colorScheme.outlineVariant, width: 0.8),
             ),
             clipBehavior: Clip.antiAlias,
             child: InkWell(
-              onTap: onRestartPressed,
+              onTap: interactive ? onRestartPressed : null,
               child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 7,
+                ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
                       Icons.restart_alt,
                       size: 16,
-                      color: colorScheme.onSurfaceVariant,
+                      color: restartContentColor,
                     ),
                     const SizedBox(width: 4),
                     Text(
@@ -1160,7 +1189,7 @@ class DetailReadingActionGroup extends StatelessWidget {
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        color: colorScheme.onSurfaceVariant,
+                        color: restartContentColor,
                       ),
                     ),
                   ],
@@ -1174,8 +1203,12 @@ class DetailReadingActionGroup extends StatelessWidget {
           key: const Key('CONTINUE_READ_BUTTON'),
           child: FloatingActionButton.extended(
             heroTag: heroTag,
-            onPressed: onPrimaryPressed,
-            icon: const Icon(Icons.auto_stories),
+            onPressed: interactive ? onPrimaryPressed : null,
+            backgroundColor: disabledBg,
+            foregroundColor: disabledFg,
+            elevation: disabledElevation,
+            highlightElevation: disabledElevation,
+            icon: buildPrimaryIcon(Icons.auto_stories),
             label: buildLabel(primaryLabel),
           ),
         ),
@@ -1204,9 +1237,11 @@ Future<Map<int, ChapterViewLog>> loadChapterViewLogs(
 
   final uniqueIds = chapterIds.toSet().toList(growable: false);
   final result = <int, ChapterViewLog>{};
-  for (var start = 0;
-      start < uniqueIds.length;
-      start += historyBatchQueryChunkSize) {
+  for (
+    var start = 0;
+    start < uniqueIds.length;
+    start += historyBatchQueryChunkSize
+  ) {
     final end = start + historyBatchQueryChunkSize < uniqueIds.length
         ? start + historyBatchQueryChunkSize
         : uniqueIds.length;
@@ -1243,7 +1278,8 @@ Future<Map<int, ChapterViewLog>> loadChapterViewLogs(
   for (var i = 0; i < chapters.length; i++) {
     final log = chapterLogs[chapters[i].id];
     if (log == null) continue;
-    final isBetter = bestIndex < 0 ||
+    final isBetter =
+        bestIndex < 0 ||
         log.viewedAt > bestViewedAt ||
         (log.viewedAt == bestViewedAt && log.lastPage > bestLastPage) ||
         (log.viewedAt == bestViewedAt &&
@@ -1265,8 +1301,9 @@ Future<({int index, int lastPage})> _selectResumeChapter({
 }) async {
   final progressOnly = snapshot.progressOnly;
   if (snapshot.isProgressOnlyLatest && progressOnly != null) {
-    final directIndex =
-        chapters.indexWhere((chapter) => chapter.id == progressOnly.comicId);
+    final directIndex = chapters.indexWhere(
+      (chapter) => chapter.id == progressOnly.comicId,
+    );
     if (directIndex >= 0) {
       return (index: directIndex, lastPage: progressOnly.lastPage);
     }
@@ -1300,7 +1337,8 @@ Future<String?> _queryCompletedDownloadTitle(
   final rows = await database.query(
     _downloadsTable,
     columns: const <String>['title'],
-    where: 'id = ? AND deleting = 0 AND status = ? '
+    where:
+        'id = ? AND deleting = 0 AND status = ? '
         'AND fetch_page != 0 AND page_count > 0 AND page_down >= page_count',
     whereArgs: <Object?>[comicId, downloadStatusSuccess],
     limit: 1,
@@ -1343,11 +1381,7 @@ Future<ComicInfo?> _loadDownloadComicInfoBestEffort(int comicId) async {
     if (labels.isEmpty && tags.isEmpty) {
       return null;
     }
-    return ComicInfo(
-      labels: labels,
-      tags: tags,
-      description: description,
-    );
+    return ComicInfo(labels: labels, tags: tags, description: description);
   } catch (_) {
     return null;
   }

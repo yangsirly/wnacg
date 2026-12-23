@@ -29,34 +29,19 @@ final Map<String, int> _categoryOrderIndex = <String, int>{
     rankFilterCategories[i].id: i,
 };
 
-/// Filter semantics for selected ranking categories.
-///
-/// The official ranking endpoint supports only a single `cate-<id>` parameter
-/// and does not support server-side negation (`NOT`), and [ComicSimple] does
-/// not include category metadata. As a result, [include] merges selected
-/// category streams safely, while [exclude] fails closed in the UI rather than
-/// returning misleading results.
-enum RankCategoryFilterMode { include, exclude }
-
-/// Immutable, validated ranking category filter state.
+/// Immutable, validated include-only ranking category filter state.
 @immutable
 class RankCategoryFilter {
-  final RankCategoryFilterMode mode;
   final List<String> categoryIds;
 
-  const RankCategoryFilter._({required this.mode, required this.categoryIds});
+  const RankCategoryFilter._({required this.categoryIds});
 
-  const RankCategoryFilter.none()
-    : mode = RankCategoryFilterMode.include,
-      categoryIds = const <String>[];
+  const RankCategoryFilter.none() : categoryIds = const <String>[];
 
-  /// Creates a normalized filter keeping only known category IDs from
+  /// Creates a normalized include filter keeping only known category IDs from
   /// [catesVnMap], deduplicated in canonical [rankFilterCategories] order and
   /// bounded to [maxRankCategorySelections].
-  factory RankCategoryFilter({
-    required RankCategoryFilterMode mode,
-    required Iterable<String> categoryIds,
-  }) {
+  factory RankCategoryFilter({required Iterable<String> categoryIds}) {
     final unique = <String>{};
     for (final raw in categoryIds) {
       final sanitized = sanitizeCateValue(raw);
@@ -76,21 +61,13 @@ class RankCategoryFilter {
       return const RankCategoryFilter.none();
     }
     return RankCategoryFilter._(
-      mode: mode,
       categoryIds: List<String>.unmodifiable(bounded),
     );
   }
 
   bool get isActive => categoryIds.isNotEmpty;
 
-  bool get isExcludeBlocked =>
-      isActive && mode == RankCategoryFilterMode.exclude;
-
-  String get modeLabel =>
-      mode == RankCategoryFilterMode.include ? '包含' : '排除';
-
-  String get cacheKey =>
-      isActive ? '${mode.name}:${categoryIds.join(',')}' : '';
+  String get cacheKey => isActive ? 'include:${categoryIds.join(',')}' : '';
 
   List<String> get categoryLabels => List<String>.unmodifiable([
     for (final id in categoryIds) catesVnMap[id] ?? id,
@@ -99,12 +76,12 @@ class RankCategoryFilter {
   String get summaryText {
     if (!isActive) return '全部分类';
     final labels = categoryLabels.join('、');
-    return '$modeLabel：$labels';
+    return '已选分类：$labels';
   }
 
   Map<String, Object?> toJson() => <String, Object?>{
     'v': _rankFilterPayloadVersion,
-    'mode': mode.name,
+    'mode': 'include',
     'categories': categoryIds,
   };
 
@@ -118,19 +95,17 @@ class RankCategoryFilter {
       if (decoded is! Map<Object?, Object?>) return null;
       if (decoded['v'] != _rankFilterPayloadVersion) return null;
       final modeRaw = decoded['mode'];
-      final mode = switch (modeRaw) {
-        'include' => RankCategoryFilterMode.include,
-        'exclude' => RankCategoryFilterMode.exclude,
-        _ => null,
-      };
-      if (mode == null) return null;
+      if (modeRaw == 'exclude') {
+        return const RankCategoryFilter.none();
+      }
+      if (modeRaw != 'include') return null;
       final categoriesRaw = decoded['categories'];
       if (categoriesRaw is! List<Object?>) return null;
       final ids = <String>[
         for (final item in categoriesRaw)
           if (item is String) item,
       ];
-      return RankCategoryFilter(mode: mode, categoryIds: ids);
+      return RankCategoryFilter(categoryIds: ids);
     } catch (_) {
       return null;
     }
@@ -139,12 +114,10 @@ class RankCategoryFilter {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is RankCategoryFilter &&
-          mode == other.mode &&
-          listEquals(categoryIds, other.categoryIds);
+      other is RankCategoryFilter && listEquals(categoryIds, other.categoryIds);
 
   @override
-  int get hashCode => Object.hash(mode, Object.hashAll(categoryIds));
+  int get hashCode => Object.hashAll(categoryIds);
 }
 
 /// Builds a collision-free property key isolated by host [origin].
@@ -173,8 +146,17 @@ class RankCategoryFilterStore {
   Future<RankCategoryFilter> load({required String origin}) async {
     final key = rankCategoryFilterPropertyKey(origin: origin);
     final raw = await _readProperty(key);
-    return RankCategoryFilter.tryParseJson(raw) ??
-        const RankCategoryFilter.none();
+    final parsed = RankCategoryFilter.tryParseJson(raw);
+    if (parsed != null && !parsed.isActive && raw.trim().isNotEmpty) {
+      // Clear legacy exclude or empty stored payloads so stale state is removed.
+      try {
+        await _writeProperty(key, '');
+      } catch (_) {
+        // Ignore cleanup write failures; fallback to unfiltered state.
+      }
+      return const RankCategoryFilter.none();
+    }
+    return parsed ?? const RankCategoryFilter.none();
   }
 
   Future<void> save({
@@ -200,16 +182,15 @@ class RankFilteredPageResult {
   final FetchComicResult page;
   final int requestedStreams;
   final int failedStreams;
-  final bool excludeBlocked;
 
   const RankFilteredPageResult({
     required this.page,
     this.requestedStreams = 1,
     this.failedStreams = 0,
-    this.excludeBlocked = false,
   });
 
-  bool get hasPartialFailure => failedStreams > 0 && failedStreams < requestedStreams;
+  bool get hasPartialFailure =>
+      failedStreams > 0 && failedStreams < requestedStreams;
 }
 
 /// Merges multiple ranking category pages in deterministic round-robin order,
@@ -239,11 +220,9 @@ List<ComicSimple> mergeRankCategoryPages(List<List<ComicSimple>> streams) {
 /// Fetches a ranking page according to [filter].
 ///
 /// - When [filter] is inactive, calls [fetchStream] once with `category = null`.
-/// - When [filter.mode] is [RankCategoryFilterMode.exclude] and active, fails
-///   closed without issuing misleading network requests.
-/// - When [filter.mode] is [RankCategoryFilterMode.include], fetches selected
-///   category streams with concurrency bounded by [maxConcurrency] and merges
-///   them deterministically with deduplication by comic ID.
+/// - When [filter] has selected categories, fetches selected category streams
+///   with concurrency bounded by [maxConcurrency] and merges them
+///   deterministically with deduplication by comic ID.
 Future<RankFilteredPageResult> fetchFilteredRankPage({
   required RankCategoryFilter filter,
   required int page,
@@ -254,17 +233,6 @@ Future<RankFilteredPageResult> fetchFilteredRankPage({
   if (!filter.isActive) {
     final result = await fetchStream(page, null);
     return RankFilteredPageResult(page: result);
-  }
-  if (filter.isExcludeBlocked) {
-    return const RankFilteredPageResult(
-      page: FetchComicResult(
-        comics: <ComicSimple>[],
-        currentPage: 1,
-        maxPage: 1,
-      ),
-      requestedStreams: 0,
-      excludeBlocked: true,
-    );
   }
   final ids = filter.categoryIds;
   if (ids.length == 1) {

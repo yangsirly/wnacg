@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/storage.dart';
-import 'package:wnacg/configs/custom_theme.dart';
 import 'package:wnacg/configs/themes.dart';
 
 void main() {
@@ -20,7 +19,9 @@ void main() {
     await root.delete(recursive: true);
   });
 
-  testWidgets('pink titles stay white and dividers stay hairline', (tester) async {
+  testWidgets('pink titles stay white and dividers stay hairline', (
+    tester,
+  ) async {
     await tester.pumpWidget(
       MaterialApp(
         theme: lightTheme,
@@ -43,46 +44,230 @@ void main() {
     expect(side.color, Colors.grey.shade200);
   });
 
-  test('dark custom theme uses dark colorScheme defaults and keeps custom colors',
-      () {
-    const customPrimary = Color(0xFF33AAFF);
-    const customScaffold = Color(0xFF101216);
-    const customCard = Color(0xFF1A1E24);
-    const customAppBar = Color(0xFF151920);
-    const customAppBarFg = Color(0xFFEAEFF5);
-    const customBottomBg = Color(0xFF12151A);
-    const customBottomSel = Color(0xFF55CCFF);
-    const customBottomUnsel = Color(0xFF8892A0);
-    const customDivider = Color(0xFF2B313B);
+  testWidgets('all built-in themes use Material 2 and hairline dividers', (
+    tester,
+  ) async {
+    for (final entry in const <({String light, String dark})>[
+      (light: '', dark: ''),
+      (light: 'origin', dark: 'dark'),
+      (light: 'pink', dark: 'dark'),
+    ]) {
+      await tester.runAsync(() async {
+        await writeProperty('theme.light', entry.light);
+        await writeProperty('theme.dark', entry.dark);
+        await initTheme();
+      });
 
-    final theme = CustomTheme(
-      id: 'dark-custom',
-      name: 'Dark Custom',
-      isDark: true,
-      colors: const CustomThemeColors(
-        primary: customPrimary,
-        scaffoldBackground: customScaffold,
-        cardColor: customCard,
-        appBarColor: customAppBar,
-        appBarForeground: customAppBarFg,
-        bottomNavBackground: customBottomBg,
-        bottomNavSelected: customBottomSel,
-        bottomNavUnselected: customBottomUnsel,
-        dividerColor: customDivider,
-      ),
-    );
+      expect(lightTheme, isNotNull);
+      expect(darkTheme, isNotNull);
+      expect(lightTheme!.useMaterial3, isFalse);
+      expect(darkTheme!.useMaterial3, isFalse);
 
-    final built = buildCustomThemeData(theme, ThemeData.light());
-    expect(built.brightness, Brightness.dark);
-    expect(built.colorScheme.brightness, Brightness.dark);
-    expect(built.colorScheme.onSurface, ColorScheme.dark().onSurface);
-    expect(built.colorScheme.primary, customPrimary);
-    expect(built.colorScheme.secondary, customPrimary);
-    expect(built.colorScheme.surface, customCard);
-    expect(built.scaffoldBackgroundColor, customScaffold);
-    expect(built.cardColor, customCard);
-    expect(built.appBarTheme.backgroundColor, customAppBar);
-    expect(built.appBarTheme.foregroundColor, customAppBarFg);
-    expect(built.dividerColor, customDivider);
+      if (entry.light == 'pink') {
+        expect(lightTheme!.appBarTheme.backgroundColor, Colors.pink.shade200);
+        expect(
+          lightTheme!.listTileTheme.selectedTileColor,
+          Colors.black.withValues(alpha: 0.05),
+        );
+      }
+      if (entry.dark == 'dark') {
+        expect(darkTheme!.appBarTheme.backgroundColor, const Color(0xFF1E1E1E));
+        expect(
+          darkTheme!.listTileTheme.selectedTileColor,
+          const Color(0x1FFFFFFF),
+        );
+      }
+
+      for (final theme in <ThemeData>[lightTheme!, darkTheme!]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            home: const Scaffold(body: Divider()),
+          ),
+        );
+        final context = tester.element(find.byType(Divider));
+        expect(Theme.of(context).useMaterial3, isFalse);
+        expect(Divider.createBorderSide(context).width, 0);
+      }
+    }
   });
+
+  testWidgets(
+    'theme pickers show localized Chinese names, filter by brightness slot, and handle legacy mismatched codes safely',
+    (tester) async {
+      // Seed legacy mismatched codes (dark in light slot, pink in dark slot).
+      await tester.runAsync(() async {
+        await writeProperty('theme.light', 'dark');
+        await writeProperty('theme.dark', 'pink');
+        await initTheme();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: lightTheme,
+          home: Scaffold(
+            body: Column(children: [lightThemeSetting(), darkThemeSetting()]),
+          ),
+        ),
+      );
+
+      // Legacy mismatched codes display their localized names safely.
+      expect(find.text('主题'), findsOneWidget);
+      expect(find.text('深色模式主题'), findsOneWidget);
+      expect(find.text('经典深色'), findsOneWidget);
+      expect(find.text('樱花粉'), findsOneWidget);
+
+      // Light picker offers only light presets (no 经典深色 / English codes).
+      await tester.tap(find.text('主题'));
+      await tester.pumpAndSettle();
+      expect(find.text('选择主题'), findsOneWidget);
+      final lightDialog = find.byType(SimpleDialog);
+      expect(
+        find.descendant(of: lightDialog, matching: find.text('默认黑白')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: lightDialog, matching: find.text('经典浅色')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: lightDialog, matching: find.text('樱花粉')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: lightDialog, matching: find.text('经典深色')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: lightDialog, matching: find.text('origin')),
+        findsNothing,
+      );
+
+      await tester.tap(
+        find.descendant(of: lightDialog, matching: find.text('经典浅色')),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        await tester.runAsync(() => readProperty('theme.light')),
+        'origin',
+      );
+      expect(find.text('经典浅色'), findsOneWidget);
+
+      // Dark picker offers only dark presets (no 经典浅色 / 樱花粉).
+      await tester.tap(find.text('深色模式主题'));
+      await tester.pumpAndSettle();
+      expect(find.text('选择深色模式主题'), findsOneWidget);
+      final darkDialog = find.byType(SimpleDialog);
+      expect(
+        find.descendant(of: darkDialog, matching: find.text('默认黑白')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: darkDialog, matching: find.text('经典深色')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: darkDialog, matching: find.text('经典浅色')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: darkDialog, matching: find.text('樱花粉')),
+        findsNothing,
+      );
+
+      await tester.tap(
+        find.descendant(of: darkDialog, matching: find.text('经典深色')),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+      expect(await tester.runAsync(() => readProperty('theme.dark')), 'dark');
+      expect(find.text('经典深色'), findsOneWidget);
+    },
+  );
+
+  double contrastRatio(Color a, Color b) {
+    final la = a.computeLuminance();
+    final lb = b.computeLuminance();
+    final lighter = la > lb ? la : lb;
+    final darker = la > lb ? lb : la;
+    return (lighter + 0.05) / (darker + 0.05);
+  }
+
+  testWidgets(
+    'all built-in themes render high-contrast SnackBar text and undo action',
+    (tester) async {
+      for (final entry in const <({String light, String dark})>[
+        (light: '', dark: ''),
+        (light: 'origin', dark: 'dark'),
+        (light: 'pink', dark: 'dark'),
+      ]) {
+        await tester.runAsync(() async {
+          await writeProperty('theme.light', entry.light);
+          await writeProperty('theme.dark', entry.dark);
+          await initTheme();
+        });
+
+        for (final theme in <ThemeData>[lightTheme!, darkTheme!]) {
+          final snackTheme = theme.snackBarTheme;
+          final bg = snackTheme.backgroundColor!;
+          final contentFg = snackTheme.contentTextStyle!.color!;
+          final actionFg = snackTheme.actionTextColor!;
+          expect(
+            contrastRatio(bg, contentFg),
+            greaterThanOrEqualTo(4.5),
+            reason:
+                'SnackBar content contrast too low for ${entry.light}/${entry.dark} (${theme.brightness})',
+          );
+          expect(
+            contrastRatio(bg, actionFg),
+            greaterThanOrEqualTo(4.5),
+            reason:
+                'SnackBar action contrast too low for ${entry.light}/${entry.dark} (${theme.brightness})',
+          );
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: theme,
+              home: Scaffold(
+                body: Builder(
+                  builder: (context) => TextButton(
+                    onPressed: () {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: const Text('已忽略该作品'),
+                          action: SnackBarAction(
+                            label: '撤销',
+                            onPressed: () {},
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('触发'),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('触发'));
+          await tester.pumpAndSettle();
+
+          final undoText = tester.widget<Text>(find.text('撤销'));
+          final effectiveColor =
+              undoText.style?.color ??
+              DefaultTextStyle.of(tester.element(find.text('撤销'))).style.color!;
+          expect(
+            contrastRatio(bg, effectiveColor),
+            greaterThanOrEqualTo(4.5),
+            reason:
+                'Rendered 撤销 button contrast too low for ${entry.light}/${entry.dark} (${theme.brightness})',
+          );
+        }
+      }
+    },
+  );
 }

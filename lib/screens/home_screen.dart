@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_search_bar/flutter_search_bar.dart' as sb;
 import 'package:wnacg/backend/home.dart' as home_backend;
 import 'package:wnacg/basic/cates.dart';
 import 'package:wnacg/basic/commons.dart' show defaultToast;
@@ -12,6 +11,7 @@ import 'package:wnacg/screens/browser_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/search_screen.dart';
 
+import 'components/content_error.dart';
 import 'components/detail_cover_motion.dart';
 import 'components/error_types.dart';
 import 'components/images.dart';
@@ -20,6 +20,7 @@ import 'components/quick_resume.dart';
 
 const Key homeCategoryActionKey = Key('HOME_CATEGORY_ACTION');
 const Key homeRetryAreaKey = Key('HOME_RETRY_AREA');
+const Key homeSwitchMirrorButtonKey = Key('HOME_SWITCH_MIRROR_BUTTON');
 
 class HomeScreen extends StatefulWidget {
   final VoidCallback? onOpenUpdates;
@@ -43,49 +44,15 @@ class _HomeScreenState extends State<HomeScreen>
   int _loadSeq = 0;
   String _loadedHost = '';
 
-  bool get _showQuickResume =>
-      _quickResume.hasQuickResume && !_searchBar.isSearching.value;
+  bool get _showQuickResume => _quickResume.hasQuickResume;
 
-  final TextEditingController _searchController = TextEditingController();
-
-  late final sb.SearchBar _searchBar = sb.SearchBar(
-    hintText: '搜索',
-    controller: _searchController,
-    inBar: false,
-    setState: setState,
-    onSubmitted: (value) {
-      final keyword = value.trim();
-      if (keyword.isNotEmpty) {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) => SearchScreen(keyword: keyword),
-          ),
-        );
-      }
-    },
-    buildDefaultAppBar: (BuildContext context) {
-      return buildMainTabAppBar(
-        context: context,
-        compactTitleSpacing: _showQuickResume,
-        title: QuickResumeTitleBar(
-          title: '首页',
-          showQuickResume: _showQuickResume,
-          busy: _quickResume.opening,
-          onQuickResume: _handleQuickResumeTap,
-        ),
-        extraPrimaryActions: [
-          IconButton(
-            key: homeCategoryActionKey,
-            tooltip: '分类浏览',
-            onPressed: _chooseCategory,
-            icon: const Icon(Icons.category_outlined),
-          ),
-        ],
-        onSearch: () => _searchBar.beginSearch(context),
-      );
-    },
-  );
+  void _openSearch() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => const SearchScreen(keyword: ''),
+      ),
+    );
+  }
 
   @override
   void initState() {
@@ -111,7 +78,6 @@ class _HomeScreenState extends State<HomeScreen>
 
   @override
   void dispose() {
-    _searchController.dispose();
     _loadSeq++;
     _quickResume.dispose();
     hostEvent.unsubscribe(_onHostChanged);
@@ -228,7 +194,25 @@ class _HomeScreenState extends State<HomeScreen>
   Widget build(BuildContext context) {
     super.build(context);
     return Scaffold(
-      appBar: _searchBar.build(context),
+      appBar: buildMainTabAppBar(
+        context: context,
+        compactTitleSpacing: _showQuickResume,
+        title: QuickResumeTitleBar(
+          title: '首页',
+          showQuickResume: _showQuickResume,
+          busy: _quickResume.opening,
+          onQuickResume: _handleQuickResumeTap,
+        ),
+        extraPrimaryActions: [
+          IconButton(
+            key: homeCategoryActionKey,
+            tooltip: '分类浏览',
+            onPressed: _chooseCategory,
+            icon: const Icon(Icons.category_outlined),
+          ),
+        ],
+        onSearch: _openSearch,
+      ),
       body: _buildBody(context),
     );
   }
@@ -273,7 +257,13 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Widget _buildErrorView(BuildContext context) {
-    final isNetworkError = errorType('${_error ?? ''}') == ERROR_TYPE_NETWORK;
+    final failure = firstLoadFailureCopy(_error);
+    final isNetworkError =
+        failure?.isNetwork ??
+        (errorType('${_error ?? ''}') == ERROR_TYPE_NETWORK);
+    final message =
+        failure?.message ?? (isNetworkError ? '连接不上啦, 请检查网络' : '首页加载失败');
+    final showSwitchMirror = isMirrorSwitchableError(_error);
     final iconColor = Theme.of(
       context,
     ).colorScheme.onSurface.withValues(alpha: 0.55);
@@ -284,41 +274,66 @@ class _HomeScreenState extends State<HomeScreen>
           child: ConstrainedBox(
             constraints: BoxConstraints(minHeight: constraints.maxHeight),
             child: Center(
-              child: InkWell(
-                key: homeRetryAreaKey,
-                borderRadius: BorderRadius.circular(12),
-                onTap: () {
-                  unawaited(_loadHome());
-                },
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 24,
-                    vertical: 28,
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        isNetworkError
-                            ? Icons.wifi_off_rounded
-                            : Icons.sync_problem_rounded,
-                        size: 56,
-                        color: iconColor,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 20,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    InkWell(
+                      key: homeRetryAreaKey,
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () {
+                        unawaited(_loadHome());
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 20,
+                          vertical: 16,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              isNetworkError
+                                  ? Icons.wifi_off_rounded
+                                  : Icons.sync_problem_rounded,
+                              size: 56,
+                              color: iconColor,
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              message,
+                              textAlign: TextAlign.center,
+                              style: Theme.of(context).textTheme.titleMedium,
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              '(点击重试)',
+                              textAlign: TextAlign.center,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
                       ),
+                    ),
+                    if (showSwitchMirror) ...[
                       const SizedBox(height: 12),
-                      Text(
-                        isNetworkError ? '连接不上啦, 请检查网络' : '首页加载失败',
-                        textAlign: TextAlign.center,
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '(点击重试)',
-                        textAlign: TextAlign.center,
-                        style: Theme.of(context).textTheme.bodySmall,
+                      OutlinedButton.icon(
+                        key: homeSwitchMirrorButtonKey,
+                        onPressed: () {
+                          unawaited(chooseHost(context));
+                        },
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(48, 44),
+                        ),
+                        icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                        label: const Text('切换分流'),
                       ),
                     ],
-                  ),
+                  ],
                 ),
               ),
             ),

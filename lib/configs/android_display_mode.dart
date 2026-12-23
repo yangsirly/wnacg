@@ -322,8 +322,8 @@ String formatAndroidDisplayModeSubtitle(
       }
       if (state.appliedStrategy == "arr_auto") {
         return maxHz > 60
-            ? "$base · ARR 自适应（最高 $maxHz Hz）"
-            : "$base · ARR 自适应";
+            ? "$base · 自适应刷新率（最高 $maxHz Hz）"
+            : "$base · 自适应刷新率";
       }
       if (maxHz > 60) {
         return "$base · 同分辨率最高 $maxHz Hz";
@@ -338,8 +338,8 @@ String formatAndroidDisplayModeSubtitle(
       }
       if (state.appliedStrategy == "arr_high") {
         return maxHz > 60
-            ? "$base · ARR 最高 $maxHz Hz"
-            : "$base · ARR";
+            ? "$base · 自适应高刷（最高 $maxHz Hz）"
+            : "$base · 自适应刷新率";
       }
       if (maxHz > 60) {
         return "$base（最高 $maxHz Hz）";

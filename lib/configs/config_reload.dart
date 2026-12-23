@@ -1,0 +1,130 @@
+import 'package:flutter/foundation.dart' show debugPrint;
+
+import '../lab/discover/discover_access.dart';
+import 'android_display_mode.dart';
+import 'app_orientation.dart';
+import 'content_convert.dart';
+import 'drag_region_lock.dart';
+import 'feed_network.dart';
+import 'full_screen_page_number.dart';
+import 'gesture_speed.dart';
+import 'no_reader_anime.dart';
+import 'pager_column_number.dart';
+import 'pager_controller_mode.dart';
+import 'pager_view_mode.dart';
+import 'reader_background.dart';
+import 'reader_controller_type.dart';
+import 'reader_dim_overlay.dart';
+import 'reader_direction.dart';
+import 'reader_keep_screen_on.dart';
+import 'reader_scroll_by_screen_percentage.dart';
+import 'reader_side_inset.dart';
+import 'reader_slider_position.dart';
+import 'reader_trim.dart';
+import 'reader_two_page_direction.dart';
+import 'reader_type.dart';
+import 'reader_wheel.dart';
+import 'reader_zoom_scale.dart';
+import 'show_viewed_mark.dart';
+import 'themes.dart';
+import 'two_page_direction.dart';
+import 'view_log_clean.dart';
+import 'volume_controller.dart';
+import 'webtoon_scroll_mode.dart';
+
+/// Loads all restorable local preference modules from SQLite `properties` into
+/// memory and broadcasts theme updates via [themeEvent].
+///
+/// Shared by `InitScreen._init` on app startup and [reloadRestoredConfigs]
+/// immediately after a local backup restore so restored settings take effect
+/// without restarting the app.
+Future<void> initRestorablePreferenceConfigs() async {
+  await initAndroidDisplayMode();
+  await initReaderControllerType();
+  await initReaderDirection();
+  await initReaderSliderPosition();
+  await initReaderType();
+  await initWebToonScrollMode();
+  await initReaderScrollByScreenPercentage();
+  await initReaderZoomScale();
+  await initReaderSideInset();
+  await initReaderWheel();
+  await initDragRegionLock();
+  await initGestureSpeed();
+  await initFullScreenPageNumber();
+  await initShowViewedMark();
+  await initTwoPageDirection();
+  await initReaderTwoPageDirection();
+  await initTheme();
+  await initPagerColumnCount();
+  await initPagerControllerMode();
+  await initPagerViewMode();
+  await initVolumeController();
+  await initReaderKeepScreenOn();
+  await initReaderBackground();
+  await initReaderDimOverlay();
+  await initNoReaderAnime();
+  await initAppOrientation();
+  await initContentConvert();
+}
+
+/// Reloads in-memory preference modules and cached lab state after a local
+/// backup restore completes.
+///
+/// When [reloadPreferences] is true, reloads all restorable appearance, theme
+/// (broadcasting [themeEvent]), reader, pager, and preload preferences without
+/// running destructive cleanup tasks. When [reloadDiscover] is true, refreshes
+/// the cached [discoverEnabled] notifier from storage.
+Future<void> reloadRestoredConfigs({
+  bool reloadPreferences = true,
+  bool reloadDiscover = true,
+}) async {
+  if (reloadPreferences) {
+    final steps = <Future<dynamic> Function()>[
+      initAndroidDisplayMode,
+      initReaderControllerType,
+      initReaderDirection,
+      initReaderSliderPosition,
+      initReaderType,
+      initWebToonScrollMode,
+      initReaderScrollByScreenPercentage,
+      initReaderZoomScale,
+      initReaderSideInset,
+      initReaderWheel,
+      initDragRegionLock,
+      initGestureSpeed,
+      initFullScreenPageNumber,
+      initShowViewedMark,
+      initTwoPageDirection,
+      initReaderTwoPageDirection,
+      initTheme,
+      initPagerColumnCount,
+      initPagerControllerMode,
+      initPagerViewMode,
+      initVolumeController,
+      initReaderKeepScreenOn,
+      initReaderBackground,
+      initReaderDimOverlay,
+      initNoReaderAnime,
+      initAppOrientation,
+      initContentConvert,
+      reloadReaderTrimEnabled,
+      reloadViewLogCleanConfig,
+      feedNetwork.reloadAllowMobilePreload,
+    ];
+    for (final step in steps) {
+      try {
+        await step();
+      } catch (error) {
+        debugPrint('Live config reload step failed: ${error.runtimeType}');
+      }
+    }
+  }
+  if (reloadDiscover) {
+    try {
+      await reloadDiscoverEnabled();
+    } catch (error) {
+      debugPrint('Live discover reload failed: ${error.runtimeType}');
+    }
+  }
+}

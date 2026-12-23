@@ -1,10 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/basic/commons.dart';
-import 'package:wnacg/configs/custom_theme.dart';
 import 'package:wnacg/screens/components/content_loading.dart';
 import 'package:wnacg/screens/components/favorite_feedback_button.dart';
-import 'package:wnacg/screens/custom_theme_edit_screen.dart';
 
 void main() {
   group('displayTextInputDialog', () {
@@ -33,7 +32,21 @@ void main() {
         src: 'initial-text',
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('确认'));
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextButton),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(FilledButton),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('确定'));
       await tester.pumpAndSettle();
       result = await unchangedFuture;
       expect(result, 'initial-text');
@@ -67,7 +80,7 @@ void main() {
       );
       expect(textField.obscureText, isTrue);
       await tester.enterText(find.byType(TextFormField), 'new-secret');
-      await tester.tap(find.text('确认'));
+      await tester.tap(find.text('确定'));
       await tester.pumpAndSettle();
       expect(await pwdFuture, 'new-secret');
     });
@@ -111,7 +124,7 @@ void main() {
       await tester.tap(
         find.descendant(
           of: find.widgetWithText(AlertDialog, 'Inner'),
-          matching: find.text('确认'),
+          matching: find.text('确定'),
         ),
       );
       await tester.pumpAndSettle();
@@ -121,7 +134,7 @@ void main() {
       await tester.tap(
         find.descendant(
           of: find.widgetWithText(AlertDialog, 'Outer'),
-          matching: find.text('确认'),
+          matching: find.text('确定'),
         ),
       );
       await tester.pumpAndSettle();
@@ -210,57 +223,220 @@ void main() {
     });
   });
 
-  group('CustomThemeEditScreen', () {
-    testWidgets('unmounting before color picker returns does not throw',
+  group('showColorPickerDialog, confirmDialog, confirmCopy & defaultToast', () {
+    testWidgets('showColorPickerDialog uses TextButton/FilledButton and returns chosen color',
         (tester) async {
-      final navKey = GlobalKey<NavigatorState>();
-      final theme = CustomTheme(
-        id: 't1',
-        name: 'Test',
-        isDark: false,
-        colors: const CustomThemeColors(
-          primary: Colors.blue,
-          scaffoldBackground: Colors.white,
-          cardColor: Colors.white,
-          appBarColor: Colors.blue,
-          appBarForeground: Colors.white,
-          bottomNavBackground: Colors.white,
-          bottomNavSelected: Colors.blue,
-          bottomNavUnselected: Colors.grey,
-          dividerColor: Colors.black12,
+      late BuildContext hostContext;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                hostContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
         ),
       );
-      final editRoute = MaterialPageRoute<bool>(
-        builder: (_) => CustomThemeEditScreen(theme: theme),
+
+      final colorFuture = showColorPickerDialog(
+        hostContext,
+        initial: Colors.blue,
+        title: '自定义强调色',
       );
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.widgetWithText(TextButton, '取消'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.widgetWithText(FilledButton, '确定'),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.enterText(find.byType(TextField), '#336699');
+      await tester.tap(find.widgetWithText(FilledButton, '确定'));
+      await tester.pumpAndSettle();
+      expect(await colorFuture, const Color(0xFF336699));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('confirmDialog styles destructive FilledButton with error colors',
+        (tester) async {
+      late BuildContext hostContext;
+      final theme = ThemeData.light(useMaterial3: false);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: theme,
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                hostContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+
+      final destructiveFuture = confirmDialog(
+        hostContext,
+        '确认删除',
+        '确定删除吗？',
+        isDestructive: true,
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.widgetWithText(TextButton, '取消'),
+        ),
+        findsOneWidget,
+      );
+      final confirmBtn = tester.widget<FilledButton>(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.widgetWithText(FilledButton, '确定'),
+        ),
+      );
+      expect(
+        confirmBtn.style?.backgroundColor?.resolve(<WidgetState>{}),
+        theme.colorScheme.error,
+      );
+      expect(
+        confirmBtn.style?.foregroundColor?.resolve(<WidgetState>{}),
+        theme.colorScheme.onError,
+      );
+
+      await tester.tap(find.widgetWithText(FilledButton, '确定'));
+      await tester.pumpAndSettle();
+      expect(await destructiveFuture, isTrue);
+    });
+
+    testWidgets('confirmCopy copies immediately without opening confirmDialog',
+        (tester) async {
+      String? copiedText;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copiedText = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
 
       await tester.pumpWidget(
         MaterialApp(
-          navigatorKey: navKey,
-          home: const Scaffold(body: Text('Root')),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () => confirmCopy(context, '测试标题'),
+                child: const Text('Copy'),
+              ),
+            ),
+          ),
         ),
       );
-      navKey.currentState!.push(editRoute);
-      await tester.pumpAndSettle();
 
-      // Open the color picker for the first color tile.
-      await tester.tap(find.byType(ListTile).at(2));
-      await tester.pumpAndSettle();
-      expect(find.byType(AlertDialog), findsOneWidget);
-
-      // Remove the underlying edit screen while the dialog stays open.
-      navKey.currentState!.removeRoute(editRoute);
+      await tester.tap(find.text('Copy'));
       await tester.pump();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(copiedText, '测试标题');
+      expect(find.text('已复制到剪切板'), findsOneWidget);
 
-      // Confirm the color picker dialog after edit screen is unmounted.
-      final actions = find.descendant(
-        of: find.byType(AlertDialog),
-        matching: find.byType(MaterialButton),
+      // Flush 2s default toast timer cleanly.
+      await tester.pump(const Duration(seconds: 3));
+      expect(find.text('已复制到剪切板'), findsNothing);
+    });
+
+    testWidgets('defaultToast positions at bottom, defaults to 2s, and respects reduce motion',
+        (tester) async {
+      // 1. Standard motion: bottom fade toast, 2s default duration.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () => defaultToast(context, '底部提示'),
+                child: const Text('ShowToast'),
+              ),
+            ),
+          ),
+        ),
       );
-      await tester.tap(actions.last);
-      await tester.pumpAndSettle();
 
-      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('ShowToast'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      final toastFinder = find.text('底部提示');
+      expect(toastFinder, findsOneWidget);
+
+      // Positioned in the lower half of the 600px viewport (bottom toast, not center).
+      expect(tester.getCenter(toastFinder).dy, greaterThan(350));
+      expect(
+        find.ancestor(of: toastFinder, matching: find.byType(FadeTransition)),
+        findsWidgets,
+      );
+      expect(
+        find.ancestor(of: toastFinder, matching: find.byType(ScaleTransition)),
+        findsNothing,
+      );
+
+      // Still visible at 1s, dismissed after 2s default duration.
+      await tester.pump(const Duration(seconds: 1));
+      expect(toastFinder, findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 1200));
+      expect(toastFinder, findsNothing);
+
+      // 2. Reduced motion: disables toast animations and preserves explicit duration override.
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(disableAnimations: true),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () =>
+                      defaultToast(context, '无动画提示', duration: 4),
+                  child: const Text('ShowReducedToast'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('ShowReducedToast'));
+      await tester.pump();
+      final reducedFinder = find.text('无动画提示');
+      expect(reducedFinder, findsOneWidget);
+      expect(tester.getCenter(reducedFinder).dy, greaterThan(350));
+      expect(
+        find.ancestor(of: reducedFinder, matching: find.byType(FadeTransition)),
+        findsNothing,
+      );
+      expect(
+        find.ancestor(of: reducedFinder, matching: find.byType(ScaleTransition)),
+        findsNothing,
+      );
+
+      // Explicit 4s duration override is preserved.
+      await tester.pump(const Duration(milliseconds: 2500));
+      expect(reducedFinder, findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(reducedFinder, findsNothing);
     });
   });
 }

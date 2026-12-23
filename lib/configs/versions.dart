@@ -6,7 +6,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'app_update.dart';
 
 const _versionAssets = 'lib/assets/version.txt';
-const _fallbackVersion = 'v1.1.1';
+const _fallbackVersion = 'v1.2.0';
 
 String _version = _fallbackVersion;
 

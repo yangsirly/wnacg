@@ -5,6 +5,7 @@ import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/backend/offline.dart' show isOfflineDownloadImageUri;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/translation_visibility.dart';
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 
 const String _viewLogTable = 'view_log';
 
@@ -56,22 +57,20 @@ Future<void> saveViewInfo(ComicSimple simple, {int? initialRank}) async {
         limit: 1,
       );
       if (rows.isEmpty) {
-        await txn.insert(
-          _viewLogTable,
-          <String, Object?>{
-            'comic_id': simple.id,
-            'title': simple.title,
-            'cover': cover,
-            'favourite_id': simple.favouriteId,
-            'last_page': rank ?? 0,
-            'viewed_at': nowMs,
-          },
-        );
+        await txn.insert(_viewLogTable, <String, Object?>{
+          'comic_id': simple.id,
+          'title': simple.title,
+          'cover': cover,
+          'favourite_id': simple.favouriteId,
+          'last_page': rank ?? 0,
+          'viewed_at': nowMs,
+        });
       } else {
         final existingTitle = rows.first['title'] as String? ?? '';
         final storedCover = rows.first['cover'] as String? ?? '';
-        final existingCover =
-            isOfflineDownloadImageUri(storedCover) ? '' : storedCover;
+        final existingCover = isOfflineDownloadImageUri(storedCover)
+            ? ''
+            : storedCover;
         await txn.update(
           _viewLogTable,
           <String, Object?>{
@@ -79,8 +78,9 @@ Future<void> saveViewInfo(ComicSimple simple, {int? initialRank}) async {
                 ? existingTitle
                 : (simple.title.isNotEmpty ? simple.title : existingTitle),
             'cover': cover.isNotEmpty ? cover : existingCover,
-            'favourite_id':
-                offlineCover ? rows.first['favourite_id'] : simple.favouriteId,
+            'favourite_id': offlineCover
+                ? rows.first['favourite_id']
+                : simple.favouriteId,
             if (rank != null) 'last_page': rank,
             'viewed_at': nowMs,
           },
@@ -105,25 +105,19 @@ Future<void> updateViewLog(int id, int initRank) async {
     await database.transaction((txn) async {
       final updated = await txn.update(
         _viewLogTable,
-        <String, Object?>{
-          'last_page': rank,
-          'viewed_at': nowMs,
-        },
+        <String, Object?>{'last_page': rank, 'viewed_at': nowMs},
         where: 'comic_id = ?',
         whereArgs: <Object?>[id],
       );
       if (updated == 0) {
-        await txn.insert(
-          _viewLogTable,
-          <String, Object?>{
-            'comic_id': id,
-            'title': '',
-            'cover': '',
-            'favourite_id': 0,
-            'last_page': rank,
-            'viewed_at': nowMs,
-          },
-        );
+        await txn.insert(_viewLogTable, <String, Object?>{
+          'comic_id': id,
+          'title': '',
+          'cover': '',
+          'favourite_id': 0,
+          'last_page': rank,
+          'viewed_at': nowMs,
+        });
       }
     });
   });
@@ -148,17 +142,14 @@ Future<void> saveChapterProgress(int id, int initRank) async {
         limit: 1,
       );
       if (rows.isEmpty) {
-        await txn.insert(
-          _viewLogTable,
-          <String, Object?>{
-            'comic_id': id,
-            'title': '',
-            'cover': '',
-            'favourite_id': 0,
-            'last_page': rank,
-            'viewed_at': nowMs,
-          },
-        );
+        await txn.insert(_viewLogTable, <String, Object?>{
+          'comic_id': id,
+          'title': '',
+          'cover': '',
+          'favourite_id': 0,
+          'last_page': rank,
+          'viewed_at': nowMs,
+        });
       } else {
         final existingTitle = rows.first['title'] as String? ?? '';
         final existingCover = rows.first['cover'] as String? ?? '';
@@ -195,6 +186,7 @@ Future<int> loadViewLog(int id) async {
 }
 
 const String _readerPositionPrefix = 'reader_position52:';
+const String _readerPositionPrefixUpperBound = 'reader_position52;';
 
 String _readerPositionKey(int id, String mode, String direction) {
   if (mode != 'webtoon' && mode != 'webToonFreeZoom') {
@@ -288,9 +280,11 @@ Future<Map<String, bool>> hasViewLogs(List<int> ids) async {
   final uniqueIds = ids.toSet().toList(growable: false);
   final viewedIds = <int>{};
 
-  for (var start = 0;
-      start < uniqueIds.length;
-      start += historyBatchQueryChunkSize) {
+  for (
+    var start = 0;
+    start < uniqueIds.length;
+    start += historyBatchQueryChunkSize
+  ) {
     final end = start + historyBatchQueryChunkSize < uniqueIds.length
         ? start + historyBatchQueryChunkSize
         : uniqueIds.length;
@@ -329,12 +323,92 @@ Future<void> autoClearViewLog({required int time}) async {
   await _runHistoryWrite((database) async {
     final cutoffMs = DateTime.now().millisecondsSinceEpoch - time;
     await database.transaction((txn) async {
-      await txn.rawDelete(
-        'DELETE FROM properties WHERE k GLOB ? AND k IN '
-        '(SELECT p.k FROM properties p JOIN $_viewLogTable h '
-        "ON p.k GLOB (? || h.comic_id || ':*') WHERE h.viewed_at < ?)",
-        <Object?>['$_readerPositionPrefix*', _readerPositionPrefix, cutoffMs],
+      final candidateRows = await txn.query(
+        'properties',
+        columns: const <String>['k'],
+        where: 'k >= ? AND k < ?',
+        whereArgs: const <Object?>[
+          _readerPositionPrefix,
+          _readerPositionPrefixUpperBound,
+        ],
       );
+      if (candidateRows.isNotEmpty) {
+        final keysByComicId = <int, List<String>>{};
+        for (final row in candidateRows) {
+          final key = row['k'];
+          if (key is! String || !key.startsWith(_readerPositionPrefix)) {
+            continue;
+          }
+          final separatorIndex = key.indexOf(':', _readerPositionPrefix.length);
+          if (separatorIndex <= _readerPositionPrefix.length) {
+            continue;
+          }
+          final rawSegment = key.substring(
+            _readerPositionPrefix.length,
+            separatorIndex,
+          );
+          final parsedId = int.tryParse(rawSegment);
+          if (parsedId == null || parsedId.toString() != rawSegment) {
+            continue;
+          }
+          keysByComicId.putIfAbsent(parsedId, () => <String>[]).add(key);
+        }
+
+        if (keysByComicId.isNotEmpty) {
+          final candidateIds = keysByComicId.keys.toList(growable: false);
+          final expiredIds = <int>{};
+          for (
+            var start = 0;
+            start < candidateIds.length;
+            start += historyBatchQueryChunkSize
+          ) {
+            final end = start + historyBatchQueryChunkSize < candidateIds.length
+                ? start + historyBatchQueryChunkSize
+                : candidateIds.length;
+            final chunk = candidateIds.sublist(start, end);
+            final placeholders = List<String>.filled(
+              chunk.length,
+              '?',
+            ).join(', ');
+            final expiredRows = await txn.rawQuery(
+              'SELECT comic_id FROM $_viewLogTable '
+              'WHERE viewed_at < ? AND comic_id IN ($placeholders)',
+              <Object?>[cutoffMs, ...chunk],
+            );
+            for (final row in expiredRows) {
+              final rawId = row['comic_id'];
+              if (rawId is num) {
+                expiredIds.add(rawId.toInt());
+              }
+            }
+          }
+
+          if (expiredIds.isNotEmpty) {
+            final keysToDelete = <String>[
+              for (final comicId in expiredIds) ...?keysByComicId[comicId],
+            ];
+            for (
+              var start = 0;
+              start < keysToDelete.length;
+              start += historyBatchQueryChunkSize
+            ) {
+              final end =
+                  start + historyBatchQueryChunkSize < keysToDelete.length
+                  ? start + historyBatchQueryChunkSize
+                  : keysToDelete.length;
+              final chunk = keysToDelete.sublist(start, end);
+              final placeholders = List<String>.filled(
+                chunk.length,
+                '?',
+              ).join(', ');
+              await txn.rawDelete(
+                'DELETE FROM properties WHERE k IN ($placeholders)',
+                chunk,
+              );
+            }
+          }
+        }
+      }
       await txn.delete(
         _viewLogTable,
         where: 'viewed_at < ?',
@@ -360,8 +434,9 @@ Future<FetchComicResult> fetchHistory(int page) async {
       'WHERE $_historyEntryWhereClause',
     );
     final total = countRows.isEmpty ? 0 : _toInt(countRows.first['cnt']);
-    final maxPage =
-        total == 0 ? 1 : (total + historyPageSize - 1) ~/ historyPageSize;
+    final maxPage = total == 0
+        ? 1
+        : (total + historyPageSize - 1) ~/ historyPageSize;
 
     if (total == 0 || offset >= total) {
       return FetchComicResult(
@@ -373,12 +448,7 @@ Future<FetchComicResult> fetchHistory(int page) async {
 
     final rows = await txn.query(
       _viewLogTable,
-      columns: const <String>[
-        'comic_id',
-        'title',
-        'cover',
-        'favourite_id',
-      ],
+      columns: const <String>['comic_id', 'title', 'cover', 'favourite_id'],
       where: _historyEntryWhereClause,
       orderBy: 'viewed_at DESC, comic_id DESC',
       limit: historyPageSize,
@@ -417,6 +487,11 @@ Future<void> clearHistory() async {
     });
   });
   await clearCachedComicTranslationStatuses();
+  try {
+    await sharedComicTagCache.clear();
+  } catch (_) {
+    // Best-effort local cache cleanup; must not break history clear.
+  }
 }
 
 /// Removes a single comic's view log entry by [id].
@@ -436,6 +511,11 @@ Future<void> clearHistoryById(int id) async {
     });
   });
   await removeCachedComicTranslationStatus(id);
+  try {
+    await sharedComicTagCache.removeWork(id);
+  } catch (_) {
+    // Best-effort local cache cleanup; must not break single-item delete.
+  }
 }
 
 int _normalizeRank(int rank) => rank < 0 ? 0 : rank;

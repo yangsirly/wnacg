@@ -11,10 +11,17 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import 'recommend_store.dart';
 
 /// Isolated `properties` KV key for persistent discovery seen/dismissed IDs.
 const String labDiscoveryStatePropertyKey = 'lab_discovery_state_v1';
+
+/// Isolated `properties` KV key for persisting the user's Wide vs Manual
+/// discovery mode choice across sessions without altering
+/// `lab_discovery_state_v1` or `lab_tag_recommend_v1`.
+const String labDiscoveryWideModePropertyKey = 'lab_discovery_wide_mode_v1';
 
 const int _discoveryStateSchemaVersion = 1;
 
@@ -264,4 +271,108 @@ bool _sameList(List<int> a, List<int> b) {
     }
   }
   return true;
+}
+
+/// Serialized KV preference store for Wide vs Manual mode in
+/// `RecommendDiscoveryScreen`.
+///
+/// Stored values:
+/// - `''` (absent): no explicit user override (`null`), default to Wide mode
+///   when an active Recommend preference profile exists.
+/// - `'wide'` (or `'true'`): user selected Wide mode (`true`).
+/// - `'manual'` (or `'false'`): user selected Manual mode (`false`).
+class DiscoveryModePreferenceStore {
+  final RecommendKvStore _kv;
+  Future<void>? _mutationLock;
+  bool _loaded = false;
+  bool? _cachedWideMode;
+
+  DiscoveryModePreferenceStore({RecommendKvStore? kv})
+    : _kv = kv ?? const StorageRecommendKvStore();
+
+  bool get isLoaded => _loaded;
+  bool? get cachedWideMode => _cachedWideMode;
+
+  Future<T> _runSerialized<T>(Future<T> Function() action) async {
+    final previous = _mutationLock;
+    final current = Completer<void>();
+    final currentFuture = current.future;
+    _mutationLock = currentFuture;
+    try {
+      if (previous != null) {
+        await previous;
+      }
+      return await action();
+    } finally {
+      if (identical(_mutationLock, currentFuture)) {
+        _mutationLock = null;
+      }
+      if (!current.isCompleted) {
+        current.complete();
+      }
+    }
+  }
+
+  static bool? parseValue(String raw) {
+    switch (raw.trim().toLowerCase()) {
+      case 'wide':
+      case 'true':
+        return true;
+      case 'manual':
+      case 'false':
+        return false;
+      default:
+        return null;
+    }
+  }
+
+  Future<bool?> load({bool forceReload = false}) {
+    if (_loaded && !forceReload) {
+      return Future<bool?>.value(_cachedWideMode);
+    }
+    return _runSerialized(() async {
+      if (_loaded && !forceReload) {
+        return _cachedWideMode;
+      }
+      try {
+        final raw = await _kv.read(labDiscoveryWideModePropertyKey);
+        _cachedWideMode = parseValue(raw);
+        _loaded = true;
+      } catch (_) {
+        // Missing/uninitialized local KV degrades safely to default.
+      }
+      return _cachedWideMode;
+    });
+  }
+
+  Future<bool> save(bool wide) {
+    return _runSerialized(() async {
+      try {
+        await _kv.write(
+          labDiscoveryWideModePropertyKey,
+          wide ? 'wide' : 'manual',
+        );
+        _cachedWideMode = wide;
+        _loaded = true;
+        return true;
+      } catch (_) {
+        return false;
+      }
+    });
+  }
+}
+
+DiscoveryModePreferenceStore discoveryModePreferenceStore =
+    DiscoveryModePreferenceStore();
+
+@visibleForTesting
+void configureDiscoveryModePreferenceForTest({
+  RecommendKvStore? kv,
+}) {
+  discoveryModePreferenceStore = DiscoveryModePreferenceStore(kv: kv);
+}
+
+@visibleForTesting
+void resetDiscoveryModePreferenceForTest() {
+  discoveryModePreferenceStore = DiscoveryModePreferenceStore();
 }

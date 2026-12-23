@@ -4,12 +4,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/screens/components/official_webview_scaffold.dart';
 import 'package:wnacg/screens/site_login_screen.dart';
 
 const Key officialCommentScreenKey = ValueKey('official_comment_screen');
-const Key officialCommentStatusBarKey = ValueKey(
-  'official_comment_status_bar',
-);
+const Key officialCommentStatusBarKey = ValueKey('official_comment_status_bar');
 const Key officialCommentReturnButtonKey = ValueKey(
   'official_comment_return_button',
 );
@@ -63,11 +62,7 @@ class OfficialCommentPolicy {
     if (!_isTrustedOrigin(origin)) return null;
     final path = commentIndexPath(comicId);
     if (path == null) return null;
-    return Uri(
-      scheme: 'https',
-      host: origin.host.toLowerCase(),
-      path: path,
-    );
+    return Uri(scheme: 'https', host: origin.host.toLowerCase(), path: path);
   }
 
   static OfficialCommentNavigationScope evaluateTopLevelNavigation({
@@ -89,9 +84,7 @@ class OfficialCommentPolicy {
       return OfficialCommentNavigationScope.blockedBySecurityPolicy;
     }
     final indexPath = commentIndexPath(comicId);
-    if (indexPath != null &&
-        target.path == indexPath &&
-        target.query.isEmpty) {
+    if (indexPath != null && target.path == indexPath && target.query.isEmpty) {
       return OfficialCommentNavigationScope.commentIndex;
     }
     if (indexPath != null && _isCommentPagination(target, comicId)) {
@@ -228,12 +221,8 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
   late final String _os;
   _CommentNotice _notice = _CommentNotice.hint;
 
-  bool get _isAndroid => _os.trim().toLowerCase() == 'android';
   bool get _webViewSupported =>
       LoginWebViewPolicy.isSupportedOperatingSystem(_os);
-  bool get _usesDartIntercept =>
-      LoginWebViewPolicy.usesDartRequestInterception(_os);
-  bool get _usesContentBlockers => LoginWebViewPolicy.usesContentBlockers(_os);
 
   @override
   void initState() {
@@ -243,41 +232,16 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
       _configError = '作品编号无效，无法打开评论区';
       return;
     }
-    final origin = _resolveOrigin();
+    final origin = OfficialWebViewConfig.resolveOrigin(
+      hostOverride: widget.hostOverride,
+      requireValidPublicHttpsHost: true,
+    );
     if (origin == null) {
       _configError = '当前分流不是有效的 HTTPS 站点来源，已拒绝打开评论区';
       return;
     }
     _originUri = origin;
     _popupGuard = LoginWebViewPopupGuard(origin: origin);
-  }
-
-  Uri? _resolveOrigin() {
-    String? raw;
-    if (widget.hostOverride != null) {
-      raw = widget.hostOverride;
-    } else {
-      try {
-        raw = host_config.host;
-      } catch (_) {
-        raw = host_config.defaultSiteHost;
-      }
-    }
-    if (raw == null || raw.trim().isEmpty) return null;
-    final normalized = host_config.normalizeValidHttpsHost(raw);
-    if (normalized == null) return null;
-    final parsed = Uri.tryParse(normalized);
-    if (parsed == null ||
-        parsed.scheme.toLowerCase() != 'https' ||
-        parsed.host.isEmpty ||
-        parsed.userInfo.isNotEmpty ||
-        parsed.hasQuery ||
-        parsed.hasFragment ||
-        (parsed.hasPort && parsed.port != 443) ||
-        (parsed.path.isNotEmpty && parsed.path != '/')) {
-      return null;
-    }
-    return Uri(scheme: 'https', host: parsed.host.toLowerCase());
   }
 
   @override
@@ -386,14 +350,11 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
   }
 
   bool _handleCreateWindow(Uri? target) {
-    try {
-      final allowed = _popupGuard?.handleCreateWindow(target) ?? false;
-      if (!allowed) _setNotice(_CommentNotice.security);
-      return allowed;
-    } catch (_) {
-      _setNotice(_CommentNotice.security);
-      return false;
-    }
+    return OfficialWebViewConfig.handleCreateWindowFailClosed(
+      popupGuard: _popupGuard,
+      target: target,
+      onBlocked: () => _setNotice(_CommentNotice.security),
+    );
   }
 
   Future<void> _loadCommentPage(
@@ -432,12 +393,9 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final actionFg =
-        theme.appBarTheme.foregroundColor ??
-        (theme.useMaterial3
-            ? theme.colorScheme.onSurface
-            : theme.colorScheme.onPrimary);
-    final reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final actionFg = OfficialWebViewConfig.appBarActionForeground(theme);
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
     final showStatus =
         _configError == null && _originUri != null && _webViewSupported;
 
@@ -449,30 +407,12 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(2),
-          child: ValueListenableBuilder<double>(
-            valueListenable: _progress,
-            builder: (_, value, _) {
-              if (value <= 0 || value >= 1) {
-                return const SizedBox(height: 2);
-              }
-              if (reduceMotion) {
-                return SizedBox(
-                  key: officialCommentStaticProgressKey,
-                  height: 2,
-                  child: ColoredBox(color: actionFg),
-                );
-              }
-              return LinearProgressIndicator(
-                key: officialCommentProgressBarKey,
-                value: value,
-                minHeight: 2,
-                backgroundColor: Colors.transparent,
-                valueColor: AlwaysStoppedAnimation<Color>(actionFg),
-              );
-            },
-          ),
+        bottom: OfficialWebViewProgressBar(
+          progress: _progress,
+          color: actionFg,
+          progressBarKey: officialCommentProgressBarKey,
+          staticProgressKey: officialCommentStaticProgressKey,
+          reduceMotion: reduceMotion,
         ),
       ),
       body: Column(
@@ -487,48 +427,20 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
   Widget _buildBody(BuildContext context) {
     final configError = _configError;
     if (configError != null) {
-      return _buildConfigMessage(context, configError);
+      return OfficialWebViewConfigMessage(message: configError);
     }
     final origin = _originUri;
     if (origin == null) {
-      return _buildConfigMessage(
-        context,
-        '当前分流不是有效的 HTTPS 站点来源，已拒绝打开评论区',
+      return const OfficialWebViewConfigMessage(
+        message: '当前分流不是有效的 HTTPS 站点来源，已拒绝打开评论区',
       );
     }
     if (!_webViewSupported) {
-      return _buildConfigMessage(
-        context,
-        '当前系统未启用内置评论区页面，请在 Android、iOS、macOS 或 Windows 上打开官网评论区',
+      return const OfficialWebViewConfigMessage(
+        message: '当前系统未启用内置评论区页面，请在 Android、iOS、macOS 或 Windows 上打开官网评论区',
       );
     }
     return _buildWebView(origin);
-  }
-
-  Widget _buildConfigMessage(BuildContext context, String message) {
-    final theme = Theme.of(context);
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.lock_outline,
-              size: 36,
-              color: theme.colorScheme.onSurface.withValues(alpha: 0.65),
-            ),
-            const SizedBox(height: 10),
-            Text(message, textAlign: TextAlign.center),
-            const SizedBox(height: 14),
-            OutlinedButton(
-              onPressed: () => Navigator.of(context).maybePop(),
-              child: const Text('关闭'),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 
   Widget _buildStatusBar(BuildContext context) {
@@ -552,7 +464,7 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
         bg = isDark ? Colors.teal.shade900.withAlpha(140) : Colors.teal.shade50;
         fg = isDark ? Colors.teal.shade200 : Colors.teal.shade800;
         icon = Icons.verified_user_outlined;
-        trailing = _buildBannerButton(
+        trailing = OfficialWebViewBannerButton(
           key: officialCommentReturnButtonKey,
           label: '返回评论区',
           onPressed: _reloadCommentPage,
@@ -560,10 +472,12 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
         break;
       case _CommentNotice.blocked:
         text = '已拦截评论区以外的页面，请点「返回评论区」继续';
-        bg = isDark ? Colors.amber.shade900.withAlpha(110) : Colors.amber.shade50;
+        bg = isDark
+            ? Colors.amber.shade900.withAlpha(110)
+            : Colors.amber.shade50;
         fg = isDark ? Colors.amber.shade200 : Colors.orange.shade900;
         icon = Icons.block_outlined;
-        trailing = _buildBannerButton(
+        trailing = OfficialWebViewBannerButton(
           key: officialCommentReturnButtonKey,
           label: '返回评论区',
           onPressed: _reloadCommentPage,
@@ -574,7 +488,7 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
         bg = isDark ? Colors.red.shade900.withAlpha(140) : Colors.red.shade50;
         fg = isDark ? Colors.red.shade200 : Colors.red.shade800;
         icon = Icons.shield_outlined;
-        trailing = _buildBannerButton(
+        trailing = OfficialWebViewBannerButton(
           key: officialCommentReturnButtonKey,
           label: '返回评论区',
           onPressed: _reloadCommentPage,
@@ -585,7 +499,7 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
         bg = isDark ? Colors.red.shade900.withAlpha(140) : Colors.red.shade50;
         fg = isDark ? Colors.red.shade200 : Colors.red.shade800;
         icon = Icons.error_outline;
-        trailing = _buildBannerButton(
+        trailing = OfficialWebViewBannerButton(
           key: officialCommentRetryButtonKey,
           label: '重试',
           onPressed: _reloadCommentPage,
@@ -593,43 +507,13 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
         break;
     }
 
-    return Container(
+    return OfficialWebViewStatusBanner(
       key: officialCommentStatusBarKey,
-      width: double.infinity,
-      color: bg,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      child: Row(
-        children: [
-          Icon(icon, size: 15, color: fg),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              text,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12, color: fg, height: 1.3),
-            ),
-          ),
-          ?trailing,
-        ],
-      ),
-    );
-  }
-
-  Widget _buildBannerButton({
-    required Key key,
-    required String label,
-    required VoidCallback onPressed,
-  }) {
-    return TextButton(
-      key: key,
-      onPressed: onPressed,
-      style: TextButton.styleFrom(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-        minimumSize: const Size(0, 28),
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      ),
-      child: Text(label, style: const TextStyle(fontSize: 12)),
+      backgroundColor: bg,
+      foregroundColor: fg,
+      icon: icon,
+      text: text,
+      trailing: trailing,
     );
   }
 
@@ -639,7 +523,7 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
       comicId: widget.comicId,
     );
     if (commentUri == null) {
-      return _buildConfigMessage(context, '评论页地址无效，已拒绝打开');
+      return const OfficialWebViewConfigMessage(message: '评论页地址无效，已拒绝打开');
     }
     final testBuilder = widget.webViewBuilderForTest;
     if (testBuilder != null) {
@@ -675,36 +559,12 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
 
     return InAppWebView(
       initialUrlRequest: URLRequest(url: WebUri(commentUri.toString())),
-      initialUserScripts: LoginWebViewPopupGuard.buildInitialUserScripts(
+      initialUserScripts: OfficialWebViewConfig.buildInitialUserScripts(
         origin: origin,
         operatingSystem: _os,
       ),
-      initialSettings: InAppWebViewSettings(
-        javaScriptEnabled: true,
-        userAgent: account.accountDefaultUserAgent,
-        domStorageEnabled: true,
-        thirdPartyCookiesEnabled: false,
-        allowsInlineMediaPlayback: true,
-        mediaPlaybackRequiresUserGesture: true,
-        javaScriptCanOpenWindowsAutomatically: false,
-        // Android 仅在 supportMultipleWindows 为 true 时回调 onCreateWindow。
-        supportMultipleWindows: _isAndroid,
-        regexToCancelSubFramesLoading: _isAndroid
-            ? LoginWebViewPolicy.androidSubframeCancelUrlRegex
-            : null,
-        mixedContentMode: _isAndroid
-            ? MixedContentMode.MIXED_CONTENT_NEVER_ALLOW
-            : null,
-        useShouldOverrideUrlLoading: true,
-        useShouldInterceptRequest: _usesDartIntercept,
-        allowFileAccess: false,
-        allowContentAccess: false,
-        allowFileAccessFromFileURLs: false,
-        allowUniversalAccessFromFileURLs: false,
-        geolocationEnabled: false,
-        contentBlockers: _usesContentBlockers
-            ? LoginWebViewPolicy.buildIosMacOsContentBlockers()
-            : const <ContentBlocker>[],
+      initialSettings: OfficialWebViewConfig.buildHardenedSettings(
+        operatingSystem: _os,
       ),
       onWebViewCreated: (controller) {
         _controller = controller;
@@ -734,40 +594,23 @@ class _OfficialCommentScreenState extends State<OfficialCommentScreen> {
         target: action.request.url,
         isForMainFrame: action.isForMainFrame != false,
       ),
-      shouldInterceptRequest: _usesDartIntercept
-          ? (_, request) async {
-              try {
-                if (!_isAndroid) {
-                  // Windows WebView2 将全部请求标记为主框架，按子资源白名单过滤；
-                  // 顶层路径限制由 shouldOverrideUrlLoading/onLoadStart 兜底。
-                  return LoginWebViewPolicy.interceptSubresourceRequest(
-                    origin: origin,
-                    target: request.url,
-                  );
-                }
-                final isMainFrame = request.isForMainFrame == true;
-                if (!isMainFrame) {
-                  return LoginWebViewPolicy.interceptSubresourceRequest(
-                    origin: origin,
-                    target: request.url,
-                  );
-                }
-                final target = request.url;
-                if (target.toString().toLowerCase() == 'about:blank') {
-                  return null;
-                }
-                final scope = OfficialCommentPolicy.evaluateTopLevelNavigation(
-                  origin: origin,
-                  target: target,
-                  comicId: widget.comicId,
-                );
-                if (OfficialCommentPolicy.allowsTopLevel(scope)) return null;
-                return LoginWebViewPolicy.buildBlockedSubresourceResponse();
-              } catch (_) {
-                return LoginWebViewPolicy.buildBlockedSubresourceResponse();
-              }
-            }
-          : null,
+      shouldInterceptRequest: OfficialWebViewConfig.buildShouldInterceptRequest(
+        origin: origin,
+        operatingSystem: _os,
+        onAndroidMainFrameRequest: (request) async {
+          final target = request.url;
+          if (target.toString().toLowerCase() == 'about:blank') {
+            return null;
+          }
+          final scope = OfficialCommentPolicy.evaluateTopLevelNavigation(
+            origin: origin,
+            target: target,
+            comicId: widget.comicId,
+          );
+          if (OfficialCommentPolicy.allowsTopLevel(scope)) return null;
+          return LoginWebViewPolicy.buildBlockedSubresourceResponse();
+        },
+      ),
     );
   }
 }

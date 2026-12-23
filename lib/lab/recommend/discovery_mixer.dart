@@ -30,20 +30,22 @@ import 'dart:math' as math;
 import 'package:wnacg/basic/entities.dart';
 
 import 'recommend_helpers.dart';
+import 'scoring_kernel.dart';
 import 'tag_engine.dart';
 import 'tag_exposure.dart';
+
+export 'scoring_kernel.dart'
+    show
+        computeLocalTagRarityFactors,
+        computeTagGeneralityFactor,
+        computeTagGeneralityFactors;
 
 const double _orderedFallbackBase =
     0.002; // strictly below 1 opened read (0.003)
 const double _orderedFallbackDecay = 0.25;
-const double _multiMatchBonusRate = 0.15;
 const double _multiExposureDecay = 0.12;
 const double _multiExposureFloor = 0.80;
 const double _singleExposureDecay = 0.50;
-const double _rarityFactorFloor = 0.50;
-const int _rarityMinPoolDocs = 4;
-const double _generalityLogAlpha = 0.10;
-const double _generalityFactorFloor = 0.55;
 const int _maxConsecutiveSingleTag = 3;
 const int _maxPrimaryMultiBuckets = 8;
 const int _maxPrimarySingleBuckets = 8;
@@ -227,74 +229,6 @@ List<String> suggestedDiscoveryTags(
 /// - [priorPicks] seeds bounded route exposure from a previous page/reveal
 ///   without changing scores; each non-ubiquitous positive matched tag consumes
 ///   exposure, while ubiquitous metadata labels do not create quotas.
-/// Computes deterministic local rarity (IDF-like) multipliers in `[0.5, 1.0]`
-/// from surviving candidate-pool document frequencies.
-///
-/// This measures local pool concentration rather than global site popularity.
-/// Returns uniform `1.0` factors when [totalDocs] `< 4` or fewer than 2 tags
-/// are present. Balanced tags receive equal factors (`1.0`). Zero external data
-/// or invented tags are used.
-Map<String, double> computeLocalTagRarityFactors(
-  Map<String, int> tagDocCounts,
-  int totalDocs,
-) {
-  if (tagDocCounts.isEmpty) {
-    return const <String, double>{};
-  }
-  if (totalDocs < _rarityMinPoolDocs || tagDocCounts.length < 2) {
-    return <String, double>{
-      for (final key in tagDocCounts.keys) key: 1.0,
-    };
-  }
-  final rawIdf = <String, double>{};
-  var maxIdf = 0.0;
-  for (final entry in tagDocCounts.entries) {
-    final df = entry.value < 0 ? 0 : entry.value;
-    final idf = math.log((totalDocs + 1.0) / (df + 1.0)) + 1.0;
-    rawIdf[entry.key] = idf;
-    if (idf > maxIdf) {
-      maxIdf = idf;
-    }
-  }
-  if (!maxIdf.isFinite || maxIdf <= 0.0) {
-    return <String, double>{
-      for (final key in tagDocCounts.keys) key: 1.0,
-    };
-  }
-  return <String, double>{
-    for (final entry in rawIdf.entries)
-      entry.key: quantizeRecommendScore(
-        (entry.value / maxIdf).clamp(_rarityFactorFloor, 1.0).toDouble(),
-      ),
-  };
-}
-
-/// Computes a bounded, log-compressed generality dampener in `[0.55, 1.0]`
-/// from an observed tag [maxPage].
-///
-/// Treats [maxPage] strictly as a noisy soft signal (never an exact count or
-/// hard filter): missing or `<= 1` values return neutral `1.0`, and very large
-/// page counts saturate at `0.55`.
-double computeTagGeneralityFactor(int? maxPage) {
-  if (maxPage == null || maxPage <= 1) {
-    return 1.0;
-  }
-  final factor = 1.0 / (1.0 + _generalityLogAlpha * math.log(maxPage));
-  return quantizeRecommendScore(factor.clamp(_generalityFactorFloor, 1.0).toDouble());
-}
-
-/// Computes bounded generality dampeners in `[0.55, 1.0]` for observed tag
-/// `maxPage` counts. Positive tags only; neutral/negative tags are unaffected.
-Map<String, double> computeTagGeneralityFactors(Map<String, int> tagMaxPages) {
-  if (tagMaxPages.isEmpty) {
-    return const <String, double>{};
-  }
-  return <String, double>{
-    for (final entry in tagMaxPages.entries)
-      entry.key: computeTagGeneralityFactor(entry.value),
-  };
-}
-
 List<DiscoveryPick> mixDiscovery({
   required TagPreferenceProfile profile,
   required Map<String, List<ComicSimple>> byTag,
@@ -427,30 +361,13 @@ List<DiscoveryPick> mixDiscovery({
   }
 
   Map<String, double> rarityFactors = const <String, double>{};
-  Map<String, double> generalityFactors = const <String, double>{};
-  if (tagMaxPages != null && tagMaxPages.isNotEmpty) {
-    final canonicalMaxPages = <String, int>{};
-    for (final entry in tagMaxPages.entries) {
-      if (entry.value <= 1) {
-        continue;
-      }
-      final cleaned = _cleanTagText(entry.key);
-      if (cleaned.isEmpty) {
-        continue;
-      }
-      final canonical = profile.tagKey(cleaned);
-      if (canonical.isEmpty) {
-        continue;
-      }
-      final prev = canonicalMaxPages[canonical] ?? 0;
-      if (entry.value > prev) {
-        canonicalMaxPages[canonical] = entry.value;
-      }
-    }
-    if (canonicalMaxPages.isNotEmpty) {
-      generalityFactors = computeTagGeneralityFactors(canonicalMaxPages);
-    }
-  }
+  final generalityFactors = buildCanonicalTagGeneralityFactors(
+    tagMaxPages: tagMaxPages,
+    canonicalizeTag: (raw) {
+      final cleaned = _cleanTagText(raw);
+      return cleaned.isEmpty ? '' : profile.tagKey(cleaned);
+    },
+  );
 
   Map<String, double>? effectiveWeights;
   if (applyTagRarity || generalityFactors.isNotEmpty) {
@@ -468,13 +385,11 @@ List<DiscoveryPick> mixDiscovery({
     }
     effectiveWeights = <String, double>{
       for (final meta in sortedTags)
-        meta.canonicalKey: meta.weight > 0.0
-            ? quantizeRecommendScore(
-                meta.weight *
-                    (rarityFactors[meta.canonicalKey] ?? 1.0) *
-                    (generalityFactors[meta.canonicalKey] ?? 1.0),
-              )
-            : meta.weight,
+        meta.canonicalKey: computeEffectiveTagWeight(
+          meta.weight,
+          generalityFactor: generalityFactors[meta.canonicalKey] ?? 1.0,
+          rarityFactor: rarityFactors[meta.canonicalKey] ?? 1.0,
+        ),
     };
     int compareEffective(_TagMeta a, _TagMeta b) {
       final byWeight = effectiveWeights![b.canonicalKey]!.compareTo(
@@ -518,34 +433,25 @@ List<DiscoveryPick> mixDiscovery({
       for (final key in acc.matchedCanonicalTags) tagMetas[key]!,
     ]..sort(compareCandidateMeta);
 
-    var scoreSum = 0.0;
-    var positiveCount = 0;
-    var negativeCount = 0;
     int? bestOrderedRank;
+    final tagWeights = <({String canonicalTag, double rawWeight})>[];
 
     for (final meta in matchedMetas) {
-      final weight = effectiveWeights != null
-          ? effectiveWeights[meta.canonicalKey]!
-          : meta.weight;
-      scoreSum += weight;
-      if (meta.weight > 0.0) {
-        positiveCount++;
-      } else if (meta.weight < 0.0) {
-        negativeCount++;
-      }
+      tagWeights.add((canonicalTag: meta.canonicalKey, rawWeight: meta.weight));
       final ord = meta.orderedRank;
       if (ord != null && (bestOrderedRank == null || ord < bestOrderedRank)) {
         bestOrderedRank = ord;
       }
     }
 
-    var totalScore = scoreSum;
-    if (positiveCount >= 2 && scoreSum > 0.0) {
-      final bonusMultiplier =
-          _multiMatchBonusRate * (1.0 - (1.0 / positiveCount));
-      totalScore = scoreSum * (1.0 + bonusMultiplier);
-    }
-    final finalScore = quantizeRecommendScore(totalScore);
+    final scored = scoreCandidateTagWeights(
+      tagWeights,
+      generalityFactors: generalityFactors,
+      rarityFactors: rarityFactors,
+    );
+    final positiveCount = scored.positiveMatchCount;
+    final negativeCount = scored.negativeMatchCount;
+    final finalScore = scored.score;
 
     final isMultiMatch = finalScore > 0.0
         ? positiveCount >= 2

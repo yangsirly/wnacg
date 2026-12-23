@@ -108,7 +108,9 @@ String _bannerText(WidgetTester tester, Key key) {
   final banner = find.byKey(key);
   expect(banner, findsOneWidget);
   return tester
-      .widgetList<Text>(find.descendant(of: banner, matching: find.byType(Text)))
+      .widgetList<Text>(
+        find.descendant(of: banner, matching: find.byType(Text)),
+      )
       .map((t) => t.data ?? '')
       .join(' ');
 }
@@ -300,9 +302,7 @@ void main() {
             autoFirstStageEnrichForTest: true,
             detailEnrichDelayForTest: Duration.zero,
             tagPageLoaderForTest: (tag, page) async => FetchComicResult(
-              comics: <ComicSimple>[
-                for (var i = 201; i <= 206; i++) _comic(i),
-              ],
+              comics: <ComicSimple>[for (var i = 201; i <= 206; i++) _comic(i)],
               currentPage: 1,
               maxPage: 1,
             ),
@@ -373,149 +373,156 @@ void main() {
       expect(reason301, contains('命中偏好标签：Alpha'));
       expect(reason301, isNot(contains('RandomOfficial1')));
 
-      final reason302 = tester
-          .widget<Text>(find.byKey(discoveryReasonKey(302)))
-          .data!;
-      expect(reason302, '详情已核验（暂无正向偏好命中）');
-      expect(reason302, isNot(contains('UnmatchedOfficialA')));
-      expect(reason302, isNot(contains('UnmatchedOfficialB')));
+      // Under the strict quality gate, neutral (score == 0.0) candidates with
+      // zero positive preference match are filtered out rather than backfilled.
+      expect(find.byKey(discoveryReasonKey(302)), findsNothing);
+      expect(find.textContaining('UnmatchedOfficialA'), findsNothing);
+      expect(find.textContaining('UnmatchedOfficialB'), findsNothing);
     },
   );
 
-  testWidgets('low-score filtered work is not backfilled after deep scan rerank', (
-    tester,
-  ) async {
-    _useTallSurface(tester);
-    final controller = await _buildController(
-      orderedTags: const <String>['Alpha', 'Beta', 'Gamma', 'Delta'],
-      excludedTags: const <String>['Blocked'],
-    );
+  testWidgets(
+    'low-score filtered work is not backfilled after deep scan rerank',
+    (tester) async {
+      _useTallSurface(tester);
+      final controller = await _buildController(
+        orderedTags: const <String>['Alpha', 'Beta', 'Gamma', 'Delta'],
+        excludedTags: const <String>['Blocked'],
+      );
 
-    await tester.pumpWidget(
-      _wrapScreen(
-        RecommendDiscoveryScreen(
-          controller: controller,
-          currentSiteOriginForTest: () => 'https://example.invalid',
-          stateStoreForTest: DiscoveryStateStore(kv: _MemoryKv()),
-          tagCacheForTest: ComicTagCache(kv: _MemoryKv()),
-          autoFirstStageEnrichForTest: true,
-          detailEnrichDelayForTest: Duration.zero,
-          tagPageLoaderForTest: (tag, page) async {
-            if (tag == 'Alpha') {
+      await tester.pumpWidget(
+        _wrapScreen(
+          RecommendDiscoveryScreen(
+            controller: controller,
+            currentSiteOriginForTest: () => 'https://example.invalid',
+            stateStoreForTest: DiscoveryStateStore(kv: _MemoryKv()),
+            tagCacheForTest: ComicTagCache(kv: _MemoryKv()),
+            autoFirstStageEnrichForTest: true,
+            detailEnrichDelayForTest: Duration.zero,
+            tagPageLoaderForTest: (tag, page) async {
+              if (tag == 'Alpha') {
+                return FetchComicResult(
+                  comics: <ComicSimple>[_comic(501), _comic(502)],
+                  currentPage: page,
+                  maxPage: 1,
+                );
+              }
+              if (tag == 'Beta') {
+                return FetchComicResult(
+                  comics: <ComicSimple>[_comic(503), _comic(504)],
+                  currentPage: page,
+                  maxPage: 1,
+                );
+              }
               return FetchComicResult(
-                comics: <ComicSimple>[_comic(501), _comic(502)],
+                comics: <ComicSimple>[_comic(505)],
                 currentPage: page,
                 maxPage: 1,
               );
-            }
-            if (tag == 'Beta') {
-              return FetchComicResult(
-                comics: <ComicSimple>[_comic(503), _comic(504)],
-                currentPage: page,
-                maxPage: 1,
-              );
-            }
-            return FetchComicResult(
-              comics: <ComicSimple>[_comic(505)],
-              currentPage: page,
-              maxPage: 1,
-            );
-          },
-          comicTagLoaderForTest: (id) async {
-            if (id <= 504) {
-              return const <String>['Alpha', 'Beta', 'Gamma', 'Delta'];
-            }
-            return const <String>['Delta']; // lowest relative score -> filtered
-          },
+            },
+            comicTagLoaderForTest: (id) async {
+              if (id <= 504) {
+                return const <String>['Alpha', 'Beta', 'Gamma', 'Delta'];
+              }
+              return const <String>[
+                'Delta',
+              ]; // lowest relative score -> filtered
+            },
+          ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
+      );
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(discoveryModeWideChipKey));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(wideDiscoveryQualityScanButtonKey));
-    await tester.pumpAndSettle();
+      await tester.tap(find.byKey(discoveryModeWideChipKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(wideDiscoveryQualityScanButtonKey));
+      await tester.pumpAndSettle();
 
-    expect(find.byKey(discoveryItemKey(501)), findsOneWidget);
-    expect(find.byKey(discoveryItemKey(505)), findsNothing);
-    expect(
-      _bannerText(tester, wideDiscoveryEnrichStatusKey),
-      contains('已过滤不太符合的 1 本'),
-    );
-  });
+      expect(find.byKey(discoveryItemKey(501)), findsOneWidget);
+      expect(find.byKey(discoveryItemKey(505)), findsNothing);
+      expect(
+        _bannerText(tester, wideDiscoveryEnrichStatusKey),
+        contains('已过滤不太符合的 1 本'),
+      );
+    },
+  );
 
-  test('formatDiscoveryMatchReason uses neutral copy when enriched with no match', () {
-    expect(
-      formatDiscoveryMatchReason(const <String>[], detailEnriched: true),
-      '详情已核验（暂无正向偏好命中）',
-    );
-    expect(
-      formatDiscoveryMatchReason(const <String>[], detailEnriched: false),
-      '来自所选标签页',
-    );
-    expect(
-      formatDiscoveryMatchReason(
-        const <String>['Alpha'],
-        detailEnriched: true,
-      ),
-      '命中偏好标签：Alpha',
-    );
-  });
+  test(
+    'formatDiscoveryMatchReason uses neutral copy when enriched with no match',
+    () {
+      expect(
+        formatDiscoveryMatchReason(const <String>[], detailEnriched: true),
+        '详情已核验（暂无正向偏好命中）',
+      );
+      expect(
+        formatDiscoveryMatchReason(const <String>[], detailEnriched: false),
+        '来自所选标签页',
+      );
+      expect(
+        formatDiscoveryMatchReason(const <String>[
+          'Alpha',
+        ], detailEnriched: true),
+        '命中偏好标签：Alpha',
+      );
+    },
+  );
 
-  test('enriched pick with only unrelated official tags gets empty matchedTags', () async {
-    final now = DateTime.utc(2026, 12, 21);
-    final profile = TagPreferenceProfile(
-      tagAffinities: <String, TagAffinity>{
-        defaultCanonicalizeTag('Alpha'): TagAffinity(
-          canonicalTag: defaultCanonicalizeTag('Alpha'),
-          displayTag: 'Alpha',
-          score: 2.0,
-          explicitContribution: 2.0,
-          folderContribution: 0.0,
-          importedContribution: 0.0,
-          implicitContribution: 0.0,
+  test(
+    'enriched pick with only unrelated official tags gets empty matchedTags',
+    () async {
+      final now = DateTime.utc(2026, 12, 21);
+      final profile = TagPreferenceProfile(
+        tagAffinities: <String, TagAffinity>{
+          defaultCanonicalizeTag('Alpha'): TagAffinity(
+            canonicalTag: defaultCanonicalizeTag('Alpha'),
+            displayTag: 'Alpha',
+            score: 2.0,
+            explicitContribution: 2.0,
+            folderContribution: 0.0,
+            importedContribution: 0.0,
+            implicitContribution: 0.0,
+          ),
+        },
+        orderedTags: <String>[defaultCanonicalizeTag('Alpha')],
+        excludedTags: const <String>{},
+        resolvedWorkSources: const <int, TagSignalSource>{},
+        channelStats: const TagChannelStats(
+          explicitWorkCount: 1,
+          folderWorkCount: 0,
+          implicitWorkCount: 0,
+          importedTagCount: 0,
+          ignoredUntaggedWorkCount: 0,
+          ignoredInvalidWorkCount: 0,
+          ignoredFutureEventCount: 0,
+          supersededFolderWorkCount: 0,
+          supersededImplicitWorkCount: 0,
+          explicitReliability: 1.0,
+          folderReliability: 0.0,
+          implicitReliability: 0.0,
         ),
-      },
-      orderedTags: <String>[defaultCanonicalizeTag('Alpha')],
-      excludedTags: const <String>{},
-      resolvedWorkSources: const <int, TagSignalSource>{},
-      channelStats: const TagChannelStats(
-        explicitWorkCount: 1,
-        folderWorkCount: 0,
-        implicitWorkCount: 0,
-        importedTagCount: 0,
-        ignoredUntaggedWorkCount: 0,
-        ignoredInvalidWorkCount: 0,
-        ignoredFutureEventCount: 0,
-        supersededFolderWorkCount: 0,
-        supersededImplicitWorkCount: 0,
-        explicitReliability: 1.0,
-        folderReliability: 0.0,
-        implicitReliability: 0.0,
-      ),
-      referenceTime: now,
-    );
-    final result = await enrichAndRerankDiscoveryPicks(
-      profile: profile,
-      coarsePicks: <DiscoveryPick>[
-        DiscoveryPick(
-          comic: _comic(401, listedDate: now),
-          matchedTags: const <String>['Alpha'],
-          score: 1.0,
-        ),
-      ],
-      siteOrigin: 'https://example.invalid',
-      tagLoader: (_) async => const <String>['OfficialX', 'OfficialY'],
-      cache: ComicTagCache(kv: _MemoryKv()),
-      isCurrent: () => true,
-      maxUncachedRequests: 5,
-      maxBudget: 5,
-      requestDelay: Duration.zero,
-      allowShortDelayForTest: true,
-      filterLowScore: false,
-    );
-    expect(result.picks, hasLength(1));
-    expect(result.picks.first.matchedTags, isEmpty);
-  });
+        referenceTime: now,
+      );
+      final result = await enrichAndRerankDiscoveryPicks(
+        profile: profile,
+        coarsePicks: <DiscoveryPick>[
+          DiscoveryPick(
+            comic: _comic(401, listedDate: now),
+            matchedTags: const <String>['Alpha'],
+            score: 1.0,
+          ),
+        ],
+        siteOrigin: 'https://example.invalid',
+        tagLoader: (_) async => const <String>['OfficialX', 'OfficialY'],
+        cache: ComicTagCache(kv: _MemoryKv()),
+        isCurrent: () => true,
+        maxUncachedRequests: 5,
+        maxBudget: 5,
+        requestDelay: Duration.zero,
+        allowShortDelayForTest: true,
+        filterLowScore: false,
+      );
+      expect(result.picks, hasLength(1));
+      expect(result.picks.first.matchedTags, isEmpty);
+    },
+  );
 }

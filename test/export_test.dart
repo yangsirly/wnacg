@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert' show base64Decode, jsonEncode, latin1, utf8;
 import 'dart:io';
 import 'dart:typed_data';
@@ -918,6 +919,159 @@ void main() {
               equals(<String>['0001.jpg', '0002.png']),
             );
           }
+        }
+      },
+    );
+
+    test(
+      'keeps main isolate responsive while exporting multi-page ZIP archive',
+      () async {
+        final storageRoot = await createTempDir('zip_responsive_storage_');
+        final outDir = await createTempDir('zip_responsive_out_');
+        await initStorage(root: storageRoot.path);
+
+        const pageCount = 40;
+        const pageBytesLength = 256 * 1024;
+        final syntheticJpeg = Uint8List(pageBytesLength);
+        syntheticJpeg[0] = 0xFF;
+        syntheticJpeg[1] = 0xD8;
+        syntheticJpeg[2] = 0xFF;
+        for (var i = 3; i < pageBytesLength - 2; i++) {
+          syntheticJpeg[i] = i & 0xFF;
+        }
+        syntheticJpeg[pageBytesLength - 2] = 0xFF;
+        syntheticJpeg[pageBytesLength - 1] = 0xD9;
+
+        final pages = <_SeedPage>[];
+        for (var i = 0; i < pageCount; i++) {
+          final file = await writePageFile(
+            'downloads/820/$i.jpg',
+            syntheticJpeg,
+          );
+          pages.add(_SeedPage(pageIndex: i, path: file.path));
+        }
+
+        await seedComic(
+          id: 820,
+          title: 'Responsive Zip Comic',
+          pages: pages,
+        );
+
+        var timerTicks = 0;
+        final seenPages = <int>[];
+        final timer = Timer.periodic(
+          const Duration(milliseconds: 4),
+          (_) => timerTicks++,
+        );
+
+        try {
+          await exportToDir(
+            folder: outDir.path,
+            comicIds: const <int>[820],
+            exportType: exportTypeZip,
+            onProgress: (ExportProgress progress) {
+              seenPages.add(progress.currentPage);
+            },
+          );
+        } finally {
+          timer.cancel();
+        }
+
+        expect(timerTicks, greaterThan(0));
+        expect(
+          seenPages,
+          equals(List<int>.generate(pageCount, (i) => i + 1)),
+        );
+
+        final outFile = File(p.join(outDir.path, 'Responsive Zip Comic.jpegs.zip'));
+        expect(await outFile.exists(), isTrue);
+
+        final archive = ZipDecoder().decodeBytes(
+          await outFile.readAsBytes(),
+          verify: true,
+        );
+        final files = archive.files.where((f) => f.isFile).toList();
+        expect(files, hasLength(pageCount));
+        expect(files.first.name, '0001.jpg');
+        expect(files.last.name, '0040.jpg');
+        expect(files.first.size, pageBytesLength);
+      },
+    );
+
+    test(
+      'cooperatively cancels multi-page ZIP export from main isolate timer and cleans temp files',
+      () async {
+        final storageRoot = await createTempDir('zip_timer_cancel_storage_');
+        final outDir = await createTempDir('zip_timer_cancel_out_');
+        await initStorage(root: storageRoot.path);
+
+        const pageCount = 60;
+        const pageBytesLength = 256 * 1024;
+        final syntheticJpeg = Uint8List(pageBytesLength);
+        syntheticJpeg[0] = 0xFF;
+        syntheticJpeg[1] = 0xD8;
+        syntheticJpeg[2] = 0xFF;
+        for (var i = 3; i < pageBytesLength - 2; i++) {
+          syntheticJpeg[i] = (i * 31) & 0xFF;
+        }
+        syntheticJpeg[pageBytesLength - 2] = 0xFF;
+        syntheticJpeg[pageBytesLength - 1] = 0xD9;
+
+        final pages = <_SeedPage>[];
+        for (var i = 0; i < pageCount; i++) {
+          final file = await writePageFile(
+            'downloads/821/$i.jpg',
+            syntheticJpeg,
+          );
+          pages.add(_SeedPage(pageIndex: i, path: file.path));
+        }
+
+        await seedComic(
+          id: 821,
+          title: 'Timer Cancelled Zip Comic',
+          pages: pages,
+        );
+
+        final token = ExportCancelToken();
+        Timer? cancelTimer;
+        var cancelledAtMicros = false;
+        var progressAfterCancel = 0;
+
+        try {
+          await expectLater(
+            exportToDir(
+              folder: outDir.path,
+              comicIds: const <int>[821],
+              exportType: exportTypeZip,
+              cancelToken: token,
+              onProgress: (ExportProgress progress) {
+                if (cancelledAtMicros) {
+                  progressAfterCancel++;
+                }
+                if (progress.currentPage == 1 && cancelTimer == null) {
+                  cancelTimer = Timer(const Duration(milliseconds: 4), () {
+                    cancelledAtMicros = true;
+                    token.cancel();
+                  });
+                }
+              },
+            ),
+            throwsA(
+              isA<ExportCancelledException>()
+                  .having((e) => e.completedCount, 'completedCount', 0),
+            ),
+          );
+        } finally {
+          cancelTimer?.cancel();
+        }
+
+        expect(cancelledAtMicros, isTrue);
+        expect(progressAfterCancel, 0);
+        expect(await outDir.list().toList(), isEmpty);
+
+        final lockDir = Directory(p.join(dataDir.path, '.export_locks'));
+        if (await lockDir.exists()) {
+          expect(await lockDir.list().toList(), isEmpty);
         }
       },
     );

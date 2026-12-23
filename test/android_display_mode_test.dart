@@ -212,7 +212,14 @@ void main() {
           const AndroidDisplayModeSelection.auto(),
           arr120,
         ),
-        '智能高刷（默认） · ARR 自适应（最高 120 Hz）',
+        '智能高刷（默认） · 自适应刷新率（最高 120 Hz）',
+      );
+      expect(
+        formatAndroidDisplayModeSubtitle(
+          const AndroidDisplayModeSelection.auto(),
+          arr120,
+        ),
+        isNot(contains('ARR')),
       );
 
       const powerSaveState = AndroidDisplayState(
@@ -668,14 +675,14 @@ void main() {
         expect(
           find.descendant(
             of: refreshTile,
-            matching: find.text('智能高刷（默认） · ARR 自适应（最高 120 Hz）'),
+            matching: find.text('智能高刷（默认） · 自适应刷新率（最高 120 Hz）'),
           ),
           findsNothing,
         );
         expect(
           find.descendant(
             of: refreshTile,
-            matching: find.text('智能高刷（默认） · ARR 自适应（最高 144 Hz）'),
+            matching: find.text('智能高刷（默认） · 自适应刷新率（最高 144 Hz）'),
           ),
           findsOneWidget,
         );
@@ -817,7 +824,7 @@ void main() {
           matching: find.byType(Scrollable),
         );
         await tester.scrollUntilVisible(
-          find.text('自动清理'),
+          find.text('图片缓存自动清理'),
           200,
           scrollable: settingsScrollable,
         );
@@ -842,7 +849,7 @@ void main() {
         );
         await tester.pump();
         await tester.scrollUntilVisible(
-          find.text('自动清理'),
+          find.text('图片缓存自动清理'),
           200,
           scrollable: find.descendant(
             of: find.byType(SettingsScreen),
@@ -868,7 +875,7 @@ void main() {
         );
         await tester.pump();
         await tester.scrollUntilVisible(
-          find.text('自动清理'),
+          find.text('图片缓存自动清理'),
           200,
           scrollable: find.descendant(
             of: find.byType(SettingsScreen),

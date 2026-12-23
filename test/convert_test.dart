@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -20,6 +21,136 @@ bool _hasLoneSurrogate(String value) {
     }
   }
   return false;
+}
+
+class _ReferenceBackwardMatcher {
+  final Map<int, String> _singleMap;
+  final Map<String, String> _multiMap;
+  final Map<int, int> _maxMultiLen;
+
+  _ReferenceBackwardMatcher._(
+    this._singleMap,
+    this._multiMap,
+    this._maxMultiLen,
+  );
+
+  factory _ReferenceBackwardMatcher.fromDictionaries({
+    required String phrasesText,
+    required String charactersText,
+  }) {
+    final singleMap = <int, String>{};
+    final multiMap = <String, String>{};
+    final maxMultiLen = <int, int>{};
+    _parseEntries(phrasesText, singleMap, multiMap, maxMultiLen);
+    _parseEntries(charactersText, singleMap, multiMap, maxMultiLen);
+    return _ReferenceBackwardMatcher._(singleMap, multiMap, maxMultiLen);
+  }
+
+  String convert(String input) {
+    if (input.isEmpty) return input;
+    final runes = <int>[];
+    final offsets = <int>[];
+    var utf16Index = 0;
+    for (final rune in input.runes) {
+      runes.add(rune);
+      offsets.add(utf16Index);
+      utf16Index += rune > 0xFFFF ? 2 : 1;
+    }
+    offsets.add(utf16Index);
+
+    final totalRunes = runes.length;
+    StringBuffer? buffer;
+    var copyStart = 0;
+    var i = 0;
+
+    while (i < totalRunes) {
+      final rune = runes[i];
+      String? replacement;
+      var matchedRunes = 1;
+
+      final maxLen = _maxMultiLen[rune];
+      if (maxLen != null) {
+        final limit = i + maxLen <= totalRunes ? maxLen : totalRunes - i;
+        for (var len = limit; len >= 2; len--) {
+          final slice = input.substring(offsets[i], offsets[i + len]);
+          final hit = _multiMap[slice];
+          if (hit != null) {
+            replacement = hit;
+            matchedRunes = len;
+            break;
+          }
+        }
+      }
+
+      replacement ??= _singleMap[rune];
+
+      if (replacement != null) {
+        final startUtf16 = offsets[i];
+        final endUtf16 = offsets[i + matchedRunes];
+        final unchanged =
+            replacement.length == (endUtf16 - startUtf16) &&
+            input.startsWith(replacement, startUtf16);
+        if (!unchanged) {
+          buffer ??= StringBuffer();
+          if (startUtf16 > copyStart) {
+            buffer.write(input.substring(copyStart, startUtf16));
+          }
+          buffer.write(replacement);
+          copyStart = endUtf16;
+        }
+        i += matchedRunes;
+      } else {
+        i += 1;
+      }
+    }
+
+    if (buffer == null) return input;
+    if (copyStart < input.length) {
+      buffer.write(input.substring(copyStart));
+    }
+    return buffer.toString();
+  }
+
+  static void _parseEntries(
+    String content,
+    Map<int, String> singleMap,
+    Map<String, String> multiMap,
+    Map<int, int> maxMultiLen,
+  ) {
+    if (content.isEmpty) return;
+    final normalized = content.codeUnitAt(0) == 0xFEFF
+        ? content.substring(1)
+        : content;
+    for (final line in LineSplitter.split(normalized)) {
+      if (line.isEmpty || line.startsWith('#')) continue;
+      final tabIndex = line.indexOf('\t');
+      if (tabIndex <= 0 || tabIndex + 1 >= line.length) continue;
+      final key = line.substring(0, tabIndex);
+      final rest = line.substring(tabIndex + 1).trimLeft();
+      if (key.isEmpty || rest.isEmpty) continue;
+      final spaceIndex = rest.indexOf(' ');
+      final value = spaceIndex < 0
+          ? rest.trimRight()
+          : rest.substring(0, spaceIndex);
+      if (value.isEmpty) continue;
+      final iterator = key.runes.iterator;
+      if (!iterator.moveNext()) continue;
+      final firstRune = iterator.current;
+      var runeCount = 1;
+      while (iterator.moveNext()) {
+        runeCount++;
+      }
+      if (runeCount == 1) {
+        singleMap.putIfAbsent(firstRune, () => value);
+      } else if (!multiMap.containsKey(key)) {
+        multiMap[key] = value;
+        final prevMax = maxMultiLen[firstRune];
+        if (prevMax == null || runeCount > prevMax) {
+          maxMultiLen[firstRune] = runeCount;
+        }
+      }
+    }
+  }
 }
 
 void main() {
@@ -110,6 +241,89 @@ void main() {
         throwsFormatException,
       );
     });
+
+    test(
+      'handles overlapping prefixes, fallback, priority, and untouched identity',
+      () {
+        final converter = ZhConverter.fromDictionaries(
+          phrasesText:
+              'a\tA1\n'
+              'a\tA2\n'
+              'ab\tAB\n'
+              'abcd\tABCD\n'
+              'abce\tABCE\n'
+              'xy\tXY\n'
+              '皇后\t皇后\n',
+          charactersText:
+              'a\tCHAR_A\n'
+              'a\tCHAR_A2\n'
+              'c\tC\n'
+              'z\tZ\n',
+          cacheLimit: 0,
+        );
+
+        // First-entry-wins and phrase-over-character priority.
+        expect(converter.convert('a'), 'A1');
+
+        // Deepest valid prefix fallback when a longer trie branch fails mid-way
+        // (branch 'abc' has no replacement, so 'abcx' falls back to 'ab' + 'c' + 'x').
+        expect(converter.convert('abcx'), 'ABCx');
+        expect(converter.convert('abcd'), 'ABCD');
+        expect(converter.convert('abce'), 'ABCE');
+        expect(converter.convert('ax'), 'A1x');
+
+        // Prefix miss with no shorter replacement advances by one code point.
+        expect(converter.convert('xz'), 'xZ');
+        expect(converter.convert('xy'), 'XY');
+
+        // Untouched inputs and identity-mapped spans return the original string instance.
+        const untouched = 'hello_123';
+        expect(identical(converter.convert(untouched), untouched), isTrue);
+        const identityMapped = '皇后';
+        expect(
+          identical(converter.convert(identityMapped), identityMapped),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'preserves non-BMP characters, emoji ZWJ sequences, and lone surrogates',
+      () {
+        final converter = ZhConverter.fromDictionaries(
+          phrasesText:
+              '头发\t頭髮\n'
+              '𠀀测试\t𠀂測試\n',
+          charactersText:
+              '测\t測\n'
+              '𠀀\t𠀁\n',
+          cacheLimit: 0,
+        );
+
+        // Non-BMP char sharing the same high surrogate (0xD840) as '𠀀' must
+        // advance by a full surrogate pair on miss without splitting it.
+        const sharedHighSurrogateMiss = '𠀅头发𠀀测试𠀅';
+        final nonBmpOut = converter.convert(sharedHighSurrogateMiss);
+        expect(nonBmpOut, '𠀅頭髮𠀂測試𠀅');
+        expect(_hasLoneSurrogate(nonBmpOut), isFalse);
+
+        // Emoji ZWJ sequences, flags, and skin tone modifiers remain intact.
+        const zwjInput = '👨‍👩‍👧‍👦头发👩‍🔬🇯🇵👍🏽𠀀';
+        final zwjOut = converter.convert(zwjInput);
+        expect(zwjOut, '👨‍👩‍👧‍👦頭髮👩‍🔬🇯🇵👍🏽𠀁');
+        expect(_hasLoneSurrogate(zwjOut), isFalse);
+
+        // Lone high surrogates, lone low surrogates, and reversed pairs do not throw
+        // and stay intact while adjacent text still converts.
+        expect(converter.convert('\uD800'), '\uD800');
+        expect(converter.convert('\uDC00'), '\uDC00');
+        expect(converter.convert('\uD800测'), '\uD800測');
+        expect(converter.convert('测\uD800'), '測\uD800');
+        expect(converter.convert('\uDC00头发\uD83D'), '\uDC00頭髮\uD83D');
+        expect(converter.convert('\uD840头发\uDC00'), '\uD840頭髮\uDC00');
+        expect(converter.convert('\uDC00\uD800测'), '\uDC00\uD800測');
+      },
+    );
   });
 
   group('Real OpenCC 1.1.9 dictionaries', () {
@@ -188,64 +402,155 @@ void main() {
       expect(s2tNonBmpCjk, contains('簡體中文'));
       expect(_hasLoneSurrogate(s2tNonBmpCjk), isFalse);
     });
+
+    test(
+      'matches reference backward matcher across ST and TS dictionaries',
+      () async {
+        final stPhrases = await rootBundle.loadString(
+          s2tPhrasesAsset,
+          cache: false,
+        );
+        final stChars = await rootBundle.loadString(
+          s2tCharactersAsset,
+          cache: false,
+        );
+        final tsPhrases = await rootBundle.loadString(
+          t2sPhrasesAsset,
+          cache: false,
+        );
+        final tsChars = await rootBundle.loadString(
+          t2sCharactersAsset,
+          cache: false,
+        );
+
+        final s2tTrie = ZhConverter.fromDictionaries(
+          phrasesText: stPhrases,
+          charactersText: stChars,
+          cacheLimit: 0,
+        );
+        final s2tRef = _ReferenceBackwardMatcher.fromDictionaries(
+          phrasesText: stPhrases,
+          charactersText: stChars,
+        );
+
+        final t2sTrie = ZhConverter.fromDictionaries(
+          phrasesText: tsPhrases,
+          charactersText: tsChars,
+          cacheLimit: 0,
+        );
+        final t2sRef = _ReferenceBackwardMatcher.fromDictionaries(
+          phrasesText: tsPhrases,
+          charactersText: tsChars,
+        );
+
+        final samples = <String>[
+          '',
+          'Hello, Wnacg 123!',
+          '简体中文繁简转换漫画阅读器',
+          '发现头发丝皇后以后干燥的干部不干涉表面面条',
+          '頭髮與發現皇后以後乾燥的乾隆與乾坤表面麪條表面麵條',
+          '😀发现头发👨‍👩‍👧‍👦简体中文🇯🇵👍🏽𠀀𠀅',
+          '😀頭髮與發現👨‍👩‍👧‍👦簡體中文🇯🇵👍🏽𠀀𠀅',
+          '\uD800发现头发\uDC00简体中文\uD840\uD83D',
+        ];
+
+        // Add sampled phrase keys and truncated prefixes from both phrase dictionaries.
+        void collectSampleKeys(String text) {
+          var count = 0;
+          for (final line in LineSplitter.split(text)) {
+            if (line.isEmpty || line.startsWith('#')) continue;
+            final tab = line.indexOf('\t');
+            if (tab <= 0) continue;
+            if (count % 97 == 0) {
+              final key = line.substring(0, tab);
+              samples.add(key);
+              samples.add('前$key后');
+              if (key.length > 2) {
+                samples.add('${key.substring(0, key.length - 1)}测试');
+              }
+            }
+            count++;
+          }
+        }
+
+        collectSampleKeys(stPhrases);
+        collectSampleKeys(tsPhrases);
+
+        for (final sample in samples) {
+          expect(
+            s2tTrie.convert(sample),
+            s2tRef.convert(sample),
+            reason: 's2t mismatch for: $sample',
+          );
+          expect(
+            t2sTrie.convert(sample),
+            t2sRef.convert(sample),
+            reason: 't2s mismatch for: $sample',
+          );
+        }
+      },
+    );
   });
 
   group('content_convert config, persistence, and UI', () {
-    test('persists contentConvertMode as off/s2t/t2s and loads on demand', () async {
-      final root = await createTempRoot('persist_');
-      await initStorage(root: root.path);
+    test(
+      'persists contentConvertMode as off/s2t/t2s and loads on demand',
+      () async {
+        final root = await createTempRoot('persist_');
+        await initStorage(root: root.path);
 
-      final loadedAssets = <String>[];
-      Future<String> spyLoader(String assetPath) {
-        loadedAssets.add(assetPath);
-        return rootBundle.loadString(assetPath, cache: false);
-      }
+        final loadedAssets = <String>[];
+        Future<String> spyLoader(String assetPath) {
+          loadedAssets.add(assetPath);
+          return rootBundle.loadString(assetPath, cache: false);
+        }
 
-      resetContentConvertForTest(assetLoader: spyLoader);
+        resetContentConvertForTest(assetLoader: spyLoader);
 
-      // Default mode is off and loads zero dictionary assets.
-      await initContentConvert();
-      expect(currentContentConvertMode, ContentConvertMode.off);
-      expect(loadedAssets, isEmpty);
-      expect(ccConvert('发现头发'), '发现头发');
+        // Default mode is off and loads zero dictionary assets.
+        await initContentConvert();
+        expect(currentContentConvertMode, ContentConvertMode.off);
+        expect(loadedAssets, isEmpty);
+        expect(ccConvert('发现头发'), '发现头发');
 
-      // Switch to s2t -> persists 's2t' and loads only ST* assets.
-      expect(await setContentConvertMode(ContentConvertMode.s2t), isTrue);
-      expect(await readProperty(contentConvertPropertyKey), 's2t');
-      expect(
-        loadedAssets,
-        unorderedEquals(<String>[s2tPhrasesAsset, s2tCharactersAsset]),
-      );
-      expect(ccConvert('发现头发'), '發現頭髮');
+        // Switch to s2t -> persists 's2t' and loads only ST* assets.
+        expect(await setContentConvertMode(ContentConvertMode.s2t), isTrue);
+        expect(await readProperty(contentConvertPropertyKey), 's2t');
+        expect(
+          loadedAssets,
+          unorderedEquals(<String>[s2tPhrasesAsset, s2tCharactersAsset]),
+        );
+        expect(ccConvert('发现头发'), '發現頭髮');
 
-      // Restart with persisted 's2t'.
-      loadedAssets.clear();
-      resetContentConvertForTest(assetLoader: spyLoader);
-      await initContentConvert();
-      expect(currentContentConvertMode, ContentConvertMode.s2t);
-      expect(
-        loadedAssets,
-        unorderedEquals(<String>[s2tPhrasesAsset, s2tCharactersAsset]),
-      );
-      expect(ccConvert('皇后以后'), '皇后以後');
+        // Restart with persisted 's2t'.
+        loadedAssets.clear();
+        resetContentConvertForTest(assetLoader: spyLoader);
+        await initContentConvert();
+        expect(currentContentConvertMode, ContentConvertMode.s2t);
+        expect(
+          loadedAssets,
+          unorderedEquals(<String>[s2tPhrasesAsset, s2tCharactersAsset]),
+        );
+        expect(ccConvert('皇后以后'), '皇后以後');
 
-      // Switch to t2s -> persists 't2s' and loads only TS* assets.
-      loadedAssets.clear();
-      expect(await setContentConvertMode(ContentConvertMode.t2s), isTrue);
-      expect(await readProperty(contentConvertPropertyKey), 't2s');
-      expect(
-        loadedAssets,
-        unorderedEquals(<String>[t2sPhrasesAsset, t2sCharactersAsset]),
-      );
-      expect(ccConvert('乾燥的乾隆'), '干燥的乾隆');
+        // Switch to t2s -> persists 't2s' and loads only TS* assets.
+        loadedAssets.clear();
+        expect(await setContentConvertMode(ContentConvertMode.t2s), isTrue);
+        expect(await readProperty(contentConvertPropertyKey), 't2s');
+        expect(
+          loadedAssets,
+          unorderedEquals(<String>[t2sPhrasesAsset, t2sCharactersAsset]),
+        );
+        expect(ccConvert('乾燥的乾隆'), '干燥的乾隆');
 
-      // Switch back to off -> persists 'off' and returns raw text.
-      loadedAssets.clear();
-      expect(await setContentConvertMode(ContentConvertMode.off), isTrue);
-      expect(await readProperty(contentConvertPropertyKey), 'off');
-      expect(loadedAssets, isEmpty);
-      expect(ccConvert('乾燥的乾隆'), '乾燥的乾隆');
-    });
+        // Switch back to off -> persists 'off' and returns raw text.
+        loadedAssets.clear();
+        expect(await setContentConvertMode(ContentConvertMode.off), isTrue);
+        expect(await readProperty(contentConvertPropertyKey), 'off');
+        expect(loadedAssets, isEmpty);
+        expect(ccConvert('乾燥的乾隆'), '乾燥的乾隆');
+      },
+    );
 
     test(
       'initContentConvert falls back to raw text without overwriting saved mode',
@@ -288,10 +593,7 @@ void main() {
           MaterialApp(
             home: Scaffold(
               body: Column(
-                children: [
-                  contentConvertSetting(),
-                  const CcText('简体中文'),
-                ],
+                children: [contentConvertSetting(), const CcText('简体中文')],
               ),
             ),
           ),

@@ -43,6 +43,7 @@ import 'discovery_mixer.dart';
 import 'recommend_helpers.dart';
 import 'tag_engine.dart';
 import 'tag_exposure.dart';
+import 'wide_feed_gate.dart';
 
 /// Hard upper bound on distinct unseen candidates passed to [mixDiscovery].
 const int _maxWideCandidates = 360;
@@ -52,8 +53,11 @@ const double _redundancyDecay = 0.5;
 const double _titleExposureDecay = 0.75;
 const int _deepVisibilityWindow = 6;
 const int _secondDeepVisibilityWindow = 12;
-const int _olderDeepMinMonths = 24;
+const int _olderDeepMinMonths = 3;
+const int _olderDeepMidTierMonths = 12;
+const int _olderDeepClassicTierMonths = 24;
 const double _olderDeepRelevanceFloorRatio = 0.5;
+const double _unrepresentedRelevanceFloorRatio = 0.5;
 
 /// Computes the default adaptive per-tag exposure ceiling for [limit] picks.
 int defaultWideMaxPerTag(int limit) {
@@ -87,6 +91,8 @@ List<DiscoveryPick> rankWidePicks({
   Set<int> priorSeenIds = const <int>{},
   Set<int> explicitlySelectedIds = const <int>{},
   Set<int> hardExcludedIds = const <int>{},
+  Map<int, int> resolvedPageCountById = const <int, int>{},
+  int minPageCount = defaultWideMinPageCount,
   int limit = 18,
   int? maxPerTag,
   bool applyTagRarity = true,
@@ -131,10 +137,25 @@ List<DiscoveryPick> rankWidePicks({
 
   final positives = <_WideCandidate>[];
   final seenPositives = <_WideCandidate>[];
-  final neutrals = <_WideCandidate>[];
-  final negatives = <_WideCandidate>[];
   for (var i = 0; i < base.length; i++) {
     final pick = base[i];
+    final resolvedPageCount = resolveCandidatePageCount(
+      pick.comic.id,
+      resolvedPageCountById: resolvedPageCountById,
+      comicPageCount: pick.comic.pageCount,
+    );
+    if (!passesStrictWideFeedGate(
+      workId: pick.comic.id,
+      score: pick.score,
+      tags: pick.matchedTags,
+      profile: profile,
+      excludedIds: effectiveExcluded,
+      hardExcludedIds: hardExcludedIds,
+      pageCount: resolvedPageCount,
+      minPageCount: minPageCount,
+    )) {
+      continue;
+    }
     final canonicalTags = <String>[];
     final seenTags = <String>{};
     for (final label in pick.matchedTags) {
@@ -152,30 +173,18 @@ List<DiscoveryPick> rankWidePicks({
       canonicalTags: canonicalTags,
       tagSetKey: canonicalTags.join('\x00'),
       baseOrder: i,
-      isPositiveDeep:
-          pick.score > 0.0 && deeperIds.contains(pick.comic.id),
+      isPositiveDeep: pick.score > 0.0 && deeperIds.contains(pick.comic.id),
       listedDate: _utcCalendarDate(pick.comic.listedDate),
       titleKey: _discoveryTitleKey(pick.comic.title),
     );
-    if (pick.score > 0.0) {
-      if (isPriorSeen) {
-        seenPositives.add(candidate);
-      } else {
-        positives.add(candidate);
-      }
-    } else if (pick.score == 0.0) {
-      neutrals.add(candidate);
+    if (isPriorSeen) {
+      seenPositives.add(candidate);
     } else {
-      negatives.add(candidate);
+      positives.add(candidate);
     }
   }
 
-  final allCandidates = <_WideCandidate>[
-    ...positives,
-    ...seenPositives,
-    ...neutrals,
-    ...negatives,
-  ];
+  final allCandidates = <_WideCandidate>[...positives, ...seenPositives];
   final exposurePlan = TagExposurePlan(
     profile,
     allCandidates.map((candidate) => candidate.canonicalTags),
@@ -184,17 +193,12 @@ List<DiscoveryPick> rankWidePicks({
     candidate.diversityTags = exposurePlan.tags(candidate.canonicalTags);
   }
 
-  if (positives.isEmpty &&
-      seenPositives.isEmpty &&
-      neutrals.isEmpty &&
-      negatives.isEmpty) {
+  if (positives.isEmpty && seenPositives.isEmpty) {
     return const <DiscoveryPick>[];
   }
 
   positives.sort(_compareWideCandidates);
   seenPositives.sort(_compareWideCandidates);
-  neutrals.sort(_compareWideCandidates);
-  negatives.sort(_compareWideCandidates);
 
   final effectiveCap = (maxPerTag != null && maxPerTag > 0)
       ? maxPerTag
@@ -225,23 +229,6 @@ List<DiscoveryPick> rankWidePicks({
     );
   }
 
-  if (selected.length < limit) {
-    for (final candidate in neutrals) {
-      if (selected.length >= limit) {
-        break;
-      }
-      selected.add(candidate);
-    }
-  }
-  if (selected.length < limit) {
-    for (final candidate in negatives) {
-      if (selected.length >= limit) {
-        break;
-      }
-      selected.add(candidate);
-    }
-  }
-
   final promotionPool = positives.isNotEmpty ? positives : seenPositives;
   if (promotionPool.any((candidate) => candidate.isPositiveDeep)) {
     _promoteDeepWork(
@@ -266,7 +253,6 @@ void _selectDiversifiedPositives({
   final reserveUnrepresented = maxTake >= 6;
   for (var step = 0; step < maxTake; step++) {
     var hasUncapped = false;
-    var hasUnrepresented = false;
     var bestExposureRound = 0x3fffffff;
     for (final candidate in pool) {
       if (candidate.picked) {
@@ -282,14 +268,47 @@ void _selectDiversifiedPositives({
         bestExposureRound = exposureRound;
       }
       if (exposureRound == 0) hasUncapped = true;
+    }
+
+    var bestAvailableBaseScore = double.negativeInfinity;
+    var bestUnrepresentedBaseScore = double.negativeInfinity;
+    var hasUnrepresented = false;
+    for (final candidate in pool) {
+      if (candidate.picked) {
+        continue;
+      }
+      final routes = candidate.diversityTags;
+      final exposureRound = tagExposureRound(
+        routes,
+        state.tagExposure,
+        maxPerTag,
+      );
+      if ((hasUncapped && exposureRound != 0) ||
+          (!hasUncapped && exposureRound != bestExposureRound)) {
+        continue;
+      }
+      final baseScore = candidate.pick.score;
+      if (baseScore > bestAvailableBaseScore) {
+        bestAvailableBaseScore = baseScore;
+      }
       if (routes.any((tag) => (state.tagExposure[tag] ?? 0) == 0)) {
         hasUnrepresented = true;
+        if (baseScore > bestUnrepresentedBaseScore) {
+          bestUnrepresentedBaseScore = baseScore;
+        }
       }
     }
 
-    // Prefer any actually uncovered positive interest before generic-only
-    // fillers; caps still relax naturally once no such candidate remains.
-    final prioritizeUnrepresented = reserveUnrepresented && hasUnrepresented;
+    // Prefer an uncovered positive interest only when its base relevance clears
+    // a minimum fraction of the best available candidate in the active round,
+    // so weak single-tag matches never displace strong multi-tag works.
+    final unrepresentedFloor = bestAvailableBaseScore > 0.0
+        ? bestAvailableBaseScore * _unrepresentedRelevanceFloorRatio
+        : 0.0;
+    final prioritizeUnrepresented =
+        reserveUnrepresented &&
+        hasUnrepresented &&
+        bestUnrepresentedBaseScore >= unrepresentedFloor;
 
     _WideCandidate? best;
     var bestEffective = double.negativeInfinity;
@@ -450,39 +469,48 @@ _WideCandidate? _selectDeepToPromote(
 
   _WideCandidate? bestDeep;
   _WideCandidate? bestOlderDeep;
+  var bestOlderTier = 0;
   for (final candidate in positives) {
     if (!candidate.isPositiveDeep || exclude.contains(candidate)) {
+      continue;
+    }
+    if (candidate.pick.score < relevanceFloor) {
       continue;
     }
     if (bestDeep == null || _compareWideCandidates(candidate, bestDeep) < 0) {
       bestDeep = candidate;
     }
-    final date = candidate.listedDate;
-    if (date == null ||
-        newestPositiveDate == null ||
-        candidate.pick.score < relevanceFloor ||
-        !_isAtLeastCalendarMonthsOlder(
-          date,
-          newestPositiveDate,
-          _olderDeepMinMonths,
-        )) {
+    final tier = _olderDeepAgeTier(candidate.listedDate, newestPositiveDate);
+    if (tier <= 0) {
       continue;
     }
     if (bestOlderDeep == null ||
-        _compareOlderDeepCandidates(candidate, bestOlderDeep) < 0) {
+        tier > bestOlderTier ||
+        (tier == bestOlderTier &&
+            _compareOlderDeepCandidates(candidate, bestOlderDeep) < 0)) {
       bestOlderDeep = candidate;
+      bestOlderTier = tier;
     }
   }
   return bestOlderDeep ?? bestDeep;
 }
 
-bool _isAtLeastCalendarMonthsOlder(
-  DateTime older,
-  DateTime newest,
-  int months,
-) {
-  final monthDelta = _calendarMonthIndex(newest) - _calendarMonthIndex(older);
-  return monthDelta >= months;
+int _olderDeepAgeTier(DateTime? date, DateTime? newestPositiveDate) {
+  if (date == null || newestPositiveDate == null) {
+    return 0;
+  }
+  final monthDelta =
+      _calendarMonthIndex(newestPositiveDate) - _calendarMonthIndex(date);
+  if (monthDelta >= _olderDeepClassicTierMonths) {
+    return 3;
+  }
+  if (monthDelta >= _olderDeepMidTierMonths) {
+    return 2;
+  }
+  if (monthDelta >= _olderDeepMinMonths) {
+    return 1;
+  }
+  return 0;
 }
 
 int _calendarMonthIndex(DateTime date) => date.year * 12 + (date.month - 1);
@@ -516,9 +544,7 @@ int _compareWideCandidates(_WideCandidate a, _WideCandidate b) {
   if (byScore != 0) {
     return byScore;
   }
-  final byTagCount = b.canonicalTags.length.compareTo(
-    a.canonicalTags.length,
-  );
+  final byTagCount = b.canonicalTags.length.compareTo(a.canonicalTags.length);
   if (byTagCount != 0) {
     return byTagCount;
   }
@@ -564,7 +590,6 @@ class _WideCandidate {
     required this.listedDate,
     required this.titleKey,
   });
-
 }
 
 class _DiversityState {
@@ -572,7 +597,9 @@ class _DiversityState {
   final Map<String, int> setExposure = <String, int>{};
   final Map<String, int> titleExposure = <String, int>{};
 
-  _DiversityState({Map<String, int> initialTagExposure = const <String, int>{}}) {
+  _DiversityState({
+    Map<String, int> initialTagExposure = const <String, int>{},
+  }) {
     tagExposure.addAll(initialTagExposure);
   }
 

@@ -78,10 +78,11 @@ Set-Location android
 
 ## 工作流现状与发布限制
 
-- [.github/workflows/Build.yml](.github/workflows/Build.yml) 仅支持手动触发（`workflow_dispatch`），用于多平台开发/测试构建：在 Linux 任务运行 `flutter analyze --no-fatal-infos` 与 `flutter test`（输出 `tar.gz`），在 Android 任务构建后运行 `./gradlew testDebugUnitTest` 并上传测试签名包（`app-debugsigned-<Flutter版本>-android.apk`），macOS 校验并打包通用双架构镜像（`macos-universal.dmg`）。
-- 私有发布工作流 `Release.yml` 同样仅支持手动触发，先运行前置只读分析与测试门禁（`flutter analyze --no-fatal-infos` 与 `flutter test`），构建阶段在 Android 构建后运行 `./gradlew testDebugUnitTest`，再调用私有发布脚本发布资产（其中 macOS 资产统一为 `macos-universal.dmg`）。这些内部发布文件不包含在公开源码包中。
+- [.github/workflows/CI.yml](.github/workflows/CI.yml) 会在指向 `main` 的 Pull Request 与推送至 `main` 时**自动运行**：在 `ubuntu-latest` 上执行敏感签名文件检查（拦截被跟踪的 `*.jks` / `*.keystore` / `key.properties`）、变更文件的 `dart format --output=none --set-exit-if-changed`、`flutter analyze --no-fatal-infos`、排除已知既有失败文件后的 `flutter test` 以及 Python 单元测试（若存在则运行 `test/github_release_test.py` 与 `server/cloud_sync` 测试），并通过 `ci-pass` 汇总状态供分支保护使用。该工作流仅使用离线检查，不需要站点凭据或发布签名密钥。
+- [.github/workflows/Build.yml](.github/workflows/Build.yml) 仅支持手动触发（`workflow_dispatch`），用于多平台开发/测试构建：先运行独立的 `verify` 门禁任务（与 `CI.yml` 一致），再并行构建五平台产物（在 Android 任务构建后运行 `./gradlew testDebugUnitTest` 并上传测试签名包 `app-debugsigned-<Flutter版本>-android.apk`，macOS 校验并打包通用双架构镜像 `macos-universal.dmg`）。
+- 私有发布工作流 `Release.yml` 同样仅支持手动触发，先运行前置只读 `verify` 门禁（格式、分析、排除已知既有失败后的 Flutter 单测与 Python 单测），构建阶段在 Android 构建后运行 `./gradlew testDebugUnitTest`，上传阶段汇总五平台产物生成统一 `SHA256SUMS.txt`。这些内部发布文件不包含在公开源码包中。
 - **发布前提与凭据边界**：`Release.yml` 的 Android 正式重签依赖维护者在仓库外部配置的发布签名密钥、口令与别名，Linux 正式 AppImage 打包依赖外部配置的固定版本打包工具地址与 SHA-256 校验值；上述配置仅用于受控发布，**本地开发与 PR 验证不需要这些配置**。
-- 上述工作流不会在推送或 Pull Request 时自动运行，**不代表代码已自动通过云端 CI 或完成全量发布测试**。提交 Pull Request 时请如实列出本机已运行的检查命令及未验证范围。
+- 自动 CI 仅覆盖离线分析与单元测试，**不代表已完成真机验证或五平台发布打包**。提交 Pull Request 时仍请如实列出本机已运行的检查命令及未验证范围。
 
 ## 提交 Issue 与 Pull Request
 

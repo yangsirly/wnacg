@@ -364,23 +364,6 @@ void main() {
     }
   }
 
-  Future<void> revealInViewport(
-    WidgetTester tester,
-    Finder target, {
-    double delta = 120,
-    int maxScrolls = 8,
-  }) async {
-    final scrollable = find.byType(Scrollable).first;
-    await tester.scrollUntilVisible(
-      target,
-      delta,
-      scrollable: scrollable,
-      maxScrolls: maxScrolls,
-    );
-    await tester.ensureVisible(target);
-    await tester.pump();
-  }
-
   Future<void> drainDbBarrier(
     WidgetTester tester, {
     int rounds = 1,
@@ -773,16 +756,23 @@ void main() {
         expect(find.text('上传者：分流A过期上传者'), findsNothing);
         expect(find.text('分流A过期章节'), findsNothing);
 
-        // Chapters start collapsed; expanding reveals only originB's chapter.
-        final chapterHeader = find.text('章节 (1)');
-        await scrollHeaderIntoClearView(tester, chapterHeader);
-        expect(chapterHeader, findsOneWidget);
-        expect(find.byType(ListTile), findsNothing);
-        await tester.tap(chapterHeader);
+        // Inline chapter list removed; opening modal sheet reveals only originB's chapter.
+        expect(find.text('1 话'), findsNothing);
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
         await tester.pumpAndSettle();
-        await revealInViewport(tester, find.text('分流B新章节'));
+        expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(comicInfoChapterSheetKey),
+            matching: find.text('章节'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('1 话'), findsOneWidget);
         expect(find.text('分流B新章节'), findsOneWidget);
         expect(find.text('分流A过期章节'), findsNothing);
+        await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+        await tester.pumpAndSettle();
 
         // Download targets only originB's chapter 850202, never stale 850201.
         await tester.tap(find.byKey(const Key('DOWNLOAD_BUTTON')));
@@ -1354,38 +1344,36 @@ void main() {
         expect(uploaderRequests, isEmpty);
         expect(find.text('当前详情来自原分流，请重新加载或切回原分流'), findsOneWidget);
 
-        // 6. Expand collapsed chapter header, then chapter tap is blocked with notice.
-        // The collapsed chapter header is the final sliver, so it cannot scroll
-        // above the visible stale notice; let the notice expire first.
+        // 6. Open modal chapter sheet, then chapter tap is blocked with notice.
         await tester.pump(const Duration(seconds: 3));
         await tester.pumpAndSettle();
         expect(find.text('当前详情来自原分流，请重新加载或切回原分流'), findsNothing);
-        final chapterHeader = find.text('章节 (1)');
-        await scrollHeaderIntoClearView(tester, chapterHeader);
-        expect(chapterHeader, findsOneWidget);
-        expect(find.byType(ListTile), findsNothing);
+        expect(find.text('1 话'), findsNothing);
         expect(find.text('分流A第一章'), findsNothing);
-        await tester.tap(chapterHeader);
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
         await tester.pumpAndSettle();
-        await revealInViewport(tester, find.text('分流A第一章'));
+        expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(comicInfoChapterSheetKey),
+            matching: find.text('章节'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('1 话'), findsOneWidget);
         expect(find.text('分流A第一章'), findsOneWidget);
         await tester.tap(find.text('分流A第一章'));
         await tester.pumpAndSettle();
         expect(find.byType(ComicReaderScreen), findsNothing);
         expect(readerPageRequests, isEmpty);
         expect(find.text('当前详情来自原分流，请重新加载或切回原分流'), findsOneWidget);
+        await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+        await tester.pumpAndSettle();
 
-        // Let the stale notice expire before reloading so the reloaded collapsed
-        // chapter header is not covered when expanding it for originB.
+        // Let the stale notice expire before reloading for originB.
         await tester.pump(const Duration(seconds: 3));
         await tester.pumpAndSettle();
         expect(find.text('当前详情来自原分流，请重新加载或切回原分流'), findsNothing);
-
-        // Re-collapse chapter list before reloading for originB.
-        await scrollHeaderIntoClearView(tester, chapterHeader);
-        await tester.tap(chapterHeader);
-        await tester.pumpAndSettle();
-        expect(find.byType(ListTile), findsNothing);
 
         // 7. Tap "重新加载" inside the top stale-source banner -> safely reloads for originB.
         final position = tester
@@ -1408,14 +1396,16 @@ void main() {
         expect(find.text('分流A第一章'), findsNothing);
         expect(find.byKey(comicInfoStaleSourceBannerKey), findsNothing);
 
-        // Reloaded originB detail stays collapsed; expanding shows originB chapter.
-        await scrollHeaderIntoClearView(tester, chapterHeader);
+        // Reloaded originB detail removes inline chapter section; modal sheet shows originB chapter.
+        expect(find.text('1 话'), findsNothing);
         expect(find.byType(ListTile), findsNothing);
-        await tester.tap(chapterHeader);
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
         await tester.pumpAndSettle();
-        await revealInViewport(tester, find.text('分流B第一章'));
+        expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
         expect(find.text('分流B第一章'), findsOneWidget);
         expect(find.text('分流A第一章'), findsNothing);
+        await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+        await tester.pumpAndSettle();
 
         // 8. Reading now fetches real non-empty synthetic pages strictly on originB.
         await tester.tap(find.byKey(const Key('READ_BUTTON')));

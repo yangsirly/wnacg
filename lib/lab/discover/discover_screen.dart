@@ -12,6 +12,8 @@ import 'discover_matcher.dart';
 import 'discover_models.dart';
 import 'discover_store.dart';
 import 'discover_view_evaluation.dart';
+import 'recommend_preference_bridge.dart';
+import '../recommend/recommend_controller.dart' show labTagRecommendController;
 
 enum _DiscoverViewTab {
   filtered,
@@ -72,6 +74,10 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   final Map<DiscoverSource, Map<String, DiscoverDetailMetadata>> _metadataBySource =
       <DiscoverSource, Map<String, DiscoverDetailMetadata>>{};
   final Map<DiscoverSource, int> _metadataGeneration = <DiscoverSource, int>{};
+  BridgedRecommendPreferences _bridgedPreferences =
+      BridgedRecommendPreferences.empty;
+  int _bridgedLoadGen = 0;
+  bool _savingFeedExclusions = false;
 
   @override
   void initState() {
@@ -89,6 +95,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       _source = DiscoverSource.rank;
     }
     discoverStore.addListener(_onStoreChanged);
+    discoverFeedExclusionsOptIn.addListener(_onFeedExclusionsChanged);
+    labTagRecommendController.addListener(_onRecommendChanged);
     hostEvent.subscribe(_onHostChanged);
     unawaited(_initAsync());
   }
@@ -96,6 +104,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   @override
   void dispose() {
     discoverStore.removeListener(_onStoreChanged);
+    discoverFeedExclusionsOptIn.removeListener(_onFeedExclusionsChanged);
+    labTagRecommendController.removeListener(_onRecommendChanged);
     hostEvent.unsubscribe(_onHostChanged);
     super.dispose();
   }
@@ -105,7 +115,60 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       _loadSourceRules(DiscoverSource.updates),
       _loadSourceRules(DiscoverSource.rank),
       _loadMatcher(),
+      loadDiscoverFeedExclusionsEnabled(),
+      _loadBridgedPreferences(),
     ]);
+  }
+
+  void _onFeedExclusionsChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _onRecommendChanged() {
+    if (mounted) {
+      unawaited(_loadBridgedPreferences());
+    }
+  }
+
+  Future<void> _loadBridgedPreferences() async {
+    final gen = ++_bridgedLoadGen;
+    final bridged = await recommendPreferenceBridge.loadForRanking();
+    if (!mounted || gen != _bridgedLoadGen) {
+      return;
+    }
+    discoverFilterMetadata.setBridgedNeedsMetadata(bridged.needsTagMetadata);
+    setState(() {
+      _bridgedPreferences = bridged;
+      _recommendations = null;
+    });
+    if (bridged.needsTagMetadata) {
+      unawaited(_refreshFilterMetadata(_source));
+    }
+  }
+
+  Future<void> _toggleFeedExclusions(bool enabled) async {
+    if (_savingFeedExclusions) {
+      return;
+    }
+    setState(() {
+      _savingFeedExclusions = true;
+    });
+    final ok = await setDiscoverFeedExclusionsEnabled(enabled);
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _savingFeedExclusions = false;
+    });
+    if (!ok) {
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      messenger?.hideCurrentSnackBar();
+      messenger?.showSnackBar(
+        const SnackBar(content: Text('保存排除开关失败，请稍后重试')),
+      );
+    }
   }
 
   Future<void> _loadMatcher() async {
@@ -205,8 +268,11 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
 
   Future<void> _refreshFilterMetadata(DiscoverSource source) async {
     final rules = _rulesBySource[source] ?? DiscoverRuleSet.empty;
+    final effectiveRules = _bridgedPreferences.mergeExclusionsInto(rules);
+    final needsBridgedTags = _bridgedPreferences.needsTagMetadata;
     discoverFilterMetadata.setRules(source, rules);
-    if (!_hasMetadataRules(rules)) {
+    discoverFilterMetadata.setBridgedNeedsMetadata(needsBridgedTags);
+    if (!_hasMetadataRules(effectiveRules) && !needsBridgedTags) {
       _metadataGeneration[source] = (_metadataGeneration[source] ?? 0) + 1;
       _metadataBySource.remove(source);
       return;
@@ -221,7 +287,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       enabled: true,
       origin: snapshot.origin,
       items: snapshot.items,
-      rules: rules,
+      rules: effectiveRules,
+      includeDetailTags: needsBridgedTags,
     );
     if (!mounted || _metadataGeneration[source] != generation) return;
     setState(() {
@@ -492,6 +559,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       items: snapshot.items,
       rules: rules,
       metadata: _metadataBySource[_source],
+      bridgedPreferences: _bridgedPreferences,
     );
     final eligibleByItem = <DiscoverLoadedItem, DiscoverEvaluatedItem>{
       for (final evaluated in currentEvaluation.visibleFilteredItems)
@@ -528,11 +596,12 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     final activeSnapshot =
         _source == DiscoverSource.updates ? updatesSnapshot : rankSnapshot;
     final rules = _currentRules;
+    final effectiveRules = _bridgedPreferences.mergeExclusionsInto(rules);
     final matcher = discoverMatcherProvider.current;
     final filterMetadata = _metadataBySource[_source];
     final evaluation = _viewEvaluation.evaluate(
       snapshot: activeSnapshot,
-      rules: rules,
+      rules: effectiveRules,
       matcher: matcher,
       showAll: _showAll,
       metadata: filterMetadata,
@@ -687,13 +756,15 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
             contentPadding: EdgeInsets.zero,
             dense: true,
             title: const Text('在更新和排行中隐藏排除项'),
-            subtitle: const Text('仅对已接入的页面生效；仅本次运行有效，重启后关闭'),
-            value: discoverFeedExclusionsEnabled,
-            onChanged: (enabled) {
-              setState(() {
-                discoverFeedExclusionsEnabled = enabled;
-              });
-            },
+            subtitle: Text(
+              _savingFeedExclusions
+                  ? '正在保存...'
+                  : '仅对已接入的页面生效；持久保存，关闭发现筛选时自动停用',
+            ),
+            value: discoverFeedExclusionsOptIn.value,
+            onChanged: _savingFeedExclusions
+                ? null
+                : (enabled) => unawaited(_toggleFeedExclusions(enabled)),
           ),
           const SizedBox(height: 6),
           Wrap(

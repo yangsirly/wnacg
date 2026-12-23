@@ -1,4 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:wnacg/backend/downloads.dart'
+    show
+        downloadStatusFailed,
+        downloadStatusPaused,
+        downloadStatusSuccess;
 import 'package:wnacg/basic/entities.dart';
 
 import '../../basic/commons.dart';
@@ -31,10 +36,14 @@ class DownloadInfoCard extends StatelessWidget {
     const titleStyle = TextStyle(fontWeight: FontWeight.bold);
 
     final bool isDeleting = comic.deleting;
-    final bool isFailed = !isDeleting && comic.status == 2;
-    final bool isSuccess = !isDeleting && comic.status == 1;
-    final bool isPreparing =
-        !isDeleting && !isFailed && !isSuccess && (!comic.fetchedInfo || !comic.fetchPage);
+    final bool isFailed = !isDeleting && comic.status == downloadStatusFailed;
+    final bool isSuccess = !isDeleting && comic.status == downloadStatusSuccess;
+    final bool isPaused = !isDeleting && comic.status == downloadStatusPaused;
+    final bool isPreparing = !isDeleting &&
+        !isFailed &&
+        !isSuccess &&
+        !isPaused &&
+        (!comic.fetchedInfo || !comic.fetchPage);
 
     final String statusText = isDeleting
         ? "删除中"
@@ -42,9 +51,11 @@ class DownloadInfoCard extends StatelessWidget {
             ? "下载失败"
             : isSuccess
                 ? "下载成功"
-                : isPreparing
-                    ? "准备中"
-                    : "下载中";
+                : isPaused
+                    ? "已暂停"
+                    : isPreparing
+                        ? "准备中"
+                        : "下载中";
 
     final Color statusColor = (isDeleting || isFailed)
         ? colorScheme.error
@@ -52,7 +63,11 @@ class DownloadInfoCard extends StatelessWidget {
             ? (theme.brightness == Brightness.dark
                 ? Colors.green.shade300
                 : Colors.green.shade700)
-            : colorScheme.primary;
+            : isPaused
+                ? (theme.brightness == Brightness.dark
+                    ? Colors.amber.shade300
+                    : Colors.amber.shade800)
+                : colorScheme.primary;
 
     final bool hasDeterminateProgress =
         showProgressBar && !isDeleting && !isSuccess && comic.pageCount > 0;
@@ -134,7 +149,11 @@ class DownloadInfoCard extends StatelessWidget {
                     child: LinearProgressIndicator(
                       value: progressValue,
                       minHeight: 4,
-                      color: isFailed ? colorScheme.error : colorScheme.primary,
+                      color: isFailed
+                          ? colorScheme.error
+                          : isPaused
+                              ? colorScheme.outline
+                              : colorScheme.primary,
                       backgroundColor: colorScheme.surfaceContainerHighest,
                     ),
                   ),

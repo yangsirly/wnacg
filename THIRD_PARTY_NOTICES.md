@@ -31,7 +31,7 @@ third_party/flutter_search_bar/LICENSE.
 
 仓库通过 [pubspec.yaml](pubspec.yaml) 声明直接依赖，并在 [pubspec.lock](pubspec.lock) 中锁定全部直接与传递依赖的具体版本。由于 `pubspec.lock` **不包含**各包的许可类型或版权文本，本节仅列出已声明的直接依赖名称；对外分发安装包前，必须在具备依赖缓存的环境中按 [pubspec.lock](pubspec.lock) 逐项采集全部直接与传递依赖的完整 `LICENSE`/`NOTICE`。
 
-- **直接运行依赖（`pub.dev`）**：`another_xlider`、`archive`、`clipboard`、`convert`、`crypto`、`cupertino_icons`、`event`、`file_picker`、`flutter_colorpicker`、`flutter_inappwebview`、`flutter_secure_storage`、`flutter_styled_toast`、`flutter_svg`、`html`、`http`、`intl`、`modal_bottom_sheet`、`path`、`path_provider`、`permission_handler`、`photo_view`、`sqflite`、`sqflite_common_ffi`、`window_manager`、`zoomable_positioned_list`。
+- **直接运行依赖（`pub.dev`）**：`another_xlider`、`archive`、`clipboard`、`convert`、`crypto`、`cupertino_icons`、`event`、`file_picker`、`flutter_inappwebview`、`flutter_secure_storage`、`flutter_styled_toast`、`flutter_svg`、`html`、`http`、`intl`、`modal_bottom_sheet`、`path`、`path_provider`、`permission_handler`、`photo_view`、`sqflite`、`sqflite_common_ffi`、`window_manager`、`zoomable_positioned_list`。
 - **直接本地路径依赖**：`flutter_search_bar`（见第 1 节）。
 - **直接开发依赖（`pub.dev`）**：`flutter_lints`。
 - **Flutter SDK 依赖**：`flutter`、`flutter_test`、`integration_test` 及 SDK 传递包（Flutter 版本见 [.fvmrc](.fvmrc)）。

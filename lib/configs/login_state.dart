@@ -25,8 +25,8 @@ Future<void>? _activeCheck;
 Future<LoginUser> Function() _loginUserLoader = () => methods.loginUser();
 Future<void> Function() _sessionClearer = () =>
     account.clearSession(host: host);
-Future<String> Function(String key) _propertyReader =
-    (key) => methods.loadProperty(k: key);
+Future<String> Function(String key) _propertyReader = (key) =>
+    methods.loadProperty(k: key);
 Future<void> Function(String key, String value) _propertyWriter =
     (key, value) => methods.saveProperty(k: key, v: value);
 
@@ -48,7 +48,8 @@ String _blockedAccountPageProperty(String origin) =>
 Future<bool> _isAccountPageBlocked(String origin) async {
   if (_blockedAccountPageOrigins.contains(origin)) return true;
   try {
-    final blocked = await _propertyReader(_blockedAccountPageProperty(origin)) == '1';
+    final blocked =
+        await _propertyReader(_blockedAccountPageProperty(origin)) == '1';
     if (blocked) _blockedAccountPageOrigins.add(origin);
     return blocked;
   } catch (_) {
@@ -60,7 +61,10 @@ Future<bool> _isAccountPageBlocked(String origin) async {
 }
 
 Future<void> _setAccountPageBlocked(String origin, bool blocked) async {
-  await _propertyWriter(_blockedAccountPageProperty(origin), blocked ? '1' : '');
+  await _propertyWriter(
+    _blockedAccountPageProperty(origin),
+    blocked ? '1' : '',
+  );
   if (blocked) {
     _blockedAccountPageOrigins.add(origin);
   } else {
@@ -289,8 +293,8 @@ void resetLoginStateForTest({
   _sessionClearer = sessionClearer ?? () => account.clearSession(host: host);
   _webViewCookieCleaner = webViewCookieCleaner ?? _clearOriginWebViewCookies;
   _propertyReader = propertyReader ?? (key) => methods.loadProperty(k: key);
-  _propertyWriter = propertyWriter ??
-      (key, value) => methods.saveProperty(k: key, v: value);
+  _propertyWriter =
+      propertyWriter ?? (key, value) => methods.saveProperty(k: key, v: value);
   _blockedAccountPageOrigins.clear();
 }
 
@@ -299,7 +303,7 @@ Future<bool> _openSiteLogin(
   required String path,
   Future<bool> Function(BuildContext context, String path)? opener,
   Widget Function(String path, Future<void> Function()? onCoveredSave)?
-      siteLoginScreenBuilder,
+  siteLoginScreenBuilder,
   bool guardAbortedRelogin = false,
 }) async {
   final capturedHost = host;
@@ -338,6 +342,7 @@ Future<bool> _openSiteLogin(
       loginEvent.broadcast();
     }
   }
+
   if (guardAbortedRelogin &&
       capturedOrigin != null &&
       loginState == LoginState.success) {
@@ -368,8 +373,9 @@ Future<bool> _openSiteLogin(
       : Navigator.of(context).push<bool>(
           MaterialPageRoute(
             builder: (context) {
-              final onCoveredSave =
-                  guardAbortedRelogin ? completeSavedLogin : null;
+              final onCoveredSave = guardAbortedRelogin
+                  ? completeSavedLogin
+                  : null;
               return siteLoginScreenBuilder?.call(path, onCoveredSave) ??
                   SiteLoginScreen(path: path, onCoveredSave: onCoveredSave);
             },
@@ -405,10 +411,6 @@ Future<bool> _openSiteLogin(
 /// Opens the site login WebView only when explicitly invoked by the user.
 Future<bool> loginDialog(BuildContext context) {
   return _openSiteLogin(context, path: account.verifiedLoginPath);
-}
-
-Future<bool> registerDialog(BuildContext context) {
-  return _openSiteLogin(context, path: '/users-reg.html');
 }
 
 class LoginStateSetting extends StatefulWidget {
@@ -522,7 +524,8 @@ class _LoginStateSettingState extends State<LoginStateSetting> {
         final capturedVersion = loginSessionVersion;
         final capturedToken = loginSessionToken;
         final capturedOrigin = _tryNormalizeHost(capturedHost);
-        final blockedForCurrentOrigin = capturedOrigin != null &&
+        final blockedForCurrentOrigin =
+            capturedOrigin != null &&
             await _isAccountPageBlocked(capturedOrigin);
         if (!context.mounted ||
             host != capturedHost ||

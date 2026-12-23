@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert' show ascii, jsonDecode, jsonEncode, utf8;
 import 'dart:io';
-import 'dart:isolate' show Isolate, TransferableTypedData;
+import 'dart:isolate' show Isolate, ReceivePort, SendPort, TransferableTypedData;
 import 'dart:math' show Random, max, min, sqrt;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -127,6 +127,7 @@ class ExportCancelledException implements Exception {
 /// Lightweight cooperative cancellation token for [exportToDir].
 class ExportCancelToken {
   bool _isCancelled = false;
+  final List<void Function()> _listeners = <void Function()>[];
 
   /// Whether cancellation has been requested.
   bool get isCancelled => _isCancelled;
@@ -134,7 +135,18 @@ class ExportCancelToken {
   /// Requests cancellation of any in-progress export using this token.
   /// Idempotent and safe to call multiple times.
   void cancel() {
+    if (_isCancelled) {
+      return;
+    }
     _isCancelled = true;
+    if (_listeners.isEmpty) {
+      return;
+    }
+    final listeners = List<void Function()>.of(_listeners);
+    _listeners.clear();
+    for (final listener in listeners) {
+      listener();
+    }
   }
 
   /// Throws [ExportCancelledException] if cancellation has been requested.
@@ -142,6 +154,18 @@ class ExportCancelToken {
     if (_isCancelled) {
       throw ExportCancelledException('Export cancelled.', completedCount);
     }
+  }
+
+  void _addCancelListener(void Function() listener) {
+    if (_isCancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void _removeCancelListener(void Function() listener) {
+    _listeners.remove(listener);
   }
 }
 
@@ -709,6 +733,206 @@ Future<File> _validatePageFile({
   return file;
 }
 
+class _ZipWorkerInit {
+  final SendPort mainSendPort;
+  final String tempFilePath;
+  final List<String> pagePaths;
+  final int padWidth;
+
+  const _ZipWorkerInit({
+    required this.mainSendPort,
+    required this.tempFilePath,
+    required this.pagePaths,
+    required this.padWidth,
+  });
+}
+
+class _ZipWorkerReady {
+  final SendPort commandPort;
+
+  const _ZipWorkerReady(this.commandPort);
+}
+
+class _ZipWorkerProgress {
+  final int pageNumber;
+
+  const _ZipWorkerProgress(this.pageNumber);
+}
+
+class _ZipWorkerFallbackRequest {
+  final int pageIndexInComic;
+
+  const _ZipWorkerFallbackRequest(this.pageIndexInComic);
+}
+
+class _ZipWorkerFallbackAdded {
+  final int pageIndexInComic;
+
+  const _ZipWorkerFallbackAdded(this.pageIndexInComic);
+}
+
+class _ZipWorkerDone {
+  const _ZipWorkerDone();
+}
+
+class _ZipWorkerCancelled {
+  const _ZipWorkerCancelled();
+}
+
+class _ZipWorkerError {
+  final String message;
+  final String? detail;
+
+  const _ZipWorkerError({
+    required this.message,
+    this.detail,
+  });
+}
+
+class _ZipWorkerCancel {
+  const _ZipWorkerCancel();
+}
+
+class _ZipFallbackResponse {
+  final String? tempPngPath;
+  final bool cancelled;
+  final bool failed;
+
+  const _ZipFallbackResponse.ok(String path)
+      : tempPngPath = path,
+        cancelled = false,
+        failed = false;
+
+  const _ZipFallbackResponse.cancelled()
+      : tempPngPath = null,
+        cancelled = true,
+        failed = false;
+
+  const _ZipFallbackResponse.failed()
+      : tempPngPath = null,
+        cancelled = false,
+        failed = true;
+}
+
+Future<void> _zipArchiveWorkerEntryPoint(_ZipWorkerInit init) async {
+  final commandPort = ReceivePort();
+  var cancelled = false;
+  Completer<_ZipFallbackResponse>? pendingFallback;
+
+  commandPort.listen((Object? message) {
+    if (message is _ZipWorkerCancel) {
+      cancelled = true;
+      final pending = pendingFallback;
+      if (pending != null && !pending.isCompleted) {
+        pending.complete(const _ZipFallbackResponse.cancelled());
+      }
+    } else if (message is _ZipFallbackResponse) {
+      final pending = pendingFallback;
+      if (pending != null && !pending.isCompleted) {
+        pending.complete(message);
+      }
+    }
+  });
+
+  init.mainSendPort.send(_ZipWorkerReady(commandPort.sendPort));
+
+  final encoder = ZipFileEncoder();
+  var encoderOpen = false;
+  Object? terminalMessage;
+
+  try {
+    await Future<void>.delayed(Duration.zero);
+    if (cancelled) {
+      terminalMessage = const _ZipWorkerCancelled();
+      return;
+    }
+
+    encoder.create(init.tempFilePath, level: ZipFileEncoder.store);
+    encoderOpen = true;
+
+    for (var i = 0; i < init.pagePaths.length; i++) {
+      await Future<void>.delayed(Duration.zero);
+      if (cancelled) {
+        terminalMessage = const _ZipWorkerCancelled();
+        return;
+      }
+
+      init.mainSendPort.send(_ZipWorkerProgress(i + 1));
+
+      final pageFile = File(init.pagePaths[i]);
+      final pageLabel = (i + 1).toString().padLeft(init.padWidth, '0');
+      final detected = await _sniffImageFormat(pageFile);
+      if (cancelled) {
+        terminalMessage = const _ZipWorkerCancelled();
+        return;
+      }
+
+      if (detected != _ImageFormat.unknown) {
+        final entryName = '$pageLabel.${detected.extension}';
+        await encoder.addFile(pageFile, entryName, ZipFileEncoder.store);
+      } else {
+        final fallbackCompleter = Completer<_ZipFallbackResponse>();
+        pendingFallback = fallbackCompleter;
+        init.mainSendPort.send(_ZipWorkerFallbackRequest(i));
+        final response = await fallbackCompleter.future;
+        pendingFallback = null;
+
+        if (cancelled || response.cancelled || response.failed) {
+          terminalMessage = const _ZipWorkerCancelled();
+          return;
+        }
+
+        final tempPngPath = response.tempPngPath;
+        if (tempPngPath == null) {
+          terminalMessage = const _ZipWorkerCancelled();
+          return;
+        }
+
+        try {
+          await encoder.addFile(
+            File(tempPngPath),
+            '$pageLabel.png',
+            ZipFileEncoder.store,
+          );
+        } finally {
+          init.mainSendPort.send(_ZipWorkerFallbackAdded(i));
+        }
+      }
+    }
+
+    await Future<void>.delayed(Duration.zero);
+    if (cancelled) {
+      terminalMessage = const _ZipWorkerCancelled();
+      return;
+    }
+
+    await encoder.close();
+    encoderOpen = false;
+    terminalMessage =
+        cancelled ? const _ZipWorkerCancelled() : const _ZipWorkerDone();
+  } catch (error) {
+    terminalMessage = _ZipWorkerError(
+      message: error is ExportException
+          ? error.message
+          : 'Failed to write ZIP archive.',
+      detail: error is ExportException
+          ? error.cause?.toString()
+          : error.toString(),
+    );
+  } finally {
+    if (encoderOpen) {
+      try {
+        await encoder.close();
+      } catch (_) {
+        // Ignore secondary errors while releasing file handle before cleanup.
+      }
+      encoderOpen = false;
+    }
+    commandPort.close();
+    init.mainSendPort.send(terminalMessage ?? const _ZipWorkerCancelled());
+  }
+}
+
 Future<void> _writeZipArchive({
   required File tempFile,
   required Directory outDir,
@@ -719,107 +943,230 @@ Future<void> _writeZipArchive({
   ExportCancelToken? cancelToken,
   ExportProgressCallback? onProgress,
 }) async {
-  final encoder = ZipFileEncoder();
-  var encoderOpen = false;
+  await _checkCancelled(
+    cancelToken,
+    completedCount: completedComics,
+  );
+
   final padWidth = comic.pages.length >= 10000
       ? comic.pages.length.toString().length
       : 4;
+  final pagePaths =
+      comic.pages.map((page) => page.file.path).toList(growable: false);
+
+  final receivePort = ReceivePort();
+  final errorPort = ReceivePort();
+  final exitPort = ReceivePort();
+  final workerFinished = Completer<void>();
+
+  Isolate? isolate;
+  SendPort? workerCommandPort;
+  var cancelRequested = cancelToken?.isCancelled ?? false;
+  var workerCancelled = false;
+  Object? mainFailure;
+  ExportException? workerFailure;
+  Completer<void>? pendingFallbackRelease;
+  Future<void>? activeFallbackTask;
+
+  void releasePendingFallback() {
+    final pending = pendingFallbackRelease;
+    if (pending != null && !pending.isCompleted) {
+      pending.complete();
+    }
+  }
+
+  void signalWorkerCancel() {
+    cancelRequested = true;
+    workerCommandPort?.send(const _ZipWorkerCancel());
+  }
+
+  Future<void> handleFallbackDecode(int pageIndexInComic) async {
+    final page = comic.pages[pageIndexInComic];
+    _TrackedTempFile? trackedPageTemp;
+    var sentToWorker = false;
+    try {
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedComics,
+      );
+      final pngBytes = await _decodeFileToPngBytes(
+        file: page.file,
+        comicId: comic.id,
+        pageIndex: page.pageIndex,
+        cancelToken: cancelToken,
+        completedComics: completedComics,
+      );
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedComics,
+      );
+      trackedPageTemp = await _createTrackedTempExportFile(
+        outDir: outDir,
+        comicId: comic.id,
+        session: session,
+      );
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedComics,
+      );
+      await trackedPageTemp.file.writeAsBytes(pngBytes, flush: true);
+      await _checkCancelled(
+        cancelToken,
+        completedCount: completedComics,
+      );
+
+      final addedCompleter = Completer<void>();
+      pendingFallbackRelease = addedCompleter;
+      sentToWorker = true;
+      workerCommandPort?.send(
+        _ZipFallbackResponse.ok(trackedPageTemp.file.path),
+      );
+      await addedCompleter.future;
+    } on ExportCancelledException catch (error) {
+      mainFailure ??= error;
+      if (!sentToWorker) {
+        workerCommandPort?.send(const _ZipFallbackResponse.cancelled());
+      }
+    } catch (error) {
+      mainFailure ??= error;
+      if (!sentToWorker) {
+        workerCommandPort?.send(const _ZipFallbackResponse.failed());
+      }
+    } finally {
+      pendingFallbackRelease = null;
+      if (trackedPageTemp != null) {
+        final deleted = await _tryDeleteFile(trackedPageTemp.file);
+        await _releaseTrackedTempFile(
+          trackedPageTemp,
+          session: session,
+          removeFromLedger: deleted,
+        );
+      }
+    }
+  }
+
+  receivePort.listen((Object? message) {
+    if (message is _ZipWorkerReady) {
+      workerCommandPort = message.commandPort;
+      if (cancelRequested || (cancelToken?.isCancelled ?? false)) {
+        workerCommandPort?.send(const _ZipWorkerCancel());
+      }
+    } else if (message is _ZipWorkerProgress) {
+      if (cancelRequested ||
+          (cancelToken?.isCancelled ?? false) ||
+          mainFailure != null) {
+        return;
+      }
+      try {
+        onProgress?.call(
+          ExportProgress(
+            completedComics: completedComics,
+            totalComics: totalComics,
+            currentComicId: comic.id,
+            currentComicTitle: comic.title,
+            currentPage: message.pageNumber,
+            totalPages: comic.pages.length,
+          ),
+        );
+      } catch (error) {
+        mainFailure ??= error;
+        signalWorkerCancel();
+      }
+    } else if (message is _ZipWorkerFallbackRequest) {
+      activeFallbackTask = handleFallbackDecode(message.pageIndexInComic);
+    } else if (message is _ZipWorkerFallbackAdded) {
+      releasePendingFallback();
+    } else if (message is _ZipWorkerDone) {
+      releasePendingFallback();
+      if (!workerFinished.isCompleted) {
+        workerFinished.complete();
+      }
+    } else if (message is _ZipWorkerCancelled) {
+      workerCancelled = true;
+      releasePendingFallback();
+      if (!workerFinished.isCompleted) {
+        workerFinished.complete();
+      }
+    } else if (message is _ZipWorkerError) {
+      workerFailure ??= ExportException(message.message, message.detail);
+      releasePendingFallback();
+      if (!workerFinished.isCompleted) {
+        workerFinished.complete();
+      }
+    }
+  });
+
+  errorPort.listen((Object? message) {
+    final detail = message is List && message.isNotEmpty
+        ? message.first?.toString()
+        : message?.toString();
+    workerFailure ??= ExportException('Failed to write ZIP archive.', detail);
+    releasePendingFallback();
+    if (!workerFinished.isCompleted) {
+      workerFinished.complete();
+    }
+  });
+
+  exitPort.listen((Object? _) {
+    releasePendingFallback();
+    if (!workerFinished.isCompleted) {
+      if (!cancelRequested &&
+          !(cancelToken?.isCancelled ?? false) &&
+          mainFailure == null &&
+          workerFailure == null) {
+        workerFailure = const ExportException(
+          'ZIP archive worker exited unexpectedly.',
+        );
+      }
+      workerFinished.complete();
+    }
+  });
+
+  cancelToken?._addCancelListener(signalWorkerCancel);
 
   try {
-    encoder.create(tempFile.path, level: ZipFileEncoder.store);
-    encoderOpen = true;
-
-    for (var i = 0; i < comic.pages.length; i++) {
-      await _checkCancelled(
-        cancelToken,
-        completedCount: completedComics,
-        yieldEventLoop: true,
-      );
-      onProgress?.call(
-        ExportProgress(
-          completedComics: completedComics,
-          totalComics: totalComics,
-          currentComicId: comic.id,
-          currentComicTitle: comic.title,
-          currentPage: i + 1,
-          totalPages: comic.pages.length,
+    try {
+      isolate = await Isolate.spawn<_ZipWorkerInit>(
+        _zipArchiveWorkerEntryPoint,
+        _ZipWorkerInit(
+          mainSendPort: receivePort.sendPort,
+          tempFilePath: tempFile.path,
+          pagePaths: pagePaths,
+          padWidth: padWidth,
         ),
+        onError: errorPort.sendPort,
+        onExit: exitPort.sendPort,
+        errorsAreFatal: true,
       );
-      await _checkCancelled(
-        cancelToken,
-        completedCount: completedComics,
-      );
-
-      final page = comic.pages[i];
-      final pageLabel = (i + 1).toString().padLeft(padWidth, '0');
-      final detected = await _sniffImageFormat(page.file);
-      await _checkCancelled(
-        cancelToken,
-        completedCount: completedComics,
-      );
-
-      if (detected != _ImageFormat.unknown) {
-        final entryName = '$pageLabel.${detected.extension}';
-        await encoder.addFile(page.file, entryName, ZipFileEncoder.store);
-      } else {
-        // Fallback for uncommon platform-supported formats (e.g. HEIF/AVIF),
-        // and rejects corrupted non-image files.
-        final pngBytes = await _decodeFileToPngBytes(
-          file: page.file,
-          comicId: comic.id,
-          pageIndex: page.pageIndex,
-          cancelToken: cancelToken,
-          completedComics: completedComics,
-        );
-        await _checkCancelled(
-          cancelToken,
-          completedCount: completedComics,
-        );
-        final trackedPageTemp = await _createTrackedTempExportFile(
-          outDir: outDir,
-          comicId: comic.id,
-          session: session,
-        );
-        try {
-          await _checkCancelled(
-            cancelToken,
-            completedCount: completedComics,
-          );
-          await trackedPageTemp.file.writeAsBytes(pngBytes, flush: true);
-          await _checkCancelled(
-            cancelToken,
-            completedCount: completedComics,
-          );
-          await encoder.addFile(
-            trackedPageTemp.file,
-            '$pageLabel.png',
-            ZipFileEncoder.store,
-          );
-        } finally {
-          final deleted = await _tryDeleteFile(trackedPageTemp.file);
-          await _releaseTrackedTempFile(
-            trackedPageTemp,
-            session: session,
-            removeFromLedger: deleted,
-          );
-        }
-      }
+    } catch (error) {
+      throw ExportException('Failed to start ZIP archive worker.', error);
     }
 
-    await _checkCancelled(
-      cancelToken,
-      completedCount: completedComics,
-    );
-    await encoder.close();
-    encoderOpen = false;
+    await workerFinished.future;
   } finally {
-    if (encoderOpen) {
-      try {
-        await encoder.close();
-      } catch (_) {
-        // Ignore secondary errors while releasing file handle before cleanup.
-      }
+    cancelToken?._removeCancelListener(signalWorkerCancel);
+    releasePendingFallback();
+    if (activeFallbackTask != null) {
+      await activeFallbackTask;
     }
+    receivePort.close();
+    errorPort.close();
+    exitPort.close();
+    if (!workerFinished.isCompleted) {
+      isolate?.kill(priority: Isolate.immediate);
+    }
+  }
+
+  if (mainFailure != null) {
+    throw mainFailure!;
+  }
+  if (cancelRequested ||
+      workerCancelled ||
+      (cancelToken?.isCancelled ?? false)) {
+    throw ExportCancelledException('Export cancelled.', completedComics);
+  }
+  if (workerFailure != null) {
+    throw workerFailure!;
   }
 }
 

@@ -446,7 +446,7 @@ void main() {
       expect(map.containsKey('发现 (new-mirror.example)'), isTrue);
     });
 
-    testWidgets('chooseHost dialog shows presets, cached mirrors, and refresh option',
+    testWidgets('chooseHost sheet shows presets, cached mirrors, and actions',
         (WidgetTester tester) async {
       final props = <String, String>{};
       final previousService = mirrorDiscoveryService;
@@ -480,12 +480,10 @@ void main() {
       await tester.tap(find.text('open'));
       await tester.pumpAndSettle();
 
-      expect(find.text('选择预设'), findsOneWidget);
-      expect(find.text('刷新可用线路'), findsOneWidget);
+      expect(find.text('选择分流'), findsOneWidget);
+      expect(find.text('测速'), findsOneWidget);
+      expect(find.text('刷新线路'), findsOneWidget);
       expect(find.text('手动输入'), findsOneWidget);
-
-      await tester.tap(find.text('选择预设'));
-      await tester.pumpAndSettle();
       expect(find.text('ACGBUZZ'), findsOneWidget);
       expect(find.text('发现 (cached-mirror.example)'), findsOneWidget);
       expect(host_config.host, host_config.defaultSiteHost);

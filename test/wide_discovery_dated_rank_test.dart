@@ -51,7 +51,11 @@ TagPreferenceProfile _profileWith(Map<String, double> scores) {
 /// with December 2026 listing labels, plus one newer deep work and one much
 /// older deep work. The older deep work has the higher ID and slightly lower
 /// score so promotion cannot be explained by ID or score ordering.
-({TagPreferenceProfile profile, Map<String, List<ComicSimple>> byTag, Map<String, int> ids})
+({
+  TagPreferenceProfile profile,
+  Map<String, List<ComicSimple>> byTag,
+  Map<String, int> ids,
+})
 _fixture({
   DateTime? olderDeepDate,
   DateTime? newerDeepDate,
@@ -118,43 +122,58 @@ void main() {
       expect(ids[5], fixture.ids['olderDeep']);
       expect(ids[6], 106);
       expect(ids.indexOf(fixture.ids['newerDeep']!), greaterThan(6));
-      expect(
-        picks[5].comic.listedDate,
-        DateTime.utc(2020, 1, 15),
-      );
+      expect(picks[5].comic.listedDate, DateTime.utc(2020, 1, 15));
     });
 
-    test('uses calendar months: 24 months qualifies, 23 months falls back', () {
-      final exact = _fixture(
+    test('uses tiered calendar months: 3m+ qualifies, <3m falls back', () {
+      final classic = _fixture(
         olderDeepDate: DateTime.utc(2024, 12, 1),
         newerDeepDate: DateTime.utc(2026, 11, 1),
       );
-      final exactPicks = rankWidePicks(
-        profile: exact.profile,
-        byTag: exact.byTag,
+      final classicPicks = rankWidePicks(
+        profile: classic.profile,
+        byTag: classic.byTag,
         excludedIds: const <int>{},
         seenIds: const <int>{},
         deeperIds: const <int>{20, 900},
         limit: 10,
       );
-      expect(exactPicks[5].comic.id, exact.ids['olderDeep']);
+      expect(classicPicks[5].comic.id, classic.ids['olderDeep']);
 
-      final short = _fixture(
+      // 23 months old now qualifies in the 12-23m tier over a 1-month deep work.
+      final midTier = _fixture(
         olderDeepDate: DateTime.utc(2025, 1, 1),
         newerDeepDate: DateTime.utc(2026, 11, 1),
       );
-      final shortPicks = rankWidePicks(
-        profile: short.profile,
-        byTag: short.byTag,
+      final midTierPicks = rankWidePicks(
+        profile: midTier.profile,
+        byTag: midTier.byTag,
         excludedIds: const <int>{},
         seenIds: const <int>{},
         deeperIds: const <int>{20, 900},
         limit: 10,
       );
-      expect(shortPicks[5].comic.id, short.ids['newerDeep']);
+      expect(midTierPicks[5].comic.id, midTier.ids['olderDeep']);
+
+      // Under 3 months (2 months) falls back to higher-scoring bestDeep.
+      final tooRecent = _fixture(
+        olderDeepDate: DateTime.utc(2026, 10, 1),
+        newerDeepDate: DateTime.utc(2026, 11, 1),
+      );
+      final tooRecentPicks = rankWidePicks(
+        profile: tooRecent.profile,
+        byTag: tooRecent.byTag,
+        excludedIds: const <int>{},
+        seenIds: const <int>{},
+        deeperIds: const <int>{20, 900},
+        limit: 10,
+      );
+      expect(tooRecentPicks[5].comic.id, tooRecent.ids['newerDeep']);
       expect(
-        shortPicks.indexOf(
-          shortPicks.firstWhere((p) => p.comic.id == short.ids['olderDeep']),
+        tooRecentPicks.indexOf(
+          tooRecentPicks.firstWhere(
+            (p) => p.comic.id == tooRecent.ids['olderDeep'],
+          ),
         ),
         greaterThan(5),
       );
@@ -206,7 +225,9 @@ void main() {
           't4': <ComicSimple>[_comic(105)],
           't5': <ComicSimple>[_comic(106)],
           't6': <ComicSimple>[_comic(20, listedDate: DateTime.utc(2012, 8, 1))],
-          't7': <ComicSimple>[_comic(900, listedDate: DateTime.utc(2012, 7, 1))],
+          't7': <ComicSimple>[
+            _comic(900, listedDate: DateTime.utc(2012, 7, 1)),
+          ],
         },
         excludedIds: const <int>{},
         seenIds: const <int>{},
@@ -279,11 +300,11 @@ void main() {
       expect(excludedIds, isNot(contains(900)));
       expect(excluded[5].comic.id, 20);
       expect(excludedIds.take(5).toList(), <int>[101, 102, 103, 104, 105]);
-      expect(excludedIds.indexOf(600), greaterThan(5));
-      expect(excludedIds.indexOf(700), greaterThan(5));
+      expect(excludedIds, isNot(contains(600)));
+      expect(excludedIds, isNot(contains(700)));
 
       // With no positive deep work at all, old non-positive deep labels must
-      // still leave the general order untouched.
+      // still leave the general order untouched and remain filtered out.
       final noPositiveDeep = rankWidePicks(
         profile: profile,
         byTag: byTag,
@@ -294,8 +315,8 @@ void main() {
       );
       final ids = noPositiveDeep.map((p) => p.comic.id).toList();
       expect(ids.take(6).toList(), <int>[101, 102, 103, 104, 105, 106]);
-      expect(ids.indexOf(600), greaterThan(5));
-      expect(ids.indexOf(700), greaterThan(5));
+      expect(ids, isNot(contains(600)));
+      expect(ids, isNot(contains(700)));
     });
 
     test('does not overpromote when a positive deep work is already early', () {

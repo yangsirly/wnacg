@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import '../backend/storage.dart';
 import 'package:wnacg/configs/host.dart';
@@ -109,10 +111,9 @@ class Methods {
   }
 
   Future<Map<String, dynamic>> setAndroidMode(String androidDisplayMode) async {
-    final raw = await _channel.invokeMethod<dynamic>(
-      "androidSetMode",
-      {"mode": androidDisplayMode},
-    );
+    final raw = await _channel.invokeMethod<dynamic>("androidSetMode", {
+      "mode": androidDisplayMode,
+    });
     if (raw is Map) {
       return raw.map((key, value) => MapEntry("$key", value));
     }
@@ -300,6 +301,22 @@ class Methods {
     return queue.deleteDownloadById(id: comicId);
   }
 
+  Future<void> pauseDownloadById(int comicId) {
+    return queue.pauseDownloadById(id: comicId);
+  }
+
+  Future<void> resumeDownloadById(int comicId) {
+    return queue.resumeDownloadById(id: comicId);
+  }
+
+  Future<void> pauseAllDownloads() => queue.pauseAllDownloads();
+
+  Future<void> resumePausedDownloads() => queue.resumePausedDownloads();
+
+  Future<void> deleteDownloadsByIds(List<int> comicIds) {
+    return queue.deleteDownloadsByIds(ids: comicIds);
+  }
+
   Future androidDownloadNotice(bool on) {
     if (!Platform.isAndroid) {
       return Future.value();
@@ -307,12 +324,30 @@ class Methods {
     return _channel.invokeMethod("androidDownloadNotice", {"flag": on});
   }
 
+  Future<void> setKeepScreenOn(bool on) async {
+    if (defaultTargetPlatform != TargetPlatform.android &&
+        defaultTargetPlatform != TargetPlatform.iOS) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<void>("keepScreenOn", {"flag": on});
+    } on MissingPluginException {
+      // Ignore when the native platform channel is unavailable (e.g. unit tests).
+    } on PlatformException {
+      // Best-effort wake flag; never disrupt reading.
+    }
+  }
+
   Future<LoginUser> loginUser() {
     return account.loginUser(host: host);
   }
 
   Future<FetchComicResult> favoriteList(int partitionId, int page) {
-    return account.favoriteList(host: host, partitionId: partitionId, page: page);
+    return account.favoriteList(
+      host: host,
+      partitionId: partitionId,
+      page: page,
+    );
   }
 
   /// Returns a fresh, read-only per-scan page loader pinned to the current

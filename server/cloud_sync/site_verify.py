@@ -66,6 +66,7 @@ _GENERIC = {
     "我的書架",
     "书架管理",
     "書架管理",
+    "已登录用户",
 }
 
 _NICENAME_CLASSES = {
@@ -121,7 +122,6 @@ _WELCOME = re.compile(
 _LABEL = re.compile(
     r"(?:用户名|用戶名|昵称|暱稱|账号|帳號|賬號|会员名|會員名)[：:\s]+([^\s<,，|()（）]{1,40})"
 )
-_FALLBACK_NICENAME = "已登录用户"
 
 
 class VerifyError(Exception):
@@ -183,10 +183,13 @@ def parse_origin(raw: object) -> str:
     host = parts.hostname
     if ":" in host:
         host = f"[{host}]"
-    port = parts.port
-    if port is None or port == 443:
-        return f"https://{host}"
-    return f"https://{host}:{port}"
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise VerifyError("bad_origin") from exc
+    if port is not None and port != 443:
+        raise VerifyError("bad_origin")
+    return f"https://{host}"
 
 
 def origin_key(url: str) -> tuple[str, str, int]:
@@ -354,8 +357,12 @@ def fetch_users_page(origin, cookie, transport, timeout, max_bytes) -> _Fetched:
     raise VerifyError("redirect_rejected")
 
 
-def _reject_private_host(hostname: str, port: int) -> None:
-    """Block SSRF to loopback, private, link-local, multicast, or reserved IPs."""
+def _reject_private_host(hostname: str, port: int) -> list[tuple[int, str, int]]:
+    """Block SSRF to loopback, private, link-local, multicast, or reserved IPs.
+
+    Returns the list of validated public (family, ip, port) endpoints so
+    callers can dial a resolved address directly without a second DNS lookup.
+    """
     host = hostname.strip("[]")
     try:
         ip = ipaddress.ip_address(host)
@@ -366,20 +373,29 @@ def _reject_private_host(hostname: str, port: int) -> None:
             raise VerifyError("upstream") from exc
         if not infos:
             raise VerifyError("upstream")
+        endpoints: list[tuple[int, str, int]] = []
+        seen: set[tuple[int, str, int]] = set()
         for info in infos:
             addr = ipaddress.ip_address(info[4][0])
             if _is_blocked_ip(addr):
                 raise VerifyError("bad_origin")
-        return
+            endpoint = (info[0], str(addr), port)
+            if endpoint not in seen:
+                seen.add(endpoint)
+                endpoints.append(endpoint)
+        return endpoints
     if _is_blocked_ip(ip):
         raise VerifyError("bad_origin")
+    family = socket.AF_INET6 if isinstance(ip, ipaddress.IPv6Address) else socket.AF_INET
+    return [(family, str(ip), port)]
 
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -391,10 +407,12 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 _LAN_V4 = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("240.0.0.0/4"),
 )
 _LAN_V6 = (
     ipaddress.ip_network("::1/128"),
@@ -498,10 +516,45 @@ class HttpsTransport:
 
     def _connection(self, host: str, port: int, timeout: float):
         if self.proxy is None:
-            _reject_private_host(host, port)
-            return http.client.HTTPSConnection(host, port, timeout=timeout)
+            endpoints = _reject_private_host(host, port)
+            return self._open_direct(host, endpoints, port, timeout)
         assert_proxy_hostname(host, port)
         return self._open_tunneled(host, host, port, timeout)
+
+    def _open_direct(
+        self,
+        host: str,
+        endpoints: list[tuple[int, str, int]],
+        port: int,
+        timeout: float,
+    ):
+        sock = self._dial_pinned(endpoints, timeout)
+        try:
+            tls = self._wrap_tls(sock, host)
+        except Exception:
+            sock.close()
+            raise
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+        conn.sock = tls
+        return conn
+
+    def _dial_pinned(
+        self,
+        endpoints: list[tuple[int, str, int]],
+        timeout: float,
+    ) -> socket.socket:
+        last_error: OSError | None = None
+        for family, ip, ep_port in endpoints:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(timeout)
+                sock.connect((ip, ep_port))
+                return sock
+            except OSError as exc:
+                sock.close()
+                last_error = exc
+        assert last_error is not None
+        raise last_error
 
     def _open_tunneled(self, host: str, target: str, port: int, timeout: float):
         sock = open_http_tunnel(self.proxy, target, port, timeout)
@@ -531,8 +584,6 @@ def _interpret(origin: str, fetched: _Fetched) -> VerifiedLogin:
         raise VerifyError("not_logged_in")
     if signals.nicename:
         return VerifiedLogin(origin, signals.nicename)
-    if signals.logout:
-        return VerifiedLogin(origin, _FALLBACK_NICENAME)
     raise VerifyError("not_logged_in")
 
 

@@ -14,6 +14,9 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=WNACG_SYNC_HOST=127.0.0.1
 Environment=WNACG_SYNC_PORT=8787
 Environment=WNACG_SYNC_DATA_DIR=/var/lib/wnacg-sync
+# Trusted reverse proxies for pairing rate-limit client IP extraction.
+# Defaults to 127.0.0.1,::1; set empty to ignore forwarded headers.
+# Environment=WNACG_SYNC_TRUSTED_PROXIES=127.0.0.1,::1
 # Login check only. HTTP CONNECT, not SOCKS. Stable listener on this host.
 # Environment=WNACG_SYNC_VERIFY_PROXY=http://127.0.0.1:8080
 ExecStart=/usr/bin/python3 -B /opt/wnacg-sync/wnacg_sync.py

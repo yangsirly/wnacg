@@ -407,7 +407,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(calls, isEmpty);
-      expect(find.byKey(discoveryScreenControlCardKey), findsOneWidget);
+      expect(find.byKey(wideDiscoveryControlCardKey), findsOneWidget);
 
       await tester.tap(find.byKey(discoveryModeWideChipKey));
       await tester.pumpAndSettle();
@@ -667,6 +667,8 @@ void main() {
       expect(clipboard.reads, 0);
       expect(clipboard.writes, isEmpty);
       expect(find.byKey(discoveryShareCopyButtonKey), findsNothing);
+      await tester.tap(find.byKey(discoveryModeManualChipKey));
+      await tester.pumpAndSettle();
       expect(find.byKey(discoverySearchButtonKey), findsOneWidget);
 
       await tester.ensureVisible(find.byKey(discoverySearchButtonKey));
@@ -902,6 +904,8 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      await tester.tap(find.byKey(discoveryModeManualChipKey));
+      await tester.pumpAndSettle();
       await tester.ensureVisible(find.byKey(discoverySearchButtonKey));
       await tester.tap(find.byKey(discoverySearchButtonKey));
       await tester.pumpAndSettle();
@@ -958,6 +962,8 @@ void main() {
       expect(clipboard.reads, 0);
       expect(clipboard.writes, isEmpty);
 
+      await tester.tap(find.byKey(discoveryModeManualChipKey));
+      await tester.pumpAndSettle();
       await tester.ensureVisible(find.byKey(discoverySearchButtonKey));
       await tester.tap(find.byKey(discoverySearchButtonKey));
       await tester.pumpAndSettle();

@@ -6,7 +6,6 @@ import 'package:flutter/services.dart';
 import '../basic/commons.dart';
 import '../basic/methods.dart';
 import 'appearance.dart';
-import 'custom_theme.dart' show showColorPickerDialog;
 
 /// Wraps a [PageTransitionsBuilder] and skips route transition motion when
 /// reduced animations are requested by the system or in Appearance settings.
@@ -99,20 +98,34 @@ const appPageTransitionsTheme = PageTransitionsTheme(
   },
 );
 
-final _origin = ThemeData().copyWith(
+SnackBarThemeData _buildSnackBarTheme({
+  required Color backgroundColor,
+  required Color actionTextColor,
+}) => SnackBarThemeData(
+  backgroundColor: backgroundColor,
+  contentTextStyle: const TextStyle(color: Colors.white),
+  actionTextColor: actionTextColor,
+  disabledActionTextColor: Colors.white54,
+);
+
+final _origin = ThemeData.light(useMaterial3: false).copyWith(
   pageTransitionsTheme: appPageTransitionsTheme,
+  snackBarTheme: _buildSnackBarTheme(
+    backgroundColor: const Color(0xFF2B2B2B),
+    actionTextColor: Colors.white,
+  ),
 );
 
 final _pink = ThemeData.light(useMaterial3: false).copyWith(
   brightness: Brightness.light,
   colorScheme: ColorScheme.light(secondary: Colors.pink.shade200),
   listTileTheme: ListTileThemeData(
-    selectedTileColor: Colors.black.withOpacity(.05),
+    selectedTileColor: Colors.black.withValues(alpha: 0.05),
     selectedColor: Colors.black87,
   ),
   appBarTheme: AppBarTheme(
     systemOverlayStyle: SystemUiOverlayStyle.light,
-    color: Colors.pink.shade200,
+    backgroundColor: Colors.pink.shade200,
     foregroundColor: Colors.white,
     iconTheme: const IconThemeData(color: Colors.white),
     actionsIconTheme: const IconThemeData(color: Colors.white),
@@ -123,6 +136,10 @@ final _pink = ThemeData.light(useMaterial3: false).copyWith(
   ),
   dividerColor: Colors.grey.shade200,
   pageTransitionsTheme: appPageTransitionsTheme,
+  snackBarTheme: _buildSnackBarTheme(
+    backgroundColor: const Color(0xFF2B2B2B),
+    actionTextColor: Colors.pink.shade100,
+  ),
   primaryColor: Colors.pink.shade200,
   textSelectionTheme: TextSelectionThemeData(
     cursorColor: Colors.pink.shade200,
@@ -145,7 +162,7 @@ final _dark = ThemeData.dark(useMaterial3: false).copyWith(
   ),
   appBarTheme: const AppBarTheme(
     systemOverlayStyle: SystemUiOverlayStyle.light,
-    color: Color(0xFF1E1E1E),
+    backgroundColor: Color(0xFF1E1E1E),
     foregroundColor: Colors.white,
     iconTheme: IconThemeData(color: Colors.white),
   ),
@@ -155,6 +172,10 @@ final _dark = ThemeData.dark(useMaterial3: false).copyWith(
     backgroundColor: Colors.grey.shade900,
   ),
   pageTransitionsTheme: appPageTransitionsTheme,
+  snackBarTheme: _buildSnackBarTheme(
+    backgroundColor: const Color(0xFF2B2B2B),
+    actionTextColor: Colors.pink.shade100,
+  ),
   primaryColor: Colors.pink.shade200,
   textSelectionTheme: TextSelectionThemeData(
     cursorColor: Colors.pink.shade200,
@@ -195,6 +216,10 @@ ThemeData _buildNeutralTheme(Brightness brightness) {
           : SystemUiOverlayStyle.dark,
     ),
     pageTransitionsTheme: appPageTransitionsTheme,
+    snackBarTheme: _buildSnackBarTheme(
+      backgroundColor: const Color(0xFF2B2B2B),
+      actionTextColor: Colors.white,
+    ),
   );
 }
 
@@ -202,12 +227,34 @@ final _neutralLight = _buildNeutralTheme(Brightness.light);
 final _neutralDark = _buildNeutralTheme(Brightness.dark);
 const _neutralPresetCode = 'monochrome';
 const _neutralPresetLabel = '默认黑白';
+const _originPresetCode = 'origin';
+const _originPresetLabel = '经典浅色';
+const _pinkPresetCode = 'pink';
+const _pinkPresetLabel = '樱花粉';
+const _darkPresetCode = 'dark';
+const _darkPresetLabel = '经典深色';
 const _propertyNameLight = 'theme.light';
 const _propertyNameDark = 'theme.dark';
 String _themeLight = '', _themeDark = '';
 
 bool _isNeutralPreset(String code) =>
     code.isEmpty || code == _neutralPresetCode;
+
+/// Maps persisted theme preset codes to localized Chinese display names while
+/// safely falling back to the raw code for unknown legacy values.
+String themeDisplayName(String code) {
+  if (_isNeutralPreset(code)) return _neutralPresetLabel;
+  switch (code) {
+    case _originPresetCode:
+      return _originPresetLabel;
+    case _pinkPresetCode:
+      return _pinkPresetLabel;
+    case _darkPresetCode:
+      return _darkPresetLabel;
+    default:
+      return code;
+  }
+}
 
 Future initTheme() async {
   _themeLight = await methods.loadProperty(k: _propertyNameLight);
@@ -287,18 +334,22 @@ Widget _themeSetting({required bool darkSlot}) {
     builder: (context, setState) {
       final code = darkSlot ? _themeDark : _themeLight;
       return ListTile(
-        title: Text(darkSlot ? '主题 (黑暗模式) (如果设备支持)' : '主题'),
-        subtitle: Text(_isNeutralPreset(code) ? _neutralPresetLabel : code),
+        title: Text(darkSlot ? '深色模式主题' : '主题'),
+        subtitle: Text(themeDisplayName(code)),
         onTap: () async {
           final choice = await chooseMapDialog<String>(
             context,
-            title: darkSlot ? '选择主题 (黑暗模式)' : '选择主题',
-            values: const {
-              _neutralPresetLabel: _neutralPresetCode,
-              'origin': 'origin',
-              'pink': 'pink',
-              'dark': 'dark',
-            },
+            title: darkSlot ? '选择深色模式主题' : '选择主题',
+            values: darkSlot
+                ? const {
+                    _neutralPresetLabel: _neutralPresetCode,
+                    _darkPresetLabel: _darkPresetCode,
+                  }
+                : const {
+                    _neutralPresetLabel: _neutralPresetCode,
+                    _originPresetLabel: _originPresetCode,
+                    _pinkPresetLabel: _pinkPresetCode,
+                  },
           );
           if (choice == null || !context.mounted) return;
           // Empty means the slot's default. Do not rewrite any saved choice

@@ -215,15 +215,28 @@ void main() {
         await tester.pumpAndSettle();
         expect(deletedIds, isEmpty);
 
-        // Long-press -> confirm deletion -> deletes comic 42 and shows empty state.
+        // Long-press enters multi-select mode -> bulk delete requires confirmation -> deletes comic 42.
         await tester.longPress(find.text('Confirm Delete Comic'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(downloadsBulkActionBarKey), findsOneWidget);
+        expect(find.text('已选 1 项'), findsOneWidget);
+
+        await tester.tap(find.byKey(downloadsBulkDeleteButtonKey));
         await tester.pumpAndSettle();
         expect(find.text('确认删除下载'), findsOneWidget);
 
-        await tester.tap(find.text('删除'));
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('删除'),
+          ),
+        );
         await _settle(tester);
         expect(deletedIds, equals(<int>[42]));
         expect(find.byKey(downloadsEmptyStateKey), findsOneWidget);
+
+        // Flush defaultToast dismiss timer before test teardown.
+        await tester.pump(const Duration(seconds: 5));
       },
     );
 

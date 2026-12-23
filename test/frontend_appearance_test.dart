@@ -96,7 +96,10 @@ void main() {
     await initTheme();
     expect(await readProperty('theme.light'), 'origin');
     expect(await readProperty('theme.dark'), 'dark');
-    expect(lightTheme!.colorScheme.primary, ThemeData().colorScheme.primary);
+    expect(
+      lightTheme!.colorScheme.primary,
+      ThemeData.light(useMaterial3: false).colorScheme.primary,
+    );
     expect(appBarBackground(darkTheme!), const Color(0xFF1E1E1E));
     expect(darkTheme!.colorScheme.secondary, Colors.pink.shade200);
 
@@ -237,6 +240,69 @@ void main() {
     expect(appearance.simpleMode, isTrue);
     expect(appearance.reduceAnimations, isFalse);
     expect(find.text('system-reduced'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SettingsScreen displays all labeled Chinese section headers and host input dialog shows title and hint', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: lightTheme,
+        home: const SettingsScreen(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final scrollable = find
+        .descendant(
+          of: find.byType(SettingsScreen),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+
+    for (final header in const <String>[
+      '账号与网络',
+      '外观与显示',
+      '列表与排版',
+      '阅读',
+      '存储与同步',
+      '关于与许可',
+    ]) {
+      await tester.scrollUntilVisible(
+        find.text(header),
+        160,
+        scrollable: scrollable,
+      );
+      expect(find.text(header), findsOneWidget);
+    }
+
+    // Scroll back up to 分流 and verify manual host entry dialog shows explicit title and hint.
+    final hostTile = find.widgetWithText(ListTile, '分流');
+    await tester.scrollUntilVisible(
+      hostTile,
+      -200,
+      scrollable: scrollable,
+    );
+    await tester.ensureVisible(hostTile);
+    await tester.pumpAndSettle();
+    await tester.tap(hostTile);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('手动输入'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('手动输入分流地址'), findsOneWidget);
+    final textField = tester.widget<TextField>(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+    );
+    expect(textField.decoration?.hintText, isNotNull);
+    expect(textField.decoration!.hintText, contains('https://'));
+
+    await tester.tap(find.widgetWithText(TextButton, '取消'));
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
 }

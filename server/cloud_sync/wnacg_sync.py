@@ -15,7 +15,9 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import collections
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
@@ -23,13 +25,14 @@ import sqlite3
 import threading
 import time
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import site_verify
 
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
+DEFAULT_TRUSTED_PROXIES = "127.0.0.1,::1"
 TOKEN_BYTES = 32
 TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
 PAIR_TTL_SECONDS = 300
@@ -38,6 +41,14 @@ PAIR_CODE_WINDOW = 600
 REDEEM_LIMIT = 10
 REDEEM_WINDOW = 600
 REDEEM_IP_LIMIT = 30
+SESSION_IP_LIMIT = 20
+SESSION_IP_WINDOW = 600
+REQUEST_TIMEOUT_SECONDS = 5
+MAX_CONCURRENT_CONNECTIONS = 16
+HISTORY_UPLOAD_CONCURRENCY = 1
+BUCKET_UPLOAD_CONCURRENCY = 2
+AUDIT_LOG_MAX_LINES = 1000
+RATE_LIMITER_MAX_KEYS = 4096
 PAIR_BLOB_LIMIT = 4096
 SESSION_BODY_LIMIT = 32 * 1024
 PAIR_BODY_LIMIT = 64 * 1024
@@ -59,6 +70,7 @@ BUCKETS = (
     "discover",
 )
 BUCKET_SET = set(BUCKETS)
+_RETIRED_FALLBACK_NICENAME = "已登录用户"
 
 VERIFY_STATUS = {
     "bad_origin": 400,
@@ -159,6 +171,11 @@ class Store:
         )
 
     def ensure_user(self, origin: str, nicename: str, moment_ms: int) -> str:
+        if not isinstance(nicename, str):
+            raise ValueError("invalid nicename")
+        cleaned = nicename.strip()
+        if not cleaned or cleaned == _RETIRED_FALLBACK_NICENAME:
+            raise ValueError("invalid nicename")
         user_id = hashlib.sha256(f"{origin}\n{nicename}".encode("utf-8")).hexdigest()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -263,7 +280,7 @@ class Store:
             try:
                 row = self._conn.execute(
                     """
-                    SELECT rev, ciphertext, sha256, updated_at
+                    SELECT rev
                     FROM blobs WHERE sync_user_id = ? AND name = ?
                     """,
                     (user_id, name),
@@ -282,21 +299,28 @@ class Store:
                     )
                     saved = {
                         "rev": rev,
-                        "ciphertext": ciphertext,
                         "sha256": digest,
                         "updated_at": moment_ms,
                     }
                 else:
-                    current = {
-                        "rev": int(row["rev"]),
-                        "ciphertext": bytes(row["ciphertext"]),
-                        "sha256": row["sha256"],
-                        "updated_at": int(row["updated_at"]),
-                    }
-                    if current["rev"] != if_match:
+                    current_rev = int(row["rev"])
+                    if current_rev != if_match:
+                        conflict_row = self._conn.execute(
+                            """
+                            SELECT rev, ciphertext, sha256, updated_at
+                            FROM blobs WHERE sync_user_id = ? AND name = ?
+                            """,
+                            (user_id, name),
+                        ).fetchone()
+                        current = {
+                            "rev": int(conflict_row["rev"]),
+                            "ciphertext": bytes(conflict_row["ciphertext"]),
+                            "sha256": conflict_row["sha256"],
+                            "updated_at": int(conflict_row["updated_at"]),
+                        }
                         self._conn.execute("ROLLBACK")
                         return "conflict", current
-                    rev = current["rev"] + 1
+                    rev = current_rev + 1
                     self._conn.execute(
                         """
                         UPDATE blobs
@@ -307,7 +331,6 @@ class Store:
                     )
                     saved = {
                         "rev": rev,
-                        "ciphertext": ciphertext,
                         "sha256": digest,
                         "updated_at": moment_ms,
                     }
@@ -411,28 +434,49 @@ class Store:
 
 
 class RateLimiter:
-    def __init__(self) -> None:
+    def __init__(self, max_keys: int = RATE_LIMITER_MAX_KEYS) -> None:
         self._lock = threading.Lock()
+        self._max_keys = max(1, max_keys)
         self._hits: dict[str, list[float]] = {}
+        self._expires: dict[str, float] = {}
+
+    def _prune(self, moment: float) -> None:
+        expired = [key for key, expires_at in self._expires.items() if expires_at <= moment]
+        for key in expired:
+            self._hits.pop(key, None)
+            self._expires.pop(key, None)
 
     def allow(self, key: str, limit: int, window: float, moment: float) -> bool:
         with self._lock:
+            if len(self._hits) >= self._max_keys:
+                self._prune(moment)
             hits = [item for item in self._hits.get(key, []) if moment - item < window]
             if len(hits) >= limit:
-                self._hits[key] = hits
+                if hits:
+                    self._hits[key] = hits
+                    self._expires[key] = max(hits) + window
+                else:
+                    self._hits.pop(key, None)
+                    self._expires.pop(key, None)
                 return False
+            if key not in self._hits and len(self._hits) >= self._max_keys:
+                oldest = next(iter(self._hits))
+                self._hits.pop(oldest, None)
+                self._expires.pop(oldest, None)
             hits.append(moment)
             if hits:
                 self._hits[key] = hits
+                self._expires[key] = max(hits) + window
             else:
                 self._hits.pop(key, None)
+                self._expires.pop(key, None)
             return True
 
 
 class AuditLog:
-    def __init__(self) -> None:
+    def __init__(self, maxlen: int = AUDIT_LOG_MAX_LINES) -> None:
         self._lock = threading.Lock()
-        self.lines: list[str] = []
+        self.lines: collections.deque[str] = collections.deque(maxlen=maxlen)
 
     def event(self, method: str, path: str, status: int) -> None:
         line = f"{method} {path} {status}"
@@ -452,12 +496,25 @@ class App:
         now=None,
         timeout: float = site_verify.FETCH_TIMEOUT_SECONDS,
         verify_proxy: str | None = None,
+        trusted_proxies=None,
     ) -> None:
         chosen = transport or site_verify.HttpsTransport(verify_proxy)
+        if trusted_proxies is None:
+            parsed_proxies = parse_trusted_proxies(DEFAULT_TRUSTED_PROXIES)
+        elif isinstance(trusted_proxies, str):
+            parsed_proxies = parse_trusted_proxies(trusted_proxies)
+        else:
+            parsed_proxies = tuple(
+                item
+                if isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network))
+                else ipaddress.ip_network(item, strict=False)
+                for item in trusted_proxies
+            )
         self.store = Store(data_dir)
         self.transport = chosen
         self.now = now or time.time
         self.timeout = timeout
+        self.trusted_proxies = parsed_proxies
         self.limiter = RateLimiter()
         self.log = AuditLog()
 
@@ -485,14 +542,59 @@ class App:
         }
 
 
-class SyncHTTPServer(HTTPServer):
-    # One request at a time. A 128MB host cannot hold several history bodies.
+class SyncHTTPServer(ThreadingHTTPServer):
+    # Bounded worker concurrency + upload gates keep memory inside the 128MB cap
+    # without letting slow logins or idle sockets block other requests.
     allow_reuse_address = True
-    request_queue_size = 8
+    daemon_threads = True
+    block_on_close = False
+    request_queue_size = 16
 
-    def __init__(self, address, app: App) -> None:
+    def __init__(
+        self,
+        address,
+        app: App,
+        max_workers: int = MAX_CONCURRENT_CONNECTIONS,
+        history_upload_concurrency: int = HISTORY_UPLOAD_CONCURRENCY,
+        bucket_upload_concurrency: int = BUCKET_UPLOAD_CONCURRENCY,
+    ) -> None:
         self.app = app
+        self.max_workers = max(1, int(max_workers))
+        self._worker_slots = threading.BoundedSemaphore(self.max_workers)
+        self.history_upload_gate = threading.BoundedSemaphore(
+            max(1, int(history_upload_concurrency))
+        )
+        self.bucket_upload_gate = threading.BoundedSemaphore(
+            max(1, int(bucket_upload_concurrency))
+        )
+        self._closing = threading.Event()
         super().__init__(address, Handler)
+
+    def process_request(self, request, client_address) -> None:
+        while not self._worker_slots.acquire(timeout=0.1):
+            if self._closing.is_set():
+                self.shutdown_request(request)
+                return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_slots.release()
+
+    def shutdown(self) -> None:
+        self._closing.set()
+        super().shutdown()
+
+    def server_close(self) -> None:
+        self._closing.set()
+        super().server_close()
 
     def handle_error(self, request, client_address) -> None:
         # Do not print tracebacks. They can contain a request that carried a cookie.
@@ -503,6 +605,12 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "wnacg-sync"
     sys_version = ""
+    timeout = REQUEST_TIMEOUT_SECONDS
+
+    def setup(self) -> None:
+        super().setup()
+        if self.timeout is not None:
+            self.connection.settimeout(self.timeout)
 
     def log_message(self, fmt, *args):
         return
@@ -542,6 +650,8 @@ class Handler(BaseHTTPRequestHandler):
     def _guard(self, method) -> None:
         try:
             method()
+        except (ConnectionError, TimeoutError):
+            raise
         except site_verify.VerifyError as exc:
             self._json(VERIFY_STATUS.get(exc.code, 502), {"error": exc.code})
         except Exception:
@@ -588,41 +698,50 @@ class Handler(BaseHTTPRequestHandler):
         session = self._session(close_on_fail=True)
         if session is None:
             return
-        raw = self._read_limited(json_body_limit(limit))
-        if raw is None:
-            return
-        payload = _decode_object(raw)
-        if payload is None:
-            self._json(400, {"error": "bad_json"})
-            return
-        parsed = _parse_ciphertext(payload, limit)
-        if isinstance(parsed, str):
-            status = 413 if parsed == "too_large" else 400
-            self._json(status, {"error": parsed})
-            return
-        ciphertext, digest = parsed
-        if_match = _parse_if_match(self.headers.get("If-Match"))
-        if if_match is None:
-            if self.headers.get("If-Match") is None:
-                self._json(428, {"error": "if_match_required"})
-            else:
-                self._json(400, {"error": "bad_if_match"})
-            return
-        outcome, row = self.server.app.store.put_blob(
-            session["sync_user_id"],
-            name,
-            if_match,
-            ciphertext,
-            digest,
-            self.server.app.moment_ms(),
+        gate = (
+            self.server.history_upload_gate
+            if name == "history"
+            else self.server.bucket_upload_gate
         )
-        if outcome == "conflict":
-            self._json(409, _bucket_json(row))
-            return
-        if outcome == "missing":
-            self._json(412, {"error": "precondition_failed"})
-            return
-        self._json(200, _bucket_json(row))
+        with gate:
+            raw = self._read_limited(json_body_limit(limit))
+            if raw is None:
+                return
+            payload = _decode_object(raw)
+            del raw
+            if payload is None:
+                self._json(400, {"error": "bad_json"})
+                return
+            parsed = _parse_ciphertext(payload, limit)
+            del payload
+            if isinstance(parsed, str):
+                status = 413 if parsed == "too_large" else 400
+                self._json(status, {"error": parsed})
+                return
+            ciphertext, digest = parsed
+            if_match = _parse_if_match(self.headers.get("If-Match"))
+            if if_match is None:
+                if self.headers.get("If-Match") is None:
+                    self._json(428, {"error": "if_match_required"})
+                else:
+                    self._json(400, {"error": "bad_if_match"})
+                return
+            outcome, row = self.server.app.store.put_blob(
+                session["sync_user_id"],
+                name,
+                if_match,
+                ciphertext,
+                digest,
+                self.server.app.moment_ms(),
+            )
+            del ciphertext
+            if outcome == "conflict":
+                self._json(409, _bucket_json(row))
+                return
+            if outcome == "missing":
+                self._json(412, {"error": "precondition_failed"})
+                return
+            self._json(200, _bucket_meta_json(row))
 
     def _post(self) -> None:
         path = self._route()
@@ -656,6 +775,16 @@ class Handler(BaseHTTPRequestHandler):
         self._empty(204)
 
     def _post_session(self) -> None:
+        app = self.server.app
+        ip = self._client_ip()
+        if not app.limiter.allow(
+            f"session-ip:{ip}",
+            SESSION_IP_LIMIT,
+            SESSION_IP_WINDOW,
+            app.now(),
+        ):
+            self._json(429, {"error": "rate_limited"})
+            return
         raw = self._read_limited(SESSION_BODY_LIMIT)
         if raw is None:
             return
@@ -727,7 +856,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
             return
         if action == "redeem":
-            ip = self.client_address[0] if self.client_address else ""
+            ip = self._client_ip()
             if not app.limiter.allow(
                 f"redeem:{session['token_hash']}",
                 REDEEM_LIMIT,
@@ -763,6 +892,28 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         self._json(400, {"error": "bad_action"})
+
+    def _client_ip(self) -> str:
+        peer_raw = self.client_address[0] if self.client_address else ""
+        peer = _parse_ip(peer_raw)
+        if peer is None:
+            return peer_raw
+        trusted = self.server.app.trusted_proxies
+        if not _is_trusted_proxy(peer, trusted):
+            return str(peer)
+        xff_headers = self.headers.get_all("X-Forwarded-For") or []
+        if xff_headers:
+            entries = [part.strip() for header in xff_headers for part in header.split(",")]
+            for entry in reversed(entries):
+                addr = _parse_ip(entry)
+                if addr is None:
+                    break
+                if not _is_trusted_proxy(addr, trusted):
+                    return str(addr)
+        real_ip = _parse_ip(self.headers.get("X-Real-IP"))
+        if real_ip is not None:
+            return str(real_ip)
+        return str(peer)
 
     def _session(self, close_on_fail: bool = False):
         token = _bearer(self.headers.get("Authorization"))
@@ -829,9 +980,11 @@ class Handler(BaseHTTPRequestHandler):
         self._write(status, b"", "application/json; charset=utf-8")
 
     def _write(self, status: int, raw: bytes, content_type: str) -> None:
+        self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
@@ -931,10 +1084,56 @@ def _decode_b64(value):
             return None
 
 
+def parse_trusted_proxies(
+    raw: str | None,
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, str):
+        raise ValueError("bad_trusted_proxies")
+    stripped = raw.strip()
+    if stripped == "":
+        return ()
+    networks = []
+    for part in stripped.split(","):
+        entry = part.strip()
+        if entry == "":
+            raise ValueError("bad_trusted_proxies")
+        networks.append(ipaddress.ip_network(entry, strict=False))
+    return tuple(networks)
+
+
+def _parse_ip(raw: str | None):
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if value == "":
+        return None
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _is_trusted_proxy(addr, networks) -> bool:
+    return any(addr.version == net.version and addr in net for net in networks)
+
+
 def _bucket_json(row: dict) -> dict:
     return {
         "rev": int(row["rev"]),
         "ciphertext": base64.b64encode(row["ciphertext"]).decode("ascii"),
+        "sha256": row["sha256"],
+        "updated_at": int(row["updated_at"]),
+    }
+
+
+def _bucket_meta_json(row: dict) -> dict:
+    return {
+        "rev": int(row["rev"]),
         "sha256": row["sha256"],
         "updated_at": int(row["updated_at"]),
     }
@@ -952,14 +1151,19 @@ def main(argv: list[str] | None = None) -> int:
         "--data-dir",
         default=os.environ.get("WNACG_SYNC_DATA_DIR", "wnacg-sync-data"),
     )
+    parser.add_argument(
+        "--trusted-proxies",
+        default=os.environ.get("WNACG_SYNC_TRUSTED_PROXIES", DEFAULT_TRUSTED_PROXIES),
+    )
     args = parser.parse_args(argv)
     if args.port < 1 or args.port > 65535:
         return 2
     try:
         verify_proxy = site_verify.parse_verify_proxy(os.environ.get("WNACG_SYNC_VERIFY_PROXY"))
+        trusted_proxies = parse_trusted_proxies(args.trusted_proxies)
     except ValueError:
         return 2
-    app = App(args.data_dir, verify_proxy=verify_proxy)
+    app = App(args.data_dir, verify_proxy=verify_proxy, trusted_proxies=trusted_proxies)
     httpd = SyncHTTPServer((args.host, args.port), app)
     try:
         httpd.serve_forever()

@@ -3,18 +3,15 @@ import 'package:flutter/material.dart';
 import 'rank_category_filter.dart';
 
 const Key rankFilterSheetKey = Key('RANK_FILTER_SHEET');
-const Key rankFilterModeIncludeKey = Key('RANK_FILTER_MODE_INCLUDE');
-const Key rankFilterModeExcludeKey = Key('RANK_FILTER_MODE_EXCLUDE');
-const Key rankFilterExcludeNoticeKey = Key('RANK_FILTER_EXCLUDE_NOTICE');
 const Key rankFilterLimitNoticeKey = Key('RANK_FILTER_LIMIT_NOTICE');
 const Key rankFilterResetButtonKey = Key('RANK_FILTER_RESET_BUTTON');
 const Key rankFilterConfirmButtonKey = Key('RANK_FILTER_CONFIRM_BUTTON');
 
 Key rankFilterCategoryKey(String id) => Key('RANK_FILTER_CATEGORY_$id');
 
-/// Shows a responsive modal bottom sheet for choosing ranking categories and
-/// `包含` / `排除` mode. Returns the confirmed [RankCategoryFilter], or `null`
-/// when dismissed without confirming.
+/// Shows a responsive modal bottom sheet for choosing ranking categories.
+/// Returns the confirmed [RankCategoryFilter], or `null` when dismissed without
+/// confirming.
 Future<RankCategoryFilter?> showRankCategoryFilterSheet({
   required BuildContext context,
   required RankCategoryFilter initial,
@@ -40,7 +37,6 @@ class RankCategoryFilterSheet extends StatefulWidget {
 }
 
 class _RankCategoryFilterSheetState extends State<RankCategoryFilterSheet> {
-  late RankCategoryFilterMode _mode = widget.initial.mode;
   late final Set<String> _selected = <String>{...widget.initial.categoryIds};
   bool _limitHit = false;
 
@@ -63,23 +59,19 @@ class _RankCategoryFilterSheetState extends State<RankCategoryFilterSheet> {
 
   void _reset() {
     setState(() {
-      _mode = RankCategoryFilterMode.include;
       _selected.clear();
       _limitHit = false;
     });
   }
 
   void _confirm() {
-    Navigator.of(context).pop(
-      RankCategoryFilter(mode: _mode, categoryIds: _selected),
-    );
+    Navigator.of(context).pop(RankCategoryFilter(categoryIds: _selected));
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final maxHeight = MediaQuery.sizeOf(context).height * 0.85;
-    final showExcludeWarning = _mode == RankCategoryFilterMode.exclude;
 
     return SafeArea(
       key: rankFilterSheetKey,
@@ -107,51 +99,15 @@ class _RankCategoryFilterSheetState extends State<RankCategoryFilterSheet> {
                 ],
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  ChoiceChip(
-                    key: rankFilterModeIncludeKey,
-                    label: const Text('包含'),
-                    selected: _mode == RankCategoryFilterMode.include,
-                    onSelected: (_) => setState(
-                      () => _mode = RankCategoryFilterMode.include,
-                    ),
-                  ),
-                  ChoiceChip(
-                    key: rankFilterModeExcludeKey,
-                    label: const Text('排除'),
-                    selected: _mode == RankCategoryFilterMode.exclude,
-                    onSelected: (_) => setState(
-                      () => _mode = RankCategoryFilterMode.exclude,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (showExcludeWarning)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                child: _NoticeBox(
-                  key: rankFilterExcludeNoticeKey,
-                  icon: Icons.info_outline_rounded,
-                  text:
-                      '官方排行接口不支持按分类排除，且榜单列表不包含分类字段。为避免漏排除造成误导，排除模式将暂停请求榜单；请改用「包含」或重置筛选。',
-                ),
-              ),
             if (_limitHit)
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                 child: _NoticeBox(
                   key: rankFilterLimitNoticeKey,
                   icon: Icons.warning_amber_rounded,
-                  text: '最多同时选择 $maxRankCategorySelections 个分类，以控制每页请求数量。',
+                  text: '最多同时选择 $maxRankCategorySelections 个分类',
                 ),
               ),
-            const SizedBox(height: 8),
             const Divider(height: 1),
             Flexible(
               child: ListView.builder(

@@ -1,10 +1,9 @@
 import 'package:event/event.dart';
 import 'package:flutter/material.dart';
-import 'package:wnacg/backend/mirror_discovery.dart'
-    show mirrorDiscoveryService;
 import 'package:wnacg/backend/site.dart' show isValidPublicImageHostname;
-import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/basic/methods.dart';
+import 'package:wnacg/screens/components/mirror_picker_sheet.dart'
+    show showMirrorPickerSheet;
 
 const String defaultSiteHost = "https://www.wnacg.buzz";
 
@@ -129,17 +128,6 @@ Future<bool> applyHostSelection(
   return true;
 }
 
-Future _updateHost(
-  BuildContext context,
-  String choose, {
-  required bool isCustom,
-}) async {
-  final ok = await applyHostSelection(choose, isCustom: isCustom);
-  if (!ok && context.mounted) {
-    defaultToast(context, '请填写有效的公开 HTTPS 域名（仅支持默认 443 端口）');
-  }
-}
-
 String currentHost() {
   final preset = presetHostMap[host];
   if (preset != null) {
@@ -181,63 +169,8 @@ Map<String, String> buildSelectableHostMap({
   return map;
 }
 
-Future _showSelectableHostDialog(
-  BuildContext context, {
-  required List<String> discoveredMirrors,
-}) async {
-  final options = buildSelectableHostMap(discoveredMirrors: discoveredMirrors);
-  final selected = await chooseMapDialog(
-    context,
-    title: "分流",
-    values: options,
-  );
-  if (selected != null && context.mounted) {
-    await _updateHost(
-      context,
-      selected,
-      isCustom: !presetHostMap.containsKey(selected),
-    );
-  }
-}
-
-Future chooseHost(BuildContext context) async {
-  var choose = await chooseListDialog(
-    context,
-    values: ["选择预设", "刷新可用线路", "手动输入"],
-    title: '分流',
-  );
-  if (!context.mounted) return;
-  if ("选择预设" == choose) {
-    final cached = await mirrorDiscoveryService.loadCachedMirrors();
-    if (!context.mounted) return;
-    await _showSelectableHostDialog(context, discoveredMirrors: cached);
-  } else if ("刷新可用线路" == choose) {
-    final result = await mirrorDiscoveryService.discoverMirrors(
-      forceRefresh: true,
-    );
-    if (!context.mounted) return;
-    if (result.hasError) {
-      defaultToast(
-        context,
-        result.mirrors.isNotEmpty
-            ? '刷新失败，已保留当前线路与缓存'
-            : '刷新失败，暂无可用缓存',
-      );
-    } else if (result.mirrors.isEmpty) {
-      defaultToast(context, '未发现新的可用线路');
-    }
-    await _showSelectableHostDialog(
-      context,
-      discoveredMirrors: result.mirrors,
-    );
-  } else if ("手动输入" == choose) {
-    choose = await displayTextInputDialog(context, src: host);
-    if (choose != null) {
-      if (context.mounted) {
-        await _updateHost(context, choose, isCustom: true);
-      }
-    }
-  }
+Future<bool> chooseHost(BuildContext context) {
+  return showMirrorPickerSheet(context);
 }
 
 Widget hostSetting() {

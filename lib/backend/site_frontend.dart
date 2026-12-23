@@ -23,7 +23,7 @@ class UploaderComicResult {
   String? href, {
   required Uri baseUri,
 }) {
-  final resolved = _resolveSameOriginHref(href, baseUri: baseUri);
+  final resolved = resolveSameOriginHref(href, baseUri: baseUri);
   if (resolved == null || resolved.hasQuery || resolved.hasFragment) {
     return null;
   }
@@ -40,7 +40,7 @@ final RegExp _uploaderPageUid = RegExp(
 );
 
 String? _uploaderPageHref(String? href, Uri baseUri, String expectedUid) {
-  final resolved = _resolveSameOriginHref(href, baseUri: baseUri);
+  final resolved = resolveSameOriginHref(href, baseUri: baseUri);
   if (resolved == null || resolved.hasQuery || resolved.hasFragment) {
     return null;
   }
@@ -147,7 +147,7 @@ UploaderComicResult parseUploaderComicListHtml(
   final paths = <int, String>{pageNumber: current};
 
   String? linkPath(dom.Element anchor) {
-    if (_isInsideBlockedAdNode(anchor)) {
+    if (isInsideBlockedAdNode(anchor)) {
       return null;
     }
     final path = _uploaderPageHref(anchor.attributes['href'], baseUri, uid);
@@ -167,7 +167,7 @@ UploaderComicResult parseUploaderComicListHtml(
   var hasNumericLinks = false;
   final seen = <String>{current, ?finalPath};
   for (final anchor in document.querySelectorAll('.paginator a[href]')) {
-    final number = int.tryParse(_cleanText(anchor.text));
+    final number = int.tryParse(cleanHtmlText(anchor.text));
     if (number == null || number < 1 || paths.containsKey(number)) {
       continue;
     }
@@ -231,7 +231,7 @@ final RegExp _displayNone = RegExp(
 /// Cleans visible detail labels, including older data already held by the UI.
 List<String> filterVisibleComicLabels(Iterable<String> labels) {
   return <String>{
-    for (final label in labels.map(_cleanText))
+    for (final label in labels.map(cleanHtmlText))
       if (label.isNotEmpty &&
           label != '+' &&
           !_albumCodeLabel.hasMatch(label) &&
@@ -246,7 +246,7 @@ bool _isLocallyHidden(dom.Element element) =>
     _displayNone.hasMatch(element.attributes['style'] ?? '');
 
 bool _isHiddenDetailElement(dom.Element element, dom.Element boundary) {
-  if (_isInsideBlockedAdNode(element)) {
+  if (isInsideBlockedAdNode(element)) {
     return true;
   }
   for (
@@ -277,7 +277,7 @@ Uploader _detailUploader(dom.Element? uploader, Uri baseUri) {
       link.attributes['href'],
       baseUri: baseUri,
     );
-    final name = _cleanText(link.querySelector('p')?.text ?? link.text);
+    final name = cleanHtmlText(link.querySelector('p')?.text ?? link.text);
     if (route != null && name.isNotEmpty) {
       return Uploader(name: name, uid: route.uid, listPath: route.path);
     }
@@ -286,14 +286,14 @@ Uploader _detailUploader(dom.Element? uploader, Uri baseUri) {
     for (final candidate in uploader.querySelectorAll(selector)) {
       if (_isHiddenDetailElement(candidate, uploader) ||
           (candidate.localName == 'a' &&
-              _resolveSameOriginHref(
+              resolveSameOriginHref(
                     candidate.attributes['href'],
                     baseUri: baseUri,
                   ) ==
                   null)) {
         continue;
       }
-      final name = _cleanText(candidate.text);
+      final name = cleanHtmlText(candidate.text);
       if (name.isNotEmpty) {
         return Uploader(name: name);
       }
@@ -482,7 +482,7 @@ String? normalizePreviewImageUrl(String rawUrl, {required Uri baseUri}) {
 }
 
 bool _excludedPreviewItem(dom.Element element) {
-  if (_isInsideBlockedAdNode(element)) {
+  if (isInsideBlockedAdNode(element)) {
     return true;
   }
   for (
@@ -530,7 +530,7 @@ ComicPreviewResult _detailPreviewMetadata(
   final usedImages = <(String, String)>{};
   String? cover;
   for (final image in document.querySelectorAll('.uwthumb img')) {
-    if (_isInsideBlockedAdNode(image) || _isLocallyHidden(image)) {
+    if (isInsideBlockedAdNode(image) || _isLocallyHidden(image)) {
       continue;
     }
     for (final url in _previewImageUrls(image, baseUri)) {
@@ -538,7 +538,7 @@ ComicPreviewResult _detailPreviewMetadata(
       usedImages.add(_previewImageKey(url));
     }
   }
-  final thisPageRaw = _cleanText(
+  final thisPageRaw = cleanHtmlText(
     document.querySelector('.paginator .thispage')?.text ?? '',
   );
   // `_detailPreviewMetadata` is only called for the first-page detail response
@@ -574,7 +574,7 @@ ComicPreviewResult _detailPreviewMetadata(
         orderingTrusted = false;
         continue;
       }
-      final href = _resolveSameOriginHref(
+      final href = resolveSameOriginHref(
         link.attributes['href'],
         baseUri: baseUri,
       );
@@ -595,13 +595,15 @@ ComicPreviewResult _detailPreviewMetadata(
         orderingTrusted = false;
         continue;
       }
-      final label = _cleanText(
+      final label = cleanHtmlText(
         item.querySelector('.info .title, .title, .name')?.text ?? '',
       );
       final thumbnailLabel = label.length <= 24 ? label : '';
       if (orderingTrusted && _previewGalleryLabelPattern.hasMatch(label)) {
         final labelNumber = int.tryParse(label);
-        final offset = labelNumber == null ? null : labelNumber - galleryPageIndex;
+        final offset = labelNumber == null
+            ? null
+            : labelNumber - galleryPageIndex;
         if (offset == null ||
             (offset != 0 && offset != 1) ||
             (numericLabelOffset != null && numericLabelOffset != offset)) {

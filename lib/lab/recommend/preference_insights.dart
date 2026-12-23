@@ -317,6 +317,9 @@ String _formatRelativeDisplayScore(
   final formatted = abs < 1.0
       ? abs.toStringAsFixed(1)
       : abs.round().toString();
+  if (formatted == '0.0' || formatted == '0') {
+    return '0';
+  }
   return normalized > 0.0 ? '+$formatted' : '-$formatted';
 }
 

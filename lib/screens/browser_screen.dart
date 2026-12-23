@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_search_bar/flutter_search_bar.dart' as sb;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/host.dart';
@@ -11,6 +10,7 @@ import 'package:wnacg/lab/discover/discover_models.dart';
 import 'package:wnacg/lab/discover/discover_matcher.dart';
 import 'package:wnacg/lab/discover/discover_store.dart';
 import 'package:wnacg/lab/discover/feed_exclusions.dart';
+import 'package:wnacg/lab/discover/recommend_preference_bridge.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/screens/search_screen.dart';
 
@@ -52,7 +52,6 @@ class _BrowserScreenState extends State<BrowserScreen>
   int _uploaderGeneration = 0;
   int _loadedUploaderPage = 0;
   final _uploaderPagePaths = <int, String>{};
-  final TextEditingController _searchController = TextEditingController();
 
   bool get _hasUploader => widget.uploader != null;
 
@@ -79,7 +78,6 @@ class _BrowserScreenState extends State<BrowserScreen>
 
   @override
   void dispose() {
-    _searchController.dispose();
     hostEvent.unsubscribe(_onHostChanged);
     super.dispose();
   }
@@ -99,38 +97,13 @@ class _BrowserScreenState extends State<BrowserScreen>
     setState(() {});
   }
 
-  late final sb.SearchBar _searchBar = sb.SearchBar(
-    hintText: '搜索',
-    controller: _searchController,
-    inBar: false,
-    setState: setState,
-    onSubmitted: (value) {
-      final keyword = value.trim();
-      if (keyword.isNotEmpty) {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) => SearchScreen(keyword: keyword),
-          ),
-        );
-      }
-    },
-    buildDefaultAppBar: (BuildContext context) {
-      return buildMainTabAppBar(
-        context: context,
-        automaticallyImplyLeading: !widget.inMainTab,
-        title: CcText(
-          _title(),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        extraPrimaryActions: [
-          if (_tag.isEmpty && !_hasUploader) chooseCateAction(context),
-        ],
-        onSearch: () => _searchBar.beginSearch(context),
-      );
-    },
-  );
+  void _openSearch() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => const SearchScreen(keyword: ''),
+      ),
+    );
+  }
 
   String get _tag => widget.tag;
   late var _cate = sanitizeCateValue(widget.cate);
@@ -150,7 +123,19 @@ class _BrowserScreenState extends State<BrowserScreen>
         ? '$reqHost:updates:$reqTag:$reqCate'
         : null;
     return Scaffold(
-      appBar: _searchBar.build(context),
+      appBar: buildMainTabAppBar(
+        context: context,
+        automaticallyImplyLeading: !widget.inMainTab,
+        title: CcText(
+          _title(),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        extraPrimaryActions: [
+          if (_tag.isEmpty && !_hasUploader) chooseCateAction(context),
+        ],
+        onSearch: _openSearch,
+      ),
       body: uploader != null && reqHost != _uploaderOrigin
           ? const Center(child: Text('作品列表属于原分流，请返回详情或切回原分流。'))
           : ComicPager(
@@ -174,6 +159,7 @@ class _BrowserScreenState extends State<BrowserScreen>
                   : (reqTag.isNotEmpty ? '该标签暂无漫画' : '暂无漫画'),
               sequentialOnly: uploader != null,
               prefetchConfig: FeedPrefetchConfig(enabled: uploader == null),
+              refreshOnHostChange: false,
             ),
     );
   }
@@ -255,6 +241,10 @@ class _BrowserScreenState extends State<BrowserScreen>
     if (!mounted || generation != _feedGeneration || tag != _tag || cate != _cate) {
       return result;
     }
+    final bridged = await recommendPreferenceBridge.loadForFiltering();
+    if (!mounted || generation != _feedGeneration || tag != _tag || cate != _cate) {
+      return result;
+    }
     final visible = await filterLoadedFeed(
       enabled: discoverFeedExclusionsEnabled,
       origin: requestOrigin,
@@ -262,6 +252,7 @@ class _BrowserScreenState extends State<BrowserScreen>
       comics: result.comics,
       rules: rules,
       matcher: discoverMatcherProvider.current,
+      bridgedPreferences: bridged,
       channelKey: tag.isNotEmpty ? 'tag:$tag' : (cate.isNotEmpty ? 'cate:$cate' : 'all'),
       channelLabel: tag.isNotEmpty
           ? '标签:$tag'

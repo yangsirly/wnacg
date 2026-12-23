@@ -398,6 +398,228 @@ void main() {
     );
 
     test(
+      'autoClearViewLog removes expired reader positions while preserving unexpired, non-reader, malformed, and orphan keys',
+      () async {
+        final root = await createTempRoot('expire_reader_positions_');
+        await initStorage(root: root.path);
+
+        // Expired comic (id 10) with multiple reader modes/directions.
+        await saveViewInfo(makeComic(10, title: 'Expired With Positions'));
+        await updateViewLog(10, 5);
+        await saveReaderPosition(10, 5, 'webtoon', 'vertical', 'p5:0.4');
+        await saveReaderPosition(
+          10,
+          5,
+          'webToonFreeZoom',
+          'vertical',
+          'p5:0.7',
+        );
+        await saveReaderPosition(10, 5, 'webtoon', 'horizontal', 'p5:0.9');
+
+        // Unexpired comic (id 20) with reader positions.
+        await saveViewInfo(makeComic(20, title: 'Fresh With Positions'));
+        await updateViewLog(20, 8);
+        await saveReaderPosition(20, 8, 'webtoon', 'vertical', 'p8:0.2');
+        await saveReaderPosition(
+          20,
+          8,
+          'webToonFreeZoom',
+          'vertical',
+          'p8:0.5',
+        );
+
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        await db.update(
+          'view_log',
+          <String, Object?>{'viewed_at': nowMs - 20000},
+          where: 'comic_id = ?',
+          whereArgs: <Object?>[10],
+        );
+        await db.update(
+          'view_log',
+          <String, Object?>{'viewed_at': nowMs - 2000},
+          where: 'comic_id = ?',
+          whereArgs: <Object?>[20],
+        );
+
+        // Insert non-reader properties, range-boundary keys, malformed reader
+        // keys, and an orphan reader key (no matching view_log row).
+        const preservedKeys = <String>[
+          'viewLog_clean',
+          'reader_position52',
+          'reader_position52;10:webtoon:vertical',
+          'reader_position53:10:webtoon:vertical',
+          'reader_position52:',
+          'reader_position52::webtoon:vertical',
+          'reader_position52:10',
+          'reader_position52:010:webtoon:vertical',
+          'reader_position52:+10:webtoon:vertical',
+          'reader_position52:-0:webtoon:vertical',
+          'reader_position52:abc:webtoon:vertical',
+          'reader_position52:99999:webtoon:vertical',
+        ];
+        await db.transaction((txn) async {
+          for (final key in preservedKeys) {
+            await txn.rawInsert(
+              'INSERT OR REPLACE INTO properties (k, v) VALUES (?, ?)',
+              <Object?>[key, 'keep'],
+            );
+          }
+        });
+
+        await autoClearViewLog(time: 10000);
+
+        expect(await hasViewLog(10), isFalse);
+        expect(await hasViewLog(20), isTrue);
+
+        // All reader-position modes for expired comic 10 must be deleted.
+        final remainingRows = await db.query(
+          'properties',
+          columns: const <String>['k'],
+        );
+        final remainingKeys =
+            remainingRows.map((row) => row['k'] as String).toSet();
+
+        expect(
+          remainingKeys.contains('reader_position52:10:webtoon:vertical'),
+          isFalse,
+        );
+        expect(
+          remainingKeys
+              .contains('reader_position52:10:webToonFreeZoom:vertical'),
+          isFalse,
+        );
+        expect(
+          remainingKeys.contains('reader_position52:10:webtoon:horizontal'),
+          isFalse,
+        );
+
+        // Unexpired comic 20 positions must be preserved and readable.
+        expect(
+          await loadReaderPosition(20, 8, 'webtoon', 'vertical'),
+          'p8:0.2',
+        );
+        expect(
+          await loadReaderPosition(20, 8, 'webToonFreeZoom', 'vertical'),
+          'p8:0.5',
+        );
+
+        // Non-reader, boundary, malformed, and orphan keys must remain intact.
+        for (final key in preservedKeys) {
+          expect(remainingKeys.contains(key), isTrue, reason: 'Missing $key');
+        }
+      },
+    );
+
+    test(
+      'autoClearViewLog chunks more than 500 reader-position keys across multiple batches',
+      () async {
+        final root = await createTempRoot('expire_reader_chunks_');
+        await initStorage(root: root.path);
+
+        const expiredCount = 620;
+        const freshCount = 30;
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        final expiredAt = nowMs - 60000;
+        final freshAt = nowMs - 2000;
+
+        await db.transaction((txn) async {
+          final batch = txn.batch();
+          for (var id = 1; id <= expiredCount; id++) {
+            batch.insert('view_log', <String, Object?>{
+              'comic_id': id,
+              'title': 'Expired $id',
+              'cover': '',
+              'favourite_id': 0,
+              'last_page': 2,
+              'viewed_at': expiredAt,
+            });
+            // Two modes per expired comic => 1,240 keys (> 2 * 500 chunks).
+            batch.rawInsert(
+              'INSERT OR REPLACE INTO properties (k, v) VALUES (?, ?)',
+              <Object?>['reader_position52:$id:webtoon:vertical', 'v1'],
+            );
+            batch.rawInsert(
+              'INSERT OR REPLACE INTO properties (k, v) VALUES (?, ?)',
+              <Object?>['reader_position52:$id:webToonFreeZoom:vertical', 'v2'],
+            );
+          }
+          for (var id = expiredCount + 1;
+              id <= expiredCount + freshCount;
+              id++) {
+            batch.insert('view_log', <String, Object?>{
+              'comic_id': id,
+              'title': 'Fresh $id',
+              'cover': '',
+              'favourite_id': 0,
+              'last_page': 3,
+              'viewed_at': freshAt,
+            });
+            batch.rawInsert(
+              'INSERT OR REPLACE INTO properties (k, v) VALUES (?, ?)',
+              <Object?>['reader_position52:$id:webtoon:vertical', 'fresh'],
+            );
+          }
+          // Add an orphan and a malformed key alongside the large dataset.
+          batch.rawInsert(
+            'INSERT OR REPLACE INTO properties (k, v) VALUES (?, ?)',
+            <Object?>['reader_position52:999999:webtoon:vertical', 'orphan'],
+          );
+          batch.rawInsert(
+            'INSERT OR REPLACE INTO properties (k, v) VALUES (?, ?)',
+            <Object?>['reader_position52:0001:webtoon:vertical', 'leading0'],
+          );
+          await batch.commit(noResult: true);
+        });
+
+        await autoClearViewLog(time: 10000);
+
+        final remainingViewLogs = await db.rawQuery(
+          'SELECT COUNT(*) AS cnt FROM view_log',
+        );
+        expect(remainingViewLogs.first['cnt'], freshCount);
+
+        final remainingProps = await db.query(
+          'properties',
+          columns: const <String>['k'],
+          where: 'k >= ? AND k < ?',
+          whereArgs: const <Object?>[
+            'reader_position52:',
+            'reader_position52;',
+          ],
+        );
+        final remainingKeys =
+            remainingProps.map((row) => row['k'] as String).toSet();
+
+        // Only the 30 fresh keys + 1 orphan + 1 malformed key should remain.
+        expect(remainingKeys, hasLength(freshCount + 2));
+        expect(
+          remainingKeys.contains('reader_position52:1:webtoon:vertical'),
+          isFalse,
+        );
+        expect(
+          remainingKeys
+              .contains('reader_position52:$expiredCount:webToonFreeZoom:vertical'),
+          isFalse,
+        );
+        expect(
+          remainingKeys.contains(
+            'reader_position52:${expiredCount + 1}:webtoon:vertical',
+          ),
+          isTrue,
+        );
+        expect(
+          remainingKeys.contains('reader_position52:999999:webtoon:vertical'),
+          isTrue,
+        );
+        expect(
+          remainingKeys.contains('reader_position52:0001:webtoon:vertical'),
+          isTrue,
+        );
+      },
+    );
+
+    test(
       'chunks large hasViewLogs batch queries across SQLite parameter limits',
       () async {
         final root = await createTempRoot('batch_');

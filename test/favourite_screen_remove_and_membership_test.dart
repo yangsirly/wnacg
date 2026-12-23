@@ -29,9 +29,17 @@ import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/screens/components/comic_list.dart'
     show comicListShelfRemoveButtonKey;
+import 'package:wnacg/screens/components/comic_pager.dart'
+    show ComicPager, comicPagerClearFilterButtonKey, comicPagerMoveActionKey;
+import 'package:wnacg/screens/components/favorite_folder_picker.dart'
+    show
+        favoriteFolderCancelButtonKey,
+        favoriteFolderConfirmButtonKey,
+        favoriteFolderOptionKey;
 import 'package:wnacg/screens/components/main_tab_header.dart'
     show mainTabOverflowActionKey, mainTabSettingsActionKey;
 import 'package:wnacg/screens/favourite_screen.dart';
+import 'package:wnacg/screens/rank_screen.dart';
 
 const String _originA = 'https://www.wnacg.buzz';
 const String _originB = 'https://www.wnacg.site';
@@ -327,9 +335,9 @@ void main() {
         Future<void> pumpShelf(double textScale) => tester.pumpWidget(
           MaterialApp(
             builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context).copyWith(
-                textScaler: TextScaler.linear(textScale),
-              ),
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: TextScaler.linear(textScale)),
               child: child!,
             ),
             home: const FavouriteScreen(inMainTab: true),
@@ -473,9 +481,9 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(
             builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context).copyWith(
-                textScaler: TextScaler.linear(textScale),
-              ),
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: TextScaler.linear(textScale)),
               child: child!,
             ),
             home: const FavouriteScreen(inMainTab: true),
@@ -497,9 +505,7 @@ void main() {
           final control = find.byKey(key);
           expect(control, findsOneWidget);
           expect(control.hitTestable(), findsOneWidget);
-          final semanticsData = tester
-              .getSemantics(control)
-              .getSemanticsData();
+          final semanticsData = tester.getSemantics(control).getSemanticsData();
           expect(semanticsData.hasAction(SemanticsAction.tap), isTrue);
           expect(semanticsData.label, contains(label));
 
@@ -508,9 +514,7 @@ void main() {
             matching: find.text(label),
           );
           expect(labelFinder, findsOneWidget);
-          final labelRender = tester.renderObject<RenderParagraph>(
-            labelFinder,
-          );
+          final labelRender = tester.renderObject<RenderParagraph>(labelFinder);
           final labelBoxes = labelRender.getBoxesForSelection(
             TextSelection(baseOffset: 0, extentOffset: label.length),
           );
@@ -534,7 +538,8 @@ void main() {
                   .toDouble();
           expect(verticalOverlap, greaterThan(0));
           expect(
-            iconRect.right <= labelRect.left || labelRect.right <= iconRect.left,
+            iconRect.right <= labelRect.left ||
+                labelRect.right <= iconRect.left,
             isTrue,
           );
 
@@ -584,9 +589,7 @@ void main() {
         final control = find.byKey(key);
         expect(control, findsOneWidget);
         expect(control.hitTestable(), findsOneWidget);
-        final semanticsData = tester
-            .getSemantics(control)
-            .getSemanticsData();
+        final semanticsData = tester.getSemantics(control).getSemanticsData();
         expect(semanticsData.hasAction(SemanticsAction.tap), isTrue);
         expect(semanticsData.label, contains(label));
         expect(
@@ -1024,6 +1027,382 @@ void main() {
           expect(fm.favorites.contains(tokenB, 904), isNull);
           expect(fm.favorites.contains(tokenA, 904), isTrue);
           expect(fm.favorites.contains(tokenA, 999), isNull);
+
+          expect(tester.takeException(), isNull);
+          await unmountAndDrain(tester);
+        },
+      );
+    }
+  });
+
+  group('Viewed badges, batch folder move, and local title filter', () {
+    testWidgets(
+      'renders viewed badge on FavouriteScreen and enables showViewedMark on RankScreen',
+      (tester) async {
+        await initTestEnv(tester, 'viewed_badges_');
+        await runRealAsync<void>(tester, () async {
+          await writeProperty('showViewedMark', 'true');
+          await initShowViewedMark();
+          await methods.updateViewLog(601, 1);
+        });
+
+        final store = _MemorySessionStore();
+        await store.writeCookie(_originA, 'MPIC_AUTH=tok_viewed');
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            if (request.url.path == '/users-login.html' ||
+                request.url.path == '/users.html') {
+              return _utf8Html(_userCenterHtml('ViewedUser'));
+            }
+            if (request.url.path == '/users-users_fav.html') {
+              return _utf8Html(
+                _favoritesHtml(
+                  username: 'ViewedUser',
+                  folders: const [(id: 11, name: '常用')],
+                  items: const [
+                    (comicId: 601, favId: 9601, title: '已读作品'),
+                    (comicId: 602, favId: 9602, title: '未读作品'),
+                  ],
+                ),
+              );
+            }
+            return _utf8Html('not found', statusCode: 404);
+          }),
+        );
+        account.configureAccountServiceForTest(service);
+        await runRealAsync<void>(tester, () => login_state.initLogin());
+
+        await tester.pumpWidget(
+          const MaterialApp(home: FavouriteScreen(inMainTab: true)),
+        );
+        await pumpUntil(
+          tester,
+          () => find.byIcon(Icons.visibility).evaluate().isNotEmpty,
+        );
+        expect(find.text('已读作品'), findsOneWidget);
+        expect(find.text('未读作品'), findsOneWidget);
+        expect(find.byIcon(Icons.visibility), findsOneWidget);
+        final favPager = tester.widget<ComicPager>(find.byType(ComicPager));
+        expect(favPager.showViewedMark, isTrue);
+
+        // Verify RankScreen also passes showViewedMark: true to ComicPager.
+        site.setSiteHttpClient(
+          MockClient(
+            (request) async => _utf8Html('<html><body></body></html>'),
+          ),
+        );
+        await tester.pumpWidget(const MaterialApp(home: RankScreen()));
+        await tester.pump();
+        final rankPager = tester.widget<ComicPager>(find.byType(ComicPager));
+        expect(rankPager.showViewedMark, isTrue);
+
+        expect(tester.takeException(), isNull);
+        await unmountAndDrain(tester);
+      },
+    );
+
+    for (final mode in <PagerControllerMode>[
+      PagerControllerMode.stream,
+      PagerControllerMode.pager,
+    ]) {
+      testWidgets(
+        '${mode.name}: batch move enforces save-before-delete, retains failed items, and handles all-favorites & cancel',
+        (tester) async {
+          await initTestEnv(
+            tester,
+            'batch_move_${mode.name}_',
+            controllerMode: mode,
+          );
+          final store = _MemorySessionStore();
+          await store.writeCookie(_originA, 'MPIC_AUTH=tok_move_${mode.name}');
+
+          final requestLog = <String>[];
+          var failSaveForComicId = -1;
+          var failDeleteForFavId = -1;
+          final folder11Items = <({int comicId, int favId, String title})>[
+            (comicId: 701, favId: 9701, title: '移动甲'),
+            (comicId: 702, favId: 9702, title: '移动乙'),
+          ];
+          final allItems = <({int comicId, int favId, String title})>[
+            (comicId: 701, favId: 9701, title: '移动甲'),
+            (comicId: 702, favId: 9702, title: '移动乙'),
+          ];
+
+          final service = account.AccountService(
+            store: store,
+            client: MockClient((request) async {
+              final path = request.url.path;
+              if (path == '/users-login.html' || path == '/users.html') {
+                return _utf8Html(_userCenterHtml('MoveUser'));
+              }
+              if (path == '/users-users_fav.html') {
+                return _utf8Html(
+                  _favoritesHtml(
+                    username: 'MoveUser',
+                    folders: const [(id: 11, name: '常用'), (id: 22, name: '精选')],
+                    items: allItems,
+                  ),
+                );
+              }
+              if (path == '/users-users_fav-c-11.html') {
+                return _utf8Html(
+                  _favoritesHtml(
+                    username: 'MoveUser',
+                    folders: const [(id: 11, name: '常用'), (id: 22, name: '精选')],
+                    items: folder11Items,
+                  ),
+                );
+              }
+              final saveMatch = RegExp(
+                r'^/users-save_fav-id-(\d+)\.html$',
+              ).firstMatch(path);
+              if (saveMatch != null) {
+                final comicId = int.parse(saveMatch.group(1)!);
+                if (request.method == 'GET') {
+                  return _utf8Html('{"ret": false}', statusCode: 405);
+                }
+                requestLog.add('SAVE:$comicId:${request.body}');
+                if (comicId == failSaveForComicId) {
+                  return _utf8Html('{"ret": false}', statusCode: 500);
+                }
+                return _utf8Html('{"ret": true}');
+              }
+              final delMatch = RegExp(
+                r'^/users-fav_del-aid-(\d+)\.html$',
+              ).firstMatch(path);
+              if (delMatch != null) {
+                final favId = int.parse(delMatch.group(1)!);
+                requestLog.add('DEL:$favId');
+                if (favId == failDeleteForFavId) {
+                  return _utf8Html('error', statusCode: 500);
+                }
+                folder11Items.removeWhere((e) => e.favId == favId);
+                return _utf8Html('{"ret": true}');
+              }
+              return _utf8Html('not found', statusCode: 404);
+            }),
+          );
+          account.configureAccountServiceForTest(service);
+          await runRealAsync<void>(tester, () => login_state.initLogin());
+
+          await tester.pumpWidget(
+            const MaterialApp(home: FavouriteScreen(inMainTab: true)),
+          );
+          await pumpUntil(tester, () => find.text('移动甲').evaluate().isNotEmpty);
+
+          // 1) In all-favorites (_partitionId == 0), assign to folder 22 without deleting source.
+          await tester.tap(find.text('选择'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('移动甲'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(comicPagerMoveActionKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(favoriteFolderOptionKey(22)));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(favoriteFolderConfirmButtonKey));
+          await pumpUntil(tester, () => requestLog.length == 1);
+          await tester.pumpAndSettle();
+
+          expect(requestLog, equals(<String>['SAVE:701:favc_id=22']));
+          expect(find.text('移动甲'), findsOneWidget);
+          expect(find.text('已选 1'), findsNothing);
+          requestLog.clear();
+
+          // 2) Switch to folder 11 (常用).
+          await tester.tap(find.byKey(favouritePartitionSelectorKey));
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.descendant(
+              of: find.byType(BottomSheet),
+              matching: find.text('常用'),
+            ),
+          );
+          await pumpUntil(tester, () => find.text('移动甲').evaluate().isNotEmpty);
+          await tester.pumpAndSettle();
+
+          // 3) Cancel and same-folder pick make zero write calls.
+          await tester.tap(find.text('选择'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('全选'));
+          await tester.pumpAndSettle();
+          expect(find.text('已选 2'), findsOneWidget);
+
+          await tester.tap(find.byKey(comicPagerMoveActionKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(favoriteFolderCancelButtonKey));
+          await tester.pumpAndSettle();
+          expect(requestLog, isEmpty);
+          expect(find.text('已选 2'), findsOneWidget);
+
+          await tester.tap(find.byKey(comicPagerMoveActionKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(favoriteFolderOptionKey(11)));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(favoriteFolderConfirmButtonKey));
+          await tester.pumpAndSettle();
+          expect(requestLog, isEmpty);
+          expect(find.text('已选 2'), findsOneWidget);
+
+          // 4) Partial failure: 701 succeeds (save before delete), 702 fails save -> never deletes 702.
+          failSaveForComicId = 702;
+          await tester.tap(find.byKey(comicPagerMoveActionKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(favoriteFolderOptionKey(22)));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(favoriteFolderConfirmButtonKey));
+          await pumpUntil(tester, () => find.text('移动甲').evaluate().isEmpty);
+          await tester.pumpAndSettle();
+
+          expect(
+            requestLog,
+            equals(<String>[
+              'SAVE:701:favc_id=22',
+              'DEL:9701',
+              'SAVE:702:favc_id=22',
+            ]),
+          );
+          expect(find.text('移动甲'), findsNothing);
+          expect(find.text('移动乙'), findsOneWidget);
+          expect(find.text('已选 1'), findsOneWidget);
+          requestLog.clear();
+
+          // 5) Partial failure: 702 save succeeds but delete fails -> retained in list and selected.
+          failSaveForComicId = -1;
+          failDeleteForFavId = 9702;
+          await tester.tap(find.byKey(comicPagerMoveActionKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(favoriteFolderOptionKey(22)));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(favoriteFolderConfirmButtonKey));
+          await pumpUntil(tester, () => requestLog.length == 2);
+          await tester.pumpAndSettle();
+
+          expect(
+            requestLog,
+            equals(<String>['SAVE:702:favc_id=22', 'DEL:9702']),
+          );
+          expect(find.text('移动乙'), findsOneWidget);
+          expect(find.text('已选 1'), findsOneWidget);
+
+          expect(tester.takeException(), isNull);
+          await unmountAndDrain(tester);
+        },
+      );
+
+      testWidgets(
+        '${mode.name}: inline local title filter filters in memory, scopes select-all, shows clear-filter empty state, and clears on folder switch',
+        (tester) async {
+          await initTestEnv(
+            tester,
+            'local_filter_${mode.name}_',
+            controllerMode: mode,
+          );
+          await runRealAsync<void>(
+            tester,
+            () => setContentConvertMode(ContentConvertMode.t2s),
+          );
+
+          final store = _MemorySessionStore();
+          await store.writeCookie(
+            _originA,
+            'MPIC_AUTH=tok_filter_${mode.name}',
+          );
+          var favListGets = 0;
+
+          final service = account.AccountService(
+            store: store,
+            client: MockClient((request) async {
+              final path = request.url.path;
+              if (path == '/users-login.html' || path == '/users.html') {
+                return _utf8Html(_userCenterHtml('FilterUser'));
+              }
+              if (path == '/users-users_fav.html') {
+                favListGets++;
+                return _utf8Html(
+                  _favoritesHtml(
+                    username: 'FilterUser',
+                    folders: const [(id: 11, name: '常用')],
+                    items: const [
+                      (comicId: 801, favId: 9801, title: 'Alpha 漫畫集'),
+                      (comicId: 802, favId: 9802, title: 'Beta Story'),
+                    ],
+                  ),
+                );
+              }
+              if (path == '/users-users_fav-c-11.html') {
+                return _utf8Html(
+                  _favoritesHtml(
+                    username: 'FilterUser',
+                    folders: const [(id: 11, name: '常用')],
+                    items: const [(comicId: 803, favId: 9803, title: '常用夹作品')],
+                  ),
+                );
+              }
+              return _utf8Html('not found', statusCode: 404);
+            }),
+          );
+          account.configureAccountServiceForTest(service);
+          await runRealAsync<void>(tester, () => login_state.initLogin());
+
+          await tester.pumpWidget(
+            const MaterialApp(home: FavouriteScreen(inMainTab: true)),
+          );
+          await pumpUntil(
+            tester,
+            () => find.text('Beta Story').evaluate().isNotEmpty,
+          );
+          final getsAfterLoad = favListGets;
+
+          // Case-insensitive match on ccConvert simplified title ('漫画' matches '漫畫') without network calls.
+          await tester.enterText(
+            find.byKey(favouriteFilterInputKey),
+            'alpha 漫画',
+          );
+          await tester.pump();
+          expect(favListGets, getsAfterLoad);
+          expect(find.text('Beta Story'), findsNothing);
+          expect(find.textContaining('Alpha'), findsOneWidget);
+
+          // Select-all scopes to visible filtered items only (1 item, not 2).
+          await tester.tap(find.text('选择'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('全选'));
+          await tester.pumpAndSettle();
+          expect(find.text('已选 1'), findsOneWidget);
+          await tester.tap(find.text('取消'));
+          await tester.pumpAndSettle();
+
+          // Non-matching query shows clear-filter empty state; tapping clear restores items.
+          await tester.enterText(
+            find.byKey(favouriteFilterInputKey),
+            'NoSuchTitle',
+          );
+          await tester.pump();
+          expect(find.byKey(comicPagerClearFilterButtonKey), findsOneWidget);
+          expect(find.text('Beta Story'), findsNothing);
+          await tester.tap(find.byKey(comicPagerClearFilterButtonKey));
+          await tester.pump();
+          expect(find.text('Beta Story'), findsOneWidget);
+          expect(favListGets, getsAfterLoad);
+
+          // Switching folders clears active filter.
+          await tester.enterText(find.byKey(favouriteFilterInputKey), 'beta');
+          await tester.pump();
+          expect(find.byKey(favouriteFilterClearButtonKey), findsOneWidget);
+          await tester.tap(find.byKey(favouritePartitionSelectorKey));
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.descendant(
+              of: find.byType(BottomSheet),
+              matching: find.text('常用'),
+            ),
+          );
+          await pumpUntil(
+            tester,
+            () => find.text('常用夹作品').evaluate().isNotEmpty,
+          );
+          expect(find.byKey(favouriteFilterClearButtonKey), findsNothing);
 
           expect(tester.takeException(), isNull);
           await unmountAndDrain(tester);

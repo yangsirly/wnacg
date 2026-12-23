@@ -809,9 +809,10 @@ void main() {
 
       expect(result.deduplicatedCandidateCount, 1);
       expect(result.items.length, 3);
-      // Merged workId 100 combines alpha (0.10) + beta (0.08) = 0.18 once each.
+      // Merged workId 100 combines alpha (0.10) + beta (0.08) = 0.18 with the
+      // shared 15% multi-match bonus (1 + 0.15 * (1 - 1/2) = 1.075) => 0.1935.
       expect(result.items[0].workId, 100);
-      expect(result.items[0].score, closeTo(0.18, 1e-9));
+      expect(result.items[0].score, closeTo(0.1935, 1e-9));
       expect(result.items[0].contributions.length, 2);
       expect(result.items[0].contributions.first.canonicalTag, 'alpha');
 
@@ -894,7 +895,7 @@ void main() {
             lastPage: 20,
             totalPages: 20,
             isFinished: true,
-            viewedAt: baseTime.subtract(const Duration(days: 14)),
+            viewedAt: baseTime.subtract(const Duration(days: 60)),
           ),
         ],
         referenceTime: baseTime,

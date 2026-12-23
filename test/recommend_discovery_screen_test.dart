@@ -9,6 +9,7 @@ import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart' as login_config;
 import 'package:wnacg/lab/recommend/discovery_screen.dart';
 import 'package:wnacg/lab/recommend/discovery_session.dart';
+import 'package:wnacg/lab/recommend/discovery_state_store.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/lab/recommend/recommend_models.dart';
 import 'package:wnacg/lab/recommend/recommend_repository.dart';
@@ -300,9 +301,16 @@ void main() {
     HttpOverrides.global = previousOverrides;
   });
 
-  setUp(() {
+  setUp(() async {
     host_config.host = host_config.defaultSiteHost;
+    // This suite specifically tests Manual discovery mode flows.
+    final modeKv = _MemoryRecommendKv()
+      ..values[labDiscoveryWideModePropertyKey] = 'manual';
+    configureDiscoveryModePreferenceForTest(kv: modeKv);
+    await discoveryModePreferenceStore.load();
   });
+
+  tearDown(resetDiscoveryModePreferenceForTest);
 
   testWidgets('disabled preference blocks local reads and tag requests', (
     tester,
@@ -2251,6 +2259,55 @@ void main() {
       expect(find.byKey(discoveryFailureBannerKey), findsNothing);
       expect(find.byKey(discoveryNoticeBannerKey), findsOneWidget);
       expect(find.textContaining('ACGSITE'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'expanded reason details omit +0.0 and -0.0 for near-zero history weights',
+    (tester) async {
+      // Spread implicit history across many tags on a single local work so the
+      // per-tag history contribution rounds to 0.0 at 1 decimal place.
+      final manyTags = <String>[
+        for (var i = 1; i <= 20; i++) 'TinyTag$i',
+      ];
+      final controller = await _buildController(
+        localWorks: <RecommendLocalWork>[
+          _makeLocalWork(id: 50, title: 'Old Read', tags: manyTags),
+        ],
+      );
+      await tester.pumpWidget(
+        _wrapScreen(
+          RecommendDiscoveryScreen(
+            controller: controller,
+            readingListStoreForTest: _emptyReadingListStore(),
+            tagPageLoaderForTest: (tag, page) async => FetchComicResult(
+              comics: <ComicSimple>[_comic(9101, 'Tiny Weight Pick')],
+              currentPage: 1,
+              maxPage: 1,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(discoverySearchButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(discoveryItemKey(9101)), findsOneWidget);
+      await tester.tap(find.byKey(discoveryReasonKey(9101)));
+      await tester.pumpAndSettle();
+
+      final detailBox = find.byKey(discoveryReasonDetailKey(9101));
+      expect(detailBox, findsOneWidget);
+      final texts = tester
+          .widgetList<Text>(
+            find.descendant(of: detailBox, matching: find.byType(Text)),
+          )
+          .map((t) => t.data ?? '')
+          .join('\n');
+      expect(texts, isNot(contains('+0.0')));
+      expect(texts, isNot(contains('-0.0')));
+      expect(texts, contains('历史'));
     },
   );
 }

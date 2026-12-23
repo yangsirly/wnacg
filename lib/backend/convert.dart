@@ -20,26 +20,23 @@ const String s2tCharactersAsset = 'lib/assets/STCharacters.txt';
 const String t2sPhrasesAsset = 'lib/assets/TSPhrases.txt';
 const String t2sCharactersAsset = 'lib/assets/TSCharacters.txt';
 
+class _TrieNode {
+  String? replacement;
+  Map<int, _TrieNode>? children;
+}
+
 /// Pure-Dart OpenCC dictionary converter using forward longest-match over
 /// Unicode code points (safe for non-BMP CJK characters and emoji).
 class ZhConverter {
   /// Maximum number of converted strings retained in the in-memory LRU cache.
   static const int defaultCacheLimit = 4000;
 
-  final Map<int, String> _singleMap;
-  final Map<String, String> _multiMap;
-  final Map<int, int> _maxMultiLen;
+  final _TrieNode _root;
   final int cacheLimit;
   final LinkedHashMap<String, String> _cache = LinkedHashMap<String, String>();
 
-  ZhConverter._({
-    required Map<int, String> singleMap,
-    required Map<String, String> multiMap,
-    required Map<int, int> maxMultiLen,
-    required this.cacheLimit,
-  }) : _singleMap = singleMap,
-       _multiMap = multiMap,
-       _maxMultiLen = maxMultiLen;
+  ZhConverter._({required _TrieNode root, required this.cacheLimit})
+    : _root = root;
 
   /// Builds a converter from raw OpenCC TSV dictionary texts.
   ///
@@ -54,33 +51,18 @@ class ZhConverter {
     if (cacheLimit < 0) {
       throw RangeError.value(cacheLimit, 'cacheLimit', 'Must be non-negative');
     }
-    final singleMap = <int, String>{};
-    final multiMap = <String, String>{};
-    final maxMultiLen = <int, int>{};
+    final root = _TrieNode();
 
-    final phraseCount = _parseEntries(
-      phrasesText,
-      singleMap,
-      multiMap,
-      maxMultiLen,
-    );
-    final charCount = _parseEntries(
-      charactersText,
-      singleMap,
-      multiMap,
-      maxMultiLen,
-    );
+    final phraseCount = _parseEntries(phrasesText, root);
+    final charCount = _parseEntries(charactersText, root);
 
     if (phraseCount + charCount == 0) {
-      throw const FormatException('OpenCC dictionary contains no valid entries');
+      throw const FormatException(
+        'OpenCC dictionary contains no valid entries',
+      );
     }
 
-    return ZhConverter._(
-      singleMap: singleMap,
-      multiMap: multiMap,
-      maxMultiLen: maxMultiLen,
-      cacheLimit: cacheLimit,
-    );
+    return ZhConverter._(root: root, cacheLimit: cacheLimit);
   }
 
   /// Number of entries currently stored in the conversion cache.
@@ -114,82 +96,103 @@ class ZhConverter {
   }
 
   String _convertUncached(String input) {
-    final runes = <int>[];
-    final offsets = <int>[];
-    var utf16Index = 0;
-    for (final rune in input.runes) {
-      runes.add(rune);
-      offsets.add(utf16Index);
-      utf16Index += rune > 0xFFFF ? 2 : 1;
+    final rootChildren = _root.children;
+    if (rootChildren == null) {
+      return input;
     }
-    offsets.add(utf16Index);
 
-    final totalRunes = runes.length;
+    final length = input.length;
     StringBuffer? buffer;
     var copyStart = 0;
     var i = 0;
 
-    while (i < totalRunes) {
-      final rune = runes[i];
-      String? replacement;
-      var matchedRunes = 1;
-
-      final maxLen = _maxMultiLen[rune];
-      if (maxLen != null) {
-        final limit = i + maxLen <= totalRunes ? maxLen : totalRunes - i;
-        for (var len = limit; len >= 2; len--) {
-          final slice = input.substring(offsets[i], offsets[i + len]);
-          final hit = _multiMap[slice];
-          if (hit != null) {
-            replacement = hit;
-            matchedRunes = len;
-            break;
-          }
-        }
+    while (i < length) {
+      final firstUnit = input.codeUnitAt(i);
+      final firstNode = rootChildren[firstUnit];
+      if (firstNode == null) {
+        i += _codePointStep(input, i, firstUnit, length);
+        continue;
       }
 
-      replacement ??= _singleMap[rune];
+      var node = firstNode;
+      String? matchedReplacement;
+      var matchedEnd = i;
+      var j = i;
+      var unit = firstUnit;
 
-      if (replacement != null) {
-        final startUtf16 = offsets[i];
-        final endUtf16 = offsets[i + matchedRunes];
+      while (true) {
+        final replacement = node.replacement;
+        if (replacement != null &&
+            !_isSplitSurrogatePair(input, j, unit, length)) {
+          matchedReplacement = replacement;
+          matchedEnd = j + 1;
+        }
+        final children = node.children;
+        final nextIndex = j + 1;
+        if (children == null || nextIndex >= length) {
+          break;
+        }
+        final nextUnit = input.codeUnitAt(nextIndex);
+        final nextNode = children[nextUnit];
+        if (nextNode == null) {
+          break;
+        }
+        node = nextNode;
+        j = nextIndex;
+        unit = nextUnit;
+      }
+
+      if (matchedReplacement != null) {
         final unchanged =
-            replacement.length == (endUtf16 - startUtf16) &&
-            input.startsWith(replacement, startUtf16);
+            matchedReplacement.length == (matchedEnd - i) &&
+            input.startsWith(matchedReplacement, i);
         if (!unchanged) {
           buffer ??= StringBuffer();
-          if (startUtf16 > copyStart) {
-            buffer.write(input.substring(copyStart, startUtf16));
+          if (i > copyStart) {
+            buffer.write(input.substring(copyStart, i));
           }
-          buffer.write(replacement);
-          copyStart = endUtf16;
+          buffer.write(matchedReplacement);
+          copyStart = matchedEnd;
         }
-        i += matchedRunes;
+        i = matchedEnd;
       } else {
-        i += 1;
+        i += _codePointStep(input, i, firstUnit, length);
       }
     }
 
     if (buffer == null) {
       return input;
     }
-    if (copyStart < input.length) {
+    if (copyStart < length) {
       buffer.write(input.substring(copyStart));
     }
     return buffer.toString();
   }
 
-  static int _parseEntries(
-    String content,
-    Map<int, String> singleMap,
-    Map<String, String> multiMap,
-    Map<int, int> maxMultiLen,
+  static bool _isSplitSurrogatePair(
+    String input,
+    int index,
+    int unit,
+    int length,
   ) {
+    if (unit < 0xD800 || unit > 0xDBFF || index + 1 >= length) {
+      return false;
+    }
+    final next = input.codeUnitAt(index + 1);
+    return next >= 0xDC00 && next <= 0xDFFF;
+  }
+
+  static int _codePointStep(String input, int index, int unit, int length) {
+    return _isSplitSurrogatePair(input, index, unit, length) ? 2 : 1;
+  }
+
+  static int _parseEntries(String content, _TrieNode root) {
     if (content.isEmpty) {
       return 0;
     }
-    final normalized =
-        content.codeUnitAt(0) == 0xFEFF ? content.substring(1) : content;
+    final normalized = content.codeUnitAt(0) == 0xFEFF
+        ? content.substring(1)
+        : content;
     var added = 0;
 
     for (final line in LineSplitter.split(normalized)) {
@@ -208,36 +211,23 @@ class ZhConverter {
       }
 
       final spaceIndex = rest.indexOf(' ');
-      final value =
-          spaceIndex < 0 ? rest.trimRight() : rest.substring(0, spaceIndex);
+      final value = spaceIndex < 0
+          ? rest.trimRight()
+          : rest.substring(0, spaceIndex);
       if (value.isEmpty) {
         continue;
       }
 
-      final iterator = key.runes.iterator;
-      if (!iterator.moveNext()) {
-        continue;
-      }
-      final firstRune = iterator.current;
-      var runeCount = 1;
-      while (iterator.moveNext()) {
-        runeCount++;
+      var node = root;
+      for (var i = 0; i < key.length; i++) {
+        final unit = key.codeUnitAt(i);
+        final children = node.children ??= <int, _TrieNode>{};
+        node = children.putIfAbsent(unit, _TrieNode.new);
       }
 
-      if (runeCount == 1) {
-        if (!singleMap.containsKey(firstRune)) {
-          singleMap[firstRune] = value;
-          added++;
-        }
-      } else {
-        if (!multiMap.containsKey(key)) {
-          multiMap[key] = value;
-          final prevMax = maxMultiLen[firstRune];
-          if (prevMax == null || runeCount > prevMax) {
-            maxMultiLen[firstRune] = runeCount;
-          }
-          added++;
-        }
+      if (node.replacement == null) {
+        node.replacement = value;
+        added++;
       }
     }
 
@@ -264,7 +254,8 @@ Future<ZhConverter> loadZhConverter(
   int cacheLimit = ZhConverter.defaultCacheLimit,
 }) async {
   final load =
-      assetLoader ?? ((String path) => rootBundle.loadString(path, cache: false));
+      assetLoader ??
+      ((String path) => rootBundle.loadString(path, cache: false));
   final (phrasesAsset, charactersAsset) = dictAssetsForDirection(direction);
   final texts = await Future.wait<String>([
     load(phrasesAsset),

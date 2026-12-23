@@ -81,6 +81,24 @@ class FeedNetworkPolicy extends ChangeNotifier with WidgetsBindingObserver {
         FeedNetworkKind.offline || FeedNetworkKind.other => false,
       });
 
+  /// Reloads the persisted `allow_mobile_preload` setting from storage without
+  /// touching platform observers, notifying listeners if the value changed.
+  Future<void> reloadAllowMobilePreload() async {
+    if (_disposed) return;
+    try {
+      final saved = await _load();
+      if (_disposed) return;
+      final value = saved == 'true';
+      _userChangedPreference = false;
+      if (_allowMobilePreload != value) {
+        _allowMobilePreload = value;
+        notifyListeners();
+      }
+    } catch (_) {
+      // Keep current in-memory value on transient storage error.
+    }
+  }
+
   /// Idempotent and lazy. Lists can call this without awaiting it in build/init.
   /// Neither storage nor native channel activation blocks the first frame.
   ///

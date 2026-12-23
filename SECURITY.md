@@ -47,8 +47,6 @@
 | `READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE`（限 `maxSdkVersion="29"`）与 `requestLegacyExternalStorage="true"` | 仅在已确认的 Android 10 及以下（`1 ≤ API ≤ 29`）执行上述外部导出流程时申请传统存储读写权限 | 同上，仅中止本次外部导出 |
 | `POST_NOTIFICATIONS`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC` | 仅用于下载进行中的状态栏常驻进度提醒（见 [lib/configs/download_foreground_notice.dart](lib/configs/download_foreground_notice.dart)）；Android 13 及以上（API ≥ 33）**仅在用户在设置中手动开启「下载时使用常驻提醒」时**请求通知权限；开始或恢复下载时仅静默检查已有权限，不主动弹窗申请，也不改写原开关配置 | 无通知权限时本次跳过状态栏常驻提醒，不影响下载任务本身；在设置中开启被拒时保留原开关状态并提示原因（永久拒绝时提示前往系统设置允许），允许后续再次点选重试 |
 
-> **说明**：自定义主题导入/导出（[lib/configs/custom_theme.dart](lib/configs/custom_theme.dart)）直接调用系统文件或目录选择器，不会单独触发 `MANAGE_EXTERNAL_STORAGE` 申请。
-
 ## 安装包签名与构建边界
 
 - 本地开发与自测构建不需要发布签名密钥。[android/app/build.gradle.kts](android/app/build.gradle.kts) 中的 `release` 构建默认使用本地调试签名（`signingConfigs.debug`），仅供本地验证；不要安装来源不明的第三方二次打包文件。

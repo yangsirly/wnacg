@@ -2,40 +2,20 @@ import 'dart:async';
 import '../backend/downloads.dart' show resumeDownloads;
 import 'package:flutter/material.dart';
 import 'package:wnacg/configs/host.dart';
-import 'package:wnacg/configs/no_reader_anime.dart';
 import 'package:wnacg/configs/numeric_search_source.dart';
-import 'package:wnacg/configs/pager_column_number.dart';
-import 'package:wnacg/configs/pager_controller_mode.dart';
-import 'package:wnacg/configs/pager_view_mode.dart';
 
-import '../configs/android_display_mode.dart';
-import '../configs/content_convert.dart';
 import '../configs/android_version.dart';
-import '../configs/app_orientation.dart';
+import '../configs/auto_backup.dart';
 import '../configs/auto_clean.dart';
+import '../configs/config_reload.dart';
 import '../configs/download_foreground_notice.dart';
 import '../configs/download_thread_count.dart';
-import '../configs/full_screen_page_number.dart';
-import '../configs/drag_region_lock.dart';
-import '../configs/gesture_speed.dart';
+import '../configs/comic_reader_override.dart';
 import '../configs/login_state.dart';
-import '../configs/reader_controller_type.dart';
-import '../configs/reader_direction.dart';
-import '../configs/reader_scroll_by_screen_percentage.dart';
-import '../configs/reader_slider_position.dart';
-import '../configs/reader_two_page_direction.dart';
-import '../configs/reader_type.dart';
-import '../configs/reader_side_inset.dart';
-import '../configs/reader_wheel.dart';
-import '../configs/reader_zoom_scale.dart';
-import '../configs/show_viewed_mark.dart';
-import '../configs/two_page_direction.dart';
-import '../configs/themes.dart';
 import '../configs/versions.dart';
 import '../configs/view_log_clean.dart';
-import '../configs/volume_controller.dart';
-import '../configs/webtoon_scroll_mode.dart';
 import '../lab/discover/discover_access.dart';
+import '../lab/discover/feed_exclusions.dart';
 import 'app_screen.dart';
 
 class InitScreen extends StatefulWidget {
@@ -54,39 +34,19 @@ class _InitScreenState extends State<InitScreen> {
   Future<void> _init() async {
     await widget.ensureStorage?.call();
     await initAndroidVersion();
-    await initAndroidDisplayMode();
-    await initReaderControllerType();
-    await initReaderDirection();
-    await initReaderSliderPosition();
-    await initReaderType();
-    await initWebToonScrollMode();
-    await initReaderScrollByScreenPercentage();
-    await initReaderZoomScale();
-    await initReaderSideInset();
-    await initReaderWheel();
-    await initDragRegionLock();
-    await initGestureSpeed();
-    await initFullScreenPageNumber();
-    await initShowViewedMark();
-    await initTwoPageDirection();
-    await initReaderTwoPageDirection();
     await initVersion();
-    await initTheme();
-    await initPagerColumnCount();
-    await initPagerControllerMode();
-    await initPagerViewMode();
+    await initRestorablePreferenceConfigs();
+    await initComicReaderOverrides();
     await initNumericSearchSource();
     await initHost();
-    await initVolumeController();
-    await initNoReaderAnime();
     await initDownloadThreadCount();
     await initDownloadForegroundNotice();
-    await initAppOrientation();
-    await initContentConvert();
     // Restore local opt-in before AppScreen can start any feed capture.
     // Cached, error-tolerant KV read only; never starts network activity.
     await loadDiscoverEnabled();
+    await loadDiscoverFeedExclusionsEnabled();
     await _runStartupCleanup('cache cleanup config', initAutoCleanConfig);
+    await _runStartupCleanup('auto backup config', initAutoBackupConfig);
     await _runStartupCleanup('history cleanup', initViewLogClean);
     if (!mounted) return;
     unawaited(
@@ -103,15 +63,22 @@ class _InitScreenState extends State<InitScreen> {
         debugPrint('Download recovery failed: ${error.runtimeType}');
       }),
     );
-    Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => const AppScreen()),
-    );
+    Navigator.of(
+      context,
+    ).pushReplacement(MaterialPageRoute(builder: (_) => const AppScreen()));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(
         Future<void>.sync(() async {
           await runStartupAutoCleanIfDue();
         }).catchError((Object error) {
           debugPrint('Startup cache cleanup failed: ${error.runtimeType}');
+        }),
+      );
+      unawaited(
+        Future<void>.sync(() async {
+          await runStartupAutoBackupIfDue();
+        }).catchError((Object error) {
+          debugPrint('Startup auto backup failed: ${error.runtimeType}');
         }),
       );
     });

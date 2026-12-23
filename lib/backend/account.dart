@@ -9,6 +9,7 @@ import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 import 'package:wnacg/backend/favorite_status.dart';
+import 'package:wnacg/backend/html_parsing_helpers.dart';
 import 'package:wnacg/basic/entities.dart';
 
 /// Mobile User-Agent aligned with the site's login WebView so session cookies
@@ -304,6 +305,9 @@ abstract class SessionStore {
 }
 
 Future<void> Function()? _sessionCheckpointInvalidator;
+final Map<String, Future<void> Function()> _extraSessionCheckpointInvalidators =
+    <String, Future<void> Function()>{};
+int _extraSessionInvalidatorSeq = 0;
 
 /// App startup registers the SAME serialized cache store before any explicit
 /// saved-login change. Registration does no I/O; credentials stay independent.
@@ -311,11 +315,53 @@ void registerSessionCheckpointInvalidator(Future<void> Function() clear) {
   _sessionCheckpointInvalidator = clear;
 }
 
+/// Registers an additional session checkpoint invalidator that runs alongside
+/// the primary invalidator on every login change or logout.
+///
+/// When [key] is supplied, repeated registrations with the same key replace the
+/// previous callback for that key rather than duplicating it. Returns a
+/// callback that unregisters this invalidator.
+void Function() addSessionCheckpointInvalidator(
+  Future<void> Function() clear, {
+  String? key,
+}) {
+  final effectiveKey = (key != null && key.isNotEmpty)
+      ? key
+      : '__anon_${++_extraSessionInvalidatorSeq}';
+  _extraSessionCheckpointInvalidators[effectiveKey] = clear;
+  return () {
+    if (identical(_extraSessionCheckpointInvalidators[effectiveKey], clear)) {
+      _extraSessionCheckpointInvalidators.remove(effectiveKey);
+    }
+  };
+}
+
+/// Removes a previously registered keyed session checkpoint invalidator.
+void removeSessionCheckpointInvalidator(String key) {
+  _extraSessionCheckpointInvalidators.remove(key);
+}
+
 Future<void> _clearSessionCheckpoints() async {
-  try {
-    await _sessionCheckpointInvalidator?.call();
-  } catch (_) {
-    // Disposable cache failure must not block valid login or browsing.
+  final primary = _sessionCheckpointInvalidator;
+  if (primary != null) {
+    try {
+      await primary();
+    } catch (_) {
+      // Disposable cache failure must not block valid login or browsing.
+    }
+  }
+  if (_extraSessionCheckpointInvalidators.isEmpty) {
+    return;
+  }
+  final extras = _extraSessionCheckpointInvalidators.values.toList(
+    growable: false,
+  );
+  for (final invalidator in extras) {
+    try {
+      await invalidator();
+    } catch (_) {
+      // Disposable cache failure must not block valid login or browsing.
+    }
   }
 }
 
@@ -367,10 +413,7 @@ class SecureSessionStore implements SessionStore {
     if (sanitized.isEmpty) {
       throw AccountException.noLogin('NO_LOGIN: NO_COOKIE');
     }
-    final payload = <String, String>{
-      'origin': canonical,
-      'cookie': sanitized,
-    };
+    final payload = <String, String>{'origin': canonical, 'cookie': sanitized};
     await _storage.write(
       key: storageKeyForOrigin(canonical),
       value: jsonEncode(payload),
@@ -929,7 +972,9 @@ class AccountService {
           partitionId: partitionId,
         );
         if (pageUri == null) {
-          throw AccountException.unsupportedRoute('未在收藏夹页面中确认第 $safePage 页的分页链接路由');
+          throw AccountException.unsupportedRoute(
+            '未在收藏夹页面中确认第 $safePage 页的分页链接路由',
+          );
         }
 
         var usedDesktopFallback = activeState.usedDesktopFallback;
@@ -3112,8 +3157,7 @@ class AccountService {
         }
         final resolvedOptionUri = optionUri;
         if (resolvedOptionUri != null) {
-          final hadVerified =
-              verifiedFolderUris?.containsKey(id) ?? false;
+          final hadVerified = verifiedFolderUris?.containsKey(id) ?? false;
           verifiedFolderUris?.putIfAbsent(id, () => resolvedOptionUri);
           if (!hadVerified && cache != null) {
             cache.partitionUris[id] = resolvedOptionUri;
@@ -3905,25 +3949,21 @@ Uri? _extractSameOriginJsRedirectUri(
   return null;
 }
 
+const List<String> _accountChallengeMarkers = <String>[
+  'cf-browser-verification',
+  '/cdn-cgi/challenge-platform/',
+  'attention required! | cloudflare',
+  'just a moment...',
+  'checking your browser before accessing',
+  '_cf_chl_opt',
+];
+
 bool _isChallengeDocument(dom.Document doc, String rawBody) {
   if (_hasLoginPasswordForm(doc)) {
     return false;
   }
-  final lower = rawBody.toLowerCase();
-  const markers = <String>[
-    'cf-browser-verification',
-    '/cdn-cgi/challenge-platform/',
-    'attention required! | cloudflare',
-    'just a moment...',
-    'checking your browser before accessing',
-    '_cf_chl_opt',
-  ];
-  for (final marker in markers) {
-    if (lower.contains(marker)) {
-      return true;
-    }
-  }
-  return false;
+  return findChallengeMarker(rawBody, markers: _accountChallengeMarkers) !=
+      null;
 }
 
 bool _hasLoginPasswordForm(dom.Document doc) {
@@ -5255,9 +5295,9 @@ bool _hasActiveJsDeleteStatement(String codeWithMarker) {
     var containsMarker = false;
     for (var i = m.end; i < codeWithMarker.length && depth > 0; i++) {
       final ch = codeWithMarker.codeUnitAt(i);
-      if (ch == 0x28 /* ( */) {
+      if (ch == 0x28 /* ( */ ) {
         depth++;
-      } else if (ch == 0x29 /* ) */) {
+      } else if (ch == 0x29 /* ) */ ) {
         depth--;
       } else if (ch == 0x00) {
         containsMarker = true;
@@ -5284,7 +5324,8 @@ enum _JsFavDelOutcome {
   Set<int> aidIds,
   Set<int> recordIds,
   bool genericThisOnly,
-}) _inspectMobileJsFavDelAttr(
+})
+_inspectMobileJsFavDelAttr(
   String rawValue, {
   required Uri pageUri,
   required Uri originUri,
@@ -5367,12 +5408,13 @@ enum _JsFavDelOutcome {
       genericThisOnly: false,
     );
   }
-  final code = stripped
-      .replaceAll('\x00', ' ')
-      .replaceAllMapped(_jsQuotedStringPattern, (m) {
-        final token = m.group(0) ?? '';
-        return token.toLowerCase().contains('fav_del') ? '\x00' : ' ';
-      });
+  final code = stripped.replaceAll('\x00', ' ').replaceAllMapped(
+    _jsQuotedStringPattern,
+    (m) {
+      final token = m.group(0) ?? '';
+      return token.toLowerCase().contains('fav_del') ? '\x00' : ' ';
+    },
+  );
   final outsideCount = _mobileFavDelTokenPattern.allMatches(code).length;
   if (sawLiteral) {
     if (outsideCount > 1 || !_hasActiveJsDeleteStatement(code)) {
@@ -5450,12 +5492,11 @@ final RegExp _mobileFavDelThisCallPattern = RegExp(
   caseSensitive: false,
 );
 
-String _stripJsComments(String js) => js
-    .replaceAllMapped(_jsCommentOrStringPattern, (m) {
+String _stripJsComments(String js) =>
+    js.replaceAllMapped(_jsCommentOrStringPattern, (m) {
       final token = m.group(0) ?? '';
       return token.startsWith('/') ? ' ' : token;
-    })
-    .trim();
+    }).trim();
 
 bool _hasClassIgnoreCase(dom.Element el, String lowerClass) =>
     el.classes.any((name) => name.toLowerCase() == lowerClass);
@@ -6249,15 +6290,15 @@ String _extractComicCover(
   final imgs = container.querySelectorAll('img');
   final orderedImgs =
       (_hasClassIgnoreCase(container, 'itembox') && imgs.length > 1)
-          ? <dom.Element>[
-              ...imgs.where(
-                (img) => _hasAncestorClassWithin(img, container, 'itemimg'),
-              ),
-              ...imgs.where(
-                (img) => !_hasAncestorClassWithin(img, container, 'itemimg'),
-              ),
-            ]
-          : imgs;
+      ? <dom.Element>[
+          ...imgs.where(
+            (img) => _hasAncestorClassWithin(img, container, 'itemimg'),
+          ),
+          ...imgs.where(
+            (img) => !_hasAncestorClassWithin(img, container, 'itemimg'),
+          ),
+        ]
+      : imgs;
   for (final img in orderedImgs) {
     for (final attr in const <String>['data-original', 'data-src', 'src']) {
       final raw = img.attributes[attr]?.trim() ?? '';
@@ -6424,7 +6465,10 @@ String _favoriteFolderTemplateKey(Uri uri) {
       .replaceAll(_pagePathSegmentPattern, '')
       .toLowerCase();
   if (normalizeZeroPartition) {
-    strippedPath = strippedPath.replaceAll(_zeroPartitionPathSegmentPattern, '');
+    strippedPath = strippedPath.replaceAll(
+      _zeroPartitionPathSegmentPattern,
+      '',
+    );
   }
   final params = <String>[];
   for (final entry in uri.queryParametersAll.entries) {
@@ -6501,9 +6545,7 @@ Uri? _replaceFavoritePageNumber(Uri uri, int targetPage) {
         decodedKey = rawKey;
       }
       if (decodedKey.toLowerCase() == 'page') {
-        segments[i] = eq >= 0
-            ? '$rawKey=$targetPage'
-            : '$rawKey=$targetPage';
+        segments[i] = eq >= 0 ? '$rawKey=$targetPage' : '$rawKey=$targetPage';
         replaced = true;
       }
     }
@@ -6545,9 +6587,7 @@ Uri? _resolveConfirmedPaginationUri({
     return exactMatches.values.single;
   }
   if (exactMatches.length > 1) {
-    throw AccountException.invalidResponse(
-      '收藏夹第 $targetPage 页分页链接存在歧义，已拒绝请求',
-    );
+    throw AccountException.invalidResponse('收藏夹第 $targetPage 页分页链接存在歧义，已拒绝请求');
   }
   if (samples.isEmpty) {
     return null;
@@ -6575,9 +6615,7 @@ Uri? _resolveConfirmedPaginationUri({
     return synthesized.values.single;
   }
   if (synthesized.length > 1) {
-    throw AccountException.invalidResponse(
-      '收藏夹第 $targetPage 页分页模板存在歧义，已拒绝请求',
-    );
+    throw AccountException.invalidResponse('收藏夹第 $targetPage 页分页模板存在歧义，已拒绝请求');
   }
   return null;
 }
@@ -7228,10 +7266,7 @@ bool? _parseJsonExplicitFlag(Object? raw) {
   return null;
 }
 
-bool _jsonConfirmsFavoriteSave(
-  String body, {
-  required int partitionId,
-}) {
+bool _jsonConfirmsFavoriteSave(String body, {required int partitionId}) {
   final trimmed = body.trim();
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
     return false;
@@ -7256,7 +7291,10 @@ bool _jsonConfirmsFavoriteSave(
     rawHtml,
     htmlPlain,
   ].join(' ');
-  if (_looksLikeMutationFailure(html_parser.parse(combinedText), combinedText)) {
+  if (_looksLikeMutationFailure(
+    html_parser.parse(combinedText),
+    combinedText,
+  )) {
     return false;
   }
 

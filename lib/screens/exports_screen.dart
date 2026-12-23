@@ -194,6 +194,7 @@ class _ExportsScreenState extends State<ExportsScreen> {
           error: _loadError,
           stackTrace: _loadStackTrace,
           onRefresh: _loadInitial,
+          allowSwitchMirror: false,
         );
       }
       if (_loading) {

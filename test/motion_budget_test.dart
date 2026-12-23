@@ -9,7 +9,6 @@ import 'package:wnacg/configs/android_display_mode.dart';
 import 'package:wnacg/configs/app_orientation.dart';
 import 'package:wnacg/configs/auto_clean.dart';
 import 'package:wnacg/configs/content_convert.dart';
-import 'package:wnacg/configs/custom_theme.dart';
 import 'package:wnacg/configs/full_screen_page_number.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/login_state.dart';
@@ -385,7 +384,7 @@ void main() {
       },
     );
 
-    test('pink, dark, origin, and custom themes all share appPageTransitionsTheme', () async {
+    test('pink, dark, origin, and neutral themes all share appPageTransitionsTheme', () async {
       final tempDir = await Directory.systemTemp.createTemp('wnacg_theme_motion_');
       try {
         await initStorage(root: tempDir.path);
@@ -398,16 +397,11 @@ void main() {
         expect(darkTheme, isNotNull);
         expect(darkTheme!.pageTransitionsTheme, equals(appPageTransitionsTheme));
 
-        final custom = buildCustomThemeData(
-          CustomTheme(
-            id: 't1',
-            name: 'Custom',
-            isDark: false,
-            colors: defaultLightCustomColors,
-          ),
-          ThemeData.light(useMaterial3: false),
-        );
-        expect(custom.pageTransitionsTheme, equals(appPageTransitionsTheme));
+        await methods.saveProperty(k: 'theme.light', v: '');
+        await methods.saveProperty(k: 'theme.dark', v: '');
+        await initTheme();
+        expect(lightTheme!.pageTransitionsTheme, equals(appPageTransitionsTheme));
+        expect(darkTheme!.pageTransitionsTheme, equals(appPageTransitionsTheme));
 
         // Restore defaults for any subsequent tests in the same process.
         await methods.saveProperty(k: 'theme.light', v: 'pink');

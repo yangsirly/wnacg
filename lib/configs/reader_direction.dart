@@ -56,16 +56,20 @@ String readerDirectionName(ReaderDirection direction, BuildContext context) {
   }
 }
 
-Future<void> chooseReaderDirection(BuildContext context) async {
+Future<ReaderDirection?> pickReaderDirection(BuildContext context) {
   final Map<String, ReaderDirection> map = {};
   for (var element in ReaderDirection.values) {
     map[readerDirectionName(element, context)] = element;
   }
-  final newReaderDirection = await chooseMapDialog(
+  return chooseMapDialog(
     context,
     title: "请选择阅读器方向",
     values: map,
   );
+}
+
+Future<void> chooseReaderDirection(BuildContext context) async {
+  final newReaderDirection = await pickReaderDirection(context);
   if (newReaderDirection != null) {
     await setReaderDirection(newReaderDirection);
   }

@@ -4,8 +4,9 @@ import 'package:wnacg/configs/content_convert.dart';
 
 const Key favoriteFolderPickerDialogKey = Key('FAVORITE_FOLDER_PICKER_DIALOG');
 const Key favoriteFolderCancelButtonKey = Key('FAVORITE_FOLDER_CANCEL_BUTTON');
-const Key favoriteFolderConfirmButtonKey =
-    Key('FAVORITE_FOLDER_CONFIRM_BUTTON');
+const Key favoriteFolderConfirmButtonKey = Key(
+  'FAVORITE_FOLDER_CONFIRM_BUTTON',
+);
 
 Key favoriteFolderOptionKey(int folderId) =>
     Key('FAVORITE_FOLDER_OPTION_$folderId');
@@ -27,6 +28,11 @@ Future<FavoritesPartitionDto?> showFavoriteFolderPicker(
   BuildContext context, {
   required List<FavoritesPartitionDto> folders,
   bool alreadyFavorite = false,
+  String title = '选择收藏夹',
+  String? prompt,
+  String confirmPrefix = '确认收藏到',
+  String confirmEmptyLabel = '确认收藏',
+  int? currentFolderId,
 }) {
   final validFolders = folders
       .where(isValidFavoriteFolder)
@@ -38,6 +44,11 @@ Future<FavoritesPartitionDto?> showFavoriteFolderPicker(
       return FavoriteFolderPickerDialog(
         folders: validFolders,
         alreadyFavorite: alreadyFavorite,
+        title: title,
+        prompt: prompt,
+        confirmPrefix: confirmPrefix,
+        confirmEmptyLabel: confirmEmptyLabel,
+        currentFolderId: currentFolderId,
       );
     },
   );
@@ -46,11 +57,21 @@ Future<FavoritesPartitionDto?> showFavoriteFolderPicker(
 class FavoriteFolderPickerDialog extends StatefulWidget {
   final List<FavoritesPartitionDto> folders;
   final bool alreadyFavorite;
+  final String title;
+  final String? prompt;
+  final String confirmPrefix;
+  final String confirmEmptyLabel;
+  final int? currentFolderId;
 
   const FavoriteFolderPickerDialog({
     super.key,
     required this.folders,
     this.alreadyFavorite = false,
+    this.title = '选择收藏夹',
+    this.prompt,
+    this.confirmPrefix = '确认收藏到',
+    this.confirmEmptyLabel = '确认收藏',
+    this.currentFolderId,
   });
 
   @override
@@ -77,12 +98,17 @@ class _FavoriteFolderPickerDialogState
         ? ccConvert(selected.name.trim())
         : '';
     final confirmLabel = hasValidSelection
-        ? '确认收藏到「$selectedName」'
-        : '确认收藏';
+        ? '${widget.confirmPrefix}「$selectedName」'
+        : widget.confirmEmptyLabel;
+    final promptText =
+        widget.prompt ??
+        (widget.alreadyFavorite
+            ? '当前漫画已在收藏中；如需加入指定收藏夹，请先手动选择并确认。'
+            : '请先手动选择目标收藏夹，再点击下方按钮确认收藏。');
 
     return AlertDialog(
       key: favoriteFolderPickerDialogKey,
-      title: const Text('选择收藏夹'),
+      title: Text(widget.title),
       content: ConstrainedBox(
         constraints: const BoxConstraints(
           minWidth: 260,
@@ -94,11 +120,7 @@ class _FavoriteFolderPickerDialogState
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              validFolders.isEmpty
-                  ? '没有有效的目标收藏夹。'
-                  : (widget.alreadyFavorite
-                      ? '当前漫画已在收藏中；如需加入指定收藏夹，请先手动选择并确认。'
-                      : '请先手动选择目标收藏夹，再点击下方按钮确认收藏。'),
+              validFolders.isEmpty ? '没有有效的目标收藏夹。' : promptText,
               style: TextStyle(
                 fontSize: 13,
                 color: colorScheme.onSurfaceVariant,
@@ -117,6 +139,9 @@ class _FavoriteFolderPickerDialogState
                           colorScheme: colorScheme,
                           folder: folder,
                           isSelected: selected?.id == folder.id,
+                          isCurrent:
+                              widget.currentFolderId != null &&
+                              widget.currentFolderId == folder.id,
                         ),
                     ],
                   ),
@@ -129,17 +154,15 @@ class _FavoriteFolderPickerDialogState
       actions: <Widget>[
         TextButton(
           key: favoriteFolderCancelButtonKey,
-          onPressed: () => Navigator.of(context).pop<FavoritesPartitionDto?>(
-            null,
-          ),
+          onPressed: () =>
+              Navigator.of(context).pop<FavoritesPartitionDto?>(null),
           child: const Text('取消'),
         ),
         FilledButton(
           key: favoriteFolderConfirmButtonKey,
           onPressed: hasValidSelection
-              ? () => Navigator.of(context).pop<FavoritesPartitionDto?>(
-                  selected,
-                )
+              ? () =>
+                    Navigator.of(context).pop<FavoritesPartitionDto?>(selected)
               : null,
           child: Text(
             confirmLabel,
@@ -155,15 +178,17 @@ class _FavoriteFolderPickerDialogState
     required ColorScheme colorScheme,
     required FavoritesPartitionDto folder,
     required bool isSelected,
+    required bool isCurrent,
   }) {
     final displayName = ccConvert(folder.name.trim());
+    final optionLabel = isCurrent ? '$displayName（当前）' : displayName;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Semantics(
         button: true,
         selected: isSelected,
         inMutuallyExclusiveGroup: true,
-        label: displayName,
+        label: optionLabel,
         child: Material(
           type: MaterialType.transparency,
           child: InkWell(
@@ -196,11 +221,12 @@ class _FavoriteFolderPickerDialogState
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      displayName,
+                      optionLabel,
                       style: TextStyle(
                         fontSize: 15,
-                        fontWeight:
-                            isSelected ? FontWeight.w600 : FontWeight.normal,
+                        fontWeight: isSelected
+                            ? FontWeight.w600
+                            : FontWeight.normal,
                         color: isSelected
                             ? colorScheme.primary
                             : colorScheme.onSurface,

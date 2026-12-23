@@ -258,28 +258,6 @@ void main() {
     PaintingBinding.instance.imageCache.clearLiveImages();
   }
 
-  Future<void> scrollHeaderIntoClearView(
-    WidgetTester tester,
-    Finder header, {
-    double delta = 160,
-  }) async {
-    final scrollable = find.byType(Scrollable).first;
-    await tester.scrollUntilVisible(header, delta, scrollable: scrollable);
-    await tester.pump();
-    final viewport = tester.getRect(scrollable);
-    final rect = tester.getRect(header);
-    if (rect.bottom > viewport.bottom - 120) {
-      final position = tester.state<ScrollableState>(scrollable).position;
-      position.jumpTo(
-        (position.pixels + 180).clamp(
-          position.minScrollExtent,
-          position.maxScrollExtent,
-        ),
-      );
-      await tester.pump();
-    }
-  }
-
   MockClient buildLongSeriesClient({
     int totalChapters = 300,
     List<String>? pageRequests,
@@ -432,49 +410,71 @@ void main() {
           greaterThanOrEqualTo(tester.getRect(title).bottom),
         );
 
-        // Chapters start collapsed by default with header + progress visible and zero lazy tiles.
-        final chapterHeader = find.text('章节 (300)');
-        await scrollHeaderIntoClearView(tester, chapterHeader);
-        expect(chapterHeader, findsOneWidget);
-        expect(find.text('上次读到：第 1 章 · 第 3 页'), findsOneWidget);
-        expect(find.byType(ListTile), findsNothing);
+        Finder chapterRows({bool skipOffstage = true}) => find.byWidgetPredicate(
+          (widget) {
+            final key = widget.key;
+            return key is ValueKey<String> && key.value.startsWith('CHAPTER_ROW_');
+          },
+          skipOffstage: skipOffstage,
+        );
+
+        // Detail body no longer mounts an inline chapter section; directory button opens modal dialog.
+        expect(find.text('300 话'), findsNothing);
+        expect(chapterRows(), findsNothing);
         expect(find.text('第1話'), findsNothing);
         expect(find.text('第300話'), findsNothing);
         expect(find.text('上次 · 第3页'), findsNothing);
 
-        // Explicitly expand via header; viewport + cacheExtent must mount only a bounded subset.
-        await tester.tap(chapterHeader);
+        final directory = find.byKey(comicInfoDirectoryButtonKey);
+        expect(directory, findsOneWidget);
+        await tester.tap(directory);
         await pumpUntil(
           tester,
           () =>
+              find.byKey(comicInfoChapterSheetKey).evaluate().isNotEmpty &&
               find.text('第1話').evaluate().isNotEmpty &&
               find.text('上次 · 第3页').evaluate().isNotEmpty,
-          reason: 'Expanding chapter header did not mount lazy chapter rows',
+          reason: 'Opening chapter sheet did not mount lazy chapter rows',
         );
 
-        final initialMountedTiles = find.byType(ListTile).evaluate().length;
+        final initialMountedTiles = chapterRows().evaluate().length;
         expect(initialMountedTiles, greaterThan(0));
         expect(initialMountedTiles, lessThanOrEqualTo(40));
+        expect(
+          find.descendant(
+            of: find.byKey(comicInfoChapterSheetKey),
+            matching: find.text('章节'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('300 话'), findsOneWidget);
         expect(find.text('第1話'), findsOneWidget);
         expect(find.text('第300話'), findsNothing);
         expect(find.text('上次读到：第 1 章 · 第 3 页'), findsOneWidget);
 
-        // Scroll to the very last chapter and confirm old rows were recycled.
-        final position = tester
-            .state<ScrollableState>(find.byType(Scrollable).first)
-            .position;
+        // Scroll inside the chapter sheet to the very last chapter and confirm old rows were recycled.
+        final sheetScroll = find
+            .descendant(
+              of: find.byKey(comicInfoChapterSheetKey),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        final position = tester.state<ScrollableState>(sheetScroll).position;
         for (var i = 0; i < 60 && find.text('第300話').evaluate().isEmpty; i++) {
           position.jumpTo(position.maxScrollExtent);
           await tester.pump();
         }
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('第300話'));
+        await tester.pumpAndSettle();
         expect(find.text('第300話'), findsOneWidget);
         expect(find.text('第1話'), findsNothing);
-        final bottomMountedTiles = find.byType(ListTile).evaluate().length;
+        final bottomMountedTiles = chapterRows().evaluate().length;
         expect(bottomMountedTiles, greaterThan(0));
         expect(bottomMountedTiles, lessThanOrEqualTo(40));
 
-        // Tapping chapter 300 opens ComicReaderScreen at index 299; returning
-        // via didPopNext updates the visible chapter badge while staying bounded.
+        // Tapping chapter 300 closes the sheet and opens ComicReaderScreen at index 299;
+        // returning via didPopNext refreshes progress when re-opening the sheet.
         await tester.tap(find.text('第300話'));
         await pumpUntil(
           tester,
@@ -501,40 +501,47 @@ void main() {
           reason: 'Timed out saving chapter 300 progress',
         );
         Navigator.of(tester.element(find.byType(ComicReaderScreen))).pop();
+        await tester.pumpAndSettle();
         await pumpUntil(
           tester,
           () =>
               find.byType(ComicReaderScreen).evaluate().isEmpty &&
-              find.text('上次 · 第5页').evaluate().isNotEmpty,
+              find.byKey(comicInfoDirectoryButtonKey).evaluate().isNotEmpty,
         );
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
 
-        expect(find.text('上次 · 第5页'), findsOneWidget);
-        expect(find.byType(ListTile).evaluate().length, lessThanOrEqualTo(40));
-
-        // Scroll back to header, verify updated progress, then re-collapse and toggle again.
-        position.jumpTo(0);
-        await tester.pump();
-        await scrollHeaderIntoClearView(tester, chapterHeader);
-        expect(find.text('上次读到：第 300 章 · 第 5 页'), findsOneWidget);
-
-        await tester.tap(chapterHeader);
+        await tester.tap(directory);
         await tester.pumpAndSettle();
-        expect(chapterHeader, findsOneWidget);
-        expect(find.text('上次读到：第 300 章 · 第 5 页'), findsOneWidget);
-        expect(find.byType(ListTile), findsNothing);
-        expect(find.text('第1話'), findsNothing);
-        expect(find.text('第300話'), findsNothing);
-
-        await tester.tap(chapterHeader);
+        expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
         await pumpUntil(
           tester,
-          () => find.text('第1話').evaluate().isNotEmpty,
-          reason: 'Re-expanding chapter header did not restore lazy chapter rows',
+          () => find.text('上次读到：第 300 章 · 第 5 页').evaluate().isNotEmpty,
+          reason: 'Series progress did not refresh after returning from reader',
         );
-        final reExpandedTiles = find.byType(ListTile).evaluate().length;
+        expect(
+          find.descendant(
+            of: find.byKey(comicInfoChapterSheetKey),
+            matching: find.text('章节'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('300 话'), findsOneWidget);
+        expect(chapterRows().evaluate().length, lessThanOrEqualTo(40));
+
+        await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+        expect(chapterRows(), findsNothing);
+
+        await tester.tap(directory);
+        await tester.pumpAndSettle();
+        expect(find.text('第1話'), findsOneWidget);
+        final reExpandedTiles = chapterRows().evaluate().length;
         expect(reExpandedTiles, greaterThan(0));
         expect(reExpandedTiles, lessThanOrEqualTo(40));
         expect(find.text('第300話'), findsNothing);
+        await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+        await tester.pumpAndSettle();
 
         await unmountAndDrain(tester);
         drained = true;
@@ -588,42 +595,37 @@ void main() {
           () => find.text('上传者：长连载上传者').evaluate().isNotEmpty,
         );
 
-        final chapterHeader = find.text('章节 (300)');
-        await scrollHeaderIntoClearView(tester, chapterHeader, delta: 200);
-        expect(chapterHeader, findsOneWidget);
-        expect(find.byType(ListTile), findsNothing);
+        Finder chapterRows({bool skipOffstage = true}) => find.byWidgetPredicate(
+          (widget) {
+            final key = widget.key;
+            return key is ValueKey<String> && key.value.startsWith('CHAPTER_ROW_');
+          },
+          skipOffstage: skipOffstage,
+        );
+
+        expect(find.text('300 话'), findsNothing);
+        expect(chapterRows(), findsNothing);
         expect(find.text('第1話'), findsNothing);
         expect(find.text('第300話'), findsNothing);
 
-        await tester.tap(chapterHeader);
-        await pumpUntil(
-          tester,
-          () =>
-              find.byType(ListTile, skipOffstage: false).evaluate().isNotEmpty,
-          reason: 'Expanding chapter header at 2.0x text scale mounted no rows',
+        final directory = find.byKey(comicInfoDirectoryButtonKey);
+        await tester.tap(directory);
+        await tester.pumpAndSettle();
+        expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
+        expect(
+          chapterRows(skipOffstage: false).evaluate().isNotEmpty,
+          isTrue,
+          reason: 'Opening chapter sheet at 2.0x text scale mounted no rows',
         );
-        // The +45 bottom action bar sits outside the scroll viewport, so the
-        // expanded rows can mount below the fold; scroll them into actual view.
-        await tester.scrollUntilVisible(
-          find.text('第1話'),
-          160,
-          scrollable: find.byType(Scrollable).first,
-        );
-        await tester.pump();
-        final expandedTiles = find.byType(ListTile).evaluate().length;
+        final expandedTiles = chapterRows().evaluate().length;
         expect(expandedTiles, greaterThan(0));
         expect(expandedTiles, lessThanOrEqualTo(30));
         expect(find.text('第300話'), findsNothing);
 
-        await tester.scrollUntilVisible(
-          chapterHeader,
-          -200,
-          scrollable: find.byType(Scrollable).first,
-        );
-        await tester.pump();
-        await tester.tap(chapterHeader);
+        await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
         await tester.pumpAndSettle();
-        expect(find.byType(ListTile), findsNothing);
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+        expect(chapterRows(), findsNothing);
 
         await unmountAndDrain(tester);
         drained = true;
@@ -703,6 +705,96 @@ void main() {
         expect(find.byKey(const Key('FAVOURITE_BUTTON')), findsOneWidget);
         expect(find.textContaining('章节 ('), findsNothing);
         expect(find.byType(ListTile), findsNothing);
+
+        await unmountAndDrain(tester);
+        drained = true;
+        expect(tester.takeException(), isNull);
+        expect(offlineGuard.blockedRequests, 0);
+      } finally {
+        if (!drained) {
+          await drainDbBarrier(tester, rounds: 2);
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'L05: chapter popover morphs from directory button, hides button while open, and collapses on outside tap or back',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      site.setSiteHttpClient(
+        buildLongSeriesClient(totalChapters: 300, pageRequests: <String>[]),
+      );
+
+      var drained = false;
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: 880000,
+                cover: '',
+                title: '锚点悬浮窗测试',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await pumpUntil(
+          tester,
+          () => find.byKey(comicInfoDirectoryButtonKey).evaluate().isNotEmpty,
+        );
+
+        final directory = find.byKey(comicInfoDirectoryButtonKey);
+        final favButton = find.byKey(const Key('FAVOURITE_BUTTON'));
+        final initialDirRect = tester.getRect(directory);
+        final initialFavRect = tester.getRect(favButton);
+
+        // No inline chapter list before opening.
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+        expect(find.text('第1話'), findsNothing);
+
+        // Tap directory button -> expands anchored popover, hides button.
+        await tester.tap(directory);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpAndSettle();
+        expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
+        expect(directory, findsNothing);
+        expect(directory.hitTestable(), findsNothing);
+
+        final sheetRect = tester.getRect(find.byKey(comicInfoChapterSheetKey));
+        // Anchored near left margin and cleanly above favorite button.
+        expect(sheetRect.left, lessThanOrEqualTo(24));
+        expect(sheetRect.bottom, closeTo(initialDirRect.bottom, 2));
+        expect(sheetRect.bottom, lessThanOrEqualTo(initialFavRect.top));
+
+        // Tapping outside popover (top scrim area) collapses it and restores button.
+        await tester.tapAt(const Offset(195, 80));
+        await tester.pumpAndSettle();
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+        expect(directory, findsOneWidget);
+        expect(directory.hitTestable(), findsOneWidget);
+
+        // Re-open and verify system back closes popover before leaving page.
+        await tester.tap(directory);
+        await tester.pumpAndSettle();
+        expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
+        expect(directory, findsNothing);
+
+        final nav = Navigator.of(tester.element(find.byType(ComicInfoScreen)));
+        await nav.maybePop();
+        await tester.pumpAndSettle();
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+        expect(find.byType(ComicInfoScreen), findsOneWidget);
+        expect(directory, findsOneWidget);
+        expect(directory.hitTestable(), findsOneWidget);
 
         await unmountAndDrain(tester);
         drained = true;

@@ -427,7 +427,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Stay in default manual mode and trigger search directly.
+      // Switch to manual mode and trigger search directly.
+      await tester.tap(find.byKey(discoveryModeManualChipKey));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(discoverySearchButtonKey));
       await tester.pumpAndSettle();
 

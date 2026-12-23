@@ -109,6 +109,10 @@ class MainActivity : FlutterActivity() {
                         androidSecureFlag(call.argument<Boolean>("flag") == true)
                         result.success(null)
                     }
+                    "keepScreenOn" -> {
+                        keepScreenOn(call.argument<Boolean>("flag") == true)
+                        result.success(null)
+                    }
                     "androidDownloadNotice" -> {
                         try {
                             androidDownloadNotice(call.argument<Boolean>("flag") == true)
@@ -528,6 +532,18 @@ class MainActivity : FlutterActivity() {
             )
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun keepScreenOn(flag: Boolean) {
+        if (isFinishing || isDestroyed) return
+        if (flag) {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            )
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 

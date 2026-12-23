@@ -1,6 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:wnacg/backend/account.dart' as account;
+import 'package:wnacg/configs/host.dart' show chooseHost;
 import 'error_types.dart';
+
+const Key contentErrorSwitchMirrorButtonKey = Key(
+  'CONTENT_ERROR_SWITCH_MIRROR_BUTTON',
+);
 
 const int _maxErrorDetailLength = 160;
 
@@ -127,11 +134,34 @@ String _formatErrorDetail(Object? error) {
   return sanitized;
 }
 
+/// Returns true when [error] indicates a network failure, cross-origin
+/// redirect block, or invalid mirror host where switching mirrors can help.
+/// Returns false for local-only errors (permissions, storage, parsing, etc.).
+bool isMirrorSwitchableError(Object? error) {
+  if (error == null ||
+      error is account.AccountStorageException ||
+      error is account.AccountSessionChangedException) {
+    return false;
+  }
+  if (error is account.AccountException) {
+    if (error.stage == account.AccountFailureStage.challengeOrBlocked) {
+      return false;
+    }
+    return error.kind == account.AccountErrorKind.network ||
+        error.kind == account.AccountErrorKind.crossOriginBlocked ||
+        error.kind == account.AccountErrorKind.invalidHost;
+  }
+  return errorType('$error') == ERROR_TYPE_NETWORK;
+}
+
 class ContentError extends StatelessWidget {
   final Object? error;
   final StackTrace? stackTrace;
   final Future<void> Function() onRefresh;
   final bool showDetail;
+  final bool allowSwitchMirror;
+  final bool refreshOnHostChange;
+  final Future<void> Function(BuildContext context)? onSwitchMirror;
 
   const ContentError({
     super.key,
@@ -139,7 +169,23 @@ class ContentError extends StatelessWidget {
     required this.stackTrace,
     required this.onRefresh,
     this.showDetail = true,
+    this.allowSwitchMirror = true,
+    this.refreshOnHostChange = true,
+    this.onSwitchMirror,
   });
+
+  Future<void> _handleSwitchMirror(BuildContext context) async {
+    final handler = onSwitchMirror;
+    if (handler != null) {
+      await handler(context);
+      return;
+    }
+    final changed = await chooseHost(context);
+    if (!changed || !refreshOnHostChange || !context.mounted) {
+      return;
+    }
+    await onRefresh();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -160,6 +206,8 @@ class ContentError extends StatelessWidget {
     final detail = showDetail && type.isEmpty && mapped == null
         ? _formatErrorDetail(error)
         : '';
+    final showSwitchMirror =
+        allowSwitchMirror && isMirrorSwitchableError(error);
     final theme = Theme.of(context);
     final iconColor = Colors.grey.shade600;
     return Semantics(
@@ -218,6 +266,22 @@ class ContentError extends StatelessWidget {
                             textAlign: TextAlign.center,
                             maxLines: 3,
                             overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                        if (showSwitchMirror) ...[
+                          const SizedBox(height: 16),
+                          OutlinedButton.icon(
+                            key: contentErrorSwitchMirrorButtonKey,
+                            onPressed: () =>
+                                unawaited(_handleSwitchMirror(context)),
+                            style: OutlinedButton.styleFrom(
+                              minimumSize: const Size(48, 44),
+                            ),
+                            icon: const Icon(
+                              Icons.swap_horiz_rounded,
+                              size: 18,
+                            ),
+                            label: const Text('切换分流'),
                           ),
                         ],
                       ],

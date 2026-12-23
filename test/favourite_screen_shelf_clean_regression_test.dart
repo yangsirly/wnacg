@@ -24,6 +24,8 @@ import 'package:wnacg/configs/show_viewed_mark.dart';
 import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/screens/components/comic_pager.dart';
+import 'package:wnacg/screens/components/favorite_folder_picker.dart'
+    show favoriteFolderConfirmButtonKey, favoriteFolderOptionKey;
 import 'package:wnacg/screens/favourite_screen.dart';
 
 const String _originA = 'https://www.wnacg.buzz';
@@ -626,10 +628,7 @@ void main() {
         await pumpUntil(
           tester,
           () => find
-              .descendant(
-                of: sheet,
-                matching: find.text('当前分流或账号已切换，请关闭后重试'),
-              )
+              .descendant(of: sheet, matching: find.text('当前分流或账号已切换，请关闭后重试'))
               .evaluate()
               .isNotEmpty,
         );
@@ -646,9 +645,7 @@ void main() {
           findsOneWidget,
         );
 
-        await tester.tap(
-          find.descendant(of: sheet, matching: find.text('关闭')),
-        );
+        await tester.tap(find.descendant(of: sheet, matching: find.text('关闭')));
         await tester.pumpAndSettle();
         expect(find.byType(BottomSheet), findsNothing);
 
@@ -753,7 +750,13 @@ void main() {
           find.descendant(of: sheet, matching: find.text('新建收藏夹')),
         );
         await tester.pumpAndSettle();
-        await tester.enterText(find.byType(TextField), '2026');
+        await tester.enterText(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.byType(TextField),
+          ),
+          '2026',
+        );
         await tester.tap(find.text('确认'));
         await pumpUntil(tester, () => createSubmitted);
         // Popping the name dialog resolves _create before the dialog's exit
@@ -1286,4 +1289,141 @@ void main() {
       );
     },
   );
+
+  group('batch move session isolation and filter reset on host switch', () {
+    testWidgets(
+      'aborts remaining move items immediately on host switch without deleting stale item or touching new host, and clears local filter',
+      (tester) async {
+        await initTestEnv(tester, 'move_session_abort_');
+        final store = _MemorySessionStore();
+        await store.writeCookie(_originA, 'MPIC_AUTH=fixture_move_a');
+        await store.writeCookie(_originB, 'MPIC_AUTH=fixture_move_b');
+
+        final firstSaveStarted = Completer<void>();
+        final releaseFirstSave = Completer<http.Response>();
+        final writesOnA = <String>[];
+        final writesOnB = <String>[];
+
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            final origin = '${request.url.scheme}://${request.url.host}';
+            final path = request.url.path;
+            final isA = origin == _originA;
+            if (path == '/users-login.html' || path == '/users.html') {
+              return _utf8Html(_userCenterHtml(isA ? 'UserA' : 'UserB'));
+            }
+            if (path == '/users-users_fav.html') {
+              return _utf8Html(
+                _favoritesHtml(
+                  username: isA ? 'UserA' : 'UserB',
+                  folders: isA
+                      ? const [(id: 11, name: '源夹A'), (id: 22, name: '目标夹A')]
+                      : const [(id: 33, name: '源夹B')],
+                  items: isA
+                      ? const [
+                          (comicId: 301, favId: 9301, title: '甲源本1'),
+                          (comicId: 302, favId: 9302, title: '甲源本2'),
+                        ]
+                      : const [(comicId: 401, favId: 9401, title: '乙源本1')],
+                ),
+              );
+            }
+            if (path == '/users-users_fav-c-11.html' && isA) {
+              return _utf8Html(
+                _favoritesHtml(
+                  username: 'UserA',
+                  folders: const [
+                    (id: 11, name: '源夹A'),
+                    (id: 22, name: '目标夹A'),
+                  ],
+                  items: const [
+                    (comicId: 301, favId: 9301, title: '甲源本1'),
+                    (comicId: 302, favId: 9302, title: '甲源本2'),
+                  ],
+                ),
+              );
+            }
+            final saveMatch = RegExp(
+              r'^/users-save_fav-id-(\d+)\.html$',
+            ).firstMatch(path);
+            if (saveMatch != null) {
+              if (request.method == 'GET') {
+                return _utf8Html('{"ret": false}', statusCode: 405);
+              }
+              final comicId = int.parse(saveMatch.group(1)!);
+              (isA ? writesOnA : writesOnB).add('SAVE:$comicId');
+              if (isA && comicId == 301 && !firstSaveStarted.isCompleted) {
+                firstSaveStarted.complete();
+                return releaseFirstSave.future;
+              }
+              return _utf8Html('{"ret": true}');
+            }
+            final delMatch = RegExp(
+              r'^/users-fav_del-aid-(\d+)\.html$',
+            ).firstMatch(path);
+            if (delMatch != null) {
+              final favId = int.parse(delMatch.group(1)!);
+              (isA ? writesOnA : writesOnB).add('DEL:$favId');
+              return _utf8Html('{"ret": true}');
+            }
+            return _utf8Html('not found', statusCode: 404);
+          }),
+        );
+        account.configureAccountServiceForTest(service);
+        await runRealAsync<void>(tester, () => login_state.initLogin());
+
+        await tester.pumpWidget(
+          const MaterialApp(home: FavouriteScreen(inMainTab: true)),
+        );
+        await pumpUntil(tester, () => find.text('甲源本1').evaluate().isNotEmpty);
+
+        // Switch to folder 11 and set a local filter before selecting.
+        await tester.tap(find.byKey(favouritePartitionSelectorKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('源夹A'),
+          ),
+        );
+        await pumpUntil(tester, () => find.text('甲源本2').evaluate().isNotEmpty);
+        await tester.pumpAndSettle();
+
+        await tester.enterText(find.byKey(favouriteFilterInputKey), '甲源本');
+        await tester.pump();
+        expect(find.byKey(favouriteFilterClearButtonKey), findsOneWidget);
+
+        // Start batch move of both items to folder 22.
+        await tester.tap(find.text('选择'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('全选'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(comicPagerMoveActionKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(favoriteFolderOptionKey(22)));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(favoriteFolderConfirmButtonKey));
+        await pumpUntil(tester, () => firstSaveStarted.isCompleted);
+
+        // Switch host while first item's save is in flight.
+        await runRealAsync<void>(
+          tester,
+          () => host_config.applyHostSelection(_originB, isCustom: false),
+        );
+        releaseFirstSave.complete(_utf8Html('{"ret": true}'));
+
+        await pumpUntil(tester, () => find.text('乙源本1').evaluate().isNotEmpty);
+        await tester.pumpAndSettle();
+
+        // Item 301 must NOT be deleted after host switch, item 302 must NOT be saved/deleted,
+        // origin B must receive zero writes, and the local filter must be cleared.
+        expect(writesOnA, equals(<String>['SAVE:301']));
+        expect(writesOnB, isEmpty);
+        expect(find.byKey(favouriteFilterClearButtonKey), findsNothing);
+        expect(tester.takeException(), isNull);
+        await unmountAndDrain(tester);
+      },
+    );
+  });
 }

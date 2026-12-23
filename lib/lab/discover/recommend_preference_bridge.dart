@@ -1,0 +1,407 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/configs/login_state.dart' as login_config;
+import 'package:wnacg/lab/recommend/discovery_state_store.dart';
+import 'package:wnacg/lab/recommend/recommend_controller.dart';
+
+import 'discover_models.dart';
+import 'discover_store.dart';
+
+/// Immutable, read-only snapshot of active Recommend preferences bridged to
+/// Discover filtering and ranking.
+///
+/// Always [empty] when Recommend is disabled, reset, corrupt, or suspended
+/// across an account/session switch.
+class BridgedRecommendPreferences {
+  static const BridgedRecommendPreferences empty = BridgedRecommendPreferences._(
+    active: false,
+    excludedTags: <String>{},
+    tagWeights: <String, double>{},
+    dismissedWorkIds: <int>{},
+  );
+
+  final bool active;
+
+  /// Active Recommend excluded tags from the active style.
+  final Set<String> excludedTags;
+
+  /// Active style tag affinity weights (`tag -> signed weight`).
+  final Map<String, double> tagWeights;
+
+  /// Persisted dismissed work IDs from `lab_discovery_state_v1`.
+  final Set<int> dismissedWorkIds;
+
+  const BridgedRecommendPreferences._({
+    required this.active,
+    required this.excludedTags,
+    required this.tagWeights,
+    required this.dismissedWorkIds,
+  });
+
+  factory BridgedRecommendPreferences({
+    bool active = true,
+    Iterable<String> excludedTags = const <String>[],
+    Map<String, double> tagWeights = const <String, double>{},
+    Iterable<int> dismissedWorkIds = const <int>[],
+  }) {
+    if (!active) {
+      return empty;
+    }
+    final cleanedTags = <String>{
+      for (final raw in excludedTags)
+        if (raw.trim().isNotEmpty) raw.trim(),
+    };
+    final cleanedWeights = <String, double>{};
+    for (final entry in tagWeights.entries) {
+      final key = entry.key.trim();
+      final value = entry.value;
+      if (key.isEmpty || !value.isFinite || value == 0.0) {
+        continue;
+      }
+      cleanedWeights[key] = value;
+    }
+    final cleanedDismissed = <int>{
+      for (final id in dismissedWorkIds)
+        if (id > 0) id,
+    };
+    if (cleanedTags.isEmpty &&
+        cleanedWeights.isEmpty &&
+        cleanedDismissed.isEmpty) {
+      return empty;
+    }
+    return BridgedRecommendPreferences._(
+      active: true,
+      excludedTags: Set<String>.unmodifiable(cleanedTags),
+      tagWeights: Map<String, double>.unmodifiable(cleanedWeights),
+      dismissedWorkIds: Set<int>.unmodifiable(cleanedDismissed),
+    );
+  }
+
+  bool get isEmpty => !active;
+  bool get hasExclusions =>
+      active && (excludedTags.isNotEmpty || dismissedWorkIds.isNotEmpty);
+  bool get hasTagWeights => active && tagWeights.isNotEmpty;
+  bool get needsTagMetadata =>
+      active && (excludedTags.isNotEmpty || tagWeights.isNotEmpty);
+
+  /// Converts bridged exclusions into transient, non-persisted [DiscoverRule]s.
+  ///
+  /// Excluded tags use [DiscoverRuleTarget.tag] so works with unknown local
+  /// metadata are always retained, and Discover keep-exceptions continue to
+  /// take precedence over all exclusions.
+  List<DiscoverRule> toExclusionRules() {
+    if (!hasExclusions) {
+      return const <DiscoverRule>[];
+    }
+    final rules = <DiscoverRule>[
+      for (final tag in excludedTags)
+        DiscoverRule(
+          id: 'bridge:recommend_tag:$tag',
+          kind: DiscoverRuleKind.exclude,
+          keyword: tag,
+          note: '阅读偏好排除',
+          target: DiscoverRuleTarget.tag,
+        ),
+      for (final id in dismissedWorkIds)
+        DiscoverRule(
+          id: 'bridge:recommend_dismissed:$id',
+          kind: DiscoverRuleKind.exclude,
+          keyword: '$id',
+          note: '发现已忽略',
+          target: DiscoverRuleTarget.workDislike,
+        ),
+    ];
+    return List<DiscoverRule>.unmodifiable(rules);
+  }
+
+  /// Returns a transient [DiscoverRuleSet] combining [rules] with bridged
+  /// exclusions, without mutating or persisting [rules].
+  DiscoverRuleSet mergeExclusionsInto(DiscoverRuleSet rules) {
+    if (!hasExclusions) {
+      return rules;
+    }
+    return DiscoverRuleSet(<DiscoverRule>[
+      ...rules.rules,
+      ...toExclusionRules(),
+    ]);
+  }
+}
+
+/// Lightweight snapshot of the active account/origin session used to enforce
+/// privacy boundaries on bridged preferences.
+class BridgeSessionSnapshot {
+  final String origin;
+  final bool isLoggedIn;
+  final int loginSessionVersion;
+  final String customKey;
+
+  const BridgeSessionSnapshot({
+    required this.origin,
+    required this.isLoggedIn,
+    required this.loginSessionVersion,
+    this.customKey = '',
+  });
+}
+
+BridgeSessionSnapshot defaultBridgeSessionReader() {
+  final origin = currentDiscoverOrigin();
+  var loggedIn = false;
+  var version = 0;
+  try {
+    loggedIn = login_config.loginState == login_config.LoginState.success;
+    version = login_config.loginSessionVersion;
+  } catch (_) {
+    loggedIn = false;
+    version = 0;
+  }
+  return BridgeSessionSnapshot(
+    origin: origin,
+    isLoggedIn: loggedIn,
+    loginSessionVersion: version,
+  );
+}
+
+/// Read-only local bridge exposing active Recommend excluded tags, active style
+/// tag weights, and dismissed work IDs to Discover filtering and ranking.
+///
+/// Guarantees:
+/// - Read-only: never modifies `lab_tag_recommend_v1`, `lab_discovery_state_v1`,
+///   or `lab_discover_rules_v1:<source>`.
+/// - Zero network requests and zero background timers.
+/// - Automatically returns [BridgedRecommendPreferences.empty] whenever
+///   Recommend is disabled, reset, corrupt, or switched across account sessions.
+class RecommendPreferenceBridge {
+  final TagRecommendController _controller;
+  final DiscoveryStateStore _discoveryStateStore;
+  final BridgeSessionSnapshot Function() _sessionReader;
+  final bool _subscribeGlobalEvents;
+
+  String? _boundOrigin;
+  bool _boundWasLoggedIn = false;
+  int _boundLoginVersion = 0;
+  String _boundCustomKey = '';
+  bool _suspendedForSessionSwitch = false;
+  int _lastObservedStyleEpoch = -1;
+  bool _lastObservedEnabled = false;
+  bool _listenersAttached = false;
+
+  RecommendPreferenceBridge({
+    TagRecommendController? controller,
+    DiscoveryStateStore? discoveryStateStore,
+    BridgeSessionSnapshot Function()? sessionReader,
+    bool subscribeGlobalEvents = true,
+  }) : _controller = controller ?? labTagRecommendController,
+       _discoveryStateStore = discoveryStateStore ?? DiscoveryStateStore(),
+       _sessionReader = sessionReader ?? defaultBridgeSessionReader,
+       _subscribeGlobalEvents = subscribeGlobalEvents {
+    _attachListeners();
+  }
+
+  void _attachListeners() {
+    if (_listenersAttached) {
+      return;
+    }
+    _listenersAttached = true;
+    _lastObservedStyleEpoch = _controller.styleEpoch;
+    _lastObservedEnabled = _controller.isEnabled;
+    _controller.addListener(_onControllerChanged);
+    if (_subscribeGlobalEvents) {
+      login_config.loginEvent.subscribe(_onSessionEvent);
+      host_config.hostEvent.subscribe(_onSessionEvent);
+    }
+  }
+
+  void dispose() {
+    if (!_listenersAttached) {
+      return;
+    }
+    _listenersAttached = false;
+    _controller.removeListener(_onControllerChanged);
+    if (_subscribeGlobalEvents) {
+      login_config.loginEvent.unsubscribe(_onSessionEvent);
+      host_config.hostEvent.unsubscribe(_onSessionEvent);
+    }
+  }
+
+  void _onControllerChanged() {
+    final enabled = _controller.isEnabled;
+    final styleEpoch = _controller.styleEpoch;
+    if (!enabled) {
+      // Disabled or reset: clear session binding so a later explicit opt-in
+      // binds cleanly to whatever session is active then.
+      _boundOrigin = null;
+      _boundWasLoggedIn = false;
+      _boundLoginVersion = 0;
+      _boundCustomKey = '';
+      _suspendedForSessionSwitch = false;
+    } else if (!_lastObservedEnabled ||
+        styleEpoch != _lastObservedStyleEpoch) {
+      // Explicit enable or style mutation in the current session re-binds.
+      _bindCurrentSession();
+    }
+    _lastObservedEnabled = enabled;
+    _lastObservedStyleEpoch = styleEpoch;
+  }
+
+  void _onSessionEvent(_) {
+    _evaluateSessionBoundary();
+  }
+
+  void _bindCurrentSession() {
+    final current = _sessionReader();
+    _boundOrigin = current.origin;
+    _boundWasLoggedIn = current.isLoggedIn;
+    _boundLoginVersion = current.loginSessionVersion;
+    _boundCustomKey = current.customKey;
+    _suspendedForSessionSwitch = false;
+  }
+
+  bool _evaluateSessionBoundary() {
+    if (_suspendedForSessionSwitch) {
+      return false;
+    }
+    final current = _sessionReader();
+    if (_boundOrigin == null) {
+      _boundOrigin = current.origin;
+      _boundWasLoggedIn = current.isLoggedIn;
+      _boundLoginVersion = current.loginSessionVersion;
+      _boundCustomKey = current.customKey;
+      return true;
+    }
+    if (current.origin != _boundOrigin ||
+        current.customKey != _boundCustomKey) {
+      _suspendedForSessionSwitch = true;
+      return false;
+    }
+    if (_boundWasLoggedIn && !current.isLoggedIn) {
+      // Logged out from a previously logged-in session.
+      _suspendedForSessionSwitch = true;
+      return false;
+    }
+    if (_boundWasLoggedIn &&
+        current.isLoggedIn &&
+        current.loginSessionVersion != _boundLoginVersion) {
+      // Switched to a different logged-in account session.
+      _suspendedForSessionSwitch = true;
+      return false;
+    }
+    if (!_boundWasLoggedIn && current.isLoggedIn) {
+      // Initial cold-start login hydration on the same origin.
+      _boundWasLoggedIn = true;
+      _boundLoginVersion = current.loginSessionVersion;
+    }
+    return true;
+  }
+
+  /// Loads bridged excluded tags and dismissed work IDs for Updates/Rank feed
+  /// filtering without hydrating local reading history or downloads.
+  Future<BridgedRecommendPreferences> loadForFiltering() =>
+      load(includeWeights: false);
+
+  /// Loads bridged excluded tags, active style tag weights, and dismissed work
+  /// IDs for Discover's opt-in recommendation ranking.
+  Future<BridgedRecommendPreferences> loadForRanking() =>
+      load(includeWeights: true);
+
+  /// Loads the current read-only snapshot of bridged Recommend preferences.
+  Future<BridgedRecommendPreferences> load({
+    required bool includeWeights,
+  }) async {
+    if (!_evaluateSessionBoundary()) {
+      return BridgedRecommendPreferences.empty;
+    }
+    try {
+      await _controller.ensureOptInLoaded();
+    } catch (_) {
+      return BridgedRecommendPreferences.empty;
+    }
+    if (!_evaluateSessionBoundary() ||
+        !_controller.isEnabled ||
+        _controller.storageIssue != null) {
+      return BridgedRecommendPreferences.empty;
+    }
+
+    if (includeWeights && _controller.snapshot.ranking == null) {
+      try {
+        await _controller.loadView();
+      } catch (_) {
+        // Local dataset unavailable in minimal environment; degrade gracefully
+        // to whatever exclusions/profile are already available.
+      }
+      if (!_evaluateSessionBoundary() ||
+          !_controller.isEnabled ||
+          _controller.storageIssue != null) {
+        return BridgedRecommendPreferences.empty;
+      }
+    }
+
+    final snap = _controller.snapshot;
+    final profile = snap.ranking?.profile;
+
+    final excludedTags = <String>{
+      ...snap.stored.importedTags.excludedTags,
+      if (profile != null) ...profile.excludedTags,
+    };
+
+    var dismissedIds = const <int>{};
+    try {
+      final discoveryState = await _discoveryStateStore.load();
+      if (!_discoveryStateStore.hasCorruption) {
+        dismissedIds = discoveryState.dismissedIds;
+      }
+    } catch (_) {
+      // Missing/uninitialized local KV degrades safely to empty dismissals.
+    }
+
+    if (!_evaluateSessionBoundary() || !_controller.isEnabled) {
+      return BridgedRecommendPreferences.empty;
+    }
+
+    final tagWeights = <String, double>{};
+    if (includeWeights && profile != null && !profile.isColdStart) {
+      for (final entry in profile.tagAffinities.values) {
+        if (!entry.score.isFinite || entry.score == 0.0) {
+          continue;
+        }
+        if (profile.excludedTags.contains(entry.canonicalTag)) {
+          continue;
+        }
+        final key = entry.displayTag.trim().isNotEmpty
+            ? entry.displayTag.trim()
+            : entry.canonicalTag;
+        if (key.isEmpty) {
+          continue;
+        }
+        tagWeights[key] = entry.score;
+      }
+    }
+
+    return BridgedRecommendPreferences(
+      active: true,
+      excludedTags: excludedTags,
+      tagWeights: tagWeights,
+      dismissedWorkIds: dismissedIds,
+    );
+  }
+}
+
+RecommendPreferenceBridge recommendPreferenceBridge =
+    RecommendPreferenceBridge();
+
+/// Replaces the global [recommendPreferenceBridge] for isolated tests.
+@visibleForTesting
+void configureRecommendPreferenceBridgeForTest(
+  RecommendPreferenceBridge bridge,
+) {
+  recommendPreferenceBridge.dispose();
+  recommendPreferenceBridge = bridge;
+}
+
+/// Restores the default [recommendPreferenceBridge] after tests.
+@visibleForTesting
+void resetRecommendPreferenceBridgeForTest() {
+  recommendPreferenceBridge.dispose();
+  recommendPreferenceBridge = RecommendPreferenceBridge();
+}

@@ -8,6 +8,7 @@ class ContentBuilder<T> extends StatelessWidget {
   final AsyncWidgetBuilder<T> successBuilder;
   final WidgetBuilder? loadingBuilder;
   final String loadingLabel;
+  final bool refreshOnHostChange;
 
   const ContentBuilder({
     Key? key,
@@ -16,6 +17,7 @@ class ContentBuilder<T> extends StatelessWidget {
     required this.successBuilder,
     this.loadingBuilder,
     this.loadingLabel = '加载中',
+    this.refreshOnHostChange = true,
   }) : super(key: key);
 
   @override
@@ -32,6 +34,7 @@ class ContentBuilder<T> extends StatelessWidget {
             error: snapshot.error,
             stackTrace: snapshot.stackTrace,
             onRefresh: onRefresh,
+            refreshOnHostChange: refreshOnHostChange,
           );
         }
         return successBuilder(context, snapshot);

@@ -1,12 +1,19 @@
+import 'package:event/event.dart';
 import 'package:flutter/material.dart';
 
 import '../basic/methods.dart';
 
 const _propertyName = "showViewedMark";
-late bool showViewedMark;
+bool showViewedMark = false;
+final Event showViewedMarkEvent = Event();
 
 Future<void> initShowViewedMark() async {
-  showViewedMark = (await methods.loadProperty(k: _propertyName)) == "true";
+  final next = (await methods.loadProperty(k: _propertyName)) == "true";
+  final changed = next != showViewedMark;
+  showViewedMark = next;
+  if (changed) {
+    showViewedMarkEvent.broadcast();
+  }
 }
 
 Widget showViewedMarkSetting() {
@@ -18,6 +25,7 @@ Widget showViewedMarkSetting() {
         onChanged: (target) async {
           await methods.saveProperty(k: _propertyName, v: "$target");
           showViewedMark = target;
+          showViewedMarkEvent.broadcast();
           if (context.mounted) {
             setState(() {});
           }

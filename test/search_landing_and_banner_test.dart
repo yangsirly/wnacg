@@ -1,0 +1,456 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:wnacg/backend/cache.dart' as cache;
+import 'package:wnacg/backend/jm_bridge.dart';
+import 'package:wnacg/backend/site.dart' as site;
+import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/configs/numeric_search_source.dart';
+import 'package:wnacg/configs/pager_column_number.dart';
+import 'package:wnacg/configs/pager_controller_mode.dart';
+import 'package:wnacg/configs/pager_view_mode.dart';
+import 'package:wnacg/configs/search_history.dart';
+import 'package:wnacg/configs/show_viewed_mark.dart';
+import 'package:wnacg/configs/themes.dart';
+import 'package:wnacg/lab/discover/creator_watch.dart';
+import 'package:wnacg/screens/browser_screen.dart';
+import 'package:wnacg/screens/components/jm_bridge_dialog.dart';
+import 'package:wnacg/screens/components/main_tab_header.dart';
+import 'package:wnacg/screens/home_screen.dart';
+import 'package:wnacg/screens/rank_screen.dart';
+import 'package:wnacg/screens/search_screen.dart';
+import 'package:wnacg/screens/settings_screen.dart';
+
+http.Response _htmlResponse(String body) => http.Response.bytes(
+      utf8.encode(body),
+      200,
+      headers: const {'content-type': 'text/html; charset=utf-8'},
+    );
+
+String _fakeSearchHtml(int id, String title) => '''
+<!doctype html><html><body>
+<div class="gallary_wrap"><ul class="cc">
+  <li class="li gallary_item"><div class="pic_box">
+    <a href="/photos-index-aid-$id.html" title="$title">
+      <img src="https://t4.cdn.example.test/data/t/$id/cover.webp" />
+    </a>
+  </div></li>
+</ul></div>
+<div class="f_left paginator"><span class="thispage">1</span></div>
+</body></html>''';
+
+String _fakeEmptySearchHtml() => '''
+<!doctype html><html><body>
+<div class="gallary_wrap"><ul class="cc"></ul></div>
+<div class="f_left paginator"><span class="thispage">1</span></div>
+</body></html>''';
+
+void main() {
+  late Directory tempDir;
+
+  setUp(() async {
+    await Directory('build').create(recursive: true);
+    tempDir = await Directory('build').createTemp('wnacg_search_landing_test_');
+    await initStorage(root: tempDir.path);
+    await creatorWatchController.load();
+    await writeProperty(
+      'pager_controller_mode',
+      PagerControllerMode.pager.toString(),
+    );
+    await writeProperty('pager_view_mode', PagerViewMode.info.toString());
+    await initPagerControllerMode();
+    await initPagerViewMode();
+    await initPagerColumnCount();
+    await initShowViewedMark();
+    await initTheme();
+    await writeProperty(
+      numericSearchSourcePropertyKey,
+      NumericSearchSource.both.toString(),
+    );
+    await initNumericSearchSource();
+    await host_config.initHost();
+  });
+
+  tearDown(() async {
+    site.setSiteHttpClient(null);
+    site.closeSiteHttpClient();
+    cache.resetImageCacheForTest();
+    await closeStorage();
+    if (tempDir.existsSync()) {
+      try {
+        await tempDir.delete(recursive: true);
+      } catch (_) {}
+    }
+  });
+
+  group('search_history persistence', () {
+    test('ignores blank queries, deduplicates most-recent-first, enforces 20-item limit', () async {
+      expect(await loadSearchHistory(), isEmpty);
+
+      await addSearchHistory('   ');
+      await addSearchHistory('');
+      expect(await loadSearchHistory(), isEmpty);
+
+      for (var i = 1; i <= 25; i++) {
+        await addSearchHistory('query_$i');
+      }
+      final loaded = await loadSearchHistory();
+      expect(loaded.length, 20);
+      expect(loaded.first, 'query_25');
+      expect(loaded.last, 'query_6');
+
+      // Re-adding an existing entry moves it to index 0 without duplicating.
+      await addSearchHistory('  query_10  ');
+      final deduped = await loadSearchHistory();
+      expect(deduped.length, 20);
+      expect(deduped.first, 'query_10');
+      expect(deduped.where((e) => e == 'query_10').length, 1);
+
+      // Single-item removal.
+      await removeSearchHistoryItem('query_10');
+      final afterRemove = await loadSearchHistory();
+      expect(afterRemove.length, 19);
+      expect(afterRemove, isNot(contains('query_10')));
+
+      // Clear-all.
+      await clearSearchHistory();
+      expect(await loadSearchHistory(), isEmpty);
+    });
+  });
+
+  group('Primary tabs route directly to SearchScreen landing mode', () {
+    setUp(() {
+      site.setSiteHttpClient(
+        MockClient((request) async => _htmlResponse(_fakeEmptySearchHtml())),
+      );
+    });
+
+    testWidgets('HomeScreen search button opens SearchScreen landing and JM lookup in two taps', (tester) async {
+      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(mainTabSearchActionKey));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SearchScreen), findsOneWidget);
+      expect(find.byKey(searchLandingInputKey), findsOneWidget);
+      final field = tester.widget<TextField>(find.byKey(searchLandingInputKey));
+      expect(field.autofocus, isTrue);
+      expect(field.decoration?.hintText, '搜索漫画、作者或禁漫号');
+      expect(find.byKey(searchJmBridgeActionKey), findsOneWidget);
+      expect(find.byKey(searchLandingJmActionKey), findsOneWidget);
+
+      // Second tap opens showJmBridgeDialog immediately without any dummy query.
+      await tester.tap(find.byKey(searchLandingJmActionKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(jmBridgeDialogKey), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('BrowserScreen search button opens SearchScreen landing directly', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(home: BrowserScreen(inMainTab: true)),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(mainTabSearchActionKey));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SearchScreen), findsOneWidget);
+      expect(find.byKey(searchLandingInputKey), findsOneWidget);
+      expect(find.byKey(searchLandingJmActionKey), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('RankScreen search button opens SearchScreen landing directly', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(home: RankScreen(inMainTab: true)),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(mainTabSearchActionKey));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SearchScreen), findsOneWidget);
+      expect(find.byKey(searchLandingInputKey), findsOneWidget);
+      expect(find.byKey(searchLandingJmActionKey), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
+    });
+  });
+
+  group('SearchScreen landing history and inline NumericSearchSource', () {
+    testWidgets('displays persisted history, supports one-tap search, single delete, and clear all', (tester) async {
+      await tester.runAsync(() async {
+        await addSearchHistory('alpha');
+        await addSearchHistory('beta');
+        await addSearchHistory('gamma');
+      });
+
+      final seenQueries = <String?>[];
+      site.setSiteHttpClient(
+        MockClient((request) async {
+          final q = request.url.queryParameters['q'];
+          seenQueries.add(q);
+          return _htmlResponse(_fakeSearchHtml(101, 'Hit $q'));
+        }),
+      );
+
+      await tester.pumpWidget(const MaterialApp(home: SearchScreen(keyword: '')));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('gamma'), findsOneWidget);
+      expect(find.text('beta'), findsOneWidget);
+      expect(find.text('alpha'), findsOneWidget);
+
+      // Delete single item 'beta'.
+      await tester.tap(find.byKey(const ValueKey<String>('SEARCH_HISTORY_REMOVE_beta')));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('beta'), findsNothing);
+      expect(find.text('gamma'), findsOneWidget);
+      expect(find.text('alpha'), findsOneWidget);
+
+      // Tap 'alpha' to run search directly.
+      await tester.tap(find.text('alpha'));
+      await tester.pumpAndSettle();
+      expect(seenQueries, contains('alpha'));
+      expect(find.text('Hit alpha'), findsOneWidget);
+
+      // Reopen landing view: 'alpha' should now be first, then clear all.
+      await tester.pumpWidget(
+        const MaterialApp(
+          key: ValueKey('reopen-landing'),
+          home: SearchScreen(keyword: ''),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+      final history = await tester.runAsync(loadSearchHistory);
+      expect(history, ['alpha', 'gamma']);
+
+      await tester.tap(find.byKey(searchHistoryClearAllKey));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('暂无最近搜索'), findsOneWidget);
+      expect(await tester.runAsync(loadSearchHistory), isEmpty);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('inline NumericSearchSource selector syncs SearchScreen and SettingsScreen in real time', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Row(
+            children: const [
+              Expanded(child: SearchScreen(keyword: '')),
+              Expanded(child: SettingsScreen()),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final bothLabel = numericSearchSourceLabels[NumericSearchSource.both]!;
+      final wnacgLabel = numericSearchSourceLabels[NumericSearchSource.wnacgOnly]!;
+      expect(find.text(bothLabel), findsNWidgets(2));
+
+      await tester.tap(find.byKey(searchLandingNumericSourceKey));
+      await tester.pumpAndSettle();
+      final dialog = find.byType(SimpleDialog);
+      expect(dialog, findsOneWidget);
+
+      await tester.tap(
+        find.descendant(of: dialog, matching: find.text(wnacgLabel)),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(numericSearchSource, NumericSearchSource.wnacgOnly);
+      expect(find.text(wnacgLabel), findsNWidgets(2));
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
+    });
+  });
+
+  group('Collapsible JM banner and plain-language source chips', () {
+    testWidgets('collapses by default in both mode, uses plain-language chips, and expands on tap', (tester) async {
+      tester.view.physicalSize = const Size(412, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      site.setSiteHttpClient(
+        MockClient((request) async {
+          final q = request.url.queryParameters['q'];
+          return _htmlResponse(_fakeSearchHtml(202, 'Comic for $q'));
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SearchScreen(
+            keyword: '123456',
+            jmMetadataFetcher: (id) async => JmAlbumMetadata(
+              jmId: id,
+              title: 'Resolved Work Title',
+              author: 'Work Author',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Banner is collapsed by default and compact (< 18% of 800dp viewport height).
+      final bannerFinder = find.byKey(searchJmResolvedBannerKey);
+      expect(bannerFinder, findsOneWidget);
+      final bannerHeight = tester.getSize(bannerFinder).height;
+      expect(bannerHeight, lessThan(800 * 0.18));
+      expect(find.byKey(searchJmTitleInputKey), findsNothing);
+      expect(find.byKey(searchJmAuthorSubmitKey), findsNothing);
+
+      // Plain-language source chips with no technical jargon.
+      expect(find.text('编号匹配 (1)'), findsOneWidget);
+      expect(find.text('标题匹配 (1)'), findsOneWidget);
+      expect(find.textContaining('WNACG 数字'), findsNothing);
+      expect(find.textContaining('JM 标题'), findsNothing);
+      expect(find.textContaining('首屏'), findsNothing);
+
+      // Tap to expand reveals title editing and author search controls.
+      await tester.tap(find.byKey(searchJmBannerToggleKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(searchJmTitleInputKey), findsOneWidget);
+      expect(find.byKey(searchJmAuthorSubmitKey), findsOneWidget);
+      expect(find.byKey(searchJmTitleSubmitKey), findsOneWidget);
+
+      // Tap again to collapse.
+      await tester.tap(find.byKey(searchJmBannerToggleKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(searchJmTitleInputKey), findsNothing);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('auto-expands on JM lookup failure with retry and manual input visible', (tester) async {
+      site.setSiteHttpClient(
+        MockClient((request) async {
+          return _htmlResponse(_fakeSearchHtml(203, 'Digit Hit'));
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SearchScreen(
+            keyword: '654321',
+            jmMetadataFetcher: (id) async {
+              throw const JmBridgeException('network down');
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(searchJmLookupErrorKey), findsOneWidget);
+      expect(find.byKey(searchJmLookupRetryKey), findsOneWidget);
+      expect(find.byKey(searchJmTitleInputKey), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('auto-expands on zero title results with recovery actions visible', (tester) async {
+      site.setSiteHttpClient(
+        MockClient((request) async {
+          final q = request.url.queryParameters['q'];
+          if (q == '123456') {
+            return _htmlResponse(_fakeSearchHtml(204, 'Digit Hit'));
+          }
+          return _htmlResponse(_fakeEmptySearchHtml());
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SearchScreen(
+            keyword: '123456',
+            jmMetadataFetcher: (id) async => JmAlbumMetadata(
+              jmId: id,
+              title: 'Series Name [作者タグ・個人漢化]',
+              author: 'Author X',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(searchJmEmptyWnacgKey), findsOneWidget);
+      expect(find.byKey(searchJmTitleInputKey), findsOneWidget);
+      expect(find.byKey(searchJmAuthorSubmitKey), findsOneWidget);
+      expect(find.byKey(searchJmRelatedKey), findsOneWidget);
+      expect(find.text('编号匹配 (1)'), findsOneWidget);
+      expect(find.text('标题匹配 (0)'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('renders landing view without overflow on 320dp narrow screen with 2.0x text scale', (tester) async {
+      await tester.runAsync(() async {
+        await addSearchHistory('这是一个很长的搜索历史关键词用来测试窄屏与大字号下不会发生水平溢出');
+      });
+
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: const TextScaler.linear(2.0),
+            ),
+            child: child!,
+          ),
+          home: const SearchScreen(keyword: ''),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(searchLandingInputKey), findsOneWidget);
+      expect(find.byKey(searchLandingJmActionKey), findsOneWidget);
+      expect(find.byKey(searchLandingNumericSourceKey), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
+    });
+  });
+}

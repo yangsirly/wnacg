@@ -1,7 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_search_bar/flutter_search_bar.dart' as sb;
+import 'package:flutter/rendering.dart'
+    show RenderAbstractViewport, RenderProxyBox, RevealedOffset;
 
 import '../basic/entities.dart';
 import '../lab/discover/creator_watch.dart';
@@ -13,7 +14,9 @@ import '../lab/discover/discover_models.dart';
 import '../lab/discover/discover_store.dart';
 import '../lab/discover/discover_matcher.dart';
 import '../lab/discover/feed_exclusions.dart';
+import '../lab/discover/recommend_preference_bridge.dart';
 import 'components/comic_pager.dart';
+import 'components/feed_prefetch_controller.dart' show FeedVisibilityScope;
 import 'components/main_tab_header.dart';
 import 'rank_category_filter.dart';
 import 'rank_category_filter_sheet.dart';
@@ -23,8 +26,6 @@ import 'search_screen.dart';
 const Key rankFilterActionKey = Key('RANK_FILTER_ACTION');
 const Key rankActiveFilterBarKey = Key('RANK_ACTIVE_FILTER_BAR');
 const Key rankActiveFilterResetKey = Key('RANK_ACTIVE_FILTER_RESET');
-const Key rankExcludeBlockedPanelKey = Key('RANK_EXCLUDE_BLOCKED_PANEL');
-const Key rankExcludeSwitchIncludeKey = Key('RANK_EXCLUDE_SWITCH_INCLUDE');
 const Key rankPositionActionKey = Key('RANK_POSITION_ACTION');
 const Key rankSavedPositionBarKey = Key('RANK_SAVED_POSITION_BAR');
 const Key rankRestorePositionButtonKey = Key('RANK_RESTORE_POSITION_BUTTON');
@@ -64,97 +65,94 @@ class _RankScreenState extends State<RankScreen>
     (type: 'year', label: '年榜'),
   ];
 
-  final _pager = ComicPagerController();
-  final _searchController = TextEditingController();
+  late final List<ComicPagerController> _pagers = List<ComicPagerController>.generate(
+    _ranks.length,
+    (_) => ComicPagerController(),
+    growable: false,
+  );
   final _saved = <_RankSlot, RankBrowsePosition?>{};
   final _pendingLoads = <_RankSlot>{};
   final _pendingWrites = <_RankSlot>{};
   final _filterByOrigin = <String, RankCategoryFilter>{};
   final _pendingFilterLoads = <String>{};
+  final _partialFailuresByPeriod = <String, ({int failed, int requested})>{};
   late final _store = widget.positionStore ?? const RankPositionStore();
   late final _filterStore =
       widget.filterStore ?? const RankCategoryFilterStore();
   late final _tabController = TabController(length: _ranks.length, vsync: this);
   late String _origin;
   int _index = 0;
-  int _scopeGeneration = 0;
-  int _laidOutGeneration = 0;
-  int _partialFailureCount = 0;
-  int _partialRequestCount = 0;
+  int _contentGeneration = 0;
+  int _laidOutContentGeneration = 0;
+  int _slotGeneration = 0;
   Object? _activeMove;
   bool _positionSheetOpen = false;
   bool _filterSheetOpen = false;
 
   _RankSlot get _slot => (origin: _origin, period: _ranks[_index].type);
+  ComicPagerController get _currentPager => _pagers[_index];
   RankCategoryFilter get _filter =>
       _filterByOrigin[_origin] ?? const RankCategoryFilter.none();
-  bool get _hasCurrentPager => _laidOutGeneration == _scopeGeneration;
+  bool get _hasCurrentPager => _laidOutContentGeneration == _contentGeneration;
 
-  late final sb.SearchBar _searchBar = sb.SearchBar(
-    hintText: '搜索',
-    controller: _searchController,
-    inBar: false,
-    setState: setState,
-    onSubmitted: (value) {
-      final keyword = value.trim();
-      if (keyword.isNotEmpty) {
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => SearchScreen(keyword: keyword),
+  void _openSearch() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const SearchScreen(keyword: ''),
+      ),
+    );
+  }
+
+  PreferredSizeWidget _buildAppBar(BuildContext context) {
+    final saved = _saved[_slot];
+    final filter = _filter;
+    final busy = _pendingWrites.contains(_slot) || _activeMove != null;
+    return buildMainTabAppBar(
+      context: context,
+      title: const Text('排行'),
+      automaticallyImplyLeading: !widget.inMainTab,
+      showBottomBorder: false,
+      onSearch: _openSearch,
+      extraPrimaryActions: [
+        IconButton(
+          key: rankFilterActionKey,
+          tooltip: filter.isActive
+              ? '分类筛选（已选 ${filter.categoryIds.length} 项）'
+              : '筛选分类',
+          color: filter.isActive
+              ? Theme.of(context).colorScheme.primary
+              : null,
+          icon: Icon(
+            filter.isActive
+                ? Icons.filter_alt_rounded
+                : Icons.filter_list_rounded,
           ),
-        );
-      }
-    },
-    buildDefaultAppBar: (context) {
-      final saved = _saved[_slot];
-      final filter = _filter;
-      final busy = _pendingWrites.contains(_slot) || _activeMove != null;
-      return buildMainTabAppBar(
-        context: context,
-        title: const Text('排行'),
-        automaticallyImplyLeading: !widget.inMainTab,
-        showBottomBorder: false,
-        onSearch: () => _searchBar.beginSearch(context),
-        extraPrimaryActions: [
-          IconButton(
-            key: rankFilterActionKey,
-            tooltip: filter.isActive
-                ? '分类筛选（已选 ${filter.categoryIds.length} 项·${filter.modeLabel}）'
-                : '筛选分类',
-            color: filter.isActive
-                ? Theme.of(context).colorScheme.primary
-                : null,
-            icon: Icon(
-              filter.isActive
-                  ? Icons.filter_alt_rounded
-                  : Icons.filter_list_rounded,
-            ),
-            onPressed: () => unawaited(_onFilterActionPressed()),
+          onPressed: () => unawaited(_onFilterActionPressed()),
+        ),
+        IconButton(
+          key: rankPositionActionKey,
+          tooltip: saved == null
+              ? '记住当前位置'
+              : '已存第 ${saved.page} 页位置，点击管理',
+          color: saved == null ? null : Theme.of(context).colorScheme.primary,
+          icon: Icon(
+            saved == null
+                ? Icons.bookmark_add_outlined
+                : Icons.bookmark_rounded,
           ),
-          IconButton(
-            key: rankPositionActionKey,
-            tooltip: saved == null
-                ? '记住当前位置'
-                : '已存第 ${saved.page} 页位置，点击管理',
-            color: saved == null ? null : Theme.of(context).colorScheme.primary,
-            icon: Icon(
-              saved == null
-                  ? Icons.bookmark_add_outlined
-                  : Icons.bookmark_rounded,
-            ),
-            onPressed: busy
-                ? null
-                : () => unawaited(_onPositionActionPressed()),
-          ),
-        ],
-      );
-    },
-  );
+          onPressed: busy
+              ? null
+              : () => unawaited(_onPositionActionPressed()),
+        ),
+      ],
+    );
+  }
 
   @override
   void initState() {
     super.initState();
     _origin = host;
+    _tabController.addListener(_onTabControllerChanged);
     hostEvent.subscribe(_onHostChanged);
     unawaited(_loadPosition(_slot));
     unawaited(_loadFilter(_origin));
@@ -163,10 +161,20 @@ class _RankScreenState extends State<RankScreen>
   @override
   void dispose() {
     hostEvent.unsubscribe(_onHostChanged);
+    _tabController.removeListener(_onTabControllerChanged);
     _tabController.dispose();
-    _pager.dispose();
-    _searchController.dispose();
+    for (final pager in _pagers) {
+      pager.dispose();
+    }
     super.dispose();
+  }
+
+  void _onTabControllerChanged() {
+    if (!mounted) return;
+    final nextIndex = _tabController.index;
+    if (nextIndex != _index) {
+      _changeSlot(origin: _origin, index: nextIndex);
+    }
   }
 
   void _onHostChanged(_) {
@@ -177,20 +185,25 @@ class _RankScreenState extends State<RankScreen>
   void _changeSlot({required String origin, required int index}) {
     if (_origin == origin && _index == index) return;
     final originChanged = _origin != origin;
-    final generation = ++_scopeGeneration;
+    _slotGeneration++;
+    final contentGeneration =
+        originChanged ? ++_contentGeneration : _contentGeneration;
     setState(() {
       _origin = origin;
       _index = index;
       _activeMove = null;
-      _partialFailureCount = 0;
-      _partialRequestCount = 0;
-    });
-    // The previous period's pager may still be attached until this frame ends.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _scopeGeneration == generation) {
-        _laidOutGeneration = generation;
+      if (originChanged) {
+        _partialFailuresByPeriod.clear();
       }
     });
+    if (originChanged) {
+      // Previous host panes may still be attached until this frame ends.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _contentGeneration == contentGeneration) {
+          _laidOutContentGeneration = contentGeneration;
+        }
+      });
+    }
     unawaited(_loadPosition(_slot));
     if (originChanged) {
       unawaited(_loadFilter(origin));
@@ -206,19 +219,22 @@ class _RankScreenState extends State<RankScreen>
       final loaded = await _filterStore.load(origin: origin);
       if (mounted && !_filterByOrigin.containsKey(origin)) {
         final shouldBump = origin == _origin && loaded.isActive;
-        final generation = shouldBump ? ++_scopeGeneration : _scopeGeneration;
+        if (shouldBump) {
+          _slotGeneration++;
+        }
+        final contentGeneration =
+            shouldBump ? ++_contentGeneration : _contentGeneration;
         setState(() {
           _filterByOrigin[origin] = loaded;
           if (shouldBump) {
             _activeMove = null;
-            _partialFailureCount = 0;
-            _partialRequestCount = 0;
+            _partialFailuresByPeriod.clear();
           }
         });
         if (shouldBump) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _scopeGeneration == generation) {
-              _laidOutGeneration = generation;
+            if (mounted && _contentGeneration == contentGeneration) {
+              _laidOutContentGeneration = contentGeneration;
             }
           });
         }
@@ -255,21 +271,23 @@ class _RankScreenState extends State<RankScreen>
     required RankCategoryFilter next,
   }) async {
     final current = _filterByOrigin[origin] ?? const RankCategoryFilter.none();
-    final generation = (origin == _origin && current != next)
-        ? ++_scopeGeneration
-        : _scopeGeneration;
+    final changed = origin == _origin && current != next;
+    if (changed) {
+      _slotGeneration++;
+    }
+    final contentGeneration =
+        changed ? ++_contentGeneration : _contentGeneration;
     setState(() {
       _filterByOrigin[origin] = next;
-      if (origin == _origin && current != next) {
+      if (changed) {
         _activeMove = null;
-        _partialFailureCount = 0;
-        _partialRequestCount = 0;
+        _partialFailuresByPeriod.clear();
       }
     });
-    if (origin == _origin && current != next) {
+    if (changed) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _scopeGeneration == generation) {
-          _laidOutGeneration = generation;
+        if (mounted && _contentGeneration == contentGeneration) {
+          _laidOutContentGeneration = contentGeneration;
         }
       });
     }
@@ -325,7 +343,7 @@ class _RankScreenState extends State<RankScreen>
       await _saveCurrentPosition();
       return;
     }
-    final generation = _scopeGeneration;
+    final slotGeneration = _slotGeneration;
     final reduceMotion = _shouldReduceMotion(context);
     _positionSheetOpen = true;
     _RankPositionAction? action;
@@ -342,7 +360,7 @@ class _RankScreenState extends State<RankScreen>
     }
     if (!mounted ||
         slot != _slot ||
-        generation != _scopeGeneration ||
+        slotGeneration != _slotGeneration ||
         action == null) {
       return;
     }
@@ -368,7 +386,7 @@ class _RankScreenState extends State<RankScreen>
   Future<void> _saveCurrentPosition() async {
     if (!_hasCurrentPager || _activeMove != null) return;
     final slot = _slot;
-    final snapshot = _pager.captureCurrentPosition();
+    final snapshot = _currentPager.captureCurrentPosition();
     if (snapshot == null) {
       _feedback('当前暂无可记住的浏览位置');
       return;
@@ -417,9 +435,7 @@ class _RankScreenState extends State<RankScreen>
       _feedback(position == null ? '清除位置失败，请稍后重试' : '保存位置失败，请稍后重试');
     } else {
       _feedback(
-        position == null
-            ? '已清除$label保存的位置'
-            : '已记住$label第 ${position.page} 页位置',
+        position == null ? '已清除$label保存的位置' : '已记住$label第 ${position.page} 页位置',
       );
     }
   }
@@ -430,11 +446,12 @@ class _RankScreenState extends State<RankScreen>
   }) async {
     if (!_hasCurrentPager || _activeMove != null) return;
     final request = Object();
-    final generation = _scopeGeneration;
+    final pager = _currentPager;
+    final slotGeneration = _slotGeneration;
     setState(() => _activeMove = request);
     bool moved = false;
     try {
-      moved = await _pager.restorePosition(
+      moved = await pager.restorePosition(
         target,
         reduceMotion: _shouldReduceMotion(context),
       );
@@ -445,7 +462,7 @@ class _RankScreenState extends State<RankScreen>
         setState(() => _activeMove = null);
       }
     }
-    if (!mounted || generation != _scopeGeneration) return;
+    if (!mounted || slotGeneration != _slotGeneration) return;
     if (!moved) {
       _feedback(bookmark ? '恢复位置失败，请稍后重试' : '回到顶部失败，请稍后重试');
     }
@@ -507,7 +524,7 @@ class _RankScreenState extends State<RankScreen>
     required _RankSlot slot,
     required RankCategoryFilter filter,
     required String label,
-    required int generation,
+    required int contentGeneration,
     required int page,
   }) async {
     final shouldCapture = !filter.isActive && discoverEnabled.value;
@@ -520,19 +537,25 @@ class _RankScreenState extends State<RankScreen>
           methods.rankComic(slot.period, p, category: category),
     );
     final result = filtered.page;
-    final fresh = mounted && generation == _scopeGeneration && slot == _slot;
-    if (fresh &&
-        (_partialFailureCount != filtered.failedStreams ||
-            _partialRequestCount != filtered.requestedStreams)) {
-      setState(() {
-        _partialFailureCount = filtered.failedStreams;
-        _partialRequestCount = filtered.requestedStreams;
-      });
+    final sameContent =
+        mounted &&
+        contentGeneration == _contentGeneration &&
+        slot.origin == _origin;
+    if (sameContent) {
+      final nextPartial = (
+        failed: filtered.failedStreams,
+        requested: filtered.requestedStreams,
+      );
+      if (_partialFailuresByPeriod[slot.period] != nextPartial) {
+        setState(() {
+          _partialFailuresByPeriod[slot.period] = nextPartial;
+        });
+      }
     }
     if (shouldCapture &&
         discoverEnabled.value &&
         discoverCaptureEpoch == captureEpoch &&
-        fresh &&
+        sameContent &&
         activeOrigin == normalizeDiscoverOrigin(slot.origin) &&
         activeOrigin == currentDiscoverOrigin()) {
       discoverStore.recordLoadedPage(
@@ -544,19 +567,29 @@ class _RankScreenState extends State<RankScreen>
         result: result,
       );
     }
-    if (fresh && !filtered.excludeBlocked) {
+    if (sameContent) {
       unawaited(
         observeLoadedCreatorPage(result.comics).catchError((Object _) {}),
       );
     }
-    if (!discoverFeedExclusionsEnabled || filtered.excludeBlocked) {
+    if (!discoverFeedExclusionsEnabled) {
       return result;
     }
     final rules = await discoverFeedRuleCache.load(
       DiscoverSource.rank,
       () => discoverRuleRepository.load(DiscoverSource.rank),
     );
-    if (!mounted || generation != _scopeGeneration || slot != _slot) return result;
+    if (!mounted ||
+        contentGeneration != _contentGeneration ||
+        slot.origin != _origin) {
+      return result;
+    }
+    final bridged = await recommendPreferenceBridge.loadForFiltering();
+    if (!mounted ||
+        contentGeneration != _contentGeneration ||
+        slot.origin != _origin) {
+      return result;
+    }
     final visible = await filterLoadedFeed(
       enabled: discoverFeedExclusionsEnabled,
       origin: slot.origin,
@@ -564,19 +597,27 @@ class _RankScreenState extends State<RankScreen>
       comics: result.comics,
       rules: rules,
       matcher: discoverMatcherProvider.current,
+      bridgedPreferences: bridged,
       channelKey: slot.period,
       channelLabel: label,
       page: page,
     );
-    return FetchComicResult(comics: visible, currentPage: result.currentPage, maxPage: result.maxPage);
+    return FetchComicResult(
+      comics: visible,
+      currentPage: result.currentPage,
+      maxPage: result.maxPage,
+    );
   }
 
-  Widget _buildActiveFilterBar(BuildContext context, RankCategoryFilter filter) {
+  Widget _buildActiveFilterBar(
+    BuildContext context,
+    RankCategoryFilter filter,
+  ) {
     final theme = Theme.of(context);
-    final hasPartial =
-        !filter.isExcludeBlocked &&
-        _partialFailureCount > 0 &&
-        _partialFailureCount < _partialRequestCount;
+    final partial = _partialFailuresByPeriod[_slot.period];
+    final failedCount = partial?.failed ?? 0;
+    final requestCount = partial?.requested ?? 0;
+    final hasPartial = failedCount > 0 && failedCount < requestCount;
     return Material(
       key: rankActiveFilterBarKey,
       color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
@@ -593,16 +634,14 @@ class _RankScreenState extends State<RankScreen>
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  filter.isExcludeBlocked
-                      ? '${filter.summaryText}（暂不支持精确排除）'
-                      : filter.summaryText,
+                  filter.summaryText,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
                 if (hasPartial)
                   Text(
-                    '部分分类加载失败（$_partialFailureCount/$_partialRequestCount），当前仅展示已加载结果',
+                    '部分分类加载失败（$failedCount/$requestCount），当前仅展示已加载结果',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.error,
                     ),
@@ -630,104 +669,32 @@ class _RankScreenState extends State<RankScreen>
     );
   }
 
-  Widget _buildExcludeBlockedPanel(
-    BuildContext context,
-    RankCategoryFilter filter,
-  ) {
-    final theme = Theme.of(context);
-    return Center(
-      key: rankExcludeBlockedPanelKey,
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(20),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.block_rounded,
-                size: 40,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-              const SizedBox(height: 12),
-              Text(
-                '排除模式暂不可用',
-                style: theme.textTheme.titleMedium,
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '官方排行接口不支持按分类排除（仅支持单分类 cate 参数），且榜单列表卡片不包含分类信息。为避免漏排除导致结果失真，已暂停请求。',
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 16),
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  FilledButton(
-                    key: rankExcludeSwitchIncludeKey,
-                    onPressed: () => unawaited(
-                      _applyFilter(
-                        origin: _origin,
-                        next: RankCategoryFilter(
-                          mode: RankCategoryFilterMode.include,
-                          categoryIds: filter.categoryIds,
-                        ),
-                      ),
-                    ),
-                    child: const Text('切换为包含'),
-                  ),
-                  OutlinedButton(
-                    onPressed: () => unawaited(
-                      _applyFilter(
-                        origin: _origin,
-                        next: const RankCategoryFilter.none(),
-                      ),
-                    ),
-                    child: const Text('重置筛选'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final slot = _slot;
     final filter = _filter;
-    final rankLabel = _ranks[_index].label;
-    final scopeGeneration = _scopeGeneration;
+    final origin = _origin;
+    final contentGeneration = _contentGeneration;
+    final parentActive = FeedVisibilityScope.isActiveOf(context);
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: _searchBar.build(context),
-      floatingActionButton: filter.isExcludeBlocked
-          ? null
-          : ValueListenableBuilder<bool>(
-              valueListenable: _pager.showBackToTop,
-              builder: (context, show, _) => !show
-                  ? const SizedBox.shrink()
-                  : FloatingActionButton.small(
-                      key: rankBackToTopButtonKey,
-                      heroTag: null,
-                      tooltip: '回到榜单顶部',
-                      onPressed: _activeMove != null
-                          ? null
-                          : () => unawaited(
-                              _moveTo(const ComicPagerRestoreTarget(page: 1)),
-                            ),
-                      child: const Icon(Icons.vertical_align_top_rounded),
-                    ),
-            ),
+      appBar: _buildAppBar(context),
+      floatingActionButton: ValueListenableBuilder<bool>(
+        valueListenable: _currentPager.showBackToTop,
+        builder: (context, show, _) => !show
+            ? const SizedBox.shrink()
+            : FloatingActionButton.small(
+                key: rankBackToTopButtonKey,
+                heroTag: null,
+                tooltip: '回到榜单顶部',
+                onPressed: _activeMove != null
+                    ? null
+                    : () => unawaited(
+                        _moveTo(const ComicPagerRestoreTarget(page: 1)),
+                      ),
+                child: const Icon(Icons.vertical_align_top_rounded),
+              ),
+      ),
       body: Column(
         children: [
           TabBar(
@@ -742,23 +709,120 @@ class _RankScreenState extends State<RankScreen>
           ),
           if (filter.isActive) _buildActiveFilterBar(context, filter),
           Expanded(
-            child: filter.isExcludeBlocked
-                ? _buildExcludeBlockedPanel(context, filter)
-                : ComicPager(
-                    key: ValueKey((slot.origin, slot.period, filter.cacheKey)),
-                    controller: _pager,
+            child: TabBarView(
+              controller: _tabController,
+              children: [
+                for (var i = 0; i < _ranks.length; i++)
+                  _RankPeriodPane(
+                    key: ValueKey((origin, _ranks[i].type, filter.cacheKey)),
+                    isActive: parentActive && _index == i,
+                    controller: _pagers[i],
                     onPage: (page) => _fetchRankPage(
-                      slot: slot,
+                      slot: (origin: origin, period: _ranks[i].type),
                       filter: filter,
-                      label: rankLabel,
-                      generation: scopeGeneration,
+                      label: _ranks[i].label,
+                      contentGeneration: contentGeneration,
                       page: page,
                     ),
                     emptyTitle: '暂无排行数据',
+                    refreshOnHostChange: false,
                   ),
+              ],
+            ),
           ),
         ],
       ),
+    );
+  }
+}
+
+class _RankPeriodPane extends StatefulWidget {
+  final bool isActive;
+  final ComicPagerController controller;
+  final Future<FetchComicResult> Function(int page) onPage;
+  final String emptyTitle;
+  final bool refreshOnHostChange;
+
+  const _RankPeriodPane({
+    required this.isActive,
+    required this.controller,
+    required this.onPage,
+    this.emptyTitle = '暂无排行数据',
+    this.refreshOnHostChange = false,
+    super.key,
+  });
+
+  @override
+  State<_RankPeriodPane> createState() => _RankPeriodPaneState();
+}
+
+class _RankPeriodPaneState extends State<_RankPeriodPane>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final outerPosition = Scrollable.maybeOf(context)?.position;
+    return _TabEnsureVisibleBoundary(
+      outerPosition: outerPosition,
+      child: FeedVisibilityScope(
+        isActive: widget.isActive,
+        child: ComicPager(
+          controller: widget.controller,
+          showViewedMark: true,
+          onPage: widget.onPage,
+          emptyTitle: widget.emptyTitle,
+          refreshOnHostChange: widget.refreshOnHostChange,
+        ),
+      ),
+    );
+  }
+}
+
+/// Prevents inner [Scrollable.ensureVisible] calls (for example scrolling to a
+/// control near the right edge of a ranking pane) from horizontally shifting
+/// the outer [TabBarView] onto an adjacent period tab.
+class _TabEnsureVisibleBoundary extends SingleChildRenderObjectWidget {
+  final ScrollPosition? outerPosition;
+
+  const _TabEnsureVisibleBoundary({
+    required this.outerPosition,
+    required super.child,
+  });
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderTabEnsureVisibleBoundary(outerPosition: outerPosition);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderTabEnsureVisibleBoundary renderObject,
+  ) {
+    renderObject.outerPosition = outerPosition;
+  }
+}
+
+class _RenderTabEnsureVisibleBoundary extends RenderProxyBox
+    implements RenderAbstractViewport {
+  ScrollPosition? outerPosition;
+
+  _RenderTabEnsureVisibleBoundary({required this.outerPosition});
+
+  @override
+  RevealedOffset getOffsetToReveal(
+    RenderObject target,
+    double alignment, {
+    Rect? rect,
+    Axis? axis,
+  }) {
+    final currentOffset =
+        (outerPosition?.hasPixels ?? false) ? outerPosition!.pixels : 0.0;
+    return RevealedOffset(
+      offset: currentOffset,
+      rect: rect ?? target.paintBounds,
     );
   }
 }

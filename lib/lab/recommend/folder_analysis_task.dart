@@ -18,11 +18,24 @@ import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/site.dart' as site;
 
 import 'recommend_models.dart';
+import 'recommend_repository.dart' show AccountOfficialFolderSource;
 import 'recommend_store.dart';
 
 /// Independent SQLite `properties` key for recoverable folder analysis task
 /// state. Isolated from `lab_tag_recommend_v1` and `lab_folder_tags_v52`.
 const String labFolderAnalysisTaskPropertyKey = 'lab_folder_analysis_task_v1';
+
+/// Derives the per-account `properties` KV key for [FolderAnalysisTaskStore].
+///
+/// Uses the SHA-256 digest of [verifiedAccountScope] when logged in and falls
+/// back to the isolated guest key when logged out.
+String folderAnalysisTaskStorageKeyForScope(String? verifiedAccountScope) {
+  final scopeId = recommendAccountScopeId(verifiedAccountScope);
+  if (scopeId == recommendGuestAccountScope) {
+    return labFolderAnalysisTaskPropertyKey;
+  }
+  return '${labFolderAnalysisTaskPropertyKey}_$scopeId';
+}
 
 const int _taskSchemaVersion = 1;
 const int _taskPayloadByteLimit = 16 * 1024;
@@ -749,13 +762,21 @@ Future<T> runWithFolderAnalysisRetry<T>(
 /// Serialized KV store for [FolderAnalysisTaskState].
 ///
 /// Reuses the app's existing `properties` table via [RecommendKvStore] with
-/// zero additional dependencies.
+/// zero additional dependencies, scoped by hashed verified account identity.
 class FolderAnalysisTaskStore {
   final RecommendKvStore _kv;
+  final String? Function()? _scopeProvider;
   Future<void> _tail = Future<void>.value();
 
-  FolderAnalysisTaskStore({RecommendKvStore? kv})
-    : _kv = kv ?? const StorageRecommendKvStore();
+  FolderAnalysisTaskStore({
+    RecommendKvStore? kv,
+    String? Function()? scopeProvider,
+  }) : _kv = kv ?? const StorageRecommendKvStore(),
+       _scopeProvider = scopeProvider;
+
+  /// Active account-scoped `properties` KV key.
+  String get currentStorageKey =>
+      folderAnalysisTaskStorageKeyForScope(_scopeProvider?.call());
 
   Future<T> _serialized<T>(Future<T> Function() action) {
     final result = _tail.then((_) => action());
@@ -764,7 +785,7 @@ class FolderAnalysisTaskStore {
   }
 
   Future<FolderAnalysisTaskState?> load() => _serialized(() async {
-    final raw = await _kv.read(labFolderAnalysisTaskPropertyKey);
+    final raw = await _kv.read(currentStorageKey);
     if (raw.isEmpty || raw.length > _taskPayloadByteLimit) {
       return null;
     }
@@ -780,14 +801,19 @@ class FolderAnalysisTaskStore {
     if (utf8.encode(payload).length > _taskPayloadByteLimit) {
       return;
     }
-    await _kv.write(labFolderAnalysisTaskPropertyKey, payload);
+    await _kv.write(currentStorageKey, payload);
   });
 
   Future<void> clear() => _serialized(() async {
-    await _kv.write(labFolderAnalysisTaskPropertyKey, '');
+    await _kv.write(currentStorageKey, '');
   });
 }
 
-/// Default singleton store backed by `storage.readProperty` / `writeProperty`.
-final FolderAnalysisTaskStore folderAnalysisTaskStore =
-    FolderAnalysisTaskStore();
+String? _defaultFolderAnalysisAccountScope() =>
+    const AccountOfficialFolderSource().verifiedFolderTagCheckpointScope;
+
+/// Default singleton store backed by `storage.readProperty` / `writeProperty`
+/// and scoped by the active verified account session.
+final FolderAnalysisTaskStore folderAnalysisTaskStore = FolderAnalysisTaskStore(
+  scopeProvider: _defaultFolderAnalysisAccountScope,
+);

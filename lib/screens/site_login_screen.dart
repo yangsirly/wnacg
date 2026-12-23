@@ -11,6 +11,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/login_state.dart' as login_state;
+import 'package:wnacg/screens/components/official_webview_scaffold.dart';
 
 /// Pure-Dart navigation, popup, external-scheme, and subresource policy for
 /// [SiteLoginScreen]. Kept free of platform channels for direct unit testing.
@@ -488,18 +489,22 @@ class LoginWebViewPolicy {
     }
 
     if (controllerValues.contains('slider')) {
-      final allSliderControllers =
-          controllerValues.every((value) => value == 'slider');
-      final allSliderActions =
-          actionValues.every(_allowedSliderActions.contains);
+      final allSliderControllers = controllerValues.every(
+        (value) => value == 'slider',
+      );
+      final allSliderActions = actionValues.every(
+        _allowedSliderActions.contains,
+      );
       return (allSliderControllers && allSliderActions)
           ? LoginPageNavigationScope.loginFlow
           : LoginPageNavigationScope.disallowedBrowsing;
     }
 
-    final allLoginControllers =
-        controllerValues.every(_allowedLoginControllers.contains);
-    final allLoginActions = actionValues.isNotEmpty &&
+    final allLoginControllers = controllerValues.every(
+      _allowedLoginControllers.contains,
+    );
+    final allLoginActions =
+        actionValues.isNotEmpty &&
         actionValues.every(_allowedLoginActions.contains);
     return (allLoginControllers && allLoginActions)
         ? LoginPageNavigationScope.loginFlow
@@ -1339,14 +1344,10 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
   ModalRoute<dynamic>? _route;
 
   String get _os => widget.operatingSystemOverride ?? Platform.operatingSystem;
-  bool get _isAndroid => _os.trim().toLowerCase() == 'android';
   bool get _isRegister => widget.path.toLowerCase().contains('reg');
   String get _completeLabel => _isRegister ? '完成注册' : '完成登录';
   bool get _webViewSupported =>
       LoginWebViewPolicy.isSupportedOperatingSystem(_os);
-  bool get _usesDartIntercept =>
-      LoginWebViewPolicy.usesDartRequestInterception(_os);
-  bool get _usesContentBlockers => LoginWebViewPolicy.usesContentBlockers(_os);
   bool get _hasActiveWebView =>
       _controller != null ||
       (_webViewReady && widget.readOriginCookiesForTest != null);
@@ -1867,38 +1868,12 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
 
     return InAppWebView(
       initialUrlRequest: URLRequest(url: WebUri(_pageUrl)),
-      initialUserScripts: LoginWebViewPopupGuard.buildInitialUserScripts(
+      initialUserScripts: OfficialWebViewConfig.buildInitialUserScripts(
         origin: origin,
         operatingSystem: _os,
       ),
-      initialSettings: InAppWebViewSettings(
-        javaScriptEnabled: true,
-        userAgent: account.accountDefaultUserAgent,
-        domStorageEnabled: true,
-        thirdPartyCookiesEnabled: false,
-        allowsInlineMediaPlayback: true,
-        mediaPlaybackRequiresUserGesture: true,
-        javaScriptCanOpenWindowsAutomatically: false,
-        // Android WebView only invokes WebChromeClient.onCreateWindow when
-        // supportMultipleWindows is true; returning false from onCreateWindow
-        // then drops the popup instead of loading it in the main WebView.
-        supportMultipleWindows: _isAndroid,
-        regexToCancelSubFramesLoading: _isAndroid
-            ? LoginWebViewPolicy.androidSubframeCancelUrlRegex
-            : null,
-        mixedContentMode: _isAndroid
-            ? MixedContentMode.MIXED_CONTENT_NEVER_ALLOW
-            : null,
-        useShouldOverrideUrlLoading: true,
-        useShouldInterceptRequest: _usesDartIntercept,
-        allowFileAccess: false,
-        allowContentAccess: false,
-        allowFileAccessFromFileURLs: false,
-        allowUniversalAccessFromFileURLs: false,
-        geolocationEnabled: false,
-        contentBlockers: _usesContentBlockers
-            ? LoginWebViewPolicy.buildIosMacOsContentBlockers()
-            : const <ContentBlocker>[],
+      initialSettings: OfficialWebViewConfig.buildHardenedSettings(
+        operatingSystem: _os,
       ),
       onWebViewCreated: (controller) {
         _controller = controller;
@@ -1918,55 +1893,40 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
         controller: controller,
         isStart: false,
       ),
-      onCreateWindow: (_, action) async {
-        try {
-          final allowed =
-              _popupGuard?.handleCreateWindow(action.request.url) ?? false;
-          if (!allowed) {
-            _setNavScope(LoginPageNavigationScope.blockedBySecurityPolicy);
-          }
-          return allowed;
-        } catch (_) {
-          _setNavScope(LoginPageNavigationScope.blockedBySecurityPolicy);
-          return false;
-        }
-      },
+      onCreateWindow: (_, action) async =>
+          OfficialWebViewConfig.handleCreateWindowFailClosed(
+            popupGuard: _popupGuard,
+            target: action.request.url,
+            onBlocked: () =>
+                _setNavScope(LoginPageNavigationScope.blockedBySecurityPolicy),
+          ),
       shouldOverrideUrlLoading: (_, action) => _handleNavigationAction(
         origin: origin,
         target: action.request.url,
         isForMainFrame: action.isForMainFrame != false,
       ),
-      shouldInterceptRequest: _usesDartIntercept
-          ? (_, request) async {
-              try {
-                if (!_isAndroid) {
-                  return LoginWebViewPolicy.interceptSubresourceRequest(
-                    origin: origin,
-                    target: request.url,
-                  );
-                }
-                final isMainFrame = request.isForMainFrame == true;
-                final response = LoginWebViewPolicy.interceptRequest(
-                  origin: origin,
-                  target: request.url,
-                  isForMainFrame: isMainFrame,
-                  entryPath: widget.path,
-                );
-                if (isMainFrame && response != null) {
-                  _setNavScope(
-                    LoginWebViewPolicy.evaluateLoginPageScope(
-                      origin: origin,
-                      target: request.url,
-                      entryPath: widget.path,
-                    ),
-                  );
-                }
-                return response;
-              } catch (_) {
-                return LoginWebViewPolicy.buildBlockedSubresourceResponse();
-              }
-            }
-          : null,
+      shouldInterceptRequest: OfficialWebViewConfig.buildShouldInterceptRequest(
+        origin: origin,
+        operatingSystem: _os,
+        onAndroidMainFrameRequest: (request) async {
+          final response = LoginWebViewPolicy.interceptRequest(
+            origin: origin,
+            target: request.url,
+            isForMainFrame: true,
+            entryPath: widget.path,
+          );
+          if (response != null) {
+            _setNavScope(
+              LoginWebViewPolicy.evaluateLoginPageScope(
+                origin: origin,
+                target: request.url,
+                entryPath: widget.path,
+              ),
+            );
+          }
+          return response;
+        },
+      ),
     );
   }
 
@@ -1978,11 +1938,7 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
         _ready && !_saving && !_saved && canOpenWebView && _hasActiveWebView;
     final statusBar = _buildStatusBar(context, canOpenWebView: canOpenWebView);
     final theme = Theme.of(context);
-    final actionFg =
-        theme.appBarTheme.foregroundColor ??
-        (theme.useMaterial3
-            ? theme.colorScheme.onSurface
-            : theme.colorScheme.onPrimary);
+    final actionFg = OfficialWebViewConfig.appBarActionForeground(theme);
 
     return Scaffold(
       appBar: AppBar(
@@ -2010,20 +1966,10 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
                 : Text(_completeLabel, maxLines: 1, softWrap: false),
           ),
         ],
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(2),
-          child: ValueListenableBuilder<double>(
-            valueListenable: _progress,
-            builder: (_, value, _) => (value <= 0 || value >= 1)
-                ? const SizedBox(height: 2)
-                : LinearProgressIndicator(
-                    key: const ValueKey('site_login_progress_bar'),
-                    value: value,
-                    minHeight: 2,
-                    backgroundColor: Colors.transparent,
-                    valueColor: AlwaysStoppedAnimation<Color>(actionFg),
-                  ),
-          ),
+        bottom: OfficialWebViewProgressBar(
+          progress: _progress,
+          color: actionFg,
+          progressBarKey: const ValueKey('site_login_progress_bar'),
         ),
       ),
       body: Column(

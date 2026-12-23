@@ -106,11 +106,12 @@ class SqliteShelfRepository implements ShelfRepository {
     ShelfMarkerStore? markerStore,
     ShelfLaterController? controller,
     Database Function()? databaseProvider,
-  })  : _controller = controller ??
-            (markerStore != null
-                ? ShelfLaterController(store: markerStore)
-                : labShelfLaterController),
-        _databaseProvider = databaseProvider ?? _defaultDatabaseProvider;
+  }) : _controller =
+           controller ??
+           (markerStore != null
+               ? ShelfLaterController(store: markerStore)
+               : labShelfLaterController),
+       _databaseProvider = databaseProvider ?? _defaultDatabaseProvider;
 
   static Database _defaultDatabaseProvider() => storage.db;
 
@@ -118,7 +119,9 @@ class SqliteShelfRepository implements ShelfRepository {
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
   }) async {
-    final safeLimit = historyLimit < 1 ? defaultShelfHistoryLimit : historyLimit;
+    final safeLimit = historyLimit < 1
+        ? defaultShelfHistoryLimit
+        : historyLimit;
     final database = _databaseProvider();
 
     final markers = await _controller.ensureLoaded(forceReload: true);
@@ -162,6 +165,24 @@ class SqliteShelfRepository implements ShelfRepository {
       loadedHistoryLimit: safeLimit,
       storageIssue: _controller.storageIssue,
     );
+  }
+
+  /// Lightweight read-only query returning every positive `comic_id` present in
+  /// `view_log` with `viewed_at > 0` without hydrating full [ShelfItem] rows or
+  /// capping at [defaultShelfHistoryLimit].
+  Future<Set<int>> loadAllViewedComicIds() async {
+    final database = _databaseProvider();
+    final rows = await database.rawQuery(
+      'SELECT comic_id FROM $_viewLogTable WHERE viewed_at > 0',
+    );
+    final ids = <int>{};
+    for (final row in rows) {
+      final id = row['comic_id'];
+      if (id is int && id > 0) {
+        ids.add(id);
+      }
+    }
+    return Set<int>.unmodifiable(ids);
   }
 
   @override
@@ -234,10 +255,7 @@ class SqliteShelfRepository implements ShelfRepository {
   }
 
   Future<({List<ShelfHistoryRecord> records, bool hasMore})>
-      _queryRecentHistories(
-    Database database,
-    int limit,
-  ) async {
+  _queryRecentHistories(Database database, int limit) async {
     final rows = await database.query(
       _viewLogTable,
       columns: const <String>[

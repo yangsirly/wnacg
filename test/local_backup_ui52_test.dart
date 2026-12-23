@@ -25,7 +25,7 @@ const _restored = LocalBackupRestoreResult(
   historyImported: 1,
   historyPreserved: 2,
   propertiesReplaced: 1,
-  refreshNotice: '恢复完成。请先重启应用，再继续使用恢复的数据。',
+  refreshNotice: '恢复完成，已立即重载本地设置与实验室状态，无需重启应用。',
 );
 
 class _RecordingEngine extends LocalBackupEngine {
@@ -38,13 +38,18 @@ class _RecordingEngine extends LocalBackupEngine {
   List<int>? receivedBytes;
   LocalBackupPreview? restoredPreview;
   bool? restoreConfirmed;
+  Set<LocalBackupCategory>? exportedCategories;
+  Set<LocalBackupCategory>? restoredCategories;
   Future<Uint8List> Function()? onExport;
   Future<LocalBackupPreview> Function()? onPreview;
   Future<LocalBackupRestoreResult> Function()? onRestore;
 
   @override
-  Future<Uint8List> exportBackup() async {
+  Future<Uint8List> exportBackup({
+    Set<LocalBackupCategory>? categories,
+  }) async {
     exports++;
+    exportedCategories = categories;
     return onExport == null ? _backupBytes : await onExport!();
   }
 
@@ -59,10 +64,12 @@ class _RecordingEngine extends LocalBackupEngine {
   Future<LocalBackupRestoreResult> restoreBackup(
     LocalBackupPreview preview, {
     required bool confirmed,
+    Set<LocalBackupCategory>? categories,
   }) async {
     restores++;
     restoredPreview = preview;
     restoreConfirmed = confirmed;
+    restoredCategories = categories;
     return onRestore == null ? _restored : await onRestore!();
   }
 }
@@ -430,7 +437,7 @@ void main() {
     expect(engine.restores, 0);
   });
 
-  _androidTest('explicit confirmation sends once, locks navigation, then requires restart',
+  _androidTest('explicit confirmation sends once, locks navigation during restore, then unlocks after live reload',
       (tester) async {
     picker.result = _selection();
     final gate = Completer<LocalBackupRestoreResult>();
@@ -458,15 +465,17 @@ void main() {
     gate.complete(_restored);
     await tester.pumpAndSettle();
     expect(find.byKey(localBackupPreviewKey), findsNothing);
-    await tester.scrollUntilVisible(find.textContaining('请先重启应用，再继续'), 180);
+    expect(tester.widget<PopScope>(find.byType(PopScope)).canPop, isTrue);
+    await tester.scrollUntilVisible(find.textContaining('无需重启应用'), 180);
     expect(find.textContaining(_restored.refreshNotice), findsOneWidget);
-    await tester.scrollUntilVisible(find.byKey(localBackupExportButtonKey), -180);
+    await _reveal(tester, localBackupExportButtonKey);
     expect(tester.widget<FilledButton>(
       find.byKey(localBackupExportButtonKey),
-    ).onPressed, isNull);
+    ).onPressed, isNotNull);
+    await _reveal(tester, localBackupImportButtonKey);
     expect(tester.widget<OutlinedButton>(
       find.byKey(localBackupImportButtonKey),
-    ).onPressed, isNull);
+    ).onPressed, isNotNull);
   });
 
   _androidTest('late preview completion after disposal never restores or sets state',

@@ -1,19 +1,11 @@
-import 'dart:convert';
-import 'dart:typed_data';
-
 import 'package:clipboard/clipboard.dart';
-import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_colorpicker/flutter_colorpicker.dart';
 import 'package:flutter_styled_toast/flutter_styled_toast.dart';
+
+import '../configs/themes.dart';
 
 final RouteObserver<ModalRoute<void>> routeObserver =
     RouteObserver<ModalRoute<void>>();
-
-class ObjType {
-  static const novel = 1;
-  static const comic = 4;
-}
 
 class Entity<T> {
   final String title;
@@ -35,12 +27,14 @@ Future<Entity<T>?> chooseEntity<T>(
       return SimpleDialog(
         title: Text(title),
         children: [
-          ...items.map((e) => SimpleDialogOption(
-                onPressed: () {
-                  Navigator.of(context).pop(e);
-                },
-                child: Text(e.title),
-              )),
+          ...items.map(
+            (e) => SimpleDialogOption(
+              onPressed: () {
+                Navigator.of(context).pop(e);
+              },
+              child: Text(e.title),
+            ),
+          ),
           ...tips != null
               ? [
                   Container(
@@ -66,12 +60,14 @@ Future<T?> chooseMapDialog<T>(
       return SimpleDialog(
         title: Text(title),
         children: values.entries
-            .map((e) => SimpleDialogOption(
-                  child: Text(e.key),
-                  onPressed: () {
-                    Navigator.of(context).pop(e.value);
-                  },
-                ))
+            .map(
+              (e) => SimpleDialogOption(
+                child: Text(e.key),
+                onPressed: () {
+                  Navigator.of(context).pop(e.value);
+                },
+              ),
+            )
             .toList(),
       );
     },
@@ -79,34 +75,47 @@ Future<T?> chooseMapDialog<T>(
 }
 
 /// 显示一个toast
-void defaultToast(BuildContext context, String title, {duration = 4}) {
+void defaultToast(BuildContext context, String title, {duration = 2}) {
+  final reduceMotion = appShouldReduceMotion(context);
   showToast(
     title,
     context: context,
-    position: StyledToastPosition.center,
-    animation: StyledToastAnimation.scale,
-    reverseAnimation: StyledToastAnimation.fade,
+    position: StyledToastPosition.bottom,
+    animation: reduceMotion
+        ? StyledToastAnimation.none
+        : StyledToastAnimation.fade,
+    reverseAnimation: reduceMotion
+        ? StyledToastAnimation.none
+        : StyledToastAnimation.fade,
     duration: Duration(seconds: duration),
-    animDuration: const Duration(seconds: 1),
-    curve: Curves.elasticOut,
-    reverseCurve: Curves.linear,
+    animDuration: reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 180),
+    curve: Curves.easeOut,
+    reverseCurve: Curves.easeIn,
   );
 }
 
-Future<T?> chooseListDialog<T>(BuildContext context,
-    {required List<T> values, required String title, String? tips}) async {
+Future<T?> chooseListDialog<T>(
+  BuildContext context, {
+  required List<T> values,
+  required String title,
+  String? tips,
+}) async {
   return showDialog<T>(
     context: context,
     builder: (BuildContext context) {
       return SimpleDialog(
         title: Text(title),
         children: [
-          ...values.map((e) => SimpleDialogOption(
-                onPressed: () {
-                  Navigator.of(context).pop(e);
-                },
-                child: Text('$e'),
-              )),
+          ...values.map(
+            (e) => SimpleDialogOption(
+              onPressed: () {
+                Navigator.of(context).pop(e);
+              },
+              child: Text('$e'),
+            ),
+          ),
           ...tips != null
               ? [
                   Container(
@@ -121,31 +130,14 @@ Future<T?> chooseListDialog<T>(BuildContext context,
   );
 }
 
-/// 格式化时间 2012-34-56 12:34:56
-String formatTimeToDateTime(int time) {
-  try {
-    var c = DateTime.fromMillisecondsSinceEpoch(time * 1000);
-    return "${add0(c.year, 4)}-${add0(c.month, 2)}-${add0(c.day, 2)} ${add0(c.hour, 2)}:${add0(c.minute, 2)}";
-  } catch (e) {
-    return "-";
-  }
-}
-
-/// 将字符串前面加0直至满足len位
-String add0(int num, int len) {
-  var rsp = "$num";
-  while (rsp.length < len) {
-    rsp = "0$rsp";
-  }
-  return rsp;
-}
-
-Future<String?> displayTextInputDialog(BuildContext context,
-    {String? title,
-    String src = "",
-    String? hint,
-    String? desc,
-    bool isPasswd = false}) {
+Future<String?> displayTextInputDialog(
+  BuildContext context, {
+  String? title,
+  String src = "",
+  String? hint,
+  String? desc,
+  bool isPasswd = false,
+}) {
   var value = src;
   return showDialog<String>(
     context: context,
@@ -170,30 +162,28 @@ Future<String?> displayTextInputDialog(BuildContext context,
                         child: Text(
                           desc,
                           style: TextStyle(
-                              fontSize: 12,
-                              color: Theme.of(context)
-                                  .textTheme
-                                  .bodyLarge
-                                  ?.color
-                                  ?.withOpacity(.5)),
+                            fontSize: 12,
+                            color: Theme.of(context).textTheme.bodyLarge?.color
+                                ?.withValues(alpha: 0.5),
+                          ),
                         ),
-                      )
+                      ),
                     ]),
             ],
           ),
         ),
         actions: <Widget>[
-          MaterialButton(
-            child: const Text('取消'),
+          TextButton(
             onPressed: () {
               Navigator.of(context).pop();
             },
+            child: const Text('取消'),
           ),
-          MaterialButton(
-            child: const Text('确认'),
+          FilledButton(
             onPressed: () {
               Navigator.of(context).pop(value);
             },
+            child: const Text('确定'),
           ),
         ],
       );
@@ -201,82 +191,218 @@ Future<String?> displayTextInputDialog(BuildContext context,
   );
 }
 
-Future chooseColor(
+String colorToHex(Color color) {
+  final value = color
+      .toARGB32()
+      .toRadixString(16)
+      .padLeft(8, '0')
+      .toUpperCase();
+  return '#$value';
+}
+
+Color? parseColorHex(String raw) {
+  var hex = raw.trim();
+  if (hex.startsWith('#')) {
+    hex = hex.substring(1);
+  }
+  if (hex.length == 6) {
+    hex = 'FF$hex';
+  }
+  if (hex.length != 8) {
+    return null;
+  }
+  final value = int.tryParse(hex, radix: 16);
+  if (value == null) {
+    return null;
+  }
+  return Color(value);
+}
+
+Future<Color?> showColorPickerDialog(
   BuildContext context, {
-  String? title,
-  Color? src,
-}) async {
-  Color color = src ?? Colors.black;
-  bool? hasOk = await showDialog(
+  required Color initial,
+  required String title,
+}) {
+  return showDialog<Color>(
     context: context,
-    builder: (BuildContext context) {
-      return AlertDialog(
-        title: Text(title ?? 'Pick a color!'),
-        content: SingleChildScrollView(
-          child: StatefulBuilder(
-            builder: (BuildContext context,
-                void Function(void Function()) setState) {
-              return ColorPicker(
-                pickerColor: color,
-                onColorChanged: (c) {
-                  setState(() {
-                    color = c;
-                  });
-                },
-              );
-            },
-          ),
-        ),
-        actions: <Widget>[
-          ElevatedButton(
-            child: const Text('确认'),
-            onPressed: () {
-              Navigator.of(context).pop(true);
-            },
-          ),
-        ],
-      );
-    },
+    builder: (_) => _ColorPickerDialog(initial: initial, title: title),
   );
-  return hasOk != null ? color : null;
+}
+
+class _ColorPickerDialog extends StatefulWidget {
+  final Color initial;
+  final String title;
+
+  const _ColorPickerDialog({required this.initial, required this.title});
+
+  @override
+  State<_ColorPickerDialog> createState() => _ColorPickerDialogState();
+}
+
+class _ColorPickerDialogState extends State<_ColorPickerDialog> {
+  late Color _current;
+  late final TextEditingController _controller;
+  final _presets = <Color>[
+    Colors.pink.shade200,
+    Colors.pink.shade300,
+    Colors.red.shade400,
+    Colors.orange.shade400,
+    Colors.amber.shade600,
+    Colors.green.shade400,
+    Colors.teal.shade400,
+    Colors.blue.shade200,
+    Colors.blue.shade400,
+    Colors.indigo.shade400,
+    Colors.purple.shade300,
+    Colors.brown.shade400,
+    Colors.grey.shade200,
+    Colors.grey.shade500,
+    Colors.grey.shade800,
+    Colors.black,
+    Colors.white,
+    const Color(0xFF1E1E1E),
+    const Color(0xFF20253B),
+    const Color(0xFF191B26),
+    const Color(0xFFFAFAFA),
+    const Color(0xFF303030),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _current = widget.initial;
+    _controller = TextEditingController(text: colorToHex(widget.initial));
+  }
+
+  @override
+  void dispose() {
+    // The route may still build during its exit animation after pop resolves.
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: double.infinity,
+              height: 48,
+              decoration: BoxDecoration(
+                color: _current,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.grey.shade400),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _controller,
+              decoration: const InputDecoration(
+                labelText: '颜色值',
+                hintText: '#AARRGGBB',
+              ),
+              onChanged: (value) {
+                final parsed = parseColorHex(value);
+                if (parsed != null) {
+                  setState(() {
+                    _current = parsed;
+                  });
+                }
+              },
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _presets.map((color) {
+                final selected = color.toARGB32() == _current.toARGB32();
+                return InkWell(
+                  onTap: () {
+                    setState(() {
+                      _current = color;
+                      _controller.text = colorToHex(color);
+                    });
+                  },
+                  child: Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      color: color,
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: selected
+                            ? Theme.of(context).colorScheme.primary
+                            : Colors.grey.shade500,
+                        width: selected ? 2.5 : 1,
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final parsed = parseColorHex(_controller.text) ?? _current;
+            Navigator.of(context).pop(parsed);
+          },
+          child: const Text('确定'),
+        ),
+      ],
+    );
+  }
 }
 
 Future<bool> confirmDialog(
   BuildContext context,
   String title,
-  String content,
-) async {
-  return await showDialog(
-          context: context,
-          builder: (context) => AlertDialog(
-                title: Text(title),
-                content: SingleChildScrollView(
-                  child: ListBody(
-                    children: <Widget>[Text(content)],
-                  ),
-                ),
-                actions: <Widget>[
-                  MaterialButton(
-                    child: const Text('取消'),
-                    onPressed: () {
-                      Navigator.of(context).pop(false);
-                    },
-                  ),
-                  MaterialButton(
-                    child: const Text('确定'),
-                    onPressed: () {
-                      Navigator.of(context).pop(true);
-                    },
-                  ),
-                ],
-              )) ??
+  String content, {
+  bool isDestructive = false,
+}) async {
+  return await showDialog<bool>(
+        context: context,
+        builder: (context) {
+          final colorScheme = Theme.of(context).colorScheme;
+          return AlertDialog(
+            title: Text(title),
+            content: SingleChildScrollView(
+              child: ListBody(children: <Widget>[Text(content)]),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () {
+                  Navigator.of(context).pop(false);
+                },
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                style: isDestructive
+                    ? FilledButton.styleFrom(
+                        backgroundColor: colorScheme.error,
+                        foregroundColor: colorScheme.onError,
+                      )
+                    : null,
+                onPressed: () {
+                  Navigator.of(context).pop(true);
+                },
+                child: const Text('确定'),
+              ),
+            ],
+          );
+        },
+      ) ??
       false;
-}
-
-String generateMD5(String data) {
-  Uint8List content = (const Utf8Encoder()).convert(data);
-  Digest digest = md5.convert(content);
-  return digest.toString();
 }
 
 /// 复制内容到剪切板
@@ -285,10 +411,7 @@ void copyToClipBoard(BuildContext context, String string) {
   defaultToast(context, "已复制到剪切板");
 }
 
-/// 复制对话框
-void confirmCopy(BuildContext context, String content) async {
-  if (await confirmDialog(context, "复制", content)) {
-    if (!context.mounted) return;
-    copyToClipBoard(context, content);
-  }
+/// 直接复制内容到剪切板并提示
+void confirmCopy(BuildContext context, String content) {
+  copyToClipBoard(context, content);
 }

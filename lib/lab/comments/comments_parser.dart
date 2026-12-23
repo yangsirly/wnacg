@@ -1,5 +1,6 @@
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
+import 'package:wnacg/backend/html_parsing_helpers.dart';
 
 import 'comments_models.dart';
 
@@ -7,14 +8,7 @@ import 'comments_models.dart';
 /// (`done = ($('#plList .plItem').length < 10)`).
 const int officialCommentPageSize = 10;
 
-const List<String> _challengeMarkers = <String>[
-  'cf-browser-verification',
-  'challenge-platform',
-  'attention required! | cloudflare',
-  'just a moment...',
-  'checking your browser before accessing',
-  '_cf_chl_opt',
-  'cf-turnstile',
+const List<String> _commentExtraChallengeMarkers = <String>[
   'g-recaptcha',
   'hcaptcha',
   '请完成验证',
@@ -65,19 +59,7 @@ const Set<String> _blockedNodeTags = <String>{
   'button',
 };
 
-const Set<String> _blockedAdClassTokens = <String>{
-  'ad',
-  'ads',
-  'adv',
-  'advert',
-  'ad_item',
-  'ad-item',
-  'banner',
-  'promo',
-  'sponsor',
-  'gg',
-  'dlh',
-};
+const Set<String> _commentExtraAdClassTokens = <String>{'gg', 'dlh'};
 
 final RegExp _controlCharExceptNewline = RegExp(r'[\x00-\x09\x0B-\x1F\x7F]');
 final RegExp _inlineWhitespacePattern = RegExp(r'[ \t\r\f\v]+');
@@ -97,10 +79,7 @@ ComicCommentsPage parseCommentPageHtml(
   required bool isFragment,
 }) {
   if (page < 1) {
-    throw const CommentLoadException(
-      CommentErrorKind.invalidRequest,
-      '评论页码无效',
-    );
+    throw const CommentLoadException(CommentErrorKind.invalidRequest, '评论页码无效');
   }
 
   final trimmed = rawHtml.trim();
@@ -134,11 +113,19 @@ ComicCommentsPage parseCommentPageHtml(
   final dom.Element? plWrap = document.querySelector('#plWrap');
   final dom.Element? plList =
       plWrap?.querySelector('#plList') ?? document.querySelector('#plList');
-  final dom.Element searchRoot = plList ?? plWrap ?? document.body ?? document.documentElement!;
+  final dom.Element searchRoot =
+      plList ?? plWrap ?? document.body ?? document.documentElement!;
 
   final List<dom.Element> rawItems = searchRoot
       .querySelectorAll('.plItem')
-      .where((el) => !_isInsideBlockedAdNode(el))
+      .where(
+        (el) => !isInsideBlockedAdNode(
+          el,
+          extraClassTokens: _commentExtraAdClassTokens,
+          checkAdIdPrefix: false,
+          matchDataAdxadPrefix: true,
+        ),
+      )
       .toList();
   final bool hasEmptyMarker = searchRoot.querySelector('.plEmpty') != null;
   final bool hasCommentContainer = plWrap != null || plList != null;
@@ -182,10 +169,12 @@ ComicCommentsPage parseCommentPageHtml(
     }
   }
 
-  final int? totalCount =
-      isFragment ? null : _parseTotalCount(plWrap ?? document);
-  final List<CommentSort> availableSorts =
-      isFragment ? const <CommentSort>[CommentSort.hot, CommentSort.newest] : _parseAvailableSorts(plWrap ?? document);
+  final int? totalCount = isFragment
+      ? null
+      : _parseTotalCount(plWrap ?? document);
+  final List<CommentSort> availableSorts = isFragment
+      ? const <CommentSort>[CommentSort.hot, CommentSort.newest]
+      : _parseAvailableSorts(plWrap ?? document);
 
   final items = <ComicCommentItem>[];
   final seenKeys = <String>{};
@@ -213,19 +202,19 @@ ComicCommentsPage parseCommentPageHtml(
 }
 
 bool _containsChallengeMarker(String raw) {
-  final lower = raw.toLowerCase();
-  for (final marker in _challengeMarkers) {
-    if (lower.contains(marker)) {
-      return true;
-    }
-  }
-  return false;
+  return findChallengeMarker(
+        raw,
+        extraMarkers: _commentExtraChallengeMarkers,
+      ) !=
+      null;
 }
 
 bool _looksPermissionRestricted(dom.Document document, String rawHtml) {
   // Inspect body text excluding header/nav/guest-post bar if present.
   final body = document.body;
-  final textToInspect = body != null ? _extractSanitizedBodyForChecks(body) : rawHtml;
+  final textToInspect = body != null
+      ? _extractSanitizedBodyForChecks(body)
+      : rawHtml;
   for (final marker in _permissionMarkers) {
     if (textToInspect.contains(marker)) {
       return true;
@@ -396,7 +385,13 @@ ComicCommentItem? _parseTopLevelComment(dom.Element itemEl) {
 
 List<ComicCommentReply> _parseReplies(dom.Element itemEl) {
   final dom.Element? repliesWrap = itemEl.querySelector('.plReplies');
-  if (repliesWrap == null || _isInsideBlockedAdNode(repliesWrap)) {
+  if (repliesWrap == null ||
+      isInsideBlockedAdNode(
+        repliesWrap,
+        extraClassTokens: _commentExtraAdClassTokens,
+        checkAdIdPrefix: false,
+        matchDataAdxadPrefix: true,
+      )) {
     return const <ComicCommentReply>[];
   }
 
@@ -420,7 +415,12 @@ List<ComicCommentReply> _parseReplies(dom.Element itemEl) {
   final replies = <ComicCommentReply>[];
   final seen = <String>{};
   for (final reEl in replyNodes) {
-    if (_isInsideBlockedAdNode(reEl)) {
+    if (isInsideBlockedAdNode(
+      reEl,
+      extraClassTokens: _commentExtraAdClassTokens,
+      checkAdIdPrefix: false,
+      matchDataAdxadPrefix: true,
+    )) {
       continue;
     }
     final dom.Element reScope = reEl.querySelector('.plReBody') ?? reEl;
@@ -468,7 +468,13 @@ String _extractFoldReason(dom.Element foldEl) {
       if (tag != null && _blockedNodeTags.contains(tag)) {
         return;
       }
-      if (node.classes.contains('plFoldShow') || _hasBlockedAdClass(node)) {
+      if (node.classes.contains('plFoldShow') ||
+          isBlockedAdNode(
+            node,
+            extraClassTokens: _commentExtraAdClassTokens,
+            checkAdIdPrefix: false,
+            matchDataAdxadPrefix: true,
+          )) {
         return;
       }
       for (final child in node.nodes) {
@@ -513,7 +519,12 @@ dom.Element? _firstScopedElement(
   required Set<String> excludeAncestors,
 }) {
   for (final candidate in root.querySelectorAll(selector)) {
-    if (_isInsideBlockedAdNode(candidate)) {
+    if (isInsideBlockedAdNode(
+      candidate,
+      extraClassTokens: _commentExtraAdClassTokens,
+      checkAdIdPrefix: false,
+      matchDataAdxadPrefix: true,
+    )) {
       continue;
     }
     if (_hasExcludedAncestorBetween(candidate, root, excludeAncestors)) {
@@ -535,30 +546,6 @@ bool _hasExcludedAncestorBetween(
       if (excludedClasses.contains(cls)) {
         return true;
       }
-    }
-    current = current.parent;
-  }
-  return false;
-}
-
-bool _hasBlockedAdClass(dom.Element el) {
-  if (el.attributes.keys
-      .any((k) => k.toString().toLowerCase().startsWith('data-adxad'))) {
-    return true;
-  }
-  for (final cls in el.classes) {
-    if (_blockedAdClassTokens.contains(cls.toLowerCase())) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool _isInsideBlockedAdNode(dom.Element el) {
-  dom.Element? current = el;
-  while (current != null) {
-    if (_hasBlockedAdClass(current)) {
-      return true;
     }
     current = current.parent;
   }
@@ -591,7 +578,12 @@ String extractPlainText(dom.Element? root) {
       if (tag != null && _blockedNodeTags.contains(tag)) {
         return;
       }
-      if (_hasBlockedAdClass(node) ||
+      if (isBlockedAdNode(
+            node,
+            extraClassTokens: _commentExtraAdClassTokens,
+            checkAdIdPrefix: false,
+            matchDataAdxadPrefix: true,
+          ) ||
           node.classes.contains('plMeta') ||
           node.classes.contains('plAv') ||
           node.classes.contains('plReAv')) {

@@ -10,6 +10,12 @@ int _readerTrimRevision = 0;
 
 Future<bool> loadReaderTrimEnabled() => _readerTrimLoad ??= _loadReaderTrim();
 
+/// Reloads the reader auto-margin-trim preference from storage (e.g. after backup restore).
+Future<bool> reloadReaderTrimEnabled() {
+  _readerTrimLoad = null;
+  return loadReaderTrimEnabled();
+}
+
 Future<bool> _loadReaderTrim() async {
   final revision = _readerTrimRevision;
   try {

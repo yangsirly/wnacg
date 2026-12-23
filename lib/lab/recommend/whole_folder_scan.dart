@@ -59,8 +59,7 @@ Future<RecommendFolderSnapshot> scanWholeFolder({
   if (folderId < 0) {
     throw ArgumentError.value(folderId, 'folderId', 'must be >= 0');
   }
-  if (maxBooks != null &&
-      (maxBooks < 1 || maxBooks > maxWholeFolderWorks)) {
+  if (maxBooks != null && (maxBooks < 1 || maxBooks > maxWholeFolderWorks)) {
     throw ArgumentError.value(
       maxBooks,
       'maxBooks',
@@ -73,148 +72,147 @@ Future<RecommendFolderSnapshot> scanWholeFolder({
       folderName,
       folderId: folderId,
     );
-  final localMatchedIds = <int>{};
-  final fetchedTags = <int, List<String>>{};
-  final unmatchedIds = <int>{};
-  var fetchedTagBytes = 0;
+    final localMatchedIds = <int>{};
+    final fetchedTags = <int, List<String>>{};
+    final unmatchedIds = <int>{};
+    var fetchedTagBytes = 0;
 
-  void retainFetchedTags(int id, List<String> tags) {
-    fetchedTagBytes += estimateRecommendFetchedTagEntryBytes(id, tags);
-    if (fetchedTagBytes > maxWholeFolderFetchedTagBytes) {
-      throw FormatException(
-        '收藏夹补抓标签元数据超过安全字节上限（$maxWholeFolderFetchedTagBytes），已中止完整扫描',
-      );
-    }
-    fetchedTags[id] = tags;
-  }
-
-  var totalSeenCount = 0;
-  var page = 1;
-  var fetchedPages = 0;
-  var effectiveMaxPage = 1;
-  var scopeReached = false;
-
-  while (true) {
-    checkActive();
-    final pageResult = await readPage(page);
-    checkActive();
-
-    _validatePageHeader(requestedPage: page, pageResult: pageResult);
-    if (page > 1 && pageResult.maxPage < effectiveMaxPage) {
-      throw const FormatException('收藏夹总页数在扫描过程中意外缩小，已中止完整扫描');
-    }
-    effectiveMaxPage = pageResult.maxPage;
-    fetchedPages = page;
-
-    if (pageResult.comics.isEmpty) {
-      if (page == 1 && effectiveMaxPage == 1) {
-        onProgress?.call(1, 1);
-        checkActive();
-        break;
-      }
-      throw const FormatException('收藏夹返回异常空页，已中止完整扫描');
-    }
-
-    var newIdsOnPage = 0;
-
-    for (final comic in pageResult.comics) {
-      final id = comic.id;
-      if (id <= 0) {
-        throw const FormatException('收藏夹页面包含无效作品 ID');
-      }
-      if (localMatchedIds.contains(id) ||
-          fetchedTags.containsKey(id) ||
-          unmatchedIds.contains(id)) {
-        continue;
-      }
-      if (maxBooks != null && totalSeenCount >= maxBooks) {
-        scopeReached = true;
-        break;
-      }
-      if (totalSeenCount >= maxWholeFolderWorks) {
-        throw StateError(
-          '收藏夹作品数量超过安全上限（$maxWholeFolderWorks），已中止完整扫描',
+    void retainFetchedTags(int id, List<String> tags) {
+      fetchedTagBytes += estimateRecommendFetchedTagEntryBytes(id, tags);
+      if (fetchedTagBytes > maxWholeFolderFetchedTagBytes) {
+        throw FormatException(
+          '收藏夹补抓标签元数据超过安全字节上限（$maxWholeFolderFetchedTagBytes），已中止完整扫描',
         );
       }
-      newIdsOnPage++;
-      totalSeenCount++;
+      fetchedTags[id] = tags;
+    }
 
-      if (localTaggedIds.contains(id)) {
-        localMatchedIds.add(id);
-      } else {
-        final rawCached = resolveCachedTags?.call(comic) ?? cachedTags[id];
-        checkActive();
-        final normalizedCached = rawCached == null
-            ? const <String>[]
-            : normalizeRecommendTagList(rawCached);
-        if (normalizedCached.isNotEmpty) {
-          retainFetchedTags(id, normalizedCached);
+    var totalSeenCount = 0;
+    var page = 1;
+    var fetchedPages = 0;
+    var effectiveMaxPage = 1;
+    var scopeReached = false;
+
+    while (true) {
+      checkActive();
+      final pageResult = await readPage(page);
+      checkActive();
+
+      _validatePageHeader(requestedPage: page, pageResult: pageResult);
+      if (page > 1 && pageResult.maxPage < effectiveMaxPage) {
+        throw const FormatException('收藏夹总页数在扫描过程中意外缩小，已中止完整扫描');
+      }
+      effectiveMaxPage = pageResult.maxPage;
+      fetchedPages = page;
+
+      if (pageResult.comics.isEmpty) {
+        if (page == 1 && effectiveMaxPage == 1) {
+          onProgress?.call(1, 1);
+          checkActive();
+          break;
+        }
+        throw const FormatException('收藏夹返回异常空页，已中止完整扫描');
+      }
+
+      var newIdsOnPage = 0;
+
+      for (final comic in pageResult.comics) {
+        final id = comic.id;
+        if (id <= 0) {
+          throw const FormatException('收藏夹页面包含无效作品 ID');
+        }
+        if (localMatchedIds.contains(id) ||
+            fetchedTags.containsKey(id) ||
+            unmatchedIds.contains(id)) {
+          continue;
+        }
+        if (maxBooks != null && totalSeenCount >= maxBooks) {
+          scopeReached = true;
+          break;
+        }
+        if (totalSeenCount >= maxWholeFolderWorks) {
+          throw StateError('收藏夹作品数量超过安全上限（$maxWholeFolderWorks），已中止完整扫描');
+        }
+        newIdsOnPage++;
+        totalSeenCount++;
+
+        if (localTaggedIds.contains(id)) {
+          localMatchedIds.add(id);
         } else {
-          unmatchedIds.add(id);
+          final rawCached = resolveCachedTags?.call(comic) ?? cachedTags[id];
+          checkActive();
+          final normalizedCached = rawCached == null
+              ? const <String>[]
+              : normalizeRecommendTagList(rawCached);
+          if (normalizedCached.isNotEmpty) {
+            retainFetchedTags(id, normalizedCached);
+          } else {
+            unmatchedIds.add(id);
+          }
+        }
+        if (maxBooks != null && totalSeenCount == maxBooks) {
+          scopeReached = true;
+          break;
         }
       }
-      if (maxBooks != null && totalSeenCount == maxBooks) {
-        scopeReached = true;
+
+      if (page > 1 && newIdsOnPage == 0) {
+        throw const FormatException('收藏夹分页出现重复页，已中止完整扫描');
+      }
+
+      onProgress?.call(page, effectiveMaxPage);
+      checkActive();
+
+      if (scopeReached || page >= effectiveMaxPage) {
         break;
       }
+      page++;
     }
 
-    if (page > 1 && newIdsOnPage == 0) {
-      throw const FormatException('收藏夹分页出现重复页，已中止完整扫描');
-    }
-
-    onProgress?.call(page, effectiveMaxPage);
-    checkActive();
-
-    if (scopeReached || page >= effectiveMaxPage) {
-      break;
-    }
-    page++;
-  }
-
-  if (readTags != null && unmatchedIds.isNotEmpty) {
-    final pendingIds = unmatchedIds.toList()..sort();
-    final total = pendingIds.length;
-    if (total >= 100 && confirmLargeTagLookup != null) {
-      checkActive();
-      final shouldRead = await confirmLargeTagLookup(total);
-      checkActive();
-      if (shouldRead == null) {
-        throw const WholeFolderTagLookupCancelledException();
-      }
-      if (!shouldRead) {
-        await flushCheckpoint?.call();
+    if (readTags != null && unmatchedIds.isNotEmpty) {
+      final pendingIds = unmatchedIds.toList()..sort();
+      final total = pendingIds.length;
+      if (total >= 100 && confirmLargeTagLookup != null) {
         checkActive();
-        return _buildWholeFolderSnapshot(
-          folderId: folderId,
-          folderName: safeFolderName,
-          localMatchedIds: localMatchedIds,
-          fetchedTags: fetchedTags,
-          missingTagCount: unmatchedIds.length,
-          fetchedPages: fetchedPages,
-          maxPage: effectiveMaxPage,
-          maxBooks: maxBooks,
-        );
+        final shouldRead = await confirmLargeTagLookup(total);
+        checkActive();
+        if (shouldRead == null) {
+          throw const WholeFolderTagLookupCancelledException();
+        }
+        if (!shouldRead) {
+          await flushCheckpoint?.call();
+          checkActive();
+          return _buildWholeFolderSnapshot(
+            folderId: folderId,
+            folderName: safeFolderName,
+            localMatchedIds: localMatchedIds,
+            fetchedTags: fetchedTags,
+            untaggedIds: unmatchedIds,
+            missingTagCount: unmatchedIds.length,
+            fetchedPages: fetchedPages,
+            maxPage: effectiveMaxPage,
+            maxBooks: maxBooks,
+          );
+        }
       }
-    }
-    for (var i = 0; i < total; i++) {
-      checkActive();
-      final id = pendingIds[i];
-      final rawTags = await readTags(id);
+      for (var i = 0; i < total; i++) {
+        checkActive();
+        final id = pendingIds[i];
+        final rawTags = await readTags(id);
 
-      final normalized = normalizeRecommendTagList(rawTags);
-      if (normalized.isNotEmpty) {
-        retainFetchedTags(id, normalized);
-        unmatchedIds.remove(id);
-        await onTagsFetched?.call(id, normalized);
+        final normalized = normalizeRecommendTagList(rawTags);
+        if (normalized.isNotEmpty) {
+          retainFetchedTags(id, normalized);
+          unmatchedIds.remove(id);
+          await onTagsFetched?.call(id, normalized);
+          checkActive();
+        }
+
+        checkActive();
+        onTagProgress?.call(i + 1, total);
         checkActive();
       }
-
-      checkActive();
-      onTagProgress?.call(i + 1, total);
-      checkActive();
     }
-  }
 
     await flushCheckpoint?.call();
     checkActive();
@@ -223,6 +221,7 @@ Future<RecommendFolderSnapshot> scanWholeFolder({
       folderName: safeFolderName,
       localMatchedIds: localMatchedIds,
       fetchedTags: fetchedTags,
+      untaggedIds: unmatchedIds,
       missingTagCount: unmatchedIds.length,
       fetchedPages: fetchedPages,
       maxPage: effectiveMaxPage,
@@ -261,15 +260,20 @@ RecommendFolderSnapshot _buildWholeFolderSnapshot({
   required String folderName,
   required Set<int> localMatchedIds,
   required Map<int, List<String>> fetchedTags,
+  required Set<int> untaggedIds,
   required int missingTagCount,
   required int fetchedPages,
   required int maxPage,
   required int? maxBooks,
 }) {
-  final sortedTaggedIds = <int>[
-    ...localMatchedIds,
-    ...fetchedTags.keys,
-  ]..sort();
+  final sortedTaggedIds = <int>[...localMatchedIds, ...fetchedTags.keys]
+    ..sort();
+  final taggedSet = sortedTaggedIds.toSet();
+  final sortedUntaggedIds =
+      (untaggedIds.where((id) => id > 0 && !taggedSet.contains(id)).toList()
+            ..sort())
+          .take(maxRecommendUntaggedFolderExclusionIds)
+          .toList(growable: false);
   final sortedFetchedTagKeys = fetchedTags.keys.toList()..sort();
   final sortedFetchedTags = <int, List<String>>{
     for (final id in sortedFetchedTagKeys) id: fetchedTags[id]!,
@@ -279,6 +283,7 @@ RecommendFolderSnapshot _buildWholeFolderSnapshot({
     folderId: folderId,
     folderName: folderName,
     taggedWorkIds: List<int>.unmodifiable(sortedTaggedIds),
+    untaggedWorkIds: List<int>.unmodifiable(sortedUntaggedIds),
     missingTagCount: missingTagCount,
     fetchedPages: fetchedPages,
     maxPage: maxPage < fetchedPages ? fetchedPages : maxPage,

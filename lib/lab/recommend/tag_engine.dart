@@ -12,6 +12,10 @@
 import 'dart:math' as math;
 
 import 'recommend_helpers.dart';
+import 'scoring_kernel.dart';
+
+const double _profileIdfFloor = 0.15;
+const double _profileIdfExponent = 0.75;
 
 /// Converts a raw tag string into its canonical lookup key.
 ///
@@ -133,6 +137,7 @@ class TagEngineConfig {
 
   final double explicitHalfLifeDays;
   final double implicitHalfLifeDays;
+  final double implicitDecayFloor;
 
   final double implicitOpenedStrength;
   final double implicitHalfReadStrength;
@@ -154,7 +159,8 @@ class TagEngineConfig {
     this.explicitLikeStrength = 1.0,
     this.explicitDislikeStrength = 2.0,
     this.explicitHalfLifeDays = 90.0,
-    this.implicitHalfLifeDays = 14.0,
+    this.implicitHalfLifeDays = 60.0,
+    this.implicitDecayFloor = 0.15,
     this.implicitOpenedStrength = 0.10,
     this.implicitHalfReadStrength = 0.30,
     this.implicitFinishedStrength = 0.50,
@@ -725,14 +731,16 @@ class TagRecommendationEngine {
     var supersededFolderWorkCount = 0;
     var supersededImplicitWorkCount = 0;
 
+    // Pass 4a: collect winning-channel tags per active work and compute local
+    // document frequencies across tagged evidence works for bounded IDF.
+    final taggedWorkIds = <int>[];
+    final tagDocFreq = <String, int>{};
     for (final workId in sortedWorkIds) {
       final explicitEntry = latestExplicitByWork[workId];
       final hasActiveExplicit =
           explicitEntry != null &&
           explicitEntry.vote != TagFeedbackVote.neutral;
-      final hasFolder = seenFolderWorks.contains(workId);
       final implicitEntry = implicitByWork[workId];
-      final hasImplicit = implicitEntry != null;
 
       // Folder records intentionally contribute their metadata as they are
       // read (including duplicate-folder conflicts). For deduplicated
@@ -756,8 +764,29 @@ class TagRecommendationEngine {
         ignoredUntaggedWorkCount++;
         continue;
       }
+      taggedWorkIds.add(workId);
+      for (final tag in tags) {
+        tagDocFreq[tag] = (tagDocFreq[tag] ?? 0) + 1;
+      }
+    }
 
-      final sortedTags = tags.toList()..sort();
+    final profileIdfFactors = _computeProfileTagIdfFactors(
+      tagDocFreq,
+      taggedWorkIds.length,
+    );
+
+    // Pass 4b: accumulate channel signals with bounded local IDF dampening on
+    // positive channels (negative explicit dislikes stay undampened).
+    for (final workId in taggedWorkIds) {
+      final explicitEntry = latestExplicitByWork[workId];
+      final hasActiveExplicit =
+          explicitEntry != null &&
+          explicitEntry.vote != TagFeedbackVote.neutral;
+      final hasFolder = seenFolderWorks.contains(workId);
+      final implicitEntry = implicitByWork[workId];
+      final hasImplicit = implicitEntry != null;
+
+      final sortedTags = tagsByWorkId[workId]!.toList()..sort();
       final share = 1.0 / sortedTags.length;
 
       if (hasActiveExplicit) {
@@ -788,7 +817,8 @@ class TagRecommendationEngine {
         }
         folderWorkCount++;
         for (final tag in sortedTags) {
-          folderRaw[tag] = (folderRaw[tag] ?? 0.0) + share;
+          final idf = profileIdfFactors[tag] ?? 1.0;
+          folderRaw[tag] = (folderRaw[tag] ?? 0.0) + share * idf;
         }
       } else if (hasImplicit) {
         resolvedWorkSources[workId] = TagSignalSource.implicitReading;
@@ -797,10 +827,12 @@ class TagRecommendationEngine {
           eventTime: implicitEntry.latestViewedAt,
           referenceTime: effectiveRef,
           halfLifeDays: config.implicitHalfLifeDays,
+          minRetention: config.implicitDecayFloor,
         );
-        final delta = decay * implicitEntry.strength * share;
+        final baseDelta = decay * implicitEntry.strength * share;
         for (final tag in sortedTags) {
-          implicitRaw[tag] = (implicitRaw[tag] ?? 0.0) + delta;
+          final idf = profileIdfFactors[tag] ?? 1.0;
+          implicitRaw[tag] = (implicitRaw[tag] ?? 0.0) + baseDelta * idf;
         }
       }
     }
@@ -940,6 +972,8 @@ class TagRecommendationEngine {
   TagRankingResult rankCandidates({
     required TagPreferenceProfile profile,
     required Iterable<TagWorkCandidate> candidates,
+    Map<String, int>? tagMaxPages,
+    bool applyTagRarity = false,
     int? limit,
     int? maxCandidates,
   }) {
@@ -995,10 +1029,13 @@ class TagRecommendationEngine {
       orderedRankMap[profile.orderedTags[i]] = i;
     }
 
-    final ranked = <RankedTagWork>[];
-    final excludedWorkIds = <int>[];
-    var untaggedCount = 0;
+    final generalityFactors = buildCanonicalTagGeneralityFactors(
+      tagMaxPages: tagMaxPages,
+      canonicalizeTag: profile.tagKey,
+    );
 
+    final surviving = <_MergedCandidate>[];
+    final excludedWorkIds = <int>[];
     for (final candidate in merged) {
       var isExcluded = false;
       for (final tag in candidate.canonicalTags) {
@@ -1011,7 +1048,42 @@ class TagRecommendationEngine {
         excludedWorkIds.add(candidate.workId);
         continue;
       }
+      surviving.add(candidate);
+    }
 
+    Map<String, double> rarityFactors = const <String, double>{};
+    if (applyTagRarity && surviving.length >= recommendRarityMinPoolDocs) {
+      final docCounts = <String, int>{};
+      var scoredCandidateCount = 0;
+      for (final candidate in surviving) {
+        if (candidate.canonicalTags.isEmpty) {
+          continue;
+        }
+        var hasScoredTag = false;
+        for (final tag in candidate.canonicalTags) {
+          final affinity = profile.tagAffinities[tag];
+          if (affinity == null || affinity.score == 0.0) {
+            continue;
+          }
+          hasScoredTag = true;
+          docCounts[tag] = (docCounts[tag] ?? 0) + 1;
+        }
+        if (hasScoredTag) {
+          scoredCandidateCount++;
+        }
+      }
+      if (docCounts.isNotEmpty) {
+        rarityFactors = computeLocalTagRarityFactors(
+          docCounts,
+          scoredCandidateCount,
+        );
+      }
+    }
+
+    final ranked = <RankedTagWork>[];
+    var untaggedCount = 0;
+
+    for (final candidate in surviving) {
       final isExplicitlyDisliked =
           candidate.workId > 0 &&
           profile.dislikedWorkIds.contains(candidate.workId);
@@ -1039,12 +1111,10 @@ class TagRecommendationEngine {
       }
 
       final contributions = <TagScoreContribution>[];
-      var positiveMatches = 0;
-      var negativeMatches = 0;
       int? bestOrderedRank;
 
       final sortedTagsForSum = candidate.canonicalTags.toList()..sort();
-      var scoreSum = 0.0;
+      final tagWeights = <({String canonicalTag, double rawWeight})>[];
 
       for (final tag in sortedTagsForSum) {
         final orderedRank = orderedRankMap[tag];
@@ -1058,17 +1128,17 @@ class TagRecommendationEngine {
           continue;
         }
 
-        scoreSum += affinity.score;
-        if (affinity.score > 0.0) {
-          positiveMatches++;
-        } else if (affinity.score < 0.0) {
-          negativeMatches++;
-        }
+        tagWeights.add((canonicalTag: tag, rawWeight: affinity.score));
+        final effectiveScore = computeEffectiveTagWeight(
+          affinity.score,
+          generalityFactor: generalityFactors[tag] ?? 1.0,
+          rarityFactor: rarityFactors[tag] ?? 1.0,
+        );
         contributions.add(
           TagScoreContribution(
             canonicalTag: affinity.canonicalTag,
             displayTag: affinity.displayTag,
-            score: affinity.score,
+            score: effectiveScore,
             explicitContribution: affinity.explicitContribution,
             folderContribution: affinity.folderContribution,
             importedContribution: affinity.importedContribution,
@@ -1076,6 +1146,12 @@ class TagRecommendationEngine {
           ),
         );
       }
+
+      final scored = scoreCandidateTagWeights(
+        tagWeights,
+        generalityFactors: generalityFactors,
+        rarityFactors: rarityFactors,
+      );
 
       contributions.sort((a, b) {
         final byAbs = b.score.abs().compareTo(a.score.abs());
@@ -1089,7 +1165,7 @@ class TagRecommendationEngine {
         return a.canonicalTag.compareTo(b.canonicalTag);
       });
 
-      final finalScore = quantizeRecommendScore(scoreSum);
+      final finalScore = scored.score;
       final status = contributions.isEmpty
           ? TagCandidateStatus.neutral
           : TagCandidateStatus.scored;
@@ -1108,8 +1184,8 @@ class TagRecommendationEngine {
           status: status,
           canonicalTags: candidate.canonicalTags,
           contributions: contributions,
-          positiveMatchCount: positiveMatches,
-          negativeMatchCount: negativeMatches,
+          positiveMatchCount: scored.positiveMatchCount,
+          negativeMatchCount: scored.negativeMatchCount,
           bestOrderedTagRank: bestOrderedRank,
           isExplicitlyDisliked: isExplicitlyDisliked,
           explanation: isExplicitlyDisliked
@@ -1151,6 +1227,8 @@ class TagRecommendationEngine {
     Iterable<String> orderedTags = const <String>[],
     Iterable<String> preferredTagLabels = const <String>[],
     DateTime? referenceTime,
+    Map<String, int>? tagMaxPages,
+    bool applyTagRarity = false,
     int? limit,
     int? maxCandidates,
   }) {
@@ -1167,6 +1245,8 @@ class TagRecommendationEngine {
     return rankCandidates(
       profile: profile,
       candidates: candidates,
+      tagMaxPages: tagMaxPages,
+      applyTagRarity: applyTagRarity,
       limit: limit,
       maxCandidates: maxCandidates,
     );
@@ -1286,10 +1366,66 @@ class TagRecommendationEngine {
     return candidateIndex >= existingIndex;
   }
 
+  static Map<String, double> _computeProfileTagIdfFactors(
+    Map<String, int> tagDocFreq,
+    int totalEvidenceWorks,
+  ) {
+    if (tagDocFreq.isEmpty) {
+      return const <String, double>{};
+    }
+    if (totalEvidenceWorks < 2 || tagDocFreq.length < 2) {
+      return <String, double>{
+        for (final tag in tagDocFreq.keys) tag: 1.0,
+      };
+    }
+    var minDf = totalEvidenceWorks;
+    var maxDf = 0;
+    for (final df in tagDocFreq.values) {
+      if (df < minDf) {
+        minDf = df;
+      }
+      if (df > maxDf) {
+        maxDf = df;
+      }
+    }
+    if (minDf >= maxDf) {
+      return <String, double>{
+        for (final tag in tagDocFreq.keys) tag: 1.0,
+      };
+    }
+    final rawIdf = <String, double>{};
+    var maxRawIdf = 0.0;
+    for (final entry in tagDocFreq.entries) {
+      final df = entry.value < 0 ? 0 : entry.value;
+      final idf = math.log((totalEvidenceWorks + 1.0) / (df + 1.0));
+      final clampedIdf = idf > 0.0 ? idf : 0.0;
+      rawIdf[entry.key] = clampedIdf;
+      if (clampedIdf > maxRawIdf) {
+        maxRawIdf = clampedIdf;
+      }
+    }
+    if (!maxRawIdf.isFinite || maxRawIdf <= 0.0) {
+      return <String, double>{
+        for (final tag in tagDocFreq.keys) tag: 1.0,
+      };
+    }
+    return <String, double>{
+      for (final entry in rawIdf.entries)
+        entry.key: quantizeRecommendScore(
+          math
+              .pow(entry.value / maxRawIdf, _profileIdfExponent)
+              .toDouble()
+              .clamp(_profileIdfFloor, 1.0)
+              .toDouble(),
+        ),
+    };
+  }
+
   static double _halfLifeDecay({
     required DateTime? eventTime,
     required DateTime? referenceTime,
     required double halfLifeDays,
+    double minRetention = 0.0,
   }) {
     if (eventTime == null ||
         referenceTime == null ||
@@ -1303,7 +1439,11 @@ class TagRecommendationEngine {
       return 1.0;
     }
     final ageDays = deltaMs / _msPerDay;
-    return math.pow(0.5, ageDays / halfLifeDays).toDouble();
+    final floor = minRetention.isFinite
+        ? minRetention.clamp(0.0, 1.0).toDouble()
+        : 0.0;
+    final decayed = math.pow(0.5, ageDays / halfLifeDays).toDouble();
+    return decayed < floor ? floor : decayed;
   }
 
   static double _reliability(int count, double shrinkage) {

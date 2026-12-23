@@ -302,4 +302,294 @@ void main() {
       expect(oldDb.isOpen, isFalse);
     });
   });
+
+  group('applyBackup', () {
+    test('handles empty history and empty properties', () async {
+      final root = await createTempRoot('backup_empty_');
+      await initStorage(root: root.path);
+
+      final result = await applyBackup(
+        history: const <StorageBackupHistoryEntry>[],
+        properties: const <String, String>{},
+      );
+
+      expect(result.imported, 0);
+      expect(result.preserved, 0);
+      expect(result.replaced, 0);
+      expect(await readBackupHistory(), isEmpty);
+    });
+
+    test(
+        'merges newer and older timestamps while preserving cover, favourite_id, and non-empty title',
+        () async {
+      final root = await createTempRoot('backup_merge_');
+      await initStorage(root: root.path);
+
+      await db.insert('view_log', <String, Object?>{
+        'comic_id': 10,
+        'title': 'Original Ten',
+        'cover': 'https://example.com/cover10.jpg',
+        'favourite_id': 42,
+        'last_page': 3,
+        'viewed_at': 1000,
+      });
+      await db.insert('view_log', <String, Object?>{
+        'comic_id': 20,
+        'title': 'Original Twenty',
+        'cover': 'https://example.com/cover20.jpg',
+        'favourite_id': 99,
+        'last_page': 8,
+        'viewed_at': 2000,
+      });
+      await db.insert('view_log', <String, Object?>{
+        'comic_id': 30,
+        'title': 'Original Thirty',
+        'cover': 'https://example.com/cover30.jpg',
+        'favourite_id': 7,
+        'last_page': 5,
+        'viewed_at': 3000,
+      });
+
+      final result = await applyBackup(
+        history: const <StorageBackupHistoryEntry>[
+          // Newer timestamp with non-empty title -> updates title, last_page, viewed_at.
+          StorageBackupHistoryEntry(
+            comicId: 10,
+            title: 'Updated Ten',
+            lastPage: 12,
+            viewedAt: 1500,
+          ),
+          // Newer timestamp with empty title -> preserves existing title.
+          StorageBackupHistoryEntry(
+            comicId: 20,
+            title: '',
+            lastPage: 15,
+            viewedAt: 2500,
+          ),
+          // Equal timestamp -> preserved.
+          StorageBackupHistoryEntry(
+            comicId: 30,
+            title: 'Ignored Thirty',
+            lastPage: 1,
+            viewedAt: 3000,
+          ),
+          // Brand new row -> inserted with empty cover and favourite_id 0.
+          StorageBackupHistoryEntry(
+            comicId: 40,
+            title: 'Brand New Forty',
+            lastPage: 2,
+            viewedAt: 500,
+          ),
+        ],
+        properties: const <String, String>{},
+      );
+
+      expect(result.imported, 3);
+      expect(result.preserved, 1);
+      expect(result.replaced, 0);
+
+      final rows = await db.query('view_log', orderBy: 'comic_id ASC');
+      expect(rows.length, 4);
+
+      expect(rows[0]['comic_id'], 10);
+      expect(rows[0]['title'], 'Updated Ten');
+      expect(rows[0]['cover'], 'https://example.com/cover10.jpg');
+      expect(rows[0]['favourite_id'], 42);
+      expect(rows[0]['last_page'], 12);
+      expect(rows[0]['viewed_at'], 1500);
+
+      expect(rows[1]['comic_id'], 20);
+      expect(rows[1]['title'], 'Original Twenty');
+      expect(rows[1]['cover'], 'https://example.com/cover20.jpg');
+      expect(rows[1]['favourite_id'], 99);
+      expect(rows[1]['last_page'], 15);
+      expect(rows[1]['viewed_at'], 2500);
+
+      expect(rows[2]['comic_id'], 30);
+      expect(rows[2]['title'], 'Original Thirty');
+      expect(rows[2]['cover'], 'https://example.com/cover30.jpg');
+      expect(rows[2]['favourite_id'], 7);
+      expect(rows[2]['last_page'], 5);
+      expect(rows[2]['viewed_at'], 3000);
+
+      expect(rows[3]['comic_id'], 40);
+      expect(rows[3]['title'], 'Brand New Forty');
+      expect(rows[3]['cover'], '');
+      expect(rows[3]['favourite_id'], 0);
+      expect(rows[3]['last_page'], 2);
+      expect(rows[3]['viewed_at'], 500);
+    });
+
+    test('folds duplicate comicId entries in input order preserving earlier non-empty titles',
+        () async {
+      final root = await createTempRoot('backup_duplicates_');
+      await initStorage(root: root.path);
+
+      await db.insert('view_log', <String, Object?>{
+        'comic_id': 200,
+        'title': 'Existing 200',
+        'cover': 'https://example.com/c200.jpg',
+        'favourite_id': 5,
+        'last_page': 1,
+        'viewed_at': 100,
+      });
+
+      final result = await applyBackup(
+        history: const <StorageBackupHistoryEntry>[
+          // New comicId 100: insert (imported=1), update with empty title (imported=2), older (preserved=1).
+          StorageBackupHistoryEntry(
+            comicId: 100,
+            title: 'First Title',
+            lastPage: 2,
+            viewedAt: 100,
+          ),
+          StorageBackupHistoryEntry(
+            comicId: 100,
+            title: '',
+            lastPage: 9,
+            viewedAt: 300,
+          ),
+          StorageBackupHistoryEntry(
+            comicId: 100,
+            title: 'Stale Title',
+            lastPage: 4,
+            viewedAt: 200,
+          ),
+          // Existing comicId 200: older (preserved=2), newer empty title (imported=3), newer empty title again (imported=4).
+          StorageBackupHistoryEntry(
+            comicId: 200,
+            title: 'Too Old',
+            lastPage: 2,
+            viewedAt: 50,
+          ),
+          StorageBackupHistoryEntry(
+            comicId: 200,
+            title: '',
+            lastPage: 6,
+            viewedAt: 200,
+          ),
+          StorageBackupHistoryEntry(
+            comicId: 200,
+            title: '',
+            lastPage: 11,
+            viewedAt: 400,
+          ),
+        ],
+        properties: const <String, String>{},
+      );
+
+      expect(result.imported, 4);
+      expect(result.preserved, 2);
+      expect(result.replaced, 0);
+
+      final rows = await db.query('view_log', orderBy: 'comic_id ASC');
+      expect(rows.length, 2);
+
+      expect(rows[0]['comic_id'], 100);
+      expect(rows[0]['title'], 'First Title');
+      expect(rows[0]['last_page'], 9);
+      expect(rows[0]['viewed_at'], 300);
+
+      expect(rows[1]['comic_id'], 200);
+      expect(rows[1]['title'], 'Existing 200');
+      expect(rows[1]['cover'], 'https://example.com/c200.jpg');
+      expect(rows[1]['favourite_id'], 5);
+      expect(rows[1]['last_page'], 11);
+      expect(rows[1]['viewed_at'], 400);
+    });
+
+    test('handles chunked selects (>500 IDs) and chunked upserts (>200 rows)',
+        () async {
+      final root = await createTempRoot('backup_chunks_');
+      await initStorage(root: root.path);
+
+      const totalRows = 650;
+      final initialHistory = List<StorageBackupHistoryEntry>.generate(
+        totalRows,
+        (i) => StorageBackupHistoryEntry(
+          comicId: i + 1,
+          title: 'Title ${i + 1}',
+          lastPage: i % 20,
+          viewedAt: 1000 + i,
+        ),
+      );
+
+      final first = await applyBackup(
+        history: initialHistory,
+        properties: const <String, String>{},
+      );
+      expect(first.imported, totalRows);
+      expect(first.preserved, 0);
+
+      // Update even indices with newer timestamps, keep odd indices older.
+      final secondHistory = List<StorageBackupHistoryEntry>.generate(
+        totalRows,
+        (i) => StorageBackupHistoryEntry(
+          comicId: i + 1,
+          title: i.isEven ? 'Updated ${i + 1}' : 'Ignored ${i + 1}',
+          lastPage: i.isEven ? 99 : 0,
+          viewedAt: i.isEven ? 5000 + i : 500 + i,
+        ),
+      );
+
+      final second = await applyBackup(
+        history: secondHistory,
+        properties: const <String, String>{},
+      );
+      expect(second.imported, totalRows ~/ 2);
+      expect(second.preserved, totalRows ~/ 2);
+
+      final stored = await readBackupHistory();
+      expect(stored.length, totalRows);
+      final byId = <int, StorageBackupHistoryEntry>{
+        for (final row in stored) row.comicId: row,
+      };
+      expect(byId[1]!.title, 'Updated 1');
+      expect(byId[1]!.lastPage, 99);
+      expect(byId[2]!.title, 'Title 2');
+      expect(byId[649]!.title, 'Updated 649');
+      expect(byId[650]!.title, 'Title 650');
+    });
+
+    test('batches property writes and honors mergeProperties callbacks',
+        () async {
+      final root = await createTempRoot('backup_props_');
+      await initStorage(root: root.path);
+
+      await writeProperty('keep_merged', 'local_v1');
+      await writeProperty('skip_key', 'local_keep');
+      await writeProperty('plain_overwrite', 'old_plain');
+
+      String? absentSeenCurrent = 'sentinel';
+      final result = await applyBackup(
+        history: const <StorageBackupHistoryEntry>[],
+        properties: const <String, String>{
+          'keep_merged': 'backup_v2',
+          'skip_key': 'backup_ignored',
+          'absent_merged': 'backup_new',
+          'plain_overwrite': 'new_plain',
+          'plain_new': 'fresh',
+        },
+        mergeProperties: <String, String? Function(String?, String)>{
+          'keep_merged': (current, incoming) => '$current+$incoming',
+          'skip_key': (current, incoming) => null,
+          'absent_merged': (current, incoming) {
+            absentSeenCurrent = current;
+            return 'merged:$incoming';
+          },
+        },
+      );
+
+      expect(result.imported, 0);
+      expect(result.preserved, 0);
+      expect(result.replaced, 4);
+      expect(absentSeenCurrent, isNull);
+
+      expect(await readProperty('keep_merged'), 'local_v1+backup_v2');
+      expect(await readProperty('skip_key'), 'local_keep');
+      expect(await readProperty('absent_merged'), 'merged:backup_new');
+      expect(await readProperty('plain_overwrite'), 'new_plain');
+      expect(await readProperty('plain_new'), 'fresh');
+    });
+  });
 }

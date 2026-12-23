@@ -4,6 +4,7 @@ import 'package:wnacg/backend/convert.dart';
 
 import 'discover_filter.dart';
 import 'discover_models.dart';
+import 'recommend_preference_bridge.dart';
 
 final RegExp _discoverWhitespacePattern = RegExp(r'\s+');
 
@@ -345,6 +346,7 @@ class DiscoverRecommendationMatcher {
     required DiscoverRuleSet rules,
     int limit = 20,
     Map<String, DiscoverDetailMetadata>? metadata,
+    BridgedRecommendPreferences? bridgedPreferences,
   }) {
     if (limit <= 0 || items.isEmpty) {
       return const <DiscoverRecommendation>[];
@@ -356,19 +358,31 @@ class DiscoverRecommendationMatcher {
         ? items
         : items.sublist(0, maxCandidates);
 
+    final activeBridge =
+        bridgedPreferences != null && bridgedPreferences.active
+            ? bridgedPreferences
+            : null;
+    final effectiveRules = activeBridge != null
+        ? activeBridge.mergeExclusionsInto(rules)
+        : rules;
+
     // Reuse the established matcher so exclusions, exceptions, script folding,
     // and first-seen comic-id deduplication retain their existing semantics.
     final evaluation = metadata == null
-        ? textMatcher.evaluate(items: boundedItems, rules: rules)
+        ? textMatcher.evaluate(items: boundedItems, rules: effectiveRules)
         : textMatcher.evaluateWithMetadata(
             items: boundedItems,
-            rules: rules,
+            rules: effectiveRules,
             metadata: metadata,
           );
     final eligible = evaluation.visibleFilteredItems;
     if (eligible.isEmpty) {
       return const <DiscoverRecommendation>[];
     }
+
+    final preparedTagWeights = activeBridge != null && activeBridge.hasTagWeights
+        ? _prepareTagWeights(activeBridge.tagWeights)
+        : const <_PreparedTagWeight>[];
 
     final interests = rules.subscriptions;
     final records = <DiscoverRecommendation>[];
@@ -396,10 +410,18 @@ class DiscoverRecommendationMatcher {
         for (var interest = 0; interest < interests.length; interest++)
           if (hitIds.contains(interests[interest].id)) interest,
       ];
+      final prefScore = preparedTagWeights.isEmpty
+          ? 0.0
+          : _scorePreferenceTags(
+              item: evaluated.item,
+              details: metadata?[evaluated.item.stableKey],
+              weights: preparedTagWeights,
+            );
       final recommendation = DiscoverRecommendation(
         item: evaluated.item,
         score: matched.length,
         matchedInterests: List<int>.unmodifiable(matched),
+        preferenceScore: prefScore,
       );
       records.add(recommendation);
     }
@@ -422,46 +444,140 @@ class DiscoverRecommendationMatcher {
             : _leastLoadedInterest(record.matchedInterests, buckets);
         buckets.putIfAbsent(key, () => <DiscoverRecommendation>[]).add(record);
       }
+      if (preparedTagWeights.isNotEmpty) {
+        for (final bucket in buckets.values) {
+          _sortByPreferenceDescStable(bucket);
+        }
+      }
       ranked.addAll(_roundRobin(buckets));
     }
 
-    // No explicit subscription hit: use sparse title tokens for exploration.
-    // When there are positive matches, unmatched items follow them and are
-    // spread by the rarest token; tokenless titles remain stable at the end.
-    final unmatched = records.where((record) => record.score == 0).toList();
-    if (unmatched.isNotEmpty) {
-      final explorationBuckets = <String, List<DiscoverRecommendation>>{};
-      final tokenless = <DiscoverRecommendation>[];
-      for (var index = 0; index < eligible.length; index++) {
-        final record = records[index];
-        if (record.score != 0) continue;
-        final tokens = tokenById[index] ?? const <String>[];
-        if (tokens.isEmpty) {
-          tokenless.add(record);
-          continue;
-        }
-        var rarest = tokens.first;
-        var rarestCount = tokenCounts[rarest] ?? 0;
-        for (final token in tokens.skip(1)) {
-          final count = tokenCounts[token] ?? 0;
-          if (count < rarestCount ||
-              (count == rarestCount && token.compareTo(rarest) < 0)) {
-            rarest = token;
-            rarestCount = count;
-          }
-        }
-        explorationBuckets
-            .putIfAbsent(rarest, () => <DiscoverRecommendation>[])
-            .add(record);
+    // No explicit subscription hit:
+    // 1. Positive bridged Recommend preference matches precede neutral exploration.
+    // 2. Neutral items use sparse title tokens for rarest-token exploration.
+    // 3. Negative-affinity items follow neutral exploration.
+    final positivePref = <DiscoverRecommendation>[];
+    final negativePref = <DiscoverRecommendation>[];
+    final explorationBuckets = <String, List<DiscoverRecommendation>>{};
+    final tokenless = <DiscoverRecommendation>[];
+    for (var index = 0; index < eligible.length; index++) {
+      final record = records[index];
+      if (record.score != 0) continue;
+      if (record.preferenceScore > 0.0) {
+        positivePref.add(record);
+        continue;
       }
+      if (record.preferenceScore < 0.0) {
+        negativePref.add(record);
+        continue;
+      }
+      final tokens = tokenById[index] ?? const <String>[];
+      if (tokens.isEmpty) {
+        tokenless.add(record);
+        continue;
+      }
+      var rarest = tokens.first;
+      var rarestCount = tokenCounts[rarest] ?? 0;
+      for (final token in tokens.skip(1)) {
+        final count = tokenCounts[token] ?? 0;
+        if (count < rarestCount ||
+            (count == rarestCount && token.compareTo(rarest) < 0)) {
+          rarest = token;
+          rarestCount = count;
+        }
+      }
+      explorationBuckets
+          .putIfAbsent(rarest, () => <DiscoverRecommendation>[])
+          .add(record);
+    }
+    if (positivePref.isNotEmpty) {
+      _sortByPreferenceDescStable(positivePref);
+      ranked.addAll(positivePref);
+    }
+    if (explorationBuckets.isNotEmpty || tokenless.isNotEmpty) {
       ranked
         ..addAll(_roundRobin(explorationBuckets))
         ..addAll(tokenless);
+    }
+    if (negativePref.isNotEmpty) {
+      _sortByPreferenceDescStable(negativePref);
+      ranked.addAll(negativePref);
     }
 
     return List<DiscoverRecommendation>.unmodifiable(
       ranked.take(limit),
     );
+  }
+
+  List<_PreparedTagWeight> _prepareTagWeights(Map<String, double> weights) {
+    final result = <_PreparedTagWeight>[];
+    final seenFolded = <String>{};
+    for (final entry in weights.entries) {
+      final weight = entry.value;
+      if (!weight.isFinite || weight == 0.0) continue;
+      final raw = DiscoverTextMatcher.normalizeRaw(entry.key);
+      if (raw.isEmpty) continue;
+      final folded = textMatcher.supportsZhScriptFolding
+          ? textMatcher.normalizeFolded(entry.key)
+          : raw;
+      if (folded.isEmpty || !seenFolded.add(folded)) continue;
+      result.add(_PreparedTagWeight(raw: raw, folded: folded, weight: weight));
+    }
+    return result;
+  }
+
+  double _scorePreferenceTags({
+    required DiscoverLoadedItem item,
+    required DiscoverDetailMetadata? details,
+    required List<_PreparedTagWeight> weights,
+  }) {
+    final rawTitle = DiscoverTextMatcher.normalizeRaw(item.comic.title);
+    final foldedTitle = textMatcher.supportsZhScriptFolding
+        ? textMatcher.normalizeFolded(item.comic.title)
+        : rawTitle;
+    final detailTags = details?.tags;
+    Set<String>? normalizedDetailTags;
+    if (detailTags != null && detailTags.isNotEmpty) {
+      normalizedDetailTags = <String>{
+        for (final tag in detailTags)
+          if (tag.trim().isNotEmpty)
+            textMatcher.supportsZhScriptFolding
+                ? textMatcher.normalizeFolded(tag)
+                : DiscoverTextMatcher.normalizeRaw(tag),
+      };
+    }
+
+    var total = 0.0;
+    for (final candidate in weights) {
+      if (normalizedDetailTags != null &&
+          (normalizedDetailTags.contains(candidate.folded) ||
+              normalizedDetailTags.contains(candidate.raw))) {
+        total += candidate.weight;
+        continue;
+      }
+      if (rawTitle.isNotEmpty &&
+          (rawTitle.contains(candidate.raw) ||
+              (textMatcher.supportsZhScriptFolding &&
+                  foldedTitle.contains(candidate.folded)))) {
+        total += candidate.weight * 0.75;
+      }
+    }
+    return total;
+  }
+
+  static void _sortByPreferenceDescStable(List<DiscoverRecommendation> list) {
+    if (list.length <= 1) return;
+    final indexed = <(int, DiscoverRecommendation)>[
+      for (var i = 0; i < list.length; i++) (i, list[i]),
+    ];
+    indexed.sort((a, b) {
+      final byPref = b.$2.preferenceScore.compareTo(a.$2.preferenceScore);
+      if (byPref != 0) return byPref;
+      return a.$1.compareTo(b.$1);
+    });
+    for (var i = 0; i < indexed.length; i++) {
+      list[i] = indexed[i].$2;
+    }
   }
 
   static int _leastLoadedInterest(
@@ -498,17 +614,32 @@ class DiscoverRecommendationMatcher {
   }
 }
 
+class _PreparedTagWeight {
+  final String raw;
+  final String folded;
+  final double weight;
+
+  const _PreparedTagWeight({
+    required this.raw,
+    required this.folded,
+    required this.weight,
+  });
+}
+
 class DiscoverRecommendation {
   final DiscoverLoadedItem item;
   /// Number of distinct subscription interests matched by the title.
   final int score;
   /// Indices into [DiscoverRuleSet.subscriptions], in rule order.
   final List<int> matchedInterests;
+  /// Weighted score contributed by active bridged Recommend tag affinities.
+  final double preferenceScore;
 
   const DiscoverRecommendation({
     required this.item,
     required this.score,
     required this.matchedInterests,
+    this.preferenceScore = 0.0,
   });
 }
 

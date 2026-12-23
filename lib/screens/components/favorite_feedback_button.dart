@@ -32,40 +32,47 @@ class FavoriteFeedbackButton extends StatelessWidget {
     final duration = reduceMotion
         ? Duration.zero
         : const Duration(milliseconds: 180);
-    final action = FloatingActionButton(
-      key: buttonKey,
-      heroTag: 'comic_info_favourite',
-      tooltip: tooltip,
-      backgroundColor: backgroundColor,
-      foregroundColor: foregroundColor,
-      onPressed: onPressed,
-      child: SizedBox(
-        width: 24,
-        height: 24,
-        child: AnimatedSwitcher(
-          duration: duration,
-          switchInCurve: Curves.easeOutCubic,
-          switchOutCurve: Curves.easeInCubic,
-          layoutBuilder: (Widget? currentChild, List<Widget> _) {
-            // Keep only the incoming child in the tree. The fixed 24px box
-            // still gives it room to fade/scale in without exposing stale
-            // accessibility keys during the short transition.
-            return currentChild == null
-                ? const SizedBox.shrink()
-                : Center(child: currentChild);
-          },
-          transitionBuilder: (Widget child, Animation<double> animation) {
-            final curved = CurveTween(curve: Curves.easeOutCubic)
-                .animate(animation);
-            return FadeTransition(
-              opacity: curved,
-              child: ScaleTransition(
-                scale: Tween<double>(begin: 0.88, end: 1).animate(curved),
-                child: child,
-              ),
-            );
-          },
-          child: icon,
+    final action = SizedBox(
+      width: 50,
+      height: 50,
+      child: FloatingActionButton(
+        key: buttonKey,
+        heroTag: 'comic_info_favourite',
+        tooltip: tooltip,
+        backgroundColor: backgroundColor,
+        foregroundColor: foregroundColor,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+        ),
+        onPressed: onPressed,
+        child: SizedBox(
+          width: 24,
+          height: 24,
+          child: AnimatedSwitcher(
+            duration: duration,
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            layoutBuilder: (Widget? currentChild, List<Widget> _) {
+              // Keep only the incoming child in the tree. The fixed 24px box
+              // still gives it room to fade/scale in without exposing stale
+              // accessibility keys during the short transition.
+              return currentChild == null
+                  ? const SizedBox.shrink()
+                  : Center(child: currentChild);
+            },
+            transitionBuilder: (Widget child, Animation<double> animation) {
+              final curved = CurveTween(curve: Curves.easeOutCubic)
+                  .animate(animation);
+              return FadeTransition(
+                opacity: curved,
+                child: ScaleTransition(
+                  scale: Tween<double>(begin: 0.88, end: 1).animate(curved),
+                  child: child,
+                ),
+              );
+            },
+            child: icon,
+          ),
         ),
       ),
     );

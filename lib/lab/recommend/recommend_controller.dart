@@ -6,12 +6,15 @@ import 'package:sqflite/sqflite.dart' show Database, DatabaseException;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
 
 import '../discover/discover_matcher.dart' show discoverMatcherProvider;
+import 'comic_tag_cache.dart';
 import 'folder_analysis_task.dart';
 import 'folder_tag_checkpoint.dart';
 import 'recommend_models.dart';
 import 'recommend_repository.dart';
+import 'recommend_request_governor.dart';
 import 'recommend_store.dart';
 import 'tag_engine.dart';
 import 'whole_folder_scan.dart';
@@ -106,7 +109,7 @@ Future<TagCanonicalizer> _loadRecommendTagCanonicalizer() async {
 }
 
 class TagRecommendController extends ChangeNotifier {
-  RecommendStore _store;
+  late RecommendStore _store;
   RecommendLocalDataSource _localDataSource;
   OfficialFolderSource _folderSource;
   final TagRecommendationEngine _initialEngine;
@@ -115,6 +118,8 @@ class TagRecommendController extends ChangeNotifier {
   final Future<List<String>> Function(int id)? _folderTagLoader;
   final FolderTagCheckpointStore? _folderCheckpointStore;
   final FolderAnalysisTaskStore? _folderTaskStore;
+  final ComicTagCache? _tagCache;
+  final RecommendRequestGovernor? _requestGovernor;
   final Duration _retryBaseDelay;
   FolderAnalysisTaskState? _folderTask;
   bool _folderTaskLoaded = false;
@@ -131,6 +136,7 @@ class TagRecommendController extends ChangeNotifier {
   final bool _tracksDefaultStorage;
 
   Database? _boundDb;
+  String _boundAccountScope = recommendGuestAccountScope;
   bool _optInLoaded = false;
   Future<RecommendStoredState>? _inflightOptInLoad;
   RecommendStore? _inflightOptInStore;
@@ -169,10 +175,11 @@ class TagRecommendController extends ChangeNotifier {
     Future<List<String>> Function(int id)? folderTagLoader,
     FolderTagCheckpointStore? checkpointStore,
     FolderAnalysisTaskStore? folderTaskStore,
+    ComicTagCache? tagCache,
+    RecommendRequestGovernor? requestGovernor,
     Duration retryBaseDelay = folderAnalysisBaseRetryDelay,
     DateTime Function()? now,
-  }) : _store = store ?? RecommendStore(),
-       _localDataSource =
+  }) : _localDataSource =
            localDataSource ?? ShelfBackedRecommendLocalDataSource(),
        _folderSource = folderSource ?? const AccountOfficialFolderSource(),
        _initialEngine = engine ?? _defaultControllerEngine,
@@ -191,9 +198,66 @@ class TagRecommendController extends ChangeNotifier {
            (store == null && localDataSource == null
                ? folderAnalysisTaskStore
                : null),
+       _tagCache =
+           tagCache ??
+           (store == null && localDataSource == null
+               ? sharedComicTagCache
+               : null),
+       _requestGovernor =
+           requestGovernor ??
+           (store == null && localDataSource == null
+               ? recommendRequestGovernor
+               : null),
        _retryBaseDelay = retryBaseDelay,
        _now = now ?? DateTime.now,
-       _tracksDefaultStorage = store == null && localDataSource == null;
+       _tracksDefaultStorage = store == null && localDataSource == null {
+    _store =
+        store ?? RecommendStore(scopeProvider: _currentVerifiedAccountScope);
+    _boundAccountScope = recommendAccountScopeId(
+      _currentVerifiedAccountScope(),
+    );
+  }
+
+  String? _currentVerifiedAccountScope() {
+    final Object source = _folderSource;
+    if (source is FolderTagCheckpointScopeSource) {
+      return source.verifiedFolderTagCheckpointScope;
+    }
+    return null;
+  }
+
+  String _currentNormalizedSiteOrigin() {
+    try {
+      return normalizeComicTagCacheOrigin(host_config.host);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// Resets in-memory controller state and invalidates [RecommendStore] memory
+  /// caches on logout or account switch so prior account snapshots and
+  /// feedback never leak across accounts.
+  Future<void> handleAccountSessionChanged() async {
+    _boundAccountScope = recommendAccountScopeId(
+      _currentVerifiedAccountScope(),
+    );
+    _store.invalidateMemoryCache();
+    _stateEpoch++;
+    _folderEpoch++;
+    _styleEpoch++;
+    _styleTransitionDepth = 0;
+    _folderClearDepth = 0;
+    _optInLoaded = false;
+    _invalidateInflightOptInLoad();
+    _stored = RecommendStoredState.disabledEmpty;
+    _storageIssue = null;
+    _folderTask = null;
+    _folderTaskLoaded = false;
+    _folderTaskCancelRequested = true;
+    _clearWholeFolderScope();
+    _clearInMemoryComputation();
+    notifyListeners();
+  }
 
   // Called only by enabled explicit loads/captures before ranking. A supplied
   // engine opts out by default; tests can inject a tiny fake loader instead.
@@ -350,6 +414,14 @@ class TagRecommendController extends ChangeNotifier {
       await _folderCheckpointStore?.clear();
     } catch (_) {
       // Auxiliary resumability data must never block preference state changes.
+    }
+  }
+
+  Future<void> _clearComicTagCacheBestEffort() async {
+    try {
+      await _tagCache?.clear();
+    } catch (_) {
+      // Best-effort local tag cache cleanup must never block preference reset.
     }
   }
 
@@ -532,17 +604,28 @@ class TagRecommendController extends ChangeNotifier {
   }
 
   void _syncStorageBinding() {
-    if (!_tracksDefaultStorage) {
-      return;
+    var shouldReset = false;
+    if (_tracksDefaultStorage) {
+      Database? currentDb;
+      try {
+        currentDb = storage.db;
+      } catch (_) {
+        currentDb = null;
+      }
+      if (!identical(_boundDb, currentDb)) {
+        _boundDb = currentDb;
+        shouldReset = true;
+      }
     }
-    Database? currentDb;
-    try {
-      currentDb = storage.db;
-    } catch (_) {
-      currentDb = null;
+    final currentScope = recommendAccountScopeId(
+      _currentVerifiedAccountScope(),
+    );
+    if (currentScope != _boundAccountScope) {
+      _boundAccountScope = currentScope;
+      _store.invalidateMemoryCache();
+      shouldReset = true;
     }
-    if (!identical(_boundDb, currentDb)) {
-      _boundDb = currentDb;
+    if (shouldReset) {
       _stateEpoch++;
       _folderEpoch++;
       _styleEpoch++;
@@ -552,6 +635,8 @@ class TagRecommendController extends ChangeNotifier {
       _invalidateInflightOptInLoad();
       _stored = RecommendStoredState.disabledEmpty;
       _storageIssue = null;
+      _folderTask = null;
+      _folderTaskLoaded = false;
       _clearWholeFolderScope();
       _clearInMemoryComputation();
     }
@@ -1024,11 +1109,15 @@ class TagRecommendController extends ChangeNotifier {
     required Database? expectedDb,
     required RecommendStore expectedStore,
     required void Function() ensureContextValid,
+    required String expectedStyleId,
     String? wholeFolderScopeKey,
     String? wholeFolderStyleId,
   }) async {
     try {
-      final saved = await _store.saveFolderSnapshot(snapshot);
+      final saved = await _store.saveFolderSnapshot(
+        snapshot,
+        expectedStyleId: expectedStyleId,
+      );
       ensureContextValid();
       _stored = saved;
       _storageIssue = null;
@@ -1138,10 +1227,7 @@ class TagRecommendController extends ChangeNotifier {
       ensureContextValid();
       final requestedPage = startPage + offset;
       final pageResult = await _runFolderRequestWithRetry(
-        () => ctx.expectedFolderSource.fetchFolderPage(
-          folderId,
-          requestedPage,
-        ),
+        () => ctx.expectedFolderSource.fetchFolderPage(folderId, requestedPage),
         ensureContextValid,
       );
       ensureContextValid();
@@ -1203,6 +1289,7 @@ class TagRecommendController extends ChangeNotifier {
       expectedDb: ctx.expectedDb,
       expectedStore: ctx.expectedStore,
       ensureContextValid: ensureContextValid,
+      expectedStyleId: ctx.activeStyleId,
     );
   }
 
@@ -1291,6 +1378,12 @@ class TagRecommendController extends ChangeNotifier {
           )
         : null;
     ensureContextValid();
+    final sharedCache = fetchMissingTags ? _tagCache : null;
+    final siteOrigin = _currentNormalizedSiteOrigin();
+    if (sharedCache != null && siteOrigin.isNotEmpty) {
+      await sharedCache.load();
+      ensureContextValid();
+    }
     // A verified checkpoint has per-card revisions and expiry. Do not fall
     // back to the older unversioned snapshot when one of those checks fails.
     final cachedTags = fetchMissingTags && checkpoint == null
@@ -1311,6 +1404,9 @@ class TagRecommendController extends ChangeNotifier {
       }
     }
 
+    final governor = source is AccountOfficialFolderSource
+        ? _requestGovernor
+        : null;
     final Future<FetchComicResult> Function(int page) rawReadPage =
         source is AccountOfficialFolderSource
         ? source.favoritePageReader(folderId, cancelled: isCaptureInactive)
@@ -1320,7 +1416,13 @@ class TagRecommendController extends ChangeNotifier {
       ensureContextValid();
       try {
         final result = await _runFolderRequestWithRetry(
-          () => rawReadPage(page),
+          () => governor != null
+              ? governor.run(
+                  origin: siteOrigin,
+                  action: () => rawReadPage(page),
+                  isCurrent: () => !isCaptureInactive(),
+                )
+              : rawReadPage(page),
           ensureContextValid,
         );
         ensureContextValid();
@@ -1339,6 +1441,44 @@ class TagRecommendController extends ChangeNotifier {
           )
         : null;
 
+    final pendingSharedCacheTags = <int, List<String>>{};
+    List<String>? resolveCachedTags(ComicSimple comic) {
+      final fromCheckpoint = checkpoint?.lookup(comic);
+      if (fromCheckpoint != null) {
+        return fromCheckpoint;
+      }
+      if (sharedCache != null && siteOrigin.isNotEmpty) {
+        final fromShared = sharedCache.lookup(
+          siteOrigin,
+          comic.id,
+          nowMs: _now().millisecondsSinceEpoch,
+        );
+        if (fromShared != null && fromShared.isNotEmpty) {
+          return fromShared;
+        }
+      }
+      return null;
+    }
+
+    Future<void> flushSharedCache() async {
+      if (sharedCache == null ||
+          siteOrigin.isEmpty ||
+          pendingSharedCacheTags.isEmpty) {
+        return;
+      }
+      final batch = Map<int, List<String>>.of(pendingSharedCacheTags);
+      pendingSharedCacheTags.clear();
+      try {
+        await sharedCache.putBatch(
+          siteOrigin,
+          batch,
+          nowMs: _now().millisecondsSinceEpoch,
+        );
+      } catch (_) {
+        // Disposable shared tag cache write failure must not abort folder scan.
+      }
+    }
+
     late final RecommendFolderSnapshot scanned;
     try {
       scanned = await scanWholeFolder(
@@ -1353,18 +1493,45 @@ class TagRecommendController extends ChangeNotifier {
         confirmLargeTagLookup: confirmLargeTagLookup,
         onProgress: onProgress,
         onTagProgress: onTagProgress,
-        resolveCachedTags: checkpoint?.lookup,
-        onTagsFetched: checkpoint == null
-            ? null
-            : (id, tags) =>
-                  checkpoint.record(id, tags, checkScope: checkCheckpointScope),
-        flushCheckpoint: checkpoint == null
-            ? null
-            : () => checkpoint.flush(checkScope: checkCheckpointScope),
+        resolveCachedTags:
+            (checkpoint != null ||
+                (sharedCache != null && siteOrigin.isNotEmpty))
+            ? resolveCachedTags
+            : null,
+        onTagsFetched:
+            (checkpoint != null ||
+                (sharedCache != null && siteOrigin.isNotEmpty))
+            ? (id, tags) async {
+                if (sharedCache != null &&
+                    siteOrigin.isNotEmpty &&
+                    tags.isNotEmpty) {
+                  pendingSharedCacheTags[id] = tags;
+                }
+                if (checkpoint != null) {
+                  await checkpoint.record(
+                    id,
+                    tags,
+                    checkScope: checkCheckpointScope,
+                  );
+                }
+                if (pendingSharedCacheTags.length >=
+                    folderTagCheckpointBatchSize) {
+                  await flushSharedCache();
+                }
+              }
+            : null,
+        flushCheckpoint: () async {
+          await flushSharedCache();
+          if (checkpoint != null) {
+            await checkpoint.flush(checkScope: checkCheckpointScope);
+          }
+        },
       );
     } on WholeFolderTagLookupCancelledException {
+      await flushSharedCache();
       throw const RecommendFolderSessionChangedException();
     }
+    await flushSharedCache();
 
     ensureContextValid();
     await _ensureTagMatching();
@@ -1374,6 +1541,7 @@ class TagRecommendController extends ChangeNotifier {
       folderId: scanned.folderId,
       folderName: scanned.folderName,
       taggedWorkIds: scanned.taggedWorkIds,
+      untaggedWorkIds: scanned.untaggedWorkIds,
       missingTagCount: scanned.missingTagCount,
       fetchedPages: scanned.fetchedPages,
       maxPage: scanned.maxPage,
@@ -1396,6 +1564,7 @@ class TagRecommendController extends ChangeNotifier {
       expectedDb: ctx.expectedDb,
       expectedStore: ctx.expectedStore,
       ensureContextValid: ensureContextValid,
+      expectedStyleId: ctx.activeStyleId,
       wholeFolderScopeKey: ctx.scopeBefore,
       wholeFolderStyleId: ctx.activeStyleId,
     );
@@ -1573,10 +1742,16 @@ class TagRecommendController extends ChangeNotifier {
     ensureContextValid();
 
     final sortedIds = matchedIds.toList()..sort();
+    final sortedUntaggedIds =
+        (unmatchedIds.where((id) => id > 0 && !matchedIds.contains(id)).toList()
+              ..sort())
+            .take(maxRecommendUntaggedFolderExclusionIds)
+            .toList(growable: false);
     final updatedSnapshot = RecommendFolderSnapshot(
       folderId: baseSnapshot.folderId,
       folderName: baseSnapshot.folderName,
       taggedWorkIds: List<int>.unmodifiable(sortedIds),
+      untaggedWorkIds: List<int>.unmodifiable(sortedUntaggedIds),
       missingTagCount: unmatchedIds.length,
       fetchedPages: baseSnapshot.fetchedPages,
       maxPage: baseSnapshot.maxPage,
@@ -1645,7 +1820,9 @@ class TagRecommendController extends ChangeNotifier {
         error is HandshakeException ||
         error is TimeoutException ||
         error is site.SiteCrossOriginException ||
-        error is site.SiteChallengeException) {
+        error is site.SiteChallengeException ||
+        error is RecommendGovernorCircuitOpenException ||
+        error is RecommendGovernorCancelledException) {
       return true;
     }
     if (error is site.SiteHttpException) {
@@ -1714,17 +1891,34 @@ class TagRecommendController extends ChangeNotifier {
       };
     }
     if (source is AccountOfficialFolderSource) {
+      final governor = _requestGovernor;
+      final siteOrigin = _currentNormalizedSiteOrigin();
       var fetchedAny = false;
+      bool isActive() {
+        try {
+          ensureContextValid();
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
       return (int id) async {
         ensureContextValid();
-        if (fetchedAny) {
+        if (governor == null && fetchedAny) {
           await Future<void>.delayed(_productionTagFetchDelay);
           ensureContextValid();
         }
         fetchedAny = true;
         try {
           final tags = await _runFolderRequestWithRetry(
-            () => source.fetchComicTags(id),
+            () => governor != null
+                ? governor.run(
+                    origin: siteOrigin,
+                    action: () => source.fetchComicTags(id),
+                    isCurrent: isActive,
+                  )
+                : source.fetchComicTags(id),
             ensureContextValid,
           );
           ensureCheckpointContextValid();
@@ -1864,6 +2058,22 @@ class TagRecommendController extends ChangeNotifier {
     if (_folderTaskRunning) return;
     if (!_stored.enabled) {
       throw StateError('请先开启阅读偏好实验');
+    }
+    if (!_stored.styleNames.containsKey(current.styleId)) {
+      _folderTask = null;
+      _folderTaskLoaded = true;
+      notifyListeners();
+      try {
+        await _folderTaskStore?.clear();
+      } catch (_) {}
+      throw StateError('任务所属风格已删除，已清理无法恢复的收藏夹分析任务');
+    }
+    if (current.styleId != _stored.activeStyleId) {
+      await switchStyle(current.styleId);
+      if (_folderTaskRunning) return;
+      if (_stored.activeStyleId != current.styleId) {
+        throw StateError('未能切回任务所属风格，已阻止跨风格恢复任务');
+      }
     }
     _folderTaskRunning = true;
     final next = current.copyWith(
@@ -2223,6 +2433,41 @@ class TagRecommendController extends ChangeNotifier {
     }
   }
 
+  /// Updates whether the active style includes local implicit reading history
+  /// and completed download signals.
+  Future<void> setIncludeImplicitHistory(bool include) async {
+    _syncStorageBinding();
+    _ensureNotSwitchingStyle();
+    final expectedStore = _store;
+    final expectedDb = _boundDb;
+    final epoch = _stateEpoch;
+    final styleEpoch = _styleEpoch;
+    try {
+      final saved = await _store.setIncludeImplicitHistory(include);
+      _syncStorageBinding();
+      if (epoch != _stateEpoch ||
+          styleEpoch != _styleEpoch ||
+          (_tracksDefaultStorage && !identical(_boundDb, expectedDb)) ||
+          !identical(_store, expectedStore)) {
+        return;
+      }
+      _stored = saved;
+      _storageIssue = null;
+      _recomputeRanking();
+      notifyListeners();
+    } on RecommendStorageException catch (error) {
+      _syncStorageBinding();
+      if (epoch == _stateEpoch &&
+          styleEpoch == _styleEpoch &&
+          identical(_store, expectedStore) &&
+          (!_tracksDefaultStorage || identical(_boundDb, expectedDb))) {
+        _storageIssue = error;
+        notifyListeners();
+      }
+      rethrow;
+    }
+  }
+
   /// Clears ALL persisted reading preference data (feedback, folder snapshot,
   /// imported tags) and disables the experiment back to default OFF.
   Future<void> clearAndDisable() async {
@@ -2255,6 +2500,7 @@ class TagRecommendController extends ChangeNotifier {
       }
       _largeTagConfirmCompleter = null;
       await _clearFolderTagCheckpointBestEffort();
+      await _clearComicTagCacheBestEffort();
       await dismissFolderAnalysisTask();
       _clearWholeFolderScope();
       _clearInMemoryComputation();
@@ -2348,9 +2594,9 @@ class TagRecommendController extends ChangeNotifier {
       _totalFolderMissingTagCount = 0;
     }
 
-    // Only the reserved 综合 default keeps legacy implicit reading scoring.
-    // Named styles derive affinities exclusively from their own explicit data.
-    final useImplicitHistory = _stored.activeStyleId == _defaultStyleId;
+    // Per-style opt-in for local implicit reading history & completed download
+    // signals (true for default style, false by default for named styles).
+    final useImplicitHistory = _stored.includeImplicitHistory;
     final readingRecords = <TagReadingRecord>[];
     final candidates = <TagWorkCandidate>[];
     for (final work in dataset.taggedWorks) {

@@ -11,6 +11,7 @@ import 'package:wnacg/basic/entities.dart';
 
 import '../../configs/content_convert.dart';
 import '../../configs/feed_network.dart';
+import '../../configs/host.dart' show chooseHost;
 import '../../configs/pager_controller_mode.dart';
 import '../../configs/show_viewed_mark.dart';
 import 'comic_list.dart';
@@ -23,7 +24,12 @@ import '../update_position_store.dart';
 const String _historyDeleteMenuName = '删除此条历史记录';
 const Key comicPagerEmptyKey = Key('COMIC_PAGER_EMPTY');
 const Key comicPagerRetryKey = Key('COMIC_PAGER_RETRY');
+const Key comicPagerSwitchMirrorKey = Key('COMIC_PAGER_SWITCH_MIRROR');
 const Key comicPagerLoadMoreKey = Key('COMIC_PAGER_LOAD_MORE');
+const Key comicPagerMoveActionKey = Key('COMIC_PAGER_MOVE_ACTION');
+const Key comicPagerClearFilterButtonKey = Key(
+  'COMIC_PAGER_CLEAR_FILTER_BUTTON',
+);
 const double comicPagerBackToTopScrollThresholdPx = 160;
 
 // An actual offline -> known-online edge permits one foreground attempt. A
@@ -289,8 +295,40 @@ class ComicDeleteResult {
   });
 }
 
-String _comicItemKey(ComicSimple item) =>
-    '${item.id}:${item.shelfTargetKey}';
+/// Result returned by [ComicPager.onMoveItems] indicating which items were
+/// moved out of the current list, assigned in-place, or failed.
+class ComicMoveResult {
+  final List<ComicSimple> moved;
+  final List<ComicSimple> assigned;
+  final List<ComicSimple> failed;
+  final bool cancelled;
+  final String? message;
+  final Object? lastError;
+  final int missingTargetCount;
+  final String? failureMessage;
+
+  const ComicMoveResult({
+    this.moved = const <ComicSimple>[],
+    this.assigned = const <ComicSimple>[],
+    this.failed = const <ComicSimple>[],
+    this.cancelled = false,
+    this.message,
+    this.lastError,
+    this.missingTargetCount = 0,
+    this.failureMessage,
+  });
+
+  const ComicMoveResult.cancelled({this.message})
+    : moved = const <ComicSimple>[],
+      assigned = const <ComicSimple>[],
+      failed = const <ComicSimple>[],
+      cancelled = true,
+      lastError = null,
+      missingTargetCount = 0,
+      failureMessage = null;
+}
+
+String _comicItemKey(ComicSimple item) => '${item.id}:${item.shelfTargetKey}';
 
 Widget _buildPagerBarAction({
   required String label,
@@ -298,16 +336,19 @@ Widget _buildPagerBarAction({
   Color? color,
   FontWeight? fontWeight,
   bool compact = false,
+  bool tight = false,
   Key? key,
 }) {
+  final double minWidth = tight ? 32 : (compact ? 40 : 44);
+  final double horizontalPadding = tight ? 3 : (compact ? 6 : 8);
   return InkWell(
     key: key,
     borderRadius: BorderRadius.circular(6),
     onTap: onTap,
     child: ConstrainedBox(
-      constraints: BoxConstraints(minWidth: compact ? 40 : 44, minHeight: 44),
+      constraints: BoxConstraints(minWidth: minWidth, minHeight: 44),
       child: Padding(
-        padding: EdgeInsets.symmetric(horizontal: compact ? 6 : 8),
+        padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
         child: Center(
           child: Text(
             label,
@@ -316,12 +357,62 @@ Widget _buildPagerBarAction({
             style: TextStyle(
               color: color,
               fontWeight: fontWeight,
-              fontSize: 13,
+              fontSize: tight ? 12 : 13,
             ),
           ),
         ),
       ),
     ),
+  );
+}
+
+Widget _buildFilterEmptyView(
+  BuildContext context, {
+  required String title,
+  VoidCallback? onClearFilter,
+}) {
+  final iconColor = Theme.of(
+    context,
+  ).colorScheme.onSurface.withValues(alpha: 0.45);
+  return LayoutBuilder(
+    builder: (BuildContext context, BoxConstraints constraints) {
+      return SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: constraints.maxHeight),
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.filter_alt_off_outlined,
+                    size: 52,
+                    color: iconColor,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    title,
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  if (onClearFilter != null) ...[
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      key: comicPagerClearFilterButtonKey,
+                      onPressed: onClearFilter,
+                      icon: const Icon(Icons.clear, size: 18),
+                      label: const Text('清除筛选'),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    },
   );
 }
 
@@ -373,10 +464,13 @@ Widget _buildFullErrorView(
   BuildContext context, {
   required Object? error,
   required VoidCallback onRetry,
+  VoidCallback? onSwitchMirror,
 }) {
   final failure = firstLoadFailureCopy(error);
   final isNetworkError = failure?.isNetwork ?? false;
   final message = failure?.message ?? '加载失败';
+  final showSwitchMirror =
+      onSwitchMirror != null && isMirrorSwitchableError(error);
   final iconColor = Theme.of(
     context,
   ).colorScheme.onSurface.withValues(alpha: 0.55);
@@ -387,40 +481,57 @@ Widget _buildFullErrorView(
         child: ConstrainedBox(
           constraints: BoxConstraints(minHeight: constraints.maxHeight),
           child: Center(
-            child: InkWell(
-              key: comicPagerRetryKey,
-              borderRadius: BorderRadius.circular(12),
-              onTap: onRetry,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 24,
-                  vertical: 28,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                InkWell(
+                  key: comicPagerRetryKey,
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: onRetry,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 24,
+                      vertical: 28,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          isNetworkError
+                              ? Icons.wifi_off_rounded
+                              : Icons.sync_problem_rounded,
+                          size: 52,
+                          color: iconColor,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          message,
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '(点击重试)',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      isNetworkError
-                          ? Icons.wifi_off_rounded
-                          : Icons.sync_problem_rounded,
-                      size: 52,
-                      color: iconColor,
+                if (showSwitchMirror) ...[
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    key: comicPagerSwitchMirrorKey,
+                    onPressed: onSwitchMirror,
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(48, 44),
                     ),
-                    const SizedBox(height: 12),
-                    Text(
-                      message,
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      '(点击重试)',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ],
-                ),
-              ),
+                    icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                    label: const Text('切换分流'),
+                  ),
+                ],
+              ],
             ),
           ),
         ),
@@ -619,24 +730,66 @@ void _showDeleteResultToast(
   }
 }
 
+void _showMoveResultToast(
+  BuildContext context, {
+  required int movedCount,
+  required int assignedCount,
+  required int failedCount,
+  String? message,
+  String? failureMessage,
+}) {
+  if (message != null && message.isNotEmpty) {
+    defaultToast(context, message);
+    return;
+  }
+  final succeededCount = movedCount + assignedCount;
+  if (succeededCount > 0 && failedCount == 0) {
+    defaultToast(
+      context,
+      movedCount > 0 ? '已移动 $movedCount 项' : '已加入目标收藏夹（$assignedCount 项）',
+    );
+  } else if (succeededCount > 0 && failedCount > 0) {
+    defaultToast(
+      context,
+      movedCount > 0
+          ? '已移动 $movedCount 项，$failedCount 项失败已保留'
+          : '已加入 $assignedCount 项，$failedCount 项失败已保留',
+    );
+  } else if (failedCount > 0) {
+    defaultToast(context, failureMessage ?? '移动收藏失败，已保留所选项');
+  }
+}
+
 mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
   List<ComicSimple>? _selected;
   bool _deleting = false;
+  bool _moving = false;
   bool _enqueuing = false;
 
   int get _loadVersion;
   String? get _deleteActionLabel;
   String? get _deletingActionLabel;
+  String? get _moveActionLabel;
+  String? get _movingActionLabel;
+  bool get _isMutating => _deleting || _moving;
   bool get _isShelfRemoveMode => _deleteActionLabel != null;
   String get _effectiveDeleteLabel => _deleteActionLabel ?? '删除';
   String get _effectiveDeletingLabel =>
       _deletingActionLabel ?? (_isShelfRemoveMode ? '移除中' : '删除中');
+  String get _effectiveMoveLabel => _moveActionLabel ?? '移动';
+  String get _effectiveMovingLabel => _movingActionLabel ?? '移动中';
   void _updateSelected(List<ComicSimple>? next);
   Future<void> _deleteItems(List<ComicSimple> targets, {required bool isBatch});
+  Future<void> _moveItems(List<ComicSimple> targets);
 
   Future<bool> _confirmRemoveTargets(List<ComicSimple> targets) {
     if (!_isShelfRemoveMode) {
-      return confirmDialog(context, '确认删除', '确定删除选中的 ${targets.length} 项吗？');
+      return confirmDialog(
+        context,
+        '确认删除',
+        '确定删除选中的 ${targets.length} 项吗？',
+        isDestructive: true,
+      );
     }
     if (targets.length == 1) {
       final title = ccConvert(targets.first.title).trim();
@@ -645,17 +798,19 @@ mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
         context,
         '确认移除收藏',
         '确定将$workLabel从书架收藏中移除吗？\n不会删除收藏夹、阅读历史或本地下载。',
+        isDestructive: true,
       );
     }
     return confirmDialog(
       context,
       '确认移除收藏',
       '确定将选中的 ${targets.length} 部作品从书架收藏中移除吗？\n不会删除收藏夹、阅读历史或本地下载。',
+      isDestructive: true,
     );
   }
 
   void _onLongPressSelectItem(ComicSimple comic) {
-    if (_deleting || _selected != null) {
+    if (_isMutating || _selected != null) {
       return;
     }
     _updateSelected(<ComicSimple>[comic]);
@@ -663,13 +818,13 @@ mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
   }
 
   Future<void> _onTapSingleRemove(ComicSimple item) async {
-    if (_deleting) {
+    if (_isMutating) {
       return;
     }
     final loadVersion = _loadVersion;
     final targets = <ComicSimple>[item];
     final ok = await _confirmRemoveTargets(targets);
-    if (!mounted || !ok || loadVersion != _loadVersion || _deleting) {
+    if (!mounted || !ok || loadVersion != _loadVersion || _isMutating) {
       return;
     }
     await _deleteItems(targets, isBatch: false);
@@ -677,7 +832,7 @@ mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
 
   Future<void> _onTapDownloadSelected() async {
     final selected = _selected;
-    if (_enqueuing || selected == null) {
+    if (_enqueuing || _isMutating || selected == null) {
       return;
     }
     if (selected.isEmpty) {
@@ -716,7 +871,7 @@ mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
 
   Future<void> _onTapBatchDelete() async {
     final selected = _selected;
-    if (selected == null || _deleting) {
+    if (selected == null || _isMutating || _enqueuing) {
       return;
     }
     if (selected.isEmpty) {
@@ -726,10 +881,23 @@ mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
     final loadVersion = _loadVersion;
     final targets = List<ComicSimple>.from(selected);
     final ok = await _confirmRemoveTargets(targets);
-    if (!mounted || !ok || loadVersion != _loadVersion || _deleting) {
+    if (!mounted || !ok || loadVersion != _loadVersion || _isMutating) {
       return;
     }
     await _deleteItems(targets, isBatch: true);
+  }
+
+  Future<void> _onTapBatchMove() async {
+    final selected = _selected;
+    if (selected == null || _isMutating || _enqueuing) {
+      return;
+    }
+    if (selected.isEmpty) {
+      defaultToast(context, '请选择要移动的漫画');
+      return;
+    }
+    final targets = List<ComicSimple>.from(selected);
+    await _moveItems(targets);
   }
 }
 
@@ -745,6 +913,10 @@ class ComicPager extends StatefulWidget {
   final String emptyTitle;
   final Future<ComicDeleteResult> Function(List<ComicSimple> items)?
   onDeleteItems;
+  final Future<ComicMoveResult> Function(List<ComicSimple> items)? onMoveItems;
+  final bool Function(ComicSimple item)? itemFilter;
+  final VoidCallback? onClearFilter;
+  final String? filterEmptyTitle;
   final ComicPagerController? controller;
   // Opt-in cursor lists may advance only by an explicit adjacent Next action.
   final bool sequentialOnly;
@@ -752,6 +924,9 @@ class ComicPager extends StatefulWidget {
   final bool showShelfItemRemoveAction;
   final String? deleteActionLabel;
   final String? deletingActionLabel;
+  final String? moveActionLabel;
+  final String? movingActionLabel;
+  final bool refreshOnHostChange;
   final ComicPagerTestDependencies? testDependencies;
 
   const ComicPager({
@@ -763,12 +938,19 @@ class ComicPager extends StatefulWidget {
     this.prefetchConfig = const FeedPrefetchConfig(),
     this.emptyTitle = '暂无内容',
     this.onDeleteItems,
+    this.onMoveItems,
+    this.itemFilter,
+    this.onClearFilter,
+    this.filterEmptyTitle,
     this.controller,
     this.sequentialOnly = false,
     this.longPressToSelect = false,
     this.showShelfItemRemoveAction = false,
     this.deleteActionLabel,
     this.deletingActionLabel,
+    this.moveActionLabel,
+    this.movingActionLabel,
+    this.refreshOnHostChange = true,
     this.testDependencies,
     Key? key,
   }) : super(key: key);
@@ -818,7 +1000,8 @@ class _ComicPagerState extends State<ComicPager>
   }
 
   void _rememberPosition() {
-    if (!_tracking || !_tabActive || _covered || !_resumed || _returning) return;
+    if (!_tracking || !_tabActive || _covered || !_resumed || _returning)
+      return;
     final snapshot = _control?.captureCurrentPosition();
     if (snapshot == null) return;
     final position = UpdatePosition(
@@ -873,17 +1056,20 @@ class _ComicPagerState extends State<ComicPager>
 
   Future<void> _returnToMarker() async {
     final saved = _lastVisit;
-    if (saved == null || _returning || !_tabActive || _covered || !_resumed) return;
+    if (saved == null || _returning || !_tabActive || _covered || !_resumed)
+      return;
     _returning = true;
     final version = _scopeVersion;
-    final moved = await _control?.restorePosition(
-      ComicPagerRestoreTarget(
-        page: saved.page,
-        comicId: saved.comicId,
-        requireComicId: true,
-      ),
-      reduceMotion: MediaQuery.disableAnimationsOf(context),
-    ) ?? false;
+    final moved =
+        await _control?.restorePosition(
+          ComicPagerRestoreTarget(
+            page: saved.page,
+            comicId: saved.comicId,
+            requireComicId: true,
+          ),
+          reduceMotion: MediaQuery.disableAnimationsOf(context),
+        ) ??
+        false;
     _returning = false;
     if (mounted && version == _scopeVersion && !moved) {
       defaultToast(context, '暂未找到上次的作品，列表可能已更新；可稍后重试');
@@ -927,12 +1113,19 @@ class _ComicPagerState extends State<ComicPager>
           prefetchConfig: widget.prefetchConfig,
           emptyTitle: widget.emptyTitle,
           onDeleteItems: widget.onDeleteItems,
+          onMoveItems: widget.onMoveItems,
+          itemFilter: widget.itemFilter,
+          onClearFilter: widget.onClearFilter,
+          filterEmptyTitle: widget.filterEmptyTitle,
           controller: _control,
           sequentialOnly: widget.sequentialOnly,
           longPressToSelect: widget.longPressToSelect,
           showShelfItemRemoveAction: widget.showShelfItemRemoveAction,
           deleteActionLabel: widget.deleteActionLabel,
           deletingActionLabel: widget.deletingActionLabel,
+          moveActionLabel: widget.moveActionLabel,
+          movingActionLabel: widget.movingActionLabel,
+          refreshOnHostChange: widget.refreshOnHostChange,
           testDependencies: widget.testDependencies,
         );
         break;
@@ -945,12 +1138,19 @@ class _ComicPagerState extends State<ComicPager>
           prefetchConfig: widget.prefetchConfig,
           emptyTitle: widget.emptyTitle,
           onDeleteItems: widget.onDeleteItems,
+          onMoveItems: widget.onMoveItems,
+          itemFilter: widget.itemFilter,
+          onClearFilter: widget.onClearFilter,
+          filterEmptyTitle: widget.filterEmptyTitle,
           controller: _control,
           sequentialOnly: widget.sequentialOnly,
           longPressToSelect: widget.longPressToSelect,
           showShelfItemRemoveAction: widget.showShelfItemRemoveAction,
           deleteActionLabel: widget.deleteActionLabel,
           deletingActionLabel: widget.deletingActionLabel,
+          moveActionLabel: widget.moveActionLabel,
+          movingActionLabel: widget.movingActionLabel,
+          refreshOnHostChange: widget.refreshOnHostChange,
           testDependencies: widget.testDependencies,
         );
         break;
@@ -984,7 +1184,7 @@ class _ComicPagerState extends State<ComicPager>
   }
 }
 
-class _StreamPager extends StatefulWidget {
+abstract class _ComicPagerModeWidget extends StatefulWidget {
   final List<PagerMenu> menus;
   final Future<FetchComicResult> Function(int page) onPage;
   final bool showViewedMark;
@@ -993,6 +1193,10 @@ class _StreamPager extends StatefulWidget {
   final String emptyTitle;
   final Future<ComicDeleteResult> Function(List<ComicSimple> items)?
   onDeleteItems;
+  final Future<ComicMoveResult> Function(List<ComicSimple> items)? onMoveItems;
+  final bool Function(ComicSimple item)? itemFilter;
+  final VoidCallback? onClearFilter;
+  final String? filterEmptyTitle;
   final ComicPagerController? controller;
   // Opt-in cursor lists may advance only by an explicit adjacent Next action.
   final bool sequentialOnly;
@@ -1000,10 +1204,12 @@ class _StreamPager extends StatefulWidget {
   final bool showShelfItemRemoveAction;
   final String? deleteActionLabel;
   final String? deletingActionLabel;
+  final String? moveActionLabel;
+  final String? movingActionLabel;
+  final bool refreshOnHostChange;
   final ComicPagerTestDependencies? testDependencies;
 
-  const _StreamPager({
-    Key? key,
+  const _ComicPagerModeWidget({
     required this.onPage,
     required this.menus,
     required this.showViewedMark,
@@ -1011,46 +1217,38 @@ class _StreamPager extends StatefulWidget {
     this.prefetchConfig = const FeedPrefetchConfig(),
     this.emptyTitle = '暂无内容',
     this.onDeleteItems,
+    this.onMoveItems,
+    this.itemFilter,
+    this.onClearFilter,
+    this.filterEmptyTitle,
     this.controller,
     this.sequentialOnly = false,
     this.longPressToSelect = false,
     this.showShelfItemRemoveAction = false,
     this.deleteActionLabel,
     this.deletingActionLabel,
+    this.moveActionLabel,
+    this.movingActionLabel,
+    this.refreshOnHostChange = true,
     this.testDependencies,
-  }) : super(key: key);
-
-  @override
-  State<StatefulWidget> createState() => _StreamPagerState();
+  });
 }
 
-class _StreamPagerState extends State<_StreamPager>
-    with
-        RouteAware,
-        WidgetsBindingObserver,
-        _PagerSelectionActionsMixin<_StreamPager>
+abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
+    extends State<T>
+    with RouteAware, WidgetsBindingObserver, _PagerSelectionActionsMixin<T>
     implements _ComicPagerPositionDelegate {
   int _maxPage = 1;
-  int _nextPage = 1;
   @override
   int _loadVersion = 0;
   int _prefetchEpoch = 0;
 
-  var _joining = false;
-  var _refreshing = false;
-  var _pendingSilentRefresh = false;
-  var _hasLoadedOnce = false;
-  var _joinSuccess = true;
-  var _retryOnNetworkReturn = false;
-  final PagerNetworkRecovery _recovery = PagerNetworkRecovery();
-  var _refetchPrevPageForShift = false;
-  Object? _joinError;
+  bool _refreshing = false;
+  bool _pendingSilentRefresh = false;
 
-  @override
-  String? get _deleteActionLabel => widget.deleteActionLabel;
-
-  @override
-  String? get _deletingActionLabel => widget.deletingActionLabel;
+  final List<ComicSimple> _data = [];
+  final Set<String> _removedDuringLoad = <String>{};
+  final Map<String, bool> _viewedMap = {};
 
   late final FeedNetworkPolicy _networkPolicy =
       widget.testDependencies?.networkPolicy ?? feedNetwork;
@@ -1069,29 +1267,32 @@ class _StreamPagerState extends State<_StreamPager>
   bool _tabActive = true;
   bool _routeCovered = false;
   bool _appResumed = true;
-  bool _hasUserScrolledForward = false;
-  bool _shortFirstPagePrefetchTriggered = false;
-  bool _awaitingAppendLayout = false;
-  int _loadedPagesInStream = 0;
-  int _lastReprioritizedFirstVisible = -1;
-  int _lastReprioritizedLastVisible = -1;
-  int? _lastKnownCoverCacheWidth;
   final ValueNotifier<bool> _feedVisibleNotifier = ValueNotifier<bool>(true);
 
-  _PrefetchedPageEntry? _prefetchedPage;
   _InFlightPagePrefetch? _inFlightPagePrefetch;
-  Completer<void>? _activeJoinCompleter;
-  int? _joiningPage;
   final Map<int, int> _autoPrefetchAttempts = <int, int>{};
 
-  final List<ComicSimple> _data = [];
-  final Set<int> _seenComicIds = <int>{};
-  final Set<String> _removedDuringLoad = <String>{};
-  final Map<String, bool> _viewedMap = {};
-  late ScrollController _controller;
-  late final _ComicPagerViewport _viewport = _ComicPagerViewport(_controller);
-  final _positionByComic = Map<ComicSimple, ({int page, int index})>.identity();
-  var _key = UniqueKey();
+  @override
+  String? get _deleteActionLabel => widget.deleteActionLabel;
+
+  @override
+  String? get _deletingActionLabel => widget.deletingActionLabel;
+
+  @override
+  String? get _moveActionLabel => widget.moveActionLabel;
+
+  @override
+  String? get _movingActionLabel => widget.movingActionLabel;
+
+  bool get _canMoveItems => widget.onMoveItems != null;
+
+  List<ComicSimple> get _visibleData {
+    final filter = widget.itemFilter;
+    if (filter == null) {
+      return _data;
+    }
+    return _data.where(filter).toList(growable: false);
+  }
 
   bool get _isHistoryPager =>
       widget.menus.any((m) => m.name == _historyDeleteMenuName);
@@ -1100,9 +1301,6 @@ class _StreamPagerState extends State<_StreamPager>
       widget.onDeleteItems != null ||
       _isHistoryPager ||
       _data.any((item) => item.favouriteId > 0);
-
-  int get _effectiveNextPageToFetch =>
-      _refetchPrevPageForShift ? math.max(1, _nextPage - 1) : _nextPage;
 
   List<PagerMenu> get _effectiveMenus {
     if (!_isHistoryPager || widget.onDeleteItems != null) {
@@ -1131,7 +1329,665 @@ class _StreamPagerState extends State<_StreamPager>
       _isFeedVisible &&
       pagerNetworkAllowsPrefetch(_networkPolicy) &&
       !_refreshing &&
-      !_deleting;
+      !_deleting &&
+      !_moving;
+
+  bool get _enableViewedMark => widget.showViewedMark && showViewedMark;
+
+  bool get _isPageLoadOrRefreshInFlight;
+
+  void _onPagerInit();
+
+  void _onFeedNetworkPolicyChanged();
+
+  void _onPrefetchBecameActive() {}
+
+  void _clearPrefetchedPage();
+
+  void _clearActiveRequest();
+
+  void _disposeModeControllers();
+
+  void _syncBackToTop();
+
+  void _startPendingSilentRefresh();
+
+  void _onBeforeRemoveItemsFromData(Set<String> removedKeys) {}
+
+  bool _reconcileAfterItemsRemoved({
+    required bool removedAnyFromCurrent,
+    required bool stale,
+  });
+
+  void _triggerPostMutationReload();
+
+  void _syncPrefetchActivity({bool triggerRebuild = false}) {
+    final feedVisible = _isFeedVisible;
+    if (_feedVisibleNotifier.value != feedVisible) {
+      _feedVisibleNotifier.value = feedVisible;
+    }
+    final active = _isPrefetchActive;
+    _coverPrefetcher.setActive(active);
+    if (!active) {
+      _cancelPendingPrefetch(resetFailures: false);
+    } else {
+      _onPrefetchBecameActive();
+    }
+    if (triggerRebuild && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _cancelPendingPrefetch({required bool resetFailures}) {
+    _prefetchEpoch++;
+    _clearPrefetchedPage();
+    _inFlightPagePrefetch = null;
+    _coverPrefetcher.cancelQueued(resetFailures: resetFailures);
+    if (resetFailures) {
+      _autoPrefetchAttempts.clear();
+    }
+  }
+
+  void _flushPendingSilentRefreshIfReady() {
+    if (!mounted ||
+        !_pendingSilentRefresh ||
+        _deleting ||
+        _moving ||
+        _selected != null ||
+        _refreshing) {
+      return;
+    }
+    _pendingSilentRefresh = false;
+    _startPendingSilentRefresh();
+  }
+
+  @override
+  void _updateSelected(List<ComicSimple>? next) {
+    final wasSelecting = _selected != null;
+    _selected = next;
+    final nowSelecting = _selected != null;
+    if (wasSelecting != nowSelecting) {
+      widget.onSelectionModeChanged?.call(nowSelecting);
+    }
+  }
+
+  void _onShowViewedMarkChanged(_) {
+    if (!mounted || !widget.showViewedMark) {
+      return;
+    }
+    if (showViewedMark) {
+      setState(() {});
+      unawaited(_backfillViewedMarks());
+    } else {
+      setState(() {
+        _viewedMap.clear();
+      });
+    }
+  }
+
+  Future<void> _backfillViewedMarks() async {
+    if (!_enableViewedMark || _data.isEmpty) {
+      return;
+    }
+    final ids = _data
+        .map((e) => e.id)
+        .where((id) => !_viewedMap.containsKey(id.toString()))
+        .toSet()
+        .toList(growable: false);
+    if (ids.isEmpty) {
+      return;
+    }
+    try {
+      final marks = await methods.hasViewLogs(ids);
+      if (!mounted || !_enableViewedMark || marks.isEmpty) {
+        return;
+      }
+      setState(() {
+        _viewedMap.addAll(marks);
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _refreshViewedMarkFor(ComicSimple comic) async {
+    if (!_enableViewedMark) {
+      return;
+    }
+    try {
+      final viewed = await methods.hasViewLog(comic.id);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _viewedMap[comic.id.toString()] = viewed;
+      });
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> _moveItems(List<ComicSimple> targets) async {
+    final onMoveItems = widget.onMoveItems;
+    if (onMoveItems == null || _isMutating || targets.isEmpty) {
+      return;
+    }
+    final loadVersion = _loadVersion;
+    setState(() {
+      _moving = true;
+    });
+    _syncPrefetchActivity();
+    ComicMoveResult result;
+    try {
+      result = await onMoveItems(targets);
+    } catch (e) {
+      result = ComicMoveResult(
+        moved: const <ComicSimple>[],
+        failed: targets,
+        lastError: e,
+      );
+    }
+    if (!mounted) {
+      return;
+    }
+
+    final stale = loadVersion != _loadVersion;
+    if (result.cancelled) {
+      setState(() {
+        _moving = false;
+      });
+      _syncPrefetchActivity();
+      _flushPendingSilentRefreshIfReady();
+      if (!stale && result.message != null && result.message!.isNotEmpty) {
+        defaultToast(context, result.message!);
+      }
+      return;
+    }
+
+    final movedKeys = result.moved.map(_comicItemKey).toSet();
+    final assignedKeys = result.assigned.map(_comicItemKey).toSet();
+    final failedKeys = result.failed.map(_comicItemKey).toSet();
+    final succeededKeys = <String>{...movedKeys, ...assignedKeys};
+    var shouldReload = false;
+
+    if (movedKeys.isNotEmpty) {
+      _cancelPendingPrefetch(resetFailures: false);
+      if (_isPageLoadOrRefreshInFlight) {
+        _removedDuringLoad.addAll(movedKeys);
+      }
+    }
+
+    setState(() {
+      _moving = false;
+      if (movedKeys.isNotEmpty) {
+        final oldLength = _data.length;
+        _onBeforeRemoveItemsFromData(movedKeys);
+        _data.removeWhere((item) => movedKeys.contains(_comicItemKey(item)));
+        final removedAnyFromCurrent = _data.length != oldLength;
+        shouldReload = _reconcileAfterItemsRemoved(
+          removedAnyFromCurrent: removedAnyFromCurrent,
+          stale: stale,
+        );
+      }
+      if (_selected != null &&
+          (succeededKeys.isNotEmpty || failedKeys.isNotEmpty)) {
+        _updateSelected(
+          _nextSelectionAfterDelete(
+            selected: _selected!,
+            currentData: _data,
+            removedKeys: succeededKeys,
+            failedKeys: failedKeys,
+            stale: stale,
+          ),
+        );
+      }
+    });
+    _syncBackToTop();
+    _syncPrefetchActivity();
+
+    if (shouldReload) {
+      _pendingSilentRefresh = false;
+      _triggerPostMutationReload();
+    } else {
+      _flushPendingSilentRefreshIfReady();
+    }
+    if (stale) {
+      return;
+    }
+
+    _showMoveResultToast(
+      context,
+      movedCount: movedKeys.length,
+      assignedCount: assignedKeys.length,
+      failedCount: failedKeys.length,
+      message: result.message,
+      failureMessage: result.failureMessage,
+    );
+  }
+
+  @override
+  Future<void> _deleteItems(
+    List<ComicSimple> targets, {
+    required bool isBatch,
+  }) async {
+    if (_isMutating || targets.isEmpty) {
+      return;
+    }
+    final loadVersion = _loadVersion;
+    setState(() {
+      _deleting = true;
+    });
+    _syncPrefetchActivity();
+    ComicDeleteResult result;
+    try {
+      if (widget.onDeleteItems != null) {
+        result = await widget.onDeleteItems!(targets);
+      } else {
+        result = await _runDefaultDelete(
+          items: targets,
+          isHistoryPager: _isHistoryPager,
+        );
+      }
+    } catch (e) {
+      result = ComicDeleteResult(
+        removed: const <ComicSimple>[],
+        failed: targets,
+        lastError: e,
+      );
+    }
+    if (!mounted) {
+      return;
+    }
+
+    final stale = loadVersion != _loadVersion;
+    final removedKeys = result.removed.map(_comicItemKey).toSet();
+    final failedKeys = result.failed.map(_comicItemKey).toSet();
+    var shouldReload = false;
+
+    if (removedKeys.isNotEmpty) {
+      _cancelPendingPrefetch(resetFailures: false);
+      if (_isPageLoadOrRefreshInFlight) {
+        _removedDuringLoad.addAll(removedKeys);
+      }
+    }
+
+    setState(() {
+      _deleting = false;
+      if (removedKeys.isNotEmpty) {
+        final oldLength = _data.length;
+        _onBeforeRemoveItemsFromData(removedKeys);
+        _data.removeWhere((item) => removedKeys.contains(_comicItemKey(item)));
+        final removedAnyFromCurrent = _data.length != oldLength;
+        if (_selected != null) {
+          _updateSelected(
+            _nextSelectionAfterDelete(
+              selected: _selected!,
+              currentData: _data,
+              removedKeys: removedKeys,
+              failedKeys: failedKeys,
+              stale: stale,
+            ),
+          );
+        }
+        shouldReload = _reconcileAfterItemsRemoved(
+          removedAnyFromCurrent: removedAnyFromCurrent,
+          stale: stale,
+        );
+      }
+    });
+    _syncBackToTop();
+    _syncPrefetchActivity();
+
+    if (shouldReload) {
+      _pendingSilentRefresh = false;
+      _triggerPostMutationReload();
+    } else {
+      _flushPendingSilentRefreshIfReady();
+    }
+    if (stale) {
+      return;
+    }
+
+    _showDeleteResultToast(
+      context,
+      removedCount: removedKeys.length,
+      failedCount: failedKeys.length,
+      isBatch: isBatch,
+      isHistoryPager: _isHistoryPager,
+      isShelfRemove: _isShelfRemoveMode,
+      missingTargetCount: result.missingTargetCount,
+      failureMessage: result.failureMessage,
+    );
+  }
+
+  List<Widget> _buildSelectionBarActions(
+    BuildContext context, {
+    required List<ComicSimple> visibleData,
+  }) {
+    final selectedKeys = _selected!.map(_comicItemKey).toSet();
+    final allSelected =
+        visibleData.isNotEmpty &&
+        visibleData.every((item) => selectedKeys.contains(_comicItemKey(item)));
+    final errorColor = Theme.of(context).colorScheme.error;
+    final tightActions = _isShelfRemoveMode && _canMoveItems;
+    return [
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Text(
+          "已选 ${_selected!.length}",
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        ),
+      ),
+      Expanded(
+        child: Align(
+          alignment: Alignment.centerRight,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildPagerBarAction(
+                  label: allSelected ? '全不选' : '全选',
+                  compact: _isShelfRemoveMode,
+                  tight: tightActions,
+                  onTap: (visibleData.isEmpty || _moving)
+                      ? null
+                      : () {
+                          _updateSelected(
+                            allSelected
+                                ? <ComicSimple>[]
+                                : List<ComicSimple>.from(visibleData),
+                          );
+                          setState(() {});
+                        },
+                  color: (visibleData.isEmpty || _moving) ? Colors.grey : null,
+                ),
+                _buildPagerBarAction(
+                  label: '下载',
+                  compact: _isShelfRemoveMode,
+                  tight: tightActions,
+                  onTap: (_enqueuing || _isMutating)
+                      ? null
+                      : _onTapDownloadSelected,
+                  color: (_enqueuing || _isMutating) ? Colors.grey : null,
+                ),
+                if (_canMoveItems)
+                  _buildPagerBarAction(
+                    key: comicPagerMoveActionKey,
+                    label: _moving
+                        ? _effectiveMovingLabel
+                        : _effectiveMoveLabel,
+                    compact: _isShelfRemoveMode,
+                    tight: tightActions,
+                    onTap: (_isMutating || _enqueuing) ? null : _onTapBatchMove,
+                    color: (_isMutating || _enqueuing) ? Colors.grey : null,
+                  ),
+                if (_canDeleteItems)
+                  _buildPagerBarAction(
+                    label: _deleting
+                        ? _effectiveDeletingLabel
+                        : _effectiveDeleteLabel,
+                    compact: _isShelfRemoveMode,
+                    tight: tightActions,
+                    onTap: (_isMutating || _enqueuing)
+                        ? null
+                        : _onTapBatchDelete,
+                    color: (_isMutating || _enqueuing)
+                        ? Colors.grey
+                        : errorColor,
+                  ),
+                _buildPagerBarAction(
+                  label: '取消',
+                  compact: _isShelfRemoveMode,
+                  tight: tightActions,
+                  onTap: _moving
+                      ? null
+                      : () {
+                          _updateSelected(null);
+                          setState(() {});
+                          _flushPendingSilentRefreshIfReady();
+                        },
+                  color: _moving ? Colors.grey : null,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ];
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    showViewedMarkEvent.subscribe(_onShowViewedMarkChanged);
+    _networkPolicy.addListener(_onFeedNetworkPolicyChanged);
+    unawaited(_networkPolicy.ensureInitialized());
+    _lastNetworkKind = _networkPolicy.kind;
+    _lastNetworkEager = _networkPolicy.eager;
+    _coverPrefetcher.setActive(_isPrefetchActive);
+    widget.controller?._attach(this);
+    _onPagerInit();
+  }
+
+  @override
+  void didUpdateWidget(covariant T oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller?._detach(this);
+      widget.controller?._attach(this);
+      _syncBackToTop();
+    }
+    if (oldWidget.sequentialOnly != widget.sequentialOnly) {
+      _syncPrefetchActivity();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route != null && !identical(route, _subscribedRoute)) {
+      if (_subscribedRoute != null) {
+        routeObserver.unsubscribe(this);
+      }
+      routeObserver.subscribe(this, route);
+      _subscribedRoute = route;
+    }
+    final nextTabActive = FeedVisibilityScope.isActiveOf(context);
+    if (_tabActive != nextTabActive) {
+      _tabActive = nextTabActive;
+      _syncPrefetchActivity();
+    }
+  }
+
+  @override
+  void didPushNext() {
+    if (_routeCovered) {
+      return;
+    }
+    _routeCovered = true;
+    _syncPrefetchActivity(triggerRebuild: true);
+  }
+
+  @override
+  void didPopNext() {
+    if (!_routeCovered) {
+      return;
+    }
+    _routeCovered = false;
+    _syncPrefetchActivity(triggerRebuild: true);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final resumed = state == AppLifecycleState.resumed;
+    if (_appResumed != resumed) {
+      _appResumed = resumed;
+      _syncPrefetchActivity(triggerRebuild: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _loadVersion++;
+    _clearActiveRequest();
+    widget.controller?._detach(this);
+    _networkPolicy.removeListener(_onFeedNetworkPolicyChanged);
+    showViewedMarkEvent.unsubscribe(_onShowViewedMarkChanged);
+    _cancelPendingPrefetch(resetFailures: true);
+    _coverPrefetcher.dispose();
+    _feedVisibleNotifier.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    if (_subscribedRoute != null) {
+      routeObserver.unsubscribe(this);
+      _subscribedRoute = null;
+    }
+    _disposeModeControllers();
+    super.dispose();
+  }
+}
+
+class _StreamPager extends _ComicPagerModeWidget {
+  const _StreamPager({
+    required super.onPage,
+    required super.menus,
+    required super.showViewedMark,
+    super.onSelectionModeChanged,
+    super.prefetchConfig,
+    super.emptyTitle,
+    super.onDeleteItems,
+    super.onMoveItems,
+    super.itemFilter,
+    super.onClearFilter,
+    super.filterEmptyTitle,
+    super.controller,
+    super.sequentialOnly,
+    super.longPressToSelect,
+    super.showShelfItemRemoveAction,
+    super.deleteActionLabel,
+    super.deletingActionLabel,
+    super.moveActionLabel,
+    super.movingActionLabel,
+    super.refreshOnHostChange,
+    super.testDependencies,
+  });
+
+  @override
+  State<StatefulWidget> createState() => _StreamPagerState();
+}
+
+class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
+  int _nextPage = 1;
+
+  var _joining = false;
+  var _hasLoadedOnce = false;
+  var _joinSuccess = true;
+  var _retryOnNetworkReturn = false;
+  final PagerNetworkRecovery _recovery = PagerNetworkRecovery();
+  var _refetchPrevPageForShift = false;
+  Object? _joinError;
+
+  bool _hasUserScrolledForward = false;
+  bool _shortFirstPagePrefetchTriggered = false;
+  bool _awaitingAppendLayout = false;
+  int _loadedPagesInStream = 0;
+  int _lastReprioritizedFirstVisible = -1;
+  int _lastReprioritizedLastVisible = -1;
+  int? _lastKnownCoverCacheWidth;
+
+  _PrefetchedPageEntry? _prefetchedPage;
+  Completer<void>? _activeJoinCompleter;
+  int? _joiningPage;
+
+  final Set<int> _seenComicIds = <int>{};
+  final ScrollController _controller = ScrollController();
+  late final _ComicPagerViewport _viewport = _ComicPagerViewport(_controller);
+  final _positionByComic = Map<ComicSimple, ({int page, int index})>.identity();
+  var _key = UniqueKey();
+
+  int get _effectiveNextPageToFetch =>
+      _refetchPrevPageForShift ? math.max(1, _nextPage - 1) : _nextPage;
+
+  @override
+  bool get _isPageLoadOrRefreshInFlight => _refreshing || _joining;
+
+  @override
+  void _onPagerInit() {
+    _join();
+  }
+
+  @override
+  void _clearPrefetchedPage() {
+    _prefetchedPage = null;
+  }
+
+  @override
+  void _clearActiveRequest() {
+    _clearActiveJoin();
+  }
+
+  @override
+  void _disposeModeControllers() {
+    _controller.dispose();
+  }
+
+  @override
+  void _startPendingSilentRefresh() {
+    unawaited(_runRefresh(silent: true));
+  }
+
+  @override
+  void _onBeforeRemoveItemsFromData(Set<String> removedKeys) {
+    _positionByComic.removeWhere(
+      (item, _) => removedKeys.contains(_comicItemKey(item)),
+    );
+  }
+
+  @override
+  bool _reconcileAfterItemsRemoved({
+    required bool removedAnyFromCurrent,
+    required bool stale,
+  }) {
+    final hadMoreUnloadedPages = _nextPage <= _maxPage;
+    var shouldBackfill = false;
+    if (removedAnyFromCurrent) {
+      _seenComicIds
+        ..clear()
+        ..addAll(_data.where((e) => e.id > 0).map((e) => e.id));
+    }
+    if (removedAnyFromCurrent && _data.isEmpty) {
+      _updateSelected(null);
+      _loadedPagesInStream = 0;
+      _shortFirstPagePrefetchTriggered = false;
+      if (!_joining && !_refreshing) {
+        if (hadMoreUnloadedPages) {
+          _nextPage = 1;
+          _refetchPrevPageForShift = false;
+          _joinSuccess = true;
+          _joinError = null;
+          shouldBackfill = true;
+        } else if (!stale) {
+          _maxPage = 1;
+          _nextPage = 2;
+          _refetchPrevPageForShift = false;
+          _joinSuccess = true;
+          _joinError = null;
+        }
+      }
+    } else if (removedAnyFromCurrent &&
+        hadMoreUnloadedPages &&
+        !_joining &&
+        !_refreshing) {
+      _refetchPrevPageForShift = true;
+    }
+    return shouldBackfill;
+  }
+
+  @override
+  void _triggerPostMutationReload() {
+    unawaited(_join());
+  }
 
   double? _estimatedPageHeight(
     double maxScrollExtent,
@@ -1147,16 +2003,9 @@ class _StreamPagerState extends State<_StreamPager>
     return totalExtent / _loadedPagesInStream;
   }
 
-  void _syncPrefetchActivity({bool triggerRebuild = false}) {
-    final feedVisible = _isFeedVisible;
-    if (_feedVisibleNotifier.value != feedVisible) {
-      _feedVisibleNotifier.value = feedVisible;
-    }
-    final active = _isPrefetchActive;
-    _coverPrefetcher.setActive(active);
-    if (!active) {
-      _cancelPendingPrefetch(resetFailures: false);
-    } else if (_hasLoadedOnce &&
+  @override
+  void _onPrefetchBecameActive() {
+    if (_hasLoadedOnce &&
         !_shortFirstPagePrefetchTriggered &&
         !_hasUserScrolledForward &&
         _nextPage == 2 &&
@@ -1165,14 +2014,12 @@ class _StreamPagerState extends State<_StreamPager>
         expectedLoadVersion: _loadVersion,
       );
       _scheduleIdleNextPagePrefetch();
-    } else if (active) {
+    } else {
       _scheduleIdleNextPagePrefetch();
-    }
-    if (triggerRebuild && mounted) {
-      setState(() {});
     }
   }
 
+  @override
   void _onFeedNetworkPolicyChanged() {
     if (!mounted) return;
     // wifi -> mobile(opted in) is still a new network generation, even when
@@ -1186,8 +2033,12 @@ class _StreamPagerState extends State<_StreamPager>
       _networkPolicy.kind,
       foreground: _isFeedVisible,
     );
-    if (_isFeedVisible && !_joining && !_refreshing && !_joinSuccess &&
-        !_retryOnNetworkReturn && _recovery.take()) {
+    if (_isFeedVisible &&
+        !_joining &&
+        !_refreshing &&
+        !_joinSuccess &&
+        !_retryOnNetworkReturn &&
+        _recovery.take()) {
       _retryOnNetworkReturn = true;
       unawaited(_join());
     }
@@ -1208,6 +2059,7 @@ class _StreamPagerState extends State<_StreamPager>
         _joining ||
         _refreshing ||
         _deleting ||
+        _moving ||
         !_joinSuccess ||
         _refetchPrevPageForShift ||
         _nextPage != 2 ||
@@ -1225,6 +2077,7 @@ class _StreamPagerState extends State<_StreamPager>
           _joining ||
           _refreshing ||
           _deleting ||
+          _moving ||
           !_joinSuccess ||
           _refetchPrevPageForShift ||
           _nextPage != 2 ||
@@ -1297,16 +2150,6 @@ class _StreamPagerState extends State<_StreamPager>
     }
   }
 
-  void _cancelPendingPrefetch({required bool resetFailures}) {
-    _prefetchEpoch++;
-    _prefetchedPage = null;
-    _inFlightPagePrefetch = null;
-    _coverPrefetcher.cancelQueued(resetFailures: resetFailures);
-    if (resetFailures) {
-      _autoPrefetchAttempts.clear();
-    }
-  }
-
   List<ComicSimple> _dedupOfficialOrder(List<ComicSimple> incoming) {
     final unique = <ComicSimple>[];
     for (final comic in incoming) {
@@ -1338,6 +2181,7 @@ class _StreamPagerState extends State<_StreamPager>
     }
   }
 
+  @override
   void _syncBackToTop() {
     final control = widget.controller;
     if (control == null) return;
@@ -1392,6 +2236,7 @@ class _StreamPagerState extends State<_StreamPager>
         widget.sequentialOnly ||
         _refreshing ||
         _deleting ||
+        _moving ||
         target.page < 1) {
       return false;
     }
@@ -1624,7 +2469,8 @@ class _StreamPagerState extends State<_StreamPager>
       final wasAutomaticRecovery = _retryOnNetworkReturn;
       _retryOnNetworkReturn = false;
       _recovery.failed(
-        network: errorType('$e') == ERROR_TYPE_NETWORK &&
+        network:
+            errorType('$e') == ERROR_TYPE_NETWORK &&
             _networkPolicy.kind == FeedNetworkKind.offline,
         automatic: wasAutomaticRecovery,
       );
@@ -1649,7 +2495,7 @@ class _StreamPagerState extends State<_StreamPager>
     if (!mounted) {
       return;
     }
-    if (_deleting || _selected != null) {
+    if (_deleting || _moving || _selected != null) {
       if (silent) {
         _pendingSilentRefresh = true;
       }
@@ -1662,18 +2508,6 @@ class _StreamPagerState extends State<_StreamPager>
       return;
     }
     await _runRefresh(silent: silent);
-  }
-
-  void _flushPendingSilentRefreshIfReady() {
-    if (!mounted ||
-        !_pendingSilentRefresh ||
-        _deleting ||
-        _selected != null ||
-        _refreshing) {
-      return;
-    }
-    _pendingSilentRefresh = false;
-    unawaited(_runRefresh(silent: true));
   }
 
   Future<void> _onRefresh() async {
@@ -1786,130 +2620,6 @@ class _StreamPagerState extends State<_StreamPager>
     } finally {
       _flushPendingSilentRefreshIfReady();
     }
-  }
-
-  @override
-  Future<void> _deleteItems(
-    List<ComicSimple> targets, {
-    required bool isBatch,
-  }) async {
-    if (_deleting || targets.isEmpty) {
-      return;
-    }
-    final loadVersion = _loadVersion;
-    setState(() {
-      _deleting = true;
-    });
-    _syncPrefetchActivity();
-    ComicDeleteResult result;
-    try {
-      if (widget.onDeleteItems != null) {
-        result = await widget.onDeleteItems!(targets);
-      } else {
-        result = await _runDefaultDelete(
-          items: targets,
-          isHistoryPager: _isHistoryPager,
-        );
-      }
-    } catch (e) {
-      result = ComicDeleteResult(
-        removed: const <ComicSimple>[],
-        failed: targets,
-        lastError: e,
-      );
-    }
-    if (!mounted) {
-      return;
-    }
-
-    final stale = loadVersion != _loadVersion;
-    final removedKeys = result.removed.map(_comicItemKey).toSet();
-    final failedKeys = result.failed.map(_comicItemKey).toSet();
-    final hadMoreUnloadedPages = _nextPage <= _maxPage;
-    var shouldBackfill = false;
-
-    if (removedKeys.isNotEmpty) {
-      _cancelPendingPrefetch(resetFailures: false);
-      if (_refreshing || _joining) {
-        _removedDuringLoad.addAll(removedKeys);
-      }
-    }
-
-    setState(() {
-      _deleting = false;
-      if (removedKeys.isNotEmpty) {
-        final oldLength = _data.length;
-        _positionByComic.removeWhere(
-          (item, _) => removedKeys.contains(_comicItemKey(item)),
-        );
-        _data.removeWhere((item) => removedKeys.contains(_comicItemKey(item)));
-        final removedAnyFromCurrent = _data.length != oldLength;
-        if (removedAnyFromCurrent) {
-          _seenComicIds
-            ..clear()
-            ..addAll(_data.where((e) => e.id > 0).map((e) => e.id));
-        }
-        if (_selected != null) {
-          _updateSelected(
-            _nextSelectionAfterDelete(
-              selected: _selected!,
-              currentData: _data,
-              removedKeys: removedKeys,
-              failedKeys: failedKeys,
-              stale: stale,
-            ),
-          );
-        }
-        if (removedAnyFromCurrent && _data.isEmpty) {
-          _updateSelected(null);
-          _loadedPagesInStream = 0;
-          _shortFirstPagePrefetchTriggered = false;
-          if (!_joining && !_refreshing) {
-            if (hadMoreUnloadedPages) {
-              _nextPage = 1;
-              _refetchPrevPageForShift = false;
-              _joinSuccess = true;
-              _joinError = null;
-              shouldBackfill = true;
-            } else if (!stale) {
-              _maxPage = 1;
-              _nextPage = 2;
-              _refetchPrevPageForShift = false;
-              _joinSuccess = true;
-              _joinError = null;
-            }
-          }
-        } else if (removedAnyFromCurrent &&
-            hadMoreUnloadedPages &&
-            !_joining &&
-            !_refreshing) {
-          _refetchPrevPageForShift = true;
-        }
-      }
-    });
-    _syncBackToTop();
-    _syncPrefetchActivity();
-
-    if (shouldBackfill) {
-      _pendingSilentRefresh = false;
-      unawaited(_join());
-    } else {
-      _flushPendingSilentRefreshIfReady();
-    }
-    if (stale) {
-      return;
-    }
-
-    _showDeleteResultToast(
-      context,
-      removedCount: removedKeys.length,
-      failedCount: failedKeys.length,
-      isBatch: isBatch,
-      isHistoryPager: _isHistoryPager,
-      isShelfRemove: _isShelfRemoveMode,
-      missingTargetCount: result.missingTargetCount,
-      failureMessage: result.failureMessage,
-    );
   }
 
   void _startBackgroundPagePrefetch(
@@ -2056,18 +2766,6 @@ class _StreamPagerState extends State<_StreamPager>
     _coverPrefetcher.scheduleCovers(urls, cacheWidth: coverCacheWidth);
   }
 
-  @override
-  void _updateSelected(List<ComicSimple>? next) {
-    final wasSelecting = _selected != null;
-    _selected = next;
-    final nowSelecting = _selected != null;
-    if (wasSelecting != nowSelecting) {
-      widget.onSelectionModeChanged?.call(nowSelecting);
-    }
-  }
-
-  bool get _enableViewedMark => widget.showViewedMark && showViewedMark;
-
   Future<Map<String, bool>?> _fetchViewedMarksFor(
     List<ComicSimple> comics, {
     bool forceRefresh = false,
@@ -2091,111 +2789,6 @@ class _StreamPagerState extends State<_StreamPager>
     } catch (_) {
       return null;
     }
-  }
-
-  Future<void> _refreshViewedMarkFor(ComicSimple comic) async {
-    if (!_enableViewedMark) {
-      return;
-    }
-    try {
-      final viewed = await methods.hasViewLog(comic.id);
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _viewedMap[comic.id.toString()] = viewed;
-      });
-    } catch (_) {}
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _networkPolicy.addListener(_onFeedNetworkPolicyChanged);
-    unawaited(_networkPolicy.ensureInitialized());
-    _lastNetworkKind = _networkPolicy.kind;
-    _lastNetworkEager = _networkPolicy.eager;
-    _coverPrefetcher.setActive(_isPrefetchActive);
-    _controller = ScrollController();
-    widget.controller?._attach(this);
-    _join();
-  }
-
-  @override
-  void didUpdateWidget(covariant _StreamPager oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller) {
-      oldWidget.controller?._detach(this);
-      widget.controller?._attach(this);
-      _syncBackToTop();
-    }
-    if (oldWidget.sequentialOnly != widget.sequentialOnly) {
-      _syncPrefetchActivity();
-    }
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final route = ModalRoute.of(context);
-    if (route != null && !identical(route, _subscribedRoute)) {
-      if (_subscribedRoute != null) {
-        routeObserver.unsubscribe(this);
-      }
-      routeObserver.subscribe(this, route);
-      _subscribedRoute = route;
-    }
-    final nextTabActive = FeedVisibilityScope.isActiveOf(context);
-    if (_tabActive != nextTabActive) {
-      _tabActive = nextTabActive;
-      _syncPrefetchActivity();
-    }
-  }
-
-  @override
-  void didPushNext() {
-    if (_routeCovered) {
-      return;
-    }
-    _routeCovered = true;
-    _syncPrefetchActivity(triggerRebuild: true);
-  }
-
-  @override
-  void didPopNext() {
-    if (!_routeCovered) {
-      return;
-    }
-    _routeCovered = false;
-    _syncPrefetchActivity(triggerRebuild: true);
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    final resumed = state == AppLifecycleState.resumed;
-    if (_appResumed != resumed) {
-      _appResumed = resumed;
-      _syncPrefetchActivity(triggerRebuild: true);
-    }
-  }
-
-  @override
-  void dispose() {
-    _loadVersion++;
-    _clearActiveJoin();
-    widget.controller?._detach(this);
-    _networkPolicy.removeListener(_onFeedNetworkPolicyChanged);
-    _cancelPendingPrefetch(resetFailures: true);
-    _coverPrefetcher.dispose();
-    _feedVisibleNotifier.dispose();
-    WidgetsBinding.instance.removeObserver(this);
-    if (_subscribedRoute != null) {
-      routeObserver.unsubscribe(this);
-      _subscribedRoute = null;
-    }
-    _controller.dispose();
-    super.dispose();
   }
 
   void _onScrollMetrics(FeedScrollSnapshot snapshot) {
@@ -2517,6 +3110,18 @@ class _StreamPagerState extends State<_StreamPager>
     );
   }
 
+  Future<void> _handleSwitchMirror() async {
+    final changed = await chooseHost(context);
+    if (!changed || !widget.refreshOnHostChange || !mounted) {
+      return;
+    }
+    _recovery.clear();
+    _retryOnNetworkReturn = false;
+    _networkEstimator.resetBackoffOnManualAction();
+    _autoPrefetchAttempts.remove(_effectiveNextPageToFetch);
+    _join();
+  }
+
   Widget _buildStreamBody(BuildContext context) {
     if (_data.isEmpty) {
       if (_joining && !_hasLoadedOnce) {
@@ -2535,6 +3140,7 @@ class _StreamPagerState extends State<_StreamPager>
               _autoPrefetchAttempts.remove(_effectiveNextPageToFetch);
               _join();
             },
+            onSwitchMirror: () => unawaited(_handleSwitchMirror()),
           ),
         );
       }
@@ -2549,6 +3155,17 @@ class _StreamPagerState extends State<_StreamPager>
         );
       }
     }
+    final visibleData = _visibleData;
+    if (visibleData.isEmpty && widget.itemFilter != null) {
+      return RefreshIndicator(
+        onRefresh: _onRefresh,
+        child: _buildFilterEmptyView(
+          context,
+          title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
+          onClearFilter: widget.onClearFilter,
+        ),
+      );
+    }
     return FeedVisibilityScope(
       isActive: _isFeedVisible,
       activeListenable: _feedVisibleNotifier,
@@ -2560,7 +3177,7 @@ class _StreamPagerState extends State<_StreamPager>
           onScrollMetrics: _onScrollMetrics,
           onCoverNetworkMetric: _networkEstimator.recordCoverMetric,
           onCoverNetworkError: _networkEstimator.recordCoverFailure,
-          data: _data,
+          data: visibleData,
           selected: _selected,
           showViewedMark: _enableViewedMark,
           viewedMap: _viewedMap,
@@ -2580,7 +3197,7 @@ class _StreamPagerState extends State<_StreamPager>
           onRequestRemoveFavourite: widget.showShelfItemRemoveAction
               ? _onTapSingleRemove
               : null,
-          deleting: _deleting,
+          deleting: _isMutating,
         ),
       ),
     );
@@ -2597,10 +3214,8 @@ class _StreamPagerState extends State<_StreamPager>
   }
 
   PreferredSize _buildPagerBar() {
+    final visibleData = _visibleData;
     final selecting = _selected != null;
-    final allSelected =
-        selecting && _data.isNotEmpty && _selected!.length >= _data.length;
-    final errorColor = Theme.of(context).colorScheme.error;
     return PreferredSize(
       preferredSize: const Size.fromHeight(44),
       child: MediaQuery.withClampedTextScaling(
@@ -2662,73 +3277,24 @@ class _StreamPagerState extends State<_StreamPager>
                     ),
                   _buildPagerBarAction(
                     label: '选择',
-                    onTap: _data.isEmpty
+                    onTap: visibleData.isEmpty
                         ? null
                         : () {
                             _updateSelected([]);
                             setState(() {});
                           },
-                    color: _data.isEmpty ? Colors.grey : null,
+                    color: visibleData.isEmpty ? Colors.grey : null,
                   ),
                   _buildPagerBarAction(
                     label: '下载',
                     onTap: null,
                     color: Colors.grey,
                   ),
-                ] else ...[
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: Text(
-                        "已选 ${_selected!.length}",
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ),
+                ] else
+                  ..._buildSelectionBarActions(
+                    context,
+                    visibleData: visibleData,
                   ),
-                  _buildPagerBarAction(
-                    label: allSelected ? '全不选' : '全选',
-                    compact: _isShelfRemoveMode,
-                    onTap: _data.isEmpty
-                        ? null
-                        : () {
-                            _updateSelected(
-                              allSelected
-                                  ? <ComicSimple>[]
-                                  : List<ComicSimple>.from(_data),
-                            );
-                            setState(() {});
-                          },
-                  ),
-                  _buildPagerBarAction(
-                    label: '下载',
-                    compact: _isShelfRemoveMode,
-                    onTap: _enqueuing ? null : _onTapDownloadSelected,
-                    color: _enqueuing ? Colors.grey : null,
-                  ),
-                  if (_canDeleteItems)
-                    _buildPagerBarAction(
-                      label: _deleting
-                          ? _effectiveDeletingLabel
-                          : _effectiveDeleteLabel,
-                      compact: _isShelfRemoveMode,
-                      onTap: _deleting ? null : _onTapBatchDelete,
-                      color: _deleting ? Colors.grey : errorColor,
-                    ),
-                  _buildPagerBarAction(
-                    label: '取消',
-                    compact: _isShelfRemoveMode,
-                    onTap: () {
-                      _updateSelected(null);
-                      setState(() {});
-                      _flushPendingSilentRefreshIfReady();
-                    },
-                  ),
-                ],
               ],
             ),
           ),
@@ -2738,52 +3304,36 @@ class _StreamPagerState extends State<_StreamPager>
   }
 }
 
-class _PagerPager extends StatefulWidget {
-  final List<PagerMenu> menus;
-  final Future<FetchComicResult> Function(int page) onPage;
-  final bool showViewedMark;
-  final ValueChanged<bool>? onSelectionModeChanged;
-  final FeedPrefetchConfig prefetchConfig;
-  final String emptyTitle;
-  final Future<ComicDeleteResult> Function(List<ComicSimple> items)?
-  onDeleteItems;
-  final ComicPagerController? controller;
-  // Opt-in cursor lists may advance only by an explicit adjacent Next action.
-  final bool sequentialOnly;
-  final bool longPressToSelect;
-  final bool showShelfItemRemoveAction;
-  final String? deleteActionLabel;
-  final String? deletingActionLabel;
-  final ComicPagerTestDependencies? testDependencies;
-
+class _PagerPager extends _ComicPagerModeWidget {
   const _PagerPager({
-    Key? key,
-    required this.onPage,
-    required this.menus,
-    required this.showViewedMark,
-    this.onSelectionModeChanged,
-    this.prefetchConfig = const FeedPrefetchConfig(),
-    this.emptyTitle = '暂无内容',
-    this.onDeleteItems,
-    this.controller,
-    this.sequentialOnly = false,
-    this.longPressToSelect = false,
-    this.showShelfItemRemoveAction = false,
-    this.deleteActionLabel,
-    this.deletingActionLabel,
-    this.testDependencies,
-  }) : super(key: key);
+    required super.onPage,
+    required super.menus,
+    required super.showViewedMark,
+    super.onSelectionModeChanged,
+    super.prefetchConfig,
+    super.emptyTitle,
+    super.onDeleteItems,
+    super.onMoveItems,
+    super.itemFilter,
+    super.onClearFilter,
+    super.filterEmptyTitle,
+    super.controller,
+    super.sequentialOnly,
+    super.longPressToSelect,
+    super.showShelfItemRemoveAction,
+    super.deleteActionLabel,
+    super.deletingActionLabel,
+    super.moveActionLabel,
+    super.movingActionLabel,
+    super.refreshOnHostChange,
+    super.testDependencies,
+  });
 
   @override
   State<StatefulWidget> createState() => _PagerPagerState();
 }
 
-class _PagerPagerState extends State<_PagerPager>
-    with
-        RouteAware,
-        WidgetsBindingObserver,
-        _PagerSelectionActionsMixin<_PagerPager>
-    implements _ComicPagerPositionDelegate {
+class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
   final TextEditingController _textEditController = TextEditingController(
     text: '',
   );
@@ -2791,85 +3341,70 @@ class _PagerPagerState extends State<_PagerPager>
   int? _verifiedPage;
   int? _appliedPage;
   int _currentPage = 1;
-  int _maxPage = 1;
-  @override
-  int _loadVersion = 0;
-  int _prefetchEpoch = 0;
-  final List<ComicSimple> _data = [];
-  final Set<String> _removedDuringLoad = <String>{};
-  final Map<String, bool> _viewedMap = {};
   bool _loading = true;
-  bool _refreshing = false;
-  bool _pendingSilentRefresh = false;
   Object? _error;
   StackTrace? _stackTrace;
 
-  @override
-  String? get _deleteActionLabel => widget.deleteActionLabel;
-
-  @override
-  String? get _deletingActionLabel => widget.deletingActionLabel;
-
-  late final FeedNetworkPolicy _networkPolicy =
-      widget.testDependencies?.networkPolicy ?? feedNetwork;
-  FeedNetworkKind? _lastNetworkKind;
-  bool? _lastNetworkEager;
-
-  late final FeedNetworkEstimator _networkEstimator = FeedNetworkEstimator(
-    clock: widget.prefetchConfig.clock,
-  );
-  late final FeedCoverPrefetcher _coverPrefetcher = FeedCoverPrefetcher(
-    estimator: _networkEstimator,
-    config: widget.prefetchConfig,
-  );
-  ModalRoute<void>? _subscribedRoute;
-  bool _tabActive = true;
-  bool _routeCovered = false;
-  bool _appResumed = true;
-  final ValueNotifier<bool> _feedVisibleNotifier = ValueNotifier<bool>(true);
   _PrefetchedPageEntry? _prefetchedNextPage;
-  _InFlightPagePrefetch? _inFlightPagePrefetch;
   Completer<void>? _activeLoadCompleter;
   int? _loadingPage;
-  final Map<int, int> _autoPrefetchAttempts = <int, int>{};
 
-  bool get _isHistoryPager =>
-      widget.menus.any((m) => m.name == _historyDeleteMenuName);
+  @override
+  bool get _isPageLoadOrRefreshInFlight => _loading || _refreshing;
 
-  bool get _canDeleteItems =>
-      widget.onDeleteItems != null ||
-      _isHistoryPager ||
-      _data.any((item) => item.favouriteId > 0);
-
-  List<PagerMenu> get _effectiveMenus {
-    if (!_isHistoryPager || widget.onDeleteItems != null) {
-      return widget.menus;
-    }
-    return widget.menus
-        .map((menu) {
-          if (menu.name == _historyDeleteMenuName) {
-            return PagerMenu(
-              name: menu.name,
-              callback: (item) =>
-                  _deleteItems(<ComicSimple>[item], isBatch: false),
-            );
-          }
-          return menu;
-        })
-        .toList(growable: false);
+  @override
+  void _onPagerInit() {
+    _load(fromInitState: true);
   }
 
-  bool get _isFeedVisible => _tabActive && !_routeCovered && _appResumed;
+  @override
+  void _clearPrefetchedPage() {
+    _prefetchedNextPage = null;
+  }
 
-  bool get _isPrefetchActive =>
-      mounted &&
-      !widget.sequentialOnly &&
-      widget.prefetchConfig.enabled &&
-      _isFeedVisible &&
-      pagerNetworkAllowsPrefetch(_networkPolicy) &&
-      !_refreshing &&
-      !_deleting;
+  @override
+  void _clearActiveRequest() {
+    _clearActiveLoad();
+  }
 
+  @override
+  void _disposeModeControllers() {
+    _textEditController.dispose();
+    _viewport.scroll.dispose();
+  }
+
+  @override
+  void _startPendingSilentRefresh() {
+    unawaited(_runPullRefresh(targetPage: 1, silent: true));
+  }
+
+  @override
+  bool _reconcileAfterItemsRemoved({
+    required bool removedAnyFromCurrent,
+    required bool stale,
+  }) {
+    var shouldReloadPage = false;
+    if (removedAnyFromCurrent && _data.isEmpty && !_loading && !_refreshing) {
+      _updateSelected(null);
+      if (_currentPage < _maxPage) {
+        shouldReloadPage = true;
+      } else if (_currentPage > 1) {
+        _currentPage = _currentPage - 1;
+        _maxPage = math.max(1, _currentPage);
+        shouldReloadPage = true;
+      } else {
+        _maxPage = 1;
+      }
+    }
+    return shouldReloadPage;
+  }
+
+  @override
+  void _triggerPostMutationReload() {
+    unawaited(_load());
+  }
+
+  @override
   void _syncBackToTop() {
     widget.controller?._showFor(
       this,
@@ -2911,6 +3446,7 @@ class _PagerPagerState extends State<_PagerPager>
         widget.sequentialOnly ||
         _refreshing ||
         _deleting ||
+        _moving ||
         target.page < 1) {
       return false;
     }
@@ -2969,21 +3505,7 @@ class _PagerPagerState extends State<_PagerPager>
     return moved;
   }
 
-  void _syncPrefetchActivity({bool triggerRebuild = false}) {
-    final feedVisible = _isFeedVisible;
-    if (_feedVisibleNotifier.value != feedVisible) {
-      _feedVisibleNotifier.value = feedVisible;
-    }
-    final active = _isPrefetchActive;
-    _coverPrefetcher.setActive(active);
-    if (!active) {
-      _cancelPendingPrefetch(resetFailures: false);
-    }
-    if (triggerRebuild && mounted) {
-      setState(() {});
-    }
-  }
-
+  @override
   void _onFeedNetworkPolicyChanged() {
     if (!mounted) return;
     final policyChanged =
@@ -3005,28 +3527,6 @@ class _PagerPagerState extends State<_PagerPager>
       completer.complete();
     }
   }
-
-  void _cancelPendingPrefetch({required bool resetFailures}) {
-    _prefetchEpoch++;
-    _prefetchedNextPage = null;
-    _inFlightPagePrefetch = null;
-    _coverPrefetcher.cancelQueued(resetFailures: resetFailures);
-    if (resetFailures) {
-      _autoPrefetchAttempts.clear();
-    }
-  }
-
-  @override
-  void _updateSelected(List<ComicSimple>? next) {
-    final wasSelecting = _selected != null;
-    _selected = next;
-    final nowSelecting = _selected != null;
-    if (wasSelecting != nowSelecting) {
-      widget.onSelectionModeChanged?.call(nowSelecting);
-    }
-  }
-
-  bool get _enableViewedMark => widget.showViewedMark && showViewedMark;
 
   void _applyState(VoidCallback fn, {required bool useSetState}) {
     if (useSetState) {
@@ -3054,21 +3554,6 @@ class _PagerPagerState extends State<_PagerPager>
     } catch (_) {
       return null;
     }
-  }
-
-  Future<void> _refreshViewedMarkFor(ComicSimple comic) async {
-    if (!_enableViewedMark) {
-      return;
-    }
-    try {
-      final viewed = await methods.hasViewLog(comic.id);
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _viewedMap[comic.id.toString()] = viewed;
-      });
-    } catch (_) {}
   }
 
   void _resetScrollToTopForPageChange(int page) {
@@ -3419,7 +3904,7 @@ class _PagerPagerState extends State<_PagerPager>
     if (!mounted) {
       return;
     }
-    if (_deleting || _selected != null) {
+    if (_deleting || _moving || _selected != null) {
       if (silent) {
         _pendingSilentRefresh = true;
       }
@@ -3432,18 +3917,6 @@ class _PagerPagerState extends State<_PagerPager>
       return;
     }
     await _runPullRefresh(targetPage: 1, silent: silent);
-  }
-
-  void _flushPendingSilentRefreshIfReady() {
-    if (!mounted ||
-        !_pendingSilentRefresh ||
-        _deleting ||
-        _selected != null ||
-        _refreshing) {
-      return;
-    }
-    _pendingSilentRefresh = false;
-    unawaited(_runPullRefresh(targetPage: 1, silent: true));
   }
 
   Future<void> _onPullRefresh() async {
@@ -3527,201 +4000,6 @@ class _PagerPagerState extends State<_PagerPager>
   }
 
   @override
-  Future<void> _deleteItems(
-    List<ComicSimple> targets, {
-    required bool isBatch,
-  }) async {
-    if (_deleting || targets.isEmpty) {
-      return;
-    }
-    final loadVersion = _loadVersion;
-    setState(() {
-      _deleting = true;
-    });
-    _syncPrefetchActivity();
-    ComicDeleteResult result;
-    try {
-      if (widget.onDeleteItems != null) {
-        result = await widget.onDeleteItems!(targets);
-      } else {
-        result = await _runDefaultDelete(
-          items: targets,
-          isHistoryPager: _isHistoryPager,
-        );
-      }
-    } catch (e) {
-      result = ComicDeleteResult(
-        removed: const <ComicSimple>[],
-        failed: targets,
-        lastError: e,
-      );
-    }
-    if (!mounted) {
-      return;
-    }
-
-    final stale = loadVersion != _loadVersion;
-    final removedKeys = result.removed.map(_comicItemKey).toSet();
-    final failedKeys = result.failed.map(_comicItemKey).toSet();
-    var shouldReloadPage = false;
-
-    if (removedKeys.isNotEmpty) {
-      _cancelPendingPrefetch(resetFailures: false);
-      if (_loading || _refreshing) {
-        _removedDuringLoad.addAll(removedKeys);
-      }
-    }
-
-    setState(() {
-      _deleting = false;
-      if (removedKeys.isNotEmpty) {
-        final oldLength = _data.length;
-        _data.removeWhere((item) => removedKeys.contains(_comicItemKey(item)));
-        final removedAnyFromCurrent = _data.length != oldLength;
-        if (_selected != null) {
-          _updateSelected(
-            _nextSelectionAfterDelete(
-              selected: _selected!,
-              currentData: _data,
-              removedKeys: removedKeys,
-              failedKeys: failedKeys,
-              stale: stale,
-            ),
-          );
-        }
-        if (removedAnyFromCurrent &&
-            _data.isEmpty &&
-            !_loading &&
-            !_refreshing) {
-          _updateSelected(null);
-          if (_currentPage < _maxPage) {
-            shouldReloadPage = true;
-          } else if (_currentPage > 1) {
-            _currentPage = _currentPage - 1;
-            _maxPage = math.max(1, _currentPage);
-            shouldReloadPage = true;
-          } else {
-            _maxPage = 1;
-          }
-        }
-      }
-    });
-    _syncBackToTop();
-    _syncPrefetchActivity();
-
-    if (shouldReloadPage) {
-      _pendingSilentRefresh = false;
-      unawaited(_load());
-    } else {
-      _flushPendingSilentRefreshIfReady();
-    }
-    if (stale) {
-      return;
-    }
-
-    _showDeleteResultToast(
-      context,
-      removedCount: removedKeys.length,
-      failedCount: failedKeys.length,
-      isBatch: isBatch,
-      isHistoryPager: _isHistoryPager,
-      isShelfRemove: _isShelfRemoveMode,
-      missingTargetCount: result.missingTargetCount,
-      failureMessage: result.failureMessage,
-    );
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _networkPolicy.addListener(_onFeedNetworkPolicyChanged);
-    unawaited(_networkPolicy.ensureInitialized());
-    _lastNetworkKind = _networkPolicy.kind;
-    _lastNetworkEager = _networkPolicy.eager;
-    _coverPrefetcher.setActive(_isPrefetchActive);
-    widget.controller?._attach(this);
-    _load(fromInitState: true);
-  }
-
-  @override
-  void didUpdateWidget(covariant _PagerPager oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller) {
-      oldWidget.controller?._detach(this);
-      widget.controller?._attach(this);
-      _syncBackToTop();
-    }
-    if (oldWidget.sequentialOnly != widget.sequentialOnly) {
-      _syncPrefetchActivity();
-    }
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final route = ModalRoute.of(context);
-    if (route != null && !identical(route, _subscribedRoute)) {
-      if (_subscribedRoute != null) {
-        routeObserver.unsubscribe(this);
-      }
-      routeObserver.subscribe(this, route);
-      _subscribedRoute = route;
-    }
-    final nextTabActive = FeedVisibilityScope.isActiveOf(context);
-    if (_tabActive != nextTabActive) {
-      _tabActive = nextTabActive;
-      _syncPrefetchActivity();
-    }
-  }
-
-  @override
-  void didPushNext() {
-    if (_routeCovered) {
-      return;
-    }
-    _routeCovered = true;
-    _syncPrefetchActivity(triggerRebuild: true);
-  }
-
-  @override
-  void didPopNext() {
-    if (!_routeCovered) {
-      return;
-    }
-    _routeCovered = false;
-    _syncPrefetchActivity(triggerRebuild: true);
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    final resumed = state == AppLifecycleState.resumed;
-    if (_appResumed != resumed) {
-      _appResumed = resumed;
-      _syncPrefetchActivity(triggerRebuild: true);
-    }
-  }
-
-  @override
-  void dispose() {
-    _loadVersion++;
-    _clearActiveLoad();
-    widget.controller?._detach(this);
-    _networkPolicy.removeListener(_onFeedNetworkPolicyChanged);
-    _cancelPendingPrefetch(resetFailures: true);
-    _coverPrefetcher.dispose();
-    _feedVisibleNotifier.dispose();
-    WidgetsBinding.instance.removeObserver(this);
-    if (_subscribedRoute != null) {
-      routeObserver.unsubscribe(this);
-      _subscribedRoute = null;
-    }
-    _textEditController.dispose();
-    _viewport.scroll.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     if (_error != null) {
       return ContentError(
@@ -3729,11 +4007,13 @@ class _PagerPagerState extends State<_PagerPager>
         stackTrace: _stackTrace,
         onRefresh: _onRefresh,
         showDetail: false,
+        refreshOnHostChange: widget.refreshOnHostChange,
       );
     }
     if (_loading) {
       return const ContentLoading(label: '加载中');
     }
+    final visibleData = _visibleData;
     return Scaffold(
       appBar: _buildPagerBar(),
       body: FeedVisibilityScope(
@@ -3747,9 +4027,15 @@ class _PagerPagerState extends State<_PagerPager>
                   title: widget.emptyTitle,
                   onRefresh: _onPullRefresh,
                 )
+              : (visibleData.isEmpty && widget.itemFilter != null)
+              ? _buildFilterEmptyView(
+                  context,
+                  title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
+                  onClearFilter: widget.onClearFilter,
+                )
               : ComicList(
                   controller: _viewport.scroll,
-                  data: _data,
+                  data: visibleData,
                   selected: _selected,
                   showViewedMark: _enableViewedMark,
                   viewedMap: _viewedMap,
@@ -3771,7 +4057,7 @@ class _PagerPagerState extends State<_PagerPager>
                   onRequestRemoveFavourite: widget.showShelfItemRemoveAction
                       ? _onTapSingleRemove
                       : null,
-                  deleting: _deleting,
+                  deleting: _isMutating,
                 ),
         ),
       ),
@@ -3779,10 +4065,8 @@ class _PagerPagerState extends State<_PagerPager>
   }
 
   PreferredSize _buildPagerBar() {
+    final visibleData = _visibleData;
     final selecting = _selected != null;
-    final allSelected =
-        selecting && _data.isNotEmpty && _selected!.length >= _data.length;
-    final errorColor = Theme.of(context).colorScheme.error;
     return PreferredSize(
       preferredSize: const Size.fromHeight(50),
       child: MediaQuery.withClampedTextScaling(
@@ -3890,13 +4174,13 @@ class _PagerPagerState extends State<_PagerPager>
                   ),
                   _buildPagerBarAction(
                     label: '选择',
-                    onTap: _data.isEmpty
+                    onTap: visibleData.isEmpty
                         ? null
                         : () {
                             _updateSelected([]);
                             setState(() {});
                           },
-                    color: _data.isEmpty ? Colors.grey : null,
+                    color: visibleData.isEmpty ? Colors.grey : null,
                   ),
                   Row(
                     mainAxisSize: MainAxisSize.min,
@@ -3934,60 +4218,11 @@ class _PagerPagerState extends State<_PagerPager>
                       ),
                     ],
                   ),
-                ] else ...[
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: Text(
-                        "已选 ${_selected!.length}",
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ),
+                ] else
+                  ..._buildSelectionBarActions(
+                    context,
+                    visibleData: visibleData,
                   ),
-                  _buildPagerBarAction(
-                    label: allSelected ? '全不选' : '全选',
-                    compact: _isShelfRemoveMode,
-                    onTap: _data.isEmpty
-                        ? null
-                        : () {
-                            _updateSelected(
-                              allSelected
-                                  ? <ComicSimple>[]
-                                  : List<ComicSimple>.from(_data),
-                            );
-                            setState(() {});
-                          },
-                  ),
-                  _buildPagerBarAction(
-                    label: '下载',
-                    compact: _isShelfRemoveMode,
-                    onTap: _enqueuing ? null : _onTapDownloadSelected,
-                    color: _enqueuing ? Colors.grey : null,
-                  ),
-                  if (_canDeleteItems)
-                    _buildPagerBarAction(
-                      label: _deleting
-                          ? _effectiveDeletingLabel
-                          : _effectiveDeleteLabel,
-                      compact: _isShelfRemoveMode,
-                      onTap: _deleting ? null : _onTapBatchDelete,
-                      color: _deleting ? Colors.grey : errorColor,
-                    ),
-                  _buildPagerBarAction(
-                    label: '取消',
-                    compact: _isShelfRemoveMode,
-                    onTap: () {
-                      _updateSelected(null);
-                      setState(() {});
-                      _flushPendingSilentRefreshIfReady();
-                    },
-                  ),
-                ],
               ],
             ),
           ),

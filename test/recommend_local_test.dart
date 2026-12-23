@@ -157,8 +157,7 @@ class _FakeShelfRepo implements ShelfRepository {
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
-  }) async =>
-      snapshot;
+  }) async => snapshot;
 
   @override
   Future<Map<int, ShelfMarker>> clearAllMarkers() async => const {};
@@ -174,27 +173,24 @@ class _FakeShelfRepo implements ShelfRepository {
     int comicId,
     bool readLater, {
     String? titleSnapshot,
-  }) async =>
-      const ShelfLaterMutationResult(
-        comicId: 0,
-        isLater: false,
-        previousMarker: ShelfMarker.empty,
-        currentMarker: ShelfMarker.empty,
-        markers: <int, ShelfMarker>{},
-      );
+  }) async => const ShelfLaterMutationResult(
+    comicId: 0,
+    isLater: false,
+    previousMarker: ShelfMarker.empty,
+    currentMarker: ShelfMarker.empty,
+    markers: <int, ShelfMarker>{},
+  );
 
   @override
   Future<Map<int, ShelfMarker>> setTags(
     int comicId,
     Iterable<String> tags,
-  ) async =>
-      const {};
+  ) async => const {};
 
   @override
   Future<Map<int, ShelfMarker>> undoLaterMutation(
     ShelfLaterMutationResult mutation,
-  ) async =>
-      const {};
+  ) async => const {};
 }
 
 ShelfItem _makeShelfItem({
@@ -538,8 +534,9 @@ void main() {
             'last_page': 8,
             'viewed_at': 1700000012000,
           });
-          await ShelfMarkerStore(nowMs: () => 1700000020000)
-              .setTags(202, const <String>['奇幻', '冒险']);
+          await ShelfMarkerStore(
+            nowMs: () => 1700000020000,
+          ).setTags(202, const <String>['奇幻', '冒险']);
         });
 
         final openedIds = <int>[];
@@ -569,7 +566,8 @@ void main() {
         await tester.tap(find.byKey(recommendOptInEnableButtonKey));
         await pumpUntil(
           tester,
-          () => controller.snapshot.rankedItems.any((item) => item.workId == 201),
+          () =>
+              controller.snapshot.rankedItems.any((item) => item.workId == 201),
         );
         // Summary counts live in the header above lazy ranked items; verify before scrolling down.
         final untaggedSummary = find.textContaining('未标注本地作品：1 条（其中历史 1 条）');
@@ -655,12 +653,18 @@ void main() {
           () => reloaded.loadView(forceReloadStore: true),
         );
         expect(reloadedSnap.isEnabled, isTrue);
-        expect(reloadedSnap.stored.feedback[201]?.vote, TagFeedbackVote.dislike);
+        expect(
+          reloadedSnap.stored.feedback[201]?.vote,
+          TagFeedbackVote.dislike,
+        );
         final shelfMarkersAfter = await runRealAsync<Map<int, ShelfMarker>>(
           tester,
           () => ShelfMarkerStore().loadMarkers(),
         );
-        expect(shelfMarkersAfter[202]?.tags, equals(const <String>['奇幻', '冒险']));
+        expect(
+          shelfMarkersAfter[202]?.tags,
+          equals(const <String>['奇幻', '冒险']),
+        );
 
         // Clear & Disable wipes lab_tag_recommend_v1, returns to default OFF,
         // and preserves shelf markers & SQLite history/downloads.
@@ -688,630 +692,721 @@ void main() {
           tester,
           () => ShelfMarkerStore().loadMarkers(),
         );
-        expect(shelfMarkersFinal[202]?.tags, equals(const <String>['奇幻', '冒险']));
+        expect(
+          shelfMarkersFinal[202]?.tags,
+          equals(const <String>['奇幻', '冒险']),
+        );
 
         await unmountAndDrain(tester);
       },
     );
   });
 
-  group('Official folder read-only local snapshot (explicit select -> confirm, no silent fetch/pagination)', () {
-    testWidgets(
-      'blocks when logged out with zero calls; when logged in requires choose -> confirm, fetches single page, intersects tagged IDs only, shows missing count, leaks zero account data',
-      (tester) async {
-        final kv = _MemoryRecommendKv();
-        final dataset = buildRecommendLocalDataset(<ShelfItem>[
-          _makeShelfItem(
-            id: 301,
-            title: '本地带标签本1',
-            downloadTags: const <String>['纯爱'],
-          ),
-          _makeShelfItem(
-            id: 302,
-            title: '本地带标签本2',
-            customTags: const <String>['奇幻'],
-          ),
-        ]);
-        final folderFake = _FakeOfficialFolderSource(
-          isLoggedIn: false,
-          sessionScopeKey: 'https://secret.host|success|REAL_SECRET_USER',
-          folders: const <FavoritesPartitionDto>[
-            FavoritesPartitionDto(id: 42, name: '1'),
-            FavoritesPartitionDto(id: 99, name: '精选收藏'),
-          ],
-          pages: <String, FetchComicResult>{
-            '42:1': FetchComicResult(
-              comics: const <ComicSimple>[
-                ComicSimple(id: 302, cover: '', title: '本地带标签本2', favouriteId: 1),
-                ComicSimple(id: 9901, cover: '', title: '线上无本地标签私密本A', favouriteId: 2),
-                ComicSimple(id: 9902, cover: '', title: '线上无本地标签私密本B', favouriteId: 3),
+  group(
+    'Official folder read-only local snapshot (explicit select -> confirm, no silent fetch/pagination)',
+    () {
+      testWidgets(
+        'blocks when logged out with zero calls; when logged in requires choose -> confirm, fetches single page, intersects tagged IDs only, shows missing count, leaks zero account data',
+        (tester) async {
+          final kv = _MemoryRecommendKv();
+          final dataset = buildRecommendLocalDataset(<ShelfItem>[
+            _makeShelfItem(
+              id: 301,
+              title: '本地带标签本1',
+              downloadTags: const <String>['纯爱'],
+            ),
+            _makeShelfItem(
+              id: 302,
+              title: '本地带标签本2',
+              customTags: const <String>['奇幻'],
+            ),
+          ]);
+          final folderFake = _FakeOfficialFolderSource(
+            isLoggedIn: false,
+            sessionScopeKey: 'https://secret.host|success|REAL_SECRET_USER',
+            folders: const <FavoritesPartitionDto>[
+              FavoritesPartitionDto(id: 42, name: '1'),
+              FavoritesPartitionDto(id: 99, name: '精选收藏'),
+            ],
+            pages: <String, FetchComicResult>{
+              '42:1': FetchComicResult(
+                comics: const <ComicSimple>[
+                  ComicSimple(
+                    id: 302,
+                    cover: '',
+                    title: '本地带标签本2',
+                    favouriteId: 1,
+                  ),
+                  ComicSimple(
+                    id: 9901,
+                    cover: '',
+                    title: '线上无本地标签私密本A',
+                    favouriteId: 2,
+                  ),
+                  ComicSimple(
+                    id: 9902,
+                    cover: '',
+                    title: '线上无本地标签私密本B',
+                    favouriteId: 3,
+                  ),
+                ],
+                currentPage: 1,
+                maxPage: 3,
+              ),
+              '42:2': FetchComicResult(
+                comics: const <ComicSimple>[
+                  ComicSimple(
+                    id: 301,
+                    cover: '',
+                    title: '本地带标签本1',
+                    favouriteId: 4,
+                  ),
+                  ComicSimple(
+                    id: 9903,
+                    cover: '',
+                    title: '线上无本地标签私密本C',
+                    favouriteId: 5,
+                  ),
+                ],
+                currentPage: 2,
+                maxPage: 3,
+              ),
+            },
+          );
+
+          final controller = TagRecommendController(
+            store: RecommendStore(kv: kv, nowMs: () => 1700000500000),
+            localDataSource: _SpyLocalDataSource(dataset),
+            folderSource: folderFake,
+            now: () => DateTime.fromMillisecondsSinceEpoch(1700000500000),
+          );
+          await controller.setEnabled(true);
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: lightTheme,
+              home: RecommendScreen(controllerForTest: controller),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          // 1. Logged out -> clear notice, ZERO API calls.
+          await revealRecommendAction(
+            tester,
+            find.byKey(recommendOfficialFolderButtonKey),
+          );
+          await tester.tap(find.byKey(recommendOfficialFolderButtonKey));
+          await tester.pumpAndSettle();
+          expect(find.text('尚未登录官网账号'), findsOneWidget);
+          expect(folderFake.listCalls, 0);
+          expect(folderFake.fetchCalls, isEmpty);
+          await tester.tap(find.text('知道了'));
+          await tester.pumpAndSettle();
+
+          // 2. Logged in -> open dialog lists folders once, NEVER preselects any folder.
+          folderFake.isLoggedIn = true;
+          await revealRecommendAction(
+            tester,
+            find.byKey(recommendOfficialFolderButtonKey),
+          );
+          await tester.tap(find.byKey(recommendOfficialFolderButtonKey));
+          await tester.pumpAndSettle();
+          expect(folderFake.listCalls, 1);
+          expect(folderFake.fetchCalls, isEmpty);
+
+          final nextBtnBefore = tester.widget<FilledButton>(
+            find.byKey(recommendFolderChooseNextKey),
+          );
+          expect(nextBtnBefore.onPressed, isNull);
+
+          // User explicitly selects folder 42 ("1") -> taps Next -> Confirmation view.
+          await tester.tap(find.byKey(const Key('RECOMMEND_FOLDER_OPT_42')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(recommendFolderChooseNextKey));
+          await tester.pumpAndSettle();
+
+          expect(find.byKey(recommendFolderConfirmViewKey), findsOneWidget);
+          // The +50 default is whole-folder; this legacy test intentionally verifies
+          // the original single-page workflow, so select that mode explicitly.
+          await tester.tap(find.byKey(recommendFolderModeSingleKey));
+          await tester.pumpAndSettle();
+          expect(find.text('异步分析第 1 页'), findsOneWidget);
+          // Still zero page fetch calls before explicit confirm!
+          expect(folderFake.fetchCalls, isEmpty);
+
+          // User explicitly confirms -> fetches ONLY page 1 (no silent page 2/3!).
+          await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
+          await tester.pumpAndSettle();
+
+          expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
+          final snap = controller.snapshot.stored.folderSnapshot!;
+          expect(snap.folderId, 42);
+          expect(snap.taggedWorkIds, equals(const <int>[302]));
+          expect(snap.missingTagCount, 2);
+          expect(snap.fetchedPages, 1);
+          expect(snap.maxPage, 3);
+
+          // UI explicitly displays matched & missing counts + manual next-page option.
+          expect(find.byKey(recommendFolderSnapshotCardKey), findsOneWidget);
+          expect(
+            find.descendant(
+              of: find.byKey(recommendFolderSnapshotCardKey),
+              matching: find.textContaining('已分析 1 本 · 缺标签 2 本'),
+            ),
+            findsOneWidget,
+          );
+          expect(find.byKey(recommendFolderNextPageButtonKey), findsOneWidget);
+
+          // Folder snapshot boosts work 302 (奇幻) above 301 (纯爱).
+          expect(controller.snapshot.rankedItems.first.workId, 302);
+
+          // Verify zero account/host/title leakage; untagged IDs are persisted as IDs only.
+          final rawKv = kv.values[labTagRecommendPropertyKey] ?? '';
+          expect(rawKv, isNotEmpty);
+          expect(
+            controller.snapshot.stored.folderSnapshot?.untaggedWorkIds,
+            equals(const <int>[9901, 9902]),
+          );
+          expect(rawKv, isNot(contains('线上无本地标签私密本')));
+          expect(rawKv, isNot(contains('REAL_SECRET_USER')));
+          expect(rawKv, isNot(contains('secret.host')));
+
+          // 3. Explicit manual next-page button (user confirms) fetches page 2 only.
+          await tester.tap(find.byKey(recommendFolderNextPageButtonKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('确认读取'));
+          await tester.pumpAndSettle();
+
+          expect(
+            folderFake.fetchCalls,
+            equals(const <(int, int)>[(42, 1), (42, 2)]),
+          );
+          expect(
+            controller.snapshot.stored.folderSnapshot!.taggedWorkIds,
+            equals(const <int>[301, 302]),
+          );
+          expect(controller.snapshot.stored.folderSnapshot!.missingTagCount, 3);
+        },
+      );
+
+      test(
+        'aborts official folder capture if account/host session changes mid-flight',
+        () async {
+          final kv = _MemoryRecommendKv();
+          final dataset = buildRecommendLocalDataset(<ShelfItem>[
+            _makeShelfItem(
+              id: 301,
+              title: '本1',
+              downloadTags: const <String>['纯爱'],
+            ),
+          ]);
+          late _FakeOfficialFolderSource folderFake;
+          folderFake = _FakeOfficialFolderSource(
+            isLoggedIn: true,
+            sessionScopeKey: 'https://host-a.invalid|success|userA',
+            pages: <String, FetchComicResult>{
+              '10:1': const FetchComicResult(
+                comics: <ComicSimple>[
+                  ComicSimple(id: 301, cover: '', title: '本1', favouriteId: 1),
+                ],
+                currentPage: 1,
+                maxPage: 1,
+              ),
+            },
+            onFetchPageStarted: () {
+              // Simulate account switch mid-flight.
+              folderFake.sessionScopeKey =
+                  'https://host-a.invalid|success|userB';
+            },
+          );
+
+          final controller = TagRecommendController(
+            store: RecommendStore(kv: kv, nowMs: () => 1700000600000),
+            localDataSource: _SpyLocalDataSource(dataset),
+            folderSource: folderFake,
+            now: () => DateTime.fromMillisecondsSinceEpoch(1700000600000),
+          );
+          await controller.setEnabled(true);
+
+          await expectLater(
+            () => controller.captureOfficialFolderPage(
+              folderId: 10,
+              folderName: '目录A',
+              page: 1,
+            ),
+            throwsA(isA<RecommendFolderSessionChangedException>()),
+          );
+          expect(controller.snapshot.stored.folderSnapshot, isNull);
+        },
+      );
+
+      test(
+        'aborts official folder capture cleanly without crashing if clearAndDisable runs mid-flight',
+        () async {
+          final kv = _MemoryRecommendKv();
+          final dataset = buildRecommendLocalDataset(<ShelfItem>[
+            _makeShelfItem(
+              id: 301,
+              title: '本1',
+              downloadTags: const <String>['纯爱'],
+            ),
+          ]);
+          final fetchCompleter = Completer<FetchComicResult>();
+          final folderFake = _FakeOfficialFolderSource(
+            isLoggedIn: true,
+            sessionScopeKey: 'https://host-a.invalid|success|userA',
+          );
+          final controller = TagRecommendController(
+            store: RecommendStore(kv: kv, nowMs: () => 1700000600000),
+            localDataSource: _SpyLocalDataSource(dataset),
+            folderSource: _DelayedOfficialFolderSource(
+              delegate: folderFake,
+              pageFuture: fetchCompleter.future,
+            ),
+            now: () => DateTime.fromMillisecondsSinceEpoch(1700000600000),
+          );
+          await controller.setEnabled(true);
+
+          final pending = controller.captureOfficialFolderPage(
+            folderId: 10,
+            folderName: '目录A',
+            page: 1,
+          );
+          await Future<void>.delayed(Duration.zero);
+          await controller.clearAndDisable();
+          fetchCompleter.complete(
+            const FetchComicResult(
+              comics: <ComicSimple>[
+                ComicSimple(id: 301, cover: '', title: '本1', favouriteId: 1),
               ],
               currentPage: 1,
-              maxPage: 3,
+              maxPage: 1,
             ),
-            '42:2': FetchComicResult(
-              comics: const <ComicSimple>[
-                ComicSimple(id: 301, cover: '', title: '本地带标签本1', favouriteId: 4),
-                ComicSimple(id: 9903, cover: '', title: '线上无本地标签私密本C', favouriteId: 5),
-              ],
-              currentPage: 2,
-              maxPage: 3,
-            ),
-          },
-        );
+          );
 
-        final controller = TagRecommendController(
-          store: RecommendStore(kv: kv, nowMs: () => 1700000500000),
-          localDataSource: _SpyLocalDataSource(dataset),
-          folderSource: folderFake,
-          now: () => DateTime.fromMillisecondsSinceEpoch(1700000500000),
-        );
-        await controller.setEnabled(true);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: lightTheme,
-            home: RecommendScreen(controllerForTest: controller),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // 1. Logged out -> clear notice, ZERO API calls.
-        await revealRecommendAction(
-          tester,
-          find.byKey(recommendOfficialFolderButtonKey),
-        );
-        await tester.tap(find.byKey(recommendOfficialFolderButtonKey));
-        await tester.pumpAndSettle();
-        expect(find.text('尚未登录官网账号'), findsOneWidget);
-        expect(folderFake.listCalls, 0);
-        expect(folderFake.fetchCalls, isEmpty);
-        await tester.tap(find.text('知道了'));
-        await tester.pumpAndSettle();
-
-        // 2. Logged in -> open dialog lists folders once, NEVER preselects any folder.
-        folderFake.isLoggedIn = true;
-        await revealRecommendAction(
-          tester,
-          find.byKey(recommendOfficialFolderButtonKey),
-        );
-        await tester.tap(find.byKey(recommendOfficialFolderButtonKey));
-        await tester.pumpAndSettle();
-        expect(folderFake.listCalls, 1);
-        expect(folderFake.fetchCalls, isEmpty);
-
-        final nextBtnBefore = tester.widget<FilledButton>(
-          find.byKey(recommendFolderChooseNextKey),
-        );
-        expect(nextBtnBefore.onPressed, isNull);
-
-        // User explicitly selects folder 42 ("1") -> taps Next -> Confirmation view.
-        await tester.tap(find.byKey(const Key('RECOMMEND_FOLDER_OPT_42')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(recommendFolderChooseNextKey));
-        await tester.pumpAndSettle();
-
-        expect(find.byKey(recommendFolderConfirmViewKey), findsOneWidget);
-        // The +50 default is whole-folder; this legacy test intentionally verifies
-        // the original single-page workflow, so select that mode explicitly.
-        await tester.tap(find.byKey(recommendFolderModeSingleKey));
-        await tester.pumpAndSettle();
-        expect(find.text('异步分析第 1 页'), findsOneWidget);
-        // Still zero page fetch calls before explicit confirm!
-        expect(folderFake.fetchCalls, isEmpty);
-
-        // User explicitly confirms -> fetches ONLY page 1 (no silent page 2/3!).
-        await tester.tap(find.byKey(recommendFolderConfirmFetchKey));
-        await tester.pumpAndSettle();
-
-        expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
-        final snap = controller.snapshot.stored.folderSnapshot!;
-        expect(snap.folderId, 42);
-        expect(snap.taggedWorkIds, equals(const <int>[302]));
-        expect(snap.missingTagCount, 2);
-        expect(snap.fetchedPages, 1);
-        expect(snap.maxPage, 3);
-
-        // UI explicitly displays matched & missing counts + manual next-page option.
-        expect(find.byKey(recommendFolderSnapshotCardKey), findsOneWidget);
-        expect(
-          find.descendant(
-            of: find.byKey(recommendFolderSnapshotCardKey),
-            matching: find.textContaining('已分析 1 本 · 缺标签 2 本'),
-          ),
-          findsOneWidget,
-        );
-        expect(find.byKey(recommendFolderNextPageButtonKey), findsOneWidget);
-
-        // Folder snapshot boosts work 302 (奇幻) above 301 (纯爱).
-        expect(controller.snapshot.rankedItems.first.workId, 302);
-
-        // Verify zero account leakage and zero untagged IDs/titles in persisted KV.
-        final rawKv = kv.values[labTagRecommendPropertyKey] ?? '';
-        expect(rawKv, isNotEmpty);
-        expect(rawKv, isNot(contains('9901')));
-        expect(rawKv, isNot(contains('9902')));
-        expect(rawKv, isNot(contains('线上无本地标签私密本')));
-        expect(rawKv, isNot(contains('REAL_SECRET_USER')));
-        expect(rawKv, isNot(contains('secret.host')));
-
-        // 3. Explicit manual next-page button (user confirms) fetches page 2 only.
-        await tester.tap(find.byKey(recommendFolderNextPageButtonKey));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('确认读取'));
-        await tester.pumpAndSettle();
-
-        expect(
-          folderFake.fetchCalls,
-          equals(const <(int, int)>[(42, 1), (42, 2)]),
-        );
-        expect(
-          controller.snapshot.stored.folderSnapshot!.taggedWorkIds,
-          equals(const <int>[301, 302]),
-        );
-        expect(controller.snapshot.stored.folderSnapshot!.missingTagCount, 3);
-      },
-    );
-
-    test('aborts official folder capture if account/host session changes mid-flight', () async {
-      final kv = _MemoryRecommendKv();
-      final dataset = buildRecommendLocalDataset(<ShelfItem>[
-        _makeShelfItem(id: 301, title: '本1', downloadTags: const <String>['纯爱']),
-      ]);
-      late _FakeOfficialFolderSource folderFake;
-      folderFake = _FakeOfficialFolderSource(
-        isLoggedIn: true,
-        sessionScopeKey: 'https://host-a.invalid|success|userA',
-        pages: <String, FetchComicResult>{
-          '10:1': const FetchComicResult(
-            comics: <ComicSimple>[
-              ComicSimple(id: 301, cover: '', title: '本1', favouriteId: 1),
-            ],
-            currentPage: 1,
-            maxPage: 1,
-          ),
+          await expectLater(
+            pending,
+            throwsA(isA<RecommendFolderSessionChangedException>()),
+          );
+          expect(controller.isEnabled, isFalse);
+          expect(controller.snapshot.stored.folderSnapshot, isNull);
+          expect(kv.values[labTagRecommendPropertyKey], isEmpty);
         },
-        onFetchPageStarted: () {
-          // Simulate account switch mid-flight.
-          folderFake.sessionScopeKey = 'https://host-a.invalid|success|userB';
+      );
+    },
+  );
+
+  group(
+    'EXP-05 paste/import via sibling tag_import.dart (preview/confirm, no raw storage)',
+    () {
+      testWidgets(
+        'rejects backup envelopes without echoing secrets; previews & confirms normalized tags and never stores raw pasted text',
+        (tester) async {
+          final kv = _MemoryRecommendKv();
+          final dataset = buildRecommendLocalDataset(<ShelfItem>[
+            _makeShelfItem(
+              id: 401,
+              title: '普通本',
+              downloadTags: const <String>['普通'],
+            ),
+            _makeShelfItem(
+              id: 402,
+              title: '奇幻本',
+              downloadTags: const <String>['奇幻'],
+            ),
+            _makeShelfItem(
+              id: 403,
+              title: '含排除标签本',
+              downloadTags: const <String>['奇幻', '重口'],
+            ),
+          ]);
+          final controller = TagRecommendController(
+            store: RecommendStore(kv: kv, nowMs: () => 1700000700000),
+            localDataSource: _SpyLocalDataSource(dataset),
+            folderSource: _FakeOfficialFolderSource(isLoggedIn: false),
+            now: () => DateTime.fromMillisecondsSinceEpoch(1700000700000),
+          );
+          await controller.setEnabled(true);
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: lightTheme,
+              home: RecommendScreen(controllerForTest: controller),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          await revealRecommendAction(
+            tester,
+            find.byKey(recommendPasteImportButtonKey),
+          );
+          await tester.tap(find.byKey(recommendPasteImportButtonKey));
+          await tester.pumpAndSettle();
+
+          // 1. Third-party encrypted backup envelope rejected without echoing any secret.
+          await tester.enterText(
+            find.byKey(recommendImportTextFieldKey),
+            '{"version":6,"salt":"TOP_SECRET_SALT_999","nonce":"abc","ciphertext":"xyz"}',
+          );
+          await tester.tap(find.byKey(recommendImportPreviewButtonKey));
+          await tester.pumpAndSettle();
+          expect(find.textContaining('暂不支持导入该备份格式'), findsOneWidget);
+          expect(
+            find.descendant(
+              of: find.byKey(recommendImportPreviewSectionKey),
+              matching: find.textContaining('TOP_SECRET_SALT_999'),
+            ),
+            findsNothing,
+          );
+          final confirmBtnDisabled = tester.widget<FilledButton>(
+            find.byKey(recommendImportConfirmButtonKey),
+          );
+          expect(confirmBtnDisabled.onPressed, isNull);
+
+          // 2. Valid strict JSON via sibling parseTagImport -> preview -> confirm.
+          const rawPaste =
+              '  {"orderedTags": ["奇幻", "重口"], "excludedTags": ["重口"]}  ';
+          await tester.enterText(
+            find.byKey(recommendImportTextFieldKey),
+            rawPaste,
+          );
+          await tester.tap(find.byKey(recommendImportPreviewButtonKey));
+          await tester.pumpAndSettle();
+
+          expect(find.byKey(recommendImportPreviewSectionKey), findsOneWidget);
+          // Exclusion wins: 重口 removed from orderedTags, kept in excludedTags.
+          expect(find.textContaining('优先标签（1）：奇幻'), findsOneWidget);
+          expect(find.textContaining('排除标签（1）：重口'), findsOneWidget);
+
+          await tester.tap(find.byKey(recommendImportConfirmButtonKey));
+          await tester.pumpAndSettle();
+
+          // Work 403 (with excluded tag 重口) is hard-excluded; work 402 (奇幻) ranks #1.
+          expect(find.byKey(const Key('RECOMMEND_ITEM_403')), findsNothing);
+          expect(controller.snapshot.rankedItems.first.workId, 402);
+          expect(find.byKey(recommendImportedTagsCardKey), findsOneWidget);
+
+          // Persisted KV contains ONLY normalized tags, NEVER raw pasted text or secrets.
+          final rawKv = kv.values[labTagRecommendPropertyKey] ?? '';
+          expect(rawKv, isNot(contains('TOP_SECRET_SALT_999')));
+          expect(rawKv, isNot(contains('orderedTags')));
+          expect(rawKv, isNot(contains('excludedTags')));
+          expect(rawKv, contains('"ord":["奇幻"]'));
+          expect(rawKv, contains('"exc":["重口"]'));
         },
       );
 
-      final controller = TagRecommendController(
-        store: RecommendStore(kv: kv, nowMs: () => 1700000600000),
-        localDataSource: _SpyLocalDataSource(dataset),
-        folderSource: folderFake,
-        now: () => DateTime.fromMillisecondsSinceEpoch(1700000600000),
-      );
-      await controller.setEnabled(true);
-
-      await expectLater(
-        () => controller.captureOfficialFolderPage(
-          folderId: 10,
-          folderName: '目录A',
-          page: 1,
-        ),
-        throwsA(isA<RecommendFolderSessionChangedException>()),
-      );
-      expect(controller.snapshot.stored.folderSnapshot, isNull);
-    });
-
-    test('aborts official folder capture cleanly without crashing if clearAndDisable runs mid-flight', () async {
-      final kv = _MemoryRecommendKv();
-      final dataset = buildRecommendLocalDataset(<ShelfItem>[
-        _makeShelfItem(id: 301, title: '本1', downloadTags: const <String>['纯爱']),
-      ]);
-      final fetchCompleter = Completer<FetchComicResult>();
-      final folderFake = _FakeOfficialFolderSource(
-        isLoggedIn: true,
-        sessionScopeKey: 'https://host-a.invalid|success|userA',
-      );
-      final controller = TagRecommendController(
-        store: RecommendStore(kv: kv, nowMs: () => 1700000600000),
-        localDataSource: _SpyLocalDataSource(dataset),
-        folderSource: _DelayedOfficialFolderSource(
-          delegate: folderFake,
-          pageFuture: fetchCompleter.future,
-        ),
-        now: () => DateTime.fromMillisecondsSinceEpoch(1700000600000),
-      );
-      await controller.setEnabled(true);
-
-      final pending = controller.captureOfficialFolderPage(
-        folderId: 10,
-        folderName: '目录A',
-        page: 1,
-      );
-      await Future<void>.delayed(Duration.zero);
-      await controller.clearAndDisable();
-      fetchCompleter.complete(
-        const FetchComicResult(
-          comics: <ComicSimple>[
-            ComicSimple(id: 301, cover: '', title: '本1', favouriteId: 1),
-          ],
-          currentPage: 1,
-          maxPage: 1,
-        ),
+      test(
+        'parseRecommendTagImport delegates strictly to parseTagImport (rejects duplicate keys, lone surrogates, URLs; accepts newline lists)',
+        () {
+          // Duplicate JSON keys are rejected by tag_import.dart strict scanner
+          // (standard jsonDecode would silently overwrite them).
+          expect(
+            () => parseRecommendTagImport(
+              '{"orderedTags":["奇幻"],"orderedTags":["纯爱"]}',
+            ),
+            throwsA(
+              isA<FormatException>().having(
+                (e) => e.message,
+                'message',
+                contains('重复'),
+              ),
+            ),
+          );
+          // Lone surrogate escape rejected without echoing input.
+          expect(
+            () => parseRecommendTagImport('{"orderedTags":["A\\ud83d"]}'),
+            throwsA(isA<FormatException>()),
+          );
+          // URL rejected without echo.
+          expect(
+            () => parseRecommendTagImport('https://secret.invalid/private'),
+            throwsA(
+              isA<FormatException>().having(
+                (e) => e.message,
+                'message',
+                isNot(contains('secret.invalid')),
+              ),
+            ),
+          );
+          // Newline-separated plain tag list + case-insensitive dedup.
+          final lines = parseRecommendTagImport(
+            '  纯爱 \n\n奇幻\n纯爱\r\nAlpha\nalpha',
+          );
+          expect(
+            lines.orderedTags,
+            equals(const <String>['纯爱', '奇幻', 'Alpha']),
+          );
+          expect(lines.excludedTags, isEmpty);
+        },
       );
 
-      await expectLater(
-        pending,
-        throwsA(isA<RecommendFolderSessionChangedException>()),
-      );
-      expect(controller.isEnabled, isFalse);
-      expect(controller.snapshot.stored.folderSnapshot, isNull);
-      expect(kv.values[labTagRecommendPropertyKey], isEmpty);
-    });
-  });
-
-  group('EXP-05 paste/import via sibling tag_import.dart (preview/confirm, no raw storage)', () {
-    testWidgets(
-      'rejects backup envelopes without echoing secrets; previews & confirms normalized tags and never stores raw pasted text',
-      (tester) async {
-        final kv = _MemoryRecommendKv();
-        final dataset = buildRecommendLocalDataset(<ShelfItem>[
-          _makeShelfItem(id: 401, title: '普通本', downloadTags: const <String>['普通']),
-          _makeShelfItem(id: 402, title: '奇幻本', downloadTags: const <String>['奇幻']),
-          _makeShelfItem(id: 403, title: '含排除标签本', downloadTags: const <String>['奇幻', '重口']),
-        ]);
-        final controller = TagRecommendController(
-          store: RecommendStore(kv: kv, nowMs: () => 1700000700000),
-          localDataSource: _SpyLocalDataSource(dataset),
-          folderSource: _FakeOfficialFolderSource(isLoggedIn: false),
-          now: () => DateTime.fromMillisecondsSinceEpoch(1700000700000),
-        );
-        await controller.setEnabled(true);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: lightTheme,
-            home: RecommendScreen(controllerForTest: controller),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        await revealRecommendAction(
-          tester,
-          find.byKey(recommendPasteImportButtonKey),
-        );
-        await tester.tap(find.byKey(recommendPasteImportButtonKey));
-        await tester.pumpAndSettle();
-
-        // 1. Third-party encrypted backup envelope rejected without echoing any secret.
-        await tester.enterText(
-          find.byKey(recommendImportTextFieldKey),
-          '{"version":6,"salt":"TOP_SECRET_SALT_999","nonce":"abc","ciphertext":"xyz"}',
-        );
-        await tester.tap(find.byKey(recommendImportPreviewButtonKey));
-        await tester.pumpAndSettle();
-        expect(find.textContaining('暂不支持导入该备份格式'), findsOneWidget);
-        expect(
-          find.descendant(
-            of: find.byKey(recommendImportPreviewSectionKey),
-            matching: find.textContaining('TOP_SECRET_SALT_999'),
-          ),
-          findsNothing,
-        );
-        final confirmBtnDisabled = tester.widget<FilledButton>(
-          find.byKey(recommendImportConfirmButtonKey),
-        );
-        expect(confirmBtnDisabled.onPressed, isNull);
-
-        // 2. Valid strict JSON via sibling parseTagImport -> preview -> confirm.
-        const rawPaste =
-            '  {"orderedTags": ["奇幻", "重口"], "excludedTags": ["重口"]}  ';
-        await tester.enterText(find.byKey(recommendImportTextFieldKey), rawPaste);
-        await tester.tap(find.byKey(recommendImportPreviewButtonKey));
-        await tester.pumpAndSettle();
-
-        expect(find.byKey(recommendImportPreviewSectionKey), findsOneWidget);
-        // Exclusion wins: 重口 removed from orderedTags, kept in excludedTags.
-        expect(find.textContaining('优先标签（1）：奇幻'), findsOneWidget);
-        expect(find.textContaining('排除标签（1）：重口'), findsOneWidget);
-
-        await tester.tap(find.byKey(recommendImportConfirmButtonKey));
-        await tester.pumpAndSettle();
-
-        // Work 403 (with excluded tag 重口) is hard-excluded; work 402 (奇幻) ranks #1.
-        expect(find.byKey(const Key('RECOMMEND_ITEM_403')), findsNothing);
-        expect(controller.snapshot.rankedItems.first.workId, 402);
-        expect(find.byKey(recommendImportedTagsCardKey), findsOneWidget);
-
-        // Persisted KV contains ONLY normalized tags, NEVER raw pasted text or secrets.
-        final rawKv = kv.values[labTagRecommendPropertyKey] ?? '';
-        expect(rawKv, isNot(contains('TOP_SECRET_SALT_999')));
-        expect(rawKv, isNot(contains('orderedTags')));
-        expect(rawKv, isNot(contains('excludedTags')));
-        expect(rawKv, contains('"ord":["奇幻"]'));
-        expect(rawKv, contains('"exc":["重口"]'));
-      },
-    );
-
-    test('parseRecommendTagImport delegates strictly to parseTagImport (rejects duplicate keys, lone surrogates, URLs; accepts newline lists)', () {
-      // Duplicate JSON keys are rejected by tag_import.dart strict scanner
-      // (standard jsonDecode would silently overwrite them).
-      expect(
-        () => parseRecommendTagImport(
-          '{"orderedTags":["奇幻"],"orderedTags":["纯爱"]}',
-        ),
-        throwsA(
-          isA<FormatException>().having(
-            (e) => e.message,
-            'message',
-            contains('重复'),
-          ),
-        ),
-      );
-      // Lone surrogate escape rejected without echoing input.
-      expect(
-        () => parseRecommendTagImport('{"orderedTags":["A\\ud83d"]}'),
-        throwsA(isA<FormatException>()),
-      );
-      // URL rejected without echo.
-      expect(
-        () => parseRecommendTagImport('https://secret.invalid/private'),
-        throwsA(
-          isA<FormatException>().having(
-            (e) => e.message,
-            'message',
-            isNot(contains('secret.invalid')),
-          ),
-        ),
-      );
-      // Newline-separated plain tag list + case-insensitive dedup.
-      final lines = parseRecommendTagImport('  纯爱 \n\n奇幻\n纯爱\r\nAlpha\nalpha');
-      expect(lines.orderedTags, equals(const <String>['纯爱', '奇幻', 'Alpha']));
-      expect(lines.excludedTags, isEmpty);
-    });
-
-    test('parseRecommendTagImport enforces case- and whitespace-insensitive exclusion priority beyond 100-tag cap and reports exact cap/conflict counts', () {
-      final excluded = <String>[
-        for (var i = 0; i < maxRecommendExcludedTags + 4; i++) 'exc-$i',
-        'GURO',
-      ];
-      final payload = jsonEncode(<String, List<String>>{
-        'orderedTags': const <String>['  guro ', '纯爱', '奇幻'],
-        'excludedTags': excluded,
-      });
-
-      final p1 = parseRecommendTagImport(payload);
-      final p2 = parseRecommendTagImport(payload);
-      expect(p1.excludedTags, equals(p2.excludedTags));
-      expect(p1.orderedTags, equals(p2.orderedTags));
-      expect(p1.excludedTags.length, maxRecommendExcludedTags);
-      expect(
-        p1.excludedTags,
-        equals(excluded.sublist(0, maxRecommendExcludedTags)),
-      );
-      expect(p1.orderedTags, equals(const <String>['纯爱', '奇幻']));
-      expect(p1.skippedExcludedCount, 5);
-      expect(p1.conflictDroppedOrderedCount, 1);
-      expect(p1.effectiveCandidateExcludedTags.length, excluded.length);
-    });
-
-    testWidgets(
-      'paste import preserves existing exclusions by default (merge), shows over-limit & conflict preview, supports read-only replace toggle, and leaves state untouched on cancel',
-      (tester) async {
-        final kv = _MemoryRecommendKv();
-        final dataset = buildRecommendLocalDataset(<ShelfItem>[
-          _makeShelfItem(id: 401, title: '纯爱本', downloadTags: const <String>['纯爱']),
-          _makeShelfItem(id: 402, title: '奇幻本', downloadTags: const <String>['奇幻']),
-        ]);
-        final controller = TagRecommendController(
-          store: RecommendStore(kv: kv, nowMs: () => 1700000750000),
-          localDataSource: _SpyLocalDataSource(dataset),
-          folderSource: _FakeOfficialFolderSource(isLoggedIn: false),
-          now: () => DateTime.fromMillisecondsSinceEpoch(1700000750000),
-        );
-        await controller.setEnabled(true);
-        await controller.applyImportedTags(
-          orderedTags: const <String>['纯爱'],
-          excludedTags: const <String>['已有排除'],
-        );
-        final kvBefore = kv.values[labTagRecommendPropertyKey];
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: lightTheme,
-            home: RecommendScreen(controllerForTest: controller),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        final overLimitPayload = jsonEncode(<String, List<String>>{
-          'orderedTags': const <String>['  guro ', '已有排除', '奇幻'],
-          'excludedTags': <String>[
-            for (var i = 0; i < maxRecommendExcludedTags; i++) '新排除$i',
+      test(
+        'parseRecommendTagImport enforces case- and whitespace-insensitive exclusion priority beyond 100-tag cap and reports exact cap/conflict counts',
+        () {
+          final excluded = <String>[
+            for (var i = 0; i < maxRecommendExcludedTags + 4; i++) 'exc-$i',
             'GURO',
-          ],
-        });
+          ];
+          final payload = jsonEncode(<String, List<String>>{
+            'orderedTags': const <String>['  guro ', '纯爱', '奇幻'],
+            'excludedTags': excluded,
+          });
 
-        await revealRecommendAction(
-          tester,
-          find.byKey(recommendPasteImportButtonKey),
-        );
-        await tester.tap(find.byKey(recommendPasteImportButtonKey));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(recommendImportTextFieldKey),
-          overLimitPayload,
-        );
-        await tester.tap(find.byKey(recommendImportPreviewButtonKey));
-        await tester.pumpAndSettle();
+          final p1 = parseRecommendTagImport(payload);
+          final p2 = parseRecommendTagImport(payload);
+          expect(p1.excludedTags, equals(p2.excludedTags));
+          expect(p1.orderedTags, equals(p2.orderedTags));
+          expect(p1.excludedTags.length, maxRecommendExcludedTags);
+          expect(
+            p1.excludedTags,
+            equals(excluded.sublist(0, maxRecommendExcludedTags)),
+          );
+          expect(p1.orderedTags, equals(const <String>['纯爱', '奇幻']));
+          expect(p1.skippedExcludedCount, 5);
+          expect(p1.conflictDroppedOrderedCount, 1);
+          expect(p1.effectiveCandidateExcludedTags.length, excluded.length);
+        },
+      );
 
-        // Default merge preserves saved exclusion, reports 2 omitted exclusions
-        // (1 saved + 101 new - 100) and 2 conflicts ('guro' & '已有排除').
-        expect(find.byKey(recommendImportPreviewSectionKey), findsOneWidget);
-        expect(find.text('优先标签（2）：奇幻、纯爱'), findsOneWidget);
-        expect(
-          find.textContaining('排除标签（$maxRecommendExcludedTags）：'),
-          findsOneWidget,
-        );
-        expect(find.text('本次有 2 个新增排除标签因上限未合并。'), findsOneWidget);
-        expect(find.text('已按排除优先忽略 2 个冲突优先标签。'), findsOneWidget);
-        expect(kv.values[labTagRecommendPropertyKey], equals(kvBefore));
+      testWidgets(
+        'paste import preserves existing exclusions by default (merge), shows over-limit & conflict preview, supports read-only replace toggle, and leaves state untouched on cancel',
+        (tester) async {
+          final kv = _MemoryRecommendKv();
+          final dataset = buildRecommendLocalDataset(<ShelfItem>[
+            _makeShelfItem(
+              id: 401,
+              title: '纯爱本',
+              downloadTags: const <String>['纯爱'],
+            ),
+            _makeShelfItem(
+              id: 402,
+              title: '奇幻本',
+              downloadTags: const <String>['奇幻'],
+            ),
+          ]);
+          final controller = TagRecommendController(
+            store: RecommendStore(kv: kv, nowMs: () => 1700000750000),
+            localDataSource: _SpyLocalDataSource(dataset),
+            folderSource: _FakeOfficialFolderSource(isLoggedIn: false),
+            now: () => DateTime.fromMillisecondsSinceEpoch(1700000750000),
+          );
+          await controller.setEnabled(true);
+          await controller.applyImportedTags(
+            orderedTags: const <String>['纯爱'],
+            excludedTags: const <String>['已有排除'],
+          );
+          final kvBefore = kv.values[labTagRecommendPropertyKey];
 
-        // Toggle read-only to replace: reports 1 omitted exclusion (101 - 100)
-        // and 1 conflict ('guro' blocked by #101 'GURO').
-        await tester.ensureVisible(
-          find.byKey(recommendPasteImportReplaceOptionKey),
-        );
-        await tester.tap(find.byKey(recommendPasteImportReplaceOptionKey));
-        await tester.pumpAndSettle();
-        expect(find.text('优先标签（2）：已有排除、奇幻'), findsOneWidget);
-        expect(find.text('本次有 1 个排除标签因上限未导入。'), findsOneWidget);
-        expect(find.text('已按排除优先忽略 1 个冲突优先标签。'), findsOneWidget);
-        expect(kv.values[labTagRecommendPropertyKey], equals(kvBefore));
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: lightTheme,
+              home: RecommendScreen(controllerForTest: controller),
+            ),
+          );
+          await tester.pumpAndSettle();
 
-        // Cancel leaves stored state and KV completely untouched.
-        await tester.tap(
-          find.descendant(
-            of: find.byKey(recommendImportDialogKey),
-            matching: find.text('取消'),
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(kv.values[labTagRecommendPropertyKey], equals(kvBefore));
-        expect(
-          controller.storedState.importedTags.excludedTags,
-          equals(const <String>['已有排除']),
-        );
-        expect(
-          controller.storedState.importedTags.orderedTags,
-          equals(const <String>['纯爱']),
-        );
+          final overLimitPayload = jsonEncode(<String, List<String>>{
+            'orderedTags': const <String>['  guro ', '已有排除', '奇幻'],
+            'excludedTags': <String>[
+              for (var i = 0; i < maxRecommendExcludedTags; i++) '新排除$i',
+              'GURO',
+            ],
+          });
 
-        // Plain-text paste merges by default and preserves previous exclusions.
-        await revealRecommendAction(
-          tester,
-          find.byKey(recommendPasteImportButtonKey),
-        );
-        await tester.tap(find.byKey(recommendPasteImportButtonKey));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(recommendImportTextFieldKey),
-          '奇幻\n已有排除',
-        );
-        await tester.tap(find.byKey(recommendImportPreviewButtonKey));
-        await tester.pumpAndSettle();
-        expect(find.text('优先标签（2）：奇幻、纯爱'), findsOneWidget);
-        expect(find.text('排除标签（1）：已有排除'), findsOneWidget);
-        expect(find.text('已按排除优先忽略 1 个冲突优先标签。'), findsOneWidget);
+          await revealRecommendAction(
+            tester,
+            find.byKey(recommendPasteImportButtonKey),
+          );
+          await tester.tap(find.byKey(recommendPasteImportButtonKey));
+          await tester.pumpAndSettle();
+          await tester.enterText(
+            find.byKey(recommendImportTextFieldKey),
+            overLimitPayload,
+          );
+          await tester.tap(find.byKey(recommendImportPreviewButtonKey));
+          await tester.pumpAndSettle();
 
-        await tester.tap(find.byKey(recommendImportConfirmButtonKey));
-        await tester.pumpAndSettle();
-        expect(
-          controller.storedState.importedTags.orderedTags,
-          equals(const <String>['奇幻', '纯爱']),
-        );
-        expect(
-          controller.storedState.importedTags.excludedTags,
-          equals(const <String>['已有排除']),
-        );
-      },
-    );
-  });
+          // Default merge preserves saved exclusion, reports 2 omitted exclusions
+          // (1 saved + 101 new - 100) and 2 conflicts ('guro' & '已有排除').
+          expect(find.byKey(recommendImportPreviewSectionKey), findsOneWidget);
+          expect(find.text('优先标签（2）：奇幻、纯爱'), findsOneWidget);
+          expect(
+            find.textContaining('排除标签（$maxRecommendExcludedTags）：'),
+            findsOneWidget,
+          );
+          expect(find.text('本次有 2 个新增排除标签因上限未合并。'), findsOneWidget);
+          expect(find.text('已按排除优先忽略 2 个冲突优先标签。'), findsOneWidget);
+          expect(kv.values[labTagRecommendPropertyKey], equals(kvBefore));
+
+          // Toggle read-only to replace: reports 1 omitted exclusion (101 - 100)
+          // and 1 conflict ('guro' blocked by #101 'GURO').
+          await tester.ensureVisible(
+            find.byKey(recommendPasteImportReplaceOptionKey),
+          );
+          await tester.tap(find.byKey(recommendPasteImportReplaceOptionKey));
+          await tester.pumpAndSettle();
+          expect(find.text('优先标签（2）：已有排除、奇幻'), findsOneWidget);
+          expect(find.text('本次有 1 个排除标签因上限未导入。'), findsOneWidget);
+          expect(find.text('已按排除优先忽略 1 个冲突优先标签。'), findsOneWidget);
+          expect(kv.values[labTagRecommendPropertyKey], equals(kvBefore));
+
+          // Cancel leaves stored state and KV completely untouched.
+          await tester.tap(
+            find.descendant(
+              of: find.byKey(recommendImportDialogKey),
+              matching: find.text('取消'),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(kv.values[labTagRecommendPropertyKey], equals(kvBefore));
+          expect(
+            controller.storedState.importedTags.excludedTags,
+            equals(const <String>['已有排除']),
+          );
+          expect(
+            controller.storedState.importedTags.orderedTags,
+            equals(const <String>['纯爱']),
+          );
+
+          // Plain-text paste merges by default and preserves previous exclusions.
+          await revealRecommendAction(
+            tester,
+            find.byKey(recommendPasteImportButtonKey),
+          );
+          await tester.tap(find.byKey(recommendPasteImportButtonKey));
+          await tester.pumpAndSettle();
+          await tester.enterText(
+            find.byKey(recommendImportTextFieldKey),
+            '奇幻\n已有排除',
+          );
+          await tester.tap(find.byKey(recommendImportPreviewButtonKey));
+          await tester.pumpAndSettle();
+          expect(find.text('优先标签（2）：奇幻、纯爱'), findsOneWidget);
+          expect(find.text('排除标签（1）：已有排除'), findsOneWidget);
+          expect(find.text('已按排除优先忽略 1 个冲突优先标签。'), findsOneWidget);
+
+          await tester.tap(find.byKey(recommendImportConfirmButtonKey));
+          await tester.pumpAndSettle();
+          expect(
+            controller.storedState.importedTags.orderedTags,
+            equals(const <String>['奇幻', '纯爱']),
+          );
+          expect(
+            controller.storedState.importedTags.excludedTags,
+            equals(const <String>['已有排除']),
+          );
+        },
+      );
+    },
+  );
 
   group('Single Lab entry route, detail feedback & 320dp narrow-screen layout', () {
-    testWidgets('routes solely via Settings -> 实验室 -> RecommendScreen with default OFF and no duplicate external entries', (tester) async {
-      await initIsolatedStorage(tester, 'entries_');
+    testWidgets(
+      'routes solely via Settings -> 实验室 -> RecommendScreen with default OFF and no duplicate external entries',
+      (tester) async {
+        await initIsolatedStorage(tester, 'entries_');
 
-      // 1. ShelfScreen exposes no duplicate recommendation entry in either mode.
-      final emptySnap = const ShelfSnapshot(
-        histories: <ShelfHistoryRecord>[],
-        downloads: <ShelfDownloadRecord>[],
-        markers: <int, ShelfMarker>{},
-        items: <ShelfItem>[],
-        hasMoreHistory: false,
-        loadedHistoryLimit: defaultShelfHistoryLimit,
-      );
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: lightTheme,
-          home: ShelfScreen(
-            laterOnly: false,
-            repositoryForTest: _FakeShelfRepo(emptySnap),
+        // 1. ShelfScreen exposes no duplicate recommendation entry in either mode.
+        final emptySnap = const ShelfSnapshot(
+          histories: <ShelfHistoryRecord>[],
+          downloads: <ShelfDownloadRecord>[],
+          markers: <int, ShelfMarker>{},
+          items: <ShelfItem>[],
+          hasMoreHistory: false,
+          loadedHistoryLimit: defaultShelfHistoryLimit,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: lightTheme,
+            home: ShelfScreen(
+              laterOnly: false,
+              repositoryForTest: _FakeShelfRepo(emptySnap),
+            ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byKey(shelfRecommendEntryKey), findsNothing);
-      expect(find.byKey(labRecommendEntryKey), findsNothing);
-      expect(find.text('阅读偏好'), findsNothing);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          key: UniqueKey(),
-          theme: lightTheme,
-          home: ShelfScreen(
-            laterOnly: true,
-            repositoryForTest: _FakeShelfRepo(emptySnap),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byKey(shelfRecommendEntryKey), findsNothing);
-      expect(find.byKey(labRecommendEntryKey), findsNothing);
-      expect(find.text('阅读偏好'), findsNothing);
-
-      // 2. SettingsScreen exposes no direct recommendation entry; routes via 实验室 -> RecommendScreen.
-      await tester.pumpWidget(
-        MaterialApp(
-          key: UniqueKey(),
-          theme: darkTheme,
-          home: const SettingsScreen(),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byKey(settingsLabEntryKey), findsOneWidget);
-      expect(find.byKey(const Key('SETTINGS_RECOMMEND_ENTRY')), findsNothing);
-      expect(find.byKey(labRecommendEntryKey), findsNothing);
-      expect(find.text('阅读偏好'), findsNothing);
-
-      final settingsScrollable = find
-          .descendant(
-            of: find.byType(SettingsScreen),
-            matching: find.byType(Scrollable),
-          )
-          .first;
-      for (var i = 0; i < 6; i++) {
-        await tester.drag(settingsScrollable, const Offset(0, -320));
+        );
         await tester.pumpAndSettle();
+        expect(find.byKey(shelfRecommendEntryKey), findsNothing);
+        expect(find.byKey(labRecommendEntryKey), findsNothing);
+        expect(find.text('阅读偏好'), findsNothing);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            key: UniqueKey(),
+            theme: lightTheme,
+            home: ShelfScreen(
+              laterOnly: true,
+              repositoryForTest: _FakeShelfRepo(emptySnap),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(shelfRecommendEntryKey), findsNothing);
+        expect(find.byKey(labRecommendEntryKey), findsNothing);
+        expect(find.text('阅读偏好'), findsNothing);
+
+        // 2. SettingsScreen exposes no direct recommendation entry; routes via 实验室 -> RecommendScreen.
+        await tester.pumpWidget(
+          MaterialApp(
+            key: UniqueKey(),
+            theme: darkTheme,
+            home: const SettingsScreen(),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(settingsLabEntryKey), findsOneWidget);
         expect(find.byKey(const Key('SETTINGS_RECOMMEND_ENTRY')), findsNothing);
         expect(find.byKey(labRecommendEntryKey), findsNothing);
         expect(find.text('阅读偏好'), findsNothing);
-      }
-      for (var i = 0; i < 6; i++) {
-        await tester.drag(settingsScrollable, const Offset(0, 320));
+
+        final settingsScrollable = find
+            .descendant(
+              of: find.byType(SettingsScreen),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        for (var i = 0; i < 6; i++) {
+          await tester.drag(settingsScrollable, const Offset(0, -320));
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const Key('SETTINGS_RECOMMEND_ENTRY')),
+            findsNothing,
+          );
+          expect(find.byKey(labRecommendEntryKey), findsNothing);
+          expect(find.text('阅读偏好'), findsNothing);
+        }
+        for (var i = 0; i < 6; i++) {
+          await tester.drag(settingsScrollable, const Offset(0, 320));
+          await tester.pumpAndSettle();
+        }
+
+        await tester.ensureVisible(find.byKey(settingsLabEntryKey));
+        await tester.tap(find.byKey(settingsLabEntryKey));
+        await pumpUntil(
+          tester,
+          () => find.byType(LabScreen).evaluate().isNotEmpty,
+        );
         await tester.pumpAndSettle();
-      }
 
-      await tester.ensureVisible(find.byKey(settingsLabEntryKey));
-      await tester.tap(find.byKey(settingsLabEntryKey));
-      await pumpUntil(
-        tester,
-        () => find.byType(LabScreen).evaluate().isNotEmpty,
-      );
-      await tester.pumpAndSettle();
+        expect(find.byType(LabScreen), findsOneWidget);
+        expect(find.byKey(labRecommendEntryKey), findsOneWidget);
+        expect(find.text('阅读偏好'), findsOneWidget);
 
-      expect(find.byType(LabScreen), findsOneWidget);
-      expect(find.byKey(labRecommendEntryKey), findsOneWidget);
-      expect(find.text('阅读偏好'), findsOneWidget);
+        await tester.tap(find.byKey(labRecommendEntryKey));
+        await pumpUntil(
+          tester,
+          () => find.byKey(recommendOptInCardKey).evaluate().isNotEmpty,
+        );
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(labRecommendEntryKey));
-      await pumpUntil(
-        tester,
-        () => find.byKey(recommendOptInCardKey).evaluate().isNotEmpty,
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.byType(RecommendScreen), findsOneWidget);
-      expect(find.byKey(recommendOptInCardKey), findsOneWidget);
-      expect(find.byKey(recommendRankedListKey), findsNothing);
-      expect(labTagRecommendController.isEnabled, isFalse);
-      expect(tester.takeException(), isNull);
-      await unmountAndDrain(tester);
-    });
+        expect(find.byType(RecommendScreen), findsOneWidget);
+        expect(find.byKey(recommendOptInCardKey), findsOneWidget);
+        expect(find.byKey(recommendRankedListKey), findsNothing);
+        expect(labTagRecommendController.isEnabled, isFalse);
+        expect(tester.takeException(), isNull);
+        await unmountAndDrain(tester);
+      },
+    );
 
     testWidgets(
       'ComicInfoScreen hides feedback while OFF and enables like/dislike with undo when ON for tagged comics',
@@ -1374,7 +1469,10 @@ void main() {
         );
         // Allow SnackBar entrance animation to finish before tapping Undo.
         await tester.pump(const Duration(milliseconds: 300));
-        expect(labTagRecommendController.activeVoteFor(50101), TagFeedbackVote.like);
+        expect(
+          labTagRecommendController.activeVoteFor(50101),
+          TagFeedbackVote.like,
+        );
         expect(find.text('已标记喜欢'), findsOneWidget);
 
         await tester.tap(find.text('撤销'));
@@ -1440,7 +1538,8 @@ void main() {
             itemRect.top >= listRect.top - 0.01 &&
                 itemRect.bottom <= listRect.bottom + 0.01,
             isTrue,
-            reason: 'RECOMMEND_ITEM_601 should be fully visible after scrolling',
+            reason:
+                'RECOMMEND_ITEM_601 should be fully visible after scrolling',
           );
           expect(tester.takeException(), isNull);
         }

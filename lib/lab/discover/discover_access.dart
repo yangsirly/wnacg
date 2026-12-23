@@ -92,6 +92,17 @@ Future<void> loadDiscoverEnabled() {
   return current;
 }
 
+/// Forces a fresh read of the local Discover opt-in preference from storage,
+/// bypassing the in-memory `_loaded` cache (e.g. after restoring a backup).
+Future<void> reloadDiscoverEnabled() async {
+  final existing = _inFlightLoad;
+  if (existing != null) {
+    await existing;
+  }
+  _loaded = false;
+  await loadDiscoverEnabled();
+}
+
 /// Persists the local Discover opt-in preference and updates [discoverEnabled].
 ///
 /// Returns `true` when persisted successfully, `false` on storage failure.

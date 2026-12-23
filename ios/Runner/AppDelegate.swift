@@ -34,6 +34,13 @@ import UIKit
           finish(documentsPath)
         } else if call.method == "iosGetApplicationSupportDir" {
           finish(applicationSupportsPath)
+        } else if call.method == "keepScreenOn" {
+          let args = call.arguments as? [String: Any]
+          let flag = (args?["flag"] as? Bool) ?? false
+          DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = flag
+            result(nil)
+          }
         } else {
           finish(FlutterMethodNotImplemented)
         }

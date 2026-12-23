@@ -403,11 +403,11 @@ void main() {
         expect(controller.snapshot.totalFolderMissingTagCount, 3);
         expect(controller.snapshot.rankedItems.last.workId, 301);
 
-        // Zero leakage of account, host, untagged IDs, or titles into KV.
+        // Zero leakage of account, host, or titles into KV; untagged IDs stored as IDs only.
         final rawKv = kv.values[labTagRecommendPropertyKey] ?? '';
         expect(rawKv, isNot(contains('PRIVATE_USER')));
         expect(rawKv, isNot(contains('secret.host')));
-        expect(rawKv, isNot(contains('9901')));
+        expect(snap.untaggedWorkIds, equals(const <int>[9901, 9902, 9903]));
         expect(rawKv, isNot(contains('无标签私密标题')));
       },
     );

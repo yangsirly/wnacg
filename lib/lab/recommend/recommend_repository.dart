@@ -6,6 +6,7 @@ import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart';
 import 'package:wnacg/lab/shelf/shelf_repository.dart';
 
+import 'comic_tag_cache.dart';
 import 'folder_tag_checkpoint.dart';
 import 'recommend_models.dart';
 
@@ -30,21 +31,74 @@ abstract class RecommendLocalDataSource {
   });
 }
 
-/// Default local data source reusing [ShelfRepository] strictly read-only.
+/// Default local data source reusing [ShelfRepository] strictly read-only,
+/// joined with persisted [ComicTagCache] metadata and an unbounded ID-only
+/// `view_log` exclusion index.
 class ShelfBackedRecommendLocalDataSource implements RecommendLocalDataSource {
   final ShelfRepository _shelfRepository;
+  final ComicTagCache? _tagCache;
+  final String Function()? _siteOriginProvider;
+  final Future<Set<int>> Function()? _allViewedIdsLoader;
 
-  ShelfBackedRecommendLocalDataSource({ShelfRepository? shelfRepository})
-      : _shelfRepository = shelfRepository ?? SqliteShelfRepository();
+  ShelfBackedRecommendLocalDataSource({
+    ShelfRepository? shelfRepository,
+    ComicTagCache? tagCache,
+    String Function()? siteOriginProvider,
+    Future<Set<int>> Function()? allViewedIdsLoader,
+  }) : _shelfRepository = shelfRepository ?? SqliteShelfRepository(),
+       _tagCache = tagCache,
+       _siteOriginProvider = siteOriginProvider,
+       _allViewedIdsLoader = allViewedIdsLoader;
+
+  String _resolveSiteOrigin() {
+    try {
+      final raw = _siteOriginProvider != null
+          ? _siteOriginProvider()
+          : host_config.host;
+      return normalizeComicTagCacheOrigin(raw);
+    } catch (_) {
+      return '';
+    }
+  }
 
   @override
   Future<RecommendLocalDataset> loadTaggedLocalData({
     int historyLimit = defaultRecommendHistoryLimit,
   }) async {
     final snapshot = await _shelfRepository.load(historyLimit: historyLimit);
+    var extraKnownWorkIds = const <int>{};
+    try {
+      if (_allViewedIdsLoader != null) {
+        extraKnownWorkIds = await _allViewedIdsLoader();
+      } else if (_shelfRepository is SqliteShelfRepository) {
+        extraKnownWorkIds = await _shelfRepository.loadAllViewedComicIds();
+      }
+    } catch (_) {
+      // Best-effort unbounded ID index; fall back to snapshot items on error.
+    }
+
+    var cachedMetadataById = const <int, ComicTagCacheEntry>{};
+    final origin = _resolveSiteOrigin();
+    if (origin.isNotEmpty && snapshot.items.isNotEmpty) {
+      try {
+        final cache = _tagCache ?? sharedComicTagCache;
+        if (!cache.isLoaded) {
+          await cache.load();
+        }
+        cachedMetadataById = cache.lookupEntryBatch(
+          origin,
+          snapshot.items.map((item) => item.comicId),
+        );
+      } catch (_) {
+        // Corrupt or unavailable tag cache must never break local dataset load.
+      }
+    }
+
     return buildRecommendLocalDataset(
       snapshot.items,
       shelfStorageIssue: snapshot.storageIssue,
+      cachedMetadataById: cachedMetadataById,
+      extraKnownWorkIds: extraKnownWorkIds,
     );
   }
 }
@@ -70,7 +124,7 @@ abstract class OfficialFolderSource {
 }
 
 final Map<String, ({account.AccountSessionToken token, int gen})>
-    _accountSessionScopes =
+_accountSessionScopes =
     <String, ({account.AccountSessionToken token, int gen})>{};
 int _accountSessionGenSeq = 0;
 
@@ -106,8 +160,7 @@ class AccountOfficialFolderSource
 
   const AccountOfficialFolderSource({
     Future<ComicInfoResult> Function(int workId)? comicInfoLoader,
-  }) : _comicInfoLoader =
-           comicInfoLoader ?? _defaultRecommendComicInfoLoader;
+  }) : _comicInfoLoader = comicInfoLoader ?? _defaultRecommendComicInfoLoader;
 
   @override
   bool get isLoggedIn => loginState == LoginState.success;
@@ -134,7 +187,8 @@ class AccountOfficialFolderSource
     if (token == null || !account.isCurrentSession(token)) return null;
     try {
       final currentHost = host_config.host;
-      if (token.origin != account.normalizeHttpsOrigin(currentHost)) return null;
+      if (token.origin != account.normalizeHttpsOrigin(currentHost))
+        return null;
       return account.verifiedSessionCheckpointScope(host: currentHost);
     } catch (_) {
       return null;
@@ -212,7 +266,8 @@ FolderSnapshotCaptureResult intersectOfficialFolderPage({
   Set<int> previousSeenUntaggedIds = const <int>{},
 }) {
   final normalizedFolderId = folderId < 0 ? 0 : folderId;
-  final sameFolder = existingSnapshot != null &&
+  final sameFolder =
+      existingSnapshot != null &&
       existingSnapshot.folderId == normalizedFolderId;
   final matchedIds = <int>{
     if (sameFolder)
@@ -222,14 +277,18 @@ FolderSnapshotCaptureResult intersectOfficialFolderPage({
   };
   final seenUntagged = <int>{
     if (sameFolder)
+      ...existingSnapshot.untaggedWorkIds
+          .where((id) => id > 0 && !matchedIds.contains(id))
+          .take(maxRecommendUntaggedFolderExclusionIds),
+    if (sameFolder)
       ...previousSeenUntaggedIds
-          .where((id) => id > 0)
+          .where((id) => id > 0 && !matchedIds.contains(id))
           .take(maxRecommendSeenUntaggedInMemory),
   };
   final extraMissingWithoutHistory =
       (sameFolder && existingSnapshot.missingTagCount > seenUntagged.length)
-          ? existingSnapshot.missingTagCount - seenUntagged.length
-          : 0;
+      ? existingSnapshot.missingTagCount - seenUntagged.length
+      : 0;
   var overflowUntaggedCount = 0;
   final seenPageUntaggedOverflow = <int>{};
 
@@ -253,11 +312,17 @@ FolderSnapshotCaptureResult intersectOfficialFolderPage({
   }
 
   final sortedMatched = matchedIds.toList()..sort();
+  final sortedUntagged =
+      (seenUntagged.where((id) => id > 0 && !matchedIds.contains(id)).toList()
+            ..sort())
+          .take(maxRecommendUntaggedFolderExclusionIds)
+          .toList(growable: false);
   final resolvedPage = pageResult.currentPage >= 1
       ? pageResult.currentPage
       : (sameFolder ? existingSnapshot.fetchedPages + 1 : 1);
-  final resolvedMaxPage =
-      pageResult.maxPage >= resolvedPage ? pageResult.maxPage : resolvedPage;
+  final resolvedMaxPage = pageResult.maxPage >= resolvedPage
+      ? pageResult.maxPage
+      : resolvedPage;
   final missingCount =
       seenUntagged.length + extraMissingWithoutHistory + overflowUntaggedCount;
 
@@ -269,6 +334,7 @@ FolderSnapshotCaptureResult intersectOfficialFolderPage({
         folderId: normalizedFolderId,
       ),
       taggedWorkIds: List<int>.unmodifiable(sortedMatched),
+      untaggedWorkIds: List<int>.unmodifiable(sortedUntagged),
       missingTagCount: missingCount,
       fetchedPages: resolvedPage,
       maxPage: resolvedMaxPage,
@@ -338,40 +404,48 @@ class OfficialFolderBatchAccumulator {
     required Set<int> localTaggedWorkIds,
     RecommendFolderSnapshot? existingSnapshot,
     Set<int> previousSeenUntaggedIds = const <int>{},
-  })  : folderId = folderId < 0 ? 0 : folderId,
-        folderName = sanitizeRecommendFolderName(
-          folderName,
-          folderId: folderId < 0 ? 0 : folderId,
-        ),
-        _localTaggedWorkIds = localTaggedWorkIds,
-        _hasSameFolderExisting = existingSnapshot != null &&
-            existingSnapshot.folderId == (folderId < 0 ? 0 : folderId),
-        _matchedIds = <int>{
-          if (existingSnapshot != null &&
-              existingSnapshot.folderId == (folderId < 0 ? 0 : folderId))
-            ...existingSnapshot.taggedWorkIds
-                .where((id) => id > 0)
-                .take(maxRecommendFolderWorkIds),
-        },
-        _seenUntagged = <int>{
-          if (existingSnapshot != null &&
-              existingSnapshot.folderId == (folderId < 0 ? 0 : folderId))
-            ...previousSeenUntaggedIds
-                .where((id) => id > 0)
-                .take(maxRecommendSeenUntaggedInMemory),
-        },
-        _lastCompletedPage = (existingSnapshot != null &&
-                existingSnapshot.folderId == (folderId < 0 ? 0 : folderId))
-            ? (existingSnapshot.fetchedPages < 1
-                ? 1
-                : existingSnapshot.fetchedPages)
-            : 0,
-        _resolvedMaxPage = (existingSnapshot != null &&
-                existingSnapshot.folderId == (folderId < 0 ? 0 : folderId))
-            ? (existingSnapshot.maxPage < existingSnapshot.fetchedPages
-                ? existingSnapshot.fetchedPages
-                : existingSnapshot.maxPage)
-            : 0 {
+  }) : folderId = folderId < 0 ? 0 : folderId,
+       folderName = sanitizeRecommendFolderName(
+         folderName,
+         folderId: folderId < 0 ? 0 : folderId,
+       ),
+       _localTaggedWorkIds = localTaggedWorkIds,
+       _hasSameFolderExisting =
+           existingSnapshot != null &&
+           existingSnapshot.folderId == (folderId < 0 ? 0 : folderId),
+       _matchedIds = <int>{
+         if (existingSnapshot != null &&
+             existingSnapshot.folderId == (folderId < 0 ? 0 : folderId))
+           ...existingSnapshot.taggedWorkIds
+               .where((id) => id > 0)
+               .take(maxRecommendFolderWorkIds),
+       },
+       _seenUntagged = <int>{
+         if (existingSnapshot != null &&
+             existingSnapshot.folderId == (folderId < 0 ? 0 : folderId))
+           ...existingSnapshot.untaggedWorkIds
+               .where((id) => id > 0)
+               .take(maxRecommendUntaggedFolderExclusionIds),
+         if (existingSnapshot != null &&
+             existingSnapshot.folderId == (folderId < 0 ? 0 : folderId))
+           ...previousSeenUntaggedIds
+               .where((id) => id > 0)
+               .take(maxRecommendSeenUntaggedInMemory),
+       },
+       _lastCompletedPage =
+           (existingSnapshot != null &&
+               existingSnapshot.folderId == (folderId < 0 ? 0 : folderId))
+           ? (existingSnapshot.fetchedPages < 1
+                 ? 1
+                 : existingSnapshot.fetchedPages)
+           : 0,
+       _resolvedMaxPage =
+           (existingSnapshot != null &&
+               existingSnapshot.folderId == (folderId < 0 ? 0 : folderId))
+           ? (existingSnapshot.maxPage < existingSnapshot.fetchedPages
+                 ? existingSnapshot.fetchedPages
+                 : existingSnapshot.maxPage)
+           : 0 {
     if (existingSnapshot != null &&
         _hasSameFolderExisting &&
         existingSnapshot.missingTagCount > _seenUntagged.length) {
@@ -384,7 +458,8 @@ class OfficialFolderBatchAccumulator {
     _seenWorkIds.addAll(_seenUntagged);
   }
 
-  bool get isAtTaggedCapacity => _matchedIds.length >= maxRecommendFolderWorkIds;
+  bool get isAtTaggedCapacity =>
+      _matchedIds.length >= maxRecommendFolderWorkIds;
 
   int get pagesProcessed => _pagesProcessed;
 
@@ -508,9 +583,17 @@ class OfficialFolderBatchAccumulator {
 
   FolderSnapshotCaptureResult buildResult({required int capturedAtMs}) {
     final sortedMatched = _matchedIds.toList()..sort();
+    final sortedUntagged =
+        (_seenUntagged
+                .where((id) => id > 0 && !_matchedIds.contains(id))
+                .toList()
+              ..sort())
+            .take(maxRecommendUntaggedFolderExclusionIds)
+            .toList(growable: false);
     final fetchedPages = _lastCompletedPage < 1 ? 1 : _lastCompletedPage;
-    final maxPage =
-        _resolvedMaxPage < fetchedPages ? fetchedPages : _resolvedMaxPage;
+    final maxPage = _resolvedMaxPage < fetchedPages
+        ? fetchedPages
+        : _resolvedMaxPage;
     final missingCount =
         _seenUntagged.length + _priorUnrecordedMissing + _overflowUntaggedCount;
     return FolderSnapshotCaptureResult(
@@ -518,6 +601,7 @@ class OfficialFolderBatchAccumulator {
         folderId: folderId,
         folderName: folderName,
         taggedWorkIds: List<int>.unmodifiable(sortedMatched),
+        untaggedWorkIds: List<int>.unmodifiable(sortedUntagged),
         missingTagCount: missingCount,
         fetchedPages: fetchedPages,
         maxPage: maxPage,

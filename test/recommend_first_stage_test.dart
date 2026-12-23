@@ -193,8 +193,8 @@ void main() {
         listedDate: DateTime.utc(2023, 1, 1),
         nowUtc: now,
       );
-      expect(viralOld, lessThanOrEqualTo(1.25));
-      expect(viralOld, greaterThan(1.0));
+      expect(viralOld, lessThanOrEqualTo(1.45));
+      expect(viralOld, greaterThan(1.25));
     });
   });
 
@@ -222,7 +222,7 @@ void main() {
       expect(older.page, inInclusiveRange(45, 85));
     });
 
-    test('session ensureOlderStratum fetches 1 deep page only if all works are recent', () async {
+    test('session ensureOlderStratum fetches deep pages up to ceiling until >=2 unseen older works exist', () async {
       final profile = _profile(scores: const <String, double>{'a': 1, 'b': 1, 'c': 1});
       final session = WideDiscoverySession(profile: profile, seed: 3);
       final calls = <({String tag, int page})>[];
@@ -248,8 +248,11 @@ void main() {
         olderStratumDelay: Duration.zero,
       );
 
-      expect(calls.length, 4);
+      // 3 initial page-1 calls + 2 older-stratum calls (1 older comic per page,
+      // stops at minCount=2 / maxOlderStratumRequestsCeiling=2).
+      expect(calls.length, 5);
       expect(calls[3].page, greaterThan(1));
+      expect(calls[4].page, greaterThan(1));
     });
   });
 

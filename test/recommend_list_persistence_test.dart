@@ -753,7 +753,9 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // First search in tag discovery mode.
+        // Switch to manual tag discovery mode and run first search.
+        await tester.tap(find.byKey(discoveryModeManualChipKey));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(discoverySearchButtonKey));
         await tester.pumpAndSettle();
         expect(find.byKey(discoveryItemKey(31)), findsOneWidget);

@@ -184,7 +184,7 @@ Future<void> applyAutoCleanSetting(
 
 Future chooseAutoClean(BuildContext context) async {
   String? choose = await chooseMapDialog(context,
-      title: "自动清理",
+      title: "图片缓存自动清理",
       values: _nameMap(context).map((key, value) => MapEntry(value, key)));
   if (choose != null) {
     await applyAutoCleanSetting(choose);
@@ -195,7 +195,7 @@ Widget autoCleanSetting() {
   return StatefulBuilder(
     builder: (BuildContext context, void Function(void Function()) setState) {
       return ListTile(
-        title: const Text("自动清理"),
+        title: const Text("图片缓存自动清理"),
         subtitle: Text(autoCleanName(context)),
         onTap: () async {
           await chooseAutoClean(context);

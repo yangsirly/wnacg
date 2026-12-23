@@ -15,6 +15,7 @@ import 'package:wnacg/lab/shelf/shelf_models.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart'
     show ShelfMarkerStorageException;
 
+import 'comic_tag_cache.dart';
 import 'tag_engine.dart';
 
 /// Maximum number of tags combined per local work across custom + download tags.
@@ -25,6 +26,17 @@ const int maxRecommendFeedbackEntries = 500;
 
 /// Maximum number of intersected tagged work IDs stored for a quick folder snapshot.
 const int maxRecommendFolderWorkIds = 500;
+
+/// Maximum number of untagged online favorite work IDs persisted inside a
+/// local folder snapshot solely for recommendation exclusion (IDs only).
+const int maxRecommendUntaggedFolderExclusionIds = 2000;
+
+/// Default implicit reading history opt-in for [styleId].
+///
+/// The reserved default style (`default`) includes local implicit reading
+/// history by default; named styles remain isolated unless explicitly opted in.
+bool defaultIncludeImplicitHistoryForStyle(String styleId) =>
+    styleId == recommendDefaultStyleId;
 
 /// Maximum number of works permitted in a single whole-folder snapshot.
 ///
@@ -53,7 +65,8 @@ int _estimateJsonStringBytes(String value) {
     if (unit == 0x22 || unit == 0x5C) {
       bytes += 2;
     } else if (unit <= 0x1F) {
-      bytes += unit == 0x08 ||
+      bytes +=
+          unit == 0x08 ||
               unit == 0x09 ||
               unit == 0x0A ||
               unit == 0x0C ||
@@ -196,13 +209,12 @@ List<String> normalizeRecommendTagList(
   int maxCount = maxShelfTagsPerItem,
   Set<String> excludeCanonical = const <String>{},
   TagCanonicalizer canonicalizer = defaultCanonicalizeTag,
-}) =>
-    _dedupeRecommendTags(
-      rawTags,
-      maxCount: maxCount,
-      excludeCanonical: excludeCanonical,
-      canonicalizer: canonicalizer,
-    );
+}) => _dedupeRecommendTags(
+  rawTags,
+  maxCount: maxCount,
+  excludeCanonical: excludeCanonical,
+  canonicalizer: canonicalizer,
+);
 
 /// Deduplicates [rawTags] using [normalizeRecommendTag] and [canonicalizer]
 /// (defaults to [defaultCanonicalizeTag]) without applying a storage cap,
@@ -211,12 +223,11 @@ List<String> normalizeRecommendTagListUnbounded(
   Iterable<String> rawTags, {
   Set<String> excludeCanonical = const <String>{},
   TagCanonicalizer canonicalizer = defaultCanonicalizeTag,
-}) =>
-    _dedupeRecommendTags(
-      rawTags,
-      excludeCanonical: excludeCanonical,
-      canonicalizer: canonicalizer,
-    );
+}) => _dedupeRecommendTags(
+  rawTags,
+  excludeCanonical: excludeCanonical,
+  canonicalizer: canonicalizer,
+);
 
 /// Sanitizes an official folder display name into a short non-sensitive label.
 String sanitizeRecommendFolderName(String raw, {required int folderId}) {
@@ -294,8 +305,8 @@ class RecommendFeedbackEntry {
     final vote = voteCode == 1
         ? TagFeedbackVote.like
         : voteCode == -1
-            ? TagFeedbackVote.dislike
-            : TagFeedbackVote.neutral;
+        ? TagFeedbackVote.dislike
+        : TagFeedbackVote.neutral;
     final rawTags = json['tags'];
     final tags = rawTags is List
         ? normalizeRecommendTagList(rawTags.whereType<String>())
@@ -350,16 +361,16 @@ class RecommendFeedbackEntry {
 /// Returns a descriptive error string when the snapshot is oversized or
 /// malformed, or `null` when valid (including legacy quick snapshots where
 /// `wholeFolder` is `false`).
-String? validateWholeFolderSnapshotLimits(
-  RecommendFolderSnapshot snapshot,
-) {
+String? validateWholeFolderSnapshotLimits(RecommendFolderSnapshot snapshot) {
   if (snapshot.fetchedTags.length > maxWholeFolderWorks) {
     return 'Folder snapshot fetchedTags (${snapshot.fetchedTags.length}) exceeds maxWholeFolderWorks ($maxWholeFolderWorks).';
   }
   var fetchedTagBytes = 0;
   for (final entry in snapshot.fetchedTags.entries) {
-    fetchedTagBytes +=
-        estimateRecommendFetchedTagEntryBytes(entry.key, entry.value);
+    fetchedTagBytes += estimateRecommendFetchedTagEntryBytes(
+      entry.key,
+      entry.value,
+    );
     if (fetchedTagBytes > maxWholeFolderFetchedTagBytes) {
       return 'Folder snapshot fetched tag metadata exceeds the $maxWholeFolderFetchedTagBytes-byte safety budget.';
     }
@@ -480,6 +491,7 @@ class RecommendFolderSnapshot {
   final int folderId;
   final String folderName;
   final List<int> taggedWorkIds;
+  final List<int> untaggedWorkIds;
   final int missingTagCount;
   final int fetchedPages;
   final int maxPage;
@@ -492,6 +504,7 @@ class RecommendFolderSnapshot {
     required this.folderId,
     required this.folderName,
     required this.taggedWorkIds,
+    this.untaggedWorkIds = const <int>[],
     required this.missingTagCount,
     this.fetchedPages = 1,
     this.maxPage = 1,
@@ -510,16 +523,27 @@ class RecommendFolderSnapshot {
   Map<String, Object?> toJson() {
     final safeFp = fetchedPages < 1 ? 1 : fetchedPages;
     final safeMp = maxPage < safeFp ? safeFp : maxPage;
+    final taggedSet = taggedWorkIds.toSet();
+    final sanitizedUntagged = untaggedWorkIds.isEmpty
+        ? const <int>[]
+        : (untaggedWorkIds
+                  .where((id) => id > 0 && !taggedSet.contains(id))
+                  .toSet()
+                  .toList()
+                ..sort())
+              .take(maxRecommendUntaggedFolderExclusionIds)
+              .toList(growable: false);
     final sanitizedFetched = fetchedTags.isEmpty
         ? const <int, List<String>>{}
         : sanitizeRecommendFolderFetchedTags(
             fetchedTags,
-            allowedWorkIds: taggedWorkIds.toSet(),
+            allowedWorkIds: taggedSet,
           );
     return <String, Object?>{
       'fid': folderId,
       'name': sanitizeRecommendFolderName(folderName, folderId: folderId),
       'ids': taggedWorkIds,
+      if (sanitizedUntagged.isNotEmpty) 'uids': sanitizedUntagged,
       'miss': missingTagCount < 0 ? 0 : missingTagCount,
       'fp': safeFp,
       'mp': safeMp,
@@ -543,6 +567,7 @@ class RecommendFolderSnapshot {
       'fid': folderId,
       'name': folderName,
       'ids': taggedWorkIds,
+      if (untaggedWorkIds.isNotEmpty) 'uids': untaggedWorkIds,
       'miss': missingTagCount < 0 ? 0 : missingTagCount,
       'fp': safeFp,
       'mp': safeMp,
@@ -633,6 +658,31 @@ class RecommendFolderSnapshot {
       }
     }
     final sortedIds = idSet.toList()..sort();
+    final untaggedIdSet = <int>{};
+    final rawUids = json['uids'];
+    if (rawUids != null) {
+      if (rawUids is! List) {
+        throw const FormatException(
+          'Folder snapshot field "uids" must be a list.',
+        );
+      }
+      if (rawUids.length > maxRecommendUntaggedFolderExclusionIds) {
+        throw FormatException(
+          'Folder snapshot field "uids" (${rawUids.length}) exceeds maxRecommendUntaggedFolderExclusionIds ($maxRecommendUntaggedFolderExclusionIds).',
+        );
+      }
+      for (final item in rawUids) {
+        if (item is! int || item <= 0) {
+          throw FormatException(
+            'Folder snapshot "uids" contains invalid work ID "$item".',
+          );
+        }
+        if (!idSet.contains(item)) {
+          untaggedIdSet.add(item);
+        }
+      }
+    }
+    final sortedUntaggedIds = untaggedIdSet.toList()..sort();
     Map<int, List<String>> fetchedTags = const <int, List<String>>{};
     final rawFtags = json['ftags'];
     if (rawFtags != null) {
@@ -674,8 +724,7 @@ class RecommendFolderSnapshot {
           }
           tags.add(tag);
         }
-        fetchedTagBytes +=
-            estimateRecommendFetchedTagEntryBytes(workId, tags);
+        fetchedTagBytes += estimateRecommendFetchedTagEntryBytes(workId, tags);
         if (fetchedTagBytes > maxWholeFolderFetchedTagBytes) {
           throw FormatException(
             'Whole-folder fetched tag metadata exceeds the $maxWholeFolderFetchedTagBytes-byte safety budget.',
@@ -700,6 +749,7 @@ class RecommendFolderSnapshot {
       folderId: fid,
       folderName: sanitizeRecommendFolderName(rawName, folderId: fid),
       taggedWorkIds: List<int>.unmodifiable(sortedIds),
+      untaggedWorkIds: List<int>.unmodifiable(sortedUntaggedIds),
       missingTagCount: miss,
       fetchedPages: fp,
       maxPage: mp,
@@ -723,11 +773,15 @@ class RecommendFolderSnapshot {
         other.wholeFolder != wholeFolder ||
         other.maxBooks != maxBooks ||
         other.taggedWorkIds.length != taggedWorkIds.length ||
+        other.untaggedWorkIds.length != untaggedWorkIds.length ||
         other.fetchedTags.length != fetchedTags.length) {
       return false;
     }
     for (var i = 0; i < taggedWorkIds.length; i++) {
       if (other.taggedWorkIds[i] != taggedWorkIds[i]) return false;
+    }
+    for (var i = 0; i < untaggedWorkIds.length; i++) {
+      if (other.untaggedWorkIds[i] != untaggedWorkIds[i]) return false;
     }
     if (fetchedTags.isNotEmpty) {
       for (final entry in fetchedTags.entries) {
@@ -745,22 +799,23 @@ class RecommendFolderSnapshot {
 
   @override
   int get hashCode => Object.hash(
-        folderId,
-        folderName,
-        missingTagCount,
-        fetchedPages,
-        maxPage,
-        capturedAtMs,
-        wholeFolder,
-        maxBooks,
-        Object.hashAll(taggedWorkIds),
-        fetchedTags.isEmpty
-            ? 0
-            : Object.hashAllUnordered(<int>[
-                for (final entry in fetchedTags.entries)
-                  Object.hash(entry.key, Object.hashAll(entry.value)),
-              ]),
-      );
+    folderId,
+    folderName,
+    missingTagCount,
+    fetchedPages,
+    maxPage,
+    capturedAtMs,
+    wholeFolder,
+    maxBooks,
+    Object.hashAll(taggedWorkIds),
+    Object.hashAll(untaggedWorkIds),
+    fetchedTags.isEmpty
+        ? 0
+        : Object.hashAllUnordered(<int>[
+            for (final entry in fetchedTags.entries)
+              Object.hash(entry.key, Object.hashAll(entry.value)),
+          ]),
+  );
 }
 
 /// Read-only, deterministic result of planning an import against current
@@ -883,13 +938,10 @@ class RecommendImportedTags {
             maxCount: maxRecommendExcludedTags,
             canonicalizer: canonicalizer,
           );
-    final combinedExcluded = normalizeRecommendTagListUnbounded(
-      <String>[
-        ...baseExcluded,
-        ...incomingExcluded,
-      ],
-      canonicalizer: canonicalizer,
-    );
+    final combinedExcluded = normalizeRecommendTagListUnbounded(<String>[
+      ...baseExcluded,
+      ...incomingExcluded,
+    ], canonicalizer: canonicalizer);
     final admittedExcluded = combinedExcluded.length <= maxRecommendExcludedTags
         ? combinedExcluded
         : List<String>.unmodifiable(
@@ -940,20 +992,16 @@ class RecommendImportedTags {
       }
     }
 
-    final combinedOrdered = normalizeRecommendTagListUnbounded(
-      <String>[
-        ...survivingNewOrdered,
-        ...survivingExistingOrdered,
-      ],
-      canonicalizer: canonicalizer,
-    );
+    final combinedOrdered = normalizeRecommendTagListUnbounded(<String>[
+      ...survivingNewOrdered,
+      ...survivingExistingOrdered,
+    ], canonicalizer: canonicalizer);
     final admittedOrdered = combinedOrdered.length <= maxRecommendOrderedTags
         ? combinedOrdered
         : List<String>.unmodifiable(
             combinedOrdered.sublist(0, maxRecommendOrderedTags),
           );
-    final skippedOrderedCount =
-        combinedOrdered.length - admittedOrdered.length;
+    final skippedOrderedCount = combinedOrdered.length - admittedOrdered.length;
 
     final resultTags = RecommendImportedTags(
       orderedTags: admittedOrdered,
@@ -982,10 +1030,7 @@ class RecommendImportedTags {
       replace: false,
       canonicalizer: canonicalizer,
     );
-    return (
-      tags: plan.tags,
-      skippedNewExclusions: plan.skippedExcludedCount,
-    );
+    return (tags: plan.tags, skippedNewExclusions: plan.skippedExcludedCount);
   }
 
   Map<String, Object?> toJson() {
@@ -1002,8 +1047,12 @@ class RecommendImportedTags {
     final rawAt = json['at'];
     final at = rawAt is int && rawAt > 0 ? rawAt : 0;
     return RecommendImportedTags.normalized(
-      orderedTags: rawOrd is List ? rawOrd.whereType<String>() : const <String>[],
-      excludedTags: rawExc is List ? rawExc.whereType<String>() : const <String>[],
+      orderedTags: rawOrd is List
+          ? rawOrd.whereType<String>()
+          : const <String>[],
+      excludedTags: rawExc is List
+          ? rawExc.whereType<String>()
+          : const <String>[],
       updatedAtMs: at,
     );
   }
@@ -1028,10 +1077,10 @@ class RecommendImportedTags {
 
   @override
   int get hashCode => Object.hash(
-        updatedAtMs,
-        Object.hashAll(orderedTags),
-        Object.hashAll(excludedTags),
-      );
+    updatedAtMs,
+    Object.hashAll(orderedTags),
+    Object.hashAll(excludedTags),
+  );
 }
 
 /// Persisted preference data belonging to one local taste style.
@@ -1045,6 +1094,7 @@ class RecommendStyleData {
   final RecommendFolderSnapshot? folderSnapshot;
   final RecommendImportedTags importedTags;
   final int updatedAtMs;
+  final bool includeImplicitHistory;
 
   const RecommendStyleData({
     required this.id,
@@ -1052,7 +1102,9 @@ class RecommendStyleData {
     this.folderSnapshot,
     this.importedTags = RecommendImportedTags.empty,
     this.updatedAtMs = 0,
-  });
+    bool? includeImplicitHistory,
+  }) : includeImplicitHistory =
+           includeImplicitHistory ?? (id == recommendDefaultStyleId);
 
   bool get isEmpty =>
       feedback.isEmpty && folderSnapshot == null && importedTags.isEmpty;
@@ -1068,6 +1120,7 @@ class RecommendStoredState {
   final RecommendFolderSnapshot? folderSnapshot;
   final RecommendImportedTags importedTags;
   final int updatedAtMs;
+  final bool includeImplicitHistory;
 
   /// Reserved ID (`default`) or store-generated ID of the active style.
   final String activeStyleId;
@@ -1093,6 +1146,7 @@ class RecommendStoredState {
     this.folderSnapshot,
     this.importedTags = RecommendImportedTags.empty,
     this.updatedAtMs = 0,
+    bool? includeImplicitHistory,
     this.activeStyleId = recommendDefaultStyleId,
     this.styleNames = const <String, String>{
       recommendDefaultStyleId: recommendDefaultStyleName,
@@ -1101,7 +1155,8 @@ class RecommendStoredState {
     this.styleSequence = 1,
     this.rev = 0,
     this.usesStyleProfiles = false,
-  });
+  }) : includeImplicitHistory =
+           includeImplicitHistory ?? (activeStyleId == recommendDefaultStyleId);
 
   static const RecommendStoredState disabledEmpty = RecommendStoredState();
 
@@ -1116,6 +1171,7 @@ class RecommendStoredState {
       feedback.isNotEmpty ||
       folderSnapshot != null ||
       importedTags.isNotEmpty ||
+      includeImplicitHistory != (activeStyleId == recommendDefaultStyleId) ||
       usesStyleProfiles ||
       styleSequence > 1 ||
       styleNames.length > 1 ||
@@ -1128,6 +1184,7 @@ class RecommendStoredState {
     bool clearFolderSnapshot = false,
     RecommendImportedTags? importedTags,
     int? updatedAtMs,
+    bool? includeImplicitHistory,
     int? rev,
   }) {
     return RecommendStoredState(
@@ -1140,6 +1197,8 @@ class RecommendStoredState {
           : (folderSnapshot ?? this.folderSnapshot),
       importedTags: importedTags ?? this.importedTags,
       updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+      includeImplicitHistory:
+          includeImplicitHistory ?? this.includeImplicitHistory,
       activeStyleId: activeStyleId,
       styleNames: styleNames,
       otherStyles: otherStyles,
@@ -1150,7 +1209,8 @@ class RecommendStoredState {
   }
 }
 
-/// In-memory joined local work (history + shelf markers + download tags).
+/// In-memory joined local work (history + shelf markers + download tags +
+/// cached detail metadata).
 ///
 /// Only constructed on demand after opt-in is enabled; never persisted back to
 /// the preference KV key.
@@ -1158,11 +1218,13 @@ class RecommendLocalWork {
   final int workId;
   final ShelfItem shelfItem;
   final List<String> tags;
+  final int? cachedTotalPages;
 
   const RecommendLocalWork({
     required this.workId,
     required this.shelfItem,
     required this.tags,
+    this.cachedTotalPages,
   });
 
   String get displayTitle => shelfItem.displayTitle;
@@ -1175,24 +1237,47 @@ class RecommendLocalWork {
 
   int? get lastPage => shelfItem.lastPage;
 
-  int? get totalPages => shelfItem.totalPages;
+  int? get totalPages =>
+      shelfItem.totalPages ??
+      ((cachedTotalPages != null && cachedTotalPages! > 0)
+          ? cachedTotalPages
+          : null);
 
   DateTime? get viewedAt => shelfItem.viewedAtMs != null
       ? DateTime.fromMillisecondsSinceEpoch(shelfItem.viewedAtMs!)
       : null;
 
   TagReadingRecord? toEngineReadingRecord() {
-    if (!hasHistory || tags.isEmpty) {
+    if (tags.isEmpty) {
       return null;
     }
-    return TagReadingRecord(
-      workId: workId,
-      tags: tags,
-      lastPage: lastPage ?? 0,
-      totalPages: totalPages,
-      isFinished: isFinished,
-      viewedAt: viewedAt,
-    );
+    if (hasHistory) {
+      return TagReadingRecord(
+        workId: workId,
+        tags: tags,
+        lastPage: lastPage ?? 0,
+        totalPages: totalPages,
+        isFinished: isFinished,
+        viewedAt: viewedAt,
+      );
+    }
+    if (shelfItem.isDownloadCompleted) {
+      final updatedAt = shelfItem.download?.updatedAt ?? 0;
+      final downloadTs = updatedAt > 0
+          ? updatedAt
+          : (shelfItem.downloadCreatedAtMs ?? 0);
+      return TagReadingRecord(
+        workId: workId,
+        tags: tags,
+        lastPage: 0,
+        totalPages: null,
+        isFinished: false,
+        viewedAt: downloadTs > 0
+            ? DateTime.fromMillisecondsSinceEpoch(downloadTs)
+            : null,
+      );
+    }
+    return null;
   }
 
   TagWorkCandidate toEngineCandidate() {
@@ -1223,16 +1308,18 @@ class RecommendLocalDataset {
     required this.untaggedHistoryCount,
     Set<int> knownWorkIds = const <int>{},
     this.shelfStorageIssue,
-  })  : taggedWorks = List<RecommendLocalWork>.unmodifiable(taggedWorks),
-        taggedById = Map<int, RecommendLocalWork>.unmodifiable(<int, RecommendLocalWork>{
-          for (final work in taggedWorks) work.workId: work,
-        }),
-        knownWorkIds = Set<int>.unmodifiable(<int>{
-          for (final work in taggedWorks)
-            if (work.workId > 0) work.workId,
-          for (final id in knownWorkIds)
-            if (id > 0) id,
-        });
+  }) : taggedWorks = List<RecommendLocalWork>.unmodifiable(taggedWorks),
+       taggedById = Map<int, RecommendLocalWork>.unmodifiable(
+         <int, RecommendLocalWork>{
+           for (final work in taggedWorks) work.workId: work,
+         },
+       ),
+       knownWorkIds = Set<int>.unmodifiable(<int>{
+         for (final work in taggedWorks)
+           if (work.workId > 0) work.workId,
+         for (final id in knownWorkIds)
+           if (id > 0) id,
+       });
 
   static final RecommendLocalDataset empty = RecommendLocalDataset(
     taggedWorks: const <RecommendLocalWork>[],
@@ -1277,7 +1364,9 @@ String formatRecommendChineseExplanation(
     return '已带标签，暂无明显偏好倾向';
   }
   final parts = <String>[];
-  final shown = ranked.contributions.length > 3 ? 3 : ranked.contributions.length;
+  final shown = ranked.contributions.length > 3
+      ? 3
+      : ranked.contributions.length;
   for (var i = 0; i < shown; i++) {
     final c = ranked.contributions[i];
     final sign = c.score >= 0.0 ? '+' : '';
@@ -1291,12 +1380,22 @@ String formatRecommendChineseExplanation(
 
 /// Builds a [RecommendLocalDataset] from [ShelfItem]s, strictly separating
 /// tagged works from untagged works without inferring tags from titles.
+///
+/// Optionally joins [cachedMetadataById] from [ComicTagCache] to recover detail
+/// tags and `pageCount` for online-read comics, and merges [extraKnownWorkIds]
+/// (e.g. from the unbounded ID-only `view_log` index) into `knownWorkIds`.
 RecommendLocalDataset buildRecommendLocalDataset(
   List<ShelfItem> shelfItems, {
   ShelfMarkerStorageException? shelfStorageIssue,
+  Map<int, ComicTagCacheEntry> cachedMetadataById =
+      const <int, ComicTagCacheEntry>{},
+  Set<int> extraKnownWorkIds = const <int>{},
 }) {
   final taggedWorks = <RecommendLocalWork>[];
-  final knownWorkIds = <int>{};
+  final knownWorkIds = <int>{
+    for (final id in extraKnownWorkIds)
+      if (id > 0) id,
+  };
   var untaggedLocalCount = 0;
   var taggedHistoryCount = 0;
   var untaggedHistoryCount = 0;
@@ -1306,9 +1405,11 @@ RecommendLocalDataset buildRecommendLocalDataset(
       continue;
     }
     knownWorkIds.add(item.comicId);
+    final cached = cachedMetadataById[item.comicId];
     final combinedTags = normalizeRecommendTagList(<String>[
       ...item.customTags,
       ...item.downloadTags,
+      if (cached != null) ...cached.tags,
     ], maxCount: maxRecommendTagsPerWork);
 
     if (combinedTags.isEmpty) {
@@ -1327,6 +1428,7 @@ RecommendLocalDataset buildRecommendLocalDataset(
         workId: item.comicId,
         shelfItem: item,
         tags: combinedTags,
+        cachedTotalPages: cached?.pageCount,
       ),
     );
   }

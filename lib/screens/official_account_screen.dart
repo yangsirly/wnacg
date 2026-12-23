@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/screens/components/official_webview_scaffold.dart';
 import 'package:wnacg/screens/site_login_screen.dart';
 import 'package:wnacg/lab/comments/official_comment_screen.dart';
 
@@ -12,9 +13,7 @@ const Key officialAccountScreenKey = ValueKey('official_account_screen');
 const Key officialAccountEditProfileButtonKey = ValueKey(
   'official_account_edit_profile_button',
 );
-const Key officialAccountStatusBarKey = ValueKey(
-  'official_account_status_bar',
-);
+const Key officialAccountStatusBarKey = ValueKey('official_account_status_bar');
 const Key officialAccountReturnButtonKey = ValueKey(
   'official_account_return_button',
 );
@@ -112,16 +111,17 @@ class OfficialAccountPolicy {
   static int? explicitCommentId({required Uri origin, required Uri? target}) {
     if (!_isTrustedOrigin(origin) || target == null) return null;
     if (LoginWebViewPolicy.evaluateTopLevelNavigation(
-          origin: origin,
-          target: target,
-        ) !=
-        WebViewRequestDecision.allow ||
+              origin: origin,
+              target: target,
+            ) !=
+            WebViewRequestDecision.allow ||
         target.hasQuery ||
         target.hasFragment) {
       return null;
     }
-    final match = RegExp(r'^/comment-index-aid-([0-9]+)[.]html$')
-        .firstMatch(target.path);
+    final match = RegExp(
+      r'^/comment-index-aid-([0-9]+)[.]html$',
+    ).firstMatch(target.path);
     final id = int.tryParse(match?.group(1) ?? '');
     return id != null && id > 0 ? id : null;
   }
@@ -204,7 +204,8 @@ class OfficialAccountWebViewTestBridge {
   final bool Function(Uri? target) handleCreateWindow;
   final void Function() reportLoadError;
   final void Function(VoidCallback onReloadAccountPage) registerReloadHandler;
-  final void Function(void Function(Uri target) onLoadUrl) registerLoadUrlHandler;
+  final void Function(void Function(Uri target) onLoadUrl)
+  registerLoadUrlHandler;
 
   const OfficialAccountWebViewTestBridge({
     required this.initialUri,
@@ -260,48 +261,23 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
   bool _isOpeningOfficialComments = false;
   _AccountNotice _notice = _AccountNotice.hint;
 
-  bool get _isAndroid => _os.trim().toLowerCase() == 'android';
   bool get _webViewSupported =>
       LoginWebViewPolicy.isSupportedOperatingSystem(_os);
-  bool get _usesDartIntercept =>
-      LoginWebViewPolicy.usesDartRequestInterception(_os);
-  bool get _usesContentBlockers =>
-      LoginWebViewPolicy.usesContentBlockers(_os);
 
   @override
   void initState() {
     super.initState();
     _os = widget.operatingSystemOverride ?? Platform.operatingSystem;
-    final origin = _resolveOrigin();
+    final origin = OfficialWebViewConfig.resolveOrigin(
+      hostOverride: widget.hostOverride,
+      requireValidPublicHttpsHost: true,
+    );
     if (origin == null) {
       _configError = '当前分流不是有效的 HTTPS 站点来源，已拒绝打开我的主页';
       return;
     }
     _originUri = origin;
     _popupGuard = LoginWebViewPopupGuard(origin: origin);
-  }
-
-  Uri? _resolveOrigin() {
-    String raw;
-    try {
-      raw = widget.hostOverride ?? host_config.host;
-    } catch (_) {
-      raw = widget.hostOverride ?? host_config.defaultSiteHost;
-    }
-    final normalized = host_config.normalizeValidHttpsHost(raw);
-    if (normalized == null) return null;
-    final parsed = Uri.tryParse(normalized);
-    if (parsed == null ||
-        parsed.scheme.toLowerCase() != 'https' ||
-        parsed.host.isEmpty ||
-        parsed.userInfo.isNotEmpty ||
-        parsed.hasQuery ||
-        parsed.hasFragment ||
-        (parsed.hasPort && parsed.port != 443) ||
-        (parsed.path.isNotEmpty && parsed.path != '/')) {
-      return null;
-    }
-    return Uri(scheme: 'https', host: parsed.host.toLowerCase());
   }
 
   @override
@@ -533,14 +509,11 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
   }
 
   bool _handleCreateWindow(Uri? target) {
-    try {
-      final allowed = _popupGuard?.handleCreateWindow(target) ?? false;
-      if (!allowed) _setNotice(_AccountNotice.security);
-      return allowed;
-    } catch (_) {
-      _setNotice(_AccountNotice.security);
-      return false;
-    }
+    return OfficialWebViewConfig.handleCreateWindowFailClosed(
+      popupGuard: _popupGuard,
+      target: target,
+      onBlocked: () => _setNotice(_AccountNotice.security),
+    );
   }
 
   Future<void> _loadVerifiedAccountPath(String path) async {
@@ -592,10 +565,7 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
     _setNotice(_AccountNotice.hint);
     if (_controller != null) {
       await _controller!.loadUrl(
-        urlRequest: URLRequest(
-          url: WebUri(target.toString()),
-          method: 'GET',
-        ),
+        urlRequest: URLRequest(url: WebUri(target.toString()), method: 'GET'),
       );
     } else {
       _testLoadUrlHandler?.call(target);
@@ -606,12 +576,9 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final actionFg =
-        theme.appBarTheme.foregroundColor ??
-        (theme.useMaterial3
-            ? theme.colorScheme.onSurface
-            : theme.colorScheme.onPrimary);
-    final reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final actionFg = OfficialWebViewConfig.appBarActionForeground(theme);
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
     final showStatus =
         _configError == null && _originUri != null && _webViewSupported;
 
@@ -643,28 +610,12 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
             icon: const Icon(Icons.edit_outlined),
           ),
         ],
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(2),
-          child: ValueListenableBuilder<double>(
-            valueListenable: _progress,
-            builder: (_, value, _) {
-              if (value <= 0 || value >= 1) return const SizedBox(height: 2);
-              if (reduceMotion) {
-                return SizedBox(
-                  key: officialAccountStaticProgressKey,
-                  height: 2,
-                  child: ColoredBox(color: actionFg),
-                );
-              }
-              return LinearProgressIndicator(
-                key: officialAccountProgressBarKey,
-                value: value,
-                minHeight: 2,
-                backgroundColor: Colors.transparent,
-                valueColor: AlwaysStoppedAnimation<Color>(actionFg),
-              );
-            },
-          ),
+        bottom: OfficialWebViewProgressBar(
+          progress: _progress,
+          color: actionFg,
+          progressBarKey: officialAccountProgressBarKey,
+          staticProgressKey: officialAccountStaticProgressKey,
+          reduceMotion: reduceMotion,
         ),
       ),
       body: Column(
@@ -678,44 +629,21 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
 
   Widget _buildBody(BuildContext context) {
     final configError = _configError;
-    if (configError != null) return _buildMessage(context, configError);
+    if (configError != null) {
+      return OfficialWebViewConfigMessage(message: configError);
+    }
     final origin = _originUri;
     if (origin == null) {
-      return _buildMessage(context, '当前分流不是有效的 HTTPS 站点来源，已拒绝打开我的主页');
+      return const OfficialWebViewConfigMessage(
+        message: '当前分流不是有效的 HTTPS 站点来源，已拒绝打开我的主页',
+      );
     }
     if (!_webViewSupported) {
-      return _buildMessage(
-        context,
-        '当前系统未启用内置官网页面，请在 Android、iOS、macOS 或 Windows 上打开我的主页',
+      return const OfficialWebViewConfigMessage(
+        message: '当前系统未启用内置官网页面，请在 Android、iOS、macOS 或 Windows 上打开我的主页',
       );
     }
     return _buildWebView(origin);
-  }
-
-  Widget _buildMessage(BuildContext context, String message) {
-    final theme = Theme.of(context);
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.lock_outline,
-              size: 36,
-              color: theme.colorScheme.onSurface.withValues(alpha: 0.65),
-            ),
-            const SizedBox(height: 10),
-            Text(message, textAlign: TextAlign.center),
-            const SizedBox(height: 14),
-            OutlinedButton(
-              onPressed: () => Navigator.of(context).maybePop(),
-              child: const Text('关闭'),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 
   Widget _buildStatusBar(BuildContext context) {
@@ -736,10 +664,12 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
         break;
       case _AccountNotice.blocked:
         text = '已拦截账户中心以外的页面，请点「返回主页」继续';
-        bg = isDark ? Colors.amber.shade900.withAlpha(110) : Colors.amber.shade50;
+        bg = isDark
+            ? Colors.amber.shade900.withAlpha(110)
+            : Colors.amber.shade50;
         fg = isDark ? Colors.amber.shade200 : Colors.orange.shade900;
         icon = Icons.block_outlined;
-        trailing = _bannerButton(
+        trailing = OfficialWebViewBannerButton(
           key: officialAccountReturnButtonKey,
           label: '返回主页',
           onPressed: _loadAccountPage,
@@ -750,7 +680,7 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
         bg = isDark ? Colors.red.shade900.withAlpha(140) : Colors.red.shade50;
         fg = isDark ? Colors.red.shade200 : Colors.red.shade800;
         icon = Icons.shield_outlined;
-        trailing = _bannerButton(
+        trailing = OfficialWebViewBannerButton(
           key: officialAccountReturnButtonKey,
           label: '返回主页',
           onPressed: _loadAccountPage,
@@ -758,10 +688,12 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
         break;
       case _AccountNotice.sessionLost:
         text = '官网会话可能已失效或页面不受支持，请返回设置重新验证登录；未执行退出登录';
-        bg = isDark ? Colors.amber.shade900.withAlpha(110) : Colors.amber.shade50;
+        bg = isDark
+            ? Colors.amber.shade900.withAlpha(110)
+            : Colors.amber.shade50;
         fg = isDark ? Colors.amber.shade200 : Colors.orange.shade900;
         icon = Icons.person_off_outlined;
-        trailing = _bannerButton(
+        trailing = OfficialWebViewBannerButton(
           key: officialAccountReturnButtonKey,
           label: '关闭',
           onPressed: () => Navigator.of(context).maybePop(),
@@ -772,7 +704,7 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
         bg = isDark ? Colors.red.shade900.withAlpha(140) : Colors.red.shade50;
         fg = isDark ? Colors.red.shade200 : Colors.red.shade800;
         icon = Icons.error_outline;
-        trailing = _bannerButton(
+        trailing = OfficialWebViewBannerButton(
           key: officialAccountRetryButtonKey,
           label: '重试',
           onPressed: _loadAccountPage,
@@ -780,50 +712,20 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
         break;
     }
 
-    return Container(
+    return OfficialWebViewStatusBanner(
       key: officialAccountStatusBarKey,
-      width: double.infinity,
-      color: bg,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      child: Row(
-        children: [
-          Icon(icon, size: 15, color: fg),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              text,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12, color: fg, height: 1.3),
-            ),
-          ),
-          ?trailing,
-        ],
-      ),
-    );
-  }
-
-  Widget _bannerButton({
-    required Key key,
-    required String label,
-    required VoidCallback onPressed,
-  }) {
-    return TextButton(
-      key: key,
-      onPressed: onPressed,
-      style: TextButton.styleFrom(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-        minimumSize: const Size(0, 28),
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      ),
-      child: Text(label, style: const TextStyle(fontSize: 12)),
+      backgroundColor: bg,
+      foregroundColor: fg,
+      icon: icon,
+      text: text,
+      trailing: trailing,
     );
   }
 
   Widget _buildWebView(Uri origin) {
     final accountUri = OfficialAccountPolicy.buildAccountUri(origin: origin);
     if (accountUri == null) {
-      return _buildMessage(context, '我的主页地址无效，已拒绝打开');
+      return const OfficialWebViewConfigMessage(message: '我的主页地址无效，已拒绝打开');
     }
     final testBuilder = widget.webViewBuilderForTest;
     if (testBuilder != null) {
@@ -832,14 +734,14 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
         OfficialAccountWebViewTestBridge(
           initialUri: accountUri,
           setProgress: (value) => _progress.value = value,
-          handleNavigationAction: (
-            target, {
-            String? method,
-            bool? hasGesture,
-            bool isRedirect = false,
-            bool isForMainFrame = true,
-          }) =>
-              _handleNavigationAction(
+          handleNavigationAction:
+              (
+                target, {
+                String? method,
+                bool? hasGesture,
+                bool isRedirect = false,
+                bool isForMainFrame = true,
+              }) => _handleNavigationAction(
                 origin: origin,
                 target: target,
                 method: method,
@@ -847,14 +749,14 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
                 isRedirect: isRedirect,
                 isForMainFrame: isForMainFrame,
               ),
-          handleAndroidMainFrameRequest: (
-            target, {
-            String? method,
-            bool? hasGesture,
-            bool isRedirect = false,
-            bool isForMainFrame = true,
-          }) =>
-              _handleAndroidMainFrameRequest(
+          handleAndroidMainFrameRequest:
+              (
+                target, {
+                String? method,
+                bool? hasGesture,
+                bool isRedirect = false,
+                bool isForMainFrame = true,
+              }) => _handleAndroidMainFrameRequest(
                 origin: origin,
                 target: target,
                 method: method,
@@ -884,35 +786,12 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
 
     return InAppWebView(
       initialUrlRequest: URLRequest(url: WebUri(accountUri.toString())),
-      initialUserScripts: LoginWebViewPopupGuard.buildInitialUserScripts(
+      initialUserScripts: OfficialWebViewConfig.buildInitialUserScripts(
         origin: origin,
         operatingSystem: _os,
       ),
-      initialSettings: InAppWebViewSettings(
-        javaScriptEnabled: true,
-        userAgent: account.accountDefaultUserAgent,
-        domStorageEnabled: true,
-        thirdPartyCookiesEnabled: false,
-        allowsInlineMediaPlayback: true,
-        mediaPlaybackRequiresUserGesture: true,
-        javaScriptCanOpenWindowsAutomatically: false,
-        supportMultipleWindows: _isAndroid,
-        regexToCancelSubFramesLoading: _isAndroid
-            ? LoginWebViewPolicy.androidSubframeCancelUrlRegex
-            : null,
-        mixedContentMode: _isAndroid
-            ? MixedContentMode.MIXED_CONTENT_NEVER_ALLOW
-            : null,
-        useShouldOverrideUrlLoading: true,
-        useShouldInterceptRequest: _usesDartIntercept,
-        allowFileAccess: false,
-        allowContentAccess: false,
-        allowFileAccessFromFileURLs: false,
-        allowUniversalAccessFromFileURLs: false,
-        geolocationEnabled: false,
-        contentBlockers: _usesContentBlockers
-            ? LoginWebViewPolicy.buildIosMacOsContentBlockers()
-            : const <ContentBlocker>[],
+      initialSettings: OfficialWebViewConfig.buildHardenedSettings(
+        operatingSystem: _os,
       ),
       onWebViewCreated: (controller) => _controller = controller,
       onProgressChanged: (_, progress) => _progress.value = progress / 100.0,
@@ -929,7 +808,8 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
         isStart: false,
       ),
       onReceivedError: (_, request, error) {
-        if (request.isForMainFrame == true) _handleLoadFailure(error.description);
+        if (request.isForMainFrame == true)
+          _handleLoadFailure(error.description);
       },
       onCreateWindow: (_, action) async =>
           _handleCreateWindow(action.request.url),
@@ -941,28 +821,18 @@ class _OfficialAccountScreenState extends State<OfficialAccountScreen> {
         isRedirect: action.isRedirect == true,
         isForMainFrame: action.isForMainFrame != false,
       ),
-      shouldInterceptRequest: _usesDartIntercept
-          ? (_, request) async {
-              try {
-                if (!_isAndroid) {
-                  return LoginWebViewPolicy.interceptSubresourceRequest(
-                    origin: origin,
-                    target: request.url,
-                  );
-                }
-                return _handleAndroidMainFrameRequest(
-                  origin: origin,
-                  target: request.url,
-                  method: request.method,
-                  hasGesture: request.hasGesture,
-                  isRedirect: request.isRedirect == true,
-                  isForMainFrame: request.isForMainFrame == true,
-                );
-              } catch (_) {
-                return LoginWebViewPolicy.buildBlockedSubresourceResponse();
-              }
-            }
-          : null,
+      shouldInterceptRequest: OfficialWebViewConfig.buildShouldInterceptRequest(
+        origin: origin,
+        operatingSystem: _os,
+        onAndroidMainFrameRequest: (request) => _handleAndroidMainFrameRequest(
+          origin: origin,
+          target: request.url,
+          method: request.method,
+          hasGesture: request.hasGesture,
+          isRedirect: request.isRedirect == true,
+          isForMainFrame: true,
+        ),
+      ),
     );
   }
 }

@@ -881,8 +881,7 @@ void main() {
         expect(folder.fetchCalls.length, 7);
 
         final rawKv = kv.values[labTagRecommendPropertyKey]!;
-        expect(rawKv.contains('99001'), isFalse);
-        expect(rawKv.contains('99002'), isFalse);
+        expect(saved.untaggedWorkIds, equals(const <int>[99001, 99002]));
         expect(rawKv.contains('SYNTH_TITLE_'), isFalse);
         expect(rawKv.contains('example.invalid'), isFalse);
 

@@ -829,23 +829,25 @@ void main() {
       final favoriteRect = rectOf(find.byKey(const Key('FAVOURITE_BUTTON')));
       expect(
         viewport.overlaps(readingRect),
-        isFalse,
-        reason: 'Bottom reading command must sit outside the detail body '
-            'viewport: viewport=${rectText(viewport)} '
-            'reading=${rectText(readingRect)}',
+        isTrue,
+        reason: 'Floating reading command sits over the detail body viewport: '
+            'viewport=${rectText(viewport)} reading=${rectText(readingRect)}',
       );
       expect(
         viewport.overlaps(favoriteRect),
-        isFalse,
-        reason: 'Bottom favourite command must sit outside the detail body '
-            'viewport: viewport=${rectText(viewport)} '
-            'favorite=${rectText(favoriteRect)}',
+        isTrue,
+        reason: 'Floating favourite command sits over the detail body viewport: '
+            'viewport=${rectText(viewport)} favorite=${rectText(favoriteRect)}',
       );
+      final bottomSafeInset =
+          MediaQuery.paddingOf(tester.element(find.byType(ComicInfoScreen)))
+              .bottom;
       expect(
-        readingRect.top,
-        greaterThanOrEqualTo(viewport.bottom),
-        reason: 'Bottom reading command must be below the body viewport: '
-            'viewport=${rectText(viewport)} reading=${rectText(readingRect)}',
+        viewport.bottom - favoriteRect.bottom,
+        closeTo(33.0 + bottomSafeInset, 2.0),
+        reason: 'Floating favourite command must be raised 1.5x (33px) plus '
+            'safe-area inset ($bottomSafeInset) above the bottom edge: '
+            'viewport=${rectText(viewport)} favorite=${rectText(favoriteRect)}',
       );
 
       final readingBandCenterY = readingRect.center.dy;
@@ -909,8 +911,8 @@ void main() {
       );
       expect(
         projectedBandCenter.dy,
-        greaterThan(viewport.bottom),
-        reason: 'Reading-button band center must lie below the body viewport: '
+        lessThan(viewport.bottom),
+        reason: 'Floating reading-button band center sits inside the viewport: '
             'projected=$projectedBandCenter viewport=${rectText(viewport)}',
       );
       final bandEvidence =
@@ -922,14 +924,13 @@ void main() {
           'projectedCenter=$projectedBandCenter '
           'projectedRect=${rectText(projectedBandRect)}';
 
-      // At the band the row lies beyond the clipped body viewport, so the
-      // sliver is correctly offstage or lazily absent: it must not be
-      // hit-testable. Do not wait for it to become visible at this point.
+      // At the floating-button band, the floating reading button intercepts hits
+      // above the comments row rather than the comments row opening the reader.
       expect(
         commentsFinder.hitTestable(),
         findsNothing,
-        reason: 'Comments row must be clipped/offstage and not hit-testable at '
-            'the reading band: $bandEvidence',
+        reason: 'Comments row must be covered by the floating button and not '
+            'hit-testable at the reading band: $bandEvidence',
       );
 
       final insideCenterY = viewport.center.dy;

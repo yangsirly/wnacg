@@ -28,6 +28,7 @@ import 'package:wnacg/configs/reader_two_page_direction.dart';
 import 'package:wnacg/configs/reader_type.dart';
 import 'package:wnacg/configs/reader_wheel.dart';
 import 'package:wnacg/configs/reader_zoom_scale.dart';
+import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/configs/two_page_direction.dart';
 import 'package:wnacg/configs/volume_controller.dart';
 import 'package:wnacg/configs/webtoon_scroll_mode.dart';
@@ -531,4 +532,66 @@ void main() {
       semantics.dispose();
     }
   });
+
+  testWidgets(
+    'settings panel uses high-contrast dark theme under light monochrome app theme',
+    (tester) async {
+      await prepareAndOpenReader(tester, 'wnacg_r07_mono_contrast_');
+      await tester.runAsync(() async {
+        await writeProperty('theme.light', '');
+        await initTheme();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: lightTheme,
+          home: ComicReaderScreen(
+            comic: comic,
+            initRank: 0,
+            loadResult: () async =>
+                const ComicPagesResult(pages: <ComicPage>[page]),
+          ),
+        ),
+      );
+      await _pumpUntil(
+        tester,
+        () => find.byTooltip('更多').evaluate().isNotEmpty,
+      );
+      await tester.tap(find.byTooltip('更多'));
+      await _pumpUntil(
+        tester,
+        () => find.byType(ListView).evaluate().isNotEmpty,
+      );
+      await tester.pump(const Duration(seconds: 1));
+
+      final sheetScrollable = find.descendant(
+        of: find.byType(ListView),
+        matching: find.byType(Scrollable),
+      );
+      final trimTitle = find.text('自动裁切漫画页亮色或暗色边缘');
+      await tester.scrollUntilVisible(
+        trimTitle,
+        120,
+        scrollable: sheetScrollable,
+      );
+      expect(trimTitle, findsOneWidget);
+      final trimTheme = Theme.of(tester.element(trimTitle));
+      expect(trimTheme.brightness, Brightness.dark);
+      expect(trimTheme.colorScheme.onSurface, Colors.white);
+      expect(trimTheme.listTileTheme.textColor, Colors.white);
+
+      final scrollSlider = await scrollToSliderInOpenSettings(
+        tester,
+        '按距离翻页长度',
+        delta: 120,
+      );
+      final sliderTheme = Theme.of(tester.element(scrollSlider)).sliderTheme;
+      expect(sliderTheme.activeTrackColor, Colors.white);
+      expect(sliderTheme.thumbColor, Colors.white);
+      expect(sliderTheme.inactiveTrackColor, Colors.white30);
+
+      expect(tester.takeException(), isNull);
+      await unmountReader(tester);
+    },
+  );
 }

@@ -137,28 +137,6 @@ void main() {
       )
       .first;
 
-  Future<void> scrollDetailHeaderIntoClearView(
-    WidgetTester tester,
-    Finder header, {
-    double delta = 120,
-  }) async {
-    final scrollable = detailScrollable();
-    await tester.scrollUntilVisible(header, delta, scrollable: scrollable);
-    await tester.pump();
-    final viewport = tester.getRect(scrollable);
-    final rect = tester.getRect(header);
-    if (rect.bottom > viewport.bottom - 120) {
-      final position = tester.state<ScrollableState>(scrollable).position;
-      position.jumpTo(
-        (position.pixels + 180).clamp(
-          position.minScrollExtent,
-          position.maxScrollExtent,
-        ),
-      );
-      await tester.pump();
-    }
-  }
-
   Future<void> unmountAndFlush(WidgetTester tester) async {
     await tester.pumpWidget(const SizedBox.shrink());
     for (var i = 0; i < 6; i++) {
@@ -619,8 +597,10 @@ void main() {
       expect(find.byKey(const Key('CONTINUE_READ_BUTTON')), findsOneWidget);
       expect(find.byKey(const Key('READ_BUTTON')), findsOneWidget);
       expect(find.text('从头阅读'), findsOneWidget);
-      // The floating compact directory stays beside the other left action and
-      // jumps to the existing chapter section on a narrow, enlarged layout.
+      // The floating directory button sits above the favourite button and
+      // opens an independent modal chapter sheet.
+      final scaffold = tester.widget<Scaffold>(find.byType(Scaffold).last);
+      expect(scaffold.bottomNavigationBar, isNull);
       final directory = find.byKey(comicInfoDirectoryButtonKey);
       expect(directory, findsOneWidget);
       expect(directory.hitTestable(), findsOneWidget);
@@ -635,49 +615,44 @@ void main() {
       final favorite = find.byKey(const Key('FAVOURITE_BUTTON'));
       final continueButton = find.byKey(const Key('CONTINUE_READ_BUTTON'));
       expect(
-        tester.getRect(directory).bottom,
+        tester.getRect(favorite).bottom,
         closeTo(tester.getRect(continueButton).bottom, 1),
       );
       expect(
-        tester.getRect(directory).left,
-        greaterThan(tester.getRect(favorite).right),
+        tester.getRect(directory).bottom,
+        lessThan(tester.getRect(favorite).top),
       );
       expect(
-        tester.getRect(directory).right,
-        lessThan(tester.getRect(continueButton).left),
+        tester.getRect(directory).center.dx,
+        closeTo(tester.getRect(favorite).center.dx, 2),
       );
-      expect(tester.getRect(directory).bottom, lessThan(630));
-      final chapterHeader = find.text('章节 (3)');
+      expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
       await tester.tap(directory);
       await tester.pumpAndSettle();
-      final viewport = tester.getRect(detailScrollable());
+      expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
       expect(
-        tester.getRect(chapterHeader).top,
-        lessThan(viewport.top + viewport.height * 0.35),
+        find.descendant(
+          of: find.byKey(comicInfoChapterSheetKey),
+          matching: find.text('章节'),
+        ),
+        findsOneWidget,
       );
-      expect(chapterHeader.hitTestable(), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(comicInfoChapterSheetKey),
+          matching: find.text('3 话'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('上次读到：第 2 章 · 第 5 页'), findsOneWidget);
       expect(find.text('第 1 话'), findsOneWidget);
       expect(find.text('第 2 话'), findsOneWidget);
-      await tester.tap(chapterHeader);
-      await tester.pumpAndSettle();
-      await scrollDetailHeaderIntoClearView(tester, chapterHeader);
-      expect(chapterHeader, findsOneWidget);
-      expect(find.text('上次读到：第 2 章 · 第 5 页'), findsOneWidget);
-      expect(find.byType(ListTile), findsNothing);
-      expect(find.text('上次 · 第5页'), findsNothing);
-      expect(find.text('已读 · 第3页'), findsNothing);
-
-      // Explicitly expand via header before verifying lazy chapter progress badges.
-      await tester.tap(chapterHeader);
-      await tester.pumpAndSettle();
-      await tester.scrollUntilVisible(
-        find.text('上次 · 第5页'),
-        120,
-        scrollable: detailScrollable(),
-      );
-      await tester.pump();
       expect(find.text('上次 · 第5页'), findsOneWidget);
       expect(find.text('已读 · 第3页'), findsOneWidget);
+      await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+      expect(find.byType(ListTile), findsNothing);
       expect(tester.takeException(), isNull);
 
       // Tap primary CTA -> opens Chapter 2 (index 1) at initRank 4, inherits series 漢化.
@@ -810,17 +785,9 @@ void main() {
         );
         final scrollable = detailScrollable();
         final initialViewport = tester.getRect(scrollable);
-        final chapterHeader = find.text('章节 (12)');
-        final chapterHeaderIncludingOffstage = find.text(
-          '章节 (12)',
-          skipOffstage: false,
-        );
         expect(description, findsOneWidget);
-        // SliverToBoxAdapter is mounted by Viewport but excluded from default
-        // onstage finders while it lies beyond the visible viewport.
-        expect(chapterHeaderIncludingOffstage, findsOneWidget);
-        expect(chapterHeader, findsNothing);
-        expect(chapterHeader.hitTestable(), findsNothing);
+        // Inline chapter section is removed from the detail body.
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
         expect(
           tester.getRect(description).bottom,
           greaterThan(initialViewport.bottom),
@@ -828,20 +795,26 @@ void main() {
 
         await tester.tap(directory);
         await tester.pumpAndSettle();
-        final visibleViewport = tester.getRect(scrollable);
-        final headerRect = tester.getRect(chapterHeader);
-        expect(chapterHeader.hitTestable(), findsOneWidget);
+        expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
         expect(
-          headerRect.top,
-          greaterThanOrEqualTo(visibleViewport.top - 1),
+          find.descendant(
+            of: find.byKey(comicInfoChapterSheetKey),
+            matching: find.text('章节'),
+          ).hitTestable(),
+          findsOneWidget,
         );
         expect(
-          headerRect.top,
-          lessThan(visibleViewport.top + visibleViewport.height * 0.35),
+          find.descendant(
+            of: find.byKey(comicInfoChapterSheetKey),
+            matching: find.text('12 话'),
+          ).hitTestable(),
+          findsOneWidget,
         );
         expect(find.text('第 1 话').hitTestable(), findsOneWidget);
-        expect(find.text('第 12 话').hitTestable(), findsNothing);
         expect(tester.takeException(), isNull);
+        await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
 
         await unmountAndFlush(tester);
       }
@@ -979,35 +952,28 @@ void main() {
         lessThanOrEqualTo(tester.getRect(grid).top),
       );
 
-      // Chapters default to collapsed and toggle cleanly without extra requests.
-      final chapterHeader = find.text('章节 (3)');
-      await scrollDetailHeaderIntoClearView(tester, chapterHeader);
-      expect(chapterHeader, findsOneWidget);
+      // Inline chapter section is removed; tapping directory opens modal sheet without extra requests.
+      expect(find.text('3 话'), findsNothing);
       expect(find.byType(ListTile), findsNothing);
       expect(find.text('第 1 话'), findsNothing);
 
-      await tester.tap(chapterHeader);
+      await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
       await tester.pumpAndSettle();
-      // +45 places the bottom action bar outside the scroll viewport, so
-      // expanded rows can mount just below the fold; reveal them with a
-      // bounded scroll before asserting onstage chapter rows.
-      await tester.scrollUntilVisible(
-        find.text('第 1 话'),
-        120,
-        scrollable: detailScrollable(),
+      expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(comicInfoChapterSheetKey),
+          matching: find.text('章节'),
+        ),
+        findsOneWidget,
       );
-      await tester.pump();
+      expect(find.text('3 话'), findsOneWidget);
       expect(find.text('第 1 话'), findsOneWidget);
       expect(find.text('第 2 话'), findsOneWidget);
 
-      await tester.scrollUntilVisible(
-        chapterHeader,
-        -120,
-        scrollable: detailScrollable(),
-      );
-      await tester.pump();
-      await tester.tap(chapterHeader);
+      await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
       await tester.pumpAndSettle();
+      expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
       expect(find.byType(ListTile), findsNothing);
       expect(find.text('第 1 话'), findsNothing);
 

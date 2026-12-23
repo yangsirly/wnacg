@@ -27,7 +27,6 @@ import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/configs/view_log_clean.dart';
 import 'package:wnacg/configs/volume_controller.dart';
-import 'package:wnacg/screens/components/browser_bottom_sheet.dart';
 import 'package:wnacg/screens/components/images.dart';
 import 'package:wnacg/screens/settings_screen.dart';
 
@@ -85,11 +84,7 @@ void main() {
       of: find.byType(SettingsScreen),
       matching: find.byType(Scrollable),
     );
-    await tester.scrollUntilVisible(
-      target,
-      delta,
-      scrollable: scrollable,
-    );
+    await tester.scrollUntilVisible(target, delta, scrollable: scrollable);
     await tester.pump();
   }
 
@@ -121,9 +116,7 @@ void main() {
       expect(formatImageCacheSize(1536), '1.5 KB');
       expect(formatImageCacheSize(2 * 1024 * 1024 + 512 * 1024), '2.50 MB');
       expect(
-        formatImageCacheSize(
-          1024 * 1024 * 1024 + 512 * 1024 * 1024,
-        ),
+        formatImageCacheSize(1024 * 1024 * 1024 + 512 * 1024 * 1024),
         '1.50 GB',
       );
     });
@@ -143,16 +136,29 @@ void main() {
 
           // Create downloads, DB properties, legacy root file, and foreign subdir inside image_cache.
           await writeProperty('keep_prop', 'yes');
-          final downloadFile = File(p.join(dataDir.path, 'downloads', '99', '001.jpg'));
+          final downloadFile = File(
+            p.join(dataDir.path, 'downloads', '99', '001.jpg'),
+          );
           await downloadFile.parent.create(recursive: true);
-          await downloadFile.writeAsBytes(List<int>.filled(8192, 0xAB), flush: true);
+          await downloadFile.writeAsBytes(
+            List<int>.filled(8192, 0xAB),
+            flush: true,
+          );
 
           final legacyFile = File(p.join(root.path, 'legacy.bin'));
-          await legacyFile.writeAsBytes(List<int>.filled(4096, 0xCD), flush: true);
+          await legacyFile.writeAsBytes(
+            List<int>.filled(4096, 0xCD),
+            flush: true,
+          );
 
-          final foreignSubdirFile = File(p.join(cacheDir.path, 'nested', 'keep.bin'));
+          final foreignSubdirFile = File(
+            p.join(cacheDir.path, 'nested', 'keep.bin'),
+          );
           await foreignSubdirFile.parent.create(recursive: true);
-          await foreignSubdirFile.writeAsBytes(List<int>.filled(2048, 0xEF), flush: true);
+          await foreignSubdirFile.writeAsBytes(
+            List<int>.filled(2048, 0xEF),
+            flush: true,
+          );
 
           // Only regular files directly inside image_cache are counted.
           expect(await methods.imageCacheSizeBytes(), 0);
@@ -161,7 +167,10 @@ void main() {
           final metaA = File(p.join(cacheDir.path, 'a.meta.json'));
           final imgB = File(p.join(cacheDir.path, 'b.jpg'));
           await imgA.writeAsBytes(List<int>.filled(3000, 1), flush: true);
-          await metaA.writeAsBytes(utf8.encode('{"file":"a.png"}'), flush: true);
+          await metaA.writeAsBytes(
+            utf8.encode('{"file":"a.png"}'),
+            flush: true,
+          );
           await imgB.writeAsBytes(List<int>.filled(1500, 2), flush: true);
 
           final expectedBytes =
@@ -181,51 +190,6 @@ void main() {
         } finally {
           await closeStorage();
           await cleanupTempDirs();
-        }
-      },
-    );
-  });
-
-  group('BrowserBottomSheet cleanup entry removal', () {
-    testWidgets(
-      'removes manual cleanup and duplicate auto-clean while keeping layout and host controls',
-      (WidgetTester tester) async {
-        final root = await tester.runAsync(() => createTempRoot('bottom_sheet_'));
-        await tester.runAsync(() async {
-          await initStorage(root: root!.path);
-          await initAllSettingsConfigs();
-        });
-
-        try {
-          await tester.pumpWidget(
-            MaterialApp(
-              theme: lightTheme,
-              home: Scaffold(
-                appBar: AppBar(
-                  actions: const [BrowserBottomSheetAction()],
-                ),
-                body: const SizedBox.shrink(),
-              ),
-            ),
-          );
-
-          await tester.tap(find.byIcon(Icons.menu));
-          await tester.pumpAndSettle();
-
-          expect(find.byIcon(Icons.cleaning_services_rounded), findsNothing);
-          expect(find.text('清理'), findsNothing);
-          expect(find.byIcon(Icons.auto_delete_outlined), findsNothing);
-
-          // Layout controls and host switcher remain intact.
-          expect(find.byIcon(Icons.view_quilt), findsOneWidget);
-          expect(find.byIcon(Icons.view_day_outlined), findsOneWidget);
-          expect(find.byIcon(Icons.view_column_sharp), findsOneWidget);
-          expect(find.byIcon(Icons.repeat_one), findsOneWidget);
-        } finally {
-          await tester.runAsync(() async {
-            await closeStorage();
-            await cleanupTempDirs();
-          });
         }
       },
     );
@@ -330,7 +294,9 @@ void main() {
           tester.view.resetDevicePixelRatio();
         });
 
-        final root = await tester.runAsync(() => createTempRoot('settings_e2e_'));
+        final root = await tester.runAsync(
+          () => createTempRoot('settings_e2e_'),
+        );
         late File cachedImgFile;
         late File cachedMetaFile;
         late File downloadPageFile;
@@ -339,214 +305,241 @@ void main() {
         try {
           await tester.runAsync(() async {
             await initStorage(root: root!.path);
-          await initAllSettingsConfigs();
+            await initAllSettingsConfigs();
 
-          // Seed real image_cache files (image + metadata).
-          final cacheDir = Directory(p.join(dataDir.path, imageCacheDirName));
-          await cacheDir.create(recursive: true);
-          cachedImgFile = File(p.join(cacheDir.path, 'sample_cover.png'));
-          cachedMetaFile = File(p.join(cacheDir.path, 'sample_cover.meta.json'));
-          await cachedImgFile.writeAsBytes(List<int>.filled(4096, 0x33), flush: true);
-          await cachedMetaFile.writeAsBytes(
-            utf8.encode(
-              '{"file":"sample_cover.png","width":10,"height":10,"size":4096,"updatedAt":1,"accessedAt":1,"fileMtime":1}',
-            ),
-            flush: true,
-          );
-          seededCacheBytes =
-              await cachedImgFile.length() + await cachedMetaFile.length();
+            // Seed real image_cache files (image + metadata).
+            final cacheDir = Directory(p.join(dataDir.path, imageCacheDirName));
+            await cacheDir.create(recursive: true);
+            cachedImgFile = File(p.join(cacheDir.path, 'sample_cover.png'));
+            cachedMetaFile = File(
+              p.join(cacheDir.path, 'sample_cover.meta.json'),
+            );
+            await cachedImgFile.writeAsBytes(
+              List<int>.filled(4096, 0x33),
+              flush: true,
+            );
+            await cachedMetaFile.writeAsBytes(
+              utf8.encode(
+                '{"file":"sample_cover.png","width":10,"height":10,"size":4096,"updatedAt":1,"accessedAt":1,"fileMtime":1}',
+              ),
+              flush: true,
+            );
+            seededCacheBytes =
+                await cachedImgFile.length() + await cachedMetaFile.length();
 
-          // Seed real reading history record (view_log).
-          await methods.saveViewInfo(
-            const ComicSimple(
-              id: 7001,
-              title: '历史保留测试漫画',
-              cover: 'https://img4.wnimg2.cfd/data/cover.png',
-              favouriteId: 0,
-            ),
-          );
-          await methods.updateViewLog(7001, 5);
+            // Seed real reading history record (view_log).
+            await methods.saveViewInfo(
+              const ComicSimple(
+                id: 7001,
+                title: '历史保留测试漫画',
+                cover: 'https://img4.wnimg2.cfd/data/cover.png',
+                favouriteId: 0,
+              ),
+            );
+            await methods.updateViewLog(7001, 5);
 
-          // Seed real downloaded comic record + offline page file.
-          downloadPageFile =
-              File(p.join(dataDir.path, 'downloads', '8001', '001.jpg'));
-          await downloadPageFile.parent.create(recursive: true);
-          await downloadPageFile.writeAsBytes(
-            const <int>[0xFF, 0xD8, 0xFF, 0xD9],
-            flush: true,
-          );
-          await db.insert('downloads', <String, Object?>{
-            'id': 8001,
-            'host': 'https://www.cloudwn.shop',
-            'cover': 'https://img4.wnimg2.cfd/data/d_cover.png',
-            'title': '下载保留测试漫画',
-            'status': 1,
-            'cover_download': 1,
-            'fetched_info': 1,
-            'fetch_page': 1,
-            'page_count': 1,
-            'page_down': 1,
-            'deleting': 0,
-            'cover_path': 'downloads/8001/001.jpg',
-            'labels_json': '[]',
-            'tags_json': '[]',
-            'description': 'desc',
-            'created_at': 1000,
-            'updated_at': 1000,
+            // Seed real downloaded comic record + offline page file.
+            downloadPageFile = File(
+              p.join(dataDir.path, 'downloads', '8001', '001.jpg'),
+            );
+            await downloadPageFile.parent.create(recursive: true);
+            await downloadPageFile.writeAsBytes(const <int>[
+              0xFF,
+              0xD8,
+              0xFF,
+              0xD9,
+            ], flush: true);
+            await db.insert('downloads', <String, Object?>{
+              'id': 8001,
+              'host': 'https://www.cloudwn.shop',
+              'cover': 'https://img4.wnimg2.cfd/data/d_cover.png',
+              'title': '下载保留测试漫画',
+              'status': 1,
+              'cover_download': 1,
+              'fetched_info': 1,
+              'fetch_page': 1,
+              'page_count': 1,
+              'page_down': 1,
+              'deleting': 0,
+              'cover_path': 'downloads/8001/001.jpg',
+              'labels_json': '[]',
+              'tags_json': '[]',
+              'description': 'desc',
+              'created_at': 1000,
+              'updated_at': 1000,
+            });
+            await db.insert('download_pages', <String, Object?>{
+              'comic_id': 8001,
+              'page_index': 0,
+              'width': 100,
+              'height': 150,
+              'format': 'jpg',
+              'path': 'downloads/8001/001.jpg',
+              'url': 'https://img4.wnimg2.cfd/data/8001/001.jpg',
+              'caption': '',
+              'status': 1,
+            });
+            await writeProperty('custom_user_flag', 'keep_intact');
           });
-          await db.insert('download_pages', <String, Object?>{
-            'comic_id': 8001,
-            'page_index': 0,
-            'width': 100,
-            'height': 150,
-            'format': 'jpg',
-            'path': 'downloads/8001/001.jpg',
-            'url': 'https://img4.wnimg2.cfd/data/8001/001.jpg',
-            'caption': '',
-            'status': 1,
+
+          // Enable Android display-mode hooks to confirm high-refresh entry stays intact.
+          resetAndroidDisplayModeForTest(
+            hooks: AndroidDisplayModePlatformHooks(
+              isAndroid: () => true,
+              getAndroidVersion: () => 36,
+              loadProperty: (_) async => 'auto',
+              saveProperty: (_, _) async {},
+              setAndroidMode: (_) async => const {
+                'sdkInt': 36,
+                'supportedHz': [60, 90, 120],
+                'currentHz': 120.0,
+                'appliedStrategy': 'arr_auto',
+                'arrSupported': true,
+                'requestedMode': 'auto',
+              },
+              loadAndroidDisplayState: () async => const {},
+              loadAndroidModes: () async => const [],
+            ),
+          );
+          await tester.runAsync(() async {
+            await initAndroidDisplayMode();
+            await waitForAndroidDisplayModeSyncForTest();
           });
-          await writeProperty('custom_user_flag', 'keep_intact');
-        });
 
-        // Enable Android display-mode hooks to confirm high-refresh entry stays intact.
-        resetAndroidDisplayModeForTest(
-          hooks: AndroidDisplayModePlatformHooks(
-            isAndroid: () => true,
-            getAndroidVersion: () => 36,
-            loadProperty: (_) async => 'auto',
-            saveProperty: (_, _) async {},
-            setAndroidMode: (_) async => const {
-              'sdkInt': 36,
-              'supportedHz': [60, 90, 120],
-              'currentHz': 120.0,
-              'appliedStrategy': 'arr_auto',
-              'arrSupported': true,
-              'requestedMode': 'auto',
-            },
-            loadAndroidDisplayState: () async => const {},
-            loadAndroidModes: () async => const [],
-          ),
-        );
-        await tester.runAsync(() async {
-          await initAndroidDisplayMode();
-          await waitForAndroidDisplayModeSyncForTest();
-        });
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: lightTheme!.copyWith(platform: TargetPlatform.android),
-            home: Builder(
-              builder: (context) => Scaffold(
-                body: TextButton(
-                  onPressed: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => const SettingsScreen(),
-                      ),
-                    );
-                  },
-                  child: const Text('OpenSettings'),
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: lightTheme!.copyWith(platform: TargetPlatform.android),
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: TextButton(
+                    onPressed: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const SettingsScreen(),
+                        ),
+                      );
+                    },
+                    child: const Text('OpenSettings'),
+                  ),
                 ),
               ),
             ),
-          ),
-        );
+          );
 
-        // Push SettingsScreen with animations enabled: staged reveal still keeps Frame 0 empty.
-        await tester.tap(find.text('OpenSettings'));
-        await tester.pump();
-        expect(find.byType(SettingsScreen, skipOffstage: false), findsOneWidget);
-        expect(find.byType(ListTile, skipOffstage: false), findsNothing);
+          // Push SettingsScreen with animations enabled: staged reveal still keeps Frame 0 empty.
+          await tester.tap(find.text('OpenSettings'));
+          await tester.pump();
+          expect(
+            find.byType(SettingsScreen, skipOffstage: false),
+            findsOneWidget,
+          );
+          expect(find.byType(ListTile, skipOffstage: false), findsNothing);
 
-        await tester.pumpAndSettle();
+          await tester.pumpAndSettle();
 
-        // High-refresh entry remains intact.
-        expect(find.widgetWithText(ListTile, '屏幕刷新率(安卓)'), findsOneWidget);
+          // High-refresh entry remains intact.
+          final refreshTile = find.widgetWithText(ListTile, '屏幕刷新率(安卓)');
+          await scrollSettingsTo(tester, refreshTile);
+          expect(refreshTile, findsOneWidget);
 
-        // Scroll to auto-clean and manual image cache clean.
-        final cleanTile = find.widgetWithText(ListTile, '清理图片缓存');
-        await scrollSettingsTo(tester, cleanTile);
-        expect(cleanTile, findsOneWidget);
-        expect(find.widgetWithText(ListTile, '自动清理'), findsOneWidget);
+          // Scroll to auto-clean and manual image cache clean.
+          final cleanTile = find.widgetWithText(ListTile, '清理图片缓存');
+          await scrollSettingsTo(tester, cleanTile);
+          expect(cleanTile, findsOneWidget);
+          expect(find.widgetWithText(ListTile, '图片缓存自动清理'), findsOneWidget);
 
-        final expectedSizeLabel =
-            '当前缓存：${formatImageCacheSize(seededCacheBytes)}';
-        await pumpUntil(
-          tester,
-          () => find.text(expectedSizeLabel).evaluate().isNotEmpty,
-        );
-        expect(
-          find.descendant(of: cleanTile, matching: find.text(expectedSizeLabel)),
-          findsOneWidget,
-        );
+          final expectedSizeLabel =
+              '当前缓存：${formatImageCacheSize(seededCacheBytes)}';
+          await pumpUntil(
+            tester,
+            () => find.text(expectedSizeLabel).evaluate().isNotEmpty,
+          );
+          expect(
+            find.descendant(
+              of: cleanTile,
+              matching: find.text(expectedSizeLabel),
+            ),
+            findsOneWidget,
+          );
 
-        // 1. Tap -> confirmation dialog explicitly states downloads and history are preserved -> tap 取消.
-        await tester.tap(cleanTile);
-        await tester.pumpAndSettle();
-        expect(find.byType(AlertDialog), findsOneWidget);
-        expect(find.textContaining('下载'), findsWidgets);
-        expect(find.textContaining('历史'), findsWidgets);
-        expect(find.textContaining('不会删除已下载的漫画和阅读历史记录'), findsOneWidget);
+          // 1. Tap -> confirmation dialog explicitly states downloads and history are preserved -> tap 取消.
+          await tester.tap(cleanTile);
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsOneWidget);
+          expect(find.textContaining('下载'), findsWidgets);
+          expect(find.textContaining('历史'), findsWidgets);
+          expect(find.textContaining('不会删除已下载的漫画和阅读历史记录'), findsOneWidget);
 
-        await tester.tap(find.text('取消'));
-        await tester.pumpAndSettle();
+          await tester.tap(find.text('取消'));
+          await tester.pumpAndSettle();
 
-        // Cancellation keeps files and reported size untouched.
-        expect(await tester.runAsync(() => cachedImgFile.exists()), isTrue);
-        expect(await tester.runAsync(() => cachedMetaFile.exists()), isTrue);
-        expect(await tester.runAsync(() => methods.imageCacheSizeBytes()), seededCacheBytes);
-        expect(find.text(expectedSizeLabel), findsOneWidget);
+          // Cancellation keeps files and reported size untouched.
+          expect(await tester.runAsync(() => cachedImgFile.exists()), isTrue);
+          expect(await tester.runAsync(() => cachedMetaFile.exists()), isTrue);
+          expect(
+            await tester.runAsync(() => methods.imageCacheSizeBytes()),
+            seededCacheBytes,
+          );
+          expect(find.text(expectedSizeLabel), findsOneWidget);
 
-        // 2. Tap -> confirm 确定 -> clears image cache, updates size to 0 B, retains downloads & history.
-        await tester.tap(cleanTile);
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('确定'));
-        await pumpUntil(
-          tester,
-          () => find.text('当前缓存：0 B').evaluate().isNotEmpty,
-        );
+          // 2. Tap -> confirm 确定 -> clears image cache, updates size to 0 B, retains downloads & history.
+          await tester.tap(cleanTile);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('确定'));
+          await pumpUntil(
+            tester,
+            () => find.text('当前缓存：0 B').evaluate().isNotEmpty,
+          );
 
-        expect(
-          find.descendant(of: cleanTile, matching: find.text('当前缓存：0 B')),
-          findsOneWidget,
-        );
+          expect(
+            find.descendant(of: cleanTile, matching: find.text('当前缓存：0 B')),
+            findsOneWidget,
+          );
 
-        // Disk image cache is actually emptied.
-        expect(await tester.runAsync(() => cachedImgFile.exists()), isFalse);
-        expect(await tester.runAsync(() => cachedMetaFile.exists()), isFalse);
-        expect(await tester.runAsync(() => methods.imageCacheSizeBytes()), 0);
-        expect(
-          debugHasResolvedImageInMemoryCache(
-            'https://img4.wnimg2.cfd/data/cover.png',
-          ),
-          isFalse,
-        );
+          // Disk image cache is actually emptied.
+          expect(await tester.runAsync(() => cachedImgFile.exists()), isFalse);
+          expect(await tester.runAsync(() => cachedMetaFile.exists()), isFalse);
+          expect(await tester.runAsync(() => methods.imageCacheSizeBytes()), 0);
+          expect(
+            debugHasResolvedImageInMemoryCache(
+              'https://img4.wnimg2.cfd/data/cover.png',
+            ),
+            isFalse,
+          );
 
-        // Downloads, reading history, and user properties remain intact.
-        expect(await tester.runAsync(() => downloadPageFile.exists()), isTrue);
-        expect(
-          await tester.runAsync(() => downloadPageFile.readAsBytes()),
-          equals(const <int>[0xFF, 0xD8, 0xFF, 0xD9]),
-        );
-        final downloadsRes = await tester.runAsync(() => methods.downloads());
-        expect(downloadsRes!.downloads.map((e) => e.id), contains(8001));
+          // Downloads, reading history, and user properties remain intact.
+          expect(
+            await tester.runAsync(() => downloadPageFile.exists()),
+            isTrue,
+          );
+          expect(
+            await tester.runAsync(() => downloadPageFile.readAsBytes()),
+            equals(const <int>[0xFF, 0xD8, 0xFF, 0xD9]),
+          );
+          final downloadsRes = await tester.runAsync(() => methods.downloads());
+          expect(downloadsRes!.downloads.map((e) => e.id), contains(8001));
 
-        final historyRes = await tester.runAsync(() => methods.fetchHistory(0));
-        expect(historyRes!.comics.map((e) => e.id), contains(7001));
-        expect(await tester.runAsync(() => methods.loadViewLog(7001)), 5);
-        expect(await tester.runAsync(() => readProperty('custom_user_flag')), 'keep_intact');
+          final historyRes = await tester.runAsync(
+            () => methods.fetchHistory(0),
+          );
+          expect(historyRes!.comics.map((e) => e.id), contains(7001));
+          expect(await tester.runAsync(() => methods.loadViewLog(7001)), 5);
+          expect(
+            await tester.runAsync(() => readProperty('custom_user_flag')),
+            'keep_intact',
+          );
 
-        // Scroll away (off-screen with addAutomaticKeepAlives: false) and back -> keeps 0 B cleanly.
-        await scrollSettingsTo(tester, find.text('软件版本'), delta: -300);
-        await scrollSettingsTo(tester, cleanTile, delta: 300);
-        expect(
-          find.descendant(of: cleanTile, matching: find.text('当前缓存：0 B')),
-          findsOneWidget,
-        );
+          // Scroll away (off-screen with addAutomaticKeepAlives: false) and back -> keeps 0 B cleanly.
+          await scrollSettingsTo(tester, find.text('软件版本'), delta: -300);
+          await scrollSettingsTo(tester, cleanTile, delta: 300);
+          expect(
+            find.descendant(of: cleanTile, matching: find.text('当前缓存：0 B')),
+            findsOneWidget,
+          );
 
-        // Drain toast timer cleanly before teardown.
-        ToastManager().dismissAll();
-        await tester.pump(const Duration(seconds: 5));
+          // Drain toast timer cleanly before teardown.
+          ToastManager().dismissAll();
+          await tester.pump(const Duration(seconds: 5));
         } finally {
           ToastManager().dismissAll();
           await tester.pumpWidget(const SizedBox.shrink());

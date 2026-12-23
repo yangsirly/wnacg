@@ -3,9 +3,58 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show compute;
 import 'package:wnacg/backend/storage.dart' as storage;
+import 'package:wnacg/configs/config_reload.dart';
 
 /// Portable, versioned and deliberately narrow local backup format.
 const int localBackupFormatVersion = 1;
+
+/// Explicit categories supported by local backup export and restore.
+enum LocalBackupCategory {
+  readingHistory,
+  localPreferences,
+  shelfMarkers,
+  readingLists,
+  discoverRules,
+  recommendStyles,
+}
+
+/// All six local backup categories.
+const Set<LocalBackupCategory> allLocalBackupCategories = <LocalBackupCategory>{
+  LocalBackupCategory.readingHistory,
+  LocalBackupCategory.localPreferences,
+  LocalBackupCategory.shelfMarkers,
+  LocalBackupCategory.readingLists,
+  LocalBackupCategory.discoverRules,
+  LocalBackupCategory.recommendStyles,
+};
+
+/// Generates a unique timestamped local backup filename in the format
+/// `wnacg-backup-YYYYMMDD-HHMMSS.json`.
+String formatLocalBackupFilename(DateTime timestamp) {
+  final local = timestamp.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  final year = local.year.toString().padLeft(4, '0');
+  return 'wnacg-backup-$year${two(local.month)}${two(local.day)}-'
+      '${two(local.hour)}${two(local.minute)}${two(local.second)}.json';
+}
+
+const Set<String> _shelfMarkerProperties = <String>{
+  'lab_shelf_markers_v1',
+};
+
+const Set<String> _readingListProperties = <String>{
+  'lab_shared_reading_lists_v1',
+};
+
+const Set<String> _discoverRuleProperties = <String>{
+  'lab_discover_enabled_v1',
+  'lab_discover_rules_v1:updates',
+  'lab_discover_rules_v1:rank',
+};
+
+const Set<String> _recommendStyleProperties = <String>{
+  'lab_tag_recommend_v1',
+};
 
 const Set<String> _allowedProperties = <String>{
   'appearance.simple_mode',
@@ -71,18 +120,65 @@ const int _maxHistoryRows = 100000;
 const int _maxHistoryTitleChars = 400;
 const int _maxProperties = 80;
 
+Set<String> _propertyKeysForCategories(Set<LocalBackupCategory> categories) {
+  final keys = <String>{};
+  if (categories.contains(LocalBackupCategory.localPreferences)) {
+    for (final key in _allowedProperties) {
+      if (!_shelfMarkerProperties.contains(key) &&
+          !_readingListProperties.contains(key) &&
+          !_discoverRuleProperties.contains(key) &&
+          !_recommendStyleProperties.contains(key)) {
+        keys.add(key);
+      }
+    }
+  }
+  if (categories.contains(LocalBackupCategory.shelfMarkers)) {
+    keys.addAll(_shelfMarkerProperties);
+  }
+  if (categories.contains(LocalBackupCategory.readingLists)) {
+    keys.addAll(_readingListProperties);
+  }
+  if (categories.contains(LocalBackupCategory.discoverRules)) {
+    keys.addAll(_discoverRuleProperties);
+  }
+  if (categories.contains(LocalBackupCategory.recommendStyles)) {
+    keys.addAll(_recommendStyleProperties);
+  }
+  return keys;
+}
+
+bool _isLocalPreferenceKey(String key) =>
+    _allowedProperties.contains(key) &&
+    !_shelfMarkerProperties.contains(key) &&
+    !_readingListProperties.contains(key) &&
+    !_discoverRuleProperties.contains(key) &&
+    !_recommendStyleProperties.contains(key);
+
 /// One explicit user action is required between preview and restore.
 class LocalBackupEngine {
   const LocalBackupEngine();
 
   static const int maxBackupBytes = 8 * 1024 * 1024;
 
-  Future<Uint8List> exportBackup() async {
-    final history = await storage.readBackupHistory();
+  Future<Uint8List> exportBackup({
+    Set<LocalBackupCategory>? categories,
+  }) async {
+    final selected = categories ?? allLocalBackupCategories;
+    if (selected.isEmpty) {
+      throw ArgumentError.value(categories, 'categories', '至少选择一个备份分类');
+    }
+
+    final history = selected.contains(LocalBackupCategory.readingHistory)
+        ? await storage.readBackupHistory()
+        : const <storage.StorageBackupHistoryEntry>[];
     if (history.length > _maxHistoryRows) {
       throw const FormatException('本地阅读历史过大，无法备份');
     }
-    final rawProperties = await storage.readBackupProperties(_allowedProperties);
+
+    final propertyKeys = _propertyKeysForCategories(selected);
+    final rawProperties = propertyKeys.isEmpty
+        ? const <String, String>{}
+        : await storage.readBackupProperties(propertyKeys);
     final properties = <String, String>{};
     for (final entry in rawProperties.entries) {
       if (entry.value.length > _maxPropertyChars) {
@@ -140,7 +236,7 @@ class LocalBackupEngine {
     final snapshot = _validateBackup(decoded);
     final counts = <String, int>{
       'history': snapshot.history.length,
-      'properties': snapshot.properties.length,
+      'properties': snapshot.properties.keys.where(_isLocalPreferenceKey).length,
       'shelfItems': _countJsonItems(snapshot.properties['lab_shelf_markers_v1']),
       'readingLists': _countJsonItems(
         snapshot.properties['lab_shared_reading_lists_v1'],
@@ -160,38 +256,62 @@ class LocalBackupEngine {
       counts: Map<String, int>.unmodifiable(counts),
       replacementScope:
           '恢复备份中的本地设置、书架标记、清单与发现规则。推荐样式合并时保留本机反馈，冲突时保留本机偏好。阅读历史只合并更新的记录。',
-      refreshNotice: '恢复成功后请重启应用；当前页面和内存中的设置不会自动刷新。',
+      refreshNotice: '恢复完成后将立即重载本地设置与实验室状态，无需重启应用。',
     );
   }
 
   Future<LocalBackupRestoreResult> restoreBackup(
     LocalBackupPreview preview, {
     required bool confirmed,
+    Set<LocalBackupCategory>? categories,
   }) async {
     if (!confirmed) {
       throw StateError('未确认恢复本地备份');
     }
+    final selected = categories ?? allLocalBackupCategories;
+    if (selected.isEmpty) {
+      throw ArgumentError.value(categories, 'categories', '至少选择一个恢复分类');
+    }
+
+    final selectedHistory = selected.contains(LocalBackupCategory.readingHistory)
+        ? preview._snapshot.history
+            .map(
+              (row) => storage.StorageBackupHistoryEntry(
+                comicId: row.id,
+                title: row.title,
+                lastPage: row.page,
+                viewedAt: row.at,
+              ),
+            )
+            .toList(growable: false)
+        : const <storage.StorageBackupHistoryEntry>[];
+
+    final allowedKeys = _propertyKeysForCategories(selected);
+    final selectedProperties = <String, String>{
+      for (final entry in preview._snapshot.properties.entries)
+        if (allowedKeys.contains(entry.key)) entry.key: entry.value,
+    };
+
     final result = await storage.applyBackup(
-      history: preview._snapshot.history
-          .map(
-            (row) => storage.StorageBackupHistoryEntry(
-              comicId: row.id,
-              title: row.title,
-              lastPage: row.page,
-              viewedAt: row.at,
-            ),
-          )
-          .toList(growable: false),
-      properties: preview._snapshot.properties,
-      mergeProperties: <String, String? Function(String?, String)>{
-        'lab_tag_recommend_v1': _mergeRecommendForRestore,
-      },
+      history: selectedHistory,
+      properties: selectedProperties,
+      mergeProperties: selected.contains(LocalBackupCategory.recommendStyles)
+          ? <String, String? Function(String?, String)>{
+              'lab_tag_recommend_v1': _mergeRecommendForRestore,
+            }
+          : const <String, String? Function(String?, String)>{},
     );
+
+    await reloadRestoredConfigs(
+      reloadPreferences: selected.contains(LocalBackupCategory.localPreferences),
+      reloadDiscover: selected.contains(LocalBackupCategory.discoverRules),
+    );
+
     return LocalBackupRestoreResult(
       historyImported: result.imported,
       historyPreserved: result.preserved,
       propertiesReplaced: result.replaced,
-      refreshNotice: '恢复完成。请先重启应用，再继续使用恢复的数据。',
+      refreshNotice: '恢复完成，已立即重载本地设置与实验室状态，无需重启应用。',
     );
   }
 }

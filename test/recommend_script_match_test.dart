@@ -319,6 +319,9 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(calls, isEmpty);
+      await tester.tap(find.byKey(discoveryModeManualChipKey));
+      await tester.pumpAndSettle();
+      expect(calls, isEmpty);
       expect(find.byKey(discoveryTagChipKey('圖鑑')), findsOneWidget);
       expect(find.byKey(discoveryTagChipKey('图鉴')), findsNothing);
       await tester.tap(find.byKey(discoveryTagChipKey('旅行')));

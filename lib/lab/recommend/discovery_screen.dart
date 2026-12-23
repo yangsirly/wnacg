@@ -11,6 +11,7 @@
 //   logs, or account data, and never fetches per-work details for scoring.
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:wnacg/basic/entities.dart';
@@ -30,6 +31,7 @@ import 'discovery_session.dart';
 import 'discovery_state_store.dart';
 import 'preference_insights.dart';
 import 'recommend_controller.dart';
+import 'recommend_request_governor.dart';
 import 'tag_engine.dart';
 import 'wide_detail_enrichment.dart';
 import 'wide_discovery_session.dart';
@@ -58,9 +60,7 @@ const Key wideDiscoveryPoolCountKey = Key(
 const Key wideDiscoveryPoolToggleKey = Key(
   'RECOMMEND_WIDE_DISCOVERY_POOL_TOGGLE',
 );
-const Key wideDiscoveryPoolListKey = Key(
-  'RECOMMEND_WIDE_DISCOVERY_POOL_LIST',
-);
+const Key wideDiscoveryPoolListKey = Key('RECOMMEND_WIDE_DISCOVERY_POOL_LIST');
 const Key wideDiscoverySearchButtonKey = Key(
   'RECOMMEND_WIDE_DISCOVERY_SEARCH_BUTTON',
 );
@@ -197,7 +197,9 @@ Future<List<String>> _defaultComicDetailTagLoader(int workId) async {
   return result.comicInfo.tags;
 }
 
-Future<ComicDetailMetadata> _defaultComicDetailMetadataLoader(int workId) async {
+Future<ComicDetailMetadata> _defaultComicDetailMetadataLoader(
+  int workId,
+) async {
   final result = await methods.comicInfo(workId);
   return ComicDetailMetadata(
     tags: result.comicInfo.tags,
@@ -216,6 +218,7 @@ class RecommendDiscoveryScreen extends StatefulWidget {
   final String Function()? _currentSiteOriginForTest;
   final RecommendStats? _statsForTest;
   final DiscoveryStateStore? _stateStoreForTest;
+  final DiscoveryModePreferenceStore? _modePreferenceStoreForTest;
   final ComicDetailTagLoader? _comicTagLoaderForTest;
   final ComicTagCache? _tagCacheForTest;
   final Duration? _detailEnrichDelayForTest;
@@ -232,6 +235,7 @@ class RecommendDiscoveryScreen extends StatefulWidget {
     @visibleForTesting String Function()? currentSiteOriginForTest,
     @visibleForTesting RecommendStats? statsForTest,
     @visibleForTesting DiscoveryStateStore? stateStoreForTest,
+    @visibleForTesting DiscoveryModePreferenceStore? modePreferenceStoreForTest,
     @visibleForTesting ComicDetailTagLoader? comicTagLoaderForTest,
     @visibleForTesting ComicTagCache? tagCacheForTest,
     @visibleForTesting Duration? detailEnrichDelayForTest,
@@ -243,6 +247,7 @@ class RecommendDiscoveryScreen extends StatefulWidget {
        _currentSiteOriginForTest = currentSiteOriginForTest,
        _statsForTest = statsForTest,
        _stateStoreForTest = stateStoreForTest,
+       _modePreferenceStoreForTest = modePreferenceStoreForTest,
        _comicTagLoaderForTest = comicTagLoaderForTest,
        _tagCacheForTest = tagCacheForTest,
        _detailEnrichDelayForTest = detailEnrichDelayForTest,
@@ -282,6 +287,7 @@ class _PendingDismissSnapshot {
 class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   late final RecommendStats _stats;
   late final DiscoveryStateStore _stateStore;
+  late final DiscoveryModePreferenceStore _modePreferenceStore;
   late final ComicTagCache _tagCache;
   DiscoveryPersistentState _discoveryState = DiscoveryPersistentState.empty;
   final Set<int> _sessionSelectedIds = <int>{};
@@ -319,9 +325,13 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   DiscoverySessionState _session = DiscoverySessionState.empty;
   String? _resetNotice;
 
-  // 综合发现 mode state. The session instance is recreated per site/style/
-  // profile and is only advanced by explicit user actions.
+  // 综合发现 mode state. Defaults to Wide mode when an active Recommend
+  // preference profile exists unless the user persisted Manual mode.
+  // The session instance is recreated per site/style/profile and is only
+  // advanced by explicit user actions.
   bool _wideMode = false;
+  bool? _persistedWideMode;
+  bool _userToggledModeInSession = false;
   int _wideEpoch = 0;
   bool _wideLoading = false;
   bool _wideScanning = false;
@@ -379,7 +389,10 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     super.initState();
     _stats = widget._statsForTest ?? RecommendStats();
     _stateStore = widget._stateStoreForTest ?? DiscoveryStateStore();
-    _tagCache = widget._tagCacheForTest ?? ComicTagCache();
+    _modePreferenceStore =
+        widget._modePreferenceStoreForTest ?? discoveryModePreferenceStore;
+    _persistedWideMode = _modePreferenceStore.cachedWideMode;
+    _tagCache = widget._tagCacheForTest ?? sharedComicTagCache;
     _currentSiteOrigin = _safeReadSiteOrigin();
     _syncRecommendStatsScope();
     _lastLoggedIn = _safeIsLoggedIn();
@@ -389,6 +402,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     host_config.hostEvent.subscribe(_onHostChanged);
     login_config.loginEvent.subscribe(_onLoginChanged);
     _syncFromController(initial: true);
+    _applyResolvedDiscoveryMode();
+    unawaited(_loadDiscoveryModePreference());
     unawaited(_loadDiscoveryState());
     unawaited(_loadSavedListIds());
     if (!widget.controller.isOptInLoaded ||
@@ -471,8 +486,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                   pick.comic.pageCount ??
                   enriched?.resolvedPageCountById[pick.comic.id],
               tags:
-                  enriched?.resolvedTagsById[pick.comic.id] ??
-                  pick.matchedTags,
+                  enriched?.resolvedTagsById[pick.comic.id] ?? pick.matchedTags,
               listedDate: _formatListedYearMonth(pick.comic.listedDate),
               batchLabel: batchLabel,
             ),
@@ -539,11 +553,48 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     messenger
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          duration: const Duration(seconds: 3),
-        ),
+        SnackBar(content: Text(message), duration: const Duration(seconds: 3)),
       );
+  }
+
+  bool _hasActiveRecommendProfile(RecommendViewSnapshot snap) {
+    return snap.isEnabled &&
+        snap.ranking?.profile != null &&
+        _candidateTags.isNotEmpty;
+  }
+
+  void _applyResolvedDiscoveryMode() {
+    if (_userToggledModeInSession) {
+      return;
+    }
+    final persisted = _persistedWideMode;
+    if (persisted != null) {
+      _wideMode = persisted;
+      return;
+    }
+    _wideMode = _hasActiveRecommendProfile(widget.controller.snapshot);
+  }
+
+  Future<void> _loadDiscoveryModePreference() async {
+    try {
+      final loaded = await _modePreferenceStore.load();
+      if (!mounted) {
+        return;
+      }
+      _persistedWideMode = loaded;
+      if (_userToggledModeInSession) {
+        return;
+      }
+      final nextWide =
+          loaded ?? _hasActiveRecommendProfile(widget.controller.snapshot);
+      if (_wideMode != nextWide) {
+        setState(() {
+          _wideMode = nextWide;
+        });
+      }
+    } catch (_) {
+      // Missing/uninitialized local KV stays graceful without blocking UI.
+    }
   }
 
   Future<void> _loadDiscoveryState() async {
@@ -945,8 +996,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     if (clearNotice) {
       _wideResetNotice = null;
     } else if (hadWork) {
-      _wideResetNotice =
-          notice ?? '上下文已变化，已清空综合发现结果，请重新查找';
+      _wideResetNotice = notice ?? '上下文已变化，已清空综合发现结果，请重新查找';
     }
   }
 
@@ -984,6 +1034,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final previousPicks = _currentWidePicks(oldSession, snap);
     final resolvedTags =
         _wideEnrichResult?.resolvedTagsById ?? const <int, List<String>>{};
+    final resolvedPageCounts =
+        _wideEnrichResult?.resolvedPageCountById ?? const <int, int>{};
     final newSession = WideDiscoverySession.fromRerankedPicks(
       profile: profile,
       seed: 0,
@@ -991,6 +1043,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       excludedIds: excludedIds,
       hardExcludedIds: hard,
       resolvedTagsById: resolvedTags,
+      resolvedPageCountById: resolvedPageCounts,
       priorSeenIds: Set<int>.of(_discoveryState.seenIds),
       explicitlySelectedIds: Set<int>.of(_sessionSelectedIds),
       displayedDeeperIds: oldSession.deeperIds,
@@ -1125,8 +1178,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final nextStyleId = widget.controller.activeStyleId;
     final nextStyleEpoch = widget.controller.styleEpoch;
     var styleContextChanged = false;
-    if (nextStyleId != _activeStyleId ||
-        nextStyleEpoch != _activeStyleEpoch) {
+    if (nextStyleId != _activeStyleId || nextStyleEpoch != _activeStyleEpoch) {
       final hadWork =
           _loadingBatch || _session.hasSearched || _session.hasResults;
       final hadWideWork = _wideHasWork();
@@ -1193,6 +1245,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         _selectionManuallyEdited = false;
       }
       _selectionStyleId = nextStyleId;
+      _applyResolvedDiscoveryMode();
       return;
     }
 
@@ -1204,6 +1257,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       _profileInitialized = true;
       _candidateTags = buildDiscoveryCandidateTags(profile);
       _selectedTags = initialSelectedDiscoveryTags(profile, _candidateTags);
+      _applyResolvedDiscoveryMode();
       return;
     }
 
@@ -1569,6 +1623,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   }
 
   void _setWideMode(bool wide) {
+    _userToggledModeInSession = true;
+    _persistedWideMode = wide;
+    unawaited(_modePreferenceStore.save(wide));
     if (_wideMode == wide) {
       return;
     }
@@ -1720,6 +1777,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       });
       return;
     }
+    final tapBudget = isProductionTagLoader
+        ? RecommendTapBudget(limit: defaultAutoWideTapRequestBudget)
+        : null;
     try {
       await session.load(
         loader,
@@ -1730,6 +1790,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         olderStratumDelay: isProductionTagLoader
             ? defaultWideQualityScanRequestDelay
             : Duration.zero,
+        governor: isProductionTagLoader ? recommendRequestGovernor : null,
+        siteOrigin: originBefore,
+        tapBudget: tapBudget,
         priorSeenIds: priorSeenIds,
         explicitlySelectedIds: explicitlySelectedIds,
         hardExcludedIds: hardExcludedIds,
@@ -1770,16 +1833,22 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final autoEnrichEnabled =
         widget._autoFirstStageEnrichForTest ??
         (widget._tagPageLoaderForTest == null);
-    final shouldAutoEnrich = !retryOnly &&
+    final autoEnrichBudget = tapBudget != null
+        ? math.min(defaultAutoFirstStageEnrichBudget, tapBudget.remaining)
+        : defaultAutoFirstStageEnrichBudget;
+    final shouldAutoEnrich =
+        !retryOnly &&
         newlyAddedPicks.isNotEmpty &&
         autoEnrichEnabled &&
+        autoEnrichBudget > 0 &&
         !_isEnrichCircuitOpen();
     if (shouldAutoEnrich) {
       unawaited(
         _runWideDetailEnrichment(
-          budget: defaultAutoFirstStageEnrichBudget,
+          budget: autoEnrichBudget,
           maxBudget: maxAutoFirstStageEnrichBudget,
           automatic: true,
+          tapBudget: tapBudget,
         ),
       );
     }
@@ -1873,6 +1942,10 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   }
 
   bool _isEnrichCircuitOpen() {
+    if (_currentSiteOrigin.isNotEmpty &&
+        recommendRequestGovernor.isCircuitOpen(_currentSiteOrigin)) {
+      return true;
+    }
     final prevEnrich = _wideEnrichResult;
     return prevEnrich != null &&
         (prevEnrich.rateLimited ||
@@ -1885,6 +1958,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     int? maxBudget,
     bool automatic = false,
     bool fromDeepScan = false,
+    RecommendTapBudget? tapBudget,
   }) async {
     if (_wideLoading || _wideEnriching) {
       return;
@@ -1906,12 +1980,14 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       return;
     }
 
-    final effectiveBudget = budget ??
+    final effectiveBudget =
+        budget ??
         (automatic
             ? defaultAutoFirstStageEnrichBudget
             : (widget._manualEnrichBudgetForTest ??
                   defaultManualHighBudgetEnrichBudget));
-    final effectiveMaxBudget = maxBudget ??
+    final effectiveMaxBudget =
+        maxBudget ??
         (automatic
             ? maxAutoFirstStageEnrichBudget
             : maxManualHighBudgetEnrichBudget);
@@ -1956,9 +2032,11 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final isFakeLoader = widget._comicTagLoaderForTest != null;
     final tagLoader =
         widget._comicTagLoaderForTest ?? _defaultComicDetailTagLoader;
-    final metadataLoader =
-        isFakeLoader ? null : _defaultComicDetailMetadataLoader;
-    final delay = widget._detailEnrichDelayForTest ??
+    final metadataLoader = isFakeLoader
+        ? null
+        : _defaultComicDetailMetadataLoader;
+    final delay =
+        widget._detailEnrichDelayForTest ??
         (isFakeLoader ? Duration.zero : defaultDetailEnrichDelay);
 
     // Seed an initial display snapshot before the first enrichment batch so
@@ -1997,10 +2075,14 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         maxBudget: effectiveMaxBudget,
         requestDelay: delay,
         allowShortDelayForTest: isFakeLoader,
+        governor: isFakeLoader ? null : recommendRequestGovernor,
+        tapBudget: tapBudget,
         applyFavoriteQuality: true,
         applyTagRarity: true,
         filterLowScore: true,
         stratifyOlderCandidates: true,
+        tagMaxPages: session.observedTagMaxPages,
+        priorSeenIds: session.priorSeenIds,
         onProgress: (progress) {
           if (!mounted || enrichEpoch != _wideEnrichEpoch || !isCurrent()) {
             return;
@@ -2068,8 +2150,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       _wideEnrichTargetCount = completedResult.totalTargets;
       _wideEnrichStage = completedResult.stageLabel;
       final completedNewWork =
-          completedResult.fetchedCount > 0 ||
-          completedResult.emptyTagCount > 0;
+          completedResult.fetchedCount > 0 || completedResult.emptyTagCount > 0;
       final allCachedWithoutFailure =
           completedResult.cacheHits > 0 && completedResult.failedCount == 0;
       if (!completedResult.cancelled &&
@@ -2184,6 +2265,10 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         isCurrent: isCurrent,
         maxRequests: defaultWideQualityScanRequestBudget,
         requestDelay: delay,
+        governor: widget._tagPageLoaderForTest == null
+            ? recommendRequestGovernor
+            : null,
+        siteOrigin: originBefore,
         priorSeenIds: priorSeenIds,
         explicitlySelectedIds: explicitlySelectedIds,
         hardExcludedIds: hardExcludedIds,
@@ -2246,7 +2331,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final autoEnrichEnabled =
         widget._autoFirstStageEnrichForTest ??
         (widget._tagPageLoaderForTest == null);
-    final scanAborted = scanFailureNotice != null ||
+    final scanAborted =
+        scanFailureNotice != null ||
         finalProgress == null ||
         finalProgress.cancelled ||
         finalProgress.rateLimited ||
@@ -2254,7 +2340,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         finalProgress.stopReason == WideDiscoveryScanStopReason.siteBlocked ||
         finalProgress.stopReason == WideDiscoveryScanStopReason.allFailed ||
         finalProgress.stopReason == WideDiscoveryScanStopReason.cancelled;
-    final hasWorkToEnrich = newlyAdded.isNotEmpty ||
+    final hasWorkToEnrich =
+        newlyAdded.isNotEmpty ||
         (_wideEnrichResult == null && session.picks.isNotEmpty) ||
         _wideUnenrichedAppendedCount > 0;
     if (!scanAborted &&
@@ -2392,9 +2479,15 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text('生成的去重推荐：${stats.exposures}'),
-            Text('打开推荐：${stats.openings}（${_formatStatsRatio(stats.openingRatio)}）'),
-            Text('确认收藏：${stats.favorites}（${_formatStatsRatio(stats.favoriteRatio)}）'),
-            Text('确认读完：${stats.completions}（${_formatStatsRatio(stats.completionRatio)}）'),
+            Text(
+              '打开推荐：${stats.openings}（${_formatStatsRatio(stats.openingRatio)}）',
+            ),
+            Text(
+              '确认收藏：${stats.favorites}（${_formatStatsRatio(stats.favoriteRatio)}）',
+            ),
+            Text(
+              '确认读完：${stats.completions}（${_formatStatsRatio(stats.completionRatio)}）',
+            ),
             const SizedBox(height: 10),
             Text(
               stats.limitReached
@@ -2493,12 +2586,14 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final attribution = _recommendStats.openSuggestion(comic.id);
     unawaited(
       Navigator.of(context)
-          .push(MaterialPageRoute<void>(
-            builder: (_) => ComicInfoScreen(
-              comic,
-              recommendationAttribution: attribution,
+          .push(
+            MaterialPageRoute<void>(
+              builder: (_) => ComicInfoScreen(
+                comic,
+                recommendationAttribution: attribution,
+              ),
             ),
-          ))
+          )
           .whenComplete(() {
             attribution?.close();
             _openingComic = false;
@@ -2567,7 +2662,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         if (pickIndex < visibleManualPicks.length) {
           final pick = visibleManualPicks[pickIndex];
           return _DiscoveryPickCard(
-            key: ValueKey<String>('discovery_pick_card_manual_${pick.comic.id}'),
+            key: ValueKey<String>(
+              'discovery_pick_card_manual_${pick.comic.id}',
+            ),
             pick: pick,
             profile: profile,
             reasonExpanded: _expandedReasonIds.contains(pick.comic.id),
@@ -2902,8 +2999,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
           session.failedCount == 0)
         _buildWideEmptyResultCard(context, session),
     ];
-    final showFooter =
-        _wideAttempted || (_wideLoading && picks.isNotEmpty);
+    final showFooter = _wideAttempted || (_wideLoading && picks.isNotEmpty);
     final totalCount =
         headerWidgets.length + picks.length + (showFooter ? 1 : 0);
 
@@ -3296,9 +3392,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     bool blockedByScan = false,
   }) {
     final enabled = picks.isNotEmpty && !_savingToList && !blockedByScan;
-    final label = _savingToList
-        ? '保存中…'
-        : (blockedByScan ? '扫描中…' : '保存到清单');
+    final label = _savingToList ? '保存中…' : (blockedByScan ? '扫描中…' : '保存到清单');
     return TextButton.icon(
       key: key,
       style: TextButton.styleFrom(
@@ -3334,10 +3428,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
               copyReadingList(
                 context,
                 picks.map(
-                  (pick) => SharedWork(
-                    id: pick.comic.id,
-                    title: pick.comic.title,
-                  ),
+                  (pick) =>
+                      SharedWork(id: pick.comic.id, title: pick.comic.title),
                 ),
               ),
             ),
@@ -3376,9 +3468,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Text(
-          session.hasMore
-              ? '本批暂未发现未看过的新作，可按需点击「下一批」继续查找。'
-              : '暂未发现未看过的新作。',
+          session.hasMore ? '本批暂未发现未看过的新作，可按需点击「下一批」继续查找。' : '暂未发现未看过的新作。',
           style: theme.textTheme.bodySmall?.copyWith(color: muted),
         ),
       ),
@@ -3806,6 +3896,9 @@ class _DiscoveryPickCard extends StatelessWidget {
     this.onDismiss,
   });
 
+  bool _hasVisibleContribution(double value) =>
+      value.abs().toStringAsFixed(1) != '0.0';
+
   String _formatContributionValue(double value) {
     final formatted = value.abs().toStringAsFixed(1);
     return value >= 0 ? '+$formatted' : '-$formatted';
@@ -3849,11 +3942,21 @@ class _DiscoveryPickCard extends StatelessWidget {
         continue;
       }
       final sources = describeTagAffinitySources(affinity);
-      final sourceText = sources.isEmpty
-          ? '强度 ${_formatContributionValue(affinity.score)}'
-          : sources
-                .map((s) => '${s.label} ${_formatContributionValue(s.value)}')
-                .join(' · ');
+      final visibleSources = sources
+          .where((s) => _hasVisibleContribution(s.value))
+          .toList(growable: false);
+      final String sourceText;
+      if (visibleSources.isNotEmpty) {
+        sourceText = visibleSources
+            .map((s) => '${s.label} ${_formatContributionValue(s.value)}')
+            .join(' · ');
+      } else if (sources.isNotEmpty) {
+        sourceText = sources.map((s) => s.label).join(' · ');
+      } else if (_hasVisibleContribution(affinity.score)) {
+        sourceText = '强度 ${_formatContributionValue(affinity.score)}';
+      } else {
+        sourceText = '弱相关';
+      }
       lines.add(
         Text(
           '${affinity.displayTag}：$sourceText',
@@ -3892,16 +3995,17 @@ class _DiscoveryPickCard extends StatelessWidget {
     final listedDateLabel = showListedDate
         ? _formatListedYearMonth(comic.listedDate)
         : null;
-    final effectivePageCount =
-        (comic.pageCount != null && comic.pageCount! > 0)
-            ? comic.pageCount
-            : ((resolvedPageCount != null && resolvedPageCount > 0)
-                  ? resolvedPageCount
-                  : null);
-    final pageCountLabel =
-        effectivePageCount != null ? '${effectivePageCount}P' : '页数待获取';
-    final pageCountSemantic =
-        effectivePageCount != null ? '$effectivePageCount 页' : '页数尚未获取';
+    final effectivePageCount = (comic.pageCount != null && comic.pageCount! > 0)
+        ? comic.pageCount
+        : ((resolvedPageCount != null && resolvedPageCount > 0)
+              ? resolvedPageCount
+              : null);
+    final pageCountLabel = effectivePageCount != null
+        ? '${effectivePageCount}P'
+        : '页数待获取';
+    final pageCountSemantic = effectivePageCount != null
+        ? '$effectivePageCount 页'
+        : '页数尚未获取';
     final reasonText = Semantics(
       button: true,
       hint: reasonExpanded ? '收起推荐理由明细' : '展开查看命中的偏好来源',

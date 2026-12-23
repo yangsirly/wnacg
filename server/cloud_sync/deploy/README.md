@@ -38,6 +38,8 @@ curl -fsS http://127.0.0.1:8787/healthz
 
 ## 反代
 
-443 交给 Caddy 或 nginx，只转发 `/healthz` 和 `/v1/` 到 `127.0.0.1:8787`。示例见 `Caddyfile.example` 和 `nginx.conf.example`。不要记录请求体，不要把浏览器 Cookie 头转给同步进程。
+443 交给 Caddy 或 nginx，只转发 `/healthz` 和 `/v1/` 到 `127.0.0.1:8787`。示例见 `Caddyfile.example` 和 `nginx.conf.example`。不要记录请求体，不要把浏览器 Cookie 头转给同步进程。`nginx.conf.example` 会在 `/v1/` 传递 `X-Real-IP` 和 `X-Forwarded-For`，Caddy 会自动设置 `X-Forwarded-For`。
+
+配对认领的按 IP 限流通过 `WNACG_SYNC_TRUSTED_PROXIES`（或命令行 `--trusted-proxies`）识别反代来源，默认信任本机回环 `127.0.0.1,::1`，支持逗号分隔的 IP 或 CIDR；设为空字符串则忽略转发头、直接使用对端地址。只有对端属于受信任反代时才会从右向左读取 `X-Forwarded-For` 中第一个非受信任代理地址（否则回退到 `X-Real-IP` 和对端地址）。启动时若配置了非法 IP/CIDR，进程会以退出码 `2` 立即退出。
 
 配对短码 6 位、5 分钟、用一次。同一账号 10 分钟内最多发 5 个短码，每个 Token 10 分钟内最多试 10 次认领。认领方必须先用自己的官网登录换成 Sync Token，成功后这个 Token 并到发码设备的 `sync_user_id`。

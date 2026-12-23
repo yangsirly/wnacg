@@ -1299,16 +1299,16 @@ void main() {
         await seedDownloadRow(
           id: 740301,
           title: '未完成离线漫画',
-          status: downloads.downloadStatusPending,
+          status: downloads.downloadStatusSuccess,
           pageCount: 2,
-          pageDown: 1,
+          pageDown: 2,
           writeFiles: true,
         );
         await seedDownloadRow(
           id: 740302,
           title: '删除中离线漫画',
           status: downloads.downloadStatusSuccess,
-          deleting: 1,
+          deleting: 0,
           pageCount: 1,
           pageDown: 1,
           writeFiles: true,
@@ -1329,6 +1329,17 @@ void main() {
           tester,
           () => find.byKey(const Key('READ_BUTTON')).evaluate().isNotEmpty,
         );
+        await tester.runAsync(() async {
+          await db.update(
+            'downloads',
+            <String, Object?>{
+              'status': downloads.downloadStatusPending,
+              'page_down': 1,
+            },
+            where: 'id = ?',
+            whereArgs: <Object?>[740301],
+          );
+        });
         await tester.tap(find.byKey(const Key('READ_BUTTON')));
         await pumpUntil(
           tester,
@@ -1354,6 +1365,14 @@ void main() {
           tester,
           () => find.byKey(const Key('READ_BUTTON')).evaluate().isNotEmpty,
         );
+        await tester.runAsync(() async {
+          await db.update(
+            'downloads',
+            <String, Object?>{'deleting': 1},
+            where: 'id = ?',
+            whereArgs: <Object?>[740302],
+          );
+        });
         await tester.tap(find.byKey(const Key('READ_BUTTON')));
         await pumpUntil(
           tester,

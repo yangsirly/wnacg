@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -8,7 +9,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show databaseFactoryFfi, sqfliteFfiInit;
 
 /// Current SQLite schema version for the pure-Dart storage layer.
-const int storageSchemaVersion = 1;
+const int storageSchemaVersion = 2;
 
 /// Isolated versioned directory name created inside the root storage directory
 /// so unknown legacy files from earlier app versions are never modified,
@@ -22,6 +23,86 @@ const String _propertiesTable = 'properties';
 const String _viewLogTable = 'view_log';
 const String _downloadsTable = 'downloads';
 const String _downloadPagesTable = 'download_pages';
+const String recommendTagCacheTable = 'recommend_tag_cache';
+const String recommendFeedbackTable = 'recommend_feedback';
+const String recommendFolderSnapshotsTable = 'recommend_folder_snapshots';
+const String recommendFeedbackMigratedKeyPrefix = 'lab_tag_recommend_v2_fb_';
+const String _backupRecommendPropertyKey = 'lab_tag_recommend_v1';
+const String _guestAccountScope = 'guest';
+
+/// One row in `recommend_tag_cache`. Never stores titles, covers, URLs, or
+/// credentials.
+class RecommendTagCacheRow {
+  final String origin;
+  final int workId;
+  final String tagsJson;
+  final int? pageCount;
+  final int? favoriteCount;
+  final int fetchedAt;
+  final int lastAccessAt;
+  final int byteSize;
+
+  const RecommendTagCacheRow({
+    required this.origin,
+    required this.workId,
+    required this.tagsJson,
+    this.pageCount,
+    this.favoriteCount,
+    required this.fetchedAt,
+    required this.lastAccessAt,
+    required this.byteSize,
+  });
+}
+
+/// One row in `recommend_feedback` for single-row SQLite upserts/deletes.
+class RecommendFeedbackRow {
+  final String accountScope;
+  final String styleId;
+  final int workId;
+  final int vote;
+  final String tagsJson;
+  final int updatedAt;
+
+  const RecommendFeedbackRow({
+    required this.accountScope,
+    required this.styleId,
+    required this.workId,
+    required this.vote,
+    required this.tagsJson,
+    required this.updatedAt,
+  });
+}
+
+/// One lightweight row in `recommend_folder_snapshots`.
+class RecommendFolderSnapshotRow {
+  final String accountScope;
+  final String styleId;
+  final int folderId;
+  final String folderName;
+  final String taggedWorkIdsJson;
+  final int missingTagCount;
+  final int fetchedPages;
+  final int maxPage;
+  final int capturedAt;
+  final bool wholeFolder;
+  final int? maxBooks;
+  final String fetchedTagsJson;
+
+  const RecommendFolderSnapshotRow({
+    required this.accountScope,
+    required this.styleId,
+    required this.folderId,
+    required this.folderName,
+    required this.taggedWorkIdsJson,
+    required this.missingTagCount,
+    required this.fetchedPages,
+    required this.maxPage,
+    required this.capturedAt,
+    required this.wholeFolder,
+    this.maxBooks,
+    this.fetchedTagsJson = '{}',
+  });
+}
 
 /// A non-sensitive reading-history row exchanged with the manual local backup
 /// engine. Cover URLs and favourite/account fields are intentionally absent.
@@ -88,6 +169,9 @@ void finishStorageWrite(Database database) {
     }
   }
 }
+
+/// True when local SQLite storage is initialized and open.
+bool get isStorageReady => _db != null && _db!.isOpen;
 
 /// Active SQLite database handle.
 ///
@@ -179,11 +263,10 @@ Future<void> writeProperty(String key, String value) async {
       if (!database.isOpen) {
         throw StateError('Storage database was closed before write completed.');
       }
-      await database.insert(
-        _propertiesTable,
-        <String, Object?>{'k': key, 'v': value},
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
+      await database.insert(_propertiesTable, <String, Object?>{
+        'k': key,
+        'v': value,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
     });
   } finally {
     finishStorageWrite(database);
@@ -195,17 +278,32 @@ Future<Map<String, String>> readBackupProperties(Set<String> keys) async {
   if (keys.isEmpty) {
     return <String, String>{};
   }
-  final rows = await db.query(
+  final database = db;
+  final rows = await database.query(
     _propertiesTable,
     columns: const <String>['k', 'v'],
     where: 'k IN (${List<String>.filled(keys.length, '?').join(',')})',
     whereArgs: keys.toList(growable: false),
   );
-  return <String, String>{
+  final result = <String, String>{
     for (final row in rows)
       if (row['k'] is String && row['v'] is String)
         row['k'] as String: row['v'] as String,
   };
+  if (keys.contains(_backupRecommendPropertyKey)) {
+    final existing = result[_backupRecommendPropertyKey];
+    if (existing != null && existing.trim().isNotEmpty) {
+      final merged = await _mergeSqliteFeedbackIntoBackupJson(
+        database,
+        existing,
+        accountScope: _guestAccountScope,
+      );
+      if (merged != null) {
+        result[_backupRecommendPropertyKey] = merged;
+      }
+    }
+  }
+  return result;
 }
 
 /// Reads the local reading history without cover URLs or account metadata.
@@ -227,6 +325,9 @@ Future<List<StorageBackupHistoryEntry>> readBackupHistory() async {
   ];
 }
 
+const int _backupSelectChunkSize = 500;
+const int _backupUpsertChunkSize = 200;
+
 /// Applies a validated backup atomically. Existing history wins when it is
 /// newer; properties are deliberately scoped to the caller's explicit list.
 Future<({int imported, int preserved, int replaced})> applyBackup({
@@ -239,81 +340,188 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
   try {
     return await _runWrite(() async {
       if (!database.isOpen) {
-        throw StateError('Storage database was closed before restore completed.');
+        throw StateError(
+          'Storage database was closed before restore completed.',
+        );
       }
       return database.transaction((txn) async {
-      var imported = 0;
-      var preserved = 0;
-      var replaced = 0;
-      for (final item in history) {
-        final rows = await txn.query(
-          _viewLogTable,
-          columns: const <String>['viewed_at'],
-          where: 'comic_id = ?',
-          whereArgs: <Object?>[item.comicId],
-          limit: 1,
-        );
-        if (rows.isEmpty) {
-          await txn.insert(_viewLogTable, <String, Object?>{
-            'comic_id': item.comicId,
-            'title': item.title,
-            'cover': '',
-            'favourite_id': 0,
-            'last_page': item.lastPage,
-            'viewed_at': item.viewedAt,
-          });
-          imported++;
-          continue;
+        var imported = 0;
+        var preserved = 0;
+        var replaced = 0;
+
+        final winningRows = <int, StorageBackupHistoryEntry>{};
+        if (history.isNotEmpty) {
+          final distinctIds = <int>{
+            for (final item in history) item.comicId,
+          }.toList(growable: false);
+          final existingViewed = <int, int>{};
+          for (
+            var offset = 0;
+            offset < distinctIds.length;
+            offset += _backupSelectChunkSize
+          ) {
+            final end = offset + _backupSelectChunkSize < distinctIds.length
+                ? offset + _backupSelectChunkSize
+                : distinctIds.length;
+            final chunk = distinctIds.sublist(offset, end);
+            final placeholders = List<String>.filled(
+              chunk.length,
+              '?',
+            ).join(',');
+            final rows = await txn.query(
+              _viewLogTable,
+              columns: const <String>['comic_id', 'viewed_at'],
+              where: 'comic_id IN ($placeholders)',
+              whereArgs: chunk,
+            );
+            for (final row in rows) {
+              final comicId = row['comic_id'];
+              if (comicId is int) {
+                existingViewed[comicId] = _backupInt(row['viewed_at']);
+              }
+            }
+          }
+
+          for (final item in history) {
+            final currentViewed = existingViewed[item.comicId];
+            if (currentViewed == null) {
+              winningRows[item.comicId] = item;
+              existingViewed[item.comicId] = _backupInt(item.viewedAt);
+              imported++;
+            } else if (item.viewedAt > currentViewed) {
+              final previous = winningRows[item.comicId];
+              final resolvedTitle = item.title.isNotEmpty
+                  ? item.title
+                  : (previous?.title ?? '');
+              winningRows[item.comicId] = StorageBackupHistoryEntry(
+                comicId: item.comicId,
+                title: resolvedTitle,
+                lastPage: item.lastPage,
+                viewedAt: item.viewedAt,
+              );
+              existingViewed[item.comicId] = _backupInt(item.viewedAt);
+              imported++;
+            } else {
+              preserved++;
+            }
+          }
         }
-        final currentViewed = _backupInt(rows.first['viewed_at']);
-        if (item.viewedAt > currentViewed) {
-          await txn.update(
-            _viewLogTable,
-            <String, Object?>{
-              if (item.title.isNotEmpty) 'title': item.title,
-              'last_page': item.lastPage,
-              'viewed_at': item.viewedAt,
-            },
-            where: 'comic_id = ?',
-            whereArgs: <Object?>[item.comicId],
+
+        final propertiesToWrite = <MapEntry<String, String>>[];
+        String? recommendBackupPayload;
+        if (properties.isNotEmpty) {
+          final mergeKeys = <String>[
+            for (final key in properties.keys)
+              if (mergeProperties.containsKey(key)) key,
+          ];
+          final existingProperties = <String, String>{};
+          for (
+            var offset = 0;
+            offset < mergeKeys.length;
+            offset += _backupSelectChunkSize
+          ) {
+            final end = offset + _backupSelectChunkSize < mergeKeys.length
+                ? offset + _backupSelectChunkSize
+                : mergeKeys.length;
+            final chunk = mergeKeys.sublist(offset, end);
+            final placeholders = List<String>.filled(
+              chunk.length,
+              '?',
+            ).join(',');
+            final rows = await txn.query(
+              _propertiesTable,
+              columns: const <String>['k', 'v'],
+              where: 'k IN ($placeholders)',
+              whereArgs: chunk,
+            );
+            for (final row in rows) {
+              final key = row['k'];
+              final value = row['v'];
+              if (key is String && value is String) {
+                existingProperties[key] = value;
+              }
+            }
+          }
+
+          for (final entry in properties.entries) {
+            var value = entry.value;
+            final mergeProperty = mergeProperties[entry.key];
+            if (mergeProperty != null) {
+              final merged = mergeProperty(
+                existingProperties[entry.key],
+                value,
+              );
+              if (merged == null) continue;
+              value = merged;
+            }
+            propertiesToWrite.add(MapEntry<String, String>(entry.key, value));
+            if (entry.key == _backupRecommendPropertyKey) {
+              recommendBackupPayload = value;
+            }
+            replaced++;
+          }
+        }
+
+        if (winningRows.isNotEmpty || propertiesToWrite.isNotEmpty) {
+          final batch = txn.batch();
+          if (winningRows.isNotEmpty) {
+            final rowsToUpsert = winningRows.values.toList(growable: false);
+            for (
+              var offset = 0;
+              offset < rowsToUpsert.length;
+              offset += _backupUpsertChunkSize
+            ) {
+              final end = offset + _backupUpsertChunkSize < rowsToUpsert.length
+                  ? offset + _backupUpsertChunkSize
+                  : rowsToUpsert.length;
+              final chunk = rowsToUpsert.sublist(offset, end);
+              final valuePlaceholders = List<String>.filled(
+                chunk.length,
+                "(?, ?, '', 0, ?, ?)",
+              ).join(', ');
+              final args = <Object?>[];
+              for (final row in chunk) {
+                args
+                  ..add(row.comicId)
+                  ..add(row.title)
+                  ..add(row.lastPage)
+                  ..add(row.viewedAt);
+              }
+              batch.execute(
+                'INSERT INTO $_viewLogTable '
+                '(comic_id, title, cover, favourite_id, last_page, viewed_at) '
+                'VALUES $valuePlaceholders '
+                'ON CONFLICT(comic_id) DO UPDATE SET '
+                "title = CASE WHEN excluded.title != '' THEN excluded.title ELSE $_viewLogTable.title END, "
+                'last_page = excluded.last_page, '
+                'viewed_at = excluded.viewed_at '
+                'WHERE excluded.viewed_at > MAX($_viewLogTable.viewed_at, 0)',
+                args,
+              );
+            }
+          }
+
+          for (final entry in propertiesToWrite) {
+            batch.insert(_propertiesTable, <String, Object?>{
+              'k': entry.key,
+              'v': entry.value,
+            }, conflictAlgorithm: ConflictAlgorithm.replace);
+          }
+
+          await batch.commit(noResult: true);
+        }
+
+        if (recommendBackupPayload != null) {
+          await _syncBackupRecommendFeedbackToSqlite(
+            txn,
+            recommendBackupPayload,
+            accountScope: _guestAccountScope,
           );
-          imported++;
-        } else {
-          preserved++;
         }
-      }
-      for (final entry in properties.entries) {
-        var value = entry.value;
-        final mergeProperty = mergeProperties[entry.key];
-        if (mergeProperty != null) {
-          final rows = await txn.query(
-            _propertiesTable,
-            columns: const <String>['v'],
-            where: 'k = ?',
-            whereArgs: <Object?>[entry.key],
-            limit: 1,
-          );
-          final current = rows.isEmpty || rows.first['v'] is! String
-              ? null
-              : rows.first['v'] as String;
-          final merged = mergeProperty(current, value);
-          if (merged == null) continue;
-          value = merged;
-        }
-        await txn.insert(
-          _propertiesTable,
-          <String, Object?>{'k': entry.key, 'v': value},
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-        replaced++;
-      }
-      return (
-        imported: imported,
-        preserved: preserved,
-        replaced: replaced,
-      );
+
+        return (imported: imported, preserved: preserved, replaced: replaced);
+      });
     });
-  });
   } finally {
     finishStorageWrite(database);
   }
@@ -425,6 +633,9 @@ Future<void> _onConfigure(Database database) async {
 
 Future<void> _onCreate(Database database, int version) async {
   await _createSchemaV1(database);
+  if (version >= 2) {
+    await _createSchemaV2(database);
+  }
 }
 
 Future<void> _onUpgrade(
@@ -435,9 +646,12 @@ Future<void> _onUpgrade(
   if (oldVersion < 1) {
     await _createSchemaV1(database);
   }
-  // Future milestones (e.g., M2 image cache index, M4 download extensions)
-  // should increment [storageSchemaVersion] and append incremental migration
-  // steps here without mutating legacy data outside [dataDir].
+  if (oldVersion < 2) {
+    await _createSchemaV2(database);
+  }
+  // Future milestones should increment [storageSchemaVersion] and append
+  // incremental migration steps here without mutating legacy data outside
+  // [dataDir].
 }
 
 Future<void> _createSchemaV1(Database database) async {
@@ -507,6 +721,657 @@ Future<void> _createSchemaV1(Database database) async {
       FOREIGN KEY (comic_id) REFERENCES $_downloadsTable(id) ON DELETE CASCADE
     )
   ''');
+}
+
+/// Non-destructive, idempotent schema v2 migration adding indexed tables for
+/// origin-scoped recommendation tag caching, per-style/account feedback, and
+/// lightweight folder snapshots.
+Future<void> _createSchemaV2(Database database) async {
+  await database.execute('''
+    CREATE TABLE IF NOT EXISTS $recommendTagCacheTable (
+      origin TEXT NOT NULL,
+      work_id INTEGER NOT NULL,
+      tags_json TEXT NOT NULL,
+      page_count INTEGER,
+      favorite_count INTEGER,
+      fetched_at INTEGER NOT NULL,
+      last_access_at INTEGER NOT NULL,
+      byte_size INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (origin, work_id)
+    )
+  ''');
+  await database.execute('''
+    CREATE INDEX IF NOT EXISTS idx_recommend_tag_cache_lru
+    ON $recommendTagCacheTable (last_access_at ASC, fetched_at ASC)
+  ''');
+  await database.execute('''
+    CREATE INDEX IF NOT EXISTS idx_recommend_tag_cache_origin_fetched
+    ON $recommendTagCacheTable (origin, fetched_at DESC)
+  ''');
+
+  await database.execute('''
+    CREATE TABLE IF NOT EXISTS $recommendFeedbackTable (
+      account_scope TEXT NOT NULL,
+      style_id TEXT NOT NULL,
+      work_id INTEGER NOT NULL,
+      vote INTEGER NOT NULL,
+      tags_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (account_scope, style_id, work_id)
+    )
+  ''');
+  await database.execute('''
+    CREATE INDEX IF NOT EXISTS idx_recommend_feedback_scope_style
+    ON $recommendFeedbackTable (account_scope, style_id, updated_at DESC)
+  ''');
+
+  await database.execute('''
+    CREATE TABLE IF NOT EXISTS $recommendFolderSnapshotsTable (
+      account_scope TEXT NOT NULL,
+      style_id TEXT NOT NULL,
+      folder_id INTEGER NOT NULL,
+      folder_name TEXT NOT NULL,
+      tagged_work_ids_json TEXT NOT NULL,
+      missing_tag_count INTEGER NOT NULL DEFAULT 0,
+      fetched_pages INTEGER NOT NULL DEFAULT 0,
+      max_page INTEGER NOT NULL DEFAULT 0,
+      captured_at INTEGER NOT NULL DEFAULT 0,
+      whole_folder INTEGER NOT NULL DEFAULT 0,
+      max_books INTEGER,
+      fetched_tags_json TEXT NOT NULL DEFAULT '{}',
+      PRIMARY KEY (account_scope, style_id)
+    )
+  ''');
+  await database.execute('''
+    CREATE INDEX IF NOT EXISTS idx_recommend_folder_snapshots_scope
+    ON $recommendFolderSnapshotsTable (account_scope)
+  ''');
+}
+
+/// Reads all rows from `recommend_tag_cache` ordered from oldest to newest LRU.
+Future<List<RecommendTagCacheRow>> readAllRecommendTagCacheRows() async {
+  final rows = await db.query(
+    recommendTagCacheTable,
+    orderBy: 'last_access_at ASC, fetched_at ASC',
+  );
+  return <RecommendTagCacheRow>[
+    for (final row in rows)
+      if (row['origin'] is String &&
+          row['work_id'] is int &&
+          row['tags_json'] is String &&
+          row['fetched_at'] is int &&
+          row['last_access_at'] is int)
+        RecommendTagCacheRow(
+          origin: row['origin'] as String,
+          workId: row['work_id'] as int,
+          tagsJson: row['tags_json'] as String,
+          pageCount: row['page_count'] is int ? row['page_count'] as int : null,
+          favoriteCount: row['favorite_count'] is int
+              ? row['favorite_count'] as int
+              : null,
+          fetchedAt: row['fetched_at'] as int,
+          lastAccessAt: row['last_access_at'] as int,
+          byteSize: row['byte_size'] is int ? row['byte_size'] as int : 0,
+        ),
+  ];
+}
+
+/// Upserts [rows] into `recommend_tag_cache` and applies deterministic LRU
+/// pruning so total row count stays <= [maxEntries] and total byte size stays
+/// <= [maxBytes].
+Future<void> upsertRecommendTagCacheRows(
+  List<RecommendTagCacheRow> rows, {
+  required int maxEntries,
+  required int maxBytes,
+}) async {
+  if (rows.isEmpty) {
+    return;
+  }
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.transaction((txn) async {
+        for (final row in rows) {
+          await txn.insert(recommendTagCacheTable, <String, Object?>{
+            'origin': row.origin,
+            'work_id': row.workId,
+            'tags_json': row.tagsJson,
+            'page_count': row.pageCount,
+            'favorite_count': row.favoriteCount,
+            'fetched_at': row.fetchedAt,
+            'last_access_at': row.lastAccessAt,
+            'byte_size': row.byteSize,
+          }, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        await _pruneRecommendTagCacheInTxn(
+          txn,
+          maxEntries: maxEntries,
+          maxBytes: maxBytes,
+        );
+      });
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+Future<void> _pruneRecommendTagCacheInTxn(
+  Transaction txn, {
+  required int maxEntries,
+  required int maxBytes,
+}) async {
+  final summary = await txn.rawQuery(
+    'SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes '
+    'FROM $recommendTagCacheTable',
+  );
+  if (summary.isEmpty) {
+    return;
+  }
+  var totalCount = (summary.first['cnt'] as int?) ?? 0;
+  var totalBytes = (summary.first['total_bytes'] as int?) ?? 0;
+  if (totalCount <= maxEntries && totalBytes <= maxBytes) {
+    return;
+  }
+  final candidates = await txn.query(
+    recommendTagCacheTable,
+    columns: const <String>['origin', 'work_id', 'byte_size'],
+    orderBy: 'last_access_at ASC, fetched_at ASC',
+  );
+  for (final row in candidates) {
+    if (totalCount <= maxEntries && totalBytes <= maxBytes) {
+      break;
+    }
+    final origin = row['origin'] as String?;
+    final workId = row['work_id'] as int?;
+    final byteSize = (row['byte_size'] as int?) ?? 0;
+    if (origin == null || workId == null) {
+      continue;
+    }
+    await txn.delete(
+      recommendTagCacheTable,
+      where: 'origin = ? AND work_id = ?',
+      whereArgs: <Object?>[origin, workId],
+    );
+    totalCount--;
+    totalBytes -= byteSize;
+  }
+}
+
+/// Removes expired rows from `recommend_tag_cache` using separate cutoffs for
+/// non-empty and empty tag lists.
+Future<int> deleteExpiredRecommendTagCacheRows({
+  required int nonEmptyCutoffMs,
+  required int emptyCutoffMs,
+}) async {
+  final database = registerStorageWrite(db);
+  try {
+    return await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      return database.delete(
+        recommendTagCacheTable,
+        where:
+            "(tags_json = '[]' AND fetched_at <= ?) OR "
+            "(tags_json != '[]' AND fetched_at <= ?)",
+        whereArgs: <Object?>[emptyCutoffMs, nonEmptyCutoffMs],
+      );
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+/// Deletes all rows from `recommend_tag_cache`.
+Future<void> clearRecommendTagCache() async {
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.delete(recommendTagCacheTable);
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+/// Deletes cached tag rows for [workId] across all origins from
+/// `recommend_tag_cache`.
+Future<void> deleteRecommendTagCacheByWorkId(int workId) async {
+  if (workId <= 0) {
+    return;
+  }
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.delete(
+        recommendTagCacheTable,
+        where: 'work_id = ?',
+        whereArgs: <Object?>[workId],
+      );
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+/// Reads all feedback rows for [accountScope].
+Future<List<RecommendFeedbackRow>> readRecommendFeedbackRows(
+  String accountScope,
+) async {
+  final rows = await db.query(
+    recommendFeedbackTable,
+    where: 'account_scope = ?',
+    whereArgs: <Object?>[accountScope],
+    orderBy: 'style_id ASC, work_id ASC',
+  );
+  return <RecommendFeedbackRow>[
+    for (final row in rows)
+      if (row['account_scope'] is String &&
+          row['style_id'] is String &&
+          row['work_id'] is int &&
+          row['vote'] is int &&
+          row['tags_json'] is String &&
+          row['updated_at'] is int)
+        RecommendFeedbackRow(
+          accountScope: row['account_scope'] as String,
+          styleId: row['style_id'] as String,
+          workId: row['work_id'] as int,
+          vote: row['vote'] as int,
+          tagsJson: row['tags_json'] as String,
+          updatedAt: row['updated_at'] as int,
+        ),
+  ];
+}
+
+/// Single-row upsert into `recommend_feedback`.
+Future<void> upsertRecommendFeedbackRow(RecommendFeedbackRow row) async {
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.insert(recommendFeedbackTable, <String, Object?>{
+        'account_scope': row.accountScope,
+        'style_id': row.styleId,
+        'work_id': row.workId,
+        'vote': row.vote,
+        'tags_json': row.tagsJson,
+        'updated_at': row.updatedAt,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+/// Single-row delete from `recommend_feedback`.
+Future<void> deleteRecommendFeedbackRow({
+  required String accountScope,
+  required String styleId,
+  required int workId,
+}) async {
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.delete(
+        recommendFeedbackTable,
+        where: 'account_scope = ? AND style_id = ? AND work_id = ?',
+        whereArgs: <Object?>[accountScope, styleId, workId],
+      );
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+/// Atomically replaces all `recommend_feedback` rows for [accountScope] and
+/// marks the scope as SQLite-feedback-migrated.
+Future<void> replaceRecommendFeedbackScope(
+  String accountScope,
+  List<RecommendFeedbackRow> rows,
+) async {
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.transaction((txn) async {
+        await txn.delete(
+          recommendFeedbackTable,
+          where: 'account_scope = ?',
+          whereArgs: <Object?>[accountScope],
+        );
+        for (final row in rows) {
+          await txn.insert(recommendFeedbackTable, <String, Object?>{
+            'account_scope': accountScope,
+            'style_id': row.styleId,
+            'work_id': row.workId,
+            'vote': row.vote,
+            'tags_json': row.tagsJson,
+            'updated_at': row.updatedAt,
+          }, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        await txn.insert(_propertiesTable, <String, Object?>{
+          'k': '$recommendFeedbackMigratedKeyPrefix$accountScope',
+          'v': '1',
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      });
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+/// Deletes all `recommend_feedback` rows for one style within [accountScope].
+Future<void> deleteRecommendFeedbackForStyle({
+  required String accountScope,
+  required String styleId,
+}) async {
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.delete(
+        recommendFeedbackTable,
+        where: 'account_scope = ? AND style_id = ?',
+        whereArgs: <Object?>[accountScope, styleId],
+      );
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+/// Deletes all `recommend_feedback` rows and migration flag for [accountScope].
+Future<void> deleteRecommendFeedbackForScope(String accountScope) async {
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.transaction((txn) async {
+        await txn.delete(
+          recommendFeedbackTable,
+          where: 'account_scope = ?',
+          whereArgs: <Object?>[accountScope],
+        );
+        await txn.delete(
+          _propertiesTable,
+          where: 'k = ?',
+          whereArgs: <Object?>[
+            '$recommendFeedbackMigratedKeyPrefix$accountScope',
+          ],
+        );
+      });
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+/// Upserts one lightweight folder snapshot row into `recommend_folder_snapshots`.
+Future<void> upsertRecommendFolderSnapshotRow(
+  RecommendFolderSnapshotRow row,
+) async {
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.insert(recommendFolderSnapshotsTable, <String, Object?>{
+        'account_scope': row.accountScope,
+        'style_id': row.styleId,
+        'folder_id': row.folderId,
+        'folder_name': row.folderName,
+        'tagged_work_ids_json': row.taggedWorkIdsJson,
+        'missing_tag_count': row.missingTagCount,
+        'fetched_pages': row.fetchedPages,
+        'max_page': row.maxPage,
+        'captured_at': row.capturedAt,
+        'whole_folder': row.wholeFolder ? 1 : 0,
+        'max_books': row.maxBooks,
+        'fetched_tags_json': row.fetchedTagsJson,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+/// Deletes one style's folder snapshot row from `recommend_folder_snapshots`.
+Future<void> deleteRecommendFolderSnapshotForStyle({
+  required String accountScope,
+  required String styleId,
+}) async {
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.delete(
+        recommendFolderSnapshotsTable,
+        where: 'account_scope = ? AND style_id = ?',
+        whereArgs: <Object?>[accountScope, styleId],
+      );
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+/// Deletes all folder snapshot rows for [accountScope].
+Future<void> deleteRecommendFolderSnapshotsForScope(String accountScope) async {
+  final database = registerStorageWrite(db);
+  try {
+    await _runWrite(() async {
+      if (!database.isOpen) {
+        throw StateError('Storage database was closed before write completed.');
+      }
+      await database.delete(
+        recommendFolderSnapshotsTable,
+        where: 'account_scope = ?',
+        whereArgs: <Object?>[accountScope],
+      );
+    });
+  } finally {
+    finishStorageWrite(database);
+  }
+}
+
+Future<String?> _mergeSqliteFeedbackIntoBackupJson(
+  Database database,
+  String rawJson, {
+  required String accountScope,
+}) async {
+  final flagRows = await database.query(
+    _propertiesTable,
+    columns: const <String>['v'],
+    where: 'k = ?',
+    whereArgs: <Object?>['$recommendFeedbackMigratedKeyPrefix$accountScope'],
+    limit: 1,
+  );
+  final migrated = flagRows.isNotEmpty && flagRows.first['v'] == '1';
+  if (!migrated) {
+    return null;
+  }
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(rawJson);
+  } catch (_) {
+    return null;
+  }
+  if (decoded is! Map<String, dynamic>) {
+    return null;
+  }
+  final fbRows = await database.query(
+    recommendFeedbackTable,
+    where: 'account_scope = ?',
+    whereArgs: <Object?>[accountScope],
+    orderBy: 'style_id ASC, work_id ASC',
+  );
+  final byStyle = <String, Map<String, Object?>>{};
+  for (final row in fbRows) {
+    final styleId = row['style_id'] as String?;
+    final workId = row['work_id'] as int?;
+    final vote = row['vote'] as int?;
+    final tagsJson = row['tags_json'] as String?;
+    final updatedAt = row['updated_at'] as int?;
+    if (styleId == null ||
+        workId == null ||
+        workId <= 0 ||
+        (vote != 1 && vote != -1) ||
+        tagsJson == null ||
+        updatedAt == null) {
+      continue;
+    }
+    final Object? decodedTags;
+    try {
+      decodedTags = jsonDecode(tagsJson);
+    } catch (_) {
+      continue;
+    }
+    if (decodedTags is! List) {
+      continue;
+    }
+    final bucket = byStyle.putIfAbsent(styleId, () => <String, Object?>{});
+    bucket['$workId'] = <String, Object?>{
+      'v': vote,
+      'tags': decodedTags,
+      if (updatedAt > 0) 'at': updatedAt,
+    };
+  }
+  final version = decoded['v'];
+  if (version == 1) {
+    final copy = Map<String, Object?>.of(decoded);
+    final fb = byStyle['default'];
+    if (fb == null || fb.isEmpty) {
+      copy.remove('feedback');
+    } else {
+      copy['feedback'] = fb;
+    }
+    return jsonEncode(copy);
+  }
+  if (version == 2 && decoded['styles'] is List) {
+    final copy = Map<String, Object?>.of(decoded);
+    final styles = <Object?>[];
+    for (final item in decoded['styles'] as List) {
+      if (item is! Map) {
+        styles.add(item);
+        continue;
+      }
+      final styleCopy = Map<String, Object?>.of(item.cast<String, Object?>());
+      final id = styleCopy['id'];
+      if (id is String) {
+        final fb = byStyle[id];
+        if (fb == null || fb.isEmpty) {
+          styleCopy.remove('feedback');
+        } else {
+          styleCopy['feedback'] = fb;
+        }
+      }
+      styles.add(styleCopy);
+    }
+    copy['styles'] = styles;
+    return jsonEncode(copy);
+  }
+  return null;
+}
+
+Future<void> _syncBackupRecommendFeedbackToSqlite(
+  Transaction txn,
+  String rawJson, {
+  required String accountScope,
+}) async {
+  await txn.delete(
+    recommendFeedbackTable,
+    where: 'account_scope = ?',
+    whereArgs: <Object?>[accountScope],
+  );
+  await txn.delete(
+    _propertiesTable,
+    where: 'k = ?',
+    whereArgs: <Object?>['$recommendFeedbackMigratedKeyPrefix$accountScope'],
+  );
+  if (rawJson.trim().isEmpty) {
+    return;
+  }
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(rawJson);
+  } catch (_) {
+    return;
+  }
+  if (decoded is! Map) {
+    return;
+  }
+  final version = decoded['v'];
+  final styleFeedbacks = <String, Map<Object?, Object?>>{};
+  if (version == 1 && decoded['feedback'] is Map) {
+    styleFeedbacks['default'] = (decoded['feedback'] as Map);
+  } else if (version == 2 && decoded['styles'] is List) {
+    for (final item in decoded['styles'] as List) {
+      if (item is Map && item['id'] is String && item['feedback'] is Map) {
+        styleFeedbacks[item['id'] as String] = item['feedback'] as Map;
+      }
+    }
+  } else {
+    return;
+  }
+  var insertedAny = false;
+  for (final styleEntry in styleFeedbacks.entries) {
+    for (final fbEntry in styleEntry.value.entries) {
+      final workId = fbEntry.key is String
+          ? int.tryParse(fbEntry.key as String)
+          : null;
+      final payload = fbEntry.value;
+      if (workId == null || workId <= 0 || payload is! Map) {
+        continue;
+      }
+      final voteRaw = payload['v'];
+      final vote = voteRaw == 1 || voteRaw == 'like'
+          ? 1
+          : (voteRaw == -1 || voteRaw == 'dislike' ? -1 : 0);
+      final tags = payload['tags'];
+      final at = payload['at'];
+      if (vote == 0 || tags is! List || tags.isEmpty) {
+        continue;
+      }
+      await txn.insert(recommendFeedbackTable, <String, Object?>{
+        'account_scope': accountScope,
+        'style_id': styleEntry.key,
+        'work_id': workId,
+        'vote': vote,
+        'tags_json': jsonEncode(tags),
+        'updated_at': at is int && at >= 0 ? at : 0,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      insertedAny = true;
+    }
+  }
+  if (insertedAny) {
+    await txn.insert(_propertiesTable, <String, Object?>{
+      'k': '$recommendFeedbackMigratedKeyPrefix$accountScope',
+      'v': '1',
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
 }
 
 Future<T> _runLifecycle<T>(Future<T> Function() action) async {

@@ -554,13 +554,13 @@ void main() {
             () => find.text('选择主题').evaluate().isNotEmpty,
             stage: 'cold_start_1:theme_dialog_open',
           );
-          await _tapWhenReady(tester, find.text('origin'));
+          await _tapWhenReady(tester, find.text('经典浅色'));
           await _pumpUntil(
             tester,
             () =>
                 find.text('选择主题').evaluate().isEmpty &&
                 find
-                    .descendant(of: themeTile, matching: find.text('origin'))
+                    .descendant(of: themeTile, matching: find.text('经典浅色'))
                     .evaluate()
                     .isNotEmpty,
             stage: 'cold_start_1:theme_origin_saved',
@@ -617,12 +617,6 @@ void main() {
             findsOneWidget,
           );
           await _tapWhenReady(tester, hostTile);
-          await _pumpUntil(
-            tester,
-            () => find.text('选择预设').evaluate().isNotEmpty,
-            stage: 'cold_start_1:host_dialog_open',
-          );
-          await _tapWhenReady(tester, find.text('选择预设'));
           await _pumpUntil(
             tester,
             () => find.text('ACGSITE').evaluate().isNotEmpty,
@@ -843,7 +837,7 @@ void main() {
           );
           await _scrollToVisible(tester, themeTile, restartScrollable, 200);
           expect(
-            find.descendant(of: themeTile, matching: find.text('origin')),
+            find.descendant(of: themeTile, matching: find.text('经典浅色')),
             findsOneWidget,
           );
 
@@ -1393,7 +1387,7 @@ void main() {
             tester,
             () =>
                 find.byType(TextField).evaluate().isNotEmpty &&
-                find.text('确认').evaluate().isNotEmpty,
+                find.text('确定').evaluate().isNotEmpty,
             stage: 'migration_start_1:custom_input_open',
           );
           await tester.enterText(
@@ -1401,11 +1395,11 @@ void main() {
             'https://www.cloudwn.shop',
           );
           await tester.pump();
-          await _tapWhenReady(tester, find.text('确认'));
+          await _tapWhenReady(tester, find.text('确定'));
           await _pumpUntil(
             tester,
             () =>
-                find.text('确认').evaluate().isEmpty &&
+                find.text('确定').evaluate().isEmpty &&
                 find
                     .descendant(
                       of: hostTile,
@@ -1622,12 +1616,6 @@ void main() {
 
           final hostTile = find.widgetWithText(ListTile, '分流');
           await _tapWhenReady(tester, hostTile);
-          await _pumpUntil(
-            tester,
-            () => find.text('选择预设').evaluate().isNotEmpty,
-            stage: 'isolation_start_1:host_dialog_open',
-          );
-          await _tapWhenReady(tester, find.text('选择预设'));
           await _pumpUntil(
             tester,
             () => find.text('ACGSITE').evaluate().isNotEmpty,

@@ -243,6 +243,7 @@ class _ImageCacheCleanSettingState extends State<ImageCacheCleanSetting> {
       context,
       '清理图片缓存',
       '确定要清理应用图片缓存$sizeHint吗？\n\n仅清理临时图片缓存，不会删除已下载的漫画和阅读历史记录。',
+      isDestructive: true,
     );
     if (!confirmed || !mounted) {
       return;

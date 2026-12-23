@@ -215,7 +215,11 @@ class CloudSyncClient {
     if (response.statusCode == 409) {
       throw CloudSyncConflict(_bucketFromJson(response.json));
     }
-    final saved = _bucketFromJson(response.json, ciphertextFallback: ciphertext);
+    final saved = _bucketFromJson(
+      response.json,
+      ciphertextFallback: ciphertext,
+      sha256Fallback: digest,
+    );
     return saved;
   }
 
@@ -312,25 +316,28 @@ Map<String, Object?> _decodeObject(String raw) {
 CloudSyncRemoteBucket _bucketFromJson(
   Map<String, Object?> json, {
   Uint8List? ciphertextFallback,
+  String? sha256Fallback,
 }) {
   final rev = json['rev'];
   if (rev is! int || rev < 0) {
     throw const CloudSyncProtocolException('同步服务没有返回修订号');
   }
   final encoded = json['ciphertext'];
-  Uint8List ciphertext;
+  final Uint8List ciphertext;
+  final String digest;
   if (encoded is String && encoded.isNotEmpty) {
     try {
       ciphertext = Uint8List.fromList(base64Decode(encoded));
     } on FormatException {
       throw const CloudSyncProtocolException('云端密文无法读取');
     }
+    digest = sha256.convert(ciphertext).toString();
   } else if (ciphertextFallback != null) {
     ciphertext = ciphertextFallback;
+    digest = sha256Fallback?.toLowerCase() ?? sha256.convert(ciphertext).toString();
   } else {
     throw const CloudSyncProtocolException('云端密文为空');
   }
-  final digest = sha256.convert(ciphertext).toString();
   final claimed = json['sha256'];
   if (claimed is String && claimed.isNotEmpty && claimed.toLowerCase() != digest) {
     throw const CloudSyncProtocolException('云端密文校验失败');

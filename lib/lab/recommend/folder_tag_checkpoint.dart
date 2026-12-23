@@ -5,6 +5,8 @@ import 'package:crypto/crypto.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/basic/entities.dart';
 
+import 'folder_analysis_task.dart' show folderAnalysisTaskStore;
+import 'recommend_controller.dart' show labTagRecommendController;
 import 'recommend_models.dart';
 import 'recommend_store.dart';
 
@@ -53,18 +55,34 @@ String? folderTagCheckpointScopeKey({
     return null;
   }
   // Only this composite digest is persisted, never raw identity/site data.
-  return sha256.convert(utf8.encode(jsonEncode(<Object?>[
-    verifiedAccountSiteScope, styleId, folderId, maxBooks,
-  ]))).toString();
+  return sha256
+      .convert(
+        utf8.encode(
+          jsonEncode(<Object?>[
+            verifiedAccountSiteScope,
+            styleId,
+            folderId,
+            maxBooks,
+          ]),
+        ),
+      )
+      .toString();
 }
 
 // Detect card edits/re-additions without persisting titles, covers or URLs.
-String _revision(ComicSimple comic) => sha256.convert(utf8.encode(jsonEncode(
-      <Object?>[
-        comic.id, comic.title, comic.favouriteId, comic.favouriteRecordId,
-        comic.listedDate?.millisecondsSinceEpoch,
-      ],
-    ))).toString();
+String _revision(ComicSimple comic) => sha256
+    .convert(
+      utf8.encode(
+        jsonEncode(<Object?>[
+          comic.id,
+          comic.title,
+          comic.favouriteId,
+          comic.favouriteRecordId,
+          comic.listedDate?.millisecondsSinceEpoch,
+        ]),
+      ),
+    )
+    .toString();
 
 class _TagEntry {
   final int id;
@@ -91,7 +109,7 @@ class FolderTagCheckpointStore {
   bool _sessionResetFailed = false;
 
   FolderTagCheckpointStore({RecommendKvStore? kv})
-      : _kv = kv ?? const StorageRecommendKvStore();
+    : _kv = kv ?? const StorageRecommendKvStore();
 
   Future<T> _serialized<T>(Future<T> Function() action) {
     final result = _tail.then((_) => action());
@@ -136,7 +154,8 @@ class FolderTagCheckpointStore {
     }
     var nonce = await _kv.read(_folderTagCheckpointScopeProperty);
     checkScope();
-    if (generation != _generation) throw StateError('Checkpoint session changed');
+    if (generation != _generation)
+      throw StateError('Checkpoint session changed');
     if (!_opaqueId.hasMatch(nonce)) {
       final created = _newCheckpointScope();
       if (created == null) {
@@ -146,10 +165,17 @@ class FolderTagCheckpointStore {
       nonce = created;
     }
     checkScope();
-    if (generation != _generation) throw StateError('Checkpoint session changed');
-    final localScopeKey = sha256.convert(utf8.encode('$nonce|$scopeKey')).toString();
+    if (generation != _generation)
+      throw StateError('Checkpoint session changed');
+    final localScopeKey = sha256
+        .convert(utf8.encode('$nonce|$scopeKey'))
+        .toString();
     final checkpoint = FolderTagCheckpoint._(
-      this, localScopeKey, nowMs, generation, true,
+      this,
+      localScopeKey,
+      nowMs,
+      generation,
+      true,
     );
     final active = await _kv.read(folderTagCheckpointPropertyPrefix);
     checkScope();
@@ -163,8 +189,10 @@ class FolderTagCheckpointStore {
       if (raw.isEmpty || raw.length > _bucketByteLimit) continue;
       try {
         final decoded = jsonDecode(raw);
-        if (decoded is! Map || decoded['s'] != localScopeKey ||
-            decoded['v'] != 1 || decoded['e'] is! List) {
+        if (decoded is! Map ||
+            decoded['s'] != localScopeKey ||
+            decoded['v'] != 1 ||
+            decoded['e'] is! List) {
           continue;
         }
         final entries = decoded['e'] as List;
@@ -177,10 +205,18 @@ class FolderTagCheckpointStore {
           final revision = value[1];
           final at = value[2];
           final tags = value[3];
-          if (id is! int || id <= 0 || id % _bucketCount != bucket ||
-              revision is! String || !_opaqueId.hasMatch(revision) ||
-              at is! int || at <= 0 || at > now || now - at >= _maxAgeMs ||
-              tags is! List || tags.isEmpty || tags.length > 64 ||
+          if (id is! int ||
+              id <= 0 ||
+              id % _bucketCount != bucket ||
+              revision is! String ||
+              !_opaqueId.hasMatch(revision) ||
+              at is! int ||
+              at <= 0 ||
+              at > now ||
+              now - at >= _maxAgeMs ||
+              tags is! List ||
+              tags.isEmpty ||
+              tags.length > 64 ||
               tags.any((tag) => tag is! String || tag.length > 256)) {
             continue;
           }
@@ -212,6 +248,7 @@ class FolderTagCheckpointStore {
         throw StateError('Checkpoint session changed');
       }
     }
+
     checkCurrent();
     if (!checkpoint._persistent || _sessionResetFailed) return;
     await _kv.write(folderTagCheckpointPropertyPrefix, checkpoint.scopeKey);
@@ -219,9 +256,11 @@ class FolderTagCheckpointStore {
     for (final bucket in checkpoint._dirty.toList()) {
       checkCurrent();
       final payload = jsonEncode(<String, Object?>{
-        'v': 1, 's': checkpoint.scopeKey,
+        'v': 1,
+        's': checkpoint.scopeKey,
         'e': checkpoint._buckets[bucket]!.values
-            .map((entry) => entry.toJson()).toList(),
+            .map((entry) => entry.toJson())
+            .toList(),
       });
       // Accounting is conservative, including non-ASCII JSON string bytes.
       if (utf8.encode(payload).length > _bucketByteLimit) {
@@ -233,13 +272,13 @@ class FolderTagCheckpointStore {
     }
     checkpoint._pending = 0;
   });
-
 }
 
 List<String> _safeTags(Iterable<String> tags) => normalizeRecommendTagList(
-      tags.where((tag) => !tag.contains('://') &&
-          !tag.toLowerCase().startsWith('www.')),
-    );
+  tags.where(
+    (tag) => !tag.contains('://') && !tag.toLowerCase().startsWith('www.'),
+  ),
+);
 
 class FolderTagCheckpoint {
   final FolderTagCheckpointStore _store;
@@ -247,8 +286,7 @@ class FolderTagCheckpoint {
   final int Function() _nowMs;
   final int _generation;
   final bool _persistent;
-  final Map<int, Map<int, _TagEntry>> _buckets =
-      <int, Map<int, _TagEntry>>{};
+  final Map<int, Map<int, _TagEntry>> _buckets = <int, Map<int, _TagEntry>>{};
   final Map<int, String> _revisions = <int, String>{};
   final Set<int> _dirty = <int>{};
   int _pending = 0;
@@ -269,7 +307,9 @@ class FolderTagCheckpoint {
     _revisions[comic.id] = revision;
     final entry = _buckets[comic.id % _bucketCount]?[comic.id];
     final now = _nowMs();
-    if (entry == null || entry.revision != revision || entry.at > now ||
+    if (entry == null ||
+        entry.revision != revision ||
+        entry.at > now ||
         now - entry.at >= _maxAgeMs) {
       return null;
     }
@@ -319,6 +359,14 @@ class FolderTagCheckpoint {
 void registerFolderTagCheckpointAccountHooks() {
   account.registerSessionCheckpointInvalidator(
     folderTagCheckpointStore.resetSession,
+  );
+  account.addSessionCheckpointInvalidator(
+    folderAnalysisTaskStore.clear,
+    key: 'folder_analysis_task',
+  );
+  account.addSessionCheckpointInvalidator(
+    labTagRecommendController.handleAccountSessionChanged,
+    key: 'recommend_controller',
   );
 }
 

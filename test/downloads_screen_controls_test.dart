@@ -1,0 +1,461 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/downloads.dart' as downloads_backend;
+import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/download_thread_count.dart';
+import 'package:wnacg/screens/components/download_info_card.dart';
+import 'package:wnacg/screens/downloads_screen.dart';
+
+ComicDownloadDto _dto({
+  required int id,
+  required String title,
+  int status = downloads_backend.downloadStatusPending,
+  int pageCount = 10,
+  int pageDown = 4,
+  bool deleting = false,
+  bool fetchedInfo = true,
+  bool fetchPage = true,
+}) {
+  return ComicDownloadDto(
+    host: 'https://offline.invalid',
+    id: id,
+    cover: '',
+    title: title,
+    status: status,
+    coverDownload: false,
+    fetchedInfo: fetchedInfo,
+    fetchPage: fetchPage,
+    pageCount: pageCount,
+    pageDown: pageDown,
+    deleting: deleting,
+    coverPath: '',
+  );
+}
+
+Future<void> _settle(WidgetTester tester, {int rounds = 3}) async {
+  for (var i = 0; i < rounds; i++) {
+    await tester.pump();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+  }
+}
+
+void main() {
+  late Directory tempDir;
+
+  setUp(() async {
+    tempDir = Directory.systemTemp.createTempSync('wnacg_dl_controls_');
+    await initStorage(root: tempDir.path);
+    await initDownloadThreadCount();
+  });
+
+  tearDown(() async {
+    await downloads_backend.stopDownloads();
+    downloads_backend.resetDownloadManagerConfig();
+    await closeStorage();
+    if (tempDir.existsSync()) {
+      try {
+        tempDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+  });
+
+  testWidgets(
+    'DownloadInfoCard renders paused label, muted progress bar, and preserves selected styling',
+    (tester) async {
+      final pausedComic = _dto(
+        id: 10,
+        title: 'Paused Comic',
+        status: downloads_backend.downloadStatusPaused,
+        pageCount: 10,
+        pageDown: 5,
+      );
+
+      final theme = ThemeData.light(useMaterial3: true);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: theme,
+          home: Scaffold(
+            body: DownloadInfoCard(
+              pausedComic,
+              selected: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('已暂停'), findsOneWidget);
+      expect(find.text('5 / 10'), findsOneWidget);
+
+      final progress = tester.widget<LinearProgressIndicator>(
+        find.byType(LinearProgressIndicator),
+      );
+      expect(progress.value, closeTo(0.5, 0.001));
+      expect(progress.color, theme.colorScheme.outline);
+
+      final container = tester.widget<Container>(
+        find.descendant(
+          of: find.byType(DownloadInfoCard),
+          matching: find.byType(Container),
+        ).first,
+      );
+      final decoration = container.decoration! as BoxDecoration;
+      expect(
+        decoration.color,
+        theme.colorScheme.primaryContainer.withAlpha(72),
+      );
+    },
+  );
+
+  testWidgets(
+    'global pause-all / resume-all header toggle and per-item pause/resume card menu actions work',
+    (tester) async {
+      final pausedIds = <int>[];
+      final resumedIds = <int>[];
+      var pauseAllCalls = 0;
+      var resumeAllCalls = 0;
+
+      var items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Active One',
+          status: downloads_backend.downloadStatusPending,
+        ),
+        _dto(
+          id: 2,
+          title: 'Paused Two',
+          status: downloads_backend.downloadStatusPaused,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            loadDownloadsForTest: () async =>
+                ComicDownloadsRes(downloads: List<ComicDownloadDto>.of(items)),
+            pauseDownloadForTest: (id) async {
+              pausedIds.add(id);
+              items = items
+                  .map(
+                    (e) => e.id == id
+                        ? _dto(
+                            id: e.id,
+                            title: e.title,
+                            status: downloads_backend.downloadStatusPaused,
+                          )
+                        : e,
+                  )
+                  .toList();
+            },
+            resumeDownloadForTest: (id) async {
+              resumedIds.add(id);
+              items = items
+                  .map(
+                    (e) => e.id == id
+                        ? _dto(
+                            id: e.id,
+                            title: e.title,
+                            status: downloads_backend.downloadStatusPending,
+                          )
+                        : e,
+                  )
+                  .toList();
+            },
+            pauseAllDownloadsForTest: () async {
+              pauseAllCalls++;
+              items = items
+                  .map(
+                    (e) => e.status == downloads_backend.downloadStatusPending
+                        ? _dto(
+                            id: e.id,
+                            title: e.title,
+                            status: downloads_backend.downloadStatusPaused,
+                          )
+                        : e,
+                  )
+                  .toList();
+            },
+            resumePausedDownloadsForTest: () async {
+              resumeAllCalls++;
+              items = items
+                  .map(
+                    (e) => e.status == downloads_backend.downloadStatusPaused
+                        ? _dto(
+                            id: e.id,
+                            title: e.title,
+                            status: downloads_backend.downloadStatusPending,
+                          )
+                        : e,
+                  )
+                  .toList();
+            },
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      // Per-item pause via card menu on active item 1.
+      await tester.tap(find.byKey(const Key('DOWNLOAD_MORE_MENU_1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('暂停下载'));
+      await _settle(tester);
+      expect(pausedIds, equals(<int>[1]));
+
+      // Now all items are paused -> header button should offer resume-all.
+      expect(find.byTooltip('全部继续'), findsOneWidget);
+      await tester.tap(find.byKey(downloadsGlobalPauseResumeButtonKey));
+      await _settle(tester);
+      expect(resumeAllCalls, 1);
+
+      // Now all items are active -> header button should offer pause-all.
+      expect(find.byTooltip('全部暂停'), findsOneWidget);
+      await tester.tap(find.byKey(downloadsGlobalPauseResumeButtonKey));
+      await _settle(tester);
+      expect(pauseAllCalls, 1);
+
+      // Per-item resume via card menu on paused item 2.
+      await tester.tap(find.byKey(const Key('DOWNLOAD_MORE_MENU_2')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('继续下载'));
+      await _settle(tester);
+      expect(resumedIds, equals(<int>[2]));
+
+      await tester.pump(const Duration(seconds: 5));
+    },
+  );
+
+  testWidgets(
+    'status filter chips and local title search combine accurately, show live counts, and show empty-filter state',
+    (tester) async {
+      final busyNotifier = ValueNotifier<bool>(false);
+      addTearDown(busyNotifier.dispose);
+
+      var loadCalls = 0;
+      var items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Alpha Active',
+          status: downloads_backend.downloadStatusPending,
+        ),
+        _dto(
+          id: 2,
+          title: 'Beta Paused',
+          status: downloads_backend.downloadStatusPaused,
+        ),
+        _dto(
+          id: 3,
+          title: 'Alpha Completed',
+          status: downloads_backend.downloadStatusSuccess,
+          pageDown: 10,
+        ),
+        _dto(
+          id: 4,
+          title: 'Gamma Failed',
+          status: downloads_backend.downloadStatusFailed,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            downloadBusyForTest: busyNotifier,
+            progressThrottleForTest: const Duration(milliseconds: 100),
+            loadDownloadsForTest: () async {
+              loadCalls++;
+              return ComicDownloadsRes(downloads: List<ComicDownloadDto>.of(items));
+            },
+          ),
+        ),
+      );
+      await _settle(tester);
+      expect(loadCalls, 1);
+
+      // Check initial live chip counts.
+      expect(find.text('全部 (4)'), findsOneWidget);
+      expect(find.text('下载中 (1)'), findsOneWidget);
+      expect(find.text('已暂停 (1)'), findsOneWidget);
+      expect(find.text('已完成 (1)'), findsOneWidget);
+      expect(find.text('失败 (1)'), findsOneWidget);
+
+      // Search locally by title substring -> instant, zero extra loads.
+      await tester.enterText(find.byKey(downloadsSearchFieldKey), 'alpha');
+      await tester.pump();
+      expect(loadCalls, 1);
+      expect(find.text('Alpha Active'), findsOneWidget);
+      expect(find.text('Alpha Completed'), findsOneWidget);
+      expect(find.text('Beta Paused'), findsNothing);
+      expect(find.text('Gamma Failed'), findsNothing);
+
+      // Combine with Completed filter chip.
+      await tester.tap(find.byKey(downloadsFilterCompletedChipKey));
+      await tester.pump();
+      expect(find.text('Alpha Completed'), findsOneWidget);
+      expect(find.text('Alpha Active'), findsNothing);
+
+      // Switch to Paused filter chip with 'alpha' query -> no matches -> empty-filter state.
+      await tester.tap(find.byKey(downloadsFilterPausedChipKey));
+      await tester.pump();
+      expect(find.byKey(downloadsFilteredEmptyStateKey), findsOneWidget);
+      expect(find.text('没有符合条件的下载'), findsOneWidget);
+
+      // Clear filters button restores all items.
+      await tester.tap(find.byKey(downloadsClearFiltersButtonKey));
+      await _settle(tester);
+      expect(find.text('Alpha Active'), findsOneWidget);
+      expect(find.text('Beta Paused'), findsOneWidget);
+      expect(find.text('Alpha Completed'), findsOneWidget);
+      expect(find.text('Gamma Failed'), findsOneWidget);
+
+      // Background update transitions Alpha Active -> Completed; chip counts update live.
+      items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Alpha Active',
+          status: downloads_backend.downloadStatusSuccess,
+          pageDown: 10,
+        ),
+        items[1],
+        items[2],
+        items[3],
+      ];
+      busyNotifier.value = true;
+      await tester.pump(const Duration(milliseconds: 150));
+      await _settle(tester);
+      expect(find.text('下载中 (0)'), findsOneWidget);
+      expect(find.text('已完成 (2)'), findsOneWidget);
+
+      busyNotifier.value = false;
+      await _settle(tester);
+    },
+  );
+
+  testWidgets(
+    'long-press enters multi-select mode, select-all scopes to visible items, and bulk pause/resume/retry/delete work',
+    (tester) async {
+      final pausedIds = <int>[];
+      final resumedIds = <int>[];
+      final retriedIds = <int>[];
+      final bulkDeletedBatches = <List<int>>[];
+
+      var items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Item Active',
+          status: downloads_backend.downloadStatusPending,
+        ),
+        _dto(
+          id: 2,
+          title: 'Item Paused',
+          status: downloads_backend.downloadStatusPaused,
+        ),
+        _dto(
+          id: 3,
+          title: 'Item Failed',
+          status: downloads_backend.downloadStatusFailed,
+        ),
+        _dto(
+          id: 4,
+          title: 'Other Completed',
+          status: downloads_backend.downloadStatusSuccess,
+          pageDown: 10,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            loadDownloadsForTest: () async =>
+                ComicDownloadsRes(downloads: List<ComicDownloadDto>.of(items)),
+            pauseDownloadForTest: (id) async {
+              pausedIds.add(id);
+            },
+            resumeDownloadForTest: (id) async {
+              resumedIds.add(id);
+            },
+            retryFailedItemForTest: (item) async {
+              retriedIds.add(item.id);
+            },
+            deleteDownloadsForTest: (ids) async {
+              bulkDeletedBatches.add(List<int>.of(ids));
+              items = items.where((e) => !ids.contains(e.id)).toList();
+            },
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      // Filter by search "Item" so only IDs 1, 2, 3 are visible.
+      await tester.enterText(find.byKey(downloadsSearchFieldKey), 'Item');
+      await tester.pump();
+      expect(find.text('Other Completed'), findsNothing);
+
+      // Long-press Item Active -> enters multi-select mode with 1 selected.
+      await tester.longPress(find.text('Item Active'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(downloadsBulkActionBarKey), findsOneWidget);
+      expect(find.text('已选 1 项'), findsOneWidget);
+
+      // Tap 全选 -> selects only the 3 visible items (1, 2, 3), NOT hidden item 4.
+      await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
+      await tester.pump();
+      expect(find.text('已选 3 项'), findsOneWidget);
+
+      // Bulk pause pauses only pending item 1.
+      await tester.tap(find.byKey(downloadsBulkPauseButtonKey));
+      await _settle(tester);
+      expect(pausedIds, equals(<int>[1]));
+      expect(find.byKey(downloadsBulkActionBarKey), findsNothing);
+
+      // Re-enter multi-select, select visible (1, 2, 3), bulk resume -> resumes paused item 2.
+      await tester.longPress(find.text('Item Paused'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadsBulkResumeButtonKey));
+      await _settle(tester);
+      expect(resumedIds, equals(<int>[2]));
+
+      // Re-enter multi-select, select visible (1, 2, 3), bulk retry -> retries failed item 3.
+      await tester.longPress(find.text('Item Failed'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadsBulkRetryButtonKey));
+      await _settle(tester);
+      expect(retriedIds, equals(<int>[3]));
+
+      // Re-enter multi-select, select visible (1, 2, 3), bulk delete -> single confirmation dialog.
+      await tester.longPress(find.text('Item Active'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadsBulkDeleteButtonKey));
+      await tester.pumpAndSettle();
+      expect(find.text('确认删除下载'), findsOneWidget);
+      expect(find.textContaining('选中的 3 项'), findsOneWidget);
+
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('删除'),
+        ),
+      );
+      await _settle(tester);
+      expect(bulkDeletedBatches.length, 1);
+      expect(bulkDeletedBatches.single.toSet(), equals(<int>{1, 2, 3}));
+
+      // Clear search -> only item 4 remains.
+      await tester.tap(find.byKey(downloadsClearFiltersButtonKey));
+      await tester.pump();
+      expect(find.text('Other Completed'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 5));
+    },
+  );
+}

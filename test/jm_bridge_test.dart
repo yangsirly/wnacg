@@ -726,6 +726,9 @@ void main() {
         expect(find.byKey(searchJmHintBannerKey), findsNothing);
         expect(find.byKey(searchJmResolvedBannerKey), findsOneWidget);
         expect(find.text('WNACG Result for JM Resolved Title'), findsOneWidget);
+        expect(find.byKey(searchJmTitleInputKey), findsNothing);
+        await tester.tap(find.byKey(searchJmBannerToggleKey));
+        await tester.pumpAndSettle();
         expect(find.byKey(searchJmTitleInputKey), findsOneWidget);
         await tester.enterText(find.byKey(searchJmTitleInputKey), 'Manual Recovery');
         await tester.tap(find.byKey(searchJmTitleSubmitKey));
@@ -877,6 +880,9 @@ void main() {
         expect(find.byKey(searchJmResolvedBannerKey), findsOneWidget);
         expect(find.byKey(searchJmEmptyWnacgKey), findsNothing);
         expect(find.byKey(searchJmHintBannerKey), findsNothing);
+        expect(find.byKey(searchJmTitleInputKey), findsNothing);
+        await tester.tap(find.byKey(searchJmBannerToggleKey));
+        await tester.pumpAndSettle();
         final titleInput = find.byKey(searchJmTitleInputKey);
         expect(titleInput, findsOneWidget);
         expect(tester.widget<TextField>(titleInput).controller?.text, 'JM Only Title');
@@ -1161,6 +1167,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(queries, ['123456', 'Clean Work']);
 
+      await tester.tap(find.byKey(searchJmBannerToggleKey));
+      await tester.pumpAndSettle();
       final titleInput = find.byKey(searchJmTitleInputKey);
       expect(tester.widget<TextField>(titleInput).controller?.text,
           'Clean Work [作者タグ・個人漢化]');
@@ -1200,6 +1208,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(queries, [cleanTitle]);
+      await tester.tap(find.byKey(searchJmBannerToggleKey));
+      await tester.pumpAndSettle();
       final titleInput = find.byKey(searchJmTitleInputKey);
       expect(tester.widget<TextField>(titleInput).controller?.text, rawTitle);
       expect(find.text(rawTitle), findsOneWidget);
@@ -1297,6 +1307,8 @@ void main() {
         expect(queries, ['123456']);
         expect(find.byKey(searchJmAuthorSubmitKey), findsNothing);
 
+        await tester.tap(find.byKey(searchJmBannerToggleKey));
+        await tester.pumpAndSettle();
         final titleInput = find.byKey(searchJmTitleInputKey);
         await tester.ensureVisible(titleInput);
         await tester.enterText(titleInput, draft);
@@ -1339,7 +1351,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(queries, [...beforeAuthor, trimmedAuthor]);
         expect(tester.widget<TextField>(titleInput).controller?.text, draft);
-        expect(find.textContaining('JM 作者'), findsOneWidget);
+        expect(find.textContaining('作者匹配'), findsOneWidget);
         expect(find.text('WNACG Result for $trimmedAuthor'), findsOneWidget);
 
         await tester.tap(find.byKey(searchDigitSourceKey));
@@ -1364,7 +1376,7 @@ void main() {
         expect(resorted, everyElement(isIn([trimmedAuthor, '123456'])));
         expect(sorts.sublist(sortFrom), everyElement(site.searchSortHeatDayDesc));
         expect(tester.widget<ChoiceChip>(find.byKey(searchTitleSourceKey)).selected, isTrue);
-        expect(find.textContaining('JM 作者'), findsOneWidget);
+        expect(find.textContaining('作者匹配'), findsOneWidget);
         expect(find.text('WNACG Result for $trimmedAuthor'), findsOneWidget);
         expect(tester.widget<TextField>(titleInput).controller?.text, draft);
 
@@ -1373,7 +1385,7 @@ void main() {
         expect(queries, [...beforeAuthor, trimmedAuthor, ...resorted, draft]);
         expect(tester.widget<TextField>(titleInput).controller?.text, draft);
         expect(find.text('WNACG Result for $draft'), findsOneWidget);
-        expect(find.textContaining('JM 作者'), findsNothing);
+        expect(find.textContaining('作者匹配'), findsNothing);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 11));
@@ -1457,7 +1469,13 @@ void main() {
         expect(queries, isNot(contains(jmRelatedQuery(rawTitle, trimmedAuthor))));
         expect(find.textContaining('WNACG 暂无作者匹配结果'), findsAtLeastNWidgets(1));
         expect(find.byKey(searchJmRelatedKey), findsNothing);
-        expect(find.textContaining('JM 作者'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(searchTitleSourceKey),
+            matching: find.textContaining('作者匹配'),
+          ),
+          findsOneWidget,
+        );
         expect(
           tester.widget<TextField>(find.byKey(searchJmTitleInputKey)).controller?.text,
           rawTitle,

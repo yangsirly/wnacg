@@ -16,11 +16,15 @@ import 'package:wnacg/screens/comic_histories_screen.dart';
 import 'package:wnacg/screens/downloads_screen.dart';
 import 'components/comic_list.dart';
 import 'components/comic_pager.dart';
+import 'components/favorite_folder_picker.dart';
 import 'components/feed_prefetch_controller.dart' show FeedVisibilityScope;
 import 'components/main_tab_header.dart';
 
 const Key favouriteGuestLoginPromptKey = Key('FAVOURITE_GUEST_LOGIN_PROMPT');
 const Key favouriteLoginButtonKey = Key('FAVOURITE_LOGIN_BUTTON');
+const Key favouriteSwitchMirrorButtonKey = Key(
+  'FAVOURITE_SWITCH_MIRROR_BUTTON',
+);
 // Kept for test symbol compatibility; no standalone widget is mounted.
 const Key favouriteLaterEntryKey = Key('FAVOURITE_LATER_ENTRY');
 // Kept for test symbol compatibility; no standalone widget is mounted.
@@ -47,6 +51,8 @@ const Key favouriteManageRetryButtonKey = Key('FAVOURITE_MANAGE_RETRY_BUTTON');
 const Key favouriteManageWriteProgressKey = Key(
   'FAVOURITE_MANAGE_WRITE_PROGRESS',
 );
+const Key favouriteFilterInputKey = Key('FAVOURITE_FILTER_INPUT');
+const Key favouriteFilterClearButtonKey = Key('FAVOURITE_FILTER_CLEAR_BUTTON');
 
 enum _FavouriteShareAction { copyLoaded }
 
@@ -157,6 +163,8 @@ class _FavouriteScreenState extends State<FavouriteScreen>
 
   final List<FavoritesPartitionDto> _partitions = [];
   final ComicPagerController _pagerController = ComicPagerController();
+  final TextEditingController _filterController = TextEditingController();
+  String _filterQuery = '';
   int _partitionId = 0;
   int _pagerGeneration = 0;
   Key _pagerKey = UniqueKey();
@@ -302,8 +310,43 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       routeObserver.unsubscribe(this);
       _subscribedRoute = null;
     }
+    _filterController.dispose();
     _pagerController.dispose();
     super.dispose();
+  }
+
+  void _clearLocalFilterState() {
+    if (_filterQuery.isNotEmpty || _filterController.text.isNotEmpty) {
+      _filterController.clear();
+      _filterQuery = '';
+    }
+  }
+
+  void _clearFilterAndRebuild() {
+    if (_filterQuery.isEmpty && _filterController.text.isEmpty) {
+      return;
+    }
+    setState(() {
+      _clearLocalFilterState();
+    });
+  }
+
+  bool Function(ComicSimple item)? _buildLocalItemFilter() {
+    final normalizedQuery = _filterQuery.trim().toLowerCase();
+    if (normalizedQuery.isEmpty) {
+      return null;
+    }
+    final convertedQuery = ccConvert(normalizedQuery).toLowerCase();
+    return (ComicSimple item) {
+      final rawTitle = item.title.toLowerCase();
+      if (rawTitle.contains(normalizedQuery) ||
+          rawTitle.contains(convertedQuery)) {
+        return true;
+      }
+      final convertedTitle = ccConvert(item.title).toLowerCase();
+      return convertedTitle.contains(normalizedQuery) ||
+          convertedTitle.contains(convertedQuery);
+    };
   }
 
   void _onFavoritesMembershipChanged() {
@@ -397,6 +440,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     _partitionsLoadError = null;
     _pendingMembershipRefresh = false;
     _observedFavoritesRevision = fm.favorites.revision;
+    _clearLocalFilterState();
 
     if (nextState == LoginState.success) {
       if (hostChanged || sessionChanged) {
@@ -449,6 +493,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     _partitionsLoadError = null;
     if (_partitionId != 0 && !_partitions.any((e) => e.id == _partitionId)) {
       _partitionId = 0;
+      _clearLocalFilterState();
       _resetPager();
     }
     setState(() {});
@@ -617,6 +662,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
         selectedId != _partitionId) {
       setState(() {
         _partitionId = selectedId;
+        _clearLocalFilterState();
         _resetPager();
       });
     }
@@ -846,9 +892,8 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     final titleStyle = mainTabTitleTextStyle(context);
     final scaler = MediaQuery.textScalerOf(context);
     final titleHeight = scaler.scale(titleStyle.fontSize!) * 1.2;
-    final folderHeight = scaler.scale(
-      theme.textTheme.labelLarge?.fontSize ?? 14,
-    ) * 1.5 + 8;
+    final folderHeight =
+        scaler.scale(theme.textTheme.labelLarge?.fontSize ?? 14) * 1.5 + 8;
     final dropdownHeight = folderHeight < 48 ? 48.0 : folderHeight;
     final stacked = isLoggedIn && _stackAppBarTitle(context);
     final toolbarHeight = stacked
@@ -933,9 +978,78 @@ class _FavouriteScreenState extends State<FavouriteScreen>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           const _BookshelfLocalActions(),
+          if (isLoggedIn) _buildLocalFilterBar(context),
           const Divider(height: 1),
           Expanded(child: _buildBody(context)),
         ],
+      ),
+    );
+  }
+
+  Widget _buildLocalFilterBar(BuildContext context) {
+    final theme = Theme.of(context);
+    final hasQuery = _filterQuery.isNotEmpty;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      child: TextField(
+        key: favouriteFilterInputKey,
+        controller: _filterController,
+        textInputAction: TextInputAction.search,
+        style: theme.textTheme.bodyMedium,
+        onChanged: (value) {
+          if (value == _filterQuery) {
+            return;
+          }
+          setState(() {
+            _filterQuery = value;
+          });
+        },
+        decoration: InputDecoration(
+          hintText: '筛选当前已加载标题',
+          isDense: true,
+          filled: true,
+          fillColor: theme.colorScheme.surfaceContainerHighest.withValues(
+            alpha: 0.45,
+          ),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: 8,
+          ),
+          prefixIcon: const Icon(Icons.search, size: 18),
+          prefixIconConstraints: const BoxConstraints(
+            minWidth: 36,
+            minHeight: 36,
+          ),
+          suffixIcon: hasQuery
+              ? IconButton(
+                  key: favouriteFilterClearButtonKey,
+                  tooltip: '清除筛选',
+                  onPressed: _clearFilterAndRebuild,
+                  icon: const Icon(Icons.close, size: 18),
+                  visualDensity: VisualDensity.compact,
+                )
+              : null,
+          suffixIconConstraints: const BoxConstraints(
+            minWidth: 36,
+            minHeight: 36,
+          ),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: BorderSide(
+              color: theme.colorScheme.outlineVariant.withValues(alpha: 0.7),
+            ),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: BorderSide(
+              color: theme.colorScheme.outlineVariant.withValues(alpha: 0.7),
+            ),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: BorderSide(color: theme.colorScheme.primary),
+          ),
+        ),
       ),
     );
   }
@@ -944,16 +1058,24 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     switch (loginState) {
       case LoginState.success:
         final session = _pagerSession;
+        final localFilter = _buildLocalItemFilter();
         return ComicPager(
           key: _pagerKey,
           controller: _pagerController,
           onPage: (page) => _fetch(page, session),
+          showViewedMark: true,
           emptyTitle: '暂无收藏',
           onDeleteItems: (items) => _deleteFavourites(items, session),
+          onMoveItems: (items) => _moveFavourites(items, session),
+          itemFilter: localFilter,
+          onClearFilter: localFilter != null ? _clearFilterAndRebuild : null,
           longPressToSelect: true,
           showShelfItemRemoveAction: true,
           deleteActionLabel: '移除收藏',
           deletingActionLabel: '移除中',
+          moveActionLabel: '移动',
+          movingActionLabel: '移动中',
+          refreshOnHostChange: false,
         );
       case LoginState.logging:
         return const Center(
@@ -976,6 +1098,10 @@ class _FavouriteScreenState extends State<FavouriteScreen>
           onPrimary: () => unawaited(loginDialog(context)),
         );
       case LoginState.fail:
+        final canSwitchMirror =
+            lastLoginFailureStage ==
+                account.AccountFailureStage.crossOriginBlocked ||
+            lastLoginFailureStage == account.AccountFailureStage.networkError;
         return _buildLoginRequiredState(
           context,
           icon: Icons.cloud_off_rounded,
@@ -985,6 +1111,10 @@ class _FavouriteScreenState extends State<FavouriteScreen>
           onPrimary: () => unawaited(loginDialog(context)),
           secondaryLabel: '重试校验',
           onSecondary: () => unawaited(reloadLogin()),
+          tertiaryLabel: canSwitchMirror ? '切换分流' : null,
+          onTertiary: canSwitchMirror
+              ? () => unawaited(chooseHost(context))
+              : null,
         );
     }
   }
@@ -1013,6 +1143,8 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     required VoidCallback onPrimary,
     String? secondaryLabel,
     VoidCallback? onSecondary,
+    String? tertiaryLabel,
+    VoidCallback? onTertiary,
   }) {
     final theme = Theme.of(context);
     final iconColor = theme.colorScheme.onSurface.withValues(alpha: 0.55);
@@ -1067,6 +1199,16 @@ class _FavouriteScreenState extends State<FavouriteScreen>
                             icon: const Icon(Icons.refresh, size: 18),
                             label: Text(secondaryLabel),
                           ),
+                        if (tertiaryLabel != null && onTertiary != null)
+                          OutlinedButton.icon(
+                            key: favouriteSwitchMirrorButtonKey,
+                            onPressed: onTertiary,
+                            icon: const Icon(
+                              Icons.swap_horiz_rounded,
+                              size: 18,
+                            ),
+                            label: Text(tertiaryLabel),
+                          ),
                       ],
                     ),
                   ],
@@ -1079,16 +1221,98 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     );
   }
 
+  void _triggerSessionRefreshForSnapshot(_FavouriteSessionSnapshot session) {
+    _triggerSessionRefreshOnce(
+      expectedHost: session.originHost,
+      expectedVersion: session.sessionVersion,
+      expectedToken: session.sessionToken,
+    );
+  }
+
+  bool _ensureSessionSnapshotCurrent(_FavouriteSessionSnapshot session) {
+    if (_isSessionSnapshotCurrent(session)) {
+      return true;
+    }
+    _triggerSessionRefreshForSnapshot(session);
+    return false;
+  }
+
+  Future<T> _runWithActiveDeleteGuard<T>(Future<T> Function() action) async {
+    _activeDeleteCount++;
+    try {
+      return await action();
+    } finally {
+      _activeDeleteCount--;
+      if (_activeDeleteCount == 0 && _pendingMembershipRefresh) {
+        _scheduleMembershipRefreshIfReady();
+      }
+    }
+  }
+
+  Future<({_FavouriteDeleteItemStatus status, Object? error})>
+  _deleteSingleFavouriteItem(
+    ComicSimple item,
+    _FavouriteSessionSnapshot session,
+  ) async {
+    final useRecordId = item.favouriteRecordId > 0 && item.favouriteId == 0;
+    final useLegacyFavouriteId =
+        item.favouriteId > 0 && item.favouriteRecordId == 0;
+    if (!useRecordId && !useLegacyFavouriteId) {
+      return (status: _FavouriteDeleteItemStatus.missingTarget, error: null);
+    }
+    try {
+      if (useRecordId) {
+        await account.deleteFavouriteRecord(
+          host: session.originHost,
+          favouriteRecordId: item.favouriteRecordId,
+          expectedSession: session.sessionToken,
+        );
+      } else {
+        await account.deleteFavourite(
+          host: session.originHost,
+          favouriteId: item.favouriteId,
+          expectedSession: session.sessionToken,
+        );
+      }
+      if (!_ensureSessionSnapshotCurrent(session)) {
+        return (
+          status: _FavouriteDeleteItemStatus.sessionChanged,
+          error: const account.AccountSessionChangedException(),
+        );
+      }
+      return (status: _FavouriteDeleteItemStatus.deleted, error: null);
+    } on account.AccountSessionChangedException catch (e) {
+      _triggerSessionRefreshForSnapshot(session);
+      return (status: _FavouriteDeleteItemStatus.sessionChanged, error: e);
+    } catch (e) {
+      if (!_ensureSessionSnapshotCurrent(session)) {
+        return (
+          status: _FavouriteDeleteItemStatus.sessionChanged,
+          error: const account.AccountSessionChangedException(),
+        );
+      }
+      return (status: _FavouriteDeleteItemStatus.failed, error: e);
+    }
+  }
+
+  String? _classifyBatchMutationFailure(String action, Object? error) {
+    if (error is! account.AccountException) {
+      return null;
+    }
+    if (error is account.AccountStorageException ||
+        error.kind == account.AccountErrorKind.noLogin ||
+        error.stage == account.AccountFailureStage.challengeOrBlocked ||
+        error.kind == account.AccountErrorKind.crossOriginBlocked) {
+      return _partitionMutationErrorText(action, error);
+    }
+    return null;
+  }
+
   Future<FetchComicResult> _fetch(
     int page,
     _FavouriteSessionSnapshot session,
   ) async {
-    if (!_isSessionSnapshotCurrent(session)) {
-      _triggerSessionRefreshOnce(
-        expectedHost: session.originHost,
-        expectedVersion: session.sessionVersion,
-        expectedToken: session.sessionToken,
-      );
+    if (!_ensureSessionSnapshotCurrent(session)) {
       throw const account.AccountSessionChangedException();
     }
     try {
@@ -1098,12 +1322,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
         page: page,
         expectedSession: session.sessionToken,
       );
-      if (!_isSessionSnapshotCurrent(session)) {
-        _triggerSessionRefreshOnce(
-          expectedHost: session.originHost,
-          expectedVersion: session.sessionVersion,
-          expectedToken: session.sessionToken,
-        );
+      if (!_ensureSessionSnapshotCurrent(session)) {
         throw const account.AccountSessionChangedException();
       }
       final token = session.sessionToken;
@@ -1112,11 +1331,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       }
       return result;
     } on account.AccountSessionChangedException {
-      _triggerSessionRefreshOnce(
-        expectedHost: session.originHost,
-        expectedVersion: session.sessionVersion,
-        expectedToken: session.sessionToken,
-      );
+      _triggerSessionRefreshForSnapshot(session);
       rethrow;
     }
   }
@@ -1125,94 +1340,43 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     List<ComicSimple> items,
     _FavouriteSessionSnapshot session,
   ) async {
-    _activeDeleteCount++;
     final removed = <ComicSimple>[];
     final failed = <ComicSimple>[];
     final notifiedComicIds = <int>{};
     var missingTargetCount = 0;
     Object? lastError;
     var sessionChanged = false;
-    try {
+    await _runWithActiveDeleteGuard(() async {
       for (var i = 0; i < items.length; i++) {
-        if (!_isSessionSnapshotCurrent(session)) {
-          _triggerSessionRefreshOnce(
-            expectedHost: session.originHost,
-            expectedVersion: session.sessionVersion,
-            expectedToken: session.sessionToken,
-          );
+        if (!_ensureSessionSnapshotCurrent(session)) {
           sessionChanged = true;
           lastError = const account.AccountSessionChangedException();
           break;
         }
         final item = items[i];
-        final useRecordId =
-            item.favouriteRecordId > 0 && item.favouriteId == 0;
-        final useLegacyFavouriteId =
-            item.favouriteId > 0 && item.favouriteRecordId == 0;
-        if (!useRecordId && !useLegacyFavouriteId) {
-          failed.add(item);
-          missingTargetCount++;
-          continue;
-        }
-        try {
-          if (useRecordId) {
-            await account.deleteFavouriteRecord(
-              host: session.originHost,
-              favouriteRecordId: item.favouriteRecordId,
-              expectedSession: session.sessionToken,
-            );
-          } else {
-            await account.deleteFavourite(
-              host: session.originHost,
-              favouriteId: item.favouriteId,
-              expectedSession: session.sessionToken,
-            );
-          }
-          if (!_isSessionSnapshotCurrent(session)) {
-            _triggerSessionRefreshOnce(
-              expectedHost: session.originHost,
-              expectedVersion: session.sessionVersion,
-              expectedToken: session.sessionToken,
-            );
+        final outcome = await _deleteSingleFavouriteItem(item, session);
+        switch (outcome.status) {
+          case _FavouriteDeleteItemStatus.deleted:
+            removed.add(item);
+            final token = session.sessionToken;
+            if (token != null && item.id > 0 && notifiedComicIds.add(item.id)) {
+              _recordOwnFavoriteRemoval(token, item.id);
+            }
+          case _FavouriteDeleteItemStatus.missingTarget:
+            failed.add(item);
+            missingTargetCount++;
+          case _FavouriteDeleteItemStatus.sessionChanged:
             sessionChanged = true;
-            lastError = const account.AccountSessionChangedException();
-            break;
-          }
-          removed.add(item);
-          final token = session.sessionToken;
-          if (token != null && item.id > 0 && notifiedComicIds.add(item.id)) {
-            _recordOwnFavoriteRemoval(token, item.id);
-          }
-        } on account.AccountSessionChangedException catch (e) {
-          _triggerSessionRefreshOnce(
-            expectedHost: session.originHost,
-            expectedVersion: session.sessionVersion,
-            expectedToken: session.sessionToken,
-          );
-          sessionChanged = true;
-          lastError = e;
+            lastError = outcome.error;
+          case _FavouriteDeleteItemStatus.failed:
+            lastError = outcome.error;
+            failed.add(item);
+        }
+        if (sessionChanged) {
           break;
-        } catch (e) {
-          if (!_isSessionSnapshotCurrent(session)) {
-            _triggerSessionRefreshOnce(
-              expectedHost: session.originHost,
-              expectedVersion: session.sessionVersion,
-              expectedToken: session.sessionToken,
-            );
-            sessionChanged = true;
-            lastError = const account.AccountSessionChangedException();
-            break;
-          }
-          lastError = e;
-          failed.add(item);
         }
       }
-    } finally {
-      _activeDeleteCount--;
-      if (_activeDeleteCount == 0 && _pendingMembershipRefresh) {
-        _scheduleMembershipRefreshIfReady();
-      }
-    }
+    });
     if (sessionChanged) {
       return ComicDeleteResult(
         removed: const <ComicSimple>[],
@@ -1220,19 +1384,10 @@ class _FavouriteScreenState extends State<FavouriteScreen>
         lastError: lastError ?? const account.AccountSessionChangedException(),
       );
     }
-    String? failureMessage;
-    if (removed.isEmpty &&
-        failed.isNotEmpty &&
-        missingTargetCount == 0 &&
-        lastError is account.AccountException) {
-      final error = lastError;
-      if (error is account.AccountStorageException ||
-          error.kind == account.AccountErrorKind.noLogin ||
-          error.stage == account.AccountFailureStage.challengeOrBlocked ||
-          error.kind == account.AccountErrorKind.crossOriginBlocked) {
-        failureMessage = _partitionMutationErrorText('移除收藏', error);
-      }
-    }
+    final failureMessage =
+        removed.isEmpty && failed.isNotEmpty && missingTargetCount == 0
+        ? _classifyBatchMutationFailure('移除收藏', lastError)
+        : null;
     return ComicDeleteResult(
       removed: removed,
       failed: failed,
@@ -1241,16 +1396,228 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       failureMessage: failureMessage,
     );
   }
+
+  Future<ComicMoveResult> _moveFavourites(
+    List<ComicSimple> items,
+    _FavouriteSessionSnapshot session,
+  ) async {
+    if (items.isEmpty) {
+      return const ComicMoveResult.cancelled();
+    }
+    if (!_ensureSessionSnapshotCurrent(session)) {
+      return const ComicMoveResult(
+        lastError: account.AccountSessionChangedException(),
+      );
+    }
+
+    return _runWithActiveDeleteGuard(() async {
+      final moved = <ComicSimple>[];
+      final assigned = <ComicSimple>[];
+      final failed = <ComicSimple>[];
+      var missingTargetCount = 0;
+      var savedButDeleteFailedCount = 0;
+      Object? lastError;
+      var sessionChanged = false;
+
+      if (_partitions.isEmpty) {
+        try {
+          final res = await account.favoriteFoldersForSelection(
+            host: session.originHost,
+            expectedSession: session.sessionToken,
+          );
+          if (!_ensureSessionSnapshotCurrent(session)) {
+            return const ComicMoveResult(
+              lastError: account.AccountSessionChangedException(),
+            );
+          }
+          _applyLoadedPartitions(res.partitionList);
+          if (!_ensureSessionSnapshotCurrent(session)) {
+            return const ComicMoveResult(
+              lastError: account.AccountSessionChangedException(),
+            );
+          }
+        } on account.AccountSessionChangedException catch (e) {
+          _triggerSessionRefreshForSnapshot(session);
+          return ComicMoveResult(lastError: e);
+        } catch (e) {
+          if (!_ensureSessionSnapshotCurrent(session)) {
+            return const ComicMoveResult(
+              lastError: account.AccountSessionChangedException(),
+            );
+          }
+          return ComicMoveResult.cancelled(message: _partitionLoadErrorText(e));
+        }
+      }
+
+      final validFolders = _partitions
+          .where(isValidFavoriteFolder)
+          .toList(growable: false);
+      if (validFolders.isEmpty) {
+        return const ComicMoveResult.cancelled(message: '暂无可用的目标收藏夹');
+      }
+
+      if (!mounted) {
+        return const ComicMoveResult.cancelled();
+      }
+      final isAllFavorites = session.partitionId == 0;
+      final target = await showFavoriteFolderPicker(
+        context,
+        folders: validFolders,
+        title: isAllFavorites ? '加入收藏夹' : '移动到收藏夹',
+        prompt: isAllFavorites
+            ? '选择目标收藏夹，将选中的 ${items.length} 项加入该收藏夹（不会删除原收藏）。'
+            : '选择目标收藏夹，将选中的 ${items.length} 项移动到该收藏夹。',
+        confirmPrefix: isAllFavorites ? '确认加入到' : '确认移动到',
+        confirmEmptyLabel: isAllFavorites ? '确认加入' : '确认移动',
+        currentFolderId: isAllFavorites ? null : session.partitionId,
+      );
+
+      if (!_ensureSessionSnapshotCurrent(session)) {
+        return const ComicMoveResult(
+          lastError: account.AccountSessionChangedException(),
+        );
+      }
+      if (target == null) {
+        return const ComicMoveResult.cancelled();
+      }
+      if (!isValidFavoriteFolder(target)) {
+        return const ComicMoveResult.cancelled(message: '无法确认目标收藏夹');
+      }
+      if (!isAllFavorites && target.id == session.partitionId) {
+        return const ComicMoveResult.cancelled(message: '作品已在当前收藏夹中');
+      }
+
+      for (var i = 0; i < items.length; i++) {
+        if (!_ensureSessionSnapshotCurrent(session)) {
+          sessionChanged = true;
+          lastError = const account.AccountSessionChangedException();
+          break;
+        }
+        final item = items[i];
+        try {
+          await account.favoriteComic(
+            host: session.originHost,
+            comicId: item.id,
+            partitionId: target.id,
+            expectedSession: session.sessionToken,
+          );
+        } on account.AccountSessionChangedException catch (e) {
+          _triggerSessionRefreshForSnapshot(session);
+          sessionChanged = true;
+          lastError = e;
+          break;
+        } catch (e) {
+          if (!_ensureSessionSnapshotCurrent(session)) {
+            sessionChanged = true;
+            lastError = const account.AccountSessionChangedException();
+            break;
+          }
+          lastError = e;
+          failed.add(item);
+          continue;
+        }
+
+        if (!_ensureSessionSnapshotCurrent(session)) {
+          sessionChanged = true;
+          lastError = const account.AccountSessionChangedException();
+          break;
+        }
+
+        if (isAllFavorites) {
+          assigned.add(item);
+          continue;
+        }
+
+        final outcome = await _deleteSingleFavouriteItem(item, session);
+        switch (outcome.status) {
+          case _FavouriteDeleteItemStatus.deleted:
+            moved.add(item);
+          case _FavouriteDeleteItemStatus.missingTarget:
+            failed.add(item);
+            missingTargetCount++;
+            savedButDeleteFailedCount++;
+          case _FavouriteDeleteItemStatus.sessionChanged:
+            sessionChanged = true;
+            lastError = outcome.error;
+          case _FavouriteDeleteItemStatus.failed:
+            lastError = outcome.error;
+            failed.add(item);
+            savedButDeleteFailedCount++;
+        }
+        if (sessionChanged) {
+          break;
+        }
+      }
+
+      if (sessionChanged) {
+        return ComicMoveResult(
+          moved: const <ComicSimple>[],
+          assigned: const <ComicSimple>[],
+          failed: const <ComicSimple>[],
+          lastError:
+              lastError ?? const account.AccountSessionChangedException(),
+        );
+      }
+
+      final targetName = ccConvert(target.name.trim());
+      final failureMessage =
+          moved.isEmpty &&
+              assigned.isEmpty &&
+              failed.isNotEmpty &&
+              missingTargetCount == 0 &&
+              savedButDeleteFailedCount == 0
+          ? _classifyBatchMutationFailure('移动收藏', lastError)
+          : null;
+
+      String? message;
+      if (session.partitionId == 0) {
+        if (assigned.isNotEmpty && failed.isEmpty) {
+          message = '已加入「$targetName」（${assigned.length} 项）';
+        } else if (assigned.isNotEmpty && failed.isNotEmpty) {
+          message =
+              '已加入 ${assigned.length} 项到「$targetName」，${failed.length} 项失败已保留';
+        } else if (failed.isNotEmpty) {
+          message = failureMessage ?? '加入收藏夹失败，已保留所选项';
+        }
+      } else {
+        if (moved.isNotEmpty && failed.isEmpty) {
+          message = '已移动 ${moved.length} 项到「$targetName」';
+        } else if (moved.isNotEmpty && failed.isNotEmpty) {
+          message = savedButDeleteFailedCount > 0
+              ? '已移动 ${moved.length} 项到「$targetName」，${failed.length} 项未完成原收藏夹移除已保留'
+              : '已移动 ${moved.length} 项到「$targetName」，${failed.length} 项失败已保留';
+        } else if (failed.isNotEmpty) {
+          message = savedButDeleteFailedCount > 0
+              ? '已加入「$targetName」，但原收藏夹移除失败，已保留所选项'
+              : (failureMessage ?? '移动收藏失败，已保留所选项');
+        }
+      }
+
+      return ComicMoveResult(
+        moved: moved,
+        assigned: assigned,
+        failed: failed,
+        message: message,
+        lastError: lastError,
+        missingTargetCount: missingTargetCount,
+        failureMessage: failureMessage,
+      );
+    });
+  }
+}
+
+enum _FavouriteDeleteItemStatus {
+  deleted,
+  missingTarget,
+  sessionChanged,
+  failed,
 }
 
 class _FavouriteShareMenuLabel extends StatelessWidget {
   final String title;
   final String subtitle;
 
-  const _FavouriteShareMenuLabel({
-    required this.title,
-    required this.subtitle,
-  });
+  const _FavouriteShareMenuLabel({required this.title, required this.subtitle});
 
   @override
   Widget build(BuildContext context) {
@@ -1582,7 +1949,18 @@ class _FavoritesPartitionManageSheetState
     }
   }
 
-  Future<void> _create() async {
+  Future<void> _runPartitionMutation<T>({
+    required Future<T?> Function() promptInput,
+    required Future<void> Function(
+      T input,
+      String requestHost,
+      account.AccountSessionToken requestToken,
+    )
+    mutate,
+    required String actionLabel,
+    required String debugAction,
+    bool popCurrentPartitionOnSuccess = false,
+  }) async {
     if (_mutating || !_isSessionCurrent) {
       if (!_isOriginalSessionActive) {
         _invalidateSession(notifyParent: true);
@@ -1591,170 +1969,127 @@ class _FavoritesPartitionManageSheetState
     }
     final requestHost = widget.originHost;
     final requestToken = widget.sessionToken;
-    final name = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => _SessionGuardedTextInputDialog(
-        title: "新建收藏夹",
-        hint: "输入收藏夹名称",
-        isSessionCurrent: () => _isSessionCurrent,
-        onSessionInvalidated: () => _invalidateSession(notifyParent: true),
-      ),
-    );
+    final input = await promptInput();
     if (!_isSessionCurrent) {
       _invalidateSession(notifyParent: true);
       return;
     }
-    final trimmed = name?.trim() ?? '';
-    if (trimmed.isEmpty) {
+    if (input == null) {
       return;
     }
     _setMutating(true);
     try {
-      await account.createFavoritesPartition(
-        host: requestHost,
-        name: trimmed,
-        expectedSession: requestToken,
-      );
-      if (_isOriginalSessionActive) {
-        widget.onMutationSucceeded?.call();
-      } else {
-        _invalidateSession(notifyParent: true);
-      }
-      if (!_isSessionCurrent) return;
-      final reloaded = await _load();
-      if (!mounted || !_isSessionCurrent) return;
-      defaultToast(context, reloaded ? "创建成功" : "创建成功，但刷新收藏夹失败，请重试");
-    } on account.AccountSessionChangedException {
-      _invalidateSession(notifyParent: true);
-    } catch (e) {
-      debugPrint("Failed to create favorites partition: ${e.runtimeType}");
-      if (!mounted || !_isSessionCurrent) {
-        _invalidateSession(notifyParent: true);
-        return;
-      }
-      defaultToast(context, _partitionMutationErrorText("创建", e));
-    } finally {
-      _setMutating(false);
-    }
-  }
-
-  Future<void> _rename(FavoritesPartitionDto dto) async {
-    if (_mutating || !_isSessionCurrent) {
-      if (!_isOriginalSessionActive) {
-        _invalidateSession(notifyParent: true);
-      }
-      return;
-    }
-    final requestHost = widget.originHost;
-    final requestToken = widget.sessionToken;
-    final name = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => _SessionGuardedTextInputDialog(
-        title: "重命名收藏夹",
-        initialValue: dto.name,
-        hint: "输入新名称",
-        isSessionCurrent: () => _isSessionCurrent,
-        onSessionInvalidated: () => _invalidateSession(notifyParent: true),
-      ),
-    );
-    if (!_isSessionCurrent) {
-      _invalidateSession(notifyParent: true);
-      return;
-    }
-    final trimmed = name?.trim() ?? '';
-    if (trimmed.isEmpty || trimmed == dto.name) {
-      return;
-    }
-    _setMutating(true);
-    try {
-      await account.renameFavoritesPartition(
-        host: requestHost,
-        id: dto.id,
-        name: trimmed,
-        expectedSession: requestToken,
-      );
-      if (_isOriginalSessionActive) {
-        widget.onMutationSucceeded?.call();
-      } else {
-        _invalidateSession(notifyParent: true);
-      }
-      if (!_isSessionCurrent) return;
-      final reloaded = await _load();
-      if (!mounted || !_isSessionCurrent) return;
-      defaultToast(context, reloaded ? "修改成功" : "修改成功，但刷新收藏夹失败，请重试");
-    } on account.AccountSessionChangedException {
-      _invalidateSession(notifyParent: true);
-    } catch (e) {
-      debugPrint("Failed to rename favorites partition: ${e.runtimeType}");
-      if (!mounted || !_isSessionCurrent) {
-        _invalidateSession(notifyParent: true);
-        return;
-      }
-      defaultToast(context, _partitionMutationErrorText("修改", e));
-    } finally {
-      _setMutating(false);
-    }
-  }
-
-  Future<void> _delete(FavoritesPartitionDto dto) async {
-    if (_mutating || !_isSessionCurrent) {
-      if (!_isOriginalSessionActive) {
-        _invalidateSession(notifyParent: true);
-      }
-      return;
-    }
-    final requestHost = widget.originHost;
-    final requestToken = widget.sessionToken;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => _SessionGuardedConfirmDialog(
-        title: "删除收藏夹 ${ccConvert(dto.name)} ?",
-        confirmLabel: "删除",
-        isSessionCurrent: () => _isSessionCurrent,
-        onSessionInvalidated: () => _invalidateSession(notifyParent: true),
-      ),
-    );
-    if (!_isSessionCurrent) {
-      _invalidateSession(notifyParent: true);
-      return;
-    }
-    if (confirmed != true) {
-      return;
-    }
-    _setMutating(true);
-    try {
-      await account.deleteFavoritesPartition(
-        host: requestHost,
-        id: dto.id,
-        expectedSession: requestToken,
-      );
+      await mutate(input, requestHost, requestToken);
       if (_isOriginalSessionActive) {
         widget.onMutationSucceeded?.call();
       } else {
         _invalidateSession(notifyParent: true);
       }
       if (!mounted || !_isSessionCurrent) return;
-      if (widget.currentPartitionId == dto.id) {
-        defaultToast(context, "删除成功");
+      if (popCurrentPartitionOnSuccess) {
+        defaultToast(context, "$actionLabel成功");
         Navigator.of(context).pop(0);
         return;
       }
       final reloaded = await _load();
       if (!mounted || !_isSessionCurrent) return;
-      defaultToast(context, reloaded ? "删除成功" : "删除成功，但刷新收藏夹失败，请重试");
+      defaultToast(
+        context,
+        reloaded ? "$actionLabel成功" : "$actionLabel成功，但刷新收藏夹失败，请重试",
+      );
     } on account.AccountSessionChangedException {
       _invalidateSession(notifyParent: true);
     } catch (e) {
-      debugPrint("Failed to delete favorites partition: ${e.runtimeType}");
+      debugPrint(
+        "Failed to $debugAction favorites partition: ${e.runtimeType}",
+      );
       if (!mounted || !_isSessionCurrent) {
         _invalidateSession(notifyParent: true);
         return;
       }
-      defaultToast(context, _partitionMutationErrorText("删除", e));
+      defaultToast(context, _partitionMutationErrorText(actionLabel, e));
     } finally {
       _setMutating(false);
     }
   }
+
+  Future<void> _create() => _runPartitionMutation<String>(
+    promptInput: () async {
+      final name = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => _SessionGuardedTextInputDialog(
+          title: "新建收藏夹",
+          hint: "输入收藏夹名称",
+          isSessionCurrent: () => _isSessionCurrent,
+          onSessionInvalidated: () => _invalidateSession(notifyParent: true),
+        ),
+      );
+      final trimmed = name?.trim() ?? '';
+      return trimmed.isEmpty ? null : trimmed;
+    },
+    mutate: (name, requestHost, requestToken) =>
+        account.createFavoritesPartition(
+          host: requestHost,
+          name: name,
+          expectedSession: requestToken,
+        ),
+    actionLabel: "创建",
+    debugAction: "create",
+  );
+
+  Future<void> _rename(FavoritesPartitionDto dto) =>
+      _runPartitionMutation<String>(
+        promptInput: () async {
+          final name = await showDialog<String>(
+            context: context,
+            builder: (dialogContext) => _SessionGuardedTextInputDialog(
+              title: "重命名收藏夹",
+              initialValue: dto.name,
+              hint: "输入新名称",
+              isSessionCurrent: () => _isSessionCurrent,
+              onSessionInvalidated: () =>
+                  _invalidateSession(notifyParent: true),
+            ),
+          );
+          final trimmed = name?.trim() ?? '';
+          return trimmed.isEmpty || trimmed == dto.name ? null : trimmed;
+        },
+        mutate: (name, requestHost, requestToken) =>
+            account.renameFavoritesPartition(
+              host: requestHost,
+              id: dto.id,
+              name: name,
+              expectedSession: requestToken,
+            ),
+        actionLabel: "修改",
+        debugAction: "rename",
+      );
+
+  Future<void> _delete(FavoritesPartitionDto dto) =>
+      _runPartitionMutation<bool>(
+        promptInput: () async {
+          final confirmed = await showDialog<bool>(
+            context: context,
+            builder: (dialogContext) => _SessionGuardedConfirmDialog(
+              title: "删除收藏夹 ${ccConvert(dto.name)} ?",
+              confirmLabel: "删除",
+              isSessionCurrent: () => _isSessionCurrent,
+              onSessionInvalidated: () =>
+                  _invalidateSession(notifyParent: true),
+            ),
+          );
+          return confirmed == true ? true : null;
+        },
+        mutate: (_, requestHost, requestToken) =>
+            account.deleteFavoritesPartition(
+              host: requestHost,
+              id: dto.id,
+              expectedSession: requestToken,
+            ),
+        actionLabel: "删除",
+        debugAction: "delete",
+        popCurrentPartitionOnSuccess: widget.currentPartitionId == dto.id,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -1975,6 +2310,48 @@ class _FavoritesPartitionManageSheetState
   }
 }
 
+mixin _SessionGuardedDialogMixin<T extends StatefulWidget> on State<T> {
+  bool _sessionInvalidated = false;
+
+  bool Function() get _isSessionCurrentCallback;
+  VoidCallback? get _onSessionInvalidatedCallback;
+
+  bool get _isCurrent => !_sessionInvalidated && _isSessionCurrentCallback();
+
+  @override
+  void initState() {
+    super.initState();
+    loginEvent.subscribe(_onSessionChanged);
+    hostEvent.subscribe(_onSessionChanged);
+  }
+
+  @override
+  void dispose() {
+    loginEvent.unsubscribe(_onSessionChanged);
+    hostEvent.unsubscribe(_onSessionChanged);
+    super.dispose();
+  }
+
+  void _onSessionChanged(_) {
+    if (!mounted) return;
+    if (!_isSessionCurrentCallback()) {
+      _sessionInvalidated = true;
+      setState(() {});
+    }
+  }
+
+  bool _ensureCurrentOrInvalidate() {
+    if (_isCurrent) {
+      return true;
+    }
+    setState(() {
+      _sessionInvalidated = true;
+    });
+    _onSessionInvalidatedCallback?.call();
+    return false;
+  }
+}
+
 class _SessionGuardedTextInputDialog extends StatefulWidget {
   final String title;
   final String initialValue;
@@ -1996,34 +2373,27 @@ class _SessionGuardedTextInputDialog extends StatefulWidget {
 }
 
 class _SessionGuardedTextInputDialogState
-    extends State<_SessionGuardedTextInputDialog> {
+    extends State<_SessionGuardedTextInputDialog>
+    with _SessionGuardedDialogMixin {
   late final TextEditingController _controller;
-  bool _sessionInvalidated = false;
 
-  bool get _isCurrent => !_sessionInvalidated && widget.isSessionCurrent();
+  @override
+  bool Function() get _isSessionCurrentCallback => widget.isSessionCurrent;
+
+  @override
+  VoidCallback? get _onSessionInvalidatedCallback =>
+      widget.onSessionInvalidated;
 
   @override
   void initState() {
     super.initState();
     _controller = TextEditingController(text: widget.initialValue);
-    loginEvent.subscribe(_onSessionChanged);
-    hostEvent.subscribe(_onSessionChanged);
   }
 
   @override
   void dispose() {
-    loginEvent.unsubscribe(_onSessionChanged);
-    hostEvent.unsubscribe(_onSessionChanged);
     _controller.dispose();
     super.dispose();
-  }
-
-  void _onSessionChanged(_) {
-    if (!mounted) return;
-    if (!widget.isSessionCurrent()) {
-      _sessionInvalidated = true;
-      setState(() {});
-    }
   }
 
   @override
@@ -2051,11 +2421,7 @@ class _SessionGuardedTextInputDialogState
               ),
               TextButton(
                 onPressed: () {
-                  if (!_isCurrent) {
-                    setState(() {
-                      _sessionInvalidated = true;
-                    });
-                    widget.onSessionInvalidated?.call();
+                  if (!_ensureCurrentOrInvalidate()) {
                     return;
                   }
                   Navigator.of(context).pop(_controller.text);
@@ -2092,32 +2458,14 @@ class _SessionGuardedConfirmDialog extends StatefulWidget {
 }
 
 class _SessionGuardedConfirmDialogState
-    extends State<_SessionGuardedConfirmDialog> {
-  bool _sessionInvalidated = false;
-
-  bool get _isCurrent => !_sessionInvalidated && widget.isSessionCurrent();
+    extends State<_SessionGuardedConfirmDialog>
+    with _SessionGuardedDialogMixin {
+  @override
+  bool Function() get _isSessionCurrentCallback => widget.isSessionCurrent;
 
   @override
-  void initState() {
-    super.initState();
-    loginEvent.subscribe(_onSessionChanged);
-    hostEvent.subscribe(_onSessionChanged);
-  }
-
-  @override
-  void dispose() {
-    loginEvent.unsubscribe(_onSessionChanged);
-    hostEvent.unsubscribe(_onSessionChanged);
-    super.dispose();
-  }
-
-  void _onSessionChanged(_) {
-    if (!mounted) return;
-    if (!widget.isSessionCurrent()) {
-      _sessionInvalidated = true;
-      setState(() {});
-    }
-  }
+  VoidCallback? get _onSessionInvalidatedCallback =>
+      widget.onSessionInvalidated;
 
   @override
   Widget build(BuildContext context) {
@@ -2128,11 +2476,7 @@ class _SessionGuardedConfirmDialogState
           ? [
               SimpleDialogOption(
                 onPressed: () {
-                  if (!_isCurrent) {
-                    setState(() {
-                      _sessionInvalidated = true;
-                    });
-                    widget.onSessionInvalidated?.call();
+                  if (!_ensureCurrentOrInvalidate()) {
                     return;
                   }
                   Navigator.of(context).pop(true);

@@ -10,6 +10,7 @@ import 'package:wnacg/basic/entities.dart' show FetchComicResult;
 
 import 'discovery_session.dart';
 import 'recommend_helpers.dart';
+import 'recommend_request_governor.dart';
 
 /// Maximum number of distinct label spellings a wide plan keeps.
 const int maxDiscoveryWideLabels = 50;
@@ -45,13 +46,11 @@ class WideDiscoveryPlan {
   bool _coldStarted = false;
 
   WideDiscoveryPlan(List<String> tags, {int seed = 0})
-      : _seed = seed,
-        _tags = List<String>.unmodifiable(
-          sanitizeRecommendTags(tags, maxCount: maxDiscoveryWideLabels),
-        ) {
-    _states = <_WideTagState>[
-      for (final tag in _tags) _WideTagState(tag),
-    ];
+    : _seed = seed,
+      _tags = List<String>.unmodifiable(
+        sanitizeRecommendTags(tags, maxCount: maxDiscoveryWideLabels),
+      ) {
+    _states = <_WideTagState>[for (final tag in _tags) _WideTagState(tag)];
     _stateByTag = <String, _WideTagState>{
       for (final state in _states) state.tag: state,
     };
@@ -104,6 +103,9 @@ class WideDiscoveryPlan {
     required bool Function() isCurrent,
     bool retryOnly = false,
     int? maxRequests,
+    RecommendRequestGovernor? governor,
+    String siteOrigin = '',
+    RecommendTapBudget? tapBudget,
   }) async {
     final outcomes = <DiscoveryTagFetchOutcome>[];
     final effectiveMax = maxRequests == null
@@ -114,17 +116,58 @@ class WideDiscoveryPlan {
     if (_tags.isEmpty || !isCurrent() || effectiveMax <= 0) {
       return outcomes;
     }
+    final effectiveLoader = _wrapLoader(
+      loader,
+      isCurrent: isCurrent,
+      governor: governor,
+      siteOrigin: siteOrigin,
+      tapBudget: tapBudget,
+    );
     _pruneAllPending();
     if (retryOnly) {
-      await _runRetryBatch(loader, isCurrent, outcomes, effectiveMax);
+      await _runRetryBatch(effectiveLoader, isCurrent, outcomes, effectiveMax);
       return outcomes;
     }
     if (!_coldStarted) {
-      await _runColdBatch(loader, isCurrent, outcomes, effectiveMax);
+      await _runColdBatch(effectiveLoader, isCurrent, outcomes, effectiveMax);
     } else {
-      await _runRegularBatch(loader, isCurrent, outcomes, effectiveMax);
+      await _runRegularBatch(
+        effectiveLoader,
+        isCurrent,
+        outcomes,
+        effectiveMax,
+      );
     }
     return outcomes;
+  }
+
+  DiscoveryTagPageLoader _wrapLoader(
+    DiscoveryTagPageLoader loader, {
+    required bool Function() isCurrent,
+    RecommendRequestGovernor? governor,
+    String siteOrigin = '',
+    RecommendTapBudget? tapBudget,
+  }) {
+    if (governor == null && tapBudget == null) {
+      return loader;
+    }
+    return (String tag, int page) {
+      if (governor != null) {
+        return governor.run(
+          origin: siteOrigin,
+          action: () => loader(tag, page),
+          isCurrent: isCurrent,
+          tapBudget: tapBudget,
+        );
+      }
+      if (tapBudget != null && !tapBudget.tryConsume()) {
+        throw RecommendGovernorBudgetExhaustedException(
+          used: tapBudget.used,
+          limit: tapBudget.limit,
+        );
+      }
+      return loader(tag, page);
+    };
   }
 
   Future<void> _runColdBatch(
@@ -212,11 +255,11 @@ class WideDiscoveryPlan {
       }
       final request = preferNew
           ? (_takeNewTagRequest() ??
-              _takeDeeperRequest() ??
-              _takeRetryRequest(visited))
+                _takeDeeperRequest() ??
+                _takeRetryRequest(visited))
           : (_takeDeeperRequest() ??
-              _takeNewTagRequest() ??
-              _takeRetryRequest(visited));
+                _takeNewTagRequest() ??
+                _takeRetryRequest(visited));
       preferNew = !preferNew;
       if (request == null) {
         return;
@@ -354,10 +397,20 @@ class WideDiscoveryPlan {
     DiscoveryTagPageLoader loader, {
     required bool Function() isCurrent,
     int minMaxPage = 4,
+    RecommendRequestGovernor? governor,
+    String siteOrigin = '',
+    RecommendTapBudget? tapBudget,
   }) async {
     if (_tags.isEmpty || !isCurrent()) {
       return null;
     }
+    loader = _wrapLoader(
+      loader,
+      isCurrent: isCurrent,
+      governor: governor,
+      siteOrigin: siteOrigin,
+      tapBudget: tapBudget,
+    );
     for (var offset = 0; offset < _states.length; offset++) {
       final index = (_deepTagCursor + offset) % _states.length;
       final state = _states[index];
@@ -402,9 +455,9 @@ class WideDiscoveryPlan {
     // legacy (years-old) candidates without assuming page == exact date.
     final bands = <({int lower, int upper})>[
       (lower: clampBand(0.45), upper: clampBand(0.85)), // older stratum
-      (lower: clampBand(0.75), upper: maxPage),         // legacy / archive
+      (lower: clampBand(0.75), upper: maxPage), // legacy / archive
       (lower: clampBand(0.15), upper: clampBand(0.45)), // mid stratum
-      (lower: 2, upper: clampBand(0.15)),               // recent-deep
+      (lower: 2, upper: clampBand(0.15)), // recent-deep
     ];
     final startBand = preferOlder ? 0 : (state.deeperBandCursor % bands.length);
     for (var offset = 0; offset < bands.length; offset++) {
@@ -495,6 +548,10 @@ class WideDiscoveryPlan {
     Object? error;
     try {
       result = await loader(request.tag, page);
+    } on RecommendGovernorCancelledException {
+      return null;
+    } on RecommendGovernorBudgetExhaustedException {
+      return null;
     } catch (caught) {
       error = caught;
     }
@@ -534,11 +591,7 @@ class WideDiscoveryPlan {
       _pendingRetries.remove(key);
     }
     _prunePendingForTag(state);
-    return DiscoveryTagFetchOutcome(
-      tag: request.tag,
-      page: page,
-      error: error,
-    );
+    return DiscoveryTagFetchOutcome(tag: request.tag, page: page, error: error);
   }
 
   bool _isBadResponse(FetchComicResult result, int requestedPage) {

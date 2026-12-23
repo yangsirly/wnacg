@@ -1,0 +1,706 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_styled_toast/flutter_styled_toast.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/downloads.dart' as downloads_backend;
+import 'package:wnacg/backend/offline.dart';
+import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/basic/commons.dart';
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/content_convert.dart';
+import 'package:wnacg/configs/drag_region_lock.dart';
+import 'package:wnacg/configs/full_screen_page_number.dart';
+import 'package:wnacg/configs/gesture_speed.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/configs/no_reader_anime.dart';
+import 'package:wnacg/configs/pager_controller_mode.dart';
+import 'package:wnacg/configs/pager_view_mode.dart';
+import 'package:wnacg/configs/reader_controller_type.dart';
+import 'package:wnacg/configs/reader_direction.dart';
+import 'package:wnacg/configs/reader_scroll_by_screen_percentage.dart';
+import 'package:wnacg/configs/reader_side_inset.dart';
+import 'package:wnacg/configs/reader_slider_position.dart';
+import 'package:wnacg/configs/reader_two_page_direction.dart';
+import 'package:wnacg/configs/reader_type.dart';
+import 'package:wnacg/configs/reader_wheel.dart';
+import 'package:wnacg/configs/reader_zoom_scale.dart';
+import 'package:wnacg/configs/show_viewed_mark.dart';
+import 'package:wnacg/configs/two_page_direction.dart';
+import 'package:wnacg/configs/volume_controller.dart';
+import 'package:wnacg/screens/browser_screen.dart';
+import 'package:wnacg/screens/comic_info_screen.dart';
+import 'package:wnacg/screens/comic_reader_screen.dart';
+import 'package:wnacg/screens/components/comic_detail_selectable_title.dart';
+import 'package:wnacg/screens/components/comic_detail_tag_chip.dart';
+import 'package:wnacg/screens/components/quick_resume.dart';
+import 'package:wnacg/screens/download_info_screen.dart';
+
+class _BlockingHttpOverrides extends HttpOverrides {
+  int blockedRequests = 0;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    return _BlockingHttpClient(this);
+  }
+}
+
+class _BlockingHttpClient implements HttpClient {
+  _BlockingHttpClient(this._owner);
+
+  final _BlockingHttpOverrides _owner;
+
+  Never _block() {
+    _owner.blockedRequests++;
+    throw const SocketException('Network disabled in offline widget test');
+  }
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) => _block();
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => _block();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => _block();
+}
+
+ComicDownloadDto _makeDownloadDto({
+  int id = 810001,
+  String title = '测试离线漫画',
+  int status = downloads_backend.downloadStatusPending,
+  int pageCount = 10,
+  int pageDown = 3,
+  bool deleting = false,
+}) {
+  return ComicDownloadDto(
+    host: 'https://offline.invalid',
+    id: id,
+    cover: '',
+    title: title,
+    status: status,
+    coverDownload: false,
+    fetchedInfo: true,
+    fetchPage: true,
+    pageCount: pageCount,
+    pageDown: pageDown,
+    deleting: deleting,
+    coverPath: '',
+  );
+}
+
+ComicDownloadInfoDto _makeDownloadInfo({
+  int id = 810001,
+  String title = '测试离线漫画',
+  int status = downloads_backend.downloadStatusPending,
+  int pageCount = 10,
+  int pageDown = 3,
+  bool deleting = false,
+  List<String> labels = const <String>[],
+  List<String> tags = const <String>[],
+  String description = '',
+}) {
+  return ComicDownloadInfoDto(
+    host: 'https://offline.invalid',
+    id: id,
+    cover: '',
+    title: title,
+    status: status,
+    coverDownload: false,
+    pageCount: pageCount,
+    pageDown: pageDown,
+    deleting: deleting,
+    labels: labels,
+    tags: tags,
+    description: description,
+  );
+}
+
+Future<void> _drainDbBarrier(WidgetTester tester, {int passes = 2}) async {
+  for (var pass = 0; pass < passes; pass++) {
+    await tester.pump();
+    var done = false;
+    Object? error;
+    StackTrace? stackTrace;
+    unawaited(
+      db.rawQuery('SELECT 1').then<void>(
+        (_) => done = true,
+        onError: (Object e, StackTrace s) {
+          error = e;
+          stackTrace = s;
+          done = true;
+        },
+      ),
+    );
+    final sw = Stopwatch()..start();
+    while (!done) {
+      if (sw.elapsed > const Duration(seconds: 5)) {
+        fail('Timed out draining pending SQLite queries');
+      }
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+    if (error != null) {
+      Error.throwWithStackTrace(error!, stackTrace!);
+    }
+    await tester.pump();
+  }
+}
+
+Future<void> _unmountAndDrain(WidgetTester tester) async {
+  await _drainDbBarrier(tester);
+  await tester.pumpWidget(const SizedBox.shrink());
+  await tester.pump();
+  await _drainDbBarrier(tester, passes: 1);
+}
+
+void main() {
+  late Directory tempDir;
+  late _BlockingHttpOverrides offlineGuard;
+
+  setUp(() async {
+    offlineGuard = _BlockingHttpOverrides();
+    HttpOverrides.global = offlineGuard;
+    tempDir = Directory.systemTemp.createTempSync('wnacg_dl_info_screen_');
+    await initStorage(root: tempDir.path);
+    await host_config.initHost();
+    await initContentConvert();
+    await initDragRegionLock();
+    await initFullScreenPageNumber();
+    await initGestureSpeed();
+    await initNoReaderAnime();
+    await initPagerControllerMode();
+    await initPagerViewMode();
+    await initReaderControllerType();
+    await initReaderDirection();
+    await initReaderScrollByScreenPercentage();
+    await initReaderSideInset();
+    await initReaderSliderPosition();
+    await initReaderTwoPageDirection();
+    await initReaderType();
+    await initReaderWheel();
+    await initReaderZoomScale();
+    await initShowViewedMark();
+    await initTwoPageDirection();
+    await initVolumeController();
+  });
+
+  tearDown(() async {
+    ToastManager().dismissAll(showAnim: false);
+    HttpOverrides.global = null;
+    await downloads_backend.stopDownloads();
+    downloads_backend.resetDownloadManagerConfig();
+    await closeStorage();
+    if (tempDir.existsSync()) {
+      try {
+        tempDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+  });
+
+  testWidgets(
+    'active download shows live progress, stops polling when covered/backgrounded/disposed, and enables read on completion',
+    (WidgetTester tester) async {
+      final busy = ValueNotifier<bool>(true);
+      addTearDown(busy.dispose);
+      final navKey = GlobalKey<NavigatorState>();
+
+      var loadCalls = 0;
+      var currentInfo = _makeDownloadInfo(
+        id: 810001,
+        title: '下载中测试漫画',
+        status: downloads_backend.downloadStatusPending,
+        pageCount: 10,
+        pageDown: 3,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          navigatorObservers: <NavigatorObserver>[routeObserver],
+          home: DownloadInfoScreen(
+            _makeDownloadDto(
+              id: 810001,
+              title: '下载中测试漫画',
+              status: downloads_backend.downloadStatusPending,
+              pageCount: 10,
+              pageDown: 3,
+            ),
+            downloadBusyForTest: busy,
+            progressThrottleForTest: const Duration(milliseconds: 80),
+            loadDownloadInfoForTest: (int comicId) async {
+              loadCalls++;
+              return currentInfo;
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(downloadInfoStatusBannerKey), findsOneWidget);
+      expect(find.text('下载中'), findsOneWidget);
+      expect(find.text('3 / 10'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      expect(find.byKey(downloadInfoRetryButtonKey), findsNothing);
+      expect(find.byKey(downloadInfoOnlineDetailButtonKey), findsOneWidget);
+
+      final readFabPending = tester.widget<FloatingActionButton>(
+        find.byKey(const Key('READ_BUTTON')),
+      );
+      expect(readFabPending.onPressed, isNull);
+
+      // Progress advances while visible and busy.
+      currentInfo = _makeDownloadInfo(
+        id: 810001,
+        title: '下载中测试漫画',
+        status: downloads_backend.downloadStatusPending,
+        pageCount: 10,
+        pageDown: 7,
+      );
+      await tester.pump(const Duration(milliseconds: 90));
+      await tester.pump();
+      expect(find.text('7 / 10'), findsOneWidget);
+      final callsAfterTick = loadCalls;
+      expect(callsAfterTick, greaterThanOrEqualTo(2));
+
+      // Covering the route stops polling.
+      navKey.currentState!.push(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('Covering Route')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final callsWhileCovered = loadCalls;
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(loadCalls, callsWhileCovered);
+
+      // Popping back resumes visibility and triggers a sync.
+      navKey.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(loadCalls, greaterThan(callsWhileCovered));
+
+      // Backgrounding the app stops polling.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      final callsWhilePaused = loadCalls;
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(loadCalls, callsWhilePaused);
+
+      // Returning to foreground resumes and busy -> idle triggers final sync.
+      currentInfo = _makeDownloadInfo(
+        id: 810001,
+        title: '下载中测试漫画',
+        status: downloads_backend.downloadStatusSuccess,
+        pageCount: 10,
+        pageDown: 10,
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      busy.value = false;
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(downloadInfoStatusBannerKey), findsNothing);
+      final readFabCompleted = tester.widget<FloatingActionButton>(
+        find.byKey(const Key('READ_BUTTON')),
+      );
+      expect(readFabCompleted.onPressed, isNotNull);
+
+      final callsBeforeDispose = loadCalls;
+      await _unmountAndDrain(tester);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(loadCalls, callsBeforeDispose);
+      expect(offlineGuard.blockedRequests, 0);
+    },
+  );
+
+  testWidgets(
+    'failed download shows failed banner, inline retry preserves pages, and online detail opens ComicInfoScreen',
+    (WidgetTester tester) async {
+      final busy = ValueNotifier<bool>(false);
+      addTearDown(busy.dispose);
+
+      var retriedIds = <int>[];
+      var currentInfo = _makeDownloadInfo(
+        id: 810002,
+        title: '失败测试漫画',
+        status: downloads_backend.downloadStatusFailed,
+        pageCount: 12,
+        pageDown: 5,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: <NavigatorObserver>[routeObserver],
+          home: DownloadInfoScreen(
+            _makeDownloadDto(
+              id: 810002,
+              title: '失败测试漫画',
+              status: downloads_backend.downloadStatusFailed,
+              pageCount: 12,
+              pageDown: 5,
+            ),
+            downloadBusyForTest: busy,
+            progressThrottleForTest: const Duration(milliseconds: 80),
+            loadDownloadInfoForTest: (int comicId) async => currentInfo,
+            retryFailedDownloadForTest: (ComicDownloadInfoDto info) async {
+              retriedIds.add(info.id);
+              currentInfo = _makeDownloadInfo(
+                id: info.id,
+                title: info.title,
+                status: downloads_backend.downloadStatusPending,
+                pageCount: info.pageCount,
+                pageDown: info.pageDown,
+              );
+              busy.value = true;
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(downloadInfoStatusBannerKey), findsOneWidget);
+      expect(find.text('下载失败'), findsOneWidget);
+      expect(find.text('5 / 12'), findsOneWidget);
+      expect(find.byKey(downloadInfoRetryButtonKey), findsOneWidget);
+      expect(find.byKey(downloadInfoOnlineDetailButtonKey), findsOneWidget);
+
+      final readFab = tester.widget<FloatingActionButton>(
+        find.byKey(const Key('READ_BUTTON')),
+      );
+      expect(readFab.onPressed, isNull);
+      expect(offlineGuard.blockedRequests, 0);
+
+      // Tap inline retry -> calls retry callback, preserves 5 / 12, transitions to pending.
+      await tester.ensureVisible(find.byKey(downloadInfoRetryButtonKey));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadInfoRetryButtonKey));
+      await tester.pump();
+      await tester.pump();
+
+      expect(retriedIds, <int>[810002]);
+      expect(find.text('下载中'), findsOneWidget);
+      expect(find.text('5 / 12'), findsOneWidget);
+      expect(find.byKey(downloadInfoRetryButtonKey), findsNothing);
+
+      // Tap online detail -> pushes ComicInfoScreen.
+      await tester.ensureVisible(find.byKey(downloadInfoOnlineDetailButtonKey));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadInfoOnlineDetailButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(ComicInfoScreen), findsOneWidget);
+
+      ToastManager().dismissAll(showAnim: false);
+      await tester.pump(const Duration(seconds: 5));
+      await _unmountAndDrain(tester);
+    },
+  );
+
+  testWidgets(
+    'deleting download disables read CTA, hides retry, and explains deletion is in progress',
+    (WidgetTester tester) async {
+      final busy = ValueNotifier<bool>(false);
+      addTearDown(busy.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: <NavigatorObserver>[routeObserver],
+          home: DownloadInfoScreen(
+            _makeDownloadDto(
+              id: 810003,
+              title: '删除中测试漫画',
+              status: downloads_backend.downloadStatusSuccess,
+              pageCount: 8,
+              pageDown: 8,
+              deleting: true,
+            ),
+            downloadBusyForTest: busy,
+            loadDownloadInfoForTest: (int comicId) async => _makeDownloadInfo(
+              id: 810003,
+              title: '删除中测试漫画',
+              status: downloads_backend.downloadStatusSuccess,
+              pageCount: 8,
+              pageDown: 8,
+              deleting: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(downloadInfoStatusBannerKey), findsOneWidget);
+      expect(find.text('正在删除中'), findsOneWidget);
+      expect(find.textContaining('删除中'), findsWidgets);
+      expect(find.byKey(downloadInfoRetryButtonKey), findsNothing);
+
+      final readFab = tester.widget<FloatingActionButton>(
+        find.byKey(const Key('READ_BUTTON')),
+      );
+      expect(readFab.onPressed, isNull);
+      expect(offlineGuard.blockedRequests, 0);
+
+      await _unmountAndDrain(tester);
+    },
+  );
+
+  testWidgets(
+    'completed download shows loading indicator on DetailReadingActionGroup while offlineDownloadPages is in flight and recovers on error',
+    (WidgetTester tester) async {
+      final busy = ValueNotifier<bool>(false);
+      addTearDown(busy.dispose);
+      var pagesCalls = 0;
+      late Completer<ComicPagesResult> pagesCompleter;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: <NavigatorObserver>[routeObserver],
+          home: DownloadInfoScreen(
+            _makeDownloadDto(
+              id: 810004,
+              title: '已完成测试漫画',
+              status: downloads_backend.downloadStatusSuccess,
+              pageCount: 5,
+              pageDown: 5,
+            ),
+            downloadBusyForTest: busy,
+            loadDownloadInfoForTest: (int comicId) async => _makeDownloadInfo(
+              id: 810004,
+              title: '已完成测试漫画',
+              status: downloads_backend.downloadStatusSuccess,
+              pageCount: 5,
+              pageDown: 5,
+            ),
+            loadOfflinePagesForTest: (int comicId) {
+              pagesCalls++;
+              return pagesCompleter.future;
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      // 1. Error path: enters loading state, blocks duplicate tap, clears loading on error toast.
+      pagesCompleter = Completer<ComicPagesResult>();
+      await tester.tap(find.byKey(const Key('READ_BUTTON')));
+      await tester.pump();
+
+      final actionGroupLoading = tester.widget<DetailReadingActionGroup>(
+        find.byType(DetailReadingActionGroup),
+      );
+      expect(actionGroupLoading.enabled, isTrue);
+      expect(actionGroupLoading.loading, isTrue);
+      expect(
+        find.descendant(
+          of: find.byType(DetailReadingActionGroup),
+          matching: find.byType(CircularProgressIndicator),
+        ),
+        findsOneWidget,
+      );
+
+      // Duplicate tap while loading is ignored.
+      await tester.tap(find.byKey(const Key('READ_BUTTON')), warnIfMissed: false);
+      await tester.pump();
+      expect(pagesCalls, 1);
+
+      pagesCompleter.completeError(
+        const OfflineDownloadImageException(
+          'Download comic 810004 has no available pages.',
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      final actionGroupIdleAfterError = tester.widget<DetailReadingActionGroup>(
+        find.byType(DetailReadingActionGroup),
+      );
+      expect(actionGroupIdleAfterError.loading, isFalse);
+      expect(find.text('无法离线阅读：该漫画没有可阅读的页面'), findsOneWidget);
+
+      // 2. Success path: enters loading state, then pushes ComicReaderScreen and clears loading.
+      pagesCompleter = Completer<ComicPagesResult>();
+      await tester.tap(find.byKey(const Key('READ_BUTTON')));
+      await tester.pump();
+      expect(
+        tester
+            .widget<DetailReadingActionGroup>(
+              find.byType(DetailReadingActionGroup),
+            )
+            .loading,
+        isTrue,
+      );
+
+      pagesCompleter.complete(
+        const ComicPagesResult(
+          pages: <ComicPage>[
+            ComicPage(
+              caption: '1',
+              url: 'wnacg-download://page/810004/0',
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(ComicReaderScreen), findsOneWidget);
+      expect(offlineGuard.blockedRequests, 0);
+
+      ToastManager().dismissAll(showAnim: false);
+      await tester.pump(const Duration(seconds: 5));
+      await _unmountAndDrain(tester);
+    },
+  );
+
+  testWidgets(
+    'renders saved labels, description, ComicDetailSelectableTitle, and ComicDetailTagChip with copy and search parity on 320px width',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      String? copiedText;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform,
+              (MethodCall call) async {
+        if (call.method == 'Clipboard.setData') {
+          final args = call.arguments as Map<Object?, Object?>;
+          copiedText = args['text'] as String?;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      final busy = ValueNotifier<bool>(false);
+      addTearDown(busy.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: <NavigatorObserver>[routeObserver],
+          home: DownloadInfoScreen(
+            _makeDownloadDto(
+              id: 810005,
+              title: '元数据与标签一致性测试漫画标题',
+              status: downloads_backend.downloadStatusSuccess,
+              pageCount: 20,
+              pageDown: 20,
+            ),
+            downloadBusyForTest: busy,
+            loadDownloadInfoForTest: (int comicId) async => _makeDownloadInfo(
+              id: 810005,
+              title: '元数据与标签一致性测试漫画标题',
+              status: downloads_backend.downloadStatusSuccess,
+              pageCount: 20,
+              pageDown: 20,
+              labels: const <String>['同人誌', '漢化', '   '],
+              tags: const <String>['纯爱', '全彩'],
+              description: '这是一段离线保存的漫画简介，用于验证展示一致性。',
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byType(ComicDetailSelectableTitle), findsOneWidget);
+      expect(find.byKey(downloadInfoLabelsKey), findsOneWidget);
+      expect(find.text('同人誌'), findsOneWidget);
+      expect(find.text('漢化'), findsOneWidget);
+      expect(find.byKey(downloadInfoDescriptionKey), findsOneWidget);
+      expect(find.text('简介'), findsOneWidget);
+      expect(find.text('这是一段离线保存的漫画简介，用于验证展示一致性。'), findsOneWidget);
+      expect(find.byType(ComicDetailTagChip), findsNWidgets(2));
+      expect(tester.takeException(), isNull);
+      expect(offlineGuard.blockedRequests, 0);
+
+      // Long-press tag copies label to clipboard.
+      await tester.ensureVisible(find.widgetWithText(ComicDetailTagChip, '纯爱'));
+      await tester.pump();
+      await tester.longPress(find.widgetWithText(ComicDetailTagChip, '纯爱'));
+      await tester.pump();
+      expect(copiedText, '纯爱');
+      expect(find.text('已复制标签'), findsOneWidget);
+
+      // Tap tag opens BrowserScreen(tag: ...).
+      await tester.ensureVisible(find.widgetWithText(ComicDetailTagChip, '全彩'));
+      await tester.pump();
+      await tester.tap(find.widgetWithText(ComicDetailTagChip, '全彩'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(BrowserScreen), findsOneWidget);
+
+      await _unmountAndDrain(tester);
+    },
+  );
+
+  testWidgets(
+    'DetailReadingActionGroup preserves READ_BUTTON and CONTINUE_READ_BUTTON keys across enabled and loading states',
+    (WidgetTester tester) async {
+      var primaryTaps = 0;
+      var restartTaps = 0;
+
+      Future<void> pumpGroup({
+        required bool hasProgress,
+        required bool enabled,
+        required bool loading,
+      }) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: DetailReadingActionGroup(
+                  hasProgress: hasProgress,
+                  primaryLabel: hasProgress ? '继续第 3 页' : '开始阅读',
+                  heroTag: 'test_group_hero',
+                  enabled: enabled,
+                  loading: loading,
+                  onPrimaryPressed: () => primaryTaps++,
+                  onRestartPressed: hasProgress ? () => restartTaps++ : null,
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      // Disabled with progress: both CONTINUE_READ_BUTTON and READ_BUTTON present and non-interactive.
+      await pumpGroup(hasProgress: true, enabled: false, loading: false);
+      expect(find.byKey(const Key('READ_BUTTON')), findsOneWidget);
+      expect(find.byKey(const Key('CONTINUE_READ_BUTTON')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('CONTINUE_READ_BUTTON')));
+      await tester.tap(find.byKey(const Key('READ_BUTTON')));
+      expect(primaryTaps, 0);
+      expect(restartTaps, 0);
+
+      // Loading with progress: shows CircularProgressIndicator and blocks taps on both buttons.
+      await pumpGroup(hasProgress: true, enabled: true, loading: true);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      await tester.tap(find.byKey(const Key('CONTINUE_READ_BUTTON')));
+      await tester.tap(find.byKey(const Key('READ_BUTTON')));
+      expect(primaryTaps, 0);
+      expect(restartTaps, 0);
+
+      // Enabled and idle with progress: both buttons fire callbacks.
+      await pumpGroup(hasProgress: true, enabled: true, loading: false);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      await tester.tap(find.byKey(const Key('CONTINUE_READ_BUTTON')));
+      await tester.tap(find.byKey(const Key('READ_BUTTON')));
+      expect(primaryTaps, 1);
+      expect(restartTaps, 1);
+    },
+  );
+}

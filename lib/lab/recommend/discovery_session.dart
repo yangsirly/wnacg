@@ -389,6 +389,7 @@ Set<int> collectKnownExcludedWorkIds(RecommendViewSnapshot snapshot) {
   addAll(snapshot.dataset?.knownWorkIds);
   addAll(snapshot.stored.feedback.keys);
   addAll(snapshot.stored.folderSnapshot?.taggedWorkIds);
+  addAll(snapshot.stored.folderSnapshot?.untaggedWorkIds);
   addAll(snapshot.ranking?.excludedWorkIds);
   addAll(snapshot.ranking?.profile.resolvedWorkSources.keys);
   return Set<int>.unmodifiable(ids);

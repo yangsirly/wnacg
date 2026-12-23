@@ -159,7 +159,16 @@ void main() {
           expect(find.text('请检查设备时间'), findsOneWidget);
           expect(find.text('没有权限或路径不可用'), findsNothing);
         } else {
-          second.complete(const ComicPagesResult(pages: <ComicPage>[]));
+          second.complete(
+            const ComicPagesResult(
+              pages: <ComicPage>[
+                ComicPage(
+                  caption: '1.png',
+                  url: '${offlineDownloadUrlPrefix}m02_page1.png',
+                ),
+              ],
+            ),
+          );
           await tester.pumpAndSettle();
           expect(find.byType(ContentError), findsNothing);
           expect(find.byType(ReaderPageLoading), findsNothing);

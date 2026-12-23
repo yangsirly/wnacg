@@ -291,13 +291,13 @@ void main() {
         expect(find.byIcon(Icons.document_scanner), findsNothing);
         expect(find.byIcon(Icons.menu), findsNothing);
 
-        // Search mode hides quick resume; closing search restores it.
+        // Opening SearchScreen pushes over Home; navigating back restores quick resume.
         await tester.tap(find.byKey(mainTabSearchActionKey));
-        await tester.pump();
+        await tester.pumpAndSettle();
         expect(find.byKey(quickResumeButtonKey), findsNothing);
 
         await tester.pageBack();
-        await tester.pump();
+        await tester.pumpAndSettle();
         expect(find.byKey(quickResumeButtonKey), findsOneWidget);
 
         // Clear history via ComicHistoriesScreen -> quick resume disappears on return.

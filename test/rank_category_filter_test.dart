@@ -60,7 +60,6 @@ void main() {
   group('RankCategoryFilter model and store', () {
     test('normalizes, deduplicates, orders canonically, and bounds size', () {
       final filter = RankCategoryFilter(
-        mode: RankCategoryFilterMode.include,
         categoryIds: const [
           '1',
           'invalid',
@@ -76,27 +75,30 @@ void main() {
         ],
       );
       expect(
-        RankCategoryFilter(
-          mode: RankCategoryFilterMode.exclude,
-          categoryIds: const [],
-        ),
+        RankCategoryFilter(categoryIds: const []),
         const RankCategoryFilter.none(),
       );
       expect(filter.isActive, isTrue);
-      expect(filter.isExcludeBlocked, isFalse);
       expect(filter.categoryIds, hasLength(maxRankCategorySelections));
       expect(filter.categoryIds, const ['5', '1', '12', '16', '2', '22']);
       expect(filter.cacheKey, 'include:5,1,12,16,2,22');
+      expect(filter.summaryText, startsWith('已选分类：'));
+      expect(const RankCategoryFilter.none().summaryText, '全部分类');
     });
 
-    test('serializes round-trip and rejects malformed payloads', () {
-      final original = RankCategoryFilter(
-        mode: RankCategoryFilterMode.exclude,
-        categoryIds: const ['6', '5'],
-      );
+    test('serializes round-trip, migrates legacy exclude, and rejects malformed payloads', () {
+      final original = RankCategoryFilter(categoryIds: const ['6', '5']);
       final parsed = RankCategoryFilter.tryParseJson(original.toEncodedJson());
       expect(parsed, original);
-      expect(parsed!.isExcludeBlocked, isTrue);
+
+      // Legacy exclude payload migrates to unfiltered state.
+      expect(
+        RankCategoryFilter.tryParseJson(
+          '{"v":1,"mode":"exclude","categories":["5","1"]}',
+        ),
+        const RankCategoryFilter.none(),
+      );
+
       expect(RankCategoryFilter.tryParseJson(''), isNull);
       expect(RankCategoryFilter.tryParseJson('not-json'), isNull);
       expect(
@@ -109,16 +111,13 @@ void main() {
       );
     });
 
-    test('store isolates filters per host and clears on inactive save', () async {
+    test('store isolates filters per host, clears on inactive save, and migrates legacy exclude', () async {
       final storage = <String, String>{};
       final store = RankCategoryFilterStore(
         readProperty: (k) async => storage[k] ?? '',
         writeProperty: (k, v) async => storage[k] = v,
       );
-      final filterA = RankCategoryFilter(
-        mode: RankCategoryFilterMode.include,
-        categoryIds: const ['5', '1'],
-      );
+      final filterA = RankCategoryFilter(categoryIds: const ['5', '1']);
       await store.save(origin: _host, filter: filterA);
       expect(await store.load(origin: _host), filterA);
       expect(
@@ -128,6 +127,25 @@ void main() {
       await store.save(origin: _host, filter: const RankCategoryFilter.none());
       expect(
         await store.load(origin: _host),
+        const RankCategoryFilter.none(),
+      );
+
+      // Legacy exclude entry is migrated to none and cleared from storage.
+      final key = rankCategoryFilterPropertyKey(origin: _host);
+      storage[key] = '{"v":1,"mode":"exclude","categories":["5","1"]}';
+      expect(
+        await store.load(origin: _host),
+        const RankCategoryFilter.none(),
+      );
+      expect(storage[key], isEmpty);
+
+      // Cleanup write failure does not throw on load.
+      final failingCleanupStore = RankCategoryFilterStore(
+        readProperty: (_) async => '{"v":1,"mode":"exclude","categories":["5"]}',
+        writeProperty: (_, _) async => throw StateError('disk full'),
+      );
+      expect(
+        await failingCleanupStore.load(origin: _host),
         const RankCategoryFilter.none(),
       );
     });
@@ -148,7 +166,6 @@ void main() {
 
     test('include mode bounds concurrency and tracks partial failures', () async {
       final filter = RankCategoryFilter(
-        mode: RankCategoryFilterMode.include,
         categoryIds: const ['5', '1', '12', '16'],
       );
       var inFlight = 0;
@@ -181,26 +198,6 @@ void main() {
       expect(result.page.maxPage, 3);
       expect(result.page.comics.map((c) => c.id), [50, 10, 160]);
     });
-
-    test('exclude mode fails closed with zero requests', () async {
-      final filter = RankCategoryFilter(
-        mode: RankCategoryFilterMode.exclude,
-        categoryIds: const ['5'],
-      );
-      var called = false;
-      final result = await fetchFilteredRankPage(
-        filter: filter,
-        page: 1,
-        fetchStream: (_, _) async {
-          called = true;
-          throw StateError('Must not be called');
-        },
-      );
-      expect(called, isFalse);
-      expect(result.excludeBlocked, isTrue);
-      expect(result.requestedStreams, 0);
-      expect(result.page.comics, isEmpty);
-    });
   });
 
   group('RankScreen category filter UI', () {
@@ -230,7 +227,7 @@ void main() {
     });
 
     testWidgets(
-      'supports include merge, exclude fail-closed, reset on 320dp large text',
+      'migrates legacy exclude, supports include merge and reset on 320dp large text without exclude UI',
       (tester) async {
         tester.view.physicalSize = const Size(320, 720);
         tester.view.devicePixelRatio = 1;
@@ -256,7 +253,11 @@ void main() {
           await initShowViewedMark();
         });
 
-        final filterStorage = <String, String>{};
+        // Pre-seed legacy persisted exclude preference for this host.
+        final filterKey = rankCategoryFilterPropertyKey(origin: _host);
+        final filterStorage = <String, String>{
+          filterKey: '{"v":1,"mode":"exclude","categories":["5"]}',
+        };
         final filterStore = RankCategoryFilterStore(
           readProperty: (k) async => filterStorage[k] ?? '',
           writeProperty: (k, v) async => filterStorage[k] = v,
@@ -314,16 +315,23 @@ void main() {
           ),
         );
 
+        // Legacy exclude is migrated automatically and live rankings load.
         await waitFor(find.text('all-comic-1'));
+        expect(filterStorage[filterKey], isEmpty);
         expect(requestedPaths, ['/albums-favorite_ranking-type-day-cate.html']);
         expect(find.byKey(rankActiveFilterBarKey), findsNothing);
+        expect(find.textContaining('cate'), findsNothing);
         expect(tester.takeException(), isNull);
 
-        // Open filter sheet and select two categories in include mode.
+        // Open filter sheet: no include/exclude chips or exclude warning copy.
         await tester.tap(find.byKey(rankFilterActionKey));
         await tester.pumpAndSettle();
         expect(find.byKey(rankFilterSheetKey), findsOneWidget);
-        expect(find.byKey(rankFilterExcludeNoticeKey), findsNothing);
+        expect(find.byType(ChoiceChip), findsNothing);
+        expect(find.text('排除'), findsNothing);
+        expect(find.text('包含'), findsNothing);
+        expect(find.textContaining('cate'), findsNothing);
+
         await tester.tap(find.byKey(rankFilterCategoryKey('5')));
         await tester.tap(find.byKey(rankFilterCategoryKey('1')));
         await tester.pumpAndSettle();
@@ -340,26 +348,8 @@ void main() {
         ]);
         expect(
           await filterStore.load(origin: _host),
-          RankCategoryFilter(
-            mode: RankCategoryFilterMode.include,
-            categoryIds: const ['5', '1'],
-          ),
+          RankCategoryFilter(categoryIds: const ['5', '1']),
         );
-
-        // Switch to exclude mode: shows warning in sheet and fails closed.
-        final requestsBeforeExclude = requestedPaths.length;
-        await tester.tap(find.byKey(rankFilterActionKey));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(rankFilterModeExcludeKey));
-        await tester.pumpAndSettle();
-        expect(find.byKey(rankFilterExcludeNoticeKey), findsOneWidget);
-        await tester.tap(find.byKey(rankFilterConfirmButtonKey));
-        await waitFor(find.byKey(rankExcludeBlockedPanelKey));
-        expect(requestedPaths.length, requestsBeforeExclude);
-
-        // Switch back to include from the blocked panel.
-        await tester.tap(find.byKey(rankExcludeSwitchIncludeKey));
-        await waitFor(find.text('doujin-only'));
 
         // Reset from active filter bar restores unfiltered route and clears store.
         await tester.tap(find.byKey(rankActiveFilterResetKey));

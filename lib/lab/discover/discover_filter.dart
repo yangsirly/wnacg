@@ -1,6 +1,7 @@
 import 'dart:collection';
 
 import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 
 import 'discover_models.dart';
 
@@ -46,17 +47,28 @@ class DiscoverFilterMetadataIndex {
   final LinkedHashMap<String, DiscoverDetailMetadata> _entries =
       LinkedHashMap<String, DiscoverDetailMetadata>();
   final Map<DiscoverSource, bool> _needsMetadata = <DiscoverSource, bool>{};
+  bool _bridgedNeedsMetadata = false;
 
   DiscoverFilterMetadataIndex({this.maxEntries = 300}) : assert(maxEntries > 0);
 
-  bool get needsMetadata => _needsMetadata.values.any((value) => value);
+  bool get needsMetadata =>
+      _bridgedNeedsMetadata || _needsMetadata.values.any((value) => value);
   int get length => _entries.length;
 
   void setRules(DiscoverSource source, DiscoverRuleSet rules) {
-    _needsMetadata[source] = rules.rules.any((rule) =>
-        rule.target == DiscoverRuleTarget.tag ||
-        rule.target == DiscoverRuleTarget.uploader ||
-        rule.target == DiscoverRuleTarget.completed);
+    _needsMetadata[source] = rules.rules.any(
+      (rule) =>
+          rule.target == DiscoverRuleTarget.tag ||
+          rule.target == DiscoverRuleTarget.uploader ||
+          rule.target == DiscoverRuleTarget.completed,
+    );
+    if (!needsMetadata) _entries.clear();
+  }
+
+  /// Marks whether bridged Recommend tag exclusions or tag weights require
+  /// local detail tag indexing.
+  void setBridgedNeedsMetadata(bool value) {
+    _bridgedNeedsMetadata = value;
     if (!needsMetadata) _entries.clear();
   }
 
@@ -76,8 +88,9 @@ class DiscoverFilterMetadataIndex {
     final key = '$origin#$comicId';
     _entries.remove(key);
     _entries[key] = DiscoverDetailMetadata(
-      tags: List<String>.unmodifiable(metadata.tags.take(32).map(bounded)
-          .where((value) => value.isNotEmpty)),
+      tags: List<String>.unmodifiable(
+        metadata.tags.take(32).map(bounded).where((value) => value.isNotEmpty),
+      ),
       uploaderName: bounded(metadata.uploaderName),
       uploaderUid: bounded(metadata.uploaderUid),
       totalPages: metadata.totalPages,
@@ -94,6 +107,7 @@ class DiscoverFilterMetadataIndex {
   void clear() {
     _entries.clear();
     _needsMetadata.clear();
+    _bridgedNeedsMetadata = false;
   }
 }
 
@@ -113,7 +127,10 @@ class DiscoverReadingEvidence {
 }
 
 typedef DiscoverHistoryBatchReader =
-    Future<Map<int, DiscoverReadingEvidence>> Function(String origin, List<int> ids);
+    Future<Map<int, DiscoverReadingEvidence>> Function(
+      String origin,
+      List<int> ids,
+    );
 
 /// SELECT-only bounded history lookup; at most two queries for 300 candidates.
 /// No per-card loadViewLog, no history writes, no full shelf/global hydration.
@@ -158,26 +175,54 @@ Future<Map<String, DiscoverDetailMetadata>> loadDiscoverFilterMetadata({
   required String origin,
   required List<DiscoverLoadedItem> items,
   required DiscoverRuleSet rules,
+  bool includeDetailTags = false,
   DiscoverFilterMetadataIndex? index,
   DiscoverHistoryBatchReader readHistory = readDiscoverHistoryBatch,
+  ComicTagCache? tagCache,
 }) async {
   if (!enabled) return const <String, DiscoverDetailMetadata>{};
-  final needsDetails = rules.rules.any((rule) =>
-      rule.target == DiscoverRuleTarget.tag ||
-      rule.target == DiscoverRuleTarget.uploader ||
-      rule.target == DiscoverRuleTarget.completed);
+  final needsDetails =
+      includeDetailTags ||
+      rules.rules.any(
+        (rule) =>
+            rule.target == DiscoverRuleTarget.tag ||
+            rule.target == DiscoverRuleTarget.uploader ||
+            rule.target == DiscoverRuleTarget.completed,
+      );
   if (!needsDetails) return const <String, DiscoverDetailMetadata>{};
-  final candidates = items.where((item) => item.origin == origin).take(300).toList();
+  final candidates = items
+      .where((item) => item.origin == origin)
+      .take(300)
+      .toList();
   final metadataIndex = index ?? discoverFilterMetadata;
   var history = const <int, DiscoverReadingEvidence>{};
+  final cachedPages = <int, int>{};
   if (rules.rules.any((rule) => rule.target == DiscoverRuleTarget.completed)) {
-    final ids = candidates.map((item) => item.comic.id)
-        .where((id) => id > 0).toSet().toList();
+    final ids = candidates
+        .map((item) => item.comic.id)
+        .where((id) => id > 0)
+        .toSet()
+        .toList();
     if (ids.isNotEmpty) {
       try {
         history = await readHistory(origin, ids);
       } catch (_) {
         // Unknown is not completed. Existing title/tag rules still apply.
+      }
+      try {
+        final cache = tagCache ?? sharedComicTagCache;
+        if (!cache.isLoaded) {
+          await cache.load();
+        }
+        final hits = cache.lookupEntryBatch(origin, ids);
+        for (final entry in hits.entries) {
+          final p = entry.value.pageCount;
+          if (p != null && p > 0) {
+            cachedPages[entry.key] = p;
+          }
+        }
+      } catch (_) {
+        // Persisted page-count fallback is best-effort; unknown stays null.
       }
     }
   }
@@ -185,9 +230,14 @@ Future<Map<String, DiscoverDetailMetadata>> loadDiscoverFilterMetadata({
   for (final item in candidates) {
     final details = metadataIndex.forItem(item);
     final progress = history[item.comic.id];
-    final total = progress?.totalPages ?? details?.totalPages;
-    final sameKnownTitle = progress != null &&
-        progress.title.trim().toLowerCase() == item.comic.title.trim().toLowerCase();
+    final total =
+        progress?.totalPages ??
+        details?.totalPages ??
+        cachedPages[item.comic.id];
+    final sameKnownTitle =
+        progress != null &&
+        progress.title.trim().toLowerCase() ==
+            item.comic.title.trim().toLowerCase();
     final completed = sameKnownTitle && total != null && total >= 2
         ? progress.lastPage >= total - 1
         : null;
