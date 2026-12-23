@@ -23,6 +23,11 @@ String currentVersion() {
   return _version;
 }
 
+String currentVersionLabel({AppChannel? channel}) {
+  final effectiveChannel = channel ?? resolveAppChannel();
+  return effectiveChannel == AppChannel.beta ? '$_version (Beta)' : _version;
+}
+
 class VersionInfo extends StatefulWidget {
   const VersionInfo({super.key});
 
@@ -34,6 +39,7 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
   AppUpdateService? _updateService;
   bool _checking = false;
   String? _pendingInstallPath;
+  AppChannel _channel = resolveAppChannel();
 
   AppUpdateService _service() => _updateService ??= AppUpdateService();
 
@@ -41,6 +47,15 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (Platform.isAndroid && appChannelDefine.trim().isEmpty) {
+      _resolveChannel();
+    }
+  }
+
+  Future<void> _resolveChannel() async {
+    final resolved = await _service().currentChannel();
+    if (!mounted || resolved == _channel) return;
+    setState(() => _channel = resolved);
   }
 
   @override
@@ -93,10 +108,15 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
         _showMessage('当前已经是最新版本');
         return;
       }
+      final isBeta = _channel == AppChannel.beta;
       final accepted = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: Text('发现 ${release.version.displayName}'),
+          title: Text(
+            isBeta
+                ? '发现 Beta ${release.version.displayName}'
+                : '发现 ${release.version.displayName}',
+          ),
           content: Text(
             release.releaseName.isEmpty
                 ? '可以下载并安装最新版本。'
@@ -143,9 +163,7 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
               children: <Widget>[
                 LinearProgressIndicator(value: value),
                 const SizedBox(height: 12),
-                Text(
-                  value == null ? statusText : '${(value * 100).round()}%',
-                ),
+                Text(value == null ? statusText : '${(value * 100).round()}%'),
               ],
             ),
           ),
@@ -183,9 +201,7 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
       } else {
         _pendingInstallPath = null;
         _showMessage(
-          downloadResult.reused
-              ? '已复用本地安装包，已交给系统安装，请按提示确认'
-              : '已交给系统安装，请按提示确认',
+          downloadResult.reused ? '已复用本地安装包，已交给系统安装，请按提示确认' : '已交给系统安装，请按提示确认',
         );
       }
     } finally {
@@ -206,9 +222,10 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final isBeta = _channel == AppChannel.beta;
     return ListTile(
-      title: const Text('软件版本'),
-      subtitle: Text(_version),
+      title: Text(isBeta ? '软件版本（Beta 渠道）' : '软件版本'),
+      subtitle: Text(currentVersionLabel(channel: _channel)),
       trailing: _checking
           ? const SizedBox(
               width: 20,

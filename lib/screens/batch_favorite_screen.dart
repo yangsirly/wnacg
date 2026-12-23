@@ -9,20 +9,151 @@ import 'package:wnacg/configs/login_state.dart';
 import 'package:wnacg/lab/share/reading_list_entry.dart';
 
 const Key batchFavoriteScreenKey = Key('BATCH_FAVORITE_SCREEN');
+const Key batchFavoriteCreateFolderButtonKey = Key(
+  'BATCH_FAVORITE_CREATE_FOLDER_BUTTON',
+);
+const Key batchFavoriteNewFolderNameFieldKey = Key(
+  'BATCH_FAVORITE_NEW_FOLDER_NAME_FIELD',
+);
+const Key batchFavoriteNewFolderConfirmKey = Key(
+  'BATCH_FAVORITE_NEW_FOLDER_CONFIRM',
+);
+const Key batchFavoriteTargetDialogKey = Key('BATCH_FAVORITE_TARGET_DIALOG');
+
+/// Finds the newly created partition by comparing against [previousIds] and
+/// matching [createdName]. Falls back to the last exact name match.
+FavoritesPartitionDto? findCreatedPartition({
+  required List<FavoritesPartitionDto> partitions,
+  required Set<int> previousIds,
+  required String createdName,
+}) {
+  final target = createdName.trim();
+  if (target.isEmpty) {
+    return null;
+  }
+  final valid = partitions.where((p) => p.id > 0).toList(growable: false);
+  for (final p in valid) {
+    if (!previousIds.contains(p.id) && p.name.trim() == target) {
+      return p;
+    }
+  }
+  for (final p in valid) {
+    if (!previousIds.contains(p.id)) {
+      return p;
+    }
+  }
+  for (final p in valid.reversed) {
+    if (p.name.trim() == target) {
+      return p;
+    }
+  }
+  return null;
+}
+
+/// Opens the target folder chooser (existing folder or create new folder),
+/// then launches [BatchFavoriteScreen] and starts importing immediately.
+Future<void> openReadingListFavoriteImport(
+  BuildContext context, {
+  required List<ReadingListWorkEntry> works,
+  String listName = '',
+  Future<List<FavoritesPartitionDto>> Function()? loadPartitions,
+  Future<void> Function(String name)? createPartition,
+  Future<Set<int>> Function(int partitionId)? loadExistingIds,
+  Future<void> Function(int comicId, int partitionId)? favorite,
+  Future<void> Function(Duration delay)? wait,
+  bool Function()? isLoggedIn,
+  Future<void> Function(BuildContext context)? openLogin,
+}) async {
+  if (works.isEmpty) {
+    return;
+  }
+  final loggedIn =
+      isLoggedIn?.call() ??
+      (loadPartitions != null || loginState == LoginState.success);
+  if (!loggedIn) {
+    final goLogin = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('请先登录 WNACG 账号'),
+        content: const Text('一键导入收藏需要写入你的 WNACG 账号收藏夹，请先登录后再试。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('去登录'),
+          ),
+        ],
+      ),
+    );
+    if (goLogin != true || !context.mounted) {
+      return;
+    }
+    await (openLogin ?? loginDialog)(context);
+    if (!context.mounted) {
+      return;
+    }
+    final afterLogin =
+        isLoggedIn?.call() ??
+        (loadPartitions != null || loginState == LoginState.success);
+    if (!afterLogin) {
+      return;
+    }
+  }
+
+  final picked = await showDialog<({int partitionId, String partitionName})>(
+    context: context,
+    builder: (dialogContext) => _BatchFavoriteTargetDialog(
+      listName: listName,
+      workCount: works.map((w) => w.id).where((id) => id > 0).toSet().length,
+      loadPartitions: loadPartitions,
+      createPartition: createPartition,
+    ),
+  );
+  if (picked == null || !context.mounted) {
+    return;
+  }
+
+  await Navigator.of(context).push<void>(
+    MaterialPageRoute<void>(
+      builder: (_) => BatchFavoriteScreen(
+        works: works,
+        listName: listName,
+        initialPartitionId: picked.partitionId,
+        autoStart: true,
+        loadPartitions: loadPartitions,
+        createPartition: createPartition,
+        loadExistingIds: loadExistingIds,
+        favorite: favorite,
+        wait: wait,
+      ),
+    ),
+  );
+}
 
 /// Adds works from a saved reading list into one WNACG favorite folder.
 class BatchFavoriteScreen extends StatefulWidget {
   const BatchFavoriteScreen({
     super.key,
     required this.works,
+    this.listName = '',
+    this.initialPartitionId,
+    this.autoStart = false,
     this.loadPartitions,
+    this.createPartition,
     this.loadExistingIds,
     this.favorite,
     this.wait,
   });
 
   final List<ReadingListWorkEntry> works;
+  final String listName;
+  final int? initialPartitionId;
+  final bool autoStart;
   final Future<List<FavoritesPartitionDto>> Function()? loadPartitions;
+  final Future<void> Function(String name)? createPartition;
   final Future<Set<int>> Function(int partitionId)? loadExistingIds;
   final Future<void> Function(int comicId, int partitionId)? favorite;
   final Future<void> Function(Duration delay)? wait;
@@ -50,6 +181,8 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
   int? _partitionId;
   var _loading = true;
   var _running = false;
+  var _creatingFolder = false;
+  var _autoStarted = false;
   var _cancel = false;
   var _runGeneration = 0;
   String? _error;
@@ -146,13 +279,28 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
       if (!mounted || loadGen != _runGeneration) {
         return;
       }
+      final valid = partitions.where((p) => p.id > 0).toList(growable: false);
+      int? selectedId;
+      final preferred = widget.initialPartitionId;
+      if (preferred != null && valid.any((p) => p.id == preferred)) {
+        selectedId = preferred;
+      } else if (valid.isNotEmpty) {
+        selectedId = valid.first.id;
+      }
       setState(() {
-        _partitions = partitions.where((p) => p.id > 0).toList(growable: false);
-        _partitionId = _partitions.isEmpty ? null : _partitions.first.id;
+        _partitions = valid;
+        _partitionId = selectedId;
         _result = null;
-        _error = _partitions.isEmpty ? '没有可用的收藏夹分组，请先在收藏页新建一个' : null;
+        _error = valid.isEmpty ? '没有可用的收藏夹分组，可点击「新建收藏夹」创建' : null;
         _loading = false;
       });
+      if (widget.autoStart &&
+          !_autoStarted &&
+          selectedId != null &&
+          !_running) {
+        _autoStarted = true;
+        unawaited(_run());
+      }
     } catch (_) {
       if (mounted && loadGen == _runGeneration) {
         setState(() {
@@ -166,6 +314,69 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
   Future<List<FavoritesPartitionDto>> _defaultPartitions() async {
     final result = await account.favoriteFoldersForSelection(host: host);
     return result.partitionList;
+  }
+
+  Future<void> _defaultCreatePartition(String name) async {
+    await account.createFavoritesPartition(host: host, name: name);
+  }
+
+  Future<void> _promptCreateFolder() async {
+    if (_running || _creatingFolder) {
+      return;
+    }
+    if (widget.createPartition == null &&
+        widget.loadPartitions == null &&
+        loginState != LoginState.success) {
+      setState(() => _error = '请先登录 WNACG 账号');
+      return;
+    }
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => _NewFavoriteFolderDialog(
+        initialName: widget.listName.trim(),
+        confirmLabel: '新建并选择',
+      ),
+    );
+    if (!mounted || name == null || name.isEmpty) {
+      return;
+    }
+    final previousIds = <int>{for (final p in _partitions) p.id};
+    setState(() {
+      _creatingFolder = true;
+      _error = null;
+    });
+    try {
+      await (widget.createPartition ?? _defaultCreatePartition)(name);
+      final refreshed = await (widget.loadPartitions ?? _defaultPartitions)();
+      if (!mounted) {
+        return;
+      }
+      final valid = refreshed.where((p) => p.id > 0).toList(growable: false);
+      final created = findCreatedPartition(
+        partitions: valid,
+        previousIds: previousIds,
+        createdName: name,
+      );
+      setState(() {
+        _resetRunState();
+        _partitions = valid;
+        _partitionId = created?.id ?? (valid.isEmpty ? null : valid.first.id);
+        _error = created == null ? '已提交新建「$name」，但未在列表中确认该收藏夹，请刷新核对' : null;
+      });
+      if (created != null && mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('已新建收藏夹「${created.name}」')));
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = '新建收藏夹失败，请稍后重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _creatingFolder = false);
+      }
+    }
   }
 
   Future<Set<int>> _defaultExisting(
@@ -450,33 +661,52 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
                       children: [
                         Text('共 ${_ids.length} 部，将按顺序写入所选分组。已在分组里的会跳过。'),
                         const SizedBox(height: 12),
-                        if (_partitions.isNotEmpty)
-                          DropdownButton<int>(
-                            isExpanded: true,
-                            value: _partitionId,
-                            items: [
-                              for (final partition in _partitions)
-                                DropdownMenuItem(
-                                  value: partition.id,
-                                  child: Text(
-                                    partition.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                            ],
-                            onChanged: _running
-                                ? null
-                                : (value) {
-                                    if (value == _partitionId) {
-                                      return;
-                                    }
-                                    setState(() {
-                                      _resetRunState();
-                                      _partitionId = value;
-                                    });
-                                  },
-                          ),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _partitions.isNotEmpty
+                                  ? DropdownButton<int>(
+                                      isExpanded: true,
+                                      value: _partitionId,
+                                      items: [
+                                        for (final partition in _partitions)
+                                          DropdownMenuItem(
+                                            value: partition.id,
+                                            child: Text(
+                                              partition.name,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                      ],
+                                      onChanged: _running || _creatingFolder
+                                          ? null
+                                          : (value) {
+                                              if (value == _partitionId) {
+                                                return;
+                                              }
+                                              setState(() {
+                                                _resetRunState();
+                                                _partitionId = value;
+                                              });
+                                            },
+                                    )
+                                  : const Text('暂无收藏夹分组'),
+                            ),
+                            const SizedBox(width: 8),
+                            OutlinedButton.icon(
+                              key: batchFavoriteCreateFolderButtonKey,
+                              onPressed: _running || _creatingFolder
+                                  ? null
+                                  : _promptCreateFolder,
+                              icon: const Icon(
+                                Icons.create_new_folder_outlined,
+                                size: 18,
+                              ),
+                              label: Text(_creatingFolder ? '创建中…' : '新建收藏夹'),
+                            ),
+                          ],
+                        ),
                         if (_error != null) ...[
                           const SizedBox(height: 12),
                           Text(_error!),
@@ -564,5 +794,320 @@ class _BatchFavoriteScreenState extends State<BatchFavoriteScreen> {
       BatchWriteKind.failed => step.message.isEmpty ? '失败' : step.message,
       BatchWriteKind.paused => step.message,
     };
+  }
+}
+
+class _NewFavoriteFolderDialog extends StatefulWidget {
+  const _NewFavoriteFolderDialog({
+    required this.initialName,
+    this.confirmLabel = '新建',
+  });
+
+  final String initialName;
+  final String confirmLabel;
+
+  @override
+  State<_NewFavoriteFolderDialog> createState() =>
+      _NewFavoriteFolderDialogState();
+}
+
+class _NewFavoriteFolderDialogState extends State<_NewFavoriteFolderDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialName,
+  );
+  String? _error;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final trimmed = _controller.text.trim();
+    if (trimmed.isEmpty) {
+      setState(() => _error = '收藏夹名称不能为空');
+      return;
+    }
+    Navigator.of(context).pop(trimmed);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('新建收藏夹'),
+      content: TextField(
+        key: batchFavoriteNewFolderNameFieldKey,
+        controller: _controller,
+        autofocus: true,
+        decoration: InputDecoration(
+          labelText: '收藏夹名称',
+          hintText: '输入收藏夹名称',
+          errorText: _error,
+          border: const OutlineInputBorder(),
+          isDense: true,
+        ),
+        onChanged: (_) {
+          if (_error != null) {
+            setState(() => _error = null);
+          }
+        },
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: batchFavoriteNewFolderConfirmKey,
+          onPressed: _submit,
+          child: Text(widget.confirmLabel),
+        ),
+      ],
+    );
+  }
+}
+
+class _BatchFavoriteTargetDialog extends StatefulWidget {
+  const _BatchFavoriteTargetDialog({
+    required this.listName,
+    required this.workCount,
+    this.loadPartitions,
+    this.createPartition,
+  });
+
+  final String listName;
+  final int workCount;
+  final Future<List<FavoritesPartitionDto>> Function()? loadPartitions;
+  final Future<void> Function(String name)? createPartition;
+
+  @override
+  State<_BatchFavoriteTargetDialog> createState() =>
+      _BatchFavoriteTargetDialogState();
+}
+
+class _BatchFavoriteTargetDialogState
+    extends State<_BatchFavoriteTargetDialog> {
+  List<FavoritesPartitionDto> _partitions = const <FavoritesPartitionDto>[];
+  int? _selectedId;
+  var _loading = true;
+  var _creating = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<List<FavoritesPartitionDto>> _fetchPartitions() async {
+    final loader = widget.loadPartitions;
+    if (loader != null) {
+      return loader();
+    }
+    final result = await account.favoriteFoldersForSelection(host: host);
+    return result.partitionList;
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final loaded = await _fetchPartitions();
+      if (!mounted) {
+        return;
+      }
+      final valid = loaded.where((p) => p.id > 0).toList(growable: false);
+      setState(() {
+        _partitions = valid;
+        _selectedId = valid.isEmpty ? null : valid.first.id;
+        _loading = false;
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = '读取收藏夹分组失败，请重试';
+        });
+      }
+    }
+  }
+
+  Future<void> _createAndImport() async {
+    if (_creating) {
+      return;
+    }
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => _NewFavoriteFolderDialog(
+        initialName: widget.listName.trim(),
+        confirmLabel: '新建并导入',
+      ),
+    );
+    if (!mounted || name == null || name.isEmpty) {
+      return;
+    }
+    final previousIds = <int>{for (final p in _partitions) p.id};
+    setState(() {
+      _creating = true;
+      _error = null;
+    });
+    try {
+      final creator = widget.createPartition;
+      if (creator != null) {
+        await creator(name);
+      } else {
+        await account.createFavoritesPartition(host: host, name: name);
+      }
+      final refreshed = await _fetchPartitions();
+      if (!mounted) {
+        return;
+      }
+      final valid = refreshed.where((p) => p.id > 0).toList(growable: false);
+      final created = findCreatedPartition(
+        partitions: valid,
+        previousIds: previousIds,
+        createdName: name,
+      );
+      if (created != null) {
+        Navigator.of(
+          context,
+        ).pop((partitionId: created.id, partitionName: created.name));
+        return;
+      }
+      setState(() {
+        _partitions = valid;
+        _selectedId = valid.isEmpty ? null : valid.first.id;
+        _creating = false;
+        _error = '已提交新建「$name」，但未在列表中确认该收藏夹，请刷新后选择';
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _creating = false;
+          _error = '新建收藏夹失败，请稍后重试';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final selected = _partitions.where((p) => p.id == _selectedId).firstOrNull;
+    return AlertDialog(
+      key: batchFavoriteTargetDialogKey,
+      title: const Text('一键导入收藏'),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(
+          minWidth: 260,
+          maxWidth: 360,
+          maxHeight: 360,
+        ),
+        child: _loading
+            ? const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CircularProgressIndicator(),
+                    SizedBox(height: 12),
+                    Text('正在读取收藏夹…'),
+                  ],
+                ),
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '将共 ${widget.workCount} 部作品导入到所选收藏夹（已存在的会自动跳过）。',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  if (_error != null) ...[
+                    Text(
+                      _error!,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colors.error,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  if (_partitions.isNotEmpty)
+                    Flexible(
+                      child: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (final partition in _partitions)
+                              ListTile(
+                                dense: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                ),
+                                leading: Icon(
+                                  partition.id == _selectedId
+                                      ? Icons.radio_button_checked
+                                      : Icons.radio_button_unchecked,
+                                  color: partition.id == _selectedId
+                                      ? colors.primary
+                                      : colors.onSurfaceVariant,
+                                  size: 20,
+                                ),
+                                title: Text(
+                                  partition.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                onTap: _creating
+                                    ? null
+                                    : () => setState(
+                                        () => _selectedId = partition.id,
+                                      ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    )
+                  else
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 8),
+                      child: Text('暂无可用收藏夹，可点击下方「新建收藏夹」。'),
+                    ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    key: batchFavoriteCreateFolderButtonKey,
+                    onPressed: _creating ? null : _createAndImport,
+                    icon: const Icon(
+                      Icons.create_new_folder_outlined,
+                      size: 18,
+                    ),
+                    label: Text(_creating ? '创建中…' : '新建收藏夹'),
+                  ),
+                ],
+              ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _creating ? null : () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _loading || _creating || selected == null
+              ? null
+              : () => Navigator.of(
+                  context,
+                ).pop((partitionId: selected.id, partitionName: selected.name)),
+          child: const Text('开始导入'),
+        ),
+      ],
+    );
   }
 }

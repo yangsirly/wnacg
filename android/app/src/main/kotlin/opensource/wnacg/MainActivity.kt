@@ -230,6 +230,7 @@ class MainActivity : FlutterActivity() {
         return mapOf(
             "versionName" to (info.versionName ?: ""),
             "versionCode" to build,
+            "packageName" to packageName,
         )
     }
 

@@ -5,7 +5,6 @@ import 'package:flutter/services.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/downloads.dart' as downloads;
 import 'package:wnacg/backend/favorite_membership.dart' as fm;
-import 'package:wnacg/backend/history.dart' as history;
 import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/content_convert.dart';
@@ -60,12 +59,8 @@ const Key favouriteFilterAllChipKey = Key('FAVOURITE_FILTER_ALL_CHIP');
 const Key favouriteFilterDownloadedChipKey = Key(
   'FAVOURITE_FILTER_DOWNLOADED_CHIP',
 );
-const Key favouriteFilterUnreadChipKey = Key('FAVOURITE_FILTER_UNREAD_CHIP');
-const Key favouriteFilterReadChipKey = Key('FAVOURITE_FILTER_READ_CHIP');
 
 enum _FavouriteShareAction { copyLoaded }
-
-enum _FavouriteReadFilter { all, unread, read }
 
 class _PagerLists {
   final List<ComicSimple> data;
@@ -177,12 +172,8 @@ class _FavouriteScreenState extends State<FavouriteScreen>
   final TextEditingController _filterController = TextEditingController();
   String _filterQuery = '';
   bool _filterDownloadedOnly = false;
-  _FavouriteReadFilter _readFilter = _FavouriteReadFilter.all;
-  final Set<int> _loadedComicIds = <int>{};
-  Set<int> _viewedIds = <int>{};
   Set<int> _downloadedIds = <int>{};
   int _localStatusLoadSeq = 0;
-  StreamSubscription<void>? _historySub;
   int _partitionId = 0;
   int _pagerGeneration = 0;
   Key _pagerKey = UniqueKey();
@@ -224,8 +215,6 @@ class _FavouriteScreenState extends State<FavouriteScreen>
 
   void _resetPager() {
     _shareCapture = null;
-    _loadedComicIds.clear();
-    _viewedIds = <int>{};
     _pagerGeneration++;
     _pagerKey = UniqueKey();
     _pagerSession = _capturePagerSession();
@@ -280,9 +269,6 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     hostEvent.subscribe(_onAuthOrHostChanged);
     fm.favorites.addListener(_onFavoritesMembershipChanged);
     WidgetsBinding.instance.addObserver(this);
-    _historySub = history.historyChanges.listen((_) {
-      unawaited(_refreshLocalStatuses());
-    });
     downloads.downloadBusy.addListener(_onDownloadBusyChanged);
     unawaited(_refreshLocalStatuses());
     if (_observedLoginState == LoginState.success) {
@@ -341,7 +327,6 @@ class _FavouriteScreenState extends State<FavouriteScreen>
   void dispose() {
     _partitionLoadSeq++;
     _localStatusLoadSeq++;
-    _historySub?.cancel();
     downloads.downloadBusy.removeListener(_onDownloadBusyChanged);
     WidgetsBinding.instance.removeObserver(this);
     fm.favorites.removeListener(_onFavoritesMembershipChanged);
@@ -360,51 +345,27 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     unawaited(_refreshLocalStatuses());
   }
 
-  Future<void> _refreshLocalStatuses({
-    Iterable<int> extraComicIds = const <int>[],
-  }) async {
+  Future<void> _refreshLocalStatuses() async {
     final seq = ++_localStatusLoadSeq;
-    final idsToCheck = <int>{..._loadedComicIds, ...extraComicIds};
     try {
       final downloaded = await Zone.root.run(
         () => methods.completedDownloadIds().catchError((_) => <int>{}),
       );
-      Map<String, bool> viewLogs = const <String, bool>{};
-      if (idsToCheck.isNotEmpty) {
-        final idList = idsToCheck.toList(growable: false);
-        viewLogs = await Zone.root.run(
-          () => methods.hasViewLogs(idList).catchError((_) => <String, bool>{}),
-        );
-      }
       if (!mounted || seq != _localStatusLoadSeq) {
         return;
-      }
-      final nextViewed = <int>{};
-      for (final entry in viewLogs.entries) {
-        if (entry.value) {
-          final parsed = int.tryParse(entry.key);
-          if (parsed != null) {
-            nextViewed.add(parsed);
-          }
-        }
       }
       final downloadedChanged =
           downloaded.length != _downloadedIds.length ||
           !_downloadedIds.containsAll(downloaded);
-      final viewedChanged =
-          nextViewed.length != _viewedIds.length ||
-          !_viewedIds.containsAll(nextViewed);
-      if (downloadedChanged || viewedChanged) {
+      if (downloadedChanged) {
         setState(() {
           _downloadedIds = downloaded;
-          _viewedIds = nextViewed;
         });
       }
     } catch (_) {}
   }
 
-  bool get _hasActiveStatusFilter =>
-      _filterDownloadedOnly || _readFilter != _FavouriteReadFilter.all;
+  bool get _hasActiveStatusFilter => _filterDownloadedOnly;
 
   void _clearLocalFilterState() {
     if (_filterQuery.isNotEmpty || _filterController.text.isNotEmpty) {
@@ -412,7 +373,6 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       _filterQuery = '';
     }
     _filterDownloadedOnly = false;
-    _readFilter = _FavouriteReadFilter.all;
   }
 
   void _clearFilterAndRebuild() {
@@ -430,27 +390,15 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     final normalizedQuery = _filterQuery.trim().toLowerCase();
     final hasTextFilter = normalizedQuery.isNotEmpty;
     final filterDownloadedOnly = _filterDownloadedOnly;
-    final readFilter = _readFilter;
-    if (!hasTextFilter &&
-        !filterDownloadedOnly &&
-        readFilter == _FavouriteReadFilter.all) {
+    if (!hasTextFilter && !filterDownloadedOnly) {
       return null;
     }
     final convertedQuery = hasTextFilter
         ? ccConvert(normalizedQuery).toLowerCase()
         : '';
     final downloadedIds = _downloadedIds;
-    final viewedIds = _viewedIds;
     return (ComicSimple item) {
       if (filterDownloadedOnly && !downloadedIds.contains(item.id)) {
-        return false;
-      }
-      if (readFilter == _FavouriteReadFilter.read &&
-          !viewedIds.contains(item.id)) {
-        return false;
-      }
-      if (readFilter == _FavouriteReadFilter.unread &&
-          viewedIds.contains(item.id)) {
         return false;
       }
       if (!hasTextFilter) {
@@ -1194,7 +1142,6 @@ class _FavouriteScreenState extends State<FavouriteScreen>
                     }
                     setState(() {
                       _filterDownloadedOnly = false;
-                      _readFilter = _FavouriteReadFilter.all;
                     });
                   },
                 ),
@@ -1208,36 +1155,6 @@ class _FavouriteScreenState extends State<FavouriteScreen>
                   onSelected: (selected) {
                     setState(() {
                       _filterDownloadedOnly = selected;
-                    });
-                  },
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  key: favouriteFilterUnreadChipKey,
-                  label: const Text('未读'),
-                  selected: _readFilter == _FavouriteReadFilter.unread,
-                  visualDensity: VisualDensity.compact,
-                  materialTapTargetSize: MaterialTapTargetSize.padded,
-                  onSelected: (selected) {
-                    setState(() {
-                      _readFilter = selected
-                          ? _FavouriteReadFilter.unread
-                          : _FavouriteReadFilter.all;
-                    });
-                  },
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  key: favouriteFilterReadChipKey,
-                  label: const Text('已读'),
-                  selected: _readFilter == _FavouriteReadFilter.read,
-                  visualDensity: VisualDensity.compact,
-                  materialTapTargetSize: MaterialTapTargetSize.padded,
-                  onSelected: (selected) {
-                    setState(() {
-                      _readFilter = selected
-                          ? _FavouriteReadFilter.read
-                          : _FavouriteReadFilter.all;
                     });
                   },
                 ),
@@ -1258,7 +1175,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
           key: _pagerKey,
           controller: _pagerController,
           onPage: (page) => _fetch(page, session),
-          showViewedMark: true,
+          showViewedMark: false,
           showDownloadedMark: true,
           downloadedIds: _downloadedIds,
           emptyTitle: '暂无收藏',
@@ -1526,11 +1443,6 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       final token = session.sessionToken;
       if (token != null && result.comics.isNotEmpty) {
         fm.favorites.recordPage(token, result.comics.map((comic) => comic.id));
-      }
-      if (result.comics.isNotEmpty) {
-        final comicIds = result.comics.map((comic) => comic.id);
-        _loadedComicIds.addAll(comicIds);
-        unawaited(_refreshLocalStatuses(extraComicIds: comicIds));
       }
       return result;
     } on account.AccountSessionChangedException {

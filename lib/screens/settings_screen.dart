@@ -474,7 +474,7 @@ class _ThirdPartyLicensesTile extends StatelessWidget {
         showLicensePage(
           context: context,
           applicationName: 'wnacg',
-          applicationVersion: currentVersion(),
+          applicationVersion: currentVersionLabel(),
           applicationLegalese: '本页仅展示第三方组件许可与声明，不构成本应用整体授权。',
         );
       },

@@ -18,7 +18,9 @@ import 'reading_list_store.dart';
 const Key readingListScreenKey = Key('READING_LIST_SCREEN');
 const Key shelfListsReadLaterEntryKey = Key('SHELF_LISTS_READ_LATER_ENTRY');
 const Key shelfListsTagsEntryKey = Key('SHELF_LISTS_TAGS_ENTRY');
-const Key shelfListsCreatorWatchEntryKey = Key('SHELF_LISTS_CREATOR_WATCH_ENTRY');
+const Key shelfListsCreatorWatchEntryKey = Key(
+  'SHELF_LISTS_CREATOR_WATCH_ENTRY',
+);
 const Key readingListImportButtonKey = Key('READING_LIST_IMPORT_BUTTON');
 const Key readingListImportFieldKey = Key('READING_LIST_IMPORT_FIELD');
 const Key readingListPasteAndViewKey = Key('READING_LIST_PASTE_AND_VIEW');
@@ -35,6 +37,9 @@ Key readingListSavedCardKey(String id) => Key('READING_LIST_SAVED_CARD_$id');
 Key readingListViewSavedKey(String id) => Key('READING_LIST_VIEW_SAVED_$id');
 
 Key readingListCopySavedKey(String id) => Key('READING_LIST_COPY_SAVED_$id');
+
+Key readingListImportSavedKey(String id) =>
+    Key('READING_LIST_IMPORT_SAVED_$id');
 
 Key readingListDeleteSavedKey(String id) =>
     Key('READING_LIST_DELETE_SAVED_$id');
@@ -56,10 +61,8 @@ typedef ReadingListClipboardWriter = Future<void> Function(String text);
 typedef ReadingListClipboardReader = Future<String?> Function();
 
 /// Opens one work after a deliberate user tap. Defaults to [ComicInfoScreen].
-typedef ReadingListWorkOpener = void Function(
-  BuildContext context,
-  SharedWork work,
-);
+typedef ReadingListWorkOpener =
+    void Function(BuildContext context, SharedWork work);
 
 // Avoid pushing very large clipboard text into the editable field; the codec
 // still performs its own bounded validation in all cases.
@@ -490,9 +493,9 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
 
   void _openCreatorWatch() {
     unawaited(
-      Navigator.of(context).push<void>(
-        _pageRoute<void>(context, const CreatorWatchScreen()),
-      ),
+      Navigator.of(
+        context,
+      ).push<void>(_pageRoute<void>(context, const CreatorWatchScreen())),
     );
   }
 
@@ -537,11 +540,7 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
           ),
         ],
       ),
-      body: SafeArea(
-        child: CustomScrollView(
-          slivers: _buildSlivers(context),
-        ),
-      ),
+      body: SafeArea(child: CustomScrollView(slivers: _buildSlivers(context))),
     );
   }
 
@@ -618,10 +617,7 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
           padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
           sliver: SliverList(
             delegate: SliverChildBuilderDelegate(
-              (context, index) => _buildSavedListCard(
-                context,
-                _lists[index],
-              ),
+              (context, index) => _buildSavedListCard(context, _lists[index]),
               childCount: _lists.length,
             ),
           ),
@@ -652,12 +648,7 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
             chevronColor: muted,
             onTap: _openReadLater,
           ),
-          Divider(
-            height: 1,
-            indent: 12,
-            endIndent: 12,
-            color: dividerColor,
-          ),
+          Divider(height: 1, indent: 12, endIndent: 12, color: dividerColor),
           _buildPinnedEntryRow(
             context,
             key: shelfListsTagsEntryKey,
@@ -667,12 +658,7 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
             chevronColor: muted,
             onTap: _openTagCollections,
           ),
-          Divider(
-            height: 1,
-            indent: 12,
-            endIndent: 12,
-            color: dividerColor,
-          ),
+          Divider(height: 1, indent: 12, endIndent: 12, color: dividerColor),
           _buildPinnedEntryRow(
             context,
             key: shelfListsCreatorWatchEntryKey,
@@ -811,9 +797,7 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
             const SizedBox(height: 8),
             FilledButton.icon(
               key: readingListPasteAndViewKey,
-              onPressed: _pasteBusy
-                  ? null
-                  : () => unawaited(_pasteAndView()),
+              onPressed: _pasteBusy ? null : () => unawaited(_pasteAndView()),
               icon: _pasteBusy
                   ? const SizedBox(
                       width: 16,
@@ -877,9 +861,7 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
             children: [
               OutlinedButton.icon(
                 key: readingListCopyPreviewKey,
-                onPressed: _copyBusy
-                    ? null
-                    : () => unawaited(_copyPreview()),
+                onPressed: _copyBusy ? null : () => unawaited(_copyPreview()),
                 icon: const Icon(Icons.copy, size: 18),
                 label: const Text('复制分享'),
               ),
@@ -1053,6 +1035,20 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
                       : () => unawaited(_copy(list.works)),
                   icon: const Icon(Icons.copy, size: 18),
                   label: const Text('复制分享'),
+                ),
+                FilledButton.tonalIcon(
+                  key: readingListImportSavedKey(list.id),
+                  onPressed: (!actionsEnabled || list.items.isEmpty)
+                      ? null
+                      : () => unawaited(
+                          openReadingListFavoriteImport(
+                            context,
+                            works: list.items,
+                            listName: list.name,
+                          ),
+                        ),
+                  icon: const Icon(Icons.star_outline, size: 18),
+                  label: const Text('一键导入收藏'),
                 ),
                 TextButton(
                   key: readingListDeleteSavedKey(list.id),
@@ -1234,9 +1230,8 @@ class _SavedReadingListDetailPageState
           action: SnackBarAction(
             key: readingListUndoDeleteKey,
             label: '撤销',
-            onPressed: () => unawaited(
-              _undoDelete(result.removed, result.index),
-            ),
+            onPressed: () =>
+                unawaited(_undoDelete(result.removed, result.index)),
           ),
         ),
       );
@@ -1294,9 +1289,7 @@ class _SavedReadingListDetailPageState
     final items = _list.items;
     final batchLabel = _list.batchMeta?.batchLabel ?? '';
     return Scaffold(
-      appBar: AppBar(
-        title: Text(_list.name, overflow: TextOverflow.ellipsis),
-      ),
+      appBar: AppBar(title: Text(_list.name, overflow: TextOverflow.ellipsis)),
       body: SafeArea(
         child: ListView.builder(
           padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
@@ -1337,21 +1330,19 @@ class _SavedReadingListDetailPageState
                               icon: const Icon(Icons.copy, size: 18),
                               label: const Text('复制分享'),
                             ),
-                            OutlinedButton.icon(
+                            FilledButton.icon(
                               key: batchFavoriteEntryKey,
                               onPressed: items.isEmpty
                                   ? null
                                   : () => unawaited(
-                                      Navigator.of(context).push<void>(
-                                        MaterialPageRoute<void>(
-                                          builder: (_) => BatchFavoriteScreen(
-                                            works: _list.items,
-                                          ),
-                                        ),
+                                      openReadingListFavoriteImport(
+                                        context,
+                                        works: _list.items,
+                                        listName: _list.name,
                                       ),
                                     ),
                               icon: const Icon(Icons.star_outline, size: 18),
-                              label: const Text('批量添加到收藏夹'),
+                              label: const Text('一键导入收藏'),
                             ),
                           ],
                         ),
@@ -1544,9 +1535,7 @@ class _SavedReadingListDetailPageState
         height: 70,
         child: url.isEmpty
             ? DecoratedBox(
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainerHighest,
-                ),
+                decoration: BoxDecoration(color: cs.surfaceContainerHighest),
                 child: Center(
                   child: Icon(
                     Icons.menu_book_outlined,
@@ -1655,8 +1644,8 @@ void _openSharedWork(
 
 Route<T> _pageRoute<T>(BuildContext context, Widget page) {
   final media = MediaQuery.maybeOf(context);
-  final reduceMotion = media != null &&
-      (media.disableAnimations || media.accessibleNavigation);
+  final reduceMotion =
+      media != null && (media.disableAnimations || media.accessibleNavigation);
   if (reduceMotion) {
     return PageRouteBuilder<T>(
       pageBuilder: (_, _, _) => page,

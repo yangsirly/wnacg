@@ -315,14 +315,14 @@ jobs:
       - name: Build (android)
         if: matrix.config.target == 'android'
         run: |
-          flutter build apk --release --target-platform android-arm,android-arm64,android-x64
+          flutter build apk --release --flavor stable --target-platform android-arm,android-arm64,android-x64
 
       - name: Test Android unit tests
         if: matrix.config.target == 'android'
         run: |
           set -euo pipefail
           chmod +x android/gradlew
-          (cd android && ./gradlew testDebugUnitTest)
+          (cd android && ./gradlew testStableDebugUnitTest)
 
       - if: matrix.config.target == 'ios'
         name: 'Upload Artifact (iOS)'
@@ -345,7 +345,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: 'app-debugsigned-${{ env.flutter_version }}-android.apk'
-          path: 'build/app/outputs/flutter-apk/app-release.apk'
+          path: 'build/app/outputs/flutter-apk/app-stable-release.apk'
           retention-days: 3
           overwrite: true
       - if: matrix.config.target == 'linux'

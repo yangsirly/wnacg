@@ -263,4 +263,145 @@ void main() {
       expect(find.text('写入失败'), findsOneWidget);
     },
   );
+
+  testWidgets('openReadingListFavoriteImport prompts login when logged out', (
+    tester,
+  ) async {
+    var openedLogin = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => openReadingListFavoriteImport(
+                context,
+                works: works(2),
+                listName: '测试清单',
+                isLoggedIn: () => false,
+                openLogin: (_) async => openedLogin = true,
+              ),
+              child: const Text('触发导入'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('触发导入'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('请先登录 WNACG 账号'), findsOneWidget);
+    await tester.tap(find.text('去登录'));
+    await tester.pumpAndSettle();
+
+    expect(openedLogin, isTrue);
+  });
+
+  testWidgets(
+    'openReadingListFavoriteImport imports into an existing folder immediately',
+    (tester) async {
+      final written = <(int, int)>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => openReadingListFavoriteImport(
+                  context,
+                  works: works(2),
+                  listName: '外部收藏',
+                  isLoggedIn: () => true,
+                  loadPartitions: () async => const <FavoritesPartitionDto>[
+                    FavoritesPartitionDto(id: 1, name: '默认收藏'),
+                    FavoritesPartitionDto(id: 2, name: '精选合集'),
+                  ],
+                  loadExistingIds: (_) async => <int>{},
+                  favorite: (comicId, partitionId) async {
+                    written.add((comicId, partitionId));
+                  },
+                  wait: (_) async {},
+                ),
+                child: const Text('触发导入'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('触发导入'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(batchFavoriteTargetDialogKey), findsOneWidget);
+      await tester.tap(find.text('精选合集'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('开始导入'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(batchFavoriteScreenKey), findsOneWidget);
+      expect(written, <(int, int)>[(1, 2), (2, 2)]);
+      expect(find.text('成功 2，已存在跳过 0，失败 0'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'openReadingListFavoriteImport creates folder prefilled with listName and imports immediately',
+    (tester) async {
+      final partitions = <FavoritesPartitionDto>[
+        const FavoritesPartitionDto(id: 1, name: '默认收藏'),
+      ];
+      String? createdName;
+      final written = <(int, int)>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => openReadingListFavoriteImport(
+                  context,
+                  works: works(2),
+                  listName: '我的哔咔清单',
+                  isLoggedIn: () => true,
+                  loadPartitions: () async =>
+                      List<FavoritesPartitionDto>.of(partitions),
+                  createPartition: (name) async {
+                    createdName = name;
+                    partitions.add(FavoritesPartitionDto(id: 99, name: name));
+                  },
+                  loadExistingIds: (_) async => <int>{},
+                  favorite: (comicId, partitionId) async {
+                    written.add((comicId, partitionId));
+                  },
+                  wait: (_) async {},
+                ),
+                child: const Text('触发导入'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('触发导入'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(batchFavoriteCreateFolderButtonKey));
+      await tester.pumpAndSettle();
+
+      final field = tester.widget<TextField>(
+        find.byKey(batchFavoriteNewFolderNameFieldKey),
+      );
+      expect(field.controller!.text, '我的哔咔清单');
+
+      await tester.tap(find.byKey(batchFavoriteNewFolderConfirmKey));
+      await tester.pumpAndSettle();
+
+      expect(createdName, '我的哔咔清单');
+      expect(find.byKey(batchFavoriteScreenKey), findsOneWidget);
+      expect(written, <(int, int)>[(1, 99), (2, 99)]);
+      expect(find.text('成功 2，已存在跳过 0，失败 0'), findsOneWidget);
+    },
+  );
 }

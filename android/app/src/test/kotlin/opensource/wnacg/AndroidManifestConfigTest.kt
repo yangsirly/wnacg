@@ -56,6 +56,7 @@ class AndroidManifestConfigTest {
         assertFalse(permissions.containsKey("android.permission.WRITE_INTERNAL_STORAGE"))
 
         val app = elements(doc, "application").single()
+        assertEquals("${'$'}{appName}", app.getAttributeNS(androidNs, "label"))
         assertEquals("false", app.getAttributeNS(androidNs, "allowBackup"))
         assertEquals("false", app.getAttributeNS(androidNs, "fullBackupContent"))
         assertEquals("@xml/data_extraction_rules", app.getAttributeNS(androidNs, "dataExtractionRules"))
@@ -78,12 +79,14 @@ class AndroidManifestConfigTest {
         val updateProvider = elements(doc, "provider").single {
             it.getAttributeNS(androidNs, "name") == "androidx.core.content.FileProvider"
         }
+        assertEquals("${'$'}{applicationId}.fileprovider", updateProvider.getAttributeNS(androidNs, "authorities"))
         assertEquals("false", updateProvider.getAttributeNS(androidNs, "exported"))
         assertEquals("true", updateProvider.getAttributeNS(androidNs, "grantUriPermissions"))
 
         val startupProvider = elements(doc, "provider").single {
             it.getAttributeNS(androidNs, "name") == "androidx.startup.InitializationProvider"
         }
+        assertEquals("${'$'}{applicationId}.androidx-startup", startupProvider.getAttributeNS(androidNs, "authorities"))
         assertEquals("false", startupProvider.getAttributeNS(androidNs, "exported"))
         assertEquals("merge", startupProvider.getAttributeNS(toolsNs, "node"))
         val removedEmoji = elements(doc, "meta-data").firstOrNull {

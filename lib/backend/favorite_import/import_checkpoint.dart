@@ -14,7 +14,11 @@ const Duration favoriteImportGap = Duration(milliseconds: 1200);
 enum ImportItemPhase { pending, high, review, miss, saved, skipped, failed }
 
 class ImportCandidate {
-  const ImportCandidate({required this.id, required this.title, this.exact = false});
+  const ImportCandidate({
+    required this.id,
+    required this.title,
+    this.exact = false,
+  });
 
   final int id;
   final String title;
@@ -35,11 +39,7 @@ class ImportCandidate {
     if (id is! int || id <= 0 || title is! String || title.trim().isEmpty) {
       return null;
     }
-    return ImportCandidate(
-      id: id,
-      title: title,
-      exact: raw['exact'] == true,
-    );
+    return ImportCandidate(id: id, title: title, exact: raw['exact'] == true);
   }
 }
 
@@ -270,11 +270,7 @@ ImportCheckpoint mergePulledPage({
       continue;
     }
     items.add(
-      ImportItem(
-        externalId: id,
-        title: title,
-        author: incoming.author,
-      ),
+      ImportItem(externalId: id, title: title, author: incoming.author),
     );
   }
   return checkpoint.copyWith(
@@ -304,7 +300,8 @@ ImportItem applyTitleMatch(ImportItem item, TitleMatch match) {
       return item.copyWith(
         phase: ImportItemPhase.review,
         query: match.query,
-        clearWnacgId: true,
+        wnacgId: candidates.isEmpty ? null : candidates.first.id,
+        clearWnacgId: candidates.isEmpty,
         candidates: candidates,
       );
     case MatchConfidence.miss:
@@ -323,6 +320,13 @@ ImportItem chooseCandidate(ImportItem item, int wnacgId) {
     return item;
   }
   return item.copyWith(wnacgId: wnacgId);
+}
+
+ImportItem clearCandidateChoice(ImportItem item) {
+  if (item.phase != ImportItemPhase.review || item.wnacgId == null) {
+    return item;
+  }
+  return item.copyWith(clearWnacgId: true);
 }
 
 ImportItem retryWithQuery(ImportItem item, String query) {
@@ -351,7 +355,8 @@ SavePlan planListSave(List<ImportItem> items, Set<int> existingIds) {
   final next = <ImportItem>[];
   final toSave = <ImportItem>[];
   for (final item in items) {
-    final selected = item.phase == ImportItemPhase.review && item.wnacgId != null;
+    final selected =
+        item.phase == ImportItemPhase.review && item.wnacgId != null;
     final ready = item.phase == ImportItemPhase.high || selected;
     final id = item.wnacgId;
     if (!ready || id == null || id <= 0) {

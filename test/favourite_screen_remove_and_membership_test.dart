@@ -1035,9 +1035,9 @@ void main() {
     }
   });
 
-  group('Viewed badges, batch folder move, and local title filter', () {
+  group('Downloaded badges, batch folder move, and local title filter', () {
     testWidgets(
-      'renders viewed badge on FavouriteScreen and enables showViewedMark on RankScreen',
+      'hides viewed badge on FavouriteScreen while keeping showViewedMark on RankScreen',
       (tester) async {
         await initTestEnv(tester, 'viewed_badges_');
         await runRealAsync<void>(tester, () async {
@@ -1076,17 +1076,14 @@ void main() {
         await tester.pumpWidget(
           const MaterialApp(home: FavouriteScreen(inMainTab: true)),
         );
-        await pumpUntil(
-          tester,
-          () => find.byIcon(Icons.visibility).evaluate().isNotEmpty,
-        );
+        await pumpUntil(tester, () => find.text('已读作品').evaluate().isNotEmpty);
         expect(find.text('已读作品'), findsOneWidget);
         expect(find.text('未读作品'), findsOneWidget);
-        expect(find.byIcon(Icons.visibility), findsOneWidget);
+        expect(find.byIcon(Icons.visibility), findsNothing);
         final favPager = tester.widget<ComicPager>(find.byType(ComicPager));
-        expect(favPager.showViewedMark, isTrue);
+        expect(favPager.showViewedMark, isFalse);
 
-        // Verify RankScreen also passes showViewedMark: true to ComicPager.
+        // Verify RankScreen still passes showViewedMark: true to ComicPager.
         site.setSiteHttpClient(
           MockClient(
             (request) async => _utf8Html('<html><body></body></html>'),
@@ -1412,7 +1409,7 @@ void main() {
 
     for (final mode in PagerViewMode.values) {
       testWidgets(
-        '${mode.name}: separates viewed/downloaded badges from 48x48 remove hit target without overlap',
+        '${mode.name}: separates downloaded badge from 48x48 remove hit target without overlap and hides viewed badge',
         (tester) async {
           await initTestEnv(
             tester,
@@ -1482,7 +1479,6 @@ void main() {
           await pumpUntil(
             tester,
             () =>
-                find.byIcon(Icons.visibility).evaluate().isNotEmpty &&
                 find
                     .byIcon(Icons.download_done_rounded)
                     .evaluate()
@@ -1490,7 +1486,7 @@ void main() {
                 removeFinder.evaluate().isNotEmpty,
           );
 
-          final viewedRect = tester.getRect(find.byIcon(Icons.visibility));
+          expect(find.byIcon(Icons.visibility), findsNothing);
           final downloadedRect = tester.getRect(
             find.byIcon(Icons.download_done_rounded),
           );
@@ -1498,18 +1494,25 @@ void main() {
 
           expect(removeRect.width, greaterThanOrEqualTo(48));
           expect(removeRect.height, greaterThanOrEqualTo(48));
-          expect(viewedRect.overlaps(removeRect), isFalse);
           expect(downloadedRect.overlaps(removeRect), isFalse);
-          expect(viewedRect.overlaps(downloadedRect), isFalse);
 
           if (mode == PagerViewMode.info) {
             final coverCardRect = tester.getRect(find.byType(Card).first);
-            expect(viewedRect.left, greaterThanOrEqualTo(coverCardRect.left));
-            expect(viewedRect.right, lessThanOrEqualTo(coverCardRect.right));
-            expect(viewedRect.top, greaterThanOrEqualTo(coverCardRect.top));
-            expect(viewedRect.bottom, lessThanOrEqualTo(coverCardRect.bottom));
+            expect(
+              downloadedRect.left,
+              greaterThanOrEqualTo(coverCardRect.left),
+            );
+            expect(
+              downloadedRect.right,
+              lessThanOrEqualTo(coverCardRect.right),
+            );
+            expect(downloadedRect.top, greaterThanOrEqualTo(coverCardRect.top));
+            expect(
+              downloadedRect.bottom,
+              lessThanOrEqualTo(coverCardRect.bottom),
+            );
           } else {
-            expect(viewedRect.left, lessThan(removeRect.left));
+            expect(downloadedRect.left, lessThan(removeRect.left));
           }
 
           expect(tester.takeException(), isNull);
@@ -1519,7 +1522,7 @@ void main() {
     }
 
     testWidgets(
-      'inline downloaded/read/unread status chips filter locally, combine with title search, refresh on historyChanges, and reset via clear actions',
+      'inline all/downloaded status chips filter locally, hide read/unread chips, combine with title search, and reset via clear actions',
       (tester) async {
         tester.view.physicalSize = const Size(400, 900);
         tester.view.devicePixelRatio = 1.0;
@@ -1596,9 +1599,16 @@ void main() {
         );
         await pumpUntil(
           tester,
-          () => find.text('Beta 未下未读').evaluate().isNotEmpty,
+          () =>
+              find.text('Beta 未下未读').evaluate().isNotEmpty &&
+              find.byIcon(Icons.download_done_rounded).evaluate().length == 2,
         );
         final getsAfterLoad = favListGets;
+
+        // Read/unread chips and viewed icons are removed from FavouriteScreen.
+        expect(find.widgetWithText(FilterChip, '未读'), findsNothing);
+        expect(find.widgetWithText(FilterChip, '已读'), findsNothing);
+        expect(find.byIcon(Icons.visibility), findsNothing);
 
         // Downloaded chip shows only completed local downloads (811, 812).
         await tester.tap(find.byKey(favouriteFilterDownloadedChipKey));
@@ -1609,21 +1619,7 @@ void main() {
         expect(find.text('Beta 未下未读'), findsNothing);
         expect(favListGets, getsAfterLoad);
 
-        // Combine Downloaded + Unread -> only 812.
-        await tester.tap(find.byKey(favouriteFilterUnreadChipKey));
-        await tester.pump();
-        expect(find.text('Alpha 已下已读'), findsNothing);
-        expect(find.text('Alpha 已下未读'), findsOneWidget);
-        expect(favListGets, getsAfterLoad);
-
-        // Switching to Read deselects Unread while keeping Downloaded -> only 811.
-        await tester.tap(find.byKey(favouriteFilterReadChipKey));
-        await tester.pump();
-        expect(find.text('Alpha 已下已读'), findsOneWidget);
-        expect(find.text('Alpha 已下未读'), findsNothing);
-        expect(favListGets, getsAfterLoad);
-
-        // Combine with title search that matches nothing -> empty-state clear resets both text and chips.
+        // Combine with title search that matches nothing -> empty-state clear resets both text and chip.
         await tester.enterText(find.byKey(favouriteFilterInputKey), 'Beta');
         await tester.pump();
         expect(find.byKey(comicPagerClearFilterButtonKey), findsOneWidget);
@@ -1639,28 +1635,18 @@ void main() {
         );
         expect(favListGets, getsAfterLoad);
 
-        // Reactive refresh: marking 814 as read via methods.updateViewLog updates Unread filter without network calls.
-        await tester.tap(find.byKey(favouriteFilterUnreadChipKey));
+        // Batch selection operates safely on visible filtered items (2 downloaded items).
+        await tester.tap(find.byKey(favouriteFilterDownloadedChipKey));
         await tester.pump();
-        expect(find.text('Beta 未下未读'), findsOneWidget);
-        await runRealAsync<void>(tester, () => methods.updateViewLog(814, 1));
-        await pumpUntil(
-          tester,
-          () => find.text('Beta 未下未读').evaluate().isEmpty,
-        );
-        expect(find.text('Alpha 已下未读'), findsOneWidget);
-        expect(favListGets, getsAfterLoad);
-
-        // Batch selection operates safely on visible filtered item (only 1 item visible).
         await tester.tap(find.text('选择'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('全选'));
         await tester.pumpAndSettle();
-        expect(find.text('已选 1'), findsOneWidget);
+        expect(find.text('已选 2'), findsOneWidget);
         await tester.tap(find.text('取消'));
         await tester.pumpAndSettle();
 
-        // Filter bar clear button resets status chips as well.
+        // Filter bar clear button resets status chip as well.
         await tester.tap(find.byKey(favouriteFilterClearButtonKey));
         await tester.pump();
         expect(find.text('Beta 未下未读'), findsOneWidget);

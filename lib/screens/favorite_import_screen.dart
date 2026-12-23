@@ -788,6 +788,28 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     );
   }
 
+  void _clearChoice(int index) {
+    final current = _activeCheckpoint;
+    if (_busy ||
+        _restoring ||
+        current == null ||
+        index < 0 ||
+        index >= current.items.length) {
+      return;
+    }
+    final items = List<ImportItem>.of(current.items);
+    items[index] = clearCandidateChoice(items[index]);
+    final next = current.copyWith(items: items);
+    setState(() => _checkpoint = next);
+    unawaited(
+      _store.save(next).catchError((_) {
+        if (mounted) {
+          setState(() => _error = '保存选择失败，请稍后重试');
+        }
+      }),
+    );
+  }
+
   Future<void> _retry(int index) async {
     final current = _activeCheckpoint;
     if (_busy ||
@@ -1198,7 +1220,22 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   trailing: item.wnacgId == candidate.id
-                      ? const Icon(Icons.check)
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.check_circle,
+                              color: Theme.of(context).colorScheme.primary,
+                              size: 20,
+                            ),
+                            TextButton(
+                              onPressed: _busy || _restoring
+                                  ? null
+                                  : () => _clearChoice(index),
+                              child: const Text('取消选中'),
+                            ),
+                          ],
+                        )
                       : TextButton(
                           onPressed: _busy || _restoring
                               ? null
@@ -1225,12 +1262,24 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     return switch (item.phase) {
       ImportItemPhase.pending => '待匹配',
       ImportItemPhase.high => '高置信，保存时自动收入',
-      ImportItemPhase.review => item.wnacgId == null ? '请选择一个候选' : '已选择，保存时收入',
+      ImportItemPhase.review => _reviewPhaseLabel(item),
       ImportItemPhase.miss => '未命中',
       ImportItemPhase.saved => '已在清单',
       ImportItemPhase.skipped => '清单里已有，已跳过',
       ImportItemPhase.failed => '匹配失败',
     };
+  }
+
+  String _reviewPhaseLabel(ImportItem item) {
+    final selectedId = item.wnacgId;
+    if (selectedId == null) {
+      return '待确认 · 未选中（保存时跳过）';
+    }
+    final selectedIndex = item.candidates.indexWhere((c) => c.id == selectedId);
+    if (selectedIndex >= 0) {
+      return '待确认 · 已选第 ${selectedIndex + 1} 项，保存时收入（可切换或取消）';
+    }
+    return '待确认 · 已选择，保存时收入';
   }
 }
 

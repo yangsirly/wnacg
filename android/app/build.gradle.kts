@@ -35,6 +35,20 @@ android {
         versionName = flutter.versionName
     }
 
+    flavorDimensions += "channel"
+    productFlavors {
+        create("stable") {
+            dimension = "channel"
+            applicationId = "opensource.wnacg"
+            manifestPlaceholders["appName"] = "wnacg"
+        }
+        create("beta") {
+            dimension = "channel"
+            applicationId = "opensource.wnacg.beta"
+            manifestPlaceholders["appName"] = "wnacg Beta"
+        }
+    }
+
     androidResources {
         localeFilters += listOf("zh", "zh-rCN", "zh-rHK", "zh-rTW", "en")
     }

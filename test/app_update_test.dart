@@ -15,6 +15,46 @@ void main() {
     expect(ReleaseVersion.parse('1.0.0+54').compareTo(current), lessThan(0));
   });
 
+  test('release versions compare prerelease identifiers per SemVer', () {
+    final stable130 = ReleaseVersion.parse('1.3.0+70');
+    final beta1 = ReleaseVersion.parse('1.3.1-beta.1+71');
+    final beta2 = ReleaseVersion.parse('1.3.1-beta.2+72');
+    final beta10 = ReleaseVersion.parse('1.3.1-beta.10+80');
+    final stable131 = ReleaseVersion.parse('1.3.1+73');
+
+    expect(beta1.isPrerelease, isTrue);
+    expect(beta1.displayName, '1.3.1-beta.1');
+    expect(beta1.toString(), '1.3.1-beta.1+71');
+    expect(beta1.withBuild(75).toString(), '1.3.1-beta.1+75');
+    expect(stable130.isPrerelease, isFalse);
+
+    expect(beta1.compareTo(stable130), greaterThan(0));
+    expect(beta2.compareTo(beta1), greaterThan(0));
+    expect(beta10.compareTo(beta2), greaterThan(0));
+    expect(stable131.compareTo(beta2), greaterThan(0));
+    expect(beta2.compareTo(stable131), lessThan(0));
+  });
+
+  test('resolveAppChannel respects APP_CHANNEL define and package suffix', () {
+    expect(
+      resolveAppChannel(define: 'beta', packageName: 'opensource.wnacg'),
+      AppChannel.beta,
+    );
+    expect(
+      resolveAppChannel(define: 'stable', packageName: 'opensource.wnacg.beta'),
+      AppChannel.stable,
+    );
+    expect(
+      resolveAppChannel(define: '', packageName: 'opensource.wnacg.beta'),
+      AppChannel.beta,
+    );
+    expect(
+      resolveAppChannel(define: '', packageName: 'opensource.wnacg'),
+      AppChannel.stable,
+    );
+    expect(resolveAppChannel(define: '', packageName: ''), AppChannel.stable);
+  });
+
   test('release versions accept an optional v and missing build', () {
     final version = ReleaseVersion.parse('v1.2.3');
     expect(version.major, 1);
@@ -30,6 +70,8 @@ void main() {
   test('invalid release versions are rejected', () {
     expect(() => ReleaseVersion.parse(''), throwsFormatException);
     expect(() => ReleaseVersion.parse('1.0.-1'), throwsFormatException);
+    expect(() => ReleaseVersion.parse('1.0.0-'), throwsFormatException);
+    expect(() => ReleaseVersion.parse('1.0.0-beta..1'), throwsFormatException);
     expect(() => ReleaseVersion.parse('release-1.0.0'), throwsFormatException);
   });
 
@@ -62,10 +104,7 @@ void main() {
 
     test('legacy published version and asset names remain supported', () async {
       final release = await _checkRelease(
-        _releaseJson(
-          tag: 'v1.0.2+65',
-          apkName: 'wnacg-v1.0.2+65-arm64.apk',
-        ),
+        _releaseJson(tag: 'v1.0.2+65', apkName: 'wnacg-v1.0.2+65-arm64.apk'),
         current: '1.0.1+64',
       );
       expect(release!.tagName, 'v1.0.2+65');
@@ -104,14 +143,34 @@ void main() {
     for (final flag in <String>['draft', 'prerelease']) {
       test('rejects $flag releases', () async {
         final json = _releaseJson()..[flag] = true;
-        await expectLater(_checkRelease(json), throwsA(isA<AppUpdateException>()));
+        await expectLater(
+          _checkRelease(json),
+          throwsA(isA<AppUpdateException>()),
+        );
       });
     }
 
     test('requires the corresponding checksum attachment', () async {
       final json = _releaseJson(checksumName: 'other.apk.sha256');
-      await expectLater(_checkRelease(json), throwsA(isA<AppUpdateException>()));
+      await expectLater(
+        _checkRelease(json),
+        throwsA(isA<AppUpdateException>()),
+      );
     });
+
+    for (final name in <String>[
+      'wnacg-v1.0.3-x86_64.apk',
+      'wnacg-v1.0.3-arm64-debug.apk',
+      'wnacg-v1.0.3-arm64-beta.apk',
+      'wnacg-v1.0.3-arm64.zip',
+    ]) {
+      test('stable channel rejects $name', () async {
+        await expectLater(
+          _checkRelease(_releaseJson(apkName: name)),
+          throwsA(isA<AppUpdateException>()),
+        );
+      });
+    }
 
     test('requires a release ARM64 APK', () async {
       for (final name in <String>[
@@ -203,6 +262,91 @@ void main() {
     expect(response.statusCode, 200);
     sharedClient.close();
     expect(sharedClient.closed, isTrue);
+  });
+
+  group('beta channel prerelease discovery (mock HTTP only)', () {
+    test(
+      'selects latest valid prerelease and beta APK from releases list',
+      () async {
+        final releases = <Map<String, dynamic>>[
+          _releaseJson(
+            tag: 'v1.3.0+70',
+            apkName: 'wnacg-v1.3.0-arm64.apk',
+            prerelease: false,
+          ),
+          _releaseJson(
+            tag: 'v1.3.2-beta.1+75',
+            apkName: 'wnacg-v1.3.2-beta.1-arm64-beta.apk',
+            draft: true,
+            prerelease: true,
+          ),
+          _releaseJson(
+            tag: 'v1.3.1-beta.2+72',
+            apkName: 'wnacg-v1.3.1-beta.2-arm64-beta.apk',
+            prerelease: true,
+          ),
+          _releaseJson(
+            tag: 'v1.3.1-beta.1+71',
+            apkName: 'wnacg-v1.3.1-beta.1-arm64-beta.apk',
+            prerelease: true,
+          ),
+          _releaseJson(
+            tag: 'v1.3.3-beta.1+80',
+            apkName: 'wnacg-v1.3.3-arm64.apk', // missing -beta marker
+            prerelease: true,
+          ),
+        ];
+        final release = await _checkBetaReleases(
+          releases,
+          current: '1.3.1-beta.1+71',
+        );
+        expect(release, isNotNull);
+        expect(release!.tagName, 'v1.3.1-beta.2+72');
+        expect(release.version.displayName, '1.3.1-beta.2');
+        expect(release.apkName, 'wnacg-v1.3.1-beta.2-arm64-beta.apk');
+      },
+    );
+
+    test(
+      'beta channel allows updating from stable 1.3.0+70 to 1.3.1-beta.1+71',
+      () async {
+        final releases = <Map<String, dynamic>>[
+          _releaseJson(
+            tag: 'v1.3.1-beta.1+71',
+            apkName: 'wnacg-v1.3.1-beta.1-arm64-beta.apk',
+            prerelease: true,
+          ),
+        ];
+        final release = await _checkBetaReleases(releases, current: '1.3.0+70');
+        expect(release, isNotNull);
+        expect(release!.tagName, 'v1.3.1-beta.1+71');
+      },
+    );
+
+    test('beta channel returns null when already on latest beta', () async {
+      final releases = <Map<String, dynamic>>[
+        _releaseJson(
+          tag: 'v1.3.1-beta.1+71',
+          apkName: 'wnacg-v1.3.1-beta.1-arm64-beta.apk',
+          prerelease: true,
+        ),
+      ];
+      expect(
+        await _checkBetaReleases(releases, current: '1.3.1-beta.1+71'),
+        isNull,
+      );
+    });
+
+    test('beta channel returns null when only stable releases exist', () async {
+      final releases = <Map<String, dynamic>>[
+        _releaseJson(
+          tag: 'v1.3.0+70',
+          apkName: 'wnacg-v1.3.0-arm64.apk',
+          prerelease: false,
+        ),
+      ];
+      expect(await _checkBetaReleases(releases, current: '1.2.0+69'), isNull);
+    });
   });
 
   group('cached APK verification, reuse, and cleanup', () {
@@ -459,14 +603,16 @@ Map<String, dynamic> _releaseJson({
   String tag = 'v1.0.3+66',
   String apkName = 'wnacg-v1.0.3-arm64.apk',
   String checksumName = 'SHA256SUMS.txt',
+  bool draft = false,
+  bool prerelease = false,
 }) {
   final base =
       'https://github.com/$githubRepositoryOwner/$githubRepositoryName/releases/download';
   return <String, dynamic>{
     'tag_name': tag,
     'name': tag,
-    'draft': false,
-    'prerelease': false,
+    'draft': draft,
+    'prerelease': prerelease,
     'assets': <Map<String, dynamic>>[
       <String, dynamic>{
         'name': apkName,
@@ -492,6 +638,28 @@ Future<AppUpdateRelease?> _checkRelease(
   });
   final service = AppUpdateService(
     client: client,
+    appChannel: AppChannel.stable,
+    currentVersion: () async => ReleaseVersion.parse(current),
+  );
+  try {
+    return await service.checkForUpdate();
+  } finally {
+    service.close();
+  }
+}
+
+Future<AppUpdateRelease?> _checkBetaReleases(
+  List<Map<String, dynamic>> jsonList, {
+  String current = '1.3.0+70',
+}) async {
+  final client = MockClient((request) async {
+    expect(request.method, 'GET');
+    expect(request.url, githubReleasesListUri);
+    return http.Response(jsonEncode(jsonList), 200);
+  });
+  final service = AppUpdateService(
+    client: client,
+    appChannel: AppChannel.beta,
     currentVersion: () async => ReleaseVersion.parse(current),
   );
   try {

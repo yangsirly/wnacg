@@ -313,6 +313,44 @@ void main() {
       expect(saved[1].phase, ImportItemPhase.skipped);
     });
 
+    test(
+      'applyTitleMatch defaults review item to first candidate and allows switch/clear',
+      () {
+        final base = const ImportItem(externalId: 'r1', title: '测试标题');
+        final matched = applyTitleMatch(
+          base,
+          const TitleMatch(
+            confidence: MatchConfidence.review,
+            query: '测试标题',
+            hits: <MatchHit>[
+              MatchHit(id: 101, title: '候选A', exact: false),
+              MatchHit(id: 202, title: '候选B', exact: false),
+            ],
+          ),
+        );
+        expect(matched.phase, ImportItemPhase.review);
+        expect(matched.wnacgId, 101);
+
+        final switched = chooseCandidate(matched, 202);
+        expect(switched.wnacgId, 202);
+
+        final cleared = clearCandidateChoice(switched);
+        expect(cleared.phase, ImportItemPhase.review);
+        expect(cleared.wnacgId, isNull);
+
+        final emptyReview = applyTitleMatch(
+          base,
+          const TitleMatch(
+            confidence: MatchConfidence.review,
+            query: '测试标题',
+            hits: <MatchHit>[],
+          ),
+        );
+        expect(emptyReview.phase, ImportItemPhase.review);
+        expect(emptyReview.wnacgId, isNull);
+      },
+    );
+
     test('round-trips page 0 and dedupes a pulled page', () {
       final fresh = ImportCheckpoint.decode(
         '{"source":"eh","listName":"外部收藏","items":[]}',

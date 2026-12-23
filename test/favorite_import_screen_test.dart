@@ -737,4 +737,74 @@ void main() {
       expect(find.text('失败漫画'), findsNothing);
     },
   );
+
+  testWidgets(
+    'review match auto-selects first candidate and supports switching or unselecting',
+    (tester) async {
+      final initial = ImportCheckpoint(
+        source: 'pica',
+        listName: '外部收藏',
+        pullComplete: true,
+        items: const <ImportItem>[
+          ImportItem(
+            externalId: 'r1',
+            title: '某部漫画 第一卷',
+            phase: ImportItemPhase.pending,
+          ),
+        ],
+      ).encode();
+
+      var raw = initial;
+      final store = ImportCheckpointStore(
+        read: (_) async => raw,
+        write: (_, value) async => raw = value,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: store,
+            credentials: ExternalCredentialStore(
+              storage: _MemorySecureStorage(),
+            ),
+            fold: (text) => text,
+            wait: (_) async {},
+            search: (_) async => const <({int id, String title})>[
+              (id: 301, title: '某部漫画 第一卷 汉化A'),
+              (id: 302, title: '某部漫画 第一卷 汉化B'),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('匹配 WNACG'));
+      await tester.pumpAndSettle();
+
+      var persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.items.single.phase, ImportItemPhase.review);
+      expect(persisted.items.single.wnacgId, 301);
+      expect(find.textContaining('待确认 · 已选第 1 项'), findsOneWidget);
+      expect(find.text('取消选中'), findsOneWidget);
+
+      // Switch to second candidate.
+      await tester.ensureVisible(find.text('选择').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选择').first);
+      await tester.pumpAndSettle();
+
+      persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.items.single.wnacgId, 302);
+      expect(find.textContaining('待确认 · 已选第 2 项'), findsOneWidget);
+
+      // Unselect to skip this item.
+      await tester.tap(find.text('取消选中'));
+      await tester.pumpAndSettle();
+
+      persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.items.single.phase, ImportItemPhase.review);
+      expect(persisted.items.single.wnacgId, isNull);
+      expect(find.text('待确认 · 未选中（保存时跳过）'), findsOneWidget);
+    },
+  );
 }

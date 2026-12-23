@@ -13,9 +13,31 @@ const String githubRepositoryOwner = 'yangsirly';
 const String githubRepositoryName = 'wnacg';
 const int maxUpdateApkBytes = 300 * 1024 * 1024;
 
+const String appChannelDefine = String.fromEnvironment(
+  'APP_CHANNEL',
+  defaultValue: '',
+);
+
+enum AppChannel { stable, beta }
+
+AppChannel resolveAppChannel({String? define, String? packageName}) {
+  final normalizedDefine = (define ?? appChannelDefine).trim().toLowerCase();
+  if (normalizedDefine == 'beta') return AppChannel.beta;
+  if (normalizedDefine == 'stable') return AppChannel.stable;
+  final normalizedPackage = (packageName ?? '').trim().toLowerCase();
+  if (normalizedPackage.endsWith('.beta')) return AppChannel.beta;
+  return AppChannel.stable;
+}
+
 final Uri githubLatestReleaseUri = Uri.https(
   'api.github.com',
   '/repos/$githubRepositoryOwner/$githubRepositoryName/releases/latest',
+);
+
+final Uri githubReleasesListUri = Uri.https(
+  'api.github.com',
+  '/repos/$githubRepositoryOwner/$githubRepositoryName/releases',
+  const <String, String>{'per_page': '10'},
 );
 
 class ReleaseVersion implements Comparable<ReleaseVersion> {
@@ -23,26 +45,38 @@ class ReleaseVersion implements Comparable<ReleaseVersion> {
     required this.major,
     required this.minor,
     required this.patch,
+    this.prerelease = '',
     required this.build,
   });
 
   final int major;
   final int minor;
   final int patch;
+  final String prerelease;
   final int build;
 
-  static final RegExp _pattern = RegExp(r'^v?(\d+)\.(\d+)\.(\d+)(?:\+(\d+))?$');
+  bool get isPrerelease => prerelease.isNotEmpty;
+
+  static final RegExp _pattern = RegExp(
+    r'^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+(\d+))?$',
+  );
 
   factory ReleaseVersion.parse(String value) {
     final match = _pattern.firstMatch(value.trim());
     if (match == null) {
       throw const FormatException('版本格式无效');
     }
+    final prerelease = match.group(4) ?? '';
+    if (prerelease.isNotEmpty &&
+        prerelease.split('.').any((part) => part.isEmpty)) {
+      throw const FormatException('版本格式无效');
+    }
     return ReleaseVersion(
       major: int.parse(match.group(1)!),
       minor: int.parse(match.group(2)!),
       patch: int.parse(match.group(3)!),
-      build: int.tryParse(match.group(4) ?? '0') ?? 0,
+      prerelease: prerelease,
+      build: int.tryParse(match.group(5) ?? '0') ?? 0,
     );
   }
 
@@ -51,6 +85,7 @@ class ReleaseVersion implements Comparable<ReleaseVersion> {
       major: major,
       minor: minor,
       patch: patch,
+      prerelease: prerelease,
       build: value,
     );
   }
@@ -63,15 +98,44 @@ class ReleaseVersion implements Comparable<ReleaseVersion> {
     if (minorResult != 0) return minorResult;
     final patchResult = _compareInts(patch, other.patch);
     if (patchResult != 0) return patchResult;
+    final preResult = _comparePrerelease(prerelease, other.prerelease);
+    if (preResult != 0) return preResult;
     return _compareInts(build, other.build);
+  }
+
+  static int _comparePrerelease(String left, String right) {
+    if (left == right) return 0;
+    if (left.isEmpty) return 1;
+    if (right.isEmpty) return -1;
+    final leftParts = left.split('.');
+    final rightParts = right.split('.');
+    final minLen = leftParts.length < rightParts.length
+        ? leftParts.length
+        : rightParts.length;
+    for (var i = 0; i < minLen; i++) {
+      final a = leftParts[i];
+      final b = rightParts[i];
+      if (a == b) continue;
+      final aNum = int.tryParse(a);
+      final bNum = int.tryParse(b);
+      if (aNum != null && bNum != null) {
+        return aNum.compareTo(bNum);
+      }
+      if (aNum != null) return -1;
+      if (bNum != null) return 1;
+      return a.compareTo(b);
+    }
+    return leftParts.length.compareTo(rightParts.length);
   }
 
   static int _compareInts(int left, int right) => left.compareTo(right);
 
   @override
-  String toString() => '$major.$minor.$patch+$build';
+  String toString() => '$displayName+$build';
 
-  String get displayName => '$major.$minor.$patch';
+  String get displayName => isPrerelease
+      ? '$major.$minor.$patch-$prerelease'
+      : '$major.$minor.$patch';
 }
 
 class AppUpdateRelease {
@@ -116,17 +180,20 @@ class AppUpdateService {
   AppUpdateService({
     http.Client? client,
     MethodChannel? channel,
+    AppChannel? appChannel,
     Future<ReleaseVersion> Function()? currentVersion,
     Future<Directory> Function()? updateDirectory,
   }) : _ownsClient = client == null,
        _client = client ?? http.Client(),
        _channel = channel ?? const MethodChannel('methods'),
+       _appChannelOverride = appChannel,
        _versionReader = currentVersion,
        _updateDirectoryProvider = updateDirectory;
 
   final bool _ownsClient;
   final http.Client _client;
   final MethodChannel _channel;
+  final AppChannel? _appChannelOverride;
   final Future<ReleaseVersion> Function()? _versionReader;
   final Future<Directory> Function()? _updateDirectoryProvider;
 
@@ -136,7 +203,28 @@ class AppUpdateService {
     }
   }
 
+  Future<AppChannel> currentChannel() async {
+    final override = _appChannelOverride;
+    if (override != null) return override;
+    if (appChannelDefine.trim().isNotEmpty) {
+      return resolveAppChannel(define: appChannelDefine);
+    }
+    final info = await _readAndroidAppInfo();
+    return resolveAppChannel(
+      define: appChannelDefine,
+      packageName: '${info?['packageName'] ?? ''}',
+    );
+  }
+
   Future<AppUpdateRelease?> checkForUpdate() async {
+    final activeChannel = await currentChannel();
+    if (activeChannel == AppChannel.beta) {
+      return _checkForBetaUpdate();
+    }
+    return _checkForStableUpdate();
+  }
+
+  Future<AppUpdateRelease?> _checkForStableUpdate() async {
     final response = await _client.get(
       githubLatestReleaseUri,
       headers: const <String, String>{
@@ -159,9 +247,50 @@ class AppUpdateService {
     final current = await (_versionReader?.call() ?? _currentVersion());
     // Android requires versionCode to increase even when versionName increases.
     // A build-less tag cannot prove that it is safe for a known installed build.
-    if (current.build > 0 && release.version.build <= current.build)
+    if (current.build > 0 && release.version.build <= current.build) {
       return null;
+    }
     return release.version.compareTo(current) > 0 ? release : null;
+  }
+
+  Future<AppUpdateRelease?> _checkForBetaUpdate() async {
+    final response = await _client.get(
+      githubReleasesListUri,
+      headers: const <String, String>{
+        'Accept': 'application/vnd.github+json',
+        'User-Agent': 'wnacg-app-updater',
+      },
+    );
+    if (response.statusCode == 404) {
+      throw const AppUpdateException('当前还没有可用的测试版本');
+    }
+    if (response.statusCode != 200) {
+      throw AppUpdateException('检查测试版更新失败（HTTP ${response.statusCode}）');
+    }
+
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const AppUpdateException('更新信息格式无效');
+    }
+
+    AppUpdateRelease? best;
+    for (final item in decoded) {
+      if (item is! Map) continue;
+      final map = item.cast<String, dynamic>();
+      if (map['draft'] == true || map['prerelease'] != true) continue;
+      final candidate = _tryParseBetaRelease(map);
+      if (candidate == null) continue;
+      if (best == null || candidate.version.compareTo(best.version) > 0) {
+        best = candidate;
+      }
+    }
+    if (best == null) return null;
+
+    final current = await (_versionReader?.call() ?? _currentVersion());
+    if (current.build > 0 && best.version.build <= current.build) {
+      return null;
+    }
+    return best.version.compareTo(current) > 0 ? best : null;
   }
 
   Future<AppUpdateDownloadResult> downloadOrReuseVerifiedApk(
@@ -308,19 +437,28 @@ class AppUpdateService {
     return AppInstallResult.started;
   }
 
+  Future<Map<String, dynamic>?> _readAndroidAppInfo() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMapMethod<String, dynamic>(
+        'androidGetAppVersion',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<ReleaseVersion> _currentVersion() async {
-    if (Platform.isAndroid) {
-      try {
-        final info = await _channel.invokeMapMethod<String, dynamic>(
-          'androidGetAppVersion',
-        );
-        final versionName = '${info?['versionName'] ?? ''}'.trim();
-        final build = int.tryParse('${info?['versionCode'] ?? 0}') ?? 0;
-        if (versionName.isNotEmpty) {
+    final info = await _readAndroidAppInfo();
+    if (info != null) {
+      final versionName = '${info['versionName'] ?? ''}'.trim();
+      final build = int.tryParse('${info['versionCode'] ?? 0}') ?? 0;
+      if (versionName.isNotEmpty) {
+        try {
           return ReleaseVersion.parse(versionName).withBuild(build);
+        } on FormatException {
+          // Fall back to the bundled display version for unexpected values.
         }
-      } catch (_) {
-        // Fall back to the bundled display version for desktop and test runs.
       }
     }
     return ReleaseVersion.parse(version_config.currentVersion());
@@ -330,6 +468,26 @@ class AppUpdateService {
     if (json['draft'] == true || json['prerelease'] == true) {
       throw const AppUpdateException('没有可用的正式更新');
     }
+    return _parseReleaseForChannel(json, beta: false);
+  }
+
+  AppUpdateRelease? _tryParseBetaRelease(Map<String, dynamic> json) {
+    if (json['draft'] == true || json['prerelease'] != true) {
+      return null;
+    }
+    try {
+      return _parseReleaseForChannel(json, beta: true);
+    } on FormatException {
+      return null;
+    } on AppUpdateException {
+      return null;
+    }
+  }
+
+  AppUpdateRelease _parseReleaseForChannel(
+    Map<String, dynamic> json, {
+    required bool beta,
+  }) {
     final tagName = '${json['tag_name'] ?? ''}'.trim();
     final version = ReleaseVersion.parse(tagName);
     final rawAssets = json['assets'];
@@ -341,8 +499,11 @@ class AppUpdateService {
         .map((asset) => _ReleaseAsset.fromJson(asset))
         .toList(growable: false);
     final apk = assets.firstWhere(
-      (asset) => _isArm64Apk(asset.name),
-      orElse: () => throw const AppUpdateException('更新没有 ARM64 APK'),
+      (asset) =>
+          beta ? _isBetaArm64Apk(asset.name) : _isStableArm64Apk(asset.name),
+      orElse: () => throw AppUpdateException(
+        beta ? '测试版更新没有 Beta ARM64 APK' : '更新没有 ARM64 APK',
+      ),
     );
     final checksumCandidates = assets
         .where((asset) => _isChecksumFor(asset.name, apk.name))
@@ -406,6 +567,19 @@ bool _isArm64Apk(String name) {
   return lower.endsWith('.apk') &&
       (lower.contains('arm64') || lower.contains('arm64-v8a')) &&
       !lower.contains('debug');
+}
+
+bool _isBetaApkName(String name) {
+  final lower = name.toLowerCase();
+  return lower.endsWith('-beta.apk') || lower.contains('-beta-');
+}
+
+bool _isStableArm64Apk(String name) {
+  return _isArm64Apk(name) && !_isBetaApkName(name);
+}
+
+bool _isBetaArm64Apk(String name) {
+  return _isArm64Apk(name) && _isBetaApkName(name);
 }
 
 bool _isChecksumFor(String name, String apkName) {
