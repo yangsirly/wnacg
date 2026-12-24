@@ -500,7 +500,7 @@ class TagRecommendController extends ChangeNotifier {
         throw StateError('风格状态已变化，已忽略本次操作');
       }
       if (!_stored.enabled) {
-        throw StateError('请先开启阅读偏好实验');
+        throw StateError('请先开启阅读偏好');
       }
       validateState?.call();
       final saved = await action();
@@ -904,7 +904,7 @@ class TagRecommendController extends ChangeNotifier {
       throw StateError('偏好风格已切换，已阻止过期反馈写入');
     }
     if (!_stored.enabled) {
-      throw StateError('阅读偏好实验尚未开启，已阻止记录反馈');
+      throw StateError('阅读偏好尚未开启，已阻止记录反馈');
     }
     try {
       final result = await _store.setFeedback(
@@ -990,7 +990,7 @@ class TagRecommendController extends ChangeNotifier {
   Future<List<FavoritesPartitionDto>> fetchOfficialFolders() async {
     await ensureOptInLoaded();
     if (!_stored.enabled) {
-      throw StateError('请先开启阅读偏好实验');
+      throw StateError('请先开启阅读偏好');
     }
     if (!_folderSource.isLoggedIn) {
       throw const RecommendFolderNotLoggedInException();
@@ -1089,7 +1089,7 @@ class TagRecommendController extends ChangeNotifier {
       throw const RecommendFolderSessionChangedException();
     }
     if (!_stored.enabled) {
-      throw StateError('请先开启阅读偏好实验');
+      throw StateError('请先开启阅读偏好');
     }
     if (!_folderSource.isLoggedIn) {
       throw const RecommendFolderNotLoggedInException();
@@ -2273,7 +2273,7 @@ class TagRecommendController extends ChangeNotifier {
     _ensureNotSwitchingStyle();
     await ensureOptInLoaded();
     if (!_stored.enabled) {
-      throw StateError('请先开启阅读偏好实验');
+      throw StateError('请先开启阅读偏好');
     }
     if (_folderTaskRunning) {
       return _folderTask!;
@@ -2315,7 +2315,7 @@ class TagRecommendController extends ChangeNotifier {
     await ensureOptInLoaded();
     if (_folderTaskRunning) return;
     if (!_stored.enabled) {
-      throw StateError('请先开启阅读偏好实验');
+      throw StateError('请先开启阅读偏好');
     }
     if (!_stored.styleNames.containsKey(current.styleId)) {
       _folderTask = null;
@@ -2695,7 +2695,7 @@ class TagRecommendController extends ChangeNotifier {
       throw StateError('偏好风格已切换，已阻止过期导入');
     }
     if (!_stored.enabled) {
-      throw StateError('请先开启阅读偏好实验');
+      throw StateError('请先开启阅读偏好');
     }
     try {
       final saved = await _store.saveImportedTags(

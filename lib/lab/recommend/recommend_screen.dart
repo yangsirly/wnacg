@@ -1061,7 +1061,7 @@ class _RecommendScreenState extends State<RecommendScreen>
                   key: recommendEnableSwitchKey,
                   contentPadding: EdgeInsets.zero,
                   title: Text(
-                    '开启本地阅读偏好（实验）',
+                    '开启本地阅读偏好',
                     style: theme.textTheme.titleMedium?.copyWith(
                       fontWeight: FontWeight.w600,
                     ),

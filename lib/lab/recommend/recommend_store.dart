@@ -852,7 +852,7 @@ class RecommendStore {
   Future<RecommendStoredState> _loadEnabledForWriteUnlocked() async {
     final current = await _loadValidatedForWriteUnlocked();
     if (!current.enabled) {
-      throw StateError('阅读偏好实验尚未开启，已阻止写入本地偏好');
+      throw StateError('阅读偏好尚未开启，已阻止写入本地偏好');
     }
     return current;
   }

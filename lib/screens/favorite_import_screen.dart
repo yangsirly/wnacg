@@ -25,6 +25,13 @@ const Key favoriteImportSavedSessionCardKey = Key(
 const Key favoriteImportPostSaveBannerKey = Key(
   'FAVORITE_IMPORT_POST_SAVE_BANNER',
 );
+const Key favoriteImportClearRecordsKey = Key('FAVORITE_IMPORT_CLEAR_RECORDS');
+const Key favoriteImportSelectAllReviewFirstKey = Key(
+  'FAVORITE_IMPORT_SELECT_ALL_REVIEW_FIRST',
+);
+const Key favoriteImportClearAllReviewKey = Key(
+  'FAVORITE_IMPORT_CLEAR_ALL_REVIEW',
+);
 
 /// Pulls PicACG or E-Hentai favorites, matches them on WNACG, and saves the
 /// accepted works into a local reading list. It does not write cloud favorites.
@@ -90,6 +97,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
   var _restoring = true;
   var _activeAction = _ImportAction.none;
   var _cancel = false;
+  var _clearEpoch = 0;
   var _phaseFilter = _ImportPhaseFilter.all;
   int _matchCompleted = 0;
   int _matchTotal = 0;
@@ -174,16 +182,21 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       if (!mounted || saved == null) {
         return;
       }
+      final normalized = applyDefaultReviewSelections(saved);
+      final upgraded = !identical(normalized, saved);
       setState(() {
-        _checkpoint = saved;
-        _source = saved.source == 'eh' ? 'eh' : 'pica';
-        if (saved.listName.isNotEmpty) {
-          _listName.text = saved.listName;
+        _checkpoint = normalized;
+        _source = normalized.source == 'eh' ? 'eh' : 'pica';
+        if (normalized.listName.isNotEmpty) {
+          _listName.text = normalized.listName;
         }
-        if (saved.paused && saved.pauseReason.isNotEmpty) {
-          _error = saved.pauseReason;
+        if (normalized.paused && normalized.pauseReason.isNotEmpty) {
+          _error = normalized.pauseReason;
         }
       });
+      if (upgraded) {
+        unawaited(_store.save(normalized).catchError((_) {}));
+      }
     } catch (_) {
       if (mounted) {
         setState(() => _error = '读取导入进度失败，请稍后重试');
@@ -278,14 +291,76 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     return confirmed == true;
   }
 
-  Future<void> _saveCheckpointSafe(ImportCheckpoint checkpoint) async {
+  Future<void> _saveCheckpointSafe(
+    ImportCheckpoint checkpoint, {
+    int? epoch,
+  }) async {
+    if (epoch != null && epoch != _clearEpoch) {
+      return;
+    }
     try {
       await _store.save(checkpoint);
     } catch (_) {
-      if (mounted) {
+      if (mounted && (epoch == null || epoch == _clearEpoch)) {
         setState(() => _error = '保存导入进度失败，请稍后重试');
       }
       rethrow;
+    }
+  }
+
+  Future<void> _clearRecords() async {
+    if (_restoring || _checkpoint == null) {
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('清除导入记录？'),
+        content: const Text(
+          '这会取消正在进行的任务（如有），并彻底清除本机保存的导入进度和结果列表，不会影响已保存的登录凭据或我的清单。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认清除'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) {
+      return;
+    }
+    _cancel = true;
+    _clearEpoch++;
+    try {
+      await _store.clear();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _checkpoint = null;
+        _error = null;
+        _phaseFilter = _ImportPhaseFilter.all;
+        _activeAction = _ImportAction.none;
+        _matchCompleted = 0;
+        _matchTotal = 0;
+        _matchCurrentTitle = '';
+        _retryingIndex = null;
+        _retryingQuery = '';
+        _lastRetriedIndex = null;
+        _lastSaveSummary = null;
+      });
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('已清除导入记录')));
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = '清除导入记录失败，请稍后重试');
+      }
     }
   }
 
@@ -428,19 +503,20 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     if (clearPica || clearEh) {
       await _refreshCredentialStatus();
     }
+    final epoch = _clearEpoch;
     final current = _checkpoint;
     if (current != null && current.source == source) {
       final paused = current.copyWith(paused: true, pauseReason: reason);
       try {
-        await _store.save(paused);
-        if (mounted) {
+        await _saveCheckpointSafe(paused, epoch: epoch);
+        if (mounted && epoch == _clearEpoch) {
           setState(() => _checkpoint = paused);
         }
       } catch (_) {
         storageError = '保存暂停进度失败，请稍后重试';
       }
     }
-    if (mounted) {
+    if (mounted && epoch == _clearEpoch) {
       setState(() => _error = storageError ?? reason);
     }
   }
@@ -459,11 +535,14 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     required bool validateReturnedPage,
   }) async {
     var checkpoint = initial;
+    final epoch = _clearEpoch;
     var pagesFetched = 0;
     Set<String>? previousPageIds;
     while (!checkpoint.pullComplete) {
-      if (_cancel || !mounted) {
-        await _pause('已暂停', source: checkpoint.source);
+      if (_cancel || !mounted || epoch != _clearEpoch) {
+        if (epoch == _clearEpoch) {
+          await _pause('已暂停', source: checkpoint.source);
+        }
         return;
       }
       if (pagesFetched >= _maxPullPagesPerRun) {
@@ -472,8 +551,10 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       }
       final requestedPage = checkpoint.nextPage;
       final page = await fetchPage(requestedPage);
-      if (_cancel || !mounted) {
-        await _pause('已暂停', source: checkpoint.source);
+      if (_cancel || !mounted || epoch != _clearEpoch) {
+        if (epoch == _clearEpoch) {
+          await _pause('已暂停', source: checkpoint.source);
+        }
         return;
       }
       if (validateReturnedPage && page.returnedPage != requestedPage) {
@@ -502,19 +583,26 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         page: requestedPage,
         lastPage: page.lastPage,
       );
-      await _saveCheckpointSafe(checkpoint);
+      await _saveCheckpointSafe(checkpoint, epoch: epoch);
+      if (epoch != _clearEpoch) {
+        return;
+      }
       pagesFetched++;
       if (mounted) {
         setState(() => _checkpoint = checkpoint);
       }
       if (!checkpoint.pullComplete) {
-        if (_cancel || !mounted) {
-          await _pause('已暂停', source: checkpoint.source);
+        if (_cancel || !mounted || epoch != _clearEpoch) {
+          if (epoch == _clearEpoch) {
+            await _pause('已暂停', source: checkpoint.source);
+          }
           return;
         }
         await _wait(favoriteImportGap);
-        if (_cancel || !mounted) {
-          await _pause('已暂停', source: checkpoint.source);
+        if (_cancel || !mounted || epoch != _clearEpoch) {
+          if (epoch == _clearEpoch) {
+            await _pause('已暂停', source: checkpoint.source);
+          }
           return;
         }
       }
@@ -714,6 +802,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       _matchTotal = pendingItems.length;
       _matchCurrentTitle = pendingItems.isEmpty ? '' : pendingItems.first.title;
     });
+    final epoch = _clearEpoch;
     try {
       await _ensureFold();
       var lastProgressCompleted = 0;
@@ -723,8 +812,11 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         search: _search,
         wait: _wait,
         fold: _fold,
-        cancelled: () => _cancel || !mounted,
+        cancelled: () => _cancel || !mounted || epoch != _clearEpoch,
         onProgress: (progress) async {
+          if (epoch != _clearEpoch) {
+            return;
+          }
           lastProgressCompleted = progress.completed;
           if (mounted) {
             setState(() {
@@ -737,30 +829,33 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
           if (progress.completed - savedAtCompleted >=
               _matchCheckpointSaveInterval) {
             savedAtCompleted = progress.completed;
-            await _saveCheckpointSafe(progress.checkpoint);
+            await _saveCheckpointSafe(progress.checkpoint, epoch: epoch);
           }
         },
       );
+      if (epoch != _clearEpoch) {
+        return;
+      }
       final needsFinalSave =
           run.paused ||
           current.paused ||
           lastProgressCompleted != savedAtCompleted ||
           savedAtCompleted == 0;
       if (needsFinalSave) {
-        await _saveCheckpointSafe(run.checkpoint);
+        await _saveCheckpointSafe(run.checkpoint, epoch: epoch);
       }
-      if (mounted) {
+      if (mounted && epoch == _clearEpoch) {
         setState(() {
           _checkpoint = run.checkpoint;
           _error = run.paused ? run.checkpoint.pauseReason : null;
         });
       }
     } catch (_) {
-      if (mounted && _error == null) {
+      if (mounted && epoch == _clearEpoch && _error == null) {
         setState(() => _error = '匹配失败，请稍后重试');
       }
     } finally {
-      if (mounted) {
+      if (mounted && epoch == _clearEpoch) {
         setState(() {
           _activeAction = _ImportAction.none;
           _matchCompleted = 0;
@@ -935,6 +1030,44 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     );
   }
 
+  void _selectFirstForAllReview() {
+    final current = _activeCheckpoint;
+    if (_busy || _restoring || current == null) {
+      return;
+    }
+    final next = selectFirstForAllReview(current);
+    if (identical(next, current)) {
+      return;
+    }
+    setState(() => _checkpoint = next);
+    unawaited(
+      _store.save(next).catchError((_) {
+        if (mounted) {
+          setState(() => _error = '保存选择失败，请稍后重试');
+        }
+      }),
+    );
+  }
+
+  void _clearAllReviewSelections() {
+    final current = _activeCheckpoint;
+    if (_busy || _restoring || current == null) {
+      return;
+    }
+    final next = clearAllReviewSelections(current);
+    if (identical(next, current)) {
+      return;
+    }
+    setState(() => _checkpoint = next);
+    unawaited(
+      _store.save(next).catchError((_) {
+        if (mounted) {
+          setState(() => _error = '保存选择失败，请稍后重试');
+        }
+      }),
+    );
+  }
+
   Future<void> _openSavedReadingList(String listName) async {
     if (!mounted) {
       return;
@@ -1022,8 +1155,9 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       _cancel = false;
       _checkpoint = pendingCheckpoint;
     });
+    final epoch = _clearEpoch;
     try {
-      await _saveCheckpointSafe(pendingCheckpoint);
+      await _saveCheckpointSafe(pendingCheckpoint, epoch: epoch);
       await _ensureFold();
       final lastRetryAt = _lastSingleRetryAt;
       if (lastRetryAt != null) {
@@ -1032,7 +1166,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
           await _wait(favoriteImportGap - elapsed);
         }
       }
-      if (!mounted || _cancel) {
+      if (!mounted || _cancel || epoch != _clearEpoch) {
         return;
       }
       final single = await matchSingleItem(
@@ -1041,12 +1175,12 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         wait: _wait,
         fold: _fold,
         gap: favoriteImportGap,
-        cancelled: () => _cancel || !mounted,
+        cancelled: () => _cancel || !mounted || epoch != _clearEpoch,
       );
       if (single.searched) {
         _lastSingleRetryAt = DateTime.now();
       }
-      if (!mounted) {
+      if (!mounted || epoch != _clearEpoch) {
         return;
       }
       final updatedItems = List<ImportItem>.of(pendingCheckpoint.items);
@@ -1058,8 +1192,8 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         paused: single.paused,
         pauseReason: single.paused ? single.pauseReason : '',
       );
-      await _saveCheckpointSafe(updatedCheckpoint);
-      if (mounted) {
+      await _saveCheckpointSafe(updatedCheckpoint, epoch: epoch);
+      if (mounted && epoch == _clearEpoch) {
         setState(() {
           _checkpoint = updatedCheckpoint;
           _error = single.paused ? single.pauseReason : null;
@@ -1069,11 +1203,11 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         ).showSnackBar(SnackBar(content: Text(_retryOutcomeNotice(single))));
       }
     } catch (_) {
-      if (mounted && _error == null) {
+      if (mounted && epoch == _clearEpoch && _error == null) {
         setState(() => _error = '重新匹配失败，请稍后重试');
       }
     } finally {
-      if (mounted) {
+      if (mounted && epoch == _clearEpoch) {
         setState(() {
           _activeAction = _ImportAction.none;
           _retryingIndex = null;
@@ -1314,6 +1448,60 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     );
   }
 
+  Widget _buildReviewBatchActions(List<ImportItem> items, {required bool disabled}) {
+    var reviewWithCandidates = 0;
+    var selectedReview = 0;
+    for (final item in items) {
+      if (item.phase == ImportItemPhase.review && item.candidates.isNotEmpty) {
+        reviewWithCandidates++;
+        if (item.wnacgId != null) {
+          selectedReview++;
+        }
+      }
+    }
+    if (reviewWithCandidates == 0) {
+      return const SizedBox.shrink();
+    }
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 2,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            '待确认已选 $selectedReview / $reviewWithCandidates',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          TextButton(
+            key: favoriteImportSelectAllReviewFirstKey,
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            onPressed: disabled ? null : _selectFirstForAllReview,
+            child: const Text('全部选首项'),
+          ),
+          if (selectedReview > 0)
+            TextButton(
+              key: favoriteImportClearAllReviewKey,
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              onPressed: disabled ? null : _clearAllReviewSelections,
+              child: const Text('取消全选'),
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final checkpoint = _activeCheckpoint;
@@ -1347,6 +1535,12 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
             TextButton(
               onPressed: _cancel ? null : () => setState(() => _cancel = true),
               child: const Text('暂停'),
+            ),
+          if (!_restoring && _checkpoint != null)
+            TextButton(
+              key: favoriteImportClearRecordsKey,
+              onPressed: _clearRecords,
+              child: const Text('清除记录'),
             ),
         ],
       ),
@@ -1532,7 +1726,13 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
             SliverPadding(
               padding: const EdgeInsets.only(top: 8),
               sliver: SliverToBoxAdapter(
-                child: _buildPhaseFilterRow(items, activeFilter),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _buildPhaseFilterRow(items, activeFilter),
+                    _buildReviewBatchActions(items, disabled: disabled),
+                  ],
+                ),
               ),
             ),
           if (filteredEntries.isNotEmpty)

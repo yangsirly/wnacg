@@ -484,7 +484,7 @@ void main() {
     );
 
     testWidgets(
-      'LabScreen mentions 个性发现 and disabled RecommendDiscoveryScreen offers direct button to RecommendScreen with zero network calls',
+      'LabScreen excludes 阅读偏好 and disabled RecommendDiscoveryScreen offers direct button to RecommendScreen with zero network calls',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(390, 844));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -492,8 +492,8 @@ void main() {
         await tester.pumpWidget(const MaterialApp(home: LabScreen()));
         await tester.pumpAndSettle();
 
-        expect(find.text('阅读偏好'), findsOneWidget);
-        expect(find.textContaining('个性发现'), findsOneWidget);
+        expect(find.text('阅读偏好'), findsNothing);
+        expect(find.textContaining('个性发现'), findsNothing);
         expect(find.textContaining('发现新作'), findsNothing);
         expect(find.textContaining('查找新作'), findsNothing);
 

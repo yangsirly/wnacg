@@ -39,7 +39,6 @@ import 'package:wnacg/lab/discover/discover_screen.dart';
 import 'package:wnacg/lab/discover/discover_store.dart';
 import 'package:wnacg/lab/lab_screen.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
-import 'package:wnacg/lab/recommend/recommend_screen.dart';
 import 'package:wnacg/main.dart' as app show MyApp;
 import 'package:wnacg/screens/app_screen.dart';
 import 'package:wnacg/screens/browser_screen.dart';
@@ -360,13 +359,15 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // LabScreen exposes recommendation & 发现筛选 only; 发现筛选 is OFF by default.
+      // LabScreen exposes 发现筛选 & 画师关注; 阅读偏好 moved to 我的书架 AppBar.
       expect(discoverEnabled.value, isFalse);
-      expect(find.byKey(labRecommendEntryKey), findsOneWidget);
-      expect(find.text('阅读偏好'), findsOneWidget);
+      expect(find.byKey(labRecommendEntryKey), findsNothing);
+      expect(find.text('阅读偏好'), findsNothing);
       expect(find.byKey(labDiscoverSwitchKey), findsOneWidget);
       expect(find.text('发现筛选'), findsOneWidget);
       expect(find.byKey(labDiscoverEntryKey), findsNothing);
+      expect(find.byKey(labCreatorWatchEntryKey), findsOneWidget);
+      expect(find.text('画师关注'), findsOneWidget);
       expect(
         tester.widget<SwitchListTile>(find.byKey(labDiscoverSwitchKey)).value,
         isFalse,
@@ -416,46 +417,29 @@ void main() {
         isTrue,
       );
 
-      // Use Lab's production builders as well as the gesture stubs below.
       // Back is dispatched on the first mounted frame, before route settling
-      // or waiting for either screen's local asynchronous load.
-      for (final (entryKey, pageType) in <(Key, Type)>[
-        (labRecommendEntryKey, RecommendScreen),
-        (labDiscoverEntryKey, DiscoverScreen),
-      ]) {
-        await tester.tap(find.byKey(entryKey));
-        await tester.pump();
-        // The first mounted frame is offstage for Hero measurement. Include
-        // it without advancing the transition before the immediate Back.
-        final page = find.byType(pageType, skipOffstage: false);
-        expect(page, findsOneWidget);
-        final route = ModalRoute.of(tester.element(page))!;
-        expect(route.isCurrent, isTrue);
-        // Join the real local loads even if a subsequent assertion fails.
-        // These joins happen only in cleanup, never before the immediate back.
-        if (pageType == RecommendScreen) {
-          final pending = labTagRecommendController.ensureOptInLoaded();
-          addTearDown(
-            () => runRealAsync<void>(tester, () async {
-              await pending;
-            }),
-          );
-        } else {
-          final pending = discoverMatcherProvider.ensureLoaded();
-          addTearDown(
-            () => runRealAsync<void>(tester, () async {
-              await pending;
-            }),
-          );
-        }
-        await tester.binding.handlePopRoute();
-        await tester.pump();
-        expect(route.isCurrent, isFalse);
-        await tester.pumpAndSettle();
-        expect(page, findsNothing);
-        expect(find.byType(LabScreen), findsOneWidget);
-        expect(find.byKey(labDiscoverEntryKey).hitTestable(), findsOneWidget);
-      }
+      // or waiting for Discover's local asynchronous load.
+      await tester.tap(find.byKey(labDiscoverEntryKey));
+      await tester.pump();
+      // The first mounted frame is offstage for Hero measurement. Include
+      // it without advancing the transition before the immediate Back.
+      final page = find.byType(DiscoverScreen, skipOffstage: false);
+      expect(page, findsOneWidget);
+      final route = ModalRoute.of(tester.element(page))!;
+      expect(route.isCurrent, isTrue);
+      final pending = discoverMatcherProvider.ensureLoaded();
+      addTearDown(
+        () => runRealAsync<void>(tester, () async {
+          await pending;
+        }),
+      );
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(route.isCurrent, isFalse);
+      await tester.pumpAndSettle();
+      expect(page, findsNothing);
+      expect(find.byType(LabScreen), findsOneWidget);
+      expect(find.byKey(labDiscoverEntryKey).hitTestable(), findsOneWidget);
 
       // Toggling back off disables and hides the navigation entry again.
       await tester.tap(find.byKey(labDiscoverSwitchKey));
@@ -481,7 +465,7 @@ void main() {
   );
 
   testWidgets(
-    'LabScreen routes to recommendation and opt-in discover pages cleanly under low motion',
+    'LabScreen routes to opt-in discover page cleanly under low motion without 阅读偏好',
     (tester) async {
       await initEnv(tester, 'lab_routes_');
 
@@ -493,13 +477,6 @@ void main() {
             child: child!,
           ),
           home: LabScreen(
-            recommendBuilderForTest: (_) => Scaffold(
-              appBar: AppBar(title: const Text('阅读偏好')),
-              body: const Focus(
-                autofocus: true,
-                child: Center(child: Text('RECOMMEND_ROUTE_STUB')),
-              ),
-            ),
             discoverBuilderForTest: (_) => Scaffold(
               appBar: AppBar(title: const Text('发现筛选')),
               body: const Focus(
@@ -512,30 +489,8 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Recommendation route opens immediately from LabScreen.
-      await tester.tap(find.byKey(labRecommendEntryKey));
-      await pumpUntil(
-        tester,
-        () => find.text('RECOMMEND_ROUTE_STUB').evaluate().isNotEmpty,
-      );
-      await tester.pumpAndSettle();
-      final recommendContext = tester.element(
-        find.text('RECOMMEND_ROUTE_STUB'),
-      );
-      final recommendFocus = Focus.of(recommendContext);
-      recommendFocus.requestFocus();
-      await tester.pump();
-      expect(recommendFocus.hasPrimaryFocus, isTrue);
-      expect(FocusScope.of(recommendContext).hasFocus, isTrue);
-      expect(find.byType(BackButton), findsOneWidget);
-      await tester.pageBack();
-      await tester.pumpAndSettle();
-      expect(find.text('RECOMMEND_ROUTE_STUB'), findsNothing);
-      expect(find.byType(LabScreen), findsOneWidget);
-      expect(
-        Navigator.of(tester.element(find.byType(LabScreen))).canPop(),
-        isFalse,
-      );
+      expect(find.byKey(labRecommendEntryKey), findsNothing);
+      expect(find.text('阅读偏好'), findsNothing);
 
       // Discover route stays gated until explicitly enabled.
       expect(find.byKey(labDiscoverEntryKey), findsNothing);

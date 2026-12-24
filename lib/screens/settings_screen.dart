@@ -444,7 +444,7 @@ class _LabSettingTile extends StatelessWidget {
     return ListTile(
       key: settingsLabEntryKey,
       title: const Text('实验室'),
-      subtitle: const Text('阅读偏好与发现筛选等可选实验功能'),
+      subtitle: const Text('发现筛选与画师关注等可选实验功能'),
       trailing: const Icon(Icons.chevron_right),
       onTap: () {
         Navigator.of(context).push(

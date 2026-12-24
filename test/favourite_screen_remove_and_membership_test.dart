@@ -362,16 +362,21 @@ void main() {
         expect(selectorRect.left, greaterThanOrEqualTo(0));
         expect(selectorRect.right, lessThanOrEqualTo(320));
 
+        expect(find.byKey(favouriteRecommendEntryKey), findsOneWidget);
         expect(find.byKey(favouriteShareMenuButtonKey), findsOneWidget);
         expect(find.byKey(mainTabSettingsActionKey), findsOneWidget);
         final selectorDx = selectorRect.center.dx;
+        final recommendDx = tester
+            .getCenter(find.byKey(favouriteRecommendEntryKey))
+            .dx;
         final shareDx = tester
             .getCenter(find.byKey(favouriteShareMenuButtonKey))
             .dx;
         final settingsDx = tester
             .getCenter(find.byKey(mainTabSettingsActionKey))
             .dx;
-        expect(selectorDx, lessThan(shareDx));
+        expect(selectorDx, lessThan(recommendDx));
+        expect(recommendDx, lessThan(shareDx));
         expect(shareDx, lessThan(settingsDx));
 
         // Single-row local shortcuts keep 阅读历史, 我的清单, 下载 without duplicates.

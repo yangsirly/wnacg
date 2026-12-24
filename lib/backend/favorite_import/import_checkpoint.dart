@@ -52,6 +52,7 @@ class ImportItem {
     this.query = '',
     this.queryOverride = '',
     this.wnacgId,
+    this.choiceCleared = false,
     this.candidates = const <ImportCandidate>[],
   });
 
@@ -62,6 +63,7 @@ class ImportItem {
   final String query;
   final String queryOverride;
   final int? wnacgId;
+  final bool choiceCleared;
   final List<ImportCandidate> candidates;
 
   ImportItem copyWith({
@@ -70,6 +72,7 @@ class ImportItem {
     String? queryOverride,
     int? wnacgId,
     bool clearWnacgId = false,
+    bool? choiceCleared,
     List<ImportCandidate>? candidates,
   }) {
     return ImportItem(
@@ -80,6 +83,7 @@ class ImportItem {
       query: query ?? this.query,
       queryOverride: queryOverride ?? this.queryOverride,
       wnacgId: clearWnacgId ? null : (wnacgId ?? this.wnacgId),
+      choiceCleared: choiceCleared ?? this.choiceCleared,
       candidates: candidates ?? this.candidates,
     );
   }
@@ -92,6 +96,7 @@ class ImportItem {
     if (query.isNotEmpty) 'query': query,
     if (queryOverride.isNotEmpty) 'queryOverride': queryOverride,
     if (wnacgId != null) 'wnacgId': wnacgId,
+    if (choiceCleared) 'choiceCleared': true,
     if (candidates.isNotEmpty)
       'candidates': candidates.map((c) => c.toJson()).toList(),
   };
@@ -131,6 +136,7 @@ class ImportItem {
           ? raw['queryOverride'] as String
           : '',
       wnacgId: wnacgId is int && wnacgId > 0 ? wnacgId : null,
+      choiceCleared: raw['choiceCleared'] == true,
       candidates: candidates,
     );
   }
@@ -294,6 +300,7 @@ ImportItem applyTitleMatch(ImportItem item, TitleMatch match) {
         phase: ImportItemPhase.high,
         query: match.query,
         wnacgId: exact.isEmpty ? null : exact.first.id,
+        choiceCleared: false,
         candidates: candidates,
       );
     case MatchConfidence.review:
@@ -302,6 +309,7 @@ ImportItem applyTitleMatch(ImportItem item, TitleMatch match) {
         query: match.query,
         wnacgId: candidates.isEmpty ? null : candidates.first.id,
         clearWnacgId: candidates.isEmpty,
+        choiceCleared: false,
         candidates: candidates,
       );
     case MatchConfidence.miss:
@@ -309,6 +317,7 @@ ImportItem applyTitleMatch(ImportItem item, TitleMatch match) {
         phase: ImportItemPhase.miss,
         query: match.query,
         clearWnacgId: true,
+        choiceCleared: false,
         candidates: candidates,
       );
   }
@@ -319,14 +328,80 @@ ImportItem chooseCandidate(ImportItem item, int wnacgId) {
   if (!known || item.phase != ImportItemPhase.review) {
     return item;
   }
-  return item.copyWith(wnacgId: wnacgId);
+  return item.copyWith(wnacgId: wnacgId, choiceCleared: false);
 }
 
 ImportItem clearCandidateChoice(ImportItem item) {
-  if (item.phase != ImportItemPhase.review || item.wnacgId == null) {
+  if (item.phase != ImportItemPhase.review ||
+      (item.wnacgId == null && item.choiceCleared)) {
     return item;
   }
-  return item.copyWith(clearWnacgId: true);
+  return item.copyWith(clearWnacgId: true, choiceCleared: true);
+}
+
+/// Auto-selects the first candidate for legacy review items that have no
+/// saved selection and were not explicitly unchecked by the user.
+ImportCheckpoint applyDefaultReviewSelections(ImportCheckpoint checkpoint) {
+  var changed = false;
+  final nextItems = <ImportItem>[];
+  for (final item in checkpoint.items) {
+    if (item.phase == ImportItemPhase.review &&
+        item.wnacgId == null &&
+        !item.choiceCleared &&
+        item.candidates.isNotEmpty) {
+      changed = true;
+      nextItems.add(
+        item.copyWith(wnacgId: item.candidates.first.id, choiceCleared: false),
+      );
+    } else {
+      nextItems.add(item);
+    }
+  }
+  if (!changed) {
+    return checkpoint;
+  }
+  return checkpoint.copyWith(items: nextItems);
+}
+
+/// Selects the first candidate for every review item that has candidates.
+ImportCheckpoint selectFirstForAllReview(ImportCheckpoint checkpoint) {
+  var changed = false;
+  final nextItems = <ImportItem>[];
+  for (final item in checkpoint.items) {
+    if (item.phase == ImportItemPhase.review &&
+        item.candidates.isNotEmpty &&
+        (item.wnacgId != item.candidates.first.id || item.choiceCleared)) {
+      changed = true;
+      nextItems.add(
+        item.copyWith(wnacgId: item.candidates.first.id, choiceCleared: false),
+      );
+    } else {
+      nextItems.add(item);
+    }
+  }
+  if (!changed) {
+    return checkpoint;
+  }
+  return checkpoint.copyWith(items: nextItems);
+}
+
+/// Unselects all review items and marks them as explicitly cleared.
+ImportCheckpoint clearAllReviewSelections(ImportCheckpoint checkpoint) {
+  var changed = false;
+  final nextItems = <ImportItem>[];
+  for (final item in checkpoint.items) {
+    if (item.phase == ImportItemPhase.review &&
+        (item.wnacgId != null || !item.choiceCleared)) {
+      changed = true;
+      nextItems.add(clearCandidateChoice(item));
+    } else {
+      nextItems.add(item);
+    }
+  }
+  if (!changed) {
+    return checkpoint;
+  }
+  return checkpoint.copyWith(items: nextItems);
 }
 
 ImportItem retryWithQuery(ImportItem item, String query) {
@@ -338,6 +413,7 @@ ImportItem retryWithQuery(ImportItem item, String query) {
     phase: ImportItemPhase.pending,
     queryOverride: trimmed,
     clearWnacgId: true,
+    choiceCleared: false,
     candidates: const <ImportCandidate>[],
   );
 }

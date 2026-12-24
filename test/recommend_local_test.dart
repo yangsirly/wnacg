@@ -41,6 +41,7 @@ import 'package:wnacg/lab/shelf/shelf_repository.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
+import 'package:wnacg/screens/favourite_screen.dart';
 
 import 'support/reveal_recommend_action.dart';
 import 'package:wnacg/screens/settings_screen.dart';
@@ -1301,9 +1302,9 @@ void main() {
     },
   );
 
-  group('Single Lab entry route, detail feedback & 320dp narrow-screen layout', () {
+  group('Bookshelf AppBar entry, detail feedback & 320dp narrow-screen layout', () {
     testWidgets(
-      'routes solely via Settings -> 实验室 -> RecommendScreen with default OFF and no duplicate external entries',
+      'routes directly from 我的书架 AppBar to RecommendScreen with default OFF and no Lab/Settings entry',
       (tester) async {
         await initIsolatedStorage(tester, 'entries_');
 
@@ -1345,7 +1346,7 @@ void main() {
         expect(find.byKey(labRecommendEntryKey), findsNothing);
         expect(find.text('阅读偏好'), findsNothing);
 
-        // 2. SettingsScreen exposes no direct recommendation entry; routes via 实验室 -> RecommendScreen.
+        // 2. SettingsScreen and LabScreen expose no recommendation entry.
         await tester.pumpWidget(
           MaterialApp(
             key: UniqueKey(),
@@ -1389,10 +1390,27 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(LabScreen), findsOneWidget);
-        expect(find.byKey(labRecommendEntryKey), findsOneWidget);
-        expect(find.text('阅读偏好'), findsOneWidget);
+        expect(find.byKey(labRecommendEntryKey), findsNothing);
+        expect(find.text('阅读偏好'), findsNothing);
 
-        await tester.tap(find.byKey(labRecommendEntryKey));
+        // 3. FavouriteScreen (我的书架) AppBar routes directly to RecommendScreen.
+        await tester.pumpWidget(
+          MaterialApp(
+            key: UniqueKey(),
+            theme: lightTheme,
+            home: const FavouriteScreen(inMainTab: true),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final recommendEntry = find.descendant(
+          of: find.byType(AppBar),
+          matching: find.byKey(favouriteRecommendEntryKey),
+        );
+        expect(recommendEntry, findsOneWidget);
+        expect(find.byTooltip('阅读偏好'), findsOneWidget);
+
+        await tester.tap(recommendEntry);
         await pumpUntil(
           tester,
           () => find.byKey(recommendOptInCardKey).evaluate().isNotEmpty,
@@ -1401,6 +1419,8 @@ void main() {
 
         expect(find.byType(RecommendScreen), findsOneWidget);
         expect(find.byKey(recommendOptInCardKey), findsOneWidget);
+        expect(find.text('开启本地阅读偏好'), findsOneWidget);
+        expect(find.textContaining('（实验）'), findsNothing);
         expect(find.byKey(recommendRankedListKey), findsNothing);
         expect(labTagRecommendController.isEnabled, isFalse);
         expect(tester.takeException(), isNull);

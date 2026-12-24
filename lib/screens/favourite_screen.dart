@@ -11,6 +11,7 @@ import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/login_state.dart';
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/lab/recommend/recommend_screen.dart';
 import 'package:wnacg/lab/share/reading_list_codec.dart';
 import 'package:wnacg/lab/share/reading_lists_screen.dart' show copyReadingList;
 import 'package:wnacg/lab/share/shelf_lists.dart';
@@ -36,6 +37,7 @@ const Key favouriteLocalReadingListsEntryKey = Key(
 );
 const Key favouriteHistoryEntryKey = Key('FAVOURITE_HISTORY_ENTRY');
 const Key favouriteDownloadsEntryKey = Key('FAVOURITE_DOWNLOADS_ENTRY');
+const Key favouriteRecommendEntryKey = Key('FAVOURITE_RECOMMEND_ENTRY');
 const Key favouritePartitionSelectorKey = Key('FAVOURITE_PARTITION_SELECTOR');
 const Key favouriteShareMenuButtonKey = Key('FAVOURITE_SHARE_MENU_BUTTON');
 const Key favouriteCopyShareMenuKey = Key('FAVOURITE_COPY_SHARE_MENU');
@@ -1019,6 +1021,18 @@ class _FavouriteScreenState extends State<FavouriteScreen>
         title: _buildAppBarTitle(context, isLoggedIn),
         automaticallyImplyLeading: !widget.inMainTab,
         actions: [
+          IconButton(
+            key: favouriteRecommendEntryKey,
+            tooltip: '阅读偏好',
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const RecommendScreen(),
+                ),
+              );
+            },
+            icon: const Icon(Icons.auto_awesome_outlined),
+          ),
           if (isLoggedIn)
             PopupMenuButton<_FavouriteShareAction>(
               key: favouriteShareMenuButtonKey,

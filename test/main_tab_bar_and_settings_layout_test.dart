@@ -405,7 +405,10 @@ void main() {
       await tester.pumpAndSettle();
       expectCleanBar(
         screen: find.byType(FavouriteScreen),
-        orderedActionKeys: const <Key>[mainTabSettingsActionKey],
+        orderedActionKeys: const <Key>[
+          favouriteRecommendEntryKey,
+          mainTabSettingsActionKey,
+        ],
       );
       expect(find.byKey(favouriteHistoryEntryKey), findsOneWidget);
       expect(find.byKey(favouriteLocalReadingListsEntryKey), findsOneWidget);

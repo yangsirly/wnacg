@@ -68,7 +68,7 @@ void main() {
 
   for (final viewport in viewports) {
     for (final enabled in <bool>[false, true]) {
-      testWidgets('recommendation and discovery semantics stay separate '
+      testWidgets('creator watch and discovery semantics stay separate '
           '(${viewport.name}, ${enabled ? 'ON' : 'OFF'})', (tester) async {
         final semanticsHandle = tester.ensureSemantics();
         tester.view.physicalSize = viewport.size;
@@ -93,10 +93,10 @@ void main() {
                     context,
                   ).copyWith(textScaler: TextScaler.linear(viewport.textScale)),
                   child: LabScreen(
-                    recommendBuilderForTest: (_) =>
-                        const Scaffold(body: Text('recommendation stub')),
                     discoverBuilderForTest: (_) =>
                         const Scaffold(body: Text('discovery stub')),
+                    creatorWatchBuilderForTest: (_) =>
+                        const Scaffold(body: Text('creator watch stub')),
                   ),
                 ),
               ),
@@ -104,14 +104,15 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          final recFinder = find.byKey(labRecommendEntryKey);
+          expect(find.byKey(labRecommendEntryKey), findsNothing);
+          final creatorFinder = find.byKey(labCreatorWatchEntryKey);
           final switchFinder = find.byKey(labDiscoverSwitchKey);
           final discoverFinder = find.byKey(labDiscoverEntryKey);
-          expect(recFinder, findsOneWidget);
+          expect(creatorFinder, findsOneWidget);
           expect(switchFinder, findsOneWidget);
 
-          final recWidgetRect = tester.getRect(recFinder);
-          final recNode = tester.getSemantics(recFinder);
+          final creatorWidgetRect = tester.getRect(creatorFinder);
+          final creatorNode = tester.getSemantics(creatorFinder);
           final switchNode = tester.getSemantics(switchFinder);
           final labNode = tester.getSemantics(find.byType(LabScreen));
           var root = labNode;
@@ -122,17 +123,25 @@ void main() {
           Rect globalRect(SemanticsNode node) => records
               .singleWhere((record) => identical(record.node, node))
               .rect;
-          final recRect = globalRect(recNode);
+          final creatorRect = globalRect(creatorNode);
           final switchRect = globalRect(switchNode);
-          final recData = recNode.getSemanticsData();
+          final creatorData = creatorNode.getSemanticsData();
           final switchData = switchNode.getSemanticsData();
 
-          expect(recData.label, contains('阅读偏好'));
-          expect(recData.hasAction(SemanticsAction.tap), isTrue);
-          expect(recRect.height, closeTo(recWidgetRect.height, 1));
-          expect(recRect.width, closeTo(recWidgetRect.width, 1));
-          expect(recRect.overlaps(switchRect), isFalse);
-          expect(recRect.contains(switchRect.center), isFalse);
+          expect(creatorData.label, contains('画师关注'));
+          expect(creatorData.hasAction(SemanticsAction.tap), isTrue);
+          expect(creatorRect.width, closeTo(creatorWidgetRect.width, 1));
+          if (viewport.textScale == 1) {
+            expect(creatorRect.height, closeTo(creatorWidgetRect.height, 1));
+          } else {
+            expect(creatorRect.height, greaterThan(0));
+            expect(
+              creatorRect.height,
+              lessThanOrEqualTo(creatorWidgetRect.height + 1),
+            );
+          }
+          expect(creatorRect.overlaps(switchRect), isFalse);
+          expect(creatorRect.contains(switchRect.center), isFalse);
 
           // A real discover toggle remains exposed as a separate actionable,
           // stateful control; no action is invoked by this regression test.
@@ -140,7 +149,7 @@ void main() {
           expect(toggled, isNotNull);
           expect(switchData.hasAction(SemanticsAction.tap), isTrue);
           expect(toggled, enabled);
-          expect(_isDescendantOf(switchNode, recNode), isFalse);
+          expect(_isDescendantOf(switchNode, creatorNode), isFalse);
 
           if (enabled) {
             expect(discoverFinder, findsOneWidget);
@@ -151,16 +160,16 @@ void main() {
               discoverNode.getSemanticsData().hasAction(SemanticsAction.tap),
               isTrue,
             );
-            expect(identical(recNode.parent, discoverNode.parent), isTrue);
-            expect(recRect.overlaps(discoverRect), isFalse);
-            expect(recRect.overlaps(switchRect), isFalse);
+            expect(identical(creatorNode.parent, discoverNode.parent), isTrue);
+            expect(creatorRect.overlaps(discoverRect), isFalse);
+            expect(creatorRect.overlaps(switchRect), isFalse);
             expect(_isDescendantOf(switchNode, discoverNode), isTrue);
             expect(_containsRect(discoverRect, switchRect), isTrue);
           } else {
             expect(discoverFinder, findsNothing);
             // In the clipped, large-text viewport this guards against the
-            // recommendation semantics node expanding to the whole card.
-            expect(recRect.height, lessThan(300));
+            // creator-watch semantics node expanding to the whole card.
+            expect(creatorRect.height, lessThan(300));
           }
         } finally {
           await tester.pumpWidget(const SizedBox.shrink());

@@ -337,6 +337,7 @@ void main() {
         final cleared = clearCandidateChoice(switched);
         expect(cleared.phase, ImportItemPhase.review);
         expect(cleared.wnacgId, isNull);
+        expect(cleared.choiceCleared, isTrue);
 
         final emptyReview = applyTitleMatch(
           base,
@@ -348,6 +349,82 @@ void main() {
         );
         expect(emptyReview.phase, ImportItemPhase.review);
         expect(emptyReview.wnacgId, isNull);
+      },
+    );
+
+    test(
+      'applyDefaultReviewSelections upgrades legacy checkpoints while preserving manual clears',
+      () {
+        final legacyJson = jsonEncode(<String, Object?>{
+          'source': 'pica',
+          'listName': '旧进度',
+          'pullComplete': true,
+          'items': <Map<String, Object?>>[
+            <String, Object?>{
+              'externalId': 'legacy',
+              'title': '旧待确认',
+              'phase': 'review',
+              'candidates': <Map<String, Object?>>[
+                <String, Object?>{'id': 11, 'title': '候选1'},
+                <String, Object?>{'id': 12, 'title': '候选2'},
+              ],
+            },
+            <String, Object?>{
+              'externalId': 'cleared',
+              'title': '手动取消过',
+              'phase': 'review',
+              'choiceCleared': true,
+              'candidates': <Map<String, Object?>>[
+                <String, Object?>{'id': 21, 'title': '候选A'},
+                <String, Object?>{'id': 22, 'title': '候选B'},
+              ],
+            },
+            <String, Object?>{
+              'externalId': 'chosen_second',
+              'title': '已选第二项',
+              'phase': 'review',
+              'wnacgId': 32,
+              'candidates': <Map<String, Object?>>[
+                <String, Object?>{'id': 31, 'title': '候选X'},
+                <String, Object?>{'id': 32, 'title': '候选Y'},
+              ],
+            },
+          ],
+        });
+
+        final decoded = ImportCheckpoint.decode(legacyJson)!;
+        expect(decoded.items[0].wnacgId, isNull);
+        expect(decoded.items[0].choiceCleared, isFalse);
+        expect(decoded.items[1].wnacgId, isNull);
+        expect(decoded.items[1].choiceCleared, isTrue);
+
+        final upgraded = applyDefaultReviewSelections(decoded);
+        expect(identical(upgraded, decoded), isFalse);
+        expect(upgraded.items[0].wnacgId, 11);
+        expect(upgraded.items[0].choiceCleared, isFalse);
+        expect(upgraded.items[1].wnacgId, isNull);
+        expect(upgraded.items[1].choiceCleared, isTrue);
+        expect(upgraded.items[2].wnacgId, 32);
+
+        // Calling again is a no-op returning the same instance.
+        expect(identical(applyDefaultReviewSelections(upgraded), upgraded), isTrue);
+
+        // Bulk select first overrides manual clears and non-first choices.
+        final allFirst = selectFirstForAllReview(upgraded);
+        expect(allFirst.items.map((e) => e.wnacgId).toList(), [11, 21, 31]);
+        expect(allFirst.items.every((e) => !e.choiceCleared), isTrue);
+
+        // Bulk clear unselects all review items and persists choiceCleared.
+        final allCleared = clearAllReviewSelections(allFirst);
+        expect(allCleared.items.every((e) => e.wnacgId == null), isTrue);
+        expect(allCleared.items.every((e) => e.choiceCleared), isTrue);
+        final roundTripped = ImportCheckpoint.decode(allCleared.encode())!;
+        expect(
+          applyDefaultReviewSelections(roundTripped)
+              .items
+              .every((e) => e.wnacgId == null),
+          isTrue,
+        );
       },
     );
 

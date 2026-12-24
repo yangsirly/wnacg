@@ -214,7 +214,7 @@ void main() {
 
   group('Lab UX polish: above-the-fold, sheets, and plain Chinese copy', () {
     testWidgets(
-      'LabScreen lists 阅读偏好, 发现筛选, and 画师关注; ReadingListsScreen uses 画师关注',
+      'LabScreen lists 发现筛选 and 画师关注 without 阅读偏好; ReadingListsScreen uses 画师关注',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(390, 844));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -222,7 +222,7 @@ void main() {
         await tester.pumpWidget(const MaterialApp(home: LabScreen()));
         await tester.pumpAndSettle();
 
-        expect(find.text('阅读偏好'), findsOneWidget);
+        expect(find.text('阅读偏好'), findsNothing);
         expect(find.text('发现筛选'), findsOneWidget);
         expect(find.text('画师关注'), findsOneWidget);
         expect(find.byKey(labCreatorWatchEntryKey), findsOneWidget);

@@ -4,8 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:wnacg/lab/discover/creator_watch_screen.dart';
 import 'package:wnacg/lab/discover/discover_access.dart';
 import 'package:wnacg/lab/discover/discover_screen.dart';
-import 'package:wnacg/lab/recommend/recommend_screen.dart';
 
+// Kept for test symbol compatibility; 阅读偏好 moved out of Lab to FavouriteScreen AppBar.
 const Key labRecommendEntryKey = Key('LAB_RECOMMEND_ENTRY');
 const Key labDiscoverEntryKey = Key('LAB_DISCOVER_ENTRY');
 const Key labCreatorWatchEntryKey = Key('LAB_CREATOR_WATCH_ENTRY');
@@ -13,17 +13,14 @@ const Key labDiscoverSwitchKey = Key('LAB_DISCOVER_SWITCH');
 const Key labDiscoverErrorKey = Key('LAB_DISCOVER_ERROR');
 
 class LabScreen extends StatefulWidget {
-  final WidgetBuilder? _recommendBuilderForTest;
   final WidgetBuilder? _discoverBuilderForTest;
   final WidgetBuilder? _creatorWatchBuilderForTest;
 
   const LabScreen({
     super.key,
-    @visibleForTesting WidgetBuilder? recommendBuilderForTest,
     @visibleForTesting WidgetBuilder? discoverBuilderForTest,
     @visibleForTesting WidgetBuilder? creatorWatchBuilderForTest,
-  }) : _recommendBuilderForTest = recommendBuilderForTest,
-       _discoverBuilderForTest = discoverBuilderForTest,
+  }) : _discoverBuilderForTest = discoverBuilderForTest,
        _creatorWatchBuilderForTest = creatorWatchBuilderForTest;
 
   @override
@@ -88,15 +85,6 @@ class _LabScreenState extends State<LabScreen> {
     });
   }
 
-  void _openRecommend(BuildContext context) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder:
-            widget._recommendBuilderForTest ?? (_) => const RecommendScreen(),
-      ),
-    );
-  }
-
   void _openDiscover(BuildContext context) {
     if (_discoverBusy) {
       return;
@@ -148,18 +136,6 @@ class _LabScreenState extends State<LabScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                  Semantics(
-                    container: true,
-                    child: ListTile(
-                      key: labRecommendEntryKey,
-                      leading: const Icon(Icons.auto_awesome_outlined),
-                      title: const Text('阅读偏好'),
-                      subtitle: const Text('本机标签排序、个性发现、导入与偏好分享'),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => _openRecommend(context),
-                    ),
-                  ),
-                  const Divider(height: 1),
                   ValueListenableBuilder<bool>(
                     valueListenable: discoverEnabled,
                     builder: (BuildContext context, bool enabled, Widget? _) {

@@ -710,6 +710,8 @@ void main() {
       // Filter to 待确认 and choose candidate 22 on original index 1.
       await tester.tap(find.text('待确认 1'));
       await tester.pumpAndSettle();
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -160));
+      await tester.pumpAndSettle();
       expect(find.text('待确认漫画'), findsOneWidget);
       expect(find.text('高置信漫画'), findsNothing);
       expect(find.text('未命中漫画'), findsNothing);
@@ -799,6 +801,8 @@ void main() {
       var persisted = ImportCheckpoint.decode(raw)!;
       expect(persisted.items.single.phase, ImportItemPhase.review);
       expect(persisted.items.single.wnacgId, 301);
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -200));
+      await tester.pumpAndSettle();
       expect(find.textContaining('待确认 · 已选第 1 项'), findsOneWidget);
       expect(find.text('取消选中'), findsOneWidget);
 
@@ -1056,6 +1060,177 @@ void main() {
       await tester.pumpAndSettle();
       expect(importedListName, '我的导入清单');
       expect(importedWorks?.map((w) => w.id).toList(), [1001]);
+    },
+  );
+
+  testWidgets(
+    'restoring legacy review checkpoint auto-selects first item, preserves manual unselect on reload, and supports bulk actions',
+    (tester) async {
+      var raw = jsonEncode(<String, Object?>{
+        'source': 'pica',
+        'listName': '旧进度',
+        'pullComplete': true,
+        'items': <Map<String, Object?>>[
+          <String, Object?>{
+            'externalId': 'r1',
+            'title': '待确认甲',
+            'phase': 'review',
+            'candidates': <Map<String, Object?>>[
+              <String, Object?>{'id': 401, 'title': '甲-候选1'},
+              <String, Object?>{'id': 402, 'title': '甲-候选2'},
+            ],
+          },
+          <String, Object?>{
+            'externalId': 'r2',
+            'title': '待确认乙',
+            'phase': 'review',
+            'wnacgId': 502,
+            'candidates': <Map<String, Object?>>[
+              <String, Object?>{'id': 501, 'title': '乙-候选1'},
+              <String, Object?>{'id': 502, 'title': '乙-候选2'},
+            ],
+          },
+        ],
+      });
+      final store = ImportCheckpointStore(
+        read: (_) async => raw,
+        write: (_, value) async => raw = value,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            key: const ValueKey('first_mount'),
+            store: store,
+            credentials: ExternalCredentialStore(
+              storage: _MemorySecureStorage(),
+            ),
+            wait: (_) async {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Legacy r1 auto-selected candidate 401; r2 kept candidate 502.
+      var persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.items[0].wnacgId, 401);
+      expect(persisted.items[1].wnacgId, 502);
+      expect(find.text('待确认已选 2 / 2'), findsOneWidget);
+
+      // Manually unselect r1.
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -240));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('取消选中').first);
+      await tester.pumpAndSettle();
+
+      persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.items[0].wnacgId, isNull);
+      expect(persisted.items[0].choiceCleared, isTrue);
+
+      // Re-mount screen to simulate app restart: r1 MUST stay unselected.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            key: const ValueKey('second_mount'),
+            store: store,
+            credentials: ExternalCredentialStore(
+              storage: _MemorySecureStorage(),
+            ),
+            wait: (_) async {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.items[0].wnacgId, isNull);
+      expect(persisted.items[0].choiceCleared, isTrue);
+      expect(persisted.items[1].wnacgId, 502);
+      expect(find.text('待确认已选 1 / 2'), findsOneWidget);
+
+      // Tap 「全部选首项」 -> both r1 and r2 select their first candidate.
+      await tester.tap(find.byKey(favoriteImportSelectAllReviewFirstKey));
+      await tester.pumpAndSettle();
+      persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.items[0].wnacgId, 401);
+      expect(persisted.items[1].wnacgId, 501);
+      expect(find.text('待确认已选 2 / 2'), findsOneWidget);
+
+      // Tap 「取消全选」 -> both cleared with choiceCleared=true.
+      await tester.tap(find.byKey(favoriteImportClearAllReviewKey));
+      await tester.pumpAndSettle();
+      persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.items[0].wnacgId, isNull);
+      expect(persisted.items[1].wnacgId, isNull);
+      expect(persisted.items.every((e) => e.choiceCleared), isTrue);
+      expect(find.text('待确认已选 0 / 2'), findsOneWidget);
+      expect(find.byKey(favoriteImportClearAllReviewKey), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'AppBar clear records button confirms, cancels running task, clears checkpoint, and keeps credentials',
+    (tester) async {
+      final storage = _MemorySecureStorage();
+      storage.data[ExternalCredentialStore.picaKey] = '{"token":"keep-me"}';
+      var raw = ImportCheckpoint(
+        source: 'pica',
+        listName: '待清空清单',
+        items: const <ImportItem>[
+          ImportItem(
+            externalId: 'p1',
+            title: '正在匹配的漫画',
+            phase: ImportItemPhase.pending,
+          ),
+        ],
+      ).encode();
+      final store = ImportCheckpointStore(
+        read: (_) async => raw,
+        write: (_, value) async => raw = value,
+      );
+      final searchCompleter = Completer<List<({int id, String title})>>();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: store,
+            credentials: ExternalCredentialStore(storage: storage),
+            fold: (text) => text,
+            wait: (_) async {},
+            search: (_) => searchCompleter.future,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(favoriteImportClearRecordsKey), findsOneWidget);
+      expect(find.text('正在匹配的漫画'), findsOneWidget);
+
+      // Start matching, then clear records while it is still running.
+      await tester.tap(find.text('匹配 WNACG'));
+      await tester.pump();
+      expect(find.text('匹配中…'), findsOneWidget);
+
+      await tester.tap(find.byKey(favoriteImportClearRecordsKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('清除导入记录？'), findsOneWidget);
+
+      await tester.tap(find.text('确认清除'));
+      await tester.pumpAndSettle();
+
+      expect(raw, isEmpty);
+      expect(find.text('正在匹配的漫画'), findsNothing);
+      expect(find.byKey(favoriteImportClearRecordsKey), findsNothing);
+      expect(storage.data[ExternalCredentialStore.picaKey], '{"token":"keep-me"}');
+
+      // Completing the old in-flight search must NOT resurrect the checkpoint.
+      searchCompleter.complete(const <({int id, String title})>[
+        (id: 999, title: '正在匹配的漫画'),
+      ]);
+      await tester.pumpAndSettle();
+      expect(raw, isEmpty);
+      expect(find.text('正在匹配的漫画'), findsNothing);
     },
   );
 }
