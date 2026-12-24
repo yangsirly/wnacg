@@ -43,9 +43,11 @@ void main() {
       resolveAppChannel(define: 'beta', packageName: 'opensource.wnacg'),
       AppChannel.beta,
     );
+    // Runtime .beta packageName wins over a misconfigured stable dart-define
+    // so opensource.wnacg.beta never checks /releases/latest for a stable APK.
     expect(
       resolveAppChannel(define: 'stable', packageName: 'opensource.wnacg.beta'),
-      AppChannel.stable,
+      AppChannel.beta,
     );
     expect(
       resolveAppChannel(define: '', packageName: 'opensource.wnacg.beta'),
@@ -53,6 +55,18 @@ void main() {
     );
     expect(
       resolveAppChannel(define: '', packageName: 'opensource.wnacg'),
+      AppChannel.stable,
+    );
+    expect(
+      resolveAppChannel(
+        define: '',
+        packageName: '',
+        versionName: 'v1.3.1-beta.1',
+      ),
+      AppChannel.beta,
+    );
+    expect(
+      resolveAppChannel(define: '', packageName: '', versionName: 'v1.3.1'),
       AppChannel.stable,
     );
     expect(resolveAppChannel(define: '', packageName: ''), AppChannel.stable);
@@ -350,6 +364,67 @@ void main() {
       ];
       expect(await _checkBetaReleases(releases, current: '1.2.0+69'), isNull);
     });
+
+    test(
+      'real GitHub releases list: beta 1.3.1-beta.1+71 hits v1.3.2-beta.1+73 with beta APK',
+      () async {
+        final releases = _realPublicReleasesSnapshot();
+        final release = await _checkBetaReleases(
+          releases,
+          current: '1.3.1-beta.1+71',
+        );
+        expect(release, isNotNull);
+        expect(release!.tagName, 'v1.3.2-beta.1+73');
+        expect(release.version.displayName, '1.3.2-beta.1');
+        expect(release.version.build, 73);
+        expect(release.apkName, 'wnacg-v1.3.2-beta.1-arm64-beta.apk');
+        expect(
+          release.apkUri.toString(),
+          'https://github.com/yangsirly/wnacg/releases/download/v1.3.2-beta.1%2B73/wnacg-v1.3.2-beta.1-arm64-beta.apk',
+        );
+      },
+    );
+
+    test(
+      'real GitHub releases list: beta never selects stable v1.3.1+72 even if prerelease flag were toggled',
+      () async {
+        final releases = _realPublicReleasesSnapshot()
+          ..removeWhere((r) => r['tag_name'] == 'v1.3.2-beta.1+73');
+        for (final r in releases) {
+          if (r['tag_name'] == 'v1.3.1+72') {
+            r['prerelease'] = true;
+          }
+        }
+        final release = await _checkBetaReleases(
+          releases,
+          current: '1.3.1-beta.1+71',
+        );
+        expect(release, isNull);
+      },
+    );
+
+    test(
+      'real GitHub releases: stable 1.3.0+70 hits v1.3.1+72 and never prerelease',
+      () async {
+        final releases = _realPublicReleasesSnapshot();
+        final latestStable = releases.firstWhere(
+          (r) => r['prerelease'] != true,
+        );
+        final release = await _checkRelease(latestStable, current: '1.3.0+70');
+        expect(release, isNotNull);
+        expect(release!.tagName, 'v1.3.1+72');
+        expect(release.version.isPrerelease, isFalse);
+        expect(release.apkName, 'wnacg-v1.3.1-arm64.apk');
+
+        final latestPrerelease = releases.firstWhere(
+          (r) => r['tag_name'] == 'v1.3.2-beta.1+73',
+        );
+        await expectLater(
+          _checkRelease(latestPrerelease, current: '1.3.0+70'),
+          throwsA(isA<AppUpdateException>()),
+        );
+      },
+    );
   });
 
   group('cached APK verification, reuse, and cleanup', () {
@@ -993,6 +1068,95 @@ class _TrackingClient extends http.BaseClient {
   void close() {
     closed = true;
   }
+}
+
+List<Map<String, dynamic>> _realPublicReleasesSnapshot() {
+  return <Map<String, dynamic>>[
+    <String, dynamic>{
+      'tag_name': 'v1.3.2-beta.1+73',
+      'name': 'v1.3.2-beta.1',
+      'draft': false,
+      'prerelease': true,
+      'published_at': '2026-12-24T03:46:18Z',
+      'assets': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'name': 'SHA256SUMS.txt',
+          'browser_download_url':
+              'https://github.com/yangsirly/wnacg/releases/download/v1.3.2-beta.1%2B73/SHA256SUMS.txt',
+          'size': 102,
+        },
+        <String, dynamic>{
+          'name': 'wnacg-v1.3.2-beta.1-arm64-beta.apk',
+          'browser_download_url':
+              'https://github.com/yangsirly/wnacg/releases/download/v1.3.2-beta.1%2B73/wnacg-v1.3.2-beta.1-arm64-beta.apk',
+          'size': 26883943,
+        },
+      ],
+    },
+    <String, dynamic>{
+      'tag_name': 'v1.3.1+72',
+      'name': 'v1.3.1',
+      'draft': false,
+      'prerelease': false,
+      'published_at': '2026-12-23T18:55:48Z',
+      'assets': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'name': 'SHA256SUMS.txt',
+          'browser_download_url':
+              'https://github.com/yangsirly/wnacg/releases/download/v1.3.1%2B72/SHA256SUMS.txt',
+          'size': 90,
+        },
+        <String, dynamic>{
+          'name': 'wnacg-v1.3.1-arm64.apk',
+          'browser_download_url':
+              'https://github.com/yangsirly/wnacg/releases/download/v1.3.1%2B72/wnacg-v1.3.1-arm64.apk',
+          'size': 26752871,
+        },
+      ],
+    },
+    <String, dynamic>{
+      'tag_name': 'v1.3.1-beta.1+71',
+      'name': 'v1.3.1-beta.1',
+      'draft': false,
+      'prerelease': true,
+      'published_at': '2026-12-23T18:28:00Z',
+      'assets': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'name': 'SHA256SUMS.txt',
+          'browser_download_url':
+              'https://github.com/yangsirly/wnacg/releases/download/v1.3.1-beta.1%2B71/SHA256SUMS.txt',
+          'size': 102,
+        },
+        <String, dynamic>{
+          'name': 'wnacg-v1.3.1-beta.1-arm64-beta.apk',
+          'browser_download_url':
+              'https://github.com/yangsirly/wnacg/releases/download/v1.3.1-beta.1%2B71/wnacg-v1.3.1-beta.1-arm64-beta.apk',
+          'size': 26752871,
+        },
+      ],
+    },
+    <String, dynamic>{
+      'tag_name': 'v1.3.0+70',
+      'name': 'v1.3.0',
+      'draft': false,
+      'prerelease': false,
+      'published_at': '2026-12-23T17:10:21Z',
+      'assets': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'name': 'SHA256SUMS.txt',
+          'browser_download_url':
+              'https://github.com/yangsirly/wnacg/releases/download/v1.3.0%2B70/SHA256SUMS.txt',
+          'size': 90,
+        },
+        <String, dynamic>{
+          'name': 'wnacg-v1.3.0-arm64.apk',
+          'browser_download_url':
+              'https://github.com/yangsirly/wnacg/releases/download/v1.3.0%2B70/wnacg-v1.3.0-arm64.apk',
+          'size': 26752871,
+        },
+      ],
+    },
+  ];
 }
 
 Map<String, dynamic> _releaseJson({

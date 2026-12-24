@@ -20,12 +20,28 @@ const String appChannelDefine = String.fromEnvironment(
 
 enum AppChannel { stable, beta }
 
-AppChannel resolveAppChannel({String? define, String? packageName}) {
+AppChannel resolveAppChannel({
+  String? define,
+  String? packageName,
+  String? versionName,
+}) {
+  final normalizedPackage = (packageName ?? '').trim().toLowerCase();
+  // Installed Android package identity wins over any misconfigured dart-define
+  // so opensource.wnacg.beta can never be offered an incompatible stable APK.
+  if (normalizedPackage.endsWith('.beta')) return AppChannel.beta;
   final normalizedDefine = (define ?? appChannelDefine).trim().toLowerCase();
   if (normalizedDefine == 'beta') return AppChannel.beta;
   if (normalizedDefine == 'stable') return AppChannel.stable;
-  final normalizedPackage = (packageName ?? '').trim().toLowerCase();
-  if (normalizedPackage.endsWith('.beta')) return AppChannel.beta;
+  final normalizedVersion = (versionName ?? '').trim();
+  if (normalizedVersion.isNotEmpty) {
+    try {
+      if (ReleaseVersion.parse(normalizedVersion).isPrerelease) {
+        return AppChannel.beta;
+      }
+    } on FormatException {
+      // Ignore unparseable fallback version strings.
+    }
+  }
   return AppChannel.stable;
 }
 
@@ -269,13 +285,15 @@ class AppUpdateService {
   Future<AppChannel> currentChannel() async {
     final override = _appChannelOverride;
     if (override != null) return override;
-    if (appChannelDefine.trim().isNotEmpty) {
-      return resolveAppChannel(define: appChannelDefine);
-    }
     final info = await _readAndroidAppInfo();
+    final packageName = '${info?['packageName'] ?? ''}'.trim();
+    final rawVersionName = '${info?['versionName'] ?? ''}'.trim();
     return resolveAppChannel(
       define: appChannelDefine,
-      packageName: '${info?['packageName'] ?? ''}',
+      packageName: packageName,
+      versionName: rawVersionName.isNotEmpty
+          ? rawVersionName
+          : version_config.currentVersion(),
     );
   }
 

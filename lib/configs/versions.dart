@@ -58,7 +58,7 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (_isAndroid && appChannelDefine.trim().isEmpty) {
+    if (_isAndroid) {
       _resolveChannel();
     }
   }
