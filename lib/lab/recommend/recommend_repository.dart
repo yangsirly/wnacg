@@ -149,6 +149,14 @@ Future<ComicInfoResult> _defaultRecommendComicInfoLoader(int workId) {
   return methods.comicInfo(workId);
 }
 
+/// Public detail metadata fetched for one comic during folder scans.
+typedef OfficialFolderComicMetadata = ({
+  List<String> tags,
+  int? pageCount,
+  int? favoriteCount,
+  bool confirmedEmpty,
+});
+
 /// Production read-only official folder source delegating strictly to existing
 /// [Methods.favoritesPartitions] and [Methods.favoriteList].
 class AccountOfficialFolderSource
@@ -222,6 +230,41 @@ class AccountOfficialFolderSource
     return methods.favoritePageReader(folderId, cancelled: cancelled);
   }
 
+  /// Reads public comic metadata (`tags`, optional `pageCount`, optional
+  /// `favoriteCount`, and `confirmedEmpty`) for [workId] via [Methods.comicInfo]
+  /// (no images, no reading history, no library writes, no title/URL retained).
+  ///
+  /// A definite public-detail 404/410 means the work was deleted and is
+  /// represented as a confirmed empty result so scans can negative-cache it for
+  /// 24 hours. Every other failure remains visible to the caller.
+  Future<OfficialFolderComicMetadata> fetchComicMetadata(int workId) async {
+    try {
+      final result = await _comicInfoLoader(workId);
+      final info = result.comicInfo;
+      final normalizedTags = normalizeRecommendTagList(info.tags);
+      return (
+        tags: info.tags,
+        pageCount: info.pageCount != null && info.pageCount! > 0
+            ? info.pageCount
+            : null,
+        favoriteCount: info.favoriteCount != null && info.favoriteCount! >= 0
+            ? info.favoriteCount
+            : null,
+        confirmedEmpty: normalizedTags.isEmpty,
+      );
+    } on site.SiteHttpException catch (error) {
+      if (error.statusCode == 404 || error.statusCode == 410) {
+        return const (
+          tags: <String>[],
+          pageCount: null,
+          favoriteCount: null,
+          confirmedEmpty: true,
+        );
+      }
+      rethrow;
+    }
+  }
+
   /// Reads public comic tags for [workId] via [Methods.comicInfo] (no images,
   /// no reading history, no library writes, no title/URL retained).
   ///
@@ -229,15 +272,8 @@ class AccountOfficialFolderSource
   /// represented as an empty tag list so a whole-folder scan can count it as
   /// missing. Every other failure remains visible to the caller.
   Future<List<String>> fetchComicTags(int workId) async {
-    try {
-      final result = await _comicInfoLoader(workId);
-      return result.comicInfo.tags;
-    } on site.SiteHttpException catch (error) {
-      if (error.statusCode == 404 || error.statusCode == 410) {
-        return const <String>[];
-      }
-      rethrow;
-    }
+    final metadata = await fetchComicMetadata(workId);
+    return metadata.tags;
   }
 }
 

@@ -103,11 +103,14 @@ void main() {
       );
     });
 
-    test('saveEntries appends without overwriting and merges fuller record', () async {
-      await store.save(const [SharedWork(id: 900, title: '旧清单作品')], name: '我的旧清单');
+    test(
+      'saveEntries appends without overwriting and merges fuller record',
+      () async {
+        await store.save(const [
+          SharedWork(id: 900, title: '旧清单作品'),
+        ], name: '我的旧清单');
 
-      final first = await store.saveEntries(
-        [
+        final first = await store.saveEntries([
           ReadingListWorkEntry(
             id: 101,
             title: '短标题',
@@ -125,174 +128,238 @@ void main() {
             pageCount: 24,
             listedDate: '2026-12',
           ),
-        ],
-        batchLabel: '综合发现 · 2026-12-21',
-      );
+        ], batchLabel: '综合发现 · 2026-12-21');
 
-      expect(first.addedCount, 2);
-      expect(first.duplicateCount, 0);
-      expect(first.list.name, ReadingListStore.recommendedListName);
+        expect(first.addedCount, 2);
+        expect(first.duplicateCount, 0);
+        expect(first.list.name, ReadingListStore.recommendedListName);
 
-      // Re-save with duplicate 101 (more complete fields) + new 103
-      final second = await store.saveEntries([
-        ReadingListWorkEntry(
-          id: 101,
-          title: '更完整的作品 101 标题',
-          cover: 'https://example.com/101.jpg',
+        // Re-save with duplicate 101 (more complete fields) + new 103
+        final second = await store.saveEntries([
+          ReadingListWorkEntry(
+            id: 101,
+            title: '更完整的作品 101 标题',
+            cover: 'https://example.com/101.jpg',
+            sourceHost: 'www.wnacg.buzz',
+            savedAtMs: 2000,
+            pageCount: 64,
+            tags: const ['纯爱', '中文'],
+            listedDate: '2026-11',
+          ),
+          ReadingListWorkEntry(
+            id: 103,
+            title: '作品 103',
+            sourceHost: 'www.wnacg.buzz',
+            savedAtMs: 2000,
+          ),
+        ]);
+
+        expect(second.addedCount, 1);
+        expect(second.duplicateCount, 1);
+        expect(second.list.items.map((e) => e.id).toList(), [101, 102, 103]);
+
+        final merged101 = second.list.items.firstWhere((e) => e.id == 101);
+        expect(merged101.title, '更完整的作品 101 标题');
+        expect(merged101.cover, 'https://example.com/101.jpg');
+        expect(merged101.pageCount, 64);
+        expect(merged101.tags, containsAll(['纯爱', '中文']));
+        expect(merged101.listedDate, '2026-11');
+        expect(merged101.savedAtMs, 1000); // earliest preserved
+
+        final all = await store.load();
+        expect(all.map((l) => l.name), containsAll(['我的旧清单', '推荐保存']));
+      },
+    );
+
+    test(
+      'rapid concurrent saveEntries serialize with zero duplicates',
+      () async {
+        final results = await Future.wait([
+          for (var i = 0; i < 4; i++)
+            store.saveEntries([
+              ReadingListWorkEntry(
+                id: 201,
+                title: '并发作品 201',
+                sourceHost: 'www.wnacg.buzz',
+              ),
+              ReadingListWorkEntry(
+                id: 202,
+                title: '并发作品 202',
+                sourceHost: 'www.wnacg.buzz',
+              ),
+            ]),
+        ]);
+
+        final totalAdded = results.fold<int>(0, (s, r) => s + r.addedCount);
+        expect(totalAdded, 2);
+        final loaded = await store.load();
+        expect(loaded, hasLength(1));
+        expect(loaded.single.items.map((e) => e.id).toList(), [201, 202]);
+      },
+    );
+
+    test(
+      'removeWork and restoreWork undo cleanly without duplicates',
+      () async {
+        final saved = await store.saveEntries([
+          ReadingListWorkEntry(
+            id: 301,
+            title: '作品 301',
+            sourceHost: 'www.wnacg.buzz',
+          ),
+          ReadingListWorkEntry(
+            id: 302,
+            title: '作品 302',
+            sourceHost: 'www.wnacg.buzz',
+          ),
+        ]);
+
+        final removed = await store.removeWork(
+          saved.list.id,
+          301,
           sourceHost: 'www.wnacg.buzz',
-          savedAtMs: 2000,
-          pageCount: 64,
-          tags: const ['纯爱', '中文'],
-          listedDate: '2026-11',
-        ),
-        ReadingListWorkEntry(
-          id: 103,
-          title: '作品 103',
-          sourceHost: 'www.wnacg.buzz',
-          savedAtMs: 2000,
-        ),
-      ]);
+        );
+        expect(removed, isNotNull);
+        expect(removed!.list.items.map((e) => e.id).toList(), [302]);
 
-      expect(second.addedCount, 1);
-      expect(second.duplicateCount, 1);
-      expect(second.list.items.map((e) => e.id).toList(), [101, 102, 103]);
+        await store.restoreWork(
+          saved.list.id,
+          removed.removed,
+          index: removed.index,
+        );
+        final twice = await store.restoreWork(
+          saved.list.id,
+          removed.removed,
+          index: removed.index,
+        );
+        expect(twice.items.map((e) => e.id).toList(), [301, 302]);
+      },
+    );
 
-      final merged101 = second.list.items.firstWhere((e) => e.id == 101);
-      expect(merged101.title, '更完整的作品 101 标题');
-      expect(merged101.cover, 'https://example.com/101.jpg');
-      expect(merged101.pageCount, 64);
-      expect(merged101.tags, containsAll(['纯爱', '中文']));
-      expect(merged101.listedDate, '2026-11');
-      expect(merged101.savedAtMs, 1000); // earliest preserved
+    test(
+      'loadSavedWorkIds respects sourceHost and surfaces corrupt meta warning',
+      () async {
+        await store.saveEntries([
+          ReadingListWorkEntry(id: 401, title: 'A站作品', sourceHost: 'a.example'),
+          ReadingListWorkEntry(id: 402, title: 'B站作品', sourceHost: 'b.example'),
+        ]);
+        final aIds = await store.loadSavedWorkIds(
+          sourceHost: 'https://a.example/',
+        );
+        expect(aIds.ids, {401});
+        expect(aIds.warning, isNull);
 
-      final all = await store.load();
-      expect(all.map((l) => l.name), containsAll(['我的旧清单', '推荐保存']));
-    });
+        kv[ReadingListStore.metaStorageKey] = '{corrupt-meta';
+        final degraded = await store.loadSavedWorkIds(sourceHost: 'a.example');
+        // WNACG3 stores sourceHost in the primary list, so host filtering stays
+        // accurate even when companion metadata is corrupted.
+        expect(degraded.ids, {401});
+        expect(degraded.warning, isNotNull);
+        expect(kv[ReadingListStore.metaStorageKey], '{corrupt-meta');
+      },
+    );
 
-    test('rapid concurrent saveEntries serialize with zero duplicates', () async {
-      final results = await Future.wait([
-        for (var i = 0; i < 4; i++)
-          store.saveEntries([
-            ReadingListWorkEntry(
-              id: 201,
-              title: '并发作品 201',
-              sourceHost: 'www.wnacg.buzz',
-            ),
-            ReadingListWorkEntry(
-              id: 202,
-              title: '并发作品 202',
-              sourceHost: 'www.wnacg.buzz',
-            ),
-          ]),
-      ]);
-
-      final totalAdded = results.fold<int>(0, (s, r) => s + r.addedCount);
-      expect(totalAdded, 2);
-      final loaded = await store.load();
-      expect(loaded, hasLength(1));
-      expect(loaded.single.items.map((e) => e.id).toList(), [201, 202]);
-    });
-
-    test('removeWork and restoreWork undo cleanly without duplicates', () async {
-      final saved = await store.saveEntries([
-        ReadingListWorkEntry(id: 301, title: '作品 301', sourceHost: 'www.wnacg.buzz'),
-        ReadingListWorkEntry(id: 302, title: '作品 302', sourceHost: 'www.wnacg.buzz'),
-      ]);
-
-      final removed = await store.removeWork(saved.list.id, 301, sourceHost: 'www.wnacg.buzz');
-      expect(removed, isNotNull);
-      expect(removed!.list.items.map((e) => e.id).toList(), [302]);
-
-      await store.restoreWork(saved.list.id, removed.removed, index: removed.index);
-      final twice = await store.restoreWork(saved.list.id, removed.removed, index: removed.index);
-      expect(twice.items.map((e) => e.id).toList(), [301, 302]);
-    });
-
-    test('loadSavedWorkIds respects sourceHost and surfaces corrupt meta warning', () async {
-      await store.saveEntries([
-        ReadingListWorkEntry(id: 401, title: 'A站作品', sourceHost: 'a.example'),
-        ReadingListWorkEntry(id: 402, title: 'B站作品', sourceHost: 'b.example'),
-      ]);
-      final aIds = await store.loadSavedWorkIds(sourceHost: 'https://a.example/');
-      expect(aIds.ids, {401});
-      expect(aIds.warning, isNull);
-
-      kv[ReadingListStore.metaStorageKey] = '{corrupt-meta';
-      final degraded = await store.loadSavedWorkIds(sourceHost: 'a.example');
-      // WNACG3 stores sourceHost in the primary list, so host filtering stays
-      // accurate even when companion metadata is corrupted.
-      expect(degraded.ids, {401});
-      expect(degraded.warning, isNotNull);
-      expect(kv[ReadingListStore.metaStorageKey], '{corrupt-meta');
-    });
-
-    test('loadSavedWorkIds throws on corrupt primary store without clearing', () async {
-      kv[ReadingListStore.storageKey] = '{broken';
-      await expectLater(store.loadSavedWorkIds(), throwsA(isA<FormatException>()));
-      expect(kv[ReadingListStore.storageKey], '{broken');
-    });
+    test(
+      'loadSavedWorkIds throws on corrupt primary store without clearing',
+      () async {
+        kv[ReadingListStore.storageKey] = '{broken';
+        await expectLater(
+          store.loadSavedWorkIds(),
+          throwsA(isA<FormatException>()),
+        );
+        expect(kv[ReadingListStore.storageKey], '{broken');
+      },
+    );
   });
 
   group('WideDiscoverySession savedListIds & completeness merge', () {
-    test('skips savedListIds on recall without removing already displayed picks', () async {
-      final profile = const TagRecommendationEngine().buildProfile(
-        orderedTags: const ['纯爱'],
-      );
-      final session = WideDiscoverySession(profile: profile, seed: 7);
+    test(
+      'skips savedListIds on recall without removing already displayed picks',
+      () async {
+        final profile = const TagRecommendationEngine().buildProfile(
+          orderedTags: const ['纯爱'],
+        );
+        final session = WideDiscoverySession(profile: profile, seed: 7);
 
-      var callCount = 0;
-      await session.load(
-        (tag, page) async {
-          callCount++;
-          return FetchComicResult(
+        var callCount = 0;
+        await session.load(
+          (tag, page) async {
+            callCount++;
+            return FetchComicResult(
+              currentPage: page,
+              maxPage: 4,
+              comics: [
+                ComicSimple(id: 1, cover: '', title: '作品1', favouriteId: 0),
+                ComicSimple(
+                  id: 2,
+                  cover: 'https://c/2.jpg',
+                  title: '作品2',
+                  favouriteId: 0,
+                ),
+              ],
+            );
+          },
+          excludedIds: const {},
+          isCurrent: () => true,
+        );
+        expect(callCount, greaterThan(0));
+        expect(session.picks.map((p) => p.comic.id), containsAll([1, 2]));
+
+        // Now pass id=1 as savedListIds (simulating user saved it right after).
+        // Existing displayed pick 1 must NOT be erased! New page's id=1 is skipped.
+        await session.load(
+          (tag, page) async => FetchComicResult(
             currentPage: page,
             maxPage: 4,
             comics: [
-              ComicSimple(id: 1, cover: '', title: '作品1', favouriteId: 0),
-              ComicSimple(id: 2, cover: 'https://c/2.jpg', title: '作品2', favouriteId: 0),
+              ComicSimple(
+                id: 1,
+                cover: 'https://c/1.jpg',
+                title: '作品1',
+                favouriteId: 0,
+              ),
+              ComicSimple(
+                id: 3,
+                cover: 'https://c/3.jpg',
+                title: '作品3',
+                favouriteId: 0,
+              ),
             ],
-          );
-        },
-        excludedIds: const {},
-        isCurrent: () => true,
-      );
-      expect(callCount, greaterThan(0));
-      expect(session.picks.map((p) => p.comic.id), containsAll([1, 2]));
+          ),
+          excludedIds: const {},
+          savedListIds: const {1},
+          isCurrent: () => true,
+        );
+        expect(session.picks.map((p) => p.comic.id), containsAll([1, 2, 3]));
 
-      // Now pass id=1 as savedListIds (simulating user saved it right after).
-      // Existing displayed pick 1 must NOT be erased! New page's id=1 is skipped.
-      await session.load(
-        (tag, page) async => FetchComicResult(
-          currentPage: page,
-          maxPage: 4,
-          comics: [
-            ComicSimple(id: 1, cover: 'https://c/1.jpg', title: '作品1', favouriteId: 0),
-            ComicSimple(id: 3, cover: 'https://c/3.jpg', title: '作品3', favouriteId: 0),
-          ],
-        ),
-        excludedIds: const {},
-        savedListIds: const {1},
-        isCurrent: () => true,
-      );
-      expect(session.picks.map((p) => p.comic.id), containsAll([1, 2, 3]));
-
-      // A brand-new session with savedListIds={1} skips 1 from recall.
-      final fresh = WideDiscoverySession(profile: profile, seed: 7);
-      await fresh.load(
-        (tag, page) async => FetchComicResult(
-          currentPage: page,
-          maxPage: 1,
-          comics: [
-            ComicSimple(id: 1, cover: 'https://c/1.jpg', title: '作品1', favouriteId: 0),
-            ComicSimple(id: 4, cover: 'https://c/4.jpg', title: '作品4', favouriteId: 0),
-          ],
-        ),
-        excludedIds: const {},
-        savedListIds: const {1},
-        isCurrent: () => true,
-      );
-      expect(fresh.picks.map((p) => p.comic.id), [4]);
-    });
+        // A brand-new session with savedListIds={1} skips 1 from recall.
+        final fresh = WideDiscoverySession(profile: profile, seed: 7);
+        await fresh.load(
+          (tag, page) async => FetchComicResult(
+            currentPage: page,
+            maxPage: 1,
+            comics: [
+              ComicSimple(
+                id: 1,
+                cover: 'https://c/1.jpg',
+                title: '作品1',
+                favouriteId: 0,
+              ),
+              ComicSimple(
+                id: 4,
+                cover: 'https://c/4.jpg',
+                title: '作品4',
+                favouriteId: 0,
+              ),
+            ],
+          ),
+          excludedIds: const {},
+          savedListIds: const {1},
+          isCurrent: () => true,
+        );
+        expect(fresh.picks.map((p) => p.comic.id), [4]);
+      },
+    );
   });
 
   group('ReadingListsScreen swipeable card UI', () {
@@ -349,8 +416,16 @@ void main() {
     ) async {
       final kv = <String, String>{};
       final store = await seedStore(kv, [
-        ReadingListWorkEntry(id: 601, title: '左滑测试 601', sourceHost: 'www.wnacg.buzz'),
-        ReadingListWorkEntry(id: 602, title: '右滑测试 602', sourceHost: 'www.wnacg.buzz'),
+        ReadingListWorkEntry(
+          id: 601,
+          title: '左滑测试 601',
+          sourceHost: 'www.wnacg.buzz',
+        ),
+        ReadingListWorkEntry(
+          id: 602,
+          title: '右滑测试 602',
+          sourceHost: 'www.wnacg.buzz',
+        ),
       ]);
       final list = (await store.load()).single;
       final items = list.items;
@@ -388,33 +463,32 @@ void main() {
       expect((await store.load()).single.items.map((e) => e.id), [601]);
     });
 
-    testWidgets('explicit delete button handles persistence failure without removing', (
-      tester,
-    ) async {
-      final kv = <String, String>{};
-      var failWrites = false;
-      final store = await seedStore(
-        kv,
-        [ReadingListWorkEntry(id: 701, title: '失败保护 701')],
-        shouldFailWrite: () => failWrites,
-      );
-      final list = (await store.load()).single;
-      failWrites = true;
+    testWidgets(
+      'explicit delete button handles persistence failure without removing',
+      (tester) async {
+        final kv = <String, String>{};
+        var failWrites = false;
+        final store = await seedStore(kv, [
+          ReadingListWorkEntry(id: 701, title: '失败保护 701'),
+        ], shouldFailWrite: () => failWrites);
+        final list = (await store.load()).single;
+        failWrites = true;
 
-      await tester.pumpWidget(
-        MaterialApp(home: ReadingListsScreen(storeForTest: store)),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(readingListViewSavedKey(list.id)));
-      await tester.pumpAndSettle();
+        await tester.pumpWidget(
+          MaterialApp(home: ReadingListsScreen(storeForTest: store)),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(readingListViewSavedKey(list.id)));
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(readingListWorkDeleteKey(701)));
-      await tester.pumpAndSettle();
+        await tester.tap(find.byKey(readingListWorkDeleteKey(701)));
+        await tester.pumpAndSettle();
 
-      expect(find.byKey(readingListWorkKey(701)), findsOneWidget);
-      expect(find.textContaining('删除失败'), findsOneWidget);
-      expect((await store.load()).single.items.map((e) => e.id), [701]);
-    });
+        expect(find.byKey(readingListWorkKey(701)), findsOneWidget);
+        expect(find.textContaining('删除失败'), findsOneWidget);
+        expect((await store.load()).single.items.map((e) => e.id), [701]);
+      },
+    );
   });
 
   group('RecommendDiscoveryScreen save & cross-round dedup', () {
@@ -464,8 +538,18 @@ void main() {
                   currentPage: page,
                   maxPage: 1,
                   comics: [
-                    ComicSimple(id: 11, cover: '', title: '推荐作品 11', favouriteId: 0),
-                    ComicSimple(id: 12, cover: '', title: '推荐作品 12', favouriteId: 0),
+                    ComicSimple(
+                      id: 11,
+                      cover: '',
+                      title: '推荐作品 11',
+                      favouriteId: 0,
+                    ),
+                    ComicSimple(
+                      id: 12,
+                      cover: '',
+                      title: '推荐作品 12',
+                      favouriteId: 0,
+                    ),
                   ],
                 );
               }
@@ -473,8 +557,18 @@ void main() {
                 currentPage: page,
                 maxPage: 1,
                 comics: [
-                  ComicSimple(id: 11, cover: '', title: '推荐作品 11', favouriteId: 0),
-                  ComicSimple(id: 13, cover: '', title: '推荐作品 13', favouriteId: 0),
+                  ComicSimple(
+                    id: 11,
+                    cover: '',
+                    title: '推荐作品 11',
+                    favouriteId: 0,
+                  ),
+                  ComicSimple(
+                    id: 13,
+                    cover: '',
+                    title: '推荐作品 13',
+                    favouriteId: 0,
+                  ),
                 ],
               );
             },
@@ -500,30 +594,23 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(
-        tester
-            .widget<Text>(
-              find.descendant(
-                of: find.byType(SnackBar),
-                matching: find.byType(Text),
-              ),
-            )
-            .data,
-        contains('新增 2 部'),
+        find.descendant(
+          of: find.byType(SnackBar),
+          matching: find.textContaining('新增 2 部'),
+        ),
+        findsOneWidget,
       );
+      expect(find.byKey(discoveryClearAfterSaveActionKey), findsOneWidget);
 
       await tester.tap(saveBtn, warnIfMissed: false);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(
-        tester
-            .widget<Text>(
-              find.descendant(
-                of: find.byType(SnackBar),
-                matching: find.byType(Text),
-              ),
-            )
-            .data,
-        contains('已存在 2 部'),
+        find.descendant(
+          of: find.byType(SnackBar),
+          matching: find.textContaining('已存在 2 部'),
+        ),
+        findsOneWidget,
       );
 
       // Works remain visible immediately after saving (not mistaken for dismissed)
@@ -548,8 +635,18 @@ void main() {
               currentPage: page,
               maxPage: 1,
               comics: [
-                ComicSimple(id: 11, cover: '', title: '推荐作品 11', favouriteId: 0),
-                ComicSimple(id: 13, cover: '', title: '推荐作品 13', favouriteId: 0),
+                ComicSimple(
+                  id: 11,
+                  cover: '',
+                  title: '推荐作品 11',
+                  favouriteId: 0,
+                ),
+                ComicSimple(
+                  id: 13,
+                  cover: '',
+                  title: '推荐作品 13',
+                  favouriteId: 0,
+                ),
               ],
             ),
           ),
@@ -593,7 +690,12 @@ void main() {
               currentPage: page,
               maxPage: 1,
               comics: [
-                ComicSimple(id: 21, cover: '', title: '保留作品 21', favouriteId: 0),
+                ComicSimple(
+                  id: 21,
+                  cover: '',
+                  title: '保留作品 21',
+                  favouriteId: 0,
+                ),
               ],
             ),
           ),
@@ -665,9 +767,16 @@ void main() {
         expect(list.items[1].tags, ['tagB']);
 
         // Saved-ID lookup filters by host cleanly.
-        expect((await store.loadSavedWorkIds(sourceHost: 'a.example')).ids, {100});
-        expect((await store.loadSavedWorkIds(sourceHost: 'b.example')).ids, {100});
-        expect((await store.loadSavedWorkIds(sourceHost: 'c.example')).ids, isEmpty);
+        expect((await store.loadSavedWorkIds(sourceHost: 'a.example')).ids, {
+          100,
+        });
+        expect((await store.loadSavedWorkIds(sourceHost: 'b.example')).ids, {
+          100,
+        });
+        expect(
+          (await store.loadSavedWorkIds(sourceHost: 'c.example')).ids,
+          isEmpty,
+        );
 
         // Removing one host entry leaves the other intact with its metadata.
         final removed = await store.removeWork(
@@ -828,7 +937,9 @@ void main() {
 
         expect(tester.takeException(), isNull);
         expect(find.byKey(readingListWorkKey(401)), findsOneWidget);
-        final cardHeight = tester.getSize(find.byKey(readingListWorkKey(401))).height;
+        final cardHeight = tester
+            .getSize(find.byKey(readingListWorkKey(401)))
+            .height;
         expect(cardHeight, greaterThanOrEqualTo(86));
       },
     );

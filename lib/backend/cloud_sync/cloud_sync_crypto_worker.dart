@@ -40,10 +40,12 @@ class OpenedCloudSyncDocument {
   const OpenedCloudSyncDocument({
     required this.document,
     required this.wrappedKey,
+    required this.digest,
   });
 
   final Map<String, Object?> document;
   final Uint8List wrappedKey;
+  final String digest;
 }
 
 class CloudSyncSealDocumentInput {
@@ -160,6 +162,7 @@ class CloudSyncCryptoWorker {
     return OpenedCloudSyncDocument(
       document: result.document,
       wrappedKey: result.wrappedKey.materialize().asUint8List(),
+      digest: result.digest,
     );
   }
 
@@ -224,6 +227,7 @@ class CloudSyncCryptoWorker {
         item.bucket: OpenedCloudSyncDocument(
           document: item.document,
           wrappedKey: item.wrappedKey.materialize().asUint8List(),
+          digest: item.digest,
         ),
     };
   }
@@ -328,10 +332,12 @@ class _OpenDocumentResponse {
   const _OpenDocumentResponse({
     required this.document,
     required this.wrappedKey,
+    required this.digest,
   });
 
   final Map<String, Object?> document;
   final TransferableTypedData wrappedKey;
+  final String digest;
 }
 
 class _PairCodeRequest {
@@ -399,11 +405,13 @@ class _OpenDocumentBatchResponseItem {
     required this.bucket,
     required this.document,
     required this.wrappedKey,
+    required this.digest,
   });
 
   final String bucket;
   final Map<String, Object?> document;
   final TransferableTypedData wrappedKey;
+  final String digest;
 }
 
 TransferableTypedData _sealEnvelopeTask(_SealEnvelopeRequest request) {
@@ -453,6 +461,7 @@ _OpenDocumentResponse _openDocumentTask(_OpenEnvelopeRequest request) {
     gzipped: request.gzipped.materialize().asUint8List(),
     dataKey: request.dataKey.materialize().asUint8List(),
   );
+  final digest = sha256.convert(opened.plaintext).toString();
   final decoded = jsonDecode(utf8.decode(opened.plaintext));
   if (decoded is! Map) {
     throw const CloudSyncCryptoException('密文已被篡改或密钥不正确');
@@ -462,6 +471,7 @@ _OpenDocumentResponse _openDocumentTask(_OpenEnvelopeRequest request) {
       for (final entry in decoded.entries) entry.key.toString(): entry.value,
     },
     wrappedKey: TransferableTypedData.fromList(<TypedData>[opened.wrappedKey]),
+    digest: digest,
   );
 }
 
@@ -530,6 +540,7 @@ List<_OpenDocumentBatchResponseItem> _openDocumentsBatchTask(
       gzipped: item.gzipped.materialize().asUint8List(),
       dataKey: dataKey,
     );
+    final digest = sha256.convert(opened.plaintext).toString();
     final decoded = jsonDecode(utf8.decode(opened.plaintext));
     if (decoded is! Map) {
       throw const CloudSyncCryptoException('密文已被篡改或密钥不正确');
@@ -544,6 +555,7 @@ List<_OpenDocumentBatchResponseItem> _openDocumentsBatchTask(
         wrappedKey: TransferableTypedData.fromList(<TypedData>[
           opened.wrappedKey,
         ]),
+        digest: digest,
       ),
     );
   }

@@ -762,6 +762,7 @@ class CloudSyncController extends CloudSyncScreenModel {
           documents: openInputs,
           dataKey: _dataKey!,
         );
+        final uploadCandidates = <String>[];
         for (final input in openInputs) {
           final name = input.bucket;
           final opened = openedMap[name]!;
@@ -775,15 +776,18 @@ class CloudSyncController extends CloudSyncScreenModel {
             );
           }
           final remoteBucket = fetched[name]!;
-          final result = mergeCloudSyncBucket(
-            name,
-            exported.buckets[name],
-            opened.document,
-          );
+          final localDoc = exported.buckets[name];
+          final result = mergeCloudSyncBucket(name, localDoc, opened.document);
           merged[name] = result.document;
           _revs[name] = remoteBucket.rev;
+          _digests[name] = opened.digest;
           if (remoteBucket.updatedAt > 0) {
             _syncedAt[name] = remoteBucket.updatedAt;
+          }
+          if (cloudSyncBucketIsEmpty(name, localDoc)) {
+            _errors.remove(name);
+          } else {
+            uploadCandidates.add(name);
           }
           notice = notice || result.viewLogCleanChanged;
         }
@@ -793,14 +797,14 @@ class CloudSyncController extends CloudSyncScreenModel {
         if (merged.isNotEmpty) {
           await _applyDocumentsSerialized(merged, snapshot: snapshot);
         }
-        if (uploadMerged && merged.isNotEmpty) {
+        if (uploadMerged && uploadCandidates.isNotEmpty) {
           await _pushBucketsBatch(
-            bucketNames: merged.keys.toList(),
+            bucketNames: uploadCandidates,
             documents: merged,
             exportErrors: const <String, String>{},
             client: activeClient,
             checkScheduler: true,
-            clearDigestsBeforeSeal: true,
+            clearDigestsBeforeSeal: false,
             isolateNonAuthErrors: false,
             reportScheduler: false,
           );

@@ -166,7 +166,6 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
   String? _cachedTag;
   String? _cachedQuery;
   List<ShelfItem> _visibleItems = const <ShelfItem>[];
-  final Map<String, bool> _coverExistsCache = <String, bool>{};
 
   _ShelfViewMode get _mode {
     if (widget.laterOnly) return _ShelfViewMode.laterOnly;
@@ -292,17 +291,6 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     }
   }
 
-  bool _hasReadableLocalCover(ShelfItem item) {
-    if (!item.hasLocalCover || item.localCoverPath.isEmpty) return false;
-    return _coverExistsCache.putIfAbsent(item.localCoverPath, () {
-      try {
-        return File(item.localCoverPath).existsSync();
-      } catch (_) {
-        return false;
-      }
-    });
-  }
-
   @override
   void initState() {
     super.initState();
@@ -369,7 +357,6 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     try {
       final snapshot = await _repository.load(historyLimit: _historyLimit);
       if (!mounted || seq != _loadSeq) return;
-      _coverExistsCache.clear();
       _syncSelectedTag(_selectBaseItems(snapshot, _mode));
       setState(() {
         _snapshot = snapshot;
@@ -1251,7 +1238,6 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                         child: _ShelfItemCard(
                           key: ValueKey<int>(item.comicId),
                           item: item,
-                          hasReadableLocalCover: _hasReadableLocalCover(item),
                           onTap: () => _openItem(item),
                           onToggleReadLater: () => _toggleReadLater(item),
                           onEditTags: () => _editTags(item),
@@ -1655,7 +1641,6 @@ class _TagChipBar extends StatelessWidget {
 
 class _ShelfItemCard extends StatelessWidget {
   final ShelfItem item;
-  final bool hasReadableLocalCover;
   final VoidCallback onTap;
   final VoidCallback onToggleReadLater;
   final VoidCallback onEditTags;
@@ -1664,7 +1649,6 @@ class _ShelfItemCard extends StatelessWidget {
   const _ShelfItemCard({
     super.key,
     required this.item,
-    required this.hasReadableLocalCover,
     required this.onTap,
     required this.onToggleReadLater,
     required this.onEditTags,
@@ -1702,7 +1686,6 @@ class _ShelfItemCard extends StatelessWidget {
           children: [
             _OfflineCoverThumbnail(
               item: item,
-              hasReadableLocalCover: hasReadableLocalCover,
               width: thumbWidth,
               height: thumbHeight,
             ),
@@ -1948,13 +1931,11 @@ class _ShelfItemCard extends StatelessWidget {
 /// and falls back to a local icon placeholder. Never triggers network requests.
 class _OfflineCoverThumbnail extends StatelessWidget {
   final ShelfItem item;
-  final bool hasReadableLocalCover;
   final double width;
   final double height;
 
   const _OfflineCoverThumbnail({
     required this.item,
-    required this.hasReadableLocalCover,
     required this.width,
     required this.height,
   });
@@ -1962,8 +1943,8 @@ class _OfflineCoverThumbnail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    final File? localFile =
-        hasReadableLocalCover ? File(item.localCoverPath) : null;
+    final hasLocalCover = item.hasLocalCover && item.localCoverPath.isNotEmpty;
+    final File? localFile = hasLocalCover ? File(item.localCoverPath) : null;
 
     Widget child;
     if (localFile != null) {
@@ -1975,6 +1956,12 @@ class _OfflineCoverThumbnail extends StatelessWidget {
         height: height,
         fit: BoxFit.cover,
         cacheWidth: cacheWidth,
+        frameBuilder: (context, imageChild, frame, wasSynchronouslyLoaded) {
+          if (wasSynchronouslyLoaded || frame != null) {
+            return imageChild;
+          }
+          return _placeholder(colorScheme);
+        },
         errorBuilder: (_, _, _) => _placeholder(colorScheme),
       );
     } else {

@@ -10,6 +10,7 @@ import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 import 'package:wnacg/backend/favorite_status.dart';
+import 'package:wnacg/backend/html_parse_runner.dart';
 import 'package:wnacg/backend/html_parsing_helpers.dart';
 import 'package:wnacg/basic/entities.dart';
 
@@ -778,7 +779,9 @@ class AccountService {
       final match = _userIdHrefPattern.firstMatch(href);
       final uid = match?.group(1);
       if (uid != null && uid.isNotEmpty && uid != '0') {
-        return sha256.convert(utf8.encode('wnacg-account-uid:v1:$uid')).toString();
+        return sha256
+            .convert(utf8.encode('wnacg-account-uid:v1:$uid'))
+            .toString();
       }
     }
     final existing = _persistedAccountScopeHash;
@@ -788,7 +791,9 @@ class AccountService {
     final rng = math.Random.secure();
     final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
     final token = base64UrlEncode(bytes);
-    return sha256.convert(utf8.encode('wnacg-account-local:v1:$token')).toString();
+    return sha256
+        .convert(utf8.encode('wnacg-account-local:v1:$token'))
+        .toString();
   }
 
   /// Mirror-independent SHA-256 account scope hash for the active verified or
@@ -996,18 +1001,95 @@ class AccountService {
     final origin = normalizeHttpsOrigin(host);
     final cookie = await _requireStoredCookie(origin);
     final originUri = Uri.parse(origin);
-    final favPage = await _loadConfirmedFavoritesPage(
+    final cachedFav = _existingCacheFor(origin)?.favoritesListUri;
+    if (cachedFav != null) {
+      final result = await _sendAuthenticated(
+        originUri: originUri,
+        initialUri: cachedFav,
+        cookieHeader: cookie,
+        method: 'GET',
+        referer: '$origin/',
+      );
+      final snapshot = await runSiteHtmlParse(
+        _parseFavoritesPartitionsPageTask,
+        _FavoritesPartitionsParseRequest(
+          body: result.body,
+          pageUri: result.uri,
+          originUri: originUri,
+          includeVerifiedNumericFolderNames: includeVerifiedNumericFolderNames,
+        ),
+        html: result.body,
+      );
+      _applyDiscoveredRoutes(origin, snapshot.discoveredRoutes);
+      _applyPartitionCacheUpdates(
+        origin,
+        snapshot.partitionsResult.cachePartitionUris,
+      );
+      return FavoritesPartitionResult(
+        partitionList: snapshot.partitionsResult.partitions,
+      );
+    }
+
+    final verified = await _verifySession(
       originUri: originUri,
       cookieHeader: cookie,
     );
-    final partitions = _parsePartitions(
-      doc: favPage.doc,
-      pageUri: favPage.result.uri,
+    final landing = verified.landingPage;
+    if (_looksLikeFavoritesPage(
+      landing.doc,
+      landing.result.uri,
       originUri: originUri,
-      includeVerifiedNumericFolderNames: includeVerifiedNumericFolderNames,
-      verifiedFolderUris: <int, Uri>{},
+    )) {
+      _cacheFor(origin).favoritesListUri = landing.result.uri;
+      final partitionsResult = _parsePartitionsFromDocument(
+        doc: landing.doc,
+        pageUri: landing.result.uri,
+        originUri: originUri,
+        includeVerifiedNumericFolderNames: includeVerifiedNumericFolderNames,
+      );
+      _applyPartitionCacheUpdates(origin, partitionsResult.cachePartitionUris);
+      return FavoritesPartitionResult(
+        partitionList: partitionsResult.partitions,
+      );
+    }
+
+    final discoveredFav =
+        _existingCacheFor(origin)?.favoritesListUri ??
+        _findConfirmedFavoritesLink(
+          doc: landing.doc,
+          pageUri: landing.result.uri,
+          originUri: originUri,
+        );
+    if (discoveredFav == null) {
+      throw AccountException.unsupportedRoute('未在已登录页面中确认收藏夹列表入口链接');
+    }
+
+    _cacheFor(origin).favoritesListUri = discoveredFav;
+    final result = await _sendAuthenticated(
+      originUri: originUri,
+      initialUri: discoveredFav,
+      cookieHeader: verified.effectiveCookie,
+      method: 'GET',
+      referer: landing.result.uri.toString(),
     );
-    return FavoritesPartitionResult(partitionList: partitions);
+    final snapshot = await runSiteHtmlParse(
+      _parseFavoritesPartitionsPageTask,
+      _FavoritesPartitionsParseRequest(
+        body: result.body,
+        pageUri: result.uri,
+        originUri: originUri,
+        includeVerifiedNumericFolderNames: includeVerifiedNumericFolderNames,
+      ),
+      html: result.body,
+    );
+    _applyDiscoveredRoutes(origin, snapshot.discoveredRoutes);
+    _applyPartitionCacheUpdates(
+      origin,
+      snapshot.partitionsResult.cachePartitionUris,
+    );
+    return FavoritesPartitionResult(
+      partitionList: snapshot.partitionsResult.partitions,
+    );
   }
 
   /// Fetches favorite comics for [partitionId] (`0` means all favorites) and
@@ -1082,10 +1164,10 @@ class AccountService {
           _ensurePinnedSessionCurrent();
           activeState = _FavoritePageReaderState(
             originUri: originUri,
-            baseUri: base.page.result.uri,
+            baseUri: base.pageUri,
             baseReferer: base.baseReferer,
-            baseDoc: base.page.doc,
-            cookieHeader: base.page.result.effectiveCookie,
+            basePagination: base.pagination,
+            cookieHeader: base.effectiveCookie,
             knownMaxPage: base.parsed.maxPage,
             usedDesktopFallback: usedDesktopFallback,
           );
@@ -1132,13 +1214,12 @@ class AccountService {
         );
         _ensurePinnedSessionCurrent();
         activeState.usedDesktopFallback = usedDesktopFallback;
-        activeState.cookieHeader = pageResult.page.result.effectiveCookie;
+        activeState.cookieHeader = pageResult.effectiveCookie;
         if (pageResult.parsed.maxPage > activeState.knownMaxPage) {
           activeState.knownMaxPage = pageResult.parsed.maxPage;
         }
         if (safePage > 1) {
-          activeState.latestPaginationDoc = pageResult.page.doc;
-          activeState.latestPaginationUri = pageResult.page.result.uri;
+          activeState.latestPagination = pageResult.pagination;
         }
         return pageResult.parsed;
       },
@@ -1178,10 +1259,8 @@ class AccountService {
             );
     }
 
-    final pageUri = _resolveConfirmedPaginationUri(
-      doc: base.page.doc,
-      baseUri: base.page.result.uri,
-      originUri: originUri,
+    final pageUri = _resolveConfirmedPaginationUriFromSnapshot(
+      snapshot: base.pagination,
       targetPage: safePage,
       partitionId: partitionId > 0 ? partitionId : null,
     );
@@ -1191,15 +1270,15 @@ class AccountService {
 
     final pageResult = await _loadFavoriteNumberedPage(
       originUri: originUri,
-      baseUri: base.page.result.uri,
-      cookieHeader: base.page.result.effectiveCookie,
+      baseUri: base.pageUri,
+      cookieHeader: base.effectiveCookie,
       pageUri: pageUri,
       targetPage: safePage,
       partitionId: partitionId,
       verifySelectedFolder: verifySelectedFolder,
       usedDesktopFallback: usedDesktopFallback,
       onDesktopFallbackUsed: () => usedDesktopFallback = true,
-      referer: base.page.result.uri.toString(),
+      referer: base.pageUri.toString(),
     );
     return pageResult.parsed;
   }
@@ -1212,77 +1291,199 @@ class AccountService {
     required void Function() onDesktopFallbackUsed,
   }) async {
     final cookie = await _requireStoredCookie(origin);
-    final favPage = await _loadConfirmedFavoritesPage(
-      originUri: originUri,
-      cookieHeader: cookie,
-      tagFavoriteListIssue: true,
-    );
-    final verifiedFolderUris = <int, Uri>{};
-    final hasFavPageUserFolder = _parsePartitions(
-      doc: favPage.doc,
-      pageUri: favPage.result.uri,
-      originUri: originUri,
-      includeVerifiedNumericFolderNames: true,
-      verifiedFolderUris: verifiedFolderUris,
-    ).any((p) => p.id > 0);
+    final isMobileClient = _isMobileUserAgent(_userAgent);
+    final cachedPartitionUri = partitionId > 0
+        ? _existingCacheFor(origin)?.partitionUris[partitionId]
+        : null;
+    final cachedFav = _existingCacheFor(origin)?.favoritesListUri;
 
-    _LoadedHtmlPage targetBasePage = favPage;
-    Uri targetBaseUri = favPage.result.uri;
+    final _FavoriteBasePageParseOutcome initialOutcome;
+    if (cachedFav != null) {
+      final result = await _sendAuthenticated(
+        originUri: originUri,
+        initialUri: cachedFav,
+        cookieHeader: cookie,
+        method: 'GET',
+        referer: '$origin/',
+        tagFavoriteListIssue: true,
+      );
+      initialOutcome = await runSiteHtmlParse(
+        _parseFavoriteBasePageTask,
+        _FavoriteBasePageParseRequest(
+          body: result.body,
+          pageUri: result.uri,
+          originUri: originUri,
+          statusCode: result.statusCode,
+          redirected: result.redirected,
+          responseUserAgent: result.userAgent,
+          effectiveCookie: result.effectiveCookie,
+          isMobileClient: isMobileClient,
+          partitionId: partitionId,
+          verifySelectedFolder: verifySelectedFolder,
+          cachedPartitionUri: cachedPartitionUri,
+          checkAuthGuards: true,
+        ),
+        html: result.body,
+      );
+      _applyDiscoveredRoutes(origin, initialOutcome.discoveredRoutes);
+    } else {
+      final verified = await _verifySession(
+        originUri: originUri,
+        cookieHeader: cookie,
+      );
+      final landing = verified.landingPage;
+      if (_looksLikeFavoritesPage(
+        landing.doc,
+        landing.result.uri,
+        originUri: originUri,
+      )) {
+        _cacheFor(origin).favoritesListUri = landing.result.uri;
+        initialOutcome = _analyzeFavoriteBaseDocument(
+          doc: landing.doc,
+          request: _FavoriteBasePageParseRequest(
+            body: landing.result.body,
+            pageUri: landing.result.uri,
+            originUri: originUri,
+            statusCode: landing.result.statusCode,
+            redirected: landing.result.redirected,
+            responseUserAgent: landing.result.userAgent,
+            effectiveCookie: landing.result.effectiveCookie,
+            isMobileClient: isMobileClient,
+            partitionId: partitionId,
+            verifySelectedFolder: verifySelectedFolder,
+            cachedPartitionUri: cachedPartitionUri,
+            checkAuthGuards: false,
+          ),
+        );
+      } else {
+        final discoveredFav =
+            _existingCacheFor(origin)?.favoritesListUri ??
+            _findConfirmedFavoritesLink(
+              doc: landing.doc,
+              pageUri: landing.result.uri,
+              originUri: originUri,
+            );
+        if (discoveredFav == null) {
+          throw AccountException.unsupportedRoute('未在已登录页面中确认收藏夹列表入口链接');
+        }
+        _cacheFor(origin).favoritesListUri = discoveredFav;
+        final result = await _sendAuthenticated(
+          originUri: originUri,
+          initialUri: discoveredFav,
+          cookieHeader: verified.effectiveCookie,
+          method: 'GET',
+          referer: landing.result.uri.toString(),
+          tagFavoriteListIssue: true,
+        );
+        initialOutcome = await runSiteHtmlParse(
+          _parseFavoriteBasePageTask,
+          _FavoriteBasePageParseRequest(
+            body: result.body,
+            pageUri: result.uri,
+            originUri: originUri,
+            statusCode: result.statusCode,
+            redirected: result.redirected,
+            responseUserAgent: result.userAgent,
+            effectiveCookie: result.effectiveCookie,
+            isMobileClient: isMobileClient,
+            partitionId: partitionId,
+            verifySelectedFolder: verifySelectedFolder,
+            cachedPartitionUri: cachedPartitionUri,
+            checkAuthGuards: true,
+          ),
+          html: result.body,
+        );
+        _applyDiscoveredRoutes(origin, initialOutcome.discoveredRoutes);
+      }
+    }
+
+    _applyPartitionCacheUpdates(
+      origin,
+      initialOutcome.partitionsResult.cachePartitionUris,
+    );
+
+    final favPageUri = initialOutcome.pageUri;
+    final baseReferer = partitionId > 0 ? favPageUri.toString() : '$origin/';
+
     if (partitionId > 0) {
-      final partitionUri = verifySelectedFolder
-          ? verifiedFolderUris[partitionId]
-          : (verifiedFolderUris[partitionId] ??
-                _existingCacheFor(origin)?.partitionUris[partitionId]);
+      final partitionUri = initialOutcome.effectivePartitionUri;
       if (partitionUri == null) {
         throw AccountException.unsupportedRoute(
           '未在收藏夹页面中确认分类(ID: $partitionId)对应的链接路由',
         );
       }
-      targetBaseUri = partitionUri;
-      if (partitionUri != favPage.result.uri) {
-        targetBasePage = await _fetchHtmlPage(
+      if (partitionUri != favPageUri) {
+        final targetResult = await _sendAuthenticated(
           originUri: originUri,
-          targetUri: partitionUri,
+          initialUri: partitionUri,
           cookieHeader: cookie,
-          referer: favPage.result.uri.toString(),
+          method: 'GET',
+          referer: favPageUri.toString(),
           tagFavoriteListIssue: true,
         );
-      }
-      if (verifySelectedFolder &&
-          !_isVerifiedSelectedFavoritePage(
-            targetBasePage,
-            selectedUri: partitionUri,
+        final listOutcome = await runSiteHtmlParse(
+          _parseFavoriteListPageTask,
+          _FavoriteListPageParseRequest(
+            body: targetResult.body,
+            pageUri: targetResult.uri,
             originUri: originUri,
+            requestedUri: partitionUri,
+            statusCode: targetResult.statusCode,
+            redirected: targetResult.redirected,
+            responseUserAgent: targetResult.userAgent,
+            effectiveCookie: targetResult.effectiveCookie,
+            currentPage: 1,
             partitionId: partitionId,
-          )) {
-        throw const AccountException._invalidResponseWithDiagnostic(
-          '无法确认返回的是所选收藏夹',
-          issue: _FavoriteListIssue.selectedFolderUnconfirmed,
+            verifySelectedFolder: verifySelectedFolder,
+            allowDesktopFallback: !verifySelectedFolder,
+            isMobileClient: isMobileClient,
+            checkNumberedPageGuards: false,
+          ),
+          html: targetResult.body,
+        );
+        final baseResult = await _completeFavoriteListParseOutcome(
+          outcome: listOutcome,
+          pageUri: targetResult.uri,
+          originUri: originUri,
+          effectiveCookie: targetResult.effectiveCookie,
+          referer: baseReferer,
+          currentPage: 1,
+          partitionId: partitionId,
+          onDesktopFallbackUsed: onDesktopFallbackUsed,
+        );
+        return _FavoriteBasePageResult(
+          pageUri: baseResult.pageUri,
+          effectiveCookie: baseResult.effectiveCookie,
+          parsed: baseResult.parsed,
+          pagination: baseResult.pagination,
+          baseReferer: baseReferer,
         );
       }
     }
 
-    final baseReferer = partitionId > 0
-        ? favPage.result.uri.toString()
-        : '$origin/';
-    final hasBaseUserFolder = identical(targetBasePage, favPage)
-        ? hasFavPageUserFolder
-        : null;
-    final baseResult = await _parseFavoriteListWithDesktopFallback(
-      page: targetBasePage,
-      requestedUri: targetBaseUri,
+    if (initialOutcome.selectedFolderUnconfirmed) {
+      throw const AccountException._invalidResponseWithDiagnostic(
+        '无法确认返回的是所选收藏夹',
+        issue: _FavoriteListIssue.selectedFolderUnconfirmed,
+      );
+    }
+
+    final listOutcome = initialOutcome.listOutcome!;
+    final baseResult = await _completeFavoriteListParseOutcome(
+      outcome: listOutcome,
+      pageUri: favPageUri,
       originUri: originUri,
+      effectiveCookie: initialOutcome.effectiveCookie,
       referer: baseReferer,
       currentPage: 1,
       partitionId: partitionId,
-      verifySelectedFolder: verifySelectedFolder,
-      allowDesktopFallback: !verifySelectedFolder,
       onDesktopFallbackUsed: onDesktopFallbackUsed,
-      hasConfirmedUserFolder: hasBaseUserFolder,
     );
     return _FavoriteBasePageResult(
-      page: baseResult.page,
+      pageUri: baseResult.pageUri,
+      effectiveCookie: baseResult.effectiveCookie,
       parsed: baseResult.parsed,
+      pagination: baseResult.pagination,
       baseReferer: baseReferer,
     );
   }
@@ -1311,69 +1512,43 @@ class AccountService {
       );
     }
 
-    final pageHtml = await _fetchHtmlPage(
+    final result = await _sendAuthenticated(
       originUri: originUri,
-      targetUri: pageUri,
+      initialUri: pageUri,
       cookieHeader: cookieHeader,
+      method: 'GET',
       referer: referer,
       tagFavoriteListIssue: true,
     );
-    if (_isChallengeDocument(pageHtml.doc, pageHtml.result.body)) {
-      throw AccountException.network(
-        'Verification challenge returned on favorites page',
-        stage: AccountFailureStage.challengeOrBlocked,
-      );
-    }
-    if (_isUnauthenticatedDocument(
-      pageHtml.doc,
-      pageHtml.result.uri,
+    final outcome = await runSiteHtmlParse(
+      _parseFavoriteListPageTask,
+      _FavoriteListPageParseRequest(
+        body: result.body,
+        pageUri: result.uri,
+        originUri: originUri,
+        requestedUri: pageUri,
+        baseUriForPageCheck: baseUri,
+        statusCode: result.statusCode,
+        redirected: result.redirected,
+        responseUserAgent: result.userAgent,
+        effectiveCookie: result.effectiveCookie,
+        currentPage: targetPage,
+        partitionId: partitionId,
+        verifySelectedFolder: verifySelectedFolder,
+        allowDesktopFallback: !verifySelectedFolder && !usedDesktopFallback,
+        isMobileClient: _isMobileUserAgent(_userAgent),
+        checkNumberedPageGuards: true,
+      ),
+      html: result.body,
+    );
+    return _completeFavoriteListParseOutcome(
+      outcome: outcome,
+      pageUri: result.uri,
       originUri: originUri,
-    )) {
-      throw AccountException.noLogin('NO_LOGIN: login required');
-    }
-    if (_hasLoginLink(pageHtml.doc) &&
-        !_hasLogoutLink(
-          pageHtml.doc,
-          pageUri: pageHtml.result.uri,
-          originUri: originUri,
-        )) {
-      throw AccountException.noLogin('NO_LOGIN: guest favorites page returned');
-    }
-    if (!_isConfirmedFavoritePageResponse(
-      pageHtml.result.uri,
-      baseUri: baseUri,
-      originUri: originUri,
-      expectedPage: targetPage,
-      partitionId: partitionId > 0 ? partitionId : null,
-    )) {
-      throw AccountException._invalidResponseWithDiagnostic(
-        '无法确认返回的是收藏夹第 $targetPage 页',
-        issue: _FavoriteListIssue.paginationUnconfirmed,
-      );
-    }
-    if (verifySelectedFolder &&
-        partitionId > 0 &&
-        !_isVerifiedSelectedFavoritePage(
-          pageHtml,
-          selectedUri: pageUri,
-          originUri: originUri,
-          partitionId: partitionId,
-          expectedPage: targetPage,
-        )) {
-      throw const AccountException._invalidResponseWithDiagnostic(
-        '无法确认返回的是所选收藏夹',
-        issue: _FavoriteListIssue.selectedFolderUnconfirmed,
-      );
-    }
-    return _parseFavoriteListWithDesktopFallback(
-      page: pageHtml,
-      requestedUri: pageUri,
-      originUri: originUri,
+      effectiveCookie: result.effectiveCookie,
       referer: referer,
       currentPage: targetPage,
       partitionId: partitionId,
-      verifySelectedFolder: verifySelectedFolder,
-      allowDesktopFallback: !verifySelectedFolder && !usedDesktopFallback,
       onDesktopFallbackUsed: onDesktopFallbackUsed,
       baseUriForPageCheck: baseUri,
     );
@@ -1388,23 +1563,18 @@ class AccountService {
       return state.baseUri.removeFragment();
     }
     final pid = partitionId > 0 ? partitionId : null;
-    final fromBase = _resolveConfirmedPaginationUri(
-      doc: state.baseDoc,
-      baseUri: state.baseUri,
-      originUri: state.originUri,
+    final fromBase = _resolveConfirmedPaginationUriFromSnapshot(
+      snapshot: state.basePagination,
       targetPage: targetPage,
       partitionId: pid,
     );
     if (fromBase != null) {
       return fromBase;
     }
-    final latestDoc = state.latestPaginationDoc;
-    final latestUri = state.latestPaginationUri;
-    if (latestDoc != null && latestUri != null) {
-      return _resolveConfirmedPaginationUri(
-        doc: latestDoc,
-        baseUri: latestUri,
-        originUri: state.originUri,
+    final latestPagination = state.latestPagination;
+    if (latestPagination != null) {
+      return _resolveConfirmedPaginationUriFromSnapshot(
+        snapshot: latestPagination,
         targetPage: targetPage,
         partitionId: pid,
       );
@@ -3099,442 +3269,70 @@ class AccountService {
     return _routeCache.putIfAbsent(origin, _DiscoveredOriginRoutes.new);
   }
 
+  void _applyDiscoveredRoutes(String origin, _DiscoveredRoutesSnapshot routes) {
+    final cache = _cacheFor(origin);
+    if (cache.favoritesListUri == null && routes.favoritesListUri != null) {
+      cache.favoritesListUri = routes.favoritesListUri;
+    }
+    if (cache.favoritesManageUri == null && routes.favoritesManageUri != null) {
+      cache.favoritesManageUri = routes.favoritesManageUri;
+    }
+  }
+
+  void _applyPartitionCacheUpdates(String origin, Map<int, Uri> updates) {
+    if (updates.isEmpty) {
+      return;
+    }
+    _cacheFor(origin).partitionUris.addAll(updates);
+  }
+
   void _recordDiscoveredRoutesFromDoc({
     required String origin,
     required Uri originUri,
     required Uri pageUri,
     required dom.Document doc,
   }) {
-    final cache = _cacheFor(origin);
-    if (cache.favoritesListUri == null) {
-      if (_looksLikeFavoritesPage(doc, pageUri, originUri: originUri)) {
-        cache.favoritesListUri = pageUri;
-      } else {
-        final favLink = _findConfirmedFavoritesLink(
-          doc: doc,
-          pageUri: pageUri,
-          originUri: originUri,
-        );
-        if (favLink != null) {
-          cache.favoritesListUri = favLink;
-        }
-      }
-    }
-    if (cache.favoritesManageUri == null) {
-      final manageLink = _findConfirmedPartitionManageLink(
+    _applyDiscoveredRoutes(
+      origin,
+      _extractDiscoveredRoutesFromDoc(
         doc: doc,
         pageUri: pageUri,
         originUri: originUri,
-      );
-      if (manageLink != null) {
-        cache.favoritesManageUri = manageLink;
-      }
-    }
-  }
-
-  List<FavoritesPartitionDto> _parsePartitions({
-    required dom.Document doc,
-    required Uri pageUri,
-    required Uri originUri,
-    bool includeVerifiedNumericFolderNames = true,
-    Map<int, Uri>? verifiedFolderUris,
-    bool updateCache = true,
-  }) {
-    final origin = originUri.toString();
-    final cache = updateCache ? _cacheFor(origin) : null;
-    final seenIds = <int>{};
-    final result = <FavoritesPartitionDto>[];
-
-    for (final anchor in doc.querySelectorAll('a[href]')) {
-      if (_isInsidePaginationContainer(anchor)) {
-        continue;
-      }
-      final href = anchor.attributes['href']?.trim();
-      if (href == null || href.isEmpty) {
-        continue;
-      }
-      final resolved = _tryResolveSameOrigin(pageUri, href, originUri);
-      if (resolved == null) {
-        continue;
-      }
-      final pathLower = resolved.path.toLowerCase();
-      final actLower =
-          resolved.queryParameters['act']?.trim().toLowerCase() ?? '';
-      if (pathLower.contains('photos-') ||
-          pathLower.contains('fav_del') ||
-          pathLower.contains('save_fav') ||
-          pathLower.contains('addfav') ||
-          pathLower.contains('favclass') ||
-          pathLower.contains('fav_class') ||
-          pathLower.contains('logout') ||
-          pathLower.contains('login') ||
-          pathLower.contains('reg') ||
-          pathLower.contains('del') ||
-          pathLower.contains('edit') ||
-          pathLower.contains('rename') ||
-          actLower.contains('fav_del') ||
-          actLower.contains('save_fav') ||
-          actLower.contains('addfav') ||
-          actLower.contains('logout') ||
-          actLower.contains('login')) {
-        continue;
-      }
-      if (!pathLower.contains('fav') &&
-          !pathLower.contains('users') &&
-          !_isFavoriteNavigationUri(resolved)) {
-        continue;
-      }
-      final id = _extractPartitionIdFromUri(resolved);
-      if (id == null || id <= 0) {
-        continue;
-      }
-      if (_hasNonFirstFavoritePagination(resolved)) {
-        continue;
-      }
-      final hasVerifiedFolderUri = _isVerifiedFirstFavoriteFolderUri(
-        resolved,
-        id,
-      );
-      final label = _cleanLabel(anchor.text);
-      final verifiedNumericFolderName =
-          includeVerifiedNumericFolderNames &&
-          hasVerifiedFolderUri &&
-          RegExp(r'^\d+$').hasMatch(label) &&
-          (!_hasExplicitFavoritePageParam(resolved) ||
-              _isInsideFolderNavContainer(anchor));
-      if (label.isEmpty ||
-          (_isPaginationOrGenericLabel(label) && !verifiedNumericFolderName)) {
-        continue;
-      }
-      if (hasVerifiedFolderUri && verifiedFolderUris != null) {
-        verifiedFolderUris.putIfAbsent(id, () => resolved);
-      }
-      if (seenIds.add(id)) {
-        result.add(FavoritesPartitionDto(id: id, name: label));
-        if (cache != null) {
-          cache.partitionUris[id] = hasVerifiedFolderUri
-              ? resolved
-              : _stripPageSegment(resolved);
-        }
-      }
-    }
-
-    final templateUris = <Uri>[];
-    void addTemplate(Uri? uri) {
-      if (uri != null && !templateUris.contains(uri)) {
-        templateUris.add(uri);
-      }
-    }
-
-    if (verifiedFolderUris != null) {
-      for (final uri in verifiedFolderUris.values) {
-        addTemplate(uri);
-      }
-    }
-    final pageFolderUri = _stripPageSegment(pageUri);
-    final pageFolderId = _extractPartitionIdFromUri(pageFolderUri);
-    if (pageFolderId != null &&
-        pageFolderId > 0 &&
-        _isVerifiedFirstFavoriteFolderUri(pageFolderUri, pageFolderId)) {
-      addTemplate(pageFolderUri);
-    }
-
-    // Keep existing selector options visible. Numeric <option> values are only
-    // navigable when an authoritative same-folder URL/form template exists.
-    for (final select in doc.querySelectorAll('select')) {
-      final selectName = select.attributes['name']?.trim() ?? '';
-      final name = selectName.toLowerCase();
-      if (!name.contains('fav') &&
-          !name.contains('cid') &&
-          !name.contains('class') &&
-          !name.contains('cate')) {
-        continue;
-      }
-      for (final option in select.querySelectorAll('option')) {
-        final rawVal = option.attributes['value']?.trim() ?? '';
-        if (rawVal.isEmpty) {
-          continue;
-        }
-        final label = _cleanLabel(option.text);
-        if (label.isEmpty ||
-            const <String>{'全部', '全部收藏', '所有收藏'}.contains(label)) {
-          continue;
-        }
-        int? id = int.tryParse(rawVal);
-        Uri? optionUri;
-        if (id == null) {
-          final resolvedOption = _tryResolveSameOrigin(
-            pageUri,
-            rawVal,
-            originUri,
-          );
-          if (resolvedOption != null) {
-            final candidateId = _extractPartitionIdFromUri(resolvedOption);
-            if (candidateId != null &&
-                candidateId > 0 &&
-                _isVerifiedFirstFavoriteFolderUri(
-                  resolvedOption,
-                  candidateId,
-                )) {
-              id = candidateId;
-              optionUri = resolvedOption;
-            }
-          }
-        } else if (id > 0) {
-          optionUri = _resolveNumericSelectFolderUri(
-            select: select,
-            selectName: selectName,
-            partitionId: id,
-            pageUri: pageUri,
-            originUri: originUri,
-            templateUris: templateUris,
-          );
-        }
-        if (id == null || id <= 0) {
-          continue;
-        }
-        final resolvedOptionUri = optionUri;
-        if (resolvedOptionUri != null) {
-          final hadVerified = verifiedFolderUris?.containsKey(id) ?? false;
-          verifiedFolderUris?.putIfAbsent(id, () => resolvedOptionUri);
-          if (!hadVerified && cache != null) {
-            cache.partitionUris[id] = resolvedOptionUri;
-          }
-        }
-        if (seenIds.add(id)) {
-          result.add(FavoritesPartitionDto(id: id, name: label));
-        }
-      }
-    }
-
-    return result;
-  }
-
-  FetchComicResult _parseFavoriteList({
-    required dom.Document doc,
-    required Uri pageUri,
-    required Uri originUri,
-    required int currentPage,
-    bool verifyMembership = false,
-    String rawBody = '',
-  }) {
-    final comics = <ComicSimple>[];
-    final seenComicIds = <int>{};
-    final comicIndexById = <int, int>{};
-    final mobileCardCache = <dom.Element, _MobileCardMatch?>{};
-    final hasFavoritesList = doc
-        .querySelectorAll('.fav_list, #fav_list')
-        .any((el) => !_isInExcludedFavoriteRegion(el));
-
-    for (final anchor in doc.querySelectorAll('a[href]')) {
-      final href = anchor.attributes['href']?.trim();
-      if (href == null || href.isEmpty) {
-        continue;
-      }
-      final resolved = _tryResolveSameOrigin(pageUri, href, originUri);
-      if (resolved == null) {
-        continue;
-      }
-      final comicId = _extractComicAid(resolved.path);
-      if (comicId == null || comicId <= 0) {
-        continue;
-      }
-      if (verifyMembership) {
-        if (seenComicIds.contains(comicId)) {
-          continue;
-        }
-        final container = _findVerifiedFavoriteMemberCard(
-          anchor,
-          comicId: comicId,
-          pageUri: pageUri,
-          originUri: originUri,
-          hasFavoritesList: hasFavoritesList,
-          mobileCardCache: mobileCardCache,
-        );
-        // A preceding sidebar/promo link for the same comic is not a member and
-        // must not consume the dedupe slot for the real favorite card.
-        if (container == null || !seenComicIds.add(comicId)) {
-          continue;
-        }
-        final title = _extractComicTitle(container, anchor);
-        final cover = _extractComicCover(
-          container,
-          originUri,
-          pageUri: pageUri,
-        );
-        final cachedMobile = mobileCardCache[container];
-        final favId = cachedMobile != null
-            ? cachedMobile.favId
-            : _extractVerifiedDeleteFavId(
-                container,
-                pageUri: pageUri,
-                originUri: originUri,
-              );
-        final favRecordId = cachedMobile?.favRecordId ?? 0;
-        comics.add(
-          ComicSimple(
-            id: comicId,
-            cover: cover,
-            title: title,
-            favouriteId: favId,
-            favouriteRecordId: favRecordId,
-          ),
-        );
-        continue;
-      }
-
-      if (_isInExcludedFavoriteRegion(anchor)) {
-        continue;
-      }
-      final mobileMatch = _findConfirmedMobileFavoriteCard(
-        anchor,
-        comicId: comicId,
-        pageUri: pageUri,
-        originUri: originUri,
-        hasFavoritesList: hasFavoritesList,
-        cardCache: mobileCardCache,
-      );
-      if (mobileMatch == null &&
-          _isInMobileEnvelope(anchor, hasFavoritesList: hasFavoritesList)) {
-        continue;
-      }
-      final container =
-          mobileMatch?.card ??
-          _findComicCardContainer(
-            anchor,
-            comicId,
-            pageUri: pageUri,
-            originUri: originUri,
-          );
-      if (container == null) {
-        continue;
-      }
-      final favId = mobileMatch != null
-          ? mobileMatch.favId
-          : _extractVerifiedDeleteFavId(
-              container,
-              pageUri: pageUri,
-              originUri: originUri,
-            );
-      final favRecordId = mobileMatch?.favRecordId ?? 0;
-      final inFavoritesList = _isInsideFavoritesList(container);
-      if (mobileMatch == null &&
-          !inFavoritesList &&
-          favId <= 0 &&
-          !_isFavoriteCardElement(container)) {
-        continue;
-      }
-      final existingIndex = comicIndexById[comicId];
-      if (existingIndex != null) {
-        // Never allow an earlier non-delete/loose mention of the same comic to
-        // mask a later trusted shelf card carrying a verified delete binding.
-        final existing = comics[existingIndex];
-        final existingHasDelete =
-            existing.favouriteId > 0 || existing.favouriteRecordId > 0;
-        final incomingHasDelete = favId > 0 || favRecordId > 0;
-        if (!existingHasDelete && incomingHasDelete) {
-          comics[existingIndex] = ComicSimple(
-            id: comicId,
-            cover: _extractComicCover(container, originUri, pageUri: pageUri),
-            title: _extractComicTitle(container, anchor),
-            favouriteId: favId,
-            favouriteRecordId: favRecordId,
-          );
-        }
-        continue;
-      }
-      comicIndexById[comicId] = comics.length;
-      comics.add(
-        ComicSimple(
-          id: comicId,
-          cover: _extractComicCover(container, originUri, pageUri: pageUri),
-          title: _extractComicTitle(container, anchor),
-          favouriteId: favId,
-          favouriteRecordId: favRecordId,
-        ),
-      );
-    }
-
-    // Maintenance pages and navigation-only shells on a cached route must not
-    // masquerade as a confirmed empty collection. Real cards above are honored
-    // without a wrapper; otherwise only an explicit empty list shell proves it.
-    if (comics.isEmpty && !hasFavoritesList) {
-      final issue = _classifyUnrecognizedFavoriteList(
-        doc: doc,
-        rawBody: rawBody,
-        pageUri: pageUri,
-        originUri: originUri,
-      );
-      throw AccountUnrecognizedFavoritesListException._(issue: issue);
-    }
-
-    final maxPage = _extractMaxPage(
-      doc: doc,
-      pageUri: pageUri,
-      originUri: originUri,
-      currentPage: currentPage,
-    );
-
-    return FetchComicResult(
-      comics: comics,
-      currentPage: currentPage,
-      maxPage: maxPage,
+      ),
     );
   }
 
-  /// Parses a normal favorites list page and, when (and only when) a mobile
-  /// read of a verified `/users-users_fav...` list route returns an
-  /// authenticated, non-error, non-redirect HTML shell whose list markup is
-  /// unrecognized, performs a single read-only GET of the exact same verified
-  /// URL with [accountDesktopUserAgent].
-  Future<_ParsedFavoriteListPage> _parseFavoriteListWithDesktopFallback({
-    required _LoadedHtmlPage page,
-    required Uri requestedUri,
+  Future<_ParsedFavoriteListPage> _completeFavoriteListParseOutcome({
+    required _FavoriteListParseOutcome outcome,
+    required Uri pageUri,
     required Uri originUri,
+    required String effectiveCookie,
     required String referer,
     required int currentPage,
     required int partitionId,
-    required bool verifySelectedFolder,
-    required bool allowDesktopFallback,
     required void Function() onDesktopFallbackUsed,
     Uri? baseUriForPageCheck,
-    bool? hasConfirmedUserFolder,
-  }) async {
-    try {
-      final parsed = _parseFavoriteList(
-        doc: page.doc,
-        pageUri: page.result.uri,
-        originUri: originUri,
-        currentPage: currentPage,
-        verifyMembership: verifySelectedFolder,
-        rawBody: page.result.body,
-      );
-      return _ParsedFavoriteListPage(page: page, parsed: parsed);
-    } on AccountUnrecognizedFavoritesListException catch (mobileError) {
-      if (!allowDesktopFallback ||
-          verifySelectedFolder ||
-          !_canFallbackToDesktopFavoriteList(
-            page: page,
-            requestedUri: requestedUri,
-            originUri: originUri,
-            expectedPage: currentPage,
-            partitionId: partitionId,
-            hasConfirmedUserFolder: hasConfirmedUserFolder,
-          )) {
-        rethrow;
-      }
+  }) {
+    final page = outcome.page;
+    if (page != null) {
+      return Future<_ParsedFavoriteListPage>.value(page);
+    }
+    if (outcome.shouldFallbackToDesktop) {
       onDesktopFallbackUsed();
       return _fetchAndParseDesktopFavoriteListPage(
-        targetUri: page.result.uri.removeFragment(),
+        targetUri: pageUri.removeFragment(),
         originUri: originUri,
-        cookieHeader: page.result.effectiveCookie,
+        cookieHeader: effectiveCookie,
         referer: referer,
         currentPage: currentPage,
         partitionId: partitionId,
         baseUriForPageCheck: baseUriForPageCheck,
-        mobileIssue: mobileError._favoriteListIssue,
+        mobileIssue: outcome.mobileIssue,
       );
     }
+    throw AccountUnrecognizedFavoritesListException._(
+      issue: outcome.mobileIssue,
+    );
   }
 
   Future<_ParsedFavoriteListPage> _fetchAndParseDesktopFavoriteListPage({
@@ -3547,12 +3345,13 @@ class AccountService {
     Uri? baseUriForPageCheck,
     _FavoriteListIssue? mobileIssue,
   }) async {
-    final _LoadedHtmlPage desktopPage;
+    final _HttpResult desktopResult;
     try {
-      desktopPage = await _fetchHtmlPage(
+      desktopResult = await _sendAuthenticated(
         originUri: originUri,
-        targetUri: targetUri,
+        initialUri: targetUri,
         cookieHeader: cookieHeader,
+        method: 'GET',
         referer: referer,
         allowRedirectToLoginAsNoLogin: true,
         userAgentOverride: accountDesktopUserAgent,
@@ -3573,167 +3372,22 @@ class AccountService {
       }
       rethrow;
     }
-    if (_isChallengeDocument(desktopPage.doc, desktopPage.result.body)) {
-      throw AccountException.network(
-        'Verification challenge returned on favorites page',
-        stage: AccountFailureStage.challengeOrBlocked,
-      );
-    }
-    if (_isUnauthenticatedDocument(
-      desktopPage.doc,
-      desktopPage.result.uri,
-      originUri: originUri,
-    )) {
-      throw AccountException.noLogin('NO_LOGIN: login required');
-    }
-    if (_hasLoginLink(desktopPage.doc) &&
-        !_hasLogoutLink(
-          desktopPage.doc,
-          pageUri: desktopPage.result.uri,
-          originUri: originUri,
-        )) {
-      throw AccountException.noLogin('NO_LOGIN: guest favorites page returned');
-    }
-    if (_hasMetaRefresh(desktopPage.doc) ||
-        _extractSameOriginJsRedirectUri(
-              desktopPage.doc,
-              desktopPage.result.uri,
-              originUri,
-            ) !=
-            null) {
-      throw AccountException._invalidResponseWithDiagnostic(
-        '收藏夹列表响应发生跳转',
-        issue: mobileIssue,
-        desktopIssue: _FavoriteListIssue.redirectOrRouteMismatch,
-      );
-    }
-    final desktopUri = desktopPage.result.uri;
-    if (desktopUri.userInfo.isNotEmpty ||
-        !_isSameHttpsOrigin(originUri, desktopUri)) {
-      throw AccountException.crossOriginBlocked(
-        'Blocked cross-origin favorites response',
-      );
-    }
-    if (desktopPage.result.redirected ||
-        desktopUri.normalizePath().removeFragment() !=
-            targetUri.normalizePath().removeFragment() ||
-        !_isConfirmedFavoritePageResponse(
-          desktopUri,
-          baseUri: baseUriForPageCheck ?? targetUri,
-          originUri: originUri,
-          expectedPage: currentPage,
-          partitionId: partitionId > 0 ? partitionId : null,
-        ) ||
-        !_matchesExpectedFavoritePartition(desktopUri, partitionId)) {
-      throw AccountException._invalidResponseWithDiagnostic(
-        '无法确认返回的是目标收藏夹列表',
-        issue: mobileIssue,
-        desktopIssue: _FavoriteListIssue.redirectOrRouteMismatch,
-      );
-    }
-    final FetchComicResult parsed;
-    try {
-      parsed = _parseFavoriteList(
-        doc: desktopPage.doc,
-        pageUri: desktopUri,
+    return runSiteHtmlParse(
+      _parseDesktopFavoriteListPageTask,
+      _DesktopFavoriteListPageParseRequest(
+        body: desktopResult.body,
+        pageUri: desktopResult.uri,
+        targetUri: targetUri,
         originUri: originUri,
+        baseUriForPageCheck: baseUriForPageCheck,
+        redirected: desktopResult.redirected,
+        effectiveCookie: desktopResult.effectiveCookie,
         currentPage: currentPage,
-        verifyMembership: false,
-        rawBody: desktopPage.result.body,
-      );
-    } on AccountUnrecognizedFavoritesListException catch (desktopError) {
-      throw AccountUnrecognizedFavoritesListException._(
-        issue: mobileIssue,
-        desktopIssue: desktopError._favoriteListIssue,
-      );
-    }
-    if (parsed.comics.isEmpty &&
-        _looksLikeErrorOrMaintenanceDocument(
-          desktopPage.doc,
-          desktopPage.result.body,
-        )) {
-      throw AccountUnrecognizedFavoritesListException._(
-        issue: mobileIssue,
-        desktopIssue: _FavoriteListIssue.blockedByAuthOrValidationMarkers,
-      );
-    }
-    return _ParsedFavoriteListPage(page: desktopPage, parsed: parsed);
-  }
-
-  bool _canFallbackToDesktopFavoriteList({
-    required _LoadedHtmlPage page,
-    required Uri requestedUri,
-    required Uri originUri,
-    required int expectedPage,
-    required int partitionId,
-    bool? hasConfirmedUserFolder,
-  }) {
-    if (!_isMobileUserAgent(_userAgent) ||
-        !_isMobileUserAgent(page.result.userAgent)) {
-      return false;
-    }
-    if (page.result.statusCode < 200 || page.result.statusCode >= 300) {
-      return false;
-    }
-    if (page.result.redirected) {
-      return false;
-    }
-    final uri = page.result.uri;
-    if (requestedUri.userInfo.isNotEmpty ||
-        uri.normalizePath().removeFragment() !=
-            requestedUri.normalizePath().removeFragment() ||
-        _isLoginPath(uri.path) ||
-        !_isConfirmedFavoritePageResponse(
-          uri,
-          baseUri: requestedUri,
-          originUri: originUri,
-          expectedPage: expectedPage,
-          partitionId: partitionId > 0 ? partitionId : null,
-        ) ||
-        !_matchesExpectedFavoritePartition(uri, partitionId)) {
-      return false;
-    }
-    if (_hasMetaRefresh(page.doc) ||
-        _extractSameOriginJsRedirectUri(page.doc, uri, originUri) != null) {
-      return false;
-    }
-    if (_isChallengeDocument(page.doc, page.result.body) ||
-        _isUnauthenticatedDocument(page.doc, uri, originUri: originUri) ||
-        _hasLoginPasswordForm(page.doc)) {
-      return false;
-    }
-    final hasLogout = _hasLogoutLink(
-      page.doc,
-      pageUri: uri,
-      originUri: originUri,
+        partitionId: partitionId,
+        mobileIssue: mobileIssue,
+      ),
+      html: desktopResult.body,
     );
-    if (_hasLoginLink(page.doc) && !hasLogout) {
-      return false;
-    }
-    if (_looksLikeErrorOrMaintenanceDocument(page.doc, page.result.body)) {
-      return false;
-    }
-    final hasAuthSignal =
-        hasLogout ||
-        _extractNicename(page.doc, pageUri: uri, originUri: originUri) != null;
-    if (!hasAuthSignal) {
-      return false;
-    }
-    final hasUserFolder =
-        hasConfirmedUserFolder ??
-        _parsePartitions(
-          doc: page.doc,
-          pageUri: uri,
-          originUri: originUri,
-          includeVerifiedNumericFolderNames: true,
-          updateCache: false,
-        ).any((p) => p.id > 0);
-    return hasUserFolder ||
-        _hasNonExcludedComicAidAnchor(
-          page.doc,
-          pageUri: uri,
-          originUri: originUri,
-        );
   }
 
   void _assertMutationSucceeded(
@@ -3839,21 +3493,225 @@ class _LoadedHtmlPage {
   const _LoadedHtmlPage({required this.result, required this.doc});
 }
 
-class _ParsedFavoriteListPage {
-  final _LoadedHtmlPage page;
-  final FetchComicResult parsed;
+class _FavoritePaginationEntry {
+  final Uri uri;
+  final int pageNumber;
 
-  const _ParsedFavoriteListPage({required this.page, required this.parsed});
+  const _FavoritePaginationEntry({required this.uri, required this.pageNumber});
+}
+
+class _FavoritePaginationSnapshot {
+  final Uri baseUri;
+  final List<_FavoritePaginationEntry> entries;
+
+  const _FavoritePaginationSnapshot({
+    required this.baseUri,
+    required this.entries,
+  });
+}
+
+class _DiscoveredRoutesSnapshot {
+  final Uri? favoritesListUri;
+  final Uri? favoritesManageUri;
+
+  const _DiscoveredRoutesSnapshot({
+    this.favoritesListUri,
+    this.favoritesManageUri,
+  });
+}
+
+class _ParsedPartitionsResult {
+  final List<FavoritesPartitionDto> partitions;
+  final Map<int, Uri> verifiedFolderUris;
+  final Map<int, Uri> cachePartitionUris;
+
+  const _ParsedPartitionsResult({
+    required this.partitions,
+    required this.verifiedFolderUris,
+    required this.cachePartitionUris,
+  });
+}
+
+class _FavoritesPartitionsParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+  final bool includeVerifiedNumericFolderNames;
+
+  const _FavoritesPartitionsParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+    required this.includeVerifiedNumericFolderNames,
+  });
+}
+
+class _FavoritesPartitionsPageSnapshot {
+  final _DiscoveredRoutesSnapshot discoveredRoutes;
+  final _ParsedPartitionsResult partitionsResult;
+
+  const _FavoritesPartitionsPageSnapshot({
+    required this.discoveredRoutes,
+    required this.partitionsResult,
+  });
+}
+
+class _FavoriteListParseOutcome {
+  final _ParsedFavoriteListPage? page;
+  final bool shouldFallbackToDesktop;
+  final _FavoriteListIssue? mobileIssue;
+
+  const _FavoriteListParseOutcome.success(this.page)
+    : shouldFallbackToDesktop = false,
+      mobileIssue = null;
+
+  const _FavoriteListParseOutcome.desktopFallback({required this.mobileIssue})
+    : page = null,
+      shouldFallbackToDesktop = true;
+
+  const _FavoriteListParseOutcome.unrecognized({required this.mobileIssue})
+    : page = null,
+      shouldFallbackToDesktop = false;
+}
+
+class _FavoriteBasePageParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+  final int statusCode;
+  final bool redirected;
+  final String responseUserAgent;
+  final String effectiveCookie;
+  final bool isMobileClient;
+  final int partitionId;
+  final bool verifySelectedFolder;
+  final Uri? cachedPartitionUri;
+  final bool checkAuthGuards;
+
+  const _FavoriteBasePageParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+    required this.statusCode,
+    required this.redirected,
+    required this.responseUserAgent,
+    required this.effectiveCookie,
+    required this.isMobileClient,
+    required this.partitionId,
+    required this.verifySelectedFolder,
+    required this.cachedPartitionUri,
+    required this.checkAuthGuards,
+  });
+}
+
+class _FavoriteBasePageParseOutcome {
+  final Uri pageUri;
+  final String effectiveCookie;
+  final _DiscoveredRoutesSnapshot discoveredRoutes;
+  final _ParsedPartitionsResult partitionsResult;
+  final Uri? effectivePartitionUri;
+  final bool selectedFolderUnconfirmed;
+  final _FavoriteListParseOutcome? listOutcome;
+
+  const _FavoriteBasePageParseOutcome({
+    required this.pageUri,
+    required this.effectiveCookie,
+    required this.discoveredRoutes,
+    required this.partitionsResult,
+    required this.effectivePartitionUri,
+    required this.selectedFolderUnconfirmed,
+    required this.listOutcome,
+  });
+}
+
+class _FavoriteListPageParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+  final Uri requestedUri;
+  final Uri? baseUriForPageCheck;
+  final int statusCode;
+  final bool redirected;
+  final String responseUserAgent;
+  final String effectiveCookie;
+  final int currentPage;
+  final int partitionId;
+  final bool verifySelectedFolder;
+  final bool allowDesktopFallback;
+  final bool isMobileClient;
+  final bool checkNumberedPageGuards;
+
+  const _FavoriteListPageParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+    required this.requestedUri,
+    this.baseUriForPageCheck,
+    required this.statusCode,
+    required this.redirected,
+    required this.responseUserAgent,
+    required this.effectiveCookie,
+    required this.currentPage,
+    required this.partitionId,
+    required this.verifySelectedFolder,
+    required this.allowDesktopFallback,
+    required this.isMobileClient,
+    required this.checkNumberedPageGuards,
+  });
+}
+
+class _DesktopFavoriteListPageParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri targetUri;
+  final Uri originUri;
+  final Uri? baseUriForPageCheck;
+  final bool redirected;
+  final String effectiveCookie;
+  final int currentPage;
+  final int partitionId;
+  final _FavoriteListIssue? mobileIssue;
+
+  const _DesktopFavoriteListPageParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.targetUri,
+    required this.originUri,
+    required this.baseUriForPageCheck,
+    required this.redirected,
+    required this.effectiveCookie,
+    required this.currentPage,
+    required this.partitionId,
+    required this.mobileIssue,
+  });
+}
+
+class _ParsedFavoriteListPage {
+  final Uri pageUri;
+  final String effectiveCookie;
+  final FetchComicResult parsed;
+  final _FavoritePaginationSnapshot pagination;
+
+  const _ParsedFavoriteListPage({
+    required this.pageUri,
+    required this.effectiveCookie,
+    required this.parsed,
+    required this.pagination,
+  });
 }
 
 class _FavoriteBasePageResult {
-  final _LoadedHtmlPage page;
+  final Uri pageUri;
+  final String effectiveCookie;
   final FetchComicResult parsed;
+  final _FavoritePaginationSnapshot pagination;
   final String baseReferer;
 
   const _FavoriteBasePageResult({
-    required this.page,
+    required this.pageUri,
+    required this.effectiveCookie,
     required this.parsed,
+    required this.pagination,
     required this.baseReferer,
   });
 }
@@ -3862,9 +3720,8 @@ class _FavoritePageReaderState {
   final Uri originUri;
   final Uri baseUri;
   final String baseReferer;
-  final dom.Document baseDoc;
-  dom.Document? latestPaginationDoc;
-  Uri? latestPaginationUri;
+  final _FavoritePaginationSnapshot basePagination;
+  _FavoritePaginationSnapshot? latestPagination;
   String cookieHeader;
   int knownMaxPage;
   bool usedDesktopFallback;
@@ -3873,11 +3730,841 @@ class _FavoritePageReaderState {
     required this.originUri,
     required this.baseUri,
     required this.baseReferer,
-    required this.baseDoc,
+    required this.basePagination,
     required this.cookieHeader,
     required this.knownMaxPage,
     required this.usedDesktopFallback,
   });
+}
+
+_DiscoveredRoutesSnapshot _extractDiscoveredRoutesFromDoc({
+  required dom.Document doc,
+  required Uri pageUri,
+  required Uri originUri,
+}) {
+  final Uri? favoritesListUri;
+  if (_looksLikeFavoritesPage(doc, pageUri, originUri: originUri)) {
+    favoritesListUri = pageUri;
+  } else {
+    favoritesListUri = _findConfirmedFavoritesLink(
+      doc: doc,
+      pageUri: pageUri,
+      originUri: originUri,
+    );
+  }
+  final favoritesManageUri = _findConfirmedPartitionManageLink(
+    doc: doc,
+    pageUri: pageUri,
+    originUri: originUri,
+  );
+  return _DiscoveredRoutesSnapshot(
+    favoritesListUri: favoritesListUri,
+    favoritesManageUri: favoritesManageUri,
+  );
+}
+
+_ParsedPartitionsResult _parsePartitionsFromDocument({
+  required dom.Document doc,
+  required Uri pageUri,
+  required Uri originUri,
+  bool includeVerifiedNumericFolderNames = true,
+}) {
+  final seenIds = <int>{};
+  final result = <FavoritesPartitionDto>[];
+  final verifiedFolderUris = <int, Uri>{};
+  final cachePartitionUris = <int, Uri>{};
+
+  for (final anchor in doc.querySelectorAll('a[href]')) {
+    if (_isInsidePaginationContainer(anchor)) {
+      continue;
+    }
+    final href = anchor.attributes['href']?.trim();
+    if (href == null || href.isEmpty) {
+      continue;
+    }
+    final resolved = _tryResolveSameOrigin(pageUri, href, originUri);
+    if (resolved == null) {
+      continue;
+    }
+    final pathLower = resolved.path.toLowerCase();
+    final actLower =
+        resolved.queryParameters['act']?.trim().toLowerCase() ?? '';
+    if (pathLower.contains('photos-') ||
+        pathLower.contains('fav_del') ||
+        pathLower.contains('save_fav') ||
+        pathLower.contains('addfav') ||
+        pathLower.contains('favclass') ||
+        pathLower.contains('fav_class') ||
+        pathLower.contains('logout') ||
+        pathLower.contains('login') ||
+        pathLower.contains('reg') ||
+        pathLower.contains('del') ||
+        pathLower.contains('edit') ||
+        pathLower.contains('rename') ||
+        actLower.contains('fav_del') ||
+        actLower.contains('save_fav') ||
+        actLower.contains('addfav') ||
+        actLower.contains('logout') ||
+        actLower.contains('login')) {
+      continue;
+    }
+    if (!pathLower.contains('fav') &&
+        !pathLower.contains('users') &&
+        !_isFavoriteNavigationUri(resolved)) {
+      continue;
+    }
+    final id = _extractPartitionIdFromUri(resolved);
+    if (id == null || id <= 0) {
+      continue;
+    }
+    if (_hasNonFirstFavoritePagination(resolved)) {
+      continue;
+    }
+    final hasVerifiedFolderUri = _isVerifiedFirstFavoriteFolderUri(
+      resolved,
+      id,
+    );
+    final label = _cleanLabel(anchor.text);
+    final verifiedNumericFolderName =
+        includeVerifiedNumericFolderNames &&
+        hasVerifiedFolderUri &&
+        RegExp(r'^\d+$').hasMatch(label) &&
+        (!_hasExplicitFavoritePageParam(resolved) ||
+            _isInsideFolderNavContainer(anchor));
+    if (label.isEmpty ||
+        (_isPaginationOrGenericLabel(label) && !verifiedNumericFolderName)) {
+      continue;
+    }
+    if (hasVerifiedFolderUri) {
+      verifiedFolderUris.putIfAbsent(id, () => resolved);
+    }
+    if (seenIds.add(id)) {
+      result.add(FavoritesPartitionDto(id: id, name: label));
+      cachePartitionUris[id] = hasVerifiedFolderUri
+          ? resolved
+          : _stripPageSegment(resolved);
+    }
+  }
+
+  final templateUris = <Uri>[];
+  void addTemplate(Uri? uri) {
+    if (uri != null && !templateUris.contains(uri)) {
+      templateUris.add(uri);
+    }
+  }
+
+  for (final uri in verifiedFolderUris.values) {
+    addTemplate(uri);
+  }
+  final pageFolderUri = _stripPageSegment(pageUri);
+  final pageFolderId = _extractPartitionIdFromUri(pageFolderUri);
+  if (pageFolderId != null &&
+      pageFolderId > 0 &&
+      _isVerifiedFirstFavoriteFolderUri(pageFolderUri, pageFolderId)) {
+    addTemplate(pageFolderUri);
+  }
+
+  // Keep existing selector options visible. Numeric <option> values are only
+  // navigable when an authoritative same-folder URL/form template exists.
+  for (final select in doc.querySelectorAll('select')) {
+    final selectName = select.attributes['name']?.trim() ?? '';
+    final name = selectName.toLowerCase();
+    if (!name.contains('fav') &&
+        !name.contains('cid') &&
+        !name.contains('class') &&
+        !name.contains('cate')) {
+      continue;
+    }
+    for (final option in select.querySelectorAll('option')) {
+      final rawVal = option.attributes['value']?.trim() ?? '';
+      if (rawVal.isEmpty) {
+        continue;
+      }
+      final label = _cleanLabel(option.text);
+      if (label.isEmpty ||
+          const <String>{'全部', '全部收藏', '所有收藏'}.contains(label)) {
+        continue;
+      }
+      int? id = int.tryParse(rawVal);
+      Uri? optionUri;
+      if (id == null) {
+        final resolvedOption = _tryResolveSameOrigin(
+          pageUri,
+          rawVal,
+          originUri,
+        );
+        if (resolvedOption != null) {
+          final candidateId = _extractPartitionIdFromUri(resolvedOption);
+          if (candidateId != null &&
+              candidateId > 0 &&
+              _isVerifiedFirstFavoriteFolderUri(resolvedOption, candidateId)) {
+            id = candidateId;
+            optionUri = resolvedOption;
+          }
+        }
+      } else if (id > 0) {
+        optionUri = _resolveNumericSelectFolderUri(
+          select: select,
+          selectName: selectName,
+          partitionId: id,
+          pageUri: pageUri,
+          originUri: originUri,
+          templateUris: templateUris,
+        );
+      }
+      if (id == null || id <= 0) {
+        continue;
+      }
+      final resolvedOptionUri = optionUri;
+      if (resolvedOptionUri != null) {
+        final hadVerified = verifiedFolderUris.containsKey(id);
+        verifiedFolderUris.putIfAbsent(id, () => resolvedOptionUri);
+        if (!hadVerified) {
+          cachePartitionUris[id] = resolvedOptionUri;
+        }
+      }
+      if (seenIds.add(id)) {
+        result.add(FavoritesPartitionDto(id: id, name: label));
+      }
+    }
+  }
+
+  return _ParsedPartitionsResult(
+    partitions: result,
+    verifiedFolderUris: verifiedFolderUris,
+    cachePartitionUris: cachePartitionUris,
+  );
+}
+
+({FetchComicResult parsed, _FavoritePaginationSnapshot pagination})
+_parseFavoriteListDocument({
+  required dom.Document doc,
+  required Uri pageUri,
+  required Uri originUri,
+  required int currentPage,
+  bool verifyMembership = false,
+  String rawBody = '',
+}) {
+  final comics = <ComicSimple>[];
+  final seenComicIds = <int>{};
+  final comicIndexById = <int, int>{};
+  final mobileCardCache = <dom.Element, _MobileCardMatch?>{};
+  final hasFavoritesList = doc
+      .querySelectorAll('.fav_list, #fav_list')
+      .any((el) => !_isInExcludedFavoriteRegion(el));
+
+  for (final anchor in doc.querySelectorAll('a[href]')) {
+    final href = anchor.attributes['href']?.trim();
+    if (href == null || href.isEmpty) {
+      continue;
+    }
+    final resolved = _tryResolveSameOrigin(pageUri, href, originUri);
+    if (resolved == null) {
+      continue;
+    }
+    final comicId = _extractComicAid(resolved.path);
+    if (comicId == null || comicId <= 0) {
+      continue;
+    }
+    if (verifyMembership) {
+      if (seenComicIds.contains(comicId)) {
+        continue;
+      }
+      final container = _findVerifiedFavoriteMemberCard(
+        anchor,
+        comicId: comicId,
+        pageUri: pageUri,
+        originUri: originUri,
+        hasFavoritesList: hasFavoritesList,
+        mobileCardCache: mobileCardCache,
+      );
+      // A preceding sidebar/promo link for the same comic is not a member and
+      // must not consume the dedupe slot for the real favorite card.
+      if (container == null || !seenComicIds.add(comicId)) {
+        continue;
+      }
+      final title = _extractComicTitle(container, anchor);
+      final cover = _extractComicCover(container, originUri, pageUri: pageUri);
+      final cachedMobile = mobileCardCache[container];
+      final favId = cachedMobile != null
+          ? cachedMobile.favId
+          : _extractVerifiedDeleteFavId(
+              container,
+              pageUri: pageUri,
+              originUri: originUri,
+            );
+      final favRecordId = cachedMobile?.favRecordId ?? 0;
+      comics.add(
+        ComicSimple(
+          id: comicId,
+          cover: cover,
+          title: title,
+          favouriteId: favId,
+          favouriteRecordId: favRecordId,
+        ),
+      );
+      continue;
+    }
+
+    if (_isInExcludedFavoriteRegion(anchor)) {
+      continue;
+    }
+    final mobileMatch = _findConfirmedMobileFavoriteCard(
+      anchor,
+      comicId: comicId,
+      pageUri: pageUri,
+      originUri: originUri,
+      hasFavoritesList: hasFavoritesList,
+      cardCache: mobileCardCache,
+    );
+    if (mobileMatch == null &&
+        _isInMobileEnvelope(anchor, hasFavoritesList: hasFavoritesList)) {
+      continue;
+    }
+    final container =
+        mobileMatch?.card ??
+        _findComicCardContainer(
+          anchor,
+          comicId,
+          pageUri: pageUri,
+          originUri: originUri,
+        );
+    if (container == null) {
+      continue;
+    }
+    final favId = mobileMatch != null
+        ? mobileMatch.favId
+        : _extractVerifiedDeleteFavId(
+            container,
+            pageUri: pageUri,
+            originUri: originUri,
+          );
+    final favRecordId = mobileMatch?.favRecordId ?? 0;
+    final inFavoritesList = _isInsideFavoritesList(container);
+    if (mobileMatch == null &&
+        !inFavoritesList &&
+        favId <= 0 &&
+        !_isFavoriteCardElement(container)) {
+      continue;
+    }
+    final existingIndex = comicIndexById[comicId];
+    if (existingIndex != null) {
+      // Never allow an earlier non-delete/loose mention of the same comic to
+      // mask a later trusted shelf card carrying a verified delete binding.
+      final existing = comics[existingIndex];
+      final existingHasDelete =
+          existing.favouriteId > 0 || existing.favouriteRecordId > 0;
+      final incomingHasDelete = favId > 0 || favRecordId > 0;
+      if (!existingHasDelete && incomingHasDelete) {
+        comics[existingIndex] = ComicSimple(
+          id: comicId,
+          cover: _extractComicCover(container, originUri, pageUri: pageUri),
+          title: _extractComicTitle(container, anchor),
+          favouriteId: favId,
+          favouriteRecordId: favRecordId,
+        );
+      }
+      continue;
+    }
+    comicIndexById[comicId] = comics.length;
+    comics.add(
+      ComicSimple(
+        id: comicId,
+        cover: _extractComicCover(container, originUri, pageUri: pageUri),
+        title: _extractComicTitle(container, anchor),
+        favouriteId: favId,
+        favouriteRecordId: favRecordId,
+      ),
+    );
+  }
+
+  // Maintenance pages and navigation-only shells on a cached route must not
+  // masquerade as a confirmed empty collection. Real cards above are honored
+  // without a wrapper; otherwise only an explicit empty list shell proves it.
+  if (comics.isEmpty && !hasFavoritesList) {
+    final issue = _classifyUnrecognizedFavoriteList(
+      doc: doc,
+      rawBody: rawBody,
+      pageUri: pageUri,
+      originUri: originUri,
+    );
+    throw AccountUnrecognizedFavoritesListException._(issue: issue);
+  }
+
+  final pagination = _collectFavoritePaginationSnapshot(
+    doc: doc,
+    baseUri: pageUri,
+    originUri: originUri,
+  );
+  var maxPage = currentPage < 1 ? 1 : currentPage;
+  for (final entry in pagination.entries) {
+    if (entry.pageNumber > maxPage) {
+      maxPage = entry.pageNumber;
+    }
+  }
+
+  return (
+    parsed: FetchComicResult(
+      comics: comics,
+      currentPage: currentPage,
+      maxPage: maxPage,
+    ),
+    pagination: pagination,
+  );
+}
+
+bool _canFallbackToDesktopFavoriteListDoc({
+  required dom.Document doc,
+  required Uri pageUri,
+  required String rawBody,
+  required int statusCode,
+  required bool redirected,
+  required String responseUserAgent,
+  required bool isMobileClient,
+  required Uri requestedUri,
+  required Uri originUri,
+  required int expectedPage,
+  required int partitionId,
+  bool? hasConfirmedUserFolder,
+}) {
+  if (!isMobileClient || !_isMobileUserAgent(responseUserAgent)) {
+    return false;
+  }
+  if (statusCode < 200 || statusCode >= 300) {
+    return false;
+  }
+  if (redirected) {
+    return false;
+  }
+  if (requestedUri.userInfo.isNotEmpty ||
+      pageUri.normalizePath().removeFragment() !=
+          requestedUri.normalizePath().removeFragment() ||
+      _isLoginPath(pageUri.path) ||
+      !_isConfirmedFavoritePageResponse(
+        pageUri,
+        baseUri: requestedUri,
+        originUri: originUri,
+        expectedPage: expectedPage,
+        partitionId: partitionId > 0 ? partitionId : null,
+      ) ||
+      !_matchesExpectedFavoritePartition(pageUri, partitionId)) {
+    return false;
+  }
+  if (_hasMetaRefresh(doc) ||
+      _extractSameOriginJsRedirectUri(doc, pageUri, originUri) != null) {
+    return false;
+  }
+  if (_isChallengeDocument(doc, rawBody) ||
+      _isUnauthenticatedDocument(doc, pageUri, originUri: originUri) ||
+      _hasLoginPasswordForm(doc)) {
+    return false;
+  }
+  final hasLogout = _hasLogoutLink(doc, pageUri: pageUri, originUri: originUri);
+  if (_hasLoginLink(doc) && !hasLogout) {
+    return false;
+  }
+  if (_looksLikeErrorOrMaintenanceDocument(doc, rawBody)) {
+    return false;
+  }
+  final hasAuthSignal =
+      hasLogout ||
+      _extractNicename(doc, pageUri: pageUri, originUri: originUri) != null;
+  if (!hasAuthSignal) {
+    return false;
+  }
+  final hasUserFolder =
+      hasConfirmedUserFolder ??
+      _parsePartitionsFromDocument(
+        doc: doc,
+        pageUri: pageUri,
+        originUri: originUri,
+        includeVerifiedNumericFolderNames: true,
+      ).partitions.any((p) => p.id > 0);
+  return hasUserFolder ||
+      _hasNonExcludedComicAidAnchor(
+        doc,
+        pageUri: pageUri,
+        originUri: originUri,
+      );
+}
+
+_FavoriteListParseOutcome _analyzeFavoriteListDocument({
+  required dom.Document doc,
+  required Uri pageUri,
+  required String rawBody,
+  required int statusCode,
+  required bool redirected,
+  required String responseUserAgent,
+  required String effectiveCookie,
+  required Uri requestedUri,
+  required Uri originUri,
+  required int currentPage,
+  required int partitionId,
+  required bool verifySelectedFolder,
+  required bool allowDesktopFallback,
+  required bool isMobileClient,
+  bool? hasConfirmedUserFolder,
+}) {
+  try {
+    final result = _parseFavoriteListDocument(
+      doc: doc,
+      pageUri: pageUri,
+      originUri: originUri,
+      currentPage: currentPage,
+      verifyMembership: verifySelectedFolder,
+      rawBody: rawBody,
+    );
+    return _FavoriteListParseOutcome.success(
+      _ParsedFavoriteListPage(
+        pageUri: pageUri,
+        effectiveCookie: effectiveCookie,
+        parsed: result.parsed,
+        pagination: result.pagination,
+      ),
+    );
+  } on AccountUnrecognizedFavoritesListException catch (mobileError) {
+    final canFallback =
+        allowDesktopFallback &&
+        !verifySelectedFolder &&
+        _canFallbackToDesktopFavoriteListDoc(
+          doc: doc,
+          pageUri: pageUri,
+          rawBody: rawBody,
+          statusCode: statusCode,
+          redirected: redirected,
+          responseUserAgent: responseUserAgent,
+          isMobileClient: isMobileClient,
+          requestedUri: requestedUri,
+          originUri: originUri,
+          expectedPage: currentPage,
+          partitionId: partitionId,
+          hasConfirmedUserFolder: hasConfirmedUserFolder,
+        );
+    if (canFallback) {
+      return _FavoriteListParseOutcome.desktopFallback(
+        mobileIssue: mobileError._favoriteListIssue,
+      );
+    }
+    return _FavoriteListParseOutcome.unrecognized(
+      mobileIssue: mobileError._favoriteListIssue,
+    );
+  }
+}
+
+_FavoritesPartitionsPageSnapshot _parseFavoritesPartitionsPageTask(
+  _FavoritesPartitionsParseRequest request,
+) {
+  final doc = html_parser.parse(request.body);
+  if (_isChallengeDocument(doc, request.body)) {
+    throw AccountException.network(
+      'Verification challenge returned on favorites page',
+      stage: AccountFailureStage.challengeOrBlocked,
+    );
+  }
+  if (_isUnauthenticatedDocument(
+    doc,
+    request.pageUri,
+    originUri: request.originUri,
+  )) {
+    throw AccountException.noLogin('NO_LOGIN: login required');
+  }
+  return _FavoritesPartitionsPageSnapshot(
+    discoveredRoutes: _extractDiscoveredRoutesFromDoc(
+      doc: doc,
+      pageUri: request.pageUri,
+      originUri: request.originUri,
+    ),
+    partitionsResult: _parsePartitionsFromDocument(
+      doc: doc,
+      pageUri: request.pageUri,
+      originUri: request.originUri,
+      includeVerifiedNumericFolderNames:
+          request.includeVerifiedNumericFolderNames,
+    ),
+  );
+}
+
+_FavoriteBasePageParseOutcome _analyzeFavoriteBaseDocument({
+  required dom.Document doc,
+  required _FavoriteBasePageParseRequest request,
+}) {
+  if (request.checkAuthGuards) {
+    if (_isChallengeDocument(doc, request.body)) {
+      throw AccountException.network(
+        'Verification challenge returned on favorites page',
+        stage: AccountFailureStage.challengeOrBlocked,
+      );
+    }
+    if (_isUnauthenticatedDocument(
+      doc,
+      request.pageUri,
+      originUri: request.originUri,
+    )) {
+      throw AccountException.noLogin('NO_LOGIN: login required');
+    }
+  }
+  final discoveredRoutes = _extractDiscoveredRoutesFromDoc(
+    doc: doc,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+  );
+  final partitionsResult = _parsePartitionsFromDocument(
+    doc: doc,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+    includeVerifiedNumericFolderNames: true,
+  );
+  final hasFavPageUserFolder = partitionsResult.partitions.any((p) => p.id > 0);
+  final Uri? effectivePartitionUri;
+  if (request.partitionId > 0) {
+    effectivePartitionUri = request.verifySelectedFolder
+        ? partitionsResult.verifiedFolderUris[request.partitionId]
+        : (partitionsResult.verifiedFolderUris[request.partitionId] ??
+              request.cachedPartitionUri);
+  } else {
+    effectivePartitionUri = null;
+  }
+
+  final isTargetPage =
+      request.partitionId == 0 ||
+      (effectivePartitionUri != null &&
+          effectivePartitionUri == request.pageUri);
+  if (!isTargetPage) {
+    return _FavoriteBasePageParseOutcome(
+      pageUri: request.pageUri,
+      effectiveCookie: request.effectiveCookie,
+      discoveredRoutes: discoveredRoutes,
+      partitionsResult: partitionsResult,
+      effectivePartitionUri: effectivePartitionUri,
+      selectedFolderUnconfirmed: false,
+      listOutcome: null,
+    );
+  }
+
+  if (request.partitionId > 0 &&
+      request.verifySelectedFolder &&
+      !_isVerifiedSelectedFavoritePageFromDoc(
+        doc: doc,
+        pageUri: request.pageUri,
+        rawBody: request.body,
+        selectedUri: effectivePartitionUri!,
+        originUri: request.originUri,
+        partitionId: request.partitionId,
+      )) {
+    return _FavoriteBasePageParseOutcome(
+      pageUri: request.pageUri,
+      effectiveCookie: request.effectiveCookie,
+      discoveredRoutes: discoveredRoutes,
+      partitionsResult: partitionsResult,
+      effectivePartitionUri: effectivePartitionUri,
+      selectedFolderUnconfirmed: true,
+      listOutcome: null,
+    );
+  }
+
+  final requestedUri = request.partitionId > 0
+      ? effectivePartitionUri!
+      : request.pageUri;
+  final listOutcome = _analyzeFavoriteListDocument(
+    doc: doc,
+    pageUri: request.pageUri,
+    rawBody: request.body,
+    statusCode: request.statusCode,
+    redirected: request.redirected,
+    responseUserAgent: request.responseUserAgent,
+    effectiveCookie: request.effectiveCookie,
+    requestedUri: requestedUri,
+    originUri: request.originUri,
+    currentPage: 1,
+    partitionId: request.partitionId,
+    verifySelectedFolder: request.verifySelectedFolder,
+    allowDesktopFallback: !request.verifySelectedFolder,
+    isMobileClient: request.isMobileClient,
+    hasConfirmedUserFolder: hasFavPageUserFolder,
+  );
+  return _FavoriteBasePageParseOutcome(
+    pageUri: request.pageUri,
+    effectiveCookie: request.effectiveCookie,
+    discoveredRoutes: discoveredRoutes,
+    partitionsResult: partitionsResult,
+    effectivePartitionUri: effectivePartitionUri,
+    selectedFolderUnconfirmed: false,
+    listOutcome: listOutcome,
+  );
+}
+
+_FavoriteBasePageParseOutcome _parseFavoriteBasePageTask(
+  _FavoriteBasePageParseRequest request,
+) {
+  final doc = html_parser.parse(request.body);
+  return _analyzeFavoriteBaseDocument(doc: doc, request: request);
+}
+
+_FavoriteListParseOutcome _parseFavoriteListPageTask(
+  _FavoriteListPageParseRequest request,
+) {
+  final doc = html_parser.parse(request.body);
+  if (request.checkNumberedPageGuards) {
+    if (_isChallengeDocument(doc, request.body)) {
+      throw AccountException.network(
+        'Verification challenge returned on favorites page',
+        stage: AccountFailureStage.challengeOrBlocked,
+      );
+    }
+    if (_isUnauthenticatedDocument(
+      doc,
+      request.pageUri,
+      originUri: request.originUri,
+    )) {
+      throw AccountException.noLogin('NO_LOGIN: login required');
+    }
+    if (_hasLoginLink(doc) &&
+        !_hasLogoutLink(
+          doc,
+          pageUri: request.pageUri,
+          originUri: request.originUri,
+        )) {
+      throw AccountException.noLogin('NO_LOGIN: guest favorites page returned');
+    }
+    if (!_isConfirmedFavoritePageResponse(
+      request.pageUri,
+      baseUri: request.baseUriForPageCheck ?? request.requestedUri,
+      originUri: request.originUri,
+      expectedPage: request.currentPage,
+      partitionId: request.partitionId > 0 ? request.partitionId : null,
+    )) {
+      throw AccountException._invalidResponseWithDiagnostic(
+        '无法确认返回的是收藏夹第 ${request.currentPage} 页',
+        issue: _FavoriteListIssue.paginationUnconfirmed,
+      );
+    }
+  }
+  if (request.verifySelectedFolder &&
+      request.partitionId > 0 &&
+      !_isVerifiedSelectedFavoritePageFromDoc(
+        doc: doc,
+        pageUri: request.pageUri,
+        rawBody: request.body,
+        selectedUri: request.requestedUri,
+        originUri: request.originUri,
+        partitionId: request.partitionId,
+        expectedPage: request.currentPage,
+      )) {
+    throw const AccountException._invalidResponseWithDiagnostic(
+      '无法确认返回的是所选收藏夹',
+      issue: _FavoriteListIssue.selectedFolderUnconfirmed,
+    );
+  }
+  return _analyzeFavoriteListDocument(
+    doc: doc,
+    pageUri: request.pageUri,
+    rawBody: request.body,
+    statusCode: request.statusCode,
+    redirected: request.redirected,
+    responseUserAgent: request.responseUserAgent,
+    effectiveCookie: request.effectiveCookie,
+    requestedUri: request.requestedUri,
+    originUri: request.originUri,
+    currentPage: request.currentPage,
+    partitionId: request.partitionId,
+    verifySelectedFolder: request.verifySelectedFolder,
+    allowDesktopFallback: request.allowDesktopFallback,
+    isMobileClient: request.isMobileClient,
+  );
+}
+
+_ParsedFavoriteListPage _parseDesktopFavoriteListPageTask(
+  _DesktopFavoriteListPageParseRequest request,
+) {
+  final doc = html_parser.parse(request.body);
+  if (_isChallengeDocument(doc, request.body)) {
+    throw AccountException.network(
+      'Verification challenge returned on favorites page',
+      stage: AccountFailureStage.challengeOrBlocked,
+    );
+  }
+  if (_isUnauthenticatedDocument(
+    doc,
+    request.pageUri,
+    originUri: request.originUri,
+  )) {
+    throw AccountException.noLogin('NO_LOGIN: login required');
+  }
+  if (_hasLoginLink(doc) &&
+      !_hasLogoutLink(
+        doc,
+        pageUri: request.pageUri,
+        originUri: request.originUri,
+      )) {
+    throw AccountException.noLogin('NO_LOGIN: guest favorites page returned');
+  }
+  if (_hasMetaRefresh(doc) ||
+      _extractSameOriginJsRedirectUri(
+            doc,
+            request.pageUri,
+            request.originUri,
+          ) !=
+          null) {
+    throw AccountException._invalidResponseWithDiagnostic(
+      '收藏夹列表响应发生跳转',
+      issue: request.mobileIssue,
+      desktopIssue: _FavoriteListIssue.redirectOrRouteMismatch,
+    );
+  }
+  final desktopUri = request.pageUri;
+  if (desktopUri.userInfo.isNotEmpty ||
+      !_isSameHttpsOrigin(request.originUri, desktopUri)) {
+    throw AccountException.crossOriginBlocked(
+      'Blocked cross-origin favorites response',
+    );
+  }
+  if (request.redirected ||
+      desktopUri.normalizePath().removeFragment() !=
+          request.targetUri.normalizePath().removeFragment() ||
+      !_isConfirmedFavoritePageResponse(
+        desktopUri,
+        baseUri: request.baseUriForPageCheck ?? request.targetUri,
+        originUri: request.originUri,
+        expectedPage: request.currentPage,
+        partitionId: request.partitionId > 0 ? request.partitionId : null,
+      ) ||
+      !_matchesExpectedFavoritePartition(desktopUri, request.partitionId)) {
+    throw AccountException._invalidResponseWithDiagnostic(
+      '无法确认返回的是目标收藏夹列表',
+      issue: request.mobileIssue,
+      desktopIssue: _FavoriteListIssue.redirectOrRouteMismatch,
+    );
+  }
+  final ({FetchComicResult parsed, _FavoritePaginationSnapshot pagination})
+  result;
+  try {
+    result = _parseFavoriteListDocument(
+      doc: doc,
+      pageUri: desktopUri,
+      originUri: request.originUri,
+      currentPage: request.currentPage,
+      verifyMembership: false,
+      rawBody: request.body,
+    );
+  } on AccountUnrecognizedFavoritesListException catch (desktopError) {
+    throw AccountUnrecognizedFavoritesListException._(
+      issue: request.mobileIssue,
+      desktopIssue: desktopError._favoriteListIssue,
+    );
+  }
+  if (result.parsed.comics.isEmpty &&
+      _looksLikeErrorOrMaintenanceDocument(doc, request.body)) {
+    throw AccountUnrecognizedFavoritesListException._(
+      issue: request.mobileIssue,
+      desktopIssue: _FavoriteListIssue.blockedByAuthOrValidationMarkers,
+    );
+  }
+  return _ParsedFavoriteListPage(
+    pageUri: desktopUri,
+    effectiveCookie: request.effectiveCookie,
+    parsed: result.parsed,
+    pagination: result.pagination,
+  );
 }
 
 bool _hasNonExcludedComicAidAnchor(
@@ -4642,14 +5329,16 @@ int? _extractPartitionIdFromUri(Uri uri) {
 /// The final same-origin response still has to be the discovered folder.
 /// Neither a redirect to the aggregate list nor a contradictory UI selection
 /// can be treated as confirmation, even if the comic also appears there.
-bool _isVerifiedSelectedFavoritePage(
-  _LoadedHtmlPage page, {
+bool _isVerifiedSelectedFavoritePageFromDoc({
+  required dom.Document doc,
+  required Uri pageUri,
+  required String rawBody,
   required Uri selectedUri,
   required Uri originUri,
   required int partitionId,
   int expectedPage = 1,
 }) {
-  final uri = page.result.uri;
+  final uri = pageUri;
   if (uri.userInfo.isNotEmpty ||
       selectedUri.userInfo.isNotEmpty ||
       !_isSameHttpsOrigin(originUri, uri) ||
@@ -4659,18 +5348,18 @@ bool _isVerifiedSelectedFavoritePage(
       !_hasFavoritePartitionIdentity(uri, partitionId) ||
       _favoritePageNumberOrFirst(uri) != expectedPage ||
       !_hasFavoritesPageStructureMarkers(
-        doc: page.doc,
+        doc: doc,
         pageUri: uri,
         originUri: originUri,
       ) ||
-      (_hasLoginLink(page.doc) &&
-          !_hasLogoutLink(page.doc, pageUri: uri, originUri: originUri)) ||
-      _isChallengeDocument(page.doc, page.result.body) ||
-      _isUnauthenticatedDocument(page.doc, uri, originUri: originUri)) {
+      (_hasLoginLink(doc) &&
+          !_hasLogoutLink(doc, pageUri: uri, originUri: originUri)) ||
+      _isChallengeDocument(doc, rawBody) ||
+      _isUnauthenticatedDocument(doc, uri, originUri: originUri)) {
     return false;
   }
 
-  for (final link in page.doc.querySelectorAll('a[href]')) {
+  for (final link in doc.querySelectorAll('a[href]')) {
     final target = _tryResolveSameOrigin(
       uri,
       link.attributes['href']!,
@@ -4707,7 +5396,7 @@ bool _isVerifiedSelectedFavoritePage(
     }
   }
 
-  for (final nav in page.doc.querySelectorAll('.fav_sidebar, .fav_nav')) {
+  for (final nav in doc.querySelectorAll('.fav_sidebar, .fav_nav')) {
     for (final item in nav.querySelectorAll('*')) {
       if (!_isExplicitFavoriteSelection(item) ||
           item.localName == 'a' ||
@@ -4725,7 +5414,7 @@ bool _isVerifiedSelectedFavoritePage(
     }
   }
 
-  for (final select in page.doc.querySelectorAll('select')) {
+  for (final select in doc.querySelectorAll('select')) {
     final name = (select.attributes['name'] ?? '').trim().toLowerCase();
     if (!_favoritePartitionQueryKeys.contains(name) &&
         !name.contains('fav') &&
@@ -6532,25 +7221,6 @@ List<MapEntry<Uri, int>> _collectConfirmedFavoritePaginationUris({
   return candidates;
 }
 
-int _extractMaxPage({
-  required dom.Document doc,
-  required Uri pageUri,
-  required Uri originUri,
-  required int currentPage,
-}) {
-  var maxPage = currentPage < 1 ? 1 : currentPage;
-  for (final entry in _collectConfirmedFavoritePaginationUris(
-    doc: doc,
-    baseUri: pageUri,
-    originUri: originUri,
-  )) {
-    if (entry.value > maxPage) {
-      maxPage = entry.value;
-    }
-  }
-  return maxPage;
-}
-
 int? _extractPageNumberFromUri(Uri uri) {
   final numbers = <int>{};
   for (final entry in uri.queryParametersAll.entries) {
@@ -6695,24 +7365,47 @@ Uri? _replaceFavoritePageNumber(Uri uri, int targetPage) {
   return uri.replace(path: newPath, query: newQuery.isEmpty ? null : newQuery);
 }
 
-Uri? _resolveConfirmedPaginationUri({
+_FavoritePaginationSnapshot _collectFavoritePaginationSnapshot({
   required dom.Document doc,
   required Uri baseUri,
   required Uri originUri,
+}) {
+  final entries =
+      _collectConfirmedFavoritePaginationUris(
+            doc: doc,
+            baseUri: baseUri,
+            originUri: originUri,
+          )
+          .map(
+            (entry) => _FavoritePaginationEntry(
+              uri: entry.key,
+              pageNumber: entry.value,
+            ),
+          )
+          .toList(growable: false);
+  return _FavoritePaginationSnapshot(
+    baseUri: baseUri,
+    entries: List<_FavoritePaginationEntry>.unmodifiable(entries),
+  );
+}
+
+Uri? _resolveConfirmedPaginationUriFromSnapshot({
+  required _FavoritePaginationSnapshot snapshot,
   required int targetPage,
   int? partitionId,
 }) {
+  final baseUri = snapshot.baseUri;
   final baseTemplate = _favoriteFolderTemplateKey(baseUri);
   final exactMatches = <String, Uri>{};
   final samples = <String, Uri>{};
-  for (final entry in _collectConfirmedFavoritePaginationUris(
-    doc: doc,
-    baseUri: baseUri,
-    originUri: originUri,
-    partitionId: partitionId,
-  )) {
-    final resolved = entry.key;
-    final pageNum = entry.value;
+  for (final entry in snapshot.entries) {
+    final resolved = entry.uri;
+    if (partitionId != null &&
+        partitionId > 0 &&
+        !_hasFavoritePartitionIdentity(resolved, partitionId)) {
+      continue;
+    }
+    final pageNum = entry.pageNumber;
     final key = resolved.toString();
     if (pageNum == targetPage) {
       exactMatches[key] = resolved;

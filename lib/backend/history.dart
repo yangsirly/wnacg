@@ -223,6 +223,8 @@ Future<void> saveReaderPosition(
   final key = _readerPositionKey(id, mode, direction);
   if (page < 0 || value.length > 256) return;
   await _runHistoryWrite((database) async {
+    var didWrite = false;
+    var prunedKeys = const <String>[];
     await database.transaction((txn) async {
       final rows = await txn.query(
         _viewLogTable,
@@ -244,13 +246,45 @@ Future<void> saveReaderPosition(
         'INSERT OR REPLACE INTO properties (k, v) VALUES (?, ?)',
         <Object?>[key, value],
       );
-      await txn.rawDelete(
-        'DELETE FROM properties WHERE k IN '
-        '(SELECT k FROM properties WHERE k GLOB ? '
-        'ORDER BY rowid DESC LIMIT -1 OFFSET 128)',
+      final prunedRows = await txn.rawQuery(
+        'SELECT k FROM properties WHERE k GLOB ? '
+        'ORDER BY rowid DESC LIMIT -1 OFFSET 128',
         <Object?>['$_readerPositionPrefix*'],
       );
+      if (prunedRows.isNotEmpty) {
+        final keysToPrune = <String>[
+          for (final row in prunedRows)
+            if (row['k'] is String) row['k'] as String,
+        ];
+        for (
+          var start = 0;
+          start < keysToPrune.length;
+          start += historyBatchQueryChunkSize
+        ) {
+          final end = start + historyBatchQueryChunkSize < keysToPrune.length
+              ? start + historyBatchQueryChunkSize
+              : keysToPrune.length;
+          final chunk = keysToPrune.sublist(start, end);
+          final placeholders = List<String>.filled(
+            chunk.length,
+            '?',
+          ).join(', ');
+          await txn.rawDelete(
+            'DELETE FROM properties WHERE k IN ($placeholders)',
+            chunk,
+          );
+        }
+        prunedKeys = keysToPrune;
+      }
+      didWrite = true;
     });
+    if (didWrite) {
+      syncCachedPropertiesAfterCommit(
+        database,
+        upserts: <String, String>{key: value},
+        removedKeys: prunedKeys,
+      );
+    }
   }, notify: false);
 }
 
@@ -322,6 +356,7 @@ Future<void> autoClearViewLog({required int time}) async {
   }
   await _runHistoryWrite((database) async {
     final cutoffMs = DateTime.now().millisecondsSinceEpoch - time;
+    var deletedKeys = const <String>[];
     await database.transaction((txn) async {
       final candidateRows = await txn.query(
         'properties',
@@ -406,6 +441,7 @@ Future<void> autoClearViewLog({required int time}) async {
                 chunk,
               );
             }
+            deletedKeys = keysToDelete;
           }
         }
       }
@@ -415,6 +451,9 @@ Future<void> autoClearViewLog({required int time}) async {
         whereArgs: <Object?>[cutoffMs],
       );
     });
+    if (deletedKeys.isNotEmpty) {
+      syncCachedPropertiesAfterCommit(database, removedKeys: deletedKeys);
+    }
   });
   await pruneCachedComicTranslationStatusesAgainstViewLog();
 }
@@ -485,6 +524,10 @@ Future<void> clearHistory() async {
         whereArgs: <Object?>['$_readerPositionPrefix*'],
       );
     });
+    syncCachedPropertiesAfterCommit(
+      database,
+      removedPrefix: _readerPositionPrefix,
+    );
   });
   await clearCachedComicTranslationStatuses();
   try {
@@ -509,6 +552,10 @@ Future<void> clearHistoryById(int id) async {
         whereArgs: <Object?>['$_readerPositionPrefix$id:*'],
       );
     });
+    syncCachedPropertiesAfterCommit(
+      database,
+      removedPrefix: '$_readerPositionPrefix$id:',
+    );
   });
   await removeCachedComicTranslationStatus(id);
   try {

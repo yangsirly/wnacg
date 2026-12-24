@@ -297,10 +297,21 @@ final _pendingTouches = <(String, String), _CacheEntryMeta>{};
 /// incremental startup expiration cleanup.
 const int defaultStartupCleanBatchSize = 24;
 
+/// Maximum number of concurrent filesystem metadata/stat operations during
+/// lock-free cache directory scans and cache size calculation.
+const int _cacheScanConcurrency = 32;
+
 int? _activeExpireMs;
 int _cleanupEpoch = 0;
-int _cacheMutationSeq = 0;
 Future<void> Function(int batchIndex)? _onStartupCleanBatchForTest;
+final List<_CacheMutationDeltaLog> _activeDeltaLogs =
+    <_CacheMutationDeltaLog>[];
+_HydrationTask? _activeHydration;
+
+/// Exposes the currently running background cache index hydration future for
+/// deterministic unit test synchronization.
+@visibleForTesting
+Future<void>? get activeCacheIndexHydrationForTest => _activeHydration?.future;
 
 int _httpClientPoolEpoch = 0;
 String? _activeHttpClientPoolKey;
@@ -504,8 +515,9 @@ void resetImageCacheForTest() {
   _pendingTouches.clear();
   _activeExpireMs = null;
   _cleanupEpoch++;
-  _cacheMutationSeq = 0;
   _onStartupCleanBatchForTest = null;
+  _activeDeltaLogs.clear();
+  _activeHydration = null;
 }
 
 /// Gently moves queued (unstarted) visible requests for already off-screen
@@ -741,17 +753,69 @@ Future<void> autoClean({required int expire}) async {
     throw ArgumentError.value(expire, 'expire', 'must be non-negative');
   }
   final cacheDir = _resolveCacheDir();
-  _cleanupEpoch++;
-  await _runMaintenance(() async {
-    _cacheMutationSeq++;
-    _cacheIndex = null;
+  final expectedPath = cacheDir.path;
+  final sweepEpoch = ++_cleanupEpoch;
+  final cutoffMs = _clock().millisecondsSinceEpoch - expire;
+
+  bool isActive() {
+    if (sweepEpoch != _cleanupEpoch) {
+      return false;
+    }
+    try {
+      return _resolveCacheDir().path == expectedPath;
+    } on StateError {
+      return false;
+    }
+  }
+
+  final deltaLog = _CacheMutationDeltaLog(
+    path: expectedPath,
+    epoch: sweepEpoch,
+  );
+  _activeDeltaLogs.add(deltaLog);
+  try {
     if (!await cacheDir.exists()) {
-      _cacheIndex = _CacheIndex(cacheDir.path);
+      await _runMaintenance(() async {
+        if (!isActive() || deltaLog.tainted) {
+          return;
+        }
+        if (!await cacheDir.exists()) {
+          final nextIndex = _CacheIndex(expectedPath);
+          _applyDeltaLogToIndex(nextIndex, deltaLog);
+          _applyPendingTouchesToIndex(nextIndex, expectedPath);
+          _cacheIndex = nextIndex;
+        }
+      });
       return;
     }
-    final cutoffMs = _clock().millisecondsSinceEpoch - expire;
-    await _cleanExpiredUnlocked(cacheDir, cutoffMs);
-  });
+
+    final snapshot = await _scanCacheDirectoryConcurrent(
+      cacheDir,
+      shouldContinue: isActive,
+    );
+    if (snapshot == null || !isActive()) {
+      return;
+    }
+
+    await _runMaintenance(() async {
+      if (!isActive()) {
+        return;
+      }
+      _cacheIndex = null;
+      if (!await cacheDir.exists()) {
+        _cacheIndex = _CacheIndex(expectedPath);
+        return;
+      }
+      await _cleanExpiredFromSnapshotUnlocked(
+        cacheDir,
+        snapshot,
+        cutoffMs,
+        deltaLog: deltaLog,
+      );
+    });
+  } finally {
+    _activeDeltaLogs.remove(deltaLog);
+  }
 }
 
 /// Incrementally removes expired cached image entries, expired orphan files,
@@ -775,7 +839,6 @@ Future<bool> autoCleanStartupBounded({
   final expectedPath = cacheDir.path;
   final sweepEpoch = ++_cleanupEpoch;
   final cutoffMs = _clock().millisecondsSinceEpoch - expire;
-  final startMutationSeq = _cacheMutationSeq;
 
   bool isActive() {
     if (sweepEpoch != _cleanupEpoch) {
@@ -794,209 +857,245 @@ Future<bool> autoCleanStartupBounded({
   if (!isActive()) {
     return false;
   }
-  if (!await cacheDir.exists()) {
-    await _runMaintenance(() async {
-      if (isActive() &&
-          _cacheMutationSeq == startMutationSeq &&
-          !await cacheDir.exists()) {
-        _cacheIndex = _CacheIndex(expectedPath);
-      }
-    });
-    return isActive();
-  }
 
-  final metaNames = <String>[];
-  final otherNames = <String>[];
+  final deltaLog = _CacheMutationDeltaLog(
+    path: expectedPath,
+    epoch: sweepEpoch,
+  );
+  _activeDeltaLogs.add(deltaLog);
   try {
-    await for (final entity in cacheDir.list(
-      recursive: false,
-      followLinks: false,
-    )) {
-      if (!isActive()) {
-        return false;
-      }
-      final normalizedPath = p.normalize(entity.path);
-      if (!p.isWithin(expectedPath, normalizedPath) || entity is! File) {
-        continue;
-      }
-      final name = p.basename(normalizedPath);
-      if (name.endsWith(_metaSuffix)) {
-        metaNames.add(name);
-      } else {
-        otherNames.add(name);
-      }
+    if (!await cacheDir.exists()) {
+      await _runMaintenance(() async {
+        if (isActive() && !deltaLog.tainted && !await cacheDir.exists()) {
+          final nextIndex = _CacheIndex(expectedPath);
+          _applyDeltaLogToIndex(nextIndex, deltaLog);
+          _applyPendingTouchesToIndex(nextIndex, expectedPath);
+          _cacheIndex = nextIndex;
+        }
+      });
+      return isActive();
     }
-  } on FileSystemException {
-    return false;
-  }
 
-  final referencedFiles = <String>{};
-  final retainedEntries = <_CacheIndexEntry>[];
-  var allExpiredDeleted = true;
-  var batchIndex = 0;
-
-  if (metaNames.isEmpty) {
-    await _runMaintenance(() async {
-      if (isActive() && _cacheMutationSeq == startMutationSeq) {
-        _cacheIndex = _CacheIndex(expectedPath);
+    final metaNames = <String>[];
+    final otherNames = <String>[];
+    try {
+      await for (final entity in cacheDir.list(
+        recursive: false,
+        followLinks: false,
+      )) {
+        if (!isActive()) {
+          return false;
+        }
+        final normalizedPath = p.normalize(entity.path);
+        if (!p.isWithin(expectedPath, normalizedPath) || entity is! File) {
+          continue;
+        }
+        final name = p.basename(normalizedPath);
+        if (name.endsWith(_metaSuffix)) {
+          metaNames.add(name);
+        } else {
+          otherNames.add(name);
+        }
       }
-    });
-  }
-
-  for (var start = 0; start < metaNames.length; start += batchSize) {
-    if (!isActive()) {
+    } on FileSystemException {
       return false;
     }
-    final hook = _onStartupCleanBatchForTest;
-    if (hook != null) {
-      await hook(batchIndex);
+
+    final referencedFiles = <String>{};
+    final retainedEntries = <_CacheIndexEntry>[];
+    var allExpiredDeleted = true;
+    var batchIndex = 0;
+
+    if (metaNames.isEmpty) {
+      await _runMaintenance(() async {
+        if (isActive() && !deltaLog.tainted) {
+          final nextIndex = _CacheIndex(expectedPath);
+          _applyDeltaLogToIndex(nextIndex, deltaLog);
+          _applyPendingTouchesToIndex(nextIndex, expectedPath);
+          _cacheIndex = nextIndex;
+          if (nextIndex.totalBytes > _maxCacheBytes) {
+            await _evictOverflowUnlocked(
+              cacheDir,
+              protectedKeys: deltaLog.writtenKeys,
+              allowReconcileRequest: false,
+            );
+          }
+        }
+      });
+    }
+
+    for (var start = 0; start < metaNames.length; start += batchSize) {
       if (!isActive()) {
         return false;
       }
-    }
-    batchIndex++;
-    final end = start + batchSize < metaNames.length
-        ? start + batchSize
-        : metaNames.length;
-    await _runMaintenance(() async {
-      if (!isActive()) {
-        return;
+      final hook = _onStartupCleanBatchForTest;
+      if (hook != null) {
+        await hook(batchIndex);
+        if (!isActive()) {
+          return false;
+        }
       }
-      for (var i = start; i < end; i++) {
+      batchIndex++;
+      final end = start + batchSize < metaNames.length
+          ? start + batchSize
+          : metaNames.length;
+      await _runMaintenance(() async {
         if (!isActive()) {
           return;
         }
-        final name = metaNames[i];
-        final metaFile = File(p.join(expectedPath, name));
-        final cacheKey = name.substring(0, name.length - _metaSuffix.length);
-        final meta = await _readMetaFile(metaFile);
-        if (meta == null) {
-          if (await metaFile.exists()) {
+        for (var i = start; i < end; i++) {
+          if (!isActive()) {
+            return;
+          }
+          final name = metaNames[i];
+          final metaFile = File(p.join(expectedPath, name));
+          final cacheKey = name.substring(0, name.length - _metaSuffix.length);
+          final meta = await _readMetaFile(metaFile);
+          if (meta == null) {
+            if (await metaFile.exists()) {
+              await _deleteFileQuietly(metaFile);
+              _activeIndexFor(cacheDir)?.remove(cacheKey);
+              _recordDeltaRemove(expectedPath, cacheKey);
+            }
+            continue;
+          }
+          if (cacheKey.isEmpty || p.basename(meta.fileName) != meta.fileName) {
             await _deleteFileQuietly(metaFile);
             _activeIndexFor(cacheDir)?.remove(cacheKey);
+            _recordDeltaRemove(expectedPath, cacheKey);
+            continue;
           }
-          continue;
-        }
-        if (cacheKey.isEmpty || p.basename(meta.fileName) != meta.fileName) {
-          await _deleteFileQuietly(metaFile);
-          _activeIndexFor(cacheDir)?.remove(cacheKey);
-          continue;
-        }
-        final dataPath = p.normalize(p.join(expectedPath, meta.fileName));
-        if (!p.isWithin(expectedPath, dataPath)) {
-          await _deleteFileQuietly(metaFile);
-          _activeIndexFor(cacheDir)?.remove(cacheKey);
-          continue;
-        }
-        final dataFile = File(dataPath);
-        final stat = await dataFile.stat();
-        if (stat.type != FileSystemEntityType.file || stat.size <= 0) {
-          await _deleteFileQuietly(metaFile);
-          if (stat.type == FileSystemEntityType.file) {
-            await _deleteFileQuietly(dataFile);
-          }
-          _activeIndexFor(cacheDir)?.remove(cacheKey);
-          continue;
-        }
-        final effectiveAccessedAt = _effectiveAccessedAt(
-          cacheDir: cacheDir,
-          cacheKey: cacheKey,
-          meta: meta,
-          diskMtimeMs: stat.modified.millisecondsSinceEpoch,
-        );
-        if (effectiveAccessedAt <= cutoffMs) {
-          if (await _deleteEntryFilesSafe(cacheDir, cacheKey, dataFile)) {
+          final dataPath = p.normalize(p.join(expectedPath, meta.fileName));
+          if (!p.isWithin(expectedPath, dataPath)) {
+            await _deleteFileQuietly(metaFile);
             _activeIndexFor(cacheDir)?.remove(cacheKey);
-          } else {
-            allExpiredDeleted = false;
-            _cacheIndex = null;
+            _recordDeltaRemove(expectedPath, cacheKey);
+            continue;
           }
-        } else {
-          referencedFiles.add(dataPath);
-          retainedEntries.add(
-            _CacheIndexEntry(
-              cacheKey: cacheKey,
-              fileName: meta.fileName,
-              size: stat.size,
-              updatedAt: meta.updatedAt,
-              accessedAt: effectiveAccessedAt,
-              fileMtime: meta.fileMtime,
-            ),
+          final dataFile = File(dataPath);
+          final stat = await dataFile.stat();
+          if (stat.type != FileSystemEntityType.file || stat.size <= 0) {
+            await _deleteFileQuietly(metaFile);
+            if (stat.type == FileSystemEntityType.file) {
+              await _deleteFileQuietly(dataFile);
+            }
+            _activeIndexFor(cacheDir)?.remove(cacheKey);
+            _recordDeltaRemove(expectedPath, cacheKey);
+            continue;
+          }
+          final effectiveAccessedAt = _effectiveAccessedAt(
+            cacheDir: cacheDir,
+            cacheKey: cacheKey,
+            meta: meta,
+            diskMtimeMs: stat.modified.millisecondsSinceEpoch,
           );
-        }
-      }
-      if (end == metaNames.length &&
-          isActive() &&
-          allExpiredDeleted &&
-          _cacheMutationSeq == startMutationSeq) {
-        final existingIndex = _activeIndexFor(cacheDir);
-        final nextIndex = _CacheIndex(expectedPath);
-        for (final entry in retainedEntries) {
-          final existing = existingIndex?[entry.cacheKey];
-          if (existing != null &&
-              existing.fileName == entry.fileName &&
-              existing.updatedAt == entry.updatedAt &&
-              existing.size == entry.size &&
-              existing.accessedAt > entry.accessedAt) {
-            nextIndex.upsert(
-              entry.copyWith(
-                accessedAt: existing.accessedAt,
-                fileMtime: existing.fileMtime,
+          if (effectiveAccessedAt <= cutoffMs) {
+            if (await _deleteEntryFilesSafe(cacheDir, cacheKey, dataFile)) {
+              _activeIndexFor(cacheDir)?.remove(cacheKey);
+              _recordDeltaRemove(expectedPath, cacheKey);
+            } else {
+              allExpiredDeleted = false;
+              _cacheIndex = null;
+              _markDeltaLogsTainted(expectedPath);
+            }
+          } else {
+            referencedFiles.add(dataPath);
+            retainedEntries.add(
+              _CacheIndexEntry(
+                cacheKey: cacheKey,
+                fileName: meta.fileName,
+                size: stat.size,
+                updatedAt: meta.updatedAt,
+                accessedAt: effectiveAccessedAt,
+                fileMtime: meta.fileMtime,
               ),
             );
-          } else {
-            nextIndex.upsert(entry);
           }
         }
-        _cacheIndex = nextIndex;
-      }
-    });
-  }
-
-  for (var start = 0; start < otherNames.length; start += batchSize) {
-    if (!isActive()) {
-      return false;
+        if (end == metaNames.length &&
+            isActive() &&
+            allExpiredDeleted &&
+            !deltaLog.tainted) {
+          final existingIndex = _activeIndexFor(cacheDir);
+          final nextIndex = _CacheIndex(expectedPath);
+          for (final entry in retainedEntries) {
+            final existing = existingIndex?[entry.cacheKey];
+            if (existing != null &&
+                existing.fileName == entry.fileName &&
+                existing.updatedAt == entry.updatedAt &&
+                existing.size == entry.size &&
+                existing.accessedAt > entry.accessedAt) {
+              nextIndex.upsert(
+                entry.copyWith(
+                  accessedAt: existing.accessedAt,
+                  fileMtime: existing.fileMtime,
+                ),
+              );
+            } else {
+              nextIndex.upsert(entry);
+            }
+          }
+          _applyDeltaLogToIndex(nextIndex, deltaLog);
+          _applyPendingTouchesToIndex(nextIndex, expectedPath);
+          _cacheIndex = nextIndex;
+          if (nextIndex.totalBytes > _maxCacheBytes) {
+            await _evictOverflowUnlocked(
+              cacheDir,
+              protectedKeys: deltaLog.writtenKeys,
+              allowReconcileRequest: false,
+            );
+          }
+        }
+      });
     }
-    final end = start + batchSize < otherNames.length
-        ? start + batchSize
-        : otherNames.length;
-    await _runMaintenance(() async {
+
+    for (var start = 0; start < otherNames.length; start += batchSize) {
       if (!isActive()) {
-        return;
+        return false;
       }
-      for (var i = start; i < end; i++) {
+      final end = start + batchSize < otherNames.length
+          ? start + batchSize
+          : otherNames.length;
+      await _runMaintenance(() async {
         if (!isActive()) {
           return;
         }
-        final name = otherNames[i];
-        final filePath = p.normalize(p.join(expectedPath, name));
-        if (referencedFiles.contains(filePath) ||
-            !p.isWithin(expectedPath, filePath)) {
-          continue;
-        }
-        final orphan = File(filePath);
-        final stat = await orphan.stat();
-        if (stat.type != FileSystemEntityType.file ||
-            stat.modified.millisecondsSinceEpoch > cutoffMs) {
-          continue;
-        }
-        if (!name.startsWith(_tempPrefix)) {
-          final stem = p.basenameWithoutExtension(name);
-          if (stem.isNotEmpty) {
-            final maybeMeta = await _readMetaFile(
-              File(_metaFilePath(cacheDir, stem)),
-            );
-            if (maybeMeta != null && maybeMeta.fileName == name) {
-              continue;
+        for (var i = start; i < end; i++) {
+          if (!isActive()) {
+            return;
+          }
+          final name = otherNames[i];
+          final filePath = p.normalize(p.join(expectedPath, name));
+          if (referencedFiles.contains(filePath) ||
+              !p.isWithin(expectedPath, filePath)) {
+            continue;
+          }
+          final orphan = File(filePath);
+          final stat = await orphan.stat();
+          if (stat.type != FileSystemEntityType.file ||
+              stat.modified.millisecondsSinceEpoch > cutoffMs) {
+            continue;
+          }
+          if (!name.startsWith(_tempPrefix)) {
+            final stem = p.basenameWithoutExtension(name);
+            if (stem.isNotEmpty) {
+              final maybeMeta = await _readMetaFile(
+                File(_metaFilePath(cacheDir, stem)),
+              );
+              if (maybeMeta != null && maybeMeta.fileName == name) {
+                continue;
+              }
             }
           }
+          await _deleteFileQuietly(orphan);
         }
-        await _deleteFileQuietly(orphan);
-      }
-    });
-  }
+      });
+    }
 
-  return isActive();
+    return isActive();
+  } finally {
+    _activeDeltaLogs.remove(deltaLog);
+  }
 }
 
 /// Removes all cached images inside [dataDir]/`image_cache`.
@@ -1008,7 +1107,6 @@ Future<void> cleanAllCache() async {
   final cacheDir = _resolveCacheDir();
   _cleanupEpoch++;
   await _runMaintenance(() async {
-    _cacheMutationSeq++;
     _cacheIndex = null;
     _pendingTouches.removeWhere((key, _) => key.$1 == cacheDir.path);
     if (!await cacheDir.exists()) {
@@ -1031,7 +1129,7 @@ Future<void> cleanAllCache() async {
 /// ignored. Returns `0` when the cache directory does not exist yet.
 Future<int> imageCacheSizeBytes() async {
   final cacheDir = _resolveCacheDir();
-  return _runMaintenance(() => _calculateCacheSizeUnlocked(cacheDir));
+  return _calculateCacheSizeConcurrent(cacheDir);
 }
 
 /// Removes a single cached image entry from [dataDir]/`image_cache` only when
@@ -1084,12 +1182,13 @@ Future<bool> evictUnusableCachedImage({
           currentMeta.updatedAt != meta.updatedAt) {
         return false;
       }
-      _cacheMutationSeq++;
       final removed = await _deleteEntryFilesSafe(cacheDir, cacheKey, null);
       if (removed) {
         _activeIndexFor(cacheDir)?.remove(cacheKey);
+        _recordDeltaRemove(cacheDir.path, cacheKey);
       } else {
         _cacheIndex = null;
+        _markDeltaLogsTainted(cacheDir.path);
       }
       return true;
     });
@@ -1162,7 +1261,6 @@ Future<bool> evictUnusableCachedImage({
         currentType == FileSystemEntityType.directory) {
       return false;
     }
-    _cacheMutationSeq++;
     final removed = await _deleteEntryFilesSafe(
       cacheDir,
       cacheKey,
@@ -1173,8 +1271,10 @@ Future<bool> evictUnusableCachedImage({
     );
     if (removed) {
       _activeIndexFor(cacheDir)?.remove(cacheKey);
+      _recordDeltaRemove(cacheDir.path, cacheKey);
     } else {
       _cacheIndex = null;
+      _markDeltaLogsTainted(cacheDir.path);
     }
     return true;
   });
@@ -1221,8 +1321,9 @@ Future<CacheImageResult> _fetchAndStore({
   }
 
   // Keep the permit until the serialized commit stops retaining the payload.
-  // Maintenance never waits for a download permit.
-  return _downloadSemaphore.run<CacheImageResult>(
+  // Maintenance never waits for a download permit, and any cold-start
+  // directory scan or fallback reconciliation runs outside both locks.
+  final outcome = await _downloadSemaphore.run<_StoreImageOutcome>(
     priority: flightEntry.priority,
     cacheKey: cacheKey,
     maxPrefetchConcurrency: maxPrefetchConcurrency,
@@ -1270,9 +1371,16 @@ Future<CacheImageResult> _fetchAndStore({
       );
     },
   );
+
+  if (outcome.needsReconcile) {
+    await _reconcileCacheIndex(cacheDir, protectedKey: cacheKey);
+  } else {
+    outcome.hydrationTask?.ensureStarted();
+  }
+  return outcome.result;
 }
 
-Future<CacheImageResult> _storeDownloadedImage({
+Future<_StoreImageOutcome> _storeDownloadedImage({
   required Directory cacheDir,
   required String cacheKey,
   required Uri imageUri,
@@ -1289,9 +1397,11 @@ Future<CacheImageResult> _storeDownloadedImage({
   final fileName = '$cacheKey$ext';
 
   return _runMaintenance(() async {
+    var createdDir = false;
     if (!await cacheDir.exists()) {
       _cacheIndex = null;
       await cacheDir.create(recursive: true);
+      createdDir = true;
     }
 
     final targetPath = p.normalize(p.join(cacheDir.path, fileName));
@@ -1306,8 +1416,7 @@ Future<CacheImageResult> _storeDownloadedImage({
     final nowMs = now.millisecondsSinceEpoch;
     final metaPath = _metaFilePath(cacheDir, cacheKey);
     final previousMeta = await _readMetaFile(File(metaPath));
-    final index = _activeIndexFor(cacheDir);
-    _cacheMutationSeq++;
+    final existingIndex = _activeIndexFor(cacheDir);
     _cacheIndex = null; // A partial file pair needs reconciliation.
     _pendingTouches.remove((cacheDir.path, cacheKey));
 
@@ -1347,30 +1456,45 @@ Future<CacheImageResult> _storeDownloadedImage({
       }
     }
 
-    if (index != null) {
-      index.upsert(
-        _CacheIndexEntry(
-          cacheKey: cacheKey,
-          fileName: fileName,
-          size: bytes.length,
-          updatedAt: nowMs,
-          accessedAt: nowMs,
-          fileMtime: actualFileMtimeMs,
-        ),
-      );
-      _cacheIndex = index;
-      if (index.totalBytes > _maxCacheBytes) {
-        await _evictOverflowUnlocked(cacheDir, protectedKey: cacheKey);
-      }
-    } else {
-      await _evictOverflowUnlocked(cacheDir, protectedKey: cacheKey);
-    }
+    final newEntry = _CacheIndexEntry(
+      cacheKey: cacheKey,
+      fileName: fileName,
+      size: bytes.length,
+      updatedAt: nowMs,
+      accessedAt: nowMs,
+      fileMtime: actualFileMtimeMs,
+    );
 
-    return CacheImageResult(
+    final result = CacheImageResult(
       localPath: targetPath,
       width: dimensions.width,
       height: dimensions.height,
     );
+
+    final index =
+        existingIndex ?? (createdDir ? _CacheIndex(cacheDir.path) : null);
+    if (index != null) {
+      index.upsert(newEntry);
+      _cacheIndex = index;
+      _recordDeltaUpsert(cacheDir.path, newEntry);
+      var needsReconcile = false;
+      if (index.totalBytes > _maxCacheBytes) {
+        final evict = await _evictOverflowUnlocked(
+          cacheDir,
+          protectedKey: cacheKey,
+          allowReconcileRequest: true,
+        );
+        needsReconcile = evict.needsReconcile;
+      }
+      return _StoreImageOutcome(result: result, needsReconcile: needsReconcile);
+    }
+
+    final hydrationTask = _getOrCreateHydrationTask(
+      cacheDir,
+      protectedKey: cacheKey,
+    );
+    _recordDeltaUpsert(cacheDir.path, newEntry);
+    return _StoreImageOutcome(result: result, hydrationTask: hydrationTask);
   });
 }
 
@@ -1420,6 +1544,14 @@ Future<CacheImageResult> _ensureResultMeetsFormatPolicy({
     _activeIndexFor(
       cacheDir,
     )?.updateAccess(cacheKey: cacheKey, accessedAt: updated.accessedAt);
+    _recordDeltaTouch(
+      cacheDir.path,
+      cacheKey: cacheKey,
+      fileName: updated.fileName,
+      updatedAt: updated.updatedAt,
+      size: updated.size,
+      accessedAt: updated.accessedAt,
+    );
   });
 
   return CacheImageResult(
@@ -1561,6 +1693,14 @@ Future<void> _touchEntrySafe({
         accessedAt: updated.accessedAt,
       );
     }
+    _recordDeltaTouch(
+      cacheDir.path,
+      cacheKey: cacheKey,
+      fileName: updated.fileName,
+      updatedAt: updated.updatedAt,
+      size: updated.size,
+      accessedAt: updated.accessedAt,
+    );
     if (_pendingTouches.length > _maxPendingTouches) {
       final oldest = _pendingTouches.keys.first;
       final pending = _pendingTouches.remove(oldest)!;
@@ -1649,6 +1789,15 @@ Future<void> _writeTouchUnlocked(
     );
     _activeIndexFor(cacheDir)?.updateAccess(
       cacheKey: cacheKey,
+      accessedAt: updated.accessedAt,
+      fileMtime: updated.fileMtime,
+    );
+    _recordDeltaTouch(
+      cacheDir.path,
+      cacheKey: cacheKey,
+      fileName: updated.fileName,
+      updatedAt: updated.updatedAt,
+      size: updated.size,
       accessedAt: updated.accessedAt,
       fileMtime: updated.fileMtime,
     );
@@ -2176,35 +2325,31 @@ Future<int> _writeFileAtomically({
   }
 }
 
-Future<int> _evictOverflowUnlocked(
+Future<({int totalBytes, bool needsReconcile})> _evictOverflowUnlocked(
   Directory cacheDir, {
-  required String protectedKey,
+  String? protectedKey,
+  Set<String> protectedKeys = const <String>{},
+  bool allowReconcileRequest = true,
 }) async {
   if (!await cacheDir.exists()) {
     _cacheIndex = null;
-    return 0;
+    return (totalBytes: 0, needsReconcile: false);
   }
 
-  var hydratedNow = false;
-  _CacheIndex index;
-  final activeIndex = _activeIndexFor(cacheDir);
-  if (activeIndex != null) {
-    index = activeIndex;
-  } else {
-    final snapshot = await _scanCacheDirectory(cacheDir);
-    index = _buildIndexFromSnapshot(cacheDir.path, snapshot);
-    _cacheIndex = index;
-    hydratedNow = true;
+  final index = _activeIndexFor(cacheDir);
+  if (index == null) {
+    return (totalBytes: 0, needsReconcile: allowReconcileRequest);
   }
 
   if (index.totalBytes <= _maxCacheBytes) {
-    return index.totalBytes;
+    return (totalBytes: index.totalBytes, needsReconcile: false);
   }
 
   final failedKeys = <String>{};
   while (index.totalBytes > _maxCacheBytes) {
     final candidate = index.peekOldestEvictable(
-      protectedKey,
+      protectedKey: protectedKey,
+      protectedKeys: protectedKeys,
       skipKeys: failedKeys,
     );
     if (candidate == null) {
@@ -2243,34 +2388,58 @@ Future<int> _evictOverflowUnlocked(
     );
     if (deleted) {
       index.remove(candidate.cacheKey);
+      _recordDeltaRemove(cacheDir.path, candidate.cacheKey);
       continue;
     }
 
-    if (!hydratedNow) {
+    if (allowReconcileRequest) {
       _cacheIndex = null;
-      if (!await cacheDir.exists()) {
-        return 0;
-      }
-      final snapshot = await _scanCacheDirectory(cacheDir);
-      index = _buildIndexFromSnapshot(cacheDir.path, snapshot);
-      _cacheIndex = index;
-      hydratedNow = true;
-      failedKeys.clear();
-      continue;
+      return (totalBytes: index.totalBytes, needsReconcile: true);
     }
 
     failedKeys.add(candidate.cacheKey);
   }
 
-  return index.totalBytes;
+  return (totalBytes: index.totalBytes, needsReconcile: false);
 }
 
-Future<void> _cleanExpiredUnlocked(Directory cacheDir, int cutoffMs) async {
-  final snapshot = await _scanCacheDirectory(cacheDir);
+Future<void> _cleanExpiredFromSnapshotUnlocked(
+  Directory cacheDir,
+  _CacheDirectorySnapshot snapshot,
+  int cutoffMs, {
+  required _CacheMutationDeltaLog deltaLog,
+}) async {
   final index = _CacheIndex(cacheDir.path);
 
   for (final entry in snapshot.entries) {
-    if (entry.effectiveAccessedAt <= cutoffMs &&
+    final delta = deltaLog.deltas[entry.cacheKey];
+    if (delta != null &&
+        (delta.kind == _CacheKeyDeltaKind.upsert ||
+            delta.kind == _CacheKeyDeltaKind.remove)) {
+      continue;
+    }
+    var effectiveAccessedAt = entry.effectiveAccessedAt;
+    if (delta != null &&
+        delta.kind == _CacheKeyDeltaKind.touch &&
+        delta.matchesEntry(
+          fileName: entry.meta.fileName,
+          updatedAt: entry.meta.updatedAt,
+          size: entry.size,
+        ) &&
+        delta.accessedAt! > effectiveAccessedAt) {
+      effectiveAccessedAt = delta.accessedAt!;
+    }
+    final pending = _pendingTouches[(cacheDir.path, entry.cacheKey)];
+    if (pending != null &&
+        pending.fileName == entry.meta.fileName &&
+        pending.updatedAt == entry.meta.updatedAt &&
+        pending.size == entry.size &&
+        pending.fileMtime == entry.meta.fileMtime &&
+        pending.accessedAt > effectiveAccessedAt) {
+      effectiveAccessedAt = pending.accessedAt;
+    }
+
+    if (effectiveAccessedAt <= cutoffMs &&
         await _deleteEntryFilesSafe(cacheDir, entry.cacheKey, entry.dataFile)) {
       continue;
     }
@@ -2280,13 +2449,21 @@ Future<void> _cleanExpiredUnlocked(Directory cacheDir, int cutoffMs) async {
         fileName: entry.meta.fileName,
         size: entry.size,
         updatedAt: entry.meta.updatedAt,
-        accessedAt: entry.effectiveAccessedAt,
+        accessedAt: effectiveAccessedAt,
         fileMtime: entry.meta.fileMtime,
       ),
     );
   }
 
+  final activeDeltaFileNames = <String>{
+    for (final delta in deltaLog.deltas.values)
+      if (delta.kind == _CacheKeyDeltaKind.upsert && delta.entry != null)
+        delta.entry!.fileName,
+  };
   for (final orphan in snapshot.orphanFiles) {
+    if (activeDeltaFileNames.contains(p.basename(orphan.path))) {
+      continue;
+    }
     final stat = await orphan.stat();
     if (stat.type == FileSystemEntityType.file &&
         stat.modified.millisecondsSinceEpoch <= cutoffMs) {
@@ -2295,9 +2472,22 @@ Future<void> _cleanExpiredUnlocked(Directory cacheDir, int cutoffMs) async {
   }
 
   for (final brokenMeta in snapshot.corruptMetaFiles) {
+    final name = p.basename(brokenMeta.path);
+    if (name.endsWith(_metaSuffix)) {
+      final key = name.substring(0, name.length - _metaSuffix.length);
+      if (deltaLog.deltas[key]?.kind == _CacheKeyDeltaKind.upsert) {
+        continue;
+      }
+    }
     await _deleteFileQuietly(brokenMeta);
   }
-  _cacheIndex = index;
+  if (!deltaLog.tainted) {
+    _applyDeltaLogToIndex(index, deltaLog);
+    _applyPendingTouchesToIndex(index, cacheDir.path);
+    _cacheIndex = index;
+  } else {
+    _cacheIndex = null;
+  }
 }
 
 Future<bool> _cleanAllUnlocked(Directory cacheDir) async {
@@ -2319,79 +2509,159 @@ Future<bool> _cleanAllUnlocked(Directory cacheDir) async {
   return allRemoved;
 }
 
-Future<int> _calculateCacheSizeUnlocked(Directory cacheDir) async {
+Future<void> _runBoundedConcurrency<T>(
+  List<T> items, {
+  required int concurrency,
+  required Future<void> Function(T item) task,
+  bool Function()? shouldContinue,
+}) async {
+  if (items.isEmpty) {
+    return;
+  }
+  final workerCount = items.length < concurrency ? items.length : concurrency;
+  var nextIndex = 0;
+
+  Future<void> worker() async {
+    while (true) {
+      if (shouldContinue != null && !shouldContinue()) {
+        return;
+      }
+      final index = nextIndex++;
+      if (index >= items.length) {
+        return;
+      }
+      await task(items[index]);
+    }
+  }
+
+  await Future.wait<void>(
+    List<Future<void>>.generate(workerCount, (_) => worker()),
+  );
+}
+
+Future<int> _calculateCacheSizeConcurrent(Directory cacheDir) async {
   if (!await cacheDir.exists()) {
     return 0;
   }
-  var totalBytes = 0;
-  await for (final entity in cacheDir.list(
-    recursive: false,
-    followLinks: false,
-  )) {
-    final normalizedPath = p.normalize(entity.path);
-    if (!p.isWithin(cacheDir.path, normalizedPath)) {
-      continue;
-    }
-    if (entity is! File) {
-      // Match _cleanAllUnlocked scope: ignore symlinks and foreign subdirectories.
-      continue;
-    }
-    try {
-      final stat = await entity.stat();
-      if (stat.type == FileSystemEntityType.file && stat.size > 0) {
-        totalBytes += stat.size;
+  final files = <File>[];
+  try {
+    await for (final entity in cacheDir.list(
+      recursive: false,
+      followLinks: false,
+    )) {
+      final normalizedPath = p.normalize(entity.path);
+      if (!p.isWithin(cacheDir.path, normalizedPath)) {
+        continue;
       }
-    } on FileSystemException {
-      // Ignore files removed concurrently outside maintenance.
+      if (entity is! File) {
+        // Match _cleanAllUnlocked scope: ignore symlinks and foreign subdirectories.
+        continue;
+      }
+      files.add(entity);
     }
+  } on FileSystemException {
+    return 0;
   }
+
+  var totalBytes = 0;
+  await _runBoundedConcurrency<File>(
+    files,
+    concurrency: _cacheScanConcurrency,
+    task: (file) async {
+      try {
+        final stat = await file.stat();
+        if (stat.type == FileSystemEntityType.file && stat.size > 0) {
+          totalBytes += stat.size;
+        }
+      } on FileSystemException {
+        // Ignore files removed concurrently outside maintenance.
+      }
+    },
+  );
   return totalBytes;
 }
 
-Future<_CacheDirectorySnapshot> _scanCacheDirectory(Directory cacheDir) async {
+Future<_CacheDirectorySnapshot?> _scanCacheDirectoryConcurrent(
+  Directory cacheDir, {
+  bool Function()? shouldContinue,
+}) async {
+  final Stream<FileSystemEntity> listing;
+  try {
+    listing = cacheDir.list(recursive: false, followLinks: false);
+  } on FileSystemException {
+    return null;
+  }
+
+  final metaFiles = <File>[];
+  final otherFiles = <File>[];
+  try {
+    await for (final entity in listing) {
+      if (shouldContinue != null && !shouldContinue()) {
+        return null;
+      }
+      final normalizedPath = p.normalize(entity.path);
+      if (!p.isWithin(cacheDir.path, normalizedPath)) {
+        continue;
+      }
+      if (entity is! File) {
+        // Never follow or delete symlinks or foreign subdirectories.
+        continue;
+      }
+      final name = p.basename(normalizedPath);
+      if (name.endsWith(_metaSuffix)) {
+        metaFiles.add(entity);
+      } else {
+        otherFiles.add(entity);
+      }
+    }
+  } on FileSystemException {
+    return null;
+  }
+
+  if (shouldContinue != null && !shouldContinue()) {
+    return null;
+  }
+
   final entries = <_ScannedCacheEntry>[];
   final corruptMetaFiles = <File>[];
   final referencedFiles = <String>{};
-  final otherFiles = <File>[];
 
-  await for (final entity in cacheDir.list(
-    recursive: false,
-    followLinks: false,
-  )) {
-    final normalizedPath = p.normalize(entity.path);
-    if (!p.isWithin(cacheDir.path, normalizedPath)) {
-      continue;
-    }
-    if (entity is! File) {
-      // Never follow or delete symlinks or foreign subdirectories.
-      continue;
-    }
-
-    final name = p.basename(normalizedPath);
-    if (name.endsWith(_metaSuffix)) {
+  await _runBoundedConcurrency<File>(
+    metaFiles,
+    concurrency: _cacheScanConcurrency,
+    shouldContinue: shouldContinue,
+    task: (entity) async {
+      final normalizedPath = p.normalize(entity.path);
+      final name = p.basename(normalizedPath);
       final cacheKey = name.substring(0, name.length - _metaSuffix.length);
       final meta = await _readMetaFile(entity);
       if (meta == null ||
           cacheKey.isEmpty ||
           p.basename(meta.fileName) != meta.fileName) {
         corruptMetaFiles.add(entity);
-        continue;
+        return;
       }
 
       final dataPath = p.normalize(p.join(cacheDir.path, meta.fileName));
       if (!p.isWithin(cacheDir.path, dataPath)) {
         corruptMetaFiles.add(entity);
-        continue;
+        return;
       }
 
       final dataFile = File(dataPath);
-      final stat = await dataFile.stat();
+      final FileStat stat;
+      try {
+        stat = await dataFile.stat();
+      } on FileSystemException {
+        corruptMetaFiles.add(entity);
+        return;
+      }
       if (stat.type != FileSystemEntityType.file || stat.size <= 0) {
         corruptMetaFiles.add(entity);
         if (stat.type == FileSystemEntityType.file) {
           otherFiles.add(dataFile);
         }
-        continue;
+        return;
       }
 
       referencedFiles.add(dataPath);
@@ -2410,9 +2680,11 @@ Future<_CacheDirectorySnapshot> _scanCacheDirectory(Directory cacheDir) async {
           effectiveAccessedAt: effectiveAccessedAt,
         ),
       );
-    } else {
-      otherFiles.add(entity);
-    }
+    },
+  );
+
+  if (shouldContinue != null && !shouldContinue()) {
+    return null;
   }
 
   final orphanFiles = <File>[
@@ -2425,6 +2697,217 @@ Future<_CacheDirectorySnapshot> _scanCacheDirectory(Directory cacheDir) async {
     orphanFiles: orphanFiles,
     corruptMetaFiles: corruptMetaFiles,
   );
+}
+
+bool _isHydrationTaskActive(_HydrationTask task) {
+  if (task.epoch != _cleanupEpoch) {
+    return false;
+  }
+  try {
+    return _resolveCacheDir().path == task.path;
+  } on StateError {
+    return false;
+  }
+}
+
+_HydrationTask _getOrCreateHydrationTask(
+  Directory cacheDir, {
+  required String protectedKey,
+}) {
+  final existing = _activeHydration;
+  if (existing != null &&
+      existing.path == cacheDir.path &&
+      existing.epoch == _cleanupEpoch) {
+    existing.latestProtectedKey = protectedKey;
+    return existing;
+  }
+  final deltaLog = _CacheMutationDeltaLog(
+    path: cacheDir.path,
+    epoch: _cleanupEpoch,
+  );
+  _activeDeltaLogs.add(deltaLog);
+  final task = _HydrationTask(
+    cacheDir: cacheDir,
+    path: cacheDir.path,
+    epoch: _cleanupEpoch,
+    deltaLog: deltaLog,
+    latestProtectedKey: protectedKey,
+  );
+  _activeHydration = task;
+  return task;
+}
+
+Future<void> _runHydrationTask(_HydrationTask task) async {
+  try {
+    if (!_isHydrationTaskActive(task)) {
+      return;
+    }
+    final snapshot = await _scanCacheDirectoryConcurrent(
+      task.cacheDir,
+      shouldContinue: () => _isHydrationTaskActive(task),
+    );
+    if (snapshot == null || !_isHydrationTaskActive(task)) {
+      return;
+    }
+    await _runMaintenance(() async {
+      if (!_isHydrationTaskActive(task) || task.deltaLog.tainted) {
+        return;
+      }
+      final nextIndex = _buildIndexFromSnapshot(task.path, snapshot);
+      _applyDeltaLogToIndex(nextIndex, task.deltaLog);
+      _applyPendingTouchesToIndex(nextIndex, task.path);
+      _cacheIndex = nextIndex;
+      if (nextIndex.totalBytes > _maxCacheBytes) {
+        await _evictOverflowUnlocked(
+          task.cacheDir,
+          protectedKey: task.latestProtectedKey,
+          protectedKeys: task.deltaLog.writtenKeys,
+          allowReconcileRequest: false,
+        );
+      }
+    });
+  } catch (_) {
+    // Best-effort background hydration; subsequent writes can retry.
+  } finally {
+    _activeDeltaLogs.remove(task.deltaLog);
+    if (identical(_activeHydration, task)) {
+      _activeHydration = null;
+    }
+  }
+}
+
+Future<void> _reconcileCacheIndex(
+  Directory cacheDir, {
+  required String protectedKey,
+}) async {
+  final task = _getOrCreateHydrationTask(cacheDir, protectedKey: protectedKey);
+  task.ensureStarted();
+  final future = task.future;
+  if (future != null) {
+    await future;
+  }
+}
+
+void _recordDeltaUpsert(String dirPath, _CacheIndexEntry entry) {
+  if (_activeDeltaLogs.isEmpty) {
+    return;
+  }
+  final epoch = _cleanupEpoch;
+  for (final log in _activeDeltaLogs) {
+    if (log.path == dirPath && log.epoch == epoch) {
+      log.recordUpsert(entry);
+    }
+  }
+}
+
+void _recordDeltaRemove(String dirPath, String cacheKey) {
+  if (_activeDeltaLogs.isEmpty) {
+    return;
+  }
+  final epoch = _cleanupEpoch;
+  for (final log in _activeDeltaLogs) {
+    if (log.path == dirPath && log.epoch == epoch) {
+      log.recordRemove(cacheKey);
+    }
+  }
+}
+
+void _recordDeltaTouch(
+  String dirPath, {
+  required String cacheKey,
+  required String fileName,
+  required int updatedAt,
+  required int size,
+  required int accessedAt,
+  int? fileMtime,
+}) {
+  if (_activeDeltaLogs.isEmpty) {
+    return;
+  }
+  final epoch = _cleanupEpoch;
+  for (final log in _activeDeltaLogs) {
+    if (log.path == dirPath && log.epoch == epoch) {
+      log.recordTouch(
+        cacheKey: cacheKey,
+        fileName: fileName,
+        updatedAt: updatedAt,
+        size: size,
+        accessedAt: accessedAt,
+        fileMtime: fileMtime,
+      );
+    }
+  }
+}
+
+void _markDeltaLogsTainted(String dirPath) {
+  if (_activeDeltaLogs.isEmpty) {
+    return;
+  }
+  final epoch = _cleanupEpoch;
+  for (final log in _activeDeltaLogs) {
+    if (log.path == dirPath && log.epoch == epoch) {
+      log.tainted = true;
+    }
+  }
+}
+
+void _applyDeltaLogToIndex(_CacheIndex index, _CacheMutationDeltaLog deltaLog) {
+  for (final mapEntry in deltaLog.deltas.entries) {
+    final cacheKey = mapEntry.key;
+    final delta = mapEntry.value;
+    switch (delta.kind) {
+      case _CacheKeyDeltaKind.upsert:
+        final entry = delta.entry!;
+        final existing = index[cacheKey];
+        if (existing != null &&
+            existing.fileName == entry.fileName &&
+            existing.updatedAt == entry.updatedAt &&
+            existing.size == entry.size &&
+            existing.accessedAt > entry.accessedAt) {
+          index.upsert(
+            entry.copyWith(
+              accessedAt: existing.accessedAt,
+              fileMtime: existing.fileMtime,
+            ),
+          );
+        } else {
+          index.upsert(entry);
+        }
+      case _CacheKeyDeltaKind.remove:
+        index.remove(cacheKey);
+      case _CacheKeyDeltaKind.touch:
+        final existing = index[cacheKey];
+        if (existing != null &&
+            delta.matchesEntry(
+              fileName: existing.fileName,
+              updatedAt: existing.updatedAt,
+              size: existing.size,
+            )) {
+          index.updateAccess(
+            cacheKey: cacheKey,
+            accessedAt: delta.accessedAt!,
+            fileMtime: delta.fileMtime,
+          );
+        }
+    }
+  }
+}
+
+void _applyPendingTouchesToIndex(_CacheIndex index, String dirPath) {
+  if (_pendingTouches.isEmpty) {
+    return;
+  }
+  for (final mapEntry in _pendingTouches.entries) {
+    if (mapEntry.key.$1 != dirPath) {
+      continue;
+    }
+    final cacheKey = mapEntry.key.$2;
+    final pending = mapEntry.value;
+    final existing = index[cacheKey];
+    if (existing != null && _matchesIndexTouch(pending, existing)) {
+      index.updateAccess(cacheKey: cacheKey, accessedAt: pending.accessedAt);
+    }
+  }
 }
 
 int _effectiveAccessedAt({
@@ -2494,12 +2977,13 @@ Future<void> _discardInvalidEntry(
             currentMeta.height != expectedMeta.height)) {
       return;
     }
-    _cacheMutationSeq++;
     final removed = await _deleteEntryFilesSafe(cacheDir, cacheKey, dataFile);
     if (removed) {
       _activeIndexFor(cacheDir)?.remove(cacheKey);
+      _recordDeltaRemove(cacheDir.path, cacheKey);
     } else {
       _cacheIndex = null;
+      _markDeltaLogsTainted(cacheDir.path);
     }
   });
 }
@@ -3138,17 +3622,199 @@ class _CacheIndex {
     _ordered.add(updated);
   }
 
-  _CacheIndexEntry? peekOldestEvictable(
-    String protectedKey, {
+  _CacheIndexEntry? peekOldestEvictable({
+    String? protectedKey,
+    Set<String> protectedKeys = const <String>{},
     Set<String> skipKeys = const <String>{},
   }) {
     for (final entry in _ordered) {
       if (entry.cacheKey != protectedKey &&
+          !protectedKeys.contains(entry.cacheKey) &&
           !skipKeys.contains(entry.cacheKey)) {
         return entry;
       }
     }
     return null;
+  }
+}
+
+class _StoreImageOutcome {
+  final CacheImageResult result;
+  final _HydrationTask? hydrationTask;
+  final bool needsReconcile;
+
+  const _StoreImageOutcome({
+    required this.result,
+    this.hydrationTask,
+    this.needsReconcile = false,
+  });
+}
+
+enum _CacheKeyDeltaKind { upsert, remove, touch }
+
+class _CacheKeyDelta {
+  final _CacheKeyDeltaKind kind;
+  final _CacheIndexEntry? entry;
+  final String? fileName;
+  final int? updatedAt;
+  final int? size;
+  final int? accessedAt;
+  final int? fileMtime;
+
+  const _CacheKeyDelta._({
+    required this.kind,
+    this.entry,
+    this.fileName,
+    this.updatedAt,
+    this.size,
+    this.accessedAt,
+    this.fileMtime,
+  });
+
+  factory _CacheKeyDelta.upsert(_CacheIndexEntry entry) =>
+      _CacheKeyDelta._(kind: _CacheKeyDeltaKind.upsert, entry: entry);
+
+  const factory _CacheKeyDelta.remove() = _CacheKeyDelta._remove;
+
+  const _CacheKeyDelta._remove()
+    : kind = _CacheKeyDeltaKind.remove,
+      entry = null,
+      fileName = null,
+      updatedAt = null,
+      size = null,
+      accessedAt = null,
+      fileMtime = null;
+
+  factory _CacheKeyDelta.touch({
+    required String fileName,
+    required int updatedAt,
+    required int size,
+    required int accessedAt,
+    int? fileMtime,
+  }) => _CacheKeyDelta._(
+    kind: _CacheKeyDeltaKind.touch,
+    fileName: fileName,
+    updatedAt: updatedAt,
+    size: size,
+    accessedAt: accessedAt,
+    fileMtime: fileMtime,
+  );
+
+  bool matchesEntry({
+    required String fileName,
+    required int updatedAt,
+    required int size,
+  }) {
+    return this.fileName == fileName &&
+        this.updatedAt == updatedAt &&
+        this.size == size;
+  }
+}
+
+class _CacheMutationDeltaLog {
+  final String path;
+  final int epoch;
+  final Map<String, _CacheKeyDelta> deltas = <String, _CacheKeyDelta>{};
+  final Set<String> writtenKeys = <String>{};
+  bool tainted = false;
+
+  _CacheMutationDeltaLog({required this.path, required this.epoch});
+
+  void recordUpsert(_CacheIndexEntry entry) {
+    deltas[entry.cacheKey] = _CacheKeyDelta.upsert(entry);
+    writtenKeys.add(entry.cacheKey);
+  }
+
+  void recordRemove(String cacheKey) {
+    deltas[cacheKey] = const _CacheKeyDelta.remove();
+    writtenKeys.remove(cacheKey);
+  }
+
+  void recordTouch({
+    required String cacheKey,
+    required String fileName,
+    required int updatedAt,
+    required int size,
+    required int accessedAt,
+    int? fileMtime,
+  }) {
+    final existing = deltas[cacheKey];
+    if (existing != null) {
+      switch (existing.kind) {
+        case _CacheKeyDeltaKind.remove:
+          return;
+        case _CacheKeyDeltaKind.upsert:
+          final entry = existing.entry!;
+          if (entry.fileName == fileName &&
+              entry.updatedAt == updatedAt &&
+              entry.size == size) {
+            final nextAccessedAt = accessedAt > entry.accessedAt
+                ? accessedAt
+                : entry.accessedAt;
+            deltas[cacheKey] = _CacheKeyDelta.upsert(
+              entry.copyWith(
+                accessedAt: nextAccessedAt,
+                fileMtime: fileMtime ?? entry.fileMtime,
+              ),
+            );
+          }
+          return;
+        case _CacheKeyDeltaKind.touch:
+          if (existing.matchesEntry(
+            fileName: fileName,
+            updatedAt: updatedAt,
+            size: size,
+          )) {
+            final nextAccessedAt = accessedAt > existing.accessedAt!
+                ? accessedAt
+                : existing.accessedAt!;
+            deltas[cacheKey] = _CacheKeyDelta.touch(
+              fileName: fileName,
+              updatedAt: updatedAt,
+              size: size,
+              accessedAt: nextAccessedAt,
+              fileMtime: fileMtime ?? existing.fileMtime,
+            );
+            return;
+          }
+          if (updatedAt < existing.updatedAt!) {
+            return;
+          }
+      }
+    }
+    deltas[cacheKey] = _CacheKeyDelta.touch(
+      fileName: fileName,
+      updatedAt: updatedAt,
+      size: size,
+      accessedAt: accessedAt,
+      fileMtime: fileMtime,
+    );
+  }
+}
+
+class _HydrationTask {
+  final Directory cacheDir;
+  final String path;
+  final int epoch;
+  final _CacheMutationDeltaLog deltaLog;
+  String latestProtectedKey;
+  Future<void>? future;
+
+  _HydrationTask({
+    required this.cacheDir,
+    required this.path,
+    required this.epoch,
+    required this.deltaLog,
+    required this.latestProtectedKey,
+  });
+
+  void ensureStarted() {
+    if (future != null) {
+      return;
+    }
+    final started = _runHydrationTask(this);
+    future = started;
+    unawaited(started);
   }
 }
 

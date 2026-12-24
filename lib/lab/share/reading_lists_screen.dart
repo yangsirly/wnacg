@@ -5,6 +5,9 @@ import 'package:flutter/services.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/discover/creator_watch_screen.dart';
+import 'package:wnacg/lab/recommend/discovery_screen.dart';
+import 'package:wnacg/lab/recommend/recommend_controller.dart'
+    show labTagRecommendController;
 import 'package:wnacg/screens/batch_favorite_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/components/images.dart' show ComicImage;
@@ -21,6 +24,7 @@ const Key shelfListsTagsEntryKey = Key('SHELF_LISTS_TAGS_ENTRY');
 const Key shelfListsCreatorWatchEntryKey = Key(
   'SHELF_LISTS_CREATOR_WATCH_ENTRY',
 );
+const Key shelfListsDiscoveryEntryKey = Key('SHELF_LISTS_DISCOVERY_ENTRY');
 const Key readingListImportButtonKey = Key('READING_LIST_IMPORT_BUTTON');
 const Key readingListImportFieldKey = Key('READING_LIST_IMPORT_FIELD');
 const Key readingListPasteAndViewKey = Key('READING_LIST_PASTE_AND_VIEW');
@@ -499,6 +503,17 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
     );
   }
 
+  void _openRecommendDiscovery() {
+    unawaited(
+      Navigator.of(context).push<void>(
+        _pageRoute<void>(
+          context,
+          RecommendDiscoveryScreen(controller: labTagRecommendController),
+        ),
+      ),
+    );
+  }
+
   Future<void> _openSavedList(SavedReadingList list) async {
     await Navigator.of(context).push<void>(
       _pageRoute<void>(
@@ -667,6 +682,16 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
             iconColor: theme.colorScheme.primary,
             chevronColor: muted,
             onTap: _openCreatorWatch,
+          ),
+          Divider(height: 1, indent: 12, endIndent: 12, color: dividerColor),
+          _buildPinnedEntryRow(
+            context,
+            key: shelfListsDiscoveryEntryKey,
+            icon: Icons.explore_outlined,
+            title: '个性发现',
+            iconColor: theme.colorScheme.primary,
+            chevronColor: muted,
+            onTap: _openRecommendDiscovery,
           ),
         ],
       ),

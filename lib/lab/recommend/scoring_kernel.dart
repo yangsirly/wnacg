@@ -17,7 +17,9 @@ import 'recommend_helpers.dart';
 const double recommendMultiMatchBonusRate = 0.15;
 
 /// Lower bound for local candidate-pool tag rarity (IDF-like) multipliers.
-const double recommendRarityFactorFloor = 0.50;
+/// Aligned with [recommendGeneralityFactorFloor] so positive effective tag
+/// weights never drop below the single configured generality floor.
+const double recommendRarityFactorFloor = recommendGeneralityFactorFloor;
 
 /// Minimum surviving candidate count before local pool rarity dampening applies.
 const int recommendRarityMinPoolDocs = 4;
@@ -28,7 +30,7 @@ const double recommendGeneralityLogAlpha = 0.10;
 /// Lower bound for observed tag `maxPage` generality multipliers.
 const double recommendGeneralityFactorFloor = 0.55;
 
-/// Computes deterministic local rarity (IDF-like) multipliers in `[0.5, 1.0]`
+/// Computes deterministic local rarity (IDF-like) multipliers in `[0.55, 1.0]`
 /// from surviving candidate-pool document frequencies.
 ///
 /// This measures local pool concentration rather than global site popularity.
@@ -42,9 +44,7 @@ Map<String, double> computeLocalTagRarityFactors(
     return const <String, double>{};
   }
   if (totalDocs < recommendRarityMinPoolDocs || tagDocCounts.length < 2) {
-    return <String, double>{
-      for (final key in tagDocCounts.keys) key: 1.0,
-    };
+    return <String, double>{for (final key in tagDocCounts.keys) key: 1.0};
   }
   final rawIdf = <String, double>{};
   var maxIdf = 0.0;
@@ -57,9 +57,7 @@ Map<String, double> computeLocalTagRarityFactors(
     }
   }
   if (!maxIdf.isFinite || maxIdf <= 0.0) {
-    return <String, double>{
-      for (final key in tagDocCounts.keys) key: 1.0,
-    };
+    return <String, double>{for (final key in tagDocCounts.keys) key: 1.0};
   }
   return <String, double>{
     for (final entry in rawIdf.entries)
@@ -131,9 +129,12 @@ Map<String, double> buildCanonicalTagGeneralityFactors({
 
 /// Computes the effective quantized weight for a single tag.
 ///
-/// Positive weights are dampened by [rarityFactor] and [generalityFactor];
-/// neutral and negative weights are returned untouched so negative tag
-/// penalties are never weakened.
+/// Positive weights use a single bounded dampener in
+/// `[recommendGeneralityFactorFloor, 1.0]`: when passive `tagMaxPages`
+/// generality dampening is present (`generalityFactor < 1.0`), it applies
+/// cleanly without stacking multiplicative local pool rarity on top; otherwise
+/// [rarityFactor] applies alone. Neutral and negative weights are returned
+/// untouched so negative tag penalties are never weakened.
 double computeEffectiveTagWeight(
   double rawWeight, {
   double generalityFactor = 1.0,
@@ -145,10 +146,19 @@ double computeEffectiveTagWeight(
   if (rawWeight < 0.0) {
     return quantizeRecommendScore(rawWeight);
   }
-  if (generalityFactor == 1.0 && rarityFactor == 1.0) {
+  final effectiveGenerality = generalityFactor.isFinite
+      ? generalityFactor.clamp(recommendGeneralityFactorFloor, 1.0).toDouble()
+      : 1.0;
+  final effectiveRarity = rarityFactor.isFinite
+      ? rarityFactor.clamp(recommendGeneralityFactorFloor, 1.0).toDouble()
+      : 1.0;
+  final dampener = effectiveGenerality < 1.0
+      ? effectiveGenerality
+      : effectiveRarity;
+  if (dampener == 1.0) {
     return quantizeRecommendScore(rawWeight);
   }
-  return quantizeRecommendScore(rawWeight * rarityFactor * generalityFactor);
+  return quantizeRecommendScore(rawWeight * dampener);
 }
 
 /// Deterministic output of [scoreCandidateTagWeights].

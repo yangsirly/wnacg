@@ -1861,6 +1861,364 @@ class ServerTest(unittest.TestCase):
             )
             self.assertEqual(status, 200, payload)
 
+    def test_write_bucket_json_matches_bucket_json_byte_for_byte(self) -> None:
+        self.assertEqual(wnacg_sync.BUCKET_STREAM_CHUNK_BYTES % 3, 0)
+
+        class _FakeConn:
+            def __init__(self) -> None:
+                self.timeouts: list[float] = []
+
+            def settimeout(self, value: float) -> None:
+                self.timeouts.append(value)
+
+        cases = [
+            ("empty", b""),
+            ("len_mod_1", b"a"),
+            ("len_mod_2", b"ab"),
+            ("len_mod_0", b"abc"),
+            ("chunk_plus_1", bytes(range(256)) * 192 + b"x"),
+            ("chunk_plus_2", b"m" * (wnacg_sync.BUCKET_STREAM_CHUNK_BYTES + 2)),
+            ("bucket_limit", b"b" * wnacg_sync.BUCKET_LIMIT),
+            ("history_limit", b"h" * wnacg_sync.HISTORY_LIMIT),
+        ]
+        for label, ciphertext in cases:
+            row = {
+                "rev": 7,
+                "ciphertext": ciphertext,
+                "sha256": hashlib.sha256(ciphertext).hexdigest(),
+                "updated_at": 1_700_000_000_123,
+            }
+            expected = json.dumps(
+                wnacg_sync._bucket_json(row),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+
+            handler = wnacg_sync.Handler.__new__(wnacg_sync.Handler)
+            handler._sent = False
+            handler.close_connection = False
+            handler.request_version = "HTTP/1.1"
+            handler.requestline = "GET /v1/buckets/history HTTP/1.1"
+            handler.command = "GET"
+            handler.path = "/v1/buckets/history"
+            handler.server = self.httpd
+            handler.connection = _FakeConn()
+            handler.wfile = io.BytesIO()
+            handler._headers_buffer = []
+
+            handler._write_bucket_json(200, row)
+
+            raw_http = handler.wfile.getvalue()
+            head, body = raw_http.split(b"\r\n\r\n", 1)
+            self.assertEqual(body, expected, label)
+            header_lines = head.decode("iso-8859-1").split("\r\n")
+            self.assertTrue(header_lines[0].startswith("HTTP/1.1 200"), label)
+            parsed_headers = {}
+            for line in header_lines[1:]:
+                key, value = line.split(": ", 1)
+                parsed_headers[key.lower()] = value
+            self.assertEqual(parsed_headers["content-length"], str(len(expected)), label)
+            self.assertEqual(parsed_headers["content-type"], "application/json; charset=utf-8", label)
+            self.assertEqual(parsed_headers["connection"], "close", label)
+            self.assertEqual(parsed_headers["cache-control"], "no-store", label)
+            self.assertEqual(parsed_headers["x-content-type-options"], "nosniff", label)
+            self.assertTrue(handler.connection.timeouts, label)
+
+        # End-to-end HTTP GET and 409 Conflict wire equivalence on a multi-chunk blob.
+        grant = self.login(origin="https://stream.example", name="stream")
+        token = grant["token"]
+        payload_bytes = bytes((index * 31) % 256 for index in range(wnacg_sync.BUCKET_STREAM_CHUNK_BYTES * 2 + 1))
+        status, saved = self.call(
+            "PUT",
+            "/v1/buckets/history",
+            bucket_body(payload_bytes),
+            token=token,
+            if_match=0,
+        )
+        self.assertEqual(status, 200, saved)
+        expected_row = {
+            "rev": saved["rev"],
+            "ciphertext": payload_bytes,
+            "sha256": saved["sha256"],
+            "updated_at": saved["updated_at"],
+        }
+        expected_wire = json.dumps(
+            wnacg_sync._bucket_json(expected_row),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        get_req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/v1/buckets/history",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(get_req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Content-Length"), str(len(expected_wire)))
+            self.assertEqual(resp.headers.get("Content-Type"), "application/json; charset=utf-8")
+            self.assertEqual(resp.headers.get("Connection"), "close")
+            self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.read(), expected_wire)
+
+        put_req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/v1/buckets/history",
+            data=json.dumps(bucket_body(b"stale")).encode("utf-8"),
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "If-Match": "0",
+            },
+            method="PUT",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as conflict_err:
+            urllib.request.urlopen(put_req, timeout=10)
+        try:
+            self.assertEqual(conflict_err.exception.code, 409)
+            self.assertEqual(conflict_err.exception.headers.get("Content-Length"), str(len(expected_wire)))
+            self.assertEqual(conflict_err.exception.headers.get("Content-Type"), "application/json; charset=utf-8")
+            self.assertEqual(conflict_err.exception.headers.get("Connection"), "close")
+            self.assertEqual(conflict_err.exception.read(), expected_wire)
+        finally:
+            conflict_err.exception.close()
+
+    def test_download_gates_limit_concurrency_and_isolate_history_from_buckets(self) -> None:
+        self.assertEqual(wnacg_sync.HISTORY_DOWNLOAD_CONCURRENCY, 2)
+        self.assertEqual(wnacg_sync.BUCKET_DOWNLOAD_CONCURRENCY, 4)
+        self.assertEqual(wnacg_sync.DOWNLOAD_GATE_TIMEOUT_SECONDS, 5.0)
+        self.assertEqual(wnacg_sync.DOWNLOAD_BODY_DEADLINE_SECONDS, 30.0)
+
+        grant = self.login(origin="https://gate.example", name="gate")
+        token = grant["token"]
+        status, saved_hist = self.call(
+            "PUT",
+            "/v1/buckets/history",
+            bucket_body(b"history-data"),
+            token=token,
+            if_match=0,
+        )
+        self.assertEqual(status, 200, saved_hist)
+        status, saved_settings = self.call(
+            "PUT",
+            "/v1/buckets/settings",
+            bucket_body(b"settings-data"),
+            token=token,
+            if_match=0,
+        )
+        self.assertEqual(status, 200, saved_settings)
+
+        with mock.patch.object(self.httpd, "download_gate_timeout", 0.15):
+            # Saturate history_download_gate (2 slots).
+            for _ in range(wnacg_sync.HISTORY_DOWNLOAD_CONCURRENCY):
+                self.assertTrue(self.httpd.history_download_gate.acquire(blocking=False))
+            try:
+                self.assertFalse(self.httpd.history_download_gate.acquire(blocking=False))
+                started = time.monotonic()
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/v1/buckets/history",
+                    headers={"Authorization": f"Bearer {token}"},
+                    method="GET",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    urllib.request.urlopen(req, timeout=2.0)
+                elapsed = time.monotonic() - started
+                try:
+                    self.assertEqual(err.exception.code, 503)
+                    self.assertEqual(err.exception.headers.get("Connection"), "close")
+                    self.assertEqual(
+                        json.loads(err.exception.read().decode("utf-8")),
+                        {"error": "download_busy"},
+                    )
+                finally:
+                    err.exception.close()
+                self.assertLess(elapsed, 0.8)
+
+                # Non-history buckets remain unaffected while history gate is saturated.
+                status, payload = self.call("GET", "/v1/buckets/settings", token=token, timeout=2.0)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(base64.b64decode(payload["ciphertext"]), b"settings-data")
+
+                # 409 Conflict on PUT uses the upload gate only (no nested download gate deadlock).
+                status, conflict = self.call(
+                    "PUT",
+                    "/v1/buckets/history",
+                    bucket_body(b"stale-put"),
+                    token=token,
+                    if_match=0,
+                    timeout=2.0,
+                )
+                self.assertEqual(status, 409, conflict)
+                self.assertEqual(base64.b64decode(conflict["ciphertext"]), b"history-data")
+            finally:
+                for _ in range(wnacg_sync.HISTORY_DOWNLOAD_CONCURRENCY):
+                    self.httpd.history_download_gate.release()
+
+            # After release, history GET succeeds again.
+            status, payload = self.call("GET", "/v1/buckets/history", token=token, timeout=2.0)
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(base64.b64decode(payload["ciphertext"]), b"history-data")
+
+            # Saturate bucket_download_gate (4 slots).
+            for _ in range(wnacg_sync.BUCKET_DOWNLOAD_CONCURRENCY):
+                self.assertTrue(self.httpd.bucket_download_gate.acquire(blocking=False))
+            try:
+                self.assertFalse(self.httpd.bucket_download_gate.acquire(blocking=False))
+                started = time.monotonic()
+                status, payload = self.call("GET", "/v1/buckets/settings", token=token, timeout=2.0)
+                elapsed = time.monotonic() - started
+                self.assertEqual(status, 503, payload)
+                self.assertEqual(payload, {"error": "download_busy"})
+                self.assertLess(elapsed, 0.8)
+
+                # History download remains unaffected while bucket gate is saturated.
+                status, payload = self.call("GET", "/v1/buckets/history", token=token, timeout=2.0)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(base64.b64decode(payload["ciphertext"]), b"history-data")
+            finally:
+                for _ in range(wnacg_sync.BUCKET_DOWNLOAD_CONCURRENCY):
+                    self.httpd.bucket_download_gate.release()
+
+            status, payload = self.call("GET", "/v1/buckets/settings", token=token, timeout=2.0)
+            self.assertEqual(status, 200, payload)
+
+    def test_download_gate_releases_slot_on_disconnect_and_write_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = ScriptedTransport()
+            transport.add(users_url(ORIGIN), 200, {}, logged_in_html("dl"))
+            app = wnacg_sync.App(tmp, transport=transport)
+            server = wnacg_sync.SyncHTTPServer(
+                ("127.0.0.1", 0),
+                app,
+                history_download_concurrency=1,
+                download_gate_timeout=0.15,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def call_local(method: str, path: str, body=None, token=None, if_match=None, timeout=5.0):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=None if body is None else json.dumps(body).encode("utf-8"),
+                        method=method,
+                    )
+                    if body is not None:
+                        req.add_header("Content-Type", "application/json")
+                    if token is not None:
+                        req.add_header("Authorization", f"Bearer {token}")
+                    if if_match is not None:
+                        req.add_header("If-Match", str(if_match))
+                    try:
+                        with urllib.request.urlopen(req, timeout=timeout) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        try:
+                            return err.code, json.loads(err.read().decode("utf-8"))
+                        finally:
+                            err.close()
+
+                status, session = call_local("POST", "/v1/session", {"origin": ORIGIN, "cookie": SENTINEL})
+                self.assertEqual(status, 200, session)
+                token = session["token"]
+
+                # Multi-chunk blob (> 3 chunks) so streaming pauses deterministically mid-stream.
+                blob = b"d" * (wnacg_sync.BUCKET_STREAM_CHUNK_BYTES * 4 + 17)
+                status, saved = call_local("PUT", "/v1/buckets/history", bucket_body(blob), token=token, if_match=0)
+                self.assertEqual(status, 200, saved)
+
+                # 1. Mid-stream client disconnect releases the history download gate.
+                entered_chunk = threading.Event()
+                resume_chunk = threading.Event()
+                real_b64encode = wnacg_sync.base64.b64encode
+                chunk_calls = {"count": 0}
+
+                def pausing_b64encode(data):
+                    chunk_calls["count"] += 1
+                    if chunk_calls["count"] == 2:
+                        entered_chunk.set()
+                        resume_chunk.wait(5.0)
+                    return real_b64encode(data)
+
+                raw_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    with mock.patch.object(wnacg_sync.base64, "b64encode", side_effect=pausing_b64encode):
+                        raw_sock.sendall(
+                            (
+                                "GET /v1/buckets/history HTTP/1.1\r\n"
+                                "Host: 127.0.0.1\r\n"
+                                f"Authorization: Bearer {token}\r\n\r\n"
+                            ).encode("ascii")
+                        )
+                        self.assertTrue(entered_chunk.wait(2.0))
+                        # While first download is mid-stream, second hits 503 download_busy.
+                        busy_status, busy_body = call_local("GET", "/v1/buckets/history", token=token, timeout=2.0)
+                        self.assertEqual(busy_status, 503, busy_body)
+                        self.assertEqual(busy_body, {"error": "download_busy"})
+
+                        # Disconnect the first client mid-stream and resume server writes.
+                        raw_sock.close()
+                        resume_chunk.set()
+
+                        # Wait briefly for the disconnected handler to unwind and release the gate.
+                        deadline = time.monotonic() + 2.0
+                        while True:
+                            ok_status, ok_body = call_local("GET", "/v1/buckets/history", token=token, timeout=2.0)
+                            if ok_status == 200:
+                                break
+                            if time.monotonic() > deadline:
+                                self.fail(f"download gate did not release after disconnect: {ok_status} {ok_body}")
+                            time.sleep(0.05)
+                        self.assertEqual(base64.b64decode(ok_body["ciphertext"]), blob)
+                finally:
+                    resume_chunk.set()
+                    raw_sock.close()
+
+                # 2. Download write deadline aborts stalled stream and releases the gate.
+                stalled_calls = {"count": 0}
+
+                def stalling_b64encode(data):
+                    stalled_calls["count"] += 1
+                    if stalled_calls["count"] == 2:
+                        time.sleep(0.28)
+                    return real_b64encode(data)
+
+                with (
+                    mock.patch.object(wnacg_sync.Handler, "download_timeout", 0.2),
+                    mock.patch.object(wnacg_sync.base64, "b64encode", side_effect=stalling_b64encode),
+                ):
+                    sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                    try:
+                        sock.sendall(
+                            (
+                                "GET /v1/buckets/history HTTP/1.1\r\n"
+                                "Host: 127.0.0.1\r\n"
+                                f"Authorization: Bearer {token}\r\n\r\n"
+                            ).encode("ascii")
+                        )
+                        received = b""
+                        while True:
+                            part = sock.recv(65536)
+                            if not part:
+                                break
+                            received += part
+                    finally:
+                        sock.close()
+                    # Server aborted mid-stream before delivering the full body.
+                    self.assertIn(b"HTTP/1.1 200", received)
+                    self.assertLess(len(received), len(blob))
+
+                # Gate is released after the deadline abort; next GET succeeds cleanly.
+                status, loaded = call_local("GET", "/v1/buckets/history", token=token, timeout=5.0)
+                self.assertEqual(status, 200, loaded)
+                self.assertEqual(base64.b64decode(loaded["ciphertext"]), blob)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(5.0)
+                app.close()
+
 
 class HelperTest(unittest.TestCase):
     def test_rate_limiter_prunes_expired_and_bounds_keys(self) -> None:

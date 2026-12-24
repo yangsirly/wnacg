@@ -1,0 +1,490 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/lab/discover/creator_watch.dart';
+import 'package:wnacg/lab/discover/discover_access.dart';
+import 'package:wnacg/lab/discover/discover_filter.dart';
+import 'package:wnacg/lab/discover/discover_matcher.dart';
+import 'package:wnacg/lab/discover/discover_models.dart';
+import 'package:wnacg/lab/discover/discover_screen.dart';
+import 'package:wnacg/lab/discover/discover_store.dart';
+import 'package:wnacg/lab/discover/feed_exclusions.dart';
+import 'package:wnacg/lab/discover/recommend_preference_bridge.dart';
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
+import 'package:wnacg/lab/recommend/discover_exclusion_bridge.dart';
+import 'package:wnacg/lab/recommend/discovery_mixer.dart';
+import 'package:wnacg/lab/recommend/discovery_screen.dart';
+import 'package:wnacg/lab/recommend/discovery_session.dart';
+import 'package:wnacg/lab/recommend/discovery_state_store.dart';
+import 'package:wnacg/lab/recommend/recommend_controller.dart';
+import 'package:wnacg/lab/recommend/recommend_models.dart';
+import 'package:wnacg/lab/recommend/recommend_repository.dart';
+import 'package:wnacg/lab/recommend/recommend_store.dart';
+import 'package:wnacg/lab/recommend/tag_engine.dart';
+import 'package:wnacg/lab/recommend/wide_discovery_rank.dart';
+import 'package:wnacg/lab/share/reading_list_store.dart';
+import 'package:wnacg/lab/shelf/shelf_models.dart';
+
+const String _origin = 'https://creator-watch.example.test';
+
+class _RejectNetwork extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) =>
+      throw const SocketException('Direct network disabled in test');
+}
+
+class _MemoryRecommendKv implements RecommendKvStore {
+  final Map<String, String> values = <String, String>{};
+
+  @override
+  Future<String> read(String key) async => values[key] ?? '';
+
+  @override
+  Future<void> write(String key, String value) async {
+    values[key] = value;
+  }
+}
+
+class _StaticLocalDataSource implements RecommendLocalDataSource {
+  final RecommendLocalDataset dataset;
+  const _StaticLocalDataSource(this.dataset);
+
+  @override
+  Future<RecommendLocalDataset> loadTaggedLocalData({
+    int historyLimit = defaultRecommendHistoryLimit,
+  }) async => dataset;
+}
+
+class _DummyFolderSource implements OfficialFolderSource {
+  @override
+  bool get isLoggedIn => false;
+
+  @override
+  String get sessionScopeKey => 'offline|none|';
+
+  @override
+  Future<List<FavoritesPartitionDto>> listFolders() async =>
+      const <FavoritesPartitionDto>[];
+
+  @override
+  Future<FetchComicResult> fetchFolderPage(int folderId, int page) async =>
+      FetchComicResult(
+        comics: const <ComicSimple>[],
+        currentPage: page,
+        maxPage: page,
+      );
+}
+
+ComicSimple _comic(int id, String title) => ComicSimple(
+  id: id,
+  cover: '$_origin/cover/$id.jpg',
+  title: title,
+  favouriteId: 0,
+);
+
+DiscoverLoadedItem _item(int id, String title) => DiscoverLoadedItem(
+  origin: _origin,
+  source: DiscoverSource.updates,
+  channelKey: 'all',
+  channelLabel: '全部更新',
+  page: 1,
+  comic: _comic(id, title),
+);
+
+TagPreferenceProfile _simpleProfile(List<String> positiveTags) {
+  final engine = TagRecommendationEngine();
+  final feedback = <TagFeedbackRecord>[
+    for (var i = 0; i < positiveTags.length; i++)
+      TagFeedbackRecord(
+        workId: 9000 + i,
+        tags: <String>[positiveTags[i]],
+        vote: TagFeedbackVote.like,
+      ),
+  ];
+  return engine.buildProfile(feedback: feedback);
+}
+
+void main() {
+  Directory? tempDir;
+  HttpOverrides? originalOverrides;
+
+  setUp(() {
+    tempDir = null;
+    originalOverrides = HttpOverrides.current;
+    HttpOverrides.global = _RejectNetwork();
+    host_config.host = _origin;
+    discoverStore.clear();
+    discoverFilterMetadata.clear();
+    resetDiscoverAccessForTest();
+    resetDiscoverFeedExclusionsForTest();
+    resetDiscoverForTest();
+    resetRecommendPreferenceBridgeForTest();
+    resetDiscoveryModePreferenceForTest();
+  });
+
+  tearDown(() async {
+    HttpOverrides.global = originalOverrides;
+    discoverStore.clear();
+    discoverFilterMetadata.clear();
+    resetDiscoverAccessForTest();
+    resetDiscoverFeedExclusionsForTest();
+    resetDiscoverForTest();
+    resetRecommendPreferenceBridgeForTest();
+    resetDiscoveryModePreferenceForTest();
+    await closeStorage();
+    final dir = tempDir;
+    if (dir != null && await dir.exists()) {
+      await dir.delete(recursive: true);
+    }
+  });
+
+  group('Structured bracket candidate parity in Discover and Wide Discovery', () {
+    test(
+      'bracketPrefix and parenAliasCandidate receive positive boosts and matchedCreators in DiscoverRecommendationMatcher',
+      () {
+        final watched = <WatchedArtist>[
+          WatchedArtist(name: 'CircleAlpha'),
+          WatchedArtist(name: 'AliasBeta'),
+        ];
+        final items = <DiscoverLoadedItem>[
+          _item(1, '普通无匹配作品'),
+          _item(2, '[CircleAlpha (OtherArtist)] 社团前缀命中作品'),
+          _item(3, '[OtherCircle (AliasBeta)] 括号别名命中作品'),
+        ];
+
+        final recs =
+            DiscoverRecommendationMatcher(
+              textMatcher: const DiscoverTextMatcher(),
+            ).recommend(
+              items: items,
+              rules: DiscoverRuleSet.empty,
+              watchedArtists: watched,
+            );
+
+        final byId = <int, DiscoverRecommendation>{
+          for (final r in recs) r.item.comic.id: r,
+        };
+        expect(byId[2]!.preferenceScore, greaterThan(0.0));
+        expect(byId[2]!.matchedCreators, ['CircleAlpha']);
+        expect(byId[3]!.preferenceScore, greaterThan(0.0));
+        expect(byId[3]!.matchedCreators, ['AliasBeta']);
+        expect(byId[1]!.preferenceScore, 0.0);
+        expect(byId[1]!.matchedCreators, isEmpty);
+        // Creator-boosted items rank ahead of neutral exploration item 1.
+        expect(recs.first.item.comic.id, isIn(<int>[2, 3]));
+        expect(recs.last.item.comic.id, 1);
+      },
+    );
+
+    test(
+      'bracketPrefix and parenAliasCandidate receive positive boosts and matchedCreators in rankWidePicks',
+      () {
+        final profile = _simpleProfile(const <String>['纯爱']);
+        final watched = <WatchedArtist>[
+          WatchedArtist(name: 'CircleAlpha'),
+          WatchedArtist(name: 'AliasBeta'),
+        ];
+        final byTag = <String, List<ComicSimple>>{
+          '纯爱': <ComicSimple>[
+            _comic(10, '普通纯爱作品'),
+            _comic(11, '[CircleAlpha (OtherArtist)] 社团前缀作品'),
+            _comic(12, '[OtherCircle (AliasBeta)] 括号别名作品'),
+          ],
+        };
+
+        final ranked = rankWidePicks(
+          profile: profile,
+          byTag: byTag,
+          excludedIds: const <int>{},
+          seenIds: const <int>{},
+          deeperIds: const <int>{},
+          watchedArtists: watched,
+          limit: 10,
+        );
+
+        expect(ranked.length, 3);
+        expect(ranked[0].comic.id, 12);
+        expect(ranked[0].matchedCreators, ['AliasBeta']);
+        expect(ranked[1].comic.id, 11);
+        expect(ranked[1].matchedCreators, ['CircleAlpha']);
+        expect(ranked[2].comic.id, 10);
+        expect(ranked[2].matchedCreators, isEmpty);
+      },
+    );
+  });
+
+  group('DiscoveryPick equality and formatDiscoveryMatchReason', () {
+    test('DiscoveryPick == and hashCode include matchedCreators', () {
+      final comic = _comic(1, '[Circle (Artist)] Work');
+      final a = DiscoveryPick(
+        comic: comic,
+        matchedTags: const <String>['纯爱'],
+        matchedCreators: const <String>['Artist'],
+        score: 1.5,
+      );
+      final b = DiscoveryPick(
+        comic: comic,
+        matchedTags: const <String>['纯爱'],
+        matchedCreators: const <String>['Artist'],
+        score: 1.5,
+      );
+      final c = DiscoveryPick(
+        comic: comic,
+        matchedTags: const <String>['纯爱'],
+        matchedCreators: const <String>['Other'],
+        score: 1.5,
+      );
+
+      expect(a, equals(b));
+      expect(a.hashCode, equals(b.hashCode));
+      expect(a, isNot(equals(c)));
+    });
+
+    test(
+      'formatDiscoveryMatchReason renders matchedCreators alone and with tags',
+      () {
+        expect(
+          formatDiscoveryMatchReason(
+            const <String>[],
+            matchedCreators: const <String>['ArtistA'],
+          ),
+          '关注画师：ArtistA',
+        );
+        expect(
+          formatDiscoveryMatchReason(
+            const <String>['纯爱'],
+            matchedCreators: const <String>['ArtistA'],
+          ),
+          '关注画师：ArtistA · 来自标签：纯爱',
+        );
+        expect(
+          formatDiscoveryMatchReason(
+            const <String>['纯爱', '校园'],
+            matchedCreators: const <String>['ArtistA', 'ArtistB', 'ArtistC'],
+          ),
+          '关注画师：ArtistA、ArtistB 等 · 同时命中 2 个标签：纯爱、校园',
+        );
+      },
+    );
+  });
+
+  group('DiscoverScreen decoupled Creator Watch and explicit reason badge', () {
+    testWidgets(
+      'passes watchedArtists when Recommend is disabled and shows creator badge instead of generic label',
+      (tester) async {
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('wnacg_cw_discover_');
+          await initStorage(root: tempDir!.path);
+          await creatorWatchController.load();
+          for (final a in List<WatchedArtist>.of(
+            creatorWatchController.state?.authors ?? const <WatchedArtist>[],
+          )) {
+            await creatorWatchController.deleteArtist(a.name);
+          }
+          await creatorWatchController.saveArtist(
+            WatchedArtist(name: 'SoloCreator'),
+          );
+        });
+        addTearDown(() async {
+          for (final a in List<WatchedArtist>.of(
+            creatorWatchController.state?.authors ?? const <WatchedArtist>[],
+          )) {
+            await creatorWatchController.deleteArtist(a.name);
+          }
+        });
+
+        configureDiscoverAccessForTest(initialEnabled: true, markLoaded: true);
+        configureDiscoverFeedExclusionsForTest(
+          initialOptIn: false,
+          markLoaded: true,
+        );
+        resetDiscoverForTest(
+          ruleRepository: DiscoverRuleRepository(
+            readProperty: (_) async => DiscoverRuleSet.empty.encodeJson(),
+            writeProperty: (_, _) async {},
+          ),
+        );
+
+        // Disabled Recommend -> _bridgedPreferences.active == false.
+        final recKv = _MemoryRecommendKv();
+        final recStore = RecommendStore(kv: recKv);
+        await recStore.setEnabled(false);
+        final recController = TagRecommendController(
+          store: recStore,
+          localDataSource: _StaticLocalDataSource(
+            buildRecommendLocalDataset(const <ShelfItem>[]),
+          ),
+          folderSource: _DummyFolderSource(),
+          engine: TagRecommendationEngine(),
+        );
+        final bridge = RecommendPreferenceBridge(
+          controller: recController,
+          discoveryStateStore: DiscoveryStateStore(kv: _MemoryRecommendKv()),
+          sessionReader: () => const BridgeSessionSnapshot(
+            origin: _origin,
+            isLoggedIn: false,
+            loginSessionVersion: 0,
+          ),
+          subscribeGlobalEvents: false,
+        );
+        configureRecommendPreferenceBridgeForTest(bridge);
+        addTearDown(recController.dispose);
+
+        discoverStore.recordLoadedPage(
+          origin: _origin,
+          source: DiscoverSource.updates,
+          channelKey: 'all',
+          channelLabel: '全部更新',
+          page: 1,
+          result: FetchComicResult(
+            comics: <ComicSimple>[
+              _comic(701, '普通作品'),
+              _comic(702, '[SomeCircle (SoloCreator)] 关注画师新作'),
+            ],
+            currentPage: 1,
+            maxPage: 1,
+          ),
+        );
+
+        await tester.pumpWidget(const MaterialApp(home: DiscoverScreen()));
+        await tester.pumpAndSettle();
+
+        // Trigger Discover recommendations.
+        await tester.tap(
+          find.byKey(const Key('DISCOVER_RECOMMENDATIONS_TOGGLE')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('关注画师：SoloCreator'), findsOneWidget);
+        expect(find.text('阅读偏好加权'), findsNothing);
+      },
+    );
+  });
+
+  group('RecommendDiscoveryScreen creator reason details & live watch updates', () {
+    testWidgets(
+      'displays matched creator in summary and reason details, and updates state on creatorWatchController edits without network calls or listener leaks',
+      (tester) async {
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('wnacg_cw_wide_');
+          await initStorage(root: tempDir!.path);
+          await creatorWatchController.load();
+          for (final a in List<WatchedArtist>.of(
+            creatorWatchController.state?.authors ?? const <WatchedArtist>[],
+          )) {
+            await creatorWatchController.deleteArtist(a.name);
+          }
+          await creatorWatchController.saveArtist(
+            WatchedArtist(name: 'WideArtist'),
+          );
+        });
+        addTearDown(() async {
+          for (final a in List<WatchedArtist>.of(
+            creatorWatchController.state?.authors ?? const <WatchedArtist>[],
+          )) {
+            await creatorWatchController.deleteArtist(a.name);
+          }
+        });
+
+        final recKv = _MemoryRecommendKv();
+        final recStore = RecommendStore(kv: recKv);
+        await recStore.setEnabled(true);
+        await recStore.setFeedback(
+          workId: 9001,
+          vote: TagFeedbackVote.like,
+          tags: const <String>['纯爱'],
+        );
+        final recController = TagRecommendController(
+          store: recStore,
+          localDataSource: _StaticLocalDataSource(
+            buildRecommendLocalDataset(const <ShelfItem>[]),
+          ),
+          folderSource: _DummyFolderSource(),
+          engine: TagRecommendationEngine(),
+        );
+        await recController.loadView();
+        addTearDown(recController.dispose);
+
+        var fetchCount = 0;
+        final modeKv = _MemoryRecommendKv();
+        final modeStore = DiscoveryModePreferenceStore(kv: modeKv);
+        await modeStore.save(true);
+        final stateStore = DiscoveryStateStore(kv: _MemoryRecommendKv());
+        final listKv = <String, String>{};
+        final listStore = ReadingListStore(
+          read: (k) async => listKv[k],
+          write: (k, v) async => listKv[k] = v,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RecommendDiscoveryScreen(
+              controller: recController,
+              tagPageLoaderForTest: (tag, page) async {
+                fetchCount++;
+                return FetchComicResult(
+                  comics: <ComicSimple>[
+                    _comic(801, '[Studio (WideArtist)] 宽发现命中作品'),
+                    _comic(802, '宽发现普通作品'),
+                  ],
+                  currentPage: page,
+                  maxPage: 1,
+                );
+              },
+              stateStoreForTest: stateStore,
+              modePreferenceStoreForTest: modeStore,
+              tagCacheForTest: ComicTagCache(kv: _MemoryRecommendKv()),
+              readingListStoreForTest: listStore,
+              discoverExclusionBridgeForTest: DiscoverExclusionBridge(
+                discoverEnabledReader: () => false,
+                ensureDiscoverEnabledLoaded: () async {},
+              ),
+              autoFirstStageEnrichForTest: false,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Trigger explicit wide search.
+        await tester.tap(find.byKey(wideDiscoverySearchButtonKey));
+        await tester.pumpAndSettle();
+        expect(fetchCount, greaterThan(0));
+        final callsAfterSearch = fetchCount;
+
+        // Summary reason line shows the watched creator.
+        expect(find.textContaining('关注画师：WideArtist'), findsOneWidget);
+
+        // Tap reason line to expand _DiscoveryPickCard._buildReasonDetails.
+        await tester.tap(find.textContaining('关注画师：WideArtist'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(discoveryReasonDetailKey(801)), findsOneWidget);
+        expect(find.text('关注画师加权：WideArtist'), findsOneWidget);
+
+        // Editing watched artists while mounted triggers stale rerank banner with zero network calls.
+        await tester.runAsync(() async {
+          await creatorWatchController.saveArtist(
+            WatchedArtist(name: 'SecondArtist'),
+          );
+        });
+        await tester.pumpAndSettle();
+        expect(fetchCount, callsAfterSearch);
+        expect(find.byKey(wideDiscoveryStaleBannerKey), findsOneWidget);
+        expect(find.textContaining('关注画师已更新'), findsOneWidget);
+
+        // Dispose screen and verify mutating creatorWatchController does not throw or leak.
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        await tester.pumpAndSettle();
+        await tester.runAsync(() async {
+          await creatorWatchController.saveArtist(
+            WatchedArtist(name: 'AfterDisposeArtist'),
+          );
+        });
+        expect(fetchCount, callsAfterSearch);
+      },
+    );
+  });
+}

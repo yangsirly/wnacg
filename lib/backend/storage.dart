@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
@@ -29,7 +30,29 @@ const String recommendFeedbackTable = 'recommend_feedback';
 const String recommendFolderSnapshotsTable = 'recommend_folder_snapshots';
 const String recommendFeedbackMigratedKeyPrefix = 'lab_tag_recommend_v2_fb_';
 const String _backupRecommendPropertyKey = 'lab_tag_recommend_v1';
+const String _backupRecommendPropertyKeyPrefix =
+    '${_backupRecommendPropertyKey}_';
 const String _guestAccountScope = 'guest';
+
+int _recommendFeedbackSyncEpoch = 0;
+
+/// Monotonic counter incremented whenever external storage operations (such as
+/// Cloud Sync writes or local backup restores) synchronize `recommend_feedback`
+/// in SQLite, allowing in-memory caches to observe updates immediately.
+int get recommendFeedbackSyncEpoch => _recommendFeedbackSyncEpoch;
+
+String? _recommendAccountScopeForPropertyKey(String key) {
+  if (key == _backupRecommendPropertyKey) {
+    return _guestAccountScope;
+  }
+  if (key.startsWith(_backupRecommendPropertyKeyPrefix)) {
+    final scope = key.substring(_backupRecommendPropertyKeyPrefix.length);
+    if (scope.isNotEmpty) {
+      return scope;
+    }
+  }
+  return null;
+}
 
 /// One row in `recommend_tag_cache`. Never stores titles, covers, URLs, or
 /// credentials.
@@ -91,19 +114,132 @@ class StorageBackupHistoryEntry {
 }
 
 Database? _db;
+Database? _propertiesCacheDb;
+Map<String, String>? _propertiesCache;
 Directory? _dataDir;
 String? _activeDataDirPath;
 bool _ffiInitialized = false;
+int _debugPropertiesSelectCount = 0;
+
+/// Number of SQLite `SELECT` queries executed against `properties` by storage
+/// property readers/preloads since the last [resetDebugPropertiesSelectCount].
+@visibleForTesting
+int get debugPropertiesSelectCount => _debugPropertiesSelectCount;
+
+/// Resets [debugPropertiesSelectCount] for query-count regression tests.
+@visibleForTesting
+void resetDebugPropertiesSelectCount() {
+  _debugPropertiesSelectCount = 0;
+}
+
+Map<String, String>? _activePropertiesCacheFor(Database database) {
+  if (identical(_propertiesCacheDb, database)) {
+    return _propertiesCache;
+  }
+  return null;
+}
+
+void _cachePut(Database database, String key, String value) {
+  final cache = _activePropertiesCacheFor(database);
+  if (cache != null) {
+    cache[key] = value;
+  }
+}
+
+void _cachePutAll(Database database, Map<String, String> entries) {
+  final cache = _activePropertiesCacheFor(database);
+  if (cache != null && entries.isNotEmpty) {
+    cache.addAll(entries);
+  }
+}
+
+void _cacheRemove(Database database, String key) {
+  final cache = _activePropertiesCacheFor(database);
+  if (cache != null) {
+    cache.remove(key);
+  }
+}
+
+/// Synchronizes the in-memory `properties` cache after an external SQLite
+/// transaction against [database] commits direct mutations to `properties`.
+///
+/// Callers must invoke this strictly after the transaction commits.
+void syncCachedPropertiesAfterCommit(
+  Database database, {
+  Map<String, String> upserts = const <String, String>{},
+  Iterable<String> removedKeys = const <String>[],
+  String? removedPrefix,
+}) {
+  final cache = _activePropertiesCacheFor(database);
+  if (cache == null) {
+    return;
+  }
+  if (upserts.isNotEmpty) {
+    cache.addAll(upserts);
+  }
+  for (final key in removedKeys) {
+    cache.remove(key);
+  }
+  if (removedPrefix != null && removedPrefix.isNotEmpty) {
+    cache.removeWhere((key, _) => key.startsWith(removedPrefix));
+  }
+}
+
+Future<Map<String, String>> _loadAllProperties(Database database) async {
+  _debugPropertiesSelectCount += 1;
+  final rows = await database.query(
+    _propertiesTable,
+    columns: const <String>['k', 'v'],
+  );
+  final cache = <String, String>{};
+  for (final row in rows) {
+    final key = row['k'];
+    final value = row['v'];
+    if (key is String && value is String) {
+      cache[key] = value;
+    }
+  }
+  return cache;
+}
 
 final SerialAsyncQueue _lifecycleQueue = SerialAsyncQueue();
 final SerialAsyncQueue _writeQueue = SerialAsyncQueue();
 final Map<Database, _PendingDbWrites> _pendingDbWrites =
     Map<Database, _PendingDbWrites>.identity();
 final Set<Database> _closingDatabases = Set<Database>.identity();
+final Map<Database, _RecommendTagCachePruneTracker>
+_recommendTagCachePruneTrackers =
+    Map<Database, _RecommendTagCachePruneTracker>.identity();
 
 class _PendingDbWrites {
   int count = 0;
   Completer<void>? drained;
+}
+
+class _RecommendTagCachePruneTracker {
+  int pendingWrites = 0;
+  int pendingBytes = 0;
+  int lastMaxEntries = 0;
+  int lastMaxBytes = 0;
+  int pruneRunCount = 0;
+}
+
+/// Number of accumulated `recommend_tag_cache` row writes before running a
+/// full-table `COUNT(*)` / `SUM(byte_size)` prune check on passive writes.
+const int recommendTagCachePruneWriteThreshold = 32;
+
+/// Accumulated `recommend_tag_cache` byte delta before running a full-table
+/// prune check on passive writes.
+const int recommendTagCachePruneByteDeltaThreshold = 64 * 1024;
+
+/// Number of times `_pruneRecommendTagCacheInTxn` has executed on the active
+/// database connection (exposed for unit tests verifying prune throttling).
+int get debugRecommendTagCachePruneCount {
+  final database = _db;
+  if (database == null) {
+    return 0;
+  }
+  return _recommendTagCachePruneTrackers[database]?.pruneRunCount ?? 0;
 }
 
 /// Synchronously registers an accepted write against [database] before it
@@ -216,8 +352,17 @@ Future<void> initStorage({String? root}) {
 
     final dbPath = p.join(targetDir.path, storageDbFileName);
     final openedDb = await _openDatabaseFile(dbPath);
+    final Map<String, String> preloadedProperties;
+    try {
+      preloadedProperties = await _loadAllProperties(openedDb);
+    } catch (_) {
+      await openedDb.close();
+      rethrow;
+    }
 
     _db = openedDb;
+    _propertiesCacheDb = openedDb;
+    _propertiesCache = preloadedProperties;
     _dataDir = targetDir;
     _activeDataDirPath = versionedPath;
   });
@@ -226,11 +371,16 @@ Future<void> initStorage({String? root}) {
 /// Reads a string property for [key], returning an empty string when absent.
 Future<String> readProperty(String key) async {
   final database = db;
+  final cache = _activePropertiesCacheFor(database);
+  if (cache != null) {
+    return cache[key] ?? '';
+  }
+  _debugPropertiesSelectCount += 1;
   final rows = await database.query(
     _propertiesTable,
-    columns: const ['v'],
+    columns: const <String>['v'],
     where: 'k = ?',
-    whereArgs: [key],
+    whereArgs: <Object?>[key],
     limit: 1,
   );
   if (rows.isEmpty) {
@@ -238,6 +388,50 @@ Future<String> readProperty(String key) async {
   }
   final value = rows.first['v'];
   return value is String ? value : '';
+}
+
+/// Reads multiple properties for [keys] in a single cache lookup or chunked
+/// SQLite `WHERE k IN (...)` queries, omitting absent keys.
+Future<Map<String, String>> readProperties(Iterable<String> keys) async {
+  final database = db;
+  final uniqueKeys = keys.toSet().toList(growable: false);
+  if (uniqueKeys.isEmpty) {
+    return <String, String>{};
+  }
+  final cache = _activePropertiesCacheFor(database);
+  if (cache != null) {
+    return <String, String>{
+      for (final key in uniqueKeys)
+        if (cache.containsKey(key)) key: cache[key]!,
+    };
+  }
+  final result = <String, String>{};
+  for (
+    var offset = 0;
+    offset < uniqueKeys.length;
+    offset += _backupSelectChunkSize
+  ) {
+    final end = offset + _backupSelectChunkSize < uniqueKeys.length
+        ? offset + _backupSelectChunkSize
+        : uniqueKeys.length;
+    final chunk = uniqueKeys.sublist(offset, end);
+    final placeholders = List<String>.filled(chunk.length, '?').join(',');
+    _debugPropertiesSelectCount += 1;
+    final rows = await database.query(
+      _propertiesTable,
+      columns: const <String>['k', 'v'],
+      where: 'k IN ($placeholders)',
+      whereArgs: chunk,
+    );
+    for (final row in rows) {
+      final key = row['k'];
+      final value = row['v'];
+      if (key is String && value is String) {
+        result[key] = value;
+      }
+    }
+  }
+  return result;
 }
 
 /// Persists [value] under [key] in the local `properties` table.
@@ -249,6 +443,67 @@ Future<void> writeProperty(String key, String value) {
       'k': key,
       'v': value,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    _cachePut(database, key, value);
+  });
+}
+
+/// Persists all [entries] in the local `properties` table within a single
+/// serialized SQLite transaction and updates the in-memory cache after commit.
+Future<void> writeProperties(Map<String, String> entries) async {
+  final database = db;
+  if (entries.isEmpty) {
+    if (!database.isOpen) {
+      throw StateError(
+        'Storage is not initialized. Call initStorage() before accessing db.',
+      );
+    }
+    return;
+  }
+  final snapshot = Map<String, String>.of(entries);
+  await _runSerializedWrite<void>((database) async {
+    await database.transaction((txn) async {
+      final batch = txn.batch();
+      for (final entry in snapshot.entries) {
+        batch.insert(_propertiesTable, <String, Object?>{
+          'k': entry.key,
+          'v': entry.value,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await batch.commit(noResult: true);
+    });
+    _cachePutAll(database, snapshot);
+  });
+}
+
+/// Persists [value] under [propertyKey] in `properties` and synchronizes
+/// `recommend_feedback` for [accountScope] inside one serialized SQLite
+/// transaction.
+Future<void> writeRecommendPropertyAndSyncFeedback({
+  required String propertyKey,
+  required String value,
+  required String accountScope,
+}) {
+  return _runSerializedWrite<void>((database) async {
+    var feedbackMigrated = false;
+    await database.transaction((txn) async {
+      await txn.insert(_propertiesTable, <String, Object?>{
+        'k': propertyKey,
+        'v': value,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      feedbackMigrated = await _syncBackupRecommendFeedbackToSqlite(
+        txn,
+        value,
+        accountScope: accountScope,
+      );
+    });
+    _cachePut(database, propertyKey, value);
+    final flagKey = '$recommendFeedbackMigratedKeyPrefix$accountScope';
+    if (feedbackMigrated) {
+      _cachePut(database, flagKey, '1');
+    } else {
+      _cacheRemove(database, flagKey);
+    }
+    _recommendFeedbackSyncEpoch++;
   });
 }
 
@@ -258,28 +513,23 @@ Future<Map<String, String>> readBackupProperties(Set<String> keys) async {
     return <String, String>{};
   }
   final database = db;
-  final rows = await database.query(
-    _propertiesTable,
-    columns: const <String>['k', 'v'],
-    where: 'k IN (${List<String>.filled(keys.length, '?').join(',')})',
-    whereArgs: keys.toList(growable: false),
-  );
-  final result = <String, String>{
-    for (final row in rows)
-      if (row['k'] is String && row['v'] is String)
-        row['k'] as String: row['v'] as String,
-  };
-  if (keys.contains(_backupRecommendPropertyKey)) {
-    final existing = result[_backupRecommendPropertyKey];
-    if (existing != null && existing.trim().isNotEmpty) {
-      final merged = await _mergeSqliteFeedbackIntoBackupJson(
-        database,
-        existing,
-        accountScope: _guestAccountScope,
-      );
-      if (merged != null) {
-        result[_backupRecommendPropertyKey] = merged;
-      }
+  final result = await readProperties(keys);
+  for (final key in keys) {
+    final accountScope = _recommendAccountScopeForPropertyKey(key);
+    if (accountScope == null) {
+      continue;
+    }
+    final existing = result[key];
+    if (existing == null || existing.trim().isEmpty) {
+      continue;
+    }
+    final merged = await _mergeSqliteFeedbackIntoBackupJson(
+      database,
+      existing,
+      accountScope: accountScope,
+    );
+    if (merged != null) {
+      result[key] = merged;
     }
   }
   return result;
@@ -319,8 +569,11 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
 }) {
   return _runSerializedWrite<({int imported, int preserved, int replaced})>((
     database,
-  ) {
-    return database.transaction((txn) async {
+  ) async {
+    var committedProperties = const <MapEntry<String, String>>[];
+    bool? feedbackMigrated;
+    var syncedRecommendFeedback = false;
+    final result = await database.transaction((txn) async {
       var imported = 0;
       var preserved = 0;
       var replaced = 0;
@@ -413,6 +666,21 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
           }
         }
 
+        if (mergeProperties.containsKey(recommendPropertyKey)) {
+          final existingRecommend = existingProperties[recommendPropertyKey];
+          if (existingRecommend != null &&
+              existingRecommend.trim().isNotEmpty) {
+            final overlaid = await _mergeSqliteFeedbackIntoBackupJson(
+              txn,
+              existingRecommend,
+              accountScope: recommendAccountScope,
+            );
+            if (overlaid != null) {
+              existingProperties[recommendPropertyKey] = overlaid;
+            }
+          }
+        }
+
         for (final entry in properties.entries) {
           var value = entry.value;
           final mergeProperty = mergeProperties[entry.key];
@@ -479,15 +747,33 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
       }
 
       if (recommendBackupPayload != null) {
-        await _syncBackupRecommendFeedbackToSqlite(
+        feedbackMigrated = await _syncBackupRecommendFeedbackToSqlite(
           txn,
           recommendBackupPayload,
           accountScope: recommendAccountScope,
         );
+        syncedRecommendFeedback = true;
       }
 
+      committedProperties = propertiesToWrite;
       return (imported: imported, preserved: preserved, replaced: replaced);
     });
+    for (final entry in committedProperties) {
+      _cachePut(database, entry.key, entry.value);
+    }
+    if (feedbackMigrated != null) {
+      final flagKey =
+          '$recommendFeedbackMigratedKeyPrefix$recommendAccountScope';
+      if (feedbackMigrated!) {
+        _cachePut(database, flagKey, '1');
+      } else {
+        _cacheRemove(database, flagKey);
+      }
+    }
+    if (syncedRecommendFeedback) {
+      _recommendFeedbackSyncEpoch++;
+    }
+    return result;
   }, closedMessage: 'Storage database was closed before restore completed.');
 }
 
@@ -506,6 +792,8 @@ Future<void> _closeUnlocked() async {
     _closingDatabases.add(closingDb);
   }
   _db = null;
+  _propertiesCacheDb = null;
+  _propertiesCache = null;
   _dataDir = null;
   _activeDataDirPath = null;
 
@@ -530,6 +818,7 @@ Future<void> _closeUnlocked() async {
     } finally {
       _closingDatabases.remove(closingDb);
       _pendingDbWrites.remove(closingDb);
+      _recommendTagCachePruneTrackers.remove(closingDb);
     }
   }
 }
@@ -873,6 +1162,75 @@ Future<List<RecommendTagCacheRow>> readRecommendTagCacheRowsByOriginAndWorkIds(
   return result;
 }
 
+/// Reads targeted rows from `recommend_tag_cache` across all origins for
+/// [workIds] via `idx_recommend_tag_cache_work_id`, chunked below SQLite's
+/// bind parameter limit.
+Future<List<RecommendTagCacheRow>> readRecommendTagCacheRowsByWorkIds(
+  Iterable<int> workIds,
+) async {
+  final uniqueIds = <int>[
+    for (final id in workIds.toSet())
+      if (id > 0) id,
+  ];
+  if (uniqueIds.isEmpty) {
+    return const <RecommendTagCacheRow>[];
+  }
+  final database = db;
+  final result = <RecommendTagCacheRow>[];
+  for (
+    var offset = 0;
+    offset < uniqueIds.length;
+    offset += _recommendTagCacheQueryChunkSize
+  ) {
+    final end = offset + _recommendTagCacheQueryChunkSize;
+    final chunk = uniqueIds.sublist(
+      offset,
+      end < uniqueIds.length ? end : uniqueIds.length,
+    );
+    final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+    final rows = await database.query(
+      recommendTagCacheTable,
+      where: 'work_id IN ($placeholders)',
+      whereArgs: chunk,
+    );
+    for (final row in rows) {
+      final parsed = _parseRecommendTagCacheRow(row);
+      if (parsed != null) {
+        result.add(parsed);
+      }
+    }
+  }
+  return result;
+}
+
+/// Updates `last_access_at` for targeted `(origin, work_id)` rows in a single
+/// serialized transaction batch without regressing newer timestamps.
+Future<void> touchRecommendTagCacheRows(
+  List<({String origin, int workId})> keys, {
+  required int lastAccessAt,
+}) async {
+  if (keys.isEmpty || lastAccessAt <= 0) {
+    return;
+  }
+  await _runSerializedWrite<void>((database) async {
+    await database.transaction((txn) async {
+      final batch = txn.batch();
+      for (final key in keys) {
+        if (key.origin.isEmpty || key.workId <= 0) {
+          continue;
+        }
+        batch.rawUpdate(
+          'UPDATE $recommendTagCacheTable '
+          'SET last_access_at = ? '
+          'WHERE origin = ? AND work_id = ? AND last_access_at < ?',
+          <Object?>[lastAccessAt, key.origin, key.workId, lastAccessAt],
+        );
+      }
+      await batch.commit(noResult: true);
+    });
+  });
+}
+
 /// Non-destructive, idempotent schema v3 migration adding failure diagnostic
 /// columns (`last_error_code`, `last_error_message`, `last_error_host`) to the
 /// `downloads` table.
@@ -915,15 +1273,49 @@ Future<List<RecommendTagCacheRow>> readAllRecommendTagCacheRows() async {
 /// Upserts [rows] into `recommend_tag_cache` and applies deterministic LRU
 /// pruning so total row count stays <= [maxEntries] and total byte size stays
 /// <= [maxBytes].
+///
+/// Full-table `COUNT(*)` / `SUM(byte_size)` prune checks are throttled on
+/// small passive writes until [forcePrune] is set or accumulated writes/bytes
+/// reach the prune threshold.
 Future<void> upsertRecommendTagCacheRows(
   List<RecommendTagCacheRow> rows, {
   required int maxEntries,
   required int maxBytes,
+  bool forcePrune = false,
 }) async {
   if (rows.isEmpty) {
     return;
   }
   await _runSerializedWrite<void>((database) async {
+    final tracker = _recommendTagCachePruneTrackers.putIfAbsent(
+      database,
+      _RecommendTagCachePruneTracker.new,
+    );
+    var batchBytes = 0;
+    for (final row in rows) {
+      if (row.byteSize > 0) {
+        batchBytes += row.byteSize;
+      }
+    }
+    final effectiveWriteThreshold =
+        maxEntries > 0 && maxEntries < recommendTagCachePruneWriteThreshold
+        ? maxEntries
+        : recommendTagCachePruneWriteThreshold;
+    final effectiveByteThreshold =
+        maxBytes > 0 && maxBytes < recommendTagCachePruneByteDeltaThreshold
+        ? maxBytes
+        : recommendTagCachePruneByteDeltaThreshold;
+    final tighterCap =
+        (tracker.lastMaxEntries > 0 && maxEntries < tracker.lastMaxEntries) ||
+        (tracker.lastMaxBytes > 0 && maxBytes < tracker.lastMaxBytes);
+    final shouldPrune =
+        forcePrune ||
+        maxEntries <= 0 ||
+        maxBytes <= 0 ||
+        tighterCap ||
+        (tracker.pendingWrites + rows.length) >= effectiveWriteThreshold ||
+        (tracker.pendingBytes + batchBytes) >= effectiveByteThreshold;
+
     await database.transaction((txn) async {
       final batch = txn.batch();
       for (final row in rows) {
@@ -939,12 +1331,24 @@ Future<void> upsertRecommendTagCacheRows(
         }, conflictAlgorithm: ConflictAlgorithm.replace);
       }
       await batch.commit(noResult: true);
-      await _pruneRecommendTagCacheInTxn(
-        txn,
-        maxEntries: maxEntries,
-        maxBytes: maxBytes,
-      );
+      if (shouldPrune) {
+        await _pruneRecommendTagCacheInTxn(
+          txn,
+          maxEntries: maxEntries,
+          maxBytes: maxBytes,
+        );
+      }
     });
+    if (shouldPrune) {
+      tracker.pendingWrites = 0;
+      tracker.pendingBytes = 0;
+      tracker.lastMaxEntries = maxEntries;
+      tracker.lastMaxBytes = maxBytes;
+      tracker.pruneRunCount += 1;
+    } else {
+      tracker.pendingWrites += rows.length;
+      tracker.pendingBytes += batchBytes;
+    }
   });
 }
 
@@ -1034,7 +1438,7 @@ Future<void> _pruneRecommendTagCacheInTxn(
 }
 
 /// Removes expired rows from `recommend_tag_cache` using separate cutoffs for
-/// non-empty and empty tag lists.
+/// non-empty (or page-count-bearing) and empty tag lists.
 Future<int> deleteExpiredRecommendTagCacheRows({
   required int nonEmptyCutoffMs,
   required int emptyCutoffMs,
@@ -1043,8 +1447,8 @@ Future<int> deleteExpiredRecommendTagCacheRows({
     return database.delete(
       recommendTagCacheTable,
       where:
-          "(tags_json = '[]' AND (page_count IS NULL OR page_count <= 0) AND fetched_at <= ?) OR "
-          "((tags_json != '[]' OR (page_count IS NOT NULL AND page_count > 0)) AND fetched_at <= ?)",
+          "(tags_json IN ('[]', 'null') AND (page_count IS NULL OR page_count <= 0) AND fetched_at <= ?) OR "
+          "((tags_json NOT IN ('[]', 'null') OR (page_count IS NOT NULL AND page_count > 0)) AND fetched_at <= ?)",
       whereArgs: <Object?>[emptyCutoffMs, nonEmptyCutoffMs],
     );
   });
@@ -1054,6 +1458,13 @@ Future<int> deleteExpiredRecommendTagCacheRows({
 Future<void> clearRecommendTagCache() {
   return _runSerializedWrite<void>((database) async {
     await database.delete(recommendTagCacheTable);
+    final tracker = _recommendTagCachePruneTrackers[database];
+    if (tracker != null) {
+      tracker.pendingWrites = 0;
+      tracker.pendingBytes = 0;
+      tracker.lastMaxEntries = 0;
+      tracker.lastMaxBytes = 0;
+    }
   });
 }
 
@@ -1158,6 +1569,11 @@ Future<void> replaceRecommendFeedbackScope(
         'v': '1',
       }, conflictAlgorithm: ConflictAlgorithm.replace);
     });
+    _cachePut(
+      database,
+      '$recommendFeedbackMigratedKeyPrefix$accountScope',
+      '1',
+    );
   });
 }
 
@@ -1192,6 +1608,7 @@ Future<void> deleteRecommendFeedbackForScope(String accountScope) {
         ],
       );
     });
+    _cacheRemove(database, '$recommendFeedbackMigratedKeyPrefix$accountScope');
   });
 }
 
@@ -1221,7 +1638,7 @@ Future<void> deleteRecommendFolderSnapshotsForScope(String accountScope) {
 }
 
 Future<String?> _mergeSqliteFeedbackIntoBackupJson(
-  Database database,
+  DatabaseExecutor database,
   String rawJson, {
   required String accountScope,
 }) async {
@@ -1319,7 +1736,7 @@ Future<String?> _mergeSqliteFeedbackIntoBackupJson(
   return null;
 }
 
-Future<void> _syncBackupRecommendFeedbackToSqlite(
+Future<bool> _syncBackupRecommendFeedbackToSqlite(
   Transaction txn,
   String rawJson, {
   required String accountScope,
@@ -1335,16 +1752,16 @@ Future<void> _syncBackupRecommendFeedbackToSqlite(
     whereArgs: <Object?>['$recommendFeedbackMigratedKeyPrefix$accountScope'],
   );
   if (rawJson.trim().isEmpty) {
-    return;
+    return false;
   }
   final Object? decoded;
   try {
     decoded = jsonDecode(rawJson);
   } catch (_) {
-    return;
+    return false;
   }
   if (decoded is! Map) {
-    return;
+    return false;
   }
   final version = decoded['v'];
   final styleFeedbacks = <String, Map<Object?, Object?>>{};
@@ -1357,7 +1774,7 @@ Future<void> _syncBackupRecommendFeedbackToSqlite(
       }
     }
   } else {
-    return;
+    return false;
   }
   var insertedAny = false;
   for (final styleEntry in styleFeedbacks.entries) {
@@ -1395,4 +1812,5 @@ Future<void> _syncBackupRecommendFeedbackToSqlite(
       'v': '1',
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
+  return insertedAny;
 }

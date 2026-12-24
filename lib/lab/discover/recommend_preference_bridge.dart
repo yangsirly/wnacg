@@ -5,6 +5,7 @@ import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart' as login_config;
 import 'package:wnacg/lab/recommend/discovery_state_store.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
+import 'package:wnacg/lab/recommend/tag_engine.dart' show TagFeedbackVote;
 
 import 'discover_models.dart';
 import 'discover_store.dart';
@@ -21,6 +22,7 @@ class BridgedRecommendPreferences {
         excludedTags: <String>{},
         tagWeights: <String, double>{},
         dismissedWorkIds: <int>{},
+        dislikedWorkIds: <int>{},
       );
 
   final bool active;
@@ -34,11 +36,15 @@ class BridgedRecommendPreferences {
   /// Persisted dismissed work IDs from `lab_discovery_state_v1`.
   final Set<int> dismissedWorkIds;
 
+  /// Active explicit disliked work IDs from Recommend feedback/profile.
+  final Set<int> dislikedWorkIds;
+
   const BridgedRecommendPreferences._({
     required this.active,
     required this.excludedTags,
     required this.tagWeights,
     required this.dismissedWorkIds,
+    required this.dislikedWorkIds,
   });
 
   factory BridgedRecommendPreferences({
@@ -46,6 +52,7 @@ class BridgedRecommendPreferences {
     Iterable<String> excludedTags = const <String>[],
     Map<String, double> tagWeights = const <String, double>{},
     Iterable<int> dismissedWorkIds = const <int>[],
+    Iterable<int> dislikedWorkIds = const <int>[],
   }) {
     if (!active) {
       return empty;
@@ -67,9 +74,14 @@ class BridgedRecommendPreferences {
       for (final id in dismissedWorkIds)
         if (id > 0) id,
     };
+    final cleanedDisliked = <int>{
+      for (final id in dislikedWorkIds)
+        if (id > 0) id,
+    };
     if (cleanedTags.isEmpty &&
         cleanedWeights.isEmpty &&
-        cleanedDismissed.isEmpty) {
+        cleanedDismissed.isEmpty &&
+        cleanedDisliked.isEmpty) {
       return empty;
     }
     return BridgedRecommendPreferences._(
@@ -77,12 +89,16 @@ class BridgedRecommendPreferences {
       excludedTags: Set<String>.unmodifiable(cleanedTags),
       tagWeights: Map<String, double>.unmodifiable(cleanedWeights),
       dismissedWorkIds: Set<int>.unmodifiable(cleanedDismissed),
+      dislikedWorkIds: Set<int>.unmodifiable(cleanedDisliked),
     );
   }
 
   bool get isEmpty => !active;
   bool get hasExclusions =>
-      active && (excludedTags.isNotEmpty || dismissedWorkIds.isNotEmpty);
+      active &&
+      (excludedTags.isNotEmpty ||
+          dismissedWorkIds.isNotEmpty ||
+          dislikedWorkIds.isNotEmpty);
   bool get hasTagWeights => active && tagWeights.isNotEmpty;
   bool get needsTagMetadata =>
       active && (excludedTags.isNotEmpty || tagWeights.isNotEmpty);
@@ -113,6 +129,15 @@ class BridgedRecommendPreferences {
           note: '发现已忽略',
           target: DiscoverRuleTarget.workDislike,
         ),
+      for (final id in dislikedWorkIds)
+        if (!dismissedWorkIds.contains(id))
+          DiscoverRule(
+            id: 'bridge:recommend_disliked:$id',
+            kind: DiscoverRuleKind.exclude,
+            keyword: '$id',
+            note: '阅读偏好不喜欢',
+            target: DiscoverRuleTarget.workDislike,
+          ),
     ];
     return List<DiscoverRule>.unmodifiable(rules);
   }
@@ -138,7 +163,8 @@ class BridgedRecommendPreferences {
         other.active == active &&
         setEquals(other.excludedTags, excludedTags) &&
         mapEquals(other.tagWeights, tagWeights) &&
-        setEquals(other.dismissedWorkIds, dismissedWorkIds);
+        setEquals(other.dismissedWorkIds, dismissedWorkIds) &&
+        setEquals(other.dislikedWorkIds, dislikedWorkIds);
   }
 
   @override
@@ -149,6 +175,7 @@ class BridgedRecommendPreferences {
       tagWeights.entries.map((entry) => Object.hash(entry.key, entry.value)),
     ),
     Object.hashAllUnordered(dismissedWorkIds),
+    Object.hashAllUnordered(dislikedWorkIds),
   );
 }
 
@@ -367,6 +394,13 @@ class RecommendPreferenceBridge {
       if (profile != null) ...profile.excludedTags,
     };
 
+    final dislikedIds = <int>{
+      for (final entry in snap.stored.feedback.values)
+        if (entry.workId > 0 && entry.vote == TagFeedbackVote.dislike)
+          entry.workId,
+      if (profile != null) ...profile.dislikedWorkIds,
+    };
+
     var dismissedIds = const <int>{};
     try {
       final discoveryState = await _discoveryStateStore.load();
@@ -405,6 +439,7 @@ class RecommendPreferenceBridge {
       excludedTags: excludedTags,
       tagWeights: tagWeights,
       dismissedWorkIds: dismissedIds,
+      dislikedWorkIds: dislikedIds,
     );
   }
 }

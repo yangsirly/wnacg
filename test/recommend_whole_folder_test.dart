@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/lab/recommend/recommend_models.dart';
 import 'package:wnacg/lab/recommend/recommend_repository.dart';
+import 'package:wnacg/lab/recommend/recommend_request_governor.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/recommend/whole_folder_scan.dart';
@@ -1451,5 +1453,93 @@ void main() {
         expect(folder.fetchCalls.length, 5);
       },
     );
+
+    test(
+      '_buildWholeFolderTagReader stops retrying immediately when governor circuit opens',
+      () async {
+        var tagFetchCalls = 0;
+        final source = _CircuitTestAccountFolderSource(
+          onFetchPage: (_, p) async => _page(p, 1, const <int>[701]),
+          onFetchComicTags: (id) async {
+            tagFetchCalls++;
+            throw const site.SiteHttpException(
+              'HTTP 429 Too Many Requests',
+              statusCode: 429,
+            );
+          },
+        );
+        var clock = DateTime.utc(2026, 12, 23, 12);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          now: () => clock,
+          sleep: (d) async {
+            clock = clock.add(d);
+          },
+        );
+        final kv = _FakeKv();
+        final local = _FakeLocalDataSource(
+          _buildDataset(const <int, List<String>>{}),
+        );
+        final controller = TagRecommendController(
+          store: RecommendStore(
+            kv: kv,
+            nowMs: () => clock.millisecondsSinceEpoch,
+          ),
+          localDataSource: local,
+          folderSource: source,
+          requestGovernor: governor,
+          sleep: (_) async {},
+          tagCanonicalizerLoader: () async => defaultCanonicalizeTag,
+          now: () => clock,
+        );
+        await controller.setEnabled(true);
+
+        await expectLater(
+          () => controller.captureEntireOfficialFolder(
+            folderId: 88,
+            folderName: '熔断测试',
+            fetchMissingTags: true,
+          ),
+          throwsA(isA<site.SiteHttpException>()),
+        );
+
+        // Must stop immediately after the first 429 opens the circuit (zero retries).
+        expect(tagFetchCalls, 1);
+      },
+    );
   });
+}
+
+class _CircuitTestAccountFolderSource extends AccountOfficialFolderSource {
+  final Future<FetchComicResult> Function(int folderId, int page) onFetchPage;
+  final Future<List<String>> Function(int id) onFetchComicTags;
+
+  _CircuitTestAccountFolderSource({
+    required this.onFetchPage,
+    required this.onFetchComicTags,
+  });
+
+  @override
+  bool get isLoggedIn => true;
+
+  @override
+  String get sessionScopeKey => 'https://example.invalid|success|circuit_test';
+
+  @override
+  Future<List<FavoritesPartitionDto>> listFolders() async =>
+      const <FavoritesPartitionDto>[];
+
+  @override
+  Future<FetchComicResult> fetchFolderPage(int folderId, int page) =>
+      onFetchPage(folderId, page);
+
+  @override
+  Future<FetchComicResult> Function(int page) favoritePageReader(
+    int folderId, {
+    bool Function()? cancelled,
+  }) =>
+      (int page) => onFetchPage(folderId, page);
+
+  @override
+  Future<List<String>> fetchComicTags(int id) => onFetchComicTags(id);
 }

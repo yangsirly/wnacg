@@ -285,6 +285,7 @@ class LocalBackupEngine {
         LocalBackupCategory.localPreferences,
       ),
       reloadDiscover: selected.contains(LocalBackupCategory.discoverRules),
+      reloadRecommend: selected.contains(LocalBackupCategory.recommendStyles),
     );
 
     return LocalBackupRestoreResult(

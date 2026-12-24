@@ -1,4 +1,4 @@
-// Opt-in tag discovery screen for wnacg Lab (`发现新作`).
+// Opt-in tag discovery screen for wnacg Lab (`个性发现`).
 //
 // Attribution:
 // - Original independent Dart implementation with zero new dependencies.
@@ -25,16 +25,25 @@ import 'package:wnacg/screens/components/images.dart';
 
 import '../discover/creator_watch.dart'
     show WatchedArtist, creatorWatchController;
+import '../discover/discover_access.dart' show discoverEnabled;
+import '../discover/discover_filter.dart'
+    show
+        DiscoverDetailMetadata,
+        DiscoverFilterMetadataIndex,
+        discoverFilterMetadata;
 import '../share/reading_list_codec.dart';
 import '../share/reading_list_store.dart';
 import '../share/reading_lists_screen.dart';
 import 'comic_tag_cache.dart';
+import 'discover_exclusion_bridge.dart';
 import 'discovery_mixer.dart';
 import 'discovery_session.dart';
+import 'discovery_session_controller.dart';
 import 'discovery_state_store.dart';
 import 'preference_insights.dart';
 import 'recommend_controller.dart';
 import 'recommend_request_governor.dart';
+import 'recommend_screen.dart' show RecommendScreen;
 import 'recommend_store.dart'
     show RecommendFeedbackMutationResult, recommendAccountScopeId;
 import 'tag_engine.dart';
@@ -45,6 +54,9 @@ import 'recommend_stats.dart';
 const Key discoveryStatsMenuKey = Key('RECOMMEND_DISCOVERY_STATS_MENU');
 const Key discoveryStatsEnabledKey = Key('RECOMMEND_DISCOVERY_STATS_ENABLED');
 const Key discoveryStatsDialogKey = Key('RECOMMEND_DISCOVERY_STATS_DIALOG');
+const Key discoveryOpenRecommendButtonKey = Key(
+  'RECOMMEND_DISCOVERY_OPEN_RECOMMEND',
+);
 
 enum _RecommendStatsMenuAction { enable, view, reset, disable }
 
@@ -83,6 +95,15 @@ const Key wideDiscoveryStopScanButtonKey = Key(
 );
 const Key wideDiscoveryEnrichButtonKey = Key(
   'RECOMMEND_WIDE_DISCOVERY_ENRICH_BUTTON',
+);
+const Key wideDiscoveryEnrichAllButtonKey = Key(
+  'RECOMMEND_WIDE_DISCOVERY_ENRICH_ALL_BUTTON',
+);
+const Key discoveryClearAndResetButtonKey = Key(
+  'RECOMMEND_DISCOVERY_CLEAR_RESET_BUTTON',
+);
+const Key discoveryClearAfterSaveActionKey = Key(
+  'RECOMMEND_DISCOVERY_CLEAR_AFTER_SAVE',
 );
 const Key wideDiscoveryStopEnrichButtonKey = Key(
   'RECOMMEND_WIDE_DISCOVERY_STOP_ENRICH',
@@ -238,6 +259,10 @@ class RecommendDiscoveryScreen extends StatefulWidget {
   final ReadingListStore? _readingListStoreForTest;
   final RecommendRequestGovernor? _requestGovernorForTest;
   final List<WatchedArtist> Function()? _watchedArtistsForTest;
+  final DiscoverExclusionBridge? _discoverExclusionBridgeForTest;
+  final DiscoverFilterMetadataIndex? _discoverMetadataIndexForTest;
+  final RecommendDiscoverySessionController? _sessionControllerForTest;
+  final String Function()? _accountScopeForTest;
 
   const RecommendDiscoveryScreen({
     super.key,
@@ -257,6 +282,12 @@ class RecommendDiscoveryScreen extends StatefulWidget {
     @visibleForTesting ReadingListStore? readingListStoreForTest,
     @visibleForTesting RecommendRequestGovernor? requestGovernorForTest,
     @visibleForTesting List<WatchedArtist> Function()? watchedArtistsForTest,
+    @visibleForTesting DiscoverExclusionBridge? discoverExclusionBridgeForTest,
+    @visibleForTesting
+    DiscoverFilterMetadataIndex? discoverMetadataIndexForTest,
+    @visibleForTesting
+    RecommendDiscoverySessionController? sessionControllerForTest,
+    @visibleForTesting String Function()? accountScopeForTest,
   }) : _tagPageLoaderForTest = tagPageLoaderForTest,
        _onOpenComicForTest = onOpenComicForTest,
        _currentSiteOriginForTest = currentSiteOriginForTest,
@@ -270,7 +301,11 @@ class RecommendDiscoveryScreen extends StatefulWidget {
        _manualEnrichBudgetForTest = manualEnrichBudgetForTest,
        _readingListStoreForTest = readingListStoreForTest,
        _requestGovernorForTest = requestGovernorForTest,
-       _watchedArtistsForTest = watchedArtistsForTest;
+       _watchedArtistsForTest = watchedArtistsForTest,
+       _discoverExclusionBridgeForTest = discoverExclusionBridgeForTest,
+       _discoverMetadataIndexForTest = discoverMetadataIndexForTest,
+       _sessionControllerForTest = sessionControllerForTest,
+       _accountScopeForTest = accountScopeForTest;
 
   @override
   State<RecommendDiscoveryScreen> createState() =>
@@ -352,6 +387,11 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   late final DiscoveryStateStore _stateStore;
   late final DiscoveryModePreferenceStore _modePreferenceStore;
   late final ComicTagCache _tagCache;
+  late final RecommendDiscoverySessionController _sessionController;
+  bool _restoringFromSession = false;
+  BridgedDiscoverExclusions _discoverExclusions =
+      BridgedDiscoverExclusions.empty;
+  int _discoverExclusionsLoadSeq = 0;
   DiscoveryPersistentState _discoveryState = DiscoveryPersistentState.empty;
   final Set<int> _sessionSelectedIds = <int>{};
   final Set<int> _detailExcludedIds = <int>{};
@@ -407,15 +447,21 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   String _wideSessionKey = '';
   String _wideSessionExcludedKey = '';
   bool _wideProfileStale = false;
+  bool _wideCreatorWatchStale = false;
+  String _lastWatchedArtistsSignature = '';
+  bool _loadingInitialCreatorWatch = false;
   String? _wideResetNotice;
   WideDiscoverySession? _wideSession;
   final ScrollController _wideScrollController = ScrollController();
   bool _wideEnriching = false;
   bool _wideEnrichIsAuto = false;
   bool _wideEnrichFromDeepScan = false;
+  bool _wideEnrichAnalyzeAll = false;
   bool _wideEnrichHasProgress = false;
-  int _wideEnrichEpoch = 0;
   int _wideEnrichTargetCount = 0;
+  int _wideEnrichRetryCountdownSeconds = 0;
+  int _wideEnrichRetryAttempt = 0;
+  int _wideEnrichMaxRetryAttempts = 0;
   String _wideEnrichStage = '';
   DetailEnrichProgress? _wideEnrichResult;
   DetailEnrichProgress? _wideDisplayedEnrichResult;
@@ -457,25 +503,49 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         widget._modePreferenceStoreForTest ?? discoveryModePreferenceStore;
     _persistedWideMode = _modePreferenceStore.cachedWideMode;
     _tagCache = widget._tagCacheForTest ?? sharedComicTagCache;
+    _sessionController =
+        widget._sessionControllerForTest ??
+        discoverySessionControllerFor(widget.controller);
     _currentSiteOrigin = _safeReadSiteOrigin();
     _syncRecommendStatsScope();
     _lastLoggedIn = _safeIsLoggedIn();
     _lastAccountScope = _safeAccountScopeKey();
     _activeStyleId = widget.controller.activeStyleId;
     _activeStyleEpoch = widget.controller.styleEpoch;
+    final hasRestoredSession = _restoreFromSessionState();
+    _sessionController.addListener(_onSessionControllerChanged);
     widget.controller.addListener(_onControllerChanged);
+    discoverEnabled.addListener(_onDiscoverEnabledChanged);
     host_config.hostEvent.subscribe(_onHostChanged);
     login_config.loginEvent.subscribe(_onLoginChanged);
-    _syncFromController(initial: true);
-    _applyResolvedDiscoveryMode();
+    if (!hasRestoredSession) {
+      _syncFromController(initial: true);
+      _applyResolvedDiscoveryMode();
+    } else {
+      _syncFromController(initial: false);
+    }
     unawaited(_loadDiscoveryModePreference());
     unawaited(_loadDiscoveryState());
     unawaited(_loadSavedListIds());
+    _lastWatchedArtistsSignature = _watchedArtistsSignature(
+      creatorWatchController.state?.authors,
+    );
+    creatorWatchController.addListener(_onCreatorWatchChanged);
+    if (widget.controller.isEnabled) {
+      unawaited(_loadDiscoverExclusions());
+    }
     if (widget._watchedArtistsForTest == null) {
+      _loadingInitialCreatorWatch = true;
       unawaited(() async {
         try {
           await creatorWatchController.load();
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+          _loadingInitialCreatorWatch = false;
+          _lastWatchedArtistsSignature = _watchedArtistsSignature(
+            creatorWatchController.state?.authors,
+          );
+        }
       }());
     }
     if (!widget.controller.isOptInLoaded ||
@@ -485,8 +555,246 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     }
   }
 
+  void _onSessionControllerChanged() {
+    if (!mounted || _restoringFromSession) {
+      return;
+    }
+    setState(() {
+      _restoreFromSessionState(includeEnrichOnly: true);
+    });
+  }
+
+  bool _restoreFromSessionState({bool includeEnrichOnly = false}) {
+    final stored = _sessionController.existingStateForScope(_lastAccountScope);
+    if (stored == null) {
+      if (!includeEnrichOnly) {
+        return false;
+      }
+      return false;
+    }
+    _restoringFromSession = true;
+    try {
+      // Always sync live enrichment state from the persistent controller.
+      _wideEnriching = stored.wideEnriching;
+      _wideEnrichIsAuto = stored.wideEnrichIsAuto;
+      _wideEnrichFromDeepScan = stored.wideEnrichFromDeepScan;
+      _wideEnrichAnalyzeAll = stored.wideEnrichAnalyzeAll;
+      _wideEnrichHasProgress = stored.wideEnrichHasProgress;
+      _wideEnrichTargetCount = stored.wideEnrichTargetCount;
+      _wideEnrichRetryCountdownSeconds = stored.wideEnrichRetryCountdownSeconds;
+      _wideEnrichRetryAttempt = stored.wideEnrichRetryAttempt;
+      _wideEnrichMaxRetryAttempts = stored.wideEnrichMaxRetryAttempts;
+      _wideEnrichStage = stored.wideEnrichStage;
+      _wideEnrichResult = stored.wideEnrichResult;
+      _wideDisplayedEnrichResult = stored.wideDisplayedEnrichResult;
+      _widePendingRerankResult = stored.widePendingRerankResult;
+      _wideHasDeferredRerank = stored.wideHasDeferredRerank;
+      _wideUnenrichedAppendedCount = stored.wideUnenrichedAppendedCount;
+      _detailExcludedIds.clear();
+      if (stored.detailExcludedIds.isNotEmpty) {
+        _recordDetailExcludedIds(stored.detailExcludedIds);
+      }
+      if (stored.wideResetNotice != null && includeEnrichOnly) {
+        _wideResetNotice = stored.wideResetNotice;
+      }
+      if (includeEnrichOnly) {
+        return stored.hasAnyWork;
+      }
+      // On initial mount or account switch, check whether the stored context
+      // still matches the current origin/style before restoring search results.
+      final sameContext =
+          (stored.siteOrigin.isEmpty ||
+              stored.siteOrigin == _currentSiteOrigin) &&
+          (stored.activeStyleId.isEmpty ||
+              stored.activeStyleId == _activeStyleId) &&
+          (stored.activeStyleEpoch == 0 ||
+              stored.activeStyleEpoch == _activeStyleEpoch);
+      if (!sameContext && !stored.hasAnyWork) {
+        return false;
+      }
+      _wideMode = stored.wideMode;
+      _userToggledModeInSession = stored.userToggledModeInSession;
+      _wideTagsExpanded = stored.wideTagsExpanded;
+      _wideSession = stored.wideSession;
+      _wideSessionKey = stored.wideSessionKey;
+      _wideSessionExcludedKey = stored.wideSessionExcludedKey;
+      _wideProfileStale = stored.wideProfileStale;
+      _wideCreatorWatchStale = stored.wideCreatorWatchStale;
+      _wideAttempted = stored.wideAttempted;
+      _wideScanProgress = stored.wideScanProgress;
+      _wideResetNotice = stored.wideResetNotice;
+      _wideListGen = stored.wideListGen;
+      _session = stored.manualSession;
+      _resetNotice = stored.resetNotice;
+      _selectedTags = stored.selectedTags;
+      _selectionStyleId = stored.selectionStyleId;
+      _selectionManuallyEdited = stored.selectionManuallyEdited;
+      _manualSelectionsByStyle
+        ..clear()
+        ..addAll(stored.manualSelectionsByStyle);
+      _expandedReasonIds
+        ..clear()
+        ..addAll(stored.expandedReasonIds);
+      _sessionSelectedIds
+        ..clear()
+        ..addAll(stored.sessionSelectedIds);
+      if (stored.candidateTags.isNotEmpty) {
+        _candidateTags = stored.candidateTags;
+      }
+      if (stored.profileFingerprint.isNotEmpty) {
+        _profileFingerprint = stored.profileFingerprint;
+        _profileExcludedKey = stored.profileExcludedKey;
+        _profileInitialized = stored.profileInitialized;
+      }
+      return stored.hasAnyWork || stored.userToggledModeInSession;
+    } finally {
+      _restoringFromSession = false;
+    }
+  }
+
+  void _saveToSessionState({String? scopeOverride}) {
+    final targetScope = scopeOverride ?? _lastAccountScope;
+    final stored = _sessionController.stateForScope(targetScope);
+    stored.siteOrigin = _currentSiteOrigin;
+    stored.activeStyleId = _activeStyleId;
+    stored.activeStyleEpoch = _activeStyleEpoch;
+    stored.profileFingerprint = _profileFingerprint;
+    stored.profileExcludedKey = _profileExcludedKey;
+    stored.profileInitialized = _profileInitialized;
+    stored.candidateTags = _candidateTags;
+    stored.selectedTags = _selectedTags;
+    stored.selectionStyleId = _selectionStyleId;
+    stored.selectionManuallyEdited = _selectionManuallyEdited;
+    stored.manualSelectionsByStyle
+      ..clear()
+      ..addAll(_manualSelectionsByStyle);
+    stored.manualSession = _session;
+    stored.resetNotice = _resetNotice;
+    stored.wideMode = _wideMode;
+    stored.userToggledModeInSession = _userToggledModeInSession;
+    stored.wideTagsExpanded = _wideTagsExpanded;
+    stored.wideSession = _wideSession;
+    stored.wideSessionKey = _wideSessionKey;
+    stored.wideSessionExcludedKey = _wideSessionExcludedKey;
+    stored.wideProfileStale = _wideProfileStale;
+    stored.wideCreatorWatchStale = _wideCreatorWatchStale;
+    stored.wideAttempted = _wideAttempted;
+    stored.wideScanProgress = _wideScanProgress;
+    stored.wideResetNotice = _wideResetNotice;
+    stored.wideListGen = _wideListGen;
+    stored.detailExcludedIds
+      ..clear()
+      ..addAll(_detailExcludedIds);
+    stored.expandedReasonIds
+      ..clear()
+      ..addAll(_expandedReasonIds);
+    stored.sessionSelectedIds
+      ..clear()
+      ..addAll(_sessionSelectedIds);
+  }
+
+  bool _hasClearableSessionWork() =>
+      _loadingBatch ||
+      _session.hasSearched ||
+      _session.hasResults ||
+      _wideHasWork() ||
+      _wideScanning ||
+      _wideEnriching;
+
+  void _clearAndResetSession({String? notice}) {
+    _wideEpoch++;
+    _requestEpoch++;
+    _sessionController.clearAndResetScope(
+      _lastAccountScope,
+      notice: notice ?? '已清空当前结果，可重新搜索',
+    );
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _loadingBatch = false;
+      _loadingFreshBatch = false;
+      _wideLoading = false;
+      _wideScanning = false;
+      _wideScanProgress = null;
+      _inFlightTags = const <String>[];
+      _restoreFromSessionState();
+    });
+  }
+
   ReadingListStore get _readingListStore =>
       widget._readingListStoreForTest ?? ReadingListStore.instance;
+
+  DiscoverExclusionBridge get _discoverBridge =>
+      widget._discoverExclusionBridgeForTest ?? discoverExclusionBridge;
+
+  DiscoverFilterMetadataIndex get _discoverMetadataIndex =>
+      widget._discoverMetadataIndexForTest ?? discoverFilterMetadata;
+
+  DiscoverDetailMetadata? _lookupDiscoverMetadata(int workId) {
+    final origin = _currentSiteOrigin.isNotEmpty
+        ? _currentSiteOrigin
+        : _safeReadSiteOrigin();
+    if (origin.isEmpty || workId <= 0) {
+      return null;
+    }
+    return _discoverMetadataIndex.forOriginAndId(origin, workId);
+  }
+
+  bool _isExcludedByDiscover(
+    DiscoveryPick pick, {
+    Iterable<String>? resolvedTags,
+  }) {
+    if (!_discoverExclusions.hasExclusions) {
+      return false;
+    }
+    return _discoverExclusions.isComicExcluded(
+      pick.comic,
+      knownTags: resolvedTags ?? pick.matchedTags,
+      detailMetadata: _lookupDiscoverMetadata(pick.comic.id),
+    );
+  }
+
+  void _applyDiscoverExclusions(BridgedDiscoverExclusions next) {
+    final changed = next.fingerprint != _discoverExclusions.fingerprint;
+    _discoverExclusions = next;
+    _wideSession?.updateDiscoverExclusions(
+      next,
+      metadataLookup: _lookupDiscoverMetadata,
+    );
+    if (changed && mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<BridgedDiscoverExclusions> _loadDiscoverExclusions() async {
+    final seq = ++_discoverExclusionsLoadSeq;
+    BridgedDiscoverExclusions loaded;
+    try {
+      loaded = await _discoverBridge.load();
+    } catch (_) {
+      loaded = BridgedDiscoverExclusions.empty;
+    }
+    if (!mounted || seq != _discoverExclusionsLoadSeq) {
+      return _discoverExclusions;
+    }
+    _applyDiscoverExclusions(loaded);
+    return loaded;
+  }
+
+  void _onDiscoverEnabledChanged() {
+    if (!mounted) {
+      return;
+    }
+    if (!discoverEnabled.value) {
+      _discoverExclusionsLoadSeq++;
+      _applyDiscoverExclusions(BridgedDiscoverExclusions.empty);
+      return;
+    }
+    if (widget.controller.isEnabled) {
+      unawaited(_loadDiscoverExclusions());
+    }
+  }
 
   Future<Set<int>> _loadSavedListIds() async {
     try {
@@ -590,7 +898,17 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       final fullMessage = (!result.metaPersisted && result.metaError != null)
           ? '$baseMessage（${result.metaError}）'
           : baseMessage;
-      _showDiscoveryFeedback(fullMessage);
+      _showDiscoveryFeedback(
+        fullMessage,
+        duration: const Duration(seconds: 6),
+        action: SnackBarAction(
+          key: discoveryClearAfterSaveActionKey,
+          label: '清空结果',
+          onPressed: () {
+            _clearAndResetSession(notice: '已清空当前结果，可重新搜索');
+          },
+        ),
+      );
     } on FormatException catch (error) {
       if (mounted) {
         final reason = error.message.trim();
@@ -617,7 +935,11 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     }
   }
 
-  void _showDiscoveryFeedback(String message) {
+  void _showDiscoveryFeedback(
+    String message, {
+    SnackBarAction? action,
+    Duration duration = const Duration(seconds: 3),
+  }) {
     final messenger = ScaffoldMessenger.maybeOf(context);
     if (messenger == null || !messenger.mounted) {
       return;
@@ -625,7 +947,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     messenger
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(content: Text(message), duration: const Duration(seconds: 3)),
+        SnackBar(content: Text(message), duration: duration, action: action),
       );
   }
 
@@ -898,11 +1220,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     messenger?.hideCurrentSnackBar();
     final snackController = messenger?.showSnackBar(
       SnackBar(
-        content: Text(
-          withDislike
-              ? '已标记不喜欢相关标签并忽略该作品'
-              : '已忽略该作品，后续发现中将尽量隐藏',
-        ),
+        content: Text(withDislike ? '已标记不喜欢相关标签并忽略该作品' : '已忽略该作品，后续发现中将尽量隐藏'),
         action: SnackBarAction(
           label: '撤销',
           onPressed: () {
@@ -1011,12 +1329,18 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
 
   @override
   void dispose() {
+    // Persist the current session snapshot so leaving this screen (e.g. to
+    // read a comic or switch tabs) keeps discovered picks and any active
+    // background enrichment task alive for seamless resume on return.
+    _saveToSessionState();
+    _sessionController.removeListener(_onSessionControllerChanged);
     _requestEpoch++;
     _profileLoadSeq++;
     _wideScrollController.dispose();
     _wideEpoch++;
-    _wideEnrichEpoch++;
     widget.controller.removeListener(_onControllerChanged);
+    creatorWatchController.removeListener(_onCreatorWatchChanged);
+    discoverEnabled.removeListener(_onDiscoverEnabledChanged);
     host_config.hostEvent.unsubscribe(_onHostChanged);
     login_config.loginEvent.unsubscribe(_onLoginChanged);
     if (widget._statsForTest == null) {
@@ -1042,6 +1366,10 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   }
 
   String _safeAccountScopeKey() {
+    final override = widget._accountScopeForTest;
+    if (override != null) {
+      return recommendAccountScopeId(override());
+    }
     try {
       return recommendAccountScopeId(account.activeAccountScope());
     } catch (_) {
@@ -1058,15 +1386,25 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final wasLoggedIn = _lastLoggedIn;
     final nextScope = _safeAccountScopeKey();
     final prevScope = _lastAccountScope;
-    _lastLoggedIn = nowLoggedIn;
-    _lastAccountScope = nextScope;
     final scopeChanged = nextScope != prevScope;
     final loggedOut = wasLoggedIn && !nowLoggedIn;
     if (!scopeChanged && !loggedOut) {
+      _lastLoggedIn = nowLoggedIn;
+      _lastAccountScope = nextScope;
       return;
     }
+    // Preserve previous account scope separately before switching so accounts
+    // stay strictly isolated without losing state on scope switch.
+    _saveToSessionState(scopeOverride: prevScope);
+    _lastLoggedIn = nowLoggedIn;
+    _lastAccountScope = nextScope;
     unawaited(_loadDiscoveryState());
     unawaited(_loadDiscoveryModePreference());
+    _discoverExclusionsLoadSeq++;
+    _discoverExclusions = BridgedDiscoverExclusions.empty;
+    if (widget.controller.isEnabled) {
+      unawaited(_loadDiscoverExclusions());
+    }
     if (widget._watchedArtistsForTest == null) {
       unawaited(() async {
         try {
@@ -1077,14 +1415,24 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final hadWork =
         _loadingBatch || _session.hasSearched || _session.hasResults;
     final hadWideWork = _wideHasWork();
-    final noticeText = loggedOut
-        ? '已退出登录，已清空旧结果，请重新查找'
-        : '账号已切换，已清空旧结果，请重新查找';
+    final noticeText = loggedOut ? '已退出登录，已切换至隔离视图' : '账号已切换，已切换至该账号发现视图';
     setState(() {
-      _invalidateSession(
-        notice: hadWork ? noticeText : null,
-        wideNotice: hadWideWork ? noticeText : null,
-      );
+      if (loggedOut) {
+        _invalidateSession(
+          notice: hadWork ? noticeText : null,
+          wideNotice: hadWideWork ? noticeText : null,
+        );
+        _saveToSessionState(scopeOverride: nextScope);
+      } else {
+        final restored = _restoreFromSessionState();
+        if (!restored) {
+          _invalidateSession(
+            notice: hadWork ? noticeText : null,
+            wideNotice: hadWideWork ? noticeText : null,
+          );
+          _saveToSessionState(scopeOverride: nextScope);
+        }
+      }
     });
   }
 
@@ -1128,6 +1476,43 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     required String fingerprint,
   }) => '$origin\u0000$styleId\u0000$styleEpoch\u0000$fingerprint';
 
+  static String _watchedArtistsSignature(List<WatchedArtist>? authors) {
+    if (authors == null || authors.isEmpty) {
+      return '';
+    }
+    final parts = <String>[
+      for (final artist in authors)
+        '${artist.name.trim().toLowerCase()}=${artist.aliases.map((a) => a.trim().toLowerCase()).join(',')}',
+    ];
+    return parts.join('\u0000');
+  }
+
+  void _onCreatorWatchChanged() {
+    if (!mounted) {
+      return;
+    }
+    final nextSignature = _watchedArtistsSignature(
+      creatorWatchController.state?.authors,
+    );
+    if (_loadingInitialCreatorWatch) {
+      _lastWatchedArtistsSignature = nextSignature;
+      return;
+    }
+    if (nextSignature == _lastWatchedArtistsSignature) {
+      return;
+    }
+    _lastWatchedArtistsSignature = nextSignature;
+    final hasDisplayedPicks = _wideSession?.picks.isNotEmpty ?? false;
+    setState(() {
+      if (hasDisplayedPicks) {
+        _wideCreatorWatchStale = true;
+        _wideResetNotice = null;
+      } else {
+        _wideResetNotice = '关注画师已更新，查找时将按最新画师列表加权';
+      }
+    });
+  }
+
   void _resetWideSession({
     String? notice,
     bool clearNotice = false,
@@ -1140,6 +1525,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _wideSessionKey = '';
     _wideSessionExcludedKey = '';
     _wideProfileStale = false;
+    _wideCreatorWatchStale = false;
     if (clearDetailExcluded) {
       _detailExcludedIds.clear();
     }
@@ -1148,12 +1534,15 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _wideScanProgress = null;
     _wideAttempted = false;
     _wideTagsExpanded = false;
-    _wideEnrichEpoch++;
     _wideEnriching = false;
     _wideEnrichIsAuto = false;
     _wideEnrichFromDeepScan = false;
+    _wideEnrichAnalyzeAll = false;
     _wideEnrichHasProgress = false;
     _wideEnrichTargetCount = 0;
+    _wideEnrichRetryCountdownSeconds = 0;
+    _wideEnrichRetryAttempt = 0;
+    _wideEnrichMaxRetryAttempts = 0;
     _wideEnrichStage = '';
     _wideEnrichResult = null;
     _wideDisplayedEnrichResult = null;
@@ -1165,6 +1554,13 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     } else if (hadWork) {
       _wideResetNotice = notice ?? '上下文已变化，已清空综合发现结果，请重新查找';
     }
+    _sessionController
+        .existingStateForScope(_lastAccountScope)
+        ?.resetWide(
+          notice: _wideResetNotice,
+          clearNotice: clearNotice,
+          clearDetailExcluded: clearDetailExcluded,
+        );
   }
 
   /// Marks the existing wide list as stale after a non-exclusion profile
@@ -1174,10 +1570,15 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final wasLoading = _wideLoading || _wideScanning || _wideEnriching;
     final hasDisplayedPicks = _wideSession?.picks.isNotEmpty ?? false;
     _wideEpoch++;
-    _wideEnrichEpoch++;
     _wideLoading = false;
     _wideScanning = false;
     _wideEnriching = false;
+    final stored = _sessionController.existingStateForScope(_lastAccountScope);
+    if (stored != null) {
+      stored.wideEnrichEpoch++;
+      stored.wideEnriching = false;
+      stored.wideEnrichRetryCountdownSeconds = 0;
+    }
     _wideSession?.hideKnown(excludedIds);
     if (hasDisplayedPicks) {
       _wideProfileStale = true;
@@ -1215,10 +1616,11 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       explicitlySelectedIds: Set<int>.of(_sessionSelectedIds),
       displayedDeeperIds: oldSession.deeperIds,
       watchedArtists: _activeWatchedArtists(snap),
+      discoverExclusions: _discoverExclusions,
+      discoverMetadataLookup: _lookupDiscoverMetadata,
     );
     setState(() {
       _wideEpoch++;
-      _wideEnrichEpoch++;
       _wideListGen++;
       _wideLoading = false;
       _wideScanning = false;
@@ -1229,6 +1631,20 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       _wideHasDeferredRerank = false;
       _wideEnrichResult = null;
       _wideProfileStale = false;
+      _wideCreatorWatchStale = false;
+      final stored = _sessionController.existingStateForScope(
+        _lastAccountScope,
+      );
+      if (stored != null) {
+        stored.wideEnrichEpoch++;
+        stored.wideEnriching = false;
+        stored.wideEnrichRetryCountdownSeconds = 0;
+        stored.wideSession = newSession;
+        stored.wideEnrichResult = null;
+        stored.wideDisplayedEnrichResult = null;
+        stored.widePendingRerankResult = null;
+        stored.wideHasDeferredRerank = false;
+      }
       _wideSessionKey = _wideContextKey(
         origin: _currentSiteOrigin,
         styleId: widget.controller.activeStyleId,
@@ -1318,6 +1734,11 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     }
     _currentSiteOrigin = nextOrigin;
     _syncRecommendStatsScope();
+    _discoverExclusionsLoadSeq++;
+    _discoverExclusions = BridgedDiscoverExclusions.empty;
+    if (widget.controller.isEnabled) {
+      unawaited(_loadDiscoverExclusions());
+    }
     final hadWork =
         _loadingBatch || _session.hasSearched || _session.hasResults;
     final hadWideWork = _wideHasWork();
@@ -1335,9 +1756,16 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       return;
     }
     _syncRecommendStatsScope();
+    final wasEnabled = _profileInitialized;
     setState(() {
       _syncFromController(initial: false);
     });
+    if (!widget.controller.isEnabled) {
+      _discoverExclusionsLoadSeq++;
+      _applyDiscoverExclusions(BridgedDiscoverExclusions.empty);
+    } else if (!wasEnabled) {
+      unawaited(_loadDiscoverExclusions());
+    }
   }
 
   void _syncFromController({required bool initial}) {
@@ -1598,6 +2026,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         _session = revealBufferedDiscoveryPicks(
           current: _session,
           excludedIds: excludedIds,
+          discoverExclusions: _discoverExclusions,
+          discoverMetadataLookup: _lookupDiscoverMetadata,
         );
       });
       return;
@@ -1669,6 +2099,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     });
 
     final savedListIdsNow = await _loadSavedListIds();
+    await _loadDiscoverExclusions();
     if (!mounted || epoch != _requestEpoch) {
       return;
     }
@@ -1779,6 +2210,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       priorSeenIds: Set<int>.of(_discoveryState.seenIds),
       explicitlySelectedIds: Set<int>.of(_sessionSelectedIds),
       hardExcludedIds: hardExcludedIds,
+      discoverExclusions: _discoverExclusions,
+      discoverMetadataLookup: _lookupDiscoverMetadata,
     );
     final previousPickIds = <int>{
       for (final pick in baseSession.picks) pick.comic.id,
@@ -1873,22 +2306,30 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _wideAttempted = false;
     _wideTagsExpanded = false;
     _wideProfileStale = false;
-    _wideEnrichEpoch++;
     _wideEnriching = false;
     _wideEnrichIsAuto = false;
     _wideEnrichFromDeepScan = false;
+    _wideEnrichAnalyzeAll = false;
     _wideEnrichHasProgress = false;
     _wideEnrichTargetCount = 0;
+    _wideEnrichRetryCountdownSeconds = 0;
+    _wideEnrichRetryAttempt = 0;
+    _wideEnrichMaxRetryAttempts = 0;
     _wideEnrichStage = '';
     _wideEnrichResult = null;
     _wideDisplayedEnrichResult = null;
     _widePendingRerankResult = null;
     _wideHasDeferredRerank = false;
     _wideUnenrichedAppendedCount = 0;
+    _sessionController
+        .existingStateForScope(_lastAccountScope)
+        ?.resetWide(clearNotice: true);
     final session = WideDiscoverySession(
       profile: profile,
       seed: 0,
       watchedArtists: _activeWatchedArtists(snap),
+      discoverExclusions: _discoverExclusions,
+      discoverMetadataLookup: _lookupDiscoverMetadata,
     );
     _wideSession = session;
     _wideSessionKey = key;
@@ -2025,6 +2466,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         widget._tagPageLoaderForTest ?? _defaultDiscoveryTagPageLoader;
     final isProductionTagLoader = widget._tagPageLoaderForTest == null;
     final savedListIdsNow = await _loadSavedListIds();
+    await _loadDiscoverExclusions();
     if (!mounted || epoch != _wideEpoch) {
       return;
     }
@@ -2035,7 +2477,11 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       );
       return;
     }
-    final tapBudget = isProductionTagLoader
+    final governor =
+        widget._requestGovernorForTest ??
+        (isProductionTagLoader ? recommendRequestGovernor : null);
+    final tapBudget =
+        (isProductionTagLoader || widget._requestGovernorForTest != null)
         ? RecommendTapBudget(limit: defaultAutoWideTapRequestBudget)
         : null;
     try {
@@ -2048,7 +2494,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         olderStratumDelay: isProductionTagLoader
             ? defaultWideQualityScanRequestDelay
             : Duration.zero,
-        governor: isProductionTagLoader ? recommendRequestGovernor : null,
+        governor: governor,
         siteOrigin: ctx.originBefore,
         tapBudget: tapBudget,
         priorSeenIds: inputs.priorSeenIds,
@@ -2115,11 +2561,15 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final latestEnriched = _wideEnrichResult;
     final displayed = _wideDisplayedEnrichResult ?? latestEnriched;
     if (displayed == null) {
-      if (_detailExcludedIds.isEmpty) {
+      if (_detailExcludedIds.isEmpty && !_discoverExclusions.hasExclusions) {
         return session.picks;
       }
       return session.picks
-          .where((p) => !_detailExcludedIds.contains(p.comic.id))
+          .where(
+            (p) =>
+                !_detailExcludedIds.contains(p.comic.id) &&
+                !_isExcludedByDiscover(p),
+          )
           .toList(growable: false);
     }
     final excluded = _effectiveExcludedIds(snap);
@@ -2128,22 +2578,30 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final included = <int>{};
     for (final pick in displayed.picks) {
       final id = pick.comic.id;
+      final resolvedTags =
+          latestEnriched?.resolvedTagsById[id] ??
+          displayed.resolvedTagsById[id];
       if (!excluded.contains(id) &&
           !_detailExcludedIds.contains(id) &&
           !displayed.excludedIds.contains(id) &&
           !immediateExcluded.contains(id) &&
           !displayed.filteredLowScoreIds.contains(id) &&
+          !_isExcludedByDiscover(pick, resolvedTags: resolvedTags) &&
           included.add(id)) {
         result.add(pick);
       }
     }
     for (final pick in session.picks) {
       final id = pick.comic.id;
+      final resolvedTags =
+          latestEnriched?.resolvedTagsById[id] ??
+          displayed.resolvedTagsById[id];
       if (!excluded.contains(id) &&
           !_detailExcludedIds.contains(id) &&
           !displayed.excludedIds.contains(id) &&
           !immediateExcluded.contains(id) &&
           !displayed.filteredLowScoreIds.contains(id) &&
+          !_isExcludedByDiscover(pick, resolvedTags: resolvedTags) &&
           included.add(id)) {
         result.add(pick);
       }
@@ -2155,50 +2613,28 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     if (!_wideEnriching) {
       return;
     }
-    _wideEnrichEpoch++;
-    final prev = _wideEnrichResult;
+    _sessionController.cancelWideEnrichment(
+      _lastAccountScope,
+      notice: '已停止深度查找，已保留现有结果',
+    );
+    if (!mounted) {
+      return;
+    }
     setState(() {
-      _wideEnriching = false;
-      _wideEnrichStage = '已停止';
-      if (prev != null) {
-        _wideEnrichResult = DetailEnrichProgress(
-          cacheHits: prev.cacheHits,
-          fetchedCount: prev.fetchedCount,
-          emptyTagCount: prev.emptyTagCount,
-          fetchAttempted: prev.fetchAttempted,
-          budget: prev.budget,
-          totalTargets: prev.totalTargets,
-          olderCandidateCount: prev.olderCandidateCount,
-          olderEnrichedCount: prev.olderEnrichedCount,
-          failedCount: prev.failedCount,
-          excludedCount: prev.excludedCount,
-          filteredLowScoreCount: prev.filteredLowScoreCount,
-          rateLimited: prev.rateLimited,
-          cancelled: true,
-          cacheCorrupted: prev.cacheCorrupted,
-          cacheErrorMessage: prev.cacheErrorMessage,
-          retryAfterApplied: prev.retryAfterApplied,
-          lastErrorMessage: prev.lastErrorMessage,
-          phase: DetailEnrichPhase.finished,
-          stopReason: DetailEnrichStopReason.cancelled,
-          picks: prev.picks,
-          enrichedIds: prev.enrichedIds,
-          excludedIds: prev.excludedIds,
-          filteredLowScoreIds: prev.filteredLowScoreIds,
-          resolvedTagsById: prev.resolvedTagsById,
-          resolvedPageCountById: prev.resolvedPageCountById,
-          resolvedFavoriteCountById: prev.resolvedFavoriteCountById,
-        );
-      } else {
-        _wideResetNotice = '已停止深度查找，已保留现有结果';
-      }
+      _restoreFromSessionState(includeEnrichOnly: true);
     });
   }
 
   bool _isEnrichCircuitOpen() {
-    if (_currentSiteOrigin.isNotEmpty &&
-        recommendRequestGovernor.isCircuitOpen(_currentSiteOrigin)) {
-      return true;
+    final isFakeLoader = widget._comicTagLoaderForTest != null;
+    final governor =
+        widget._requestGovernorForTest ??
+        (isFakeLoader ? null : recommendRequestGovernor);
+    if (governor != null && _currentSiteOrigin.isNotEmpty) {
+      return governor.isCircuitOpen(_currentSiteOrigin);
+    }
+    if (governor != null) {
+      return false;
     }
     final prevEnrich = _wideEnrichResult;
     return prevEnrich != null &&
@@ -2212,6 +2648,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     int? maxBudget,
     bool automatic = false,
     bool fromDeepScan = false,
+    bool enrichAllCandidates = false,
+    bool retryOnRateLimit = false,
     RecommendTapBudget? tapBudget,
   }) async {
     final ctx = _captureWideOperationContext();
@@ -2227,29 +2665,24 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       return;
     }
 
-    final effectiveBudget =
-        budget ??
-        (automatic
-            ? defaultAutoFirstStageEnrichBudget
-            : (widget._manualEnrichBudgetForTest ??
-                  defaultManualHighBudgetEnrichBudget));
-    final effectiveMaxBudget =
-        maxBudget ??
-        (automatic
-            ? maxAutoFirstStageEnrichBudget
-            : maxManualHighBudgetEnrichBudget);
-    final enrichEpoch = ++_wideEnrichEpoch;
-    setState(() {
-      _wideEnriching = true;
-      _wideEnrichIsAuto = automatic;
-      _wideEnrichFromDeepScan = automatic && fromDeepScan;
-      _wideEnrichHasProgress = false;
-      _wideEnrichTargetCount = effectiveBudget;
-      _wideEnrichStage = '读取本地缓存';
-    });
+    final effectiveBudget = enrichAllCandidates
+        ? coarsePicks.length
+        : (budget ??
+              (automatic
+                  ? defaultAutoFirstStageEnrichBudget
+                  : (widget._manualEnrichBudgetForTest ??
+                        defaultManualHighBudgetEnrichBudget)));
+    final effectiveMaxBudget = enrichAllCandidates
+        ? coarsePicks.length
+        : (maxBudget ??
+              (automatic
+                  ? maxAutoFirstStageEnrichBudget
+                  : maxManualHighBudgetEnrichBudget));
 
-    bool isCurrent() => ctx.isCurrent(() => enrichEpoch == _wideEnrichEpoch);
-
+    final scopeKey = _lastAccountScope;
+    final expectedStyleId = ctx.styleBefore;
+    final expectedStyleEpoch = ctx.styleEpochBefore;
+    final expectedWideSession = session;
     final isFakeLoader = widget._comicTagLoaderForTest != null;
     final tagLoader =
         widget._comicTagLoaderForTest ?? _defaultComicDetailTagLoader;
@@ -2260,128 +2693,61 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         widget._detailEnrichDelayForTest ??
         (isFakeLoader ? Duration.zero : defaultDetailEnrichDelay);
 
-    // Seed an initial display snapshot before the first enrichment batch so
-    // scrolling users do not experience a jump when the first batch lands.
-    _wideDisplayedEnrichResult ??= DetailEnrichProgress(
-      cacheHits: 0,
-      fetchedCount: 0,
-      emptyTagCount: 0,
-      fetchAttempted: 0,
-      budget: effectiveBudget,
-      totalTargets: coarsePicks.length,
-      failedCount: 0,
-      excludedCount: 0,
-      rateLimited: false,
-      cancelled: false,
-      phase: DetailEnrichPhase.fetchingDetails,
-      stopReason: DetailEnrichStopReason.completed,
-      isProgressOnly: true,
-      picks: List<DiscoveryPick>.unmodifiable(coarsePicks),
-      enrichedIds: const <int>{},
-      excludedIds: const <int>{},
-      resolvedTagsById: const <int, List<String>>{},
+    final priorPicks =
+        _wideDisplayedEnrichResult?.picks ?? const <DiscoveryPick>[];
+    final watchedArtists = _activeWatchedArtists(snapBefore);
+    final governor =
+        widget._requestGovernorForTest ??
+        (isFakeLoader ? null : recommendRequestGovernor);
+
+    _saveToSessionState(scopeOverride: scopeKey);
+
+    bool isContextStillValid() {
+      if (!widget.controller.isEnabled) {
+        return false;
+      }
+      if (widget.controller.activeStyleId != expectedStyleId ||
+          widget.controller.styleEpoch != expectedStyleEpoch) {
+        return false;
+      }
+      final stored = _sessionController.existingStateForScope(scopeKey);
+      if (stored != null &&
+          !identical(stored.wideSession, expectedWideSession)) {
+        return false;
+      }
+      if (_safeReadSiteOrigin() != originBefore) {
+        return false;
+      }
+      return true;
+    }
+
+    await _sessionController.runWideDetailEnrichment(
+      scopeKey: scopeKey,
+      profile: profile,
+      coarsePicks: coarsePicks,
+      siteOrigin: originBefore,
+      tagLoader: tagLoader,
+      metadataLoader: metadataLoader,
+      cache: _tagCache,
+      isContextStillValid: isContextStillValid,
+      isScrolledAway: () => mounted && _wideIsScrolledAway,
+      effectiveBudget: effectiveBudget,
+      effectiveMaxBudget: effectiveMaxBudget,
+      enrichAllCandidates: enrichAllCandidates,
+      retryOnRateLimit: retryOnRateLimit,
+      requestDelay: delay,
+      allowShortDelayForTest: isFakeLoader,
+      governor: governor,
+      tapBudget: tapBudget,
+      tagMaxPages: session.observedTagMaxPages,
+      priorSeenIds: session.priorSeenIds,
+      priorPicks: priorPicks,
+      watchedArtists: watchedArtists,
+      discoverExclusions: _discoverExclusions,
+      discoverMetadataLookup: _lookupDiscoverMetadata,
+      automatic: automatic,
+      fromDeepScan: fromDeepScan,
     );
-
-    DetailEnrichProgress? finalResult;
-    try {
-      finalResult = await enrichAndRerankDiscoveryPicks(
-        profile: profile,
-        coarsePicks: coarsePicks,
-        siteOrigin: originBefore,
-        tagLoader: tagLoader,
-        metadataLoader: metadataLoader,
-        cache: _tagCache,
-        isCurrent: isCurrent,
-        maxUncachedRequests: effectiveBudget,
-        maxBudget: effectiveMaxBudget,
-        requestDelay: delay,
-        allowShortDelayForTest: isFakeLoader,
-        governor: isFakeLoader ? null : recommendRequestGovernor,
-        tapBudget: tapBudget,
-        applyFavoriteQuality: true,
-        applyTagRarity: true,
-        filterLowScore: true,
-        stratifyOlderCandidates: true,
-        tagMaxPages: session.observedTagMaxPages,
-        priorSeenIds: session.priorSeenIds,
-        onProgress: (progress) {
-          if (!mounted || enrichEpoch != _wideEnrichEpoch || !isCurrent()) {
-            return;
-          }
-          setState(() {
-            _recordDetailExcludedIds(progress.excludedIds);
-            _wideEnrichResult = progress;
-            if (!progress.isProgressOnly) {
-              if (_wideIsScrolledAway && _wideDisplayedEnrichResult != null) {
-                _widePendingRerankResult = progress;
-                _wideHasDeferredRerank = true;
-              } else {
-                _wideDisplayedEnrichResult = progress;
-                _widePendingRerankResult = null;
-                _wideHasDeferredRerank = false;
-              }
-            }
-            _wideEnrichHasProgress = true;
-            _wideEnrichTargetCount = progress.totalTargets;
-            _wideEnrichStage = progress.stageLabel;
-            if (!progress.cancelled &&
-                (progress.fetchedCount > 0 || progress.emptyTagCount > 0)) {
-              _wideUnenrichedAppendedCount = 0;
-            }
-          });
-        },
-      );
-    } catch (error) {
-      if (!mounted || enrichEpoch != _wideEnrichEpoch) {
-        return;
-      }
-      setState(() {
-        _wideEnriching = false;
-        _wideEnrichStage = '异常中止';
-        _wideResetNotice = '精准重排中断，已保留现有结果';
-      });
-      return;
-    }
-
-    if (!mounted || enrichEpoch != _wideEnrichEpoch) {
-      return;
-    }
-    if (!isCurrent()) {
-      setState(() {
-        _wideEnriching = false;
-        _wideEnrichStage = '已停止';
-        _wideResetNotice = '上下文或结果已切换，已停止扫描并保留先前状态';
-      });
-      return;
-    }
-    final completedResult = finalResult;
-    setState(() {
-      _recordDetailExcludedIds(completedResult.excludedIds);
-      _wideEnriching = false;
-      _wideEnrichResult = completedResult;
-      if (_wideIsScrolledAway && _wideDisplayedEnrichResult != null) {
-        _widePendingRerankResult = completedResult;
-        _wideHasDeferredRerank = true;
-      } else {
-        _wideDisplayedEnrichResult = completedResult;
-        _widePendingRerankResult = null;
-        _wideHasDeferredRerank = false;
-      }
-      _wideEnrichHasProgress = true;
-      _wideEnrichTargetCount = completedResult.totalTargets;
-      _wideEnrichStage = completedResult.stageLabel;
-      final completedNewWork =
-          completedResult.fetchedCount > 0 || completedResult.emptyTagCount > 0;
-      final allCachedWithoutFailure =
-          completedResult.cacheHits > 0 && completedResult.failedCount == 0;
-      if (!completedResult.cancelled &&
-          completedResult.stopReason != DetailEnrichStopReason.allFailed &&
-          completedResult.stopReason != DetailEnrichStopReason.rateLimited &&
-          completedResult.stopReason != DetailEnrichStopReason.siteBlocked &&
-          (completedNewWork || allCachedWithoutFailure)) {
-        _wideUnenrichedAppendedCount = 0;
-      }
-    });
   }
 
   void _cancelWideScan() {
@@ -2418,12 +2784,21 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
 
     bool isCurrent() => ctx.isCurrent(() => epoch == _wideEpoch);
 
+    final isProductionTagLoader = widget._tagPageLoaderForTest == null;
     final loader =
         widget._tagPageLoaderForTest ?? _defaultDiscoveryTagPageLoader;
-    final delay = widget._tagPageLoaderForTest == null
+    final delay = isProductionTagLoader
         ? defaultWideQualityScanRequestDelay
         : Duration.zero;
+    final governor =
+        widget._requestGovernorForTest ??
+        (isProductionTagLoader ? recommendRequestGovernor : null);
+    final tapBudget =
+        (isProductionTagLoader || widget._requestGovernorForTest != null)
+        ? RecommendTapBudget(limit: defaultAutoWideTapRequestBudget)
+        : null;
     final savedListIdsNow = await _loadSavedListIds();
+    await _loadDiscoverExclusions();
     if (!mounted || epoch != _wideEpoch) {
       return;
     }
@@ -2443,9 +2818,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         isCurrent: isCurrent,
         maxRequests: defaultWideQualityScanRequestBudget,
         requestDelay: delay,
-        governor: widget._tagPageLoaderForTest == null
-            ? recommendRequestGovernor
-            : null,
+        governor: governor,
+        tapBudget: tapBudget,
         siteOrigin: ctx.originBefore,
         priorSeenIds: inputs.priorSeenIds,
         explicitlySelectedIds: inputs.explicitlySelectedIds,
@@ -2517,16 +2891,21 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         newlyAdded.isNotEmpty ||
         (_wideEnrichResult == null && session.picks.isNotEmpty) ||
         _wideUnenrichedAppendedCount > 0;
+    final autoEnrichBudget = tapBudget != null
+        ? math.min(defaultAutoFirstStageEnrichBudget, tapBudget.remaining)
+        : defaultAutoFirstStageEnrichBudget;
     if (!scanAborted &&
         hasWorkToEnrich &&
         autoEnrichEnabled &&
+        autoEnrichBudget > 0 &&
         !_isEnrichCircuitOpen()) {
       unawaited(
         _runWideDetailEnrichment(
-          budget: defaultAutoFirstStageEnrichBudget,
+          budget: autoEnrichBudget,
           maxBudget: maxAutoFirstStageEnrichBudget,
           automatic: true,
           fromDeepScan: true,
+          tapBudget: tapBudget,
         ),
       );
     }
@@ -2779,8 +3158,17 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final snap = widget.controller.snapshot;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('发现新作'),
-        actions: [_buildStatsMenu(context)],
+        title: const Text('个性发现'),
+        actions: [
+          if (_hasClearableSessionWork())
+            IconButton(
+              key: discoveryClearAndResetButtonKey,
+              tooltip: '清空重搜',
+              icon: const Icon(Icons.delete_sweep_outlined),
+              onPressed: () => _clearAndResetSession(notice: '已清空当前结果，可重新搜索'),
+            ),
+          _buildStatsMenu(context),
+        ],
       ),
       body: SafeArea(child: _buildBody(context, snap)),
     );
@@ -2814,10 +3202,15 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         _buildEmptyResultCard(context),
     ];
 
-    final visibleManualPicks = _detailExcludedIds.isEmpty
+    final visibleManualPicks =
+        _detailExcludedIds.isEmpty && !_discoverExclusions.hasExclusions
         ? _session.picks
         : _session.picks
-              .where((p) => !_detailExcludedIds.contains(p.comic.id))
+              .where(
+                (p) =>
+                    !_detailExcludedIds.contains(p.comic.id) &&
+                    !_isExcludedByDiscover(p),
+              )
               .toList(growable: false);
     final showFooter = _session.hasResults || _loadingBatch;
     final totalCount =
@@ -2885,17 +3278,38 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '请先开启本地阅读偏好，再按已选标签主动查找新作。关闭状态下不会发起任何请求。',
+                  '请先开启本地阅读偏好，再按已选标签进行个性发现。关闭状态下不会发起任何请求。',
                   style: theme.textTheme.bodySmall?.copyWith(color: muted),
                 ),
-                if (Navigator.canPop(context)) ...[
-                  const SizedBox(height: 12),
-                  OutlinedButton(
-                    onPressed: () =>
-                        unawaited(Navigator.of(context).maybePop()),
-                    child: const Text('返回'),
-                  ),
-                ],
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      key: discoveryOpenRecommendButtonKey,
+                      onPressed: () {
+                        unawaited(
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => RecommendScreen(
+                                controller: widget.controller,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+                      label: const Text('前往阅读偏好'),
+                    ),
+                    if (Navigator.canPop(context))
+                      OutlinedButton(
+                        onPressed: () =>
+                            unawaited(Navigator.of(context).maybePop()),
+                        child: const Text('返回'),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -3020,13 +3434,19 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         : (current?.budget ?? 0);
     final modeLabel = _wideEnrichFromDeepScan
         ? '深度查找 · 正在精选详情标签'
-        : (_wideEnrichIsAuto ? '自动整理结果' : '精准重排');
+        : (_wideEnrichAnalyzeAll
+              ? '全量分析'
+              : (_wideEnrichIsAuto ? '自动整理结果' : '精准重排'));
     final stage = _wideEnrichStage.isNotEmpty
         ? _wideEnrichStage
         : (current?.stageLabel ?? '准备中');
+    final retryNote = _wideEnrichRetryCountdownSeconds > 0
+        ? ' · 限流退避 ${_wideEnrichRetryCountdownSeconds}s 后自动重试'
+              '${_wideEnrichMaxRetryAttempts > 0 ? '（$_wideEnrichRetryAttempt/$_wideEnrichMaxRetryAttempts）' : ''}'
+        : '';
     final headline = _wideEnrichFromDeepScan
-        ? '$modeLabel · $stage · 已完成 $completed/$total 本（结果会逐步更新）'
-        : '$modeLabel进行中 · $stage · 已完成 $completed/$total 本（结果会逐步更新）';
+        ? '$modeLabel · $stage · 已完成 $completed/$total 本$retryNote（结果会逐步更新）'
+        : '$modeLabel进行中 · $stage · 已完成 $completed/$total 本$retryNote（结果会逐步更新）';
     return Card(
       key: wideDiscoveryEnrichProgressKey,
       margin: const EdgeInsets.only(bottom: 10),
@@ -3078,7 +3498,11 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Text(
-              '阅读偏好已更新，当前列表已保留并隐藏新排除项',
+              _wideCreatorWatchStale && !_wideProfileStale
+                  ? '关注画师已更新，当前列表已保留，可重新排序以应用最新画师加权'
+                  : (_wideCreatorWatchStale
+                        ? '阅读偏好与关注画师已更新，当前列表已保留并隐藏新排除项'
+                        : '阅读偏好已更新，当前列表已保留并隐藏新排除项'),
               style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurface),
             ),
             FilledButton.tonalIcon(
@@ -3144,7 +3568,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final deeperVisible = picks
         .where((pick) => deeperIds.contains(pick.comic.id))
         .length;
-    final showStaleBanner = _wideProfileStale && picks.isNotEmpty;
+    final showStaleBanner =
+        (_wideProfileStale || _wideCreatorWatchStale) && picks.isNotEmpty;
     final showApplyRerankBanner = _wideHasDeferredRerank;
     final headerWidgets = <Widget>[
       _buildModeSelector(context),
@@ -3450,6 +3875,24 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                           : null,
                       icon: const Icon(Icons.auto_awesome, size: 18),
                       label: const Text('精准重排'),
+                    ),
+                  if (displayedPicks.isNotEmpty && !_wideEnriching)
+                    FilledButton.tonalIcon(
+                      key: wideDiscoveryEnrichAllButtonKey,
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: canEnrich
+                          ? () => unawaited(
+                              _runWideDetailEnrichment(
+                                enrichAllCandidates: true,
+                                retryOnRateLimit: true,
+                              ),
+                            )
+                          : null,
+                      icon: const Icon(Icons.all_inclusive, size: 18),
+                      label: const Text('全量分析'),
                     ),
                 ],
               ),
@@ -4134,7 +4577,8 @@ class _DiscoveryPickCard extends StatelessWidget {
     final cs = theme.colorScheme;
     final muted = cs.onSurface.withValues(alpha: 0.72);
     final tags = pick.matchedTags.take(5).toList(growable: false);
-    if (tags.isEmpty) {
+    final creators = pick.matchedCreators.take(5).toList(growable: false);
+    if (tags.isEmpty && creators.isEmpty) {
       return Container(
         key: discoveryReasonDetailKey(pick.comic.id),
         margin: const EdgeInsets.only(top: 6),
@@ -4150,6 +4594,17 @@ class _DiscoveryPickCard extends StatelessWidget {
       );
     }
     final lines = <Widget>[];
+    if (creators.isNotEmpty) {
+      lines.add(
+        Text(
+          '关注画师加权：${creators.join('、')}',
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: cs.primary,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      );
+    }
     for (final rawTag in tags) {
       final key = profile.tagKey(rawTag);
       final affinity = profile.tagAffinities[key];
@@ -4209,10 +4664,14 @@ class _DiscoveryPickCard extends StatelessWidget {
     final resolvedPageCount = this.resolvedPageCount;
     final reason = formatDiscoveryMatchReason(
       pick.matchedTags,
+      matchedCreators: pick.matchedCreators,
       profile: profile,
       detailEnriched: isDetailEnriched,
     );
-    final hasNoEnrichedMatch = isDetailEnriched && pick.matchedTags.isEmpty;
+    final hasNoEnrichedMatch =
+        isDetailEnriched &&
+        pick.matchedTags.isEmpty &&
+        pick.matchedCreators.isEmpty;
     final listedDateLabel = showListedDate
         ? _formatListedYearMonth(comic.listedDate)
         : null;

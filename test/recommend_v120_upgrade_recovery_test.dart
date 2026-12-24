@@ -332,7 +332,9 @@ void main() {
           '1',
         );
         final newRows = await storage.readRecommendFeedbackRows(newScopeId);
-        expect(newRows.map((r) => r.workId).toSet(), <int>{101, 505});
+        // Lossless union retains SQLite-only (505), shared (101), and KV-only
+        // (202 in default, 303 in s2) legacy feedback entries.
+        expect(newRows.map((r) => r.workId).toSet(), <int>{101, 202, 303, 505});
 
         // Legacy KV and SQLite rows remain intact.
         expect(await storage.readProperty(legacyKey), isNotEmpty);
@@ -656,12 +658,20 @@ void main() {
         expect(restored.styleNames['s2'], '深夜');
 
         final newRows = await storage.readRecommendFeedbackRows(newScopeId);
-        expect(newRows.map((r) => r.workId).toSet(), <int>{101, 505, 777});
+        // Lossless union retains v1.3.x (777, newer 101), legacy SQLite (505),
+        // and legacy KV-only (202 in default, 303 in s2) feedback entries.
+        expect(newRows.map((r) => r.workId).toSet(), <int>{
+          101,
+          202,
+          303,
+          505,
+          777,
+        });
 
         // Reload stays idempotent; clearing stays cleared.
         store.invalidateMemoryCache();
         final reloaded = await store.loadState();
-        expect(reloaded.feedback.keys.toSet(), <int>{101, 505, 777});
+        expect(reloaded.feedback.keys.toSet(), <int>{101, 202, 505, 777});
         await store.clearAndDisable();
         store.invalidateMemoryCache();
         final afterClear = await store.loadState();
@@ -720,6 +730,249 @@ void main() {
         final restored = await store.loadState();
         expect(restored.feedback.keys.toSet(), <int>{606, 707});
         expect(restored.feedback[606]?.tags, <String>['仅SQLite']);
+      },
+    );
+
+    test(
+      'recovers missed legacy KV and SQLite feedback after v1.3.2 already wrote v1 claim marker (even without v2_fb flag and with orphan style_id)',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('wnacg-v132-v2rec-');
+        addTearDown(() async {
+          await storage.closeStorage();
+          if (dir.existsSync()) {
+            await dir.delete(recursive: true);
+          }
+        });
+        await storage.initStorage(root: dir.path);
+        host_config.host = origin;
+
+        final legacyScope = recommendLegacyOriginScopeId(retiredOrigin);
+        final legacyKey = '${labTagRecommendPropertyKey}_$legacyScope';
+        final newScopeId = recommendAccountScopeId(accountScopeA);
+        final newKey = recommendStorageKeyForScope(accountScopeA);
+
+        // v1.2.0 legacy KV has folder snapshot + KV-only feedback 101 and 202.
+        await storage.writeProperty(legacyKey, v2LegacyPayload(enabled: true));
+        // v1.2.0 SQLite rows exist WITHOUT lab_tag_recommend_v2_fb_ flag,
+        // including an orphan style_id `s9` absent from legacy KV styleNames.
+        await storage.upsertRecommendFeedbackRow(
+          storage.RecommendFeedbackRow(
+            accountScope: legacyScope,
+            styleId: 'default',
+            workId: 505,
+            vote: -1,
+            tagsJson: jsonEncode(<String>['旧SQLite无标记505']),
+            updatedAt: 1700000000505,
+          ),
+        );
+        await storage.upsertRecommendFeedbackRow(
+          storage.RecommendFeedbackRow(
+            accountScope: legacyScope,
+            styleId: 's9',
+            workId: 707,
+            vote: 1,
+            tagsJson: jsonEncode(<String>['孤儿风格707']),
+            updatedAt: 1700000000707,
+          ),
+        );
+
+        // Simulate v1.3.2 already having run 0441e59:
+        // - v1 claim marker is already set to accountScopeA
+        // - preference analysis folder snapshot is present
+        // - new v1.3.2 feedback exists for 999 and overrides 101
+        await storage.writeProperty(
+          '$recommendLegacyOriginClaimedKeyPrefix$legacyScope',
+          newScopeId,
+        );
+        await storage.writeProperty(
+          newKey,
+          jsonEncode(<String, Object?>{
+            'v': 2,
+            'enabled': true,
+            'activeStyleId': 'default',
+            'seq': 2,
+            'rev': 3,
+            'at': 1700001000000,
+            'styles': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'default',
+                'name': '综合',
+                'folder': <String, Object?>{
+                  'fid': 12,
+                  'name': '常用',
+                  'ids': <int>[10, 20],
+                  'uids': <int>[],
+                  'miss': 0,
+                  'fp': 1,
+                  'mp': 1,
+                  'at': 1700001000000,
+                },
+                'feedback': <String, Object?>{
+                  '101': <String, Object?>{
+                    'v': -1,
+                    'tags': <String>['新版本覆盖101'],
+                    'at': 1700001000010,
+                  },
+                  '999': <String, Object?>{
+                    'v': 1,
+                    'tags': <String>['新版本999'],
+                    'at': 1700001000020,
+                  },
+                },
+                'at': 1700001000020,
+              },
+            ],
+          }),
+        );
+        await storage.replaceRecommendFeedbackScope(
+          newScopeId,
+          <storage.RecommendFeedbackRow>[
+            storage.RecommendFeedbackRow(
+              accountScope: newScopeId,
+              styleId: 'default',
+              workId: 101,
+              vote: -1,
+              tagsJson: jsonEncode(<String>['新版本覆盖101']),
+              updatedAt: 1700001000010,
+            ),
+            storage.RecommendFeedbackRow(
+              accountScope: newScopeId,
+              styleId: 'default',
+              workId: 999,
+              vote: 1,
+              tagsJson: jsonEncode(<String>['新版本999']),
+              updatedAt: 1700001000020,
+            ),
+          ],
+        );
+
+        final store = RecommendStore(scopeProvider: () => accountScopeA);
+        final recovered = await store.loadState();
+
+        // v1.3.2 folder snapshot and newer feedback entries remain untouched.
+        expect(recovered.folderSnapshot?.folderId, 12);
+        expect(recovered.feedback[101]?.vote, TagFeedbackVote.dislike);
+        expect(recovered.feedback[101]?.tags, <String>['新版本覆盖101']);
+        expect(recovered.feedback[999]?.vote, TagFeedbackVote.like);
+
+        // Missed legacy KV-only (202), unflagged SQLite (505), legacy style s2
+        // (303), and orphan SQLite style s9 (707) are all recovered.
+        expect(recovered.feedback[202]?.vote, TagFeedbackVote.dislike);
+        expect(recovered.feedback[505]?.vote, TagFeedbackVote.dislike);
+        expect(recovered.feedback[505]?.tags, <String>['旧SQLite无标记505']);
+        expect(recovered.styleNames['s2'], '深夜');
+        expect(
+          recovered.otherStyles['s2']?.feedback[303]?.vote,
+          TagFeedbackVote.like,
+        );
+        expect(recovered.styleNames['s9'], 's9');
+        expect(
+          recovered.otherStyles['s9']?.feedback[707]?.vote,
+          TagFeedbackVote.like,
+        );
+
+        // SQLite table and new v2 recovery marker are updated.
+        expect(
+          await storage.readProperty(
+            '$recommendLegacyFeedbackRecoveredKeyPrefix$legacyScope',
+          ),
+          newScopeId,
+        );
+        final newRows = await storage.readRecommendFeedbackRows(newScopeId);
+        expect(newRows.map((r) => r.workId).toSet(), <int>{
+          101,
+          202,
+          303,
+          505,
+          707,
+          999,
+        });
+
+        // Deleting a recovered item stays deleted across reloads (idempotent).
+        await store.setFeedback(
+          workId: 505,
+          vote: TagFeedbackVote.neutral,
+          tags: const <String>[],
+        );
+        store.invalidateMemoryCache();
+        final afterDelete = await store.loadState();
+        expect(afterDelete.feedback.containsKey(505), isFalse);
+
+        // Second account must never steal the legacy bucket.
+        final storeB = RecommendStore(scopeProvider: () => accountScopeB);
+        final stateB = await storeB.loadState();
+        expect(stateB.enabled, isFalse);
+        expect(stateB.feedback, isEmpty);
+      },
+    );
+
+    test(
+      'losslessly unions KV-only and SQLite-only legacy feedback when legacy v2_fb flag is 1',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('wnacg-v120-union-');
+        addTearDown(() async {
+          await storage.closeStorage();
+          if (dir.existsSync()) {
+            await dir.delete(recursive: true);
+          }
+        });
+        await storage.initStorage(root: dir.path);
+        host_config.host = origin;
+
+        final legacyScope = recommendLegacyOriginScopeId(origin);
+        final legacyKey = '${labTagRecommendPropertyKey}_$legacyScope';
+        await storage.writeProperty(legacyKey, v2LegacyPayload(enabled: true));
+        // SQLite migrated flag is '1', but only 505 is in SQLite while 101/202
+        // remain in legacy KV JSON.
+        await storage.replaceRecommendFeedbackScope(
+          legacyScope,
+          <storage.RecommendFeedbackRow>[
+            storage.RecommendFeedbackRow(
+              accountScope: legacyScope,
+              styleId: 'default',
+              workId: 505,
+              vote: 1,
+              tagsJson: jsonEncode(<String>['SQLite独有505']),
+              updatedAt: 1700000000999,
+            ),
+          ],
+        );
+
+        final store = RecommendStore(scopeProvider: () => accountScopeA);
+        final restored = await store.loadState();
+        expect(restored.feedback.keys.toSet(), <int>{101, 202, 505});
+        expect(restored.styleNames['s2'], '深夜');
+        expect(
+          restored.otherStyles['s2']?.feedback[303]?.vote,
+          TagFeedbackVote.like,
+        );
+      },
+    );
+
+    test(
+      'v2 feedback recovery does not resurrect data if v1.3.2 user already cleared their scope',
+      () async {
+        final kv = _MemoryKv();
+        final legacyScope = recommendLegacyOriginScopeId(origin);
+        final newScopeId = recommendAccountScopeId(accountScopeA);
+        kv.values['${labTagRecommendPropertyKey}_$legacyScope'] =
+            v2LegacyPayload(enabled: true);
+        kv.values['$recommendLegacyOriginClaimedKeyPrefix$legacyScope'] =
+            newScopeId;
+
+        final store = RecommendStore(
+          kv: kv,
+          scopeProvider: () => accountScopeA,
+          legacyOriginScopesProvider: () => <String>[legacyScope],
+        );
+
+        final loaded = await store.loadState();
+        expect(loaded.enabled, isFalse);
+        expect(loaded.feedback, isEmpty);
+        expect(
+          kv.values['$recommendLegacyFeedbackRecoveredKeyPrefix$legacyScope'],
+          newScopeId,
+        );
       },
     );
   });

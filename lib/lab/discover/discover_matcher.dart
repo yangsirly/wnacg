@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:wnacg/backend/convert.dart';
 
 import 'creator_watch.dart'
-    show CreatorTitleEvidence, WatchedArtist, matchCreatorTitle;
+    show CreatorTitleEvidence, WatchedArtist, matchWatchedCreatorTitle;
 import 'discover_filter.dart';
 import 'discover_models.dart';
 import 'recommend_preference_bridge.dart';
@@ -39,16 +39,17 @@ class DiscoverTextMatcher {
         .toLowerCase();
   }
 
-  /// Normalizes [input] to a canonical lowercase + Simplified Chinese string
-  /// when the OpenCC `t2s` dictionary is available.
-  String normalizeFolded(String input) {
-    final raw = normalizeRaw(input);
+  String _foldRaw(String raw) {
     final converter = _t2sConverter;
     if (raw.isEmpty || converter == null) {
       return raw;
     }
     return converter.convert(raw);
   }
+
+  /// Normalizes [input] to a canonical lowercase + Simplified Chinese string
+  /// when the OpenCC `t2s` dictionary is available.
+  String normalizeFolded(String input) => _foldRaw(normalizeRaw(input));
 
   /// Evaluates [rules] against already-loaded [items] while preserving original
   /// order and deduplicating by comic id.
@@ -106,6 +107,10 @@ class DiscoverTextMatcher {
     final preparedSubscriptions = _prepareRules(rules.subscriptions);
     final preparedExcludes = _prepareRules(rules.excludes);
     final preparedExceptions = _prepareRules(rules.keepExceptions);
+    final anyGroupNeedsMetadata =
+        preparedSubscriptions.needsMetadata ||
+        preparedExcludes.needsMetadata ||
+        preparedExceptions.needsMetadata;
 
     final allEvaluated = <DiscoverEvaluatedItem>[];
     final visibleFiltered = <DiscoverEvaluatedItem>[];
@@ -117,21 +122,22 @@ class DiscoverTextMatcher {
 
     for (final item in deduped) {
       final details = metadata?[item.stableKey];
+      final itemMetadata = details != null && anyGroupNeedsMetadata
+          ? _NormalizedItemMetadata(details, this)
+          : null;
       final rawTitle = normalizeRaw(item.comic.title);
-      final foldedTitle = supportsZhScriptFolding
-          ? normalizeFolded(item.comic.title)
-          : rawTitle;
+      final foldedTitle = _foldRaw(rawTitle);
 
       final subMatches = _matchItem(
         item.comic.id,
-        details,
+        itemMetadata,
         rawTitle,
         foldedTitle,
         preparedSubscriptions,
       );
       final excludeMatches = _matchItem(
         item.comic.id,
-        details,
+        itemMetadata,
         rawTitle,
         foldedTitle,
         preparedExcludes,
@@ -140,7 +146,7 @@ class DiscoverTextMatcher {
           ? const <DiscoverRuleMatch>[]
           : _matchItem(
               item.comic.id,
-              details,
+              itemMetadata,
               rawTitle,
               foldedTitle,
               preparedExceptions,
@@ -192,114 +198,300 @@ class DiscoverTextMatcher {
     );
   }
 
-  List<_PreparedRule> _prepareRules(List<DiscoverRule> source) {
+  _PreparedRuleGroup _prepareRules(List<DiscoverRule> source) {
     if (source.isEmpty) {
-      return const <_PreparedRule>[];
+      return _PreparedRuleGroup.empty;
     }
-    final result = <_PreparedRule>[];
-    for (final rule in source) {
+    final nonWorkDislikeRules = <_IndexedPreparedRule>[];
+    final workDislikeById = <int, List<_IndexedPreparedRule>>{};
+    var hasTagRules = false;
+    var hasUploaderRules = false;
+    var hasCompletedRules = false;
+
+    for (var i = 0; i < source.length; i++) {
+      final rule = source[i];
       final raw = normalizeRaw(rule.keyword);
       if (raw.isEmpty) {
         continue;
       }
-      final folded = supportsZhScriptFolding
-          ? normalizeFolded(rule.keyword)
-          : raw;
-      result.add(_PreparedRule(rule: rule, raw: raw, folded: folded));
+      if (rule.target == DiscoverRuleTarget.workDislike) {
+        final parsedId = int.tryParse(rule.keyword);
+        if (parsedId == null) {
+          continue;
+        }
+        workDislikeById
+            .putIfAbsent(parsedId, () => <_IndexedPreparedRule>[])
+            .add(
+              _IndexedPreparedRule(
+                orderIndex: i,
+                rule: rule,
+                raw: raw,
+                folded: raw,
+              ),
+            );
+        continue;
+      }
+      final folded = _foldRaw(raw);
+      nonWorkDislikeRules.add(
+        _IndexedPreparedRule(
+          orderIndex: i,
+          rule: rule,
+          raw: raw,
+          folded: folded,
+        ),
+      );
+      switch (rule.target) {
+        case DiscoverRuleTarget.tag:
+          hasTagRules = true;
+          break;
+        case DiscoverRuleTarget.uploader:
+          hasUploaderRules = true;
+          break;
+        case DiscoverRuleTarget.completed:
+          hasCompletedRules = true;
+          break;
+        case DiscoverRuleTarget.title:
+        case DiscoverRuleTarget.workDislike:
+        case DiscoverRuleTarget.seriesDislike:
+          break;
+      }
     }
-    return result;
+
+    if (nonWorkDislikeRules.isEmpty && workDislikeById.isEmpty) {
+      return _PreparedRuleGroup.empty;
+    }
+    return _PreparedRuleGroup(
+      nonWorkDislikeRules: nonWorkDislikeRules,
+      workDislikeById: workDislikeById,
+      hasTagRules: hasTagRules,
+      hasUploaderRules: hasUploaderRules,
+      hasCompletedRules: hasCompletedRules,
+    );
   }
 
   List<DiscoverRuleMatch> _matchItem(
     int comicId,
-    DiscoverDetailMetadata? details,
+    _NormalizedItemMetadata? itemMetadata,
     String rawTitle,
     String foldedTitle,
-    List<_PreparedRule> prepared,
+    _PreparedRuleGroup prepared,
   ) {
     if (prepared.isEmpty) return const <DiscoverRuleMatch>[];
-    final matches = <DiscoverRuleMatch>[];
-    for (final candidate in prepared) {
-      if (candidate.rule.target == DiscoverRuleTarget.title ||
-          candidate.rule.target == DiscoverRuleTarget.seriesDislike) {
-        matches.addAll(
-          _matchList(rawTitle, foldedTitle, <_PreparedRule>[candidate]),
-        );
-        continue;
-      }
-      if (candidate.rule.target == DiscoverRuleTarget.workDislike) {
-        if (int.tryParse(candidate.rule.keyword) == comicId) {
-          matches.add(
-            DiscoverRuleMatch(rule: candidate.rule, viaScriptConvert: false),
-          );
+
+    final workDislikeHits = prepared.workDislikeById[comicId];
+
+    List<({int orderIndex, DiscoverRuleMatch match})>? nonWorkHits;
+    for (final candidate in prepared.nonWorkDislikeRules) {
+      final target = candidate.rule.target;
+      if (target == DiscoverRuleTarget.title ||
+          target == DiscoverRuleTarget.seriesDislike) {
+        if (rawTitle.isEmpty) continue;
+        if (rawTitle.contains(candidate.raw)) {
+          (nonWorkHits ??= <({int orderIndex, DiscoverRuleMatch match})>[])
+              .add((
+                orderIndex: candidate.orderIndex,
+                match: DiscoverRuleMatch(
+                  rule: candidate.rule,
+                  viaScriptConvert: false,
+                ),
+              ));
+        } else if (supportsZhScriptFolding &&
+            candidate.folded.isNotEmpty &&
+            foldedTitle.contains(candidate.folded)) {
+          (nonWorkHits ??= <({int orderIndex, DiscoverRuleMatch match})>[])
+              .add((
+                orderIndex: candidate.orderIndex,
+                match: DiscoverRuleMatch(
+                  rule: candidate.rule,
+                  viaScriptConvert: true,
+                ),
+              ));
         }
         continue;
       }
-      if (details == null) continue;
-      for (final value in details.valuesFor(candidate.rule.target)) {
-        final raw = normalizeRaw(value);
-        final folded = supportsZhScriptFolding ? normalizeFolded(value) : raw;
-        final hit = raw.contains(candidate.raw);
+      if (itemMetadata == null) continue;
+      for (final value in itemMetadata.valuesFor(target)) {
+        final hit = value.raw.contains(candidate.raw);
         final foldedHit =
             !hit &&
             supportsZhScriptFolding &&
             candidate.folded.isNotEmpty &&
-            folded.contains(candidate.folded);
+            value.folded.contains(candidate.folded);
         if (hit || foldedHit) {
-          matches.add(
-            DiscoverRuleMatch(
-              rule: candidate.rule,
-              viaScriptConvert: foldedHit,
-            ),
-          );
+          (nonWorkHits ??= <({int orderIndex, DiscoverRuleMatch match})>[])
+              .add((
+                orderIndex: candidate.orderIndex,
+                match: DiscoverRuleMatch(
+                  rule: candidate.rule,
+                  viaScriptConvert: foldedHit,
+                ),
+              ));
           break;
         }
       }
     }
-    return matches.isEmpty
-        ? const <DiscoverRuleMatch>[]
-        : List<DiscoverRuleMatch>.unmodifiable(matches);
-  }
 
-  List<DiscoverRuleMatch> _matchList(
-    String rawTitle,
-    String foldedTitle,
-    List<_PreparedRule> prepared,
-  ) {
-    if (prepared.isEmpty || rawTitle.isEmpty) {
-      return const <DiscoverRuleMatch>[];
+    if (workDislikeHits == null || workDislikeHits.isEmpty) {
+      if (nonWorkHits == null) {
+        return const <DiscoverRuleMatch>[];
+      }
+      return List<DiscoverRuleMatch>.unmodifiable(<DiscoverRuleMatch>[
+        for (final hit in nonWorkHits) hit.match,
+      ]);
     }
-    List<DiscoverRuleMatch>? matches;
-    for (final candidate in prepared) {
-      if (rawTitle.contains(candidate.raw)) {
-        (matches ??= <DiscoverRuleMatch>[]).add(
+
+    if (nonWorkHits == null) {
+      return List<DiscoverRuleMatch>.unmodifiable(<DiscoverRuleMatch>[
+        for (final candidate in workDislikeHits)
           DiscoverRuleMatch(rule: candidate.rule, viaScriptConvert: false),
+      ]);
+    }
+
+    final merged = <DiscoverRuleMatch>[];
+    var workIndex = 0;
+    var otherIndex = 0;
+    while (workIndex < workDislikeHits.length &&
+        otherIndex < nonWorkHits.length) {
+      final workCandidate = workDislikeHits[workIndex];
+      final otherHit = nonWorkHits[otherIndex];
+      if (workCandidate.orderIndex < otherHit.orderIndex) {
+        merged.add(
+          DiscoverRuleMatch(rule: workCandidate.rule, viaScriptConvert: false),
         );
-      } else if (supportsZhScriptFolding &&
-          candidate.folded.isNotEmpty &&
-          foldedTitle.contains(candidate.folded)) {
-        (matches ??= <DiscoverRuleMatch>[]).add(
-          DiscoverRuleMatch(rule: candidate.rule, viaScriptConvert: true),
-        );
+        workIndex++;
+      } else {
+        merged.add(otherHit.match);
+        otherIndex++;
       }
     }
-    if (matches == null) {
-      return const <DiscoverRuleMatch>[];
+    while (workIndex < workDislikeHits.length) {
+      merged.add(
+        DiscoverRuleMatch(
+          rule: workDislikeHits[workIndex].rule,
+          viaScriptConvert: false,
+        ),
+      );
+      workIndex++;
     }
-    return List<DiscoverRuleMatch>.unmodifiable(matches);
+    while (otherIndex < nonWorkHits.length) {
+      merged.add(nonWorkHits[otherIndex].match);
+      otherIndex++;
+    }
+    return List<DiscoverRuleMatch>.unmodifiable(merged);
   }
 }
 
-class _PreparedRule {
+class _IndexedPreparedRule {
+  final int orderIndex;
   final DiscoverRule rule;
   final String raw;
   final String folded;
 
-  const _PreparedRule({
+  const _IndexedPreparedRule({
+    required this.orderIndex,
     required this.rule,
     required this.raw,
     required this.folded,
   });
+}
+
+class _PreparedRuleGroup {
+  static const _PreparedRuleGroup empty = _PreparedRuleGroup(
+    nonWorkDislikeRules: <_IndexedPreparedRule>[],
+    workDislikeById: <int, List<_IndexedPreparedRule>>{},
+    hasTagRules: false,
+    hasUploaderRules: false,
+    hasCompletedRules: false,
+  );
+
+  final List<_IndexedPreparedRule> nonWorkDislikeRules;
+  final Map<int, List<_IndexedPreparedRule>> workDislikeById;
+  final bool hasTagRules;
+  final bool hasUploaderRules;
+  final bool hasCompletedRules;
+
+  const _PreparedRuleGroup({
+    required this.nonWorkDislikeRules,
+    required this.workDislikeById,
+    required this.hasTagRules,
+    required this.hasUploaderRules,
+    required this.hasCompletedRules,
+  });
+
+  bool get isEmpty => nonWorkDislikeRules.isEmpty && workDislikeById.isEmpty;
+
+  bool get needsMetadata =>
+      hasTagRules || hasUploaderRules || hasCompletedRules;
+}
+
+class _NormalizedItemMetadata {
+  final DiscoverDetailMetadata _details;
+  final DiscoverTextMatcher _matcher;
+
+  List<({String raw, String folded})>? _tags;
+  List<({String raw, String folded})>? _uploaders;
+  List<({String raw, String folded})>? _completed;
+
+  _NormalizedItemMetadata(this._details, this._matcher);
+
+  List<({String raw, String folded})> valuesFor(DiscoverRuleTarget target) {
+    switch (target) {
+      case DiscoverRuleTarget.tag:
+        return _tags ??= _normalizeTags();
+      case DiscoverRuleTarget.uploader:
+        return _uploaders ??= _normalizeUploaders();
+      case DiscoverRuleTarget.completed:
+        return _completed ??= _normalizeCompleted();
+      case DiscoverRuleTarget.title:
+      case DiscoverRuleTarget.workDislike:
+      case DiscoverRuleTarget.seriesDislike:
+        return const <({String raw, String folded})>[];
+    }
+  }
+
+  List<({String raw, String folded})> _normalizeTags() {
+    if (_details.tags.isEmpty) {
+      return const <({String raw, String folded})>[];
+    }
+    final normalized = <({String raw, String folded})>[];
+    for (final tag in _details.tags) {
+      final raw = DiscoverTextMatcher.normalizeRaw(tag);
+      if (raw.isEmpty) continue;
+      normalized.add((raw: raw, folded: _matcher._foldRaw(raw)));
+    }
+    return normalized.isEmpty
+        ? const <({String raw, String folded})>[]
+        : normalized;
+  }
+
+  List<({String raw, String folded})> _normalizeUploaders() {
+    final normalized = <({String raw, String folded})>[];
+    if (_details.uploaderName.isNotEmpty) {
+      final raw = DiscoverTextMatcher.normalizeRaw(_details.uploaderName);
+      if (raw.isNotEmpty) {
+        normalized.add((raw: raw, folded: _matcher._foldRaw(raw)));
+      }
+    }
+    if (_details.uploaderUid.isNotEmpty) {
+      final raw = DiscoverTextMatcher.normalizeRaw(_details.uploaderUid);
+      if (raw.isNotEmpty) {
+        normalized.add((raw: raw, folded: _matcher._foldRaw(raw)));
+      }
+    }
+    return normalized.isEmpty
+        ? const <({String raw, String folded})>[]
+        : normalized;
+  }
+
+  List<({String raw, String folded})> _normalizeCompleted() {
+    if (_details.completed != true) {
+      return const <({String raw, String folded})>[];
+    }
+    const raw = 'completed';
+    return <({String raw, String folded})>[
+      (raw: raw, folded: _matcher._foldRaw(raw)),
+    ];
+  }
 }
 
 /// Manages lazy on-demand loading of the bundled OpenCC `t2s` dictionary so
@@ -465,19 +657,20 @@ class DiscoverRecommendationMatcher {
               details: metadata?[evaluated.item.stableKey],
               weights: preparedTagWeights,
             );
-      final creatorBoost = activeWatchedArtists.isEmpty
-          ? 0.0
+      final creatorResult = activeWatchedArtists.isEmpty
+          ? (boost: 0.0, matchedCreators: const <String>[])
           : _scoreWatchedCreatorBoost(
               evaluated.item.comic.title,
               activeWatchedArtists,
             );
-      final prefScore = prefResult.score + creatorBoost;
+      final prefScore = prefResult.score + creatorResult.boost;
       final recommendation = DiscoverRecommendation(
         item: evaluated.item,
         score: matched.length,
         matchedInterests: List<int>.unmodifiable(matched),
         preferenceScore: prefScore,
         matchedPreferenceTags: prefResult.matchedTags,
+        matchedCreators: creatorResult.matchedCreators,
       );
       records.add(recommendation);
     }
@@ -564,30 +757,48 @@ class DiscoverRecommendationMatcher {
     return List<DiscoverRecommendation>.unmodifiable(ranked.take(limit));
   }
 
-  double _scoreWatchedCreatorBoost(
+  ({double boost, List<String> matchedCreators}) _scoreWatchedCreatorBoost(
     String title,
     List<WatchedArtist> watchedArtists,
   ) {
     if (title.isEmpty || watchedArtists.isEmpty) {
-      return 0.0;
+      return (boost: 0.0, matchedCreators: const <String>[]);
     }
     var best = 0.0;
+    final markerMatched = <String>[];
+    final titleMatched = <String>[];
+    final seen = <String>{};
     for (final artist in watchedArtists) {
-      final match = matchCreatorTitle(title, artist);
+      final match = matchWatchedCreatorTitle(title, artist);
       if (match == null) {
         continue;
       }
-      final boost = match.evidence == CreatorTitleEvidence.artistMarker
+      final isMarker = match.evidence == CreatorTitleEvidence.artistMarker;
+      final boost = isMarker
           ? discoverCreatorWatchMarkerBoost
           : discoverCreatorWatchTitleBoost;
       if (boost > best) {
         best = boost;
-        if (best >= discoverCreatorWatchMarkerBoost) {
-          break;
+      }
+      final name = artist.name.trim();
+      if (name.isNotEmpty && seen.add(name.toLowerCase())) {
+        if (isMarker) {
+          markerMatched.add(name);
+        } else {
+          titleMatched.add(name);
         }
       }
     }
-    return best;
+    if (best <= 0.0) {
+      return (boost: 0.0, matchedCreators: const <String>[]);
+    }
+    return (
+      boost: best,
+      matchedCreators: List<String>.unmodifiable(<String>[
+        ...markerMatched,
+        ...titleMatched,
+      ]),
+    );
   }
 
   List<_PreparedTagWeight> _prepareTagWeights(Map<String, double> weights) {
@@ -756,12 +967,16 @@ class DiscoverRecommendation {
   /// ordered by descending contribution.
   final List<String> matchedPreferenceTags;
 
+  /// Watched artist display names contributing a positive Creator Watch boost.
+  final List<String> matchedCreators;
+
   const DiscoverRecommendation({
     required this.item,
     required this.score,
     required this.matchedInterests,
     this.preferenceScore = 0.0,
     this.matchedPreferenceTags = const <String>[],
+    this.matchedCreators = const <String>[],
   });
 }
 

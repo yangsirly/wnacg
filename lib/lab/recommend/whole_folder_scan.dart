@@ -75,6 +75,7 @@ Future<RecommendFolderSnapshot> scanWholeFolder({
     final localMatchedIds = <int>{};
     final fetchedTags = <int, List<String>>{};
     final unmatchedIds = <int>{};
+    final negativeCachedIds = <int>{};
     var fetchedTagBytes = 0;
 
     void retainFetchedTags(int id, List<String> tags) {
@@ -139,15 +140,21 @@ Future<RecommendFolderSnapshot> scanWholeFolder({
         if (localTaggedIds.contains(id)) {
           localMatchedIds.add(id);
         } else {
-          final rawCached = resolveCachedTags?.call(comic) ?? cachedTags[id];
+          final fromResolver = resolveCachedTags?.call(comic);
           checkActive();
-          final normalizedCached = rawCached == null
-              ? const <String>[]
-              : normalizeRecommendTagList(rawCached);
-          if (normalizedCached.isNotEmpty) {
-            retainFetchedTags(id, normalizedCached);
-          } else {
+          if (fromResolver != null && fromResolver.isEmpty) {
             unmatchedIds.add(id);
+            negativeCachedIds.add(id);
+          } else {
+            final rawCached = fromResolver ?? cachedTags[id];
+            final normalizedCached = rawCached == null
+                ? const <String>[]
+                : normalizeRecommendTagList(rawCached);
+            if (normalizedCached.isNotEmpty) {
+              retainFetchedTags(id, normalizedCached);
+            } else {
+              unmatchedIds.add(id);
+            }
           }
         }
         if (maxBooks != null && totalSeenCount == maxBooks) {
@@ -170,8 +177,25 @@ Future<RecommendFolderSnapshot> scanWholeFolder({
     }
 
     if (readTags != null && unmatchedIds.isNotEmpty) {
-      final pendingIds = unmatchedIds.toList()..sort();
+      final pendingIds =
+          unmatchedIds.where((id) => !negativeCachedIds.contains(id)).toList()
+            ..sort();
       final total = pendingIds.length;
+      if (total == 0) {
+        await flushCheckpoint?.call();
+        checkActive();
+        return _buildWholeFolderSnapshot(
+          folderId: folderId,
+          folderName: safeFolderName,
+          localMatchedIds: localMatchedIds,
+          fetchedTags: fetchedTags,
+          untaggedIds: unmatchedIds,
+          missingTagCount: unmatchedIds.length,
+          fetchedPages: fetchedPages,
+          maxPage: effectiveMaxPage,
+          maxBooks: maxBooks,
+        );
+      }
       if (total >= 100 && confirmLargeTagLookup != null) {
         checkActive();
         final shouldRead = await confirmLargeTagLookup(total);

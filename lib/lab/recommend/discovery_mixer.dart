@@ -63,13 +63,16 @@ final RegExp _collapseWhitespacePattern = RegExp(r'\s+');
 final class DiscoveryPick {
   final ComicSimple comic;
   final List<String> matchedTags;
+  final List<String> matchedCreators;
   final double score;
 
   DiscoveryPick({
     required this.comic,
     required List<String> matchedTags,
+    List<String> matchedCreators = const <String>[],
     required this.score,
-  }) : matchedTags = List<String>.unmodifiable(matchedTags);
+  }) : matchedTags = List<String>.unmodifiable(matchedTags),
+       matchedCreators = List<String>.unmodifiable(matchedCreators);
 
   @override
   bool operator ==(Object other) {
@@ -79,7 +82,8 @@ final class DiscoveryPick {
     if (other is! DiscoveryPick ||
         other.comic != comic ||
         other.score != score ||
-        other.matchedTags.length != matchedTags.length) {
+        other.matchedTags.length != matchedTags.length ||
+        other.matchedCreators.length != matchedCreators.length) {
       return false;
     }
     for (var i = 0; i < matchedTags.length; i++) {
@@ -87,15 +91,25 @@ final class DiscoveryPick {
         return false;
       }
     }
+    for (var i = 0; i < matchedCreators.length; i++) {
+      if (other.matchedCreators[i] != matchedCreators[i]) {
+        return false;
+      }
+    }
     return true;
   }
 
   @override
-  int get hashCode => Object.hash(comic, score, Object.hashAll(matchedTags));
+  int get hashCode => Object.hash(
+    comic,
+    score,
+    Object.hashAll(matchedTags),
+    Object.hashAll(matchedCreators),
+  );
 
   @override
   String toString() =>
-      'DiscoveryPick(id: ${comic.id}, score: $score, matchedTags: $matchedTags)';
+      'DiscoveryPick(id: ${comic.id}, score: $score, matchedTags: $matchedTags, matchedCreators: $matchedCreators)';
 }
 
 /// Selects up to [limit] positive, non-excluded tags from [profile] for

@@ -14,9 +14,6 @@ import 'dart:math' as math;
 import 'recommend_helpers.dart';
 import 'scoring_kernel.dart';
 
-const double _profileIdfFloor = 0.15;
-const double _profileIdfExponent = 0.75;
-
 /// Converts a raw tag string into its canonical lookup key.
 ///
 /// Callers may inject a custom canonicalizer (for example, wrapping a
@@ -693,9 +690,10 @@ class TagRecommendationEngine {
 
     final sortedWorkIds = activeWorkIds.toList()..sort();
 
-    final explicitRaw = <String, double>{};
-    final folderRaw = <String, double>{};
-    final implicitRaw = <String, double>{};
+    final explicitLikeUnits = <String, double>{};
+    final explicitDislikeUnits = <String, double>{};
+    final folderRawUnits = <String, double>{};
+    final implicitRawUnits = <String, double>{};
     final resolvedWorkSources = <int, TagSignalSource>{};
     final dislikedWorkIds = <int>{};
 
@@ -706,11 +704,9 @@ class TagRecommendationEngine {
     var supersededFolderWorkCount = 0;
     var supersededImplicitWorkCount = 0;
 
-    // Pass 4a: collect winning-channel tags per active work and compute local
-    // document frequencies across tagged evidence works for bounded IDF.
+    // Pass 4a: collect winning-channel tags per active work and record
+    // directly disliked work IDs before accumulating channel signals.
     final taggedWorkIds = <int>[];
-    final tagDocFreq = <String, int>{};
-    var positiveEvidenceWorkCount = 0;
     for (final workId in sortedWorkIds) {
       final explicitEntry = latestExplicitByWork[workId];
       final hasActiveExplicit =
@@ -741,23 +737,10 @@ class TagRecommendationEngine {
         continue;
       }
       taggedWorkIds.add(workId);
-      final isExplicitDislike =
-          hasActiveExplicit && explicitEntry.vote == TagFeedbackVote.dislike;
-      if (!isExplicitDislike) {
-        positiveEvidenceWorkCount++;
-        for (final tag in tags) {
-          tagDocFreq[tag] = (tagDocFreq[tag] ?? 0) + 1;
-        }
-      }
     }
 
-    final profileIdfFactors = _computeProfileTagIdfFactors(
-      tagDocFreq,
-      positiveEvidenceWorkCount,
-    );
-
-    // Pass 4b: accumulate channel signals with bounded local IDF dampening on
-    // positive channels (negative explicit dislikes stay undampened).
+    // Pass 4b: accumulate channel support units symmetrically without
+    // user-local profile IDF dampening.
     for (final workId in taggedWorkIds) {
       final explicitEntry = latestExplicitByWork[workId];
       final hasActiveExplicit =
@@ -786,13 +769,10 @@ class TagRecommendationEngine {
           minRetention: config.explicitDecayFloor,
         );
         final isLike = explicitEntry.vote == TagFeedbackVote.like;
-        final signedStrength = isLike
-            ? config.explicitLikeStrength.abs()
-            : -config.explicitDislikeStrength.abs();
-        final baseDelta = decay * signedStrength * share;
+        final unitDelta = decay * share;
+        final targetUnits = isLike ? explicitLikeUnits : explicitDislikeUnits;
         for (final tag in sortedTags) {
-          final idf = isLike ? (profileIdfFactors[tag] ?? 1.0) : 1.0;
-          explicitRaw[tag] = (explicitRaw[tag] ?? 0.0) + baseDelta * idf;
+          targetUnits[tag] = (targetUnits[tag] ?? 0.0) + unitDelta;
         }
       } else if (hasFolder) {
         resolvedWorkSources[workId] = TagSignalSource.folderSnapshot;
@@ -801,8 +781,7 @@ class TagRecommendationEngine {
         }
         folderWorkCount++;
         for (final tag in sortedTags) {
-          final idf = profileIdfFactors[tag] ?? 1.0;
-          folderRaw[tag] = (folderRaw[tag] ?? 0.0) + share * idf;
+          folderRawUnits[tag] = (folderRawUnits[tag] ?? 0.0) + share;
         }
       } else if (hasImplicit) {
         resolvedWorkSources[workId] = TagSignalSource.implicitReading;
@@ -815,8 +794,7 @@ class TagRecommendationEngine {
         );
         final baseDelta = decay * implicitEntry.strength * share;
         for (final tag in sortedTags) {
-          final idf = profileIdfFactors[tag] ?? 1.0;
-          implicitRaw[tag] = (implicitRaw[tag] ?? 0.0) + baseDelta * idf;
+          implicitRawUnits[tag] = (implicitRawUnits[tag] ?? 0.0) + baseDelta;
         }
       }
     }
@@ -858,6 +836,10 @@ class TagRecommendationEngine {
       config.implicitShrinkage,
     );
 
+    final folderRaw = <String, double>{
+      for (final entry in folderRawUnits.entries)
+        entry.key: math.log(1.0 + entry.value),
+    };
     var folderMax = 0.0;
     for (final value in folderRaw.values) {
       if (value > folderMax) {
@@ -866,19 +848,26 @@ class TagRecommendationEngine {
     }
 
     final allTags = <String>{
-      ...explicitRaw.keys,
+      ...explicitLikeUnits.keys,
+      ...explicitDislikeUnits.keys,
       ...folderRaw.keys,
       ...importedBounded.keys,
-      ...implicitRaw.keys,
+      ...implicitRawUnits.keys,
     }.toList()..sort();
 
     final maxImplicit = config.implicitMaxTagSignal < 0.0
         ? 0.0
         : config.implicitMaxTagSignal;
+    final likeStrength = config.explicitLikeStrength.abs();
+    final dislikeStrength = config.explicitDislikeStrength.abs();
 
     final affinities = <String, TagAffinity>{};
     for (final tag in allTags) {
-      final rawE = explicitRaw[tag] ?? 0.0;
+      final posE =
+          likeStrength * _monotonicLogDamp(explicitLikeUnits[tag] ?? 0.0);
+      final negE =
+          dislikeStrength * _monotonicLogDamp(explicitDislikeUnits[tag] ?? 0.0);
+      final rawE = posE - negE;
       final compressedE = rawE == 0.0 ? 0.0 : rawE / (1.0 + rawE.abs());
       final explicitContrib = quantizeRecommendScore(
         config.explicitWeight * explicitReliability * compressedE,
@@ -901,7 +890,7 @@ class TagRecommendationEngine {
         importedContrib = 0.0;
       }
 
-      final rawI = implicitRaw[tag] ?? 0.0;
+      final rawI = _monotonicLogDamp(implicitRawUnits[tag] ?? 0.0);
       final clampedI = rawI.clamp(0.0, maxImplicit).toDouble();
       final implicitContrib = quantizeRecommendScore(
         config.implicitWeight * implicitReliability * clampedI,
@@ -1354,53 +1343,14 @@ class TagRecommendationEngine {
     return candidateIndex >= existingIndex;
   }
 
-  static Map<String, double> _computeProfileTagIdfFactors(
-    Map<String, int> tagDocFreq,
-    int totalEvidenceWorks,
-  ) {
-    if (tagDocFreq.isEmpty) {
-      return const <String, double>{};
+  static double _monotonicLogDamp(double value) {
+    if (!value.isFinite || value <= 0.0) {
+      return 0.0;
     }
-    if (totalEvidenceWorks < 4 || tagDocFreq.length < 2) {
-      return <String, double>{for (final tag in tagDocFreq.keys) tag: 1.0};
+    if (value <= 1.0) {
+      return value;
     }
-    var minDf = totalEvidenceWorks;
-    var maxDf = 0;
-    for (final df in tagDocFreq.values) {
-      if (df < minDf) {
-        minDf = df;
-      }
-      if (df > maxDf) {
-        maxDf = df;
-      }
-    }
-    if (minDf >= maxDf) {
-      return <String, double>{for (final tag in tagDocFreq.keys) tag: 1.0};
-    }
-    final rawIdf = <String, double>{};
-    var maxRawIdf = 0.0;
-    for (final entry in tagDocFreq.entries) {
-      final df = entry.value < 0 ? 0 : entry.value;
-      final idf = math.log((totalEvidenceWorks + 1.0) / (df + 1.0));
-      final clampedIdf = idf > 0.0 ? idf : 0.0;
-      rawIdf[entry.key] = clampedIdf;
-      if (clampedIdf > maxRawIdf) {
-        maxRawIdf = clampedIdf;
-      }
-    }
-    if (!maxRawIdf.isFinite || maxRawIdf <= 0.0) {
-      return <String, double>{for (final tag in tagDocFreq.keys) tag: 1.0};
-    }
-    return <String, double>{
-      for (final entry in rawIdf.entries)
-        entry.key: quantizeRecommendScore(
-          math
-              .pow(entry.value / maxRawIdf, _profileIdfExponent)
-              .toDouble()
-              .clamp(_profileIdfFloor, 1.0)
-              .toDouble(),
-        ),
-    };
+    return 1.0 + math.log(value);
   }
 
   static double _halfLifeDecay({

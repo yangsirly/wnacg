@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart' show debugPrint;
 
 import '../lab/discover/discover_access.dart';
+import '../lab/recommend/recommend_controller.dart'
+    show labTagRecommendController;
 import 'android_display_mode.dart';
 import 'app_orientation.dart';
 import 'content_convert.dart';
@@ -80,6 +82,7 @@ Future<void> initRestorablePreferenceConfigs() async {
 Future<void> reloadRestoredConfigs({
   bool reloadPreferences = true,
   bool reloadDiscover = true,
+  bool reloadRecommend = true,
 }) async {
   if (reloadPreferences) {
     final steps = <Future<dynamic> Function()>[
@@ -129,6 +132,13 @@ Future<void> reloadRestoredConfigs({
       await reloadDiscoverEnabled();
     } catch (error) {
       debugPrint('Live discover reload failed: ${error.runtimeType}');
+    }
+  }
+  if (reloadRecommend) {
+    try {
+      await labTagRecommendController.reloadAfterExternalStorageWrite();
+    } catch (error) {
+      debugPrint('Live recommend reload failed: ${error.runtimeType}');
     }
   }
 }

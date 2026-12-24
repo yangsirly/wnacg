@@ -364,6 +364,17 @@ CreatorArtistMatch? matchCreatorTitle(String title, WatchedArtist artist) {
   return weak;
 }
 
+/// Matches [title] against [artist] using [matchCreatorTitle], falling back to
+/// structured bracket candidates (`bracketPrefix` / `parenAliasCandidate`) so
+/// Discover and Wide Discovery match the same watched artists confirmed in
+/// Creator Watch.
+CreatorArtistMatch? matchWatchedCreatorTitle(
+  String title,
+  WatchedArtist artist,
+) =>
+    matchCreatorTitle(title, artist) ??
+    _matchStructuredBracketCandidate(title, artist);
+
 class CreatorWatchHit {
   final int id;
   final String title;
@@ -426,8 +437,7 @@ class CreatorWatchState {
     for (final comic in comics.take(200)) {
       if (comic.id <= 0 || known.contains(comic.id)) continue;
       for (final author in authors) {
-        final match = matchCreatorTitle(comic.title, author) ??
-            _matchStructuredBracketCandidate(comic.title, author);
+        final match = matchWatchedCreatorTitle(comic.title, author);
         if (match == null) continue;
         next.insert(0, CreatorWatchHit(id: comic.id, title: comic.title,
           artist: author.name, matchedAlias: match.alias, evidence: match.evidence));

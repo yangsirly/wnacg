@@ -104,6 +104,9 @@ class DiscoverFilterMetadataIndex {
   DiscoverDetailMetadata? forItem(DiscoverLoadedItem item) =>
       _entries[item.stableKey];
 
+  DiscoverDetailMetadata? forOriginAndId(String origin, int comicId) =>
+      comicId > 0 ? _entries['$origin#$comicId'] : null;
+
   void clear() {
     _entries.clear();
     _needsMetadata.clear();

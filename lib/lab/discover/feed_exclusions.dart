@@ -110,11 +110,19 @@ Future<List<ComicSimple>> filterLoadedFeed({
   String channelLabel = '',
   int page = 1,
 }) async {
+  if (!enabled) {
+    return comics;
+  }
+  final effectiveMetadataIndex = metadataIndex ?? discoverFilterMetadata;
+  effectiveMetadataIndex.setRules(source, rules);
+  if (bridgedPreferences != null) {
+    effectiveMetadataIndex.setBridgedNeedsMetadata(
+      bridgedPreferences.needsTagMetadata,
+    );
+  }
   final bridgedRules =
       bridgedPreferences?.toExclusionRules() ?? const <DiscoverRule>[];
-  if (!enabled ||
-      comics.isEmpty ||
-      (!rules.hasExcludes && bridgedRules.isEmpty)) {
+  if (comics.isEmpty || (!rules.hasExcludes && bridgedRules.isEmpty)) {
     return comics;
   }
 

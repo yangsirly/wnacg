@@ -1258,6 +1258,322 @@ void main() {
         expect(tinyResult.warnings, <String>['清单体积超过上限，已从末尾减掉作品']);
       },
     );
+
+    test(
+      'structural copy preserves golden equivalence, mutation isolation, non-string keys, and v1/v2 stitching',
+      () {
+        // 1. Non-string map keys and mutation isolation in fresh-restore merge copy.
+        final remoteHistoryInput = <String, Object?>{
+          'v': 1,
+          'items': <Map<Object?, Object?>>[
+            <Object?, Object?>{
+              'id': 11,
+              'title': 'keep',
+              'page': 2,
+              'at': 500,
+              'cover': 'drop-me',
+              'favourite_id': 99,
+              123: 'non-string-key',
+            },
+          ],
+        };
+        final freshHistory = mergeCloudSyncBucket(
+          'history',
+          null,
+          remoteHistoryInput,
+        );
+        final freshItems = freshHistory.document['items'] as List<Object?>;
+        final freshRow = freshItems.first as Map<String, Object?>;
+        expect(freshRow['123'], 'non-string-key');
+        freshRow['title'] = 'mutated';
+        expect(
+          ((remoteHistoryInput['items'] as List).first as Map)['title'],
+          'keep',
+        );
+
+        // 2. History merge strips cover/favourite_id without mutating source maps.
+        final mergedHistory = mergeCloudSyncBucket(
+          'history',
+          remoteHistoryInput,
+          <String, Object?>{
+            'v': 1,
+            'items': <Map<String, Object?>>[
+              <String, Object?>{'id': 12, 'title': 'two', 'page': 1, 'at': 400},
+            ],
+          },
+        );
+        expect(
+          ((remoteHistoryInput['items'] as List).first as Map)['cover'],
+          'drop-me',
+        );
+        expect(
+          ((remoteHistoryInput['items'] as List).first as Map)['favourite_id'],
+          99,
+        );
+        final mergedHistoryRows = mergedHistory.document['items'] as List;
+        expect(mergedHistoryRows, hasLength(2));
+        expect(jsonEncode(mergedHistoryRows), isNot(contains('cover')));
+        expect(jsonEncode(mergedHistoryRows), isNot(contains('favourite_id')));
+
+        // 3. Shelf merge mutation isolation for both verbatim and merged items.
+        final localShelf = <String, Object?>{
+          'v': 1,
+          'items': <Object?, Object?>{
+            1: <Object?, Object?>{
+              't': 'only-local',
+              'tags': <String>['l1'],
+              'at': 10,
+            },
+            '2': <String, Object?>{
+              't': 'shared-local',
+              'tags': <String>['a'],
+              'at': 20,
+            },
+          },
+        };
+        final remoteShelf = <String, Object?>{
+          'v': 1,
+          'items': <String, Object?>{
+            '2': <String, Object?>{
+              't': 'shared-remote',
+              'tags': <String>['b'],
+              'at': 30,
+              'rl': true,
+              'la': 5,
+            },
+            '3': <String, Object?>{
+              't': 'only-remote',
+              'tags': <String>['r1'],
+              'at': 15,
+            },
+          },
+        };
+        final mergedShelf = mergeCloudSyncBucket(
+          'shelf',
+          localShelf,
+          remoteShelf,
+        );
+        final shelfItems =
+            mergedShelf.document['items'] as Map<String, Object?>;
+        expect(shelfItems.keys.toSet(), <String>{'1', '2', '3'});
+        expect((shelfItems['2'] as Map)['t'], 'shared-remote');
+        expect((shelfItems['2'] as Map)['tags'], <String>['a', 'b']);
+        ((shelfItems['1'] as Map)['tags'] as List).add('mutated');
+        ((shelfItems['3'] as Map)['tags'] as List).add('mutated');
+        expect(((localShelf['items'] as Map)[1] as Map)['tags'], <String>[
+          'l1',
+        ]);
+        expect(((remoteShelf['items'] as Map)['3'] as Map)['tags'], <String>[
+          'r1',
+        ]);
+
+        // 4. Recommend v1 and v2 split/stitch equivalence & mutation isolation.
+        final v1Raw = jsonEncode(<String, Object?>{
+          'v': 1,
+          'enabled': true,
+          'at': 50,
+          'feedback': <String, Object?>{
+            '7': <String, Object?>{
+              'v': 1,
+              'tags': <String>['t1'],
+              'at': 55,
+              'extra': 'drop',
+            },
+          },
+          'imported': <String, Object?>{
+            'ord': <String>['o1'],
+            'exc': <String>['e1'],
+            'at': 60,
+          },
+          'folder': <String, Object?>{
+            'fid': 9,
+            'name': 'f1',
+            'whole': true,
+            'ids': <int>[101, 102],
+            'ftags': <String, Object?>{
+              '101': <String>['cached'],
+              '999': <String>['stale'],
+            },
+          },
+        });
+        final splitV1 = splitRecommendDocument(v1Raw);
+        expect(splitV1.folderIds['default'], <int>[101, 102]);
+        expect(jsonEncode(splitV1.document), isNot(contains('ftags')));
+        expect(jsonEncode(splitV1.document), isNot(contains('extra')));
+        final stitchedV1 =
+            jsonDecode(
+                  stitchRecommendProperty(
+                    currentRaw: v1Raw,
+                    recommend: splitV1.document,
+                    folder: <String, Object?>{
+                      'v': 1,
+                      'styles': splitV1.folderIds,
+                    },
+                  ),
+                )
+                as Map<String, Object?>;
+        expect(stitchedV1['v'], 1);
+        final v1Folder = stitchedV1['folder'] as Map<String, Object?>;
+        expect(v1Folder['ids'], <int>[101, 102]);
+        expect((v1Folder['ftags'] as Map).keys.toSet(), <String>{'101'});
+
+        final v2Raw = jsonEncode(<String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 's1',
+          'at': 100,
+          'seq': 3,
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'default',
+              'name': '综合',
+              'at': 100,
+              'folder': <String, Object?>{
+                'fid': 1,
+                'name': 'fav',
+                'whole': true,
+                'ids': <int>[10, 20],
+                'ftags': <String, Object?>{
+                  '10': <String>['tag10'],
+                  '99': <String>['drop99'],
+                },
+              },
+            },
+            <String, Object?>{
+              'id': 's1',
+              'name': '风格1',
+              'at': 101,
+              'folder': <String, Object?>{
+                'fid': 2,
+                'name': 'quick',
+                'whole': false,
+                'ids': <int>[30, 40],
+                'ftags': <String, Object?>{
+                  '30': <String>['tag30'],
+                },
+              },
+            },
+          ],
+        });
+        final splitV2 = splitRecommendDocument(v2Raw);
+        expect(splitV2.folderIds, <String, List<int>>{
+          'default': <int>[10, 20],
+        });
+        final stitchedV2 =
+            jsonDecode(
+                  stitchRecommendProperty(
+                    currentRaw: v2Raw,
+                    recommend: splitV2.document,
+                    folder: <String, Object?>{
+                      'v': 1,
+                      'styles': splitV2.folderIds,
+                    },
+                  ),
+                )
+                as Map<String, Object?>;
+        final stitchedStyles = stitchedV2['styles'] as List<Object?>;
+        expect(stitchedStyles, hasLength(2));
+        final stitchedDefaultFolder =
+            (stitchedStyles[0] as Map)['folder'] as Map<String, Object?>;
+        expect(stitchedDefaultFolder['ids'], <int>[10, 20]);
+        expect((stitchedDefaultFolder['ftags'] as Map).keys.toSet(), <String>{
+          '10',
+        });
+        final stitchedS1Folder =
+            (stitchedStyles[1] as Map)['folder'] as Map<String, Object?>;
+        expect(stitchedS1Folder['ids'], <int>[30, 40]);
+        expect((stitchedS1Folder['ftags'] as Map).keys.toSet(), <String>{'30'});
+      },
+    );
+
+    test(
+      'stitchRecommendProperty and history extraction stay within tight performance budget on large inputs',
+      () {
+        final historyDoc = <String, Object?>{
+          'v': 1,
+          'items': <Map<String, Object?>>[
+            for (var i = 1; i <= 10000; i++)
+              <String, Object?>{
+                'id': i,
+                'title': 'Title $i',
+                'page': i % 20,
+                'at': 1700000000000 + i,
+                'cover': 'https://example.invalid/$i.jpg',
+              },
+          ],
+        };
+        final recommendRaw = jsonEncode(<String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'at': 1700000000000,
+          'seq': 9,
+          'styles': <Map<String, Object?>>[
+            for (var s = 0; s < 8; s++)
+              <String, Object?>{
+                'id': s == 0 ? 'default' : 's$s',
+                'name': s == 0 ? '综合' : '风格$s',
+                'at': 1700000000000 + s,
+                'folder': <String, Object?>{
+                  'fid': s + 1,
+                  'name': 'fav$s',
+                  'whole': true,
+                  'ids': <int>[for (var i = 1; i <= 1000; i++) s * 10000 + i],
+                  'ftags': <String, Object?>{
+                    for (var i = 1; i <= 1000; i++)
+                      '${s * 10000 + i}': <String>['t1', 't2'],
+                  },
+                },
+              },
+          ],
+        });
+        final split = splitRecommendDocument(recommendRaw);
+        final folderBucket = <String, Object?>{
+          'v': 1,
+          'styles': split.folderIds,
+        };
+
+        // Warmup once, then measure.
+        materializeCloudSyncBuckets(
+          currentProperties: const <String, String>{},
+          buckets: <String, Map<String, Object?>>{'history': historyDoc},
+        );
+        stitchRecommendProperty(
+          currentRaw: recommendRaw,
+          recommend: split.document,
+          folder: folderBucket,
+        );
+
+        final swHistory = Stopwatch()..start();
+        final materialized = materializeCloudSyncBuckets(
+          currentProperties: const <String, String>{},
+          buckets: <String, Map<String, Object?>>{'history': historyDoc},
+        );
+        swHistory.stop();
+        expect(materialized.history, hasLength(10000));
+        expect(
+          swHistory.elapsedMilliseconds,
+          lessThan(500),
+          reason:
+              '10,000-row history extraction should not regress to JSON round-trip cloning',
+        );
+
+        final swStitch = Stopwatch()..start();
+        final stitched = stitchRecommendProperty(
+          currentRaw: recommendRaw,
+          recommend: split.document,
+          folder: folderBucket,
+        );
+        swStitch.stop();
+        expect(stitched, isNotEmpty);
+        expect(
+          swStitch.elapsedMilliseconds,
+          lessThan(500),
+          reason:
+              '8-style recommend stitching should scale linearly without O(S^2) JSON cloning',
+        );
+      },
+    );
   });
 
   group('client and scheduler', () {
@@ -1960,14 +2276,340 @@ void main() {
         expect(runnerCalls, 1);
         expect(secrets.readCounts[cloudSyncTokenName], 1);
 
-        // restoreFromCloud with uploadMerged=true: 1 open batch + 1 seal batch, 1 token read.
+        // restoreFromCloud with uploadMerged=true: 1 open batch + 1 seal batch (digest-skipped), 0 PUTs, 1 token read.
         runnerCalls = 0;
         secrets.resetCounts();
+        final putsBeforeRestore = server.calls
+            .where((call) => call.method == 'PUT')
+            .length;
+        final revsBeforeRestore = <String, int>{
+          for (final entry in server.buckets.entries)
+            entry.key: entry.value.rev,
+        };
         await controller.restoreFromCloud();
         expect(controller.error, isNull);
-        expect(runnerCalls, lessThanOrEqualTo(2));
         expect(runnerCalls, 2);
+        expect(
+          server.calls.where((call) => call.method == 'PUT').length,
+          putsBeforeRestore,
+        );
+        for (final entry in revsBeforeRestore.entries) {
+          expect(server.buckets[entry.key]!.rev, entry.value);
+        }
         expect(secrets.readCounts[cloudSyncTokenName], 1);
+      },
+    );
+
+    test(
+      'restoreWithRecoveryCode, joinWithPairCode, and restoreFromCloud emit 0 PUTs and 0 rev bumps on unchanged 8-bucket state',
+      () async {
+        final server = _FakeSyncServer();
+        final clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1));
+
+        // Seed all 8 buckets from Device A.
+        final localA = MemoryCloudSyncLocalStore();
+        _populateAllEightBuckets(localA);
+        final deviceA = CloudSyncController(
+          secrets: MemoryCloudSyncSecretStore(),
+          local: localA,
+          clock: clock,
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+        );
+        await deviceA.load();
+        await deviceA.setServerUrl('https://sync.example');
+        await deviceA.setEnabled(true);
+        final recoveryCode = deviceA.recoveryCode!;
+        await deviceA.confirmRecoverySaved();
+        await deviceA.syncNow();
+        expect(deviceA.error, isNull);
+        expect(server.buckets.keys.toSet(), cloudSyncBucketNames.toSet());
+        final initialRevs = <String, int>{
+          for (final entry in server.buckets.entries)
+            entry.key: entry.value.rev,
+        };
+
+        int putCount() =>
+            server.calls.where((call) => call.method == 'PUT').length;
+
+        // 1. Already-synced restoreFromCloud emits 0 PUTs and 0 rev bumps.
+        final putsBeforeSynced = putCount();
+        await deviceA.restoreFromCloud();
+        expect(deviceA.error, isNull);
+        expect(putCount(), putsBeforeSynced);
+        for (final name in cloudSyncBucketNames) {
+          expect(server.buckets[name]!.rev, initialRevs[name]);
+        }
+
+        // Subsequent syncNow after restoreFromCloud also emits 0 PUTs (digests persisted).
+        await deviceA.syncNow();
+        expect(deviceA.error, isNull);
+        expect(putCount(), putsBeforeSynced);
+
+        // 2. Fresh device restoreWithRecoveryCode emits 0 PUTs and 0 rev bumps.
+        final localB = MemoryCloudSyncLocalStore();
+        final deviceB = CloudSyncController(
+          secrets: MemoryCloudSyncSecretStore(),
+          local: localB,
+          clock: clock,
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+        );
+        await deviceB.load();
+        await deviceB.setServerUrl('https://sync.example');
+        final putsBeforeRecovery = putCount();
+        await deviceB.restoreWithRecoveryCode(recoveryCode);
+        expect(deviceB.error, isNull);
+        expect(putCount(), putsBeforeRecovery);
+        for (final name in cloudSyncBucketNames) {
+          expect(server.buckets[name]!.rev, initialRevs[name]);
+        }
+        expect(localB.properties['showViewedMark'], 'true');
+        expect(localB.history, hasLength(1));
+        final metaB = decodeCloudSyncMeta(
+          localB.properties[cloudSyncDeviceMetaKey],
+        );
+        expect(
+          (metaB['digests'] as Map).keys.toSet(),
+          cloudSyncBucketNames.toSet(),
+        );
+
+        // 3. Fresh device joinWithPairCode emits 0 PUTs and 0 rev bumps.
+        await deviceA.showPairCode();
+        final pairCode = deviceA.pairCode!;
+        final localC = MemoryCloudSyncLocalStore();
+        final deviceC = CloudSyncController(
+          secrets: MemoryCloudSyncSecretStore(),
+          local: localC,
+          clock: clock,
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+        );
+        await deviceC.load();
+        await deviceC.setServerUrl('https://sync.example');
+        final putsBeforePair = putCount();
+        await deviceC.joinWithPairCode(pairCode);
+        expect(deviceC.error, isNull);
+        expect(putCount(), putsBeforePair);
+        for (final name in cloudSyncBucketNames) {
+          expect(server.buckets[name]!.rev, initialRevs[name]);
+        }
+        expect(localC.properties['showViewedMark'], 'true');
+        expect(localC.history, hasLength(1));
+      },
+    );
+
+    test(
+      'restoreWithRecoveryCode, joinWithPairCode, and restoreFromCloud upload only the 1 bucket with unsynced local edits',
+      () async {
+        final server = _FakeSyncServer();
+        final clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1));
+
+        final localA = MemoryCloudSyncLocalStore();
+        _populateAllEightBuckets(localA);
+        final deviceA = CloudSyncController(
+          secrets: MemoryCloudSyncSecretStore(),
+          local: localA,
+          clock: clock,
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+        );
+        await deviceA.load();
+        await deviceA.setServerUrl('https://sync.example');
+        await deviceA.setEnabled(true);
+        final recoveryCode = deviceA.recoveryCode!;
+        await deviceA.confirmRecoverySaved();
+        await deviceA.syncNow();
+        expect(deviceA.error, isNull);
+
+        List<_Call> putsSince(int index) => server.calls
+            .sublist(index)
+            .where((c) => c.method == 'PUT')
+            .toList();
+
+        // 1. restoreWithRecoveryCode with unsynced local edit in history only.
+        final localB = MemoryCloudSyncLocalStore();
+        localB.history.add(
+          const CloudSyncHistoryRow(
+            id: 99,
+            title: 'local-only',
+            page: 5,
+            at: 99,
+          ),
+        );
+        final deviceB = CloudSyncController(
+          secrets: MemoryCloudSyncSecretStore(),
+          local: localB,
+          clock: clock,
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+        );
+        await deviceB.load();
+        await deviceB.setServerUrl('https://sync.example');
+        final mark1 = server.calls.length;
+        await deviceB.restoreWithRecoveryCode(recoveryCode);
+        expect(deviceB.error, isNull);
+        final puts1 = putsSince(mark1);
+        expect(puts1, hasLength(1));
+        expect(puts1.single.path, endsWith('/history'));
+        expect(server.buckets['history']!.rev, 2);
+        for (final name in cloudSyncBucketNames.where((n) => n != 'history')) {
+          expect(server.buckets[name]!.rev, 1);
+        }
+
+        // 2. joinWithPairCode with unsynced local edit in history only.
+        await deviceA.showPairCode();
+        final pairCode = deviceA.pairCode!;
+        final localC = MemoryCloudSyncLocalStore();
+        localC.history.add(
+          const CloudSyncHistoryRow(
+            id: 100,
+            title: 'pair-local',
+            page: 1,
+            at: 100,
+          ),
+        );
+        final deviceC = CloudSyncController(
+          secrets: MemoryCloudSyncSecretStore(),
+          local: localC,
+          clock: clock,
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+        );
+        await deviceC.load();
+        await deviceC.setServerUrl('https://sync.example');
+        final mark2 = server.calls.length;
+        await deviceC.joinWithPairCode(pairCode);
+        expect(deviceC.error, isNull);
+        final puts2 = putsSince(mark2);
+        expect(puts2, hasLength(1));
+        expect(puts2.single.path, endsWith('/history'));
+        expect(server.buckets['history']!.rev, 3);
+        for (final name in cloudSyncBucketNames.where((n) => n != 'history')) {
+          expect(server.buckets[name]!.rev, 1);
+        }
+
+        // 3. restoreFromCloud on Device A after editing 1 setting locally.
+        await deviceA.restoreFromCloud();
+        clock.advance(const Duration(seconds: 5));
+        localA.properties['showViewedMark'] = 'false';
+        final mark3 = server.calls.length;
+        await deviceA.restoreFromCloud();
+        expect(deviceA.error, isNull);
+        final puts3 = putsSince(mark3);
+        expect(puts3, hasLength(1));
+        expect(puts3.single.path, endsWith('/settings'));
+        expect(server.buckets['settings']!.rev, 2);
+      },
+    );
+
+    test(
+      'multi-device unchanged restore causes 0 HTTP 409 conflicts on second device single-setting syncNow',
+      () async {
+        final server = _FakeSyncServer();
+        final clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1));
+
+        CloudSyncController makeDevice(MemoryCloudSyncLocalStore local) {
+          return CloudSyncController(
+            secrets: MemoryCloudSyncSecretStore(),
+            local: local,
+            clock: clock,
+            connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+            loginReader: () async => const CloudSyncLogin(
+              loggedIn: true,
+              nicename: 'reader',
+              origin: 'https://www.wnacg.buzz',
+              cookie: _cookie,
+            ),
+            httpClient: _RecordingClient(server),
+            cryptoWorker: const CloudSyncCryptoWorker.inline(),
+          );
+        }
+
+        // Device A initializes and syncs all 8 buckets.
+        final localA = MemoryCloudSyncLocalStore();
+        _populateAllEightBuckets(localA);
+        final deviceA = makeDevice(localA);
+        await deviceA.load();
+        await deviceA.setServerUrl('https://sync.example');
+        await deviceA.setEnabled(true);
+        await deviceA.confirmRecoverySaved();
+        await deviceA.syncNow();
+        expect(deviceA.error, isNull);
+
+        // Device B pairs and is synced at the same revisions.
+        await deviceA.showPairCode();
+        final localB = MemoryCloudSyncLocalStore();
+        final deviceB = makeDevice(localB);
+        await deviceB.load();
+        await deviceB.setServerUrl('https://sync.example');
+        await deviceB.joinWithPairCode(deviceA.pairCode!);
+        expect(deviceB.error, isNull);
+
+        // Device A runs an unchanged restoreFromCloud — must not bump revisions.
+        final revBefore = server.buckets['settings']!.rev;
+        await deviceA.restoreFromCloud();
+        expect(deviceA.error, isNull);
+        expect(server.buckets['settings']!.rev, revBefore);
+
+        // Device B edits a single setting and calls syncNow — must succeed with 0 409 conflicts.
+        clock.advance(const Duration(seconds: 10));
+        localB.properties['showViewedMark'] = 'false';
+        final callMark = server.calls.length;
+        await deviceB.syncNow();
+        expect(deviceB.error, isNull);
+        final settingsPuts = server.calls
+            .sublist(callMark)
+            .where(
+              (call) => call.method == 'PUT' && call.path.endsWith('/settings'),
+            )
+            .toList();
+        // Exactly 1 PUT (no 409 retry) with If-Match matching revBefore.
+        expect(settingsPuts, hasLength(1));
+        expect(settingsPuts.single.ifMatch, '$revBefore');
+        expect(server.buckets['settings']!.rev, revBefore + 1);
       },
     );
 
@@ -2502,7 +3144,9 @@ void main() {
         );
         expect(opened['settings']!.document['a'], 1);
         expect(opened['settings']!.wrappedKey, wrappedKey);
+        expect(opened['settings']!.digest, sealed['settings']!.digest);
         expect(opened['themes']!.document['light'], 'y');
+        expect(opened['themes']!.digest, secondSeal['themes']!.digest);
 
         final tampered = Uint8List.fromList(sealed['settings']!.ciphertext!)
           ..[sealed['settings']!.ciphertext!.length - 1] ^= 0x01;

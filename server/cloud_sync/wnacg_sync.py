@@ -52,11 +52,17 @@ UPLOAD_IP_LIMIT = 60
 UPLOAD_WINDOW = 600
 REQUEST_TIMEOUT_SECONDS = 5
 UPLOAD_BODY_DEADLINE_SECONDS = 30.0
+DOWNLOAD_BODY_DEADLINE_SECONDS = 30.0
 WORKER_ACQUIRE_TIMEOUT_SECONDS = 1.0
 UPLOAD_GATE_TIMEOUT_SECONDS = 5.0
+DOWNLOAD_GATE_TIMEOUT_SECONDS = 5.0
 MAX_CONCURRENT_CONNECTIONS = 16
 HISTORY_UPLOAD_CONCURRENCY = 1
 BUCKET_UPLOAD_CONCURRENCY = 2
+HISTORY_DOWNLOAD_CONCURRENCY = 2
+BUCKET_DOWNLOAD_CONCURRENCY = 4
+# Multiple of 3 bytes so each base64 chunk is 64 KiB with no intermediate padding.
+BUCKET_STREAM_CHUNK_BYTES = 48 * 1024
 AUDIT_LOG_MAX_LINES = 1000
 RATE_LIMITER_MAX_KEYS = 4096
 PAIR_BLOB_LIMIT = 4096
@@ -634,7 +640,7 @@ class App:
 
 
 class SyncHTTPServer(ThreadingHTTPServer):
-    # Bounded worker concurrency + upload gates keep memory inside the 128MB cap
+    # Bounded worker concurrency + upload/download gates keep memory inside the 128MB cap
     # without letting slow logins or idle sockets block other requests.
     allow_reuse_address = True
     daemon_threads = True
@@ -650,17 +656,27 @@ class SyncHTTPServer(ThreadingHTTPServer):
         bucket_upload_concurrency: int = BUCKET_UPLOAD_CONCURRENCY,
         worker_acquire_timeout: float = WORKER_ACQUIRE_TIMEOUT_SECONDS,
         upload_gate_timeout: float = UPLOAD_GATE_TIMEOUT_SECONDS,
+        history_download_concurrency: int = HISTORY_DOWNLOAD_CONCURRENCY,
+        bucket_download_concurrency: int = BUCKET_DOWNLOAD_CONCURRENCY,
+        download_gate_timeout: float = DOWNLOAD_GATE_TIMEOUT_SECONDS,
     ) -> None:
         self.app = app
         self.max_workers = max(1, int(max_workers))
         self.worker_acquire_timeout = max(0.0, float(worker_acquire_timeout))
         self.upload_gate_timeout = max(0.0, float(upload_gate_timeout))
+        self.download_gate_timeout = max(0.0, float(download_gate_timeout))
         self._worker_slots = threading.BoundedSemaphore(self.max_workers)
         self.history_upload_gate = threading.BoundedSemaphore(
             max(1, int(history_upload_concurrency))
         )
         self.bucket_upload_gate = threading.BoundedSemaphore(
             max(1, int(bucket_upload_concurrency))
+        )
+        self.history_download_gate = threading.BoundedSemaphore(
+            max(1, int(history_download_concurrency))
+        )
+        self.bucket_download_gate = threading.BoundedSemaphore(
+            max(1, int(bucket_download_concurrency))
         )
         self._closing = threading.Event()
         super().__init__(address, Handler)
@@ -767,6 +783,7 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
     timeout = REQUEST_TIMEOUT_SECONDS
     upload_timeout = UPLOAD_BODY_DEADLINE_SECONDS
+    download_timeout = DOWNLOAD_BODY_DEADLINE_SECONDS
 
     def setup(self) -> None:
         self._request_deadline: float | None = None
@@ -872,11 +889,27 @@ class Handler(BaseHTTPRequestHandler):
         session = self._session()
         if session is None:
             return
-        row = self.server.app.store.get_blob(session["sync_user_id"], name)
-        if row is None:
-            self._json(404, {"error": "not_found"})
+        gate = (
+            self.server.history_download_gate
+            if name == "history"
+            else self.server.bucket_download_gate
+        )
+        if not gate.acquire(timeout=self.server.download_gate_timeout):
+            self.close_connection = True
+            self._json(503, {"error": "download_busy"})
             return
-        self._json(200, _bucket_json(row))
+        row = None
+        try:
+            row = self.server.app.store.get_blob(session["sync_user_id"], name)
+            if row is None:
+                self._json(404, {"error": "not_found"})
+                return
+            self._write_bucket_json(200, row)
+        finally:
+            if row is not None:
+                row.clear()
+                row = None
+            gate.release()
 
     def _put(self) -> None:
         path = self._route()
@@ -946,6 +979,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(status, {"error": parsed})
                 return
             ciphertext, digest = parsed
+            del parsed
             outcome, row = app.store.put_blob(
                 session["sync_user_id"],
                 name,
@@ -959,7 +993,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(507, {"error": "storage_quota_exceeded"})
                 return
             if outcome == "conflict":
-                self._json(409, _bucket_json(row))
+                try:
+                    self._write_bucket_json(409, row)
+                finally:
+                    row.clear()
+                    row = None
                 return
             if outcome == "missing":
                 self._json(412, {"error": "precondition_failed"})
@@ -1233,6 +1271,42 @@ class Handler(BaseHTTPRequestHandler):
         self._sent = True
         self._write(status, b"", "application/json; charset=utf-8")
 
+    def _write_bucket_json(self, status: int, row: dict) -> None:
+        if self._sent:
+            return
+        self._sent = True
+        ciphertext = row["ciphertext"]
+        prefix = f'{{"rev":{int(row["rev"])},"ciphertext":"'.encode("ascii")
+        b64_len = ((len(ciphertext) + 2) // 3) * 4
+        suffix = (
+            f'","sha256":{json.dumps(row["sha256"], ensure_ascii=False)},'
+            f'"updated_at":{int(row["updated_at"])}}}'
+        ).encode("utf-8")
+        content_length = len(prefix) + b64_len + len(suffix)
+        deadline = time.monotonic() + float(self.download_timeout)
+        self.close_connection = True
+        self._apply_deadline(deadline)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(content_length))
+        self.send_header("Connection", "close")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        view = memoryview(ciphertext)
+        try:
+            self._apply_deadline(deadline)
+            self.wfile.write(prefix)
+            for offset in range(0, len(view), BUCKET_STREAM_CHUNK_BYTES):
+                self._apply_deadline(deadline)
+                chunk = base64.b64encode(view[offset : offset + BUCKET_STREAM_CHUNK_BYTES])
+                self.wfile.write(chunk)
+            self._apply_deadline(deadline)
+            self.wfile.write(suffix)
+        finally:
+            view.release()
+        self._log_event(status)
+
     def _write(self, status: int, raw: bytes, content_type: str) -> None:
         self.close_connection = True
         self.send_response(status)
@@ -1244,6 +1318,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if raw:
             self.wfile.write(raw)
+        self._log_event(status)
+
+    def _log_event(self, status: int) -> None:
         path = urllib.parse.urlsplit(self.path).path
         if len(path) > 128:
             path = path[:128]

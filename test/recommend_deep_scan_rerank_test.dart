@@ -12,6 +12,7 @@ import 'package:wnacg/lab/recommend/discovery_state_store.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/lab/recommend/recommend_models.dart';
 import 'package:wnacg/lab/recommend/recommend_repository.dart';
+import 'package:wnacg/lab/recommend/recommend_request_governor.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/recommend/wide_detail_enrichment.dart';
@@ -523,6 +524,143 @@ void main() {
       );
       expect(result.picks, hasLength(1));
       expect(result.picks.first.matchedTags, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'Deep Scan shares one 12-request tap budget across scan and auto-enrichment with a real governor',
+    (WidgetTester tester) async {
+      final controller = await _buildController(
+        orderedTags: const <String>['Alpha', 'Beta', 'Gamma'],
+      );
+      var clock = DateTime.utc(2026, 12, 23, 12);
+      final governor = RecommendRequestGovernor(
+        minInterval: Duration.zero,
+        now: () => clock,
+        sleep: (d) async {
+          clock = clock.add(d);
+        },
+      );
+      var tagPageCalls = 0;
+      var detailCalls = 0;
+      var nextId = 1000;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RecommendDiscoveryScreen(
+            controller: controller,
+            currentSiteOriginForTest: () => 'https://example.invalid',
+            tagCacheForTest: ComicTagCache(kv: _MemoryKv()),
+            stateStoreForTest: DiscoveryStateStore(kv: _MemoryKv()),
+            modePreferenceStoreForTest: DiscoveryModePreferenceStore(
+              kv: _MemoryKv(),
+            ),
+            autoFirstStageEnrichForTest: true,
+            requestGovernorForTest: governor,
+            tagPageLoaderForTest: (tag, page) async {
+              tagPageCalls++;
+              return FetchComicResult(
+                comics: <ComicSimple>[
+                  for (var i = 0; i < 6; i++)
+                    _comic(nextId++, listedDate: clock),
+                ],
+                currentPage: page,
+                maxPage: 3,
+              );
+            },
+            comicTagLoaderForTest: (workId) async {
+              detailCalls++;
+              return const <String>['Alpha', 'Beta'];
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(wideDiscoveryQualityScanButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(tagPageCalls, greaterThan(0));
+      expect(
+        tagPageCalls + detailCalls,
+        lessThanOrEqualTo(defaultAutoWideTapRequestBudget),
+      );
+    },
+  );
+
+  testWidgets(
+    '_isEnrichCircuitOpen recovers after governor cooldown expires and resumes auto-enrichment',
+    (WidgetTester tester) async {
+      final controller = await _buildController(
+        orderedTags: const <String>['Alpha', 'Beta', 'Gamma'],
+      );
+      var clock = DateTime.utc(2026, 12, 23, 12);
+      final governor = RecommendRequestGovernor(
+        minInterval: Duration.zero,
+        defaultCooldown: const Duration(seconds: 60),
+        now: () => clock,
+        sleep: (d) async {
+          clock = clock.add(d);
+        },
+      );
+      var failWith429 = true;
+      var detailCalls = 0;
+      var nextId = 2000;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RecommendDiscoveryScreen(
+            controller: controller,
+            currentSiteOriginForTest: () => 'https://example.invalid',
+            tagCacheForTest: ComicTagCache(kv: _MemoryKv()),
+            stateStoreForTest: DiscoveryStateStore(kv: _MemoryKv()),
+            modePreferenceStoreForTest: DiscoveryModePreferenceStore(
+              kv: _MemoryKv(),
+            ),
+            autoFirstStageEnrichForTest: true,
+            requestGovernorForTest: governor,
+            tagPageLoaderForTest: (tag, page) async {
+              return FetchComicResult(
+                comics: <ComicSimple>[
+                  for (var i = 0; i < 4; i++)
+                    _comic(nextId++, listedDate: clock),
+                ],
+                currentPage: page,
+                maxPage: 5,
+              );
+            },
+            comicTagLoaderForTest: (workId) async {
+              detailCalls++;
+              if (failWith429) {
+                throw const site.SiteHttpException(
+                  'HTTP 429 Too Many Requests',
+                  statusCode: 429,
+                );
+              }
+              return const <String>['Alpha'];
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // First load triggers auto-enrichment which hits HTTP 429 and opens circuit.
+      await tester.tap(find.byKey(wideDiscoverySearchButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(detailCalls, 1);
+      expect(governor.isCircuitOpen('https://example.invalid'), isTrue);
+
+      // Advance governor clock past the 60s cooldown so the circuit closes.
+      failWith429 = false;
+      clock = clock.add(const Duration(seconds: 61));
+      expect(governor.isCircuitOpen('https://example.invalid'), isFalse);
+
+      // Next eligible load must resume auto-enrichment without a session reset.
+      await tester.tap(find.byKey(wideDiscoveryNextButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(detailCalls, greaterThan(1));
     },
   );
 }

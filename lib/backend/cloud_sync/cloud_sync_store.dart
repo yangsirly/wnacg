@@ -5,6 +5,10 @@ import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/cloud_sync/cloud_sync_buckets.dart';
 import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
+import 'package:wnacg/lab/recommend/recommend_controller.dart'
+    show labTagRecommendController;
+import 'package:wnacg/lab/recommend/recommend_store.dart'
+    show recommendAccountScopeId;
 
 /// Separate from `wnacg.account.session.v1.`, which holds site cookies.
 const String cloudSyncSecretPrefix = 'wnacg.cloud_sync.v1.';
@@ -147,13 +151,34 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
 
   @override
   Future<void> writeProperties(Map<String, String> properties) async {
+    if (properties.isEmpty) {
+      return;
+    }
     final activeScope = _scopeProvider();
+    final activeScopeId = recommendAccountScopeId(activeScope);
+    final physicalProperties = <String, String>{};
+    ({String physicalKey, String value})? recommendEntry;
     for (final entry in properties.entries) {
       final physicalKey = cloudSyncPhysicalPropertyKeyForLogical(
         entry.key,
         accountScope: activeScope,
       );
-      await storage.writeProperty(physicalKey, entry.value);
+      if (entry.key == portableRecommendKey) {
+        recommendEntry = (physicalKey: physicalKey, value: entry.value);
+      } else {
+        physicalProperties[physicalKey] = entry.value;
+      }
+    }
+    if (physicalProperties.isNotEmpty) {
+      await storage.writeProperties(physicalProperties);
+    }
+    if (recommendEntry != null) {
+      await storage.writeRecommendPropertyAndSyncFeedback(
+        propertyKey: recommendEntry.physicalKey,
+        value: recommendEntry.value,
+        accountScope: activeScopeId,
+      );
+      await labTagRecommendController.reloadAfterExternalStorageWrite();
     }
   }
 

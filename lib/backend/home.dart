@@ -1,6 +1,7 @@
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/html_parse_runner.dart';
 import 'package:wnacg/backend/html_parsing_helpers.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
@@ -84,10 +85,34 @@ Future<HomePageResult> fetchHomePage({
 }) async {
   final response = await site.siteGet(host: host, path: '/', client: client);
   final baseUri = site.normalizeSiteHost(host);
+  return runSiteHtmlParse(
+    _parseHomePageTask,
+    _HomePageParseRequest(
+      html: response.body,
+      baseUri: baseUri,
+      requestUri: response.uri,
+    ),
+    html: response.body,
+  );
+}
+
+class _HomePageParseRequest {
+  final String html;
+  final Uri baseUri;
+  final Uri? requestUri;
+
+  const _HomePageParseRequest({
+    required this.html,
+    required this.baseUri,
+    required this.requestUri,
+  });
+}
+
+HomePageResult _parseHomePageTask(_HomePageParseRequest request) {
   return parseHomePageHtml(
-    response.body,
-    baseUri: baseUri,
-    requestUri: response.uri,
+    request.html,
+    baseUri: request.baseUri,
+    requestUri: request.requestUri,
   );
 }
 

@@ -113,6 +113,15 @@ class _FavouriteSessionSnapshot {
   });
 }
 
+class _FavouriteSessionPageReader {
+  final _FavouriteSessionSnapshot session;
+  final Future<FetchComicResult> Function(int page) readPage;
+  bool hasLoadedPage = false;
+  Future<void>? pendingBaseInit;
+
+  _FavouriteSessionPageReader({required this.session, required this.readPage});
+}
+
 bool _isSessionTokenCurrent(account.AccountSessionToken? token) {
   return token != null && account.isCurrentSession(token);
 }
@@ -178,6 +187,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
   int _pagerGeneration = 0;
   Key _pagerKey = UniqueKey();
   late _FavouriteSessionSnapshot _pagerSession;
+  _FavouriteSessionPageReader? _pageReader;
   late LoginState _observedLoginState;
   late String _observedHost;
   late int _observedSessionVersion;
@@ -215,11 +225,32 @@ class _FavouriteScreenState extends State<FavouriteScreen>
 
   void _resetPager() {
     _shareCapture = null;
+    _pageReader = null;
     _pagerGeneration++;
     _pagerKey = UniqueKey();
     _pagerSession = _capturePagerSession();
     _pendingMembershipRefresh = false;
     _observedFavoritesRevision = fm.favorites.revision;
+  }
+
+  void _clearPageReaderIfMatches(_FavouriteSessionPageReader? entry) {
+    if (entry != null && identical(_pageReader, entry)) {
+      _pageReader = null;
+    }
+  }
+
+  _FavouriteSessionPageReader _createPageReader(
+    _FavouriteSessionSnapshot session,
+  ) {
+    return _FavouriteSessionPageReader(
+      session: session,
+      readPage: account.favoritePageReader(
+        host: session.originHost,
+        partitionId: session.partitionId,
+        expectedSession: session.sessionToken,
+        cancelled: () => !_isSessionSnapshotCurrent(session),
+      ),
+    );
   }
 
   bool _isSessionSnapshotCurrent(_FavouriteSessionSnapshot snapshot) {
@@ -325,6 +356,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
 
   @override
   void dispose() {
+    _pageReader = null;
     _partitionLoadSeq++;
     _localStatusLoadSeq++;
     downloads.downloadBusy.removeListener(_onDownloadBusyChanged);
@@ -1430,14 +1462,41 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     if (!_ensureSessionSnapshotCurrent(session)) {
       throw const account.AccountSessionChangedException();
     }
+    final isFirstPage = page <= 1;
+    _FavouriteSessionPageReader? entry;
+    Completer<void>? baseInitCompleter;
     try {
-      final result = await account.favoriteList(
-        host: session.originHost,
-        partitionId: session.partitionId,
-        page: page,
-        expectedSession: session.sessionToken,
-      );
+      while (true) {
+        var current = _pageReader;
+        final matchesSession =
+            current != null && identical(current.session, session);
+        if (!matchesSession ||
+            (isFirstPage &&
+                (current.hasLoadedPage || current.pendingBaseInit != null))) {
+          current = _createPageReader(session);
+          _pageReader = current;
+        }
+        final pendingInit = current.pendingBaseInit;
+        if (pendingInit != null) {
+          await pendingInit;
+          if (!_ensureSessionSnapshotCurrent(session)) {
+            _clearPageReaderIfMatches(current);
+            throw const account.AccountSessionChangedException();
+          }
+          continue;
+        }
+        entry = current;
+        if (!entry.hasLoadedPage) {
+          baseInitCompleter = Completer<void>();
+          entry.pendingBaseInit = baseInitCompleter.future;
+        }
+        break;
+      }
+
+      final result = await entry.readPage(page);
+      entry.hasLoadedPage = true;
       if (!_ensureSessionSnapshotCurrent(session)) {
+        _clearPageReaderIfMatches(entry);
         throw const account.AccountSessionChangedException();
       }
       final token = session.sessionToken;
@@ -1446,8 +1505,30 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       }
       return result;
     } on account.AccountSessionChangedException {
+      _clearPageReaderIfMatches(entry);
       _triggerSessionRefreshForSnapshot(session);
       rethrow;
+    } on account.AccountRequestCancelledException {
+      _clearPageReaderIfMatches(entry);
+      _triggerSessionRefreshForSnapshot(session);
+      throw const account.AccountSessionChangedException();
+    } on account.AccountException catch (error) {
+      if (error.kind == account.AccountErrorKind.noLogin ||
+          error.kind == account.AccountErrorKind.unsupportedRoute) {
+        _clearPageReaderIfMatches(entry);
+        _triggerSessionRefreshForSnapshot(session);
+      }
+      rethrow;
+    } finally {
+      if (baseInitCompleter != null) {
+        if (entry != null &&
+            identical(entry.pendingBaseInit, baseInitCompleter.future)) {
+          entry.pendingBaseInit = null;
+        }
+        if (!baseInitCompleter.isCompleted) {
+          baseInitCompleter.complete();
+        }
+      }
     }
   }
 

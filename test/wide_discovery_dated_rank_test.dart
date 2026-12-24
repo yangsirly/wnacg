@@ -338,5 +338,76 @@ void main() {
       expect(ids.take(6).toList(), <int>[101, 102, 103, 104, 105, 106]);
       expect(ids.indexOf(fixture.ids['olderDeep']!), greaterThan(5));
     });
+
+    test(
+      '2 selected recent page-2 works with age tier 0 do not block a qualified 24-month classic',
+      () {
+        final profile = _profileWith(<String, double>{
+          for (var i = 0; i < 14; i++) 't$i': 0.95 - i * 0.03,
+        });
+        final byTag = <String, List<ComicSimple>>{
+          // Two recent page-2 works (age tier 0) naturally rank at slots 0 and 6.
+          't0': <ComicSimple>[
+            _comic(201, listedDate: DateTime.utc(2026, 12, 10)),
+          ],
+          't1': <ComicSimple>[
+            _comic(101, listedDate: DateTime.utc(2026, 12, 9)),
+          ],
+          't2': <ComicSimple>[
+            _comic(102, listedDate: DateTime.utc(2026, 12, 8)),
+          ],
+          't3': <ComicSimple>[
+            _comic(103, listedDate: DateTime.utc(2026, 12, 7)),
+          ],
+          't4': <ComicSimple>[
+            _comic(104, listedDate: DateTime.utc(2026, 12, 6)),
+          ],
+          't5': <ComicSimple>[
+            _comic(105, listedDate: DateTime.utc(2026, 12, 5)),
+          ],
+          't6': <ComicSimple>[
+            _comic(202, listedDate: DateTime.utc(2026, 12, 4)),
+          ],
+          't7': <ComicSimple>[
+            _comic(106, listedDate: DateTime.utc(2026, 12, 3)),
+          ],
+          't8': <ComicSimple>[
+            _comic(107, listedDate: DateTime.utc(2026, 12, 2)),
+          ],
+          't9': <ComicSimple>[
+            _comic(108, listedDate: DateTime.utc(2026, 12, 1)),
+          ],
+          't10': <ComicSimple>[
+            _comic(109, listedDate: DateTime.utc(2026, 11, 25)),
+          ],
+          't11': <ComicSimple>[
+            _comic(110, listedDate: DateTime.utc(2026, 11, 20)),
+          ],
+          't12': <ComicSimple>[
+            _comic(111, listedDate: DateTime.utc(2026, 11, 15)),
+          ],
+          // Qualified 24-month classic (score 0.56 >= 0.95 * 0.5 = 0.475)
+          't13': <ComicSimple>[
+            _comic(999, listedDate: DateTime.utc(2024, 6, 1)),
+          ],
+        };
+
+        final picks = rankWidePicks(
+          profile: profile,
+          byTag: byTag,
+          excludedIds: const <int>{},
+          seenIds: const <int>{},
+          deeperIds: const <int>{201, 202, 999},
+          limit: 12,
+        );
+
+        final ids = picks.map((p) => p.comic.id).toList();
+        expect(ids, hasLength(12));
+        expect(ids, contains(201));
+        expect(ids, contains(202));
+        expect(ids, contains(999));
+        expect(ids[11], 999);
+      },
+    );
   });
 }

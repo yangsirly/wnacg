@@ -112,17 +112,52 @@ class FolderTagCheckpointStore {
   FolderTagCheckpointStore({RecommendKvStore? kv})
     : _kv = kv ?? const StorageRecommendKvStore();
 
+  Future<Map<String, String>> _readMany(Iterable<String> keys) async {
+    final keyList = keys.toList(growable: false);
+    if (keyList.isEmpty) {
+      return <String, String>{};
+    }
+    final kv = _kv;
+    if (kv is BatchRecommendKvStore) {
+      return kv.readBatch(keyList);
+    }
+    final result = <String, String>{};
+    for (final key in keyList) {
+      final value = await kv.read(key);
+      if (value.isNotEmpty) {
+        result[key] = value;
+      }
+    }
+    return result;
+  }
+
+  Future<void> _writeMany(Map<String, String> entries) async {
+    if (entries.isEmpty) {
+      return;
+    }
+    final kv = _kv;
+    if (kv is BatchRecommendKvStore) {
+      await kv.writeBatch(entries);
+      return;
+    }
+    for (final entry in entries.entries) {
+      await kv.write(entry.key, entry.value);
+    }
+  }
+
   Future<void> resetSession() {
     _generation++;
     _sessionResetFailed = false;
     return _queue.run(() async {
       try {
-        await _kv.write(folderTagCheckpointPropertyPrefix, '');
-        for (var bucket = 0; bucket < _bucketCount; bucket++) {
-          await _kv.write(_bucketKey(bucket), '');
-        }
         final scope = _newCheckpointScope();
-        await _kv.write(_folderTagCheckpointScopeProperty, scope ?? '');
+        final entries = <String, String>{
+          folderTagCheckpointPropertyPrefix: '',
+          for (var bucket = 0; bucket < _bucketCount; bucket++)
+            _bucketKey(bucket): '',
+          _folderTagCheckpointScopeProperty: scope ?? '',
+        };
+        await _writeMany(entries);
       } catch (_) {
         _sessionResetFailed = true;
         rethrow;
@@ -147,10 +182,16 @@ class FolderTagCheckpointStore {
     if (_sessionResetFailed) {
       return FolderTagCheckpoint._(this, scopeKey, nowMs, generation, false);
     }
-    var nonce = await _kv.read(_folderTagCheckpointScopeProperty);
+    final meta = await _readMany(const <String>[
+      _folderTagCheckpointScopeProperty,
+      folderTagCheckpointPropertyPrefix,
+    ]);
     checkScope();
-    if (generation != _generation)
+    if (generation != _generation) {
       throw StateError('Checkpoint session changed');
+    }
+    var nonce = meta[_folderTagCheckpointScopeProperty] ?? '';
+    var active = meta[folderTagCheckpointPropertyPrefix] ?? '';
     if (!_opaqueId.hasMatch(nonce)) {
       final created = _newCheckpointScope();
       if (created == null) {
@@ -158,10 +199,12 @@ class FolderTagCheckpointStore {
       }
       await _kv.write(_folderTagCheckpointScopeProperty, created);
       nonce = created;
+      active = '';
     }
     checkScope();
-    if (generation != _generation)
+    if (generation != _generation) {
       throw StateError('Checkpoint session changed');
+    }
     final localScopeKey = sha256
         .convert(utf8.encode('$nonce|$scopeKey'))
         .toString();
@@ -172,14 +215,18 @@ class FolderTagCheckpointStore {
       generation,
       true,
     );
-    final active = await _kv.read(folderTagCheckpointPropertyPrefix);
-    checkScope();
     if (active != localScopeKey) return checkpoint;
+    final bucketValues = await _readMany(<String>[
+      for (var bucket = 0; bucket < _bucketCount; bucket++) _bucketKey(bucket),
+    ]);
+    checkScope();
+    if (generation != _generation) {
+      throw StateError('Checkpoint session changed');
+    }
     final now = nowMs();
     for (var bucket = 0; bucket < _bucketCount; bucket++) {
       checkScope();
-      final raw = await _kv.read(_bucketKey(bucket));
-      checkScope();
+      final raw = bucketValues[_bucketKey(bucket)] ?? '';
       // Length first: never parse an unbounded/corrupt stored payload.
       if (raw.isEmpty || raw.length > _bucketByteLimit) continue;
       try {
@@ -246,9 +293,15 @@ class FolderTagCheckpointStore {
 
     checkCurrent();
     if (!checkpoint._persistent || _sessionResetFailed) return;
-    await _kv.write(folderTagCheckpointPropertyPrefix, checkpoint.scopeKey);
-    checkCurrent();
-    for (final bucket in checkpoint._dirty.toList()) {
+    final dirtyBuckets = checkpoint._dirty.toList(growable: false);
+    if (dirtyBuckets.isEmpty) {
+      checkpoint._pending = 0;
+      return;
+    }
+    final entries = <String, String>{
+      folderTagCheckpointPropertyPrefix: checkpoint.scopeKey,
+    };
+    for (final bucket in dirtyBuckets) {
       checkCurrent();
       final payload = jsonEncode(<String, Object?>{
         'v': 1,
@@ -261,11 +314,13 @@ class FolderTagCheckpointStore {
       if (utf8.encode(payload).length > _bucketByteLimit) {
         throw StateError('Checkpoint bucket exceeds byte limit');
       }
-      await _kv.write(_bucketKey(bucket), payload);
-      checkpoint._dirty.remove(bucket);
-      checkScope();
+      entries[_bucketKey(bucket)] = payload;
     }
+    checkCurrent();
+    await _writeMany(entries);
+    checkpoint._dirty.removeAll(dirtyBuckets);
     checkpoint._pending = 0;
+    checkScope();
   });
 }
 

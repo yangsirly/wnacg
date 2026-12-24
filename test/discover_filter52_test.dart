@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/convert.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/discover_filter.dart';
 import 'package:wnacg/lab/discover/discover_matcher.dart';
@@ -409,6 +410,255 @@ void main() {
           viaScriptConvert: false,
         ).formatLabel(),
         '已读至末页·本地记录',
+      );
+    },
+  );
+
+  test(
+    'preserves exact interleaved rule order across all targets and duplicate workDislike IDs',
+    () {
+      const matcher = DiscoverTextMatcher();
+      final item = _item(42, 'Alpha Series Special');
+      final nonPositive = _item(0, 'Zero ID Series');
+      final rules = DiscoverRuleSet(const <DiscoverRule>[
+        DiscoverRule(
+          id: 'ex-title',
+          kind: DiscoverRuleKind.exclude,
+          keyword: 'alpha',
+          target: DiscoverRuleTarget.title,
+        ),
+        DiscoverRule(
+          id: 'ex-work-1',
+          kind: DiscoverRuleKind.exclude,
+          keyword: '42',
+          target: DiscoverRuleTarget.workDislike,
+        ),
+        DiscoverRule(
+          id: 'ex-tag',
+          kind: DiscoverRuleKind.exclude,
+          keyword: 'spoiler',
+          target: DiscoverRuleTarget.tag,
+        ),
+        DiscoverRule(
+          id: 'ex-work-invalid',
+          kind: DiscoverRuleKind.exclude,
+          keyword: 'not-a-number',
+          target: DiscoverRuleTarget.workDislike,
+        ),
+        DiscoverRule(
+          id: 'ex-uploader',
+          kind: DiscoverRuleKind.exclude,
+          keyword: 'uid-99',
+          target: DiscoverRuleTarget.uploader,
+        ),
+        DiscoverRule(
+          id: 'ex-work-2',
+          kind: DiscoverRuleKind.exclude,
+          keyword: ' 42 ',
+          target: DiscoverRuleTarget.workDislike,
+        ),
+        DiscoverRule(
+          id: 'ex-completed',
+          kind: DiscoverRuleKind.exclude,
+          keyword: 'completed',
+          target: DiscoverRuleTarget.completed,
+        ),
+        DiscoverRule(
+          id: 'ex-series',
+          kind: DiscoverRuleKind.exclude,
+          keyword: 'alpha series',
+          target: DiscoverRuleTarget.seriesDislike,
+        ),
+        DiscoverRule(
+          id: 'ex-work-3',
+          kind: DiscoverRuleKind.exclude,
+          keyword: '42',
+          note: 'dup',
+          target: DiscoverRuleTarget.workDislike,
+        ),
+      ]);
+      final metadata = <String, DiscoverDetailMetadata>{
+        item.stableKey: const DiscoverDetailMetadata(
+          tags: <String>['fantasy', 'spoiler'],
+          uploaderName: 'UploaderA',
+          uploaderUid: 'uid-99',
+          completed: true,
+        ),
+      };
+
+      final result = matcher.evaluateWithMetadata(
+        items: <DiscoverLoadedItem>[item, nonPositive],
+        rules: rules,
+        metadata: metadata,
+      );
+
+      final evaluated = result.allItems.first;
+      expect(evaluated.excludeMatches.map((m) => m.rule.id).toList(), <String>[
+        'ex-title',
+        'ex-work-1',
+        'ex-tag',
+        'ex-uploader',
+        'ex-work-2',
+        'ex-completed',
+        'ex-series',
+        'ex-work-3',
+      ]);
+      expect(
+        evaluated.excludeMatches.every((m) => !m.viaScriptConvert),
+        isTrue,
+      );
+      expect(
+        evaluated.filterExplanation,
+        '已按排除隐藏：alpha、42、spoiler、uid-99、42、已读至末页、alpha series、42·dup',
+      );
+      expect(result.allItems[1].isExcluded, isFalse);
+      expect(result.visibleFilteredItems.map((e) => e.item.comic.id), <int>[0]);
+    },
+  );
+
+  test(
+    'preserves viaScriptConvert precedence on mixed Traditional/Simplified metadata and null converter',
+    () {
+      final converter = ZhConverter.fromDictionaries(
+        phrasesText: '',
+        charactersText: '體\t体\n漢\t汉\n組\t组\n',
+      );
+      final foldingMatcher = DiscoverTextMatcher(t2sConverter: converter);
+      const rawMatcher = DiscoverTextMatcher();
+
+      final tradFirst = _item(101, '普通標題');
+      final simpFirst = _item(102, '普通标题');
+      final rules = DiscoverRuleSet(const <DiscoverRule>[
+        DiscoverRule(
+          id: 'sub-tag',
+          kind: DiscoverRuleKind.subscribe,
+          keyword: '繁体',
+          target: DiscoverRuleTarget.tag,
+        ),
+        DiscoverRule(
+          id: 'sub-uploader',
+          kind: DiscoverRuleKind.subscribe,
+          keyword: '汉化组',
+          target: DiscoverRuleTarget.uploader,
+        ),
+      ]);
+      final metadata = <String, DiscoverDetailMetadata>{
+        tradFirst.stableKey: const DiscoverDetailMetadata(
+          tags: <String>['繁體', '繁体'],
+          uploaderName: '漢化組',
+        ),
+        simpFirst.stableKey: const DiscoverDetailMetadata(
+          tags: <String>['繁体', '繁體'],
+          uploaderName: '汉化组',
+        ),
+      };
+
+      final foldedResult = foldingMatcher.evaluateWithMetadata(
+        items: <DiscoverLoadedItem>[tradFirst, simpFirst],
+        rules: rules,
+        metadata: metadata,
+      );
+      expect(
+        foldedResult.allItems[0].subscriptionMatches
+            .map((m) => (m.rule.id, m.viaScriptConvert))
+            .toList(),
+        <(String, bool)>[('sub-tag', true), ('sub-uploader', true)],
+      );
+      expect(
+        foldedResult.allItems[1].subscriptionMatches
+            .map((m) => (m.rule.id, m.viaScriptConvert))
+            .toList(),
+        <(String, bool)>[('sub-tag', false), ('sub-uploader', false)],
+      );
+
+      final rawResult = rawMatcher.evaluateWithMetadata(
+        items: <DiscoverLoadedItem>[tradFirst, simpFirst],
+        rules: rules,
+        metadata: metadata,
+      );
+      // Without converter, tradFirst still hits the second tag ('繁体') directly
+      // and misses the Traditional uploaderName ('漢化組').
+      expect(
+        rawResult.allItems[0].subscriptionMatches
+            .map((m) => (m.rule.id, m.viaScriptConvert))
+            .toList(),
+        <(String, bool)>[('sub-tag', false)],
+      );
+      expect(
+        rawResult.allItems[1].subscriptionMatches
+            .map((m) => (m.rule.id, m.viaScriptConvert))
+            .toList(),
+        <(String, bool)>[('sub-tag', false), ('sub-uploader', false)],
+      );
+    },
+  );
+
+  test(
+    'preserves keepException rescue order and explanation across interleaved rules',
+    () {
+      const matcher = DiscoverTextMatcher();
+      final rescuedItem = _item(77, 'Featured Anthology');
+      final rules = DiscoverRuleSet(const <DiscoverRule>[
+        DiscoverRule(
+          id: 'ex-work',
+          kind: DiscoverRuleKind.exclude,
+          keyword: '77',
+          target: DiscoverRuleTarget.workDislike,
+        ),
+        DiscoverRule(
+          id: 'ex-tag',
+          kind: DiscoverRuleKind.exclude,
+          keyword: 'spoiler',
+          target: DiscoverRuleTarget.tag,
+        ),
+        DiscoverRule(
+          id: 'keep-tag',
+          kind: DiscoverRuleKind.keepException,
+          keyword: 'favorite',
+          target: DiscoverRuleTarget.tag,
+        ),
+        DiscoverRule(
+          id: 'keep-title',
+          kind: DiscoverRuleKind.keepException,
+          keyword: 'anthology',
+          target: DiscoverRuleTarget.title,
+        ),
+        DiscoverRule(
+          id: 'keep-completed',
+          kind: DiscoverRuleKind.keepException,
+          keyword: 'completed',
+          target: DiscoverRuleTarget.completed,
+        ),
+      ]);
+      final metadata = <String, DiscoverDetailMetadata>{
+        rescuedItem.stableKey: const DiscoverDetailMetadata(
+          tags: <String>['spoiler', 'favorite'],
+          completed: true,
+        ),
+      };
+
+      final result = matcher.evaluateWithMetadata(
+        items: <DiscoverLoadedItem>[rescuedItem],
+        rules: rules,
+        metadata: metadata,
+      );
+
+      expect(result.excludedCount, 0);
+      expect(result.rescuedCount, 1);
+      expect(result.visibleFilteredItems.length, 1);
+      final evaluated = result.allItems.single;
+      expect(evaluated.isRescuedByException, isTrue);
+      expect(evaluated.excludeMatches.map((m) => m.rule.id).toList(), <String>[
+        'ex-work',
+        'ex-tag',
+      ]);
+      expect(
+        evaluated.exceptionMatches.map((m) => m.rule.id).toList(),
+        <String>['keep-tag', 'keep-title', 'keep-completed'],
+      );
+      expect(
+        evaluated.filterExplanation,
+        '优先保留：favorite、anthology、已读至末页（覆盖排除：77、spoiler）',
       );
     },
   );

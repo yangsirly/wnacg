@@ -39,8 +39,11 @@ import 'dart:math' as math;
 
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart'
-    show CreatorTitleEvidence, WatchedArtist, matchCreatorTitle;
+    show CreatorTitleEvidence, WatchedArtist, matchWatchedCreatorTitle;
+import 'package:wnacg/lab/discover/discover_filter.dart'
+    show DiscoverDetailMetadata;
 
+import 'discover_exclusion_bridge.dart';
 import 'discovery_mixer.dart';
 import 'recommend_helpers.dart';
 import 'tag_engine.dart';
@@ -66,7 +69,10 @@ const int _secondDeepVisibilityWindow = 12;
 const int _olderDeepMinMonths = 3;
 const int _olderDeepMidTierMonths = 12;
 const int _olderDeepClassicTierMonths = 24;
-const double _olderDeepRelevanceFloorRatio = 0.5;
+
+/// Minimum relevance ratio against the strongest candidate score required for
+/// older-stratum deep promotion and session older-stratum candidate checks.
+const double olderDeepRelevanceFloorRatio = 0.5;
 const double _unrepresentedRelevanceFloorRatio = 0.5;
 
 /// Computes the default adaptive per-tag exposure ceiling for [limit] picks.
@@ -109,6 +115,8 @@ List<DiscoveryPick> rankWidePicks({
   Map<String, int>? tagMaxPages,
   List<DiscoveryPick> priorPicks = const <DiscoveryPick>[],
   List<WatchedArtist> watchedArtists = const <WatchedArtist>[],
+  BridgedDiscoverExclusions? discoverExclusions,
+  DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
 }) {
   if (limit <= 0 || byTag.isEmpty) {
     return const <DiscoveryPick>[];
@@ -164,6 +172,9 @@ List<DiscoveryPick> rankWidePicks({
       hardExcludedIds: hardExcludedIds,
       pageCount: resolvedPageCount,
       minPageCount: minPageCount,
+      title: pick.comic.title,
+      discoverExclusions: discoverExclusions,
+      discoverMetadata: discoverMetadataLookup?.call(pick.comic.id),
     )) {
       continue;
     }
@@ -179,12 +190,20 @@ List<DiscoveryPick> rankWidePicks({
     final isPriorSeen =
         priorSeenIds.contains(pick.comic.id) &&
         !effectiveSelected.contains(pick.comic.id);
-    final creatorBoost = watchedArtists.isEmpty
-        ? 0.0
+    final creatorResult = watchedArtists.isEmpty
+        ? (boost: 0.0, matchedCreators: const <String>[])
         : _wideCreatorBoost(pick.comic.title, watchedArtists);
+    final enrichedPick = creatorResult.matchedCreators.isEmpty
+        ? pick
+        : DiscoveryPick(
+            comic: pick.comic,
+            matchedTags: pick.matchedTags,
+            matchedCreators: creatorResult.matchedCreators,
+            score: pick.score,
+          );
     final candidate = _WideCandidate(
-      pick: pick,
-      rankingScore: quantizeRecommendScore(pick.score + creatorBoost),
+      pick: enrichedPick,
+      rankingScore: quantizeRecommendScore(pick.score + creatorResult.boost),
       canonicalTags: canonicalTags,
       tagSetKey: canonicalTags.join('\x00'),
       baseOrder: i,
@@ -423,47 +442,78 @@ void _promoteDeepWork({
     }
   }
 
-  // When the batch is large enough, ensure a second distinct positive deep or
-  // older-listed work is visible in the second half without disturbing slot 0..5.
+  // When the batch is large enough, ensure a qualified older-tier classic
+  // (age tier >= 1) is not blocked by recent page-2 items (age tier 0), and
+  // otherwise ensure a second distinct positive deep work is visible without
+  // disturbing slots 0..5.
   if (limit >= _secondDeepVisibilityWindow &&
       selected.length >= _secondDeepVisibilityWindow &&
       firstDeepInWindow != null) {
+    final newestPositiveDate = _newestPositiveDate(positives);
+    var olderInWindowCount = 0;
+    for (var i = 0; i < _secondDeepVisibilityWindow; i++) {
+      final candidate = selected[i];
+      if (candidate.isPositiveDeep &&
+          _olderDeepAgeTier(candidate.listedDate, newestPositiveDate) >= 1) {
+        olderInWindowCount++;
+      }
+    }
     var deepCount = 0;
     for (final candidate in selected) {
       if (candidate.isPositiveDeep) {
         deepCount++;
       }
     }
-    if (deepCount < 2) {
-      final secondDeep = _selectDeepToPromote(
+    _WideCandidate? secondDeep;
+    if (olderInWindowCount == 0) {
+      secondDeep = _selectDeepToPromote(
+        positives,
+        exclude: <_WideCandidate>{firstDeepInWindow},
+        requireOlderTier: true,
+      );
+    }
+    if (secondDeep == null && deepCount < 2) {
+      secondDeep = _selectDeepToPromote(
         positives,
         exclude: <_WideCandidate>{firstDeepInWindow},
       );
-      if (secondDeep != null) {
-        final targetIndex = math.min(
-          _secondDeepVisibilityWindow - 1,
-          selected.length - 1,
-        );
-        final existingIndex = selected.indexOf(secondDeep);
-        if (existingIndex >= 0) {
-          if (existingIndex > targetIndex) {
-            selected.removeAt(existingIndex);
-            selected.insert(targetIndex, secondDeep);
-          }
-        } else {
+    }
+    if (secondDeep != null) {
+      final targetIndex = math.min(
+        _secondDeepVisibilityWindow - 1,
+        selected.length - 1,
+      );
+      final existingIndex = selected.indexOf(secondDeep);
+      if (existingIndex >= 0) {
+        if (existingIndex > targetIndex) {
+          selected.removeAt(existingIndex);
           selected.insert(targetIndex, secondDeep);
-          if (selected.length > limit) {
-            selected.removeLast();
-          }
+        }
+      } else {
+        selected.insert(targetIndex, secondDeep);
+        if (selected.length > limit) {
+          selected.removeLast();
         }
       }
     }
   }
 }
 
+DateTime? _newestPositiveDate(List<_WideCandidate> positives) {
+  DateTime? newest;
+  for (final candidate in positives) {
+    final date = candidate.listedDate;
+    if (date != null && (newest == null || date.isAfter(newest))) {
+      newest = date;
+    }
+  }
+  return newest;
+}
+
 _WideCandidate? _selectDeepToPromote(
   List<_WideCandidate> positives, {
   Set<_WideCandidate> exclude = const <_WideCandidate>{},
+  bool requireOlderTier = false,
 }) {
   var strongestPositiveScore = double.negativeInfinity;
   var strongestSingleTagScore = double.negativeInfinity;
@@ -485,10 +535,10 @@ _WideCandidate? _selectDeepToPromote(
     }
   }
   final multiTagFloor = strongestPositiveScore > 0.0
-      ? strongestPositiveScore * _olderDeepRelevanceFloorRatio
+      ? strongestPositiveScore * olderDeepRelevanceFloorRatio
       : 0.0;
   final singleTagFloor = strongestSingleTagScore > 0.0
-      ? strongestSingleTagScore * _olderDeepRelevanceFloorRatio
+      ? strongestSingleTagScore * olderDeepRelevanceFloorRatio
       : 0.0;
 
   _WideCandidate? bestDeep;
@@ -504,7 +554,8 @@ _WideCandidate? _selectDeepToPromote(
     if (candidate.pick.score < relevanceFloor) {
       continue;
     }
-    if (bestDeep == null || _compareWideCandidates(candidate, bestDeep) < 0) {
+    if (!requireOlderTier &&
+        (bestDeep == null || _compareWideCandidates(candidate, bestDeep) < 0)) {
       bestDeep = candidate;
     }
     final tier = _olderDeepAgeTier(candidate.listedDate, newestPositiveDate);
@@ -519,7 +570,7 @@ _WideCandidate? _selectDeepToPromote(
       bestOlderTier = tier;
     }
   }
-  return bestOlderDeep ?? bestDeep;
+  return requireOlderTier ? bestOlderDeep : (bestOlderDeep ?? bestDeep);
 }
 
 int _olderDeepAgeTier(DateTime? date, DateTime? newestPositiveDate) {
@@ -566,27 +617,53 @@ DateTime? _utcCalendarDate(DateTime? value) {
   return DateTime.utc(utc.year, utc.month, utc.day);
 }
 
-double _wideCreatorBoost(String title, List<WatchedArtist> watchedArtists) {
+/// Computes the bounded additive creator boost (`+0.35` marker / `+0.20` title)
+/// for a positive work matching a user-confirmed [WatchedArtist].
+double wideCreatorBoost(String title, List<WatchedArtist> watchedArtists) =>
+    _wideCreatorBoost(title, watchedArtists).boost;
+
+({double boost, List<String> matchedCreators}) _wideCreatorBoost(
+  String title,
+  List<WatchedArtist> watchedArtists,
+) {
   if (title.isEmpty || watchedArtists.isEmpty) {
-    return 0.0;
+    return (boost: 0.0, matchedCreators: const <String>[]);
   }
   var best = 0.0;
+  final markerMatched = <String>[];
+  final titleMatched = <String>[];
+  final seen = <String>{};
   for (final artist in watchedArtists) {
-    final match = matchCreatorTitle(title, artist);
+    final match = matchWatchedCreatorTitle(title, artist);
     if (match == null) {
       continue;
     }
-    final boost = match.evidence == CreatorTitleEvidence.artistMarker
+    final isMarker = match.evidence == CreatorTitleEvidence.artistMarker;
+    final boost = isMarker
         ? wideCreatorWatchMarkerBoost
         : wideCreatorWatchTitleBoost;
     if (boost > best) {
       best = boost;
-      if (best >= wideCreatorWatchMarkerBoost) {
-        break;
+    }
+    final name = artist.name.trim();
+    if (name.isNotEmpty && seen.add(name.toLowerCase())) {
+      if (isMarker) {
+        markerMatched.add(name);
+      } else {
+        titleMatched.add(name);
       }
     }
   }
-  return best;
+  if (best <= 0.0) {
+    return (boost: 0.0, matchedCreators: const <String>[]);
+  }
+  return (
+    boost: best,
+    matchedCreators: List<String>.unmodifiable(<String>[
+      ...markerMatched,
+      ...titleMatched,
+    ]),
+  );
 }
 
 int _compareWideCandidates(_WideCandidate a, _WideCandidate b) {

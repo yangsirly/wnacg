@@ -10,6 +10,7 @@ import '../basic/methods.dart';
 import '../configs/appearance.dart' show AppAppearanceTheme, appearance;
 import '../configs/host.dart';
 import '../lab/discover/discover_access.dart';
+import '../lab/discover/discover_filter.dart';
 import '../lab/discover/discover_models.dart';
 import '../lab/discover/discover_store.dart';
 import '../lab/discover/discover_matcher.dart';
@@ -65,11 +66,12 @@ class _RankScreenState extends State<RankScreen>
     (type: 'year', label: '年榜'),
   ];
 
-  late final List<ComicPagerController> _pagers = List<ComicPagerController>.generate(
-    _ranks.length,
-    (_) => ComicPagerController(),
-    growable: false,
-  );
+  late final List<ComicPagerController> _pagers =
+      List<ComicPagerController>.generate(
+        _ranks.length,
+        (_) => ComicPagerController(),
+        growable: false,
+      );
   final _saved = <_RankSlot, RankBrowsePosition?>{};
   final _pendingLoads = <_RankSlot>{};
   final _pendingWrites = <_RankSlot>{};
@@ -97,9 +99,7 @@ class _RankScreenState extends State<RankScreen>
 
   void _openSearch() {
     Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => const SearchScreen(keyword: ''),
-      ),
+      MaterialPageRoute<void>(builder: (_) => const SearchScreen(keyword: '')),
     );
   }
 
@@ -119,9 +119,7 @@ class _RankScreenState extends State<RankScreen>
           tooltip: filter.isActive
               ? '分类筛选（已选 ${filter.categoryIds.length} 项）'
               : '筛选分类',
-          color: filter.isActive
-              ? Theme.of(context).colorScheme.primary
-              : null,
+          color: filter.isActive ? Theme.of(context).colorScheme.primary : null,
           icon: Icon(
             filter.isActive
                 ? Icons.filter_alt_rounded
@@ -131,18 +129,14 @@ class _RankScreenState extends State<RankScreen>
         ),
         IconButton(
           key: rankPositionActionKey,
-          tooltip: saved == null
-              ? '记住当前位置'
-              : '已存第 ${saved.page} 页位置，点击管理',
+          tooltip: saved == null ? '记住当前位置' : '已存第 ${saved.page} 页位置，点击管理',
           color: saved == null ? null : Theme.of(context).colorScheme.primary,
           icon: Icon(
             saved == null
                 ? Icons.bookmark_add_outlined
                 : Icons.bookmark_rounded,
           ),
-          onPressed: busy
-              ? null
-              : () => unawaited(_onPositionActionPressed()),
+          onPressed: busy ? null : () => unawaited(_onPositionActionPressed()),
         ),
       ],
     );
@@ -186,8 +180,9 @@ class _RankScreenState extends State<RankScreen>
     if (_origin == origin && _index == index) return;
     final originChanged = _origin != origin;
     _slotGeneration++;
-    final contentGeneration =
-        originChanged ? ++_contentGeneration : _contentGeneration;
+    final contentGeneration = originChanged
+        ? ++_contentGeneration
+        : _contentGeneration;
     setState(() {
       _origin = origin;
       _index = index;
@@ -222,8 +217,9 @@ class _RankScreenState extends State<RankScreen>
         if (shouldBump) {
           _slotGeneration++;
         }
-        final contentGeneration =
-            shouldBump ? ++_contentGeneration : _contentGeneration;
+        final contentGeneration = shouldBump
+            ? ++_contentGeneration
+            : _contentGeneration;
         setState(() {
           _filterByOrigin[origin] = loaded;
           if (shouldBump) {
@@ -275,8 +271,9 @@ class _RankScreenState extends State<RankScreen>
     if (changed) {
       _slotGeneration++;
     }
-    final contentGeneration =
-        changed ? ++_contentGeneration : _contentGeneration;
+    final contentGeneration = changed
+        ? ++_contentGeneration
+        : _contentGeneration;
     setState(() {
       _filterByOrigin[origin] = next;
       if (changed) {
@@ -590,13 +587,24 @@ class _RankScreenState extends State<RankScreen>
         slot.origin != _origin) {
       return result;
     }
+    discoverFilterMetadata.setRules(DiscoverSource.rank, rules);
+    discoverFilterMetadata.setBridgedNeedsMetadata(bridged.needsTagMetadata);
+    if (!discoverFeedExclusionsEnabled) {
+      return result;
+    }
+    final matcher = await discoverMatcherProvider.ensureLoaded();
+    if (!mounted ||
+        contentGeneration != _contentGeneration ||
+        slot.origin != _origin) {
+      return result;
+    }
     final visible = await filterLoadedFeed(
       enabled: discoverFeedExclusionsEnabled,
       origin: slot.origin,
       source: DiscoverSource.rank,
       comics: result.comics,
       rules: rules,
-      matcher: discoverMatcherProvider.current,
+      matcher: matcher,
       bridgedPreferences: bridged,
       channelKey: slot.period,
       channelLabel: label,
@@ -818,8 +826,9 @@ class _RenderTabEnsureVisibleBoundary extends RenderProxyBox
     Rect? rect,
     Axis? axis,
   }) {
-    final currentOffset =
-        (outerPosition?.hasPixels ?? false) ? outerPosition!.pixels : 0.0;
+    final currentOffset = (outerPosition?.hasPixels ?? false)
+        ? outerPosition!.pixels
+        : 0.0;
     return RevealedOffset(
       offset: currentOffset,
       rect: rect ?? target.paintBounds,

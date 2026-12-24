@@ -1,14 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show HttpDate;
-import 'dart:isolate';
 import 'dart:typed_data' show BytesBuilder;
 
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/html_parse_runner.dart';
 import 'package:wnacg/backend/html_parsing_helpers.dart';
 import 'package:wnacg/basic/entities.dart';
+
+export 'package:wnacg/backend/html_parse_runner.dart'
+    show
+        SiteHtmlParseRunner,
+        defaultSiteHtmlIsolateOffloadBytes,
+        setSiteHtmlParseRunnerForTest;
 
 part 'site_frontend.dart';
 
@@ -25,10 +31,6 @@ const int defaultSiteMaxResponseBytes = 4 * 1024 * 1024; // 4 MiB
 
 /// Maximum number of paginated chapter pages fetched by [comicChapters].
 const int defaultMaxChapterPages = 20;
-
-/// Payload byte threshold at or above which comic detail and chapter HTML
-/// parsing is offloaded to a background isolate via [Isolate.run].
-const int defaultSiteHtmlIsolateOffloadBytes = 32 * 1024; // 32 KiB
 
 /// Default desktop-like User-Agent sent for guest browsing requests.
 const String defaultSiteUserAgent =
@@ -829,13 +831,17 @@ Future<FetchComicResult> fetchComic({
   final response = await siteGet(host: host, path: path, client: client);
   final baseUri = normalizeSiteHost(host);
   final isTagFilter = trimmedFilterName == 'tag';
-  return parseComicListHtml(
-    response.body,
-    baseUri: baseUri,
-    pageNumber: pageNumber,
-    requestUri: response.uri,
-    includeListedDate: isTagFilter,
-    expectedTag: isTagFilter ? trimmedFilterValue : null,
+  return runSiteHtmlParse(
+    _parseComicListTask,
+    _ComicListParseRequest(
+      html: response.body,
+      baseUri: baseUri,
+      pageNumber: pageNumber,
+      requestUri: response.uri,
+      includeListedDate: isTagFilter,
+      expectedTag: isTagFilter ? trimmedFilterValue : null,
+    ),
+    html: response.body,
   );
 }
 
@@ -883,12 +889,16 @@ Future<SearchComicResult> searchComicPage({
     client: client,
   );
   final baseUri = normalizeSiteHost(host);
-  return parseSearchComicListHtml(
-    response.body,
-    baseUri: baseUri,
-    pageNumber: pageNumber,
-    requestUri: response.uri,
-    sort: normalizedSort,
+  return runSiteHtmlParse(
+    _parseSearchComicListTask,
+    _SearchComicListParseRequest(
+      html: response.body,
+      baseUri: baseUri,
+      pageNumber: pageNumber,
+      requestUri: response.uri,
+      sort: normalizedSort,
+    ),
+    html: response.body,
   );
 }
 
@@ -950,11 +960,15 @@ Future<FetchComicResult> rankComic({
 
   final response = await siteGet(host: host, path: path, client: client);
   final baseUri = normalizeSiteHost(host);
-  return parseComicListHtml(
-    response.body,
-    baseUri: baseUri,
-    pageNumber: pageNumber,
-    requestUri: response.uri,
+  return runSiteHtmlParse(
+    _parseComicListTask,
+    _ComicListParseRequest(
+      html: response.body,
+      baseUri: baseUri,
+      pageNumber: pageNumber,
+      requestUri: response.uri,
+    ),
+    html: response.body,
   );
 }
 
@@ -973,87 +987,92 @@ Future<ComicInfoResult> comicInfo({
     client: client,
   );
   final baseUri = normalizeSiteHost(host);
+  return runSiteHtmlParse(
+    _parseComicInfoTask,
+    _ComicInfoParseRequest(
+      html: response.body,
+      baseUri: baseUri,
+      requestUri: response.uri,
+    ),
+    html: response.body,
+  );
+}
+
+class _ComicListParseRequest {
+  final String html;
+  final Uri baseUri;
+  final int pageNumber;
+  final Uri? requestUri;
+  final bool includeListedDate;
+  final String? expectedTag;
+
+  const _ComicListParseRequest({
+    required this.html,
+    required this.baseUri,
+    required this.pageNumber,
+    required this.requestUri,
+    this.includeListedDate = false,
+    this.expectedTag,
+  });
+}
+
+FetchComicResult _parseComicListTask(_ComicListParseRequest request) {
+  return parseComicListHtml(
+    request.html,
+    baseUri: request.baseUri,
+    pageNumber: request.pageNumber,
+    requestUri: request.requestUri,
+    includeListedDate: request.includeListedDate,
+    expectedTag: request.expectedTag,
+  );
+}
+
+class _SearchComicListParseRequest {
+  final String html;
+  final Uri baseUri;
+  final int pageNumber;
+  final Uri? requestUri;
+  final String sort;
+
+  const _SearchComicListParseRequest({
+    required this.html,
+    required this.baseUri,
+    required this.pageNumber,
+    required this.requestUri,
+    required this.sort,
+  });
+}
+
+SearchComicResult _parseSearchComicListTask(
+  _SearchComicListParseRequest request,
+) {
+  return parseSearchComicListHtml(
+    request.html,
+    baseUri: request.baseUri,
+    pageNumber: request.pageNumber,
+    requestUri: request.requestUri,
+    sort: request.sort,
+  );
+}
+
+class _ComicInfoParseRequest {
+  final String html;
+  final Uri baseUri;
+  final Uri? requestUri;
+
+  const _ComicInfoParseRequest({
+    required this.html,
+    required this.baseUri,
+    required this.requestUri,
+  });
+}
+
+ComicInfoResult _parseComicInfoTask(_ComicInfoParseRequest request) {
   return parseComicInfoHtml(
-    response.body,
-    baseUri: baseUri,
-    requestUri: response.uri,
+    request.html,
+    baseUri: request.baseUri,
+    requestUri: request.requestUri,
   );
-}
-
-/// Executes a pure-Dart HTML parse task, offloading to a background isolate
-/// when [offload] is true.
-typedef SiteHtmlParseRunner =
-    Future<R> Function<Q, R>(
-      R Function(Q request) task,
-      Q request, {
-      required bool offload,
-    });
-
-SiteHtmlParseRunner? _htmlParseRunner;
-
-/// Sets a test override for how site HTML parse tasks are dispatched (inline vs
-/// background isolate). Passing `null` restores the default [Isolate.run]
-/// runner.
-void setSiteHtmlParseRunnerForTest(SiteHtmlParseRunner? runner) {
-  _htmlParseRunner = runner;
-}
-
-Future<R> _defaultSiteHtmlParseRunner<Q, R>(
-  R Function(Q request) task,
-  Q request, {
-  required bool offload,
-}) async {
-  if (offload) {
-    return Isolate.run(() => task(request));
-  }
-  return task(request);
-}
-
-bool _shouldOffloadHtmlParse(String html, int thresholdBytes) {
-  if (thresholdBytes <= 0) {
-    return true;
-  }
-  if (html.length >= thresholdBytes) {
-    return true;
-  }
-  if (html.length * 3 < thresholdBytes) {
-    return false;
-  }
-  var bytes = 0;
-  for (var i = 0; i < html.length; i++) {
-    final codeUnit = html.codeUnitAt(i);
-    if (codeUnit <= 0x7F) {
-      bytes += 1;
-    } else if (codeUnit <= 0x7FF) {
-      bytes += 2;
-    } else if (codeUnit >= 0xD800 &&
-        codeUnit <= 0xDBFF &&
-        i + 1 < html.length &&
-        html.codeUnitAt(i + 1) >= 0xDC00 &&
-        html.codeUnitAt(i + 1) <= 0xDFFF) {
-      bytes += 4;
-      i++;
-    } else {
-      bytes += 3;
-    }
-    if (bytes >= thresholdBytes) {
-      return true;
-    }
-  }
-  return false;
-}
-
-Future<R> _runSiteHtmlParse<Q, R>(
-  R Function(Q request) task,
-  Q request, {
-  required String html,
-}) {
-  final offload = _shouldOffloadHtmlParse(
-    html,
-    defaultSiteHtmlIsolateOffloadBytes,
-  );
-  final runner = _htmlParseRunner ?? _defaultSiteHtmlParseRunner;
-  return runner(task, request, offload: offload);
 }
 
 class _SrPubMetadata {
@@ -1240,7 +1259,7 @@ Future<ComicDetailResult> comicDetail({
     client: client,
   );
   final baseUri = normalizeSiteHost(host);
-  final parsedFirstPage = await _runSiteHtmlParse(
+  final parsedFirstPage = await runSiteHtmlParse(
     _parseComicDetailFirstPageTask,
     _ComicDetailFirstPageParseRequest(
       html: firstResponse.body,
@@ -1294,7 +1313,7 @@ Future<FetchComicResult> comicChapters({
     client: client,
   );
   final baseUri = normalizeSiteHost(host);
-  final parsedFirstPage = await _runSiteHtmlParse(
+  final parsedFirstPage = await runSiteHtmlParse(
     _parseComicChaptersFirstPageTask,
     _ComicChaptersFirstPageParseRequest(
       html: firstResponse.body,
@@ -1403,7 +1422,7 @@ Future<FetchComicResult> _resolveComicChaptersFromFirstPage({
       path: nextPath,
       client: client,
     );
-    final parsedPage = await _runSiteHtmlParse(
+    final parsedPage = await runSiteHtmlParse(
       _parseComicChaptersPageTask,
       _ComicChaptersPageParseRequest(
         html: pageResponse.body,

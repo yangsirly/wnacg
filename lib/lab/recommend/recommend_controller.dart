@@ -140,6 +140,7 @@ class TagRecommendController extends ChangeNotifier {
   final bool _tracksDefaultStorage;
 
   Database? _boundDb;
+  int _boundFeedbackSyncEpoch = storage.recommendFeedbackSyncEpoch;
   String _boundAccountScope = recommendGuestAccountScope;
   bool _optInLoaded = false;
   Future<RecommendStoredState>? _inflightOptInLoad;
@@ -244,6 +245,20 @@ class TagRecommendController extends ChangeNotifier {
     } catch (_) {
       return '';
     }
+  }
+
+  /// Invalidates in-memory [RecommendStore] and controller caches after
+  /// external storage writes (such as Cloud Sync or local backup restore) and
+  /// reloads the latest opt-in and feedback state from storage.
+  Future<void> reloadAfterExternalStorageWrite() async {
+    _boundFeedbackSyncEpoch = storage.recommendFeedbackSyncEpoch;
+    _store.invalidateMemoryCache();
+    _stateEpoch++;
+    _styleEpoch++;
+    _optInLoaded = false;
+    _invalidateInflightOptInLoad();
+    _clearInMemoryComputation();
+    await ensureOptInLoaded(forceReload: true);
   }
 
   /// Resets in-memory controller state and invalidates [RecommendStore] memory
@@ -627,6 +642,12 @@ class TagRecommendController extends ChangeNotifier {
       }
       if (!identical(_boundDb, currentDb)) {
         _boundDb = currentDb;
+        shouldReset = true;
+      }
+      final currentFeedbackSyncEpoch = storage.recommendFeedbackSyncEpoch;
+      if (_boundFeedbackSyncEpoch != currentFeedbackSyncEpoch) {
+        _boundFeedbackSyncEpoch = currentFeedbackSyncEpoch;
+        _store.invalidateMemoryCache();
         shouldReset = true;
       }
     }
@@ -1253,7 +1274,8 @@ class TagRecommendController extends ChangeNotifier {
       return sameFolderExisting;
     }
 
-    final batchGovernor = ctx.expectedFolderSource is AccountOfficialFolderSource
+    final batchGovernor =
+        ctx.expectedFolderSource is AccountOfficialFolderSource
         ? _requestGovernor
         : null;
     final batchSiteOrigin = _currentNormalizedSiteOrigin();
@@ -1448,7 +1470,11 @@ class TagRecommendController extends ChangeNotifier {
     final sharedCache = fetchMissingTags ? _tagCache : null;
     final siteOrigin = _currentNormalizedSiteOrigin();
     if (sharedCache != null && siteOrigin.isNotEmpty) {
-      await sharedCache.load();
+      try {
+        await sharedCache.load();
+      } catch (_) {
+        // Disposable tag cache load failure must not abort folder scan.
+      }
       ensureContextValid();
     }
     // A verified checkpoint has per-card revisions and expiry. Do not fall
@@ -1550,28 +1576,29 @@ class TagRecommendController extends ChangeNotifier {
       }
     }
 
-    final readTags = fetchMissingTags
-        ? _buildWholeFolderTagReader(
+    final readMetadata = fetchMissingTags
+        ? _buildWholeFolderMetadataReader(
             source: source,
             ensureContextValid: ensureContextValid,
             ensureCheckpointContextValid: ctx.ensureCheckpointContextValid,
           )
         : null;
 
-    final pendingSharedCacheTags = <int, List<String>>{};
+    final pendingSharedCacheMetadata =
+        <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{};
     List<String>? resolveCachedTags(ComicSimple comic) {
       final fromCheckpoint = checkpoint?.lookup(comic);
       if (fromCheckpoint != null) {
         return fromCheckpoint;
       }
       if (sharedCache != null && siteOrigin.isNotEmpty) {
-        final fromShared = sharedCache.lookup(
+        final fromShared = sharedCache.lookupEntry(
           siteOrigin,
           comic.id,
           nowMs: _now().millisecondsSinceEpoch,
         );
-        if (fromShared != null && fromShared.isNotEmpty) {
-          return fromShared;
+        if (fromShared != null && fromShared.tagsFetched) {
+          return fromShared.tags;
         }
       }
       return null;
@@ -1580,13 +1607,17 @@ class TagRecommendController extends ChangeNotifier {
     Future<void> flushSharedCache() async {
       if (sharedCache == null ||
           siteOrigin.isEmpty ||
-          pendingSharedCacheTags.isEmpty) {
+          pendingSharedCacheMetadata.isEmpty) {
         return;
       }
-      final batch = Map<int, List<String>>.of(pendingSharedCacheTags);
-      pendingSharedCacheTags.clear();
+      final batch =
+          Map<
+            int,
+            ({List<String> tags, int? pageCount, int? favoriteCount})
+          >.of(pendingSharedCacheMetadata);
+      pendingSharedCacheMetadata.clear();
       try {
-        await sharedCache.putBatch(
+        await sharedCache.putMetadataBatch(
           siteOrigin,
           batch,
           nowMs: _now().millisecondsSinceEpoch,
@@ -1595,6 +1626,28 @@ class TagRecommendController extends ChangeNotifier {
         // Disposable shared tag cache write failure must not abort folder scan.
       }
     }
+
+    final Future<List<String>> Function(int id)? readTags = readMetadata != null
+        ? (int id) async {
+            final meta = await readMetadata(id);
+            final normalized = normalizeRecommendTagList(meta.tags);
+            if (sharedCache != null &&
+                siteOrigin.isNotEmpty &&
+                !meta.transientError &&
+                (normalized.isNotEmpty || meta.confirmedEmpty)) {
+              pendingSharedCacheMetadata[id] = (
+                tags: normalized,
+                pageCount: meta.pageCount,
+                favoriteCount: meta.favoriteCount,
+              );
+              if (pendingSharedCacheMetadata.length >=
+                  folderTagCheckpointBatchSize) {
+                await flushSharedCache();
+              }
+            }
+            return normalized;
+          }
+        : null;
 
     late final RecommendFolderSnapshot scanned;
     try {
@@ -1615,26 +1668,13 @@ class TagRecommendController extends ChangeNotifier {
                 (sharedCache != null && siteOrigin.isNotEmpty))
             ? resolveCachedTags
             : null,
-        onTagsFetched:
-            (checkpoint != null ||
-                (sharedCache != null && siteOrigin.isNotEmpty))
+        onTagsFetched: checkpoint != null
             ? (id, tags) async {
-                if (sharedCache != null &&
-                    siteOrigin.isNotEmpty &&
-                    tags.isNotEmpty) {
-                  pendingSharedCacheTags[id] = tags;
-                }
-                if (checkpoint != null) {
-                  await checkpoint.record(
-                    id,
-                    tags,
-                    checkScope: checkCheckpointScope,
-                  );
-                }
-                if (pendingSharedCacheTags.length >=
-                    folderTagCheckpointBatchSize) {
-                  await flushSharedCache();
-                }
+                await checkpoint.record(
+                  id,
+                  tags,
+                  checkScope: checkCheckpointScope,
+                );
               }
             : null,
         flushCheckpoint: () async {
@@ -1705,12 +1745,12 @@ class TagRecommendController extends ChangeNotifier {
     Future<bool?> Function(int missingCount)? confirmLargeTagLookup,
     void Function(int done, int total)? onTagProgress,
   }) async {
-    final readTags = _buildWholeFolderTagReader(
+    final readMetadata = _buildWholeFolderMetadataReader(
       source: source,
       ensureContextValid: ensureContextValid,
       ensureCheckpointContextValid: ensureCheckpointContextValid,
     );
-    if (readTags == null) {
+    if (readMetadata == null) {
       return (
         snapshot: baseSnapshot,
         remainingUntagged: comicsById.keys
@@ -1757,6 +1797,27 @@ class TagRecommendController extends ChangeNotifier {
         : null;
     ensureContextValid();
 
+    final sharedCache = _tagCache;
+    final siteOrigin = _currentNormalizedSiteOrigin();
+    var sharedCacheHits = const <int, ComicTagCacheEntry>{};
+    if (sharedCache != null && siteOrigin.isNotEmpty && comicsById.isNotEmpty) {
+      try {
+        await sharedCache.load();
+        ensureContextValid();
+        sharedCacheHits = await sharedCache.lookupEntryBatchAsync(
+          siteOrigin,
+          comicsById.keys,
+          nowMs: _now().millisecondsSinceEpoch,
+        );
+      } catch (error) {
+        if (_shouldAbortOnTagLookupError(error)) {
+          rethrow;
+        }
+        // Disposable shared tag cache lookup failure must not abort batch scan.
+      }
+      ensureContextValid();
+    }
+
     final cachedTags = checkpoint == null
         ? _buildReusableFetchedTags(
             folderId: baseSnapshot.folderId,
@@ -1769,96 +1830,132 @@ class TagRecommendController extends ChangeNotifier {
     final matchedIds = <int>{...baseSnapshot.taggedWorkIds};
     final fetchedTags = <int, List<String>>{...baseSnapshot.fetchedTags};
     final unmatchedIds = <int>{};
+    final negativeCachedIds = <int>{};
     for (final entry in comicsById.entries) {
       final id = entry.key;
       if (localTaggedIds.contains(id) || matchedIds.contains(id)) {
         continue;
       }
-      final rawCached = checkpoint?.lookup(entry.value) ?? cachedTags[id];
-      final normalized = rawCached == null
-          ? const <String>[]
-          : normalizeRecommendTagList(rawCached);
-      if (normalized.isNotEmpty) {
-        fetchedTags[id] = normalized;
-        if (matchedIds.length < maxRecommendFolderWorkIds) {
-          matchedIds.add(id);
+      final fromCheckpoint = checkpoint?.lookup(entry.value);
+      final sharedHit = sharedCacheHits[id];
+      final rawCached =
+          fromCheckpoint ??
+          (sharedHit != null && sharedHit.tagsFetched
+              ? sharedHit.tags
+              : cachedTags[id]);
+      if (rawCached != null) {
+        final normalized = normalizeRecommendTagList(rawCached);
+        if (normalized.isNotEmpty) {
+          fetchedTags[id] = normalized;
+          if (matchedIds.length < maxRecommendFolderWorkIds) {
+            matchedIds.add(id);
+          }
+        } else {
+          unmatchedIds.add(id);
+          negativeCachedIds.add(id);
         }
       } else {
         unmatchedIds.add(id);
       }
     }
 
-    if (unmatchedIds.isNotEmpty) {
-      final pendingIds = unmatchedIds.toList()..sort();
+    final pendingSharedCacheMetadata =
+        <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{};
+    Future<void> flushSharedCache() async {
+      if (sharedCache == null ||
+          siteOrigin.isEmpty ||
+          pendingSharedCacheMetadata.isEmpty) {
+        return;
+      }
+      final batch =
+          Map<
+            int,
+            ({List<String> tags, int? pageCount, int? favoriteCount})
+          >.of(pendingSharedCacheMetadata);
+      pendingSharedCacheMetadata.clear();
+      try {
+        await sharedCache.putMetadataBatch(
+          siteOrigin,
+          batch,
+          nowMs: _now().millisecondsSinceEpoch,
+        );
+      } catch (_) {
+        // Disposable shared tag cache write failure must not abort batch scan.
+      }
+    }
+
+    Future<void> fetchPending(List<int> pendingIds) async {
+      final total = pendingIds.length;
+      try {
+        for (var i = 0; i < total; i++) {
+          ensureContextValid();
+          final id = pendingIds[i];
+          final meta = await readMetadata(id);
+          final normalized = normalizeRecommendTagList(meta.tags);
+          if (sharedCache != null &&
+              siteOrigin.isNotEmpty &&
+              !meta.transientError &&
+              (normalized.isNotEmpty || meta.confirmedEmpty)) {
+            pendingSharedCacheMetadata[id] = (
+              tags: normalized,
+              pageCount: meta.pageCount,
+              favoriteCount: meta.favoriteCount,
+            );
+            if (pendingSharedCacheMetadata.length >=
+                folderTagCheckpointBatchSize) {
+              await flushSharedCache();
+            }
+          }
+          if (normalized.isNotEmpty) {
+            fetchedTags[id] = normalized;
+            unmatchedIds.remove(id);
+            if (matchedIds.length < maxRecommendFolderWorkIds) {
+              matchedIds.add(id);
+            }
+            await checkpoint?.record(
+              id,
+              normalized,
+              checkScope: checkCheckpointScope,
+            );
+          }
+          ensureContextValid();
+          onTagProgress?.call(i + 1, total);
+          ensureContextValid();
+        }
+      } catch (_) {
+        try {
+          await flushSharedCache();
+        } catch (_) {}
+        try {
+          await checkpoint?.flush(checkScope: checkCheckpointScope);
+        } catch (_) {}
+        rethrow;
+      }
+    }
+
+    final pendingIds =
+        unmatchedIds.where((id) => !negativeCachedIds.contains(id)).toList()
+          ..sort();
+    if (pendingIds.isNotEmpty) {
       final total = pendingIds.length;
       if (total >= 100 && confirmLargeTagLookup != null) {
         ensureContextValid();
         final shouldRead = await confirmLargeTagLookup(total);
         ensureContextValid();
         if (shouldRead == null) {
+          await flushSharedCache();
           await checkpoint?.flush(checkScope: checkCheckpointScope);
           throw const RecommendFolderSessionChangedException();
         }
         if (shouldRead) {
-          try {
-            for (var i = 0; i < total; i++) {
-              ensureContextValid();
-              final id = pendingIds[i];
-              final normalized = normalizeRecommendTagList(await readTags(id));
-              if (normalized.isNotEmpty) {
-                fetchedTags[id] = normalized;
-                unmatchedIds.remove(id);
-                if (matchedIds.length < maxRecommendFolderWorkIds) {
-                  matchedIds.add(id);
-                }
-                await checkpoint?.record(
-                  id,
-                  normalized,
-                  checkScope: checkCheckpointScope,
-                );
-              }
-              ensureContextValid();
-              onTagProgress?.call(i + 1, total);
-              ensureContextValid();
-            }
-          } catch (_) {
-            try {
-              await checkpoint?.flush(checkScope: checkCheckpointScope);
-            } catch (_) {}
-            rethrow;
-          }
+          await fetchPending(pendingIds);
         }
       } else {
-        try {
-          for (var i = 0; i < total; i++) {
-            ensureContextValid();
-            final id = pendingIds[i];
-            final normalized = normalizeRecommendTagList(await readTags(id));
-            if (normalized.isNotEmpty) {
-              fetchedTags[id] = normalized;
-              unmatchedIds.remove(id);
-              if (matchedIds.length < maxRecommendFolderWorkIds) {
-                matchedIds.add(id);
-              }
-              await checkpoint?.record(
-                id,
-                normalized,
-                checkScope: checkCheckpointScope,
-              );
-            }
-            ensureContextValid();
-            onTagProgress?.call(i + 1, total);
-            ensureContextValid();
-          }
-        } catch (_) {
-          try {
-            await checkpoint?.flush(checkScope: checkCheckpointScope);
-          } catch (_) {}
-          rethrow;
-        }
+        await fetchPending(pendingIds);
       }
     }
 
+    await flushSharedCache();
     await checkpoint?.flush(checkScope: checkCheckpointScope);
     ensureContextValid();
 
@@ -1988,7 +2085,17 @@ class TagRecommendController extends ChangeNotifier {
     );
   }
 
-  Future<List<String>> Function(int id)? _buildWholeFolderTagReader({
+  Future<
+    ({
+      List<String> tags,
+      int? pageCount,
+      int? favoriteCount,
+      bool confirmedEmpty,
+      bool transientError,
+    })
+  >
+  Function(int id)?
+  _buildWholeFolderMetadataReader({
     required OfficialFolderSource source,
     required void Function() ensureContextValid,
     required void Function() ensureCheckpointContextValid,
@@ -2003,13 +2110,26 @@ class TagRecommendController extends ChangeNotifier {
             ensureContextValid,
           );
           ensureCheckpointContextValid();
-          return tags;
+          final normalized = normalizeRecommendTagList(tags);
+          return (
+            tags: normalized,
+            pageCount: null,
+            favoriteCount: null,
+            confirmedEmpty: normalized.isEmpty,
+            transientError: false,
+          );
         } catch (error) {
           ensureCheckpointContextValid();
           if (_shouldAbortOnTagLookupError(error)) {
             rethrow;
           }
-          return const <String>[];
+          return const (
+            tags: <String>[],
+            pageCount: null,
+            favoriteCount: null,
+            confirmedEmpty: false,
+            transientError: true,
+          );
         }
       };
     }
@@ -2034,24 +2154,39 @@ class TagRecommendController extends ChangeNotifier {
         }
         fetchedAny = true;
         try {
-          final tags = await _runFolderRequestWithRetry(
+          final metadata = await _runFolderRequestWithRetry(
             () => governor != null
                 ? governor.run(
                     origin: siteOrigin,
-                    action: () => source.fetchComicTags(id),
+                    action: () => source.fetchComicMetadata(id),
                     isCurrent: isActive,
                   )
-                : source.fetchComicTags(id),
+                : source.fetchComicMetadata(id),
             ensureContextValid,
+            shouldStopRetrying: governor != null
+                ? () => governor.isCircuitOpen(siteOrigin)
+                : null,
           );
           ensureCheckpointContextValid();
-          return tags;
+          return (
+            tags: metadata.tags,
+            pageCount: metadata.pageCount,
+            favoriteCount: metadata.favoriteCount,
+            confirmedEmpty: metadata.confirmedEmpty,
+            transientError: false,
+          );
         } catch (error) {
           ensureCheckpointContextValid();
           if (_shouldAbortOnTagLookupError(error)) {
             rethrow;
           }
-          return const <String>[];
+          return const (
+            tags: <String>[],
+            pageCount: null,
+            favoriteCount: null,
+            confirmedEmpty: false,
+            transientError: true,
+          );
         }
       };
     }

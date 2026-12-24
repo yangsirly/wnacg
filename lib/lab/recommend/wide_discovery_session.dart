@@ -11,7 +11,10 @@
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart' show WatchedArtist;
+import 'package:wnacg/lab/discover/discover_filter.dart'
+    show DiscoverDetailMetadata;
 
+import 'discover_exclusion_bridge.dart';
 import 'discovery_mixer.dart';
 import 'discovery_session.dart';
 import 'folder_analysis_task.dart' show folderAnalysisRetryAfter;
@@ -104,6 +107,8 @@ class WideDiscoverySession {
   final TagPreferenceProfile _profile;
   final int _seed;
   final List<WatchedArtist> _watchedArtists;
+  BridgedDiscoverExclusions _discoverExclusions;
+  DiscoverDetailMetadata? Function(int workId)? _discoverMetadataLookup;
   late final Set<int> _profileKnownIds;
   late final List<String> _tags;
   late final WideDiscoveryPlan _plan;
@@ -126,9 +131,14 @@ class WideDiscoverySession {
     required TagPreferenceProfile profile,
     int seed = 0,
     List<WatchedArtist> watchedArtists = const <WatchedArtist>[],
+    BridgedDiscoverExclusions discoverExclusions =
+        BridgedDiscoverExclusions.empty,
+    DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
   }) : _profile = profile,
        _seed = seed,
-       _watchedArtists = List<WatchedArtist>.unmodifiable(watchedArtists) {
+       _watchedArtists = List<WatchedArtist>.unmodifiable(watchedArtists),
+       _discoverExclusions = discoverExclusions,
+       _discoverMetadataLookup = discoverMetadataLookup {
     _profileKnownIds = Set<int>.unmodifiable(
       profile.resolvedWorkSources.keys.where((id) => id > 0),
     );
@@ -170,6 +180,33 @@ class WideDiscoverySession {
 
   /// Cross-session prior-seen work IDs tracked by this session.
   Set<int> get priorSeenIds => Set<int>.unmodifiable(_priorSeenIds);
+
+  /// Updates bridged Discover exclusions for this session and prunes any
+  /// currently displayed picks that match the new exclusions without resetting
+  /// the session.
+  void updateDiscoverExclusions(
+    BridgedDiscoverExclusions exclusions, {
+    DiscoverDetailMetadata? Function(int workId)? metadataLookup,
+  }) {
+    _discoverExclusions = exclusions;
+    if (metadataLookup != null) {
+      _discoverMetadataLookup = metadataLookup;
+    }
+    if (!exclusions.hasExclusions) {
+      return;
+    }
+    _picks.removeWhere((pick) {
+      final excluded = exclusions.isComicExcluded(
+        pick.comic,
+        knownTags: pick.matchedTags,
+        detailMetadata: _discoverMetadataLookup?.call(pick.comic.id),
+      );
+      if (excluded) {
+        _displayedDeeperIds.remove(pick.comic.id);
+      }
+      return excluded;
+    });
+  }
 
   /// Removes [excludedIds] from displayed picks and buffered candidates, and
   /// keeps them hidden from future explicit loads.
@@ -246,11 +283,16 @@ class WideDiscoverySession {
     Set<int> explicitlySelectedIds = const <int>{},
     Set<int> displayedDeeperIds = const <int>{},
     List<WatchedArtist> watchedArtists = const <WatchedArtist>[],
+    BridgedDiscoverExclusions discoverExclusions =
+        BridgedDiscoverExclusions.empty,
+    DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
   }) {
     final session = WideDiscoverySession(
       profile: profile,
       seed: seed,
       watchedArtists: watchedArtists,
+      discoverExclusions: discoverExclusions,
+      discoverMetadataLookup: discoverMetadataLookup,
     );
     session._updatePreferenceSets(
       priorSeenIds: priorSeenIds,
@@ -288,6 +330,9 @@ class WideDiscoverySession {
         pageCount: resolvedPageCount,
         minPageCount: minPageCount,
         requirePositiveScore: false,
+        title: pick.comic.title,
+        discoverExclusions: discoverExclusions,
+        discoverMetadata: discoverMetadataLookup?.call(id),
       )) {
         continue;
       }
@@ -316,6 +361,8 @@ class WideDiscoverySession {
             minPageCount: minPageCount,
             limit: safePrevious.length,
             watchedArtists: session._watchedArtists,
+            discoverExclusions: discoverExclusions,
+            discoverMetadataLookup: discoverMetadataLookup,
           );
     final placed = <int>{};
     for (final pick in reranked) {
@@ -335,6 +382,9 @@ class WideDiscoverySession {
             hardExcludedIds: session._hardExcludedIds,
             pageCount: resolvedPageCount,
             minPageCount: minPageCount,
+            title: pick.comic.title,
+            discoverExclusions: discoverExclusions,
+            discoverMetadata: discoverMetadataLookup?.call(id),
           ) &&
           placed.add(id)) {
         session._picks.add(pick);
@@ -429,7 +479,7 @@ class WideDiscoverySession {
           olderAttempts < maxOlderAttempts &&
           isCurrent() &&
           (tapBudget == null || !tapBudget.isExhausted) &&
-          !_hasOlderStratumCandidate() &&
+          !_hasOlderStratumCandidate(excludedIds: excludedNow) &&
           _observedTagMaxPages.values.any((maxPage) => maxPage >= 4)) {
         final ok = governor == null && olderStratumDelay > Duration.zero
             ? await _cancellableDelay(olderStratumDelay, isCurrent)
@@ -525,6 +575,7 @@ class WideDiscoverySession {
     Duration retryAfterCap = maxWideQualityScanRetryAfter,
     bool waitOnRetryAfter = true,
     RecommendRequestGovernor? governor,
+    RecommendTapBudget? tapBudget,
     String siteOrigin = '',
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
@@ -539,13 +590,16 @@ class WideDiscoverySession {
         : (maxRequests > maxWideQualityScanRequestBudget
               ? maxWideQualityScanRequestBudget
               : maxRequests);
+    final tapBudgetExhaustedAtStart =
+        tapBudget != null && tapBudget.isExhausted;
     if (_loading ||
         !isCurrent() ||
         effectiveBudget <= 0 ||
+        tapBudgetExhaustedAtStart ||
         _picks.length >= _wideMaxDisplayed) {
       final reason = !isCurrent()
           ? WideDiscoveryScanStopReason.cancelled
-          : (effectiveBudget <= 0
+          : ((effectiveBudget <= 0 || tapBudgetExhaustedAtStart)
                 ? WideDiscoveryScanStopReason.budgetExhausted
                 : WideDiscoveryScanStopReason.completed);
       return WideDiscoveryScanProgress(
@@ -555,7 +609,7 @@ class WideDiscoverySession {
         addedPickCount: 0,
         failedCount: _plan.failedCount,
         cancelled: !isCurrent(),
-        budgetExhausted: effectiveBudget <= 0,
+        budgetExhausted: effectiveBudget <= 0 || tapBudgetExhaustedAtStart,
         completed: _picks.length >= _wideMaxDisplayed,
         stopReason: reason,
       );
@@ -604,12 +658,26 @@ class WideDiscoverySession {
         budgetHit = true;
         throw StateError('Wide discovery scan request budget exhausted');
       }
+      if (tapBudget != null && tapBudget.isExhausted) {
+        budgetHit = true;
+        throw RecommendGovernorBudgetExhaustedException(
+          used: tapBudget.used,
+          limit: tapBudget.limit,
+        );
+      }
       if (governor == null && requestsUsed > 0 && delay > Duration.zero) {
         final ok = await cancellableSleep(delay);
         if (!ok) {
           cancelled = true;
           throw StateError('Wide discovery scan cancelled');
         }
+      }
+      if (governor == null && tapBudget != null && !tapBudget.tryConsume()) {
+        budgetHit = true;
+        throw RecommendGovernorBudgetExhaustedException(
+          used: tapBudget.used,
+          limit: tapBudget.limit,
+        );
       }
       requestsUsed++;
       try {
@@ -618,13 +686,19 @@ class WideDiscoverySession {
             origin: siteOrigin,
             action: () => loader(tag, page),
             isCurrent: isCurrent,
-            minIntervalOverride: delay,
+            tapBudget: tapBudget,
+            minIntervalOverride: delay > governor.minInterval ? delay : null,
           );
         }
         return await loader(tag, page);
       } catch (error) {
         if (error is RecommendGovernorCancelledException) {
           cancelled = true;
+          rethrow;
+        }
+        if (error is RecommendGovernorBudgetExhaustedException) {
+          requestsUsed--;
+          budgetHit = true;
           rethrow;
         }
         if (error is RecommendGovernorCircuitOpenException) {
@@ -694,8 +768,10 @@ class WideDiscoverySession {
       while (hasMore &&
           requestsUsed < effectiveBudget &&
           !cancelled &&
+          !budgetHit &&
           !rateLimited &&
-          !siteBlocked) {
+          !siteBlocked &&
+          (tapBudget == null || !tapBudget.isExhausted)) {
         if (!isCurrent()) {
           cancelled = true;
           break;
@@ -728,7 +804,45 @@ class WideDiscoverySession {
           }
         }
 
+        final maxOlderAttempts = maxOlderStratumRequests <= 0
+            ? 0
+            : (maxOlderStratumRequests > maxOlderStratumRequestsCeiling
+                  ? maxOlderStratumRequestsCeiling
+                  : maxOlderStratumRequests);
+        var olderAttempts = 0;
+        var olderIngested = false;
         if (outcomes.isEmpty || anySucceeded) {
+          while (ensureOlderStratum &&
+              canContinue() &&
+              olderAttempts < maxOlderAttempts &&
+              requestsUsed < effectiveBudget &&
+              (tapBudget == null || !tapBudget.isExhausted) &&
+              !_hasOlderStratumCandidate(excludedIds: excludedNow) &&
+              _observedTagMaxPages.values.any((maxPage) => maxPage >= 4)) {
+            olderAttempts++;
+            final olderOutcome = await _plan.loadOlderStratum(
+              budgetedLoader,
+              isCurrent: canContinue,
+            );
+            if (!isCurrent()) {
+              cancelled = true;
+              break;
+            }
+            if (olderOutcome == null) {
+              break;
+            }
+            if (olderOutcome.succeeded) {
+              olderIngested = true;
+              _ingestOutcomes(<DiscoveryTagFetchOutcome>[
+                olderOutcome,
+              ], excludedNow);
+            } else if (rateLimited || siteBlocked || cancelled || budgetHit) {
+              break;
+            }
+          }
+        }
+
+        if (outcomes.isEmpty || anySucceeded || olderIngested) {
           _reveal(excludedNow);
         }
 
@@ -744,15 +858,22 @@ class WideDiscoverySession {
                   ? WideDiscoveryScanStopReason.siteBlocked
                   : (cancelled
                         ? WideDiscoveryScanStopReason.cancelled
-                        : (outcomes.isNotEmpty && !anySucceeded
-                              ? WideDiscoveryScanStopReason.allFailed
-                              : (outcomes.isEmpty && addedNow <= 0
-                                    ? WideDiscoveryScanStopReason.noMoreProgress
-                                    : (!hasMore
+                        : (budgetHit
+                              ? WideDiscoveryScanStopReason.budgetExhausted
+                              : (outcomes.isNotEmpty &&
+                                        !anySucceeded &&
+                                        !olderIngested
+                                    ? WideDiscoveryScanStopReason.allFailed
+                                    : (outcomes.isEmpty &&
+                                              !olderIngested &&
+                                              addedNow <= 0
                                           ? WideDiscoveryScanStopReason
-                                                .completed
-                                          : WideDiscoveryScanStopReason
-                                                .budgetExhausted)))));
+                                                .noMoreProgress
+                                          : (!hasMore
+                                                ? WideDiscoveryScanStopReason
+                                                      .completed
+                                                : WideDiscoveryScanStopReason
+                                                      .budgetExhausted))))));
 
         final progress = WideDiscoveryScanProgress(
           requestsUsed: requestsUsed,
@@ -761,7 +882,10 @@ class WideDiscoverySession {
           addedPickCount: addedTotal,
           failedCount: _plan.failedCount,
           cancelled: cancelled,
-          budgetExhausted: requestsUsed >= effectiveBudget || budgetHit,
+          budgetExhausted:
+              requestsUsed >= effectiveBudget ||
+              budgetHit ||
+              (tapBudget != null && tapBudget.isExhausted),
           completed: !hasMore,
           rateLimited: rateLimited,
           retryAfterApplied: retryAfterApplied,
@@ -771,61 +895,15 @@ class WideDiscoverySession {
         onProgress?.call(progress);
         stopReason = batchReason;
 
-        if (rateLimited || siteBlocked) {
+        if (rateLimited || siteBlocked || cancelled || budgetHit) {
           break;
         }
         // Stop if a batch made no progress and no more pages remain, or if all
         // requests in the batch failed so we do not hammer a failing endpoint.
-        if (outcomes.isNotEmpty && !anySucceeded) {
+        if (outcomes.isNotEmpty && !anySucceeded && !olderIngested) {
           break;
         }
-        if (outcomes.isEmpty && addedNow <= 0) {
-          break;
-        }
-
-        final maxOlderAttempts = maxOlderStratumRequests <= 0
-            ? 0
-            : (maxOlderStratumRequests > maxOlderStratumRequestsCeiling
-                  ? maxOlderStratumRequestsCeiling
-                  : maxOlderStratumRequests);
-        var olderAttempts = 0;
-        var olderIngested = false;
-        while (ensureOlderStratum &&
-            canContinue() &&
-            olderAttempts < maxOlderAttempts &&
-            requestsUsed < effectiveBudget &&
-            !_hasOlderStratumCandidate() &&
-            _observedTagMaxPages.values.any((maxPage) => maxPage >= 4)) {
-          olderAttempts++;
-          final olderOutcome = await _plan.loadOlderStratum(
-            budgetedLoader,
-            isCurrent: canContinue,
-          );
-          if (!isCurrent()) {
-            cancelled = true;
-            break;
-          }
-          if (olderOutcome == null) {
-            break;
-          }
-          if (olderOutcome.succeeded) {
-            olderIngested = true;
-            _ingestOutcomes(<DiscoveryTagFetchOutcome>[
-              olderOutcome,
-            ], excludedNow);
-          } else if (rateLimited || siteBlocked || cancelled) {
-            break;
-          }
-        }
-        if (olderIngested) {
-          final beforeOlderReveal = _picks.length;
-          _reveal(excludedNow);
-          final olderAdded = _picks.length - beforeOlderReveal;
-          if (olderAdded > 0) {
-            addedTotal += olderAdded;
-          }
-        }
-        if (rateLimited || siteBlocked || cancelled) {
+        if (outcomes.isEmpty && !olderIngested && addedNow <= 0) {
           break;
         }
       }
@@ -1056,10 +1134,46 @@ class WideDiscoverySession {
   static const int _minUnseenOlderStratumCandidates = 2;
 
   bool _hasOlderStratumCandidate({
+    Set<int> excludedIds = const <int>{},
     int minDays = 90,
     int minCount = _minUnseenOlderStratumCandidates,
   }) {
+    if (_pool.isEmpty) {
+      return false;
+    }
     final requiredCount = minCount <= 0 ? 1 : minCount;
+    final revealExcluded = _savedListIds.isEmpty
+        ? excludedIds
+        : <int>{
+            ...excludedIds,
+            for (final id in _savedListIds)
+              if (!_explicitlySelectedIds.contains(id)) id,
+          };
+    final entryById = <int, _WidePoolEntry>{};
+    final candidates = <TagWorkCandidate>[];
+    for (final entry in _pool.values) {
+      if (_displayedIds.contains(entry.id)) {
+        continue;
+      }
+      entryById[entry.id] = entry;
+      candidates.add(
+        TagWorkCandidate(
+          workId: entry.id,
+          tags: entry.placements.keys.toList(growable: false),
+        ),
+      );
+    }
+    if (candidates.isEmpty) {
+      return false;
+    }
+
+    final ranking = const TagRecommendationEngine().rankCandidates(
+      profile: _profile,
+      candidates: candidates,
+      tagMaxPages: _observedTagMaxPages.isEmpty ? null : _observedTagMaxPages,
+      applyTagRarity: true,
+    );
+
     var newest = DateTime.now().toUtc();
     for (final pick in _picks) {
       final d = pick.comic.listedDate?.toUtc();
@@ -1067,24 +1181,86 @@ class WideDiscoverySession {
         newest = d;
       }
     }
-    var unseenOlderCount = 0;
-    for (final entry in _pool.values) {
-      if (_displayedIds.contains(entry.id)) {
+
+    final qualified =
+        <
+          ({_WidePoolEntry entry, double score, int tagCount, DateTime? date})
+        >[];
+    var strongestPositiveScore = 0.0;
+    var strongestSingleTagScore = 0.0;
+    for (final ranked in ranking.items) {
+      final entry = entryById[ranked.workId];
+      if (entry == null) {
         continue;
       }
-      var isOlder = false;
+      int? pageCount;
+      DateTime? oldestDate;
       for (final placement in entry.placements.values) {
+        final p = placement.comic.pageCount;
+        if (p != null && p > 0 && (pageCount == null || p > pageCount)) {
+          pageCount = p;
+        }
         final d = placement.comic.listedDate?.toUtc();
-        if (d != null && newest.difference(d).inDays >= minDays) {
-          isOlder = true;
-          break;
+        if (d != null) {
+          if (d.isAfter(newest)) {
+            newest = d;
+          }
+          if (oldestDate == null || d.isBefore(oldestDate)) {
+            oldestDate = d;
+          }
         }
       }
-      if (isOlder) {
-        unseenOlderCount++;
-        if (unseenOlderCount >= requiredCount) {
-          return true;
-        }
+      if (!passesStrictWideFeedGate(
+        workId: entry.id,
+        score: ranked.score,
+        tags: entry.placements.keys,
+        profile: _profile,
+        excludedIds: revealExcluded,
+        hardExcludedIds: _hardExcludedIds,
+        pageCount: pageCount,
+      )) {
+        continue;
+      }
+      final tagCount = ranked.positiveMatchCount > 0
+          ? ranked.positiveMatchCount
+          : 1;
+      if (ranked.score > strongestPositiveScore) {
+        strongestPositiveScore = ranked.score;
+      }
+      final singleEquiv = tagCount > 1 ? ranked.score / tagCount : ranked.score;
+      if (singleEquiv > strongestSingleTagScore) {
+        strongestSingleTagScore = singleEquiv;
+      }
+      qualified.add((
+        entry: entry,
+        score: ranked.score,
+        tagCount: tagCount,
+        date: oldestDate,
+      ));
+    }
+
+    final multiTagFloor = strongestPositiveScore > 0.0
+        ? strongestPositiveScore * olderDeepRelevanceFloorRatio
+        : 0.0;
+    final singleTagFloor = strongestSingleTagScore > 0.0
+        ? strongestSingleTagScore * olderDeepRelevanceFloorRatio
+        : 0.0;
+
+    var unseenOlderCount = 0;
+    for (final item in qualified) {
+      final d = item.date;
+      if (d == null || newest.difference(d).inDays < minDays) {
+        continue;
+      }
+      final relevanceFloor = item.tagCount <= 1
+          ? singleTagFloor
+          : multiTagFloor;
+      if (item.score < relevanceFloor) {
+        continue;
+      }
+      unseenOlderCount++;
+      if (unseenOlderCount >= requiredCount) {
+        return true;
       }
     }
     return false;
@@ -1122,10 +1298,13 @@ class WideDiscoverySession {
       hardExcludedIds: Set<int>.unmodifiable(_hardExcludedIds),
       priorPicks: List<DiscoveryPick>.unmodifiable(_picks),
       limit: limit,
+      applyTagRarity: true,
       tagMaxPages: _observedTagMaxPages.isEmpty
           ? null
           : Map<String, int>.unmodifiable(_observedTagMaxPages),
       watchedArtists: _watchedArtists,
+      discoverExclusions: _discoverExclusions,
+      discoverMetadataLookup: _discoverMetadataLookup,
     );
     for (final pick in ranked) {
       if (_picks.length >= _wideMaxDisplayed) {

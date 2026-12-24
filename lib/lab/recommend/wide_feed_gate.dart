@@ -1,6 +1,10 @@
 // Shared strict local feed gate for recommendation ranking, session reranks,
 // and Stage-2 detail enrichment.
 
+import 'package:wnacg/lab/discover/discover_filter.dart'
+    show DiscoverDetailMetadata;
+
+import 'discover_exclusion_bridge.dart';
 import 'tag_engine.dart';
 
 /// Default minimum known page count for recommended works.
@@ -18,6 +22,8 @@ const int defaultWideMinPageCount = 4;
 /// 3. Strictly positive [score] (`score > 0.0`) unless [requirePositiveScore]
 ///    is explicitly set to `false`.
 /// 4. Known [pageCount] (if positive) is at least [minPageCount].
+/// 5. Not excluded by active bridged Discover rules ([discoverExclusions]),
+///    respecting `DiscoverRuleTarget` and `DiscoverRuleKind.keepException`.
 bool passesStrictWideFeedGate({
   required int workId,
   required double score,
@@ -28,6 +34,9 @@ bool passesStrictWideFeedGate({
   int? pageCount,
   int minPageCount = defaultWideMinPageCount,
   bool requirePositiveScore = true,
+  String? title,
+  BridgedDiscoverExclusions? discoverExclusions,
+  DiscoverDetailMetadata? discoverMetadata,
 }) {
   if (workId <= 0) {
     return false;
@@ -45,6 +54,16 @@ bool passesStrictWideFeedGate({
         return false;
       }
     }
+  }
+  if (discoverExclusions != null &&
+      discoverExclusions.hasExclusions &&
+      discoverExclusions.isExcluded(
+        workId: workId,
+        title: title ?? '',
+        knownTags: tags,
+        detailMetadata: discoverMetadata,
+      )) {
+    return false;
   }
   if (minPageCount > 0 &&
       pageCount != null &&

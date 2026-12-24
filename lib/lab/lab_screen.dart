@@ -154,7 +154,7 @@ class _LabScreenState extends State<LabScreen> {
                       key: labRecommendEntryKey,
                       leading: const Icon(Icons.auto_awesome_outlined),
                       title: const Text('阅读偏好'),
-                      subtitle: const Text('本机标签排序、导入、快照与偏好分享'),
+                      subtitle: const Text('本机标签排序、个性发现、导入与偏好分享'),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: () => _openRecommend(context),
                     ),

@@ -6,6 +6,7 @@ import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/discover_access.dart';
+import 'package:wnacg/lab/discover/discover_filter.dart';
 import 'package:wnacg/lab/discover/discover_models.dart';
 import 'package:wnacg/lab/discover/discover_matcher.dart';
 import 'package:wnacg/lab/discover/discover_store.dart';
@@ -134,6 +135,9 @@ class _BrowserScreenState extends State<BrowserScreen>
         extraPrimaryActions: [
           if (_tag.isEmpty && !_hasUploader) chooseCateAction(context),
         ],
+        onDiscovery: widget.inMainTab && _tag.isEmpty && !_hasUploader
+            ? () => openRecommendDiscoveryScreen(context)
+            : null,
         onSearch: _openSearch,
       ),
       body: uploader != null && reqHost != _uploaderOrigin
@@ -246,7 +250,23 @@ class _BrowserScreenState extends State<BrowserScreen>
     if (!mounted ||
         generation != _feedGeneration ||
         tag != _tag ||
-        cate != _cate) {
+        cate != _cate ||
+        normalizeDiscoverOrigin(requestOrigin) !=
+            normalizeDiscoverOrigin(host)) {
+      return result;
+    }
+    discoverFilterMetadata.setRules(DiscoverSource.updates, rules);
+    discoverFilterMetadata.setBridgedNeedsMetadata(bridged.needsTagMetadata);
+    if (!discoverFeedExclusionsEnabled) {
+      return result;
+    }
+    final matcher = await discoverMatcherProvider.ensureLoaded();
+    if (!mounted ||
+        generation != _feedGeneration ||
+        tag != _tag ||
+        cate != _cate ||
+        normalizeDiscoverOrigin(requestOrigin) !=
+            normalizeDiscoverOrigin(host)) {
       return result;
     }
     final visible = await filterLoadedFeed(
@@ -255,7 +275,7 @@ class _BrowserScreenState extends State<BrowserScreen>
       source: DiscoverSource.updates,
       comics: result.comics,
       rules: rules,
-      matcher: discoverMatcherProvider.current,
+      matcher: matcher,
       bridgedPreferences: bridged,
       channelKey: tag.isNotEmpty
           ? 'tag:$tag'

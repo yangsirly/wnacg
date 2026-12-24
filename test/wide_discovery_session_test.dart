@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/recommend/discovery_session.dart';
+import 'package:wnacg/lab/recommend/recommend_request_governor.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_rank.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_session.dart';
@@ -18,11 +19,7 @@ FetchComicResult _page({
   required int page,
   required int maxPage,
   required List<ComicSimple> comics,
-}) => FetchComicResult(
-  comics: comics,
-  currentPage: page,
-  maxPage: maxPage,
-);
+}) => FetchComicResult(comics: comics, currentPage: page, maxPage: maxPage);
 
 void main() {
   const engine = TagRecommendationEngine();
@@ -44,27 +41,28 @@ void main() {
   }
 
   group('WideDiscoverySession', () {
-    test('construction performs no IO and exposes a positive pool of 8+ tags',
-        () async {
-      final profile = positiveProfile();
-      final session = WideDiscoverySession(profile: profile, seed: 7);
-
-      expect(session.tags.length, greaterThanOrEqualTo(8));
-      expect(session.tags.toSet().length, session.tags.length);
-      for (final tag in session.tags) {
-        expect(tag.trim(), isNotEmpty);
-        expect(profile.isExcluded(tag), isFalse);
-        expect(profile.affinityOf(tag), greaterThan(0));
-      }
-      expect(session.picks, isEmpty);
-      expect(session.failedCount, 0);
-      expect(session.deeperCount, 0);
-      expect(session.deeperIds, isEmpty);
-      expect(session.hasMore, isTrue);
-    });
-
     test(
-        'explicit clicks broaden past three tags within budget and surface '
+      'construction performs no IO and exposes a positive pool of 8+ tags',
+      () async {
+        final profile = positiveProfile();
+        final session = WideDiscoverySession(profile: profile, seed: 7);
+
+        expect(session.tags.length, greaterThanOrEqualTo(8));
+        expect(session.tags.toSet().length, session.tags.length);
+        for (final tag in session.tags) {
+          expect(tag.trim(), isNotEmpty);
+          expect(profile.isExcluded(tag), isFalse);
+          expect(profile.affinityOf(tag), greaterThan(0));
+        }
+        expect(session.picks, isEmpty);
+        expect(session.failedCount, 0);
+        expect(session.deeperCount, 0);
+        expect(session.deeperIds, isEmpty);
+        expect(session.hasMore, isTrue);
+      },
+    );
+
+    test('explicit clicks broaden past three tags within budget and surface '
         'deeper unseen works', () async {
       final profile = positiveProfile();
       final session = WideDiscoverySession(profile: profile, seed: 3);
@@ -77,8 +75,7 @@ void main() {
         final idx = session.tags.indexOf(tag);
         final base = 10000 + idx * 100000;
         final comics = <ComicSimple>[
-          for (var i = 0; i < 8; i++)
-            _comic(base + (page - 1) * 100 + i + 1),
+          for (var i = 0; i < 8; i++) _comic(base + (page - 1) * 100 + i + 1),
         ];
         if (tag == session.tags.first && page == 1) {
           comics.add(_comic(999999, title: 'not a tag hint'));
@@ -124,15 +121,14 @@ void main() {
         session.picks.any((p) => session.deeperIds.contains(p.comic.id)),
         isTrue,
       );
-      expect(
-        calls.every((c) => c.page >= 1 && c.page <= 3),
-        isTrue,
-      );
+      expect(calls.every((c) => c.page >= 1 && c.page <= 3), isTrue);
       final keys = calls.map((c) => '${c.tag}:${c.page}').toList();
       expect(keys.toSet().length, keys.length);
       for (final tag in loadedTags) {
-        final pages =
-            calls.where((c) => c.tag == tag).map((c) => c.page).toSet();
+        final pages = calls
+            .where((c) => c.tag == tag)
+            .map((c) => c.page)
+            .toSet();
         expect(pages.length, lessThanOrEqualTo(5));
       }
       for (final pick in session.picks) {
@@ -149,74 +145,78 @@ void main() {
       }
     });
 
-    test('match reasons come from actual tag intersections, not titles',
-        () async {
-      final profile = positiveProfile();
-      final session = WideDiscoverySession(profile: profile, seed: 1);
-      final t0 = session.tags[0];
-      final t1 = session.tags[1];
-      final calls = <({String tag, int page})>[];
-
-      Future<FetchComicResult> loader(String tag, int page) async {
-        calls.add((tag: tag, page: page));
-        if (page == 1 && tag == t0) {
-          return _page(
-            page: 1,
-            maxPage: 1,
-            comics: [
-              _comic(5000, title: 'about $t1'),
-              _comic(5001, title: '$t1 $t1'),
-            ],
-          );
-        }
-        if (page == 1 && tag == t1) {
-          return _page(
-            page: 1,
-            maxPage: 1,
-            comics: [_comic(5000, title: 'no tags here'), _comic(5002)],
-          );
-        }
-        return _page(
-          page: page,
-          maxPage: 1,
-          comics: [_comic(5100 + session.tags.indexOf(tag))],
-        );
-      }
-
-      await session.load(
-        loader,
-        excludedIds: const <int>{},
-        isCurrent: () => true,
-      );
-      expect(calls.length, 3);
-      final shared = session.picks.firstWhere((p) => p.comic.id == 5000);
-      expect(
-        shared.matchedTags.map(profile.tagKey).toSet(),
-        <String>{profile.tagKey(t0), profile.tagKey(t1)},
-      );
-      final reason = formatDiscoveryMatchReason(
-        shared.matchedTags,
-        profile: profile,
-      );
-      expect(reason, contains(t0));
-      expect(reason, contains(t1));
-      final single = session.picks.firstWhere((p) => p.comic.id == 5001);
-      expect(single.matchedTags.map(profile.tagKey).toList(), <String>[
-        profile.tagKey(t0),
-      ]);
-      expect(
-        single.matchedTags.any((m) => profile.tagsEquivalent(m, t1)),
-        isFalse,
-      );
-      for (final pick in session.picks) {
-        if (pick.comic.id != 5000) {
-          expect(pick.matchedTags.length, 1);
-        }
-      }
-    });
-
     test(
-        'strictly filters known, excluded, duplicate, and invalid IDs and '
+      'match reasons come from actual tag intersections, not titles',
+      () async {
+        final profile = positiveProfile();
+        final session = WideDiscoverySession(profile: profile, seed: 1);
+        final t0 = session.tags[0];
+        final t1 = session.tags[1];
+        final calls = <({String tag, int page})>[];
+
+        Future<FetchComicResult> loader(String tag, int page) async {
+          calls.add((tag: tag, page: page));
+          if (page == 1 && tag == t0) {
+            return _page(
+              page: 1,
+              maxPage: 1,
+              comics: [
+                _comic(5000, title: 'about $t1'),
+                _comic(5001, title: '$t1 $t1'),
+              ],
+            );
+          }
+          if (page == 1 && tag == t1) {
+            return _page(
+              page: 1,
+              maxPage: 1,
+              comics: [
+                _comic(5000, title: 'no tags here'),
+                _comic(5002),
+              ],
+            );
+          }
+          return _page(
+            page: page,
+            maxPage: 1,
+            comics: [_comic(5100 + session.tags.indexOf(tag))],
+          );
+        }
+
+        await session.load(
+          loader,
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+        );
+        expect(calls.length, 3);
+        final shared = session.picks.firstWhere((p) => p.comic.id == 5000);
+        expect(shared.matchedTags.map(profile.tagKey).toSet(), <String>{
+          profile.tagKey(t0),
+          profile.tagKey(t1),
+        });
+        final reason = formatDiscoveryMatchReason(
+          shared.matchedTags,
+          profile: profile,
+        );
+        expect(reason, contains(t0));
+        expect(reason, contains(t1));
+        final single = session.picks.firstWhere((p) => p.comic.id == 5001);
+        expect(single.matchedTags.map(profile.tagKey).toList(), <String>[
+          profile.tagKey(t0),
+        ]);
+        expect(
+          single.matchedTags.any((m) => profile.tagsEquivalent(m, t1)),
+          isFalse,
+        );
+        for (final pick in session.picks) {
+          if (pick.comic.id != 5000) {
+            expect(pick.matchedTags.length, 1);
+          }
+        }
+      },
+    );
+
+    test('strictly filters known, excluded, duplicate, and invalid IDs and '
         'honors hideKnown', () async {
       final profile = positiveProfile();
       final session = WideDiscoverySession(profile: profile, seed: 2);
@@ -275,10 +275,10 @@ void main() {
       expect(firstIds.every((id) => id > 0), isTrue);
       expect(firstIds, containsAll(<int>[sharedId, toHide, 602, 700]));
       final shared = session.picks.firstWhere((p) => p.comic.id == sharedId);
-      expect(
-        shared.matchedTags.map(profile.tagKey).toSet(),
-        <String>{profile.tagKey(t0), profile.tagKey(t1)},
-      );
+      expect(shared.matchedTags.map(profile.tagKey).toSet(), <String>{
+        profile.tagKey(t0),
+        profile.tagKey(t1),
+      });
 
       session.hideKnown(<int>{toHide, sharedId});
       expect(session.picks.any((p) => p.comic.id == toHide), isFalse);
@@ -294,65 +294,59 @@ void main() {
       final finalIds = session.picks.map((p) => p.comic.id).toList();
       expect(finalIds.toSet().length, finalIds.length);
       expect(finalIds, <int>[700]);
-      for (final banned in <int>[
-        1,
-        0,
-        -3,
-        excludedId,
-        602,
-        sharedId,
-        toHide,
-      ]) {
+      for (final banned in <int>[1, 0, -3, excludedId, 602, sharedId, toHide]) {
         expect(finalIds, isNot(contains(banned)));
       }
     });
 
-    test('hideKnown removes buffered unseen candidates from later reveals',
-        () async {
-      final profile = positiveProfile();
-      final session = WideDiscoverySession(profile: profile, seed: 4);
-      final generated = <int>[];
-      var fetchIndex = 0;
+    test(
+      'hideKnown removes buffered unseen candidates from later reveals',
+      () async {
+        final profile = positiveProfile();
+        final session = WideDiscoverySession(profile: profile, seed: 4);
+        final generated = <int>[];
+        var fetchIndex = 0;
 
-      Future<FetchComicResult> loader(String tag, int page) async {
-        if (fetchIndex >= 3) {
-          return _page(page: page, maxPage: 1, comics: const <ComicSimple>[]);
+        Future<FetchComicResult> loader(String tag, int page) async {
+          if (fetchIndex >= 3) {
+            return _page(page: page, maxPage: 1, comics: const <ComicSimple>[]);
+          }
+          final base = 30000 + (fetchIndex++) * 100;
+          final comics = <ComicSimple>[
+            for (var i = 0; i < 30; i++) _comic(base + i),
+          ];
+          generated.addAll(comics.map((c) => c.id));
+          return _page(page: page, maxPage: 1, comics: comics);
         }
-        final base = 30000 + (fetchIndex++) * 100;
-        final comics = <ComicSimple>[
-          for (var i = 0; i < 30; i++) _comic(base + i),
-        ];
-        generated.addAll(comics.map((c) => c.id));
-        return _page(page: page, maxPage: 1, comics: comics);
-      }
 
-      await session.load(
-        loader,
-        excludedIds: const <int>{},
-        isCurrent: () => true,
-      );
-      final displayed = session.picks.map((p) => p.comic.id).toSet();
-      expect(displayed.length, 18);
-      expect(generated.length, 90);
-      final buffered = generated.firstWhere((id) => !displayed.contains(id));
-      session.hideKnown(<int>{buffered});
-
-      var rounds = 0;
-      while (session.hasMore && rounds < 10) {
         await session.load(
           loader,
           excludedIds: const <int>{},
           isCurrent: () => true,
         );
-        rounds++;
-      }
-      expect(session.hasMore, isFalse);
-      final ids = session.picks.map((p) => p.comic.id).toList();
-      expect(ids.length, 89);
-      expect(ids.toSet().length, ids.length);
-      expect(ids, isNot(contains(buffered)));
-      expect(ids.length + 1, generated.toSet().length);
-    });
+        final displayed = session.picks.map((p) => p.comic.id).toSet();
+        expect(displayed.length, 18);
+        expect(generated.length, 90);
+        final buffered = generated.firstWhere((id) => !displayed.contains(id));
+        session.hideKnown(<int>{buffered});
+
+        var rounds = 0;
+        while (session.hasMore && rounds < 10) {
+          await session.load(
+            loader,
+            excludedIds: const <int>{},
+            isCurrent: () => true,
+          );
+          rounds++;
+        }
+        expect(session.hasMore, isFalse);
+        final ids = session.picks.map((p) => p.comic.id).toList();
+        expect(ids.length, 89);
+        expect(ids.toSet().length, ids.length);
+        expect(ids, isNot(contains(buffered)));
+        expect(ids.length + 1, generated.toSet().length);
+      },
+    );
 
     test('caps reveals at 18 per click and stops at 150 displayed', () async {
       final profile = positiveProfile();
@@ -364,8 +358,7 @@ void main() {
         final idx = session.tags.indexOf(tag);
         final base = 40000 + idx * 100000;
         final comics = <ComicSimple>[
-          for (var i = 0; i < 40; i++)
-            _comic(base + (page - 1) * 100 + i + 1),
+          for (var i = 0; i < 40; i++) _comic(base + (page - 1) * 100 + i + 1),
           _comic(1),
         ];
         return _page(page: page, maxPage: 20, comics: comics);
@@ -410,54 +403,55 @@ void main() {
       expect(session.picks.length, 150);
     });
 
-    test('same seed replays identical requests, pages, and pick order',
-        () async {
-      final profile = positiveProfile();
-
-      Future<({List<String> calls, List<int> ids, List<List<String>> tags})>
-          run() async {
-        final session = WideDiscoverySession(profile: profile, seed: 42);
-        final calls = <String>[];
-
-        Future<FetchComicResult> loader(String tag, int page) async {
-          calls.add('$tag:$page');
-          final idx = session.tags.indexOf(tag);
-          final base = 50000 + idx * 100000;
-          return _page(
-            page: page,
-            maxPage: 9,
-            comics: <ComicSimple>[
-              for (var i = 0; i < 12; i++)
-                _comic(base + (page - 1) * 100 + i + 1),
-            ],
-          );
-        }
-
-        for (var i = 0; i < 4; i++) {
-          await session.load(
-            loader,
-            excludedIds: const <int>{},
-            isCurrent: () => true,
-          );
-        }
-        return (
-          calls: calls,
-          ids: session.picks.map((p) => p.comic.id).toList(),
-          tags: session.picks.map((p) => p.matchedTags.toList()).toList(),
-        );
-      }
-
-      final first = await run();
-      final second = await run();
-      expect(first.calls, isNotEmpty);
-      expect(second.calls, first.calls);
-      expect(second.ids, first.ids);
-      expect(second.ids.toSet().length, first.ids.length);
-      expect(second.tags, first.tags);
-    });
-
     test(
-        'partial failures keep successes and retryOnly retries only the '
+      'same seed replays identical requests, pages, and pick order',
+      () async {
+        final profile = positiveProfile();
+
+        Future<({List<String> calls, List<int> ids, List<List<String>> tags})>
+        run() async {
+          final session = WideDiscoverySession(profile: profile, seed: 42);
+          final calls = <String>[];
+
+          Future<FetchComicResult> loader(String tag, int page) async {
+            calls.add('$tag:$page');
+            final idx = session.tags.indexOf(tag);
+            final base = 50000 + idx * 100000;
+            return _page(
+              page: page,
+              maxPage: 9,
+              comics: <ComicSimple>[
+                for (var i = 0; i < 12; i++)
+                  _comic(base + (page - 1) * 100 + i + 1),
+              ],
+            );
+          }
+
+          for (var i = 0; i < 4; i++) {
+            await session.load(
+              loader,
+              excludedIds: const <int>{},
+              isCurrent: () => true,
+            );
+          }
+          return (
+            calls: calls,
+            ids: session.picks.map((p) => p.comic.id).toList(),
+            tags: session.picks.map((p) => p.matchedTags.toList()).toList(),
+          );
+        }
+
+        final first = await run();
+        final second = await run();
+        expect(first.calls, isNotEmpty);
+        expect(second.calls, first.calls);
+        expect(second.ids, first.ids);
+        expect(second.ids.toSet().length, first.ids.length);
+        expect(second.tags, first.tags);
+      },
+    );
+
+    test('partial failures keep successes and retryOnly retries only the '
         'failed page', () async {
       final profile = positiveProfile();
       final session = WideDiscoverySession(profile: profile, seed: 6);
@@ -477,8 +471,7 @@ void main() {
           page: page,
           maxPage: 1,
           comics: <ComicSimple>[
-            for (var i = 0; i < 6; i++)
-              _comic(base + (page - 1) * 100 + i + 1),
+            for (var i = 0; i < 6; i++) _comic(base + (page - 1) * 100 + i + 1),
           ],
         );
       }
@@ -536,47 +529,48 @@ void main() {
       expect(session.picks.map((p) => p.comic.id).toList(), afterRetry);
     });
 
-    test('all-failed batches report retryable failures and terminate bounded',
-        () async {
-      final profile = positiveProfile();
-      final session = WideDiscoverySession(profile: profile, seed: 8);
-      final calls = <({String tag, int page})>[];
-
-      Future<FetchComicResult> loader(String tag, int page) async {
-        calls.add((tag: tag, page: page));
-        throw StateError('offline');
-      }
-
-      var rounds = 0;
-      var sawFailure = false;
-      for (; rounds < 10 && session.hasMore; rounds++) {
-        final before = calls.length;
-        await session.load(
-          loader,
-          excludedIds: const <int>{},
-          isCurrent: () => true,
-        );
-        expect(calls.length - before, lessThanOrEqualTo(3));
-        if (session.failedCount > 0) {
-          sawFailure = true;
-        }
-        expect(session.picks, isEmpty);
-      }
-      expect(rounds, lessThan(10));
-      expect(session.hasMore, isFalse);
-      expect(sawFailure, isTrue);
-      expect(session.failedCount, 0);
-      expect(session.picks, isEmpty);
-      expect(calls.length, lessThanOrEqualTo(24));
-      expect(calls.every((c) => c.page == 1), isTrue);
-      expect(calls.map((c) => c.tag).toSet().length, lessThanOrEqualTo(8));
-      for (final tag in calls.map((c) => c.tag).toSet()) {
-        expect(calls.where((c) => c.tag == tag).length, lessThanOrEqualTo(3));
-      }
-    });
-
     test(
-        'stale isCurrent skips loads, discards in-flight results, and blocks '
+      'all-failed batches report retryable failures and terminate bounded',
+      () async {
+        final profile = positiveProfile();
+        final session = WideDiscoverySession(profile: profile, seed: 8);
+        final calls = <({String tag, int page})>[];
+
+        Future<FetchComicResult> loader(String tag, int page) async {
+          calls.add((tag: tag, page: page));
+          throw StateError('offline');
+        }
+
+        var rounds = 0;
+        var sawFailure = false;
+        for (; rounds < 10 && session.hasMore; rounds++) {
+          final before = calls.length;
+          await session.load(
+            loader,
+            excludedIds: const <int>{},
+            isCurrent: () => true,
+          );
+          expect(calls.length - before, lessThanOrEqualTo(3));
+          if (session.failedCount > 0) {
+            sawFailure = true;
+          }
+          expect(session.picks, isEmpty);
+        }
+        expect(rounds, lessThan(10));
+        expect(session.hasMore, isFalse);
+        expect(sawFailure, isTrue);
+        expect(session.failedCount, 0);
+        expect(session.picks, isEmpty);
+        expect(calls.length, lessThanOrEqualTo(24));
+        expect(calls.every((c) => c.page == 1), isTrue);
+        expect(calls.map((c) => c.tag).toSet().length, lessThanOrEqualTo(8));
+        for (final tag in calls.map((c) => c.tag).toSet()) {
+          expect(calls.where((c) => c.tag == tag).length, lessThanOrEqualTo(3));
+        }
+      },
+    );
+
+    test('stale isCurrent skips loads, discards in-flight results, and blocks '
         'reentrancy', () async {
       final profile = positiveProfile();
       final session = WideDiscoverySession(profile: profile, seed: 9);
@@ -590,8 +584,7 @@ void main() {
           page: page,
           maxPage: 2,
           comics: <ComicSimple>[
-            for (var i = 0; i < 6; i++)
-              _comic(base + (page - 1) * 100 + i + 1),
+            for (var i = 0; i < 6; i++) _comic(base + (page - 1) * 100 + i + 1),
           ],
         );
       }
@@ -626,11 +619,7 @@ void main() {
         }
         await gate.future;
         final idx = session.tags.indexOf(tag);
-        return _page(
-          page: page,
-          maxPage: 1,
-          comics: [_comic(80000 + idx)],
-        );
+        return _page(page: page, maxPage: 1, comics: [_comic(80000 + idx)]);
       }
 
       final future = session.load(
@@ -744,10 +733,10 @@ void main() {
         limit: 5,
       );
       expect(picks, hasLength(1));
-      expect(
-        picks.single.matchedTags.map(profile.tagKey).toSet(),
-        <String>{t0, t1},
-      );
+      expect(picks.single.matchedTags.map(profile.tagKey).toSet(), <String>{
+        t0,
+        t1,
+      });
       final reason = formatDiscoveryMatchReason(
         picks.single.matchedTags,
         profile: profile,
@@ -755,5 +744,264 @@ void main() {
       expect(reason, contains(t0));
       expect(reason, contains(t1));
     });
+
+    test(
+      'runBudgetedScan probes older stratum before initial reveal and surfaces older picks in slots 0..17',
+      () async {
+        final profile = positiveProfile(count: 3);
+        final session = WideDiscoverySession(profile: profile, seed: 5);
+        final now = DateTime.now().toUtc();
+        final calls = <({String tag, int page})>[];
+        var nextId = 100;
+
+        final progress = await session.runBudgetedScan(
+          (tag, page) async {
+            calls.add((tag: tag, page: page));
+            final isOlderPage = page >= 2;
+            return _page(
+              page: page,
+              maxPage: 12,
+              comics: <ComicSimple>[
+                for (var i = 0; i < 8; i++)
+                  ComicSimple(
+                    id: nextId++,
+                    cover: 'https://example.invalid/c/$nextId.jpg',
+                    title: 'Work $nextId',
+                    favouriteId: 0,
+                    listedDate: isOlderPage
+                        ? now.subtract(const Duration(days: 500))
+                        : now.subtract(const Duration(days: 2)),
+                    pageCount: 24,
+                  ),
+              ],
+            );
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          maxRequests: 4,
+          requestDelay: Duration.zero,
+        );
+
+        expect(progress.requestsUsed, 4);
+        expect(calls.length, 4);
+        expect(calls.last.page, greaterThanOrEqualTo(2));
+        expect(session.picks.length, 18);
+        final firstBatchOlder = session.picks
+            .take(18)
+            .where(
+              (p) =>
+                  p.comic.listedDate != null &&
+                  now.difference(p.comic.listedDate!.toUtc()).inDays >= 90,
+            );
+        expect(firstBatchOlder, isNotEmpty);
+      },
+    );
+
+    test(
+      '_hasOlderStratumCandidate ignores older pool items failing strict gate or relevance floor',
+      () async {
+        final profile = engine.buildProfile(
+          feedback: <TagFeedbackRecord>[
+            TagFeedbackRecord(
+              workId: 1,
+              vote: TagFeedbackVote.like,
+              tags: const <String>['strongA'],
+              timestamp: baseTime,
+            ),
+            TagFeedbackRecord(
+              workId: 2,
+              vote: TagFeedbackVote.like,
+              tags: const <String>['strongA'],
+              timestamp: baseTime,
+            ),
+            TagFeedbackRecord(
+              workId: 3,
+              vote: TagFeedbackVote.like,
+              tags: const <String>['strongA'],
+              timestamp: baseTime,
+            ),
+            TagFeedbackRecord(
+              workId: 4,
+              vote: TagFeedbackVote.like,
+              tags: const <String>['strongB'],
+              timestamp: baseTime,
+            ),
+            TagFeedbackRecord(
+              workId: 5,
+              vote: TagFeedbackVote.like,
+              tags: const <String>['weakC'],
+              timestamp: baseTime,
+            ),
+          ],
+          referenceTime: baseTime,
+        );
+        final session = WideDiscoverySession(profile: profile, seed: 9);
+        final now = DateTime.now().toUtc();
+        final calls = <({String tag, int page})>[];
+
+        await session.runBudgetedScan(
+          (tag, page) async {
+            calls.add((tag: tag, page: page));
+            if (page == 1) {
+              return _page(
+                page: 1,
+                maxPage: 10,
+                comics: <ComicSimple>[
+                  // Fresh valid item
+                  ComicSimple(
+                    id: 1000 + calls.length * 10,
+                    cover: 'https://example.invalid/c/1.jpg',
+                    title: 'Fresh $tag',
+                    favouriteId: 0,
+                    listedDate: now.subtract(const Duration(days: 1)),
+                    pageCount: 24,
+                  ),
+                  // Two older items that fail strict gate (pageCount < 4)
+                  ComicSimple(
+                    id: 2000 + calls.length * 10 + 1,
+                    cover: 'https://example.invalid/c/2.jpg',
+                    title: 'Short old 1 $tag',
+                    favouriteId: 0,
+                    listedDate: now.subtract(const Duration(days: 400)),
+                    pageCount: 2,
+                  ),
+                  ComicSimple(
+                    id: 2000 + calls.length * 10 + 2,
+                    cover: 'https://example.invalid/c/3.jpg',
+                    title: 'Short old 2 $tag',
+                    favouriteId: 0,
+                    listedDate: now.subtract(const Duration(days: 420)),
+                    pageCount: 3,
+                  ),
+                ],
+              );
+            }
+            return _page(
+              page: page,
+              maxPage: 10,
+              comics: <ComicSimple>[
+                ComicSimple(
+                  id: 3000 + calls.length,
+                  cover: 'https://example.invalid/c/old.jpg',
+                  title: 'Qualified old $tag',
+                  favouriteId: 0,
+                  listedDate: now.subtract(const Duration(days: 500)),
+                  pageCount: 28,
+                ),
+              ],
+            );
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          maxRequests: 4,
+          requestDelay: Duration.zero,
+        );
+
+        // The 2 short older items must NOT suppress the older-stratum probe.
+        expect(calls.any((c) => c.page >= 2), isTrue);
+      },
+    );
+
+    test(
+      'WideDiscoverySession._reveal enables applyTagRarity to boost rare tags over high-page-count tags',
+      () async {
+        final profile = engine.buildProfile(
+          feedback: <TagFeedbackRecord>[
+            TagFeedbackRecord(
+              workId: 1,
+              vote: TagFeedbackVote.like,
+              tags: const <String>['commonTag'],
+              timestamp: baseTime,
+            ),
+            TagFeedbackRecord(
+              workId: 2,
+              vote: TagFeedbackVote.like,
+              tags: const <String>['rareTag'],
+              timestamp: baseTime,
+            ),
+          ],
+          referenceTime: baseTime,
+        );
+        final session = WideDiscoverySession(profile: profile, seed: 1);
+        await session.load(
+          (tag, page) async {
+            if (tag == 'commonTag') {
+              return _page(
+                page: 1,
+                maxPage: 1000,
+                comics: <ComicSimple>[_comic(101)],
+              );
+            }
+            return _page(
+              page: 1,
+              maxPage: 5,
+              comics: <ComicSimple>[_comic(202)],
+            );
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          ensureOlderStratum: false,
+        );
+
+        expect(session.picks, hasLength(2));
+        expect(session.picks.first.comic.id, 202);
+        expect(
+          session.picks.first.score,
+          greaterThan(session.picks.last.score),
+        );
+      },
+    );
+
+    test(
+      'runBudgetedScan respects shared tapBudget and preserves 500ms governor minInterval',
+      () async {
+        final profile = positiveProfile(count: 6);
+        final session = WideDiscoverySession(profile: profile, seed: 2);
+        var now = DateTime.utc(2026, 12, 23, 12);
+        final sleeps = <Duration>[];
+        final governor = RecommendRequestGovernor(
+          minInterval: defaultRecommendGovernorMinInterval,
+          now: () => now,
+          sleep: (d) async {
+            sleeps.add(d);
+            now = now.add(d);
+          },
+        );
+        final tapBudget = RecommendTapBudget(limit: 2);
+        var loaderCalls = 0;
+
+        final progress = await session.runBudgetedScan(
+          (tag, page) async {
+            loaderCalls++;
+            return _page(
+              page: page,
+              maxPage: 5,
+              comics: <ComicSimple>[_comic(500 + loaderCalls)],
+            );
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          maxRequests: 12,
+          requestDelay: defaultWideQualityScanRequestDelay,
+          governor: governor,
+          tapBudget: tapBudget,
+          siteOrigin: 'https://www.wnacg.buzz',
+          ensureOlderStratum: false,
+        );
+
+        expect(loaderCalls, 2);
+        expect(tapBudget.used, 2);
+        expect(progress.requestsUsed, 2);
+        expect(progress.budgetExhausted, isTrue);
+        expect(
+          progress.stopReason,
+          WideDiscoveryScanStopReason.budgetExhausted,
+        );
+        expect(sleeps, isNotEmpty);
+        for (final s in sleeps) {
+          expect(s, greaterThanOrEqualTo(defaultRecommendGovernorMinInterval));
+        }
+      },
+    );
   });
 }

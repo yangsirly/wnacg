@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/recommend/discovery_mixer.dart';
+import 'package:wnacg/lab/recommend/scoring_kernel.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/recommend/wide_detail_enrichment.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_rank.dart';
@@ -61,21 +62,21 @@ void main() {
   const engine = TagRecommendationEngine();
   final baseTime = DateTime.utc(2026, 12, 23, 12);
 
-  group('Part 1: Local profile IDF dampening & shared scoring kernel', () {
+  group('Part 1: Monotonic log-damped profile weighting & shared scoring kernel', () {
     test(
-      'buildProfile assigns higher normalized folder contribution to a consistent niche tag than a ubiquitous generic tag while keeping a safe floor',
+      'buildProfile assigns higher normalized folder contribution to a core frequent tag than an incidental tag with sublinear log dampening',
       () {
         final folderItems = <TagFolderRecord>[
           for (var i = 1; i <= 4; i++)
             TagFolderRecord(
               workId: i,
-              tags: const <String>['generic_lang', 'niche_focus'],
+              tags: const <String>['core_genre', 'incidental_tag'],
               capturedAt: baseTime,
             ),
           for (var i = 5; i <= 10; i++)
             TagFolderRecord(
               workId: i,
-              tags: <String>['generic_lang', 'misc_$i'],
+              tags: <String>['core_genre', 'misc_$i'],
               capturedAt: baseTime,
             ),
         ];
@@ -85,15 +86,146 @@ void main() {
           referenceTime: baseTime,
         );
 
-        final niche = profile.tagAffinities['niche_focus']!;
-        final generic = profile.tagAffinities['generic_lang']!;
+        final core = profile.tagAffinities['core_genre']!;
+        final incidental = profile.tagAffinities['incidental_tag']!;
         expect(
-          niche.folderContribution,
-          greaterThan(generic.folderContribution),
+          core.folderContribution,
+          greaterThan(incidental.folderContribution),
         );
-        // Generic tag retains positive signal above zero (safe IDF floor).
-        expect(generic.folderContribution, greaterThan(0.0));
-        expect(niche.score, greaterThan(generic.score));
+        // Sublinear log-damping keeps the 40% tag above its raw linear 0.40x ratio.
+        expect(
+          incidental.folderContribution / core.folderContribution,
+          greaterThan(0.40),
+        );
+        expect(core.score, greaterThan(incidental.score));
+        expect(suggestedDiscoveryTags(profile, limit: 2).first, 'core_genre');
+      },
+    );
+
+    test(
+      '20-work and 100-work positive profiles strictly rank 70%-100% core tags above 25%-50% incidental tags',
+      () {
+        // 20-work themed folder: core_100 (20/20), core_90 (18/20),
+        // mid_50 (10/20), mid_25 (5/20), singleton (1/20).
+        final folder20 = <TagFolderRecord>[
+          for (var i = 1; i <= 20; i++)
+            TagFolderRecord(
+              workId: i,
+              tags: <String>[
+                'core_100',
+                if (i <= 18) 'core_90',
+                if (i <= 10) 'mid_50',
+                if (i <= 5) 'mid_25',
+                'unique_$i',
+              ],
+              capturedAt: baseTime,
+            ),
+        ];
+        final profile20 = engine.buildProfile(
+          folderItems: folder20,
+          referenceTime: baseTime,
+        );
+        expect(
+          profile20.affinityOf('core_100'),
+          greaterThan(profile20.affinityOf('core_90')),
+        );
+        expect(
+          profile20.affinityOf('core_90'),
+          greaterThan(profile20.affinityOf('mid_50')),
+        );
+        expect(
+          profile20.affinityOf('mid_50'),
+          greaterThan(profile20.affinityOf('mid_25')),
+        );
+        expect(
+          suggestedDiscoveryTags(profile20, limit: 2),
+          equals(<String>['core_100', 'core_90']),
+        );
+
+        // 100-work explicit likes: core_70 (70/100) vs mid_50 (50/100) vs mid_35 (35/100).
+        final likes100 = <TagFeedbackRecord>[
+          for (var i = 1; i <= 100; i++)
+            TagFeedbackRecord(
+              workId: i,
+              vote: TagFeedbackVote.like,
+              tags: <String>[
+                if (i <= 70) 'core_70',
+                if (i > 30 && i <= 80) 'mid_50',
+                if (i > 65) 'mid_35',
+                'extra_$i',
+              ],
+              timestamp: baseTime,
+            ),
+        ];
+        final profile100 = engine.buildProfile(
+          feedback: likes100,
+          referenceTime: baseTime,
+        );
+        expect(
+          profile100.affinityOf('core_70'),
+          greaterThan(profile100.affinityOf('mid_50')),
+        );
+        expect(
+          profile100.affinityOf('mid_50'),
+          greaterThan(profile100.affinityOf('mid_35')),
+        );
+        expect(suggestedDiscoveryTags(profile100, limit: 1).first, 'core_70');
+      },
+    );
+
+    test(
+      'computeEffectiveTagWeight and scoreCandidateTagWeights never stack generality and rarity below recommendGeneralityFactorFloor',
+      () {
+        const rawPositive = 0.80;
+        final broadGenerality = computeTagGeneralityFactor(50000);
+        expect(broadGenerality, closeTo(recommendGeneralityFactorFloor, 1e-9));
+
+        // Passing both generalityFactor and rarityFactor must not multiply them
+        // below recommendGeneralityFactorFloor.
+        final combined = computeEffectiveTagWeight(
+          rawPositive,
+          generalityFactor: broadGenerality,
+          rarityFactor: recommendRarityFactorFloor,
+        );
+        final generalityOnly = computeEffectiveTagWeight(
+          rawPositive,
+          generalityFactor: broadGenerality,
+        );
+        expect(combined, closeTo(generalityOnly, 1e-9));
+        expect(
+          combined,
+          greaterThanOrEqualTo(
+            rawPositive * recommendGeneralityFactorFloor - 1e-9,
+          ),
+        );
+
+        // Negative weights remain completely untouched.
+        expect(
+          computeEffectiveTagWeight(
+            -0.50,
+            generalityFactor: broadGenerality,
+            rarityFactor: recommendRarityFactorFloor,
+          ),
+          closeTo(-0.50, 1e-9),
+        );
+
+        // Candidate scoring with both maps applies the single bounded floor.
+        final scored = scoreCandidateTagWeights(
+          const <({String canonicalTag, double rawWeight})>[
+            (canonicalTag: 'broad_core', rawWeight: rawPositive),
+          ],
+          generalityFactors: <String, double>{'broad_core': broadGenerality},
+          rarityFactors: const <String, double>{
+            'broad_core': recommendRarityFactorFloor,
+          },
+        );
+        expect(scored.score, closeTo(generalityOnly, 1e-9));
+        expect(
+          scored.score,
+          greaterThanOrEqualTo(
+            rawPositive * recommendGeneralityFactorFloor - 1e-9,
+          ),
+        );
       },
     );
 
@@ -965,189 +1097,234 @@ void main() {
     );
   });
 
-  group('Part 4: buildProfile explicit IDF, decay floor, and folder saturation', () {
-    test(
-      'explicit likes dampen ubiquitous tags via profileIdfFactors while dislikes stay undampened',
-      () {
-        final likedFeedback = <TagFeedbackRecord>[
-          for (var i = 1; i <= 4; i++)
-            TagFeedbackRecord(
-              workId: i,
-              vote: TagFeedbackVote.like,
-              tags: const <String>['generic_lang', 'niche_theme'],
-              timestamp: baseTime,
-            ),
-          for (var i = 5; i <= 10; i++)
-            TagFeedbackRecord(
-              workId: i,
-              vote: TagFeedbackVote.like,
-              tags: <String>['generic_lang', 'other_$i'],
-              timestamp: baseTime,
-            ),
-        ];
+  group(
+    'Part 4: buildProfile monotonic likes, symmetric dislikes, decay floor, and folder saturation',
+    () {
+      test(
+        'explicit likes scale monotonically with frequency and 1 dislike cannot negate 5 equal-recency likes on a core tag',
+        () {
+          final likedFeedback = <TagFeedbackRecord>[
+            for (var i = 1; i <= 4; i++)
+              TagFeedbackRecord(
+                workId: i,
+                vote: TagFeedbackVote.like,
+                tags: const <String>['core_theme', 'secondary_theme'],
+                timestamp: baseTime,
+              ),
+            for (var i = 5; i <= 10; i++)
+              TagFeedbackRecord(
+                workId: i,
+                vote: TagFeedbackVote.like,
+                tags: <String>['core_theme', 'other_$i'],
+                timestamp: baseTime,
+              ),
+          ];
 
-        final likedProfile = engine.buildProfile(
-          feedback: likedFeedback,
-          referenceTime: baseTime,
-        );
-        final niche = likedProfile.tagAffinities['niche_theme']!;
-        final generic = likedProfile.tagAffinities['generic_lang']!;
-        expect(
-          niche.explicitContribution,
-          greaterThan(generic.explicitContribution),
-        );
-        expect(generic.explicitContribution, greaterThan(0.0));
+          final likedProfile = engine.buildProfile(
+            feedback: likedFeedback,
+            referenceTime: baseTime,
+          );
+          final core = likedProfile.tagAffinities['core_theme']!;
+          final secondary = likedProfile.tagAffinities['secondary_theme']!;
+          expect(
+            core.explicitContribution,
+            greaterThan(secondary.explicitContribution),
+          );
+          expect(secondary.explicitContribution, greaterThan(0.0));
 
-        // Disliking a ubiquitous tag stays undampened by local IDF.
-        final dislikeWithUbiquitous = engine.buildProfile(
-          feedback: <TagFeedbackRecord>[
-            TagFeedbackRecord(
-              workId: 100,
-              vote: TagFeedbackVote.dislike,
-              tags: const <String>['bad_common'],
-              timestamp: baseTime,
+          // 5 equal-recency likes + 1 dislike sharing a core tag across 1-, 2-,
+          // and 4-tag works keeps the core tag clearly positive while the
+          // dislike-only tag scores negative.
+          for (final extraTagCount in const <int>[0, 1, 3]) {
+            final feedback = <TagFeedbackRecord>[
+              for (var i = 1; i <= 5; i++)
+                TagFeedbackRecord(
+                  workId: i,
+                  vote: TagFeedbackVote.like,
+                  tags: <String>[
+                    'core_fav',
+                    for (var t = 0; t < extraTagCount; t++) 'like_${i}_$t',
+                  ],
+                  timestamp: baseTime,
+                ),
+              TagFeedbackRecord(
+                workId: 6,
+                vote: TagFeedbackVote.dislike,
+                tags: <String>[
+                  'core_fav',
+                  'unwanted_tag',
+                  for (var t = 1; t < extraTagCount; t++) 'dislike_$t',
+                ],
+                timestamp: baseTime,
+              ),
+            ];
+            final profile = engine.buildProfile(
+              feedback: feedback,
+              referenceTime: baseTime,
+            );
+            expect(
+              profile.affinityOf('core_fav'),
+              greaterThan(0.0),
+              reason:
+                  'core_fav must stay positive for extraTagCount=$extraTagCount',
+            );
+            expect(
+              profile.affinityOf('unwanted_tag'),
+              lessThan(0.0),
+              reason:
+                  'unwanted_tag must stay negative for extraTagCount=$extraTagCount',
+            );
+          }
+
+          // Disliking a common tag stays undampened by user-local frequency.
+          final dislikeWithCommon = engine.buildProfile(
+            feedback: <TagFeedbackRecord>[
+              TagFeedbackRecord(
+                workId: 100,
+                vote: TagFeedbackVote.dislike,
+                tags: const <String>['bad_common'],
+                timestamp: baseTime,
+              ),
+            ],
+            folderItems: <TagFolderRecord>[
+              for (var i = 1; i <= 8; i++)
+                TagFolderRecord(
+                  workId: i,
+                  tags: <String>['bad_common', 'f_$i'],
+                  capturedAt: baseTime,
+                ),
+            ],
+            referenceTime: baseTime,
+          );
+          final dislikeSolo = engine.buildProfile(
+            feedback: <TagFeedbackRecord>[
+              TagFeedbackRecord(
+                workId: 100,
+                vote: TagFeedbackVote.dislike,
+                tags: const <String>['bad_common'],
+                timestamp: baseTime,
+              ),
+            ],
+            referenceTime: baseTime,
+          );
+          expect(
+            dislikeWithCommon.tagAffinities['bad_common']!.explicitContribution,
+            closeTo(
+              dislikeSolo.tagAffinities['bad_common']!.explicitContribution,
+              1e-9,
             ),
-          ],
-          folderItems: <TagFolderRecord>[
-            for (var i = 1; i <= 8; i++)
+          );
+        },
+      );
+
+      test(
+        'explicit likes and dislikes aged 365d and 730d retain explicitDecayFloor (0.25) above implicitDecayFloor (0.15)',
+        () {
+          const cfg = TagEngineConfig();
+          expect(
+            cfg.explicitDecayFloor,
+            greaterThanOrEqualTo(cfg.implicitDecayFloor),
+          );
+
+          TagPreferenceProfile buildAgedExplicit(
+            int days,
+            TagFeedbackVote vote,
+          ) => engine.buildProfile(
+            feedback: <TagFeedbackRecord>[
+              TagFeedbackRecord(
+                workId: 1,
+                vote: vote,
+                tags: const <String>['t_exp'],
+                timestamp: baseTime.subtract(Duration(days: days)),
+              ),
+            ],
+            referenceTime: baseTime,
+          );
+
+          final like365 = buildAgedExplicit(365, TagFeedbackVote.like);
+          final like730 = buildAgedExplicit(730, TagFeedbackVote.like);
+          final dislike365 = buildAgedExplicit(365, TagFeedbackVote.dislike);
+          final dislike730 = buildAgedExplicit(730, TagFeedbackVote.dislike);
+
+          // At 365d and 730d, raw decay hits explicitDecayFloor (0.25):
+          // like: 0.40 * (1/3) * (0.25 / 1.25) = 0.026666667
+          // dislike: 0.40 * (1/3) * (-0.50 / 1.50) = -0.044444444
+          expect(
+            like730.tagAffinities['t_exp']!.explicitContribution,
+            closeTo(like365.tagAffinities['t_exp']!.explicitContribution, 1e-9),
+          );
+          expect(
+            dislike730.tagAffinities['t_exp']!.explicitContribution,
+            closeTo(
+              dislike365.tagAffinities['t_exp']!.explicitContribution,
+              1e-9,
+            ),
+          );
+
+          final read730 = engine.buildProfile(
+            readingHistory: <TagReadingRecord>[
+              TagReadingRecord(
+                workId: 2,
+                tags: const <String>['t_imp'],
+                lastPage: 20,
+                totalPages: 20,
+                isFinished: true,
+                viewedAt: baseTime.subtract(const Duration(days: 730)),
+              ),
+            ],
+            referenceTime: baseTime,
+          );
+          expect(
+            like730.affinityOf('t_exp'),
+            greaterThan(read730.affinityOf('t_imp')),
+          );
+        },
+      );
+
+      test(
+        '50-work favorite folder spanning 40 tags gives 30%-frequency tag a folderContribution that outranks casual reads and respects 0.25 folderWeight',
+        () {
+          final folderItems = <TagFolderRecord>[
+            for (var i = 1; i <= 50; i++)
               TagFolderRecord(
                 workId: i,
-                tags: <String>['bad_common', 'f_$i'],
+                tags: <String>[
+                  if (i <= 15) 'fav_core',
+                  'tag_${i % 40}',
+                  'tag_${(i + 7) % 40}',
+                  'tag_${(i + 19) % 40}',
+                ],
                 capturedAt: baseTime,
               ),
-          ],
-          referenceTime: baseTime,
-        );
-        final dislikeSolo = engine.buildProfile(
-          feedback: <TagFeedbackRecord>[
-            TagFeedbackRecord(
-              workId: 100,
-              vote: TagFeedbackVote.dislike,
-              tags: const <String>['bad_common'],
-              timestamp: baseTime,
-            ),
-          ],
-          referenceTime: baseTime,
-        );
-        expect(
-          dislikeWithUbiquitous
-              .tagAffinities['bad_common']!
-              .explicitContribution,
-          closeTo(
-            dislikeSolo.tagAffinities['bad_common']!.explicitContribution,
-            1e-9,
-          ),
-        );
-      },
-    );
+          ];
+          final readingHistory = <TagReadingRecord>[
+            for (var i = 101; i <= 103; i++)
+              TagReadingRecord(
+                workId: i,
+                tags: const <String>['casual_read'],
+                lastPage: 20,
+                totalPages: 20,
+                isFinished: true,
+                viewedAt: baseTime,
+              ),
+          ];
 
-    test(
-      'explicit likes and dislikes aged 365d and 730d retain explicitDecayFloor (0.25) above implicitDecayFloor (0.15)',
-      () {
-        const cfg = TagEngineConfig();
-        expect(
-          cfg.explicitDecayFloor,
-          greaterThanOrEqualTo(cfg.implicitDecayFloor),
-        );
+          final profile = engine.buildProfile(
+            folderItems: folderItems,
+            readingHistory: readingHistory,
+            referenceTime: baseTime,
+          );
 
-        TagPreferenceProfile buildAgedExplicit(
-          int days,
-          TagFeedbackVote vote,
-        ) => engine.buildProfile(
-          feedback: <TagFeedbackRecord>[
-            TagFeedbackRecord(
-              workId: 1,
-              vote: vote,
-              tags: const <String>['t_exp'],
-              timestamp: baseTime.subtract(Duration(days: days)),
-            ),
-          ],
-          referenceTime: baseTime,
-        );
-
-        final like365 = buildAgedExplicit(365, TagFeedbackVote.like);
-        final like730 = buildAgedExplicit(730, TagFeedbackVote.like);
-        final dislike365 = buildAgedExplicit(365, TagFeedbackVote.dislike);
-        final dislike730 = buildAgedExplicit(730, TagFeedbackVote.dislike);
-
-        // At 365d and 730d, raw decay hits explicitDecayFloor (0.25):
-        // like: 0.40 * (1/3) * (0.25 / 1.25) = 0.026666667
-        // dislike: 0.40 * (1/3) * (-0.50 / 1.50) = -0.044444444
-        expect(
-          like730.tagAffinities['t_exp']!.explicitContribution,
-          closeTo(like365.tagAffinities['t_exp']!.explicitContribution, 1e-9),
-        );
-        expect(
-          dislike730.tagAffinities['t_exp']!.explicitContribution,
-          closeTo(
-            dislike365.tagAffinities['t_exp']!.explicitContribution,
-            1e-9,
-          ),
-        );
-
-        final read730 = engine.buildProfile(
-          readingHistory: <TagReadingRecord>[
-            TagReadingRecord(
-              workId: 2,
-              tags: const <String>['t_imp'],
-              lastPage: 20,
-              totalPages: 20,
-              isFinished: true,
-              viewedAt: baseTime.subtract(const Duration(days: 730)),
-            ),
-          ],
-          referenceTime: baseTime,
-        );
-        expect(
-          like730.affinityOf('t_exp'),
-          greaterThan(read730.affinityOf('t_imp')),
-        );
-      },
-    );
-
-    test(
-      '50-work favorite folder spanning 40 tags gives 30%-frequency tag a folderContribution that outranks casual reads and respects 0.25 folderWeight',
-      () {
-        final folderItems = <TagFolderRecord>[
-          for (var i = 1; i <= 50; i++)
-            TagFolderRecord(
-              workId: i,
-              tags: <String>[
-                if (i <= 15) 'fav_core',
-                'tag_${i % 40}',
-                'tag_${(i + 7) % 40}',
-                'tag_${(i + 19) % 40}',
-              ],
-              capturedAt: baseTime,
-            ),
-        ];
-        final readingHistory = <TagReadingRecord>[
-          for (var i = 101; i <= 103; i++)
-            TagReadingRecord(
-              workId: i,
-              tags: const <String>['casual_read'],
-              lastPage: 20,
-              totalPages: 20,
-              isFinished: true,
-              viewedAt: baseTime,
-            ),
-        ];
-
-        final profile = engine.buildProfile(
-          folderItems: folderItems,
-          readingHistory: readingHistory,
-          referenceTime: baseTime,
-        );
-
-        final favCore = profile.tagAffinities['fav_core']!;
-        final casual = profile.tagAffinities['casual_read']!;
-        expect(
-          favCore.folderContribution,
-          greaterThan(casual.implicitContribution),
-        );
-        expect(favCore.score, greaterThan(casual.score));
-        expect(favCore.folderContribution, lessThanOrEqualTo(0.25));
-      },
-    );
-  });
+          final favCore = profile.tagAffinities['fav_core']!;
+          final casual = profile.tagAffinities['casual_read']!;
+          expect(
+            favCore.folderContribution,
+            greaterThan(casual.implicitContribution),
+          );
+          expect(favCore.score, greaterThan(casual.score));
+          expect(favCore.folderContribution, lessThanOrEqualTo(0.25));
+        },
+      );
+    },
+  );
 }

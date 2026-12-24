@@ -425,14 +425,12 @@ void main() {
         expect(find.byKey(recommendOptInCardKey), findsOneWidget);
         expect(find.byKey(recommendDiscoveryButtonKey), findsNothing);
         expect(find.byKey(recommendInsightsButtonKey), findsNothing);
+        expect(find.text('个性发现'), findsNothing);
         expect(find.text('发现新作'), findsNothing);
         expect(find.text('偏好分析'), findsNothing);
         expect(find.textContaining('默认离线排序'), findsOneWidget);
         expect(find.textContaining('不会后台运行'), findsOneWidget);
-        expect(
-          find.textContaining('发现检索和收藏夹分析都要在你确认后才联网'),
-          findsOneWidget,
-        );
+        expect(find.textContaining('发现检索和收藏夹分析都要在你确认后才联网'), findsOneWidget);
         expect(localSpy.loadCalls, 0);
         expect(folderFake.listCalls, 0);
         expect(folderFake.fetchCalls, isEmpty);
@@ -444,7 +442,8 @@ void main() {
         expect(controller.isEnabled, isTrue);
         expect(find.byKey(recommendDiscoveryButtonKey), findsOneWidget);
         expect(find.byKey(recommendInsightsButtonKey), findsOneWidget);
-        expect(find.text('发现新作'), findsOneWidget);
+        expect(find.text('个性发现'), findsOneWidget);
+        expect(find.text('发现新作'), findsNothing);
         expect(find.text('偏好分析'), findsOneWidget);
         await _revealInRecommendList(
           tester,
@@ -578,7 +577,9 @@ void main() {
         expect(find.byKey(recommendFolderRangeLatestKey), findsOneWidget);
         expect(find.byKey(recommendFolderFetchTagsKey), findsOneWidget);
         expect(
-          tester.widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey)).value,
+          tester
+              .widget<CheckboxListTile>(find.byKey(recommendFolderFetchTagsKey))
+              .value,
           isTrue,
         );
         await tester.tap(find.byKey(recommendFolderRangeLatestKey));
@@ -675,8 +676,18 @@ void main() {
           pages: const <String, FetchComicResult>{
             '0:1': FetchComicResult(
               comics: <ComicSimple>[
-                ComicSimple(id: 101, cover: '', title: '本地纯爱测试本', favouriteId: 1),
-                ComicSimple(id: 9901, cover: '', title: '范围内缺标签', favouriteId: 2),
+                ComicSimple(
+                  id: 101,
+                  cover: '',
+                  title: '本地纯爱测试本',
+                  favouriteId: 1,
+                ),
+                ComicSimple(
+                  id: 9901,
+                  cover: '',
+                  title: '范围内缺标签',
+                  favouriteId: 2,
+                ),
                 ComicSimple(id: 102, cover: '', title: '范围外作品', favouriteId: 3),
               ],
               currentPage: 1,
@@ -1248,7 +1259,10 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(controller.folderAnalysisTask?.stage, FolderAnalysisStage.failed);
+        expect(
+          controller.folderAnalysisTask?.stage,
+          FolderAnalysisStage.failed,
+        );
         expect(
           find.descendant(
             of: find.byKey(recommendFolderTaskCardKey),
@@ -1545,9 +1559,9 @@ void main() {
               key: UniqueKey(),
               theme: theme,
               builder: (context, child) => MediaQuery(
-                data: MediaQuery.of(context).copyWith(
-                  textScaler: const TextScaler.linear(2.0),
-                ),
+                data: MediaQuery.of(
+                  context,
+                ).copyWith(textScaler: const TextScaler.linear(2.0)),
                 child: child!,
               ),
               home: RecommendScreen(
@@ -1558,17 +1572,14 @@ void main() {
             ),
           );
           await _settleAndExpectNoException(tester, 'initial narrow render');
-          _expectNarrowDoubleScale(
-            tester,
-            find.byKey(recommendRankedListKey),
-          );
+          _expectNarrowDoubleScale(tester, find.byKey(recommendRankedListKey));
           expect(find.byKey(recommendManageSheetButtonKey), findsOneWidget);
 
           // Action entries stay visible, enabled, >=48dp, and keep factual copy.
           await _expectVisibleEnabledAction(
             tester,
             recommendDiscoveryButtonKey,
-            '发现新作',
+            '个性发现',
             checkMinBounds: true,
           );
           await _expectVisibleEnabledAction(
@@ -1755,14 +1766,8 @@ void main() {
           final cancelCapture = find.byKey(recommendFolderCancelCaptureKey);
           expect(cancelCapture, findsOneWidget);
           expect(cancelCapture.hitTestable(), findsOneWidget);
-          expect(
-            tester.widget<IconButton>(cancelCapture).onPressed,
-            isNotNull,
-          );
-          expect(
-            tester.widget<IconButton>(cancelCapture).tooltip,
-            '取消选择',
-          );
+          expect(tester.widget<IconButton>(cancelCapture).onPressed, isNotNull);
+          expect(tester.widget<IconButton>(cancelCapture).tooltip, '取消选择');
           _expectMinTouchTarget(tester, cancelCapture, '取消');
           await tester.tap(cancelCapture);
           await _settleAndExpectNoException(tester, 'cancelling folder dialog');
@@ -1869,14 +1874,8 @@ void main() {
               .value,
           isTrue,
         );
-        expect(
-          find.text('结果只保存在本机，不修改官网收藏。'),
-          findsOneWidget,
-        );
-        expect(
-          find.text('无本地标签的作品会查询官网详情标签，≥100 本时会先确认'),
-          findsOneWidget,
-        );
+        expect(find.text('结果只保存在本机，不修改官网收藏。'), findsOneWidget);
+        expect(find.text('无本地标签的作品会查询官网详情标签，≥100 本时会先确认'), findsOneWidget);
         // Opt out of tag fetching explicitly.
         await tester.tap(find.byKey(recommendFolderFetchTagsKey));
         await tester.pumpAndSettle();
@@ -1886,10 +1885,7 @@ void main() {
               .value,
           isFalse,
         );
-        expect(
-          find.text('读取整个收藏夹；缺少标签的作品只计数，不参与排序。'),
-          findsOneWidget,
-        );
+        expect(find.text('读取整个收藏夹；缺少标签的作品只计数，不参与排序。'), findsOneWidget);
         expect(folderFake.fetchCalls, isEmpty);
         expect(tagCalls, isEmpty);
 
@@ -1951,26 +1947,38 @@ void main() {
         final tag9302Completer = Completer<List<String>>();
         final tagCalls = <int>[];
 
-        final folderFake = _FakeOfficialFolderSource(
-          isLoggedIn: true,
-          folders: const <FavoritesPartitionDto>[
-            FavoritesPartitionDto(id: 42, name: '补标收藏夹'),
-          ],
-        )..onFetchPage = (_, page) {
-          if (page == 1) {
-            return Future<FetchComicResult>.value(
-              const FetchComicResult(
-                comics: <ComicSimple>[
-                  ComicSimple(id: 101, cover: '', title: '纯爱本', favouriteId: 1),
-                  ComicSimple(id: 9301, cover: '', title: '待补1', favouriteId: 2),
+        final folderFake =
+            _FakeOfficialFolderSource(
+                isLoggedIn: true,
+                folders: const <FavoritesPartitionDto>[
+                  FavoritesPartitionDto(id: 42, name: '补标收藏夹'),
                 ],
-                currentPage: 1,
-                maxPage: 2,
-              ),
-            );
-          }
-          return page2Completer.future;
-        };
+              )
+              ..onFetchPage = (_, page) {
+                if (page == 1) {
+                  return Future<FetchComicResult>.value(
+                    const FetchComicResult(
+                      comics: <ComicSimple>[
+                        ComicSimple(
+                          id: 101,
+                          cover: '',
+                          title: '纯爱本',
+                          favouriteId: 1,
+                        ),
+                        ComicSimple(
+                          id: 9301,
+                          cover: '',
+                          title: '待补1',
+                          favouriteId: 2,
+                        ),
+                      ],
+                      currentPage: 1,
+                      maxPage: 2,
+                    ),
+                  );
+                }
+                return page2Completer.future;
+              };
 
         final controller = TagRecommendController(
           store: RecommendStore(kv: kv, nowMs: () => 1700000950000),
@@ -2130,12 +2138,7 @@ void main() {
         final tagCalls = <int>[];
         final missingComics = <ComicSimple>[
           for (var id = 2000; id < 2100; id++)
-            ComicSimple(
-              id: id,
-              cover: '',
-              title: '缺标签$id',
-              favouriteId: id,
-            ),
+            ComicSimple(id: id, cover: '', title: '缺标签$id', favouriteId: id),
         ];
         final folderFake = _FakeOfficialFolderSource(
           isLoggedIn: true,
@@ -2338,7 +2341,10 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1), (42, 2)]));
+        expect(
+          folderFake.fetchCalls,
+          equals(const <(int, int)>[(42, 1), (42, 2)]),
+        );
         expect(kv.nonTaskWriteCalls, nonTaskWritesBefore);
         expect(controller.storedState.folderSnapshot!.wholeFolder, isFalse);
         expect(

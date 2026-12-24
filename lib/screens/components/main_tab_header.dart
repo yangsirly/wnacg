@@ -1,7 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:wnacg/lab/recommend/discovery_screen.dart';
+import 'package:wnacg/lab/recommend/recommend_controller.dart'
+    show labTagRecommendController;
 import 'package:wnacg/screens/settings_screen.dart';
 
+const Key mainTabDiscoveryActionKey = Key('MAIN_TAB_DISCOVERY_ACTION');
 const Key mainTabSearchActionKey = Key('MAIN_TAB_SEARCH_ACTION');
 const Key mainTabSettingsActionKey = Key('MAIN_TAB_SETTINGS_ACTION');
 const Key mainTabOverflowActionKey = Key('MAIN_TAB_OVERFLOW_ACTION');
@@ -36,6 +40,15 @@ void openSettingsScreen(BuildContext context) {
   ).push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()));
 }
 
+void openRecommendDiscoveryScreen(BuildContext context) {
+  Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) =>
+          RecommendDiscoveryScreen(controller: labTagRecommendController),
+    ),
+  );
+}
+
 TextStyle mainTabTitleTextStyle(BuildContext context) {
   final theme = Theme.of(context);
   final narrow = MediaQuery.sizeOf(context).width < 360;
@@ -53,6 +66,8 @@ AppBar buildMainTabAppBar({
   bool compactTitleSpacing = false,
   bool automaticallyImplyLeading = true,
   bool showBottomBorder = true,
+  VoidCallback? onDiscovery,
+  Key discoveryKey = mainTabDiscoveryActionKey,
   VoidCallback? onSearch,
   Key searchKey = mainTabSearchActionKey,
   List<Widget> extraPrimaryActions = const <Widget>[],
@@ -94,6 +109,13 @@ AppBar buildMainTabAppBar({
     title: title,
     actions: [
       ...extraPrimaryActions,
+      if (onDiscovery != null)
+        IconButton(
+          key: discoveryKey,
+          tooltip: '个性发现',
+          onPressed: onDiscovery,
+          icon: const Icon(Icons.explore_outlined),
+        ),
       if (onSearch != null)
         IconButton(
           key: searchKey,

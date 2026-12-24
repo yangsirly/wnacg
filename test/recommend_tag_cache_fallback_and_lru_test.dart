@@ -1,0 +1,867 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/history.dart';
+import 'package:wnacg/backend/site.dart' as site;
+import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/lab/discover/discover_filter.dart';
+import 'package:wnacg/lab/discover/discover_models.dart';
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
+import 'package:wnacg/lab/recommend/discovery_mixer.dart';
+import 'package:wnacg/lab/recommend/recommend_controller.dart';
+import 'package:wnacg/lab/recommend/recommend_models.dart';
+import 'package:wnacg/lab/recommend/recommend_repository.dart';
+import 'package:wnacg/lab/recommend/recommend_store.dart';
+import 'package:wnacg/lab/recommend/tag_engine.dart';
+import 'package:wnacg/lab/recommend/wide_detail_enrichment.dart';
+import 'package:wnacg/lab/shelf/shelf_models.dart';
+import 'package:wnacg/lab/shelf/shelf_repository.dart';
+
+class _MemoryKv implements RecommendKvStore {
+  final Map<String, String> values = <String, String>{};
+
+  @override
+  Future<String> read(String key) async => values[key] ?? '';
+
+  @override
+  Future<void> write(String key, String value) async {
+    values[key] = value;
+  }
+}
+
+class _EmptyLocalDataSource implements RecommendLocalDataSource {
+  @override
+  Future<RecommendLocalDataset> loadTaggedLocalData({
+    int historyLimit = defaultRecommendHistoryLimit,
+  }) async {
+    return buildRecommendLocalDataset(const <ShelfItem>[]);
+  }
+}
+
+class _FakeAccountFolderSource extends AccountOfficialFolderSource {
+  final Map<int, FetchComicResult> pages;
+
+  _FakeAccountFolderSource({
+    required this.pages,
+    required super.comicInfoLoader,
+  });
+
+  @override
+  bool get isLoggedIn => true;
+
+  @override
+  String get sessionScopeKey => 'test-account-scope-v1';
+
+  @override
+  String? get verifiedFolderTagCheckpointScope => null;
+
+  @override
+  Future<List<FavoritesPartitionDto>> listFolders() async =>
+      const <FavoritesPartitionDto>[
+        FavoritesPartitionDto(id: 1, name: 'Default'),
+      ];
+
+  @override
+  Future<FetchComicResult> fetchFolderPage(int folderId, int page) async {
+    final result = pages[page];
+    if (result == null) {
+      throw StateError('unexpected page $page');
+    }
+    return result;
+  }
+
+  @override
+  Future<FetchComicResult> Function(int page) favoritePageReader(
+    int folderId, {
+    bool Function()? cancelled,
+  }) {
+    return (int page) => fetchFolderPage(folderId, page);
+  }
+}
+
+ComicSimple _comic(int id, {String title = ''}) => ComicSimple(
+  id: id,
+  title: title.isEmpty ? 'Work $id' : title,
+  cover: '',
+  favouriteId: 0,
+);
+
+TagPreferenceProfile _simpleProfile(String tag) {
+  const engine = TagRecommendationEngine();
+  return engine.buildProfile(
+    readingHistory: <TagReadingRecord>[
+      TagReadingRecord(
+        workId: 1,
+        tags: <String>[tag],
+        lastPage: 20,
+        totalPages: 20,
+        isFinished: true,
+        viewedAt: DateTime.utc(2026, 12, 20),
+      ),
+    ],
+    referenceTime: DateTime.utc(2026, 12, 23),
+  );
+}
+
+void main() {
+  final tempDirs = <Directory>[];
+
+  Future<Directory> createTempRoot(String prefix) async {
+    final dir = await Directory.systemTemp.createTemp(
+      'wnacg_tag_cache_$prefix',
+    );
+    tempDirs.add(dir);
+    return dir;
+  }
+
+  tearDown(() async {
+    await closeStorage();
+    for (final dir in tempDirs) {
+      if (await dir.exists()) {
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+    tempDirs.clear();
+  });
+
+  group('Solution 1: Cross-mirror fallback and separate backfill state', () {
+    test(
+      'SQLite work_id fallback preserves tags and pageCount across mirrors, prefers fetched tags over backfill, and uses idx_recommend_tag_cache_work_id',
+      () async {
+        final root = await createTempRoot('mirror_fallback_');
+        await initStorage(root: root.path);
+        const mirrorBuzz = 'https://www.wnacg.buzz';
+        const mirrorSite = 'https://www.wnacg.site';
+        const mirrorOld = 'https://www.wnacg.org';
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+
+        // Verify EXPLAIN QUERY PLAN for work_id IN (...) uses idx_recommend_tag_cache_work_id.
+        final planRows = await db.rawQuery(
+          'EXPLAIN QUERY PLAN SELECT * FROM $recommendTagCacheTable WHERE work_id IN (?, ?)',
+          const <Object?>[101, 102],
+        );
+        final planText = planRows
+            .map((r) => r.values.map((v) => '$v').join(' '))
+            .join('\n')
+            .toUpperCase();
+        expect(planText, contains('IDX_RECOMMEND_TAG_CACHE_WORK_ID'));
+        expect(
+          planText,
+          isNot(contains('SCAN $recommendTagCacheTable'.toUpperCase())),
+        );
+
+        final writer = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        await writer.putMetadataBatch(mirrorBuzz, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          101: (tags: <String>['纯爱', '全彩'], pageCount: 32, favoriteCount: 88),
+          102: (tags: <String>['新镜像标签'], pageCount: 24, favoriteCount: 10),
+        }, nowMs: nowMs - 2000);
+        await writer.putMetadataBatch(mirrorOld, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          102: (tags: <String>['旧镜像标签'], pageCount: 20, favoriteCount: 5),
+          // Work 103 has fetched tags on mirrorOld and a newer page-count-only
+          // backfill on mirrorBuzz -> fetched tags must win over backfill.
+          103: (tags: <String>['已有标签'], pageCount: 18, favoriteCount: 12),
+        }, nowMs: nowMs - 3000);
+        await upsertRecommendTagCacheRows(
+          <RecommendTagCacheRow>[
+            RecommendTagCacheRow(
+              origin: mirrorBuzz,
+              workId: 103,
+              tagsJson: 'null',
+              pageCount: 50,
+              favoriteCount: null,
+              fetchedAt: nowMs - 500,
+              lastAccessAt: nowMs - 500,
+              byteSize: 80,
+            ),
+          ],
+          maxEntries: maxUnifiedComicTagCacheEntries,
+          maxBytes: maxComicTagCacheBytes,
+          forcePrune: true,
+        );
+
+        final coldCache = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        final hits = await coldCache.lookupEntryBatchAsync(
+          mirrorSite,
+          const <int>[101, 102, 103],
+          nowMs: nowMs,
+        );
+        expect(hits[101]?.tags, equals(const <String>['纯爱', '全彩']));
+        expect(hits[101]?.pageCount, 32);
+        expect(hits[101]?.favoriteCount, 88);
+        expect(hits[101]?.tagsFetched, isTrue);
+
+        // Newest fetchedAtMs wins tie between mirrorBuzz and mirrorOld.
+        expect(hits[102]?.tags, equals(const <String>['新镜像标签']));
+        expect(hits[102]?.pageCount, 24);
+
+        // Fetched-tag row wins over newer page-count-only backfill row.
+        expect(hits[103]?.tags, equals(const <String>['已有标签']));
+        expect(hits[103]?.tagsFetched, isTrue);
+
+        // Record a real view_log history entry and verify ShelfBackedRecommendLocalDataSource
+        // resolves cross-mirror tags and pageCount without dropping work 101 into untaggedHistoryCount.
+        await saveViewInfo(
+          _comic(101, title: 'Online Read 101'),
+          initialRank: 15,
+        );
+        final localSource = ShelfBackedRecommendLocalDataSource(
+          shelfRepository: SqliteShelfRepository(),
+          tagCache: ComicTagCache(maxEntries: maxUnifiedComicTagCacheEntries),
+          siteOriginProvider: () => mirrorSite,
+        );
+        final dataset = await localSource.loadTaggedLocalData();
+        expect(dataset.untaggedHistoryCount, 0);
+        expect(dataset.taggedHistoryCount, 1);
+        expect(
+          dataset.taggedById[101]?.tags,
+          equals(const <String>['纯爱', '全彩']),
+        );
+        expect(dataset.taggedById[101]?.cachedTotalPages, 32);
+
+        // Verify discover_filter.dart resolves cross-mirror tags and pageCount.
+        final item101 = DiscoverLoadedItem(
+          origin: mirrorSite,
+          source: DiscoverSource.updates,
+          channelKey: 'updates',
+          channelLabel: '更新',
+          page: 1,
+          comic: _comic(101, title: 'Online Read 101'),
+        );
+        final filterMeta = await loadDiscoverFilterMetadata(
+          enabled: true,
+          origin: mirrorSite,
+          items: <DiscoverLoadedItem>[item101],
+          rules: DiscoverRuleSet(const <DiscoverRule>[
+            DiscoverRule(
+              id: 'r1',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '纯爱',
+              target: DiscoverRuleTarget.tag,
+            ),
+            DiscoverRule(
+              id: 'r2',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '已完结',
+              target: DiscoverRuleTarget.completed,
+            ),
+          ]),
+          index: DiscoverFilterMetadataIndex(),
+          tagCache: ComicTagCache(maxEntries: maxUnifiedComicTagCacheEntries),
+          readHistory: (_, _) async => const <int, DiscoverReadingEvidence>{
+            101: DiscoverReadingEvidence(
+              31,
+              title: 'Online Read 101',
+              totalPages: null,
+            ),
+          },
+        );
+        expect(
+          filterMeta[item101.stableKey]?.tags,
+          equals(const <String>['纯爱', '全彩']),
+        );
+        expect(filterMeta[item101.stableKey]?.totalPages, 32);
+        expect(filterMeta[item101.stableKey]?.completed, isTrue);
+      },
+    );
+
+    test(
+      'backfillPageCount sets tagsFetched=false (tags_json=null), allows wide enrichment to fetch tags and merge pageCount, while confirmed empty skips for 24h',
+      () async {
+        final root = await createTempRoot('backfill_state_');
+        await initStorage(root: root.path);
+        const origin = 'https://www.wnacg.buzz';
+        const mirrorSite = 'https://www.wnacg.site';
+        const t0 = 1700000000000;
+
+        final cache = ComicTagCache(maxEntries: maxUnifiedComicTagCacheEntries);
+        // 1. Direct reader open backfills pageCount without fetching tags.
+        await cache.backfillPageCount(origin, 201, 42, nowMs: t0);
+        final rawRows = await readRecommendTagCacheRowsByOriginAndWorkIds(
+          origin,
+          const <int>[201],
+        );
+        expect(rawRows, hasLength(1));
+        expect(rawRows.first.tagsJson, 'null');
+        expect(rawRows.first.pageCount, 42);
+
+        // 2. Confirmed empty-tag detail fetch sets tagsFetched=true, tags_json='[]'.
+        await cache.putMetadataBatch(origin, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          202: (tags: <String>[], pageCount: null, favoriteCount: null),
+        }, nowMs: t0);
+        final emptyRows = await readRecommendTagCacheRowsByOriginAndWorkIds(
+          origin,
+          const <int>[202],
+        );
+        expect(emptyRows, hasLength(1));
+        expect(emptyRows.first.tagsJson, '[]');
+
+        // Reload cold cache and run enrichAndRerankDiscoveryPicks on mirrorSite.
+        final coldCache = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        final fetchedIds = <int>[];
+        final profile = _simpleProfile('纯爱');
+        final coarsePicks = <DiscoveryPick>[
+          DiscoveryPick(
+            comic: _comic(201, title: 'Backfilled Reader Work'),
+            score: 0.5,
+            matchedTags: const <String>['纯爱'],
+          ),
+          DiscoveryPick(
+            comic: _comic(202, title: 'Confirmed Tagless Work'),
+            score: 0.5,
+            matchedTags: const <String>['纯爱'],
+          ),
+        ];
+
+        final progress = await enrichAndRerankDiscoveryPicks(
+          profile: profile,
+          coarsePicks: coarsePicks,
+          siteOrigin: mirrorSite,
+          cache: coldCache,
+          nowMs: t0 + const Duration(hours: 2).inMilliseconds,
+          isCurrent: () => true,
+          requestDelay: Duration.zero,
+          allowShortDelayForTest: true,
+          filterLowScore: false,
+          tagLoader: (id) async {
+            fetchedIds.add(id);
+            return const <String>['纯爱', '单行本'];
+          },
+          metadataLoader: (id) async {
+            fetchedIds.add(id);
+            // Detail omits pageCount to verify merge with cross-mirror backfill.
+            return const ComicDetailMetadata(
+              tags: <String>['纯爱', '单行本'],
+              pageCount: null,
+              favoriteCount: 77,
+            );
+          },
+        );
+
+        // Work 201 (tagsFetched=false) was fetched; work 202 (confirmed empty) was skipped.
+        expect(fetchedIds, equals(const <int>[201]));
+        expect(progress.cacheHits, 1);
+        expect(progress.fetchedCount, 1);
+        expect(
+          progress.resolvedTagsById[201],
+          equals(const <String>['纯爱', '单行本']),
+        );
+        expect(progress.resolvedTagsById[202], isEmpty);
+
+        // Merged entry on mirrorSite retains backfilled pageCount=42 + fetched tags & favCount.
+        final merged201 = await ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        ).lookupEntryAsync(mirrorSite, 201, nowMs: t0 + 10000);
+        expect(merged201?.tags, equals(const <String>['纯爱', '单行本']));
+        expect(merged201?.tagsFetched, isTrue);
+        expect(merged201?.pageCount, 42);
+        expect(merged201?.favoriteCount, 77);
+
+        // Cross-mirror backfillPageCount inherits unexpired tags from another mirror.
+        await coldCache.putMetadataBatch(origin, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          203: (tags: <String>['全彩'], pageCount: null, favoriteCount: 15),
+        }, nowMs: t0);
+        await ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        ).backfillPageCount(mirrorSite, 203, 28, nowMs: t0 + 5000);
+        final merged203 = await ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        ).lookupEntryAsync(mirrorSite, 203, nowMs: t0 + 6000);
+        expect(merged203?.tags, equals(const <String>['全彩']));
+        expect(merged203?.tagsFetched, isTrue);
+        expect(merged203?.pageCount, 28);
+        expect(merged203?.favoriteCount, 15);
+      },
+    );
+
+    test(
+      'KV-backed ComicTagCache persists tagsFetched=false as tf:false and deleteExpiredRecommendTagCacheRows retains null+pageCount until 14d',
+      () async {
+        final kv = _MemoryKv();
+        const t0 = 1700000000000;
+        const origin = 'https://www.wnacg.buzz';
+        final kvCache = ComicTagCache(kv: kv);
+        await kvCache.load();
+        await kvCache.backfillPageCount(origin, 301, 36, nowMs: t0);
+        expect(kv.values[labComicTagsCachePropertyKey], contains('"tf":false'));
+
+        final reloadedKv = ComicTagCache(kv: kv);
+        await reloadedKv.load();
+        final entry301 = reloadedKv.lookupEntry(origin, 301, nowMs: t0 + 1000);
+        expect(entry301?.pageCount, 36);
+        expect(entry301?.tags, isEmpty);
+        expect(entry301?.tagsFetched, isFalse);
+
+        // SQLite expiration check for tags_json='null' with positive page_count.
+        final root = await createTempRoot('ttl_null_');
+        await initStorage(root: root.path);
+        final nowMs = DateTime.utc(2026, 12, 23, 12).millisecondsSinceEpoch;
+        final twoDaysAgo = nowMs - const Duration(days: 2).inMilliseconds;
+        final fifteenDaysAgo = nowMs - const Duration(days: 15).inMilliseconds;
+        await upsertRecommendTagCacheRows(
+          <RecommendTagCacheRow>[
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 1,
+              tagsJson: 'null',
+              pageCount: 28,
+              fetchedAt: twoDaysAgo,
+              lastAccessAt: twoDaysAgo,
+              byteSize: 64,
+            ),
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 2,
+              tagsJson: 'null',
+              pageCount: 28,
+              fetchedAt: fifteenDaysAgo,
+              lastAccessAt: fifteenDaysAgo,
+              byteSize: 64,
+            ),
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 3,
+              tagsJson: '[]',
+              pageCount: null,
+              fetchedAt: twoDaysAgo,
+              lastAccessAt: twoDaysAgo,
+              byteSize: 64,
+            ),
+          ],
+          maxEntries: 100,
+          maxBytes: 100000,
+          forcePrune: true,
+        );
+        final deleted = await deleteExpiredRecommendTagCacheRows(
+          nonEmptyCutoffMs: nowMs - const Duration(days: 14).inMilliseconds,
+          emptyCutoffMs: nowMs - const Duration(hours: 24).inMilliseconds,
+        );
+        expect(deleted, 2);
+        final remaining = await readAllRecommendTagCacheRows();
+        expect(remaining.map((r) => r.workId).toList(), equals(const <int>[1]));
+      },
+    );
+  });
+
+  group('Solution 2: Batch scan shared cache wiring, negative cache, and SQLite LRU', () {
+    test(
+      'batch scan reuses sharedComicTagCache and writes tags/pageCount/favoriteCount; whole-folder scan preserves metadata and negative-caches 404/410/empty while retrying transient errors',
+      () async {
+        final root = await createTempRoot('folder_shared_cache_');
+        await initStorage(root: root.path);
+        await host_config.initHost();
+        final origin = normalizeComicTagCacheOrigin(host_config.host);
+        expect(origin, isNotEmpty);
+
+        var currentTime = DateTime.utc(2026, 12, 23, 12);
+        final cache = ComicTagCache(maxEntries: maxUnifiedComicTagCacheEntries);
+        await cache.putMetadataBatch(origin, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          10: (tags: <String>['预缓存标签'], pageCount: 22, favoriteCount: 40),
+        }, nowMs: currentTime.millisecondsSinceEpoch);
+
+        final requestedIds = <int>[];
+        var transientFailCount = 0;
+        final source = _FakeAccountFolderSource(
+          pages: <int, FetchComicResult>{
+            1: FetchComicResult(
+              comics: <ComicSimple>[
+                _comic(10, title: 'Cached'),
+                _comic(11, title: 'Fresh With Metadata'),
+                _comic(12, title: 'Deleted 404'),
+                _comic(13, title: 'Gone 410'),
+                _comic(14, title: 'Confirmed Empty'),
+                _comic(15, title: 'Transient Error'),
+              ],
+              currentPage: 1,
+              maxPage: 1,
+            ),
+          },
+          comicInfoLoader: (int workId) async {
+            requestedIds.add(workId);
+            if (workId == 11) {
+              return const ComicInfoResult(
+                comicInfo: ComicInfo(
+                  labels: <String>[],
+                  tags: <String>['纯爱', '全彩'],
+                  description: '',
+                  pageCount: 36,
+                  favoriteCount: 512,
+                ),
+                uploader: Uploader(name: ''),
+              );
+            }
+            if (workId == 12) {
+              throw const site.SiteHttpException('not found', statusCode: 404);
+            }
+            if (workId == 13) {
+              throw const site.SiteHttpException('gone', statusCode: 410);
+            }
+            if (workId == 14) {
+              return const ComicInfoResult(
+                comicInfo: ComicInfo(
+                  labels: <String>[],
+                  tags: <String>[],
+                  description: '',
+                ),
+                uploader: Uploader(name: ''),
+              );
+            }
+            if (workId == 15) {
+              transientFailCount++;
+              if (transientFailCount == 1) {
+                throw const FormatException('temporary html glitch');
+              }
+              return const ComicInfoResult(
+                comicInfo: ComicInfo(
+                  labels: <String>[],
+                  tags: <String>['恢复标签'],
+                  description: '',
+                  pageCount: 18,
+                  favoriteCount: 9,
+                ),
+                uploader: Uploader(name: ''),
+              );
+            }
+            throw StateError('unexpected workId $workId');
+          },
+        );
+
+        final store = RecommendStore(kv: _MemoryKv());
+        await store.setEnabled(true);
+        final controller = TagRecommendController(
+          store: store,
+          localDataSource: _EmptyLocalDataSource(),
+          folderSource: source,
+          tagCache: cache,
+          retryBaseDelay: Duration.zero,
+          sleep: (_) async {},
+          now: () => currentTime,
+        );
+        await controller.setEnabled(true);
+
+        // 1. Run batch scan -> must skip work 10 (already in shared cache) and
+        // persist full metadata for 11 and negative-cache 12, 13, 14 (not 15).
+        final batchSnap = await controller.captureOfficialFolderBatch(
+          folderId: 1,
+          folderName: 'Default',
+          startPage: 1,
+          appendToExisting: false,
+          maxPages: 1,
+          fetchMissingTags: true,
+        );
+        expect(requestedIds, equals(const <int>[11, 12, 13, 14, 15]));
+        expect(batchSnap.taggedWorkIds, equals(const <int>[10, 11]));
+        expect(batchSnap.missingTagCount, 4);
+
+        final cached11 = await cache.lookupEntryAsync(
+          origin,
+          11,
+          nowMs: currentTime.millisecondsSinceEpoch,
+        );
+        expect(cached11?.tags, equals(const <String>['纯爱', '全彩']));
+        expect(cached11?.pageCount, 36);
+        expect(cached11?.favoriteCount, 512);
+        expect(cached11?.tagsFetched, isTrue);
+
+        // 12, 13, 14 are negative-cached; 15 (transient error) is NOT cached.
+        for (final id in const <int>[12, 13, 14]) {
+          final neg = await cache.lookupEntryAsync(
+            origin,
+            id,
+            nowMs: currentTime.millisecondsSinceEpoch,
+          );
+          expect(neg, isNotNull, reason: 'work $id should be negative-cached');
+          expect(neg!.tags, isEmpty);
+          expect(neg.tagsFetched, isTrue);
+        }
+        expect(
+          await cache.lookupEntryAsync(
+            origin,
+            15,
+            nowMs: currentTime.millisecondsSinceEpoch,
+          ),
+          isNull,
+        );
+
+        // 2. Run whole-folder scan 1 hour later -> 10, 11, 12, 13, 14 are all
+        // served from shared cache (0 network requests), only 15 is retried!
+        requestedIds.clear();
+        currentTime = currentTime.add(const Duration(hours: 1));
+        final wholeSnap = await controller.captureEntireOfficialFolder(
+          folderId: 1,
+          folderName: 'Default',
+        );
+        expect(requestedIds, equals(const <int>[15]));
+        expect(wholeSnap.taggedWorkIds, equals(const <int>[10, 11, 15]));
+        expect(wholeSnap.untaggedWorkIds, equals(const <int>[12, 13, 14]));
+        expect(wholeSnap.missingTagCount, 3);
+
+        // Verify whole-folder scan persisted pageCount and favoriteCount for 15,
+        // readable by wide discovery without extra detail fetches.
+        final cached15 =
+            await ComicTagCache(
+              maxEntries: maxUnifiedComicTagCacheEntries,
+            ).lookupEntryAsync(
+              origin,
+              15,
+              nowMs: currentTime.millisecondsSinceEpoch,
+            );
+        expect(cached15?.pageCount, 18);
+        expect(cached15?.favoriteCount, 9);
+      },
+    );
+
+    test(
+      'debounced SQLite last_access_at updates protect hot rows from LRU eviction',
+      () async {
+        final root = await createTempRoot('sqlite_lru_touch_');
+        await initStorage(root: root.path);
+        const origin = 'https://www.wnacg.buzz';
+        const t0 = 1700000000000;
+
+        final cache = ComicTagCache(
+          maxEntries: 5,
+          touchDebounce: const Duration(minutes: 15),
+        );
+        await cache.putMetadataBatch(
+          origin,
+          <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+            1: (tags: const <String>['Hot'], pageCount: 20, favoriteCount: 1),
+            2: (tags: const <String>['Cold2'], pageCount: 20, favoriteCount: 1),
+            3: (tags: const <String>['Cold3'], pageCount: 20, favoriteCount: 1),
+            4: (tags: const <String>['Cold4'], pageCount: 20, favoriteCount: 1),
+            5: (tags: const <String>['Cold5'], pageCount: 20, favoriteCount: 1),
+          },
+          nowMs: t0,
+        );
+
+        // Hit within 5 minutes (inside 15m debounce window) -> no SQLite touch.
+        await cache.lookupEntryAsync(
+          origin,
+          1,
+          nowMs: t0 + const Duration(minutes: 5).inMilliseconds,
+        );
+        await cache.flushPendingMutations();
+        var row1 = (await readRecommendTagCacheRowsByOriginAndWorkIds(
+          origin,
+          const <int>[1],
+        )).first;
+        expect(row1.lastAccessAt, t0);
+
+        // Hit after 20 minutes (past 15m debounce window) -> updates last_access_at.
+        final tTouch = t0 + const Duration(minutes: 20).inMilliseconds;
+        await cache.lookupEntryAsync(origin, 1, nowMs: tTouch);
+        await cache.flushPendingMutations();
+        row1 = (await readRecommendTagCacheRowsByOriginAndWorkIds(
+          origin,
+          const <int>[1],
+        )).first;
+        expect(row1.lastAccessAt, tTouch);
+
+        // Insert 2 new works at t0 + 10m (older than tTouch) with forcePrune:
+        // hot work 1 must survive while oldest cold works 2 and 3 are evicted.
+        final tInsert = t0 + const Duration(minutes: 10).inMilliseconds;
+        await upsertRecommendTagCacheRows(
+          <RecommendTagCacheRow>[
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 6,
+              tagsJson: jsonEncode(const <String>['New6']),
+              fetchedAt: tInsert,
+              lastAccessAt: tInsert,
+              byteSize: 80,
+            ),
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 7,
+              tagsJson: jsonEncode(const <String>['New7']),
+              fetchedAt: tInsert,
+              lastAccessAt: tInsert,
+              byteSize: 80,
+            ),
+          ],
+          maxEntries: 5,
+          maxBytes: maxComicTagCacheBytes,
+          forcePrune: true,
+        );
+
+        final remainingIds = (await readAllRecommendTagCacheRows())
+            .map((r) => r.workId)
+            .toSet();
+        expect(remainingIds, contains(1));
+        expect(remainingIds, hasLength(5));
+        expect(remainingIds, isNot(contains(2)));
+        expect(remainingIds, isNot(contains(3)));
+      },
+    );
+
+    test(
+      'scheduled SQLite expired prune deletes expired rows outside RAM cache even when all RAM entries are fresh',
+      () async {
+        final root = await createTempRoot('sqlite_scheduled_prune_');
+        await initStorage(root: root.path);
+        const origin = 'https://www.wnacg.buzz';
+        const t0 = 1700000000000;
+
+        // Seed an expired 24h empty row directly in SQLite (not in RAM _lru).
+        final expiredTs = t0 - const Duration(hours: 30).inMilliseconds;
+        await upsertRecommendTagCacheRows(
+          <RecommendTagCacheRow>[
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 999,
+              tagsJson: '[]',
+              fetchedAt: expiredTs,
+              lastAccessAt: expiredTs,
+              byteSize: 64,
+            ),
+          ],
+          maxEntries: maxUnifiedComicTagCacheEntries,
+          maxBytes: maxComicTagCacheBytes,
+          forcePrune: true,
+        );
+
+        final cache = ComicTagCache(maxEntries: maxUnifiedComicTagCacheEntries);
+        // First write initializes _lastPruneMs at t0 and prunes expired SQLite row 999.
+        await cache.putMetadataBatch(origin, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          1: (tags: <String>['Fresh1'], pageCount: 20, favoriteCount: 1),
+        }, nowMs: t0);
+        expect(
+          await readRecommendTagCacheRowsByOriginAndWorkIds(origin, const <int>[
+            999,
+          ]),
+          isEmpty,
+        );
+
+        // Insert another expired row directly into SQLite (outside RAM _lru).
+        await upsertRecommendTagCacheRows(
+          <RecommendTagCacheRow>[
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 1000,
+              tagsJson: '[]',
+              fetchedAt: expiredTs,
+              lastAccessAt: expiredTs,
+              byteSize: 64,
+            ),
+          ],
+          maxEntries: maxUnifiedComicTagCacheEntries,
+          maxBytes: maxComicTagCacheBytes,
+          forcePrune: false,
+        );
+
+        // Write 10 minutes later (before 1h _expiredPruneInterval) -> row 1000 remains.
+        await cache.putMetadataBatch(origin, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          2: (tags: <String>['Fresh2'], pageCount: 20, favoriteCount: 1),
+        }, nowMs: t0 + const Duration(minutes: 10).inMilliseconds);
+        expect(
+          await readRecommendTagCacheRowsByOriginAndWorkIds(origin, const <int>[
+            1000,
+          ]),
+          hasLength(1),
+        );
+
+        // Write 65 minutes later (past 1h _expiredPruneInterval), while all RAM
+        // entries (1 and 2) are still completely fresh -> SQLite row 1000 MUST be pruned.
+        await cache.putMetadataBatch(origin, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          3: (tags: <String>['Fresh3'], pageCount: 20, favoriteCount: 1),
+        }, nowMs: t0 + const Duration(minutes: 65).inMilliseconds);
+        expect(
+          await readRecommendTagCacheRowsByOriginAndWorkIds(origin, const <int>[
+            1000,
+          ]),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'single-row passive writes and backfillPageCount skip full-table prune between intervals while enforcing bounds when threshold triggers',
+      () async {
+        final root = await createTempRoot('prune_throttle_');
+        await initStorage(root: root.path);
+        const origin = 'https://www.wnacg.buzz';
+        const t0 = 1700000000000;
+
+        final cache = ComicTagCache(
+          maxEntries: 40,
+          maxBytes: maxComicTagCacheBytes,
+        );
+
+        // First write runs initial scheduled prune (count == 1).
+        await cache.putMetadataBatch(origin, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          1: (tags: <String>['Tag1'], pageCount: 20, favoriteCount: 1),
+        }, nowMs: t0);
+        expect(debugRecommendTagCachePruneCount, 1);
+
+        // Next 10 passive detail views + 10 reader backfills within 1 hour
+        // must NOT trigger _pruneRecommendTagCacheInTxn.
+        for (var i = 2; i <= 11; i++) {
+          await cache.putMetadataBatch(
+            origin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              i: (tags: <String>['Tag$i'], pageCount: 20, favoriteCount: 1),
+            },
+            nowMs: t0 + i * 1000,
+          );
+        }
+        for (var i = 12; i <= 21; i++) {
+          await cache.backfillPageCount(origin, i, 24, nowMs: t0 + i * 1000);
+        }
+        expect(debugRecommendTagCachePruneCount, 1);
+
+        // Continue writing past threshold (32) and past maxEntries (40):
+        // prune triggers and enforces maxEntries == 40.
+        for (var i = 22; i <= 65; i++) {
+          await cache.putMetadataBatch(
+            origin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              i: (tags: <String>['Tag$i'], pageCount: 20, favoriteCount: 1),
+            },
+            nowMs: t0 + i * 1000,
+          );
+        }
+        expect(debugRecommendTagCachePruneCount, greaterThan(1));
+        final allRows = await readAllRecommendTagCacheRows();
+        expect(allRows.length, lessThanOrEqualTo(40));
+      },
+    );
+  });
+}

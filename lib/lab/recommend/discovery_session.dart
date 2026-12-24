@@ -9,7 +9,10 @@
 import 'dart:math' as math;
 
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/lab/discover/discover_filter.dart'
+    show DiscoverDetailMetadata;
 
+import 'discover_exclusion_bridge.dart';
 import 'discovery_mixer.dart';
 import 'recommend_controller.dart';
 import 'recommend_request_governor.dart'
@@ -604,6 +607,8 @@ DiscoverySessionState applyDiscoveryBatchOutcomes({
   Set<int> hardExcludedIds = const <int>{},
   int? maxPerTag,
   bool applyTagRarity = true,
+  BridgedDiscoverExclusions? discoverExclusions,
+  DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
 }) {
   final byTag = <String, List<ComicSimple>>{};
   var succeededCount = 0;
@@ -811,6 +816,15 @@ DiscoverySessionState applyDiscoveryBatchOutcomes({
         nextShownIds.contains(id)) {
       continue;
     }
+    if (discoverExclusions != null &&
+        discoverExclusions.hasExclusions &&
+        discoverExclusions.isComicExcluded(
+          pick.comic,
+          knownTags: pick.matchedTags,
+          detailMetadata: discoverMetadataLookup?.call(id),
+        )) {
+      continue;
+    }
     nextShownIds.add(id);
     addedPicks.add(pick);
   }
@@ -851,6 +865,8 @@ DiscoverySessionState revealBufferedDiscoveryPicks({
   required DiscoverySessionState current,
   required Set<int> excludedIds,
   int chunkSize = discoveryBatchLimit,
+  BridgedDiscoverExclusions? discoverExclusions,
+  DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
 }) {
   if (!current.hasBufferedPicks) {
     return current;
@@ -859,7 +875,15 @@ DiscoverySessionState revealBufferedDiscoveryPicks({
   var filteredAny = false;
   for (final pick in current.pendingPicks) {
     final id = pick.comic.id;
-    if (id <= 0 || excludedIds.contains(id)) {
+    final excludedByDiscover =
+        discoverExclusions != null &&
+        discoverExclusions.hasExclusions &&
+        discoverExclusions.isComicExcluded(
+          pick.comic,
+          knownTags: pick.matchedTags,
+          detailMetadata: discoverMetadataLookup?.call(id),
+        );
+    if (id <= 0 || excludedIds.contains(id) || excludedByDiscover) {
       filteredAny = true;
     } else {
       eligiblePending.add(pick);
@@ -956,12 +980,23 @@ List<DiscoveryPick> _demotePriorSeenByTier(
 }
 
 /// Formats a concise match reason using ONLY the matched tags present in
-/// [matchedTags]; never invents or infers unseen tags.
+/// [matchedTags] and matched watched artists in [matchedCreators]; never
+/// invents or infers unseen tags.
 String formatDiscoveryMatchReason(
   List<String> matchedTags, {
+  List<String> matchedCreators = const <String>[],
   TagPreferenceProfile? profile,
   bool detailEnriched = false,
 }) {
+  final uniqueCreators = <String>[];
+  final seenCreators = <String>{};
+  for (final raw in matchedCreators) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) continue;
+    final key = trimmed.toLowerCase();
+    if (!seenCreators.add(key)) continue;
+    uniqueCreators.add(trimmed);
+  }
   final unique = <String>[];
   final seen = <String>{};
   for (final raw in matchedTags) {
@@ -971,11 +1006,25 @@ String formatDiscoveryMatchReason(
     if (key.isEmpty || !seen.add(key)) continue;
     unique.add(trimmed);
   }
+  final String? creatorReason;
+  if (uniqueCreators.isEmpty) {
+    creatorReason = null;
+  } else {
+    final shown = uniqueCreators.take(2).join('、');
+    final suffix = uniqueCreators.length > 2 ? ' 等' : '';
+    creatorReason = '关注画师：$shown$suffix';
+  }
   if (unique.isEmpty) {
+    if (creatorReason != null) {
+      return creatorReason;
+    }
     return detailEnriched ? '详情已核验（暂无正向偏好命中）' : '来自所选标签页';
   }
-  if (unique.length == 1) {
-    return detailEnriched ? '命中偏好标签：${unique.first}' : '来自标签：${unique.first}';
+  final tagReason = unique.length == 1
+      ? (detailEnriched ? '命中偏好标签：${unique.first}' : '来自标签：${unique.first}')
+      : '同时命中 ${unique.length} 个标签：${unique.join('、')}';
+  if (creatorReason != null) {
+    return '$creatorReason · $tagReason';
   }
-  return '同时命中 ${unique.length} 个标签：${unique.join('、')}';
+  return tagReason;
 }

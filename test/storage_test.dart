@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_store.dart';
 import 'package:wnacg/backend/history.dart';
 import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/config_reload.dart';
 
 void main() {
   final tempDirs = <Directory>[];
@@ -693,6 +697,287 @@ void main() {
         expect(rows.single['last_error_code'], '');
         expect(rows.single['last_error_message'], '');
         expect(rows.single['last_error_host'], '');
+      },
+    );
+  });
+
+  group('properties write-through cache and batching', () {
+    test(
+      'preloads properties in 1 SELECT and serves startup and backup reload with 0 extra queries',
+      () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        final root = await createTempRoot('cache_query_count_');
+        await initStorage(root: root.path);
+        await writeProperties(<String, String>{
+          'theme.light': 'pink',
+          'readerType': 'ReaderType.webtoon',
+          'appearance.simple_mode': 'true',
+          'pager_column_number': '3',
+        });
+        await closeStorage();
+
+        resetDebugPropertiesSelectCount();
+        await initStorage(root: root.path);
+        expect(debugPropertiesSelectCount, 1);
+
+        // Reading 60 keys + all restorable preference configs must hit cache.
+        for (var i = 0; i < 60; i++) {
+          await readProperty('startup_probe_$i');
+        }
+        await initRestorablePreferenceConfigs();
+        expect(debugPropertiesSelectCount, 1);
+
+        // applyBackup + reloadRestoredConfigs must execute 0 extra SELECTs.
+        await applyBackup(
+          history: const <StorageBackupHistoryEntry>[],
+          properties: const <String, String>{
+            'theme.light': 'blue',
+            'appearance.simple_mode': 'false',
+          },
+        );
+        await reloadRestoredConfigs();
+        expect(debugPropertiesSelectCount, 1);
+        expect(await readProperty('theme.light'), 'blue');
+        expect(await readProperty('appearance.simple_mode'), 'false');
+      },
+    );
+
+    test(
+      'readProperties and writeProperties handle empty inputs, batching, and closed state',
+      () async {
+        final root = await createTempRoot('batch_props_');
+        await initStorage(root: root.path);
+
+        expect(await readProperties(const <String>[]), isEmpty);
+        await writeProperties(const <String, String>{});
+
+        final entries = <String, String>{
+          for (var i = 0; i < 600; i++) 'batch_key_$i': 'batch_val_$i',
+        };
+        await writeProperties(entries);
+
+        final readBack = await readProperties(<String>[
+          'batch_key_0',
+          'batch_key_299',
+          'batch_key_599',
+          'batch_key_missing',
+        ]);
+        expect(readBack, <String, String>{
+          'batch_key_0': 'batch_val_0',
+          'batch_key_299': 'batch_val_299',
+          'batch_key_599': 'batch_val_599',
+        });
+
+        await closeStorage();
+        await expectLater(readProperty('batch_key_0'), throwsStateError);
+        await expectLater(
+          readProperties(const <String>['batch_key_0']),
+          throwsStateError,
+        );
+        await expectLater(
+          writeProperties(const <String, String>{'a': '1'}),
+          throwsStateError,
+        );
+        await expectLater(
+          writeProperties(const <String, String>{}),
+          throwsStateError,
+        );
+
+        await initStorage(root: root.path);
+        expect(await readProperty('batch_key_599'), 'batch_val_599');
+      },
+    );
+
+    test(
+      'keeps cache coherent across applyBackup, feedback scope, cloud sync, and root switches',
+      () async {
+        final rootA = await createTempRoot('cache_coherence_a_');
+        final rootB = await createTempRoot('cache_coherence_b_');
+        await initStorage(root: rootA.path);
+
+        // 1. StorageCloudSyncLocalStore.writeProperties
+        final syncStore = StorageCloudSyncLocalStore(scopeProvider: () => null);
+        await syncStore.writeProperties(const <String, String>{
+          'appearance.simple_mode': 'true',
+          'theme.light': 'green',
+        });
+        expect(await readProperty('appearance.simple_mode'), 'true');
+        expect(await readProperty('theme.light'), 'green');
+
+        // 2. replaceRecommendFeedbackScope & deleteRecommendFeedbackForScope
+        const scope = 'guest';
+        const migratedKey = '$recommendFeedbackMigratedKeyPrefix$scope';
+        expect(await readProperty(migratedKey), '');
+
+        await replaceRecommendFeedbackScope(scope, const <RecommendFeedbackRow>[
+          RecommendFeedbackRow(
+            accountScope: scope,
+            styleId: 'default',
+            workId: 101,
+            vote: 1,
+            tagsJson: '["tagA"]',
+            updatedAt: 1000,
+          ),
+        ]);
+        expect(await readProperty(migratedKey), '1');
+
+        await deleteRecommendFeedbackForScope(scope);
+        expect(await readProperty(migratedKey), '');
+
+        // 3. applyBackup setting & clearing recommend feedback migration flag
+        final recommendWithFeedback = jsonEncode(<String, Object?>{
+          'v': 1,
+          'enabled': true,
+          'feedback': <String, Object?>{
+            '202': <String, Object?>{
+              'v': 1,
+              'tags': <String>['tagB'],
+              'at': 2000,
+            },
+          },
+        });
+        await applyBackup(
+          history: const <StorageBackupHistoryEntry>[],
+          properties: <String, String>{
+            'lab_tag_recommend_v1': recommendWithFeedback,
+          },
+        );
+        expect(
+          await readProperty('lab_tag_recommend_v1'),
+          recommendWithFeedback,
+        );
+        expect(await readProperty(migratedKey), '1');
+
+        final recommendWithoutFeedback = jsonEncode(<String, Object?>{
+          'v': 1,
+          'enabled': true,
+        });
+        await applyBackup(
+          history: const <StorageBackupHistoryEntry>[],
+          properties: <String, String>{
+            'lab_tag_recommend_v1': recommendWithoutFeedback,
+          },
+        );
+        expect(
+          await readProperty('lab_tag_recommend_v1'),
+          recommendWithoutFeedback,
+        );
+        expect(await readProperty(migratedKey), '');
+
+        // 3b. writeRecommendPropertyAndSyncFeedback setting & clearing cache
+        final epochBeforeSync = recommendFeedbackSyncEpoch;
+        final selectsBeforeSync = debugPropertiesSelectCount;
+        await writeRecommendPropertyAndSyncFeedback(
+          propertyKey: 'lab_tag_recommend_v1',
+          value: recommendWithFeedback,
+          accountScope: scope,
+        );
+        expect(recommendFeedbackSyncEpoch, epochBeforeSync + 1);
+        expect(
+          await readProperty('lab_tag_recommend_v1'),
+          recommendWithFeedback,
+        );
+        expect(await readProperty(migratedKey), '1');
+        expect(debugPropertiesSelectCount, selectsBeforeSync);
+
+        await writeRecommendPropertyAndSyncFeedback(
+          propertyKey: 'lab_tag_recommend_v1',
+          value: recommendWithoutFeedback,
+          accountScope: scope,
+        );
+        expect(recommendFeedbackSyncEpoch, epochBeforeSync + 2);
+        expect(
+          await readProperty('lab_tag_recommend_v1'),
+          recommendWithoutFeedback,
+        );
+        expect(await readProperty(migratedKey), '');
+        expect(debugPropertiesSelectCount, selectsBeforeSync);
+
+        // 4. Switching storage roots isolates cache completely
+        await initStorage(root: rootB.path);
+        expect(await readProperty('appearance.simple_mode'), '');
+        expect(await readProperty('theme.light'), '');
+        expect(await readProperty('lab_tag_recommend_v1'), '');
+        await writeProperty('root_b_only', 'yes');
+        expect(await readProperty('root_b_only'), 'yes');
+
+        await initStorage(root: rootA.path);
+        expect(await readProperty('root_b_only'), '');
+        expect(await readProperty('appearance.simple_mode'), 'true');
+      },
+    );
+
+    test(
+      'keeps cache coherent with history reader position saves, 128-item pruning, autoClear, and clears',
+      () async {
+        final root = await createTempRoot('cache_history_');
+        await initStorage(root: root.path);
+        await writeProperty('unrelated_pref', 'keep');
+
+        // Seed 130 comics and save reader positions so the oldest 2 are pruned.
+        for (var id = 1; id <= 130; id++) {
+          await saveViewInfo(
+            ComicSimple(id: id, cover: '', title: 'Comic $id', favouriteId: 0),
+            initialRank: 0,
+          );
+          await saveReaderPosition(id, 0, 'webtoon', 'topToBottom', 'pos_$id');
+        }
+        expect(
+          await readProperty('reader_position52:130:webtoon:topToBottom'),
+          'pos_130',
+        );
+        expect(
+          await readProperty('reader_position52:1:webtoon:topToBottom'),
+          '',
+        );
+        expect(
+          await readProperty('reader_position52:2:webtoon:topToBottom'),
+          '',
+        );
+        expect(
+          await readProperty('reader_position52:3:webtoon:topToBottom'),
+          'pos_3',
+        );
+
+        // clearHistoryById evicts only that comic's reader position from cache.
+        await clearHistoryById(130);
+        expect(
+          await readProperty('reader_position52:130:webtoon:topToBottom'),
+          '',
+        );
+        expect(
+          await readProperty('reader_position52:129:webtoon:topToBottom'),
+          'pos_129',
+        );
+
+        // autoClearViewLog evicts expired comic's reader position from cache.
+        await db.update(
+          'view_log',
+          const <String, Object?>{'viewed_at': 1000},
+          where: 'comic_id = ?',
+          whereArgs: const <Object?>[129],
+        );
+        await autoClearViewLog(time: 60 * 1000);
+        expect(
+          await readProperty('reader_position52:129:webtoon:topToBottom'),
+          '',
+        );
+        expect(
+          await readProperty('reader_position52:128:webtoon:topToBottom'),
+          'pos_128',
+        );
+
+        // clearHistory evicts all reader_position52:* keys but keeps unrelated keys.
+        await clearHistory();
+        expect(
+          await readProperty('reader_position52:128:webtoon:topToBottom'),
+          '',
+        );
+        expect(
+          await readProperty('reader_position52:3:webtoon:topToBottom'),
+          '',
+        );
+        expect(await readProperty('unrelated_pref'), 'keep');
       },
     );
   });

@@ -14,13 +14,18 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:wnacg/backend/site.dart' as site;
+import 'package:wnacg/lab/discover/creator_watch.dart' show WatchedArtist;
+import 'package:wnacg/lab/discover/discover_filter.dart'
+    show DiscoverDetailMetadata;
 
 import 'comic_tag_cache.dart';
+import 'discover_exclusion_bridge.dart';
 import 'discovery_mixer.dart';
 import 'folder_analysis_task.dart' show folderAnalysisRetryAfter;
 import 'recommend_helpers.dart';
 import 'recommend_request_governor.dart';
 import 'tag_engine.dart';
+import 'wide_discovery_rank.dart' show wideCreatorBoost;
 import 'wide_feed_gate.dart';
 
 /// Default uncached detail-request budget for the automatic quality-first
@@ -134,8 +139,21 @@ enum DetailEnrichStopReason {
   nothingToEnrich,
 }
 
+/// Default max automatic retry attempts per work when `retryOnRateLimit` is
+/// enabled for full-candidate async enrichment.
+const int defaultEnrichMaxRateLimitRetries = 3;
+
+/// Maximum backoff wait duration for a single automatic 429 retry cycle.
+const Duration maxFullEnrichRetryBackoff = Duration(seconds: 60);
+
 /// Current phase of the sequential detail enrichment scan.
-enum DetailEnrichPhase { cacheLookup, fetchingDetails, reranking, finished }
+enum DetailEnrichPhase {
+  cacheLookup,
+  fetchingDetails,
+  waitingRateLimit,
+  reranking,
+  finished,
+}
 
 /// Snapshot of Stage-2 detail enrichment progress and reranked results.
 class DetailEnrichProgress {
@@ -155,6 +173,10 @@ class DetailEnrichProgress {
   final bool cacheCorrupted;
   final String? cacheErrorMessage;
   final Duration? retryAfterApplied;
+  final int retryCountdownSeconds;
+  final int retryAttempt;
+  final int maxRetryAttempts;
+  final bool analyzeAll;
   final String? lastErrorMessage;
   final DetailEnrichPhase phase;
   final DetailEnrichStopReason stopReason;
@@ -184,6 +206,10 @@ class DetailEnrichProgress {
     this.cacheCorrupted = false,
     this.cacheErrorMessage,
     this.retryAfterApplied,
+    this.retryCountdownSeconds = 0,
+    this.retryAttempt = 0,
+    this.maxRetryAttempts = 0,
+    this.analyzeAll = false,
     this.lastErrorMessage,
     this.phase = DetailEnrichPhase.finished,
     required this.stopReason,
@@ -204,6 +230,10 @@ class DetailEnrichProgress {
   String get stageLabel => switch (phase) {
     DetailEnrichPhase.cacheLookup => '读取本地缓存',
     DetailEnrichPhase.fetchingDetails => '补充详情信息',
+    DetailEnrichPhase.waitingRateLimit =>
+      retryCountdownSeconds > 0
+          ? '限流退避中（${retryCountdownSeconds}s 后重试）'
+          : '限流退避等待中',
     DetailEnrichPhase.reranking => '整理排序',
     DetailEnrichPhase.finished => switch (stopReason) {
       DetailEnrichStopReason.cancelled => '已停止',
@@ -288,6 +318,10 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
   ComicTagCache? cache,
   int maxUncachedRequests = defaultDetailEnrichBudget,
   int? maxBudget,
+  bool enrichAllCandidates = false,
+  bool retryOnRateLimit = false,
+  int maxRateLimitRetries = defaultEnrichMaxRateLimitRetries,
+  Duration maxRateLimitBackoff = maxFullEnrichRetryBackoff,
   Duration requestDelay = defaultDetailEnrichDelay,
   bool allowShortDelayForTest = false,
   RecommendRequestGovernor? governor,
@@ -299,21 +333,29 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
   bool stratifyOlderCandidates = true,
   Map<String, int>? tagMaxPages,
   Set<int> priorSeenIds = const <int>{},
+  List<DiscoveryPick> priorPicks = const <DiscoveryPick>[],
+  List<WatchedArtist> watchedArtists = const <WatchedArtist>[],
   Duration retryAfterCap = maxDetailEnrichRetryAfter,
   TagRecommendationEngine engine = const TagRecommendationEngine(),
   int? nowMs,
   int rerankBatchSize = 4,
   bool rerankOnEachItem = false,
+  BridgedDiscoverExclusions? discoverExclusions,
+  DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
   void Function(DetailEnrichProgress progress)? onProgress,
 }) async {
-  final budgetCeiling = (maxBudget == null || maxBudget <= 0)
-      ? maxDetailEnrichBudget
-      : maxBudget;
-  final effectiveBudget = maxUncachedRequests <= 0
-      ? 0
-      : (maxUncachedRequests > budgetCeiling
-            ? budgetCeiling
-            : maxUncachedRequests);
+  final budgetCeiling = enrichAllCandidates
+      ? coarsePicks.length
+      : ((maxBudget == null || maxBudget <= 0)
+            ? maxDetailEnrichBudget
+            : maxBudget);
+  final effectiveBudget = enrichAllCandidates
+      ? coarsePicks.length
+      : (maxUncachedRequests <= 0
+            ? 0
+            : (maxUncachedRequests > budgetCeiling
+                  ? budgetCeiling
+                  : maxUncachedRequests));
   final requestedDelay = requestDelay.isNegative ? Duration.zero : requestDelay;
   final delay = allowShortDelayForTest
       ? requestedDelay
@@ -321,6 +363,12 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
             ? defaultDetailEnrichDelay
             : requestedDelay);
   final safeRetryCap = retryAfterCap.isNegative ? Duration.zero : retryAfterCap;
+  final safeMaxRateLimitRetries = maxRateLimitRetries < 0
+      ? 0
+      : maxRateLimitRetries;
+  final safeMaxRateLimitBackoff = maxRateLimitBackoff.isNegative
+      ? Duration.zero
+      : maxRateLimitBackoff;
 
   if (coarsePicks.isEmpty) {
     return DetailEnrichProgress(
@@ -374,7 +422,6 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     );
     cacheCorrupted = cache.hasCorruption;
     for (final entry in hits.entries) {
-      resolvedTagsById[entry.key] = entry.value.tags;
       final p = entry.value.pageCount;
       final f = entry.value.favoriteCount;
       if (p != null && p > 0) {
@@ -383,7 +430,10 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       if (f != null && f >= 0) {
         resolvedFavoriteCountById[entry.key] = f;
       }
-      cacheHits++;
+      if (entry.value.tagsFetched) {
+        resolvedTagsById[entry.key] = entry.value.tags;
+        cacheHits++;
+      }
     }
   }
 
@@ -432,19 +482,28 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
   }
 
   final olderCandidateCount = coarsePicks.where(isOlderCandidate).length;
+  final effectiveTargetBudget = enrichAllCandidates
+      ? uncachedTargets.length
+      : effectiveBudget;
   final targetsToFetch = stratifyOlderCandidates
       ? selectEnrichTargets(
           uncachedTargets: uncachedTargets,
-          budget: effectiveBudget,
+          budget: effectiveTargetBudget,
           nowUtc: nowUtc,
         )
-      : (uncachedTargets.length <= effectiveBudget
+      : (uncachedTargets.length <= effectiveTargetBudget
             ? uncachedTargets
-            : uncachedTargets.sublist(0, effectiveBudget));
+            : uncachedTargets.sublist(0, effectiveTargetBudget));
+
+  final displayBudget = enrichAllCandidates
+      ? targetsToFetch.length
+      : effectiveBudget;
 
   DetailEnrichProgress buildSnapshot(
     DetailEnrichStopReason reason, {
     DetailEnrichPhase phase = DetailEnrichPhase.finished,
+    int retryCountdownSeconds = 0,
+    int retryAttempt = 0,
   }) {
     final reranked = _rerankWithEngine(
       profile: profile,
@@ -458,8 +517,12 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       minPageCount: minPageCount,
       tagMaxPages: tagMaxPages,
       priorSeenIds: priorSeenIds,
+      priorPicks: priorPicks,
+      watchedArtists: watchedArtists,
       nowUtc: nowUtc,
       engine: engine,
+      discoverExclusions: discoverExclusions,
+      discoverMetadataLookup: discoverMetadataLookup,
     );
     var olderEnrichedCount = 0;
     for (final pick in coarsePicks) {
@@ -473,7 +536,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       fetchedCount: fetchedCount,
       emptyTagCount: emptyTagCount,
       fetchAttempted: fetchAttempted,
-      budget: effectiveBudget,
+      budget: displayBudget,
       totalTargets: targetsToFetch.length,
       olderCandidateCount: olderCandidateCount,
       olderEnrichedCount: olderEnrichedCount,
@@ -485,6 +548,10 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       cacheCorrupted: cacheCorrupted,
       cacheErrorMessage: cacheErrorMessage,
       retryAfterApplied: retryAfterApplied,
+      retryCountdownSeconds: retryCountdownSeconds,
+      retryAttempt: retryAttempt,
+      maxRetryAttempts: retryOnRateLimit ? safeMaxRateLimitRetries : 0,
+      analyzeAll: enrichAllCandidates,
       lastErrorMessage: lastErrorMessage,
       phase: phase,
       stopReason: reason,
@@ -507,6 +574,8 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     DetailEnrichProgress base, {
     required Set<int> extraExcludedIds,
     DetailEnrichPhase phase = DetailEnrichPhase.fetchingDetails,
+    int retryCountdownSeconds = 0,
+    int retryAttempt = 0,
   }) {
     var olderEnrichedCount = 0;
     for (final pick in coarsePicks) {
@@ -531,7 +600,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       fetchedCount: fetchedCount,
       emptyTagCount: emptyTagCount,
       fetchAttempted: fetchAttempted,
-      budget: effectiveBudget,
+      budget: displayBudget,
       totalTargets: targetsToFetch.length,
       olderCandidateCount: olderCandidateCount,
       olderEnrichedCount: olderEnrichedCount,
@@ -543,6 +612,10 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       cacheCorrupted: cacheCorrupted,
       cacheErrorMessage: cacheErrorMessage,
       retryAfterApplied: retryAfterApplied,
+      retryCountdownSeconds: retryCountdownSeconds,
+      retryAttempt: retryAttempt,
+      maxRetryAttempts: retryOnRateLimit ? safeMaxRateLimitRetries : 0,
+      analyzeAll: enrichAllCandidates,
       lastErrorMessage: lastErrorMessage,
       phase: phase,
       stopReason: DetailEnrichStopReason.completed,
@@ -559,6 +632,49 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
 
   final immediateExcludedIds = <int>{};
   final effectiveBatchSize = rerankBatchSize <= 0 ? 1 : rerankBatchSize;
+
+  Future<bool> waitRateLimitBackoff(
+    Duration waitDuration, {
+    required int attempt,
+  }) async {
+    var remaining = waitDuration;
+    var lastReportedSeconds = -1;
+    while (remaining > Duration.zero) {
+      if (!isCurrent()) {
+        return false;
+      }
+      final secs = (remaining.inMilliseconds + 999) ~/ 1000;
+      if (secs != lastReportedSeconds) {
+        lastReportedSeconds = secs;
+        if (lastReranked != null) {
+          onProgress?.call(
+            buildProgressOnlySnapshot(
+              lastReranked,
+              extraExcludedIds: immediateExcludedIds,
+              phase: DetailEnrichPhase.waitingRateLimit,
+              retryCountdownSeconds: secs,
+              retryAttempt: attempt,
+            ),
+          );
+        } else {
+          onProgress?.call(
+            buildSnapshot(
+              DetailEnrichStopReason.completed,
+              phase: DetailEnrichPhase.waitingRateLimit,
+              retryCountdownSeconds: secs,
+              retryAttempt: attempt,
+            ),
+          );
+        }
+      }
+      final step = remaining < _enrichSleepPollStep
+          ? remaining
+          : _enrichSleepPollStep;
+      await Future<void>.delayed(step);
+      remaining -= step;
+    }
+    return isCurrent();
+  }
 
   for (final target in targetsToFetch) {
     if (!isCurrent()) {
@@ -580,122 +696,195 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     }
     final workId = target.comic.id;
     fetchAttempted++;
-    try {
-      Future<({List<String> tags, int? pageCount, int? favoriteCount})>
-      performFetch() async {
-        if (metadataLoader != null) {
-          final meta = await metadataLoader(workId);
+    var workRetryAttempt = 0;
+    while (true) {
+      try {
+        Future<({List<String> tags, int? pageCount, int? favoriteCount})>
+        performFetch() async {
+          if (metadataLoader != null) {
+            final meta = await metadataLoader(workId);
+            return (
+              tags: meta.tags,
+              pageCount: meta.pageCount,
+              favoriteCount: meta.favoriteCount,
+            );
+          }
           return (
-            tags: meta.tags,
-            pageCount: meta.pageCount,
-            favoriteCount: meta.favoriteCount,
+            tags: await tagLoader(workId),
+            pageCount: null,
+            favoriteCount: null,
           );
         }
-        return (
-          tags: await tagLoader(workId),
-          pageCount: null,
-          favoriteCount: null,
-        );
-      }
 
-      final ({List<String> tags, int? pageCount, int? favoriteCount}) fetched;
-      if (governor != null) {
-        fetched = await governor.run(
-          origin: siteOrigin,
-          action: performFetch,
-          isCurrent: isCurrent,
-          tapBudget: tapBudget,
-          minIntervalOverride: delay,
-        );
-      } else {
-        if (tapBudget != null && !tapBudget.tryConsume()) {
-          fetchAttempted--;
+        final ({List<String> tags, int? pageCount, int? favoriteCount}) fetched;
+        if (governor != null) {
+          fetched = await governor.run(
+            origin: siteOrigin,
+            action: performFetch,
+            isCurrent: isCurrent,
+            tapBudget: tapBudget,
+            minIntervalOverride: delay > governor.minInterval ? delay : null,
+          );
+        } else {
+          if (tapBudget != null && !tapBudget.tryConsume()) {
+            fetchAttempted--;
+            break;
+          }
+          fetched = await performFetch();
+        }
+        if (!isCurrent()) {
+          cancelled = true;
           break;
         }
-        fetched = await performFetch();
-      }
-      if (!isCurrent()) {
+        final cleaned = _cleanTagList(fetched.tags);
+        final pageCount = fetched.pageCount;
+        final favoriteCount = fetched.favoriteCount;
+        if (pageCount != null && pageCount > 0) {
+          resolvedPageCountById[workId] = pageCount;
+        }
+        if (favoriteCount != null && favoriteCount >= 0) {
+          resolvedFavoriteCountById[workId] = favoriteCount;
+        }
+        if (cleaned.isNotEmpty) {
+          resolvedTagsById[workId] = cleaned;
+          newlyFetched[workId] = (
+            tags: cleaned,
+            pageCount: pageCount,
+            favoriteCount: favoriteCount,
+          );
+          fetchedCount++;
+        } else {
+          resolvedTagsById[workId] = const <String>[];
+          newlyFetched[workId] = (
+            tags: const <String>[],
+            pageCount: pageCount,
+            favoriteCount: favoriteCount,
+          );
+          emptyTagCount++;
+        }
+        break;
+      } on RecommendGovernorCancelledException {
+        fetchAttempted--;
         cancelled = true;
         break;
-      }
-      final cleaned = _cleanTagList(fetched.tags);
-      final pageCount = fetched.pageCount;
-      final favoriteCount = fetched.favoriteCount;
-      if (pageCount != null && pageCount > 0) {
-        resolvedPageCountById[workId] = pageCount;
-      }
-      if (favoriteCount != null && favoriteCount >= 0) {
-        resolvedFavoriteCountById[workId] = favoriteCount;
-      }
-      if (cleaned.isNotEmpty) {
-        resolvedTagsById[workId] = cleaned;
-        newlyFetched[workId] = (
-          tags: cleaned,
-          pageCount: pageCount,
-          favoriteCount: favoriteCount,
-        );
-        fetchedCount++;
-      } else {
-        resolvedTagsById[workId] = const <String>[];
-        newlyFetched[workId] = (
-          tags: const <String>[],
-          pageCount: pageCount,
-          favoriteCount: favoriteCount,
-        );
-        emptyTagCount++;
-      }
-    } on RecommendGovernorCancelledException {
-      fetchAttempted--;
-      cancelled = true;
-      break;
-    } on RecommendGovernorBudgetExhaustedException {
-      fetchAttempted--;
-      break;
-    } on RecommendGovernorCircuitOpenException catch (error) {
-      if (error.isRateLimited) {
-        rateLimited = true;
-        final clamped = clampRetryAfter(error.retryAfter, safeRetryCap);
-        if (clamped != null) {
-          retryAfterApplied = clamped;
-        }
-        lastErrorMessage = '触发上游限流（HTTP 429），已停止补全并保留已有结果';
-      } else {
-        siteBlocked = true;
-        lastErrorMessage = '触发站点安全限制，已停止详情补全并保留已有结果';
-      }
-      failedCount++;
-      break;
-    } catch (error) {
-      lastErrorMessage = sanitizeWideSiteError(
-        error,
-        retryAfterCap: safeRetryCap,
-        challengeMessage: '触发站点验证，已停止详情补全',
-        crossOriginMessage: '发生跨站重定向，已停止详情补全',
-        parseMessage: '详情页格式异常，已保留现有结果',
-        timeoutMessage: '详情请求超时，已保留现有结果',
-        fallbackMessage: '详情请求失败，已保留现有结果',
-      );
-      final serverRetryAfter = folderAnalysisRetryAfter(error);
-      final isHttp429 =
-          error is site.SiteHttpException && error.statusCode == 429;
-      if (isHttp429 || serverRetryAfter != null) {
-        rateLimited = true;
-        final clamped = clampRetryAfter(serverRetryAfter, safeRetryCap);
-        if (clamped != null) {
-          retryAfterApplied = clamped;
+      } on RecommendGovernorBudgetExhaustedException {
+        fetchAttempted--;
+        break;
+      } on RecommendGovernorCircuitOpenException catch (error) {
+        if (error.isRateLimited) {
+          final clamped = clampRetryAfter(error.retryAfter, safeRetryCap);
+          if (clamped != null) {
+            retryAfterApplied = clamped;
+          }
+          if (retryOnRateLimit && workRetryAttempt < safeMaxRateLimitRetries) {
+            workRetryAttempt++;
+            final governorCooldown = governor?.remainingCooldown(siteOrigin);
+            final baseSeconds = 5 * (1 << (workRetryAttempt - 1));
+            var wait = Duration(seconds: baseSeconds);
+            if (error.retryAfter != null && error.retryAfter! > wait) {
+              wait = error.retryAfter!;
+            }
+            if (governorCooldown != null && governorCooldown > wait) {
+              wait = governorCooldown;
+            }
+            if (wait > safeMaxRateLimitBackoff) {
+              wait = safeMaxRateLimitBackoff;
+            }
+            lastErrorMessage =
+                '触发上游限流（HTTP 429），正在退避等待并自动重试（$workRetryAttempt/$safeMaxRateLimitRetries）';
+            final ok = await waitRateLimitBackoff(
+              wait,
+              attempt: workRetryAttempt,
+            );
+            if (!ok) {
+              cancelled = true;
+              break;
+            }
+            if (governor != null && governor.isCircuitOpen(siteOrigin)) {
+              rateLimited = true;
+              lastErrorMessage = '触发上游限流（HTTP 429），已停止补全并保留已有结果';
+              failedCount++;
+              break;
+            }
+            continue;
+          }
+          rateLimited = true;
+          lastErrorMessage = '触发上游限流（HTTP 429），已停止补全并保留已有结果';
+        } else {
+          siteBlocked = true;
+          lastErrorMessage = '触发站点安全限制，已停止详情补全并保留已有结果';
         }
         failedCount++;
-        // Stop immediately on 429 / Retry-After; do not sleep or retry.
         break;
-      }
-      if (error is site.SiteChallengeException ||
-          error is site.SiteCrossOriginException) {
-        siteBlocked = true;
+      } catch (error) {
+        lastErrorMessage = sanitizeWideSiteError(
+          error,
+          retryAfterCap: safeRetryCap,
+          challengeMessage: '触发站点验证，已停止详情补全',
+          crossOriginMessage: '发生跨站重定向，已停止详情补全',
+          parseMessage: '详情页格式异常，已保留现有结果',
+          timeoutMessage: '详情请求超时，已保留现有结果',
+          fallbackMessage: '详情请求失败，已保留现有结果',
+        );
+        final serverRetryAfter = folderAnalysisRetryAfter(error);
+        final isHttp429 =
+            error is site.SiteHttpException && error.statusCode == 429;
+        if (isHttp429 || serverRetryAfter != null) {
+          final clamped = clampRetryAfter(serverRetryAfter, safeRetryCap);
+          if (clamped != null) {
+            retryAfterApplied = clamped;
+          }
+          if (retryOnRateLimit && workRetryAttempt < safeMaxRateLimitRetries) {
+            workRetryAttempt++;
+            final governorCooldown = governor?.remainingCooldown(siteOrigin);
+            final baseSeconds = 5 * (1 << (workRetryAttempt - 1));
+            var wait = Duration(seconds: baseSeconds);
+            if (serverRetryAfter != null && serverRetryAfter > wait) {
+              wait = serverRetryAfter;
+            }
+            if (governorCooldown != null && governorCooldown > wait) {
+              wait = governorCooldown;
+            }
+            if (wait > safeMaxRateLimitBackoff) {
+              wait = safeMaxRateLimitBackoff;
+            }
+            lastErrorMessage =
+                '触发上游限流（HTTP 429），正在退避等待并自动重试（$workRetryAttempt/$safeMaxRateLimitRetries）';
+            final ok = await waitRateLimitBackoff(
+              wait,
+              attempt: workRetryAttempt,
+            );
+            if (!ok) {
+              cancelled = true;
+              break;
+            }
+            if (governor != null && governor.isCircuitOpen(siteOrigin)) {
+              rateLimited = true;
+              lastErrorMessage = '触发上游限流（HTTP 429），已停止补全并保留已有结果';
+              failedCount++;
+              break;
+            }
+            continue;
+          }
+          rateLimited = true;
+          failedCount++;
+          // Stop immediately on 429 / Retry-After when retry is disabled or exhausted.
+          break;
+        }
+        if (error is site.SiteChallengeException ||
+            error is site.SiteCrossOriginException) {
+          siteBlocked = true;
+          failedCount++;
+          // Stop immediately on anti-bot challenge or cross-origin redirect.
+          break;
+        }
         failedCount++;
-        // Stop immediately on anti-bot challenge or cross-origin redirect.
         break;
       }
-      failedCount++;
+    }
+
+    if (cancelled || rateLimited || siteBlocked) {
+      break;
     }
 
     var hitsExcludedTag = false;
@@ -806,6 +995,10 @@ filterLowWeightDiscoveryPicks({
     for (final pick in picks)
       if (enrichedIds.contains(pick.comic.id) && pick.score > 0.0) pick.score,
   ]..sort();
+  final unenrichedPositiveScores = <double>[
+    for (final pick in picks)
+      if (!enrichedIds.contains(pick.comic.id) && pick.score > 0.0) pick.score,
+  ]..sort();
 
   double? positiveFloor;
   if (enrichedPositiveScores.length >= 4) {
@@ -814,6 +1007,17 @@ filterLowWeightDiscoveryPicks({
     final q25 = enrichedPositiveScores[q25Index];
     final ratioFloor = maxScore * 0.25;
     positiveFloor = math.min(q25, ratioFloor);
+  }
+
+  double? unenrichedPositiveFloor;
+  if (unenrichedPositiveScores.length >= 4) {
+    final maxScore = unenrichedPositiveScores.last;
+    final q25Index = (unenrichedPositiveScores.length * 0.25).floor();
+    final q25 = unenrichedPositiveScores[q25Index];
+    final ratioFloor = maxScore * 0.25;
+    unenrichedPositiveFloor = math.min(q25, ratioFloor);
+  } else if (unenrichedPositiveScores.length >= 2) {
+    unenrichedPositiveFloor = unenrichedPositiveScores.last * 0.25;
   }
 
   final kept = <DiscoveryPick>[];
@@ -826,7 +1030,8 @@ filterLowWeightDiscoveryPicks({
     if (!isEnriched) {
       final belowFloor =
           pick.score <= 0.0 ||
-          (positiveFloor != null && pick.score < positiveFloor);
+          (unenrichedPositiveFloor != null &&
+              pick.score < unenrichedPositiveFloor);
       if (belowFloor) {
         deferredUnenriched.add(pick);
       } else {
@@ -948,8 +1153,12 @@ _RerankOutput _rerankWithEngine({
   int minPageCount = defaultWideMinPageCount,
   Map<String, int>? tagMaxPages,
   Set<int> priorSeenIds = const <int>{},
+  List<DiscoveryPick> priorPicks = const <DiscoveryPick>[],
+  List<WatchedArtist> watchedArtists = const <WatchedArtist>[],
   required DateTime nowUtc,
   required TagRecommendationEngine engine,
+  BridgedDiscoverExclusions? discoverExclusions,
+  DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
 }) {
   final pickById = <int, DiscoveryPick>{};
   final candidates = <TagWorkCandidate>[];
@@ -1009,6 +1218,18 @@ _RerankOutput _rerankWithEngine({
         adjustedScore = quantizeRecommendScore(adjustedScore * factor);
       }
     }
+    if (adjustedScore > 0.0 &&
+        !ranked.isExplicitlyDisliked &&
+        !excludedIds.contains(ranked.workId) &&
+        watchedArtists.isNotEmpty) {
+      final creatorBoost = wideCreatorBoost(
+        original.comic.title,
+        watchedArtists,
+      );
+      if (creatorBoost > 0.0) {
+        adjustedScore = quantizeRecommendScore(adjustedScore + creatorBoost);
+      }
+    }
     final effectiveTags = resolvedTagsById[ranked.workId] ?? matchedTags;
     final resolvedPageCount = resolveCandidatePageCount(
       ranked.workId,
@@ -1024,6 +1245,9 @@ _RerankOutput _rerankWithEngine({
           excludedIds: excludedIds,
           pageCount: resolvedPageCount,
           minPageCount: minPageCount,
+          title: original.comic.title,
+          discoverExclusions: discoverExclusions,
+          discoverMetadata: discoverMetadataLookup?.call(ranked.workId),
         )) {
       if (ranked.workId > 0) {
         gatedOutIds.add(ranked.workId);
@@ -1033,6 +1257,7 @@ _RerankOutput _rerankWithEngine({
     final updatedPick = DiscoveryPick(
       comic: original.comic,
       matchedTags: matchedTags,
+      matchedCreators: original.matchedCreators,
       score: adjustedScore,
     );
     final listedUtc = original.comic.listedDate?.toUtc();
@@ -1069,9 +1294,23 @@ _RerankOutput _rerankWithEngine({
     }
   }
 
+  final initialTagExposure = <String, int>{};
+  for (final prior in priorPicks) {
+    if (prior.score <= 0.0) {
+      continue;
+    }
+    final seenPriorKeys = <String>{};
+    for (final rawTag in prior.matchedTags) {
+      final key = profile.tagKey(rawTag);
+      if (key.isNotEmpty && seenPriorKeys.add(key)) {
+        initialTagExposure[key] = (initialTagExposure[key] ?? 0) + 1;
+      }
+    }
+  }
+
   final ordered = <DiscoveryPick>[
-    ..._diversifyTier(unseenPositives),
-    ..._diversifyTier(seenPositives),
+    ..._diversifyTier(unseenPositives, initialTagExposure: initialTagExposure),
+    ..._diversifyTier(seenPositives, initialTagExposure: initialTagExposure),
     ..._diversifyTier(neutrals),
     ..._diversifyTier(negatives),
     ..._diversifyTier(disliked),
@@ -1123,7 +1362,10 @@ List<String> _buildMatchedTags({
 
 /// Diversifies same-tier entries so tied scores never collapse into a pure
 /// newest-first listing run of one dominant tag or one age stratum.
-List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
+List<DiscoveryPick> _diversifyTier(
+  List<_RerankEntry> entries, {
+  Map<String, int> initialTagExposure = const <String, int>{},
+}) {
   if (entries.length <= 1) {
     return <DiscoveryPick>[for (final e in entries) e.pick];
   }
@@ -1144,6 +1386,13 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
       }
     }
   }
+  if (initialTagExposure.isNotEmpty) {
+    for (final entry in initialTagExposure.entries) {
+      if (entry.value > 0 && !ubiquitousTags.contains(entry.key)) {
+        tagExposure[entry.key] = entry.value;
+      }
+    }
+  }
   final routesByEntry = <_RerankEntry, List<String>>{};
   for (final entry in entries) {
     if (entry.pick.score <= 0.0) {
@@ -1161,12 +1410,44 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
         ? specific
         : (positive.isNotEmpty ? <String>[positive.first] : const <String>[]);
   }
-  final displayWindow = math.min(entries.length, 18);
-  final routeExposureLimit = (displayWindow / 3).ceil();
+  final activeFeedSize = math.min(entries.length, 150);
+  final routeExposureLimit = math.max(1, (activeFeedSize / 3).ceil());
+
+  var maxEnrichedPositive = 0.0;
+  var maxUnenrichedPositive = 0.0;
+  for (final entry in entries) {
+    final score = entry.pick.score;
+    if (score <= 0.0) {
+      continue;
+    }
+    if (entry.isEnriched) {
+      if (score > maxEnrichedPositive) {
+        maxEnrichedPositive = score;
+      }
+    } else {
+      if (score > maxUnenrichedPositive) {
+        maxUnenrichedPositive = score;
+      }
+    }
+  }
+  final normalizeCohorts =
+      maxEnrichedPositive > 0.0 && maxUnenrichedPositive > 0.0;
+
+  double comparisonScore(_RerankEntry entry) {
+    final score = entry.pick.score;
+    if (!normalizeCohorts || score <= 0.0) {
+      return score;
+    }
+    final cohortMax = entry.isEnriched
+        ? maxEnrichedPositive
+        : maxUnenrichedPositive;
+    return cohortMax > 0.0 ? score / cohortMax : score;
+  }
+
   var strongestPositiveScore = 0.0;
   var strongestSingleTagScore = 0.0;
   for (final entry in entries) {
-    final score = entry.pick.score;
+    final score = comparisonScore(entry);
     if (score <= 0.0) {
       continue;
     }
@@ -1176,7 +1457,7 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
     final tagCount = entry.positiveMatchCount > 1
         ? entry.positiveMatchCount
         : 1;
-    final singleEquiv = score / tagCount;
+    final singleEquiv = normalizeCohorts ? score : (score / tagCount);
     if (singleEquiv > strongestSingleTagScore) {
       strongestSingleTagScore = singleEquiv;
     }
@@ -1190,18 +1471,23 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
     final floor = entry.positiveMatchCount <= 1
         ? singleTagOlderFloor
         : multiTagOlderFloor;
-    return entry.pick.score >= floor;
+    return comparisonScore(entry) >= floor;
   }
 
   String lastPrimaryKey = '';
   bool? lastWasOlderTier;
   var olderSelectedCount = 0;
+  const olderSlotCadence = 6;
+  const maxPeriodicOlderSlot = 150;
 
   while (remaining.isNotEmpty) {
     final slotIndex = selected.length;
+    final isOlderCadenceSlot =
+        slotIndex < maxPeriodicOlderSlot &&
+        (slotIndex + 1) % olderSlotCadence == 0;
+    final expectedOlderCount = (slotIndex + 1) ~/ olderSlotCadence;
     final reserveOlderSlot =
-        (slotIndex == 5 && olderSelectedCount < 1) ||
-        (slotIndex == 11 && olderSelectedCount < 2);
+        isOlderCadenceSlot && olderSelectedCount < expectedOlderCount;
     var bestIdx = -1;
     var bestEff = double.negativeInfinity;
     if (reserveOlderSlot) {
@@ -1214,6 +1500,7 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
           candidate,
           tagExposure,
           routesByEntry[candidate]!,
+          baseScoreOverride: comparisonScore(candidate),
         );
         if (bestIdx < 0 ||
             _isBetterCandidate(
@@ -1223,6 +1510,9 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
               bestEff,
               lastPrimaryKey,
               lastWasOlderTier,
+              normalizeCohorts: normalizeCohorts,
+              candComparisonScore: comparisonScore(candidate),
+              bestComparisonScore: comparisonScore(remaining[bestIdx]),
             )) {
           bestIdx = i;
           bestEff = eff;
@@ -1235,6 +1525,7 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
         remaining[0],
         tagExposure,
         routesByEntry[remaining[0]]!,
+        baseScoreOverride: comparisonScore(remaining[0]),
       );
       for (var i = 1; i < remaining.length; i++) {
         final candidate = remaining[i];
@@ -1242,6 +1533,7 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
           candidate,
           tagExposure,
           routesByEntry[candidate]!,
+          baseScoreOverride: comparisonScore(candidate),
         );
         if (_isBetterCandidate(
           candidate,
@@ -1250,6 +1542,9 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
           bestEff,
           lastPrimaryKey,
           lastWasOlderTier,
+          normalizeCohorts: normalizeCohorts,
+          candComparisonScore: comparisonScore(candidate),
+          bestComparisonScore: comparisonScore(remaining[bestIdx]),
         )) {
           bestIdx = i;
           bestEff = eff;
@@ -1260,17 +1555,22 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
       final bestRoutes = routesByEntry[currentBest]!;
       if (currentBest.pick.score > 0.0 &&
           _hasSaturatedRoute(bestRoutes, tagExposure, routeExposureLimit)) {
-        final qualityFloor = currentBest.pick.score * 0.80;
+        final qualityFloor = comparisonScore(currentBest) * 0.80;
         var alternativeIdx = -1;
         var alternativeEff = double.negativeInfinity;
         for (var i = 0; i < remaining.length; i++) {
           final candidate = remaining[i];
           final routes = routesByEntry[candidate]!;
-          if (candidate.pick.score < qualityFloor ||
+          if (comparisonScore(candidate) < qualityFloor ||
               _hasSaturatedRoute(routes, tagExposure, routeExposureLimit)) {
             continue;
           }
-          final eff = _effectiveTierScore(candidate, tagExposure, routes);
+          final eff = _effectiveTierScore(
+            candidate,
+            tagExposure,
+            routes,
+            baseScoreOverride: comparisonScore(candidate),
+          );
           if (alternativeIdx < 0 ||
               _isBetterCandidate(
                 candidate,
@@ -1279,6 +1579,9 @@ List<DiscoveryPick> _diversifyTier(List<_RerankEntry> entries) {
                 alternativeEff,
                 lastPrimaryKey,
                 lastWasOlderTier,
+                normalizeCohorts: normalizeCohorts,
+                candComparisonScore: comparisonScore(candidate),
+                bestComparisonScore: comparisonScore(remaining[alternativeIdx]),
               )) {
             alternativeIdx = i;
             alternativeEff = eff;
@@ -1325,9 +1628,10 @@ bool _hasSaturatedRoute(
 double _effectiveTierScore(
   _RerankEntry entry,
   Map<String, int> tagExposure,
-  List<String> routes,
-) {
-  final score = entry.pick.score;
+  List<String> routes, {
+  double? baseScoreOverride,
+}) {
+  final score = baseScoreOverride ?? entry.pick.score;
   if (score <= 0.0 || routes.isEmpty) {
     return score;
   }
@@ -1347,15 +1651,29 @@ bool _isBetterCandidate(
   _RerankEntry best,
   double bestEff,
   String lastPrimaryKey,
-  bool? lastWasOlderTier,
-) {
+  bool? lastWasOlderTier, {
+  bool normalizeCohorts = false,
+  double? candComparisonScore,
+  double? bestComparisonScore,
+}) {
   final byEff = candEff.compareTo(bestEff);
   if (byEff != 0) {
     return byEff > 0;
   }
-  final byRawScore = candidate.pick.score.compareTo(best.pick.score);
-  if (byRawScore != 0) {
-    return byRawScore > 0;
+  if (normalizeCohorts) {
+    final byNormalized = (candComparisonScore ?? candidate.pick.score)
+        .compareTo(bestComparisonScore ?? best.pick.score);
+    if (byNormalized != 0) {
+      return byNormalized > 0;
+    }
+    if (candidate.isEnriched != best.isEnriched) {
+      return candidate.isEnriched;
+    }
+  } else {
+    final byRawScore = candidate.pick.score.compareTo(best.pick.score);
+    if (byRawScore != 0) {
+      return byRawScore > 0;
+    }
   }
   final byPosCount = candidate.positiveMatchCount.compareTo(
     best.positiveMatchCount,

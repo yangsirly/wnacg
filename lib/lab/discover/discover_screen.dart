@@ -16,7 +16,12 @@ import 'discover_models.dart';
 import 'discover_store.dart';
 import 'discover_view_evaluation.dart';
 import 'recommend_preference_bridge.dart';
+import '../recommend/discovery_screen.dart' show RecommendDiscoveryScreen;
 import '../recommend/recommend_controller.dart' show labTagRecommendController;
+
+const Key discoverOpenRecommendDiscoveryActionKey = Key(
+  'DISCOVER_OPEN_RECOMMEND_DISCOVERY',
+);
 
 enum _DiscoverViewTab { filtered, subscriptions, rules }
 
@@ -141,6 +146,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   final Map<DiscoverSource, int> _metadataGeneration = <DiscoverSource, int>{};
   BridgedRecommendPreferences _bridgedPreferences =
       BridgedRecommendPreferences.empty;
+  bool _bridgedPreferencesLoaded = false;
   _RecommendPreferenceSignature? _lastRecommendSignature;
   int _bridgedLoadGen = 0;
   bool _savingFeedExclusions = false;
@@ -251,6 +257,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       return;
     }
     _lastRecommendSignature = _RecommendPreferenceSignature.capture();
+    _bridgedPreferencesLoaded = true;
     discoverFilterMetadata.setBridgedNeedsMetadata(bridged.needsTagMetadata);
     if (bridged == _bridgedPreferences) {
       return;
@@ -259,8 +266,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       _bridgedPreferences = bridged;
       _recommendations = null;
     });
-    if (bridged.needsTagMetadata) {
-      unawaited(_refreshFilterMetadata(_source));
+    for (final source in DiscoverSource.values) {
+      unawaited(_refreshFilterMetadata(source));
     }
   }
 
@@ -381,7 +388,9 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     final effectiveRules = _resolveEffectiveRules(rules);
     final needsBridgedTags = _bridgedPreferences.needsTagMetadata;
     discoverFilterMetadata.setRules(source, rules);
-    discoverFilterMetadata.setBridgedNeedsMetadata(needsBridgedTags);
+    if (_bridgedPreferencesLoaded) {
+      discoverFilterMetadata.setBridgedNeedsMetadata(needsBridgedTags);
+    }
     if (!_hasMetadataRules(effectiveRules) && !needsBridgedTags) {
       _metadataGeneration[source] = (_metadataGeneration[source] ?? 0) + 1;
       _metadataBySource.remove(source);
@@ -652,9 +661,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     if (currentEvaluation == null) {
       return;
     }
-    final watchedArtists = _bridgedPreferences.active
-        ? (creatorWatchController.state?.authors ?? const <WatchedArtist>[])
-        : const <WatchedArtist>[];
+    final watchedArtists =
+        creatorWatchController.state?.authors ?? const <WatchedArtist>[];
     // Only this explicit action ranks candidates. Never use the temporary
     // show-all override: excluded items must remain absent from recommendations.
     final ranked = DiscoverRecommendationMatcher(textMatcher: matcher)
@@ -720,6 +728,22 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
       appBar: AppBar(
         title: const Text('发现筛选'),
         actions: [
+          IconButton(
+            key: discoverOpenRecommendDiscoveryActionKey,
+            tooltip: '个性发现',
+            icon: const Icon(Icons.explore_outlined),
+            onPressed: () {
+              unawaited(
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => RecommendDiscoveryScreen(
+                      controller: labTagRecommendController,
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
           IconButton(
             key: const Key('DISCOVER_ADD_RULE_ACTION'),
             tooltip: '新增规则',
@@ -957,6 +981,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                             _source = DiscoverSource.updates;
                             _recommendations = null;
                           });
+                          unawaited(_refreshFilterMetadata(_source));
                         }
                       },
                     ),
@@ -972,6 +997,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                             _source = DiscoverSource.rank;
                             _recommendations = null;
                           });
+                          unawaited(_refreshFilterMetadata(_source));
                         }
                       },
                     ),
@@ -1645,16 +1671,29 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   static String? _preferenceReasonLabel(
     DiscoverRecommendation? recommendation,
   ) {
-    if (recommendation == null || recommendation.preferenceScore <= 0.0) {
+    if (recommendation == null) {
       return null;
     }
+    final creators = recommendation.matchedCreators;
     final tags = recommendation.matchedPreferenceTags;
-    if (tags.isEmpty) {
-      return '阅读偏好加权';
+    if (recommendation.preferenceScore <= 0.0 && creators.isEmpty) {
+      return null;
     }
-    final shown = tags.take(2).join('、');
-    final suffix = tags.length > 2 ? ' 等' : '';
-    return '偏好匹配：$shown$suffix';
+    final parts = <String>[];
+    if (creators.isNotEmpty) {
+      final shownCreators = creators.take(2).join('、');
+      final suffix = creators.length > 2 ? ' 等' : '';
+      parts.add('关注画师：$shownCreators$suffix');
+    }
+    if (tags.isNotEmpty) {
+      final shownTags = tags.take(2).join('、');
+      final suffix = tags.length > 2 ? ' 等' : '';
+      parts.add('偏好匹配：$shownTags$suffix');
+    }
+    if (parts.isNotEmpty) {
+      return parts.join(' · ');
+    }
+    return '阅读偏好加权';
   }
 
   Widget _buildComicResultCard({

@@ -97,13 +97,48 @@ Future<UploaderComicResult> fetchUploaderComicPage({
     maxRedirects: 0,
     client: client,
   );
+  return runSiteHtmlParse(
+    _parseUploaderComicListTask,
+    _UploaderComicListParseRequest(
+      html: response.body,
+      baseUri: baseUri,
+      pageNumber: pageNumber,
+      currentPath: targetPath,
+      expectedUid: initial.uid,
+      requestUri: response.uri,
+    ),
+    html: response.body,
+  );
+}
+
+class _UploaderComicListParseRequest {
+  final String html;
+  final Uri baseUri;
+  final int pageNumber;
+  final String currentPath;
+  final String? expectedUid;
+  final Uri? requestUri;
+
+  const _UploaderComicListParseRequest({
+    required this.html,
+    required this.baseUri,
+    required this.pageNumber,
+    required this.currentPath,
+    required this.expectedUid,
+    required this.requestUri,
+  });
+}
+
+UploaderComicResult _parseUploaderComicListTask(
+  _UploaderComicListParseRequest request,
+) {
   return parseUploaderComicListHtml(
-    response.body,
-    baseUri: baseUri,
-    pageNumber: pageNumber,
-    currentPath: targetPath,
-    expectedUid: initial.uid,
-    requestUri: response.uri,
+    request.html,
+    baseUri: request.baseUri,
+    pageNumber: request.pageNumber,
+    currentPath: request.currentPath,
+    expectedUid: request.expectedUid,
+    requestUri: request.requestUri,
   );
 }
 

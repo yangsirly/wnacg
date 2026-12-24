@@ -328,25 +328,28 @@ SplitRecommend splitRecommendDocument(String? raw) {
     );
   }
   final decoded = _decodeMap(raw, '阅读偏好');
+  return _splitRecommendMap(decoded);
+}
+
+SplitRecommend _splitRecommendMap(Map<String, Object?> decoded) {
   final version = _asInt(decoded['v']);
   if (version != 1 && version != 2) {
     throw CloudSyncBucketException('阅读偏好版本无法识别');
   }
   final folderIds = <String, List<int>>{};
   if (version == 1) {
-    final folder = _copyMap(decoded['folder']);
-    _takeWholeFolderIds(folder, 'default', folderIds);
-    _capQuickFolderIds(folder);
+    final folder = _splitFolder(decoded['folder'], 'default', folderIds);
+    final rawFeedback = decoded['feedback'];
+    final rawImported = decoded['imported'];
+    final at = _asInt(decoded['at']);
     return SplitRecommend(
       document: _cleanRecommendRoot(<String, Object?>{
         'v': 1,
         'enabled': decoded['enabled'] == true,
-        if (_copyMap(decoded['feedback']) != null)
-          'feedback': _cleanFeedback(_copyMap(decoded['feedback'])!),
+        if (rawFeedback is Map) 'feedback': _cleanFeedback(rawFeedback),
         'folder': ?folder,
-        if (_copyMap(decoded['imported']) != null)
-          'imported': _cleanImported(_copyMap(decoded['imported'])!),
-        if (_asInt(decoded['at']) > 0) 'at': _asInt(decoded['at']),
+        if (rawImported is Map) 'imported': _cleanImported(rawImported),
+        if (at > 0) 'at': at,
       }),
       folderIds: folderIds,
     );
@@ -355,40 +358,39 @@ SplitRecommend splitRecommendDocument(String? raw) {
   final rawStyles = decoded['styles'];
   if (rawStyles is List) {
     for (final raw in rawStyles) {
-      final style = _copyMap(raw);
-      if (style == null) {
+      if (raw is! Map) {
         continue;
       }
-      final id = _string(style['id']);
+      final id = _string(raw['id']);
       if (id.isEmpty) {
         continue;
       }
-      final folder = _copyMap(style['folder']);
-      _takeWholeFolderIds(folder, id, folderIds);
-      _capQuickFolderIds(folder);
-      styles.add(
-        _cleanStyle(<String, Object?>{
-          'id': id,
-          'name': _string(style['name']),
-          if (_copyMap(style['feedback']) != null)
-            'feedback': _cleanFeedback(_copyMap(style['feedback'])!),
-          'folder': ?folder,
-          if (_copyMap(style['imported']) != null)
-            'imported': _cleanImported(_copyMap(style['imported'])!),
-          if (_asInt(style['at']) > 0) 'at': _asInt(style['at']),
-        }),
-      );
+      final folder = _splitFolder(raw['folder'], id, folderIds);
+      final rawFeedback = raw['feedback'];
+      final rawImported = raw['imported'];
+      final styleAt = _asInt(raw['at']);
+      styles.add(<String, Object?>{
+        'id': id,
+        'name': _string(raw['name']),
+        if (rawFeedback is Map) 'feedback': _cleanFeedback(rawFeedback),
+        'folder': ?folder,
+        if (rawImported is Map) 'imported': _cleanImported(rawImported),
+        if (styleAt > 0) 'at': styleAt,
+      });
     }
   }
+  final at = _asInt(decoded['at']);
+  final rev = _asInt(decoded['rev']);
+  final seq = _asInt(decoded['seq']);
   return SplitRecommend(
     document: <String, Object?>{
       'v': 2,
       'enabled': decoded['enabled'] == true,
       'activeStyleId': _string(decoded['activeStyleId']),
       'styles': styles,
-      if (_asInt(decoded['at']) > 0) 'at': _asInt(decoded['at']),
-      if (_asInt(decoded['rev']) > 0) 'rev': _asInt(decoded['rev']),
-      if (_asInt(decoded['seq']) > 0) 'seq': _asInt(decoded['seq']),
+      if (at > 0) 'at': at,
+      if (rev > 0) 'rev': rev,
+      if (seq > 0) 'seq': seq,
     },
     folderIds: folderIds,
   );
@@ -588,40 +590,53 @@ String stitchRecommendProperty({
   }
   final version = _asInt(base['v']);
   if (version == 2 || (version == 0 && base['styles'] is List)) {
+    final currentStylesById = _indexStylesById(current);
     final styles = <Map<String, Object?>>[];
     final rawStyles = base['styles'];
     if (rawStyles is List) {
       for (final raw in rawStyles) {
-        final style = _copyMap(raw);
-        if (style == null) {
+        if (raw is! Map) {
           continue;
         }
+        final style = _shallowStringMap(raw);
         final id = _string(style['id']);
-        final currentStyle = _styleById(current, id);
+        final currentStyle = currentStylesById[id];
         final ids = _preferFolderIds(
           folderIds[id],
           style['folder'],
           currentStyle?['folder'],
         );
         final ftags = _ftagsFor(currentStyle?['folder'], ids);
-        final folderMap =
-            _copyMap(style['folder']) ?? _copyMap(currentStyle?['folder']);
-        if (folderMap != null) {
-          folderMap.remove('ftags');
+        final rawFolder = style['folder'] is Map
+            ? style['folder'] as Map
+            : (currentStyle?['folder'] is Map
+                  ? currentStyle!['folder'] as Map
+                  : null);
+        Map<String, Object?>? folderMap;
+        if (rawFolder != null) {
+          folderMap = <String, Object?>{};
+          rawFolder.forEach((key, value) {
+            final k = key is String ? key : key.toString();
+            if (k == 'ftags' || (k == 'ids' && ids.isNotEmpty)) {
+              return;
+            }
+            folderMap![k] = value;
+          });
           if (ids.isNotEmpty) {
             folderMap['ids'] = ids;
           }
           style['folder'] = folderMap;
         } else if (ids.isNotEmpty) {
-          style['folder'] = <String, Object?>{
+          folderMap = <String, Object?>{
             'fid': 0,
             'name': '',
             'ids': ids,
             'miss': 0,
           };
+          style['folder'] = folderMap;
         }
         if (ftags != null) {
-          final stored = _copyMap(style['folder']) ?? <String, Object?>{};
+          final stored = folderMap ?? <String, Object?>{};
           stored['ftags'] = ftags;
           style['folder'] = stored;
         }
@@ -660,9 +675,9 @@ String stitchRecommendProperty({
     _cleanRecommendRoot(<String, Object?>{
       'v': 1,
       'enabled': base['enabled'] == true,
-      if (_copyMap(base['feedback']) != null) 'feedback': base['feedback'],
+      if (base['feedback'] is Map) 'feedback': base['feedback'],
       'folder': ?folderMap,
-      if (_copyMap(base['imported']) != null) 'imported': base['imported'],
+      if (base['imported'] is Map) 'imported': base['imported'],
       if (_asInt(base['at']) > 0) 'at': _asInt(base['at']),
     }),
   );
@@ -822,6 +837,10 @@ CloudSyncMergeResult _mergeRecommend(
     _asInt(remote['seq']),
     maxSerial + 1,
   ].reduce((a, b) => a > b ? a : b);
+  final maxAt = localAt > remoteAt ? localAt : remoteAt;
+  final localRev = _asInt(local['rev']);
+  final remoteRev = _asInt(remote['rev']);
+  final maxRev = localRev > remoteRev ? localRev : remoteRev;
   final bothV1 =
       _asInt(local['v']) == 1 && _asInt(remote['v']) == 1 && merged.length == 1;
   if (bothV1) {
@@ -830,10 +849,10 @@ CloudSyncMergeResult _mergeRecommend(
       document: _cleanRecommendRoot(<String, Object?>{
         'v': 1,
         'enabled': enabled,
-        if (_copyMap(only['feedback']) != null) 'feedback': only['feedback'],
-        if (_copyMap(only['folder']) != null) 'folder': only['folder'],
-        if (_copyMap(only['imported']) != null) 'imported': only['imported'],
-        'at': localAt > remoteAt ? localAt : remoteAt,
+        if (only['feedback'] is Map) 'feedback': only['feedback'],
+        if (only['folder'] is Map) 'folder': only['folder'],
+        if (only['imported'] is Map) 'imported': only['imported'],
+        if (maxAt > 0) 'at': maxAt,
       }),
       warnings: warnings,
     );
@@ -844,10 +863,8 @@ CloudSyncMergeResult _mergeRecommend(
       'enabled': enabled,
       'activeStyleId': active,
       'styles': merged,
-      'at': localAt > remoteAt ? localAt : remoteAt,
-      'rev': _asInt(local['rev']) > _asInt(remote['rev'])
-          ? _asInt(local['rev'])
-          : _asInt(remote['rev']),
+      if (maxAt > 0) 'at': maxAt,
+      if (maxRev > 0) 'rev': maxRev,
       'seq': seq,
     },
     warnings: warnings,
@@ -883,13 +900,14 @@ Map<String, Object?> _mergeStyle(
   final folder = _prepareSyncedFolder(
     _newerMap(_copyMap(local['folder']), _copyMap(remote['folder'])),
   );
+  final maxStyleAt = localAt > remoteAt ? localAt : remoteAt;
   return _cleanStyle(<String, Object?>{
     'id': _string(local['id']),
     'name': _string(local['id']) == 'default' ? '综合' : name,
     if (feedback.isNotEmpty) 'feedback': feedback,
     if (folder != null && folder.isNotEmpty) 'folder': folder,
     if (imported != null && imported.isNotEmpty) 'imported': imported,
-    'at': localAt > remoteAt ? localAt : remoteAt,
+    if (maxStyleAt > 0) 'at': maxStyleAt,
   });
 }
 
@@ -1251,25 +1269,29 @@ CloudSyncMergeResult _mergeShelf(
   CloudSyncMergeLimits limits,
 ) {
   final warnings = <String>[];
-  final left = _copyMap(local['items']) ?? <String, Object?>{};
-  final right = _copyMap(remote['items']) ?? <String, Object?>{};
+  final left = _asStringKeyedView(local['items']);
+  final right = _asStringKeyedView(remote['items']);
   final ids = <String>{...left.keys, ...right.keys};
   final items = <String, Object?>{};
   for (final id in ids) {
-    final a = _copyMap(left[id]);
-    final b = _copyMap(right[id]);
+    final rawA = left[id];
+    final rawB = right[id];
+    final a = rawA is Map ? rawA : null;
+    final b = rawB is Map ? rawB : null;
     if (a == null && b == null) {
       continue;
     }
     if (a == null) {
-      items[id] = b!;
+      items[id] = _copyMapEntries(b!);
       continue;
     }
     if (b == null) {
-      items[id] = a;
+      items[id] = _copyMapEntries(a);
       continue;
     }
-    final winner = _asInt(b['at']) > _asInt(a['at']) ? b : a;
+    final aAt = _asInt(a['at']);
+    final bAt = _asInt(b['at']);
+    final winner = bAt > aAt ? b : a;
     final tags = _unionStrings(
       _stringList(a['tags']),
       _stringList(b['tags']),
@@ -1277,16 +1299,14 @@ CloudSyncMergeResult _mergeShelf(
       maxChars: 24,
     );
     final title = _clip(_string(winner['t']), 120);
+    final maxAt = aAt > bAt ? aAt : bAt;
     items[id] = <String, Object?>{
       if (winner['rl'] == true) 'rl': true,
       if (winner['rl'] == true && _asInt(winner['la']) > 0)
         'la': _asInt(winner['la']),
       if (title.isNotEmpty) 't': title,
       if (tags.isNotEmpty) 'tags': tags,
-      if (_asInt(a['at']) > 0 || _asInt(b['at']) > 0)
-        'at': _asInt(a['at']) > _asInt(b['at'])
-            ? _asInt(a['at'])
-            : _asInt(b['at']),
+      if (maxAt > 0) 'at': maxAt,
     };
   }
   var document = <String, Object?>{'v': 1, 'items': items};
@@ -1366,14 +1386,18 @@ CloudSyncMergeResult _mergeDiscover(
   final remoteEnabled = _copyMap(remote['enabled']);
   final enabled = _newerSetting(localEnabled, remoteEnabled);
   final rules = <String, Object?>{};
+  final localRules = local['rules'] is Map ? local['rules'] as Map : null;
+  final remoteRules = remote['rules'] is Map ? remote['rules'] as Map : null;
   for (final source in const <String>['updates', 'rank']) {
-    final left = _rulesOf(_copyMap(local['rules'])?[source]);
-    final right = _rulesOf(_copyMap(remote['rules'])?[source]);
+    final left = _rulesOf(localRules?[source]);
+    final right = _rulesOf(remoteRules?[source]);
     final merged = _unionRules(left, right);
     if (merged.isNotEmpty) {
       rules[source] = <String, Object?>{'v': 1, 'rules': merged};
     }
   }
+  final hasCreators = local['creators'] != null || remote['creators'] != null;
+  final hasState = local['state'] != null || remote['state'] != null;
   return CloudSyncMergeResult(
     document: <String, Object?>{
       'v': 1,
@@ -1383,8 +1407,14 @@ CloudSyncMergeResult _mergeDiscover(
           'at': _asInt((enabled as Map)['at']),
         },
       if (rules.isNotEmpty) 'rules': rules,
-      'creators': _mergeCreators(local['creators'], remote['creators'], limits),
-      'state': _mergeDiscoveryState(local['state'], remote['state'], limits),
+      if (hasCreators)
+        'creators': _mergeCreators(
+          local['creators'],
+          remote['creators'],
+          limits,
+        ),
+      if (hasState)
+        'state': _mergeDiscoveryState(local['state'], remote['state'], limits),
     },
   );
 }
@@ -1575,24 +1605,19 @@ List<CloudSyncHistoryRow> _historyRows(Map<String, Object?> document) {
   }
   final rows = <CloudSyncHistoryRow>[];
   for (final raw in items) {
-    final map = _copyMap(raw);
-    if (map == null) {
+    if (raw is! Map) {
       continue;
     }
-    if (map.containsKey('cover') || map.containsKey('favourite_id')) {
-      map.remove('cover');
-      map.remove('favourite_id');
-    }
-    final id = _asInt(map['id']);
+    final id = _asInt(raw['id']);
     if (id <= 0) {
       continue;
     }
     rows.add(
       CloudSyncHistoryRow(
         id: id,
-        title: _string(map['title']),
-        page: _asInt(map['page']),
-        at: _asInt(map['at']),
+        title: _string(raw['title']),
+        page: _asInt(raw['page']),
+        at: _asInt(raw['at']),
       ),
     );
   }
@@ -1692,22 +1717,42 @@ void _capQuickFolderIds(Map<String, Object?>? folder) {
   }
 }
 
-void _takeWholeFolderIds(
-  Map<String, Object?>? folder,
+Map<String, Object?>? _splitFolder(
+  Object? rawFolder,
   String styleId,
   Map<String, List<int>> into,
 ) {
-  if (folder == null) {
-    return;
+  if (rawFolder is! Map) {
+    return null;
   }
-  folder.remove('ftags');
-  if (folder['whole'] == true) {
-    final ids = _idsOf(folder);
+  final isWhole = rawFolder['whole'] == true;
+  List<int>? cappedQuickIds;
+  if (isWhole) {
+    final ids = _idsOf(rawFolder);
     if (ids.isNotEmpty) {
       into[styleId] = ids;
     }
-    folder.remove('ids');
+  } else {
+    final ids = _idsOf(rawFolder);
+    if (ids.length > cloudSyncQuickFolderIdCap) {
+      cappedQuickIds = ids.sublist(0, cloudSyncQuickFolderIdCap);
+    }
   }
+  final out = <String, Object?>{};
+  rawFolder.forEach((key, value) {
+    final k = key is String ? key : key.toString();
+    if (k == 'ftags') {
+      return;
+    }
+    if (k == 'ids' && (isWhole || cappedQuickIds != null)) {
+      return;
+    }
+    out[k] = _copyJsonValue(value);
+  });
+  if (cappedQuickIds != null) {
+    out['ids'] = cappedQuickIds;
+  }
+  return out;
 }
 
 Map<String, Object?> _cleanRecommendRoot(Map<String, Object?> document) {
@@ -1724,32 +1769,41 @@ Map<String, Object?> _cleanRecommendRoot(Map<String, Object?> document) {
 }
 
 Map<String, Object?> _cleanStyle(Map<String, Object?> style) {
-  final folder = _copyMap(style['folder']);
+  final folder = _copyMapSkipping(style['folder'], skipFtags: true);
   if (folder != null) {
-    folder.remove('ftags');
     style['folder'] = folder;
   }
   return style;
 }
 
-Map<String, Object?> _cleanFeedback(Map<String, Object?> feedback) {
+Map<String, Object?> _cleanFeedback(Map<Object?, Object?> feedback) {
   final cleaned = <String, Object?>{};
   for (final entry in feedback.entries) {
-    final value = _copyMap(entry.value);
-    if (value == null) {
+    final raw = entry.value;
+    if (raw is! Map) {
       continue;
     }
-    value.removeWhere((key, _) => key != 'v' && key != 'tags' && key != 'at');
-    cleaned[entry.key] = value;
+    final value = <String, Object?>{};
+    raw.forEach((key, itemValue) {
+      final k = key is String ? key : key.toString();
+      if (k == 'v' || k == 'tags' || k == 'at') {
+        value[k] = _copyJsonValue(itemValue);
+      }
+    });
+    final key = entry.key is String
+        ? entry.key as String
+        : entry.key.toString();
+    cleaned[key] = value;
   }
   return cleaned;
 }
 
-Map<String, Object?> _cleanImported(Map<String, Object?> imported) {
+Map<String, Object?> _cleanImported(Map<Object?, Object?> imported) {
+  final at = _asInt(imported['at']);
   return <String, Object?>{
-    if (imported['ord'] is List) 'ord': imported['ord'],
-    if (imported['exc'] is List) 'exc': imported['exc'],
-    if (_asInt(imported['at']) > 0) 'at': _asInt(imported['at']),
+    if (imported['ord'] is List) 'ord': _copyJsonValue(imported['ord']),
+    if (imported['exc'] is List) 'exc': _copyJsonValue(imported['exc']),
+    if (at > 0) 'at': at,
   };
 }
 
@@ -1812,22 +1866,27 @@ List<Map<String, Object?>> _styleList(Map<String, Object?> document) {
     if (styles is! List) {
       return const <Map<String, Object?>>[];
     }
-    return <Map<String, Object?>>[
-      for (final raw in styles)
-        if (_copyMap(raw) != null) _copyMap(raw)!,
-    ];
+    final out = <Map<String, Object?>>[];
+    for (final raw in styles) {
+      final style = _copyMap(raw);
+      if (style != null) {
+        out.add(style);
+      }
+    }
+    return out;
   }
+  final feedback = _copyMap(document['feedback']);
+  final folder = _copyMap(document['folder']);
+  final imported = _copyMap(document['imported']);
+  final at = _asInt(document['at']);
   return <Map<String, Object?>>[
     <String, Object?>{
       'id': 'default',
       'name': '综合',
-      if (_copyMap(document['feedback']) != null)
-        'feedback': _copyMap(document['feedback']),
-      if (_copyMap(document['folder']) != null)
-        'folder': _copyMap(document['folder']),
-      if (_copyMap(document['imported']) != null)
-        'imported': _copyMap(document['imported']),
-      if (_asInt(document['at']) > 0) 'at': _asInt(document['at']),
+      'feedback': ?feedback,
+      'folder': ?folder,
+      'imported': ?imported,
+      if (at > 0) 'at': at,
     },
   ];
 }
@@ -1847,31 +1906,30 @@ Map<String, Object?> _recommendDocFromProperty(Map<String, Object?>? current) {
   if (current == null) {
     return <String, Object?>{};
   }
-  final split = splitRecommendDocument(jsonEncode(current));
+  final split = _splitRecommendMap(current);
   return split.document;
 }
 
-Map<String, Object?>? _styleById(Map<String, Object?>? document, String id) {
+Map<String, Map<Object?, Object?>> _indexStylesById(
+  Map<String, Object?>? document,
+) {
   if (document == null) {
-    return null;
+    return const <String, Map<Object?, Object?>>{};
   }
   if (_asInt(document['v']) != 2 && document['styles'] is! List) {
-    if (id == 'default') {
-      return document;
-    }
-    return null;
+    return <String, Map<Object?, Object?>>{'default': document};
   }
   final styles = document['styles'];
   if (styles is! List) {
-    return null;
+    return const <String, Map<Object?, Object?>>{};
   }
+  final byId = <String, Map<Object?, Object?>>{};
   for (final raw in styles) {
-    final style = _copyMap(raw);
-    if (style != null && _string(style['id']) == id) {
-      return style;
+    if (raw is Map) {
+      byId.putIfAbsent(_string(raw['id']), () => raw);
     }
   }
-  return null;
+  return byId;
 }
 
 Map<String, List<int>> _folderIdMap(Map<String, Object?>? document) {
@@ -1907,16 +1965,21 @@ List<int> _idsOf(Object? raw) {
 }
 
 Map<String, Object?>? _ftagsFor(Object? folder, List<int> ids) {
-  final map = _copyMap(folder);
-  final raw = map?['ftags'];
-  if (raw is! Map || ids.isEmpty) {
+  if (folder is! Map || ids.isEmpty) {
     return null;
   }
-  final allowed = ids.map((id) => '$id').toSet();
+  final raw = folder['ftags'];
+  if (raw is! Map) {
+    return null;
+  }
+  final allowed = <String>{for (final id in ids) '$id'};
   final kept = <String, Object?>{};
   for (final entry in raw.entries) {
-    if (allowed.contains(entry.key.toString())) {
-      kept[entry.key.toString()] = entry.value;
+    final key = entry.key is String
+        ? entry.key as String
+        : entry.key.toString();
+    if (allowed.contains(key)) {
+      kept[key] = entry.value;
     }
   }
   return kept.isEmpty ? null : kept;
@@ -1967,24 +2030,32 @@ String? _encodeWorks(List<SharedWork> works) {
 }
 
 Map<String, Object?> _metaLists(Object? raw) {
-  final meta = _copyMap(raw);
-  final lists = meta?['lists'];
+  if (raw is! Map) {
+    return <String, Object?>{};
+  }
+  final lists = raw['lists'];
   if (lists is Map) {
-    return _copyMap(lists) ?? <String, Object?>{};
+    return _asStringKeyedView(lists);
   }
   return <String, Object?>{};
 }
 
 List<Map<String, Object?>> _rulesOf(Object? raw) {
-  final map = _copyMap(raw);
-  final list = map == null ? null : _asList(map['rules']);
+  if (raw is! Map) {
+    return const <Map<String, Object?>>[];
+  }
+  final list = _asList(raw['rules']);
   if (list == null) {
     return const <Map<String, Object?>>[];
   }
-  return <Map<String, Object?>>[
-    for (final item in list)
-      if (_copyMap(item) != null) _copyMap(item)!,
-  ];
+  final out = <Map<String, Object?>>[];
+  for (final item in list) {
+    final rule = _copyMap(item);
+    if (rule != null) {
+      out.add(rule);
+    }
+  }
+  return out;
 }
 
 Object? _newerSetting(Object? local, Object? remote) {
@@ -2028,21 +2099,25 @@ List<String> _unionStrings(
 }) {
   final out = <String>[];
   final seen = <String>{};
-  for (final raw in <String>[...local, ...remote]) {
-    var value = raw.trim();
-    if (value.isEmpty) {
-      continue;
+  void addAll(List<String> source) {
+    for (var i = 0; i < source.length && out.length < cap; i++) {
+      var value = source[i].trim();
+      if (value.isEmpty) {
+        continue;
+      }
+      if (maxChars != null && value.length > maxChars) {
+        value = value.substring(0, maxChars);
+      }
+      if (!seen.add(value.toLowerCase())) {
+        continue;
+      }
+      out.add(value);
     }
-    if (maxChars != null && value.length > maxChars) {
-      value = value.substring(0, maxChars);
-    }
-    if (!seen.add(value.toLowerCase())) {
-      continue;
-    }
-    out.add(value);
-    if (out.length >= cap) {
-      break;
-    }
+  }
+
+  addAll(local);
+  if (out.length < cap) {
+    addAll(remote);
   }
   return out;
 }
@@ -2066,25 +2141,90 @@ void _putTheme(Map<String, String> properties, String key, Object? value) {
 }
 
 void _putRules(Map<String, String> properties, String key, Object? value) {
-  final map = _copyMap(value);
-  if (map == null) {
+  if (value is! Map) {
     return;
   }
   properties[key] = jsonEncode(<String, Object?>{
     'v': 1,
-    'rules': map['rules'] is List ? map['rules'] : const <Object>[],
+    'rules': value['rules'] is List ? value['rules'] : const <Object>[],
   });
 }
 
+Object? _copyJsonValue(Object? value) {
+  if (value is String || value is num || value is bool || value == null) {
+    return value;
+  }
+  if (value is Map) {
+    return _copyMapEntries(value);
+  }
+  if (value is List) {
+    final out = <Object?>[];
+    for (var i = 0; i < value.length; i++) {
+      out.add(_copyJsonValue(value[i]));
+    }
+    return out;
+  }
+  return value;
+}
+
+Map<String, Object?> _shallowStringMap(Map<Object?, Object?> map) {
+  final out = <String, Object?>{};
+  map.forEach((key, value) {
+    out[key is String ? key : key.toString()] = value;
+  });
+  return out;
+}
+
+Map<String, Object?> _copyMapEntries(Map<Object?, Object?> map) {
+  final out = <String, Object?>{};
+  map.forEach((key, value) {
+    out[key is String ? key : key.toString()] = _copyJsonValue(value);
+  });
+  return out;
+}
+
+Map<String, Object?>? _copyMapSkipping(
+  Object? value, {
+  bool skipFtags = false,
+  bool skipIds = false,
+}) {
+  if (value is! Map) {
+    return null;
+  }
+  final out = <String, Object?>{};
+  value.forEach((key, itemValue) {
+    final k = key is String ? key : key.toString();
+    if ((skipFtags && k == 'ftags') || (skipIds && k == 'ids')) {
+      return;
+    }
+    out[k] = _copyJsonValue(itemValue);
+  });
+  return out;
+}
+
+Map<String, Object?> _asStringKeyedView(Object? value) {
+  if (value is! Map) {
+    return const <String, Object?>{};
+  }
+  if (value is Map<String, Object?>) {
+    return value;
+  }
+  return <String, Object?>{
+    for (final entry in value.entries)
+      (entry.key is String ? entry.key as String : entry.key.toString()):
+          entry.value,
+  };
+}
+
 Map<String, Object?> _copyDocument(Map<String, Object?> document) {
-  return _objectMap(jsonDecode(jsonEncode(document)));
+  return _copyMapEntries(document);
 }
 
 Map<String, Object?>? _copyMap(Object? value) {
   if (value is! Map) {
     return null;
   }
-  return _objectMap(jsonDecode(jsonEncode(value)));
+  return _copyMapEntries(value);
 }
 
 Map<String, Object?> _objectMap(Object? decoded) {
@@ -2153,23 +2293,25 @@ String _clip(String value, int maxChars) {
 }
 
 Map<String, int> _intMap(Object? raw) {
-  final map = _copyMap(raw);
-  if (map == null) {
+  if (raw is! Map) {
     return <String, int>{};
   }
   return <String, int>{
-    for (final entry in map.entries) entry.key: _asInt(entry.value),
+    for (final entry in raw.entries)
+      (entry.key is String ? entry.key as String : entry.key.toString()):
+          _asInt(entry.value),
   };
 }
 
 Map<String, String> _stringMap(Object? raw) {
-  final map = _copyMap(raw);
-  if (map == null) {
+  if (raw is! Map) {
     return <String, String>{};
   }
   return <String, String>{
-    for (final entry in map.entries)
-      if (entry.value is String) entry.key: entry.value as String,
+    for (final entry in raw.entries)
+      if (entry.value is String)
+        (entry.key is String ? entry.key as String : entry.key.toString()):
+            entry.value as String,
   };
 }
 

@@ -184,6 +184,7 @@ const Key recommendJmImportConfirmKey = Key('RECOMMEND_JM_IMPORT_CONFIRM');
 /// - Tag paste/import previews normalized tags before confirmation and never
 ///   stores raw pasted text.
 class RecommendScreen extends StatefulWidget {
+  final TagRecommendController? controller;
   final TagRecommendController? _controllerForTest;
   final RecommendTagImportParser? _importParserForTest;
   final JmPreferenceImporter? _jmImporterForTest;
@@ -191,6 +192,7 @@ class RecommendScreen extends StatefulWidget {
 
   const RecommendScreen({
     super.key,
+    this.controller,
     @visibleForTesting TagRecommendController? controllerForTest,
     @visibleForTesting RecommendTagImportParser? importParserForTest,
     @visibleForTesting JmPreferenceImporter? jmImporterForTest,
@@ -222,7 +224,10 @@ class _RecommendScreenState extends State<RecommendScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _controller = widget._controllerForTest ?? labTagRecommendController;
+    _controller =
+        widget.controller ??
+        widget._controllerForTest ??
+        labTagRecommendController;
     _controller.addListener(_onControllerChanged);
     unawaited(_initialLoad());
     unawaited(_controller.loadFolderAnalysisTask());
@@ -1129,7 +1134,7 @@ class _RecommendScreenState extends State<RecommendScreen>
       style: _primaryActionStyle(context),
       onPressed: styleLocked ? null : _openDiscoveryScreen,
       icon: isCompact ? null : const Icon(Icons.explore_outlined, size: 18),
-      label: const Text('发现新作'),
+      label: const Text('个性发现'),
     );
     final insightsButton = FilledButton.tonalIcon(
       key: recommendInsightsButtonKey,
