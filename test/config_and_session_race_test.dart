@@ -151,7 +151,10 @@ void main() {
         find.descendant(of: find.byType(ListTile), matching: find.text('繁简转换'));
 
     Finder convertDialogOption(String label) => find.descendant(
-      of: find.byType(SimpleDialogOption),
+      of: find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(ListTile),
+      ),
       matching: find.text(label),
     );
 
@@ -328,7 +331,7 @@ void main() {
         await tester.tap(convertSettingTile());
         await tester.pumpAndSettle();
         expect(convertDialogOption('简转繁'), findsOneWidget);
-        Navigator.of(tester.element(find.byType(SimpleDialog))).pop();
+        Navigator.of(tester.element(find.byType(AlertDialog))).pop();
         await tester.pumpAndSettle();
       },
     );
@@ -1247,7 +1250,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(
           find.descendant(
-            of: find.byType(SimpleDialogOption),
+            of: find.byType(AlertDialog),
             matching: find.text('左上'),
           ),
         );

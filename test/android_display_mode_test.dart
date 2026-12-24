@@ -31,100 +31,119 @@ void main() {
   });
 
   group('MethodChannel wire contract (methods.dart)', () {
-    test('loadAndroidModes, loadAndroidDisplayState, and setAndroidMode parse responses safely',
-        () async {
-      final calls = <MethodCall>[];
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(
-        const MethodChannel('methods'),
-        (MethodCall call) async {
-          calls.add(call);
-          switch (call.method) {
-            case 'androidGetModes':
-              return ['hz:60', 'hz:90', 'hz:120', 'hz:144'];
-            case 'androidGetDisplayState':
-              return {
-                'sdkInt': 36,
-                'supportedHz': [60, 90, 120, 144],
-                'currentHz': 120.0,
-                'width': 1080,
-                'height': 2400,
-                'powerSave': false,
-                'reducedMotion': false,
-                'arrSupported': true,
-                'appliedStrategy': 'arr_auto',
-                'appliedHz': null,
-                'requestedMode': 'auto',
-              };
-            case 'androidSetMode':
-              return {
-                'sdkInt': 36,
-                'supportedHz': [60, 90, 120, 144],
-                'appliedStrategy': 'manual_hz',
-                'appliedHz': 120.0,
-                'requestedMode': call.arguments['mode'],
-              };
-          }
-          return null;
-        },
-      );
+    test(
+      'loadAndroidModes, loadAndroidDisplayState, and setAndroidMode parse responses safely',
+      () async {
+        final calls = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(const MethodChannel('methods'), (
+              MethodCall call,
+            ) async {
+              calls.add(call);
+              switch (call.method) {
+                case 'androidGetModes':
+                  return ['hz:60', 'hz:90', 'hz:120', 'hz:144'];
+                case 'androidGetDisplayState':
+                  return {
+                    'sdkInt': 36,
+                    'supportedHz': [60, 90, 120, 144],
+                    'currentHz': 120.0,
+                    'width': 1080,
+                    'height': 2400,
+                    'powerSave': false,
+                    'reducedMotion': false,
+                    'arrSupported': true,
+                    'appliedStrategy': 'arr_auto',
+                    'appliedHz': null,
+                    'requestedMode': 'auto',
+                  };
+                case 'androidSetMode':
+                  return {
+                    'sdkInt': 36,
+                    'supportedHz': [60, 90, 120, 144],
+                    'appliedStrategy': 'manual_hz',
+                    'appliedHz': 120.0,
+                    'requestedMode': call.arguments['mode'],
+                  };
+              }
+              return null;
+            });
 
-      final modes = await methods.loadAndroidModes();
-      expect(modes, ['hz:60', 'hz:90', 'hz:120', 'hz:144']);
+        final modes = await methods.loadAndroidModes();
+        expect(modes, ['hz:60', 'hz:90', 'hz:120', 'hz:144']);
 
-      final state = await methods.loadAndroidDisplayState();
-      expect(state['sdkInt'], 36);
-      expect(state['supportedHz'], [60, 90, 120, 144]);
-      expect(state['arrSupported'], isTrue);
+        final state = await methods.loadAndroidDisplayState();
+        expect(state['sdkInt'], 36);
+        expect(state['supportedHz'], [60, 90, 120, 144]);
+        expect(state['arrSupported'], isTrue);
 
-      final applied = await methods.setAndroidMode('hz:120');
-      expect(applied['appliedStrategy'], 'manual_hz');
-      expect(applied['appliedHz'], 120.0);
-      expect(applied['requestedMode'], 'hz:120');
+        final applied = await methods.setAndroidMode('hz:120');
+        expect(applied['appliedStrategy'], 'manual_hz');
+        expect(applied['appliedHz'], 120.0);
+        expect(applied['requestedMode'], 'hz:120');
 
-      expect(
-        calls.map((c) => c.method).toList(),
-        ['androidGetModes', 'androidGetDisplayState', 'androidSetMode'],
-      );
-    });
+        expect(calls.map((c) => c.method).toList(), [
+          'androidGetModes',
+          'androidGetDisplayState',
+          'androidSetMode',
+        ]);
+      },
+    );
 
-    test('setAndroidMode and loadAndroidDisplayState tolerate null native replies',
-        () async {
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(
-        const MethodChannel('methods'),
-        (MethodCall call) async => null,
-      );
+    test(
+      'setAndroidMode and loadAndroidDisplayState tolerate null native replies',
+      () async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+              const MethodChannel('methods'),
+              (MethodCall call) async => null,
+            );
 
-      expect(await methods.loadAndroidModes(), isEmpty);
-      expect(await methods.loadAndroidDisplayState(), isEmpty);
-      expect(await methods.setAndroidMode('auto'), isEmpty);
-    });
+        expect(await methods.loadAndroidModes(), isEmpty);
+        expect(await methods.loadAndroidDisplayState(), isEmpty);
+        expect(await methods.setAndroidMode('auto'), isEmpty);
+      },
+    );
   });
 
   group('Preference parsing & legacy settings compatibility', () {
-    test('defaults empty string to smart auto and parses system/high/manual Hz', () {
-      expect(parseAndroidDisplayMode(''), const AndroidDisplayModeSelection.auto());
-      expect(parseAndroidDisplayMode('auto'), const AndroidDisplayModeSelection.auto());
-      expect(parseAndroidDisplayMode('system'), const AndroidDisplayModeSelection.system());
-      expect(parseAndroidDisplayMode('high'), const AndroidDisplayModeSelection.high());
-      expect(
-        parseAndroidDisplayMode('hz:60'),
-        const AndroidDisplayModeSelection.manualHz(60),
-      );
-      expect(
-        parseAndroidDisplayMode('hz:90'),
-        const AndroidDisplayModeSelection.manualHz(90),
-      );
-      expect(
-        parseAndroidDisplayMode('hz:120'),
-        const AndroidDisplayModeSelection.manualHz(120),
-      );
-      expect(
-        parseAndroidDisplayMode('hz:144'),
-        const AndroidDisplayModeSelection.manualHz(144),
-      );
-    });
+    test(
+      'defaults empty string to smart auto and parses system/high/manual Hz',
+      () {
+        expect(
+          parseAndroidDisplayMode(''),
+          const AndroidDisplayModeSelection.auto(),
+        );
+        expect(
+          parseAndroidDisplayMode('auto'),
+          const AndroidDisplayModeSelection.auto(),
+        );
+        expect(
+          parseAndroidDisplayMode('system'),
+          const AndroidDisplayModeSelection.system(),
+        );
+        expect(
+          parseAndroidDisplayMode('high'),
+          const AndroidDisplayModeSelection.high(),
+        );
+        expect(
+          parseAndroidDisplayMode('hz:60'),
+          const AndroidDisplayModeSelection.manualHz(60),
+        );
+        expect(
+          parseAndroidDisplayMode('hz:90'),
+          const AndroidDisplayModeSelection.manualHz(90),
+        );
+        expect(
+          parseAndroidDisplayMode('hz:120'),
+          const AndroidDisplayModeSelection.manualHz(120),
+        );
+        expect(
+          parseAndroidDisplayMode('hz:144'),
+          const AndroidDisplayModeSelection.manualHz(144),
+        );
+      },
+    );
 
     test('parses legacy Display.Mode.toString() without exposing raw format', () {
       const legacy120 =
@@ -164,314 +183,367 @@ void main() {
   });
 
   group('60/90/120/144 Hz options, ARR & degradation subtitles', () {
-    test('builds clean options for 60, 90, 120, and 144 Hz without leaking mode.toString', () {
-      for (final rates in [
-        [60],
-        [60, 90],
-        [60, 90, 120],
-        [60, 90, 120, 144],
-      ]) {
-        final state = AndroidDisplayState(
+    test(
+      'builds clean options for 60, 90, 120, and 144 Hz without leaking mode.toString',
+      () {
+        for (final rates in [
+          [60],
+          [60, 90],
+          [60, 90, 120],
+          [60, 90, 120, 144],
+        ]) {
+          final state = AndroidDisplayState(
+            sdkInt: 35,
+            supportedHz: rates,
+            appliedStrategy: rates.last > 60
+                ? 'arr_auto'
+                : 'degraded_single_rate',
+            arrSupported: rates.last > 60,
+          );
+          final options = buildAndroidDisplayModeOptions(
+            const AndroidDisplayModeSelection.auto(),
+            state,
+          );
+          final values = options.map((e) => e.value).toList();
+          expect(values, contains(androidDisplayModeAuto));
+          expect(values, contains(androidDisplayModeSystem));
+          if (rates.last > 60) {
+            expect(values, contains(androidDisplayModeHigh));
+          } else {
+            expect(values, isNot(contains(androidDisplayModeHigh)));
+          }
+          for (final hz in rates) {
+            expect(values, contains('hz:$hz'));
+          }
+          for (final item in options) {
+            expect(item.title, isNot(contains('id=')));
+            expect(item.title, isNot(contains('width=')));
+            expect(item.title, isNot(contains('fps=')));
+          }
+        }
+      },
+    );
+
+    test(
+      'formats ARR, power-save, reduced-motion, and rate-fallback subtitles clearly',
+      () {
+        const arr120 = AndroidDisplayState(
+          sdkInt: 36,
+          supportedHz: [60, 90, 120],
+          arrSupported: true,
+          appliedStrategy: 'arr_auto',
+        );
+        expect(
+          formatAndroidDisplayModeSubtitle(
+            const AndroidDisplayModeSelection.auto(),
+            arr120,
+          ),
+          '智能高刷（默认） · 自适应刷新率（最高 120 Hz）',
+        );
+        expect(
+          formatAndroidDisplayModeSubtitle(
+            const AndroidDisplayModeSelection.auto(),
+            arr120,
+          ),
+          isNot(contains('ARR')),
+        );
+
+        const powerSaveState = AndroidDisplayState(
           sdkInt: 35,
-          supportedHz: rates,
-          appliedStrategy: rates.last > 60 ? 'arr_auto' : 'degraded_single_rate',
-          arrSupported: rates.last > 60,
+          supportedHz: [60, 90, 120, 144],
+          powerSave: true,
+          appliedStrategy: 'degraded_power_save',
         );
-        final options = buildAndroidDisplayModeOptions(
-          const AndroidDisplayModeSelection.auto(),
-          state,
+        expect(
+          formatAndroidDisplayModeSubtitle(
+            const AndroidDisplayModeSelection.manualHz(144),
+            powerSaveState,
+          ),
+          '144 Hz · 省电模式已回退系统',
         );
-        final values = options.map((e) => e.value).toList();
-        expect(values, contains(androidDisplayModeAuto));
-        expect(values, contains(androidDisplayModeSystem));
-        if (rates.last > 60) {
-          expect(values, contains(androidDisplayModeHigh));
-        } else {
-          expect(values, isNot(contains(androidDisplayModeHigh)));
-        }
-        for (final hz in rates) {
-          expect(values, contains('hz:$hz'));
-        }
-        for (final item in options) {
-          expect(item.title, isNot(contains('id=')));
-          expect(item.title, isNot(contains('width=')));
-          expect(item.title, isNot(contains('fps=')));
-        }
-      }
-    });
 
-    test('formats ARR, power-save, reduced-motion, and rate-fallback subtitles clearly', () {
-      const arr120 = AndroidDisplayState(
-        sdkInt: 36,
-        supportedHz: [60, 90, 120],
-        arrSupported: true,
-        appliedStrategy: 'arr_auto',
-      );
-      expect(
-        formatAndroidDisplayModeSubtitle(
-          const AndroidDisplayModeSelection.auto(),
-          arr120,
-        ),
-        '智能高刷（默认） · 自适应刷新率（最高 120 Hz）',
-      );
-      expect(
-        formatAndroidDisplayModeSubtitle(
-          const AndroidDisplayModeSelection.auto(),
-          arr120,
-        ),
-        isNot(contains('ARR')),
-      );
+        const reducedMotionState = AndroidDisplayState(
+          sdkInt: 34,
+          supportedHz: [60, 90, 120],
+          reducedMotion: true,
+          appliedStrategy: 'degraded_reduced_motion',
+        );
+        expect(
+          formatAndroidDisplayModeSubtitle(
+            const AndroidDisplayModeSelection.auto(),
+            reducedMotionState,
+          ),
+          '智能高刷（默认） · 减少动画已回退系统',
+        );
 
-      const powerSaveState = AndroidDisplayState(
-        sdkInt: 35,
-        supportedHz: [60, 90, 120, 144],
-        powerSave: true,
-        appliedStrategy: 'degraded_power_save',
-      );
-      expect(
-        formatAndroidDisplayModeSubtitle(
-          const AndroidDisplayModeSelection.manualHz(144),
-          powerSaveState,
-        ),
-        '144 Hz · 省电模式已回退系统',
-      );
-
-      const reducedMotionState = AndroidDisplayState(
-        sdkInt: 34,
-        supportedHz: [60, 90, 120],
-        reducedMotion: true,
-        appliedStrategy: 'degraded_reduced_motion',
-      );
-      expect(
-        formatAndroidDisplayModeSubtitle(
-          const AndroidDisplayModeSelection.auto(),
-          reducedMotionState,
-        ),
-        '智能高刷（默认） · 减少动画已回退系统',
-      );
-
-      const fallbackState = AndroidDisplayState(
-        sdkInt: 34,
-        supportedHz: [60, 90],
-        appliedStrategy: 'degraded_rate_fallback',
-        appliedHz: 90.0,
-      );
-      expect(
-        formatAndroidDisplayModeSubtitle(
-          const AndroidDisplayModeSelection.manualHz(144),
-          fallbackState,
-        ),
-        '144 Hz · 当前屏幕回退至 90 Hz',
-      );
-    });
+        const fallbackState = AndroidDisplayState(
+          sdkInt: 34,
+          supportedHz: [60, 90],
+          appliedStrategy: 'degraded_rate_fallback',
+          appliedHz: 90.0,
+        );
+        expect(
+          formatAndroidDisplayModeSubtitle(
+            const AndroidDisplayModeSelection.manualHz(144),
+            fallbackState,
+          ),
+          '144 Hz · 当前屏幕回退至 90 Hz',
+        );
+      },
+    );
   });
 
   group('Non-blocking startup, legacy preservation & lifecycle', () {
-    test('initAndroidDisplayMode does not block startup when native call is slow', () async {
-      final slowNative = Completer<Map<String, dynamic>>();
-      final savedProperties = <String, String>{};
-      final sentModes = <String>[];
+    test(
+      'initAndroidDisplayMode does not block startup when native call is slow',
+      () async {
+        final slowNative = Completer<Map<String, dynamic>>();
+        final savedProperties = <String, String>{};
+        final sentModes = <String>[];
 
-      resetAndroidDisplayModeForTest(
-        hooks: AndroidDisplayModePlatformHooks(
-          isAndroid: () => true,
-          getAndroidVersion: () => 35,
-          loadProperty: (_) async => '',
-          saveProperty: (k, v) async => savedProperties[k] = v,
-          setAndroidMode: (mode) {
-            sentModes.add(mode);
-            return slowNative.future;
-          },
-          loadAndroidDisplayState: () async => const {},
-          loadAndroidModes: () async => const [],
-        ),
-      );
+        resetAndroidDisplayModeForTest(
+          hooks: AndroidDisplayModePlatformHooks(
+            isAndroid: () => true,
+            getAndroidVersion: () => 35,
+            loadProperty: (_) async => '',
+            saveProperty: (k, v) async => savedProperties[k] = v,
+            setAndroidMode: (mode) {
+              sentModes.add(mode);
+              return slowNative.future;
+            },
+            loadAndroidDisplayState: () async => const {},
+            loadAndroidModes: () async => const [],
+          ),
+        );
 
-      // Must return immediately without awaiting slowNative.
-      await initAndroidDisplayMode().timeout(const Duration(milliseconds: 200));
-      expect(currentAndroidDisplayModeSelection, const AndroidDisplayModeSelection.auto());
-      expect(savedProperties, isEmpty);
-      expect(sentModes, ['auto']);
+        // Must return immediately without awaiting slowNative.
+        await initAndroidDisplayMode().timeout(
+          const Duration(milliseconds: 200),
+        );
+        expect(
+          currentAndroidDisplayModeSelection,
+          const AndroidDisplayModeSelection.auto(),
+        );
+        expect(savedProperties, isEmpty);
+        expect(sentModes, ['auto']);
 
-      slowNative.complete({
-        'sdkInt': 35,
-        'supportedHz': [60, 90, 120],
-        'arrSupported': true,
-        'appliedStrategy': 'arr_auto',
-        'requestedMode': 'auto',
-      });
-      await waitForAndroidDisplayModeSyncForTest();
+        slowNative.complete({
+          'sdkInt': 35,
+          'supportedHz': [60, 90, 120],
+          'arrSupported': true,
+          'appliedStrategy': 'arr_auto',
+          'requestedMode': 'auto',
+        });
+        await waitForAndroidDisplayModeSyncForTest();
 
-      expect(currentAndroidDisplayState?.supportedHz, [60, 90, 120]);
-      expect(currentAndroidDisplayState?.appliedStrategy, 'arr_auto');
-    });
+        expect(currentAndroidDisplayState?.supportedHz, [60, 90, 120]);
+        expect(currentAndroidDisplayState?.appliedStrategy, 'arr_auto');
+      },
+    );
 
-    test('preserves legacy stored setting on startup without overwriting DB and tolerates native errors',
-        () async {
-      const legacyValue =
-          '{id=3, width=1080, height=2400, fps=120.00001, alternativeRefreshRates=[60.0]}';
-      final savedProperties = <String, String>{};
-      final sentModes = <String>[];
+    test(
+      'preserves legacy stored setting on startup without overwriting DB and tolerates native errors',
+      () async {
+        const legacyValue =
+            '{id=3, width=1080, height=2400, fps=120.00001, alternativeRefreshRates=[60.0]}';
+        final savedProperties = <String, String>{};
+        final sentModes = <String>[];
 
-      resetAndroidDisplayModeForTest(
-        hooks: AndroidDisplayModePlatformHooks(
-          isAndroid: () => true,
-          getAndroidVersion: () => 34,
-          loadProperty: (_) async => legacyValue,
-          saveProperty: (k, v) async => savedProperties[k] = v,
-          setAndroidMode: (mode) async {
-            sentModes.add(mode);
-            throw PlatformException(code: 'UNAVAILABLE', message: 'display busy');
-          },
-          loadAndroidDisplayState: () async => const {},
-          loadAndroidModes: () async => const [],
-        ),
-      );
+        resetAndroidDisplayModeForTest(
+          hooks: AndroidDisplayModePlatformHooks(
+            isAndroid: () => true,
+            getAndroidVersion: () => 34,
+            loadProperty: (_) async => legacyValue,
+            saveProperty: (k, v) async => savedProperties[k] = v,
+            setAndroidMode: (mode) async {
+              sentModes.add(mode);
+              throw PlatformException(
+                code: 'UNAVAILABLE',
+                message: 'display busy',
+              );
+            },
+            loadAndroidDisplayState: () async => const {},
+            loadAndroidModes: () async => const [],
+          ),
+        );
 
-      await initAndroidDisplayMode();
-      await waitForAndroidDisplayModeSyncForTest();
+        await initAndroidDisplayMode();
+        await waitForAndroidDisplayModeSyncForTest();
 
-      expect(currentRawAndroidDisplayMode, legacyValue);
-      expect(currentAndroidDisplayModeSelection.kind, AndroidDisplayModeKind.manualHz);
-      expect(currentAndroidDisplayModeSelection.targetHz, 120);
-      expect(currentAndroidDisplayModeSelection.shortLabel, '120 Hz');
-      expect(sentModes, ['hz:120']);
-      expect(savedProperties, isEmpty);
-    });
+        expect(currentRawAndroidDisplayMode, legacyValue);
+        expect(
+          currentAndroidDisplayModeSelection.kind,
+          AndroidDisplayModeKind.manualHz,
+        );
+        expect(currentAndroidDisplayModeSelection.targetHz, 120);
+        expect(currentAndroidDisplayModeSelection.shortLabel, '120 Hz');
+        expect(sentModes, ['hz:120']);
+        expect(savedProperties, isEmpty);
+      },
+    );
 
-    test('newer user selection wins over slower in-flight startup sync', () async {
-      final startupCompleter = Completer<Map<String, dynamic>>();
-      var callIndex = 0;
+    test(
+      'newer user selection wins over slower in-flight startup sync',
+      () async {
+        final startupCompleter = Completer<Map<String, dynamic>>();
+        var callIndex = 0;
 
-      resetAndroidDisplayModeForTest(
-        hooks: AndroidDisplayModePlatformHooks(
-          isAndroid: () => true,
-          getAndroidVersion: () => 34,
-          loadProperty: (_) async => '',
-          saveProperty: (_, _) async {},
-          setAndroidMode: (mode) {
-            callIndex += 1;
-            if (callIndex == 1) {
-              return startupCompleter.future;
-            }
-            return Future.value({
-              'sdkInt': 34,
-              'supportedHz': [60, 90, 120],
-              'appliedStrategy': 'manual_hz',
-              'appliedHz': 90.0,
-              'requestedMode': mode,
-            });
-          },
-          loadAndroidDisplayState: () async => const {},
-          loadAndroidModes: () async => const [],
-        ),
-      );
+        resetAndroidDisplayModeForTest(
+          hooks: AndroidDisplayModePlatformHooks(
+            isAndroid: () => true,
+            getAndroidVersion: () => 34,
+            loadProperty: (_) async => '',
+            saveProperty: (_, _) async {},
+            setAndroidMode: (mode) {
+              callIndex += 1;
+              if (callIndex == 1) {
+                return startupCompleter.future;
+              }
+              return Future.value({
+                'sdkInt': 34,
+                'supportedHz': [60, 90, 120],
+                'appliedStrategy': 'manual_hz',
+                'appliedHz': 90.0,
+                'requestedMode': mode,
+              });
+            },
+            loadAndroidDisplayState: () async => const {},
+            loadAndroidModes: () async => const [],
+          ),
+        );
 
-      await initAndroidDisplayMode();
-      final userUpdate = setAndroidDisplayMode('hz:90');
-      startupCompleter.complete({
-        'sdkInt': 34,
-        'supportedHz': [60, 90, 120],
-        'appliedStrategy': 'hint_high',
-        'appliedHz': 120.0,
-        'requestedMode': 'auto',
-      });
-      await userUpdate;
+        await initAndroidDisplayMode();
+        final userUpdate = setAndroidDisplayMode('hz:90');
+        startupCompleter.complete({
+          'sdkInt': 34,
+          'supportedHz': [60, 90, 120],
+          'appliedStrategy': 'hint_high',
+          'appliedHz': 120.0,
+          'requestedMode': 'auto',
+        });
+        await userUpdate;
 
-      expect(currentAndroidDisplayModeSelection.canonicalValue, 'hz:90');
-      expect(currentAndroidDisplayState?.appliedStrategy, 'manual_hz');
-      expect(currentAndroidDisplayState?.appliedHz, 90.0);
-    });
+        expect(currentAndroidDisplayModeSelection.canonicalValue, 'hz:90');
+        expect(currentAndroidDisplayState?.appliedStrategy, 'manual_hz');
+        expect(currentAndroidDisplayState?.appliedHz, 90.0);
+      },
+    );
 
-    testWidgets('lifecycle resume re-syncs power-save state and updates Settings tile cleanly',
-        (WidgetTester tester) async {
-      var powerSave = false;
-      var savedValue = 'hz:120';
-      var nativeSetCalls = 0;
+    testWidgets(
+      'lifecycle resume re-syncs power-save state and updates Settings tile cleanly',
+      (WidgetTester tester) async {
+        var powerSave = false;
+        var savedValue = 'hz:120';
+        var nativeSetCalls = 0;
 
-      resetAndroidDisplayModeForTest(
-        hooks: AndroidDisplayModePlatformHooks(
-          isAndroid: () => true,
-          getAndroidVersion: () => 35,
-          loadProperty: (_) async => savedValue,
-          saveProperty: (_, v) async => savedValue = v,
-          setAndroidMode: (mode) async {
-            nativeSetCalls += 1;
-            return {
+        resetAndroidDisplayModeForTest(
+          hooks: AndroidDisplayModePlatformHooks(
+            isAndroid: () => true,
+            getAndroidVersion: () => 35,
+            loadProperty: (_) async => savedValue,
+            saveProperty: (_, v) async => savedValue = v,
+            setAndroidMode: (mode) async {
+              nativeSetCalls += 1;
+              return {
+                'sdkInt': 35,
+                'supportedHz': [60, 90, 120, 144],
+                'powerSave': powerSave,
+                'appliedStrategy': powerSave
+                    ? 'degraded_power_save'
+                    : 'manual_hz',
+                'appliedHz': powerSave ? null : 120.0,
+                'requestedMode': mode,
+              };
+            },
+            loadAndroidDisplayState: () async => {
               'sdkInt': 35,
               'supportedHz': [60, 90, 120, 144],
               'powerSave': powerSave,
-              'appliedStrategy': powerSave ? 'degraded_power_save' : 'manual_hz',
+              'appliedStrategy': powerSave
+                  ? 'degraded_power_save'
+                  : 'manual_hz',
               'appliedHz': powerSave ? null : 120.0,
-              'requestedMode': mode,
-            };
-          },
-          loadAndroidDisplayState: () async => {
-            'sdkInt': 35,
-            'supportedHz': [60, 90, 120, 144],
-            'powerSave': powerSave,
-            'appliedStrategy': powerSave ? 'degraded_power_save' : 'manual_hz',
-            'appliedHz': powerSave ? null : 120.0,
-            'requestedMode': savedValue,
-          },
-          loadAndroidModes: () async => const ['hz:60', 'hz:90', 'hz:120', 'hz:144'],
-        ),
-      );
-
-      // Idempotent observer attachment across repeated init calls.
-      await initAndroidDisplayMode();
-      await initAndroidDisplayMode();
-      await waitForAndroidDisplayModeSyncForTest();
-      expect(androidDisplayModeObserverAttachCountForTest, 1);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: androidDisplayModeSetting(),
+              'requestedMode': savedValue,
+            },
+            loadAndroidModes: () async => const [
+              'hz:60',
+              'hz:90',
+              'hz:120',
+              'hz:144',
+            ],
           ),
-        ),
-      );
-      await tester.pump();
-      expect(find.text('120 Hz'), findsOneWidget);
+        );
 
-      // Toggle power save in background, then resume app.
-      powerSave = true;
-      final callsBeforeResume = nativeSetCalls;
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await waitForAndroidDisplayModeSyncForTest();
-      await tester.pump();
+        // Idempotent observer attachment across repeated init calls.
+        await initAndroidDisplayMode();
+        await initAndroidDisplayMode();
+        await waitForAndroidDisplayModeSyncForTest();
+        expect(androidDisplayModeObserverAttachCountForTest, 1);
 
-      expect(nativeSetCalls, greaterThan(callsBeforeResume));
-      expect(find.text('120 Hz · 省电模式已回退系统'), findsOneWidget);
-      // User choice is preserved despite power-save degradation.
-      expect(savedValue, 'hz:120');
+        await tester.pumpWidget(
+          MaterialApp(home: Scaffold(body: androidDisplayModeSetting())),
+        );
+        await tester.pump();
+        expect(find.text('120 Hz'), findsOneWidget);
 
-      // Power save turned off -> resume restores 120 Hz.
-      powerSave = false;
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await waitForAndroidDisplayModeSyncForTest();
-      await tester.pump();
-      expect(find.text('120 Hz'), findsOneWidget);
+        // Toggle power save in background, then resume app.
+        powerSave = true;
+        final callsBeforeResume = nativeSetCalls;
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await waitForAndroidDisplayModeSyncForTest();
+        await tester.pump();
 
-      // Tap tile and select 144 Hz -> persists canonical "hz:144" and updates subtitle.
-      await tester.tap(find.text('屏幕刷新率(安卓)'));
-      await tester.pumpAndSettle();
-      expect(find.text('智能高刷（默认，最高 144 Hz）'), findsOneWidget);
-      expect(find.text('跟随系统'), findsOneWidget);
-      expect(find.text('同分辨率可用高刷（最高 144 Hz）'), findsOneWidget);
-      expect(find.text('60 Hz'), findsOneWidget);
-      expect(find.text('90 Hz'), findsOneWidget);
-      expect(find.text('120 Hz（当前）'), findsOneWidget);
-      expect(find.text('144 Hz'), findsOneWidget);
+        expect(nativeSetCalls, greaterThan(callsBeforeResume));
+        expect(find.text('120 Hz · 省电模式已回退系统'), findsOneWidget);
+        // User choice is preserved despite power-save degradation.
+        expect(savedValue, 'hz:120');
 
-      await tester.tap(find.text('144 Hz'));
-      await tester.pumpAndSettle();
-      expect(savedValue, 'hz:144');
-      expect(find.text('144 Hz'), findsOneWidget);
-    });
+        // Power save turned off -> resume restores 120 Hz.
+        powerSave = false;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await waitForAndroidDisplayModeSyncForTest();
+        await tester.pump();
+        expect(find.text('120 Hz'), findsOneWidget);
 
-    testWidgets('non-Android and API < 23 stay hidden and no-op', (WidgetTester tester) async {
+        // Tap tile and select 144 Hz -> persists canonical "hz:144" and updates subtitle.
+        await tester.tap(find.text('屏幕刷新率(安卓)'));
+        await tester.pumpAndSettle();
+        expect(find.text('智能高刷（默认，最高 144 Hz）'), findsOneWidget);
+        expect(find.text('跟随系统'), findsOneWidget);
+        expect(find.text('同分辨率可用高刷（最高 144 Hz）'), findsOneWidget);
+        expect(find.text('60 Hz'), findsOneWidget);
+        expect(find.text('90 Hz'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('120 Hz'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.byIcon(Icons.check),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('144 Hz'), findsOneWidget);
+
+        await tester.tap(find.text('144 Hz'));
+        await tester.pumpAndSettle();
+        expect(savedValue, 'hz:144');
+        expect(find.text('144 Hz'), findsOneWidget);
+      },
+    );
+
+    testWidgets('non-Android and API < 23 stay hidden and no-op', (
+      WidgetTester tester,
+    ) async {
       var called = false;
       resetAndroidDisplayModeForTest(
         hooks: AndroidDisplayModePlatformHooks(
@@ -566,11 +638,7 @@ void main() {
         of: find.byType(SettingsScreen),
         matching: find.byType(Scrollable),
       );
-      await tester.scrollUntilVisible(
-        target,
-        delta,
-        scrollable: scrollable,
-      );
+      await tester.scrollUntilVisible(target, delta, scrollable: scrollable);
       await tester.pump();
     }
 
@@ -613,19 +681,23 @@ void main() {
               'appliedStrategy': powerSave
                   ? 'degraded_power_save'
                   : (savedValue == 'hz:120' ? 'manual_hz' : 'arr_auto'),
-              'appliedHz': (!powerSave && savedValue == 'hz:120') ? 120.0 : null,
+              'appliedHz': (!powerSave && savedValue == 'hz:120')
+                  ? 120.0
+                  : null,
               'requestedMode': savedValue.isEmpty ? 'auto' : savedValue,
             },
-            loadAndroidModes: () async =>
-                const ['hz:60', 'hz:90', 'hz:120', 'hz:144'],
+            loadAndroidModes: () async => const [
+              'hz:60',
+              'hz:90',
+              'hz:120',
+              'hz:144',
+            ],
           ),
         );
 
         await initAndroidDisplayMode();
 
-        await tester.pumpWidget(
-          const MaterialApp(home: SettingsScreen()),
-        );
+        await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
         await tester.pump();
 
         expect(find.byType(SettingsScreen), findsOneWidget);
@@ -655,8 +727,9 @@ void main() {
         expect(nextSectionHeaderFinder, findsOneWidget);
         final convertY = tester.getTopLeft(contentConvertFinder).dy;
         final refreshY = tester.getTopLeft(refreshTile).dy;
-        final nextSectionHeaderY =
-            tester.getTopLeft(nextSectionHeaderFinder).dy;
+        final nextSectionHeaderY = tester
+            .getTopLeft(nextSectionHeaderFinder)
+            .dy;
         expect(refreshY, greaterThan(convertY));
         expect(refreshY, lessThan(nextSectionHeaderY));
 
@@ -704,7 +777,9 @@ void main() {
         // App resume under power save updates SettingsScreen subtitle cleanly.
         powerSave = true;
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
         await waitForAndroidDisplayModeSyncForTest();
         await tester.pump();
         expect(
@@ -757,21 +832,25 @@ void main() {
               'supportedHz': [60, 90, 120, 144],
               'powerSave': false,
               'arrSupported': true,
-              'appliedStrategy': savedValue == 'auto' ? 'arr_auto' : 'manual_hz',
+              'appliedStrategy': savedValue == 'auto'
+                  ? 'arr_auto'
+                  : 'manual_hz',
               'appliedHz': savedValue == 'hz:144' ? 144.0 : null,
               'requestedMode': savedValue,
             },
-            loadAndroidModes: () async =>
-                const ['hz:60', 'hz:90', 'hz:120', 'hz:144'],
+            loadAndroidModes: () async => const [
+              'hz:60',
+              'hz:90',
+              'hz:120',
+              'hz:144',
+            ],
           ),
         );
 
         await initAndroidDisplayMode();
         await waitForAndroidDisplayModeSyncForTest();
 
-        await tester.pumpWidget(
-          const MaterialApp(home: SettingsScreen()),
-        );
+        await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
         await tester.pump();
 
         final refreshTile = find.widgetWithText(ListTile, '屏幕刷新率(安卓)');
@@ -780,11 +859,11 @@ void main() {
 
         await tester.tap(refreshTile);
         await tester.pumpAndSettle();
-        expect(find.byType(SimpleDialog), findsOneWidget);
+        expect(find.byType(AlertDialog), findsOneWidget);
         expect(find.text('安卓屏幕刷新率'), findsOneWidget);
 
         final dialogScrollable = find.descendant(
-          of: find.byType(SimpleDialog),
+          of: find.byType(AlertDialog),
           matching: find.byType(Scrollable),
         );
         final hz144Option = find.text('144 Hz');
@@ -814,9 +893,7 @@ void main() {
         resetAndroidDisplayModeForTest();
         expect(androidVersion, 0);
 
-        await tester.pumpWidget(
-          const MaterialApp(home: SettingsScreen()),
-        );
+        await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
         await tester.pump();
 
         final settingsScrollable = find.descendant(

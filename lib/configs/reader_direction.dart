@@ -2,12 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../basic/commons.dart';
 import '../basic/methods.dart';
+import 'enum_config_helper.dart';
 
-enum ReaderDirection {
-  topToBottom,
-  leftToRight,
-  rightToLeft,
-}
+enum ReaderDirection { topToBottom, leftToRight, rightToLeft }
 
 const readerDirectionPropertyName = "readerDirection";
 ReaderDirection _readerDirection = ReaderDirection.topToBottom;
@@ -17,16 +14,15 @@ Future<void> initReaderDirection() async {
 }
 
 ReaderDirection? tryParseReaderDirection(String valueForm) {
-  for (var value in ReaderDirection.values) {
-    if (value.toString() == valueForm) {
-      return value;
-    }
-  }
-  return null;
+  return tryParseEnumValue(valueForm, ReaderDirection.values);
 }
 
 ReaderDirection parseReaderDirection(String valueForm) {
-  return tryParseReaderDirection(valueForm) ?? ReaderDirection.values.first;
+  return parseEnumValue(
+    valueForm,
+    ReaderDirection.values,
+    ReaderDirection.values.first,
+  );
 }
 
 Future<ReaderDirection> loadStoredReaderDirection() async {
@@ -38,10 +34,7 @@ Future<ReaderDirection> loadStoredReaderDirection() async {
 ReaderDirection get currentReaderDirection => _readerDirection;
 
 Future<void> setReaderDirection(ReaderDirection direction) async {
-  await methods.saveProperty(
-    k: readerDirectionPropertyName,
-    v: "$direction",
-  );
+  await methods.saveProperty(k: readerDirectionPropertyName, v: "$direction");
   _readerDirection = direction;
 }
 
@@ -56,7 +49,10 @@ String readerDirectionName(ReaderDirection direction, BuildContext context) {
   }
 }
 
-Future<ReaderDirection?> pickReaderDirection(BuildContext context) {
+Future<ReaderDirection?> pickReaderDirection(
+  BuildContext context, {
+  ReaderDirection? currentValue,
+}) {
   final Map<String, ReaderDirection> map = {};
   for (var element in ReaderDirection.values) {
     map[readerDirectionName(element, context)] = element;
@@ -65,12 +61,18 @@ Future<ReaderDirection?> pickReaderDirection(BuildContext context) {
     context,
     title: "请选择阅读器方向",
     values: map,
+    currentValue: currentValue ?? _readerDirection,
   );
 }
 
 Future<void> chooseReaderDirection(BuildContext context) async {
-  final newReaderDirection = await pickReaderDirection(context);
-  if (newReaderDirection != null) {
-    await setReaderDirection(newReaderDirection);
-  }
+  await chooseAndSaveEnumConfig<ReaderDirection>(
+    context,
+    title: "请选择阅读器方向",
+    propertyKey: readerDirectionPropertyName,
+    values: ReaderDirection.values,
+    labelBuilder: (element) => readerDirectionName(element, context),
+    currentValue: _readerDirection,
+    onSelected: (target) => _readerDirection = target,
+  );
 }

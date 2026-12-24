@@ -1,20 +1,13 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, visibleForTesting;
 import 'package:wnacg/backend/account.dart' as account;
+import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/configs/config_reload.dart';
-import 'package:wnacg/lab/discover/creator_watch.dart'
-    show creatorWatchStorageKeyForScope;
-import 'package:wnacg/lab/discover/discover_models.dart' show DiscoverSource;
-import 'package:wnacg/lab/discover/discover_store.dart'
-    show DiscoverRuleRepository;
 import 'package:wnacg/lab/recommend/recommend_store.dart'
-    show
-        labTagRecommendPropertyKey,
-        recommendAccountScopeId,
-        recommendStorageKeyForScope;
+    show recommendAccountScopeId, recommendStorageKeyForScope;
 
 /// Portable, versioned and deliberately narrow local backup format.
 const int localBackupFormatVersion = 1;
@@ -49,81 +42,38 @@ String formatLocalBackupFilename(DateTime timestamp) {
       '${two(local.hour)}${two(local.minute)}${two(local.second)}.json';
 }
 
-const Set<String> _shelfMarkerProperties = <String>{'lab_shelf_markers_v1'};
+const Set<String> _shelfMarkerProperties = <String>{portableShelfKey};
 
-const Set<String> _readingListProperties = <String>{
-  'lab_shared_reading_lists_v1',
-};
+const Set<String> _readingListProperties = <String>{portableListsKey};
 
 const Set<String> _discoverRuleProperties = <String>{
-  'lab_discover_enabled_v1',
-  'lab_discover_rules_v1:updates',
-  'lab_discover_rules_v1:rank',
-  'lab_creator_watch_v1',
+  portableDiscoverEnabledKey,
+  portableDiscoverUpdatesKey,
+  portableDiscoverRankKey,
+  portableCreatorWatchKey,
 };
 
-const Set<String> _recommendStyleProperties = <String>{'lab_tag_recommend_v1'};
+const Set<String> _recommendStyleProperties = <String>{portableRecommendKey};
 
 const Set<String> _allowedProperties = <String>{
-  'appearance.simple_mode',
-  'appearance.reduce_animations',
-  'appearance.accent_color',
-  'theme.light',
-  'theme.dark',
-  'theme.customs',
-  'contentConvertMode',
-  'androidDisplayMode',
-  'appOrientation',
-  'dragRegionLock',
-  'allow_mobile_preload',
-  'full_screen_show_page_number',
-  'full_screen_page_number_position',
-  'gestureSpeed',
-  'noReaderAnime',
-  'pager_column_number',
-  'pager_controller_mode',
-  'pager_view_mode',
-  'reader_controller_type',
-  'readerAutoMarginTrim',
-  'readerDirection',
-  'readerScrollByScreenPercentage',
-  'readerSideInsetMode',
-  'readerSideInsetPortrait',
-  'readerSideInsetLandscape',
-  'reader_slider_position',
-  'readerTwoPageDirection',
-  'readerWheelMode',
-  'readerWheelEventsPerPage',
-  'readerWheelStepPercent',
-  'readerWheelNoAnimation',
-  'readerZoomMinScale',
-  'readerZoomMaxScale',
-  'readerZoomDoubleTapScale',
-  'readerType',
-  'readerType.topToBottom',
-  'readerType.leftToRight',
-  'readerType.rightToLeft',
-  'showViewedMark',
-  'twoPageDirection',
-  'twoPageSingleCover',
-  'volumeController',
-  'webtoonScrollMode',
-  'viewLog_clean',
-  'lab_shelf_markers_v1',
-  'lab_shared_reading_lists_v1',
-  'lab_discover_enabled_v1',
-  'lab_discover_rules_v1:updates',
-  'lab_discover_rules_v1:rank',
-  'lab_creator_watch_v1',
-  'lab_tag_recommend_v1',
+  ...portableSettingsKeys,
+  ...portableThemeKeys,
+  ...deviceLocalBackupPropertyKeys,
+  ..._shelfMarkerProperties,
+  ..._readingListProperties,
+  ..._discoverRuleProperties,
+  ..._recommendStyleProperties,
 };
 
+@visibleForTesting
+const Set<String> localBackupAllowedPropertyKeys = _allowedProperties;
+
 const Set<String> _labJsonProperties = <String>{
-  'lab_shelf_markers_v1',
-  'lab_shared_reading_lists_v1',
-  'lab_discover_rules_v1:updates',
-  'lab_discover_rules_v1:rank',
-  'lab_creator_watch_v1',
+  portableShelfKey,
+  portableListsKey,
+  portableDiscoverUpdatesKey,
+  portableDiscoverRankKey,
+  portableCreatorWatchKey,
 };
 
 const int _maxPropertyChars = 512 * 1024;
@@ -165,27 +115,6 @@ bool _isLocalPreferenceKey(String key) =>
     !_discoverRuleProperties.contains(key) &&
     !_recommendStyleProperties.contains(key);
 
-String _physicalBackupKeyForLogical(String logicalKey, String? accountScope) {
-  switch (logicalKey) {
-    case labTagRecommendPropertyKey:
-      return recommendStorageKeyForScope(accountScope);
-    case 'lab_discover_rules_v1:updates':
-      return DiscoverRuleRepository.storageKeyFor(
-        DiscoverSource.updates,
-        accountScope: accountScope,
-      );
-    case 'lab_discover_rules_v1:rank':
-      return DiscoverRuleRepository.storageKeyFor(
-        DiscoverSource.rank,
-        accountScope: accountScope,
-      );
-    case 'lab_creator_watch_v1':
-      return creatorWatchStorageKeyForScope(accountScope);
-    default:
-      return logicalKey;
-  }
-}
-
 /// One explicit user action is required between preview and restore.
 class LocalBackupEngine {
   final String? Function()? _scopeProvider;
@@ -212,10 +141,10 @@ class LocalBackupEngine {
 
     final activeScope = _activeScope();
     final logicalKeys = _propertyKeysForCategories(selected);
-    final physicalToLogical = <String, String>{
-      for (final logicalKey in logicalKeys)
-        _physicalBackupKeyForLogical(logicalKey, activeScope): logicalKey,
-    };
+    final physicalToLogical = physicalToLogicalPropertyKeyMap(
+      logicalKeys,
+      accountScope: activeScope,
+    );
     final rawProperties = physicalToLogical.isEmpty
         ? const <String, String>{}
         : await storage.readBackupProperties(physicalToLogical.keys.toSet());
@@ -225,7 +154,7 @@ class LocalBackupEngine {
         continue;
       }
       final logicalKey = physicalToLogical[entry.key] ?? entry.key;
-      if (logicalKey == 'lab_tag_recommend_v1') {
+      if (logicalKey == portableRecommendKey) {
         final sanitized = _sanitizeRecommend(entry.value);
         if (sanitized != null && sanitized.isNotEmpty) {
           properties[logicalKey] = sanitized;
@@ -280,15 +209,11 @@ class LocalBackupEngine {
       'properties': snapshot.properties.keys
           .where(_isLocalPreferenceKey)
           .length,
-      'shelfItems': _countJsonItems(
-        snapshot.properties['lab_shelf_markers_v1'],
-      ),
-      'readingLists': _countJsonItems(
-        snapshot.properties['lab_shared_reading_lists_v1'],
-      ),
+      'shelfItems': _countJsonItems(snapshot.properties[portableShelfKey]),
+      'readingLists': _countJsonItems(snapshot.properties[portableListsKey]),
       'discoverRules': _countDiscoverRules(snapshot.properties),
       'recommendStyles': _countRecommendStyles(
-        snapshot.properties['lab_tag_recommend_v1'],
+        snapshot.properties[portableRecommendKey],
       ),
     };
     return LocalBackupPreview._(
@@ -339,7 +264,8 @@ class LocalBackupEngine {
     final selectedProperties = <String, String>{
       for (final entry in preview._snapshot.properties.entries)
         if (allowedKeys.contains(entry.key))
-          _physicalBackupKeyForLogical(entry.key, activeScope): entry.value,
+          physicalPropertyKeyForLogical(entry.key, accountScope: activeScope):
+              entry.value,
     };
 
     final result = await storage.applyBackup(
@@ -507,7 +433,7 @@ _BackupSnapshot _validateBackup(Object? decoded) {
     }
     final key = entry.key as String;
     final value = entry.value as String;
-    if (key == 'lab_tag_recommend_v1') {
+    if (key == portableRecommendKey) {
       final sanitized = _sanitizeRecommend(value);
       if (sanitized == null) {
         throw const FormatException('本地备份含未知或危险设置，已拒绝读取');
@@ -528,7 +454,7 @@ _BackupSnapshot _validateBackup(Object? decoded) {
 }
 
 bool _isSafePropertyPayload(String key, String value) {
-  if (key == 'lab_tag_recommend_v1') {
+  if (key == portableRecommendKey) {
     return _sanitizeRecommend(value) != null;
   }
   if (!_labJsonProperties.contains(key)) {
@@ -539,7 +465,7 @@ bool _isSafePropertyPayload(String key, String value) {
   try {
     final decoded = jsonDecode(value);
     if (decoded is! Map || decoded['v'] != 1) return false;
-    if (key == 'lab_shelf_markers_v1') {
+    if (key == portableShelfKey) {
       final items = decoded['items'];
       if (decoded.keys.any(
             (item) => item is! String || !{'v', 'items'}.contains(item),
@@ -558,7 +484,7 @@ bool _isSafePropertyPayload(String key, String value) {
       }
       return true;
     }
-    if (key == 'lab_shared_reading_lists_v1') {
+    if (key == portableListsKey) {
       final lists = decoded['lists'];
       if (decoded.keys.any(
             (item) => item is! String || !{'v', 'lists'}.contains(item),
@@ -582,27 +508,31 @@ bool _isSafePropertyPayload(String key, String value) {
             (item['works'] as String).length <= 550000,
       );
     }
-    if (key == 'lab_creator_watch_v1') {
+    if (key == portableCreatorWatchKey) {
       final authors = decoded['authors'];
       final hits = decoded['hits'];
-      if (decoded.keys.any((item) => item is! String ||
-          !{'v', 'authors', 'hits'}.contains(item)) ||
+      if (decoded.keys.any(
+            (item) =>
+                item is! String || !{'v', 'authors', 'hits'}.contains(item),
+          ) ||
           authors is! List ||
           authors.length > 40 ||
           (hits != null && (hits is! List || hits.length > 240))) {
         return false;
       }
-      return authors.every((item) =>
-          item is Map &&
-          item['name'] is String &&
-          (item['name'] as String).trim().isNotEmpty &&
-          (item['name'] as String).length <= 100 &&
-          (!item.containsKey('aliases') ||
-              (item['aliases'] is List &&
-                  (item['aliases'] as List).length <= 12 &&
-                  (item['aliases'] as List).every(
-                    (a) => a is String && a.length <= 100,
-                  ))));
+      return authors.every(
+        (item) =>
+            item is Map &&
+            item['name'] is String &&
+            (item['name'] as String).trim().isNotEmpty &&
+            (item['name'] as String).length <= 100 &&
+            (!item.containsKey('aliases') ||
+                (item['aliases'] is List &&
+                    (item['aliases'] as List).length <= 12 &&
+                    (item['aliases'] as List).every(
+                      (a) => a is String && a.length <= 100,
+                    ))),
+      );
     }
     final rules = decoded['rules'];
     if (decoded.keys.any(
@@ -916,8 +846,8 @@ int _countJsonItems(String? raw) {
 int _countDiscoverRules(Map<String, String> properties) {
   var count = 0;
   for (final key in const <String>[
-    'lab_discover_rules_v1:updates',
-    'lab_discover_rules_v1:rank',
+    portableDiscoverUpdatesKey,
+    portableDiscoverRankKey,
   ]) {
     final raw = properties[key];
     if (raw == null) continue;

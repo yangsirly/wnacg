@@ -323,6 +323,9 @@ class ComicMoveResult {
 
 String _comicItemKey(ComicSimple item) => '${item.id}:${item.shelfTargetKey}';
 
+const double _kPagerBarHeight = 44.0;
+const double _kPagerBarMaxTextScaleFactor = 1.25;
+
 Widget _buildPagerBarAction({
   required String label,
   required VoidCallback? onTap,
@@ -339,7 +342,10 @@ Widget _buildPagerBarAction({
     borderRadius: BorderRadius.circular(6),
     onTap: onTap,
     child: ConstrainedBox(
-      constraints: BoxConstraints(minWidth: minWidth, minHeight: 44),
+      constraints: BoxConstraints(
+        minWidth: minWidth,
+        minHeight: _kPagerBarHeight,
+      ),
       child: Padding(
         padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
         child: Center(
@@ -357,6 +363,202 @@ Widget _buildPagerBarAction({
       ),
     ),
   );
+}
+
+PreferredSize _buildSharedPagerBar(
+  BuildContext context, {
+  required List<Widget> children,
+}) {
+  return PreferredSize(
+    preferredSize: const Size.fromHeight(_kPagerBarHeight),
+    child: MediaQuery.withClampedTextScaling(
+      maxScaleFactor: _kPagerBarMaxTextScaleFactor,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(
+              width: .5,
+              style: BorderStyle.solid,
+              color: Theme.of(context).dividerColor,
+            ),
+          ),
+        ),
+        child: SizedBox(
+          height: _kPagerBarHeight,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: children,
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+Widget _buildPageCounterControl(
+  BuildContext context, {
+  required String label,
+  required bool sequentialOnly,
+  required VoidCallback onTap,
+}) {
+  if (sequentialOnly) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        widthFactor: 1.0,
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 13),
+        ),
+      ),
+    );
+  }
+  final theme = Theme.of(context);
+  final isDark = theme.brightness == Brightness.dark;
+  final pillColor = theme.colorScheme.onSurface.withValues(
+    alpha: isDark ? 0.10 : 0.06,
+  );
+  final chevronColor = theme.colorScheme.onSurface.withValues(alpha: 0.70);
+  return InkWell(
+    borderRadius: BorderRadius.circular(18),
+    onTap: onTap,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(
+        minWidth: 44,
+        minHeight: _kPagerBarHeight,
+      ),
+      child: Center(
+        widthFactor: 1.0,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: pillColor,
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13),
+                ),
+              ),
+              const SizedBox(width: 2),
+              Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 16,
+                color: chevronColor,
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+Future<int?> _showPageJumpDialog(
+  BuildContext context, {
+  required int currentPage,
+  required int maxPage,
+}) {
+  final effectiveMaxPage = math.max(1, maxPage);
+  final effectiveCurrent = currentPage.clamp(1, effectiveMaxPage);
+  return showDialog<int>(
+    context: context,
+    builder: (context) => _PageJumpDialog(
+      initialPage: effectiveCurrent,
+      maxPage: effectiveMaxPage,
+    ),
+  );
+}
+
+class _PageJumpDialog extends StatefulWidget {
+  final int initialPage;
+  final int maxPage;
+
+  const _PageJumpDialog({required this.initialPage, required this.maxPage});
+
+  @override
+  State<_PageJumpDialog> createState() => _PageJumpDialogState();
+}
+
+class _PageJumpDialogState extends State<_PageJumpDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    final initialText = widget.initialPage.toString();
+    _controller = TextEditingController(text: initialText)
+      ..selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: initialText.length,
+      );
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final text = _controller.text.trim();
+    final page = int.tryParse(text);
+    if (page == null || page < 1 || page > widget.maxPage) {
+      setState(() {
+        _errorText = '请输入 1 - ${widget.maxPage} 之间的页码';
+      });
+      return;
+    }
+    Navigator.of(context).pop(page);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('跳转页码'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        keyboardType: TextInputType.number,
+        textInputAction: TextInputAction.done,
+        inputFormatters: <TextInputFormatter>[
+          FilteringTextInputFormatter.digitsOnly,
+        ],
+        decoration: InputDecoration(
+          helperText: '有效范围：1 - ${widget.maxPage} 页',
+          errorText: _errorText,
+        ),
+        onChanged: (_) {
+          if (_errorText != null) {
+            setState(() {
+              _errorText = null;
+            });
+          }
+        },
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () {
+            Navigator.of(context).pop();
+          },
+          child: const Text('取消'),
+        ),
+        FilledButton(onPressed: _submit, child: const Text('确定')),
+      ],
+    );
+  }
 }
 
 Widget _buildFilterEmptyView(
@@ -3009,24 +3211,17 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
       defaultToast(context, "尚有页面数据正在加载中，请稍后");
       return;
     }
-    // input page number
-    final currentLoaded = (_nextPage - 1).clamp(1, _maxPage);
-    var input = await displayTextInputDialog(
+    final effectiveMaxPage = math.max(1, _maxPage);
+    final currentLoaded = (_nextPage - 1).clamp(1, effectiveMaxPage);
+    final page = await _showPageJumpDialog(
       context,
-      src: currentLoaded.toString(),
+      currentPage: currentLoaded,
+      maxPage: effectiveMaxPage,
     );
-    if (input == null ||
-        input.trim().isEmpty ||
-        !mounted ||
-        widget.sequentialOnly) {
+    if (page == null || !mounted || widget.sequentialOnly) {
       return;
     }
-    var num = int.tryParse(input.trim());
-    if (num == null || num <= 0 || num > _maxPage) {
-      defaultToast(context, "请输入正确的页码");
-      return;
-    }
-    await _jumpToPage(num);
+    await _jumpToPage(page);
   }
 
   Future<void> _jumpToPage(
@@ -3225,90 +3420,49 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
   PreferredSize _buildPagerBar() {
     final visibleData = _visibleData;
     final selecting = _selected != null;
-    return PreferredSize(
-      preferredSize: const Size.fromHeight(44),
-      child: MediaQuery.withClampedTextScaling(
-        maxScaleFactor: 1.25,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6),
-          decoration: BoxDecoration(
-            border: Border(
-              bottom: BorderSide(
-                width: .5,
-                style: BorderStyle.solid,
-                color: Colors.grey[200]!,
+    final disabledColor = Theme.of(context).disabledColor;
+    final pageLabel = widget.sequentialOnly
+        ? '已加载 ${_nextPage - 1} 页'
+        : '已加载 ${(_nextPage - 1).clamp(0, _maxPage)} / $_maxPage 页';
+    return _buildSharedPagerBar(
+      context,
+      children: [
+        if (!selecting) ...[
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: _buildPageCounterControl(
+                context,
+                label: pageLabel,
+                sequentialOnly: widget.sequentialOnly,
+                onTap: _onJump,
               ),
             ),
           ),
-          child: SizedBox(
-            height: 44,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                if (!selecting) ...[
-                  Flexible(
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: widget.sequentialOnly ? null : _onJump,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          minWidth: 44,
-                          minHeight: 44,
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                          child: Align(
-                            alignment: Alignment.centerLeft,
-                            widthFactor: 1.0,
-                            child: Text(
-                              widget.sequentialOnly
-                                  ? '已加载 ${_nextPage - 1} 页'
-                                  : '已加载 ${(_nextPage - 1).clamp(0, _maxPage)} / $_maxPage 页',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 13),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const Spacer(),
-                  if (widget.sequentialOnly &&
-                      _hasLoadedOnce &&
-                      _nextPage <= _maxPage)
-                    _buildPagerBarAction(
-                      key: comicPagerLoadMoreKey,
-                      label: '下一页',
-                      onTap: _joining || _refreshing || !_joinSuccess
-                          ? null
-                          : () => unawaited(_join()),
-                    ),
-                  _buildPagerBarAction(
-                    label: '选择',
-                    onTap: visibleData.isEmpty
-                        ? null
-                        : () {
-                            _updateSelected([]);
-                            setState(() {});
-                          },
-                    color: visibleData.isEmpty ? Colors.grey : null,
-                  ),
-                  _buildPagerBarAction(
-                    label: '下载',
-                    onTap: null,
-                    color: Colors.grey,
-                  ),
-                ] else
-                  ..._buildSelectionBarActions(
-                    context,
-                    visibleData: visibleData,
-                  ),
-              ],
+          if (widget.sequentialOnly && _hasLoadedOnce && _nextPage <= _maxPage)
+            _buildPagerBarAction(
+              key: comicPagerLoadMoreKey,
+              label: '下一页',
+              onTap: _joining || _refreshing || !_joinSuccess
+                  ? null
+                  : () => unawaited(_join()),
+              color: _joining || _refreshing || !_joinSuccess
+                  ? disabledColor
+                  : null,
             ),
+          _buildPagerBarAction(
+            label: '选择',
+            onTap: visibleData.isEmpty
+                ? null
+                : () {
+                    _updateSelected([]);
+                    setState(() {});
+                  },
+            color: visibleData.isEmpty ? disabledColor : null,
           ),
-        ),
-      ),
+        ] else
+          ..._buildSelectionBarActions(context, visibleData: visibleData),
+      ],
     );
   }
 }
@@ -3345,9 +3499,6 @@ class _PagerPager extends _ComicPagerModeWidget {
 }
 
 class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
-  final TextEditingController _textEditController = TextEditingController(
-    text: '',
-  );
   final _viewport = _ComicPagerViewport(ScrollController());
   int? _verifiedPage;
   int? _appliedPage;
@@ -3380,7 +3531,6 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
 
   @override
   void _disposeModeControllers() {
-    _textEditController.dispose();
     _viewport.scroll.dispose();
   }
 
@@ -4077,170 +4227,84 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
     );
   }
 
+  Future<void> _onJump() async {
+    if (widget.sequentialOnly) return;
+    final page = await _showPageJumpDialog(
+      context,
+      currentPage: _currentPage,
+      maxPage: _maxPage,
+    );
+    if (page == null || !mounted || widget.sequentialOnly) {
+      return;
+    }
+    _currentPage = page;
+    _load();
+  }
+
   PreferredSize _buildPagerBar() {
     final visibleData = _visibleData;
     final selecting = _selected != null;
-    return PreferredSize(
-      preferredSize: const Size.fromHeight(50),
-      child: MediaQuery.withClampedTextScaling(
-        maxScaleFactor: 1.2,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6),
-          decoration: BoxDecoration(
-            border: Border(
-              bottom: BorderSide(
-                width: .5,
-                style: BorderStyle.solid,
-                color: Colors.grey[200]!,
+    final disabledColor = Theme.of(context).disabledColor;
+    final pageLabel = widget.sequentialOnly
+        ? '第 $_currentPage 页'
+        : '第 $_currentPage / $_maxPage 页';
+    final canGoPrev = _currentPage > 1;
+    final canGoNext = _currentPage < _maxPage;
+    return _buildSharedPagerBar(
+      context,
+      children: [
+        if (!selecting) ...[
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: _buildPageCounterControl(
+                context,
+                label: pageLabel,
+                sequentialOnly: widget.sequentialOnly,
+                onTap: _onJump,
               ),
             ),
           ),
-          child: SizedBox(
-            height: 50,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                if (!selecting) ...[
-                  Flexible(
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: widget.sequentialOnly
-                          ? null
-                          : () {
-                              _textEditController.clear();
-                              showDialog(
-                                context: context,
-                                builder: (context) {
-                                  return AlertDialog(
-                                    content: Card(
-                                      child: TextField(
-                                        controller: _textEditController,
-                                        decoration: const InputDecoration(
-                                          labelText: "请输入页数：",
-                                        ),
-                                        keyboardType: TextInputType.number,
-                                        inputFormatters: <TextInputFormatter>[
-                                          FilteringTextInputFormatter.allow(
-                                            RegExp(r'\d+'),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    actions: <Widget>[
-                                      MaterialButton(
-                                        onPressed: () {
-                                          Navigator.pop(context);
-                                        },
-                                        child: const Text('取消'),
-                                      ),
-                                      MaterialButton(
-                                        onPressed: () {
-                                          Navigator.pop(context);
-                                          var text = _textEditController.text
-                                              .trim();
-                                          if (text.isEmpty) {
-                                            return;
-                                          }
-                                          var num = int.tryParse(text);
-                                          if (num == null ||
-                                              num <= 0 ||
-                                              num > _maxPage) {
-                                            defaultToast(context, "请输入正确的页码");
-                                            return;
-                                          }
-                                          if (!mounted ||
-                                              widget.sequentialOnly) {
-                                            return;
-                                          }
-                                          _currentPage = num;
-                                          _load();
-                                        },
-                                        child: const Text('确定'),
-                                      ),
-                                    ],
-                                  );
-                                },
-                              );
-                            },
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          minWidth: 44,
-                          minHeight: 44,
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 4),
-                          child: Align(
-                            alignment: Alignment.centerLeft,
-                            widthFactor: 1.0,
-                            child: Text(
-                              widget.sequentialOnly
-                                  ? '第 $_currentPage 页'
-                                  : '第 $_currentPage / $_maxPage 页',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 13),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  _buildPagerBarAction(
-                    label: '选择',
-                    onTap: visibleData.isEmpty
-                        ? null
-                        : () {
-                            _updateSelected([]);
-                            setState(() {});
-                          },
-                    color: visibleData.isEmpty ? Colors.grey : null,
-                  ),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      MaterialButton(
-                        minWidth: 44,
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        onPressed: _currentPage > 1
-                            ? () {
-                                if (_loading || _currentPage <= 1) {
-                                  return;
-                                }
-                                _currentPage = _currentPage - 1;
-                                _load();
-                              }
-                            : null,
-                        child: const Text('上一页'),
-                      ),
-                      MaterialButton(
-                        key: widget.sequentialOnly
-                            ? comicPagerLoadMoreKey
-                            : null,
-                        minWidth: 44,
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        onPressed: _currentPage < _maxPage
-                            ? () {
-                                if (_loading || _currentPage >= _maxPage) {
-                                  return;
-                                }
-                                _currentPage = _currentPage + 1;
-                                _load(allowPrefetchReuse: true);
-                              }
-                            : null,
-                        child: const Text('下一页'),
-                      ),
-                    ],
-                  ),
-                ] else
-                  ..._buildSelectionBarActions(
-                    context,
-                    visibleData: visibleData,
-                  ),
-              ],
-            ),
+          _buildPagerBarAction(
+            label: '选择',
+            onTap: visibleData.isEmpty
+                ? null
+                : () {
+                    _updateSelected([]);
+                    setState(() {});
+                  },
+            color: visibleData.isEmpty ? disabledColor : null,
           ),
-        ),
-      ),
+          _buildPagerBarAction(
+            label: '上一页',
+            onTap: canGoPrev
+                ? () {
+                    if (_loading || _currentPage <= 1) {
+                      return;
+                    }
+                    _currentPage = _currentPage - 1;
+                    _load();
+                  }
+                : null,
+            color: canGoPrev ? null : disabledColor,
+          ),
+          _buildPagerBarAction(
+            key: widget.sequentialOnly ? comicPagerLoadMoreKey : null,
+            label: '下一页',
+            onTap: canGoNext
+                ? () {
+                    if (_loading || _currentPage >= _maxPage) {
+                      return;
+                    }
+                    _currentPage = _currentPage + 1;
+                    _load(allowPrefetchReuse: true);
+                  }
+                : null,
+            color: canGoNext ? null : disabledColor,
+          ),
+        ] else
+          ..._buildSelectionBarActions(context, visibleData: visibleData),
+      ],
     );
   }
 }

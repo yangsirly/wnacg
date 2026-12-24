@@ -15,14 +15,13 @@ int _autoCleanSettingGeneration = 0;
 Future<bool>? _activeStartupAutoCleanFuture;
 
 /// In-flight startup or setting-change bounded cache cleanup, if any.
-Future<bool>? get activeStartupAutoCleanFuture =>
-    _activeStartupAutoCleanFuture;
+Future<bool>? get activeStartupAutoCleanFuture => _activeStartupAutoCleanFuture;
 
 Map<String, String> _nameMap(BuildContext context) => {
-      (1000 * 3600 * 24 * 7).toString(): "一周",
-      (1000 * 3600 * 24 * 30).toString(): "一月",
-      (1000 * 3600 * 24 * 30 * 12).toString(): "一年",
-    };
+  (1000 * 3600 * 24 * 7).toString(): "一周",
+  (1000 * 3600 * 24 * 30).toString(): "一月",
+  (1000 * 3600 * 24 * 30 * 12).toString(): "一年",
+};
 
 int _parseAutoCleanMs(String raw) {
   final parsed = int.tryParse(raw.trim());
@@ -62,17 +61,18 @@ Future<bool> runStartupAutoCleanIfDue({
   final startGeneration = _autoCleanSettingGeneration;
   final expireMs = _parseAutoCleanMs(autoClean);
   late final Future<bool> run;
-  run = _runStartupAutoCleanIfDueInternal(
-    startGeneration: startGeneration,
-    expireMs: expireMs,
-    force: force,
-    batchSize: batchSize,
-    shouldContinue: shouldContinue,
-  ).whenComplete(() {
-    if (identical(_activeStartupAutoCleanFuture, run)) {
-      _activeStartupAutoCleanFuture = null;
-    }
-  });
+  run =
+      _runStartupAutoCleanIfDueInternal(
+        startGeneration: startGeneration,
+        expireMs: expireMs,
+        force: force,
+        batchSize: batchSize,
+        shouldContinue: shouldContinue,
+      ).whenComplete(() {
+        if (identical(_activeStartupAutoCleanFuture, run)) {
+          _activeStartupAutoCleanFuture = null;
+        }
+      });
   _activeStartupAutoCleanFuture = run;
   return run;
 }
@@ -183,9 +183,12 @@ Future<void> applyAutoCleanSetting(
 }
 
 Future chooseAutoClean(BuildContext context) async {
-  String? choose = await chooseMapDialog(context,
-      title: "图片缓存自动清理",
-      values: _nameMap(context).map((key, value) => MapEntry(value, key)));
+  String? choose = await chooseMapDialog(
+    context,
+    title: "图片缓存自动清理",
+    values: _nameMap(context).map((key, value) => MapEntry(value, key)),
+    currentValue: autoClean,
+  );
   if (choose != null) {
     await applyAutoCleanSetting(choose);
   }

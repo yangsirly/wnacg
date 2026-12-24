@@ -1,27 +1,19 @@
 import 'package:flutter/material.dart';
 
-import '../basic/commons.dart';
 import '../basic/methods.dart';
+import 'enum_config_helper.dart';
 
-enum TwoPageDirection {
-  leftToRight,
-  rightToLeft,
-}
+enum TwoPageDirection { leftToRight, rightToLeft }
 
 const _propertyName = "twoPageDirection";
 late TwoPageDirection _twoPageDirection;
 
 Future initTwoPageDirection() async {
-  _twoPageDirection = _fromString(await methods.loadProperty(k: _propertyName));
-}
-
-TwoPageDirection _fromString(String valueForm) {
-  for (var value in TwoPageDirection.values) {
-    if (value.toString() == valueForm) {
-      return value;
-    }
-  }
-  return TwoPageDirection.leftToRight;
+  _twoPageDirection = parseEnumValue(
+    await methods.loadProperty(k: _propertyName),
+    TwoPageDirection.values,
+    TwoPageDirection.leftToRight,
+  );
 }
 
 TwoPageDirection get currentTwoPageDirection => _twoPageDirection;
@@ -36,18 +28,13 @@ String twoPageDirectionName(TwoPageDirection direction) {
 }
 
 Future chooseTwoPageDirection(BuildContext context) async {
-  final Map<String, TwoPageDirection> map = {};
-  for (var element in TwoPageDirection.values) {
-    map[twoPageDirectionName(element)] = element;
-  }
-  final newDirection = await chooseMapDialog(
+  await chooseAndSaveEnumConfig<TwoPageDirection>(
     context,
     title: "请选择双页方向",
-    values: map,
+    propertyKey: _propertyName,
+    values: TwoPageDirection.values,
+    labelBuilder: twoPageDirectionName,
+    currentValue: _twoPageDirection,
+    onSelected: (target) => _twoPageDirection = target,
   );
-  if (newDirection != null) {
-    await methods.saveProperty(k: _propertyName, v: "$newDirection");
-    _twoPageDirection = newDirection;
-  }
 }
-

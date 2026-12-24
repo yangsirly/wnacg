@@ -117,6 +117,7 @@ class CloudSyncController extends CloudSyncScreenModel {
         validateCloudSyncBaseUrl(trimmed);
       }
     } on CloudSyncUrlException catch (error) {
+      message = null;
       this.error = error.message;
       notifyListeners();
       return;
@@ -139,6 +140,7 @@ class CloudSyncController extends CloudSyncScreenModel {
       return;
     }
     if (!loggedIn) {
+      message = null;
       error = '请先登录 wnacg 官网，再开启云同步';
       notifyListeners();
       return;
@@ -146,6 +148,7 @@ class CloudSyncController extends CloudSyncScreenModel {
     try {
       validateCloudSyncBaseUrl(serverUrl);
     } on CloudSyncUrlException catch (error) {
+      message = null;
       this.error = error.message;
       notifyListeners();
       return;
@@ -174,12 +177,14 @@ class CloudSyncController extends CloudSyncScreenModel {
   @override
   Future<void> confirmRecoverySaved() async {
     if (recoveryCode == null && _dataKey == null) {
+      message = null;
       error = '还没有恢复码';
       notifyListeners();
       return;
     }
     recoveryCode = null;
     needsRecoveryConfirm = false;
+    error = null;
     message = '恢复码已确认。之后日常同步不会再询问。';
     await _persistMeta();
     _armWrites();
@@ -298,6 +303,8 @@ class CloudSyncController extends CloudSyncScreenModel {
 
   @override
   Future<void> signOut() async {
+    error = null;
+    message = null;
     try {
       if (serverUrl.isNotEmpty &&
           await secrets.read(cloudSyncTokenName) != null) {
@@ -329,6 +336,7 @@ class CloudSyncController extends CloudSyncScreenModel {
   @override
   Future<void> copyText(String text) async {
     await Clipboard.setData(ClipboardData(text: text));
+    error = null;
     message = '已复制';
     notifyListeners();
   }
@@ -415,10 +423,15 @@ class CloudSyncController extends CloudSyncScreenModel {
     }
     busy = true;
     error = null;
+    message = null;
     notifyListeners();
     try {
       await action();
+      if (message != null) {
+        error = null;
+      }
     } catch (error) {
+      message = null;
       this.error = await _handleError(error);
     } finally {
       busy = false;

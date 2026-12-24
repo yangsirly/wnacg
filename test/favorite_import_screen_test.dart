@@ -10,6 +10,7 @@ import 'package:wnacg/backend/favorite_import/credential_store.dart';
 import 'package:wnacg/backend/favorite_import/eh_favorites.dart';
 import 'package:wnacg/backend/favorite_import/import_checkpoint.dart';
 import 'package:wnacg/backend/favorite_import/pica_client.dart';
+import 'package:wnacg/backend/site.dart';
 import 'package:wnacg/lab/share/reading_list_store.dart';
 import 'package:wnacg/screens/eh_cookie_login_screen.dart';
 import 'package:wnacg/screens/favorite_import_screen.dart';
@@ -287,6 +288,8 @@ void main() {
         home: FavoriteImportScreen(
           store: _memoryCheckpointStore(initial: initial),
           credentials: ExternalCredentialStore(storage: _MemorySecureStorage()),
+          search: (_) async => const <({int id, String title})>[],
+          fold: (text) => text,
           wait: (_) async {},
         ),
       ),
@@ -684,6 +687,15 @@ void main() {
             credentials: ExternalCredentialStore(
               storage: _MemorySecureStorage(),
             ),
+            fold: (text) => text,
+            search: (query) async {
+              if (query == '新关键词') {
+                return const <({int id, String title})>[
+                  (id: 99, title: '新关键词'),
+                ];
+              }
+              return const <({int id, String title})>[];
+            },
             wait: (_) async {},
           ),
         ),
@@ -726,12 +738,15 @@ void main() {
       await tester.pumpAndSettle();
 
       persisted = ImportCheckpoint.decode(raw)!;
-      expect(persisted.items[2].phase, ImportItemPhase.pending);
+      expect(persisted.items[2].phase, ImportItemPhase.high);
+      expect(persisted.items[2].wnacgId, 99);
       expect(persisted.items[2].queryOverride, '新关键词');
       expect(find.text('未命中/失败 1'), findsOneWidget);
+      // Retried item stays visible in place with its updated status.
+      expect(find.text('未命中漫画'), findsOneWidget);
 
-      // Filter to 已就绪 -> shows high and saved items.
-      await tester.tap(find.text('已就绪 2'));
+      // Filter to 已就绪 -> shows high and saved items (now 3 after retry matched).
+      await tester.tap(find.text('已就绪 3'));
       await tester.pumpAndSettle();
       expect(find.text('高置信漫画'), findsOneWidget);
       expect(find.text('失败漫画'), findsNothing);
@@ -805,6 +820,242 @@ void main() {
       expect(persisted.items.single.phase, ImportItemPhase.review);
       expect(persisted.items.single.wnacgId, isNull);
       expect(find.text('待确认 · 未选中（保存时跳过）'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'single-item retry shows inline spinner, guards busy state, keeps item visible, and handles challenge pause',
+    (tester) async {
+      final initial = ImportCheckpoint(
+        source: 'pica',
+        listName: '外部收藏',
+        pullComplete: true,
+        items: const <ImportItem>[
+          ImportItem(
+            externalId: 'm1',
+            title: '夜行巡礼：外传合集',
+            phase: ImportItemPhase.miss,
+            query: '夜行巡礼',
+          ),
+          ImportItem(
+            externalId: 'm2',
+            title: '星海观测记录 Vol.2',
+            phase: ImportItemPhase.miss,
+            query: '星海观测记录',
+          ),
+        ],
+      ).encode();
+
+      var raw = initial;
+      final store = ImportCheckpointStore(
+        read: (_) async => raw,
+        write: (_, value) async => raw = value,
+      );
+      final firstRetryCompleter = Completer<List<({int id, String title})>>();
+      var callCount = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: store,
+            credentials: ExternalCredentialStore(
+              storage: _MemorySecureStorage(),
+            ),
+            fold: (text) => text,
+            wait: (_) async {},
+            search: (query) {
+              callCount++;
+              if (callCount == 1) {
+                return firstRetryCompleter.future;
+              }
+              return Future<List<({int id, String title})>>.error(
+                const SiteChallengeException('Cloudflare challenge'),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Switch to 未命中/失败 filter before retrying.
+      await tester.tap(find.text('未命中/失败 2'));
+      await tester.pumpAndSettle();
+      expect(find.text('夜行巡礼：外传合集'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('改词重试').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('改词重试').first);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '夜行巡礼 外传');
+      await tester.tap(find.text('重试'));
+      await tester.pump();
+
+      // Inline loading indicator is visible on the retried card and actions are disabled.
+      expect(find.text('夜行巡礼：外传合集'), findsOneWidget);
+      expect(find.text('正在按「夜行巡礼 外传」重新匹配…'), findsOneWidget);
+      final pullButton = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, '拉取收藏'),
+      );
+      expect(pullButton.onPressed, isNull);
+
+      // Complete search with a high-confidence hit -> stays visible with updated status.
+      firstRetryCompleter.complete(const <({int id, String title})>[
+        (id: 777, title: '夜行巡礼 外传'),
+      ]);
+      await tester.pumpAndSettle();
+
+      expect(find.text('夜行巡礼：外传合集'), findsOneWidget);
+      expect(find.text('高置信，保存时自动收入'), findsOneWidget);
+      expect(find.textContaining('已匹配「夜行巡礼：外传合集」'), findsOneWidget);
+
+      // Retry second item and trigger a challenge -> pauses and shows 待匹配 1 chip.
+      await tester.ensureVisible(find.text('改词重试').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('改词重试').first);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '星海观测');
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+
+      final persisted = ImportCheckpoint.decode(raw)!;
+      expect(persisted.paused, isTrue);
+      expect(persisted.items[1].phase, ImportItemPhase.pending);
+      expect(find.text('待匹配 1'), findsOneWidget);
+      expect(find.textContaining('站点要求验证'), findsWidgets);
+
+      // Selecting 待匹配 1 shows only the pending item.
+      await tester.tap(find.text('待匹配 1'));
+      await tester.pumpAndSettle();
+      expect(find.text('星海观测记录 Vol.2'), findsOneWidget);
+      expect(find.text('夜行巡礼：外传合集'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'shows saved-session status card without leaking secrets, supports switch/clear, and clears error on source switch',
+    (tester) async {
+      final storage = _MemorySecureStorage();
+      storage.data[ExternalCredentialStore.picaKey] =
+          '{"token":"super-secret-pica-token"}';
+      storage.data[ExternalCredentialStore.ehKey] =
+          '{"cookie":"ipb_member_id=999; ipb_pass_hash=secret-eh-hash"}';
+
+      final pausedCheckpoint = ImportCheckpoint(
+        source: 'pica',
+        listName: '外部收藏',
+        paused: true,
+        pauseReason: '哔咔接口超时，请稍后重试',
+      ).encode();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: _memoryCheckpointStore(initial: pausedCheckpoint),
+            credentials: ExternalCredentialStore(storage: storage),
+            wait: (_) async {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Saved-session card shown; raw token and blank login fields hidden.
+      expect(find.byKey(favoriteImportSavedSessionCardKey), findsOneWidget);
+      expect(find.textContaining('已保存哔咔登录态'), findsOneWidget);
+      expect(find.textContaining('super-secret-pica-token'), findsNothing);
+      expect(find.text('哔咔账号（邮箱）'), findsNothing);
+      expect(find.text('哔咔接口超时，请稍后重试'), findsOneWidget);
+
+      // Switching account reveals login fields.
+      await tester.tap(find.text('切换账号'));
+      await tester.pumpAndSettle();
+      expect(find.text('哔咔账号（邮箱）'), findsOneWidget);
+
+      // Switching source to E-Hentai immediately clears previous _error and shows EH session card.
+      await tester.tap(find.text('E-Hentai'));
+      await tester.pumpAndSettle();
+      expect(find.text('哔咔接口超时，请稍后重试'), findsNothing);
+      expect(find.textContaining('已保存 E-Hentai 登录态'), findsOneWidget);
+      expect(find.textContaining('secret-eh-hash'), findsNothing);
+      expect(find.byKey(ehOpenWebViewLoginKey), findsNothing);
+
+      // Clearing credentials via card restores E-Hentai login controls.
+      await tester.tap(find.text('清除凭据'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅忘记凭据'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(favoriteImportSavedSessionCardKey), findsNothing);
+      expect(find.byKey(ehOpenWebViewLoginKey), findsOneWidget);
+      expect(find.byKey(ehOpenManualCookieKey), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'saving reading list displays persistent post-save banner and SnackBar action to view list or import cloud favorites',
+    (tester) async {
+      final initial = ImportCheckpoint(
+        source: 'pica',
+        listName: '我的导入清单',
+        pullComplete: true,
+        items: const <ImportItem>[
+          ImportItem(
+            externalId: 'h1',
+            title: '高置信漫画A',
+            phase: ImportItemPhase.high,
+            wnacgId: 1001,
+          ),
+        ],
+      ).encode();
+
+      final listData = <String, String>{};
+      final listStore = ReadingListStore(
+        read: (key) async => listData[key],
+        write: (key, value) async => listData[key] = value,
+      );
+
+      String? openedListName;
+      String? importedListName;
+      List<ReadingListWorkEntry>? importedWorks;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: _memoryCheckpointStore(initial: initial),
+            credentials: ExternalCredentialStore(
+              storage: _MemorySecureStorage(),
+            ),
+            lists: listStore,
+            wait: (_) async {},
+            onOpenReadingList: (_, listName) async {
+              openedListName = listName;
+            },
+            onImportCloudFavorites: (_, listName, works) async {
+              importedListName = listName;
+              importedWorks = works;
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('保存到我的清单'));
+      await tester.pumpAndSettle();
+
+      // Persistent inline banner + SnackBar action both visible.
+      expect(find.byKey(favoriteImportPostSaveBannerKey), findsOneWidget);
+      expect(find.text('已写入「我的导入清单」：新增 1 部'), findsWidgets);
+      expect(find.text('查看清单'), findsOneWidget);
+      expect(find.text('一键导入云端收藏'), findsOneWidget);
+      expect(find.text('导入云端收藏'), findsOneWidget);
+
+      await tester.tap(find.text('查看清单'));
+      await tester.pumpAndSettle();
+      expect(openedListName, '我的导入清单');
+
+      await tester.tap(find.text('一键导入云端收藏'));
+      await tester.pumpAndSettle();
+      expect(importedListName, '我的导入清单');
+      expect(importedWorks?.map((w) => w.id).toList(), [1001]);
     },
   );
 }

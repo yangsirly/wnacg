@@ -74,37 +74,6 @@ class RecommendFeedbackRow {
   });
 }
 
-/// One lightweight row in `recommend_folder_snapshots`.
-class RecommendFolderSnapshotRow {
-  final String accountScope;
-  final String styleId;
-  final int folderId;
-  final String folderName;
-  final String taggedWorkIdsJson;
-  final int missingTagCount;
-  final int fetchedPages;
-  final int maxPage;
-  final int capturedAt;
-  final bool wholeFolder;
-  final int? maxBooks;
-  final String fetchedTagsJson;
-
-  const RecommendFolderSnapshotRow({
-    required this.accountScope,
-    required this.styleId,
-    required this.folderId,
-    required this.folderName,
-    required this.taggedWorkIdsJson,
-    required this.missingTagCount,
-    required this.fetchedPages,
-    required this.maxPage,
-    required this.capturedAt,
-    required this.wholeFolder,
-    this.maxBooks,
-    this.fetchedTagsJson = '{}',
-  });
-}
-
 /// A non-sensitive reading-history row exchanged with the manual local backup
 /// engine. Cover URLs and favourite/account fields are intentionally absent.
 class StorageBackupHistoryEntry {
@@ -168,6 +137,23 @@ void finishStorageWrite(Database database) {
     if (drained != null && !drained.isCompleted) {
       drained.complete();
     }
+  }
+}
+
+Future<T> _runSerializedWrite<T>(
+  Future<T> Function(Database database) action, {
+  String closedMessage = 'Storage database was closed before write completed.',
+}) async {
+  final database = registerStorageWrite(db);
+  try {
+    return await _writeQueue.run(() async {
+      if (!database.isOpen) {
+        throw StateError(closedMessage);
+      }
+      return action(database);
+    });
+  } finally {
+    finishStorageWrite(database);
   }
 }
 
@@ -257,21 +243,13 @@ Future<String> readProperty(String key) async {
 /// Persists [value] under [key] in the local `properties` table.
 ///
 /// Concurrent calls are serialized to avoid SQLite write-lock contention.
-Future<void> writeProperty(String key, String value) async {
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.insert(_propertiesTable, <String, Object?>{
-        'k': key,
-        'v': value,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-    });
-  } finally {
-    finishStorageWrite(database);
-  }
+Future<void> writeProperty(String key, String value) {
+  return _runSerializedWrite<void>((database) async {
+    await database.insert(_propertiesTable, <String, Object?>{
+      'k': key,
+      'v': value,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  });
 }
 
 /// Reads only the requested properties for the local backup allowlist.
@@ -338,196 +316,179 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
       const <String, String? Function(String?, String)>{},
   String recommendPropertyKey = _backupRecommendPropertyKey,
   String recommendAccountScope = _guestAccountScope,
-}) async {
-  final database = registerStorageWrite(db);
-  try {
-    return await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError(
-          'Storage database was closed before restore completed.',
+}) {
+  return _runSerializedWrite<({int imported, int preserved, int replaced})>((
+    database,
+  ) {
+    return database.transaction((txn) async {
+      var imported = 0;
+      var preserved = 0;
+      var replaced = 0;
+
+      final winningRows = <int, StorageBackupHistoryEntry>{};
+      if (history.isNotEmpty) {
+        final distinctIds = <int>{
+          for (final item in history) item.comicId,
+        }.toList(growable: false);
+        final existingViewed = <int, int>{};
+        for (
+          var offset = 0;
+          offset < distinctIds.length;
+          offset += _backupSelectChunkSize
+        ) {
+          final end = offset + _backupSelectChunkSize < distinctIds.length
+              ? offset + _backupSelectChunkSize
+              : distinctIds.length;
+          final chunk = distinctIds.sublist(offset, end);
+          final placeholders = List<String>.filled(chunk.length, '?').join(',');
+          final rows = await txn.query(
+            _viewLogTable,
+            columns: const <String>['comic_id', 'viewed_at'],
+            where: 'comic_id IN ($placeholders)',
+            whereArgs: chunk,
+          );
+          for (final row in rows) {
+            final comicId = row['comic_id'];
+            if (comicId is int) {
+              existingViewed[comicId] = _backupInt(row['viewed_at']);
+            }
+          }
+        }
+
+        for (final item in history) {
+          final currentViewed = existingViewed[item.comicId];
+          if (currentViewed == null) {
+            winningRows[item.comicId] = item;
+            existingViewed[item.comicId] = _backupInt(item.viewedAt);
+            imported++;
+          } else if (item.viewedAt > currentViewed) {
+            final previous = winningRows[item.comicId];
+            final resolvedTitle = item.title.isNotEmpty
+                ? item.title
+                : (previous?.title ?? '');
+            winningRows[item.comicId] = StorageBackupHistoryEntry(
+              comicId: item.comicId,
+              title: resolvedTitle,
+              lastPage: item.lastPage,
+              viewedAt: item.viewedAt,
+            );
+            existingViewed[item.comicId] = _backupInt(item.viewedAt);
+            imported++;
+          } else {
+            preserved++;
+          }
+        }
+      }
+
+      final propertiesToWrite = <MapEntry<String, String>>[];
+      String? recommendBackupPayload;
+      if (properties.isNotEmpty) {
+        final mergeKeys = <String>[
+          for (final key in properties.keys)
+            if (mergeProperties.containsKey(key)) key,
+        ];
+        final existingProperties = <String, String>{};
+        for (
+          var offset = 0;
+          offset < mergeKeys.length;
+          offset += _backupSelectChunkSize
+        ) {
+          final end = offset + _backupSelectChunkSize < mergeKeys.length
+              ? offset + _backupSelectChunkSize
+              : mergeKeys.length;
+          final chunk = mergeKeys.sublist(offset, end);
+          final placeholders = List<String>.filled(chunk.length, '?').join(',');
+          final rows = await txn.query(
+            _propertiesTable,
+            columns: const <String>['k', 'v'],
+            where: 'k IN ($placeholders)',
+            whereArgs: chunk,
+          );
+          for (final row in rows) {
+            final key = row['k'];
+            final value = row['v'];
+            if (key is String && value is String) {
+              existingProperties[key] = value;
+            }
+          }
+        }
+
+        for (final entry in properties.entries) {
+          var value = entry.value;
+          final mergeProperty = mergeProperties[entry.key];
+          if (mergeProperty != null) {
+            final merged = mergeProperty(existingProperties[entry.key], value);
+            if (merged == null) continue;
+            value = merged;
+          }
+          propertiesToWrite.add(MapEntry<String, String>(entry.key, value));
+          if (entry.key == recommendPropertyKey) {
+            recommendBackupPayload = value;
+          }
+          replaced++;
+        }
+      }
+
+      if (winningRows.isNotEmpty || propertiesToWrite.isNotEmpty) {
+        final batch = txn.batch();
+        if (winningRows.isNotEmpty) {
+          final rowsToUpsert = winningRows.values.toList(growable: false);
+          for (
+            var offset = 0;
+            offset < rowsToUpsert.length;
+            offset += _backupUpsertChunkSize
+          ) {
+            final end = offset + _backupUpsertChunkSize < rowsToUpsert.length
+                ? offset + _backupUpsertChunkSize
+                : rowsToUpsert.length;
+            final chunk = rowsToUpsert.sublist(offset, end);
+            final valuePlaceholders = List<String>.filled(
+              chunk.length,
+              "(?, ?, '', 0, ?, ?)",
+            ).join(', ');
+            final args = <Object?>[];
+            for (final row in chunk) {
+              args
+                ..add(row.comicId)
+                ..add(row.title)
+                ..add(row.lastPage)
+                ..add(row.viewedAt);
+            }
+            batch.execute(
+              'INSERT INTO $_viewLogTable '
+              '(comic_id, title, cover, favourite_id, last_page, viewed_at) '
+              'VALUES $valuePlaceholders '
+              'ON CONFLICT(comic_id) DO UPDATE SET '
+              "title = CASE WHEN excluded.title != '' THEN excluded.title ELSE $_viewLogTable.title END, "
+              'last_page = excluded.last_page, '
+              'viewed_at = excluded.viewed_at '
+              'WHERE excluded.viewed_at > MAX($_viewLogTable.viewed_at, 0)',
+              args,
+            );
+          }
+        }
+
+        for (final entry in propertiesToWrite) {
+          batch.insert(_propertiesTable, <String, Object?>{
+            'k': entry.key,
+            'v': entry.value,
+          }, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+
+        await batch.commit(noResult: true);
+      }
+
+      if (recommendBackupPayload != null) {
+        await _syncBackupRecommendFeedbackToSqlite(
+          txn,
+          recommendBackupPayload,
+          accountScope: recommendAccountScope,
         );
       }
-      return database.transaction((txn) async {
-        var imported = 0;
-        var preserved = 0;
-        var replaced = 0;
 
-        final winningRows = <int, StorageBackupHistoryEntry>{};
-        if (history.isNotEmpty) {
-          final distinctIds = <int>{
-            for (final item in history) item.comicId,
-          }.toList(growable: false);
-          final existingViewed = <int, int>{};
-          for (
-            var offset = 0;
-            offset < distinctIds.length;
-            offset += _backupSelectChunkSize
-          ) {
-            final end = offset + _backupSelectChunkSize < distinctIds.length
-                ? offset + _backupSelectChunkSize
-                : distinctIds.length;
-            final chunk = distinctIds.sublist(offset, end);
-            final placeholders = List<String>.filled(
-              chunk.length,
-              '?',
-            ).join(',');
-            final rows = await txn.query(
-              _viewLogTable,
-              columns: const <String>['comic_id', 'viewed_at'],
-              where: 'comic_id IN ($placeholders)',
-              whereArgs: chunk,
-            );
-            for (final row in rows) {
-              final comicId = row['comic_id'];
-              if (comicId is int) {
-                existingViewed[comicId] = _backupInt(row['viewed_at']);
-              }
-            }
-          }
-
-          for (final item in history) {
-            final currentViewed = existingViewed[item.comicId];
-            if (currentViewed == null) {
-              winningRows[item.comicId] = item;
-              existingViewed[item.comicId] = _backupInt(item.viewedAt);
-              imported++;
-            } else if (item.viewedAt > currentViewed) {
-              final previous = winningRows[item.comicId];
-              final resolvedTitle = item.title.isNotEmpty
-                  ? item.title
-                  : (previous?.title ?? '');
-              winningRows[item.comicId] = StorageBackupHistoryEntry(
-                comicId: item.comicId,
-                title: resolvedTitle,
-                lastPage: item.lastPage,
-                viewedAt: item.viewedAt,
-              );
-              existingViewed[item.comicId] = _backupInt(item.viewedAt);
-              imported++;
-            } else {
-              preserved++;
-            }
-          }
-        }
-
-        final propertiesToWrite = <MapEntry<String, String>>[];
-        String? recommendBackupPayload;
-        if (properties.isNotEmpty) {
-          final mergeKeys = <String>[
-            for (final key in properties.keys)
-              if (mergeProperties.containsKey(key)) key,
-          ];
-          final existingProperties = <String, String>{};
-          for (
-            var offset = 0;
-            offset < mergeKeys.length;
-            offset += _backupSelectChunkSize
-          ) {
-            final end = offset + _backupSelectChunkSize < mergeKeys.length
-                ? offset + _backupSelectChunkSize
-                : mergeKeys.length;
-            final chunk = mergeKeys.sublist(offset, end);
-            final placeholders = List<String>.filled(
-              chunk.length,
-              '?',
-            ).join(',');
-            final rows = await txn.query(
-              _propertiesTable,
-              columns: const <String>['k', 'v'],
-              where: 'k IN ($placeholders)',
-              whereArgs: chunk,
-            );
-            for (final row in rows) {
-              final key = row['k'];
-              final value = row['v'];
-              if (key is String && value is String) {
-                existingProperties[key] = value;
-              }
-            }
-          }
-
-          for (final entry in properties.entries) {
-            var value = entry.value;
-            final mergeProperty = mergeProperties[entry.key];
-            if (mergeProperty != null) {
-              final merged = mergeProperty(
-                existingProperties[entry.key],
-                value,
-              );
-              if (merged == null) continue;
-              value = merged;
-            }
-            propertiesToWrite.add(MapEntry<String, String>(entry.key, value));
-            if (entry.key == recommendPropertyKey) {
-              recommendBackupPayload = value;
-            }
-            replaced++;
-          }
-        }
-
-        if (winningRows.isNotEmpty || propertiesToWrite.isNotEmpty) {
-          final batch = txn.batch();
-          if (winningRows.isNotEmpty) {
-            final rowsToUpsert = winningRows.values.toList(growable: false);
-            for (
-              var offset = 0;
-              offset < rowsToUpsert.length;
-              offset += _backupUpsertChunkSize
-            ) {
-              final end = offset + _backupUpsertChunkSize < rowsToUpsert.length
-                  ? offset + _backupUpsertChunkSize
-                  : rowsToUpsert.length;
-              final chunk = rowsToUpsert.sublist(offset, end);
-              final valuePlaceholders = List<String>.filled(
-                chunk.length,
-                "(?, ?, '', 0, ?, ?)",
-              ).join(', ');
-              final args = <Object?>[];
-              for (final row in chunk) {
-                args
-                  ..add(row.comicId)
-                  ..add(row.title)
-                  ..add(row.lastPage)
-                  ..add(row.viewedAt);
-              }
-              batch.execute(
-                'INSERT INTO $_viewLogTable '
-                '(comic_id, title, cover, favourite_id, last_page, viewed_at) '
-                'VALUES $valuePlaceholders '
-                'ON CONFLICT(comic_id) DO UPDATE SET '
-                "title = CASE WHEN excluded.title != '' THEN excluded.title ELSE $_viewLogTable.title END, "
-                'last_page = excluded.last_page, '
-                'viewed_at = excluded.viewed_at '
-                'WHERE excluded.viewed_at > MAX($_viewLogTable.viewed_at, 0)',
-                args,
-              );
-            }
-          }
-
-          for (final entry in propertiesToWrite) {
-            batch.insert(_propertiesTable, <String, Object?>{
-              'k': entry.key,
-              'v': entry.value,
-            }, conflictAlgorithm: ConflictAlgorithm.replace);
-          }
-
-          await batch.commit(noResult: true);
-        }
-
-        if (recommendBackupPayload != null) {
-          await _syncBackupRecommendFeedbackToSqlite(
-            txn,
-            recommendBackupPayload,
-            accountScope: recommendAccountScope,
-          );
-        }
-
-        return (imported: imported, preserved: preserved, replaced: replaced);
-      });
+      return (imported: imported, preserved: preserved, replaced: replaced);
     });
-  } finally {
-    finishStorageWrite(database);
-  }
+  }, closedMessage: 'Storage database was closed before restore completed.');
 }
 
 int _backupInt(Object? value) => value is int && value >= 0 ? value : 0;
@@ -962,37 +923,29 @@ Future<void> upsertRecommendTagCacheRows(
   if (rows.isEmpty) {
     return;
   }
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
+  await _runSerializedWrite<void>((database) async {
+    await database.transaction((txn) async {
+      final batch = txn.batch();
+      for (final row in rows) {
+        batch.insert(recommendTagCacheTable, <String, Object?>{
+          'origin': row.origin,
+          'work_id': row.workId,
+          'tags_json': row.tagsJson,
+          'page_count': row.pageCount,
+          'favorite_count': row.favoriteCount,
+          'fetched_at': row.fetchedAt,
+          'last_access_at': row.lastAccessAt,
+          'byte_size': row.byteSize,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
       }
-      await database.transaction((txn) async {
-        final batch = txn.batch();
-        for (final row in rows) {
-          batch.insert(recommendTagCacheTable, <String, Object?>{
-            'origin': row.origin,
-            'work_id': row.workId,
-            'tags_json': row.tagsJson,
-            'page_count': row.pageCount,
-            'favorite_count': row.favoriteCount,
-            'fetched_at': row.fetchedAt,
-            'last_access_at': row.lastAccessAt,
-            'byte_size': row.byteSize,
-          }, conflictAlgorithm: ConflictAlgorithm.replace);
-        }
-        await batch.commit(noResult: true);
-        await _pruneRecommendTagCacheInTxn(
-          txn,
-          maxEntries: maxEntries,
-          maxBytes: maxBytes,
-        );
-      });
+      await batch.commit(noResult: true);
+      await _pruneRecommendTagCacheInTxn(
+        txn,
+        maxEntries: maxEntries,
+        maxBytes: maxBytes,
+      );
     });
-  } finally {
-    finishStorageWrite(database);
-  }
+  });
 }
 
 Future<void> _pruneRecommendTagCacheInTxn(
@@ -1085,39 +1038,23 @@ Future<void> _pruneRecommendTagCacheInTxn(
 Future<int> deleteExpiredRecommendTagCacheRows({
   required int nonEmptyCutoffMs,
   required int emptyCutoffMs,
-}) async {
-  final database = registerStorageWrite(db);
-  try {
-    return await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      return database.delete(
-        recommendTagCacheTable,
-        where:
-            "(tags_json = '[]' AND (page_count IS NULL OR page_count <= 0) AND fetched_at <= ?) OR "
-            "((tags_json != '[]' OR (page_count IS NOT NULL AND page_count > 0)) AND fetched_at <= ?)",
-        whereArgs: <Object?>[emptyCutoffMs, nonEmptyCutoffMs],
-      );
-    });
-  } finally {
-    finishStorageWrite(database);
-  }
+}) {
+  return _runSerializedWrite<int>((database) {
+    return database.delete(
+      recommendTagCacheTable,
+      where:
+          "(tags_json = '[]' AND (page_count IS NULL OR page_count <= 0) AND fetched_at <= ?) OR "
+          "((tags_json != '[]' OR (page_count IS NOT NULL AND page_count > 0)) AND fetched_at <= ?)",
+      whereArgs: <Object?>[emptyCutoffMs, nonEmptyCutoffMs],
+    );
+  });
 }
 
 /// Deletes all rows from `recommend_tag_cache`.
-Future<void> clearRecommendTagCache() async {
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.delete(recommendTagCacheTable);
-    });
-  } finally {
-    finishStorageWrite(database);
-  }
+Future<void> clearRecommendTagCache() {
+  return _runSerializedWrite<void>((database) async {
+    await database.delete(recommendTagCacheTable);
+  });
 }
 
 /// Deletes cached tag rows for [workId] across all origins from
@@ -1126,21 +1063,13 @@ Future<void> deleteRecommendTagCacheByWorkId(int workId) async {
   if (workId <= 0) {
     return;
   }
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.delete(
-        recommendTagCacheTable,
-        where: 'work_id = ?',
-        whereArgs: <Object?>[workId],
-      );
-    });
-  } finally {
-    finishStorageWrite(database);
-  }
+  await _runSerializedWrite<void>((database) async {
+    await database.delete(
+      recommendTagCacheTable,
+      where: 'work_id = ?',
+      whereArgs: <Object?>[workId],
+    );
+  });
 }
 
 /// Reads all feedback rows for [accountScope].
@@ -1173,25 +1102,17 @@ Future<List<RecommendFeedbackRow>> readRecommendFeedbackRows(
 }
 
 /// Single-row upsert into `recommend_feedback`.
-Future<void> upsertRecommendFeedbackRow(RecommendFeedbackRow row) async {
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.insert(recommendFeedbackTable, <String, Object?>{
-        'account_scope': row.accountScope,
-        'style_id': row.styleId,
-        'work_id': row.workId,
-        'vote': row.vote,
-        'tags_json': row.tagsJson,
-        'updated_at': row.updatedAt,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-    });
-  } finally {
-    finishStorageWrite(database);
-  }
+Future<void> upsertRecommendFeedbackRow(RecommendFeedbackRow row) {
+  return _runSerializedWrite<void>((database) async {
+    await database.insert(recommendFeedbackTable, <String, Object?>{
+      'account_scope': row.accountScope,
+      'style_id': row.styleId,
+      'work_id': row.workId,
+      'vote': row.vote,
+      'tags_json': row.tagsJson,
+      'updated_at': row.updatedAt,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  });
 }
 
 /// Single-row delete from `recommend_feedback`.
@@ -1199,22 +1120,14 @@ Future<void> deleteRecommendFeedbackRow({
   required String accountScope,
   required String styleId,
   required int workId,
-}) async {
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.delete(
-        recommendFeedbackTable,
-        where: 'account_scope = ? AND style_id = ? AND work_id = ?',
-        whereArgs: <Object?>[accountScope, styleId, workId],
-      );
-    });
-  } finally {
-    finishStorageWrite(database);
-  }
+}) {
+  return _runSerializedWrite<void>((database) async {
+    await database.delete(
+      recommendFeedbackTable,
+      where: 'account_scope = ? AND style_id = ? AND work_id = ?',
+      whereArgs: <Object?>[accountScope, styleId, workId],
+    );
+  });
 }
 
 /// Atomically replaces all `recommend_feedback` rows for [accountScope] and
@@ -1222,159 +1135,89 @@ Future<void> deleteRecommendFeedbackRow({
 Future<void> replaceRecommendFeedbackScope(
   String accountScope,
   List<RecommendFeedbackRow> rows,
-) async {
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.transaction((txn) async {
-        await txn.delete(
-          recommendFeedbackTable,
-          where: 'account_scope = ?',
-          whereArgs: <Object?>[accountScope],
-        );
-        for (final row in rows) {
-          await txn.insert(recommendFeedbackTable, <String, Object?>{
-            'account_scope': accountScope,
-            'style_id': row.styleId,
-            'work_id': row.workId,
-            'vote': row.vote,
-            'tags_json': row.tagsJson,
-            'updated_at': row.updatedAt,
-          }, conflictAlgorithm: ConflictAlgorithm.replace);
-        }
-        await txn.insert(_propertiesTable, <String, Object?>{
-          'k': '$recommendFeedbackMigratedKeyPrefix$accountScope',
-          'v': '1',
+) {
+  return _runSerializedWrite<void>((database) async {
+    await database.transaction((txn) async {
+      await txn.delete(
+        recommendFeedbackTable,
+        where: 'account_scope = ?',
+        whereArgs: <Object?>[accountScope],
+      );
+      for (final row in rows) {
+        await txn.insert(recommendFeedbackTable, <String, Object?>{
+          'account_scope': accountScope,
+          'style_id': row.styleId,
+          'work_id': row.workId,
+          'vote': row.vote,
+          'tags_json': row.tagsJson,
+          'updated_at': row.updatedAt,
         }, conflictAlgorithm: ConflictAlgorithm.replace);
-      });
+      }
+      await txn.insert(_propertiesTable, <String, Object?>{
+        'k': '$recommendFeedbackMigratedKeyPrefix$accountScope',
+        'v': '1',
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
     });
-  } finally {
-    finishStorageWrite(database);
-  }
+  });
 }
 
 /// Deletes all `recommend_feedback` rows for one style within [accountScope].
 Future<void> deleteRecommendFeedbackForStyle({
   required String accountScope,
   required String styleId,
-}) async {
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.delete(
-        recommendFeedbackTable,
-        where: 'account_scope = ? AND style_id = ?',
-        whereArgs: <Object?>[accountScope, styleId],
-      );
-    });
-  } finally {
-    finishStorageWrite(database);
-  }
+}) {
+  return _runSerializedWrite<void>((database) async {
+    await database.delete(
+      recommendFeedbackTable,
+      where: 'account_scope = ? AND style_id = ?',
+      whereArgs: <Object?>[accountScope, styleId],
+    );
+  });
 }
 
 /// Deletes all `recommend_feedback` rows and migration flag for [accountScope].
-Future<void> deleteRecommendFeedbackForScope(String accountScope) async {
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.transaction((txn) async {
-        await txn.delete(
-          recommendFeedbackTable,
-          where: 'account_scope = ?',
-          whereArgs: <Object?>[accountScope],
-        );
-        await txn.delete(
-          _propertiesTable,
-          where: 'k = ?',
-          whereArgs: <Object?>[
-            '$recommendFeedbackMigratedKeyPrefix$accountScope',
-          ],
-        );
-      });
+Future<void> deleteRecommendFeedbackForScope(String accountScope) {
+  return _runSerializedWrite<void>((database) async {
+    await database.transaction((txn) async {
+      await txn.delete(
+        recommendFeedbackTable,
+        where: 'account_scope = ?',
+        whereArgs: <Object?>[accountScope],
+      );
+      await txn.delete(
+        _propertiesTable,
+        where: 'k = ?',
+        whereArgs: <Object?>[
+          '$recommendFeedbackMigratedKeyPrefix$accountScope',
+        ],
+      );
     });
-  } finally {
-    finishStorageWrite(database);
-  }
-}
-
-/// Upserts one lightweight folder snapshot row into `recommend_folder_snapshots`.
-Future<void> upsertRecommendFolderSnapshotRow(
-  RecommendFolderSnapshotRow row,
-) async {
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.insert(recommendFolderSnapshotsTable, <String, Object?>{
-        'account_scope': row.accountScope,
-        'style_id': row.styleId,
-        'folder_id': row.folderId,
-        'folder_name': row.folderName,
-        'tagged_work_ids_json': row.taggedWorkIdsJson,
-        'missing_tag_count': row.missingTagCount,
-        'fetched_pages': row.fetchedPages,
-        'max_page': row.maxPage,
-        'captured_at': row.capturedAt,
-        'whole_folder': row.wholeFolder ? 1 : 0,
-        'max_books': row.maxBooks,
-        'fetched_tags_json': row.fetchedTagsJson,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-    });
-  } finally {
-    finishStorageWrite(database);
-  }
+  });
 }
 
 /// Deletes one style's folder snapshot row from `recommend_folder_snapshots`.
 Future<void> deleteRecommendFolderSnapshotForStyle({
   required String accountScope,
   required String styleId,
-}) async {
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.delete(
-        recommendFolderSnapshotsTable,
-        where: 'account_scope = ? AND style_id = ?',
-        whereArgs: <Object?>[accountScope, styleId],
-      );
-    });
-  } finally {
-    finishStorageWrite(database);
-  }
+}) {
+  return _runSerializedWrite<void>((database) async {
+    await database.delete(
+      recommendFolderSnapshotsTable,
+      where: 'account_scope = ? AND style_id = ?',
+      whereArgs: <Object?>[accountScope, styleId],
+    );
+  });
 }
 
 /// Deletes all folder snapshot rows for [accountScope].
-Future<void> deleteRecommendFolderSnapshotsForScope(String accountScope) async {
-  final database = registerStorageWrite(db);
-  try {
-    await _writeQueue.run(() async {
-      if (!database.isOpen) {
-        throw StateError('Storage database was closed before write completed.');
-      }
-      await database.delete(
-        recommendFolderSnapshotsTable,
-        where: 'account_scope = ?',
-        whereArgs: <Object?>[accountScope],
-      );
-    });
-  } finally {
-    finishStorageWrite(database);
-  }
+Future<void> deleteRecommendFolderSnapshotsForScope(String accountScope) {
+  return _runSerializedWrite<void>((database) async {
+    await database.delete(
+      recommendFolderSnapshotsTable,
+      where: 'account_scope = ?',
+      whereArgs: <Object?>[accountScope],
+    );
+  });
 }
 
 Future<String?> _mergeSqliteFeedbackIntoBackupJson(

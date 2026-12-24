@@ -48,9 +48,7 @@ http.Response _utf8Html(String body) {
   return http.Response.bytes(
     utf8.encode(body),
     200,
-    headers: const <String, String>{
-      'content-type': 'text/html; charset=utf-8',
-    },
+    headers: const <String, String>{'content-type': 'text/html; charset=utf-8'},
   );
 }
 
@@ -433,15 +431,15 @@ void main() {
       addTearDown(tester.view.reset);
 
       Widget settingsApp() => MaterialApp(
-            theme: lightTheme,
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context).copyWith(
-                textScaler: const TextScaler.linear(1.5),
-              ),
-              child: child!,
-            ),
-            home: const SettingsScreen(),
-          );
+        theme: lightTheme,
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: const TextScaler.linear(1.5)),
+          child: child!,
+        ),
+        home: const SettingsScreen(),
+      );
 
       await tester.pumpWidget(settingsApp());
       await tester.pumpAndSettle();
@@ -455,11 +453,7 @@ void main() {
 
       Future<void> bringIntoView(Finder tile, {double delta = 120}) async {
         if (tile.evaluate().isEmpty) {
-          await tester.scrollUntilVisible(
-            tile,
-            delta,
-            scrollable: scrollable,
-          );
+          await tester.scrollUntilVisible(tile, delta, scrollable: scrollable);
         }
         await tester.ensureVisible(tile);
         await tester.pumpAndSettle();
@@ -489,14 +483,17 @@ void main() {
       expect(disabledColumnWidget.onTap, isNull);
       await tester.tap(columnTile, warnIfMissed: false);
       await tester.pumpAndSettle();
-      expect(find.byType(SimpleDialog), findsNothing);
+      expect(find.byType(AlertDialog), findsNothing);
 
       // Switch view mode from 详情 -> 封面: column count becomes enabled at 2 列.
       await bringIntoView(viewTile, delta: -120);
       await tester.tap(viewTile);
       await tester.pumpAndSettle();
       await tester.tap(find.text('封面'));
-      await pumpUntil(tester, () => currentPagerViewMode == PagerViewMode.cover);
+      await pumpUntil(
+        tester,
+        () => currentPagerViewMode == PagerViewMode.cover,
+      );
       await tester.pumpAndSettle();
 
       await bringIntoView(columnTile);
@@ -511,19 +508,18 @@ void main() {
       // Column dialog exposes strictly 1..3 columns and persists selection.
       await tester.tap(columnTile);
       await tester.pumpAndSettle();
-      final colDialog = find.byType(SimpleDialog);
+      final colDialog = find.byType(AlertDialog);
       expect(colDialog, findsOneWidget);
-      final colOptions = tester.widgetList<SimpleDialogOption>(
-        find.descendant(
-          of: colDialog,
-          matching: find.byType(SimpleDialogOption),
-        ),
+      final colOptions = tester.widgetList<ListTile>(
+        find.descendant(of: colDialog, matching: find.byType(ListTile)),
       );
       expect(
-        colOptions.map((option) => (option.child as Text).data),
+        colOptions.map((option) => (option.title as Text).data),
         equals(<String>['1', '2', '3']),
       );
-      await tester.tap(find.descendant(of: colDialog, matching: find.text('3')));
+      await tester.tap(
+        find.descendant(of: colDialog, matching: find.text('3')),
+      );
       await pumpUntil(tester, () => pagerColumnNumber == 3);
       await tester.pumpAndSettle();
       expect(
@@ -628,7 +624,10 @@ void main() {
       await tester.tap(find.byKey(settingsPagerViewModeKey));
       await tester.pumpAndSettle();
       await tester.tap(find.text('封面'));
-      await pumpUntil(tester, () => currentPagerViewMode == PagerViewMode.cover);
+      await pumpUntil(
+        tester,
+        () => currentPagerViewMode == PagerViewMode.cover,
+      );
       await tester.pumpAndSettle();
       expect(gridColumns(), 2);
 

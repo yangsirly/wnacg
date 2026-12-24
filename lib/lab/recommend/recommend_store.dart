@@ -371,7 +371,6 @@ class RecommendStore {
         );
       }
       if (allowLegacyMigration &&
-          _isEmptyRecommendShell(effectiveState) &&
           _canAttemptLegacyMigration(accountScope, currentDb)) {
         final migrated = await _mutationQueue.run(
           () => _tryMigrateLegacyOriginStateUnlocked(
@@ -509,14 +508,18 @@ class RecommendStore {
     await storage.replaceRecommendFeedbackScope(accountScope, rows);
   }
 
-  /// One-time, idempotent, non-destructive recovery of v1.2.0 origin-scoped
-  /// [RecommendStore] state (`sha256(sha256(origin))`) into the active v1.3.0
-  /// mirror-independent account scope.
+  /// Idempotent, non-destructive recovery and lossless merge of v1.2.0
+  /// origin-scoped [RecommendStore] state (`sha256(sha256(origin))`) and SQLite
+  /// `recommend_feedback` rows into the active v1.3.x mirror-independent
+  /// account scope.
   ///
-  /// Only runs when the active account scope has no data yet (or only an empty
-  /// shell left by toggling the switch back on after upgrading). Never touches
-  /// the guest key, never steals a bucket already claimed by another account,
-  /// and leaves the legacy row intact.
+  /// Uses a per-legacy-scope claim marker
+  /// (`recommend_legacy_origin_claimed_v1_<legacyScopeId>`) rather than
+  /// checking whether the target key is empty, so users who already re-enabled
+  /// the switch and started a partial new analysis on v1.3.0/v1.3.1 still
+  /// recover all legacy preferences without losing any newer data. Never
+  /// touches the guest key, never steals a bucket already claimed by another
+  /// account, and leaves legacy rows intact.
   Future<RecommendStoredState?> _tryMigrateLegacyOriginStateUnlocked({
     required String accountScope,
     required String storageKey,
@@ -555,11 +558,11 @@ class RecommendStore {
           accountScope: accountScope,
         );
       }
-      if (!_isEmptyRecommendShell(latestState)) {
-        _legacyCheckedScopes.add(accountScope);
-        return latestState;
-      }
     }
+
+    var mergedState = latestState;
+    final claimedKeys = <String>[];
+    var didMergeAny = false;
 
     for (final legacyScopeId in provider()) {
       if (legacyScopeId.isEmpty ||
@@ -572,68 +575,163 @@ class RecommendStore {
       if (claimedBy.isNotEmpty) {
         continue;
       }
-      final legacyKey = '${labTagRecommendPropertyKey}_$legacyScopeId';
-      final legacyRaw = await _kv.read(legacyKey);
-      if (legacyRaw.trim().isEmpty) {
+      final legacyState = await _loadLegacyOriginScopeState(legacyScopeId);
+      if (legacyState == null || !legacyState.hasAnyData) {
         continue;
       }
+      if (_isEmptyRecommendShell(mergedState)) {
+        mergedState = legacyState.copyWith(
+          enabled: mergedState.enabled || legacyState.enabled,
+          updatedAtMs: legacyState.updatedAtMs > 0
+              ? legacyState.updatedAtMs
+              : _nowMs(),
+        );
+      } else {
+        mergedState = _mergeLegacyRecommendState(
+          current: mergedState,
+          legacy: legacyState,
+          nowMs: _nowMs(),
+        );
+      }
+      claimedKeys.add(claimKey);
+      didMergeAny = true;
+    }
+
+    if (!didMergeAny) {
+      _legacyCheckedScopes.add(accountScope);
+      return null;
+    }
+
+    final saved = await _writeStateUnlocked(mergedState);
+    if (_useSqliteTables) {
+      final rows = <storage.RecommendFeedbackRow>[];
+      void collectStyle(
+        String styleId,
+        Map<int, RecommendFeedbackEntry> feedback,
+      ) {
+        for (final entry in feedback.values) {
+          if (!entry.isValid) continue;
+          rows.add(
+            storage.RecommendFeedbackRow(
+              accountScope: accountScope,
+              styleId: styleId,
+              workId: entry.workId,
+              vote: entry.vote == TagFeedbackVote.like ? 1 : -1,
+              tagsJson: jsonEncode(entry.tags),
+              updatedAt: entry.updatedAtMs,
+            ),
+          );
+        }
+      }
+
+      collectStyle(saved.activeStyleId, saved.feedback);
+      for (final other in saved.otherStyles.values) {
+        collectStyle(other.id, other.feedback);
+      }
+      await storage.replaceRecommendFeedbackScope(accountScope, rows);
+    }
+    for (final claimKey in claimedKeys) {
+      await _kv.write(claimKey, accountScope);
+    }
+    _legacyCheckedScopes.add(accountScope);
+    return saved;
+  }
+
+  Future<RecommendStoredState?> _loadLegacyOriginScopeState(
+    String legacyScopeId,
+  ) async {
+    final legacyKey = '${labTagRecommendPropertyKey}_$legacyScopeId';
+    final legacyRaw = await _kv.read(legacyKey);
+    RecommendStoredState? legacyState;
+    if (legacyRaw.trim().isNotEmpty) {
       final legacyInspection = legacyRaw.length >= _largePayloadComputeThreshold
           ? await compute(_inspectRawPayload, legacyRaw)
           : _inspectRawPayload(legacyRaw);
       if (legacyInspection.issue != null) {
-        continue;
+        return null;
       }
-      var legacyState = legacyInspection.state;
+      legacyState = legacyInspection.state;
       if (_useSqliteTables) {
         legacyState = await _overlaySqliteFeedbackIfMigrated(
           legacyState,
           accountScope: legacyScopeId,
         );
       }
-      if (!legacyState.hasAnyData) {
+      return legacyState;
+    }
+    if (!_useSqliteTables) {
+      return null;
+    }
+    final rows = await storage.readRecommendFeedbackRows(legacyScopeId);
+    if (rows.isEmpty) {
+      return null;
+    }
+    final byStyle = <String, Map<int, RecommendFeedbackEntry>>{};
+    var latestAt = 0;
+    for (final row in rows) {
+      if (row.workId <= 0 || (row.vote != 1 && row.vote != -1)) {
         continue;
       }
-      final restored = legacyState.copyWith(
-        enabled: latestState.enabled || legacyState.enabled,
-        updatedAtMs: legacyState.updatedAtMs > 0
-            ? legacyState.updatedAtMs
-            : _nowMs(),
-      );
-      final saved = await _writeStateUnlocked(restored);
-      if (_useSqliteTables) {
-        final rows = <storage.RecommendFeedbackRow>[];
-        void collectStyle(
-          String styleId,
-          Map<int, RecommendFeedbackEntry> feedback,
-        ) {
-          for (final entry in feedback.values) {
-            if (!entry.isValid) continue;
-            rows.add(
-              storage.RecommendFeedbackRow(
-                accountScope: accountScope,
-                styleId: styleId,
-                workId: entry.workId,
-                vote: entry.vote == TagFeedbackVote.like ? 1 : -1,
-                tagsJson: jsonEncode(entry.tags),
-                updatedAt: entry.updatedAtMs,
-              ),
-            );
-          }
-        }
-
-        collectStyle(saved.activeStyleId, saved.feedback);
-        for (final other in saved.otherStyles.values) {
-          collectStyle(other.id, other.feedback);
-        }
-        await storage.replaceRecommendFeedbackScope(accountScope, rows);
+      final Object? decoded;
+      try {
+        decoded = jsonDecode(row.tagsJson);
+      } catch (_) {
+        continue;
       }
-      await _kv.write(claimKey, accountScope);
-      _legacyCheckedScopes.add(accountScope);
-      return saved;
+      if (decoded is! List) continue;
+      final tags = normalizeRecommendTagList(decoded.whereType<String>());
+      if (tags.isEmpty) continue;
+      final at = row.updatedAt < 0 ? 0 : row.updatedAt;
+      if (at > latestAt) latestAt = at;
+      final bucket = byStyle.putIfAbsent(
+        row.styleId,
+        () => <int, RecommendFeedbackEntry>{},
+      );
+      bucket[row.workId] = RecommendFeedbackEntry(
+        workId: row.workId,
+        vote: row.vote == 1 ? TagFeedbackVote.like : TagFeedbackVote.dislike,
+        tags: tags,
+        updatedAtMs: at,
+      );
     }
-
-    _legacyCheckedScopes.add(accountScope);
-    return null;
+    if (byStyle.isEmpty) {
+      return null;
+    }
+    final styleNames = <String, String>{
+      recommendDefaultStyleId: recommendDefaultStyleName,
+    };
+    final otherStyles = <String, RecommendStyleData>{};
+    var nextSeq = 1;
+    for (final styleId in byStyle.keys) {
+      if (styleId == recommendDefaultStyleId) continue;
+      styleNames[styleId] = styleId;
+      otherStyles[styleId] = RecommendStyleData(
+        id: styleId,
+        feedback: Map<int, RecommendFeedbackEntry>.unmodifiable(
+          byStyle[styleId]!,
+        ),
+        updatedAtMs: latestAt,
+      );
+      if (styleId.startsWith('s')) {
+        final parsed = int.tryParse(styleId.substring(1));
+        if (parsed != null && parsed >= nextSeq) {
+          nextSeq = parsed + 1;
+        }
+      }
+    }
+    return RecommendStoredState(
+      enabled: true,
+      feedback: Map<int, RecommendFeedbackEntry>.unmodifiable(
+        byStyle[recommendDefaultStyleId] ??
+            const <int, RecommendFeedbackEntry>{},
+      ),
+      updatedAtMs: latestAt,
+      activeStyleId: recommendDefaultStyleId,
+      styleNames: Map<String, String>.unmodifiable(styleNames),
+      otherStyles: Map<String, RecommendStyleData>.unmodifiable(otherStyles),
+      styleSequence: nextSeq,
+      usesStyleProfiles: styleNames.length > 1,
+    );
   }
 
   /// Writes the single KV row. Cache updates happen only after a successful
@@ -662,17 +760,14 @@ class RecommendStore {
   }
 
   Future<RecommendStoredState> _loadValidatedForWriteUnlocked() async {
-    final inspection = await _readInspectedPayload(
-      allowLegacyMigration: false,
-    );
+    final inspection = await _readInspectedPayload(allowLegacyMigration: false);
     if (inspection.issue != null) {
       throw inspection.issue!;
     }
     var state = inspection.state;
     final accountScope = currentAccountScope;
     final currentDb = _useSqliteTables ? storage.db : null;
-    if (_isEmptyRecommendShell(state) &&
-        _canAttemptLegacyMigration(accountScope, currentDb)) {
+    if (_canAttemptLegacyMigration(accountScope, currentDb)) {
       final migrated = await _tryMigrateLegacyOriginStateUnlocked(
         accountScope: accountScope,
         storageKey: currentStorageKey,
@@ -2435,4 +2530,313 @@ String? _validateImportedMap(Map<dynamic, dynamic> value) {
     }
   }
   return null;
+}
+
+RecommendStoredState _mergeLegacyRecommendState({
+  required RecommendStoredState current,
+  required RecommendStoredState legacy,
+  required int nowMs,
+}) {
+  RecommendStyleData styleDataOf(RecommendStoredState s, String id) {
+    if (id == s.activeStyleId) {
+      return RecommendStyleData(
+        id: id,
+        feedback: s.feedback,
+        folderSnapshot: s.folderSnapshot,
+        importedTags: s.importedTags,
+        updatedAtMs: s.updatedAtMs,
+        includeImplicitHistory: s.includeImplicitHistory,
+      );
+    }
+    return s.otherStyles[id] ?? RecommendStyleData(id: id);
+  }
+
+  final mergedNames = <String, String>{...current.styleNames};
+  final mergedData = <String, RecommendStyleData>{
+    for (final id in current.styleNames.keys) id: styleDataOf(current, id),
+  };
+  var nextSeq = current.styleSequence > legacy.styleSequence
+      ? current.styleSequence
+      : legacy.styleSequence;
+  if (nextSeq < 1) nextSeq = 1;
+
+  for (final entry in legacy.styleNames.entries) {
+    final legacyId = entry.key;
+    final legacyName = entry.value;
+    final legacyStyle = styleDataOf(legacy, legacyId);
+    final hasCurrentId = mergedNames.containsKey(legacyId);
+    if (legacyId == recommendDefaultStyleId ||
+        (hasCurrentId &&
+            mergedNames[legacyId]!.toLowerCase() == legacyName.toLowerCase())) {
+      final targetId = legacyId;
+      final existing = mergedData[targetId] ?? RecommendStyleData(id: targetId);
+      mergedData[targetId] = _mergeStyleData(
+        id: targetId,
+        current: existing,
+        legacy: legacyStyle,
+      );
+      continue;
+    }
+    String? sameNameId;
+    for (final existingEntry in mergedNames.entries) {
+      if (existingEntry.value.toLowerCase() == legacyName.toLowerCase()) {
+        sameNameId = existingEntry.key;
+        break;
+      }
+    }
+    if (sameNameId != null) {
+      final existing =
+          mergedData[sameNameId] ?? RecommendStyleData(id: sameNameId);
+      mergedData[sameNameId] = _mergeStyleData(
+        id: sameNameId,
+        current: existing,
+        legacy: legacyStyle,
+      );
+      continue;
+    }
+    if (legacyStyle.isEmpty && mergedNames.containsKey(legacyId)) {
+      continue;
+    }
+    if (mergedNames.length >= maxRecommendStyles) {
+      final fallback =
+          mergedData[recommendDefaultStyleId] ??
+          const RecommendStyleData(id: recommendDefaultStyleId);
+      mergedData[recommendDefaultStyleId] = _mergeStyleData(
+        id: recommendDefaultStyleId,
+        current: fallback,
+        legacy: legacyStyle,
+      );
+      continue;
+    }
+    var targetId = legacyId;
+    if (hasCurrentId || targetId.isEmpty) {
+      while (mergedNames.containsKey('s$nextSeq')) {
+        nextSeq++;
+      }
+      targetId = 's$nextSeq';
+      nextSeq++;
+    } else if (targetId.startsWith('s')) {
+      final parsed = int.tryParse(targetId.substring(1));
+      if (parsed != null && parsed >= nextSeq) {
+        nextSeq = parsed + 1;
+      }
+    }
+    mergedNames[targetId] = legacyName;
+    mergedData[targetId] = RecommendStyleData(
+      id: targetId,
+      feedback: legacyStyle.feedback,
+      folderSnapshot: legacyStyle.folderSnapshot,
+      importedTags: legacyStyle.importedTags,
+      updatedAtMs: legacyStyle.updatedAtMs,
+      includeImplicitHistory: legacyStyle.includeImplicitHistory,
+    );
+  }
+
+  final activeId = mergedNames.containsKey(current.activeStyleId)
+      ? current.activeStyleId
+      : recommendDefaultStyleId;
+  final activeData =
+      mergedData.remove(activeId) ?? RecommendStyleData(id: activeId);
+  final maxUpdatedAt = current.updatedAtMs >= legacy.updatedAtMs
+      ? current.updatedAtMs
+      : legacy.updatedAtMs;
+  final usesProfiles =
+      current.usesStyleProfiles ||
+      legacy.usesStyleProfiles ||
+      mergedNames.length > 1 ||
+      activeId != recommendDefaultStyleId ||
+      nextSeq > 1;
+
+  return RecommendStoredState(
+    enabled: current.enabled || legacy.enabled,
+    feedback: activeData.feedback,
+    folderSnapshot: activeData.folderSnapshot,
+    importedTags: activeData.importedTags,
+    updatedAtMs: maxUpdatedAt > 0 ? maxUpdatedAt : nowMs,
+    includeImplicitHistory: activeData.includeImplicitHistory,
+    activeStyleId: activeId,
+    styleNames: Map<String, String>.unmodifiable(mergedNames),
+    otherStyles: Map<String, RecommendStyleData>.unmodifiable(mergedData),
+    styleSequence: nextSeq,
+    rev: current.rev,
+    usesStyleProfiles: usesProfiles,
+  );
+}
+
+RecommendStyleData _mergeStyleData({
+  required String id,
+  required RecommendStyleData current,
+  required RecommendStyleData legacy,
+}) {
+  if (legacy.isEmpty) {
+    return current;
+  }
+  if (current.isEmpty) {
+    return RecommendStyleData(
+      id: id,
+      feedback: legacy.feedback,
+      folderSnapshot: legacy.folderSnapshot,
+      importedTags: legacy.importedTags,
+      updatedAtMs: legacy.updatedAtMs,
+      includeImplicitHistory: legacy.includeImplicitHistory,
+    );
+  }
+  final mergedFeedback = <int, RecommendFeedbackEntry>{...current.feedback};
+  for (final entry in legacy.feedback.entries) {
+    final incoming = entry.value;
+    if (!incoming.isValid) continue;
+    final existing = mergedFeedback[entry.key];
+    if (existing == null || incoming.updatedAtMs > existing.updatedAtMs) {
+      mergedFeedback[entry.key] = incoming;
+    }
+  }
+  final mergedImported = _mergeImportedTags(
+    current: current.importedTags,
+    legacy: legacy.importedTags,
+  );
+  final mergedFolder = _mergeFolderSnapshots(
+    current: current.folderSnapshot,
+    legacy: legacy.folderSnapshot,
+  );
+  final updatedAt = current.updatedAtMs >= legacy.updatedAtMs
+      ? current.updatedAtMs
+      : legacy.updatedAtMs;
+  return RecommendStyleData(
+    id: id,
+    feedback: Map<int, RecommendFeedbackEntry>.unmodifiable(mergedFeedback),
+    folderSnapshot: mergedFolder,
+    importedTags: mergedImported,
+    updatedAtMs: updatedAt,
+    includeImplicitHistory: current.includeImplicitHistory,
+  );
+}
+
+RecommendImportedTags _mergeImportedTags({
+  required RecommendImportedTags current,
+  required RecommendImportedTags legacy,
+}) {
+  if (legacy.isEmpty) return current;
+  if (current.isEmpty) return legacy;
+  final currentIsNewer = current.updatedAtMs >= legacy.updatedAtMs;
+  final primary = currentIsNewer ? current : legacy;
+  final secondary = currentIsNewer ? legacy : current;
+  final plan = primary.planImport(
+    newOrderedTags: primary.orderedTags,
+    newExcludedTags: <String>[
+      ...primary.excludedTags,
+      ...secondary.excludedTags,
+    ],
+    replace: true,
+  );
+  final combined = plan.tags.planImport(
+    newOrderedTags: <String>[...primary.orderedTags, ...secondary.orderedTags],
+    newExcludedTags: const <String>[],
+    replace: false,
+  );
+  final mergedAt = currentIsNewer ? current.updatedAtMs : legacy.updatedAtMs;
+  return RecommendImportedTags(
+    orderedTags: combined.tags.orderedTags,
+    excludedTags: combined.tags.excludedTags,
+    updatedAtMs: mergedAt,
+  );
+}
+
+RecommendFolderSnapshot? _mergeFolderSnapshots({
+  required RecommendFolderSnapshot? current,
+  required RecommendFolderSnapshot? legacy,
+}) {
+  if (legacy == null) return current;
+  if (current == null) return legacy;
+  final currentIsNewer = current.capturedAtMs >= legacy.capturedAtMs;
+  final primary = currentIsNewer ? current : legacy;
+  final secondary = currentIsNewer ? legacy : current;
+  if (current.folderId != legacy.folderId) {
+    return primary;
+  }
+  final mergedWholeFolder = primary.wholeFolder || secondary.wholeFolder;
+  final idLimit = mergedWholeFolder
+      ? maxWholeFolderWorks
+      : maxRecommendFolderWorkIds;
+  final taggedSet = <int>{...primary.taggedWorkIds, ...secondary.taggedWorkIds};
+  final mergedTagged = taggedSet.toList()..sort();
+  final cappedTagged = mergedTagged.length <= idLimit
+      ? mergedTagged
+      : mergedTagged.sublist(mergedTagged.length - idLimit);
+  final cappedTaggedSet = cappedTagged.toSet();
+
+  final untaggedSet = <int>{
+    ...primary.untaggedWorkIds,
+    ...secondary.untaggedWorkIds,
+  }..removeWhere(cappedTaggedSet.contains);
+  final mergedUntagged = untaggedSet.toList()..sort();
+  final cappedUntagged =
+      mergedUntagged.length <= maxRecommendUntaggedFolderExclusionIds
+      ? mergedUntagged
+      : mergedUntagged.sublist(
+          mergedUntagged.length - maxRecommendUntaggedFolderExclusionIds,
+        );
+
+  final mergedFetchedTags = <int, List<String>>{};
+  var fetchedBytes = 0;
+  void addFetched(int workId, List<String> tags) {
+    if (!cappedTaggedSet.contains(workId) ||
+        mergedFetchedTags.containsKey(workId) ||
+        tags.isEmpty) {
+      return;
+    }
+    final nextBytes =
+        fetchedBytes + estimateRecommendFetchedTagEntryBytes(workId, tags);
+    if (nextBytes > maxWholeFolderFetchedTagBytes) return;
+    mergedFetchedTags[workId] = tags;
+    fetchedBytes = nextBytes;
+  }
+
+  for (final id in cappedTagged) {
+    final pTags = primary.fetchedTags[id];
+    if (pTags != null && pTags.isNotEmpty) {
+      addFetched(id, pTags);
+      continue;
+    }
+    final sTags = secondary.fetchedTags[id];
+    if (sTags != null && sTags.isNotEmpty) {
+      addFetched(id, sTags);
+    }
+  }
+
+  final maxMissing = primary.missingTagCount >= secondary.missingTagCount
+      ? primary.missingTagCount
+      : secondary.missingTagCount;
+  final mergedMaxPage = primary.maxPage >= secondary.maxPage
+      ? primary.maxPage
+      : secondary.maxPage;
+  final mergedFetchedPages = primary.fetchedPages >= secondary.fetchedPages
+      ? primary.fetchedPages
+      : secondary.fetchedPages;
+  int? mergedMaxBooks;
+  if (mergedWholeFolder) {
+    final pMax = primary.maxBooks;
+    final sMax = secondary.maxBooks;
+    if (pMax != null || sMax != null) {
+      final candidate = (pMax ?? 0) >= (sMax ?? 0) ? (pMax ?? 0) : (sMax ?? 0);
+      final minNeeded = cappedTagged.length + maxMissing;
+      final effective = candidate >= minNeeded ? candidate : minNeeded;
+      mergedMaxBooks = effective <= maxWholeFolderWorks ? effective : null;
+    }
+  }
+
+  return RecommendFolderSnapshot(
+    folderId: primary.folderId,
+    folderName: primary.folderName,
+    taggedWorkIds: cappedTagged,
+    untaggedWorkIds: cappedUntagged,
+    missingTagCount: maxMissing,
+    fetchedPages: mergedFetchedPages,
+    maxPage: mergedMaxPage >= mergedFetchedPages
+        ? mergedMaxPage
+        : mergedFetchedPages,
+    capturedAtMs: primary.capturedAtMs,
+    wholeFolder: mergedWholeFolder,
+    maxBooks: mergedMaxBooks,
+    fetchedTags: mergedFetchedTags,
+  );
 }

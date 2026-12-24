@@ -347,4 +347,69 @@ void main() {
       expect(fallback[items[1].stableKey]?.tags, isEmpty);
     },
   );
+
+  test(
+    'DiscoverRuleTarget scopes targets per kind and formats completed display labels',
+    () {
+      expect(DiscoverRuleTarget.completed.id, 'completed');
+      expect(DiscoverRuleTarget.completed.label, '已读至末页');
+
+      expect(DiscoverRuleTarget.allowedFor(DiscoverRuleKind.subscribe), const [
+        DiscoverRuleTarget.title,
+        DiscoverRuleTarget.tag,
+        DiscoverRuleTarget.uploader,
+        DiscoverRuleTarget.completed,
+      ]);
+      expect(
+        DiscoverRuleTarget.allowedFor(DiscoverRuleKind.keepException),
+        const [
+          DiscoverRuleTarget.title,
+          DiscoverRuleTarget.tag,
+          DiscoverRuleTarget.uploader,
+          DiscoverRuleTarget.completed,
+        ],
+      );
+      expect(
+        DiscoverRuleTarget.allowedFor(DiscoverRuleKind.exclude),
+        DiscoverRuleTarget.values,
+      );
+
+      const completedRule = DiscoverRule(
+        id: 'done-1',
+        kind: DiscoverRuleKind.exclude,
+        keyword: 'completed',
+        target: DiscoverRuleTarget.completed,
+      );
+      const completedRuleWithNote = DiscoverRule(
+        id: 'done-2',
+        kind: DiscoverRuleKind.exclude,
+        keyword: 'completed',
+        note: '本地记录',
+        target: DiscoverRuleTarget.completed,
+      );
+      const titleRule = DiscoverRule(
+        id: 'title-1',
+        kind: DiscoverRuleKind.subscribe,
+        keyword: 'completed',
+        target: DiscoverRuleTarget.title,
+      );
+
+      expect(completedRule.displayKeyword, '已读至末页');
+      expect(titleRule.displayKeyword, 'completed');
+      expect(
+        const DiscoverRuleMatch(
+          rule: completedRule,
+          viaScriptConvert: false,
+        ).formatLabel(),
+        '已读至末页',
+      );
+      expect(
+        const DiscoverRuleMatch(
+          rule: completedRuleWithNote,
+          viaScriptConvert: false,
+        ).formatLabel(),
+        '已读至末页·本地记录',
+      );
+    },
+  );
 }

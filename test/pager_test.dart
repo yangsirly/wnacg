@@ -17,7 +17,10 @@ void main() {
   setUp(() async {
     temp = await Directory.systemTemp.createTemp('pager-');
     await initStorage(root: temp.path);
-    await writeProperty('pager_controller_mode', PagerControllerMode.pager.toString());
+    await writeProperty(
+      'pager_controller_mode',
+      PagerControllerMode.pager.toString(),
+    );
     await initPagerControllerMode();
     await initPagerViewMode();
     await initPagerColumnCount();
@@ -27,15 +30,27 @@ void main() {
     await temp.delete(recursive: true);
   });
 
-  testWidgets('jump to 20, advance to 21, stop at last page and go back', (tester) async {
+  testWidgets('jump to 20, advance to 21, stop at last page and go back', (
+    tester,
+  ) async {
     final requested = <int>[];
-    await tester.pumpWidget(MaterialApp(home: Scaffold(body: ComicPager(
-      showViewedMark: false,
-      onPage: (page) async {
-        requested.add(page);
-        return FetchComicResult(comics: const [], currentPage: page, maxPage: 21);
-      },
-    ))));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ComicPager(
+            showViewedMark: false,
+            onPage: (page) async {
+              requested.add(page);
+              return FetchComicResult(
+                comics: const [],
+                currentPage: page,
+                maxPage: 21,
+              );
+            },
+          ),
+        ),
+      ),
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.text('第 1 / 21 页'));
     await tester.pumpAndSettle();
@@ -46,7 +61,14 @@ void main() {
     await tester.tap(find.text('下一页'));
     await tester.pumpAndSettle();
     expect(find.text('第 21 / 21 页'), findsOneWidget);
-    expect(tester.widget<MaterialButton>(find.widgetWithText(MaterialButton, '下一页')).onPressed, isNull);
+    expect(
+      tester
+          .widget<InkWell>(
+            find.ancestor(of: find.text('下一页'), matching: find.byType(InkWell)),
+          )
+          .onTap,
+      isNull,
+    );
     await tester.tap(find.text('上一页'));
     await tester.pumpAndSettle();
     expect(requested, [1, 20, 21, 20]);
@@ -58,32 +80,40 @@ void main() {
       final requested = <int>[];
       var attempts = 0;
 
-      await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-          body: ComicPager(
-            showViewedMark: false,
-            onPage: (page) {
-              requested.add(page);
-              attempts++;
-              if (attempts == 1) {
-                return Future<FetchComicResult>.error(
-                  const SocketException("Failed host lookup: 'www.wnacg.buzz'"),
-                );
-              }
-              if (attempts == 2) {
-                return (() async {
-                  throw const SocketException(
-                    "Failed host lookup: 'www.wnacg.buzz'",
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ComicPager(
+              showViewedMark: false,
+              onPage: (page) {
+                requested.add(page);
+                attempts++;
+                if (attempts == 1) {
+                  return Future<FetchComicResult>.error(
+                    const SocketException(
+                      "Failed host lookup: 'www.wnacg.buzz'",
+                    ),
                   );
-                })();
-              }
-              return Future<FetchComicResult>.value(
-                FetchComicResult(comics: const [], currentPage: page, maxPage: 5),
-              );
-            },
+                }
+                if (attempts == 2) {
+                  return (() async {
+                    throw const SocketException(
+                      "Failed host lookup: 'www.wnacg.buzz'",
+                    );
+                  })();
+                }
+                return Future<FetchComicResult>.value(
+                  FetchComicResult(
+                    comics: const [],
+                    currentPage: page,
+                    maxPage: 5,
+                  ),
+                );
+              },
+            ),
           ),
         ),
-      ));
+      );
       await tester.pump();
       await tester.pump();
       expect(tester.takeException(), isNull);
@@ -124,19 +154,21 @@ void main() {
       });
 
       final requested = <int>[];
-      await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-          body: ComicPager(
-            showViewedMark: false,
-            onPage: (page) async {
-              requested.add(page);
-              throw const SocketException(
-                "Failed host lookup: 'www.wnacg.buzz'",
-              );
-            },
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ComicPager(
+              showViewedMark: false,
+              onPage: (page) async {
+                requested.add(page);
+                throw const SocketException(
+                  "Failed host lookup: 'www.wnacg.buzz'",
+                );
+              },
+            ),
           ),
         ),
-      ));
+      );
       await tester.pump();
       await tester.pump();
       expect(tester.takeException(), isNull);
@@ -183,26 +215,32 @@ void main() {
         final requested = <int>[];
         var attempts = 0;
 
-        await tester.pumpWidget(MaterialApp(
-          home: Scaffold(
-            body: ComicPager(
-              showViewedMark: false,
-              onPage: (page) {
-                requested.add(page);
-                attempts++;
-                if (attempts == 1) {
-                  throw syncError;
-                }
-                if (attempts == 2) {
-                  return Future<FetchComicResult>.error(formatError);
-                }
-                return Future<FetchComicResult>.value(
-                  FetchComicResult(comics: const [], currentPage: page, maxPage: 3),
-                );
-              },
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ComicPager(
+                showViewedMark: false,
+                onPage: (page) {
+                  requested.add(page);
+                  attempts++;
+                  if (attempts == 1) {
+                    throw syncError;
+                  }
+                  if (attempts == 2) {
+                    return Future<FetchComicResult>.error(formatError);
+                  }
+                  return Future<FetchComicResult>.value(
+                    FetchComicResult(
+                      comics: const [],
+                      currentPage: page,
+                      maxPage: 3,
+                    ),
+                  );
+                },
+              ),
             ),
           ),
-        ));
+        );
         await tester.pump();
         await tester.pump();
         expect(tester.takeException(), isNull);
@@ -211,7 +249,10 @@ void main() {
         expect(find.text('啊哦, 被玩坏了'), findsOneWidget);
         expect(find.text('(点击刷新)'), findsOneWidget);
         expect(find.textContaining('sync parse failure'), findsNothing);
-        expect(find.bySemanticsLabel(RegExp('sync parse failure')), findsNothing);
+        expect(
+          find.bySemanticsLabel(RegExp('sync parse failure')),
+          findsNothing,
+        );
         final firstError = tester.widget<ContentError>(
           find.byType(ContentError),
         );
@@ -237,10 +278,7 @@ void main() {
         expect(secondError.showDetail, isFalse);
         expect(secondError.error, same(formatError));
         expect(secondError.error, isA<FormatException>());
-        expect(
-          (secondError.error! as FormatException).message,
-          'bad payload',
-        );
+        expect((secondError.error! as FormatException).message, 'bad payload');
         expect(requested, [1, 1]);
 
         await tester.tap(find.text('(点击刷新)'));
@@ -262,33 +300,45 @@ void main() {
       var page2Attempts = 0;
       final page3Completer = Completer<FetchComicResult>();
 
-      await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-          body: ComicPager(
-            showViewedMark: false,
-            onPage: (page) {
-              requested.add(page);
-              if (page == 1) {
-                return Future<FetchComicResult>.value(
-                  FetchComicResult(comics: const [], currentPage: 1, maxPage: 3),
-                );
-              }
-              if (page == 2) {
-                page2Attempts++;
-                if (page2Attempts == 1) {
-                  return Future<FetchComicResult>.error(
-                    const SocketException("Failed host lookup: 'www.wnacg.buzz'"),
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ComicPager(
+              showViewedMark: false,
+              onPage: (page) {
+                requested.add(page);
+                if (page == 1) {
+                  return Future<FetchComicResult>.value(
+                    FetchComicResult(
+                      comics: const [],
+                      currentPage: 1,
+                      maxPage: 3,
+                    ),
                   );
                 }
-                return Future<FetchComicResult>.value(
-                  FetchComicResult(comics: const [], currentPage: 2, maxPage: 3),
-                );
-              }
-              return page3Completer.future;
-            },
+                if (page == 2) {
+                  page2Attempts++;
+                  if (page2Attempts == 1) {
+                    return Future<FetchComicResult>.error(
+                      const SocketException(
+                        "Failed host lookup: 'www.wnacg.buzz'",
+                      ),
+                    );
+                  }
+                  return Future<FetchComicResult>.value(
+                    FetchComicResult(
+                      comics: const [],
+                      currentPage: 2,
+                      maxPage: 3,
+                    ),
+                  );
+                }
+                return page3Completer.future;
+              },
+            ),
           ),
         ),
-      ));
+      );
       await tester.pumpAndSettle();
       expect(find.text('第 1 / 3 页'), findsOneWidget);
 

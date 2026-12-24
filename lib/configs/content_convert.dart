@@ -290,6 +290,7 @@ Future<void> chooseContentConvertMode(BuildContext context) async {
     context,
     title: '繁简转换',
     values: options,
+    currentValue: _mode,
   );
   if (selected == null) {
     return;

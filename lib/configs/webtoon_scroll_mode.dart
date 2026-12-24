@@ -1,27 +1,19 @@
 import 'package:flutter/material.dart';
 
-import '../basic/commons.dart';
 import '../basic/methods.dart';
+import 'enum_config_helper.dart';
 
-enum WebToonScrollMode {
-  image,
-  screen,
-}
+enum WebToonScrollMode { image, screen }
 
 const _propertyName = "webtoonScrollMode";
 late WebToonScrollMode _webToonScrollMode;
 
 Future initWebToonScrollMode() async {
-  _webToonScrollMode = _fromString(await methods.loadProperty(k: _propertyName));
-}
-
-WebToonScrollMode _fromString(String valueForm) {
-  for (var value in WebToonScrollMode.values) {
-    if (value.toString() == valueForm) {
-      return value;
-    }
-  }
-  return WebToonScrollMode.image;
+  _webToonScrollMode = parseEnumValue(
+    await methods.loadProperty(k: _propertyName),
+    WebToonScrollMode.values,
+    WebToonScrollMode.image,
+  );
 }
 
 WebToonScrollMode get currentWebToonScrollMode => _webToonScrollMode;
@@ -36,17 +28,13 @@ String webToonScrollModeName(WebToonScrollMode mode) {
 }
 
 Future chooseWebToonScrollMode(BuildContext context) async {
-  final Map<String, WebToonScrollMode> map = {};
-  for (var element in WebToonScrollMode.values) {
-    map[webToonScrollModeName(element)] = element;
-  }
-  final newMode = await chooseMapDialog(
+  await chooseAndSaveEnumConfig<WebToonScrollMode>(
     context,
-    title: "请选择 WebToon 滚动方式",
-    values: map,
+    title: "请选择连续滚动方式",
+    propertyKey: _propertyName,
+    values: WebToonScrollMode.values,
+    labelBuilder: webToonScrollModeName,
+    currentValue: _webToonScrollMode,
+    onSelected: (target) => _webToonScrollMode = target,
   );
-  if (newMode != null) {
-    await methods.saveProperty(k: _propertyName, v: "$newMode");
-    _webToonScrollMode = newMode;
-  }
 }

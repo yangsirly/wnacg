@@ -108,7 +108,10 @@ SnackBarThemeData _buildSnackBarTheme({
   disabledActionTextColor: Colors.white54,
 );
 
+const _appCardTheme = CardThemeData(clipBehavior: Clip.antiAlias);
+
 final _origin = ThemeData.light(useMaterial3: false).copyWith(
+  cardTheme: _appCardTheme,
   pageTransitionsTheme: appPageTransitionsTheme,
   snackBarTheme: _buildSnackBarTheme(
     backgroundColor: const Color(0xFF2B2B2B),
@@ -118,6 +121,7 @@ final _origin = ThemeData.light(useMaterial3: false).copyWith(
 
 final _pink = ThemeData.light(useMaterial3: false).copyWith(
   brightness: Brightness.light,
+  cardTheme: _appCardTheme,
   colorScheme: ColorScheme.light(secondary: Colors.pink.shade200),
   listTileTheme: ListTileThemeData(
     selectedTileColor: Colors.black.withValues(alpha: 0.05),
@@ -155,6 +159,7 @@ final _pink = ThemeData.light(useMaterial3: false).copyWith(
 
 final _dark = ThemeData.dark(useMaterial3: false).copyWith(
   brightness: Brightness.dark,
+  cardTheme: _appCardTheme,
   colorScheme: ColorScheme.dark(secondary: Colors.pink.shade200),
   listTileTheme: const ListTileThemeData(
     selectedTileColor: Color(0x1FFFFFFF),
@@ -206,6 +211,7 @@ ThemeData _buildNeutralTheme(Brightness brightness) {
       );
   return ThemeData(
     useMaterial3: false,
+    cardTheme: _appCardTheme,
     colorScheme: scheme,
     scaffoldBackgroundColor: background,
     appBarTheme: AppBarTheme(
@@ -340,6 +346,7 @@ Widget _themeSetting({required bool darkSlot}) {
           final choice = await chooseMapDialog<String>(
             context,
             title: darkSlot ? '选择深色模式主题' : '选择主题',
+            currentValue: _isNeutralPreset(code) ? _neutralPresetCode : code,
             values: darkSlot
                 ? const {
                     _neutralPresetLabel: _neutralPresetCode,

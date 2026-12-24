@@ -1,3 +1,5 @@
+import 'dart:async' show unawaited;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -5,8 +7,37 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:wnacg/backend/account.dart';
 import 'package:wnacg/backend/favorite_import/credential_store.dart';
 import 'package:wnacg/backend/favorite_import/eh_favorites.dart';
+import 'package:wnacg/screens/components/official_webview_scaffold.dart';
 
 const Key ehCookieLoginDoneKey = Key('EH_COOKIE_LOGIN_DONE');
+const Key ehCookieLoginReloadButtonKey = Key('EH_COOKIE_LOGIN_RELOAD');
+const Key ehCookieLoginProgressBarKey = Key('EH_COOKIE_LOGIN_PROGRESS_BAR');
+const Key ehCookieLoginStaticProgressKey = Key(
+  'EH_COOKIE_LOGIN_STATIC_PROGRESS',
+);
+const Key ehCookieLoginBlockedBannerKey = Key('EH_COOKIE_LOGIN_BLOCKED_BANNER');
+const Key ehCookieLoginBlockedDismissKey = Key(
+  'EH_COOKIE_LOGIN_BLOCKED_DISMISS',
+);
+const Key ehCookieLoginErrorPanelKey = Key('EH_COOKIE_LOGIN_ERROR_PANEL');
+const Key ehCookieLoginErrorReloadButtonKey = Key(
+  'EH_COOKIE_LOGIN_ERROR_RELOAD',
+);
+const Key ehCookieLoginErrorManualButtonKey = Key(
+  'EH_COOKIE_LOGIN_ERROR_MANUAL',
+);
+const Key ehCookieLoginHttpErrorBannerKey = Key(
+  'EH_COOKIE_LOGIN_HTTP_ERROR_BANNER',
+);
+const Key ehCookieLoginHttpErrorReloadButtonKey = Key(
+  'EH_COOKIE_LOGIN_HTTP_ERROR_RELOAD',
+);
+const Key ehCookieLoginHttpErrorManualButtonKey = Key(
+  'EH_COOKIE_LOGIN_HTTP_ERROR_MANUAL',
+);
+const Key ehCookieLoginHttpErrorDismissButtonKey = Key(
+  'EH_COOKIE_LOGIN_HTTP_ERROR_DISMISS',
+);
 const Key ehCookieLoginSwitchManualKey = Key('EH_COOKIE_LOGIN_SWITCH_MANUAL');
 const Key ehManualCookiePasteKey = Key('EH_MANUAL_COOKIE_PASTE');
 const Key ehManualCookieParseTextKey = Key('EH_MANUAL_COOKIE_PARSE_TEXT');
@@ -68,26 +99,96 @@ Future<EhCredentials?> showEhManualCookieDialog(
   );
 }
 
+const String _ehLoginEntryUrl =
+    'https://forums.e-hentai.org/index.php?act=Login&CODE=00';
+
+@visibleForTesting
+class EhCookieLoginWebViewTestBridge {
+  final Uri initialUri;
+  final void Function(double progress) setProgress;
+  final Future<NavigationActionPolicy> Function(
+    Uri? target, {
+    bool isForMainFrame,
+  })
+  handleNavigationAction;
+  final void Function(Uri? url) handleLoadStart;
+  final void Function(Uri? url) handleLoadStop;
+  final bool Function({
+    bool isForMainFrame,
+    WebResourceErrorType? errorType,
+    String? description,
+    Uri? url,
+  })
+  handleReceivedError;
+  final bool Function({
+    bool isForMainFrame,
+    required int? statusCode,
+    String? reasonPhrase,
+    Uri? url,
+  })
+  handleReceivedHttpError;
+  final void Function(VoidCallback onReload) registerReloadHandler;
+
+  const EhCookieLoginWebViewTestBridge({
+    required this.initialUri,
+    required this.setProgress,
+    required this.handleNavigationAction,
+    required this.handleLoadStart,
+    required this.handleLoadStop,
+    required this.handleReceivedError,
+    required this.handleReceivedHttpError,
+    required this.registerReloadHandler,
+  });
+}
+
 /// Phone login for E-Hentai. Only `e-hentai.org`, the forum host, and
 /// Cloudflare challenge endpoints are allowed. The returned header contains
 /// `ipb_member_id`, `ipb_pass_hash`, and optional `igneous`.
 class EhCookieLoginScreen extends StatefulWidget {
-  const EhCookieLoginScreen({super.key});
+  @visibleForTesting
+  final Widget Function(
+    BuildContext context,
+    EhCookieLoginWebViewTestBridge bridge,
+  )?
+  webViewBuilderForTest;
+  @visibleForTesting
+  final Future<EhCredentials?> Function(BuildContext context)?
+  openManualCookieDialogForTest;
+
+  const EhCookieLoginScreen({
+    super.key,
+    this.webViewBuilderForTest,
+    this.openManualCookieDialogForTest,
+  });
 
   @override
   State<EhCookieLoginScreen> createState() => _EhCookieLoginScreenState();
 }
 
 class _EhCookieLoginScreenState extends State<EhCookieLoginScreen> {
+  final ValueNotifier<double> _progress = ValueNotifier<double>(0);
+  final OfficialWebViewRecoveryController _recovery =
+      OfficialWebViewRecoveryController();
   InAppWebViewController? _controller;
+  VoidCallback? _testReloadHandler;
   var _saving = false;
+  var _blockedNavigation = false;
   String? _error;
+
+  @override
+  void dispose() {
+    _progress.dispose();
+    _recovery.dispose();
+    super.dispose();
+  }
 
   Future<void> _switchToManualImport() async {
     if (_saving) {
       return;
     }
-    final credentials = await showEhManualCookieDialog(context);
+    final openDialog =
+        widget.openManualCookieDialogForTest ?? showEhManualCookieDialog;
+    final credentials = await openDialog(context);
     if (!mounted || credentials == null) {
       return;
     }
@@ -99,6 +200,86 @@ class _EhCookieLoginScreenState extends State<EhCookieLoginScreen> {
       return;
     }
     Navigator.of(context).pop(ready);
+  }
+
+  Future<NavigationActionPolicy> _handleNavigationAction({
+    required Uri? target,
+    required bool isForMainFrame,
+  }) async {
+    if (!isForMainFrame) {
+      return NavigationActionPolicy.ALLOW;
+    }
+    if (isAllowedEhLoginUrl(target)) {
+      if (_blockedNavigation && mounted) {
+        setState(() => _blockedNavigation = false);
+      }
+      return NavigationActionPolicy.ALLOW;
+    }
+    if (mounted) {
+      setState(() => _blockedNavigation = true);
+    }
+    return NavigationActionPolicy.CANCEL;
+  }
+
+  void _handleLoadStart(Uri? url) {
+    if (_progress.value <= 0 || _progress.value >= 1) {
+      _progress.value = 0.1;
+    }
+    if (_blockedNavigation && isAllowedEhLoginUrl(url) && mounted) {
+      setState(() => _blockedNavigation = false);
+    }
+  }
+
+  void _handleLoadStop(Uri? url) {
+    _progress.value = 1.0;
+  }
+
+  bool _handleReceivedError({
+    required bool isForMainFrame,
+    WebResourceErrorType? errorType,
+    String? description,
+    Uri? url,
+  }) {
+    final recorded = _recovery.handleReceivedError(
+      isForMainFrame: isForMainFrame,
+      errorType: errorType,
+      description: description,
+      url: url,
+    );
+    if (recorded) {
+      _progress.value = 0;
+    }
+    return recorded;
+  }
+
+  bool _handleReceivedHttpError({
+    required bool isForMainFrame,
+    required int? statusCode,
+    String? reasonPhrase,
+    Uri? url,
+  }) {
+    return _recovery.handleReceivedHttpError(
+      isForMainFrame: isForMainFrame,
+      statusCode: statusCode,
+      reasonPhrase: reasonPhrase,
+      url: url,
+    );
+  }
+
+  Future<void> _reloadPage() async {
+    if (_saving || !mounted) return;
+    if (_blockedNavigation || _error != null) {
+      setState(() {
+        _blockedNavigation = false;
+        _error = null;
+      });
+    }
+    await _recovery.reload(
+      controller: _controller,
+      entryUri: Uri.parse(_ehLoginEntryUrl),
+      headers: ehWebViewRequestHeaders,
+      onTestReload: _testReloadHandler,
+    );
   }
 
   Future<void> _finish() async {
@@ -148,86 +329,221 @@ class _EhCookieLoginScreenState extends State<EhCookieLoginScreen> {
     }
   }
 
+  Widget _buildWebView(BuildContext context) {
+    final entryUri = Uri.parse(_ehLoginEntryUrl);
+    final testBuilder = widget.webViewBuilderForTest;
+    if (testBuilder != null) {
+      return testBuilder(
+        context,
+        EhCookieLoginWebViewTestBridge(
+          initialUri: entryUri,
+          setProgress: (value) => _progress.value = value,
+          handleNavigationAction: (target, {bool isForMainFrame = true}) =>
+              _handleNavigationAction(
+                target: target,
+                isForMainFrame: isForMainFrame,
+              ),
+          handleLoadStart: _handleLoadStart,
+          handleLoadStop: _handleLoadStop,
+          handleReceivedError:
+              ({
+                bool isForMainFrame = true,
+                WebResourceErrorType? errorType,
+                String? description,
+                Uri? url,
+              }) => _handleReceivedError(
+                isForMainFrame: isForMainFrame,
+                errorType: errorType,
+                description: description,
+                url: url,
+              ),
+          handleReceivedHttpError:
+              ({
+                bool isForMainFrame = true,
+                required int? statusCode,
+                String? reasonPhrase,
+                Uri? url,
+              }) => _handleReceivedHttpError(
+                isForMainFrame: isForMainFrame,
+                statusCode: statusCode,
+                reasonPhrase: reasonPhrase,
+                url: url,
+              ),
+          registerReloadHandler: (handler) => _testReloadHandler = handler,
+        ),
+      );
+    }
+
+    final userAgent = buildEhWebViewUserAgent();
+    return InAppWebView(
+      initialUrlRequest: URLRequest(
+        url: WebUri(_ehLoginEntryUrl),
+        headers: ehWebViewRequestHeaders,
+      ),
+      initialSettings: InAppWebViewSettings(
+        userAgent: userAgent,
+        javaScriptEnabled: true,
+        domStorageEnabled: true,
+        thirdPartyCookiesEnabled: true,
+        sharedCookiesEnabled: true,
+        javaScriptCanOpenWindowsAutomatically: true,
+        supportMultipleWindows: false,
+        mixedContentMode: MixedContentMode.MIXED_CONTENT_COMPATIBILITY_MODE,
+        preferredContentMode: UserPreferredContentMode.MOBILE,
+      ),
+      onWebViewCreated: (controller) => _controller = controller,
+      onProgressChanged: (_, progress) => _progress.value = progress / 100.0,
+      onLoadStart: (_, url) => _handleLoadStart(url),
+      onLoadStop: (_, url) => _handleLoadStop(url),
+      onReceivedError: (_, request, error) => _handleReceivedError(
+        isForMainFrame: request.isForMainFrame == true,
+        errorType: error.type,
+        description: error.description,
+        url: request.url,
+      ),
+      onReceivedHttpError: (_, request, response) => _handleReceivedHttpError(
+        isForMainFrame: request.isForMainFrame == true,
+        statusCode: response.statusCode,
+        reasonPhrase: response.reasonPhrase,
+        url: request.url,
+      ),
+      shouldOverrideUrlLoading: (_, action) => _handleNavigationAction(
+        target: action.request.url,
+        isForMainFrame: action.isForMainFrame,
+      ),
+    );
+  }
+
+  Widget? _buildInlineBanner(BuildContext context) {
+    if (_recovery.hasLoadError) {
+      return null;
+    }
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    if (_blockedNavigation) {
+      final bg = isDark
+          ? Colors.amber.shade900.withAlpha(110)
+          : Colors.amber.shade50;
+      final fg = isDark ? Colors.amber.shade200 : Colors.orange.shade900;
+      return OfficialWebViewStatusBanner(
+        key: ehCookieLoginBlockedBannerKey,
+        backgroundColor: bg,
+        foregroundColor: fg,
+        icon: Icons.block_outlined,
+        text: '已拦截非 E-Hentai 登录域名的跳转，请留在当前页面完成登录。',
+        trailing: IconButton(
+          key: ehCookieLoginBlockedDismissKey,
+          tooltip: '关闭提示',
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          onPressed: () => setState(() => _blockedNavigation = false),
+          icon: Icon(Icons.close, size: 16, color: fg),
+        ),
+      );
+    }
+    final httpError = _recovery.httpError;
+    if (httpError != null) {
+      return OfficialWebViewHttpErrorBanner(
+        key: ehCookieLoginHttpErrorBannerKey,
+        error: httpError,
+        isMirrorScoped: false,
+        onReload: _saving ? null : () => unawaited(_reloadPage()),
+        secondaryLabel: '改用手动导入 Cookie',
+        secondaryIcon: Icons.paste,
+        onSecondaryAction: _saving
+            ? null
+            : () => unawaited(_switchToManualImport()),
+        onDismiss: _recovery.dismissHttpError,
+        reloadButtonKey: ehCookieLoginHttpErrorReloadButtonKey,
+        secondaryButtonKey: ehCookieLoginHttpErrorManualButtonKey,
+        dismissButtonKey: ehCookieLoginHttpErrorDismissButtonKey,
+      );
+    }
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final userAgent = buildEhWebViewUserAgent();
+    final theme = Theme.of(context);
+    final actionFg = OfficialWebViewConfig.appBarActionForeground(theme);
     return Scaffold(
       appBar: AppBar(
         title: const Text('登录 E-Hentai'),
         actions: [
+          OfficialWebViewReloadButton(
+            key: ehCookieLoginReloadButtonKey,
+            onPressed: _saving ? null : () => unawaited(_reloadPage()),
+          ),
           TextButton(
             key: ehCookieLoginDoneKey,
             onPressed: _saving ? null : _finish,
             child: Text(_saving ? '读取中' : '完成'),
           ),
         ],
+        bottom: OfficialWebViewProgressBar(
+          progress: _progress,
+          color: actionFg,
+          progressBarKey: ehCookieLoginProgressBarKey,
+          staticProgressKey: ehCookieLoginStaticProgressKey,
+        ),
       ),
-      body: Column(
-        children: [
-          if (_error != null)
-            MaterialBanner(
-              content: Text(_error!),
-              actions: [
-                TextButton(
-                  onPressed: () => setState(() => _error = null),
-                  child: const Text('知道了'),
+      body: ListenableBuilder(
+        listenable: _recovery,
+        builder: (context, _) {
+          final inlineBanner = _buildInlineBanner(context);
+          return Column(
+            children: [
+              if (_error != null)
+                MaterialBanner(
+                  content: Text(_error!),
+                  actions: [
+                    TextButton(
+                      onPressed: () => setState(() => _error = null),
+                      child: const Text('知道了'),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Text(
-                  '在页面里登录论坛账号，完成后点右上角『完成』。若卡在 Cloudflare 验证，可一键改用手动导入 Cookie。',
-                ),
-                const SizedBox(height: 6),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: OutlinedButton.icon(
-                    key: ehCookieLoginSwitchManualKey,
-                    onPressed: _saving ? null : _switchToManualImport,
-                    icon: const Icon(Icons.paste, size: 18),
-                    label: const Text('改用手动导入 Cookie'),
+              ?inlineBanner,
+              if (!_recovery.hasLoadError)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const Text(
+                        '在页面里登录论坛账号，完成后点右上角『完成』。若卡在 Cloudflare 验证，可一键改用手动导入 Cookie。',
+                      ),
+                      const SizedBox(height: 6),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: OutlinedButton.icon(
+                          key: ehCookieLoginSwitchManualKey,
+                          onPressed: _saving ? null : _switchToManualImport,
+                          icon: const Icon(Icons.paste, size: 18),
+                          label: const Text('改用手动导入 Cookie'),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              ],
-            ),
-          ),
-          Expanded(
-            child: InAppWebView(
-              initialUrlRequest: URLRequest(
-                url: WebUri(
-                  'https://forums.e-hentai.org/index.php?act=Login&CODE=00',
+              Expanded(
+                child: OfficialWebViewRecoveryBody(
+                  controller: _recovery,
+                  isMirrorScoped: false,
+                  onReload: _saving ? null : () => unawaited(_reloadPage()),
+                  secondaryLabel: '改用手动导入 Cookie',
+                  secondaryIcon: Icons.paste,
+                  onSecondaryAction: _saving
+                      ? null
+                      : () => unawaited(_switchToManualImport()),
+                  errorPanelKey: ehCookieLoginErrorPanelKey,
+                  reloadButtonKey: ehCookieLoginErrorReloadButtonKey,
+                  secondaryButtonKey: ehCookieLoginErrorManualButtonKey,
+                  child: _buildWebView(context),
                 ),
-                headers: ehWebViewRequestHeaders,
               ),
-              initialSettings: InAppWebViewSettings(
-                userAgent: userAgent,
-                javaScriptEnabled: true,
-                domStorageEnabled: true,
-                thirdPartyCookiesEnabled: true,
-                sharedCookiesEnabled: true,
-                javaScriptCanOpenWindowsAutomatically: true,
-                supportMultipleWindows: false,
-                mixedContentMode:
-                    MixedContentMode.MIXED_CONTENT_COMPATIBILITY_MODE,
-                preferredContentMode: UserPreferredContentMode.MOBILE,
-              ),
-              onWebViewCreated: (controller) => _controller = controller,
-              shouldOverrideUrlLoading: (controller, action) async {
-                if (!action.isForMainFrame) {
-                  return NavigationActionPolicy.ALLOW;
-                }
-                if (isAllowedEhLoginUrl(action.request.url)) {
-                  return NavigationActionPolicy.ALLOW;
-                }
-                return NavigationActionPolicy.CANCEL;
-              },
-            ),
-          ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -285,7 +601,8 @@ class _EhManualCookieDialogState extends State<EhManualCookieDialog> {
       final missingId = _memberId.text.trim().isEmpty;
       final missingHash = _passHash.text.trim().isEmpty;
       if (missingId || missingHash) {
-        _error = '已填入识别到的字段，仍缺少必填项：'
+        _error =
+            '已填入识别到的字段，仍缺少必填项：'
             '${[if (missingId) 'ipb_member_id', if (missingHash) 'ipb_pass_hash'].join('、')}';
       } else {
         _error = null;

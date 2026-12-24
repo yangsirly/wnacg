@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart'
-    show NavigationActionPolicy;
+    show NavigationActionPolicy, WebResourceErrorType;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -283,8 +283,12 @@ void main() {
         login_state.resetLoginStateForTest(
           loginUserLoader: () async => const LoginUser(nicename: 'ReaderA'),
           sessionClearer: () async => clearCalls++,
+          webViewCookieCleaner: (_) async {},
           propertyReader: (key) async => props[key] ?? '',
           propertyWriter: (key, value) async => props[key] = value,
+        );
+        account.configureAccountServiceForTest(
+          account.AccountService(store: _MemorySessionStore()),
         );
         await login_state.initLogin();
         expect(login_state.loginState, login_state.LoginState.success);
@@ -342,6 +346,9 @@ void main() {
           loginUserLoader: () async =>
               throw account.AccountException.network('timeout'),
           sessionClearer: () async => clearCalls++,
+          webViewCookieCleaner: (_) async {},
+          propertyReader: (key) async => props[key] ?? '',
+          propertyWriter: (key, value) async => props[key] = value,
         );
         await login_state.initLogin();
         await tester.pumpAndSettle();
@@ -556,6 +563,128 @@ void main() {
     );
 
     testWidgets(
+      'SiteChallengeScreen handles main-frame load errors with in-place recovery panel, keeps interactive HTTP 503 challenge visible, and supports toolbar reload',
+      (WidgetTester tester) async {
+        SiteChallengeWebViewTestBridge? bridge;
+        var reloadCount = 0;
+        var mirrorSwitchCount = 0;
+        bool? routeResult;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () async {
+                  routeResult = await Navigator.of(context).push<bool>(
+                    MaterialPageRoute<bool>(
+                      builder: (_) => SiteChallengeScreen(
+                        operatingSystemOverride: 'android',
+                        hostOverride: _originA,
+                        readOriginCookiesForTest: (_) async =>
+                            'cf_clearance=ok',
+                        chooseMirrorForTest: (_) async {
+                          mirrorSwitchCount++;
+                          return true;
+                        },
+                        webViewBuilderForTest: (_, b) {
+                          bridge = b;
+                          b.registerReloadHandler(() => reloadCount++);
+                          return const ColoredBox(
+                            key: ValueKey('site_challenge_fake_webview'),
+                            color: Colors.white,
+                          );
+                        },
+                      ),
+                    ),
+                  );
+                },
+                child: const Text('打开安全验证'),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('打开安全验证'));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(siteChallengeReloadButtonKey), findsOneWidget);
+
+        // Subframe and cancelled errors are ignored.
+        expect(
+          bridge!.handleReceivedError(
+            isForMainFrame: false,
+            errorType: WebResourceErrorType.TIMEOUT,
+            description: 'net::ERR_TIMED_OUT',
+          ),
+          isFalse,
+        );
+        expect(
+          bridge!.handleReceivedError(
+            isForMainFrame: true,
+            errorType: WebResourceErrorType.CANCELLED,
+            description: 'net::ERR_ABORTED',
+          ),
+          isFalse,
+        );
+        await tester.pump();
+        expect(find.byKey(siteChallengeErrorPanelKey), findsNothing);
+
+        // HTTP 503 shows dismissible inline banner while keeping WebView visible.
+        expect(
+          bridge!.handleReceivedHttpError(
+            isForMainFrame: true,
+            statusCode: 503,
+            reasonPhrase: 'Service Unavailable',
+          ),
+          isTrue,
+        );
+        await tester.pump();
+        expect(find.byKey(siteChallengeHttpErrorBannerKey), findsOneWidget);
+        expect(find.byKey(siteChallengeErrorPanelKey), findsNothing);
+        expect(
+          find.byKey(const ValueKey('site_challenge_fake_webview')),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byKey(siteChallengeHttpErrorDismissButtonKey));
+        await tester.pump();
+        expect(find.byKey(siteChallengeHttpErrorBannerKey), findsNothing);
+
+        // Main-frame SSL error shows centered recovery panel.
+        expect(
+          bridge!.handleReceivedError(
+            isForMainFrame: true,
+            errorType: WebResourceErrorType.FAILED_SSL_HANDSHAKE,
+            description: 'SSL handshake failed',
+          ),
+          isTrue,
+        );
+        await tester.pump();
+        expect(find.byKey(siteChallengeErrorPanelKey), findsOneWidget);
+        expect(find.text('页面加载失败'), findsOneWidget);
+        expect(find.text('安全连接或证书校验失败'), findsOneWidget);
+
+        // Toolbar reload clears recovery panel and invokes reload.
+        await tester.tap(find.byKey(siteChallengeReloadButtonKey));
+        await tester.pump();
+        expect(reloadCount, 1);
+        expect(find.byKey(siteChallengeErrorPanelKey), findsNothing);
+
+        // Load error -> 切换分流 invokes mirror chooser and pops true.
+        bridge!.handleReceivedError(
+          isForMainFrame: true,
+          errorType: WebResourceErrorType.HOST_LOOKUP,
+          description: 'net::ERR_NAME_NOT_RESOLVED',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(siteChallengeErrorSwitchMirrorButtonKey));
+        await tester.pumpAndSettle();
+        expect(mirrorSwitchCount, 1);
+        expect(routeResult, isTrue);
+      },
+    );
+
+    testWidgets(
       'ContentError shows inline verify/relogin buttons per error kind & OS and refreshes after recovery',
       (WidgetTester tester) async {
         var refreshes = 0;
@@ -739,4 +868,35 @@ void main() {
       },
     );
   });
+}
+
+class _MemorySessionStore implements account.AccountScopeSessionStore {
+  final Map<String, String> _cookies = <String, String>{};
+  String? _scope;
+
+  @override
+  Future<void> deleteAccountScope() async {
+    _scope = null;
+  }
+
+  @override
+  Future<void> deleteCookie(String origin) async {
+    _cookies.remove(origin);
+  }
+
+  @override
+  Future<String?> readAccountScope() async => _scope;
+
+  @override
+  Future<String?> readCookie(String origin) async => _cookies[origin];
+
+  @override
+  Future<void> writeAccountScope(String scopeHash) async {
+    _scope = scopeHash;
+  }
+
+  @override
+  Future<void> writeCookie(String origin, String cookieHeader) async {
+    _cookies[origin] = cookieHeader;
+  }
 }

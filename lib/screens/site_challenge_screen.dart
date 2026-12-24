@@ -6,6 +6,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/configs/host.dart' show chooseHost;
+import 'package:wnacg/configs/themes.dart' show appShouldReduceMotion;
 import 'package:wnacg/screens/components/official_webview_scaffold.dart';
 import 'package:wnacg/screens/site_login_screen.dart';
 
@@ -20,6 +21,28 @@ const Key siteChallengeStaticProgressKey = ValueKey(
 );
 const Key siteChallengeSwitchMirrorButtonKey = ValueKey(
   'site_challenge_switch_mirror_button',
+);
+const Key siteChallengeReloadButtonKey = ValueKey(
+  'site_challenge_reload_button',
+);
+const Key siteChallengeErrorPanelKey = ValueKey('site_challenge_error_panel');
+const Key siteChallengeErrorReloadButtonKey = ValueKey(
+  'site_challenge_error_reload_button',
+);
+const Key siteChallengeErrorSwitchMirrorButtonKey = ValueKey(
+  'site_challenge_error_switch_mirror_button',
+);
+const Key siteChallengeHttpErrorBannerKey = ValueKey(
+  'site_challenge_http_error_banner',
+);
+const Key siteChallengeHttpErrorReloadButtonKey = ValueKey(
+  'site_challenge_http_error_reload_button',
+);
+const Key siteChallengeHttpErrorSwitchMirrorButtonKey = ValueKey(
+  'site_challenge_http_error_switch_mirror_button',
+);
+const Key siteChallengeHttpErrorDismissButtonKey = ValueKey(
+  'site_challenge_http_error_dismiss_button',
 );
 
 @visibleForTesting
@@ -37,6 +60,21 @@ class SiteChallengeWebViewTestBridge {
   final bool Function(Uri? target) handleCreateWindow;
   final Future<WebResourceResponse?> Function(Uri target, {bool isForMainFrame})
   handleInterceptRequest;
+  final bool Function({
+    bool isForMainFrame,
+    WebResourceErrorType? errorType,
+    String? description,
+    Uri? url,
+  })
+  handleReceivedError;
+  final bool Function({
+    bool isForMainFrame,
+    required int? statusCode,
+    String? reasonPhrase,
+    Uri? url,
+  })
+  handleReceivedHttpError;
+  final void Function(VoidCallback onReload) registerReloadHandler;
 
   const SiteChallengeWebViewTestBridge({
     required this.initialUri,
@@ -47,6 +85,9 @@ class SiteChallengeWebViewTestBridge {
     required this.handleLoadStop,
     required this.handleCreateWindow,
     required this.handleInterceptRequest,
+    required this.handleReceivedError,
+    required this.handleReceivedHttpError,
+    required this.registerReloadHandler,
   });
 }
 
@@ -96,7 +137,10 @@ class SiteChallengeScreen extends StatefulWidget {
 
 class _SiteChallengeScreenState extends State<SiteChallengeScreen> {
   final ValueNotifier<double> _progress = ValueNotifier<double>(0);
+  final OfficialWebViewRecoveryController _recovery =
+      OfficialWebViewRecoveryController();
   InAppWebViewController? _controller;
+  VoidCallback? _testReloadHandler;
   LoginWebViewPopupGuard? _popupGuard;
   Uri? _originUri;
   bool _webViewReady = false;
@@ -137,7 +181,55 @@ class _SiteChallengeScreenState extends State<SiteChallengeScreen> {
   @override
   void dispose() {
     _progress.dispose();
+    _recovery.dispose();
     super.dispose();
+  }
+
+  bool _handleReceivedError({
+    required bool isForMainFrame,
+    WebResourceErrorType? errorType,
+    String? description,
+    Uri? url,
+  }) {
+    final recorded = _recovery.handleReceivedError(
+      isForMainFrame: isForMainFrame,
+      errorType: errorType,
+      description: description,
+      url: url,
+    );
+    if (recorded) {
+      _progress.value = 0;
+    }
+    return recorded;
+  }
+
+  bool _handleReceivedHttpError({
+    required bool isForMainFrame,
+    required int? statusCode,
+    String? reasonPhrase,
+    Uri? url,
+  }) {
+    return _recovery.handleReceivedHttpError(
+      isForMainFrame: isForMainFrame,
+      statusCode: statusCode,
+      reasonPhrase: reasonPhrase,
+      url: url,
+    );
+  }
+
+  Future<void> _reloadPage() async {
+    if (_saving || !mounted) return;
+    if (_notice != _ChallengeNotice.hint || _errorMessage != null) {
+      setState(() {
+        _notice = _ChallengeNotice.hint;
+        _errorMessage = null;
+      });
+    }
+    await _recovery.reload(
+      controller: _controller,
+      entryUri: _entryUri,
+      onTestReload: _testReloadHandler,
+    );
   }
 
   void _setBlockedNotice() {
@@ -223,53 +315,6 @@ class _SiteChallengeScreenState extends State<SiteChallengeScreen> {
     return null;
   }
 
-  Future<String> _readOriginCookies({
-    required Uri origin,
-    required InAppWebViewController controller,
-    required Uri? currentUrl,
-  }) async {
-    final queryUrls = LoginWebViewPolicy.buildOriginCookieQueryUrls(
-      origin: origin,
-      currentUrl: currentUrl,
-      entryPath: widget.path,
-    );
-    final isWindows = _os.trim().toLowerCase() == 'windows';
-
-    if (isWindows) {
-      try {
-        final cdpResult = await controller.callDevToolsProtocolMethod(
-          methodName: 'Network.getCookies',
-          parameters: <String, dynamic>{'urls': queryUrls},
-        );
-        final cdpCookies = LoginWebViewPolicy.parseDevToolsCookies(cdpResult);
-        if (cdpCookies.isNotEmpty) {
-          return LoginWebViewPolicy.filterOriginCookies(
-            cdpCookies,
-            origin: origin,
-          );
-        }
-      } catch (_) {
-        // Fall back to CookieManager without logging sensitive state.
-      }
-    }
-
-    final cookieManager = CookieManager.instance();
-    final batches = <List<Cookie>>[];
-    for (final rawUrl in queryUrls) {
-      try {
-        batches.add(
-          await cookieManager.getCookies(
-            url: WebUri(rawUrl),
-            webViewController: controller,
-          ),
-        );
-      } catch (_) {
-        // Continue remaining same-origin paths without sensitive logs.
-      }
-    }
-    return LoginWebViewPolicy.mergeOriginCookieBatches(batches, origin: origin);
-  }
-
   Future<void> _confirmAndSaveClearance() async {
     if (_saving) return;
     final origin = _originUri;
@@ -294,28 +339,23 @@ class _SiteChallengeScreenState extends State<SiteChallengeScreen> {
       _errorMessage = null;
     });
     try {
-      final String cookieString;
-      if (readForTest != null) {
-        cookieString = account.sanitizeCookieHeader(await readForTest(origin));
-      } else {
-        final active = controller!;
-        final currentUrl = await active.getUrl();
-        if (currentUrl != null &&
-            !LoginWebViewPolicy.isSameHttpsOrigin(origin, currentUrl)) {
-          if (mounted) {
-            setState(() {
-              _notice = _ChallengeNotice.error;
-              _errorMessage = '当前页面不在已选分流来源内，已拒绝读取验证凭据';
-            });
-          }
-          return;
+      final readResult = await OfficialWebViewConfig.readVerifiedOriginCookies(
+        origin: origin,
+        controller: controller,
+        operatingSystem: _os,
+        entryPath: widget.path,
+        readOriginCookiesForTest: readForTest,
+      );
+      if (readResult.crossOriginBlocked) {
+        if (mounted) {
+          setState(() {
+            _notice = _ChallengeNotice.error;
+            _errorMessage = '当前页面不在已选分流来源内，已拒绝读取验证凭据';
+          });
         }
-        cookieString = await _readOriginCookies(
-          origin: origin,
-          controller: active,
-          currentUrl: currentUrl,
-        );
+        return;
       }
+      final cookieString = readResult.cookieHeader;
 
       if (cookieString.isEmpty) {
         if (mounted) {
@@ -361,7 +401,27 @@ class _SiteChallengeScreenState extends State<SiteChallengeScreen> {
     Navigator.of(context).pop(true);
   }
 
-  Widget _buildStatusBar(BuildContext context) {
+  Widget? _buildStatusBar(BuildContext context) {
+    if (_recovery.hasLoadError) {
+      return null;
+    }
+    final httpError = _recovery.httpError;
+    if (_notice != _ChallengeNotice.error && httpError != null) {
+      return OfficialWebViewHttpErrorBanner(
+        key: siteChallengeHttpErrorBannerKey,
+        error: httpError,
+        isMirrorScoped: true,
+        onReload: _saving ? null : () => unawaited(_reloadPage()),
+        secondaryLabel: '切换分流',
+        secondaryIcon: Icons.swap_horiz,
+        onSecondaryAction: _saving ? null : () => unawaited(_switchMirror()),
+        onDismiss: _recovery.dismissHttpError,
+        reloadButtonKey: siteChallengeHttpErrorReloadButtonKey,
+        secondaryButtonKey: siteChallengeHttpErrorSwitchMirrorButtonKey,
+        dismissButtonKey: siteChallengeHttpErrorDismissButtonKey,
+      );
+    }
+
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final String text;
@@ -473,6 +533,31 @@ class _SiteChallengeScreenState extends State<SiteChallengeScreen> {
                 target: target,
                 isForMainFrame: isForMainFrame,
               ),
+          handleReceivedError:
+              ({
+                bool isForMainFrame = true,
+                WebResourceErrorType? errorType,
+                String? description,
+                Uri? url,
+              }) => _handleReceivedError(
+                isForMainFrame: isForMainFrame,
+                errorType: errorType,
+                description: description,
+                url: url,
+              ),
+          handleReceivedHttpError:
+              ({
+                bool isForMainFrame = true,
+                required int? statusCode,
+                String? reasonPhrase,
+                Uri? url,
+              }) => _handleReceivedHttpError(
+                isForMainFrame: isForMainFrame,
+                statusCode: statusCode,
+                reasonPhrase: reasonPhrase,
+                url: url,
+              ),
+          registerReloadHandler: (handler) => _testReloadHandler = handler,
         ),
       );
     }
@@ -504,6 +589,18 @@ class _SiteChallengeScreenState extends State<SiteChallengeScreen> {
         controller: controller,
         isStart: false,
       ),
+      onReceivedError: (_, request, error) => _handleReceivedError(
+        isForMainFrame: request.isForMainFrame == true,
+        errorType: error.type,
+        description: error.description,
+        url: request.url,
+      ),
+      onReceivedHttpError: (_, request, response) => _handleReceivedHttpError(
+        isForMainFrame: request.isForMainFrame == true,
+        statusCode: response.statusCode,
+        reasonPhrase: response.reasonPhrase,
+        url: request.url,
+      ),
       onCreateWindow: (_, action) async =>
           OfficialWebViewConfig.handleCreateWindowFailClosed(
             popupGuard: _popupGuard,
@@ -534,14 +631,18 @@ class _SiteChallengeScreenState extends State<SiteChallengeScreen> {
     final canFinish = !_saving && canOpenWebView && _hasActiveWebView;
     final theme = Theme.of(context);
     final actionFg = OfficialWebViewConfig.appBarActionForeground(theme);
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduceMotion = appShouldReduceMotion(context);
 
     return Scaffold(
       key: siteChallengeScreenKey,
       appBar: AppBar(
         title: const Text('安全验证', maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
+          if (canOpenWebView)
+            OfficialWebViewReloadButton(
+              key: siteChallengeReloadButtonKey,
+              onPressed: _saving ? null : () => unawaited(_reloadPage()),
+            ),
           TextButton(
             key: siteChallengeCompleteButtonKey,
             onPressed: canFinish ? _confirmAndSaveClearance : null,
@@ -562,21 +663,43 @@ class _SiteChallengeScreenState extends State<SiteChallengeScreen> {
           reduceMotion: reduceMotion,
         ),
       ),
-      body: Column(
-        children: [
-          if (canOpenWebView) _buildStatusBar(context),
-          Expanded(
-            child: !_webViewSupported
-                ? const OfficialWebViewConfigMessage(
-                    message: '当前系统未启用内置安全验证页，请返回后切换其他分流重试',
-                  )
-                : origin == null
-                ? const OfficialWebViewConfigMessage(
-                    message: '当前分流不是有效的 HTTPS 地址，已拒绝打开验证页',
-                  )
-                : _buildWebView(origin),
-          ),
-        ],
+      body: ListenableBuilder(
+        listenable: _recovery,
+        builder: (context, _) {
+          final statusBar = canOpenWebView ? _buildStatusBar(context) : null;
+          return Column(
+            children: [
+              ?statusBar,
+              Expanded(
+                child: !_webViewSupported
+                    ? const OfficialWebViewConfigMessage(
+                        message: '当前系统未启用内置安全验证页，请返回后切换其他分流重试',
+                      )
+                    : origin == null
+                    ? const OfficialWebViewConfigMessage(
+                        message: '当前分流不是有效的 HTTPS 地址，已拒绝打开验证页',
+                      )
+                    : OfficialWebViewRecoveryBody(
+                        controller: _recovery,
+                        isMirrorScoped: true,
+                        onReload: _saving
+                            ? null
+                            : () => unawaited(_reloadPage()),
+                        secondaryLabel: '切换分流',
+                        secondaryIcon: Icons.swap_horiz,
+                        onSecondaryAction: _saving
+                            ? null
+                            : () => unawaited(_switchMirror()),
+                        errorPanelKey: siteChallengeErrorPanelKey,
+                        reloadButtonKey: siteChallengeErrorReloadButtonKey,
+                        secondaryButtonKey:
+                            siteChallengeErrorSwitchMirrorButtonKey,
+                        child: _buildWebView(origin),
+                      ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }

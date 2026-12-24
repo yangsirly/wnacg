@@ -826,9 +826,6 @@ class RecommendImportPlan {
     this.skippedOrderedCount = 0,
     this.conflictDroppedOrderedCount = 0,
   });
-
-  bool get hasCapTruncation =>
-      skippedExcludedCount > 0 || skippedOrderedCount > 0;
 }
 
 /// Confirmed normalized tag preferences imported via paste (EXP-05 minimal).

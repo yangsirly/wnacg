@@ -151,11 +151,6 @@ class FolderAnalysisTaskState {
 
   bool get isUnfinished => isActive || isAwaitingConfirmation;
 
-  bool get isTerminal =>
-      stage == FolderAnalysisStage.completed ||
-      stage == FolderAnalysisStage.cancelled ||
-      stage == FolderAnalysisStage.failed;
-
   String get stageLabel {
     switch (stage) {
       case FolderAnalysisStage.idle:

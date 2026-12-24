@@ -1346,7 +1346,7 @@ void main() {
         );
         await pumpBounded(tester, frames: 6);
         await tester.enterText(find.byType(TextField), '4');
-        await tester.tap(find.text('确认'));
+        await tester.tap(find.text('确定'));
         await pumpUntil(
           tester,
           () => find.text('P4-0').evaluate().isNotEmpty,

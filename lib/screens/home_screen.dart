@@ -1,20 +1,15 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
-import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/home.dart' as home_backend;
 import 'package:wnacg/basic/cates.dart';
 import 'package:wnacg/basic/commons.dart' show defaultToast;
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart';
-import 'package:wnacg/configs/login_state.dart' as login_state;
 import 'package:wnacg/configs/themes.dart' show simpleModeEnabled;
 import 'package:wnacg/screens/browser_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/search_screen.dart';
-import 'package:wnacg/screens/site_challenge_screen.dart';
-import 'package:wnacg/screens/site_login_screen.dart';
 
 import 'components/content_error.dart';
 import 'components/detail_cover_motion.dart';
@@ -253,7 +248,23 @@ class _HomeScreenState extends State<HomeScreen>
           ),
         );
       }
-      return _buildErrorView(context);
+      return ContentError(
+        error: _error,
+        stackTrace: null,
+        onRefresh: () => _loadHome(),
+        showDetail: false,
+        refreshOnHostChange: false,
+        fallbackMessage: '首页加载失败',
+        retryHint: '(点击重试)',
+        fallbackIcon: Icons.sync_problem_rounded,
+        retryAreaKey: homeRetryAreaKey,
+        verifyWebViewButtonKey: homeVerifyWebViewButtonKey,
+        reloginButtonKey: homeReloginButtonKey,
+        switchMirrorButtonKey: homeSwitchMirrorButtonKey,
+        onVerifyChallenge: widget.onVerifyChallengeForTest,
+        onRelogin: widget.onReloginForTest,
+        operatingSystemOverride: widget.operatingSystemOverride,
+      );
     }
 
     return RefreshIndicator(
@@ -274,161 +285,6 @@ class _HomeScreenState extends State<HomeScreen>
           );
         },
       ),
-    );
-  }
-
-  Future<void> _handleVerifyChallenge(BuildContext context) async {
-    final handler = widget.onVerifyChallengeForTest;
-    final bool? verified;
-    if (handler != null) {
-      verified = await handler(context);
-    } else {
-      verified = await Navigator.of(context).push<bool>(
-        MaterialPageRoute<bool>(builder: (_) => const SiteChallengeScreen()),
-      );
-    }
-    if (verified != true || !mounted) {
-      return;
-    }
-    await _loadHome();
-  }
-
-  Future<void> _handleRelogin(BuildContext context) async {
-    final handler = widget.onReloginForTest;
-    final bool? loggedIn;
-    if (handler != null) {
-      loggedIn = await handler(context);
-    } else {
-      loggedIn = await Navigator.of(context).push<bool>(
-        MaterialPageRoute<bool>(
-          builder: (_) =>
-              const SiteLoginScreen(path: account.verifiedLoginPath),
-        ),
-      );
-      if (loggedIn == true) {
-        unawaited(login_state.reloadLogin());
-      }
-    }
-    if (loggedIn != true || !mounted) {
-      return;
-    }
-    await _loadHome();
-  }
-
-  Widget _buildErrorView(BuildContext context) {
-    final failure = firstLoadFailureCopy(_error);
-    final isNetworkError =
-        failure?.isNetwork ??
-        (errorType('${_error ?? ''}') == ERROR_TYPE_NETWORK);
-    final isChallenge = isChallengeOrBlockError(_error);
-    final message =
-        failure?.message ?? (isNetworkError ? '连接不上啦, 请检查网络' : '首页加载失败');
-    final os = widget.operatingSystemOverride ?? Platform.operatingSystem;
-    final showVerifyWebView =
-        isChallenge && LoginWebViewPolicy.isSupportedOperatingSystem(os);
-    final showRelogin = isReloginRecoverableError(_error);
-    final showSwitchMirror = isMirrorSwitchableError(_error);
-    final actionButtons = <Widget>[
-      if (showVerifyWebView)
-        FilledButton.icon(
-          key: homeVerifyWebViewButtonKey,
-          onPressed: () => unawaited(_handleVerifyChallenge(context)),
-          style: FilledButton.styleFrom(minimumSize: const Size(48, 44)),
-          icon: const Icon(Icons.verified_user_outlined, size: 18),
-          label: const Text('前往验证'),
-        ),
-      if (showRelogin)
-        FilledButton.icon(
-          key: homeReloginButtonKey,
-          onPressed: () => unawaited(_handleRelogin(context)),
-          style: FilledButton.styleFrom(minimumSize: const Size(48, 44)),
-          icon: const Icon(Icons.login_rounded, size: 18),
-          label: const Text('重新登录'),
-        ),
-      if (showSwitchMirror)
-        OutlinedButton.icon(
-          key: homeSwitchMirrorButtonKey,
-          onPressed: () {
-            unawaited(chooseHost(context));
-          },
-          style: OutlinedButton.styleFrom(minimumSize: const Size(48, 44)),
-          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-          label: const Text('切换分流'),
-        ),
-    ];
-    final iconColor = Theme.of(
-      context,
-    ).colorScheme.onSurface.withValues(alpha: 0.55);
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        return SingleChildScrollView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: constraints.maxHeight),
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 24,
-                  vertical: 20,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    InkWell(
-                      key: homeRetryAreaKey,
-                      borderRadius: BorderRadius.circular(12),
-                      onTap: () {
-                        unawaited(_loadHome());
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 16,
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              isNetworkError
-                                  ? Icons.wifi_off_rounded
-                                  : (isChallenge
-                                        ? Icons.verified_user_outlined
-                                        : Icons.sync_problem_rounded),
-                              size: 56,
-                              color: iconColor,
-                            ),
-                            const SizedBox(height: 12),
-                            Text(
-                              message,
-                              textAlign: TextAlign.center,
-                              style: Theme.of(context).textTheme.titleMedium,
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              '(点击重试)',
-                              textAlign: TextAlign.center,
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    if (actionButtons.isNotEmpty) ...[
-                      const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 10,
-                        runSpacing: 10,
-                        alignment: WrapAlignment.center,
-                        children: actionButtons,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      },
     );
   }
 }

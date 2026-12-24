@@ -1,14 +1,9 @@
 import 'package:flutter/material.dart';
 
-import '../basic/commons.dart';
 import '../basic/methods.dart';
+import 'enum_config_helper.dart';
 
-enum FullScreenPageNumberPosition {
-  topLeft,
-  bottomLeft,
-  topRight,
-  bottomRight,
-}
+enum FullScreenPageNumberPosition { topLeft, bottomLeft, topRight, bottomRight }
 
 const _showPropertyName = "full_screen_show_page_number";
 const _positionPropertyName = "full_screen_page_number_position";
@@ -26,18 +21,11 @@ late FullScreenPageNumberPosition fullScreenPageNumberPosition;
 Future<void> initFullScreenPageNumber() async {
   fullScreenShowPageNumber =
       (await methods.loadProperty(k: _showPropertyName)) == "true";
-  fullScreenPageNumberPosition = _positionFromString(
+  fullScreenPageNumberPosition = parseEnumValue(
     await methods.loadProperty(k: _positionPropertyName),
+    FullScreenPageNumberPosition.values,
+    FullScreenPageNumberPosition.bottomRight,
   );
-}
-
-FullScreenPageNumberPosition _positionFromString(String value) {
-  for (final p in FullScreenPageNumberPosition.values) {
-    if (value == p.toString()) {
-      return p;
-    }
-  }
-  return FullScreenPageNumberPosition.bottomRight;
 }
 
 String get fullScreenPageNumberPositionName =>
@@ -49,19 +37,15 @@ Future<void> setFullScreenShowPageNumber(bool value) async {
 }
 
 Future<void> chooseFullScreenPageNumberPosition(BuildContext context) async {
-  final map = <String, FullScreenPageNumberPosition>{};
-  _positionNames.forEach((key, value) {
-    map[value] = key;
-  });
-  final result = await chooseMapDialog<FullScreenPageNumberPosition>(
+  await chooseAndSaveEnumConfig<FullScreenPageNumberPosition>(
     context,
     title: "全屏页数位置",
-    values: map,
+    propertyKey: _positionPropertyName,
+    values: _positionNames.keys,
+    labelBuilder: (value) => _positionNames[value]!,
+    currentValue: fullScreenPageNumberPosition,
+    onSelected: (target) => fullScreenPageNumberPosition = target,
   );
-  if (result != null) {
-    await methods.saveProperty(k: _positionPropertyName, v: result.toString());
-    fullScreenPageNumberPosition = result;
-  }
 }
 
 Widget fullScreenPageNumberSetting() {

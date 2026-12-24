@@ -27,6 +27,130 @@ class MatchRun {
   final bool paused;
 }
 
+class SingleMatchResult {
+  const SingleMatchResult({
+    required this.item,
+    required this.paused,
+    this.pauseReason = '',
+    this.searched = false,
+  });
+
+  final ImportItem item;
+  final bool paused;
+  final String pauseReason;
+  final bool searched;
+}
+
+/// Matches a single pending item using [rankSearchHits] and [applyTitleMatch].
+/// A challenge leaves [item] unchanged and sets [SingleMatchResult.paused].
+Future<SingleMatchResult> matchSingleItem({
+  required ImportItem item,
+  required ImportSearch search,
+  required Future<void> Function(Duration delay) wait,
+  String Function(String text)? fold,
+  Duration gap = favoriteImportGap,
+  bool Function()? cancelled,
+}) async {
+  var searched = false;
+  final hasOverride = item.queryOverride.trim().isNotEmpty;
+  final candidates = hasOverride
+      ? <String>[item.queryOverride.trim()]
+      : favoriteSearchQueries(item.title, author: item.author, fold: fold);
+  var activeQuery = candidates.isEmpty ? '' : candidates.first;
+  var nextCandidateIndex = 1;
+  var retried = false;
+  var usedFold = false;
+  while (true) {
+    if (cancelled?.call() == true) {
+      return SingleMatchResult(
+        item: item,
+        paused: true,
+        pauseReason: '已暂停',
+        searched: searched,
+      );
+    }
+    try {
+      final hits = await search(activeQuery);
+      searched = true;
+      if (hits.isEmpty && !hasOverride) {
+        if (!usedFold && fold != null) {
+          final folded = fold(activeQuery).trim();
+          if (folded.isNotEmpty && folded != activeQuery) {
+            usedFold = true;
+            await wait(gap);
+            if (cancelled?.call() == true) {
+              return SingleMatchResult(
+                item: item,
+                paused: true,
+                pauseReason: '已暂停',
+                searched: searched,
+              );
+            }
+            activeQuery = folded;
+            continue;
+          }
+        }
+        if (nextCandidateIndex < candidates.length) {
+          await wait(gap);
+          if (cancelled?.call() == true) {
+            return SingleMatchResult(
+              item: item,
+              paused: true,
+              pauseReason: '已暂停',
+              searched: searched,
+            );
+          }
+          activeQuery = candidates[nextCandidateIndex++];
+          usedFold = false;
+          retried = false;
+          continue;
+        }
+      }
+      final match = rankSearchHits(
+        externalTitle: item.title,
+        author: item.author,
+        hits: hits,
+        fold: fold,
+        queryOverride: activeQuery,
+      );
+      return SingleMatchResult(
+        item: applyTitleMatch(item, match),
+        paused: false,
+        searched: searched,
+      );
+    } catch (error) {
+      searched = true;
+      if (isImportChallenge(error)) {
+        return SingleMatchResult(
+          item: item,
+          paused: true,
+          pauseReason: '站点要求验证，已暂停。稍后可继续匹配。',
+          searched: searched,
+        );
+      }
+      final retryAfter = importRetryAfter(error);
+      if (!retried && retryAfter != null) {
+        retried = true;
+        await wait(paceDelay(retryAfter: retryAfter, gap: gap));
+        if (cancelled?.call() == true) {
+          return SingleMatchResult(
+            item: item,
+            paused: true,
+            pauseReason: '已暂停',
+            searched: searched,
+          );
+        }
+        continue;
+      }
+      return SingleMatchResult(
+        item: item.copyWith(phase: ImportItemPhase.failed, query: activeQuery),
+        paused: false,
+        searched: searched,
+      );
+    }
+  }
+}
+
 /// Matches pending items one at a time. A challenge leaves that item pending
 /// and sets [ImportCheckpoint.paused] so a later run can resume.
 Future<MatchRun> matchPending({
@@ -72,110 +196,28 @@ Future<MatchRun> matchPending({
         );
       }
     }
-    final hasOverride = item.queryOverride.trim().isNotEmpty;
-    final candidates = hasOverride
-        ? <String>[item.queryOverride.trim()]
-        : favoriteSearchQueries(item.title, author: item.author, fold: fold);
-    var activeQuery = candidates.isEmpty ? '' : candidates.first;
-    var nextCandidateIndex = 1;
-    var retried = false;
-    var usedFold = false;
-    while (true) {
-      if (cancelled?.call() == true) {
-        return MatchRun(
-          checkpoint: checkpoint.copyWith(
-            items: items,
-            paused: true,
-            pauseReason: '已暂停',
-          ),
-          paused: true,
-        );
-      }
-      try {
-        final hits = await search(activeQuery);
-        searched = true;
-        if (hits.isEmpty && !hasOverride) {
-          if (!usedFold && fold != null) {
-            final folded = fold(activeQuery).trim();
-            if (folded.isNotEmpty && folded != activeQuery) {
-              usedFold = true;
-              await wait(gap);
-              if (cancelled?.call() == true) {
-                return MatchRun(
-                  checkpoint: checkpoint.copyWith(
-                    items: items,
-                    paused: true,
-                    pauseReason: '已暂停',
-                  ),
-                  paused: true,
-                );
-              }
-              activeQuery = folded;
-              continue;
-            }
-          }
-          if (nextCandidateIndex < candidates.length) {
-            await wait(gap);
-            if (cancelled?.call() == true) {
-              return MatchRun(
-                checkpoint: checkpoint.copyWith(
-                  items: items,
-                  paused: true,
-                  pauseReason: '已暂停',
-                ),
-                paused: true,
-              );
-            }
-            activeQuery = candidates[nextCandidateIndex++];
-            usedFold = false;
-            retried = false;
-            continue;
-          }
-        }
-        final match = rankSearchHits(
-          externalTitle: item.title,
-          author: item.author,
-          hits: hits,
-          fold: fold,
-          queryOverride: activeQuery,
-        );
-        items[i] = applyTitleMatch(item, match);
-        break;
-      } catch (error) {
-        searched = true;
-        if (isImportChallenge(error)) {
-          return MatchRun(
-            checkpoint: checkpoint.copyWith(
-              items: items,
-              paused: true,
-              pauseReason: '站点要求验证，已暂停。稍后可继续匹配。',
-            ),
-            paused: true,
-          );
-        }
-        final retryAfter = importRetryAfter(error);
-        if (!retried && retryAfter != null) {
-          retried = true;
-          await wait(paceDelay(retryAfter: retryAfter, gap: gap));
-          if (cancelled?.call() == true) {
-            return MatchRun(
-              checkpoint: checkpoint.copyWith(
-                items: items,
-                paused: true,
-                pauseReason: '已暂停',
-              ),
-              paused: true,
-            );
-          }
-          continue;
-        }
-        items[i] = item.copyWith(
-          phase: ImportItemPhase.failed,
-          query: activeQuery,
-        );
-        break;
-      }
+    final single = await matchSingleItem(
+      item: item,
+      search: search,
+      wait: wait,
+      fold: fold,
+      gap: gap,
+      cancelled: cancelled,
+    );
+    if (single.searched) {
+      searched = true;
     }
+    if (single.paused) {
+      return MatchRun(
+        checkpoint: checkpoint.copyWith(
+          items: items,
+          paused: true,
+          pauseReason: single.pauseReason,
+        ),
+        paused: true,
+      );
+    }
+    items[i] = single.item;
     completed++;
     if (onProgress != null) {
       await onProgress(

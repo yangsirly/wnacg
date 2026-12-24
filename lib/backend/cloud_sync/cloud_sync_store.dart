@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/cloud_sync/cloud_sync_buckets.dart';
+import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
 
 /// Separate from `wnacg.account.session.v1.`, which holds site cookies.
@@ -23,7 +24,8 @@ class MemoryCloudSyncSecretStore implements CloudSyncSecretStore {
   final Map<String, String> values = <String, String>{};
 
   @override
-  Future<String?> read(String suffix) async => values[cloudSyncStorageKey(suffix)];
+  Future<String?> read(String suffix) async =>
+      values[cloudSyncStorageKey(suffix)];
 
   @override
   Future<void> write(String suffix, String value) async {
@@ -117,13 +119,10 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
   @override
   Future<CloudSyncLocalSnapshot> read() async {
     final activeScope = _scopeProvider();
-    final physicalToLogical = <String, String>{
-      for (final logicalKey in cloudSyncReadablePropertyKeys)
-        cloudSyncPhysicalPropertyKeyForLogical(
-          logicalKey,
-          accountScope: activeScope,
-        ): logicalKey,
-    };
+    final physicalToLogical = physicalToLogicalPropertyKeyMap(
+      cloudSyncReadablePropertyKeys,
+      accountScope: activeScope,
+    );
     final rawProperties = await storage.readBackupProperties(
       physicalToLogical.keys.toSet(),
     );

@@ -121,7 +121,7 @@ void main() {
       await tester.tap(find.text('主题'));
       await tester.pumpAndSettle();
       expect(find.text('选择主题'), findsOneWidget);
-      final lightDialog = find.byType(SimpleDialog);
+      final lightDialog = find.byType(AlertDialog);
       expect(
         find.descendant(of: lightDialog, matching: find.text('默认黑白')),
         findsOneWidget,
@@ -160,7 +160,7 @@ void main() {
       await tester.tap(find.text('深色模式主题'));
       await tester.pumpAndSettle();
       expect(find.text('选择深色模式主题'), findsOneWidget);
-      final darkDialog = find.byType(SimpleDialog);
+      final darkDialog = find.byType(AlertDialog);
       expect(
         find.descendant(of: darkDialog, matching: find.text('默认黑白')),
         findsOneWidget,
@@ -240,10 +240,7 @@ void main() {
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
                           content: const Text('已忽略该作品'),
-                          action: SnackBarAction(
-                            label: '撤销',
-                            onPressed: () {},
-                          ),
+                          action: SnackBarAction(label: '撤销', onPressed: () {}),
                         ),
                       );
                     },

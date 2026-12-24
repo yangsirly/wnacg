@@ -1,5 +1,5 @@
-import 'package:clipboard/clipboard.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_styled_toast/flutter_styled_toast.dart';
 
 import '../configs/themes.dart';
@@ -14,38 +14,103 @@ class Entity<T> {
   Entity(this.title, this.value);
 }
 
+class _PickerOption<R> {
+  final String label;
+  final R result;
+  final bool selected;
+
+  const _PickerOption({
+    required this.label,
+    required this.result,
+    required this.selected,
+  });
+}
+
+Future<R?> _showPickerDialog<R>(
+  BuildContext context, {
+  required String title,
+  required List<_PickerOption<R>> options,
+  String? tips,
+}) {
+  return showDialog<R>(
+    context: context,
+    animationStyle: appShouldReduceMotion(context)
+        ? AnimationStyle.noAnimation
+        : null,
+    builder: (BuildContext dialogContext) {
+      final theme = Theme.of(dialogContext);
+      final colorScheme = theme.colorScheme;
+      final accentColor = appAccentColor(dialogContext);
+      final selectedTileColor = colorScheme.onSurface.withValues(alpha: 0.06);
+      return AlertDialog(
+        title: Text(title),
+        scrollable: true,
+        contentPadding: const EdgeInsets.fromLTRB(0, 12, 0, 0),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            for (final option in options)
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 24),
+                selected: option.selected,
+                selectedColor: colorScheme.onSurface,
+                selectedTileColor: selectedTileColor,
+                title: Text(
+                  option.label,
+                  style: option.selected
+                      ? const TextStyle(fontWeight: FontWeight.w500)
+                      : null,
+                ),
+                trailing: option.selected
+                    ? Icon(Icons.check, size: 20, color: accentColor)
+                    : null,
+                onTap: () => Navigator.of(dialogContext).pop(option.result),
+              ),
+            if (tips != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
+                child: Text(
+                  tips,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+          ],
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('取消'),
+          ),
+        ],
+      );
+    },
+  );
+}
+
 /// 创建一个单选对话框, 用户取消选择返回null, 否则返回所选内容
 Future<Entity<T>?> chooseEntity<T>(
   BuildContext context,
   String title,
   List<Entity<T>> items, {
   String? tips,
+  T? currentValue,
 }) async {
-  return showDialog<Entity<T>>(
-    context: context,
-    builder: (BuildContext context) {
-      return SimpleDialog(
-        title: Text(title),
-        children: [
-          ...items.map(
-            (e) => SimpleDialogOption(
-              onPressed: () {
-                Navigator.of(context).pop(e);
-              },
-              child: Text(e.title),
-            ),
+  return _showPickerDialog<Entity<T>>(
+    context,
+    title: title,
+    tips: tips,
+    options: items
+        .map(
+          (e) => _PickerOption<Entity<T>>(
+            label: e.title,
+            result: e,
+            selected: currentValue != null && e.value == currentValue,
           ),
-          ...tips != null
-              ? [
-                  Container(
-                    padding: const EdgeInsets.fromLTRB(15, 5, 15, 15),
-                    child: Text(tips),
-                  ),
-                ]
-              : [],
-        ],
-      );
-    },
+        )
+        .toList(growable: false),
   );
 }
 
@@ -53,24 +118,22 @@ Future<T?> chooseMapDialog<T>(
   BuildContext buildContext, {
   required String title,
   required Map<String, T> values,
+  String? tips,
+  T? currentValue,
 }) async {
-  return await showDialog<T>(
-    context: buildContext,
-    builder: (BuildContext context) {
-      return SimpleDialog(
-        title: Text(title),
-        children: values.entries
-            .map(
-              (e) => SimpleDialogOption(
-                child: Text(e.key),
-                onPressed: () {
-                  Navigator.of(context).pop(e.value);
-                },
-              ),
-            )
-            .toList(),
-      );
-    },
+  return _showPickerDialog<T>(
+    buildContext,
+    title: title,
+    tips: tips,
+    options: values.entries
+        .map(
+          (e) => _PickerOption<T>(
+            label: e.key,
+            result: e.value,
+            selected: currentValue != null && e.value == currentValue,
+          ),
+        )
+        .toList(growable: false),
   );
 }
 
@@ -101,32 +164,21 @@ Future<T?> chooseListDialog<T>(
   required List<T> values,
   required String title,
   String? tips,
+  T? currentValue,
 }) async {
-  return showDialog<T>(
-    context: context,
-    builder: (BuildContext context) {
-      return SimpleDialog(
-        title: Text(title),
-        children: [
-          ...values.map(
-            (e) => SimpleDialogOption(
-              onPressed: () {
-                Navigator.of(context).pop(e);
-              },
-              child: Text('$e'),
-            ),
+  return _showPickerDialog<T>(
+    context,
+    title: title,
+    tips: tips,
+    options: values
+        .map(
+          (e) => _PickerOption<T>(
+            label: '$e',
+            result: e,
+            selected: currentValue != null && e == currentValue,
           ),
-          ...tips != null
-              ? [
-                  Container(
-                    padding: const EdgeInsets.fromLTRB(15, 5, 15, 15),
-                    child: Text(tips),
-                  ),
-                ]
-              : [],
-        ],
-      );
-    },
+        )
+        .toList(growable: false),
   );
 }
 
@@ -407,7 +459,9 @@ Future<bool> confirmDialog(
 
 /// 复制内容到剪切板
 void copyToClipBoard(BuildContext context, String string) {
-  FlutterClipboard.copy(string);
+  if (string.isNotEmpty) {
+    Clipboard.setData(ClipboardData(text: string));
+  }
   defaultToast(context, "已复制到剪切板");
 }
 

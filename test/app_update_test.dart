@@ -1,11 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:wnacg/configs/app_update.dart';
+import 'package:wnacg/configs/versions.dart';
 
 void main() {
   test('release versions compare display numbers before build numbers', () {
@@ -574,6 +577,399 @@ void main() {
         service.close();
       }
     });
+
+    test('formatUpdateBytes formats B, KB, MB, and GB cleanly', () {
+      expect(formatUpdateBytes(512), '512 B');
+      expect(formatUpdateBytes(1536), '1.5 KB');
+      expect(formatUpdateBytes((42.6 * 1024 * 1024).round()), '42.6 MB');
+    });
+
+    test(
+      'checkForUpdate returns resolved AppChannel alongside release',
+      () async {
+        final client = MockClient((request) async {
+          expect(request.url, githubReleasesListUri);
+          return http.Response(
+            jsonEncode(<Map<String, dynamic>>[
+              _releaseJson(
+                tag: 'v1.3.1-beta.1+71',
+                apkName: 'wnacg-v1.3.1-beta.1-arm64-beta.apk',
+                prerelease: true,
+              ),
+            ]),
+            200,
+          );
+        });
+        final service = AppUpdateService(
+          client: client,
+          appChannel: AppChannel.beta,
+          currentVersion: () async => ReleaseVersion.parse('1.3.1-beta.1+71'),
+        );
+        try {
+          final result = await service.checkForUpdate();
+          expect(result.channel, AppChannel.beta);
+          expect(result.release, isNull);
+        } finally {
+          service.close();
+        }
+      },
+    );
+
+    test(
+      'downloadOrReuseVerifiedApk emits explicit phase callbacks on download and reuse',
+      () async {
+        final release = makeRelease();
+        final payload = utf8.encode('phase-callback-apk-bytes');
+        final hash = sha256.convert(payload).toString();
+        final client = MockClient((request) async {
+          if (request.url == release.apkUri) {
+            return http.Response.bytes(payload, 200);
+          }
+          if (request.url == release.checksumUri) {
+            return http.Response('$hash  ${release.apkName}\n', 200);
+          }
+          return http.Response('not found', 404);
+        });
+
+        final service = AppUpdateService(
+          client: client,
+          updateDirectory: () async => tempDir,
+        );
+        try {
+          final downloadPhases = <AppUpdateDownloadPhase>[];
+          final first = await service.downloadOrReuseVerifiedApk(
+            release,
+            onPhaseChanged: downloadPhases.add,
+          );
+          expect(first.reused, isFalse);
+          expect(downloadPhases, <AppUpdateDownloadPhase>[
+            AppUpdateDownloadPhase.checkingCache,
+            AppUpdateDownloadPhase.downloading,
+            AppUpdateDownloadPhase.verifyingChecksum,
+          ]);
+
+          final reusePhases = <AppUpdateDownloadPhase>[];
+          final second = await service.downloadOrReuseVerifiedApk(
+            release,
+            onPhaseChanged: reusePhases.add,
+          );
+          expect(second.reused, isTrue);
+          expect(reusePhases, <AppUpdateDownloadPhase>[
+            AppUpdateDownloadPhase.checkingCache,
+            AppUpdateDownloadPhase.verifyingChecksum,
+            AppUpdateDownloadPhase.reusingCachedApk,
+          ]);
+        } finally {
+          service.close();
+        }
+      },
+    );
+
+    test(
+      'cancelToken aborts active HTTP stream, removes .part file, and throws AppUpdateCancelledException',
+      () async {
+        final release = makeRelease();
+        final streamController = StreamController<List<int>>();
+        var streamCancelled = false;
+        streamController.onCancel = () {
+          streamCancelled = true;
+        };
+        final client = _StreamingClient((request) async {
+          expect(request.url, release.apkUri);
+          return http.StreamedResponse(
+            streamController.stream,
+            200,
+            contentLength: 1024,
+          );
+        });
+        final service = AppUpdateService(
+          client: client,
+          updateDirectory: () async => tempDir,
+        );
+        final cancelToken = AppUpdateCancelToken();
+        final firstChunkReceived = Completer<void>();
+        try {
+          final downloadFuture = service.downloadOrReuseVerifiedApk(
+            release,
+            cancelToken: cancelToken,
+            onProgress: (received, total) {
+              if (!firstChunkReceived.isCompleted) {
+                firstChunkReceived.complete();
+              }
+            },
+          );
+          streamController.add(utf8.encode('partial-bytes'));
+          await firstChunkReceived.future;
+          cancelToken.cancel();
+
+          await expectLater(
+            downloadFuture,
+            throwsA(isA<AppUpdateCancelledException>()),
+          );
+          expect(streamCancelled, isTrue);
+          final partial = File(
+            '${tempDir.path}${Platform.pathSeparator}${release.apkName}.part',
+          );
+          expect(await partial.exists(), isFalse);
+        } finally {
+          await streamController.close();
+          service.close();
+        }
+      },
+    );
+  });
+
+  group('VersionInfo update dialog widget tests', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('wnacg_version_widget_');
+    });
+
+    tearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    AppUpdateRelease makeBetaRelease({int? apkSize}) {
+      const tag = 'v1.3.2-beta.1+75';
+      const apkName = 'wnacg-v1.3.2-beta.1-arm64-beta.apk';
+      final base =
+          'https://github.com/$githubRepositoryOwner/$githubRepositoryName/releases/download/$tag';
+      return AppUpdateRelease(
+        version: ReleaseVersion.parse(tag),
+        tagName: tag,
+        releaseName: 'Beta 测试版',
+        apkUri: Uri.parse('$base/$apkName'),
+        checksumUri: Uri.parse('$base/SHA256SUMS.txt'),
+        apkName: apkName,
+        apkSize: apkSize,
+      );
+    }
+
+    testWidgets(
+      'shows Beta channel label in up-to-date SnackBar even before initState resolves channel',
+      (tester) async {
+        final channelCompleter = Completer<AppChannel>();
+        final service = _FakeVersionUpdateService(
+          checkResult: const AppUpdateCheckResult(
+            channel: AppChannel.beta,
+            release: null,
+          ),
+          channelFuture: channelCompleter.future,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: VersionInfo(
+                isAndroidOverride: true,
+                updateServiceFactory: () => service,
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byType(VersionInfo));
+        await tester.pumpAndSettle();
+
+        expect(find.text('当前已经是 Beta 渠道最新版本'), findsOneWidget);
+        expect(find.text('软件版本（Beta 渠道）'), findsOneWidget);
+        channelCompleter.complete(AppChannel.beta);
+      },
+    );
+
+    testWidgets(
+      'displays formatted APK size, live MB progress, and indeterminate SHA-256 verification phase',
+      (tester) async {
+        final apkBytes = (42.6 * 1024 * 1024).round();
+        final release = makeBetaRelease(apkSize: apkBytes);
+        final verifyGate = Completer<void>();
+        final service = _FakeVersionUpdateService(
+          checkResult: AppUpdateCheckResult(
+            channel: AppChannel.beta,
+            release: release,
+          ),
+          onDownload:
+              ({
+                required release,
+                onProgress,
+                onReused,
+                onPhaseChanged,
+                cancelToken,
+              }) async {
+                onPhaseChanged?.call(AppUpdateDownloadPhase.checkingCache);
+                onPhaseChanged?.call(AppUpdateDownloadPhase.downloading);
+                onProgress?.call((28.9 * 1024 * 1024).round(), apkBytes);
+                await Future<void>.delayed(const Duration(milliseconds: 10));
+                onProgress?.call(apkBytes, apkBytes);
+                onPhaseChanged?.call(AppUpdateDownloadPhase.verifyingChecksum);
+                await verifyGate.future;
+                return AppUpdateDownloadResult(
+                  path:
+                      '${tempDir.path}${Platform.pathSeparator}${release.apkName}',
+                  reused: false,
+                );
+              },
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: VersionInfo(
+                isAndroidOverride: true,
+                updateServiceFactory: () => service,
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byType(VersionInfo));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+
+        // Confirmation dialog shows Beta title and formatted APK size.
+        expect(find.text('发现 Beta 1.3.2-beta.1'), findsOneWidget);
+        expect(find.textContaining('42.6 MB'), findsOneWidget);
+
+        await tester.tap(find.text('下载更新'));
+        await tester.pump();
+        await tester.pump();
+
+        // Progress dialog shows Beta title and live MB progress.
+        expect(find.text('正在更新 Beta 1.3.2-beta.1'), findsOneWidget);
+        expect(find.textContaining('28.9 MB / 42.6 MB'), findsOneWidget);
+        expect(
+          tester
+              .widget<LinearProgressIndicator>(
+                find.byType(LinearProgressIndicator),
+              )
+              .value,
+          isNotNull,
+        );
+
+        // Advance into SHA-256 verification phase after 100%.
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(find.text('正在校验 SHA-256 完整性...'), findsOneWidget);
+        expect(
+          tester
+              .widget<LinearProgressIndicator>(
+                find.byType(LinearProgressIndicator),
+              )
+              .value,
+          isNull,
+        );
+
+        verifyGate.complete();
+        await tester.pumpAndSettle();
+        expect(service.installedPaths, hasLength(1));
+        expect(find.byType(AlertDialog), findsNothing);
+      },
+    );
+
+    Future<void> verifyCancelScenario(
+      WidgetTester tester, {
+      required bool useSystemBack,
+    }) async {
+      final release = makeBetaRelease(apkSize: 1024 * 1024);
+      final partial = File(
+        '${tempDir.path}${Platform.pathSeparator}${release.apkName}.part',
+      );
+      var cancelTokenTriggered = false;
+      final realService = _FakeVersionUpdateService(
+        checkResult: AppUpdateCheckResult(
+          channel: AppChannel.beta,
+          release: release,
+        ),
+        onDownload:
+            ({
+              required release,
+              onProgress,
+              onReused,
+              onPhaseChanged,
+              cancelToken,
+            }) {
+              final completer = Completer<AppUpdateDownloadResult>();
+              partial.writeAsBytesSync(utf8.encode('some-partial-data'));
+              onPhaseChanged?.call(AppUpdateDownloadPhase.downloading);
+              onProgress?.call(512 * 1024, 1024 * 1024);
+              cancelToken?.addListener(() {
+                cancelTokenTriggered = true;
+                if (partial.existsSync()) {
+                  partial.deleteSync();
+                }
+                if (!completer.isCompleted) {
+                  completer.completeError(const AppUpdateCancelledException());
+                }
+              });
+              return completer.future;
+            },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => Scaffold(
+                        appBar: AppBar(title: const Text('设置')),
+                        body: VersionInfo(
+                          isAndroidOverride: true,
+                          updateServiceFactory: () => realService,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+                child: const Text('进入设置'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('进入设置'));
+      await tester.pumpAndSettle();
+      expect(find.text('设置'), findsOneWidget);
+
+      await tester.tap(find.byType(VersionInfo));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.text('下载更新'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+
+      expect(partial.existsSync(), isTrue);
+      expect(find.byKey(const Key('app_update_cancel_button')), findsOneWidget);
+
+      if (useSystemBack) {
+        await tester.binding.handlePopRoute();
+      } else {
+        await tester.tap(find.byKey(const Key('app_update_cancel_button')));
+      }
+      await tester.pumpAndSettle();
+
+      // Only the dialog closed; Settings screen remains open.
+      expect(cancelTokenTriggered, isTrue);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('设置'), findsOneWidget);
+      expect(find.text('已取消更新下载'), findsOneWidget);
+      expect(realService.installedPaths, isEmpty);
+      expect(partial.existsSync(), isFalse);
+    }
+
+    testWidgets(
+      'Cancel button cancels download, cleans .part, closes only dialog, and keeps Settings open',
+      (tester) => verifyCancelScenario(tester, useSystemBack: false),
+    );
+
+    testWidgets(
+      'Android Back cancels download via PopScope, cleans .part, closes only dialog, and keeps Settings open',
+      (tester) => verifyCancelScenario(tester, useSystemBack: true),
+    );
   });
 }
 
@@ -642,7 +1038,7 @@ Future<AppUpdateRelease?> _checkRelease(
     currentVersion: () async => ReleaseVersion.parse(current),
   );
   try {
-    return await service.checkForUpdate();
+    return (await service.checkForUpdate()).release;
   } finally {
     service.close();
   }
@@ -663,8 +1059,73 @@ Future<AppUpdateRelease?> _checkBetaReleases(
     currentVersion: () async => ReleaseVersion.parse(current),
   );
   try {
-    return await service.checkForUpdate();
+    return (await service.checkForUpdate()).release;
   } finally {
     service.close();
+  }
+}
+
+class _StreamingClient extends http.BaseClient {
+  _StreamingClient(this._handler);
+
+  final Future<http.StreamedResponse> Function(http.BaseRequest request)
+  _handler;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      _handler(request);
+}
+
+class _FakeVersionUpdateService extends AppUpdateService {
+  _FakeVersionUpdateService({
+    required this.checkResult,
+    this.channelFuture,
+    this.onDownload,
+  }) : super(appChannel: checkResult.channel);
+
+  final AppUpdateCheckResult checkResult;
+  final Future<AppChannel>? channelFuture;
+  final Future<AppUpdateDownloadResult> Function({
+    required AppUpdateRelease release,
+    void Function(int received, int? total)? onProgress,
+    void Function()? onReused,
+    void Function(AppUpdateDownloadPhase phase)? onPhaseChanged,
+    AppUpdateCancelToken? cancelToken,
+  })?
+  onDownload;
+  final List<String> installedPaths = <String>[];
+
+  @override
+  Future<AppChannel> currentChannel() async {
+    if (channelFuture != null) {
+      return channelFuture!;
+    }
+    return checkResult.channel;
+  }
+
+  @override
+  Future<AppUpdateCheckResult> checkForUpdate() async => checkResult;
+
+  @override
+  Future<AppUpdateDownloadResult> downloadOrReuseVerifiedApk(
+    AppUpdateRelease release, {
+    void Function(int received, int? total)? onProgress,
+    void Function()? onReused,
+    void Function(AppUpdateDownloadPhase phase)? onPhaseChanged,
+    AppUpdateCancelToken? cancelToken,
+  }) {
+    return onDownload!(
+      release: release,
+      onProgress: onProgress,
+      onReused: onReused,
+      onPhaseChanged: onPhaseChanged,
+      cancelToken: cancelToken,
+    );
+  }
+
+  @override
+  Future<AppInstallResult> installApk(String path) async {
+    installedPaths.add(path);
+    return AppInstallResult.started;
   }
 }

@@ -1,8 +1,8 @@
 import 'package:event/event.dart';
 import 'package:flutter/material.dart';
 
-import '../basic/commons.dart';
 import '../basic/methods.dart';
+import 'enum_config_helper.dart';
 
 const _propertyKey = "pager_view_mode";
 const Key settingsPagerViewModeKey = ValueKey<String>(
@@ -13,12 +13,7 @@ final Event currentPagerViewModeEvent = Event();
 
 PagerViewMode get currentPagerViewMode => _value;
 
-enum PagerViewMode {
-  cover,
-  info,
-  titleInCover,
-  titleAndCover,
-}
+enum PagerViewMode { cover, info, titleInCover, titleAndCover }
 
 Map<PagerViewMode, String> _nameMap = {
   PagerViewMode.cover: "封面",
@@ -30,71 +25,33 @@ Map<PagerViewMode, String> _nameMap = {
 String get currentPagerViewModeName => _nameMap[_value]!;
 
 Future choosePagerViewMode(BuildContext context) async {
-  final target = await chooseMapDialog(context,
-      title: "请选择展现形式",
-      values: _nameMap.map((key, value) => MapEntry(value, key)));
-  if (target != null && target != _value) {
-    await methods.saveProperty(k: _propertyKey, v: "$target");
-    _value = target;
-    currentPagerViewModeEvent.broadcast();
-  }
-}
-
-PagerViewMode _parse(String string) {
-  for (var value in PagerViewMode.values) {
-    if ("$value" == string) {
-      return value;
-    }
-  }
-  return PagerViewMode.info;
+  await chooseAndSaveEnumConfig<PagerViewMode>(
+    context,
+    title: "请选择展现形式",
+    propertyKey: _propertyKey,
+    values: PagerViewMode.values,
+    labelBuilder: (value) => _nameMap[value]!,
+    currentValue: _value,
+    onlySaveOnChange: true,
+    onSelected: (target) => _value = target,
+    event: currentPagerViewModeEvent,
+  );
 }
 
 Future initPagerViewMode() async {
-  _value = _parse(await methods.loadProperty(k: _propertyKey));
+  _value = parseEnumValue(
+    await methods.loadProperty(k: _propertyKey),
+    PagerViewMode.values,
+    PagerViewMode.info,
+  );
 }
 
 Widget pagerViewModeSetting() {
-  return const _PagerViewModeSetting();
-}
-
-class _PagerViewModeSetting extends StatefulWidget {
-  const _PagerViewModeSetting();
-
-  @override
-  State<_PagerViewModeSetting> createState() => _PagerViewModeSettingState();
-}
-
-class _PagerViewModeSettingState extends State<_PagerViewModeSetting> {
-  @override
-  void initState() {
-    super.initState();
-    currentPagerViewModeEvent.subscribe(_onChanged);
-  }
-
-  @override
-  void dispose() {
-    currentPagerViewModeEvent.unsubscribe(_onChanged);
-    super.dispose();
-  }
-
-  void _onChanged(Object? _) {
-    if (mounted) {
-      setState(() {});
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return ListTile(
-      key: settingsPagerViewModeKey,
-      title: const Text('视图模式'),
-      subtitle: Text(currentPagerViewModeName),
-      onTap: () async {
-        await choosePagerViewMode(context);
-        if (mounted) {
-          setState(() {});
-        }
-      },
-    );
-  }
+  return EventSettingListTile(
+    events: [currentPagerViewModeEvent],
+    tileKey: settingsPagerViewModeKey,
+    title: '视图模式',
+    subtitleBuilder: () => currentPagerViewModeName,
+    onTap: choosePagerViewMode,
+  );
 }

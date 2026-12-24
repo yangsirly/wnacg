@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:convert' show ascii, jsonDecode, jsonEncode, utf8;
 import 'dart:io';
-import 'dart:isolate' show Isolate, ReceivePort, SendPort, TransferableTypedData;
+import 'dart:isolate'
+    show Isolate, ReceivePort, SendPort, TransferableTypedData;
 import 'dart:math' show Random, max, min, sqrt;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -81,7 +82,9 @@ Random _createNonceRandom() {
 String _nextHexNonce() {
   final buffer = StringBuffer();
   for (var i = 0; i < 4; i++) {
-    buffer.write(_nonceRandom.nextInt(0x10000).toRadixString(16).padLeft(4, '0'));
+    buffer.write(
+      _nonceRandom.nextInt(0x10000).toRadixString(16).padLeft(4, '0'),
+    );
   }
   return buffer.toString();
 }
@@ -264,10 +267,7 @@ Future<void> exportToDir({
 
   try {
     for (final comic in comics) {
-      await _checkCancelled(
-        cancelToken,
-        completedCount: completedCount,
-      );
+      await _checkCancelled(cancelToken, completedCount: completedCount);
 
       final baseName = _sanitizeFileBaseName(
         comic.title,
@@ -282,10 +282,7 @@ Future<void> exportToDir({
       var committed = false;
 
       try {
-        await _checkCancelled(
-          cancelToken,
-          completedCount: completedCount,
-        );
+        await _checkCancelled(cancelToken, completedCount: completedCount);
         if (exportType == exportTypeZip || exportType == exportTypeCbz) {
           await _writeZipArchive(
             tempFile: trackedTemp.file,
@@ -308,10 +305,7 @@ Future<void> exportToDir({
           );
         }
 
-        await _checkCancelled(
-          cancelToken,
-          completedCount: completedCount,
-        );
+        await _checkCancelled(cancelToken, completedCount: completedCount);
 
         await _commitTempFileToUniqueTarget(
           tempFile: trackedTemp.file,
@@ -335,11 +329,7 @@ Future<void> exportToDir({
     }
   } on ExportCancelledException catch (error) {
     if (session.hasPendingLedgerCleanup && !error.hasPendingTempCleanup) {
-      throw ExportCancelledException(
-        error.message,
-        error.completedCount,
-        true,
-      );
+      throw ExportCancelledException(error.message, error.completedCount, true);
     }
     rethrow;
   } finally {
@@ -355,12 +345,10 @@ Future<void> exportToDir({
 /// file) **and** proven inactive via a non-blocking exclusive OS lock on the
 /// owning session's lock file inside [dataDir] are ever deleted. Unrelated user
 /// files or active exports are never touched.
-Future<int> cleanupOrphanExportTempFiles({
-  String? canonicalDataDir,
-}) async {
+Future<int> cleanupOrphanExportTempFiles({String? canonicalDataDir}) async {
   // Ensure storage is open before reading ledger.
-  final resolvedDataDir = canonicalDataDir ??
-      p.normalize(await dataDir.resolveSymbolicLinks());
+  final resolvedDataDir =
+      canonicalDataDir ?? p.normalize(await dataDir.resolveSymbolicLinks());
 
   return _runLedgerLocked(() async {
     final entries = await _readTempLedgerUnlocked();
@@ -368,7 +356,9 @@ Future<int> cleanupOrphanExportTempFiles({
       return 0;
     }
 
-    final lockDirPath = p.normalize(p.join(resolvedDataDir, _exportLockDirName));
+    final lockDirPath = p.normalize(
+      p.join(resolvedDataDir, _exportLockDirName),
+    );
     final groupedByLock = <String, List<_TempFileLedgerEntry>>{};
     final keptEntries = <_TempFileLedgerEntry>[];
     var deletedCount = 0;
@@ -397,15 +387,19 @@ Future<int> cleanupOrphanExportTempFiles({
         continue;
       }
 
-      final lockType =
-          await FileSystemEntity.type(lockPath, followLinks: false);
+      final lockType = await FileSystemEntity.type(
+        lockPath,
+        followLinks: false,
+      );
       if (lockType != FileSystemEntityType.file) {
         // Fail closed when the lock file is absent or not a regular file:
         // never delete an existing file without OS-lock inactivity proof,
         // and only prune ledger entries whose temp file is already gone.
         for (final entry in groupEntries) {
-          final fileType =
-              await FileSystemEntity.type(entry.path, followLinks: false);
+          final fileType = await FileSystemEntity.type(
+            entry.path,
+            followLinks: false,
+          );
           if (fileType != FileSystemEntityType.notFound) {
             keptEntries.add(entry);
           }
@@ -524,8 +518,10 @@ Future<Directory> _prepareOutputDirectory(String folderPath) async {
     if (rawType == FileSystemEntityType.notFound) {
       await dir.create(recursive: true);
     } else if (rawType == FileSystemEntityType.link) {
-      final targetType =
-          await FileSystemEntity.type(folderPath, followLinks: true);
+      final targetType = await FileSystemEntity.type(
+        folderPath,
+        followLinks: true,
+      );
       if (targetType != FileSystemEntityType.directory) {
         throw ExportException(
           'Export destination symlink does not point to a directory: $folderPath',
@@ -552,8 +548,9 @@ Future<List<_ExportComic>> _loadValidatedComics({
   required List<int> comicIds,
   ExportCancelToken? cancelToken,
 }) async {
-  final canonicalDbPath =
-      p.normalize(p.join(canonicalDataDir, storageDbFileName));
+  final canonicalDbPath = p.normalize(
+    p.join(canonicalDataDir, storageDbFileName),
+  );
   final comics = <_ExportComic>[];
 
   for (final comicId in comicIds) {
@@ -605,11 +602,7 @@ Future<List<_ExportComic>> _loadValidatedComics({
 
     final pageRows = await database.query(
       _downloadPagesTable,
-      columns: const <String>[
-        'page_index',
-        'path',
-        'status',
-      ],
+      columns: const <String>['page_index', 'path', 'status'],
       where: 'comic_id = ?',
       whereArgs: <Object>[comicId],
       orderBy: 'page_index ASC',
@@ -644,21 +637,10 @@ Future<List<_ExportComic>> _loadValidatedComics({
         canonicalDbPath: canonicalDbPath,
       );
 
-      pages.add(
-        _ExportPage(
-          pageIndex: pageIndex,
-          file: validatedFile,
-        ),
-      );
+      pages.add(_ExportPage(pageIndex: pageIndex, file: validatedFile));
     }
 
-    comics.add(
-      _ExportComic(
-        id: comicId,
-        title: title,
-        pages: pages,
-      ),
-    );
+    comics.add(_ExportComic(id: comicId, title: title, pages: pages));
   }
 
   return comics;
@@ -689,7 +671,7 @@ Future<File> _validatePageFile({
   // Windows 8.3 short paths); symlink resolution enforces canonical containment.
   final passesPreCheck = isAbsolute
       ? (p.isWithin(canonicalDataDir, candidatePath) ||
-          p.isWithin(rawDataDir, candidatePath))
+            p.isWithin(rawDataDir, candidatePath))
       : p.isWithin(canonicalDataDir, candidatePath);
   if (!passesPreCheck) {
     throw ExportException(
@@ -697,16 +679,19 @@ Future<File> _validatePageFile({
     );
   }
 
-  final resolvedType =
-      await FileSystemEntity.type(candidatePath, followLinks: true);
+  final resolvedType = await FileSystemEntity.type(
+    candidatePath,
+    followLinks: true,
+  );
   if (resolvedType != FileSystemEntityType.file) {
     throw ExportException(
       'Comic $comicId page $pageIndex file is missing or not a regular file.',
     );
   }
 
-  final canonicalFilePath =
-      p.normalize(await File(candidatePath).resolveSymbolicLinks());
+  final canonicalFilePath = p.normalize(
+    await File(candidatePath).resolveSymbolicLinks(),
+  );
   if (!p.isWithin(canonicalDataDir, canonicalFilePath)) {
     throw ExportException(
       'Comic $comicId page $pageIndex resolves outside app storage.',
@@ -783,10 +768,7 @@ class _ZipWorkerError {
   final String message;
   final String? detail;
 
-  const _ZipWorkerError({
-    required this.message,
-    this.detail,
-  });
+  const _ZipWorkerError({required this.message, this.detail});
 }
 
 class _ZipWorkerCancel {
@@ -799,19 +781,19 @@ class _ZipFallbackResponse {
   final bool failed;
 
   const _ZipFallbackResponse.ok(String path)
-      : tempPngPath = path,
-        cancelled = false,
-        failed = false;
+    : tempPngPath = path,
+      cancelled = false,
+      failed = false;
 
   const _ZipFallbackResponse.cancelled()
-      : tempPngPath = null,
-        cancelled = true,
-        failed = false;
+    : tempPngPath = null,
+      cancelled = true,
+      failed = false;
 
   const _ZipFallbackResponse.failed()
-      : tempPngPath = null,
-        cancelled = false,
-        failed = true;
+    : tempPngPath = null,
+      cancelled = false,
+      failed = true;
 }
 
 Future<void> _zipArchiveWorkerEntryPoint(_ZipWorkerInit init) async {
@@ -908,8 +890,9 @@ Future<void> _zipArchiveWorkerEntryPoint(_ZipWorkerInit init) async {
 
     await encoder.close();
     encoderOpen = false;
-    terminalMessage =
-        cancelled ? const _ZipWorkerCancelled() : const _ZipWorkerDone();
+    terminalMessage = cancelled
+        ? const _ZipWorkerCancelled()
+        : const _ZipWorkerDone();
   } catch (error) {
     terminalMessage = _ZipWorkerError(
       message: error is ExportException
@@ -943,16 +926,14 @@ Future<void> _writeZipArchive({
   ExportCancelToken? cancelToken,
   ExportProgressCallback? onProgress,
 }) async {
-  await _checkCancelled(
-    cancelToken,
-    completedCount: completedComics,
-  );
+  await _checkCancelled(cancelToken, completedCount: completedComics);
 
   final padWidth = comic.pages.length >= 10000
       ? comic.pages.length.toString().length
       : 4;
-  final pagePaths =
-      comic.pages.map((page) => page.file.path).toList(growable: false);
+  final pagePaths = comic.pages
+      .map((page) => page.file.path)
+      .toList(growable: false);
 
   final receivePort = ReceivePort();
   final errorPort = ReceivePort();
@@ -985,10 +966,7 @@ Future<void> _writeZipArchive({
     _TrackedTempFile? trackedPageTemp;
     var sentToWorker = false;
     try {
-      await _checkCancelled(
-        cancelToken,
-        completedCount: completedComics,
-      );
+      await _checkCancelled(cancelToken, completedCount: completedComics);
       final pngBytes = await _decodeFileToPngBytes(
         file: page.file,
         comicId: comic.id,
@@ -996,24 +974,15 @@ Future<void> _writeZipArchive({
         cancelToken: cancelToken,
         completedComics: completedComics,
       );
-      await _checkCancelled(
-        cancelToken,
-        completedCount: completedComics,
-      );
+      await _checkCancelled(cancelToken, completedCount: completedComics);
       trackedPageTemp = await _createTrackedTempExportFile(
         outDir: outDir,
         comicId: comic.id,
         session: session,
       );
-      await _checkCancelled(
-        cancelToken,
-        completedCount: completedComics,
-      );
+      await _checkCancelled(cancelToken, completedCount: completedComics);
       await trackedPageTemp.file.writeAsBytes(pngBytes, flush: true);
-      await _checkCancelled(
-        cancelToken,
-        completedCount: completedComics,
-      );
+      await _checkCancelled(cancelToken, completedCount: completedComics);
 
       final addedCompleter = Completer<void>();
       pendingFallbackRelease = addedCompleter;
@@ -1201,10 +1170,7 @@ Future<void> _writeStreamingPdf({
           totalPages: comic.pages.length,
         ),
       );
-      await _checkCancelled(
-        cancelToken,
-        completedCount: completedComics,
-      );
+      await _checkCancelled(cancelToken, completedCount: completedComics);
 
       final page = comic.pages[i];
       final payload = await _encodePageForPdf(
@@ -1214,17 +1180,11 @@ Future<void> _writeStreamingPdf({
         cancelToken: cancelToken,
         completedComics: completedComics,
       );
-      await _checkCancelled(
-        cancelToken,
-        completedCount: completedComics,
-      );
+      await _checkCancelled(cancelToken, completedCount: completedComics);
       await writer.addImagePage(payload);
     }
 
-    await _checkCancelled(
-      cancelToken,
-      completedCount: completedComics,
-    );
+    await _checkCancelled(cancelToken, completedCount: completedComics);
     await writer.finish();
     await raf.close();
     closed = true;
@@ -1311,22 +1271,26 @@ Future<_PdfImagePayload> _encodePageForPdf({
   );
 }
 
-Future<({int width, int height, TransferableTypedData rgba})>
-    _decodePdfRgbaTransferable({
+Future<T> _withDecodedBoundedImage<T>({
   required File file,
   required Uint8List? preloadedBytes,
   required int comicId,
   required int pageIndex,
   ExportCancelToken? cancelToken,
   required int completedComics,
+  required String decodeFailureMessage,
+  required Future<T> Function(ui.Image image, void Function() releaseImage)
+  extract,
 }) async {
-  // Decode WebP, PNG, GIF, BMP, CMYK-JPEG, or other formats one page at a time
-  // via Flutter dart:ui with bounded pixel dimensions and immediately dispose
-  // native resources before extracting and compressing pixel data.
   ui.ImmutableBuffer? buffer;
   ui.ImageDescriptor? descriptor;
   ui.Codec? codec;
   ui.Image? image;
+  void releaseImage() {
+    image?.dispose();
+    image = null;
+  }
+
   try {
     buffer = preloadedBytes != null
         ? await ui.ImmutableBuffer.fromUint8List(preloadedBytes)
@@ -1356,7 +1320,8 @@ Future<({int width, int height, TransferableTypedData rgba})>
           )
         : await descriptor.instantiateCodec();
     final frame = await codec.getNextFrame();
-    image = frame.image;
+    final decodedImage = frame.image;
+    image = decodedImage;
 
     codec.dispose();
     codec = null;
@@ -1367,54 +1332,79 @@ Future<({int width, int height, TransferableTypedData rgba})>
 
     await _checkCancelled(cancelToken, completedCount: completedComics);
 
-    final width = image.width;
-    final height = image.height;
-    if (width <= 0 || height <= 0) {
-      throw ExportException(
-        'Comic $comicId page $pageIndex decoded with invalid dimensions '
-        '(${width}x$height).',
-      );
-    }
-
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-    image.dispose();
-    image = null;
-
-    if (byteData == null) {
-      throw ExportException(
-        'Comic $comicId page $pageIndex failed to extract pixel data.',
-      );
-    }
-
-    await _checkCancelled(cancelToken, completedCount: completedComics);
-
-    final rgba = byteData.buffer.asUint8List(
-      byteData.offsetInBytes,
-      byteData.lengthInBytes,
-    );
-    if (rgba.length < width * height * 4) {
-      throw const ExportException(
-        'Decoded RGBA buffer is shorter than expected.',
-      );
-    }
-
-    final transferable = TransferableTypedData.fromList(<TypedData>[rgba]);
-    return (width: width, height: height, rgba: transferable);
+    return await extract(decodedImage, releaseImage);
   } on ExportException {
     rethrow;
   } on ExportCancelledException {
     rethrow;
   } catch (error) {
-    throw ExportException(
-      'Failed to decode image for comic $comicId page $pageIndex.',
-      error,
-    );
+    throw ExportException(decodeFailureMessage, error);
   } finally {
     image?.dispose();
     codec?.dispose();
     descriptor?.dispose();
     buffer?.dispose();
   }
+}
+
+Future<({int width, int height, TransferableTypedData rgba})>
+_decodePdfRgbaTransferable({
+  required File file,
+  required Uint8List? preloadedBytes,
+  required int comicId,
+  required int pageIndex,
+  ExportCancelToken? cancelToken,
+  required int completedComics,
+}) {
+  // Decode WebP, PNG, GIF, BMP, CMYK-JPEG, or other formats one page at a time
+  // via Flutter dart:ui with bounded pixel dimensions and immediately dispose
+  // native resources before extracting and compressing pixel data.
+  return _withDecodedBoundedImage(
+    file: file,
+    preloadedBytes: preloadedBytes,
+    comicId: comicId,
+    pageIndex: pageIndex,
+    cancelToken: cancelToken,
+    completedComics: completedComics,
+    decodeFailureMessage:
+        'Failed to decode image for comic $comicId page $pageIndex.',
+    extract: (image, releaseImage) async {
+      final width = image.width;
+      final height = image.height;
+      if (width <= 0 || height <= 0) {
+        throw ExportException(
+          'Comic $comicId page $pageIndex decoded with invalid dimensions '
+          '(${width}x$height).',
+        );
+      }
+
+      final byteData = await image.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
+      );
+      releaseImage();
+
+      if (byteData == null) {
+        throw ExportException(
+          'Comic $comicId page $pageIndex failed to extract pixel data.',
+        );
+      }
+
+      await _checkCancelled(cancelToken, completedCount: completedComics);
+
+      final rgba = byteData.buffer.asUint8List(
+        byteData.offsetInBytes,
+        byteData.lengthInBytes,
+      );
+      if (rgba.length < width * height * 4) {
+        throw const ExportException(
+          'Decoded RGBA buffer is shorter than expected.',
+        );
+      }
+
+      final transferable = TransferableTypedData.fromList(<TypedData>[rgba]);
+      return (width: width, height: height, rgba: transferable);
+    },
+  );
 }
 
 Future<Uint8List> _compressRgbaInBackground(
@@ -1473,84 +1463,39 @@ Future<Uint8List> _decodeFileToPngBytes({
     throw ExportException('Comic $comicId page $pageIndex file is empty.');
   }
 
-  ui.ImmutableBuffer? buffer;
-  ui.ImageDescriptor? descriptor;
-  ui.Codec? codec;
-  ui.Image? image;
-  try {
-    buffer = await ui.ImmutableBuffer.fromFilePath(file.path);
-    if (buffer.length <= 0) {
-      throw ExportException('Comic $comicId page $pageIndex file is empty.');
-    }
-    descriptor = await ui.ImageDescriptor.encoded(buffer);
-    final srcWidth = descriptor.width;
-    final srcHeight = descriptor.height;
-    if (srcWidth <= 0 || srcHeight <= 0) {
-      throw ExportException(
-        'Comic $comicId page $pageIndex decoded with invalid dimensions '
-        '(${srcWidth}x$srcHeight).',
+  return _withDecodedBoundedImage(
+    file: file,
+    preloadedBytes: null,
+    comicId: comicId,
+    pageIndex: pageIndex,
+    cancelToken: cancelToken,
+    completedComics: completedComics,
+    decodeFailureMessage:
+        'Comic $comicId page $pageIndex contains unsupported or corrupt image data.',
+    extract: (image, _) async {
+      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (byteData == null || byteData.lengthInBytes == 0) {
+        throw ExportException(
+          'Comic $comicId page $pageIndex failed to encode fallback PNG.',
+        );
+      }
+      return byteData.buffer.asUint8List(
+        byteData.offsetInBytes,
+        byteData.lengthInBytes,
       );
-    }
-
-    await _checkCancelled(cancelToken, completedCount: completedComics);
-
-    final target = _boundedDecodeSize(srcWidth, srcHeight);
-    final needsResize = target.width != srcWidth || target.height != srcHeight;
-    codec = needsResize
-        ? await descriptor.instantiateCodec(
-            targetWidth: target.width,
-            targetHeight: target.height,
-          )
-        : await descriptor.instantiateCodec();
-    final frame = await codec.getNextFrame();
-    image = frame.image;
-
-    codec.dispose();
-    codec = null;
-    descriptor.dispose();
-    descriptor = null;
-    buffer.dispose();
-    buffer = null;
-
-    await _checkCancelled(cancelToken, completedCount: completedComics);
-
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-    if (byteData == null || byteData.lengthInBytes == 0) {
-      throw ExportException(
-        'Comic $comicId page $pageIndex failed to encode fallback PNG.',
-      );
-    }
-    return byteData.buffer.asUint8List(
-      byteData.offsetInBytes,
-      byteData.lengthInBytes,
-    );
-  } on ExportException {
-    rethrow;
-  } on ExportCancelledException {
-    rethrow;
-  } catch (error) {
-    throw ExportException(
-      'Comic $comicId page $pageIndex contains unsupported or corrupt image data.',
-      error,
-    );
-  } finally {
-    image?.dispose();
-    codec?.dispose();
-    descriptor?.dispose();
-    buffer?.dispose();
-  }
+    },
+  );
 }
 
 /// Compacts premultiplied RGBA8888 pixels (from `ui.ImageByteFormat.rawRgba`)
 /// in-place into opaque RGB888 composited onto a white background for PDF
 /// rendering, returning a zero-copy view over the leading `pixelCount * 3`
 /// bytes.
-Uint8List _premultipliedRgbaToWhiteRgbInPlace(
-  Uint8List rgba,
-  int pixelCount,
-) {
+Uint8List _premultipliedRgbaToWhiteRgbInPlace(Uint8List rgba, int pixelCount) {
   if (rgba.length < pixelCount * 4) {
-    throw const ExportException('Decoded RGBA buffer is shorter than expected.');
+    throw const ExportException(
+      'Decoded RGBA buffer is shorter than expected.',
+    );
   }
 
   var src = 0;
@@ -1974,7 +1919,9 @@ Future<List<_TempFileLedgerEntry>> _readTempLedgerUnlocked() async {
   }
 }
 
-Future<void> _writeTempLedgerUnlocked(List<_TempFileLedgerEntry> entries) async {
+Future<void> _writeTempLedgerUnlocked(
+  List<_TempFileLedgerEntry> entries,
+) async {
   final encoded = jsonEncode(
     entries.map((e) => e.toJson()).toList(growable: false),
   );
@@ -2023,8 +1970,10 @@ Future<_OrphanCleanupOutcome> _tryCleanVerifiedOrphanEntry(
   final normalizedFolder = p.normalize(entry.folder);
 
   // Never follow symlinks on the target file itself.
-  final fileType =
-      await FileSystemEntity.type(normalizedPath, followLinks: false);
+  final fileType = await FileSystemEntity.type(
+    normalizedPath,
+    followLinks: false,
+  );
   if (fileType == FileSystemEntityType.notFound) {
     return _OrphanCleanupOutcome.alreadyMissing;
   }
@@ -2034,19 +1983,23 @@ Future<_OrphanCleanupOutcome> _tryCleanVerifiedOrphanEntry(
 
   // Verify the parent folder resolves to the exact canonical directory recorded
   // when this app created the temp file, preventing symlink swap attacks.
-  final folderType =
-      await FileSystemEntity.type(normalizedFolder, followLinks: false);
+  final folderType = await FileSystemEntity.type(
+    normalizedFolder,
+    followLinks: false,
+  );
   if (folderType != FileSystemEntityType.directory) {
     return _OrphanCleanupOutcome.rejectedNotOwned;
   }
   try {
-    final resolvedFolder =
-        p.normalize(await Directory(normalizedFolder).resolveSymbolicLinks());
+    final resolvedFolder = p.normalize(
+      await Directory(normalizedFolder).resolveSymbolicLinks(),
+    );
     if (!p.equals(resolvedFolder, normalizedFolder)) {
       return _OrphanCleanupOutcome.rejectedNotOwned;
     }
-    final resolvedFile =
-        p.normalize(await File(normalizedPath).resolveSymbolicLinks());
+    final resolvedFile = p.normalize(
+      await File(normalizedPath).resolveSymbolicLinks(),
+    );
     if (!p.equals(p.normalize(p.dirname(resolvedFile)), normalizedFolder) ||
         p.basename(resolvedFile) != entry.fileName) {
       return _OrphanCleanupOutcome.rejectedNotOwned;
@@ -2078,8 +2031,8 @@ class _ExportSessionLock {
     required this.lockFileName,
     required File lockFile,
     required RandomAccessFile raf,
-  })  : _lockFile = lockFile,
-        _raf = raf;
+  }) : _lockFile = lockFile,
+       _raf = raf;
 
   bool get hasPendingLedgerCleanup => _hasPendingLedgerCleanup;
 
@@ -2159,10 +2112,7 @@ class _TrackedTempFile {
   final File file;
   final _TempFileLedgerEntry entry;
 
-  const _TrackedTempFile({
-    required this.file,
-    required this.entry,
-  });
+  const _TrackedTempFile({required this.file, required this.entry});
 }
 
 class _TempFileLedgerEntry {
@@ -2187,15 +2137,15 @@ class _TempFileLedgerEntry {
   });
 
   Map<String, Object?> toJson() => <String, Object?>{
-        'runId': runId,
-        'path': path,
-        'folder': folder,
-        'fileName': fileName,
-        'nonce': nonce,
-        'lockFile': lockFile,
-        'pid': pid,
-        'createdAtMicros': createdAtMicros,
-      };
+    'runId': runId,
+    'path': path,
+    'folder': folder,
+    'fileName': fileName,
+    'nonce': nonce,
+    'lockFile': lockFile,
+    'pid': pid,
+    'createdAtMicros': createdAtMicros,
+  };
 
   static _TempFileLedgerEntry? tryFromJson(Map<String, Object?> json) {
     final runId = json['runId'];
@@ -2236,8 +2186,9 @@ Future<File> _commitTempFileToUniqueTarget({
   required String extension,
 }) async {
   for (var suffix = 0; suffix < _maxConflictAttempts; suffix++) {
-    final fileName =
-        suffix == 0 ? '$baseName$extension' : '$baseName ($suffix)$extension';
+    final fileName = suffix == 0
+        ? '$baseName$extension'
+        : '$baseName ($suffix)$extension';
     if (p.basename(fileName) != fileName) {
       throw ExportException('Generated unsafe output filename: $fileName');
     }
@@ -2249,8 +2200,10 @@ Future<File> _commitTempFileToUniqueTarget({
       );
     }
 
-    final existingType =
-        await FileSystemEntity.type(candidatePath, followLinks: false);
+    final existingType = await FileSystemEntity.type(
+      candidatePath,
+      followLinks: false,
+    );
     if (existingType != FileSystemEntityType.notFound) {
       continue;
     }
@@ -2318,10 +2271,7 @@ class _ExportPage {
   final int pageIndex;
   final File file;
 
-  const _ExportPage({
-    required this.pageIndex,
-    required this.file,
-  });
+  const _ExportPage({required this.pageIndex, required this.file});
 }
 
 class _JpegInfo {

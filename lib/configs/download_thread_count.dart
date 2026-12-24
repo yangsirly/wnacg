@@ -18,6 +18,7 @@ Future chooseDownloadThread(BuildContext context) async {
     context,
     title: "选择下载线程数",
     values: _values,
+    currentValue: _downloadThreadCount,
   );
   if (value != null) {
     await methods.setDownloadThread(value);

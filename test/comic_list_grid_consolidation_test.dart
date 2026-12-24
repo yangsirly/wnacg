@@ -96,11 +96,8 @@ void main() {
 
           final cards = tester.widgetList<Card>(find.byType(Card)).toList();
           expect(cards, hasLength(sampleComics.length));
-          final expectedClip = mode == PagerViewMode.cover
-              ? Clip.antiAlias
-              : null;
           for (final card in cards) {
-            expect(card.clipBehavior, equals(expectedClip));
+            expect(card.clipBehavior, equals(Clip.antiAlias));
           }
 
           final images = tester

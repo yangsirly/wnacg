@@ -99,10 +99,7 @@ void main() {
         'pager_controller_mode',
         PagerControllerMode.pager.toString(),
       );
-      await writeProperty(
-        'pager_view_mode',
-        PagerViewMode.info.toString(),
-      );
+      await writeProperty('pager_view_mode', PagerViewMode.info.toString());
       await writeProperty('show_viewed_mark', 'false');
       await initPagerControllerMode();
       await initPagerViewMode();
@@ -128,9 +125,9 @@ void main() {
     fail('Uploader screen did not expose $finder. Requests: $requests');
   }
 
-  MaterialButton pagerButton(WidgetTester tester, String label) =>
-      tester.widget<MaterialButton>(
-        find.widgetWithText(MaterialButton, label),
+  InkWell pagerButton(WidgetTester tester, String label) =>
+      tester.widget<InkWell>(
+        find.ancestor(of: find.text(label), matching: find.byType(InkWell)),
       );
 
   testWidgets(
@@ -145,25 +142,21 @@ void main() {
           requests.add(request.url.path);
           return switch (request.url.path) {
             _page1 => _uploaderPage(
-                id: 5001,
-                title: 'up-p1',
-                page: 1,
-                nextPath: _page2,
-              ),
+              id: 5001,
+              title: 'up-p1',
+              page: 1,
+              nextPath: _page2,
+            ),
             _page2 => _uploaderPage(
-                id: 5002,
-                title: 'up-p2',
-                page: 2,
-                nextPath: _page3,
-              ),
-            _page3 => _uploaderPage(
-                id: 5003,
-                title: 'up-p3',
-                page: 3,
-              ),
+              id: 5002,
+              title: 'up-p2',
+              page: 2,
+              nextPath: _page3,
+            ),
+            _page3 => _uploaderPage(id: 5003, title: 'up-p3', page: 3),
             _ => throw StateError(
-                'Unexpected guessed uploader path: ${request.url.path}',
-              ),
+              'Unexpected guessed uploader path: ${request.url.path}',
+            ),
           };
         }),
       );
@@ -181,8 +174,8 @@ void main() {
       await waitFor(tester, find.text('up-p1'), requests: requests);
       expect(requests, [_page1]);
       expect(find.text('第 1 页'), findsOneWidget);
-      expect(pagerButton(tester, '上一页').onPressed, isNull);
-      expect(pagerButton(tester, '下一页').onPressed, isNotNull);
+      expect(pagerButton(tester, '上一页').onTap, isNull);
+      expect(pagerButton(tester, '下一页').onTap, isNotNull);
 
       // Arbitrary page-jump dialog must remain disabled for uploader routes.
       await tester.tap(find.text('第 1 页'));
@@ -193,34 +186,35 @@ void main() {
       await waitFor(tester, find.text('up-p2'), requests: requests);
       expect(requests, [_page1, _page2]);
       expect(find.text('第 2 页'), findsOneWidget);
-      expect(pagerButton(tester, '上一页').onPressed, isNotNull);
-      expect(pagerButton(tester, '下一页').onPressed, isNotNull);
+      expect(pagerButton(tester, '上一页').onTap, isNotNull);
+      expect(pagerButton(tester, '下一页').onTap, isNotNull);
 
       await tester.tap(find.text('下一页'));
       await waitFor(tester, find.text('up-p3'), requests: requests);
       expect(requests, [_page1, _page2, _page3]);
       expect(find.text('第 3 页'), findsOneWidget);
-      expect(pagerButton(tester, '上一页').onPressed, isNotNull);
-      expect(pagerButton(tester, '下一页').onPressed, isNull);
+      expect(pagerButton(tester, '上一页').onTap, isNotNull);
+      expect(pagerButton(tester, '下一页').onTap, isNull);
 
       // Step back to page 2 without relying on a .prev anchor or guessed URL.
       await tester.tap(find.text('上一页'));
       await waitFor(tester, find.text('up-p2'), requests: requests);
       expect(requests, [_page1, _page2, _page3, _page2]);
       expect(find.text('第 2 页'), findsOneWidget);
-      expect(pagerButton(tester, '上一页').onPressed, isNotNull);
+      expect(pagerButton(tester, '上一页').onTap, isNotNull);
       expect(
-        pagerButton(tester, '下一页').onPressed,
+        pagerButton(tester, '下一页').onTap,
         isNotNull,
-        reason: 'Advancing back to page 3 must not be falsely blocked as a cycle',
+        reason:
+            'Advancing back to page 3 must not be falsely blocked as a cycle',
       );
 
       await tester.tap(find.text('上一页'));
       await waitFor(tester, find.text('up-p1'), requests: requests);
       expect(requests, [_page1, _page2, _page3, _page2, _page1]);
       expect(find.text('第 1 页'), findsOneWidget);
-      expect(pagerButton(tester, '上一页').onPressed, isNull);
-      expect(pagerButton(tester, '下一页').onPressed, isNotNull);
+      expect(pagerButton(tester, '上一页').onTap, isNull);
+      expect(pagerButton(tester, '下一页').onTap, isNotNull);
 
       await tester.tap(find.text('下一页'));
       await waitFor(tester, find.text('up-p2'), requests: requests);
@@ -298,8 +292,8 @@ void main() {
       await waitFor(tester, find.text('guard-p3'), requests: requests);
 
       // Cycle back to page 2 must not enable Next, while Prev stays enabled.
-      expect(pagerButton(tester, '下一页').onPressed, isNull);
-      expect(pagerButton(tester, '上一页').onPressed, isNotNull);
+      expect(pagerButton(tester, '下一页').onTap, isNull);
+      expect(pagerButton(tester, '上一页').onTap, isNotNull);
 
       // First backward attempt fails; retry must reuse the verified page 2 path.
       await tester.tap(find.text('上一页'));
@@ -322,12 +316,7 @@ void main() {
       expect(find.text('作品列表属于原分流，请返回详情或切回原分流。'), findsOneWidget);
 
       holdBackToPage1.complete(
-        _uploaderPage(
-          id: 6001,
-          title: 'guard-p1',
-          page: 1,
-          nextPath: _page2,
-        ),
+        _uploaderPage(id: 6001, title: 'guard-p1', page: 1, nextPath: _page2),
       );
       await tester.pump(const Duration(milliseconds: 50));
       await tester.pump(const Duration(milliseconds: 50));

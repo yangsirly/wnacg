@@ -216,12 +216,6 @@ class RecommendRequestGovernor {
     }
   }
 
-  /// Clears all circuit-breaker and pacing state (primarily for tests/reset).
-  void resetAll() {
-    _circuits.clear();
-    _lastRequestFinishedAt = null;
-  }
-
   /// Executes [action] sequentially under the governor's pacing, per-tap
   /// budget, and origin-scoped circuit breaker.
   Future<T> run<T>({

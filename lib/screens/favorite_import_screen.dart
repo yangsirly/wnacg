@@ -11,11 +11,20 @@ import 'package:wnacg/backend/site.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/lab/share/reading_list_store.dart';
+import 'package:wnacg/screens/components/streaming_progress_card.dart';
+import 'package:wnacg/lab/share/reading_lists_screen.dart';
+import 'package:wnacg/screens/batch_favorite_screen.dart';
 import 'package:wnacg/screens/eh_cookie_login_screen.dart';
 
 const Key favoriteImportScreenKey = Key('FAVORITE_IMPORT_SCREEN');
 const Key ehOpenWebViewLoginKey = Key('EH_OPEN_WEBVIEW_LOGIN');
 const Key ehOpenManualCookieKey = Key('EH_OPEN_MANUAL_COOKIE');
+const Key favoriteImportSavedSessionCardKey = Key(
+  'FAVORITE_IMPORT_SAVED_SESSION_CARD',
+);
+const Key favoriteImportPostSaveBannerKey = Key(
+  'FAVORITE_IMPORT_POST_SAVE_BANNER',
+);
 
 /// Pulls PicACG or E-Hentai favorites, matches them on WNACG, and saves the
 /// accepted works into a local reading list. It does not write cloud favorites.
@@ -30,6 +39,8 @@ class FavoriteImportScreen extends StatefulWidget {
     this.picaClient,
     this.ehClient,
     this.wait,
+    this.onOpenReadingList,
+    this.onImportCloudFavorites,
   });
 
   final ImportCheckpointStore? store;
@@ -40,14 +51,22 @@ class FavoriteImportScreen extends StatefulWidget {
   final PicaClient? picaClient;
   final EhFavoritesClient? ehClient;
   final Future<void> Function(Duration delay)? wait;
+  final Future<void> Function(BuildContext context, String listName)?
+  onOpenReadingList;
+  final Future<void> Function(
+    BuildContext context,
+    String listName,
+    List<ReadingListWorkEntry> works,
+  )?
+  onImportCloudFavorites;
 
   @override
   State<FavoriteImportScreen> createState() => _FavoriteImportScreenState();
 }
 
-enum _ImportAction { none, pull, match, save, forget }
+enum _ImportAction { none, pull, match, retry, save, forget }
 
-enum _ImportPhaseFilter { all, review, problem, ready }
+enum _ImportPhaseFilter { all, pending, review, problem, ready }
 
 class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
   final TextEditingController _email = TextEditingController();
@@ -75,6 +94,21 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
   int _matchCompleted = 0;
   int _matchTotal = 0;
   String _matchCurrentTitle = '';
+  int? _retryingIndex;
+  String _retryingQuery = '';
+  int? _lastRetriedIndex;
+  DateTime? _lastSingleRetryAt;
+  bool _hasPicaSession = false;
+  bool _hasEhSession = false;
+  bool _showPicaLoginForm = false;
+  bool _showEhLoginActions = false;
+  ({
+    String source,
+    String listName,
+    int addedCount,
+    List<ReadingListWorkEntry> works,
+  })?
+  _lastSaveSummary;
   String Function(String text)? _fold;
 
   bool get _busy => _activeAction != _ImportAction.none;
@@ -103,9 +137,40 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     super.dispose();
   }
 
+  Future<void> _refreshCredentialStatus() async {
+    bool hasPica = _hasPicaSession;
+    bool hasEh = _hasEhSession;
+    try {
+      final token = await _credentials.readPicaToken();
+      hasPica = token != null && token.isNotEmpty;
+    } catch (_) {
+      // Keep previous value if secure storage fails transiently.
+    }
+    try {
+      final cookie = await _credentials.readEhCookie();
+      hasEh = cookie != null && cookie.isNotEmpty;
+    } catch (_) {
+      // Keep previous value if secure storage fails transiently.
+    }
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _hasPicaSession = hasPica;
+      _hasEhSession = hasEh;
+      if (!hasPica) {
+        _showPicaLoginForm = false;
+      }
+      if (!hasEh) {
+        _showEhLoginActions = false;
+      }
+    });
+  }
+
   Future<void> _restore() async {
     try {
       final saved = await _store.load();
+      await _refreshCredentialStatus();
       if (!mounted || saved == null) {
         return;
       }
@@ -270,10 +335,14 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       } else {
         await _credentials.clearEhCredentials();
       }
+      await _refreshCredentialStatus();
       if (action == 'clear_all' && _checkpoint?.source == source) {
         await _store.clear();
         if (mounted) {
-          setState(() => _checkpoint = null);
+          setState(() {
+            _checkpoint = null;
+            _lastRetriedIndex = null;
+          });
         }
       }
       if (mounted) {
@@ -355,6 +424,9 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       } catch (_) {
         storageError = '清理 E-Hentai 凭据失败，请手动忘记登录信息';
       }
+    }
+    if (clearPica || clearEh) {
+      await _refreshCredentialStatus();
     }
     final current = _checkpoint;
     if (current != null && current.source == source) {
@@ -451,7 +523,9 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
 
   Future<void> _pullPica(String source) async {
     final client = widget.picaClient ?? PicaClient();
-    var token = await _credentials.readPicaToken();
+    final switchingAccount =
+        _showPicaLoginForm && _email.text.trim().isNotEmpty;
+    var token = switchingAccount ? null : await _credentials.readPicaToken();
     if (!mounted || _cancel) {
       return;
     }
@@ -472,6 +546,12 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         return;
       }
       _password.clear();
+      if (mounted) {
+        setState(() {
+          _hasPicaSession = true;
+          _showPicaLoginForm = false;
+        });
+      }
     }
     var checkpoint = _checkpoint?.source == 'pica'
         ? _checkpoint!
@@ -508,8 +588,12 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     }
     try {
       await _credentials.writeEhCookie(loggedIn);
+      await _refreshCredentialStatus();
       if (mounted) {
-        setState(() => _error = null);
+        setState(() {
+          _error = null;
+          _showEhLoginActions = false;
+        });
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('已保存 E-Hentai 登录 Cookie')));
@@ -538,8 +622,12 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     }
     try {
       await _credentials.writeEhCredentials(credentials);
+      await _refreshCredentialStatus();
       if (mounted) {
-        setState(() => _error = null);
+        setState(() {
+          _error = null;
+          _showEhLoginActions = false;
+        });
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('已保存 E-Hentai 登录 Cookie')));
@@ -574,6 +662,12 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       }
       if (!mounted || _cancel) {
         return;
+      }
+      if (mounted) {
+        setState(() {
+          _hasEhSession = true;
+          _showEhLoginActions = false;
+        });
       }
     }
     final client = widget.ehClient ?? EhFavoritesClient();
@@ -615,6 +709,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       _activeAction = _ImportAction.match;
       _error = null;
       _cancel = false;
+      _lastRetriedIndex = null;
       _matchCompleted = 0;
       _matchTotal = pendingItems.length;
       _matchCurrentTitle = pendingItems.isEmpty ? '' : pendingItems.first.title;
@@ -691,12 +786,15 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
           : _listName.text.trim();
       final lists = await _lists.load();
       final existing = <int>{};
+      final existingWorks = <ReadingListWorkEntry>[];
       for (final list in lists) {
         if (list.name != name) {
           continue;
         }
-        for (final work in list.works) {
-          existing.add(work.id);
+        for (final work in list.items) {
+          if (existing.add(work.id)) {
+            existingWorks.add(work);
+          }
         }
       }
       final plan = planListSave(current.items, existing);
@@ -718,6 +816,13 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
           batchLabel: current.source == 'eh' ? 'E-Hentai' : '哔咔',
         );
       }
+      final combinedWorks = <ReadingListWorkEntry>[...existingWorks];
+      final seenWorkIds = <int>{for (final w in existingWorks) w.id};
+      for (final entry in entries) {
+        if (seenWorkIds.add(entry.id)) {
+          combinedWorks.add(entry);
+        }
+      }
       final saved = markSaved(
         plan.items,
         entries.map((entry) => entry.id).toSet(),
@@ -729,9 +834,29 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       );
       await _saveCheckpointSafe(next);
       if (mounted) {
-        setState(() => _checkpoint = next);
+        setState(() {
+          _checkpoint = next;
+          _lastSaveSummary = (
+            source: current.source,
+            listName: name,
+            addedCount: entries.length,
+            works: List<ReadingListWorkEntry>.unmodifiable(combinedWorks),
+          );
+        });
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已写入「$name」：新增 ${entries.length} 部')),
+          SnackBar(
+            content: Text('已写入「$name」：新增 ${entries.length} 部'),
+            action: SnackBarAction(
+              label: combinedWorks.isNotEmpty ? '导入云端收藏' : '查看清单',
+              onPressed: () {
+                if (combinedWorks.isNotEmpty) {
+                  unawaited(_openCloudFavoriteImport(name, combinedWorks));
+                } else {
+                  unawaited(_openSavedReadingList(name));
+                }
+              },
+            ),
+          ),
         );
       }
     } on FormatException catch (error) {
@@ -810,6 +935,52 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     );
   }
 
+  Future<void> _openSavedReadingList(String listName) async {
+    if (!mounted) {
+      return;
+    }
+    final custom = widget.onOpenReadingList;
+    if (custom != null) {
+      await custom(context, listName);
+      return;
+    }
+    await openReadingLists(context);
+  }
+
+  Future<void> _openCloudFavoriteImport(
+    String listName,
+    List<ReadingListWorkEntry> works,
+  ) async {
+    if (!mounted || works.isEmpty) {
+      return;
+    }
+    final custom = widget.onImportCloudFavorites;
+    if (custom != null) {
+      await custom(context, listName, works);
+      return;
+    }
+    await openReadingListFavoriteImport(
+      context,
+      works: works,
+      listName: listName,
+    );
+  }
+
+  String _retryOutcomeNotice(SingleMatchResult result) {
+    if (result.paused) {
+      return result.pauseReason.isNotEmpty ? result.pauseReason : '已暂停，稍后可继续匹配';
+    }
+    final title = result.item.title;
+    return switch (result.item.phase) {
+      ImportItemPhase.high => '已匹配「$title」：高置信，保存时自动收入',
+      ImportItemPhase.review =>
+        '已匹配「$title」：待确认（${result.item.candidates.length} 个候选）',
+      ImportItemPhase.miss => '「$title」仍未命中，可再次改词重试',
+      ImportItemPhase.failed => '「$title」重新匹配失败，请稍后重试',
+      _ => '已更新「$title」匹配状态',
+    };
+  }
+
   Future<void> _retry(int index) async {
     final current = _activeCheckpoint;
     if (_busy ||
@@ -834,20 +1005,88 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         index >= latest.items.length) {
       return;
     }
-    final items = List<ImportItem>.of(latest.items);
-    items[index] = retryWithQuery(latest.items[index], edited);
-    final next = latest.copyWith(items: items, paused: false);
-    setState(() => _checkpoint = next);
+    final pendingItem = retryWithQuery(latest.items[index], edited);
+    final pendingItems = List<ImportItem>.of(latest.items);
+    pendingItems[index] = pendingItem;
+    final pendingCheckpoint = latest.copyWith(
+      items: pendingItems,
+      paused: false,
+      pauseReason: '',
+    );
+    setState(() {
+      _activeAction = _ImportAction.retry;
+      _retryingIndex = index;
+      _retryingQuery = edited;
+      _lastRetriedIndex = index;
+      _error = null;
+      _cancel = false;
+      _checkpoint = pendingCheckpoint;
+    });
     try {
-      await _saveCheckpointSafe(next);
+      await _saveCheckpointSafe(pendingCheckpoint);
+      await _ensureFold();
+      final lastRetryAt = _lastSingleRetryAt;
+      if (lastRetryAt != null) {
+        final elapsed = DateTime.now().difference(lastRetryAt);
+        if (elapsed < favoriteImportGap) {
+          await _wait(favoriteImportGap - elapsed);
+        }
+      }
+      if (!mounted || _cancel) {
+        return;
+      }
+      final single = await matchSingleItem(
+        item: pendingItem,
+        search: _search,
+        wait: _wait,
+        fold: _fold,
+        gap: favoriteImportGap,
+        cancelled: () => _cancel || !mounted,
+      );
+      if (single.searched) {
+        _lastSingleRetryAt = DateTime.now();
+      }
+      if (!mounted) {
+        return;
+      }
+      final updatedItems = List<ImportItem>.of(pendingCheckpoint.items);
+      if (!single.paused) {
+        updatedItems[index] = single.item;
+      }
+      final updatedCheckpoint = pendingCheckpoint.copyWith(
+        items: updatedItems,
+        paused: single.paused,
+        pauseReason: single.paused ? single.pauseReason : '',
+      );
+      await _saveCheckpointSafe(updatedCheckpoint);
+      if (mounted) {
+        setState(() {
+          _checkpoint = updatedCheckpoint;
+          _error = single.paused ? single.pauseReason : null;
+        });
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(_retryOutcomeNotice(single))));
+      }
     } catch (_) {
-      // Error message already shown by _saveCheckpointSafe.
+      if (mounted && _error == null) {
+        setState(() => _error = '重新匹配失败，请稍后重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _activeAction = _ImportAction.none;
+          _retryingIndex = null;
+          _retryingQuery = '';
+        });
+      }
     }
   }
 
   bool _matchesFilter(ImportItem item, _ImportPhaseFilter filter) {
     return switch (filter) {
       _ImportPhaseFilter.all => true,
+      _ImportPhaseFilter.pending => item.phase == ImportItemPhase.pending,
       _ImportPhaseFilter.review => item.phase == ImportItemPhase.review,
       _ImportPhaseFilter.problem =>
         item.phase == ImportItemPhase.miss ||
@@ -882,18 +1121,104 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     );
   }
 
-  Widget _buildMatchProgressCard(BuildContext context) {
+  Widget _buildSavedSessionCard(
+    BuildContext context, {
+    required bool disabled,
+  }) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final progressValue = _matchTotal > 0
-        ? _matchCompleted / _matchTotal
-        : null;
-    final statusLine = _matchCurrentTitle.isNotEmpty
-        ? '当前：$_matchCurrentTitle · 已自动保存进度'
-        : '已自动保存进度';
+    final isEh = _source == 'eh';
+    final statusText = isEh
+        ? '已保存 E-Hentai 登录态 · 拉取时将自动复用'
+        : '已保存哔咔登录态 · 拉取时将自动复用';
+    final switching = isEh ? _showEhLoginActions : _showPicaLoginForm;
     return Card(
+      key: favoriteImportSavedSessionCardKey,
       elevation: 0,
       margin: EdgeInsets.zero,
+      color: colors.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: colors.outlineVariant),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.check_circle_outline,
+                  size: 18,
+                  color: colors.onSurface,
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    statusText,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurface,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: disabled
+                      ? null
+                      : () => setState(() {
+                          if (isEh) {
+                            _showEhLoginActions = !_showEhLoginActions;
+                          } else {
+                            _showPicaLoginForm = !_showPicaLoginForm;
+                          }
+                        }),
+                  child: Text(switching ? '收起登录' : '切换账号'),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: disabled ? null : _forgetCurrentCredentials,
+                  child: const Text('清除凭据'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPostSaveBanner(
+    BuildContext context, {
+    required String listName,
+    required int addedCount,
+    required List<ReadingListWorkEntry> works,
+    required bool disabled,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Card(
+      key: favoriteImportPostSaveBannerKey,
+      elevation: 0,
+      margin: EdgeInsets.zero,
+      color: colors.surfaceContainerLow,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
         side: BorderSide(color: colors.outlineVariant),
@@ -903,38 +1228,28 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '正在匹配 $_matchCompleted / $_matchTotal',
-                    style: theme.textTheme.titleSmall,
-                  ),
-                ),
-                TextButton(
-                  onPressed: _cancel
-                      ? null
-                      : () => setState(() => _cancel = true),
-                  child: Text(_cancel ? '正在暂停…' : '暂停'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(999),
-              child: LinearProgressIndicator(
-                value: progressValue,
-                minHeight: 6,
-              ),
+            Text(
+              '已写入「$listName」：新增 $addedCount 部',
+              style: theme.textTheme.titleSmall,
             ),
             const SizedBox(height: 8),
-            Text(
-              statusLine,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colors.onSurfaceVariant,
-              ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton(
+                  onPressed: disabled
+                      ? null
+                      : () => _openSavedReadingList(listName),
+                  child: const Text('查看清单'),
+                ),
+                FilledButton(
+                  onPressed: disabled || works.isEmpty
+                      ? null
+                      : () => _openCloudFavoriteImport(listName, works),
+                  child: const Text('一键导入云端收藏'),
+                ),
+              ],
             ),
           ],
         ),
@@ -942,13 +1257,19 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     );
   }
 
-  Widget _buildPhaseFilterRow(List<ImportItem> items) {
+  Widget _buildPhaseFilterRow(
+    List<ImportItem> items,
+    _ImportPhaseFilter activeFilter,
+  ) {
     final totalCount = items.length;
+    var pendingCount = 0;
     var reviewCount = 0;
     var problemCount = 0;
     var readyCount = 0;
     for (final item in items) {
       switch (item.phase) {
+        case ImportItemPhase.pending:
+          pendingCount++;
         case ImportItemPhase.review:
           reviewCount++;
         case ImportItemPhase.miss:
@@ -958,12 +1279,12 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         case ImportItemPhase.saved:
         case ImportItemPhase.skipped:
           readyCount++;
-        case ImportItemPhase.pending:
-          break;
       }
     }
     final chips = <({_ImportPhaseFilter filter, String label})>[
       (filter: _ImportPhaseFilter.all, label: '全部 $totalCount'),
+      if (pendingCount > 0)
+        (filter: _ImportPhaseFilter.pending, label: '待匹配 $pendingCount'),
       (filter: _ImportPhaseFilter.review, label: '待确认 $reviewCount'),
       (filter: _ImportPhaseFilter.problem, label: '未命中/失败 $problemCount'),
       (filter: _ImportPhaseFilter.ready, label: '已就绪 $readyCount'),
@@ -976,12 +1297,15 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
           for (var i = 0; i < chips.length; i++) ...[
             if (i > 0) const SizedBox(width: 8),
             FilterChip(
-              selected: _phaseFilter == chips[i].filter,
+              selected: activeFilter == chips[i].filter,
               label: Text(chips[i].label),
               visualDensity: VisualDensity.compact,
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
               onSelected: (_) {
-                setState(() => _phaseFilter = chips[i].filter);
+                setState(() {
+                  _phaseFilter = chips[i].filter;
+                  _lastRetriedIndex = null;
+                });
               },
             ),
           ],
@@ -996,10 +1320,24 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     final items = checkpoint?.items ?? const <ImportItem>[];
     final disabled = _busy || _restoring;
     final colors = Theme.of(context).colorScheme;
+    final hasPending = items.any(
+      (item) => item.phase == ImportItemPhase.pending,
+    );
+    final activeFilter =
+        _phaseFilter == _ImportPhaseFilter.pending && !hasPending
+        ? _ImportPhaseFilter.all
+        : _phaseFilter;
     final filteredEntries = <({int index, ImportItem item})>[
       for (var i = 0; i < items.length; i++)
-        if (_matchesFilter(items[i], _phaseFilter)) (index: i, item: items[i]),
+        if (_matchesFilter(items[i], activeFilter) ||
+            i == _retryingIndex ||
+            i == _lastRetriedIndex)
+          (index: i, item: items[i]),
     ];
+    final hasSavedSession = _source == 'eh' ? _hasEhSession : _hasPicaSession;
+    final postSave = _lastSaveSummary?.source == _source
+        ? _lastSaveSummary
+        : null;
     return Scaffold(
       key: favoriteImportScreenKey,
       appBar: AppBar(
@@ -1031,8 +1369,16 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                         : (value) => setState(() {
                             _source = value.first;
                             _phaseFilter = _ImportPhaseFilter.all;
+                            _error = null;
+                            _showPicaLoginForm = false;
+                            _showEhLoginActions = false;
+                            _lastRetriedIndex = null;
                           }),
                   ),
+                  if (hasSavedSession) ...[
+                    const SizedBox(height: 8),
+                    _buildSavedSessionCard(context, disabled: disabled),
+                  ],
                   const SizedBox(height: 8),
                   TextField(
                     controller: _listName,
@@ -1042,7 +1388,8 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                       isDense: true,
                     ),
                   ),
-                  if (_source == 'pica') ...[
+                  if (_source == 'pica' &&
+                      (!_hasPicaSession || _showPicaLoginForm)) ...[
                     const SizedBox(height: 8),
                     TextField(
                       controller: _email,
@@ -1064,7 +1411,8 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                         isDense: true,
                       ),
                     ),
-                  ] else ...[
+                  ] else if (_source == 'eh' &&
+                      (!_hasEhSession || _showEhLoginActions)) ...[
                     const SizedBox(height: 8),
                     const Text(
                       '可直接在手机 WebView 登录，若遇到 Cloudflare 验证卡住，可改用粘贴 / 手动填写 Cookie。',
@@ -1124,6 +1472,16 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                       idleLabel: '保存到我的清单',
                     ),
                   ),
+                  if (postSave != null) ...[
+                    const SizedBox(height: 8),
+                    _buildPostSaveBanner(
+                      context,
+                      listName: postSave.listName,
+                      addedCount: postSave.addedCount,
+                      works: postSave.works,
+                      disabled: disabled,
+                    ),
+                  ],
                   const SizedBox(height: 4),
                   Align(
                     alignment: Alignment.centerLeft,
@@ -1142,7 +1500,17 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                   ),
                   if (_activeAction == _ImportAction.match) ...[
                     const SizedBox(height: 8),
-                    _buildMatchProgressCard(context),
+                    StreamingProgressCard(
+                      title: '正在匹配 $_matchCompleted / $_matchTotal',
+                      progress: _matchTotal > 0
+                          ? _matchCompleted / _matchTotal
+                          : null,
+                      pausing: _cancel,
+                      onPause: () => setState(() => _cancel = true),
+                      statusLine: _matchCurrentTitle.isNotEmpty
+                          ? '当前：$_matchCurrentTitle · 已自动保存进度'
+                          : '已自动保存进度',
+                    ),
                   ],
                   if (_error != null) ...[
                     const SizedBox(height: 8),
@@ -1163,7 +1531,9 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
           if (items.isNotEmpty)
             SliverPadding(
               padding: const EdgeInsets.only(top: 8),
-              sliver: SliverToBoxAdapter(child: _buildPhaseFilterRow(items)),
+              sliver: SliverToBoxAdapter(
+                child: _buildPhaseFilterRow(items, activeFilter),
+              ),
             ),
           if (filteredEntries.isNotEmpty)
             SliverPadding(
@@ -1196,6 +1566,9 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
   }
 
   Widget _itemTile(ImportItem item, int index) {
+    final isRetrying =
+        _activeAction == _ImportAction.retry && _retryingIndex == index;
+    final theme = Theme.of(context);
     return Card(
       key: ValueKey('import_item_${index}_${item.externalId}'),
       margin: const EdgeInsets.only(top: 8),
@@ -1206,11 +1579,28 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
           children: [
             Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis),
             const SizedBox(height: 4),
-            Text(
-              _phaseLabel(item),
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            if (item.phase == ImportItemPhase.review)
+            if (isRetrying)
+              Row(
+                children: [
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '正在按「$_retryingQuery」重新匹配…',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            else
+              Text(_phaseLabel(item), style: theme.textTheme.bodySmall),
+            if (!isRetrying && item.phase == ImportItemPhase.review)
               for (final candidate in item.candidates)
                 ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -1243,8 +1633,9 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                           child: const Text('选择'),
                         ),
                 ),
-            if (item.phase == ImportItemPhase.miss ||
-                item.phase == ImportItemPhase.failed)
+            if (!isRetrying &&
+                (item.phase == ImportItemPhase.miss ||
+                    item.phase == ImportItemPhase.failed))
               Align(
                 alignment: Alignment.centerLeft,
                 child: TextButton(
@@ -1259,14 +1650,17 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
   }
 
   String _phaseLabel(ImportItem item) {
+    final queryHint = item.query.trim().isNotEmpty
+        ? ' · 搜索词：${item.query.trim()}'
+        : '';
     return switch (item.phase) {
       ImportItemPhase.pending => '待匹配',
       ImportItemPhase.high => '高置信，保存时自动收入',
       ImportItemPhase.review => _reviewPhaseLabel(item),
-      ImportItemPhase.miss => '未命中',
+      ImportItemPhase.miss => '未命中$queryHint',
       ImportItemPhase.saved => '已在清单',
       ImportItemPhase.skipped => '清单里已有，已跳过',
-      ImportItemPhase.failed => '匹配失败',
+      ImportItemPhase.failed => '匹配失败$queryHint',
     };
   }
 

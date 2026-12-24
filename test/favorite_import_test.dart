@@ -1199,4 +1199,56 @@ void main() {
       },
     );
   });
+
+  group('matchSingleItem', () {
+    test(
+      'uses queryOverride, respects Retry-After pacing, and pauses on challenge',
+      () async {
+        final waits = <Duration>[];
+        var attempts = 0;
+        final item = retryWithQuery(
+          const ImportItem(
+            externalId: 's1',
+            title: '星海观测记录',
+            phase: ImportItemPhase.miss,
+          ),
+          '星海观测',
+        );
+        final matched = await matchSingleItem(
+          item: item,
+          fold: (text) => text,
+          wait: (delay) async => waits.add(delay),
+          search: (query) async {
+            expect(query, '星海观测');
+            attempts++;
+            if (attempts == 1) {
+              throw const SiteHttpException(
+                '429',
+                statusCode: 429,
+                retryAfter: Duration(seconds: 3),
+              );
+            }
+            return const <({int id, String title})>[(id: 501, title: '星海观测')];
+          },
+        );
+        expect(matched.paused, isFalse);
+        expect(matched.searched, isTrue);
+        expect(waits, [const Duration(seconds: 3)]);
+        expect(matched.item.phase, ImportItemPhase.high);
+        expect(matched.item.wnacgId, 501);
+
+        final challenged = await matchSingleItem(
+          item: item,
+          fold: (text) => text,
+          wait: (_) async {},
+          search: (_) async {
+            throw const SiteChallengeException('Cloudflare challenge');
+          },
+        );
+        expect(challenged.paused, isTrue);
+        expect(challenged.pauseReason, contains('站点要求验证'));
+        expect(challenged.item.phase, ImportItemPhase.pending);
+      },
+    );
+  });
 }

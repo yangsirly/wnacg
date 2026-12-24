@@ -994,9 +994,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                           _currentSourceSaving
                       ? null
                       : () => _toggleRecommendations(evaluation),
-                  child: Text(
-                    _recommendations == null ? '兴趣推荐' : '恢复原列表',
-                  ),
+                  child: Text(_recommendations == null ? '兴趣推荐' : '恢复原列表'),
                 ),
             ],
           ),
@@ -1607,7 +1605,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   title: Text(
-                    rule.keyword,
+                    rule.displayKeyword,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -1950,9 +1948,19 @@ class _DiscoverRuleEditorDialogState extends State<_DiscoverRuleEditorDialog> {
         DiscoverRuleKind.subscribe;
     _selectedTarget = widget.editing?.target ?? DiscoverRuleTarget.title;
     _keywordController = TextEditingController(
-      text: widget.editing?.keyword ?? '',
+      text: widget.editing?.target == DiscoverRuleTarget.completed
+          ? ''
+          : (widget.editing?.keyword ?? ''),
     );
     _noteController = TextEditingController(text: widget.editing?.note ?? '');
+  }
+
+  List<DiscoverRuleTarget> _availableTargets() {
+    final allowed = DiscoverRuleTarget.allowedFor(_selectedKind);
+    if (allowed.contains(_selectedTarget)) {
+      return allowed;
+    }
+    return <DiscoverRuleTarget>[...allowed, _selectedTarget];
   }
 
   @override
@@ -1963,12 +1971,29 @@ class _DiscoverRuleEditorDialogState extends State<_DiscoverRuleEditorDialog> {
   }
 
   void _submit() {
-    final keyword = _keywordController.text.trim();
-    if (keyword.isEmpty) {
-      setState(() {
-        _errorText = '请输入关键词';
-      });
-      return;
+    final String keyword;
+    if (_selectedTarget == DiscoverRuleTarget.completed) {
+      keyword = DiscoverRuleTarget.completed.id;
+    } else {
+      final rawKeyword = _keywordController.text.trim();
+      if (rawKeyword.isEmpty) {
+        setState(() {
+          _errorText = '请输入关键词';
+        });
+        return;
+      }
+      if (_selectedTarget == DiscoverRuleTarget.workDislike) {
+        final parsedId = int.tryParse(rawKeyword);
+        if (parsedId == null || parsedId <= 0) {
+          setState(() {
+            _errorText = '请输入正整数作品 ID';
+          });
+          return;
+        }
+        keyword = parsedId.toString();
+      } else {
+        keyword = rawKeyword;
+      }
     }
     final isDuplicate = widget.existingRules.containsDuplicateKeyword(
       kind: _selectedKind,
@@ -1978,7 +2003,9 @@ class _DiscoverRuleEditorDialogState extends State<_DiscoverRuleEditorDialog> {
     );
     if (isDuplicate) {
       setState(() {
-        _errorText = '同类型下已存在该关键词';
+        _errorText = _selectedTarget == DiscoverRuleTarget.completed
+            ? '同类型下已存在该规则'
+            : '同类型下已存在该关键词';
       });
       return;
     }
@@ -1994,6 +2021,11 @@ class _DiscoverRuleEditorDialogState extends State<_DiscoverRuleEditorDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final availableTargets = _availableTargets();
+    final isCompletedTarget = _selectedTarget == DiscoverRuleTarget.completed;
+
     return AlertDialog(
       title: Text(widget.editing == null ? '新增规则' : '编辑规则'),
       content: SingleChildScrollView(
@@ -2003,7 +2035,7 @@ class _DiscoverRuleEditorDialogState extends State<_DiscoverRuleEditorDialog> {
           children: [
             Text(
               '作用域：${widget.source.fullLabel}（本地保存）',
-              style: Theme.of(context).textTheme.bodySmall,
+              style: theme.textTheme.bodySmall,
             ),
             const SizedBox(height: 10),
             Wrap(
@@ -2017,6 +2049,11 @@ class _DiscoverRuleEditorDialogState extends State<_DiscoverRuleEditorDialog> {
                     onSelected: (_) {
                       setState(() {
                         _selectedKind = kind;
+                        if (!DiscoverRuleTarget.allowedFor(
+                          kind,
+                        ).contains(_selectedTarget)) {
+                          _selectedTarget = DiscoverRuleTarget.title;
+                        }
                         _errorText = null;
                       });
                     },
@@ -2024,52 +2061,116 @@ class _DiscoverRuleEditorDialogState extends State<_DiscoverRuleEditorDialog> {
               ],
             ),
             const SizedBox(height: 8),
-            Text(
-              _selectedKind.helperText,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
+            Text(_selectedKind.helperText, style: theme.textTheme.bodySmall),
             const SizedBox(height: 12),
             DropdownButtonFormField<DiscoverRuleTarget>(
               key: const Key('DISCOVER_RULE_TARGET_INPUT'),
               initialValue: _selectedTarget,
               decoration: const InputDecoration(labelText: '匹配字段'),
               items: [
-                for (final target in DiscoverRuleTarget.values)
+                for (final target in availableTargets)
                   DropdownMenuItem(value: target, child: Text(target.label)),
               ],
               onChanged: (target) {
-                if (target != null) setState(() => _selectedTarget = target);
-              },
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              key: const Key('DISCOVER_RULE_KEYWORD_INPUT'),
-              controller: _keywordController,
-              autofocus: true,
-              textInputAction: TextInputAction.next,
-              decoration: InputDecoration(
-                labelText: '关键词',
-                hintText: switch (_selectedTarget) {
-                  DiscoverRuleTarget.workDislike => '输入作品 ID（精确匹配）',
-                  DiscoverRuleTarget.completed => '输入 completed（仅确认读至末页）',
-                  DiscoverRuleTarget.tag => '输入详情中已知的标签文本',
-                  DiscoverRuleTarget.uploader => '输入已知上传者名称或 UID',
-                  DiscoverRuleTarget.seriesDislike => '输入作品标题中的系列关键词',
-                  DiscoverRuleTarget.title =>
-                    _selectedKind == DiscoverRuleKind.exclude
-                        ? '例如：生肉、无修正、AI'
-                        : '例如：汉化、作者名、社团名',
-                },
-                errorText: _errorText,
-              ),
-              onChanged: (_) {
-                if (_errorText != null) {
+                if (target != null) {
                   setState(() {
+                    _selectedTarget = target;
                     _errorText = null;
                   });
                 }
               },
             ),
+            const SizedBox(height: 12),
+            if (isCompletedTarget) ...[
+              Container(
+                key: const Key('DISCOVER_RULE_COMPLETED_INFO'),
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: _errorText != null
+                        ? cs.error
+                        : cs.outlineVariant.withValues(alpha: 0.7),
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Icon(
+                        Icons.menu_book_outlined,
+                        size: 18,
+                        color: cs.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '已读至末页（本地记录匹配）',
+                            style: theme.textTheme.labelLarge?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '仅匹配本地阅读历史中已读至末页的作品，无需手动输入关键词。',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (_errorText != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  _errorText!,
+                  style: theme.textTheme.bodySmall?.copyWith(color: cs.error),
+                ),
+              ],
+            ] else
+              TextField(
+                key: const Key('DISCOVER_RULE_KEYWORD_INPUT'),
+                controller: _keywordController,
+                autofocus: true,
+                keyboardType: _selectedTarget == DiscoverRuleTarget.workDislike
+                    ? TextInputType.number
+                    : TextInputType.text,
+                textInputAction: TextInputAction.next,
+                decoration: InputDecoration(
+                  labelText: _selectedTarget == DiscoverRuleTarget.workDislike
+                      ? '作品 ID'
+                      : '关键词',
+                  hintText: switch (_selectedTarget) {
+                    DiscoverRuleTarget.workDislike => '输入正整数作品 ID（例如：123456）',
+                    DiscoverRuleTarget.completed => '已读至末页（无需输入）',
+                    DiscoverRuleTarget.tag => '输入详情中已知的标签文本',
+                    DiscoverRuleTarget.uploader => '输入已知上传者名称或 UID',
+                    DiscoverRuleTarget.seriesDislike => '输入作品标题中的系列关键词',
+                    DiscoverRuleTarget.title =>
+                      _selectedKind == DiscoverRuleKind.exclude
+                          ? '例如：生肉、无修正、AI'
+                          : '例如：汉化、作者名、社团名',
+                  },
+                  errorText: _errorText,
+                ),
+                onChanged: (_) {
+                  if (_errorText != null) {
+                    setState(() {
+                      _errorText = null;
+                    });
+                  }
+                },
+              ),
             const SizedBox(height: 10),
             TextField(
               key: const Key('DISCOVER_RULE_NOTE_INPUT'),

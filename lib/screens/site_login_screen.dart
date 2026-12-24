@@ -1261,6 +1261,28 @@ class LoginWebViewPopupGuard {
   }
 }
 
+const Key siteLoginReloadButtonKey = ValueKey('site_login_reload_button');
+const Key siteLoginStaticProgressKey = ValueKey('site_login_static_progress');
+const Key siteLoginErrorPanelKey = ValueKey('site_login_error_panel');
+const Key siteLoginErrorReloadButtonKey = ValueKey(
+  'site_login_error_reload_button',
+);
+const Key siteLoginErrorSwitchMirrorButtonKey = ValueKey(
+  'site_login_error_switch_mirror_button',
+);
+const Key siteLoginHttpErrorBannerKey = ValueKey(
+  'site_login_http_error_banner',
+);
+const Key siteLoginHttpErrorReloadButtonKey = ValueKey(
+  'site_login_http_error_reload_button',
+);
+const Key siteLoginHttpErrorSwitchMirrorButtonKey = ValueKey(
+  'site_login_http_error_switch_mirror_button',
+);
+const Key siteLoginHttpErrorDismissButtonKey = ValueKey(
+  'site_login_http_error_dismiss_button',
+);
+
 @visibleForTesting
 class SiteLoginWebViewTestBridge {
   final void Function(double progress) setProgress;
@@ -1273,6 +1295,20 @@ class SiteLoginWebViewTestBridge {
   final Future<void> Function(Uri url) handleLoadStart;
   final Future<void> Function(Uri url) handleLoadStop;
   final void Function(VoidCallback onReloadLoginPage) registerReloadHandler;
+  final bool Function({
+    bool isForMainFrame,
+    WebResourceErrorType? errorType,
+    String? description,
+    Uri? url,
+  })
+  handleReceivedError;
+  final bool Function({
+    bool isForMainFrame,
+    required int? statusCode,
+    String? reasonPhrase,
+    Uri? url,
+  })
+  handleReceivedHttpError;
 
   const SiteLoginWebViewTestBridge({
     required this.setProgress,
@@ -1281,6 +1317,8 @@ class SiteLoginWebViewTestBridge {
     required this.handleLoadStart,
     required this.handleLoadStop,
     required this.registerReloadHandler,
+    required this.handleReceivedError,
+    required this.handleReceivedHttpError,
   });
 }
 
@@ -1325,6 +1363,8 @@ class SiteLoginScreen extends StatefulWidget {
 
 class _SiteLoginScreenState extends State<SiteLoginScreen> {
   final _progress = ValueNotifier<double>(0);
+  final OfficialWebViewRecoveryController _recovery =
+      OfficialWebViewRecoveryController();
   bool _ready = false;
   bool _saving = false;
   bool _saved = false;
@@ -1379,7 +1419,55 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
   @override
   void dispose() {
     _progress.dispose();
+    _recovery.dispose();
     super.dispose();
+  }
+
+  bool _handleReceivedError({
+    required bool isForMainFrame,
+    WebResourceErrorType? errorType,
+    String? description,
+    Uri? url,
+  }) {
+    final recorded = _recovery.handleReceivedError(
+      isForMainFrame: isForMainFrame,
+      errorType: errorType,
+      description: description,
+      url: url,
+    );
+    if (recorded) {
+      _progress.value = 0;
+    }
+    return recorded;
+  }
+
+  bool _handleReceivedHttpError({
+    required bool isForMainFrame,
+    required int? statusCode,
+    String? reasonPhrase,
+    Uri? url,
+  }) {
+    return _recovery.handleReceivedHttpError(
+      isForMainFrame: isForMainFrame,
+      statusCode: statusCode,
+      reasonPhrase: reasonPhrase,
+      url: url,
+    );
+  }
+
+  Future<void> _reloadPage() async {
+    if (_saving || !mounted) return;
+    if (_errorMessage != null || _errorStage != null) {
+      setState(() {
+        _errorMessage = null;
+        _errorStage = null;
+      });
+    }
+    await _recovery.reload(
+      controller: _controller,
+      entryUri: Uri.tryParse(_pageUrl),
+      onTestReload: _testReloadHandler,
+    );
   }
 
   Future<void> _prepare() async {
@@ -1455,6 +1543,7 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
         _controller = null;
         _webViewGeneration++;
       });
+      _recovery.clearErrors();
       _progress.value = 0;
       await _prepare();
       _testReloadHandler?.call();
@@ -1565,53 +1654,6 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
     await _loadLoginEntryPage(controller, origin);
   }
 
-  Future<String> _readOriginCookies({
-    required Uri origin,
-    required InAppWebViewController controller,
-    required Uri? currentUrl,
-  }) async {
-    final queryUrls = LoginWebViewPolicy.buildOriginCookieQueryUrls(
-      origin: origin,
-      currentUrl: currentUrl,
-      entryPath: widget.path,
-    );
-    final isWindows = _os.trim().toLowerCase() == 'windows';
-
-    if (isWindows) {
-      try {
-        final cdpResult = await controller.callDevToolsProtocolMethod(
-          methodName: 'Network.getCookies',
-          parameters: <String, dynamic>{'urls': queryUrls},
-        );
-        final cdpCookies = LoginWebViewPolicy.parseDevToolsCookies(cdpResult);
-        if (cdpCookies.isNotEmpty) {
-          return LoginWebViewPolicy.filterOriginCookies(
-            cdpCookies,
-            origin: origin,
-          );
-        }
-      } catch (_) {
-        // Fall back to CookieManager without logging sensitive state.
-      }
-    }
-
-    final cookieManager = CookieManager.instance();
-    final batches = <List<Cookie>>[];
-    for (final rawUrl in queryUrls) {
-      try {
-        batches.add(
-          await cookieManager.getCookies(
-            url: WebUri(rawUrl),
-            webViewController: controller,
-          ),
-        );
-      } catch (_) {
-        // Continue remaining same-origin paths without sensitive logs.
-      }
-    }
-    return LoginWebViewPolicy.mergeOriginCookieBatches(batches, origin: origin);
-  }
-
   bool _matchesCurrentHost(Uri origin) {
     if (widget.hostOverride != null) return true;
     try {
@@ -1643,24 +1685,19 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
       _errorStage = null;
     });
     try {
-      final String cookieString;
-      if (readForTest != null) {
-        cookieString = account.sanitizeCookieHeader(await readForTest(origin));
-      } else {
-        final active = controller!;
-        final currentUrl = await active.getUrl();
-        if (currentUrl != null &&
-            !LoginWebViewPolicy.isSameHttpsOrigin(origin, currentUrl)) {
-          throw account.AccountException.crossOriginBlocked(
-            '当前页面不在已选分流来源内，已拒绝读取 Cookie',
-          );
-        }
-        cookieString = await _readOriginCookies(
-          origin: origin,
-          controller: active,
-          currentUrl: currentUrl,
+      final readResult = await OfficialWebViewConfig.readVerifiedOriginCookies(
+        origin: origin,
+        controller: controller,
+        operatingSystem: _os,
+        entryPath: widget.path,
+        readOriginCookiesForTest: readForTest,
+      );
+      if (readResult.crossOriginBlocked) {
+        throw account.AccountException.crossOriginBlocked(
+          '当前页面不在已选分流来源内，已拒绝读取 Cookie',
         );
       }
+      final cookieString = readResult.cookieHeader;
       if (cookieString.isEmpty) {
         throw account.AccountException.noLogin(
           'NO_LOGIN: NO_COOKIE',
@@ -1827,6 +1864,10 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
     BuildContext context, {
     required bool canOpenWebView,
   }) {
+    if (_recovery.hasLoadError) {
+      return null;
+    }
+
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final String text;
@@ -1834,7 +1875,7 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
     final Color fg;
     final IconData icon;
     Widget? trailing;
-    var showErrorActionRow = false;
+    var actions = const <Widget>[];
 
     if (_errorMessage != null) {
       text = _errorMessage!;
@@ -1842,7 +1883,40 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
       fg = isDark ? Colors.red.shade200 : Colors.red.shade800;
       icon = Icons.error_outline;
       if (_isErrorMirrorRecoverable) {
-        showErrorActionRow = true;
+        actions = <Widget>[
+          OutlinedButton.icon(
+            key: const ValueKey('site_login_switch_mirror_button'),
+            onPressed: _saving
+                ? null
+                : () => unawaited(_switchMirrorAndReload()),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: fg,
+              backgroundColor: isDark
+                  ? theme.colorScheme.surface
+                  : Colors.white,
+              side: BorderSide(color: fg.withValues(alpha: 0.45)),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              minimumSize: const Size(0, 36),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            icon: const Icon(Icons.swap_horiz, size: 16),
+            label: const Text('切换分流', style: TextStyle(fontSize: 12.5)),
+          ),
+          TextButton(
+            key: const ValueKey('site_login_status_close'),
+            onPressed: () => setState(() {
+              _errorMessage = null;
+              _errorStage = null;
+            }),
+            style: TextButton.styleFrom(
+              foregroundColor: fg,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              minimumSize: const Size(0, 36),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: const Text('关闭', style: TextStyle(fontSize: 12.5)),
+          ),
+        ];
       } else {
         trailing = IconButton(
           key: const ValueKey('site_login_status_close'),
@@ -1856,6 +1930,22 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
           icon: Icon(Icons.close, size: 16, color: fg),
         );
       }
+    } else if (_recovery.httpError != null) {
+      return OfficialWebViewHttpErrorBanner(
+        key: siteLoginHttpErrorBannerKey,
+        error: _recovery.httpError!,
+        isMirrorScoped: true,
+        onReload: _saving ? null : () => unawaited(_reloadPage()),
+        secondaryLabel: '切换分流',
+        secondaryIcon: Icons.swap_horiz,
+        onSecondaryAction: _saving
+            ? null
+            : () => unawaited(_switchMirrorAndReload()),
+        onDismiss: _recovery.dismissHttpError,
+        reloadButtonKey: siteLoginHttpErrorReloadButtonKey,
+        secondaryButtonKey: siteLoginHttpErrorSwitchMirrorButtonKey,
+        dismissButtonKey: siteLoginHttpErrorDismissButtonKey,
+      );
     } else if (_saved) {
       text = '当前分流登录态已保存，可直接返回';
       bg = isDark ? Colors.teal.shade900.withAlpha(140) : Colors.teal.shade50;
@@ -1901,89 +1991,14 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
       return null;
     }
 
-    return Container(
+    return OfficialWebViewStatusBanner(
       key: const ValueKey('site_login_status_bar'),
-      width: double.infinity,
-      color: bg,
-      padding: EdgeInsets.symmetric(
-        horizontal: 12,
-        vertical: showErrorActionRow ? 10 : 8,
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 1),
-            child: Icon(icon, size: 16, color: fg),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  text,
-                  style: TextStyle(fontSize: 12.5, color: fg, height: 1.4),
-                ),
-                if (showErrorActionRow) ...[
-                  const SizedBox(height: 10),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      OutlinedButton.icon(
-                        key: const ValueKey('site_login_switch_mirror_button'),
-                        onPressed: _saving
-                            ? null
-                            : () => unawaited(_switchMirrorAndReload()),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: fg,
-                          backgroundColor: isDark
-                              ? theme.colorScheme.surface
-                              : Colors.white,
-                          side: BorderSide(color: fg.withValues(alpha: 0.45)),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                          minimumSize: const Size(0, 36),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        icon: const Icon(Icons.swap_horiz, size: 16),
-                        label: const Text(
-                          '切换分流',
-                          style: TextStyle(fontSize: 12.5),
-                        ),
-                      ),
-                      TextButton(
-                        key: const ValueKey('site_login_status_close'),
-                        onPressed: () => setState(() {
-                          _errorMessage = null;
-                          _errorStage = null;
-                        }),
-                        style: TextButton.styleFrom(
-                          foregroundColor: fg,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                          minimumSize: const Size(0, 36),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        child: const Text(
-                          '关闭',
-                          style: TextStyle(fontSize: 12.5),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ],
-            ),
-          ),
-          if (!showErrorActionRow) ?trailing,
-        ],
-      ),
+      backgroundColor: bg,
+      foregroundColor: fg,
+      icon: icon,
+      text: text,
+      trailing: trailing,
+      actions: actions,
     );
   }
 
@@ -2017,6 +2032,30 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
             isStart: false,
           ),
           registerReloadHandler: (handler) => _testReloadHandler = handler,
+          handleReceivedError:
+              ({
+                bool isForMainFrame = true,
+                WebResourceErrorType? errorType,
+                String? description,
+                Uri? url,
+              }) => _handleReceivedError(
+                isForMainFrame: isForMainFrame,
+                errorType: errorType,
+                description: description,
+                url: url,
+              ),
+          handleReceivedHttpError:
+              ({
+                bool isForMainFrame = true,
+                required int? statusCode,
+                String? reasonPhrase,
+                Uri? url,
+              }) => _handleReceivedHttpError(
+                isForMainFrame: isForMainFrame,
+                statusCode: statusCode,
+                reasonPhrase: reasonPhrase,
+                url: url,
+              ),
         ),
       );
     }
@@ -2047,6 +2086,18 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
         url: url,
         controller: controller,
         isStart: false,
+      ),
+      onReceivedError: (_, request, error) => _handleReceivedError(
+        isForMainFrame: request.isForMainFrame == true,
+        errorType: error.type,
+        description: error.description,
+        url: request.url,
+      ),
+      onReceivedHttpError: (_, request, response) => _handleReceivedHttpError(
+        isForMainFrame: request.isForMainFrame == true,
+        statusCode: response.statusCode,
+        reasonPhrase: response.reasonPhrase,
+        url: request.url,
       ),
       onCreateWindow: (_, action) async =>
           OfficialWebViewConfig.handleCreateWindowFailClosed(
@@ -2091,7 +2142,6 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
     final canOpenWebView = _webViewSupported && origin != null;
     final canFinish =
         _ready && !_saving && !_saved && canOpenWebView && _hasActiveWebView;
-    final statusBar = _buildStatusBar(context, canOpenWebView: canOpenWebView);
     final theme = Theme.of(context);
     final actionFg = OfficialWebViewConfig.appBarActionForeground(theme);
 
@@ -2103,6 +2153,13 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          if (canOpenWebView)
+            OfficialWebViewReloadButton(
+              key: siteLoginReloadButtonKey,
+              onPressed: !_ready || _saving
+                  ? null
+                  : () => unawaited(_reloadPage()),
+            ),
           IconButton(
             key: const ValueKey('site_login_security_button'),
             tooltip: '安全与平台限制说明',
@@ -2125,36 +2182,63 @@ class _SiteLoginScreenState extends State<SiteLoginScreen> {
           progress: _progress,
           color: actionFg,
           progressBarKey: const ValueKey('site_login_progress_bar'),
+          staticProgressKey: siteLoginStaticProgressKey,
         ),
       ),
-      body: Column(
-        children: [
-          ?statusBar,
-          Expanded(
-            child: !_webViewSupported
-                ? const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(24),
-                      child: Text(
-                        '当前系统未启用内置登录验证页，请在 Android、iOS、macOS 或 Windows 上登录',
-                      ),
-                    ),
-                  )
-                : origin == null
-                ? const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(24),
-                      child: Text('当前分流不是有效的 HTTPS 来源，已拒绝打开登录验证页'),
-                    ),
-                  )
-                : _ready
-                ? KeyedSubtree(
-                    key: ValueKey('site_login_webview_$_webViewGeneration'),
-                    child: _buildWebView(origin),
-                  )
-                : const Center(child: CircularProgressIndicator()),
-          ),
-        ],
+      body: ListenableBuilder(
+        listenable: _recovery,
+        builder: (context, _) {
+          final statusBar = _buildStatusBar(
+            context,
+            canOpenWebView: canOpenWebView,
+          );
+          return Column(
+            children: [
+              ?statusBar,
+              Expanded(
+                child: !_webViewSupported
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text(
+                            '当前系统未启用内置登录验证页，请在 Android、iOS、macOS 或 Windows 上登录',
+                          ),
+                        ),
+                      )
+                    : origin == null
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text('当前分流不是有效的 HTTPS 来源，已拒绝打开登录验证页'),
+                        ),
+                      )
+                    : _ready
+                    ? OfficialWebViewRecoveryBody(
+                        controller: _recovery,
+                        isMirrorScoped: true,
+                        onReload: _saving
+                            ? null
+                            : () => unawaited(_reloadPage()),
+                        secondaryLabel: '切换分流',
+                        secondaryIcon: Icons.swap_horiz,
+                        onSecondaryAction: _saving
+                            ? null
+                            : () => unawaited(_switchMirrorAndReload()),
+                        errorPanelKey: siteLoginErrorPanelKey,
+                        reloadButtonKey: siteLoginErrorReloadButtonKey,
+                        secondaryButtonKey: siteLoginErrorSwitchMirrorButtonKey,
+                        child: KeyedSubtree(
+                          key: ValueKey(
+                            'site_login_webview_$_webViewGeneration',
+                          ),
+                          child: _buildWebView(origin),
+                        ),
+                      )
+                    : const Center(child: CircularProgressIndicator()),
+              ),
+            ],
+          );
+        },
       ),
     );
   }

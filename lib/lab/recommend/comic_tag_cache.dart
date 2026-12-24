@@ -305,29 +305,6 @@ class ComicTagCache {
     return entry;
   }
 
-  /// Batch lookup returning `workId -> ComicTagCacheEntry` for fresh hits.
-  Map<int, ComicTagCacheEntry> lookupEntryBatch(
-    String siteOrigin,
-    Iterable<int> workIds, {
-    int? nowMs,
-    Duration? ttlOverride,
-  }) {
-    final result = <int, ComicTagCacheEntry>{};
-    final effectiveNow = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    for (final id in workIds) {
-      final entry = lookupEntry(
-        siteOrigin,
-        id,
-        nowMs: effectiveNow,
-        ttlOverride: ttlOverride,
-      );
-      if (entry != null) {
-        result[id] = entry;
-      }
-    }
-    return result;
-  }
-
   /// Looks up a fresh cached tag list for [workId] under [siteOrigin].
   ///
   /// Updates LRU recency on hit. Returns `null` on miss or expired entry.
@@ -342,29 +319,6 @@ class ComicTagCache {
     nowMs: nowMs,
     ttlOverride: ttlOverride,
   )?.tags;
-
-  /// Batch lookup returning `workId -> tags` for fresh hits under [siteOrigin].
-  Map<int, List<String>> lookupBatch(
-    String siteOrigin,
-    Iterable<int> workIds, {
-    int? nowMs,
-    Duration? ttlOverride,
-  }) {
-    final result = <int, List<String>>{};
-    final effectiveNow = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    for (final id in workIds) {
-      final tags = lookup(
-        siteOrigin,
-        id,
-        nowMs: effectiveNow,
-        ttlOverride: ttlOverride,
-      );
-      if (tags != null) {
-        result[id] = tags;
-      }
-    }
-    return result;
-  }
 
   /// Async targeted lookup for a single [workId] under [siteOrigin].
   ///
@@ -461,41 +415,6 @@ class ComicTagCache {
       _evictOverflow();
     }
     return result;
-  }
-
-  /// Async targeted lookup returning fresh tags for [workId] under [siteOrigin].
-  Future<List<String>?> lookupAsync(
-    String siteOrigin,
-    int workId, {
-    int? nowMs,
-    Duration? ttlOverride,
-  }) async {
-    final entry = await lookupEntryAsync(
-      siteOrigin,
-      workId,
-      nowMs: nowMs,
-      ttlOverride: ttlOverride,
-    );
-    return entry?.tags;
-  }
-
-  /// Async targeted batch lookup returning `workId -> tags` for fresh hits
-  /// under [siteOrigin].
-  Future<Map<int, List<String>>> lookupBatchAsync(
-    String siteOrigin,
-    Iterable<int> workIds, {
-    int? nowMs,
-    Duration? ttlOverride,
-  }) async {
-    final entries = await lookupEntryBatchAsync(
-      siteOrigin,
-      workIds,
-      nowMs: nowMs,
-      ttlOverride: ttlOverride,
-    );
-    return <int, List<String>>{
-      for (final item in entries.entries) item.key: item.value.tags,
-    };
   }
 
   /// Safely removes expired entries from memory and optionally persists.

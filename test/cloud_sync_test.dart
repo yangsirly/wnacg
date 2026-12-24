@@ -2691,7 +2691,7 @@ void main() {
       );
       expect(
         tester
-            .widget<FilledButton>(find.byKey(const Key('cloud_sync_restore')))
+            .widget<OutlinedButton>(find.byKey(const Key('cloud_sync_restore')))
             .onPressed,
         isNull,
       );
@@ -2712,6 +2712,292 @@ void main() {
       await _pump(tester, model);
       expect(find.textContaining('只展示一次'), findsOneWidget);
     });
+
+    test(
+      'controller _guard clears stale message on error and clears error on new message',
+      () async {
+        final rig = _Rig();
+        _populateAllEightBuckets(rig.local);
+        await rig.enable();
+        await rig.controller.confirmRecoverySaved();
+        expect(rig.controller.message, isNotNull);
+        expect(rig.controller.error, isNull);
+
+        rig.server.failAllWithStatus = 500;
+        await rig.controller.syncNow();
+        expect(rig.controller.error, isNotNull);
+        expect(rig.controller.message, isNull);
+
+        rig.server.failAllWithStatus = null;
+        await rig.controller.syncNow();
+        expect(rig.controller.error, isNull);
+        expect(rig.controller.message, '同步已完成');
+
+        await rig.controller.setServerUrl('http://invalid.example');
+        expect(rig.controller.error, isNotNull);
+        expect(rig.controller.message, isNull);
+      },
+    );
+
+    testWidgets(
+      'commits valid URL on focus loss and before pairing, recovery, sync, and restore actions without Submit',
+      (tester) async {
+        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
+          ..enabled = true
+          ..confirmed = true;
+        await _pump(tester, model);
+
+        // Typing a valid URL and tapping syncNow commits URL before action.
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_server_url')),
+          'https://sync-one.example',
+        );
+        await tester.tap(find.byKey(const Key('cloud_sync_now')));
+        await tester.pumpAndSettle();
+        expect(model.serverUrl, 'https://sync-one.example');
+        expect(model.calls, contains('syncNow:https://sync-one.example'));
+
+        // Typing another valid URL and tapping restoreFromCloud commits URL first.
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_server_url')),
+          'https://sync-two.example',
+        );
+        await tester.tap(find.byKey(const Key('cloud_sync_restore')));
+        await tester.pumpAndSettle();
+        expect(model.serverUrl, 'https://sync-two.example');
+        expect(model.calls, contains('restore:https://sync-two.example'));
+
+        // Expand pairing section and test pairing/recovery actions commit URL.
+        await tester.tap(find.byKey(const Key('cloud_sync_pairing_section')));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_server_url')),
+          'https://sync-three.example',
+        );
+        await tester.tap(find.text('生成配对码'));
+        await tester.pumpAndSettle();
+        expect(
+          model.calls,
+          contains('showPairCode:https://sync-three.example'),
+        );
+
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_server_url')),
+          'https://sync-four.example',
+        );
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_pair_input')),
+          '123456',
+        );
+        await tester.tap(find.text('用配对码加入'));
+        await tester.pumpAndSettle();
+        expect(model.calls, contains('joinPair:https://sync-four.example'));
+
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_server_url')),
+          'https://sync-five.example',
+        );
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_recovery_input')),
+          'WNCG-TEST',
+        );
+        await tester.tap(find.text('用恢复码恢复'));
+        await tester.pumpAndSettle();
+        expect(model.calls, contains('restoreCode:https://sync-five.example'));
+
+        // Focus loss also commits the URL automatically.
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_server_url')),
+          'https://sync-blur.example',
+        );
+        await tester.tap(find.byKey(const Key('cloud_sync_pair_input')));
+        await tester.pumpAndSettle();
+        expect(model.serverUrl, 'https://sync-blur.example');
+      },
+    );
+
+    testWidgets(
+      'invalid URL aborts action, pins error banner above scrolled list, and banner is dismissible',
+      (tester) async {
+        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
+          ..enabled = true
+          ..confirmed = true
+          ..serverUrl = 'https://sync.example'
+          ..buckets = <CloudSyncBucketStatus>[
+            for (final name in cloudSyncBucketNames)
+              CloudSyncBucketStatus(
+                name: name,
+                label: cloudSyncBucketLabels[name] ?? name,
+                state: 'idle',
+                detail: '尚未同步',
+              ),
+          ];
+        tester.view.physicalSize = const Size(400, 640);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.pumpWidget(
+          MaterialApp(home: CloudSyncScreen(model: model)),
+        );
+        await tester.pump();
+
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_server_url')),
+          'http://insecure.example',
+        );
+        // Scroll down to the bottom actions.
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('cloud_sync_now')),
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.tap(find.byKey(const Key('cloud_sync_now')));
+        await tester.pumpAndSettle();
+
+        // Action was aborted and error banner is pinned at top of viewport.
+        expect(model.calls, isEmpty);
+        final bannerFinder = find.byKey(const Key('cloud_sync_status_banner'));
+        expect(bannerFinder, findsOneWidget);
+        expect(tester.getTopLeft(bannerFinder).dy, lessThan(120));
+        expect(
+          find.descendant(
+            of: bannerFinder,
+            matching: find.textContaining('https://'),
+          ),
+          findsOneWidget,
+        );
+
+        // Dismiss button hides the pinned banner.
+        await tester.tap(find.byKey(const Key('cloud_sync_banner_dismiss')));
+        await tester.pumpAndSettle();
+        expect(bannerFinder, findsNothing);
+      },
+    );
+
+    testWidgets(
+      'disables sync and restore with inline readiness hint until enabled and recovery confirmed',
+      (tester) async {
+        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader');
+        await _pump(tester, model);
+
+        expect(
+          tester
+              .widget<FilledButton>(find.byKey(const Key('cloud_sync_now')))
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<OutlinedButton>(
+                find.byKey(const Key('cloud_sync_restore')),
+              )
+              .onPressed,
+          isNull,
+        );
+        expect(
+          find.byKey(const Key('cloud_sync_readiness_hint')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('开启云同步'), findsWidgets);
+
+        model
+          ..enabled = true
+          ..needsRecoveryConfirm = true
+          ..recoveryCode = 'WNCG-1111';
+        model.notifyListeners();
+        await tester.pump();
+
+        expect(
+          tester
+              .widget<FilledButton>(find.byKey(const Key('cloud_sync_now')))
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<OutlinedButton>(
+                find.byKey(const Key('cloud_sync_restore')),
+              )
+              .onPressed,
+          isNull,
+        );
+        expect(find.textContaining('保存恢复码'), findsWidgets);
+
+        await model.confirmRecoverySaved();
+        await tester.pump();
+
+        expect(
+          tester
+              .widget<FilledButton>(find.byKey(const Key('cloud_sync_now')))
+              .onPressed,
+          isNotNull,
+        );
+        expect(
+          tester
+              .widget<OutlinedButton>(
+                find.byKey(const Key('cloud_sync_restore')),
+              )
+              .onPressed,
+          isNotNull,
+        );
+        expect(
+          find.byKey(const Key('cloud_sync_readiness_hint')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'PopScope blocks Back navigation while recoveryCode is visible and confirms before leaving',
+      (tester) async {
+        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
+          ..enabled = true
+          ..needsRecoveryConfirm = true
+          ..recoveryCode = 'WNCG-AAAA-BBBB';
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => CloudSyncScreen(model: model),
+                      ),
+                    );
+                  },
+                  child: const Text('打开云同步'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('打开云同步'));
+        await tester.pumpAndSettle();
+        expect(find.byType(CloudSyncScreen), findsOneWidget);
+
+        // Press Back via AppBar back button -> confirmation dialog appears.
+        await tester.tap(find.byType(BackButton));
+        await tester.pumpAndSettle();
+        expect(find.text('尚未确认保存恢复码'), findsOneWidget);
+        expect(find.byType(CloudSyncScreen), findsOneWidget);
+
+        // Cancel stays on CloudSyncScreen.
+        await tester.tap(find.byKey(const Key('cloud_sync_leave_cancel')));
+        await tester.pumpAndSettle();
+        expect(find.byType(CloudSyncScreen), findsOneWidget);
+
+        // Press Back again and confirm -> pops back to previous route.
+        await tester.tap(find.byType(BackButton));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('cloud_sync_leave_confirm')));
+        await tester.pumpAndSettle();
+        expect(find.byType(CloudSyncScreen), findsNothing);
+        expect(find.text('打开云同步'), findsOneWidget);
+      },
+    );
   });
 }
 
@@ -3317,23 +3603,34 @@ class _FakeSyncModel extends CloudSyncScreenModel {
   }
 
   @override
-  Future<void> restoreWithRecoveryCode(String code) async {}
+  Future<void> restoreWithRecoveryCode(String code) async {
+    calls.add('restoreCode:$serverUrl');
+    notifyListeners();
+  }
 
   @override
-  Future<void> showPairCode() async {}
+  Future<void> showPairCode() async {
+    calls.add('showPairCode:$serverUrl');
+    notifyListeners();
+  }
 
   @override
-  Future<void> joinWithPairCode(String code) async {}
+  Future<void> joinWithPairCode(String code) async {
+    calls.add('joinPair:$serverUrl');
+    notifyListeners();
+  }
 
   @override
   Future<void> syncNow() async {
     calls.add('syncNow');
+    calls.add('syncNow:$serverUrl');
     notifyListeners();
   }
 
   @override
   Future<void> restoreFromCloud() async {
     calls.add('restore');
+    calls.add('restore:$serverUrl');
     notifyListeners();
   }
 

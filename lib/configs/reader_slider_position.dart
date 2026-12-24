@@ -1,13 +1,9 @@
-  import 'package:flutter/material.dart';
+import 'package:flutter/material.dart';
 
-import '../basic/commons.dart';
 import '../basic/methods.dart';
+import 'enum_config_helper.dart';
 
-enum ReaderSliderPosition {
-  bottom,
-  right,
-  left,
-}
+enum ReaderSliderPosition { bottom, right, left }
 
 const _positionNames = {
   ReaderSliderPosition.bottom: '下方',
@@ -19,16 +15,11 @@ const _propertyName = "reader_slider_position";
 late ReaderSliderPosition _readerSliderPosition;
 
 Future initReaderSliderPosition() async {
-  _readerSliderPosition = _readerSliderPositionFromString(
+  _readerSliderPosition = parseEnumValue(
     await methods.loadProperty(k: _propertyName),
+    ReaderSliderPosition.values,
+    ReaderSliderPosition.bottom,
   );
-}
-
-ReaderSliderPosition _readerSliderPositionFromString(String str) {
-  for (var value in ReaderSliderPosition.values) {
-    if (str == value.toString()) return value;
-  }
-  return ReaderSliderPosition.bottom;
 }
 
 ReaderSliderPosition get currentReaderSliderPosition => _readerSliderPosition;
@@ -37,17 +28,13 @@ String get currentReaderSliderPositionName =>
     _positionNames[_readerSliderPosition] ?? "";
 
 Future<void> chooseReaderSliderPosition(BuildContext context) async {
-  Map<String, ReaderSliderPosition> map = {};
-  _positionNames.forEach((key, value) {
-    map[value] = key;
-  });
-  ReaderSliderPosition? result = await chooseMapDialog<ReaderSliderPosition>(
+  await chooseAndSaveEnumConfig<ReaderSliderPosition>(
     context,
     title: "选择滑动条位置",
-    values: map,
+    propertyKey: _propertyName,
+    values: _positionNames.keys,
+    labelBuilder: (value) => _positionNames[value]!,
+    currentValue: _readerSliderPosition,
+    onSelected: (target) => _readerSliderPosition = target,
   );
-  if (result != null) {
-    await methods.saveProperty(k: _propertyName, v: result.toString());
-    _readerSliderPosition = result;
-  }
 }

@@ -66,9 +66,7 @@ class _FakeBackupEngine extends LocalBackupEngine {
   int restores = 0;
 
   @override
-  Future<Uint8List> exportBackup({
-    Set<LocalBackupCategory>? categories,
-  }) async {
+  Future<Uint8List> exportBackup({Set<LocalBackupCategory>? categories}) async {
     exports++;
     lastExportCategories = categories;
     return _syntheticBackupBytes;
@@ -99,9 +97,7 @@ class _FakeBackupEngine extends LocalBackupEngine {
 
 class _ThrowingEngine extends LocalBackupEngine {
   @override
-  Future<Uint8List> exportBackup({
-    Set<LocalBackupCategory>? categories,
-  }) async {
+  Future<Uint8List> exportBackup({Set<LocalBackupCategory>? categories}) async {
     throw StateError('simulated export failure');
   }
 }
@@ -171,7 +167,17 @@ Future<void> _seedAllCategories() async {
 }
 
 Future<void> _reveal(WidgetTester tester, Finder finder) async {
-  final scrollable = find.byType(Scrollable).first;
+  final previewFinder = find.byKey(localBackupPreviewKey);
+  final scrollable =
+      previewFinder.evaluate().isNotEmpty &&
+          find
+              .descendant(of: previewFinder, matching: finder)
+              .evaluate()
+              .isNotEmpty
+      ? find
+            .descendant(of: previewFinder, matching: find.byType(Scrollable))
+            .first
+      : find.byType(Scrollable).first;
   final position = tester.state<ScrollableState>(scrollable).position;
   position.jumpTo(position.minScrollExtent);
   await tester.pump();
@@ -262,150 +268,164 @@ void main() {
       expect(preview.counts['recommendStyles'], 0);
     });
 
-    test('unchecking categories during restore leaves local SQLite untouched', () async {
-      const engine = LocalBackupEngine();
-      await _seedAllCategories();
-      final fullBytes = await engine.exportBackup();
-      final preview = await engine.previewBackup(fullBytes);
+    test(
+      'unchecking categories during restore leaves local SQLite untouched',
+      () async {
+        const engine = LocalBackupEngine();
+        await _seedAllCategories();
+        final fullBytes = await engine.exportBackup();
+        final preview = await engine.previewBackup(fullBytes);
 
-      await storage.closeStorage();
-      await storage.initStorage(root: restoreRoot.path);
-      await storage.writeProperty('appearance.simple_mode', 'false');
-      await storage.writeProperty('theme.light', 'monochrome');
-      await storage.writeProperty('lab_discover_enabled_v1', 'false');
+        await storage.closeStorage();
+        await storage.initStorage(root: restoreRoot.path);
+        await storage.writeProperty('appearance.simple_mode', 'false');
+        await storage.writeProperty('theme.light', 'monochrome');
+        await storage.writeProperty('lab_discover_enabled_v1', 'false');
 
-      await expectLater(
-        engine.restoreBackup(
+        await expectLater(
+          engine.restoreBackup(
+            preview,
+            confirmed: true,
+            categories: const <LocalBackupCategory>{},
+          ),
+          throwsArgumentError,
+        );
+
+        final result = await engine.restoreBackup(
           preview,
           confirmed: true,
-          categories: const <LocalBackupCategory>{},
-        ),
-        throwsArgumentError,
-      );
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.readingHistory,
+            LocalBackupCategory.shelfMarkers,
+          },
+        );
 
-      final result = await engine.restoreBackup(
-        preview,
-        confirmed: true,
-        categories: const <LocalBackupCategory>{
-          LocalBackupCategory.readingHistory,
-          LocalBackupCategory.shelfMarkers,
-        },
-      );
+        expect(result.historyImported, 1);
+        expect(result.propertiesReplaced, 1);
+        expect(result.refreshNotice, contains('无需重启'));
+        expect(await storage.readProperty('appearance.simple_mode'), 'false');
+        expect(await storage.readProperty('theme.light'), 'monochrome');
+        expect(await storage.readProperty('lab_discover_enabled_v1'), 'false');
+        expect(await storage.readProperty('lab_shelf_markers_v1'), isNotEmpty);
+        expect(await storage.readProperty('lab_shared_reading_lists_v1'), '');
+        expect(await storage.readProperty('lab_tag_recommend_v1'), '');
+      },
+    );
 
-      expect(result.historyImported, 1);
-      expect(result.propertiesReplaced, 1);
-      expect(result.refreshNotice, contains('无需重启'));
-      expect(await storage.readProperty('appearance.simple_mode'), 'false');
-      expect(await storage.readProperty('theme.light'), 'monochrome');
-      expect(await storage.readProperty('lab_discover_enabled_v1'), 'false');
-      expect(await storage.readProperty('lab_shelf_markers_v1'), isNotEmpty);
-      expect(await storage.readProperty('lab_shared_reading_lists_v1'), '');
-      expect(await storage.readProperty('lab_tag_recommend_v1'), '');
-    });
+    test(
+      'restore updates theme, reader prefs, and discoverEnabled in memory immediately',
+      () async {
+        const engine = LocalBackupEngine();
+        await _seedAllCategories();
+        final fullBytes = await engine.exportBackup();
+        final preview = await engine.previewBackup(fullBytes);
 
-    test('restore updates theme, reader prefs, and discoverEnabled in memory immediately', () async {
-      const engine = LocalBackupEngine();
-      await _seedAllCategories();
-      final fullBytes = await engine.exportBackup();
-      final preview = await engine.previewBackup(fullBytes);
+        await storage.closeStorage();
+        await storage.initStorage(root: restoreRoot.path);
 
-      await storage.closeStorage();
-      await storage.initStorage(root: restoreRoot.path);
+        await initTheme();
+        await initReaderDirection();
+        await reloadReaderTrimEnabled();
+        await loadDiscoverEnabled();
+        expect(appearance.simpleMode, isFalse);
+        expect(discoverEnabled.value, isFalse);
+        expect(readerTrimEnabled.value, isFalse);
 
-      await initTheme();
-      await initReaderDirection();
-      await reloadReaderTrimEnabled();
-      await loadDiscoverEnabled();
-      expect(appearance.simpleMode, isFalse);
-      expect(discoverEnabled.value, isFalse);
-      expect(readerTrimEnabled.value, isFalse);
+        var themeBroadcasts = 0;
+        void onThemeChanged(dynamic _) => themeBroadcasts++;
+        themeEvent.subscribe(onThemeChanged);
+        addTearDown(() => themeEvent.unsubscribe(onThemeChanged));
 
-      var themeBroadcasts = 0;
-      void onThemeChanged(dynamic _) => themeBroadcasts++;
-      themeEvent.subscribe(onThemeChanged);
-      addTearDown(() => themeEvent.unsubscribe(onThemeChanged));
+        await engine.restoreBackup(preview, confirmed: true);
 
-      await engine.restoreBackup(preview, confirmed: true);
+        expect(themeBroadcasts, greaterThanOrEqualTo(1));
+        expect(appearance.simpleMode, isTrue);
+        expect(appearance.reduceAnimations, isTrue);
+        expect(currentReaderDirection, ReaderDirection.values[1]);
+        expect(readerTrimEnabled.value, isTrue);
+        expect(feedNetwork.allowMobilePreload, isTrue);
+        expect(discoverEnabled.value, isTrue);
+      },
+    );
 
-      expect(themeBroadcasts, greaterThanOrEqualTo(1));
-      expect(appearance.simpleMode, isTrue);
-      expect(appearance.reduceAnimations, isTrue);
-      expect(currentReaderDirection, ReaderDirection.values[1]);
-      expect(readerTrimEnabled.value, isTrue);
-      expect(feedNetwork.allowMobilePreload, isTrue);
-      expect(discoverEnabled.value, isTrue);
-    });
+    test(
+      'auto-backup respects interval window, writes to autobackup/, and prunes beyond retention',
+      () async {
+        await _seedAllCategories();
+        var currentTime = DateTime(2026, 12, 23, 6, 0, 0);
+        configureAutoBackupForTest(clock: () => currentTime);
 
-    test('auto-backup respects interval window, writes to autobackup/, and prunes beyond retention', () async {
-      await _seedAllCategories();
-      var currentTime = DateTime(2026, 12, 23, 6, 0, 0);
-      configureAutoBackupForTest(clock: () => currentTime);
+        await initAutoBackupConfig();
+        expect(autoBackupInterval, AutoBackupInterval.off);
+        expect(autoBackupRetention, defaultAutoBackupRetention);
+        expect(await runStartupAutoBackupIfDue(), isFalse);
+        expect(await listAutoBackupSnapshots(), isEmpty);
 
-      await initAutoBackupConfig();
-      expect(autoBackupInterval, AutoBackupInterval.off);
-      expect(autoBackupRetention, defaultAutoBackupRetention);
-      expect(await runStartupAutoBackupIfDue(), isFalse);
-      expect(await listAutoBackupSnapshots(), isEmpty);
+        await setAutoBackupInterval(AutoBackupInterval.daily);
+        await setAutoBackupRetention(2);
+        expect(await storage.readProperty(autoBackupIntervalProperty), 'daily');
+        expect(await storage.readProperty(autoBackupRetentionProperty), '2');
 
-      await setAutoBackupInterval(AutoBackupInterval.daily);
-      await setAutoBackupRetention(2);
-      expect(await storage.readProperty(autoBackupIntervalProperty), 'daily');
-      expect(await storage.readProperty(autoBackupRetentionProperty), '2');
+        final exported = utf8.decode(
+          await const LocalBackupEngine().exportBackup(),
+        );
+        expect(exported, isNot(contains(autoBackupIntervalProperty)));
+        expect(exported, isNot(contains(autoBackupRetentionProperty)));
+        expect(exported, isNot(contains(autoBackupLastAtProperty)));
 
-      final exported = utf8.decode(await const LocalBackupEngine().exportBackup());
-      expect(exported, isNot(contains(autoBackupIntervalProperty)));
-      expect(exported, isNot(contains(autoBackupRetentionProperty)));
-      expect(exported, isNot(contains(autoBackupLastAtProperty)));
+        expect(await runStartupAutoBackupIfDue(), isTrue);
+        var snapshots = await listAutoBackupSnapshots();
+        expect(snapshots.length, 1);
+        expect(snapshots.single.fileName, 'wnacg-backup-20261223-060000.json');
+        expect(
+          p.dirname(snapshots.single.filePath),
+          p.join(storage.dataDir.path, autoBackupSubdirName),
+        );
 
-      expect(await runStartupAutoBackupIfDue(), isTrue);
-      var snapshots = await listAutoBackupSnapshots();
-      expect(snapshots.length, 1);
-      expect(snapshots.single.fileName, 'wnacg-backup-20261223-060000.json');
-      expect(
-        p.dirname(snapshots.single.filePath),
-        p.join(storage.dataDir.path, autoBackupSubdirName),
-      );
+        // Inside 1-day interval window: skipped.
+        currentTime = DateTime(2026, 12, 23, 18, 0, 0);
+        expect(await runStartupAutoBackupIfDue(), isFalse);
+        expect((await listAutoBackupSnapshots()).length, 1);
 
-      // Inside 1-day interval window: skipped.
-      currentTime = DateTime(2026, 12, 23, 18, 0, 0);
-      expect(await runStartupAutoBackupIfDue(), isFalse);
-      expect((await listAutoBackupSnapshots()).length, 1);
+        // Past 1-day interval: creates second snapshot.
+        currentTime = DateTime(2026, 12, 24, 6, 0, 1);
+        expect(await runStartupAutoBackupIfDue(), isTrue);
+        snapshots = await listAutoBackupSnapshots();
+        expect(snapshots.length, 2);
 
-      // Past 1-day interval: creates second snapshot.
-      currentTime = DateTime(2026, 12, 24, 6, 0, 1);
-      expect(await runStartupAutoBackupIfDue(), isTrue);
-      snapshots = await listAutoBackupSnapshots();
-      expect(snapshots.length, 2);
+        // Past another day: creates third snapshot and prunes oldest to retain 2.
+        currentTime = DateTime(2026, 12, 25, 6, 0, 2);
+        expect(await runStartupAutoBackupIfDue(), isTrue);
+        snapshots = await listAutoBackupSnapshots();
+        expect(snapshots.length, 2);
+        expect(
+          snapshots.map((s) => s.fileName).toList(),
+          equals(<String>[
+            'wnacg-backup-20261225-060002.json',
+            'wnacg-backup-20261224-060001.json',
+          ]),
+        );
 
-      // Past another day: creates third snapshot and prunes oldest to retain 2.
-      currentTime = DateTime(2026, 12, 25, 6, 0, 2);
-      expect(await runStartupAutoBackupIfDue(), isTrue);
-      snapshots = await listAutoBackupSnapshots();
-      expect(snapshots.length, 2);
-      expect(
-        snapshots.map((s) => s.fileName).toList(),
-        equals(<String>[
-          'wnacg-backup-20261225-060002.json',
-          'wnacg-backup-20261224-060001.json',
-        ]),
-      );
+        final bytes = await readAutoBackupSnapshotBytes(snapshots.first);
+        final preview = await const LocalBackupEngine().previewBackup(bytes);
+        expect(preview.formatVersion, 1);
+        expect(preview.counts['history'], 1);
+      },
+    );
 
-      final bytes = await readAutoBackupSnapshotBytes(snapshots.first);
-      final preview = await const LocalBackupEngine().previewBackup(bytes);
-      expect(preview.formatVersion, 1);
-      expect(preview.counts['history'], 1);
-    });
-
-    test('auto-backup error leaves no partial files and does not update lastAt', () async {
-      configureAutoBackupForTest(
-        clock: () => DateTime(2026, 12, 23, 7, 0, 0),
-        engine: _ThrowingEngine(),
-        interval: AutoBackupInterval.daily,
-      );
-      await expectLater(runStartupAutoBackupIfDue(), throwsStateError);
-      expect(await listAutoBackupSnapshots(), isEmpty);
-      expect(await storage.readProperty(autoBackupLastAtProperty), '');
-    });
+    test(
+      'auto-backup error leaves no partial files and does not update lastAt',
+      () async {
+        configureAutoBackupForTest(
+          clock: () => DateTime(2026, 12, 23, 7, 0, 0),
+          engine: _ThrowingEngine(),
+          interval: AutoBackupInterval.daily,
+        );
+        await expectLater(runStartupAutoBackupIfDue(), throwsStateError);
+        expect(await listAutoBackupSnapshots(), isEmpty);
+        expect(await storage.readProperty(autoBackupLastAtProperty), '');
+      },
+    );
   });
 
   group('LocalBackupScreen UI tests', () {
@@ -462,10 +482,7 @@ void main() {
             isNot(contains(LocalBackupCategory.recommendStyles)),
           );
           expect(picker.saves, 1);
-          expect(
-            picker.lastSavedFileName,
-            'wnacg-backup-20261223-061500.json',
-          );
+          expect(picker.lastSavedFileName, 'wnacg-backup-20261223-061500.json');
 
           for (final cat in LocalBackupCategory.values) {
             if (cat == LocalBackupCategory.recommendStyles) continue;
@@ -495,15 +512,14 @@ void main() {
             await setAutoBackupRetention(5);
             final dir = autoBackupDirectory();
             await dir.create(recursive: true);
-            await File(p.join(dir.path, expectedFileName))
-                .writeAsBytes(_syntheticBackupBytes, flush: true);
+            await File(
+              p.join(dir.path, expectedFileName),
+            ).writeAsBytes(_syntheticBackupBytes, flush: true);
           });
 
           final engine = _FakeBackupEngine(realPreview);
           await tester.pumpWidget(
-            MaterialApp(
-              home: LocalBackupScreen(engine: engine),
-            ),
+            MaterialApp(home: LocalBackupScreen(engine: engine)),
           );
           for (var i = 0; i < 20; i++) {
             await tester.runAsync(

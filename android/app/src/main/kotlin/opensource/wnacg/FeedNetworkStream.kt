@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -57,13 +56,8 @@ internal class FeedNetworkStream(context: Context) : EventChannel.StreamHandler 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 manager.registerDefaultNetworkCallback(callback, mainHandler)
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                manager.registerDefaultNetworkCallback(callback)
             } else {
-                val request = NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build()
-                manager.registerNetworkCallback(request, callback)
+                manager.registerDefaultNetworkCallback(callback)
             }
             registered = true
             emit(classifyCurrentNetwork())
@@ -94,32 +88,21 @@ internal class FeedNetworkStream(context: Context) : EventChannel.StreamHandler 
         }
     }
 
-    @Suppress("DEPRECATION")
     private fun classifyCurrentNetwork(): String {
         val manager = connectivityManager ?: return "other"
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                val network = manager.activeNetwork ?: return "offline"
-                val capabilities = manager.getNetworkCapabilities(network) ?: return "other"
-                if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                    return "offline"
-                }
-                // A VPN can conceal its underlying bearer; don't guess that it is Wi-Fi.
-                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return "other"
-                when {
-                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
-                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                        !manager.isActiveNetworkMetered -> "wifi"
-                    else -> "other"
-                }
-            } else {
-                val info = manager.activeNetworkInfo ?: return "offline"
-                if (!info.isConnected) return "offline"
-                when {
-                    info.type == ConnectivityManager.TYPE_MOBILE -> "mobile"
-                    info.type == ConnectivityManager.TYPE_WIFI && !manager.isActiveNetworkMetered -> "wifi"
-                    else -> "other"
-                }
+            val network = manager.activeNetwork ?: return "offline"
+            val capabilities = manager.getNetworkCapabilities(network) ?: return "other"
+            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                return "offline"
+            }
+            // A VPN can conceal its underlying bearer; don't guess that it is Wi-Fi.
+            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return "other"
+            when {
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !manager.isActiveNetworkMetered -> "wifi"
+                else -> "other"
             }
         } catch (_: SecurityException) {
             "other"

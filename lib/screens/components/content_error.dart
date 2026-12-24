@@ -8,6 +8,7 @@ import 'package:wnacg/configs/host.dart' show chooseHost;
 import 'package:wnacg/configs/login_state.dart' as login_state;
 import 'package:wnacg/screens/site_challenge_screen.dart';
 import 'package:wnacg/screens/site_login_screen.dart';
+
 import 'error_types.dart';
 
 const Key contentErrorSwitchMirrorButtonKey = Key(
@@ -213,6 +214,13 @@ class ContentError extends StatelessWidget {
   final Future<void> Function(BuildContext context)? onSwitchMirror;
   final Future<bool?> Function(BuildContext context)? onVerifyChallenge;
   final Future<bool?> Function(BuildContext context)? onRelogin;
+  final String fallbackMessage;
+  final String retryHint;
+  final IconData fallbackIcon;
+  final Key? retryAreaKey;
+  final Key verifyWebViewButtonKey;
+  final Key reloginButtonKey;
+  final Key switchMirrorButtonKey;
   @visibleForTesting
   final String? operatingSystemOverride;
 
@@ -229,6 +237,13 @@ class ContentError extends StatelessWidget {
     this.onSwitchMirror,
     this.onVerifyChallenge,
     this.onRelogin,
+    this.fallbackMessage = '啊哦, 被玩坏了',
+    this.retryHint = '(点击刷新)',
+    this.fallbackIcon = Icons.highlight_off,
+    this.retryAreaKey,
+    this.verifyWebViewButtonKey = contentErrorVerifyWebViewButtonKey,
+    this.reloginButtonKey = contentErrorReloginButtonKey,
+    this.switchMirrorButtonKey = contentErrorSwitchMirrorButtonKey,
     this.operatingSystemOverride,
   });
 
@@ -293,7 +308,7 @@ class ContentError extends StatelessWidget {
                 ? Icons.wifi_off_rounded
                 : (isChallengeOrBlockError(error)
                       ? Icons.verified_user_outlined
-                      : Icons.highlight_off),
+                      : fallbackIcon),
             mapped.message,
           )
         : switch (type) {
@@ -305,7 +320,7 @@ class ContentError extends StatelessWidget {
               Icons.verified_user_outlined,
               '站点触发安全验证，请先完成验证或切换分流后重试',
             ),
-            _ => (Icons.highlight_off, '啊哦, 被玩坏了'),
+            _ => (fallbackIcon, fallbackMessage),
           };
     final detail = showDetail && type.isEmpty && mapped == null
         ? _formatErrorDetail(error)
@@ -322,7 +337,7 @@ class ContentError extends StatelessWidget {
     final actionButtons = <Widget>[
       if (showVerifyWebView)
         FilledButton.icon(
-          key: contentErrorVerifyWebViewButtonKey,
+          key: verifyWebViewButtonKey,
           onPressed: () => unawaited(_handleVerifyChallenge(context)),
           style: FilledButton.styleFrom(minimumSize: const Size(48, 44)),
           icon: const Icon(Icons.verified_user_outlined, size: 18),
@@ -330,7 +345,7 @@ class ContentError extends StatelessWidget {
         ),
       if (showRelogin)
         FilledButton.icon(
-          key: contentErrorReloginButtonKey,
+          key: reloginButtonKey,
           onPressed: () => unawaited(_handleRelogin(context)),
           style: FilledButton.styleFrom(minimumSize: const Size(48, 44)),
           icon: const Icon(Icons.login_rounded, size: 18),
@@ -338,7 +353,7 @@ class ContentError extends StatelessWidget {
         ),
       if (showSwitchMirror)
         OutlinedButton.icon(
-          key: contentErrorSwitchMirrorButtonKey,
+          key: switchMirrorButtonKey,
           onPressed: () => unawaited(_handleSwitchMirror(context)),
           style: OutlinedButton.styleFrom(minimumSize: const Size(48, 44)),
           icon: const Icon(Icons.swap_horiz_rounded, size: 18),
@@ -380,18 +395,27 @@ class ContentError extends StatelessWidget {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(iconData, size: iconSize, color: iconColor),
-                        const SizedBox(height: 16),
-                        Text(
-                          message,
-                          style: theme.textTheme.titleMedium,
-                          textAlign: TextAlign.center,
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          '(点击刷新)',
-                          style: theme.textTheme.bodyMedium,
-                          textAlign: TextAlign.center,
+                        MetaData(
+                          key: retryAreaKey,
+                          behavior: HitTestBehavior.opaque,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(iconData, size: iconSize, color: iconColor),
+                              const SizedBox(height: 16),
+                              Text(
+                                message,
+                                style: theme.textTheme.titleMedium,
+                                textAlign: TextAlign.center,
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                retryHint,
+                                style: theme.textTheme.bodyMedium,
+                                textAlign: TextAlign.center,
+                              ),
+                            ],
+                          ),
                         ),
                         if (detail.isNotEmpty) ...[
                           const SizedBox(height: 12),

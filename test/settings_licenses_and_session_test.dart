@@ -619,7 +619,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('我的主页'), findsNothing);
         expect(find.text('重新登录'), findsOneWidget);
-        Navigator.of(tester.element(find.byType(SimpleDialog))).pop();
+        Navigator.of(tester.element(find.byType(AlertDialog))).pop();
         await tester.pumpAndSettle();
         expect(accountPageOpens, 0);
 
@@ -648,7 +648,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('我的主页'), findsNothing);
         expect(find.text('重新登录'), findsOneWidget);
-        Navigator.of(tester.element(find.byType(SimpleDialog))).pop();
+        Navigator.of(tester.element(find.byType(AlertDialog))).pop();
         await tester.pumpAndSettle();
 
         allowRelogin = true;

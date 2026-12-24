@@ -372,8 +372,6 @@ class OfficialFolderBatchAccumulator {
   bool get isAtTaggedCapacity =>
       _matchedIds.length >= maxRecommendFolderWorkIds;
 
-  int get pagesProcessed => _pagesProcessed;
-
   FolderBatchPageOutcome applyPage({
     required int requestedPage,
     required FetchComicResult pageResult,

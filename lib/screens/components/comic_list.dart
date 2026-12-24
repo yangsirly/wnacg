@@ -7,6 +7,7 @@ import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/shelf/later_controller.dart';
 import 'package:wnacg/screens/components/images.dart';
+
 import '../../basic/commons.dart';
 import '../../configs/content_convert.dart';
 import '../../configs/pager_column_number.dart';
@@ -80,6 +81,43 @@ double comicListOffsetAtIndex(BuildContext context, int index) {
   return topPadding + (index ~/ crossAxisCount) * rowHeight;
 }
 
+const double _kTitleAndCoverLineHeight = 1.3;
+const double _kTitleAndCoverBottomPadding = 10.0;
+const double _kTitleAndCoverMinTitleHeight = 50.0;
+const double _kInfoModeMinRowHeight = 118.0;
+
+double comicListTitleAndCoverTitleHeight(BuildContext context) {
+  final textScaler = MediaQuery.textScalerOf(context);
+  final fontSize =
+      DefaultTextStyle.of(context).style.fontSize ??
+      Theme.of(context).textTheme.bodyMedium?.fontSize ??
+      14.0;
+  final twoLineHeight =
+      (textScaler.scale(fontSize) * 2 * _kTitleAndCoverLineHeight)
+          .ceilToDouble();
+  return math.max(
+    _kTitleAndCoverMinTitleHeight,
+    twoLineHeight + _kTitleAndCoverBottomPadding + 2.0,
+  );
+}
+
+double comicListInfoRowHeight(BuildContext context) {
+  final textScaler = MediaQuery.textScalerOf(context);
+  final titleFontSize =
+      DefaultTextStyle.of(context).style.fontSize ??
+      Theme.of(context).textTheme.bodyMedium?.fontSize ??
+      14.0;
+  final labelFontSize =
+      Theme.of(context).textTheme.labelSmall?.fontSize ?? 11.0;
+  final titleHeight = (textScaler.scale(titleFontSize) * 2 * 1.35)
+      .ceilToDouble();
+  final labelHeight = (textScaler.scale(labelFontSize) * 1.35).ceilToDouble();
+  return math.max(
+    _kInfoModeMinRowHeight,
+    titleHeight + 4.0 + labelHeight + 10.0,
+  );
+}
+
 ({
   int crossAxisCount,
   double rowHeight,
@@ -109,14 +147,15 @@ _comicListScrollGeometry(BuildContext context) {
       crossAxisCount = pagerColumnNumber > 0 ? pagerColumnNumber : 1;
       final tileW = math.max(1.0, (screenWidth - 20.0) / crossAxisCount);
       final tileCoverH = tileW * coverHeight / coverWidth;
-      rowHeight = math.max(1.0, tileCoverH + 50.0);
+      final titleHeight = comicListTitleAndCoverTitleHeight(context);
+      rowHeight = math.max(1.0, tileCoverH + titleHeight);
       topPadding = 10.0;
       coverW = math.max(1.0, tileW - 8.0);
       coverH = math.max(1.0, tileCoverH - 8.0);
       break;
     case PagerViewMode.info:
       crossAxisCount = 1;
-      rowHeight = 118.0;
+      rowHeight = comicListInfoRowHeight(context);
       topPadding = 10.0;
       coverW = 100.0 * coverWidth / coverHeight;
       coverH = 100.0;
@@ -588,14 +627,17 @@ class _ComicListState extends State<ComicList> {
                             color: Colors.black.withAlpha(180),
                             width: constraints.maxWidth,
                             child: CcText(
-                              "${comic.title}\n",
+                              comic.title,
                               maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
                               textAlign: TextAlign.center,
                               style: const TextStyle(
                                 color: Colors.white,
-                                height: 1.3,
+                                height: _kTitleAndCoverLineHeight,
                               ),
-                              strutStyle: const StrutStyle(height: 1.3),
+                              strutStyle: const StrutStyle(
+                                height: _kTitleAndCoverLineHeight,
+                              ),
                             ),
                           ),
                         ),
@@ -611,10 +653,11 @@ class _ComicListState extends State<ComicList> {
         final screenWidth = MediaQuery.sizeOf(context).width;
         final width = (screenWidth - 20) / pagerColumnNumber;
         final double height = width * coverHeight / coverWidth;
+        final double titleHeight = comicListTitleAndCoverTitleHeight(context);
         return _buildGridMode(
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: pagerColumnNumber,
-            mainAxisExtent: height + 50,
+            mainAxisExtent: height + titleHeight,
           ),
           gridPadding: const EdgeInsets.all(10.0),
           tileBuilder: (BuildContext context, ComicSimple comic, Key tileKey) {
@@ -637,18 +680,23 @@ class _ComicListState extends State<ComicList> {
                     ),
                     Container(
                       width: width,
-                      height: 50,
+                      height: titleHeight,
                       padding: const EdgeInsets.only(
                         left: 5,
                         right: 5,
-                        bottom: 10,
+                        bottom: _kTitleAndCoverBottomPadding,
                       ),
                       child: CcText(
-                        "${comic.title}\n",
+                        comic.title,
                         maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.center,
-                        style: const TextStyle(height: 1.3),
-                        strutStyle: const StrutStyle(height: 1.3),
+                        style: const TextStyle(
+                          height: _kTitleAndCoverLineHeight,
+                        ),
+                        strutStyle: const StrutStyle(
+                          height: _kTitleAndCoverLineHeight,
+                        ),
                       ),
                     ),
                   ],
@@ -664,7 +712,7 @@ class _ComicListState extends State<ComicList> {
     required ComicSimple comic,
     required ComicDetailCoverSourceHandle coverHandle,
     required List<TextMenu>? deleteMenus,
-    Clip? clipBehavior,
+    Clip clipBehavior = Clip.antiAlias,
     bool ignoreFormat = false,
     Widget Function(
       BuildContext context,
@@ -902,7 +950,7 @@ class _ComicListState extends State<ComicList> {
         final choose = await chooseListDialog(
           context,
           title: "操作 ${cb.title}",
-          values: [...menus.map((e) => e.name), "取消"],
+          values: [...menus.map((e) => e.name)],
         );
         if (!mounted || choose == null) {
           return;

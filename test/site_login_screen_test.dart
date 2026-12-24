@@ -3,13 +3,14 @@ import 'dart:convert' show utf8;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart'
-    show Cookie, NavigationActionPolicy;
+    show Cookie, NavigationActionPolicy, WebResourceErrorType;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart' as login_state;
+import 'package:wnacg/screens/components/official_webview_scaffold.dart';
 import 'package:wnacg/screens/site_login_screen.dart';
 
 const String _testOrigin = 'https://mirror-a.example';
@@ -684,6 +685,125 @@ void main() {
         expect(store.entries[_testOrigin], 'sid=origin_a_saved');
         expect(store.entries[_testOriginB], 'sid=origin_b_keep');
         expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('WebView load/HTTP error recovery and toolbar reload', () {
+    testWidgets(
+      'migrates status bar to OfficialWebViewStatusBanner, recovers from main-frame load errors, ignores subframe/cancelled errors, and keeps WebView visible on HTTP 403/503',
+      (WidgetTester tester) async {
+        host_config.host = _testOrigin;
+        addTearDown(() => host_config.host = host_config.defaultSiteHost);
+
+        SiteLoginWebViewTestBridge? bridge;
+        var reloadCount = 0;
+        var mirrorSwitchCount = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SiteLoginScreen(
+              operatingSystemOverride: 'android',
+              clearOriginCookiesForTest: (_) async {},
+              readOriginCookiesForTest: (_) async => 'sid=ok',
+              saveCookiesForTest: (_) async {},
+              chooseMirrorForTest: (_) async {
+                mirrorSwitchCount++;
+                host_config.host = _testOriginB;
+                return true;
+              },
+              webViewBuilderForTest: (_, b) {
+                bridge = b;
+                b.registerReloadHandler(() => reloadCount++);
+                return const ColoredBox(
+                  key: ValueKey('site_login_fake_webview'),
+                  color: Colors.white,
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Status bar is now rendered via OfficialWebViewStatusBanner.
+        expect(find.byType(OfficialWebViewStatusBanner), findsOneWidget);
+        expect(find.byKey(siteLoginReloadButtonKey), findsOneWidget);
+
+        // Subframe and cancelled errors must not trigger the recovery panel.
+        expect(
+          bridge!.handleReceivedError(
+            isForMainFrame: false,
+            errorType: WebResourceErrorType.TIMEOUT,
+            description: 'net::ERR_TIMED_OUT',
+          ),
+          isFalse,
+        );
+        expect(
+          bridge!.handleReceivedError(
+            isForMainFrame: true,
+            errorType: WebResourceErrorType.CANCELLED,
+            description: 'net::ERR_ABORTED',
+          ),
+          isFalse,
+        );
+        await tester.pump();
+        expect(find.byKey(siteLoginErrorPanelKey), findsNothing);
+
+        // Main-frame HTTP 403 displays dismissible banner without hiding WebView.
+        expect(
+          bridge!.handleReceivedHttpError(
+            isForMainFrame: true,
+            statusCode: 403,
+            reasonPhrase: 'Forbidden',
+          ),
+          isTrue,
+        );
+        await tester.pump();
+        expect(find.byKey(siteLoginHttpErrorBannerKey), findsOneWidget);
+        expect(find.byKey(siteLoginErrorPanelKey), findsNothing);
+        expect(
+          find.byKey(const ValueKey('site_login_fake_webview')),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byKey(siteLoginHttpErrorDismissButtonKey));
+        await tester.pump();
+        expect(find.byKey(siteLoginHttpErrorBannerKey), findsNothing);
+
+        // Main-frame load error shows in-place recovery panel with 重新加载 and 切换分流.
+        expect(
+          bridge!.handleReceivedError(
+            isForMainFrame: true,
+            errorType: WebResourceErrorType.TIMEOUT,
+            description: 'net::ERR_TIMED_OUT',
+          ),
+          isTrue,
+        );
+        await tester.pump();
+        expect(find.byKey(siteLoginErrorPanelKey), findsOneWidget);
+        expect(find.text('页面加载失败'), findsOneWidget);
+        expect(find.text('连接超时'), findsOneWidget);
+
+        // AppBar reload clears the recovery panel and reloads.
+        await tester.tap(find.byKey(siteLoginReloadButtonKey));
+        await tester.pump();
+        expect(reloadCount, 1);
+        expect(find.byKey(siteLoginErrorPanelKey), findsNothing);
+
+        // Trigger load error again and recover via 切换分流 button.
+        bridge!.handleReceivedError(
+          isForMainFrame: true,
+          errorType: WebResourceErrorType.CANNOT_CONNECT_TO_HOST,
+          description: 'net::ERR_CONNECTION_REFUSED',
+        );
+        await tester.pump();
+        expect(find.byKey(siteLoginErrorSwitchMirrorButtonKey), findsOneWidget);
+
+        await tester.tap(find.byKey(siteLoginErrorSwitchMirrorButtonKey));
+        await tester.pumpAndSettle();
+        expect(mirrorSwitchCount, 1);
+        expect(reloadCount, 2);
+        expect(find.byKey(siteLoginErrorPanelKey), findsNothing);
       },
     );
   });

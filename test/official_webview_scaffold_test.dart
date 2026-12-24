@@ -9,10 +9,79 @@ const String _originStr = 'https://www.wnacg.buzz';
 final Uri _origin = Uri.parse(_originStr);
 
 class _DummyPlatformWebViewController extends PlatformInAppWebViewController {
-  _DummyPlatformWebViewController()
+  _DummyPlatformWebViewController({this.currentUrl})
     : super.implementation(
         const PlatformInAppWebViewControllerCreationParams(id: 1),
       );
+
+  WebUri? currentUrl;
+  int getUrlCalls = 0;
+  final List<String> cdpMethods = <String>[];
+  final List<Map<String, dynamic>?> cdpParameters = <Map<String, dynamic>?>[];
+  Object? cdpResponse;
+  Object? cdpError;
+
+  @override
+  Future<WebUri?> getUrl() async {
+    getUrlCalls++;
+    return currentUrl;
+  }
+
+  @override
+  Future<dynamic> callDevToolsProtocolMethod({
+    required String methodName,
+    Map<String, dynamic>? parameters,
+  }) async {
+    cdpMethods.add(methodName);
+    cdpParameters.add(parameters);
+    if (cdpError != null) {
+      throw cdpError!;
+    }
+    return cdpResponse;
+  }
+}
+
+class _FakeCookieManager extends PlatformCookieManager {
+  _FakeCookieManager()
+    : super.implementation(const PlatformCookieManagerCreationParams());
+
+  final List<String> queriedUrls = <String>[];
+  final Map<String, List<Cookie>> cookiesByUrl = <String, List<Cookie>>{};
+  final Set<String> throwingUrls = <String>{};
+
+  void reset() {
+    queriedUrls.clear();
+    cookiesByUrl.clear();
+    throwingUrls.clear();
+  }
+
+  @override
+  Future<List<Cookie>> getCookies({
+    required WebUri url,
+    @Deprecated('Use webViewController instead')
+    PlatformInAppWebViewController? iosBelow11WebViewController,
+    PlatformInAppWebViewController? webViewController,
+  }) async {
+    final key = url.toString();
+    queriedUrls.add(key);
+    if (throwingUrls.contains(key)) {
+      throw StateError('simulated cookie read error');
+    }
+    return cookiesByUrl[key] ?? const <Cookie>[];
+  }
+}
+
+class _FakeCookiePlatform extends InAppWebViewPlatform {
+  final _FakeCookieManager cookieManager;
+
+  _FakeCookiePlatform(this.cookieManager);
+
+  @override
+  PlatformCookieManager createPlatformCookieManager(
+    PlatformCookieManagerCreationParams params,
+  ) {
+    return cookieManager;
+  }
 }
 
 class _ThrowingWebUri extends WebUri {
@@ -365,6 +434,251 @@ void main() {
     });
   });
 
+  group('OfficialWebViewConfig.readOriginCookies & readVerifiedOriginCookies', () {
+    // CookieManager.instance() caches its PlatformCookieManager singleton
+    // across tests in the same isolate, so reuse and reset one fake instance.
+    final fakeCookieManager = _FakeCookieManager();
+    InAppWebViewPlatform? previousPlatform;
+
+    setUp(() {
+      previousPlatform = InAppWebViewPlatform.instance;
+      fakeCookieManager.reset();
+      InAppWebViewPlatform.instance = _FakeCookiePlatform(fakeCookieManager);
+    });
+
+    tearDown(() {
+      if (previousPlatform != null) {
+        InAppWebViewPlatform.instance = previousPlatform;
+      }
+    });
+
+    test(
+      'Windows uses CDP Network.getCookies, filters third-party cookies, and skips CookieManager',
+      () async {
+        final platformController =
+            _DummyPlatformWebViewController(
+                currentUrl: WebUri('$_originStr/users.html'),
+              )
+              ..cdpResponse = <String, dynamic>{
+                'cookies': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'name': 'MPIC_AUTH',
+                    'value': 'cdp_secret',
+                    'domain': '.wnacg.buzz',
+                    'path': '/',
+                  },
+                  <String, dynamic>{
+                    'name': 'cf_clearance',
+                    'value': 'clear_123',
+                    'domain': 'www.wnacg.buzz',
+                    'path': '/',
+                  },
+                  <String, dynamic>{
+                    'name': 'evil',
+                    'value': 'leak',
+                    'domain': 'evil.example',
+                    'path': '/',
+                  },
+                ],
+              };
+        final controller = InAppWebViewController.fromPlatform(
+          platform: platformController,
+        );
+
+        final cookieHeader = await OfficialWebViewConfig.readOriginCookies(
+          origin: _origin,
+          controller: controller,
+          operatingSystem: 'windows',
+          entryPath: '/users-login.html',
+          currentUrl: Uri.parse('$_originStr/users.html'),
+        );
+
+        expect(platformController.cdpMethods, <String>['Network.getCookies']);
+        expect(cookieHeader, 'MPIC_AUTH=cdp_secret; cf_clearance=clear_123');
+        expect(fakeCookieManager.queriedUrls, isEmpty);
+      },
+    );
+
+    test(
+      'Windows falls back silently to CookieManager when CDP throws or returns empty',
+      () async {
+        final throwingPlatformController = _DummyPlatformWebViewController()
+          ..cdpError = StateError('cdp unavailable');
+        final throwingController = InAppWebViewController.fromPlatform(
+          platform: throwingPlatformController,
+        );
+        fakeCookieManager.cookiesByUrl['$_originStr/'] = <Cookie>[
+          Cookie(
+            name: 'cf_clearance',
+            value: 'fallback_val',
+            domain: 'www.wnacg.buzz',
+            path: '/',
+          ),
+        ];
+
+        final fromThrow = await OfficialWebViewConfig.readOriginCookies(
+          origin: _origin,
+          controller: throwingController,
+          operatingSystem: 'windows',
+          entryPath: '/',
+        );
+        expect(throwingPlatformController.cdpMethods, <String>[
+          'Network.getCookies',
+        ]);
+        expect(fromThrow, 'cf_clearance=fallback_val');
+        expect(fakeCookieManager.queriedUrls, isNotEmpty);
+
+        fakeCookieManager.reset();
+        fakeCookieManager.cookiesByUrl['$_originStr/'] = <Cookie>[
+          Cookie(
+            name: 'MPIC_AUTH',
+            value: 'empty_cdp_fallback',
+            domain: '.wnacg.buzz',
+            path: '/',
+          ),
+        ];
+        final emptyPlatformController = _DummyPlatformWebViewController()
+          ..cdpResponse = <String, dynamic>{
+            'cookies': <Map<String, dynamic>>[],
+          };
+        final emptyController = InAppWebViewController.fromPlatform(
+          platform: emptyPlatformController,
+        );
+
+        final fromEmpty = await OfficialWebViewConfig.readOriginCookies(
+          origin: _origin,
+          controller: emptyController,
+          operatingSystem: 'windows',
+          entryPath: '/users-login.html',
+        );
+        expect(emptyPlatformController.cdpMethods, <String>[
+          'Network.getCookies',
+        ]);
+        expect(fromEmpty, 'MPIC_AUTH=empty_cdp_fallback');
+        expect(fakeCookieManager.queriedUrls, isNotEmpty);
+      },
+    );
+
+    test(
+      'CookieManager merges multi-path batches and continues silently on per-URL failure',
+      () async {
+        final platformController = _DummyPlatformWebViewController();
+        final controller = InAppWebViewController.fromPlatform(
+          platform: platformController,
+        );
+        fakeCookieManager.throwingUrls.add('$_originStr/users-login.html');
+        fakeCookieManager.cookiesByUrl['$_originStr/'] = <Cookie>[
+          Cookie(
+            name: 'MPIC_AUTH',
+            value: 'root_val',
+            domain: '.wnacg.buzz',
+            path: '/',
+          ),
+          Cookie(
+            name: 'third_party',
+            value: 'blocked',
+            domain: 'other.example',
+            path: '/',
+          ),
+        ];
+        fakeCookieManager.cookiesByUrl['$_originStr/users/'] = <Cookie>[
+          Cookie(
+            name: 'MPIC_AUTH',
+            value: 'subpath_val',
+            domain: 'www.wnacg.buzz',
+            path: '/users',
+          ),
+          Cookie(
+            name: 'PHPSESSID',
+            value: 'sess_42',
+            domain: 'www.wnacg.buzz',
+            path: '/users',
+          ),
+        ];
+
+        final merged = await OfficialWebViewConfig.readOriginCookies(
+          origin: _origin,
+          controller: controller,
+          operatingSystem: 'android',
+          entryPath: '/users-login.html',
+          currentUrl: Uri.parse('$_originStr/users.html'),
+        );
+
+        expect(platformController.cdpMethods, isEmpty);
+        expect(fakeCookieManager.queriedUrls, contains('$_originStr/users/'));
+        expect(merged, 'MPIC_AUTH=subpath_val; PHPSESSID=sess_42');
+      },
+    );
+
+    test(
+      'readVerifiedOriginCookies blocks cross-origin pages before any CDP or CookieManager call',
+      () async {
+        final platformController = _DummyPlatformWebViewController(
+          currentUrl: WebUri('https://evil.example/phish'),
+        );
+        final controller = InAppWebViewController.fromPlatform(
+          platform: platformController,
+        );
+
+        final result = await OfficialWebViewConfig.readVerifiedOriginCookies(
+          origin: _origin,
+          controller: controller,
+          operatingSystem: 'windows',
+          entryPath: '/users-login.html',
+        );
+
+        expect(result.crossOriginBlocked, isTrue);
+        expect(result.cookieHeader, isEmpty);
+        expect(platformController.getUrlCalls, 1);
+        expect(platformController.cdpMethods, isEmpty);
+        expect(fakeCookieManager.queriedUrls, isEmpty);
+      },
+    );
+
+    test(
+      'readVerifiedOriginCookies sanitizes readOriginCookiesForTest without touching controller or CookieManager',
+      () async {
+        final platformController = _DummyPlatformWebViewController(
+          currentUrl: WebUri('https://evil.example/ignored'),
+        );
+        final controller = InAppWebViewController.fromPlatform(
+          platform: platformController,
+        );
+        Uri? receivedOrigin;
+
+        final result = await OfficialWebViewConfig.readVerifiedOriginCookies(
+          origin: _origin,
+          controller: controller,
+          operatingSystem: 'windows',
+          entryPath: '/users-login.html',
+          readOriginCookiesForTest: (origin) async {
+            receivedOrigin = origin;
+            return '  MPIC_AUTH=tok123;  cf_clearance=ok ; ';
+          },
+        );
+
+        expect(receivedOrigin, _origin);
+        expect(result.crossOriginBlocked, isFalse);
+        expect(result.cookieHeader, 'MPIC_AUTH=tok123; cf_clearance=ok');
+        expect(platformController.getUrlCalls, 0);
+        expect(platformController.cdpMethods, isEmpty);
+        expect(fakeCookieManager.queriedUrls, isEmpty);
+
+        await expectLater(
+          OfficialWebViewConfig.readVerifiedOriginCookies(
+            origin: _origin,
+            controller: controller,
+            operatingSystem: 'windows',
+            entryPath: '/users-login.html',
+            readOriginCookiesForTest: (_) async =>
+                'MPIC_AUTH=tok123\r\nEvil-Header: injected',
+          ),
+          throwsA(isA<account.AccountException>()),
+        );
+      },
+    );
+  });
+
   group('Shared official WebView UI widgets', () {
     testWidgets(
       'OfficialWebViewProgressBar renders animated or static indicator according to reduceMotion',
@@ -447,6 +761,197 @@ void main() {
 
         await tester.tap(find.byKey(const ValueKey('banner_btn')));
         expect(actionTapped, isTrue);
+      },
+    );
+
+    testWidgets(
+      'OfficialWebViewProgressBar honors MediaQuery disableAnimations when reduceMotion is omitted',
+      (tester) async {
+        final progress = ValueNotifier<double>(0.4);
+        addTearDown(progress.dispose);
+
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(disableAnimations: true),
+            child: MaterialApp(
+              home: Scaffold(
+                appBar: AppBar(
+                  bottom: OfficialWebViewProgressBar(
+                    progress: progress,
+                    color: Colors.blue,
+                    progressBarKey: const ValueKey('animated_auto'),
+                    staticProgressKey: const ValueKey('static_auto'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(find.byKey(const ValueKey('animated_auto')), findsNothing);
+        expect(find.byKey(const ValueKey('static_auto')), findsOneWidget);
+      },
+    );
+  });
+
+  group('OfficialWebViewRecoveryController and recovery widgets', () {
+    test(
+      'ignores subframe and cancelled errors, records main-frame load and HTTP 400+ errors, and clears on reload',
+      () async {
+        final controller = OfficialWebViewRecoveryController();
+        addTearDown(controller.dispose);
+
+        // Subframe errors are ignored.
+        expect(
+          controller.handleReceivedError(
+            isForMainFrame: false,
+            errorType: WebResourceErrorType.TIMEOUT,
+            description: 'net::ERR_TIMED_OUT',
+          ),
+          isFalse,
+        );
+        expect(controller.hasLoadError, isFalse);
+
+        // Cancelled requests are ignored.
+        expect(
+          controller.handleReceivedError(
+            isForMainFrame: true,
+            errorType: WebResourceErrorType.CANCELLED,
+            description: 'net::ERR_ABORTED',
+          ),
+          isFalse,
+        );
+        expect(
+          controller.handleReceivedError(
+            isForMainFrame: true,
+            errorType: WebResourceErrorType.UNKNOWN,
+            description: 'NSURLErrorCancelled (-999)',
+          ),
+          isFalse,
+        );
+        expect(controller.hasLoadError, isFalse);
+
+        // HTTP < 400 and subframe HTTP errors are ignored.
+        expect(
+          controller.handleReceivedHttpError(
+            isForMainFrame: false,
+            statusCode: 503,
+          ),
+          isFalse,
+        );
+        expect(
+          controller.handleReceivedHttpError(
+            isForMainFrame: true,
+            statusCode: 302,
+          ),
+          isFalse,
+        );
+        expect(controller.hasHttpError, isFalse);
+
+        // Main-frame HTTP 403/503 sets httpError without setting loadError.
+        expect(
+          controller.handleReceivedHttpError(
+            isForMainFrame: true,
+            statusCode: 403,
+            reasonPhrase: 'Forbidden',
+          ),
+          isTrue,
+        );
+        expect(controller.hasHttpError, isTrue);
+        expect(controller.hasLoadError, isFalse);
+        expect(
+          controller.httpError!.bannerMessage(isMirrorScoped: true),
+          contains('403'),
+        );
+
+        controller.dismissHttpError();
+        expect(controller.hasHttpError, isFalse);
+
+        // Main-frame timeout sets loadError with plain Chinese detail.
+        expect(
+          controller.handleReceivedError(
+            isForMainFrame: true,
+            errorType: WebResourceErrorType.TIMEOUT,
+            description: 'net::ERR_TIMED_OUT',
+          ),
+          isTrue,
+        );
+        expect(controller.hasLoadError, isTrue);
+        expect(controller.loadError!.detailLabel(isMirrorScoped: true), '连接超时');
+
+        var reloaded = false;
+        await controller.reload(
+          controller: null,
+          entryUri: _origin,
+          onTestReload: () => reloaded = true,
+        );
+        expect(reloaded, isTrue);
+        expect(controller.hasLoadError, isFalse);
+        expect(controller.hasHttpError, isFalse);
+      },
+    );
+
+    testWidgets(
+      'OfficialWebViewRecoveryBody overlays error panel over WebView and invokes recovery actions without overflow on narrow screen',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 568);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final recovery = OfficialWebViewRecoveryController();
+        addTearDown(recovery.dispose);
+        var reloadCount = 0;
+        var secondaryCount = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: OfficialWebViewRecoveryBody(
+                controller: recovery,
+                isMirrorScoped: true,
+                onReload: () {
+                  reloadCount++;
+                  recovery.clearErrors();
+                },
+                secondaryLabel: '切换分流',
+                secondaryIcon: Icons.swap_horiz,
+                onSecondaryAction: () => secondaryCount++,
+                errorPanelKey: const ValueKey('panel'),
+                reloadButtonKey: const ValueKey('panel_reload'),
+                secondaryButtonKey: const ValueKey('panel_secondary'),
+                child: const SizedBox(
+                  key: ValueKey('webview_child'),
+                  child: ColoredBox(color: Colors.white),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        expect(find.byKey(const ValueKey('webview_child')), findsOneWidget);
+        expect(find.byKey(const ValueKey('panel')), findsNothing);
+
+        recovery.handleReceivedError(
+          isForMainFrame: true,
+          errorType: WebResourceErrorType.HOST_LOOKUP,
+          description: 'net::ERR_NAME_NOT_RESOLVED',
+        );
+        await tester.pump();
+
+        expect(find.byKey(const ValueKey('panel')), findsOneWidget);
+        expect(find.text('页面加载失败'), findsOneWidget);
+        expect(find.text('无法解析站点域名'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('panel_secondary')));
+        expect(secondaryCount, 1);
+
+        await tester.tap(find.byKey(const ValueKey('panel_reload')));
+        await tester.pump();
+        expect(reloadCount, 1);
+        expect(find.byKey(const ValueKey('panel')), findsNothing);
+        expect(tester.takeException(), isNull);
       },
     );
   });

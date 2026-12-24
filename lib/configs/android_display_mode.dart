@@ -28,12 +28,7 @@ final RegExp _manualHzRegExp = RegExp(
   caseSensitive: false,
 );
 
-enum AndroidDisplayModeKind {
-  auto,
-  system,
-  high,
-  manualHz,
-}
+enum AndroidDisplayModeKind { auto, system, high, manualHz }
 
 class AndroidDisplayModeSelection {
   final AndroidDisplayModeKind kind;
@@ -47,22 +42,20 @@ class AndroidDisplayModeSelection {
   });
 
   const AndroidDisplayModeSelection.auto()
-      : this._(kind: AndroidDisplayModeKind.auto);
+    : this._(kind: AndroidDisplayModeKind.auto);
 
   const AndroidDisplayModeSelection.system()
-      : this._(kind: AndroidDisplayModeKind.system);
+    : this._(kind: AndroidDisplayModeKind.system);
 
   const AndroidDisplayModeSelection.high()
-      : this._(kind: AndroidDisplayModeKind.high);
+    : this._(kind: AndroidDisplayModeKind.high);
 
-  const AndroidDisplayModeSelection.manualHz(
-    int hz, {
-    bool fromLegacy = false,
-  }) : this._(
-          kind: AndroidDisplayModeKind.manualHz,
-          targetHz: hz,
-          fromLegacy: fromLegacy,
-        );
+  const AndroidDisplayModeSelection.manualHz(int hz, {bool fromLegacy = false})
+    : this._(
+        kind: AndroidDisplayModeKind.manualHz,
+        targetHz: hz,
+        fromLegacy: fromLegacy,
+      );
 
   String get canonicalValue {
     switch (kind) {
@@ -149,7 +142,8 @@ class AndroidDisplayState {
       appliedHz = rawApplied.toDouble();
     }
     final rawCurrent = map["currentHz"];
-    final currentHz = (rawCurrent is num && rawCurrent.isFinite && rawCurrent > 0)
+    final currentHz =
+        (rawCurrent is num && rawCurrent.isFinite && rawCurrent > 0)
         ? rawCurrent.toDouble()
         : 0.0;
     final rawRequested = map["requestedMode"];
@@ -257,12 +251,10 @@ AndroidDisplayModeSelection parseAndroidDisplayMode(String? raw) {
   if (manualMatch != null) {
     final hz = _parseHzString(manualMatch.group(1));
     if (hz != null) {
-      final isCanonical =
-          trimmed.toLowerCase().startsWith(androidDisplayModeHzPrefix);
-      return AndroidDisplayModeSelection.manualHz(
-        hz,
-        fromLegacy: !isCanonical,
+      final isCanonical = trimmed.toLowerCase().startsWith(
+        androidDisplayModeHzPrefix,
       );
+      return AndroidDisplayModeSelection.manualHz(hz, fromLegacy: !isCanonical);
     }
   }
 
@@ -321,9 +313,7 @@ String formatAndroidDisplayModeSubtitle(
         return "$base · 减少动画已回退系统";
       }
       if (state.appliedStrategy == "arr_auto") {
-        return maxHz > 60
-            ? "$base · 自适应刷新率（最高 $maxHz Hz）"
-            : "$base · 自适应刷新率";
+        return maxHz > 60 ? "$base · 自适应刷新率（最高 $maxHz Hz）" : "$base · 自适应刷新率";
       }
       if (maxHz > 60) {
         return "$base · 同分辨率最高 $maxHz Hz";
@@ -337,9 +327,7 @@ String formatAndroidDisplayModeSubtitle(
         return "$base · 省电模式已回退系统";
       }
       if (state.appliedStrategy == "arr_high") {
-        return maxHz > 60
-            ? "$base · 自适应高刷（最高 $maxHz Hz）"
-            : "$base · 自适应刷新率";
+        return maxHz > 60 ? "$base · 自适应高刷（最高 $maxHz Hz）" : "$base · 自适应刷新率";
       }
       if (maxHz > 60) {
         return "$base（最高 $maxHz Hz）";
@@ -366,38 +354,21 @@ List<Entity<String>> buildAndroidDisplayModeOptions(
 ) {
   final supportedHz = state?.supportedHz ?? const <int>[];
   final maxHz = state?.maxSupportedHz ?? 0;
-  final currentCanonical = currentSelection.canonicalValue;
-
-  String markCurrent(String label, String value) {
-    return value == currentCanonical ? "$label（当前）" : label;
-  }
-
   final items = <Entity<String>>[
     Entity(
-      markCurrent(
-        maxHz > 60 ? "智能高刷（默认，最高 $maxHz Hz）" : "智能高刷（默认）",
-        androidDisplayModeAuto,
-      ),
+      maxHz > 60 ? "智能高刷（默认，最高 $maxHz Hz）" : "智能高刷（默认）",
       androidDisplayModeAuto,
     ),
-    Entity(
-      markCurrent("跟随系统", androidDisplayModeSystem),
-      androidDisplayModeSystem,
-    ),
+    Entity("跟随系统", androidDisplayModeSystem),
   ];
 
   if (maxHz > 60) {
-    items.add(
-      Entity(
-        markCurrent("同分辨率可用高刷（最高 $maxHz Hz）", androidDisplayModeHigh),
-        androidDisplayModeHigh,
-      ),
-    );
+    items.add(Entity("同分辨率可用高刷（最高 $maxHz Hz）", androidDisplayModeHigh));
   }
 
   for (final hz in supportedHz) {
     final token = "$androidDisplayModeHzPrefix$hz";
-    items.add(Entity(markCurrent("$hz Hz", token), token));
+    items.add(Entity("$hz Hz", token));
   }
 
   return items;
@@ -458,23 +429,28 @@ Future<void> _scheduleNativeSync({required bool applyMode}) {
   final generation = _applyGeneration;
   final targetCanonical = _selection.canonicalValue;
   late final Future<void> run;
-  run = Future<void>.sync(() async {
-    if (!_hooks.isAndroid()) return;
-    if (generation != _applyGeneration) return;
-    final state = await _syncWithNativeOnce(
-      canonicalMode: targetCanonical,
-      applyMode: applyMode,
-    );
-    if (generation != _applyGeneration) return;
-    if (state != null) {
-      _displayState = state;
-      _notifyRevision();
-    }
-  }).catchError((Object error) {
-    debugPrint('Android display mode sync failed: ${error.runtimeType}');
-  }).whenComplete(() {
-    _activeSyncs.remove(run);
-  });
+  run =
+      Future<void>.sync(() async {
+            if (!_hooks.isAndroid()) return;
+            if (generation != _applyGeneration) return;
+            final state = await _syncWithNativeOnce(
+              canonicalMode: targetCanonical,
+              applyMode: applyMode,
+            );
+            if (generation != _applyGeneration) return;
+            if (state != null) {
+              _displayState = state;
+              _notifyRevision();
+            }
+          })
+          .catchError((Object error) {
+            debugPrint(
+              'Android display mode sync failed: ${error.runtimeType}',
+            );
+          })
+          .whenComplete(() {
+            _activeSyncs.remove(run);
+          });
   _activeSyncs.add(run);
   return run;
 }
@@ -491,16 +467,16 @@ Future<AndroidDisplayState?> _syncWithNativeOnce({
           .timeout(_hooks.nativeTimeout);
     }
     if (map.isEmpty) {
-      map = await _hooks
-          .loadAndroidDisplayState()
-          .timeout(_hooks.nativeTimeout);
+      map = await _hooks.loadAndroidDisplayState().timeout(
+        _hooks.nativeTimeout,
+      );
     }
     if (map.isNotEmpty) {
       return AndroidDisplayState.fromMap(map);
     }
-    final fallbackModes = await _hooks
-        .loadAndroidModes()
-        .timeout(_hooks.nativeTimeout);
+    final fallbackModes = await _hooks.loadAndroidModes().timeout(
+      _hooks.nativeTimeout,
+    );
     final hzSet = <int>{};
     for (final raw in fallbackModes) {
       final parsed = parseAndroidDisplayMode(raw);
@@ -549,6 +525,7 @@ Future<void> _chooseAndroidDisplayMode(BuildContext context) async {
     context,
     "安卓屏幕刷新率",
     options,
+    currentValue: _selection.canonicalValue,
     tips: "默认智能适配当前分辨率可用高刷并兼顾静态省电；自动遵循系统省电与减少动画设置，不切换屏幕分辨率。",
   );
   if (selected != null) {
@@ -597,9 +574,7 @@ Future<void> waitForAndroidDisplayModeSyncForTest() async {
 }
 
 @visibleForTesting
-void resetAndroidDisplayModeForTest({
-  AndroidDisplayModePlatformHooks? hooks,
-}) {
+void resetAndroidDisplayModeForTest({AndroidDisplayModePlatformHooks? hooks}) {
   _detachLifecycleObserverIfNeeded();
   _hooks = hooks ?? AndroidDisplayModePlatformHooks.defaults();
   _rawAndroidDisplayMode = "";

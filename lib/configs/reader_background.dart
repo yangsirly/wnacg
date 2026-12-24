@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../basic/commons.dart';
 import '../basic/methods.dart';
+import 'enum_config_helper.dart';
 
 const readerBackgroundProperty = 'readerBackgroundColor';
 
@@ -146,22 +147,13 @@ class ReaderCanvasScope extends InheritedWidget {
   }
 }
 
-ReaderBackgroundColor _readerBackgroundFromString(String raw) {
-  for (final value in ReaderBackgroundColor.values) {
-    if (value.name == raw || value.toString() == raw) {
-      return value;
-    }
-  }
-  return ReaderBackgroundColor.black;
-}
-
 Future<void> initReaderBackground() async {
   final raw = await methods.loadProperty(k: readerBackgroundProperty);
-  if (raw.isEmpty) {
-    readerBackgroundNotifier.value = ReaderBackgroundColor.black;
-  } else {
-    readerBackgroundNotifier.value = _readerBackgroundFromString(raw);
-  }
+  readerBackgroundNotifier.value = parseEnumValue(
+    raw,
+    ReaderBackgroundColor.values,
+    ReaderBackgroundColor.black,
+  );
 }
 
 Future<void> setReaderBackground(ReaderBackgroundColor value) async {
@@ -178,6 +170,7 @@ Future<void> chooseReaderBackground(BuildContext context) async {
     context,
     values: map,
     title: '请选择阅读背景颜色',
+    currentValue: readerBackgroundNotifier.value,
   );
   if (selected != null) {
     await setReaderBackground(selected);

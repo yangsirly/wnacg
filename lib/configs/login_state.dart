@@ -573,8 +573,8 @@ class _LoginStateSettingState extends State<LoginStateSetting> {
           return;
         }
         final values = blockedForCurrentOrigin
-            ? const ['重新登录', '退出登录', '取消']
-            : const ['我的主页', '重新验证', '重新登录', '退出登录', '取消'];
+            ? const ['重新登录', '退出登录']
+            : const ['我的主页', '重新验证', '重新登录', '退出登录'];
         final action = await chooseListDialog<String>(
           context,
           title: '账号会话',
@@ -636,7 +636,7 @@ class _LoginStateSettingState extends State<LoginStateSetting> {
         final action = await chooseListDialog<String>(
           context,
           title: '登录校验失败',
-          values: const ['重试验证', '重新登录', '退出登录', '取消'],
+          values: const ['重试验证', '重新登录', '退出登录'],
         );
         if (!context.mounted) return;
         if (host != capturedHost ||

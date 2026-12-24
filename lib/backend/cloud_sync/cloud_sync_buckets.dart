@@ -1,14 +1,6 @@
 import 'dart:convert';
 
-import 'package:wnacg/lab/discover/creator_watch.dart'
-    show creatorWatchStorageKeyForScope;
-import 'package:wnacg/lab/discover/discover_models.dart' show DiscoverSource;
-import 'package:wnacg/lab/discover/discover_store.dart'
-    show DiscoverRuleRepository;
-import 'package:wnacg/lab/recommend/discovery_state_store.dart'
-    show discoveryStateStorageKeyForScope;
-import 'package:wnacg/lab/recommend/recommend_store.dart'
-    show recommendStorageKeyForScope;
+import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/lab/share/reading_list_codec.dart';
 
 /// Bucket names and the pure export / merge / materialize engine.
@@ -39,61 +31,21 @@ const Map<String, String> cloudSyncBucketLabels = <String, String>{
   'discover': '发现',
 };
 
-const Set<String> cloudSyncSettingsKeys = <String>{
-  'appearance.simple_mode',
-  'appearance.reduce_animations',
-  'appearance.accent_color',
-  'contentConvertMode',
-  'full_screen_show_page_number',
-  'full_screen_page_number_position',
-  'gestureSpeed',
-  'noReaderAnime',
-  'pager_column_number',
-  'pager_controller_mode',
-  'pager_view_mode',
-  'reader_controller_type',
-  'readerAutoMarginTrim',
-  'readerDirection',
-  'readerScrollByScreenPercentage',
-  'readerSideInsetMode',
-  'readerSideInsetPortrait',
-  'readerSideInsetLandscape',
-  'reader_slider_position',
-  'readerTwoPageDirection',
-  'readerWheelMode',
-  'readerWheelEventsPerPage',
-  'readerWheelStepPercent',
-  'readerWheelNoAnimation',
-  'readerZoomMinScale',
-  'readerZoomMaxScale',
-  'readerZoomDoubleTapScale',
-  'readerType',
-  'readerType.topToBottom',
-  'readerType.leftToRight',
-  'readerType.rightToLeft',
-  'showViewedMark',
-  'twoPageDirection',
-  'twoPageSingleCover',
-  'volumeController',
-  'webtoonScrollMode',
-  'viewLog_clean',
-  'allow_mobile_preload',
-  'numeric_search_source',
-};
+const Set<String> cloudSyncSettingsKeys = portableSettingsKeys;
 
-const String cloudSyncViewLogCleanKey = 'viewLog_clean';
-const String cloudSyncRecommendKey = 'lab_tag_recommend_v1';
-const String cloudSyncListsKey = 'lab_shared_reading_lists_v1';
+const String cloudSyncViewLogCleanKey = portableViewLogCleanKey;
+const String cloudSyncRecommendKey = portableRecommendKey;
+const String cloudSyncListsKey = portableListsKey;
 const String cloudSyncListsMetaKey = 'lab_shared_reading_lists_meta_v1';
-const String cloudSyncShelfKey = 'lab_shelf_markers_v1';
-const String cloudSyncDiscoverEnabledKey = 'lab_discover_enabled_v1';
-const String cloudSyncDiscoverUpdatesKey = 'lab_discover_rules_v1:updates';
-const String cloudSyncDiscoverRankKey = 'lab_discover_rules_v1:rank';
-const String cloudSyncCreatorWatchKey = 'lab_creator_watch_v1';
-const String cloudSyncDiscoveryStateKey = 'lab_discovery_state_v1';
-const String cloudSyncThemeLightKey = 'theme.light';
-const String cloudSyncThemeDarkKey = 'theme.dark';
-const String cloudSyncThemeCustomsKey = 'theme.customs';
+const String cloudSyncShelfKey = portableShelfKey;
+const String cloudSyncDiscoverEnabledKey = portableDiscoverEnabledKey;
+const String cloudSyncDiscoverUpdatesKey = portableDiscoverUpdatesKey;
+const String cloudSyncDiscoverRankKey = portableDiscoverRankKey;
+const String cloudSyncCreatorWatchKey = portableCreatorWatchKey;
+const String cloudSyncDiscoveryStateKey = portableDiscoveryStateKey;
+const String cloudSyncThemeLightKey = portableThemeLightKey;
+const String cloudSyncThemeDarkKey = portableThemeDarkKey;
+const String cloudSyncThemeCustomsKey = portableThemeCustomsKey;
 const String cloudSyncDeviceMetaKey = 'cloud_sync_device_meta_v1';
 
 const String cloudSyncViewLogCleanNotice =
@@ -125,28 +77,7 @@ const Set<String> cloudSyncReadablePropertyKeys = <String>{
 String cloudSyncPhysicalPropertyKeyForLogical(
   String logicalKey, {
   String? accountScope,
-}) {
-  switch (logicalKey) {
-    case cloudSyncRecommendKey:
-      return recommendStorageKeyForScope(accountScope);
-    case cloudSyncDiscoverUpdatesKey:
-      return DiscoverRuleRepository.storageKeyFor(
-        DiscoverSource.updates,
-        accountScope: accountScope,
-      );
-    case cloudSyncDiscoverRankKey:
-      return DiscoverRuleRepository.storageKeyFor(
-        DiscoverSource.rank,
-        accountScope: accountScope,
-      );
-    case cloudSyncCreatorWatchKey:
-      return creatorWatchStorageKeyForScope(accountScope);
-    case cloudSyncDiscoveryStateKey:
-      return discoveryStateStorageKeyForScope(accountScope);
-    default:
-      return logicalKey;
-  }
-}
+}) => physicalPropertyKeyForLogical(logicalKey, accountScope: accountScope);
 
 class CloudSyncMergeLimits {
   const CloudSyncMergeLimits({

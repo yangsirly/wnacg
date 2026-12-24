@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:wnacg/basic/methods.dart';
 
 import '../basic/commons.dart';
+import 'enum_config_helper.dart';
 
 const _propertyName = "appOrientation";
 
@@ -27,22 +28,13 @@ String appOrientationName(AppOrientation type) {
 }
 
 Future initAppOrientation() async {
-  var v = await methods.loadProperty(k: _propertyName);
-  if (v.isEmpty) {
-    appOrientationNotifier.value = AppOrientation.normal;
-  } else {
-    appOrientationNotifier.value = _fromString(v);
-  }
+  final v = await methods.loadProperty(k: _propertyName);
+  appOrientationNotifier.value = parseEnumValue(
+    v,
+    AppOrientation.values,
+    AppOrientation.normal,
+  );
   _set();
-}
-
-AppOrientation _fromString(String valueForm) {
-  for (var value in AppOrientation.values) {
-    if (value.toString() == valueForm) {
-      return value;
-    }
-  }
-  return AppOrientation.values.first;
 }
 
 AppOrientation get currentAppOrientation => appOrientationNotifier.value;
@@ -62,6 +54,7 @@ Future chooseAppOrientation(BuildContext context) async {
     context,
     values: map,
     title: "请选择APP方向",
+    currentValue: appOrientationNotifier.value,
   );
   if (newAppOrientation != null) {
     await setAppOrientation(newAppOrientation);

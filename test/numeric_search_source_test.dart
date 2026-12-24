@@ -29,93 +29,108 @@ void main() {
     }
   });
 
-  test('has exactly three options, defaults to both, and persists selection',
-      () async {
-    expect(NumericSearchSource.values, [
-      NumericSearchSource.wnacgOnly,
-      NumericSearchSource.jmOnly,
-      NumericSearchSource.both,
-    ]);
-    expect(numericSearchSource, NumericSearchSource.both);
-    expect(numericSearchSourceLabels.length, 3);
-    expect(numericSearchSourceLabels[NumericSearchSource.wnacgOnly], '仅 WNACG');
-    expect(numericSearchSourceLabels[NumericSearchSource.jmOnly], 'JM 标题转搜 WNACG');
-    expect(numericSearchSourceLabels[NumericSearchSource.both],
-        '两者（数字也查 JM，自动转搜标题）');
-    expect(numericSearchSourceLabels.values.join(), isNot(contains('无结果后提示')));
-
-    await setNumericSearchSource(NumericSearchSource.jmOnly);
-    expect(numericSearchSource, NumericSearchSource.jmOnly);
-    expect(
-      await readProperty(numericSearchSourcePropertyKey),
-      NumericSearchSource.jmOnly.toString(),
-    );
-
-    // Reload from storage confirms persistence.
-    await setNumericSearchSource(NumericSearchSource.wnacgOnly);
-    await writeProperty(
-      numericSearchSourcePropertyKey,
-      NumericSearchSource.jmOnly.toString(),
-    );
-    await initNumericSearchSource();
-    expect(numericSearchSource, NumericSearchSource.jmOnly);
-
-    // Invalid stored values fall back to default (both).
-    await writeProperty(numericSearchSourcePropertyKey, 'invalid_mode');
-    await initNumericSearchSource();
-    expect(numericSearchSource, NumericSearchSource.both);
-  });
-
-  testWidgets('SettingsScreen displays Chinese label/options and persists choice',
-      (tester) async {
-    await tester.pumpWidget(
-      const MaterialApp(home: SettingsScreen()),
-    );
-    await tester.pumpAndSettle();
-
-    final tile = find.byKey(settingsNumericSearchSourceKey);
-    expect(tile, findsOneWidget);
-    expect(find.text('纯数字搜索来源'), findsOneWidget);
-    expect(
-      find.text(numericSearchSourceLabels[NumericSearchSource.both]!),
-      findsOneWidget,
-    );
-
-    await tester.tap(tile);
-    await tester.pumpAndSettle();
-
-    expect(find.text('请选择纯数字搜索来源'), findsOneWidget);
-    final dialog = find.byType(SimpleDialog);
-    expect(dialog, findsOneWidget);
-    for (final label in numericSearchSourceLabels.values) {
+  test(
+    'has exactly three options, defaults to both, and persists selection',
+    () async {
+      expect(NumericSearchSource.values, [
+        NumericSearchSource.wnacgOnly,
+        NumericSearchSource.jmOnly,
+        NumericSearchSource.both,
+      ]);
+      expect(numericSearchSource, NumericSearchSource.both);
+      expect(numericSearchSourceLabels.length, 3);
       expect(
-        find.descendant(of: dialog, matching: find.text(label)),
+        numericSearchSourceLabels[NumericSearchSource.wnacgOnly],
+        '仅 WNACG',
+      );
+      expect(
+        numericSearchSourceLabels[NumericSearchSource.jmOnly],
+        'JM 标题转搜 WNACG',
+      );
+      expect(
+        numericSearchSourceLabels[NumericSearchSource.both],
+        '两者（数字也查 JM，自动转搜标题）',
+      );
+      expect(
+        numericSearchSourceLabels.values.join(),
+        isNot(contains('无结果后提示')),
+      );
+
+      await setNumericSearchSource(NumericSearchSource.jmOnly);
+      expect(numericSearchSource, NumericSearchSource.jmOnly);
+      expect(
+        await readProperty(numericSearchSourcePropertyKey),
+        NumericSearchSource.jmOnly.toString(),
+      );
+
+      // Reload from storage confirms persistence.
+      await setNumericSearchSource(NumericSearchSource.wnacgOnly);
+      await writeProperty(
+        numericSearchSourcePropertyKey,
+        NumericSearchSource.jmOnly.toString(),
+      );
+      await initNumericSearchSource();
+      expect(numericSearchSource, NumericSearchSource.jmOnly);
+
+      // Invalid stored values fall back to default (both).
+      await writeProperty(numericSearchSourcePropertyKey, 'invalid_mode');
+      await initNumericSearchSource();
+      expect(numericSearchSource, NumericSearchSource.both);
+    },
+  );
+
+  testWidgets(
+    'SettingsScreen displays Chinese label/options and persists choice',
+    (tester) async {
+      await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
+      await tester.pumpAndSettle();
+
+      final tile = find.byKey(settingsNumericSearchSourceKey);
+      expect(tile, findsOneWidget);
+      expect(find.text('纯数字搜索来源'), findsOneWidget);
+      expect(
+        find.text(numericSearchSourceLabels[NumericSearchSource.both]!),
         findsOneWidget,
       );
-    }
 
-    await tester.tap(
-      find.descendant(
-        of: dialog,
-        matching: find.text(
-          numericSearchSourceLabels[NumericSearchSource.wnacgOnly]!,
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+
+      expect(find.text('请选择纯数字搜索来源'), findsOneWidget);
+      final dialog = find.byType(AlertDialog);
+      expect(dialog, findsOneWidget);
+      for (final label in numericSearchSourceLabels.values) {
+        expect(
+          find.descendant(of: dialog, matching: find.text(label)),
+          findsOneWidget,
+        );
+      }
+
+      await tester.tap(
+        find.descendant(
+          of: dialog,
+          matching: find.text(
+            numericSearchSourceLabels[NumericSearchSource.wnacgOnly]!,
+          ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 50)),
-    );
-    await tester.pumpAndSettle();
+      );
+      await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
 
-    expect(numericSearchSource, NumericSearchSource.wnacgOnly);
-    expect(
-      await tester.runAsync(() => readProperty(numericSearchSourcePropertyKey)),
-      NumericSearchSource.wnacgOnly.toString(),
-    );
-    expect(
-      find.text(numericSearchSourceLabels[NumericSearchSource.wnacgOnly]!),
-      findsOneWidget,
-    );
-  });
+      expect(numericSearchSource, NumericSearchSource.wnacgOnly);
+      expect(
+        await tester.runAsync(
+          () => readProperty(numericSearchSourcePropertyKey),
+        ),
+        NumericSearchSource.wnacgOnly.toString(),
+      );
+      expect(
+        find.text(numericSearchSourceLabels[NumericSearchSource.wnacgOnly]!),
+        findsOneWidget,
+      );
+    },
+  );
 }

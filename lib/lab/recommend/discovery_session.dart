@@ -116,8 +116,6 @@ class DiscoveryBatchSummary {
 
   bool get allFailed => requestedTagCount > 0 && succeededTagCount == 0;
 
-  bool get partialFailure => succeededTagCount > 0 && failedTagCount > 0;
-
   bool get allSucceededNoRawComics =>
       succeededTagCount > 0 && failedTagCount == 0 && rawComicCount == 0;
 
@@ -476,7 +474,11 @@ Future<List<DiscoveryTagFetchOutcome>> fetchDiscoveryTagBatch(
           isCurrent: isCurrent,
         );
         outcomes.add(
-          DiscoveryTagFetchOutcome(tag: req.tag, page: req.page, result: result),
+          DiscoveryTagFetchOutcome(
+            tag: req.tag,
+            page: req.page,
+            result: result,
+          ),
         );
       } on RecommendGovernorCancelledException {
         break;

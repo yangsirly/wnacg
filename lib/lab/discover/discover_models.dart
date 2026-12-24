@@ -81,13 +81,26 @@ enum DiscoverRuleTarget {
   title('title', '标题'),
   tag('tag', '已知标签'),
   uploader('uploader', '上传者'),
-  completed('completed', '完结状态'),
+  completed('completed', '已读至末页'),
   workDislike('work_dislike', '作品不喜欢'),
   seriesDislike('series_dislike', '系列不喜欢');
 
   final String id;
   final String label;
   const DiscoverRuleTarget(this.id, this.label);
+
+  static List<DiscoverRuleTarget> allowedFor(DiscoverRuleKind kind) {
+    return switch (kind) {
+      DiscoverRuleKind.subscribe ||
+      DiscoverRuleKind.keepException => const <DiscoverRuleTarget>[
+        DiscoverRuleTarget.title,
+        DiscoverRuleTarget.tag,
+        DiscoverRuleTarget.uploader,
+        DiscoverRuleTarget.completed,
+      ],
+      DiscoverRuleKind.exclude => DiscoverRuleTarget.values,
+    };
+  }
 
   static DiscoverRuleTarget fromId(Object? raw) {
     for (final target in values) {
@@ -113,6 +126,16 @@ class DiscoverRule {
     this.target = DiscoverRuleTarget.title,
   });
 
+  /// User-facing keyword text; displays the target label for canonical
+  /// local read-to-last-page (`completed`) rules instead of the raw token.
+  String get displayKeyword {
+    if (target == DiscoverRuleTarget.completed &&
+        keyword.trim().toLowerCase() == DiscoverRuleTarget.completed.id) {
+      return target.label;
+    }
+    return keyword;
+  }
+
   DiscoverRule copyWith({
     String? id,
     DiscoverRuleKind? kind,
@@ -130,12 +153,12 @@ class DiscoverRule {
   }
 
   Map<String, Object?> toJson() => <String, Object?>{
-        'id': id,
-        'kind': kind.id,
-        'keyword': keyword,
-        if (target != DiscoverRuleTarget.title) 'target': target.id,
-        if (note.isNotEmpty) 'note': note,
-      };
+    'id': id,
+    'kind': kind.id,
+    'keyword': keyword,
+    if (target != DiscoverRuleTarget.title) 'target': target.id,
+    if (note.isNotEmpty) 'note': note,
+  };
 
   static DiscoverRule? fromJson(Object? raw) {
     if (raw is! Map) {
@@ -197,11 +220,7 @@ class DiscoverRuleSet {
         continue;
       }
       normalized.add(
-        rule.copyWith(
-          id: id,
-          keyword: keyword,
-          note: rule.note.trim(),
-        ),
+        rule.copyWith(id: id, keyword: keyword, note: rule.note.trim()),
       );
     }
     if (normalized.isEmpty) {
@@ -213,11 +232,11 @@ class DiscoverRuleSet {
   bool get isEmpty => rules.isEmpty;
   bool get isNotEmpty => rules.isNotEmpty;
 
-  List<DiscoverRule> rulesOfKind(DiscoverRuleKind kind) => rules
-      .where((rule) => rule.kind == kind)
-      .toList(growable: false);
+  List<DiscoverRule> rulesOfKind(DiscoverRuleKind kind) =>
+      rules.where((rule) => rule.kind == kind).toList(growable: false);
 
-  List<DiscoverRule> get subscriptions => rulesOfKind(DiscoverRuleKind.subscribe);
+  List<DiscoverRule> get subscriptions =>
+      rulesOfKind(DiscoverRuleKind.subscribe);
   List<DiscoverRule> get excludes => rulesOfKind(DiscoverRuleKind.exclude);
   List<DiscoverRule> get keepExceptions =>
       rulesOfKind(DiscoverRuleKind.keepException);
@@ -273,9 +292,7 @@ class DiscoverRuleSet {
     }
     return jsonEncode(<String, Object?>{
       'v': schemaVersion,
-      'rules': <Map<String, Object?>>[
-        for (final rule in rules) rule.toJson(),
-      ],
+      'rules': <Map<String, Object?>>[for (final rule in rules) rule.toJson()],
     });
   }
 
@@ -291,7 +308,9 @@ class DiscoverRuleSet {
     } else if (decoded is List) {
       rawList = decoded;
     } else {
-      throw const FormatException('Discover rules payload must be a JSON object or list');
+      throw const FormatException(
+        'Discover rules payload must be a JSON object or list',
+      );
     }
     if (rawList is! List) {
       throw const FormatException('Discover rules payload missing rules list');
@@ -383,17 +402,15 @@ class DiscoverRuleMatch {
   final DiscoverRule rule;
   final bool viaScriptConvert;
 
-  const DiscoverRuleMatch({
-    required this.rule,
-    required this.viaScriptConvert,
-  });
+  const DiscoverRuleMatch({required this.rule, required this.viaScriptConvert});
 
   String formatLabel() {
     final suffix = viaScriptConvert ? '（繁简）' : '';
+    final label = rule.displayKeyword;
     if (rule.note.isNotEmpty) {
-      return '${rule.keyword}$suffix·${rule.note}';
+      return '$label$suffix·${rule.note}';
     }
-    return '${rule.keyword}$suffix';
+    return '$label$suffix';
   }
 }
 
@@ -413,8 +430,7 @@ class DiscoverEvaluatedItem {
 
   bool get hasSubscriptionHit => subscriptionMatches.isNotEmpty;
   bool get hasExcludeHit => excludeMatches.isNotEmpty;
-  bool get isRescuedByException =>
-      hasExcludeHit && exceptionMatches.isNotEmpty;
+  bool get isRescuedByException => hasExcludeHit && exceptionMatches.isNotEmpty;
   bool get isExcluded => hasExcludeHit && exceptionMatches.isEmpty;
 
   String? get subscriptionExplanation {
@@ -428,13 +444,15 @@ class DiscoverEvaluatedItem {
   String? get filterExplanation {
     if (isRescuedByException) {
       final keepLabels = exceptionMatches.map((m) => m.formatLabel()).join('、');
-      final excludeLabels =
-          excludeMatches.map((m) => m.formatLabel()).join('、');
+      final excludeLabels = excludeMatches
+          .map((m) => m.formatLabel())
+          .join('、');
       return '优先保留：$keepLabels（覆盖排除：$excludeLabels）';
     }
     if (isExcluded) {
-      final excludeLabels =
-          excludeMatches.map((m) => m.formatLabel()).join('、');
+      final excludeLabels = excludeMatches
+          .map((m) => m.formatLabel())
+          .join('、');
       return '已按排除隐藏：$excludeLabels';
     }
     return null;

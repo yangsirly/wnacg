@@ -582,7 +582,7 @@ void main() {
 
       final scrollSlider = await scrollToSliderInOpenSettings(
         tester,
-        '按距离翻页长度',
+        '竖屏留白',
         delta: 120,
       );
       final sliderTheme = Theme.of(tester.element(scrollSlider)).sliderTheme;

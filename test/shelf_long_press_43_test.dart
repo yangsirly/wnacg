@@ -1054,7 +1054,7 @@ void main() {
 
           await tester.longPress(find.text('非书架列表作品'));
           await settleRouteTransition(tester);
-          expect(find.byType(SimpleDialog), findsOneWidget);
+          expect(find.byType(AlertDialog), findsOneWidget);
           expect(find.text('自定义菜单项'), findsOneWidget);
           expect(find.text('移除收藏'), findsNothing);
           expect(renderedList(tester).selected, isNull);
@@ -1126,7 +1126,7 @@ void main() {
 
         await tester.longPress(coverByUrl(coverUrl));
         await settleRouteTransition(tester);
-        expect(find.byType(SimpleDialog), findsOneWidget);
+        expect(find.byType(AlertDialog), findsOneWidget);
         expect(find.text('预览图片'), findsOneWidget);
         expect(find.text('自定义封面菜单'), findsOneWidget);
         expect(find.text('移除收藏'), findsNothing);

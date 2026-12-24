@@ -222,9 +222,19 @@ Uint8List _createTinyPng() {
   final output = BytesBuilder(copy: false);
   output.add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
   _writeChunk(output, 'IHDR', const <int>[
-    0, 0, 0, 1,
-    0, 0, 0, 1,
-    8, 2, 0, 0, 0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    0,
+    0,
+    1,
+    8,
+    2,
+    0,
+    0,
+    0,
   ]);
   _writeChunk(output, 'IDAT', zlib.encode(const <int>[0, 40, 120, 200]));
   _writeChunk(output, 'IEND', const <int>[]);
@@ -383,7 +393,9 @@ void main() {
 
           await tester.pumpWidget(
             MaterialApp(
-              theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
+              theme: ThemeData.dark().copyWith(
+                platform: TargetPlatform.android,
+              ),
               navigatorObservers: <NavigatorObserver>[routeObserver],
               home: ComicReaderScreen(
                 comic: const ComicSimple(
@@ -463,13 +475,28 @@ void main() {
           favouriteId: 0,
         );
         const ch1Pages = <ComicPage>[
-          ComicPage(caption: '1.png', url: 'https://img4.wnimg2.cfd/data/c48/n1_0.png'),
-          ComicPage(caption: '2.png', url: 'https://img4.wnimg2.cfd/data/c48/n1_1.png'),
-          ComicPage(caption: '3.png', url: 'https://img4.wnimg2.cfd/data/c48/n1_2.png'),
+          ComicPage(
+            caption: '1.png',
+            url: 'https://img4.wnimg2.cfd/data/c48/n1_0.png',
+          ),
+          ComicPage(
+            caption: '2.png',
+            url: 'https://img4.wnimg2.cfd/data/c48/n1_1.png',
+          ),
+          ComicPage(
+            caption: '3.png',
+            url: 'https://img4.wnimg2.cfd/data/c48/n1_2.png',
+          ),
         ];
         const ch2Pages = <ComicPage>[
-          ComicPage(caption: '1.png', url: 'https://img4.wnimg2.cfd/data/c48/n2_0.png'),
-          ComicPage(caption: '2.png', url: 'https://img4.wnimg2.cfd/data/c48/n2_1.png'),
+          ComicPage(
+            caption: '1.png',
+            url: 'https://img4.wnimg2.cfd/data/c48/n2_0.png',
+          ),
+          ComicPage(
+            caption: '2.png',
+            url: 'https://img4.wnimg2.cfd/data/c48/n2_1.png',
+          ),
         ];
 
         site.setSiteHttpClient(
@@ -579,7 +606,10 @@ void main() {
         scrollable: sheetScrollable,
       );
       final slider = find.descendant(
-        of: find.ancestor(of: find.text(title), matching: find.byType(ListTile)),
+        of: find.ancestor(
+          of: find.text(title),
+          matching: find.byType(ListTile),
+        ),
         matching: find.byType(Slider),
       );
       await tester.ensureVisible(slider);
@@ -597,7 +627,11 @@ void main() {
         );
         await tester.runAsync(() async {
           await initStorage(root: root.path);
-          await _initReaderConfigs(readerType: ReaderType.webtoon);
+          await methods.saveProperty(
+            k: 'webtoonScrollMode',
+            v: WebToonScrollMode.screen.toString(),
+          );
+          await _initReaderConfigs(readerType: ReaderType.webToonFreeZoom);
           await _seedDiskCacheImage(
             url: page.url,
             pngBytes: _createTinyPng(),
@@ -737,9 +771,9 @@ void main() {
             home: Builder(
               builder: (context) {
                 return MediaQuery(
-                  data: MediaQuery.of(context).copyWith(
-                    disableAnimations: systemDisableAnimations,
-                  ),
+                  data: MediaQuery.of(
+                    context,
+                  ).copyWith(disableAnimations: systemDisableAnimations),
                   child: Builder(
                     builder: (innerContext) {
                       capturedContext = innerContext;
@@ -835,7 +869,9 @@ void main() {
             of: find.byType(ComicReaderScreen),
             matching: find.byType(PageView),
           );
-          final controller = tester.widget<PageView>(pageViewFinder).controller!;
+          final controller = tester
+              .widget<PageView>(pageViewFinder)
+              .controller!;
           expect(controller.position.hasContentDimensions, isTrue);
           expect(controller.page, 0.0);
           expect(noReaderAnime, isFalse);

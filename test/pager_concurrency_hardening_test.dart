@@ -1187,7 +1187,7 @@ void main() {
       expect(requested, [1, 1]);
 
       await tester.enterText(find.byType(TextField), '2');
-      await tester.tap(find.text('确认'));
+      await tester.tap(find.text('确定'));
       await tester.pumpAndSettle();
       expect(find.text('已加载 2 / 3 页'), findsOneWidget);
       expect(_renderedList(tester).data, const [_failedComic]);

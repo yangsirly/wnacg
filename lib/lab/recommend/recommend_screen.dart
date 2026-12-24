@@ -113,6 +113,9 @@ const Key recommendFolderCancelCaptureKey = Key(
   'RECOMMEND_FOLDER_CANCEL_CAPTURE',
 );
 const Key recommendFolderTaskCardKey = Key('RECOMMEND_FOLDER_TASK_CARD');
+const Key recommendFolderTaskRateLimitNoticeKey = Key(
+  'RECOMMEND_FOLDER_TASK_RATE_LIMIT_NOTICE',
+);
 const Key recommendFolderTaskCancelKey = Key('RECOMMEND_FOLDER_TASK_CANCEL');
 const Key recommendFolderTaskResumeKey = Key('RECOMMEND_FOLDER_TASK_RESUME');
 const Key recommendFolderTaskRetryKey = Key('RECOMMEND_FOLDER_TASK_RETRY');
@@ -1221,16 +1224,11 @@ class _RecommendScreenState extends State<RecommendScreen>
             isAwaitingConfirmation:
                 _controller.isFolderAnalysisAwaitingConfirmation,
             persistenceIssue: _controller.folderAnalysisPersistenceIssue,
-            onCancel: () =>
-                unawaited(_controller.cancelFolderAnalysisTask()),
-            onResume: () =>
-                unawaited(_controller.resumeFolderAnalysisTask()),
-            onDismiss: () =>
-                unawaited(_controller.dismissFolderAnalysisTask()),
-            onConfirmLargeTags: () =>
-                _controller.respondToLargeTagLookup(true),
-            onSkipLargeTags: () =>
-                _controller.respondToLargeTagLookup(false),
+            onCancel: () => unawaited(_controller.cancelFolderAnalysisTask()),
+            onResume: () => unawaited(_controller.resumeFolderAnalysisTask()),
+            onDismiss: () => unawaited(_controller.dismissFolderAnalysisTask()),
+            onConfirmLargeTags: () => _controller.respondToLargeTagLookup(true),
+            onSkipLargeTags: () => _controller.respondToLargeTagLookup(false),
           ),
         ),
       if (snap.rankedItems.isEmpty)
@@ -2393,6 +2391,11 @@ class _FolderAnalysisTaskCard extends StatelessWidget {
     final isFailed = task.stage == FolderAnalysisStage.failed;
     final isCancelled = task.stage == FolderAnalysisStage.cancelled;
     final isCompleted = task.stage == FolderAnalysisStage.completed;
+    final hasRateLimitNotice =
+        isRunning &&
+        !isAwaitingConfirmation &&
+        task.failureKind == FolderAnalysisFailureKind.none &&
+        task.failureReason.isNotEmpty;
 
     final (Color accent, String title) = switch (task.stage) {
       FolderAnalysisStage.completed => (cs.primary, '异步分析已完成'),
@@ -2480,6 +2483,42 @@ class _FolderAnalysisTaskCard extends StatelessWidget {
           if (isRunning && !isAwaitingConfirmation) ...[
             const SizedBox(height: 6),
             LinearProgressIndicator(value: ratio),
+            if (hasRateLimitNotice) ...[
+              const SizedBox(height: 6),
+              Container(
+                key: recommendFolderTaskRateLimitNoticeKey,
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: cs.tertiary.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: cs.tertiary.withValues(alpha: 0.28),
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Icon(Icons.schedule, size: 16, color: cs.tertiary),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        task.failureReason,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: cs.tertiary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 4),
             Text(
               '可离开当前页面，进度已本地保存；非系统级后台常驻，应用被系统结束时可在下次打开后继续。',

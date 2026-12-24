@@ -429,7 +429,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 400));
         await tester.tap(
           find.descendant(
-            of: find.byType(SimpleDialog),
+            of: find.byType(AlertDialog),
             matching: find.text('从右到左'),
           ),
         );
@@ -548,7 +548,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 400));
         await tester.tap(
           find.descendant(
-            of: find.byType(SimpleDialog),
+            of: find.byType(AlertDialog),
             matching: find.text('从左到右'),
           ),
         );

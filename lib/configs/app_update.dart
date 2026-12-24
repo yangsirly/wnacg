@@ -169,6 +169,69 @@ class AppUpdateException implements Exception {
   String toString() => message;
 }
 
+class AppUpdateCancelledException extends AppUpdateException {
+  const AppUpdateCancelledException([super.message = '已取消更新下载']);
+}
+
+enum AppUpdateDownloadPhase {
+  checkingCache,
+  downloading,
+  verifyingChecksum,
+  reusingCachedApk,
+}
+
+class AppUpdateCancelToken {
+  bool _cancelled = false;
+  final List<void Function()> _listeners = <void Function()>[];
+
+  bool get isCancelled => _cancelled;
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final listeners = List<void Function()>.of(_listeners);
+    _listeners.clear();
+    for (final listener in listeners) {
+      listener();
+    }
+  }
+
+  void addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void removeListener(void Function() listener) {
+    _listeners.remove(listener);
+  }
+}
+
+class AppUpdateCheckResult {
+  const AppUpdateCheckResult({required this.channel, this.release});
+
+  final AppChannel channel;
+  final AppUpdateRelease? release;
+}
+
+String formatUpdateBytes(int bytes) {
+  if (bytes < 1024) {
+    return '$bytes B';
+  }
+  final kb = bytes / 1024;
+  if (kb < 1024) {
+    return '${kb.toStringAsFixed(kb >= 100 ? 0 : 1)} KB';
+  }
+  final mb = kb / 1024;
+  if (mb < 1024) {
+    return '${mb.toStringAsFixed(1)} MB';
+  }
+  final gb = mb / 1024;
+  return '${gb.toStringAsFixed(2)} GB';
+}
+
 class AppUpdateDownloadResult {
   const AppUpdateDownloadResult({required this.path, required this.reused});
 
@@ -216,12 +279,12 @@ class AppUpdateService {
     );
   }
 
-  Future<AppUpdateRelease?> checkForUpdate() async {
+  Future<AppUpdateCheckResult> checkForUpdate() async {
     final activeChannel = await currentChannel();
-    if (activeChannel == AppChannel.beta) {
-      return _checkForBetaUpdate();
-    }
-    return _checkForStableUpdate();
+    final release = activeChannel == AppChannel.beta
+        ? await _checkForBetaUpdate()
+        : await _checkForStableUpdate();
+    return AppUpdateCheckResult(channel: activeChannel, release: release);
   }
 
   Future<AppUpdateRelease?> _checkForStableUpdate() async {
@@ -297,7 +360,18 @@ class AppUpdateService {
     AppUpdateRelease release, {
     void Function(int received, int? total)? onProgress,
     void Function()? onReused,
+    void Function(AppUpdateDownloadPhase phase)? onPhaseChanged,
+    AppUpdateCancelToken? cancelToken,
   }) async {
+    void checkCancelled() {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const AppUpdateCancelledException();
+      }
+    }
+
+    checkCancelled();
+    onPhaseChanged?.call(AppUpdateDownloadPhase.checkingCache);
+
     final updateDirectory = await _resolveUpdateDirectory();
     await updateDirectory.create(recursive: true);
 
@@ -312,6 +386,7 @@ class AppUpdateService {
     // Clean up any partial temp files and stale APKs from older releases while
     // keeping the target APK so we can verify and reuse it before downloading.
     await _cleanupUpdateDirectory(updateDirectory, keepApkName: safeName);
+    checkCancelled();
 
     final partial = File(
       '${updateDirectory.path}${Platform.pathSeparator}$safeName.part',
@@ -326,11 +401,15 @@ class AppUpdateService {
       if (length <= 0 || length > maxUpdateApkBytes) {
         await apk.delete();
       } else {
+        onPhaseChanged?.call(AppUpdateDownloadPhase.verifyingChecksum);
         final checksumText = await _downloadChecksum(release.checksumUri);
+        checkCancelled();
         expectedChecksum = parseSha256Text(checksumText, release.apkName);
         final cachedDigest = await sha256.bind(apk.openRead()).first;
+        checkCancelled();
         if (cachedDigest.toString().toLowerCase() ==
             expectedChecksum.toLowerCase()) {
+          onPhaseChanged?.call(AppUpdateDownloadPhase.reusingCachedApk);
           onReused?.call();
           return AppUpdateDownloadResult(path: apk.path, reused: true);
         }
@@ -338,47 +417,101 @@ class AppUpdateService {
       }
     }
 
+    checkCancelled();
+    onPhaseChanged?.call(AppUpdateDownloadPhase.downloading);
+
     final request = http.Request('GET', release.apkUri);
     final response = await _client.send(request);
+    if (cancelToken?.isCancelled ?? false) {
+      await response.stream.listen(null).cancel();
+      throw const AppUpdateCancelledException();
+    }
     if (response.statusCode != 200) {
+      await response.stream.listen(null).cancel();
       throw AppUpdateException('下载更新失败（HTTP ${response.statusCode}）');
     }
     final contentLength = response.contentLength;
     if (contentLength != null && contentLength > maxUpdateApkBytes) {
+      await response.stream.listen(null).cancel();
       throw const AppUpdateException('更新文件超过允许大小');
     }
 
     var received = 0;
     final sink = partial.openWrite();
+    final completer = Completer<void>();
+    StreamSubscription<List<int>>? subscription;
+
+    void onCancel() {
+      if (completer.isCompleted) return;
+      unawaited(subscription?.cancel());
+      completer.completeError(const AppUpdateCancelledException());
+    }
+
+    cancelToken?.addListener(onCancel);
     try {
-      await for (final chunk in response.stream) {
-        received += chunk.length;
-        if (received > maxUpdateApkBytes) {
-          throw const AppUpdateException('更新文件超过允许大小');
-        }
-        sink.add(chunk);
-        onProgress?.call(received, contentLength);
-      }
+      subscription = response.stream.listen(
+        (chunk) {
+          if (completer.isCompleted) return;
+          if (cancelToken?.isCancelled ?? false) {
+            unawaited(subscription?.cancel());
+            completer.completeError(const AppUpdateCancelledException());
+            return;
+          }
+          received += chunk.length;
+          if (received > maxUpdateApkBytes) {
+            unawaited(subscription?.cancel());
+            completer.completeError(const AppUpdateException('更新文件超过允许大小'));
+            return;
+          }
+          sink.add(chunk);
+          onProgress?.call(received, contentLength);
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          if (!completer.isCompleted) {
+            completer.completeError(error, stackTrace);
+          }
+        },
+        onDone: () {
+          if (!completer.isCompleted) {
+            completer.complete();
+          }
+        },
+        cancelOnError: true,
+      );
+      await completer.future;
       await sink.close();
     } catch (_) {
+      await subscription?.cancel();
       await sink.close();
       if (await partial.exists()) await partial.delete();
       rethrow;
+    } finally {
+      cancelToken?.removeListener(onCancel);
     }
 
-    final digest = await sha256.bind(partial.openRead()).first;
-    final expected =
-        expectedChecksum ??
-        parseSha256Text(
-          await _downloadChecksum(release.checksumUri),
-          release.apkName,
-        );
-    if (digest.toString().toLowerCase() != expected.toLowerCase()) {
-      await partial.delete();
-      throw const AppUpdateException('更新文件校验失败，已停止安装');
+    try {
+      checkCancelled();
+      onPhaseChanged?.call(AppUpdateDownloadPhase.verifyingChecksum);
+      final digest = await sha256.bind(partial.openRead()).first;
+      checkCancelled();
+      final expected =
+          expectedChecksum ??
+          parseSha256Text(
+            await _downloadChecksum(release.checksumUri),
+            release.apkName,
+          );
+      checkCancelled();
+      if (digest.toString().toLowerCase() != expected.toLowerCase()) {
+        throw const AppUpdateException('更新文件校验失败，已停止安装');
+      }
+      final verifiedPath = (await partial.rename(apk.path)).path;
+      return AppUpdateDownloadResult(path: verifiedPath, reused: false);
+    } catch (_) {
+      if (await partial.exists()) {
+        await partial.delete();
+      }
+      rethrow;
     }
-    final verifiedPath = (await partial.rename(apk.path)).path;
-    return AppUpdateDownloadResult(path: verifiedPath, reused: false);
   }
 
   Future<bool> canInstallPackages() async {

@@ -213,10 +213,38 @@ void main() {
     });
   });
 
-  group(
-    'TagRecommendController async folder task & default tag enrichment',
-    () {
-      test('whole-folder capture enriches missing tags by default', () async {
+  group('TagRecommendController async folder task & default tag enrichment', () {
+    test('whole-folder capture enriches missing tags by default', () async {
+      final kv = _MemoryKv();
+      final tagCalls = <int>[];
+      final controller = TagRecommendController(
+        store: RecommendStore(kv: kv),
+        localDataSource: _FakeLocalDataSource(_emptyDataset()),
+        folderSource: _FakeFolderSource(
+          pages: <int, FetchComicResult>{
+            1: _page(1, 1, <int>[101, 102]),
+          },
+        ),
+        folderTagLoader: (id) async {
+          tagCalls.add(id);
+          return <String>['标签$id'];
+        },
+        folderTaskStore: FolderAnalysisTaskStore(kv: kv),
+      );
+      await controller.setEnabled(true);
+      final snapshot = await controller.captureEntireOfficialFolder(
+        folderId: 7,
+        folderName: '测试夹',
+      );
+      expect(tagCalls, <int>[101, 102]);
+      expect(snapshot.fetchedTags[101], <String>['标签101']);
+      expect(snapshot.fetchedTags[102], <String>['标签102']);
+      expect(snapshot.missingTagCount, 0);
+    });
+
+    test(
+      'page-based batch capture enriches missing tags when enabled',
+      () async {
         final kv = _MemoryKv();
         final tagCalls = <int>[];
         final controller = TagRecommendController(
@@ -224,178 +252,179 @@ void main() {
           localDataSource: _FakeLocalDataSource(_emptyDataset()),
           folderSource: _FakeFolderSource(
             pages: <int, FetchComicResult>{
-              1: _page(1, 1, <int>[101, 102]),
+              1: _page(1, 2, <int>[201, 202]),
             },
           ),
           folderTagLoader: (id) async {
             tagCalls.add(id);
-            return <String>['标签$id'];
+            return <String>['详情标签$id'];
           },
           folderTaskStore: FolderAnalysisTaskStore(kv: kv),
         );
         await controller.setEnabled(true);
-        final snapshot = await controller.captureEntireOfficialFolder(
+        final snapshot = await controller.captureOfficialFolderBatch(
+          folderId: 7,
+          folderName: '按页夹',
+          startPage: 1,
+          appendToExisting: false,
+          maxPages: 1,
+          fetchMissingTags: true,
+        );
+        expect(tagCalls, <int>[201, 202]);
+        expect(snapshot.taggedWorkIds, <int>[201, 202]);
+        expect(snapshot.fetchedTags[201], <String>['详情标签201']);
+        expect(snapshot.missingTagCount, 0);
+      },
+    );
+
+    test(
+      'async task persists failure state visibly for loginExpired & network',
+      () async {
+        final kv = _MemoryKv();
+        final folder = _FakeFolderSource(
+          errorOnPage: const SocketException('network down'),
+        );
+        final controller = TagRecommendController(
+          store: RecommendStore(kv: kv),
+          localDataSource: _FakeLocalDataSource(_emptyDataset()),
+          folderSource: folder,
+          folderTaskStore: FolderAnalysisTaskStore(kv: kv),
+          retryBaseDelay: const Duration(milliseconds: 1),
+        );
+        await controller.setEnabled(true);
+        await controller.startFolderAnalysisTask(
           folderId: 7,
           folderName: '测试夹',
         );
-        expect(tagCalls, <int>[101, 102]);
-        expect(snapshot.fetchedTags[101], <String>['标签101']);
-        expect(snapshot.fetchedTags[102], <String>['标签102']);
-        expect(snapshot.missingTagCount, 0);
-      });
+        await Future<void>.delayed(const Duration(milliseconds: 50));
 
-      test(
-        'page-based batch capture enriches missing tags when enabled',
-        () async {
-          final kv = _MemoryKv();
-          final tagCalls = <int>[];
-          final controller = TagRecommendController(
-            store: RecommendStore(kv: kv),
-            localDataSource: _FakeLocalDataSource(_emptyDataset()),
-            folderSource: _FakeFolderSource(
-              pages: <int, FetchComicResult>{
-                1: _page(1, 2, <int>[201, 202]),
-              },
-            ),
-            folderTagLoader: (id) async {
-              tagCalls.add(id);
-              return <String>['详情标签$id'];
+        expect(
+          controller.folderAnalysisTask?.stage,
+          FolderAnalysisStage.failed,
+        );
+        expect(
+          controller.folderAnalysisTask?.failureKind,
+          FolderAnalysisFailureKind.network,
+        );
+
+        // Simulate login expired on retry.
+        folder.errorOnPage = const RecommendFolderNotLoggedInException();
+        await controller.resumeFolderAnalysisTask();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(
+          controller.folderAnalysisTask?.stage,
+          FolderAnalysisStage.failed,
+        );
+        expect(
+          controller.folderAnalysisTask?.failureKind,
+          FolderAnalysisFailureKind.loginExpired,
+        );
+      },
+    );
+
+    test(
+      'persisted unfinished task is surfaced for resume in RecommendScreen',
+      () async {
+        final kv = _MemoryKv();
+        final taskStore = FolderAnalysisTaskStore(kv: kv);
+        await taskStore.save(
+          FolderAnalysisTaskState(
+            taskId: 'fa_saved_1',
+            styleId: 'default',
+            folderId: 7,
+            folderName: '待继续收藏夹',
+            stage: FolderAnalysisStage.fetchingTags,
+            completedCount: 5,
+            totalCount: 20,
+            pagesDone: 2,
+            maxPage: 2,
+            tagsDone: 5,
+            tagsTotal: 20,
+            startedAtMs: 1000,
+            updatedAtMs: 2000,
+          ),
+        );
+        final controller = TagRecommendController(
+          store: RecommendStore(kv: kv),
+          localDataSource: _FakeLocalDataSource(_emptyDataset()),
+          folderSource: _FakeFolderSource(
+            pages: <int, FetchComicResult>{
+              1: _page(1, 1, <int>[301]),
             },
-            folderTaskStore: FolderAnalysisTaskStore(kv: kv),
-          );
-          await controller.setEnabled(true);
-          final snapshot = await controller.captureOfficialFolderBatch(
+          ),
+          folderTagLoader: (id) async => <String>['恢复标签$id'],
+          folderTaskStore: taskStore,
+        );
+        await controller.setEnabled(true);
+
+        await controller.loadFolderAnalysisTask(forceReload: true);
+        expect(
+          controller.folderAnalysisTask?.stage,
+          FolderAnalysisStage.fetchingTags,
+        );
+        expect(controller.isFolderAnalysisRunning, isFalse);
+
+        await controller.resumeFolderAnalysisTask();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(
+          controller.folderAnalysisTask?.stage,
+          FolderAnalysisStage.completed,
+        );
+        expect(controller.folderAnalysisTask?.matchedTaggedCount, 1);
+      },
+    );
+
+    testWidgets(
+      'RecommendScreen shows task card for unfinished & cancel states',
+      (tester) async {
+        final kv = _MemoryKv();
+        final taskStore = FolderAnalysisTaskStore(kv: kv);
+        await taskStore.save(
+          FolderAnalysisTaskState(
+            taskId: 'fa_ui_1',
+            styleId: 'default',
             folderId: 7,
-            folderName: '按页夹',
-            startPage: 1,
-            appendToExisting: false,
-            maxPages: 1,
-            fetchMissingTags: true,
-          );
-          expect(tagCalls, <int>[201, 202]);
-          expect(snapshot.taggedWorkIds, <int>[201, 202]);
-          expect(snapshot.fetchedTags[201], <String>['详情标签201']);
-          expect(snapshot.missingTagCount, 0);
-        },
-      );
+            folderName: '未完成夹',
+            stage: FolderAnalysisStage.scanningPages,
+            completedCount: 2,
+            totalCount: 5,
+            pagesDone: 2,
+            maxPage: 5,
+            startedAtMs: 1000,
+            updatedAtMs: 2000,
+          ),
+        );
+        final controller = TagRecommendController(
+          store: RecommendStore(kv: kv),
+          localDataSource: _FakeLocalDataSource(_emptyDataset()),
+          folderSource: _FakeFolderSource(
+            pages: <int, FetchComicResult>{
+              1: _page(1, 1, <int>[401]),
+            },
+          ),
+          folderTagLoader: (id) async => <String>['t$id'],
+          folderTaskStore: taskStore,
+        );
+        await controller.setEnabled(true);
 
-      test(
-        'async task persists failure state visibly for loginExpired & network',
-        () async {
-          final kv = _MemoryKv();
-          final folder = _FakeFolderSource(
-            errorOnPage: const SocketException('network down'),
-          );
-          final controller = TagRecommendController(
-            store: RecommendStore(kv: kv),
-            localDataSource: _FakeLocalDataSource(_emptyDataset()),
-            folderSource: folder,
-            folderTaskStore: FolderAnalysisTaskStore(kv: kv),
-            retryBaseDelay: const Duration(milliseconds: 1),
-          );
-          await controller.setEnabled(true);
-          await controller.startFolderAnalysisTask(
-            folderId: 7,
-            folderName: '测试夹',
-          );
-          await Future<void>.delayed(const Duration(milliseconds: 50));
+        await tester.pumpWidget(
+          MaterialApp(home: RecommendScreen(controllerForTest: controller)),
+        );
+        await tester.pumpAndSettle();
 
-          expect(
-            controller.folderAnalysisTask?.stage,
-            FolderAnalysisStage.failed,
-          );
-          expect(
-            controller.folderAnalysisTask?.failureKind,
-            FolderAnalysisFailureKind.network,
-          );
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(find.textContaining('发现未完成分析任务'), findsOneWidget);
+        expect(find.byKey(recommendFolderTaskResumeKey), findsOneWidget);
+      },
+    );
 
-          // Simulate login expired on retry.
-          folder.errorOnPage = const RecommendFolderNotLoggedInException();
-          await controller.resumeFolderAnalysisTask();
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          expect(
-            controller.folderAnalysisTask?.stage,
-            FolderAnalysisStage.failed,
-          );
-          expect(
-            controller.folderAnalysisTask?.failureKind,
-            FolderAnalysisFailureKind.loginExpired,
-          );
-        },
-      );
-
-      test(
-        'persisted unfinished task is surfaced for resume in RecommendScreen',
-        () async {
+    testWidgets(
+      'task card keeps tag enrichment progress after terminal failure or cancel',
+      (tester) async {
+        Future<void> pumpTask(FolderAnalysisTaskState task) async {
           final kv = _MemoryKv();
           final taskStore = FolderAnalysisTaskStore(kv: kv);
-          await taskStore.save(
-            FolderAnalysisTaskState(
-              taskId: 'fa_saved_1',
-              styleId: 'default',
-              folderId: 7,
-              folderName: '待继续收藏夹',
-              stage: FolderAnalysisStage.fetchingTags,
-              completedCount: 5,
-              totalCount: 20,
-              pagesDone: 2,
-              maxPage: 2,
-              tagsDone: 5,
-              tagsTotal: 20,
-              startedAtMs: 1000,
-              updatedAtMs: 2000,
-            ),
-          );
-          final controller = TagRecommendController(
-            store: RecommendStore(kv: kv),
-            localDataSource: _FakeLocalDataSource(_emptyDataset()),
-            folderSource: _FakeFolderSource(
-              pages: <int, FetchComicResult>{
-                1: _page(1, 1, <int>[301]),
-              },
-            ),
-            folderTagLoader: (id) async => <String>['恢复标签$id'],
-            folderTaskStore: taskStore,
-          );
-          await controller.setEnabled(true);
-
-          await controller.loadFolderAnalysisTask(forceReload: true);
-          expect(
-            controller.folderAnalysisTask?.stage,
-            FolderAnalysisStage.fetchingTags,
-          );
-          expect(controller.isFolderAnalysisRunning, isFalse);
-
-          await controller.resumeFolderAnalysisTask();
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          expect(
-            controller.folderAnalysisTask?.stage,
-            FolderAnalysisStage.completed,
-          );
-          expect(controller.folderAnalysisTask?.matchedTaggedCount, 1);
-        },
-      );
-
-      testWidgets(
-        'RecommendScreen shows task card for unfinished & cancel states',
-        (tester) async {
-          final kv = _MemoryKv();
-          final taskStore = FolderAnalysisTaskStore(kv: kv);
-          await taskStore.save(
-            FolderAnalysisTaskState(
-              taskId: 'fa_ui_1',
-              styleId: 'default',
-              folderId: 7,
-              folderName: '未完成夹',
-              stage: FolderAnalysisStage.scanningPages,
-              completedCount: 2,
-              totalCount: 5,
-              pagesDone: 2,
-              maxPage: 5,
-              startedAtMs: 1000,
-              updatedAtMs: 2000,
-            ),
-          );
+          await taskStore.save(task);
           final controller = TagRecommendController(
             store: RecommendStore(kv: kv),
             localDataSource: _FakeLocalDataSource(_emptyDataset()),
@@ -408,210 +437,310 @@ void main() {
             folderTaskStore: taskStore,
           );
           await controller.setEnabled(true);
-
           await tester.pumpWidget(
-            MaterialApp(home: RecommendScreen(controllerForTest: controller)),
+            MaterialApp(
+              home: RecommendScreen(
+                key: ValueKey(task.taskId),
+                controllerForTest: controller,
+              ),
+            ),
           );
           await tester.pumpAndSettle();
+        }
 
-          expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
-          expect(find.textContaining('发现未完成分析任务'), findsOneWidget);
-          expect(find.byKey(recommendFolderTaskResumeKey), findsOneWidget);
-        },
-      );
+        await pumpTask(
+          FolderAnalysisTaskState(
+            taskId: 'fa_ui_failed_tags',
+            styleId: 'default',
+            folderId: 7,
+            folderName: '网络失败夹',
+            stage: FolderAnalysisStage.failed,
+            failureKind: FolderAnalysisFailureKind.network,
+            failureReason: '网络请求超时，请检查网络后重试',
+            completedCount: 12,
+            totalCount: 40,
+            pagesDone: 18,
+            maxPage: 18,
+            tagsDone: 12,
+            tagsTotal: 40,
+            startedAtMs: 1000,
+            updatedAtMs: 2000,
+          ),
+        );
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(find.textContaining('已补充 12/40 本'), findsOneWidget);
+        expect(find.textContaining('已完成 18/18 页'), findsNothing);
 
-      testWidgets(
-        'task card keeps tag enrichment progress after terminal failure or cancel',
-        (tester) async {
-          Future<void> pumpTask(FolderAnalysisTaskState task) async {
-            final kv = _MemoryKv();
-            final taskStore = FolderAnalysisTaskStore(kv: kv);
-            await taskStore.save(task);
-            final controller = TagRecommendController(
-              store: RecommendStore(kv: kv),
-              localDataSource: _FakeLocalDataSource(_emptyDataset()),
-              folderSource: _FakeFolderSource(
-                pages: <int, FetchComicResult>{
-                  1: _page(1, 1, <int>[401]),
-                },
-              ),
-              folderTagLoader: (id) async => <String>['t$id'],
-              folderTaskStore: taskStore,
-            );
-            await controller.setEnabled(true);
-            await tester.pumpWidget(
-              MaterialApp(
-                home: RecommendScreen(
-                  key: ValueKey(task.taskId),
-                  controllerForTest: controller,
-                ),
-              ),
-            );
-            await tester.pumpAndSettle();
+        await pumpTask(
+          FolderAnalysisTaskState(
+            taskId: 'fa_ui_cancelled_tags',
+            styleId: 'default',
+            folderId: 7,
+            folderName: '已取消夹',
+            stage: FolderAnalysisStage.cancelled,
+            failureReason: '已手动取消分析',
+            completedCount: 9,
+            totalCount: 40,
+            pagesDone: 18,
+            maxPage: 18,
+            tagsDone: 9,
+            tagsTotal: 40,
+            startedAtMs: 1000,
+            updatedAtMs: 3000,
+          ),
+        );
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(find.textContaining('已补充 9/40 本'), findsOneWidget);
+        expect(find.textContaining('已完成 18/18 页'), findsNothing);
+        expect(find.byKey(recommendFolderTaskRateLimitNoticeKey), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'task card shows inline rate-limit countdown while running and hides when cleared',
+      (tester) async {
+        final kv = _MemoryKv();
+        final taskStore = FolderAnalysisTaskStore(kv: kv);
+        final sleepGates = <Completer<void>>[];
+        final secondTagGate = Completer<void>();
+        var tagCalls = 0;
+
+        final controller = TagRecommendController(
+          store: RecommendStore(kv: kv),
+          localDataSource: _FakeLocalDataSource(_emptyDataset()),
+          folderSource: _FakeFolderSource(
+            pages: <int, FetchComicResult>{
+              1: _page(1, 1, <int>[401, 402]),
+            },
+          ),
+          folderTagLoader: (id) async {
+            tagCalls++;
+            if (id == 401 && tagCalls == 1) {
+              throw const site.SiteHttpException(
+                'Too Many Requests',
+                statusCode: 429,
+                retryAfter: Duration(milliseconds: 400),
+              );
+            }
+            if (id == 402) {
+              await secondTagGate.future;
+            }
+            return <String>['t$id'];
+          },
+          folderTaskStore: taskStore,
+          retryBaseDelay: Duration.zero,
+          rateLimitAutoRetryBaseDelay: const Duration(milliseconds: 300),
+          maxRateLimitAutoRetries: 3,
+          sleep: (_) {
+            final gate = Completer<void>();
+            sleepGates.add(gate);
+            return gate.future;
+          },
+        );
+        await controller.setEnabled(true);
+
+        await tester.pumpWidget(
+          MaterialApp(home: RecommendScreen(controllerForTest: controller)),
+        );
+        await tester.pump();
+
+        await controller.startFolderAnalysisTask(
+          folderId: 7,
+          folderName: '限流测试夹',
+          mode: FolderAnalysisScopeMode.wholeFolder,
+          fetchMissingTags: true,
+        );
+
+        // Wait until the controller enters the 429 countdown sleep.
+        for (var i = 0; i < 20 && sleepGates.isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump();
+        }
+
+        expect(sleepGates, isNotEmpty);
+        expect(controller.isFolderAnalysisRunning, isTrue);
+        expect(
+          controller.folderAnalysisTask?.failureKind,
+          FolderAnalysisFailureKind.none,
+        );
+        expect(
+          controller.folderAnalysisTask?.failureReason,
+          contains('HTTP 429'),
+        );
+
+        await tester.pump();
+        final noticeFinder = find.byKey(recommendFolderTaskRateLimitNoticeKey);
+        expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
+        expect(noticeFinder, findsOneWidget);
+        expect(
+          find.descendant(
+            of: noticeFinder,
+            matching: find.byIcon(Icons.schedule),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: noticeFinder,
+            matching: find.textContaining('触发限流（HTTP 429）'),
+          ),
+          findsOneWidget,
+        );
+
+        // Release countdown ticks until retry resumes and blocks on comic 402.
+        for (var i = 0; i < 10; i++) {
+          for (final gate in List<Completer<void>>.of(sleepGates)) {
+            if (!gate.isCompleted) {
+              gate.complete();
+            }
           }
-
-          await pumpTask(
-            FolderAnalysisTaskState(
-              taskId: 'fa_ui_failed_tags',
-              styleId: 'default',
-              folderId: 7,
-              folderName: '网络失败夹',
-              stage: FolderAnalysisStage.failed,
-              failureKind: FolderAnalysisFailureKind.network,
-              failureReason: '网络请求超时，请检查网络后重试',
-              completedCount: 12,
-              totalCount: 40,
-              pagesDone: 18,
-              maxPage: 18,
-              tagsDone: 12,
-              tagsTotal: 40,
-              startedAtMs: 1000,
-              updatedAtMs: 2000,
-            ),
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
           );
-          expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
-          expect(find.textContaining('已补充 12/40 本'), findsOneWidget);
-          expect(find.textContaining('已完成 18/18 页'), findsNothing);
+          await tester.pump();
+          if ((controller.folderAnalysisTask?.failureReason ?? '').isEmpty &&
+              controller.isFolderAnalysisRunning) {
+            break;
+          }
+        }
 
-          await pumpTask(
-            FolderAnalysisTaskState(
-              taskId: 'fa_ui_cancelled_tags',
-              styleId: 'default',
-              folderId: 7,
-              folderName: '已取消夹',
-              stage: FolderAnalysisStage.cancelled,
-              failureReason: '已手动取消分析',
-              completedCount: 9,
-              totalCount: 40,
-              pagesDone: 18,
-              maxPage: 18,
-              tagsDone: 9,
-              tagsTotal: 40,
-              startedAtMs: 1000,
-              updatedAtMs: 3000,
-            ),
+        // While still running after cooldown clears, the inline notice hides.
+        expect(controller.isFolderAnalysisRunning, isTrue);
+        expect(controller.folderAnalysisTask?.failureReason, isEmpty);
+        expect(noticeFinder, findsNothing);
+
+        // Finish remaining work cleanly.
+        secondTagGate.complete();
+        for (var i = 0; i < 20 && controller.isFolderAnalysisRunning; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
           );
-          expect(find.byKey(recommendFolderTaskCardKey), findsOneWidget);
-          expect(find.textContaining('已补充 9/40 本'), findsOneWidget);
-          expect(find.textContaining('已完成 18/18 页'), findsNothing);
-        },
-      );
+          await tester.pump();
+        }
+        expect(
+          controller.folderAnalysisTask?.stage,
+          FolderAnalysisStage.completed,
+        );
+        expect(noticeFinder, findsNothing);
+      },
+    );
 
-      test(
-        'single detail parse or runtime error completes scan as missing tag',
-        () async {
-          final kv = _MemoryKv();
-          final tagCalls = <int>[];
-          final controller = TagRecommendController(
-            store: RecommendStore(kv: kv),
-            localDataSource: _FakeLocalDataSource(_emptyDataset()),
-            folderSource: _FakeFolderSource(
-              pages: <int, FetchComicResult>{
-                1: _page(1, 2, <int>[501, 502]),
-                2: _page(2, 2, <int>[503]),
-              },
-            ),
-            folderTagLoader: (id) async {
-              tagCalls.add(id);
-              if (id == 502) {
-                throw const site.SiteParseException('missing .uwconn');
-              }
-              if (id == 503) {
-                throw const FormatException('malformed tag text');
-              }
-              return <String>['正常标签$id'];
+    test(
+      'single detail parse or runtime error completes scan as missing tag',
+      () async {
+        final kv = _MemoryKv();
+        final tagCalls = <int>[];
+        final controller = TagRecommendController(
+          store: RecommendStore(kv: kv),
+          localDataSource: _FakeLocalDataSource(_emptyDataset()),
+          folderSource: _FakeFolderSource(
+            pages: <int, FetchComicResult>{
+              1: _page(1, 2, <int>[501, 502]),
+              2: _page(2, 2, <int>[503]),
             },
-            folderTaskStore: FolderAnalysisTaskStore(kv: kv),
-          );
-          await controller.setEnabled(true);
-          final snapshot = await controller.captureEntireOfficialFolder(
-            folderId: 7,
-            folderName: '容错夹',
-          );
-          expect(tagCalls, <int>[501, 502, 503]);
-          expect(snapshot.fetchedTags[501], <String>['正常标签501']);
-          expect(snapshot.fetchedTags.containsKey(502), isFalse);
-          expect(snapshot.fetchedTags.containsKey(503), isFalse);
-          expect(snapshot.missingTagCount, 2);
-          expect(snapshot.fetchedPages, 2);
-          expect(snapshot.maxPage, 2);
-        },
-      );
+          ),
+          folderTagLoader: (id) async {
+            tagCalls.add(id);
+            if (id == 502) {
+              throw const site.SiteParseException('missing .uwconn');
+            }
+            if (id == 503) {
+              throw const FormatException('malformed tag text');
+            }
+            return <String>['正常标签$id'];
+          },
+          folderTaskStore: FolderAnalysisTaskStore(kv: kv),
+        );
+        await controller.setEnabled(true);
+        final snapshot = await controller.captureEntireOfficialFolder(
+          folderId: 7,
+          folderName: '容错夹',
+        );
+        expect(tagCalls, <int>[501, 502, 503]);
+        expect(snapshot.fetchedTags[501], <String>['正常标签501']);
+        expect(snapshot.fetchedTags.containsKey(502), isFalse);
+        expect(snapshot.fetchedTags.containsKey(503), isFalse);
+        expect(snapshot.missingTagCount, 2);
+        expect(snapshot.fetchedPages, 2);
+        expect(snapshot.maxPage, 2);
+      },
+    );
 
-      test(
-        'network, auth, and session failures during tag lookup still fail and remain retryable',
-        () async {
-          final kv = _MemoryKv();
-          Object? tagError = const SocketException('offline');
-          final controller = TagRecommendController(
-            store: RecommendStore(kv: kv),
-            localDataSource: _FakeLocalDataSource(_emptyDataset()),
-            folderSource: _FakeFolderSource(
-              pages: <int, FetchComicResult>{
-                1: _page(1, 1, <int>[601, 602]),
-              },
-            ),
-            folderTagLoader: (id) async {
-              if (tagError != null && id == 602) {
-                throw tagError;
-              }
-              return <String>['标签$id'];
+    test(
+      'network, auth, and session failures during tag lookup still fail and remain retryable',
+      () async {
+        final kv = _MemoryKv();
+        Object? tagError = const SocketException('offline');
+        final controller = TagRecommendController(
+          store: RecommendStore(kv: kv),
+          localDataSource: _FakeLocalDataSource(_emptyDataset()),
+          folderSource: _FakeFolderSource(
+            pages: <int, FetchComicResult>{
+              1: _page(1, 1, <int>[601, 602]),
             },
-            folderTaskStore: FolderAnalysisTaskStore(kv: kv),
-            retryBaseDelay: const Duration(milliseconds: 1),
-          );
-          await controller.setEnabled(true);
+          ),
+          folderTagLoader: (id) async {
+            if (tagError != null && id == 602) {
+              throw tagError;
+            }
+            return <String>['标签$id'];
+          },
+          folderTaskStore: FolderAnalysisTaskStore(kv: kv),
+          retryBaseDelay: const Duration(milliseconds: 1),
+        );
+        await controller.setEnabled(true);
 
-          await controller.startFolderAnalysisTask(
-            folderId: 7,
-            folderName: '重试夹',
-          );
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          expect(
-            controller.folderAnalysisTask?.stage,
-            FolderAnalysisStage.failed,
-          );
-          expect(
-            controller.folderAnalysisTask?.failureKind,
-            FolderAnalysisFailureKind.network,
-          );
+        await controller.startFolderAnalysisTask(
+          folderId: 7,
+          folderName: '重试夹',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(
+          controller.folderAnalysisTask?.stage,
+          FolderAnalysisStage.failed,
+        );
+        expect(
+          controller.folderAnalysisTask?.failureKind,
+          FolderAnalysisFailureKind.network,
+        );
 
-          tagError = const site.SiteHttpException('unauth', statusCode: 401);
-          await controller.resumeFolderAnalysisTask();
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          expect(
-            controller.folderAnalysisTask?.stage,
-            FolderAnalysisStage.failed,
-          );
-          expect(
-            controller.folderAnalysisTask?.failureKind,
-            FolderAnalysisFailureKind.loginExpired,
-          );
+        tagError = const site.SiteHttpException('unauth', statusCode: 401);
+        await controller.resumeFolderAnalysisTask();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(
+          controller.folderAnalysisTask?.stage,
+          FolderAnalysisStage.failed,
+        );
+        expect(
+          controller.folderAnalysisTask?.failureKind,
+          FolderAnalysisFailureKind.loginExpired,
+        );
 
-          tagError = const RecommendFolderSessionChangedException();
-          await controller.resumeFolderAnalysisTask();
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          expect(
-            controller.folderAnalysisTask?.stage,
-            FolderAnalysisStage.failed,
-          );
-          expect(
-            controller.folderAnalysisTask?.failureKind,
-            FolderAnalysisFailureKind.loginExpired,
-          );
+        tagError = const RecommendFolderSessionChangedException();
+        await controller.resumeFolderAnalysisTask();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(
+          controller.folderAnalysisTask?.stage,
+          FolderAnalysisStage.failed,
+        );
+        expect(
+          controller.folderAnalysisTask?.failureKind,
+          FolderAnalysisFailureKind.loginExpired,
+        );
 
-          tagError = null;
-          await controller.resumeFolderAnalysisTask();
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          expect(
-            controller.folderAnalysisTask?.stage,
-            FolderAnalysisStage.completed,
-          );
-          expect(controller.folderAnalysisTask?.missingTagCount, 0);
-        },
-      );
-    },
-  );
+        tagError = null;
+        await controller.resumeFolderAnalysisTask();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(
+          controller.folderAnalysisTask?.stage,
+          FolderAnalysisStage.completed,
+        );
+        expect(controller.folderAnalysisTask?.missingTagCount, 0);
+      },
+    );
+  });
 
   group('Folder analysis retry/backoff classification & cancellation', () {
     test('classifies retryable vs non-retryable errors strictly', () {
@@ -743,9 +872,7 @@ void main() {
         isFalse,
       );
       expect(
-        isRetryableFolderAnalysisError(
-          const account.AccountStorageException(),
-        ),
+        isRetryableFolderAnalysisError(const account.AccountStorageException()),
         isFalse,
       );
       expect(
@@ -848,66 +975,69 @@ void main() {
       );
     });
 
-    test('retries transient errors up to cap and respects Retry-After', () async {
-      var attempts = 0;
-      final recordedDelays = <Duration>[];
+    test(
+      'retries transient errors up to cap and respects Retry-After',
+      () async {
+        var attempts = 0;
+        final recordedDelays = <Duration>[];
 
-      final value = await runWithFolderAnalysisRetry<String>(
-        () async {
-          attempts++;
-          if (attempts == 1) {
-            throw const site.SiteHttpException(
-              'service unavailable',
-              statusCode: 503,
-              retryAfter: Duration(seconds: 2),
-            );
-          }
-          if (attempts == 2) {
-            throw const SocketException('transient reset');
-          }
-          return 'ok';
-        },
-        isCancelled: () => false,
-        sleep: (delay, _) async => recordedDelays.add(delay),
-      );
-
-      expect(value, 'ok');
-      expect(attempts, 3);
-      expect(recordedDelays, <Duration>[
-        const Duration(seconds: 2),
-        const Duration(milliseconds: 1000),
-      ]);
-
-      // Exhausts cap cleanly and rethrows last transient error.
-      var failAttempts = 0;
-      await expectLater(
-        runWithFolderAnalysisRetry<void>(
+        final value = await runWithFolderAnalysisRetry<String>(
           () async {
-            failAttempts++;
-            throw const SocketException('still offline');
+            attempts++;
+            if (attempts == 1) {
+              throw const site.SiteHttpException(
+                'service unavailable',
+                statusCode: 503,
+                retryAfter: Duration(seconds: 2),
+              );
+            }
+            if (attempts == 2) {
+              throw const SocketException('transient reset');
+            }
+            return 'ok';
           },
           isCancelled: () => false,
-          sleep: (_, _) async {},
-        ),
-        throwsA(isA<SocketException>()),
-      );
-      expect(failAttempts, folderAnalysisMaxRequestAttempts);
+          sleep: (delay, _) async => recordedDelays.add(delay),
+        );
 
-      // Does not retry non-retryable errors.
-      var nonRetryAttempts = 0;
-      await expectLater(
-        runWithFolderAnalysisRetry<void>(
-          () async {
-            nonRetryAttempts++;
-            throw const site.SiteHttpException('forbidden', statusCode: 403);
-          },
-          isCancelled: () => false,
-          sleep: (_, _) async {},
-        ),
-        throwsA(isA<site.SiteHttpException>()),
-      );
-      expect(nonRetryAttempts, 1);
-    });
+        expect(value, 'ok');
+        expect(attempts, 3);
+        expect(recordedDelays, <Duration>[
+          const Duration(seconds: 2),
+          const Duration(milliseconds: 1000),
+        ]);
+
+        // Exhausts cap cleanly and rethrows last transient error.
+        var failAttempts = 0;
+        await expectLater(
+          runWithFolderAnalysisRetry<void>(
+            () async {
+              failAttempts++;
+              throw const SocketException('still offline');
+            },
+            isCancelled: () => false,
+            sleep: (_, _) async {},
+          ),
+          throwsA(isA<SocketException>()),
+        );
+        expect(failAttempts, folderAnalysisMaxRequestAttempts);
+
+        // Does not retry non-retryable errors.
+        var nonRetryAttempts = 0;
+        await expectLater(
+          runWithFolderAnalysisRetry<void>(
+            () async {
+              nonRetryAttempts++;
+              throw const site.SiteHttpException('forbidden', statusCode: 403);
+            },
+            isCancelled: () => false,
+            sleep: (_, _) async {},
+          ),
+          throwsA(isA<site.SiteHttpException>()),
+        );
+        expect(nonRetryAttempts, 1);
+      },
+    );
 
     test('cancels immediately during backoff without extra attempt', () async {
       var attempts = 0;

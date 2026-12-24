@@ -1,6 +1,5 @@
 package opensource.wnacg
 
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.BinaryMessenger
@@ -44,8 +43,7 @@ internal class JmMetadataChannel {
                     fail(result, JmMetadataError.INVALID_ID)
                     return@setMethodCallHandler
                 }
-                // No minSdk change or bytecode rewriting: never load the SDK on API 21–23.
-                if (closed || Build.VERSION.SDK_INT < 24) {
+                if (closed) {
                     fail(result, JmMetadataError.UNAVAILABLE)
                 } else if (active != null) {
                     fail(result, JmMetadataError.RATE_LIMITED)

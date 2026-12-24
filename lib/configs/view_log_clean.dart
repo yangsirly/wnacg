@@ -6,10 +6,10 @@ const _propertyName = "viewLog_clean";
 late String viewLogClean;
 
 Map<String, String> _nameMap(BuildContext context) => {
-      (1000 * 3600 * 24 * 7).toString(): "一周",
-      (1000 * 3600 * 24 * 30).toString(): "一月",
-      (1000 * 3600 * 24 * 30 * 12).toString(): "一年",
-    };
+  (1000 * 3600 * 24 * 7).toString(): "一周",
+  (1000 * 3600 * 24 * 30).toString(): "一月",
+  (1000 * 3600 * 24 * 30 * 12).toString(): "一年",
+};
 
 Future<void> reloadViewLogCleanConfig() async {
   viewLogClean = await methods.loadProperty(k: _propertyName);
@@ -28,9 +28,12 @@ String viewLogCleanName(BuildContext context) {
 }
 
 Future chooseViewLogClean(BuildContext context) async {
-  String? choose = await chooseMapDialog(context,
-      title: "阅读记录保存时长",
-      values: _nameMap(context).map((key, value) => MapEntry(value, key)));
+  String? choose = await chooseMapDialog(
+    context,
+    title: "阅读记录保存时长",
+    values: _nameMap(context).map((key, value) => MapEntry(value, key)),
+    currentValue: viewLogClean,
+  );
   if (choose != null) {
     await methods.saveProperty(k: _propertyName, v: choose);
     viewLogClean = choose;
