@@ -60,16 +60,16 @@ flutter test test/download_foreground_notice_test.dart test/export_path_policy_t
 
 ### Android 原生单元测试说明
 
-[android/.gitignore](android/.gitignore) 忽略了 `gradlew`、`gradlew.bat`、`gradle-wrapper.jar` 与 `local.properties`。因此从干净源码开始时，**必须先执行一次 Flutter Android 构建**（例如 `flutter build apk --release --target-platform android-arm64 --tree-shake-icons`），让 Flutter 自动生成 Gradle 包装脚本与本地属性文件后，再在 `android` 目录运行原生单测：
+[android/.gitignore](android/.gitignore) 忽略了 `gradlew`、`gradlew.bat`、`gradle-wrapper.jar` 与 `local.properties`。因此从干净源码开始时，**必须先执行一次 Flutter Android 配置或构建**（例如 `flutter build apk --config-only --debug --flavor stable`），让 Flutter 自动生成 Gradle 包装脚本与本地属性文件后，再在 `android` 目录运行原生单测：
 
 ```sh
-# Linux / macOS（在先完成一次 flutter build apk 之后）
+# Linux / macOS（在先完成一次 flutter build apk --config-only --debug --flavor stable 之后）
 chmod +x android/gradlew
-cd android && ./gradlew testDebugUnitTest
+cd android && ./gradlew testStableDebugUnitTest
 
-# Windows PowerShell（在先完成一次 flutter build apk 之后）
+# Windows PowerShell（在先完成一次 flutter build apk --config-only --debug --flavor stable 之后）
 Set-Location android
-.\gradlew.bat testDebugUnitTest
+.\gradlew.bat testStableDebugUnitTest
 ```
 
 如本机内存较小，可在个人用户级 Gradle 配置目录（`GRADLE_USER_HOME`）中下调堆内存上限，无需改动仓库跟踪的 [android/gradle.properties](android/gradle.properties)。
@@ -78,9 +78,9 @@ Set-Location android
 
 ## 工作流现状与发布限制
 
-- [.github/workflows/CI.yml](.github/workflows/CI.yml) 会在指向 `main` 的 Pull Request 与推送至 `main` 时**自动运行**：在 `ubuntu-latest` 上执行敏感签名文件检查（拦截被跟踪的 `*.jks` / `*.keystore` / `key.properties`）、变更文件的 `dart format --output=none --set-exit-if-changed`、`flutter analyze --no-fatal-infos`、排除已知既有失败文件后的 `flutter test` 以及 Python 单元测试（若存在则运行 `test/github_release_test.py` 与 `server/cloud_sync` 测试），并通过 `ci-pass` 汇总状态供分支保护使用。该工作流仅使用离线检查，不需要站点凭据或发布签名密钥。
-- [.github/workflows/Build.yml](.github/workflows/Build.yml) 仅支持手动触发（`workflow_dispatch`），用于多平台开发/测试构建：先运行独立的 `verify` 门禁任务（与 `CI.yml` 一致），再并行构建五平台产物（在 Android 任务构建后运行 `./gradlew testDebugUnitTest` 并上传测试签名包 `app-debugsigned-<Flutter版本>-android.apk`，macOS 校验并打包通用双架构镜像 `macos-universal.dmg`）。
-- 私有发布工作流 `Release.yml` 同样仅支持手动触发，先运行前置只读 `verify` 门禁（格式、分析、排除已知既有失败后的 Flutter 单测与 Python 单测），构建阶段在 Android 构建后运行 `./gradlew testDebugUnitTest`，上传阶段汇总五平台产物生成统一 `SHA256SUMS.txt`。这些内部发布文件不包含在公开源码包中。
+- [.github/workflows/CI.yml](.github/workflows/CI.yml) 会在推送至 `main` 或手动触发时**自动运行**：在 `ubuntu-latest` 上并行执行敏感签名文件检查（拦截被跟踪的 `*.jks` / `*.keystore` / `key.properties`）与 `flutter analyze --no-fatal-infos`、分片执行的离线 `flutter test`（排除已知既有失败文件）、Python 单元测试（若存在则运行 `test/github_release_test.py` 与 `server/cloud_sync` 测试）以及 Android 原生单元测试（`./gradlew testStableDebugUnitTest`），并通过 `ci-pass` 汇总状态供分支保护使用。该工作流仅使用离线检查，不需要站点凭据或发布签名密钥。
+- [.github/workflows/Build.yml](.github/workflows/Build.yml) 仅支持手动触发（`workflow_dispatch`），用于多平台开发/测试构建：先运行独立的 `verify` 门禁任务（静态分析、排除已知既有失败后的 Flutter 单测与 Python 单测），再并行构建五平台产物（在 Android 任务构建后运行 `./gradlew testStableDebugUnitTest` 并上传测试签名包 `app-debugsigned-<Flutter版本>-android.apk`，macOS 校验并打包通用双架构镜像 `macos-universal.dmg`）。
+- 私有发布工作流 `Release.yml` 同样仅支持手动触发，先运行前置只读 `verify` 门禁（分析、排除已知既有失败后的 Flutter 单测与 Python 单测），构建阶段在 Android 构建后运行 `./gradlew testStableDebugUnitTest`，上传阶段汇总五平台产物生成统一 `SHA256SUMS.txt`。这些内部发布文件不包含在公开源码包中。
 - **发布前提与凭据边界**：`Release.yml` 的 Android 正式重签依赖维护者在仓库外部配置的发布签名密钥、口令与别名，Linux 正式 AppImage 打包依赖外部配置的固定版本打包工具地址与 SHA-256 校验值；上述配置仅用于受控发布，**本地开发与 PR 验证不需要这些配置**。
 - 自动 CI 仅覆盖离线分析与单元测试，**不代表已完成真机验证或五平台发布打包**。提交 Pull Request 时仍请如实列出本机已运行的检查命令及未验证范围。
 

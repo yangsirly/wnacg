@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/convert.dart'
     show
@@ -743,6 +744,92 @@ ${isSeries ? '''
         expectUnchangedGeometry();
         expect(tester.takeException(), isNull);
       }
+    },
+  );
+
+  testWidgets(
+    'comicId copy chip renders below metadata, copies raw ID on tap and long-press across normal and 2.0x text scales, and hides for non-positive IDs',
+    (tester) async {
+      final copied = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied.add(
+              (call.arguments as Map<Object?, Object?>)['text'] as String,
+            );
+            return null;
+          }
+          return null;
+        },
+      );
+      addTearDown(() {
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        );
+      });
+
+      for (final scale in [1.0, 2.0]) {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(360, 640);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: TextScaler.linear(scale)),
+              child: child!,
+            ),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: ComicDetailOverview(
+                  coverWidth: detailCoverWidth(const Size(360, 640)),
+                  cover: const ColoredBox(color: Colors.blue),
+                  title: const Text('测试标题', style: TextStyle(fontSize: 16)),
+                  labels: const ['分类：同人志', '章节：3 话'],
+                  chapterCount: 3,
+                  comicId: 318492,
+                  uploader: const Text('上传者：测试'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final chipFinder = find.byKey(comicDetailOverviewIdChipKey);
+        expect(chipFinder, findsOneWidget);
+        expect(find.text('#318492'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(chipFinder);
+        await tester.pumpAndSettle();
+        expect(copied.last, '318492');
+
+        await tester.longPress(chipFinder);
+        await tester.pumpAndSettle();
+        expect(copied.last, '318492');
+      }
+
+      // Non-positive comicId hides the chip.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ComicDetailOverview(
+              coverWidth: 140,
+              cover: const ColoredBox(color: Colors.blue),
+              title: const Text('无效编号'),
+              comicId: 0,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(comicDetailOverviewIdChipKey), findsNothing);
     },
   );
 }

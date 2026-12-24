@@ -1,16 +1,91 @@
+import 'package:flutter/material.dart';
+
 import '../basic/methods.dart';
+import 'enum_config_helper.dart';
+import 'reader_direction.dart';
 
 const _readerZoomMinPropertyName = "readerZoomMinScale";
 const _readerZoomMaxPropertyName = "readerZoomMaxScale";
 const _readerZoomDoubleTapPropertyName = "readerZoomDoubleTapScale";
+const readerScaleTypePropertyName = "readerScaleType";
+const readerZoomStartPropertyName = "readerZoomStart";
+
+enum ReaderScaleType {
+  fitScreen,
+  fitWidth,
+  fitHeight,
+  smartFit,
+  originalSize,
+  stretch,
+}
+
+enum ReaderZoomStart { automatic, left, right, center }
 
 late double _readerZoomMinScale;
 late double _readerZoomMaxScale;
 late double _readerZoomDoubleTapScale;
 
+final ValueNotifier<ReaderScaleType> readerScaleTypeNotifier =
+    ValueNotifier<ReaderScaleType>(ReaderScaleType.fitScreen);
+final ValueNotifier<ReaderZoomStart> readerZoomStartNotifier =
+    ValueNotifier<ReaderZoomStart>(ReaderZoomStart.automatic);
+
 double get readerZoomMinScale => _readerZoomMinScale;
 double get readerZoomMaxScale => _readerZoomMaxScale;
 double get readerZoomDoubleTapScale => _readerZoomDoubleTapScale;
+ReaderScaleType get currentReaderScaleType => readerScaleTypeNotifier.value;
+ReaderZoomStart get currentReaderZoomStart => readerZoomStartNotifier.value;
+
+String readerScaleTypeName(ReaderScaleType type) {
+  switch (type) {
+    case ReaderScaleType.fitScreen:
+      return '适应屏幕';
+    case ReaderScaleType.fitWidth:
+      return '适应宽度';
+    case ReaderScaleType.fitHeight:
+      return '适应高度';
+    case ReaderScaleType.smartFit:
+      return '智能适应';
+    case ReaderScaleType.originalSize:
+      return '原始尺寸';
+    case ReaderScaleType.stretch:
+      return '拉伸填充';
+  }
+}
+
+String readerZoomStartName(ReaderZoomStart start) {
+  switch (start) {
+    case ReaderZoomStart.automatic:
+      return '自动';
+    case ReaderZoomStart.left:
+      return '左侧';
+    case ReaderZoomStart.right:
+      return '右侧';
+    case ReaderZoomStart.center:
+      return '居中';
+  }
+}
+
+/// Resolves [ReaderZoomStart.automatic] using [direction]:
+/// `rightToLeft` -> [ReaderZoomStart.right],
+/// `leftToRight` -> [ReaderZoomStart.left],
+/// `topToBottom` -> [ReaderZoomStart.center].
+ReaderZoomStart resolveEffectiveZoomStart(
+  ReaderZoomStart zoomStart,
+  ReaderDirection direction,
+) {
+  if (zoomStart != ReaderZoomStart.automatic) {
+    return zoomStart;
+  }
+  switch (direction) {
+    case ReaderDirection.rightToLeft:
+      return ReaderZoomStart.right;
+    case ReaderDirection.leftToRight:
+      return ReaderZoomStart.left;
+    case ReaderDirection.topToBottom:
+      return ReaderZoomStart.center;
+  }
+}
 
 Future<void> initReaderZoomScale() async {
   _readerZoomMinScale = double.tryParse(
@@ -25,6 +100,16 @@ Future<void> initReaderZoomScale() async {
         await methods.loadProperty(k: _readerZoomDoubleTapPropertyName),
       ) ??
       2.0;
+  readerScaleTypeNotifier.value = parseEnumValue(
+    await methods.loadProperty(k: readerScaleTypePropertyName),
+    ReaderScaleType.values,
+    ReaderScaleType.fitScreen,
+  );
+  readerZoomStartNotifier.value = parseEnumValue(
+    await methods.loadProperty(k: readerZoomStartPropertyName),
+    ReaderZoomStart.values,
+    ReaderZoomStart.automatic,
+  );
 }
 
 Future<void> setReaderZoomMinScale(double value) async {
@@ -49,4 +134,69 @@ Future<void> setReaderZoomDoubleTapScale(double value) async {
     k: _readerZoomDoubleTapPropertyName,
     v: value.toStringAsFixed(1),
   );
+}
+
+Future<void> setReaderScaleType(ReaderScaleType type) async {
+  readerScaleTypeNotifier.value = type;
+  await methods.saveProperty(k: readerScaleTypePropertyName, v: '$type');
+}
+
+Future<void> setReaderZoomStart(ReaderZoomStart start) async {
+  readerZoomStartNotifier.value = start;
+  await methods.saveProperty(k: readerZoomStartPropertyName, v: '$start');
+}
+
+Future<void> chooseReaderScaleType(BuildContext context) async {
+  await chooseAndSaveEnumConfig<ReaderScaleType>(
+    context,
+    title: '选择翻页缩放方式',
+    propertyKey: readerScaleTypePropertyName,
+    values: ReaderScaleType.values,
+    labelBuilder: readerScaleTypeName,
+    currentValue: currentReaderScaleType,
+    onSelected: (target) => readerScaleTypeNotifier.value = target,
+  );
+}
+
+Future<void> chooseReaderZoomStart(BuildContext context) async {
+  await chooseAndSaveEnumConfig<ReaderZoomStart>(
+    context,
+    title: '选择缩放起始位置',
+    propertyKey: readerZoomStartPropertyName,
+    values: ReaderZoomStart.values,
+    labelBuilder: readerZoomStartName,
+    currentValue: currentReaderZoomStart,
+    onSelected: (target) => readerZoomStartNotifier.value = target,
+  );
+}
+
+Widget readerScaleTypeSetting() {
+  return ValueListenableBuilder<ReaderScaleType>(
+    valueListenable: readerScaleTypeNotifier,
+    builder: (BuildContext context, ReaderScaleType scaleType, Widget? _) {
+      return ListTile(
+        title: const Text('翻页缩放方式'),
+        subtitle: Text(readerScaleTypeName(scaleType)),
+        onTap: () => chooseReaderScaleType(context),
+      );
+    },
+  );
+}
+
+Widget readerZoomStartSetting() {
+  return ValueListenableBuilder<ReaderZoomStart>(
+    valueListenable: readerZoomStartNotifier,
+    builder: (BuildContext context, ReaderZoomStart zoomStart, Widget? _) {
+      return ListTile(
+        title: const Text('缩放起始位置'),
+        subtitle: Text(readerZoomStartName(zoomStart)),
+        onTap: () => chooseReaderZoomStart(context),
+      );
+    },
+  );
+}
+
+void resetReaderScaleConfigForTest() {
+  readerScaleTypeNotifier.value = ReaderScaleType.fitScreen;
+  readerZoomStartNotifier.value = ReaderZoomStart.automatic;
 }

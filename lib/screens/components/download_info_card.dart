@@ -7,6 +7,7 @@ import '../../basic/commons.dart';
 import '../../basic/methods.dart';
 import '../../configs/content_convert.dart';
 import '../../configs/host.dart' show formatMirrorHostLabel;
+import '../../configs/image_cache_clean.dart' show formatImageCacheSize;
 import 'images.dart';
 
 class DownloadInfoCard extends StatelessWidget {
@@ -16,6 +17,7 @@ class DownloadInfoCard extends StatelessWidget {
   final Widget? footer;
   final bool selected;
   final bool showProgressBar;
+  final int? sizeBytes;
 
   const DownloadInfoCard(
     this.comic, {
@@ -24,6 +26,7 @@ class DownloadInfoCard extends StatelessWidget {
     this.footer,
     this.selected = false,
     this.showProgressBar = true,
+    this.sizeBytes,
     super.key,
   });
 
@@ -142,6 +145,15 @@ class DownloadInfoCard extends StatelessWidget {
                       "${comic.pageDown} / ${comic.pageCount}",
                       style: theme.textTheme.bodySmall,
                     ),
+                    if (sizeBytes != null)
+                      Text(
+                        formatImageCacheSize(sizeBytes!),
+                        key: Key('DOWNLOAD_CARD_SIZE_${comic.id}'),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colorScheme.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
                   ],
                 ),
                 if (isFailed &&

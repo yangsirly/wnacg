@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -19,6 +20,7 @@ import 'package:wnacg/configs/show_viewed_mark.dart';
 import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/screens/browser_screen.dart';
+import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/components/jm_bridge_dialog.dart';
 import 'package:wnacg/screens/components/main_tab_header.dart';
 import 'package:wnacg/screens/home_screen.dart';
@@ -485,6 +487,164 @@ void main() {
         expect(find.byKey(searchLandingJmActionKey), findsOneWidget);
         expect(find.byKey(searchLandingNumericSourceKey), findsOneWidget);
         expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+  });
+
+  group('Direct WNACG comic URL and numeric ID jump', () {
+    test('parseWnacgComicId handles index, slide, foreign mirrors, query params, and rejects invalid inputs', () {
+      expect(
+        site.parseWnacgComicId('https://www.wnacg.buzz/photos-index-aid-318492.html'),
+        318492,
+      );
+      expect(
+        site.parseWnacgComicId(
+          'https://foreign.mirror.example/photos-slide-aid-123456-sid-2.html?ref=share#top',
+        ),
+        123456,
+      );
+      expect(
+        site.parseWnacgComicId('www.wnacg.site/photos-index-aid-777.html'),
+        777,
+      );
+      expect(
+        site.parseWnacgComicId('/photos-index-aid-888.html'),
+        888,
+      );
+      expect(site.parseWnacgComicId('aid-999'), 999);
+      expect(site.parseWnacgComicId('photos-index-aid-0.html'), isNull);
+      expect(site.parseWnacgComicId('aid-0'), isNull);
+      expect(
+        site.parseWnacgComicId('https://www.wnacg.buzz/albums-index-tag-test.html'),
+        isNull,
+      );
+      expect(
+        site.parseWnacgComicId('https://www.wnacg.buzz/search/?q=123456'),
+        isNull,
+      );
+      expect(site.parseWnacgComicId('123456'), isNull);
+      expect(site.parseWnacgComicId('random keywords'), isNull);
+    });
+
+    testWidgets(
+      'explicit paste reads clipboard only on tap, shows direct-jump card, and URL submission opens ComicInfoScreen on active host',
+      (tester) async {
+        var clipboardReads = 0;
+        const pastedUrl =
+            'https://foreign.mirror.example/photos-index-aid-318492.html?from=share';
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async {
+            if (call.method == 'Clipboard.getData') {
+              clipboardReads++;
+              return <String, Object?>{'text': pastedUrl};
+            }
+            return null;
+          },
+        );
+        addTearDown(() {
+          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          );
+        });
+
+        final seenHosts = <String>[];
+        final seenPaths = <String>[];
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            seenHosts.add(request.url.host);
+            seenPaths.add(request.url.path);
+            return _htmlResponse('''
+<!doctype html><html><body>
+  <div class="uwconn"><label>分類：同人誌</label><p>簡介：测试</p></div>
+  <div class="uwuinfo"><p>测试作者</p></div>
+</body></html>''');
+          }),
+        );
+
+        await tester.pumpWidget(
+          const MaterialApp(home: SearchScreen(keyword: '')),
+        );
+        await tester.pumpAndSettle();
+
+        // Clipboard must never be read automatically on landing open.
+        expect(clipboardReads, 0);
+        expect(find.byKey(searchLandingDirectJumpCardKey), findsNothing);
+
+        // Explicit paste tap reads clipboard once and shows live direct-jump card.
+        await tester.tap(find.byKey(searchLandingPasteActionKey));
+        await tester.pumpAndSettle();
+        expect(clipboardReads, 1);
+        expect(find.byKey(searchLandingDirectJumpCardKey), findsOneWidget);
+        expect(find.byKey(searchLandingDirectJumpButtonKey), findsOneWidget);
+
+        // Submitting the pasted URL opens ComicInfoScreen using active host (not foreign mirror).
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ComicInfoScreen), findsOneWidget);
+        expect(seenPaths, contains('/photos-index-aid-318492.html'));
+        expect(seenHosts, everyElement(Uri.parse(host_config.host).host));
+        expect(seenHosts, isNot(contains('foreign.mirror.example')));
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+
+    testWidgets(
+      'numeric search results show direct-jump banner while preserving wnacgOnly, jmOnly, and both modes',
+      (tester) async {
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            if (request.url.path.contains('photos-index-aid-')) {
+              return _htmlResponse('''
+<!doctype html><html><body>
+  <div class="uwconn"><label>分類：同人誌</label></div>
+  <div class="uwuinfo"><p>作者</p></div>
+</body></html>''');
+            }
+            return _htmlResponse(_fakeSearchHtml(205, 'Numeric Hit'));
+          }),
+        );
+
+        for (final mode in NumericSearchSource.values) {
+          await tester.runAsync(() => setNumericSearchSource(mode));
+          await tester.pumpWidget(
+            MaterialApp(
+              key: ValueKey<NumericSearchSource>(mode),
+              home: SearchScreen(
+                keyword: '123456',
+                jmMetadataFetcher: (id) async => JmAlbumMetadata(
+                  jmId: id,
+                  title: 'Test Title',
+                  author: 'Test Author',
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.byKey(searchNumericDirectJumpBannerKey), findsOneWidget);
+          expect(find.text('直达 WNACG 作品 #123456'), findsOneWidget);
+          if (mode == NumericSearchSource.both) {
+            expect(find.byKey(searchDigitSourceKey), findsOneWidget);
+            expect(find.byKey(searchTitleSourceKey), findsOneWidget);
+          } else if (mode == NumericSearchSource.wnacgOnly) {
+            expect(find.byKey(searchJmBannerToggleKey), findsNothing);
+          } else {
+            expect(find.byKey(searchJmBannerToggleKey), findsOneWidget);
+          }
+        }
+
+        // Tapping the banner opens ComicInfoScreen directly.
+        await tester.tap(find.byKey(searchNumericDirectJumpBannerKey));
+        await tester.pumpAndSettle();
+        expect(find.byType(ComicInfoScreen), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 11));

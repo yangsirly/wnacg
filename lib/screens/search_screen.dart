@@ -1,17 +1,25 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_search_bar/flutter_search_bar.dart' as sb;
 import 'package:wnacg/backend/jm_bridge.dart' as jm;
 import 'package:wnacg/backend/jm_title_query.dart' as jm_query;
+import 'package:wnacg/backend/search_query.dart';
 import 'package:wnacg/backend/site.dart' as site;
+import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/numeric_search_source.dart' as numeric_source;
+import 'package:wnacg/configs/pager_controller_mode.dart'
+    show PagerControllerMode, currentPagerControllerMode;
 import 'package:wnacg/configs/search_history.dart' as search_history;
 import 'package:wnacg/lab/discover/creator_watch.dart';
+import 'package:wnacg/lab/discover/discover_matcher.dart';
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 
 import 'package:wnacg/basic/entities.dart';
+import 'comic_info_screen.dart';
 import 'components/comic_pager.dart';
 import 'components/jm_bridge_dialog.dart';
 import 'components/jm_search_metadata.dart';
@@ -33,6 +41,38 @@ const Key searchLandingJmActionKey = Key('SEARCH_LANDING_JM_ACTION');
 const Key searchLandingNumericSourceKey = Key('SEARCH_LANDING_NUMERIC_SOURCE');
 const Key searchHistoryClearAllKey = Key('SEARCH_HISTORY_CLEAR_ALL');
 const Key searchJmBannerToggleKey = Key('SEARCH_JM_BANNER_TOGGLE');
+const Key searchExclusionFilterActionKey = Key('SEARCH_EXCLUSION_FILTER_ACTION');
+const Key searchExclusionChipBarKey = Key('SEARCH_EXCLUSION_CHIP_BAR');
+const Key searchExclusionAddChipKey = Key('SEARCH_EXCLUSION_ADD_CHIP');
+const Key searchExclusionStatusStripKey = Key('SEARCH_EXCLUSION_STATUS_STRIP');
+const Key searchExclusionShowAllKey = Key('SEARCH_EXCLUSION_SHOW_ALL');
+const Key searchExclusionUndoKey = Key('SEARCH_EXCLUSION_UNDO');
+const Key searchExclusionEmptyViewKey = Key('SEARCH_EXCLUSION_EMPTY_VIEW');
+const Key searchExclusionEmptyShowAllKey = Key(
+  'SEARCH_EXCLUSION_EMPTY_SHOW_ALL',
+);
+const Key searchExclusionEmptyClearKey = Key('SEARCH_EXCLUSION_EMPTY_CLEAR');
+const Key searchLandingPasteActionKey = Key('SEARCH_LANDING_PASTE_ACTION');
+const Key searchLandingDirectJumpCardKey = Key(
+  'SEARCH_LANDING_DIRECT_JUMP_CARD',
+);
+const Key searchLandingDirectJumpButtonKey = Key(
+  'SEARCH_LANDING_DIRECT_JUMP_BUTTON',
+);
+const Key searchNumericDirectJumpBannerKey = Key(
+  'SEARCH_NUMERIC_DIRECT_JUMP_BANNER',
+);
+
+final RegExp _positiveDigitsPattern = RegExp(r'^\d+$');
+
+int? _parsePositiveComicId(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || !_positiveDigitsPattern.hasMatch(trimmed)) {
+    return null;
+  }
+  final parsed = int.tryParse(trimmed);
+  return (parsed != null && parsed > 0) ? parsed : null;
+}
 
 const List<({String value, String label})> searchSortOptions = [
   (value: site.searchSortCreateTimeDesc, label: '最新'),
@@ -45,12 +85,18 @@ const List<({String value, String label})> searchSortOptions = [
 class SearchScreen extends StatefulWidget {
   final String keyword;
   final String initialSort;
+  final List<String> initialExcludedTags;
   final JmMetadataFetcher? jmMetadataFetcher;
+  final ComicTagCache? tagCache;
+  final DiscoverTextMatcher? textMatcher;
 
   const SearchScreen({
     this.keyword = '',
     this.initialSort = site.searchSortCreateTimeDesc,
+    this.initialExcludedTags = const <String>[],
     this.jmMetadataFetcher,
+    this.tagCache,
+    this.textMatcher,
     super.key,
   });
 
@@ -91,34 +137,85 @@ class _SearchScreenState extends State<SearchScreen> {
   final _titleController = TextEditingController();
   final Map<String, Map<int, String>> _pageCursors = {};
   final Map<String, Future<FetchComicResult>> _pageFlights = {};
+  final Map<String, List<ComicSimple>> _loadedComicsBySource = {};
+  final Map<int, List<String>> _cachedTagsByComicId = {};
+  late final ComicTagCache _tagCache = widget.tagCache ?? ComicTagCache();
+  late String _positiveKeyword;
+  late List<String> _excludedTags;
+  List<String>? _previousExcludedTags;
+  bool _showAllExcluded = false;
+  bool _showExclusionBar = false;
+  DiscoverTextMatcher? _loadedTextMatcher;
 
-  bool get _isLanding => widget.keyword.trim().isEmpty && !_manualBridge;
+  DiscoverTextMatcher get _effectiveTextMatcher =>
+      widget.textMatcher ??
+      _loadedTextMatcher ??
+      discoverMatcherProvider.current;
+
+  bool get _isLanding => _positiveKeyword.isEmpty && !_manualBridge;
 
   String? get _jmId {
     if (_manualBridge) return null;
-    final explicit = jm.parseExplicitJmQuery(widget.keyword);
+    final explicit = jm.parseExplicitJmQuery(_positiveKeyword);
     if (explicit != null) return explicit;
     if (_numericSearchSource == numeric_source.NumericSearchSource.wnacgOnly) {
       return null;
     }
-    return jm.parseJmId(widget.keyword);
+    return jm.parseJmId(_positiveKeyword);
   }
 
   bool get _both =>
       !_manualBridge &&
-      jm.parseExplicitJmQuery(widget.keyword) == null &&
+      jm.parseExplicitJmQuery(_positiveKeyword) == null &&
       _jmId != null &&
       _numericSearchSource == numeric_source.NumericSearchSource.both;
+
+  void _syncQueryFromWidget() {
+    final parsed = parseSearchQuery(widget.keyword);
+    _positiveKeyword = parsed.positiveQuery;
+    _excludedTags = List<String>.of(
+      normalizeExcludedTags(<String>[
+        ...parsed.excludedTags,
+        ...widget.initialExcludedTags,
+      ]),
+    );
+    _previousExcludedTags = null;
+    _showAllExcluded = false;
+    _showExclusionBar = _excludedTags.isNotEmpty;
+  }
+
+  Future<void> _ensureTextMatcherLoaded() async {
+    if (widget.textMatcher != null ||
+        discoverMatcherProvider.current.supportsZhScriptFolding) {
+      return;
+    }
+    try {
+      final matcher = await discoverMatcherProvider.ensureLoaded();
+      if (!mounted) return;
+      if (matcher.supportsZhScriptFolding &&
+          !identical(_loadedTextMatcher, matcher)) {
+        setState(() {
+          _loadedTextMatcher = matcher;
+        });
+      }
+    } catch (_) {
+      // Fall back to ASCII/case normalization if OpenCC assets are unavailable.
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    _syncQueryFromWidget();
     _host = _readCurrentHost();
     _numericSearchSource = numeric_source.numericSearchSource;
     host_config.hostEvent.subscribe(_onHostChanged);
     numeric_source.numericSearchSourceEvent.subscribe(
       _onNumericSearchSourceChanged,
     );
+    if (_excludedTags.isNotEmpty) {
+      unawaited(_ensureTextMatcherLoaded());
+    }
     if (_isLanding) {
       unawaited(_loadSearchHistory());
     }
@@ -128,9 +225,16 @@ class _SearchScreenState extends State<SearchScreen> {
   void didUpdateWidget(covariant SearchScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.keyword != widget.keyword ||
-        oldWidget.jmMetadataFetcher != widget.jmMetadataFetcher) {
+        oldWidget.jmMetadataFetcher != widget.jmMetadataFetcher ||
+        oldWidget.initialExcludedTags != widget.initialExcludedTags) {
       _resetScope();
-      _textEditController.text = widget.keyword;
+      _syncQueryFromWidget();
+      _textEditController.text = _isLanding
+          ? ''
+          : formatSearchQueryWithExclusions(_positiveKeyword, _excludedTags);
+      if (_excludedTags.isNotEmpty) {
+        unawaited(_ensureTextMatcherLoaded());
+      }
       if (_isLanding) {
         unawaited(_loadSearchHistory());
       }
@@ -164,13 +268,85 @@ class _SearchScreenState extends State<SearchScreen> {
     });
   }
 
+  void _openDirectComic(int aid) {
+    if (aid <= 0 || !mounted) return;
+    FocusScope.of(context).unfocus();
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (context) => ComicInfoScreen(
+          ComicSimple(
+            id: aid,
+            cover: '',
+            title: '作品 #$aid',
+            favouriteId: 0,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    String pasted = '';
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      pasted = data?.text?.trim() ?? '';
+    } on PlatformException {
+      pasted = '';
+    } on MissingPluginException {
+      pasted = '';
+    }
+    if (!mounted) return;
+    if (pasted.isEmpty) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          duration: Duration(seconds: 2),
+          content: Text('剪贴板为空'),
+        ),
+      );
+      return;
+    }
+    _textEditController.value = TextEditingValue(
+      text: pasted,
+      selection: TextSelection.collapsed(offset: pasted.length),
+    );
+    _landingFocusNode.requestFocus();
+  }
+
   void _submitSearch(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return;
+    final directAid = site.parseWnacgComicId(trimmed);
+    if (directAid != null) {
+      _openDirectComic(directAid);
+      return;
+    }
+    final parsed = parseSearchQuery(trimmed);
+    final mergedExclusions = normalizeExcludedTags(<String>[
+      if (_isLanding) ..._excludedTags,
+      ...parsed.excludedTags,
+    ]);
+    if (parsed.positiveQuery.isEmpty) {
+      if (mergedExclusions.isNotEmpty) {
+        setState(() {
+          _previousExcludedTags = List<String>.of(_excludedTags);
+          _excludedTags = List<String>.of(mergedExclusions);
+          _showExclusionBar = true;
+          _showAllExcluded = false;
+        });
+        unawaited(_ensureTextMatcherLoaded());
+        _textEditController.clear();
+        _landingFocusNode.requestFocus();
+      }
+      return;
+    }
+    final formattedQuery = formatSearchQueryWithExclusions(
+      parsed.positiveQuery,
+      mergedExclusions,
+    );
     unawaited(
       search_history
           .addSearchHistory(
-            trimmed,
+            formattedQuery,
             current: _isLanding ? _searchHistory : null,
           )
           .catchError((Object _) => const <String>[]),
@@ -182,9 +358,11 @@ class _SearchScreenState extends State<SearchScreen> {
       context,
       MaterialPageRoute(
         builder: (context) => SearchScreen(
-          keyword: trimmed,
+          keyword: formattedQuery,
           initialSort: _sort,
           jmMetadataFetcher: widget.jmMetadataFetcher,
+          tagCache: widget.tagCache,
+          textMatcher: widget.textMatcher,
         ),
       ),
     );
@@ -197,6 +375,7 @@ class _SearchScreenState extends State<SearchScreen> {
     _titleResultCount = null;
     _pageCursors.clear();
     _pageFlights.clear();
+    _loadedComicsBySource.clear();
   }
 
   void _resetScope() {
@@ -246,7 +425,9 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   late final TextEditingController _textEditController = TextEditingController(
-    text: widget.keyword,
+    text: _isLanding
+        ? ''
+        : formatSearchQueryWithExclusions(_positiveKeyword, _excludedTags),
   );
   late final sb.SearchBar _searchBar = sb.SearchBar(
     hintText: '搜索漫画、作者或禁漫号',
@@ -256,8 +437,8 @@ class _SearchScreenState extends State<SearchScreen> {
     onSubmitted: _submitSearch,
     buildDefaultAppBar: (BuildContext context) {
       final sortLabel = _currentSortLabel();
-      final displayTitle = widget.keyword.trim().isNotEmpty
-          ? widget.keyword.trim()
+      final displayTitle = _positiveKeyword.isNotEmpty
+          ? _positiveKeyword
           : (_titleQuery ?? '禁漫号查找');
       return AppBar(
         title: Text(
@@ -269,6 +450,20 @@ class _SearchScreenState extends State<SearchScreen> {
         ),
         actions: [
           _searchBar.getSearchAction(context),
+          IconButton(
+            key: searchExclusionFilterActionKey,
+            tooltip: '排除标签',
+            icon: Icon(
+              _excludedTags.isNotEmpty
+                  ? Icons.filter_alt_rounded
+                  : Icons.filter_alt_outlined,
+            ),
+            onPressed: () {
+              setState(() {
+                _showExclusionBar = !_showExclusionBar;
+              });
+            },
+          ),
           IconButton(
             key: searchJmBridgeActionKey,
             tooltip: '禁漫号查找',
@@ -333,7 +528,7 @@ class _SearchScreenState extends State<SearchScreen> {
     final generation = _requestGeneration;
     final title = await showJmBridgeDialog(
       context: context,
-      initialId: jm.parseJmId(widget.keyword) ?? '',
+      initialId: jm.parseJmId(_positiveKeyword) ?? '',
       fetchMetadata: widget.jmMetadataFetcher,
     );
     if (!mounted ||
@@ -401,7 +596,7 @@ class _SearchScreenState extends State<SearchScreen> {
           // Preserve a title the user submitted while the lookup was pending.
           if (_titleQuery == null) {
             _titleQuery = title;
-            if (_both && title == widget.keyword.trim()) {
+            if (_both && title == _positiveKeyword) {
               _titleResultCount = _digitResultCount;
               if (_titleResultCount == 0) {
                 _jmBannerExpanded = true;
@@ -434,7 +629,7 @@ class _SearchScreenState extends State<SearchScreen> {
       if (changed || (_titleResultCount == 0 && !_titlePageLoading)) {
         _titleRevision++;
         if (changed) _titlePageLoading = false;
-        _titleResultCount = _both && query == widget.keyword.trim()
+        _titleResultCount = _both && query == _positiveKeyword
             ? _digitResultCount
             : null;
         _titleQuery = query;
@@ -687,15 +882,468 @@ class _SearchScreenState extends State<SearchScreen> {
     );
   }
 
+  void _applyExclusionUpdate(List<String> next) {
+    final normalized = List<String>.of(normalizeExcludedTags(next));
+    if (normalized.length == _excludedTags.length &&
+        List<int>.generate(
+          normalized.length,
+          (i) => i,
+        ).every((i) => normalized[i] == _excludedTags[i])) {
+      return;
+    }
+    setState(() {
+      _previousExcludedTags = List<String>.of(_excludedTags);
+      _excludedTags = normalized;
+      _showAllExcluded = false;
+      if (_excludedTags.isNotEmpty) {
+        _showExclusionBar = true;
+      }
+      if (!_isLanding) {
+        _textEditController.text = formatSearchQueryWithExclusions(
+          _positiveKeyword,
+          _excludedTags,
+        );
+      }
+    });
+    if (_excludedTags.isNotEmpty) {
+      unawaited(_ensureTextMatcherLoaded());
+    }
+  }
+
+  void _removeExcludedTag(String tag) {
+    _applyExclusionUpdate(
+      _excludedTags.where((item) => item != tag).toList(growable: false),
+    );
+  }
+
+  void _clearExcludedTags() {
+    if (_excludedTags.isEmpty) return;
+    _applyExclusionUpdate(const <String>[]);
+  }
+
+  void _undoExclusionChange() {
+    final previous = _previousExcludedTags;
+    if (previous == null) return;
+    setState(() {
+      _excludedTags = List<String>.of(previous);
+      _previousExcludedTags = null;
+      _showAllExcluded = false;
+      if (_excludedTags.isNotEmpty) {
+        _showExclusionBar = true;
+      }
+      if (!_isLanding) {
+        _textEditController.text = formatSearchQueryWithExclusions(
+          _positiveKeyword,
+          _excludedTags,
+        );
+      }
+    });
+    if (_excludedTags.isNotEmpty) {
+      unawaited(_ensureTextMatcherLoaded());
+    }
+  }
+
+  Future<void> _promptAddExcludedTag() async {
+    final controller = TextEditingController();
+    final submitted = await showDialog<String>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          title: const Text('排除标签'),
+          content: TextField(
+            key: const Key('SEARCH_EXCLUSION_DIALOG_INPUT'),
+            controller: controller,
+            autofocus: true,
+            textInputAction: TextInputAction.done,
+            decoration: const InputDecoration(
+              hintText: '输入要排除的标签（如 NTR、生肉）',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            onSubmitted: (value) => Navigator.of(dialogContext).pop(value),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('SEARCH_EXCLUSION_DIALOG_CONFIRM'),
+              onPressed: () => Navigator.of(dialogContext).pop(controller.text),
+              child: const Text('添加'),
+            ),
+          ],
+        );
+      },
+    );
+    controller.dispose();
+    if (!mounted || submitted == null || submitted.trim().isEmpty) return;
+    final parts = submitted
+        .split(RegExp(r'[,，\n]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty);
+    _applyExclusionUpdate(<String>[..._excludedTags, ...parts]);
+  }
+
+  bool _matchesActiveExclusions(ComicSimple comic) {
+    if (_excludedTags.isEmpty) return false;
+    return comicMatchesExcludedTags(
+      comic: comic,
+      excludedTags: _excludedTags,
+      cachedTags: comic.id > 0 ? _cachedTagsByComicId[comic.id] : null,
+      matcher: _effectiveTextMatcher,
+    );
+  }
+
+  String _activeSourceKey(bool bridge) {
+    if (_both) {
+      return (_showTitle && _titleQuery != _positiveKeyword)
+          ? 'title'
+          : 'digits';
+    }
+    return bridge ? 'title' : 'digits';
+  }
+
+  int _hiddenCountForSource(String sourceKey) {
+    if (_excludedTags.isEmpty) return 0;
+    final loaded = _loadedComicsBySource[sourceKey];
+    if (loaded == null || loaded.isEmpty) return 0;
+    var hidden = 0;
+    for (final comic in loaded) {
+      if (_matchesActiveExclusions(comic)) {
+        hidden++;
+      }
+    }
+    return hidden;
+  }
+
+  Future<void> _hydrateTagCacheForComics(
+    List<ComicSimple> comics, {
+    required int generation,
+    required String activeHost,
+  }) async {
+    if (widget.tagCache == null && !storage.isStorageReady) {
+      return;
+    }
+    final missingIds = <int>[
+      for (final comic in comics)
+        if (comic.id > 0 && !_cachedTagsByComicId.containsKey(comic.id))
+          comic.id,
+    ];
+    if (missingIds.isEmpty) return;
+    try {
+      final hits = await _tagCache.lookupEntryBatchAsync(
+        activeHost,
+        missingIds,
+      );
+      if (!mounted ||
+          generation != _requestGeneration ||
+          activeHost != _host ||
+          hits.isEmpty) {
+        return;
+      }
+      var changed = false;
+      for (final entry in hits.entries) {
+        if (entry.value.tags.isNotEmpty) {
+          _cachedTagsByComicId[entry.key] = entry.value.tags;
+          changed = true;
+        }
+      }
+      if (changed && mounted) {
+        setState(() {});
+      }
+    } catch (_) {
+      // Tag cache lookup is best-effort and must never fail search rendering.
+    }
+  }
+
+  Widget _buildExclusionChipBar(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Material(
+      key: searchExclusionChipBarKey,
+      color: colors.surfaceContainerLow,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            for (final tag in _excludedTags) ...[
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: Material(
+                  key: ValueKey<String>('SEARCH_EXCLUSION_CHIP_$tag'),
+                  color: colors.secondaryContainer,
+                  shape: const StadiumBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () => _removeExcludedTag(tag),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      child: Padding(
+                        padding: const EdgeInsets.only(
+                          left: 12,
+                          right: 10,
+                          top: 6,
+                          bottom: 6,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              '-$tag',
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: colors.onSecondaryContainer,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(
+                              Icons.close,
+                              size: 16,
+                              color: colors.onSecondaryContainer,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            Material(
+              key: searchExclusionAddChipKey,
+              color: colors.surface,
+              shape: StadiumBorder(
+                side: BorderSide(color: colors.outlineVariant),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => unawaited(_promptAddExcludedTag()),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 44),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    child: Center(
+                      child: Text(
+                        '+ 排除标签',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: colors.onSurface,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFilteredStatusStrip(
+    BuildContext context, {
+    required int hiddenCount,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final label = _showAllExcluded
+        ? '已临时显示全部（原隐藏 $hiddenCount 项）'
+        : hiddenCount > 0
+        ? '已隐藏 $hiddenCount 项'
+        : '已更新排除标签';
+    return Material(
+      key: searchExclusionStatusStripKey,
+      color: theme.scaffoldBackgroundColor,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                if (hiddenCount > 0 || _showAllExcluded)
+                  TextButton(
+                    key: searchExclusionShowAllKey,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () {
+                      setState(() {
+                        _showAllExcluded = !_showAllExcluded;
+                      });
+                    },
+                    child: Text(_showAllExcluded ? '恢复过滤' : '查看全部'),
+                  ),
+                if (_previousExcludedTags != null)
+                  TextButton(
+                    key: searchExclusionUndoKey,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: _undoExclusionChange,
+                    child: const Text('撤销'),
+                  ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: theme.dividerColor.withValues(alpha: 0.4)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFilteredEmptyView(BuildContext context, int totalLoadedCount) {
+    final theme = Theme.of(context);
+    final iconColor = theme.colorScheme.onSurface.withValues(alpha: 0.45);
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        return SingleChildScrollView(
+          key: searchExclusionEmptyViewKey,
+          physics: const AlwaysScrollableScrollPhysics(),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: constraints.maxHeight),
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 28,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.filter_alt_off_outlined,
+                      size: 52,
+                      color: iconColor,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      '当前页已隐藏 $totalLoadedCount 项结果',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '可临时查看全部结果，或清除当前排除标签。',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        FilledButton.tonal(
+                          key: searchExclusionEmptyShowAllKey,
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(88, 44),
+                          ),
+                          onPressed: () {
+                            setState(() {
+                              _showAllExcluded = true;
+                            });
+                          },
+                          child: const Text('查看全部'),
+                        ),
+                        OutlinedButton(
+                          key: searchExclusionEmptyClearKey,
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(88, 44),
+                          ),
+                          onPressed: _clearExcludedTags,
+                          child: const Text('清除排除'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildDirectJumpBanner(BuildContext context, int aid) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Material(
+      key: searchNumericDirectJumpBannerKey,
+      color: colors.surfaceContainerLow,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            onTap: () => _openDirectComic(aid),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.open_in_new_rounded,
+                    size: 18,
+                    color: colors.primary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '直达 WNACG 作品 #$aid',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '直接打开',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: colors.primary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Divider(height: 1, color: theme.dividerColor.withValues(alpha: 0.4)),
+        ],
+      ),
+    );
+  }
+
   Widget _pager({required bool title}) {
-    final query = title ? _titleQuery : widget.keyword.trim();
-    if (query == null) {
+    final query = title ? _titleQuery : _positiveKeyword;
+    if (query == null || query.isEmpty) {
       return Center(child: Text(_jmResolving ? '正在查找漫画标题…' : '输入标题即可搜索 WNACG'));
     }
     final generation = _requestGeneration;
     final revision = _titleRevision;
     final sort = _sort;
     final activeHost = _host;
+    final hasActiveFilter = _excludedTags.isNotEmpty && !_showAllExcluded;
     return ComicPager(
       key: ValueKey<String>(
         'search:$title:$query:$sort:$activeHost:$generation:${title ? revision : 0}',
@@ -705,6 +1353,11 @@ class _SearchScreenState extends State<SearchScreen> {
           : _jmQueryMode == _JmQueryMode.author
           ? 'WNACG 暂无作者匹配结果「$query」'
           : 'WNACG 暂无匹配「$query」的结果',
+      itemFilter: hasActiveFilter
+          ? (comic) => !_matchesActiveExclusions(comic)
+          : null,
+      onClearFilter: hasActiveFilter ? _clearExcludedTags : null,
+      filterEmptyBuilder: hasActiveFilter ? _buildFilteredEmptyView : null,
       onPage: (page) => _fetch(
         page,
         query: query,
@@ -764,85 +1417,185 @@ class _SearchScreenState extends State<SearchScreen> {
     );
   }
 
-  Widget _buildLandingBody(BuildContext context) {
+  Widget _buildLandingDirectJumpCard(BuildContext context, int aid) {
     final theme = Theme.of(context);
-    final mutedColor = theme.colorScheme.onSurface.withValues(alpha: 0.65);
-    return ListView(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      children: [
-        ListTile(
-          key: searchLandingJmActionKey,
-          contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-          leading: const Icon(Icons.tag_rounded),
-          title: const Text('禁漫号查找'),
-          subtitle: const Text('输入 JM 号解析标题并转搜 WNACG'),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => unawaited(_openJmBridge()),
-        ),
-        ListTile(
-          key: searchLandingNumericSourceKey,
-          contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-          leading: const Icon(Icons.tune_rounded),
-          title: const Text('纯数字搜索来源'),
-          subtitle: Text(
-            numeric_source.numericSearchSourceName,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () =>
-              unawaited(numeric_source.chooseNumericSearchSource(context)),
-        ),
-        const Divider(height: 16),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+    final colors = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Material(
+        key: searchLandingDirectJumpCardKey,
+        color: colors.secondaryContainer.withValues(alpha: 0.65),
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           child: Row(
             children: [
+              Icon(
+                Icons.menu_book_rounded,
+                size: 20,
+                color: colors.onSecondaryContainer,
+              ),
+              const SizedBox(width: 10),
               Expanded(
-                child: Text(
-                  '最近搜索',
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    color: mutedColor,
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '直达 WNACG 作品',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        color: colors.onSecondaryContainer,
+                      ),
+                    ),
+                    Text(
+                      '#$aid · 使用当前分流打开详情',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colors.onSecondaryContainer.withValues(
+                          alpha: 0.8,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              if (_searchHistory.isNotEmpty)
-                TextButton(
-                  key: searchHistoryClearAllKey,
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    minimumSize: const Size(0, 36),
-                  ),
-                  onPressed: () => unawaited(_clearHistory()),
-                  child: const Text('清空'),
+              const SizedBox(width: 8),
+              FilledButton.tonal(
+                key: searchLandingDirectJumpButtonKey,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, 40),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
                 ),
+                onPressed: () => _openDirectComic(aid),
+                child: const Text('直接打开'),
+              ),
             ],
           ),
         ),
-        if (_searchHistory.isEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 16),
-            child: Text(
-              '暂无最近搜索',
-              style: theme.textTheme.bodyMedium?.copyWith(color: mutedColor),
-            ),
-          )
-        else
-          for (final item in _searchHistory)
-            ListTile(
-              dense: true,
-              contentPadding: const EdgeInsets.only(left: 8, right: 0),
-              leading: Icon(Icons.history, size: 20, color: mutedColor),
-              title: Text(item, maxLines: 1, overflow: TextOverflow.ellipsis),
-              trailing: IconButton(
-                key: ValueKey<String>('SEARCH_HISTORY_REMOVE_$item'),
-                tooltip: '删除',
-                icon: Icon(Icons.close, size: 18, color: mutedColor),
-                onPressed: () => unawaited(_removeHistoryItem(item)),
+      ),
+    );
+  }
+
+  Widget _buildLandingBody(BuildContext context) {
+    final theme = Theme.of(context);
+    final mutedColor = theme.colorScheme.onSurface.withValues(alpha: 0.65);
+    return Column(
+      children: [
+        if (_excludedTags.isNotEmpty || _showExclusionBar)
+          _buildExclusionChipBar(context),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            children: [
+              ValueListenableBuilder<TextEditingValue>(
+                valueListenable: _textEditController,
+                builder: (context, value, _) {
+                  final directAid =
+                      site.parseWnacgComicId(value.text) ??
+                      _parsePositiveComicId(value.text);
+                  if (directAid == null) {
+                    return const SizedBox.shrink();
+                  }
+                  return _buildLandingDirectJumpCard(context, directAid);
+                },
               ),
-              onTap: () => _submitSearch(item),
-            ),
+              ListTile(
+                key: searchLandingPasteActionKey,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                leading: const Icon(Icons.content_paste_rounded),
+                title: const Text('粘贴链接或编号'),
+                subtitle: const Text('从剪贴板读取 WNACG 链接或作品编号'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => unawaited(_pasteFromClipboard()),
+              ),
+              ListTile(
+                key: searchLandingJmActionKey,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                leading: const Icon(Icons.tag_rounded),
+                title: const Text('禁漫号查找'),
+                subtitle: const Text('输入 JM 号解析标题并转搜 WNACG'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => unawaited(_openJmBridge()),
+              ),
+              ListTile(
+                key: searchLandingNumericSourceKey,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                leading: const Icon(Icons.tune_rounded),
+                title: const Text('纯数字搜索来源'),
+                subtitle: Text(
+                  numeric_source.numericSearchSourceName,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => unawaited(
+                  numeric_source.chooseNumericSearchSource(context),
+                ),
+              ),
+              const Divider(height: 16),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '最近搜索',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          color: mutedColor,
+                        ),
+                      ),
+                    ),
+                    if (_searchHistory.isNotEmpty)
+                      TextButton(
+                        key: searchHistoryClearAllKey,
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 36),
+                        ),
+                        onPressed: () => unawaited(_clearHistory()),
+                        child: const Text('清空'),
+                      ),
+                  ],
+                ),
+              ),
+              if (_searchHistory.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 16,
+                  ),
+                  child: Text(
+                    '暂无最近搜索',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: mutedColor,
+                    ),
+                  ),
+                )
+              else
+                for (final item in _searchHistory)
+                  ListTile(
+                    dense: true,
+                    contentPadding: const EdgeInsets.only(left: 8, right: 0),
+                    leading: Icon(Icons.history, size: 20, color: mutedColor),
+                    title: Text(
+                      item,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: IconButton(
+                      key: ValueKey<String>('SEARCH_HISTORY_REMOVE_$item'),
+                      tooltip: '删除',
+                      icon: Icon(Icons.close, size: 18, color: mutedColor),
+                      onPressed: () => unawaited(_removeHistoryItem(item)),
+                    ),
+                    onTap: () => _submitSearch(item),
+                  ),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -858,10 +1611,24 @@ class _SearchScreenState extends State<SearchScreen> {
     final id = _jmId;
     if (id != null) _ensureJmResolved(id);
     final bridge = id != null || _manualBridge;
+    final numericDirectId = !_manualBridge
+        ? _parsePositiveComicId(_positiveKeyword)
+        : null;
+    final activeSource = _activeSourceKey(bridge);
+    final hiddenCount = _hiddenCountForSource(activeSource);
+    final showStatusStrip =
+        (_excludedTags.isNotEmpty && (hiddenCount > 0 || _showAllExcluded)) ||
+        _previousExcludedTags != null;
     return Scaffold(
       appBar: _searchBar.build(context),
       body: Column(
         children: [
+          if (_excludedTags.isNotEmpty || _showExclusionBar)
+            _buildExclusionChipBar(context),
+          if (showStatusStrip)
+            _buildFilteredStatusStrip(context, hiddenCount: hiddenCount),
+          if (numericDirectId != null)
+            _buildDirectJumpBanner(context, numericDirectId),
           if (bridge) _buildJmBanner(),
           if (_both)
             Padding(
@@ -876,12 +1643,12 @@ class _SearchScreenState extends State<SearchScreen> {
                 // Keep both pagers mounted: switching sources retains results,
                 // scroll position and independent pagination without refetching.
                 ? IndexedStack(
-                    index: _showTitle && _titleQuery != widget.keyword.trim()
+                    index: _showTitle && _titleQuery != _positiveKeyword
                         ? 1
                         : 0,
                     children: [
                       _pager(title: false),
-                      _titleQuery == widget.keyword.trim()
+                      _titleQuery == _positiveKeyword
                           ? const SizedBox.shrink()
                           : _pager(title: true),
                     ],
@@ -941,8 +1708,33 @@ class _SearchScreenState extends State<SearchScreen> {
     try {
       final result = await future;
       if (!current()) throw const site.SiteException('搜索已更新，请重试。');
-      if (page == 1) {
-        setState(() {
+      unawaited(
+        _hydrateTagCacheForComics(
+          result.comics,
+          generation: generation,
+          activeHost: activeHost,
+        ),
+      );
+      setState(() {
+        if (page == 1 ||
+            currentPagerControllerMode == PagerControllerMode.pager) {
+          _loadedComicsBySource[source] = List<ComicSimple>.of(result.comics);
+        } else {
+          final existing = _loadedComicsBySource.putIfAbsent(
+            source,
+            () => <ComicSimple>[],
+          );
+          final seenIds = <int>{
+            for (final item in existing)
+              if (item.id > 0) item.id,
+          };
+          for (final item in result.comics) {
+            if (item.id <= 0 || seenIds.add(item.id)) {
+              existing.add(item);
+            }
+          }
+        }
+        if (page == 1) {
           if (title) {
             _titlePageLoading = false;
             _titleResultCount = result.comics.length;
@@ -951,7 +1743,7 @@ class _SearchScreenState extends State<SearchScreen> {
             }
           } else {
             _digitResultCount = result.comics.length;
-            if (_both && _titleQuery == widget.keyword.trim()) {
+            if (_both && _titleQuery == _positiveKeyword) {
               _titleResultCount = result.comics.length;
               if (result.comics.isEmpty) {
                 _jmBannerExpanded = true;
@@ -960,8 +1752,8 @@ class _SearchScreenState extends State<SearchScreen> {
             if (_both && result.comics.isEmpty && !_sourceChosen)
               _showTitle = true;
           }
-        });
-      }
+        }
+      });
       return result;
     } finally {
       if (title && page == 1 && _titlePageLoading && current()) {

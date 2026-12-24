@@ -568,7 +568,7 @@ void main() {
         of: find.byType(ListView),
         matching: find.byType(Scrollable),
       );
-      final trimTitle = find.text('自动裁切漫画页亮色或暗色边缘');
+      final trimTitle = find.text('长图模式自动裁切四边白边/黑边');
       await tester.scrollUntilVisible(
         trimTitle,
         120,

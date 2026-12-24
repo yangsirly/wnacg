@@ -212,6 +212,66 @@ final RegExp _comicAidPathPattern = RegExp(r'^/photos-index-aid-(\d+)\.html$');
 final RegExp _comicChapterSlidePathPattern = RegExp(
   r'^/photos-slide-aid-(\d+)(?:-sid-(\d+))?\.html$',
 );
+final RegExp _explicitWnacgAidPattern = RegExp(
+  r'^(?:wnacg\s*)?aid[-:\s]?(\d+)$',
+  caseSensitive: false,
+);
+
+/// Extracts a positive WNACG comic `aid` from a full URL, scheme-less path,
+/// or explicit `aid-<id>` token while ignoring any pasted mirror hostname,
+/// query parameters, or fragments.
+///
+/// Returns `null` for bare numbers, zero/negative IDs, or non-comic URLs.
+int? parseWnacgComicId(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return null;
+  }
+
+  final explicit = _explicitWnacgAidPattern.firstMatch(trimmed);
+  if (explicit != null) {
+    final parsed = int.tryParse(explicit.group(1)!);
+    return (parsed != null && parsed > 0) ? parsed : null;
+  }
+
+  String? candidatePath;
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.host.isEmpty) {
+      return null;
+    }
+    candidatePath = uri.path;
+  } else {
+    final withoutFragment = trimmed.split('#').first;
+    final withoutQuery = withoutFragment.split('?').first.trim();
+    if (withoutQuery.isEmpty) {
+      return null;
+    }
+    if (withoutQuery.startsWith('/')) {
+      candidatePath = withoutQuery;
+    } else if (withoutQuery.contains('/')) {
+      final slashIndex = withoutQuery.indexOf('/');
+      candidatePath = withoutQuery.substring(slashIndex);
+    } else if (withoutQuery.startsWith('photos-')) {
+      candidatePath = '/$withoutQuery';
+    }
+  }
+
+  if (candidatePath == null || candidatePath.isEmpty) {
+    return null;
+  }
+  final normalizedPath = candidatePath.startsWith('/')
+      ? candidatePath
+      : '/$candidatePath';
+  final match =
+      _comicAidPathPattern.firstMatch(normalizedPath) ??
+      _comicChapterSlidePathPattern.firstMatch(normalizedPath);
+  if (match == null) {
+    return null;
+  }
+  final parsed = int.tryParse(match.group(1)!);
+  return (parsed != null && parsed > 0) ? parsed : null;
+}
 final RegExp _pageInPathPattern = RegExp(r'-page-(\d+)(?:-|\.)');
 final RegExp _seriesPagePlaceholderPattern = RegExp(
   r'\[#page#\]|%5b%23page%23%5d',

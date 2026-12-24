@@ -1114,6 +1114,8 @@ class ComicPager extends StatefulWidget {
   final bool Function(ComicSimple item)? itemFilter;
   final VoidCallback? onClearFilter;
   final String? filterEmptyTitle;
+  final Widget Function(BuildContext context, int totalLoadedCount)?
+  filterEmptyBuilder;
   final ComicPagerController? controller;
   // Opt-in cursor lists may advance only by an explicit adjacent Next action.
   final bool sequentialOnly;
@@ -1141,6 +1143,7 @@ class ComicPager extends StatefulWidget {
     this.itemFilter,
     this.onClearFilter,
     this.filterEmptyTitle,
+    this.filterEmptyBuilder,
     this.controller,
     this.sequentialOnly = false,
     this.longPressToSelect = false,
@@ -1318,6 +1321,7 @@ class _ComicPagerState extends State<ComicPager>
           itemFilter: widget.itemFilter,
           onClearFilter: widget.onClearFilter,
           filterEmptyTitle: widget.filterEmptyTitle,
+          filterEmptyBuilder: widget.filterEmptyBuilder,
           controller: _control,
           sequentialOnly: widget.sequentialOnly,
           longPressToSelect: widget.longPressToSelect,
@@ -1345,6 +1349,7 @@ class _ComicPagerState extends State<ComicPager>
           itemFilter: widget.itemFilter,
           onClearFilter: widget.onClearFilter,
           filterEmptyTitle: widget.filterEmptyTitle,
+          filterEmptyBuilder: widget.filterEmptyBuilder,
           controller: _control,
           sequentialOnly: widget.sequentialOnly,
           longPressToSelect: widget.longPressToSelect,
@@ -1402,6 +1407,8 @@ abstract class _ComicPagerModeWidget extends StatefulWidget {
   final bool Function(ComicSimple item)? itemFilter;
   final VoidCallback? onClearFilter;
   final String? filterEmptyTitle;
+  final Widget Function(BuildContext context, int totalLoadedCount)?
+  filterEmptyBuilder;
   final ComicPagerController? controller;
   // Opt-in cursor lists may advance only by an explicit adjacent Next action.
   final bool sequentialOnly;
@@ -1428,6 +1435,7 @@ abstract class _ComicPagerModeWidget extends StatefulWidget {
     this.itemFilter,
     this.onClearFilter,
     this.filterEmptyTitle,
+    this.filterEmptyBuilder,
     this.controller,
     this.sequentialOnly = false,
     this.longPressToSelect = false,
@@ -2070,6 +2078,7 @@ class _StreamPager extends _ComicPagerModeWidget {
     super.itemFilter,
     super.onClearFilter,
     super.filterEmptyTitle,
+    super.filterEmptyBuilder,
     super.controller,
     super.sequentialOnly,
     super.longPressToSelect,
@@ -3361,11 +3370,13 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
     if (visibleData.isEmpty && widget.itemFilter != null) {
       return RefreshIndicator(
         onRefresh: _onRefresh,
-        child: _buildFilterEmptyView(
-          context,
-          title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
-          onClearFilter: widget.onClearFilter,
-        ),
+        child:
+            widget.filterEmptyBuilder?.call(context, _data.length) ??
+            _buildFilterEmptyView(
+              context,
+              title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
+              onClearFilter: widget.onClearFilter,
+            ),
       );
     }
     return FeedVisibilityScope(
@@ -3482,6 +3493,7 @@ class _PagerPager extends _ComicPagerModeWidget {
     super.itemFilter,
     super.onClearFilter,
     super.filterEmptyTitle,
+    super.filterEmptyBuilder,
     super.controller,
     super.sequentialOnly,
     super.longPressToSelect,
@@ -4189,11 +4201,12 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
                   onRefresh: _onPullRefresh,
                 )
               : (visibleData.isEmpty && widget.itemFilter != null)
-              ? _buildFilterEmptyView(
-                  context,
-                  title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
-                  onClearFilter: widget.onClearFilter,
-                )
+              ? (widget.filterEmptyBuilder?.call(context, _data.length) ??
+                    _buildFilterEmptyView(
+                      context,
+                      title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
+                      onClearFilter: widget.onClearFilter,
+                    ))
               : ComicList(
                   controller: _viewport.scroll,
                   data: visibleData,

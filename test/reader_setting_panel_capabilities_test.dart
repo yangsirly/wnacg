@@ -262,9 +262,16 @@ void main() {
                 expect(caps.showZoomMaxScale, type != ReaderType.webtoon);
                 expect(caps.showFreeZoomControls, isFreeZoom);
                 expect(caps.showZoomGestureSection, type != ReaderType.webtoon);
+                expect(caps.showReaderTrim, isTrue);
                 expect(
-                  caps.showReaderTrim,
-                  isContinuous && direction == ReaderDirection.topToBottom,
+                  caps.showWidePageControls,
+                  type == ReaderType.gallery ||
+                      type == ReaderType.twoPageGallery,
+                );
+                expect(
+                  caps.showPagedScaleControls,
+                  type == ReaderType.gallery ||
+                      type == ReaderType.twoPageGallery,
                 );
                 expect(caps.showDesktopWheelSection, !isMobile);
                 expect(
@@ -348,7 +355,7 @@ void main() {
             expect(await sheetContains(tester, find.text('锁定拖动边界')), isFalse);
             expect(await sheetContains(tester, find.text('手势速度倍率')), isFalse);
 
-            // Continuous-scroll section and trim are hidden.
+            // Continuous-scroll section and webtoon trim are hidden; paged trim & scale controls are shown.
             expect(await sheetContains(tester, find.text('长图与缩放')), isFalse);
             expect(
               await sheetContains(tester, find.text('WebToon 滚动方式')),
@@ -360,6 +367,12 @@ void main() {
               await sheetContains(tester, find.byType(ReaderTrimSetting)),
               isFalse,
             );
+            expect(
+              await sheetContains(tester, find.byType(ReaderPagedTrimSetting)),
+              isTrue,
+            );
+            expect(await sheetContains(tester, find.text('翻页缩放方式')), isTrue);
+            expect(await sheetContains(tester, find.text('缩放起始位置')), isTrue);
 
             // Desktop wheel controls: page controls only on desktop, none on mobile.
             final isDesktop = platform == TargetPlatform.windows;
@@ -448,7 +461,7 @@ void main() {
         await unmountAndFlush(tester);
         await tester.runAsync(closeStorage);
 
-        // 2. Horizontal webtoon on mobile hides ReaderTrimSetting and desktop wheel.
+        // 2. Horizontal webtoon on mobile shows ReaderTrimSetting and hides desktop wheel.
         final root2 = await createTempRoot(tester, 'webtoon_h_mobile_');
         await tester.runAsync(() async {
           await initStorage(root: root2.path);
@@ -471,6 +484,10 @@ void main() {
 
         expect(
           await sheetContains(tester, find.byType(ReaderTrimSetting)),
+          isTrue,
+        );
+        expect(
+          await sheetContains(tester, find.byType(ReaderPagedTrimSetting)),
           isFalse,
         );
         expect(await sheetContains(tester, find.text('按距离翻页长度')), isTrue);
@@ -513,7 +530,11 @@ void main() {
 
           expect(
             await sheetContains(tester, find.byType(ReaderTrimSetting)),
-            direction == ReaderDirection.topToBottom,
+            isTrue,
+          );
+          expect(
+            await sheetContains(tester, find.byType(ReaderPagedTrimSetting)),
+            isFalse,
           );
           expect(await sheetContains(tester, find.text('画面留白')), isTrue);
           expect(await sheetContains(tester, find.text('连续滚动方式')), isTrue);
@@ -606,6 +627,10 @@ void main() {
         expect(
           await sheetContains(tester, find.byType(ReaderTrimSetting)),
           isFalse,
+        );
+        expect(
+          await sheetContains(tester, find.byType(ReaderPagedTrimSetting)),
+          isTrue,
         );
         expect(await sheetContains(tester, find.text('连续滚动方式')), isFalse);
         expect(await sheetContains(tester, find.text('画面留白')), isTrue);

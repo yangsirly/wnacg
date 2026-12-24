@@ -227,116 +227,70 @@ Future<QuickResumeSnapshot?> loadQuickResumeSnapshot() async {
   }
 }
 
-/// Attempts to resolve [snapshot] strictly from completed local offline
-/// downloads without touching the network.
-Future<QuickResumeResolvedTarget?> tryResolveOfflineQuickResume(
-  QuickResumeSnapshot snapshot,
+/// Attempts to resolve a single history comic strictly from completed local
+/// offline downloads without touching the network.
+Future<QuickResumeResolvedTarget?> tryResolveOfflineComicResume(
+  QuickResumeHistoryEntry entry,
 ) async {
-  if (snapshot.isProgressOnlyLatest) {
-    final progress = snapshot.progressOnly!;
-    final offlinePages = await _tryLoadOfflinePages(progress.comicId);
-    if (offlinePages != null) {
-      final title =
-          snapshot.progressOnlyDownloadTitle ??
-          await _loadDownloadTitleBestEffort(progress.comicId);
-      final comicInfo = await _loadDownloadComicInfoBestEffort(
-        progress.comicId,
-      );
-      final cachedStatus = comicInfo == null
-          ? await _loadCachedTranslationStatusBestEffort(progress.comicId)
-          : null;
-      return QuickResumeResolvedTarget(
-        comic: ComicSimple(
-          id: progress.comicId,
-          cover: methods.offlineDownloadCoverUri(progress.comicId),
-          title: title,
-          favouriteId: 0,
-        ),
-        initRank: _clampRank(progress.lastPage, offlinePages.pages.length),
-        pages: offlinePages,
-        // A zero-page history row may be an unrelated standalone, not this
-        // download's parent. Keep the legacy progress row metadata-less until
-        // identity is known, without transferring series metadata/preferences.
-        preserveProgressOnly:
-            snapshot.history?.lastPage == 0 &&
-            snapshot.history!.comicId != progress.comicId,
-        comicInfo: comicInfo,
-        cachedTranslationStatus: cachedStatus,
-        offline: true,
-        reloadPages: () => methods.offlineDownloadPages(progress.comicId),
-      );
-    }
+  final offlinePages = await _tryLoadOfflinePages(entry.comicId);
+  if (offlinePages == null) {
+    return null;
   }
-
-  final history = snapshot.history;
-  if (history != null && !snapshot.isProgressOnlyLatest) {
-    final offlinePages = await _tryLoadOfflinePages(history.comicId);
-    if (offlinePages != null) {
-      final title = history.title.isNotEmpty
-          ? history.title
-          : await _loadDownloadTitleBestEffort(history.comicId);
-      final comicInfo = await _loadDownloadComicInfoBestEffort(history.comicId);
-      final cachedStatus = comicInfo == null
-          ? await _loadCachedTranslationStatusBestEffort(history.comicId)
-          : null;
-      return QuickResumeResolvedTarget(
-        comic: ComicSimple(
-          id: history.comicId,
-          cover: methods.offlineDownloadCoverUri(history.comicId),
-          title: title,
-          favouriteId: history.favouriteId,
-        ),
-        initRank: _clampRank(history.lastPage, offlinePages.pages.length),
-        pages: offlinePages,
-        comicInfo: comicInfo,
-        cachedTranslationStatus: cachedStatus,
-        offline: true,
-        reloadPages: () => methods.offlineDownloadPages(history.comicId),
-      );
-    }
-  }
-
-  return null;
+  final title = entry.title.isNotEmpty
+      ? entry.title
+      : await _loadDownloadTitleBestEffort(entry.comicId);
+  final comicInfo = await _loadDownloadComicInfoBestEffort(entry.comicId);
+  final cachedStatus = comicInfo == null
+      ? await _loadCachedTranslationStatusBestEffort(entry.comicId)
+      : null;
+  return QuickResumeResolvedTarget(
+    comic: ComicSimple(
+      id: entry.comicId,
+      cover: methods.offlineDownloadCoverUri(entry.comicId),
+      title: title,
+      favouriteId: entry.favouriteId,
+    ),
+    initRank: _clampRank(entry.lastPage, offlinePages.pages.length),
+    pages: offlinePages,
+    comicInfo: comicInfo,
+    cachedTranslationStatus: cachedStatus,
+    offline: true,
+    reloadPages: () => methods.offlineDownloadPages(entry.comicId),
+  );
 }
 
-/// Resolves [snapshot] for online or series-chapter reading.
-///
-/// Offline completed downloads are always preferred before issuing page
-/// requests. On any network or parse failure, throws without mutating `view_log`.
-Future<QuickResumeResolvedTarget> resolveOnlineQuickResume(
-  QuickResumeSnapshot snapshot,
-) async {
-  final offlineFast = await tryResolveOfflineQuickResume(snapshot);
+/// Resolves a single comic for direct reader resume, preferring completed
+/// offline downloads before falling back to online pages or series chapter
+/// lookup. On any network or parse failure, throws without mutating `view_log`.
+Future<QuickResumeResolvedTarget> resolveComicResume(
+  QuickResumeHistoryEntry entry, {
+  QuickResumeProgressEntry? progressOnly,
+  bool isProgressOnlyLatest = false,
+}) async {
+  final offlineFast = await tryResolveOfflineComicResume(entry);
   if (offlineFast != null) {
     return offlineFast;
-  }
-
-  final history = snapshot.history;
-  if (history == null) {
-    throw StateError('暂无可续读记录');
   }
 
   // Standalone comics with saved reading progress > 0 can jump straight to
   // comicPages in a single request (series entries always keep last_page == 0
   // on the parent row and track chapter progress in child rows).
-  if (!snapshot.isProgressOnlyLatest && history.lastPage > 0) {
+  if (!isProgressOnlyLatest && entry.lastPage > 0) {
     try {
-      final pages = await methods.comicPages(history.comicId);
+      final pages = await methods.comicPages(entry.comicId);
       if (pages.pages.isNotEmpty) {
-        final localInfo = await _loadDownloadComicInfoBestEffort(
-          history.comicId,
-        );
+        final localInfo = await _loadDownloadComicInfoBestEffort(entry.comicId);
         final cachedStatus = localInfo == null
-            ? await _loadCachedTranslationStatusBestEffort(history.comicId)
+            ? await _loadCachedTranslationStatusBestEffort(entry.comicId)
             : null;
         return QuickResumeResolvedTarget(
-          comic: history.toComicSimple(),
-          initRank: _clampRank(history.lastPage, pages.pages.length),
+          comic: entry.toComicSimple(),
+          initRank: _clampRank(entry.lastPage, pages.pages.length),
           pages: pages,
           comicInfo: localInfo,
           cachedTranslationStatus: cachedStatus,
           offline: false,
-          reloadPages: () => methods.comicPages(history.comicId),
+          reloadPages: () => methods.comicPages(entry.comicId),
         );
       }
     } on site.SiteParseException {
@@ -345,53 +299,53 @@ Future<QuickResumeResolvedTarget> resolveOnlineQuickResume(
   }
 
   final cacheEpoch = comicTranslationCacheEpoch;
-  final detail = await methods.comicDetail(history.comicId);
+  final detail = await methods.comicDetail(entry.comicId);
   final detailInfo = detail.info.comicInfo;
   final chaptersRes = detail.chapters;
   if (chaptersRes.comics.isEmpty) {
     final detailDecision = resolveComicTranslationDecision(
-      comic: history.toComicSimple(),
+      comic: entry.toComicSimple(),
       comicInfo: detailInfo,
     );
     unawaited(
       syncStandaloneComicTranslationCache(
-        comic: history.toComicSimple(),
+        comic: entry.toComicSimple(),
         decision: detailDecision,
         expectedEpoch: cacheEpoch,
       ).catchError((_) {}),
     );
-    final offlinePages = await _tryLoadOfflinePages(history.comicId);
+    final offlinePages = await _tryLoadOfflinePages(entry.comicId);
     final freshRank = await _loadViewLogBestEffort(
-      history.comicId,
-      fallback: history.lastPage,
+      entry.comicId,
+      fallback: entry.lastPage,
     );
     if (offlinePages != null) {
       return QuickResumeResolvedTarget(
         comic: ComicSimple(
-          id: history.comicId,
-          cover: methods.offlineDownloadCoverUri(history.comicId),
-          title: history.title,
-          favouriteId: history.favouriteId,
+          id: entry.comicId,
+          cover: methods.offlineDownloadCoverUri(entry.comicId),
+          title: entry.title,
+          favouriteId: entry.favouriteId,
         ),
         initRank: _clampRank(freshRank, offlinePages.pages.length),
         pages: offlinePages,
         comicInfo: detailInfo,
         offline: true,
-        reloadPages: () => methods.offlineDownloadPages(history.comicId),
+        reloadPages: () => methods.offlineDownloadPages(entry.comicId),
       );
     }
-    final pages = await methods.comicPages(history.comicId);
+    final pages = await methods.comicPages(entry.comicId);
     return QuickResumeResolvedTarget(
-      comic: history.toComicSimple(),
+      comic: entry.toComicSimple(),
       initRank: _clampRank(freshRank, pages.pages.length),
       pages: pages,
       comicInfo: detailInfo,
       offline: false,
-      reloadPages: () => methods.comicPages(history.comicId),
+      reloadPages: () => methods.comicPages(entry.comicId),
     );
   }
 
-  final seriesComic = history.toComicSimple();
+  final seriesComic = entry.toComicSimple();
   final normalizedChapters = chaptersRes.comics
       .map(
         (chapter) => ComicSimple(
@@ -405,7 +359,8 @@ Future<QuickResumeResolvedTarget> resolveOnlineQuickResume(
 
   final selected = await _selectResumeChapter(
     chapters: normalizedChapters,
-    snapshot: snapshot,
+    progressOnly: progressOnly,
+    isProgressOnlyLatest: isProgressOnlyLatest,
   );
   final targetChapter = normalizedChapters[selected.index];
   final chapterLocalInfo = await _loadDownloadComicInfoBestEffort(
@@ -452,6 +407,79 @@ Future<QuickResumeResolvedTarget> resolveOnlineQuickResume(
     cachedTranslationStatus: chapterCachedStatus,
     offline: false,
     reloadPages: () => methods.comicPages(targetChapter.id),
+  );
+}
+
+/// Attempts to resolve [snapshot] strictly from completed local offline
+/// downloads without touching the network.
+Future<QuickResumeResolvedTarget?> tryResolveOfflineQuickResume(
+  QuickResumeSnapshot snapshot,
+) async {
+  if (snapshot.isProgressOnlyLatest) {
+    final progress = snapshot.progressOnly!;
+    final offlinePages = await _tryLoadOfflinePages(progress.comicId);
+    if (offlinePages != null) {
+      final title =
+          snapshot.progressOnlyDownloadTitle ??
+          await _loadDownloadTitleBestEffort(progress.comicId);
+      final comicInfo = await _loadDownloadComicInfoBestEffort(
+        progress.comicId,
+      );
+      final cachedStatus = comicInfo == null
+          ? await _loadCachedTranslationStatusBestEffort(progress.comicId)
+          : null;
+      return QuickResumeResolvedTarget(
+        comic: ComicSimple(
+          id: progress.comicId,
+          cover: methods.offlineDownloadCoverUri(progress.comicId),
+          title: title,
+          favouriteId: 0,
+        ),
+        initRank: _clampRank(progress.lastPage, offlinePages.pages.length),
+        pages: offlinePages,
+        // A zero-page history row may be an unrelated standalone, not this
+        // download's parent. Keep the legacy progress row metadata-less until
+        // identity is known, without transferring series metadata/preferences.
+        preserveProgressOnly:
+            snapshot.history?.lastPage == 0 &&
+            snapshot.history!.comicId != progress.comicId,
+        comicInfo: comicInfo,
+        cachedTranslationStatus: cachedStatus,
+        offline: true,
+        reloadPages: () => methods.offlineDownloadPages(progress.comicId),
+      );
+    }
+  }
+
+  final history = snapshot.history;
+  if (history != null && !snapshot.isProgressOnlyLatest) {
+    return tryResolveOfflineComicResume(history);
+  }
+
+  return null;
+}
+
+/// Resolves [snapshot] for online or series-chapter reading.
+///
+/// Offline completed downloads are always preferred before issuing page
+/// requests. On any network or parse failure, throws without mutating `view_log`.
+Future<QuickResumeResolvedTarget> resolveOnlineQuickResume(
+  QuickResumeSnapshot snapshot,
+) async {
+  final offlineFast = await tryResolveOfflineQuickResume(snapshot);
+  if (offlineFast != null) {
+    return offlineFast;
+  }
+
+  final history = snapshot.history;
+  if (history == null) {
+    throw StateError('暂无可续读记录');
+  }
+
+  return resolveComicResume(
+    history,
+    progressOnly: snapshot.progressOnly,
+    isProgressOnlyLatest: snapshot.isProgressOnlyLatest,
   );
 }
 
@@ -1297,10 +1325,10 @@ Future<Map<int, ChapterViewLog>> loadChapterViewLogs(
 
 Future<({int index, int lastPage})> _selectResumeChapter({
   required List<ComicSimple> chapters,
-  required QuickResumeSnapshot snapshot,
+  QuickResumeProgressEntry? progressOnly,
+  bool isProgressOnlyLatest = false,
 }) async {
-  final progressOnly = snapshot.progressOnly;
-  if (snapshot.isProgressOnlyLatest && progressOnly != null) {
+  if (isProgressOnlyLatest && progressOnly != null) {
     final directIndex = chapters.indexWhere(
       (chapter) => chapter.id == progressOnly.comicId,
     );

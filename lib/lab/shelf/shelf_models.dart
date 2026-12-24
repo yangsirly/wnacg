@@ -821,3 +821,104 @@ int _compareDefault(ShelfItem a, ShelfItem b) {
   if (cmp != 0) return cmp;
   return b.comicId.compareTo(a.comicId);
 }
+
+/// Flattened entry in reading history mode: either a non-interactive relative
+/// date header or a comic row.
+sealed class ShelfHistoryListEntry {
+  const ShelfHistoryListEntry();
+}
+
+/// Non-interactive section header for a relative local-date bucket in reading
+/// history.
+class ShelfHistoryDateHeader extends ShelfHistoryListEntry {
+  final String label;
+  final int count;
+
+  const ShelfHistoryDateHeader({
+    required this.label,
+    required this.count,
+  });
+}
+
+/// Comic row item within a reading history date bucket.
+class ShelfHistoryComicEntry extends ShelfHistoryListEntry {
+  final ShelfItem item;
+
+  const ShelfHistoryComicEntry(this.item);
+}
+
+/// Maps a local-time `viewedAtMs` timestamp to a relative date bucket label:
+/// - `今天`: same local calendar day as [now]
+/// - `昨天`: previous local calendar day
+/// - `本周`: within the past 7 local calendar days excluding today & yesterday
+/// - `YYYY-MM-DD`: older dates (or future timestamps from clock skew)
+/// - `时间未知`: missing or non-positive timestamps
+String formatHistoryDateBucket(int? viewedAtMs, {DateTime? now}) {
+  if (viewedAtMs == null || viewedAtMs <= 0) {
+    return '时间未知';
+  }
+  final localNow = (now ?? DateTime.now()).toLocal();
+  final localViewed = DateTime.fromMillisecondsSinceEpoch(viewedAtMs).toLocal();
+  final utcToday = DateTime.utc(localNow.year, localNow.month, localNow.day);
+  final utcViewed =
+      DateTime.utc(localViewed.year, localViewed.month, localViewed.day);
+  final diffDays = utcToday.difference(utcViewed).inDays;
+  if (diffDays == 0) {
+    return '今天';
+  }
+  if (diffDays == 1) {
+    return '昨天';
+  }
+  if (diffDays >= 2 && diffDays <= 6) {
+    return '本周';
+  }
+  final y = localViewed.year.toString().padLeft(4, '0');
+  final m = localViewed.month.toString().padLeft(2, '0');
+  final d = localViewed.day.toString().padLeft(2, '0');
+  return '$y-$m-$d';
+}
+
+/// Projects an already-sorted list of history [ShelfItem]s into a flat list of
+/// [ShelfHistoryDateHeader] and [ShelfHistoryComicEntry] entries without empty
+/// or duplicate headers.
+List<ShelfHistoryListEntry> groupHistoryItemsByDate(
+  List<ShelfItem> sortedItems, {
+  DateTime? now,
+}) {
+  if (sortedItems.isEmpty) {
+    return const <ShelfHistoryListEntry>[];
+  }
+  final effectiveNow = (now ?? DateTime.now()).toLocal();
+  final entries = <ShelfHistoryListEntry>[];
+  String? currentLabel;
+  var currentBucketItems = <ShelfItem>[];
+
+  void flushBucket() {
+    final label = currentLabel;
+    if (label == null || currentBucketItems.isEmpty) {
+      return;
+    }
+    entries.add(
+      ShelfHistoryDateHeader(
+        label: label,
+        count: currentBucketItems.length,
+      ),
+    );
+    for (final item in currentBucketItems) {
+      entries.add(ShelfHistoryComicEntry(item));
+    }
+    currentBucketItems = <ShelfItem>[];
+  }
+
+  for (final item in sortedItems) {
+    final label = formatHistoryDateBucket(item.viewedAtMs, now: effectiveNow);
+    if (label != currentLabel) {
+      flushBucket();
+      currentLabel = label;
+    }
+    currentBucketItems.add(item);
+  }
+  flushBucket();
+  return List<ShelfHistoryListEntry>.unmodifiable(entries);
+}
+

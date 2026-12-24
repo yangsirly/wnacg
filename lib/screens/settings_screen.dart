@@ -15,6 +15,7 @@ import '../configs/app_orientation.dart';
 import '../configs/content_convert.dart';
 import '../configs/auto_clean.dart';
 import '../configs/download_foreground_notice.dart';
+import '../configs/download_read_auto_clean.dart';
 import '../configs/feed_network.dart';
 import '../configs/full_screen_page_number.dart';
 import '../configs/image_cache_clean.dart';
@@ -25,12 +26,15 @@ import '../configs/pager_controller_mode.dart';
 import '../configs/pager_view_mode.dart';
 import '../configs/reader_background.dart';
 import '../configs/reader_keep_screen_on.dart';
+import '../configs/reader_tap_zone.dart';
+import '../configs/reader_zoom_scale.dart';
 import '../configs/show_viewed_mark.dart';
 import '../configs/third_party_licenses.dart';
 import '../configs/view_log_clean.dart';
 import '../configs/volume_controller.dart';
 import '../backend/cloud_sync/cloud_sync_binding.dart';
 import 'cloud_sync_screen.dart';
+import 'downloads_screen.dart';
 import 'local_backup_screen.dart';
 
 enum _SettingsEntry {
@@ -57,6 +61,11 @@ enum _SettingsEntry {
   volumeController,
   readerKeepScreenOn,
   readerBackground,
+  readerScaleType,
+  readerZoomStart,
+  readerTapZonePreset,
+  readerTapZoneInvert,
+  readerTapZoneOverlay,
   fullScreenPageNumber,
   showViewedMark,
   appOrientation,
@@ -64,6 +73,8 @@ enum _SettingsEntry {
   viewLogClean,
   autoClean,
   imageCacheClean,
+  offlineDownloadStorage,
+  autoDeleteReadDownloads,
   localBackup,
   cloudSync,
   downloadForegroundNotice,
@@ -98,6 +109,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   );
   final ImageCacheCleanController _imageCacheController =
       ImageCacheCleanController();
+  final DownloadStorageSizeController _downloadStorageController =
+      DownloadStorageSizeController();
   int _revealStageIndex = _revealStageCounts.length;
   bool _revealInitialized = false;
   bool _revealScheduled = false;
@@ -133,6 +146,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
           defaultTargetPlatform == TargetPlatform.iOS)
         _SettingsEntry.readerKeepScreenOn,
       _SettingsEntry.readerBackground,
+      _SettingsEntry.readerScaleType,
+      _SettingsEntry.readerZoomStart,
+      _SettingsEntry.readerTapZonePreset,
+      _SettingsEntry.readerTapZoneInvert,
+      _SettingsEntry.readerTapZoneOverlay,
       _SettingsEntry.fullScreenPageNumber,
       _SettingsEntry.showViewedMark,
       if (defaultTargetPlatform == TargetPlatform.android ||
@@ -143,6 +161,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _SettingsEntry.viewLogClean,
       _SettingsEntry.autoClean,
       _SettingsEntry.imageCacheClean,
+      _SettingsEntry.offlineDownloadStorage,
+      _SettingsEntry.autoDeleteReadDownloads,
       _SettingsEntry.localBackup,
       _SettingsEntry.cloudSync,
       if (Platform.isAndroid) _SettingsEntry.downloadForegroundNotice,
@@ -186,6 +206,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     _imageCacheController.dispose();
+    _downloadStorageController.dispose();
     super.dispose();
   }
 
@@ -258,6 +279,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return readerKeepScreenOnSetting();
       case _SettingsEntry.readerBackground:
         return readerBackgroundSetting();
+      case _SettingsEntry.readerScaleType:
+        return readerScaleTypeSetting();
+      case _SettingsEntry.readerZoomStart:
+        return readerZoomStartSetting();
+      case _SettingsEntry.readerTapZonePreset:
+        return readerTapZonePresetSetting();
+      case _SettingsEntry.readerTapZoneInvert:
+        return readerTapZoneInvertSetting();
+      case _SettingsEntry.readerTapZoneOverlay:
+        return readerTapZoneOverlaySetting();
       case _SettingsEntry.fullScreenPageNumber:
         return fullScreenPageNumberSetting();
       case _SettingsEntry.showViewedMark:
@@ -272,6 +303,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return autoCleanSetting();
       case _SettingsEntry.imageCacheClean:
         return imageCacheCleanSetting(controller: _imageCacheController);
+      case _SettingsEntry.offlineDownloadStorage:
+        return offlineDownloadStorageTile(
+          controller: _downloadStorageController,
+          onOpenDownloads: (BuildContext tileContext) async {
+            await Navigator.of(tileContext).push(
+              MaterialPageRoute<void>(builder: (_) => const DownloadsScreen()),
+            );
+          },
+        );
+      case _SettingsEntry.autoDeleteReadDownloads:
+        return autoDeleteReadDownloadsSetting();
       case _SettingsEntry.localBackup:
         return const _LocalBackupSettingTile();
       case _SettingsEntry.cloudSync:

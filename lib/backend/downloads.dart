@@ -41,7 +41,35 @@ const String downloadsDirName = 'downloads';
 
 const String _downloadsTable = 'downloads';
 const String _downloadPagesTable = 'download_pages';
+const String _viewLogTable = 'view_log';
 const String _threadCountPropertyKey = 'download_thread_count';
+
+/// SQLite `properties` key storing the opt-in read-cleanup auto-delete flag.
+/// Defaults to off (`false`) unless explicitly enabled (`'true'`).
+const String autoDeleteReadDownloadsPropertyKey = 'autoDeleteReadDownloads';
+
+/// Returns `true` when a download is completed (not deleting, active, paused,
+/// or failed) and local reading progress (`lastPage`, 0-based) has reached or
+/// passed the final page of [pageCount].
+bool isDownloadFinishedReading({
+  required int status,
+  required bool deleting,
+  required int pageCount,
+  required int? lastPage,
+  int? viewedAt,
+}) {
+  if (deleting || status != downloadStatusSuccess || pageCount <= 0) {
+    return false;
+  }
+  if (lastPage == null || lastPage < 0) {
+    return false;
+  }
+  if (viewedAt != null && viewedAt <= 0) {
+    return false;
+  }
+  return lastPage >= pageCount - 1;
+}
+
 const int _defaultMaxRetryAttempts = 3;
 const Duration _defaultRetryBaseDelay = Duration(milliseconds: 300);
 const int _reconcileStatConcurrency = 16;
@@ -215,6 +243,7 @@ DownloadFailureDiagnostic classifyDownloadFailure(
     host: cleanHost,
   );
 }
+
 /// Fetches comic metadata (labels, tags, description) for [id] on [host].
 typedef DownloadComicInfoFetcher =
     Future<ComicInfoResult> Function({required String host, required int id});
@@ -414,6 +443,55 @@ Future<void> deleteDownloadsByIds({required Iterable<int> ids}) {
   return _manager.deleteDownloadsByIds(ids: ids);
 }
 
+/// Computes and caches the on-disk byte size of `dataDir/downloads/<id>`
+/// asynchronously.
+Future<int> downloadSizeBytesForComic({
+  required int id,
+  bool forceRefresh = false,
+}) {
+  return _manager.downloadSizeBytesForComic(id: id, forceRefresh: forceRefresh);
+}
+
+/// Computes and caches on-disk byte sizes for each comic ID in [ids]
+/// asynchronously without blocking the UI thread.
+Future<Map<int, int>> downloadSizeBytesByIds({
+  required Iterable<int> ids,
+  bool forceRefresh = false,
+}) {
+  return _manager.downloadSizeBytesByIds(ids: ids, forceRefresh: forceRefresh);
+}
+
+/// Computes the total on-disk byte size of `dataDir/downloads` asynchronously,
+/// completely separate from temporary `image_cache`.
+Future<int> totalDownloadsSizeBytes({bool forceRefresh = false}) {
+  return _manager.totalDownloadsSizeBytes(forceRefresh: forceRefresh);
+}
+
+/// Returns the set of comic IDs that have completed local downloads
+/// (`status == downloadStatusSuccess` and `deleting == 0`) whose reading
+/// progress in `view_log` has reached or passed the final page.
+Future<Set<int>> finishedReadDownloadIds({Iterable<int>? ids}) {
+  return _manager.finishedReadDownloadIds(ids: ids);
+}
+
+/// Deletes a completed offline download after reading finishes ONLY when the
+/// opt-in `autoDeleteReadDownloads` preference is explicitly enabled (`true`)
+/// and the download is completed, not deleting, and [lastPage] reached the
+/// final page.
+///
+/// Returns `true` if the download was deleted.
+Future<bool> maybeAutoDeleteFinishedDownload({
+  required int comicId,
+  required int lastPage,
+  bool? enabledOverride,
+}) {
+  return _manager.maybeAutoDeleteFinishedDownload(
+    comicId: comicId,
+    lastPage: lastPage,
+    enabledOverride: enabledOverride,
+  );
+}
+
 const int _pageCompletionFlushBatchSize = 16;
 const Duration _pageCompletionFlushDelay = Duration(milliseconds: 300);
 
@@ -573,6 +651,7 @@ class _DownloadManager {
   final List<Completer<void>> _idleCompleters = <Completer<void>>[];
 
   final Map<int, Future<void>> _localIoLocks = <int, Future<void>>{};
+  final Map<int, int> _comicSizeBytesCache = <int, int>{};
   Future<void> _dbWriteLock = Future<void>.value();
   int _stopGeneration = 0;
 
@@ -673,6 +752,7 @@ class _DownloadManager {
       _cancelAllInMemoryUnlocked();
       _boundDb = currentDb;
       _boundDataDirPath = currentDirPath;
+      _comicSizeBytesCache.clear();
       _concurrencyLoaded = false;
       _concurrency = defaultDownloadThreadCount;
       _syncBusyState();
@@ -727,6 +807,7 @@ class _DownloadManager {
     }
     await _dbWriteLock;
     _localIoLocks.clear();
+    _comicSizeBytesCache.clear();
     _syncBusyState();
   }
 
@@ -830,6 +911,230 @@ class _DownloadManager {
       }
     }
     return completed;
+  }
+
+  Future<Set<int>> finishedReadDownloadIds({Iterable<int>? ids}) async {
+    final database = _ensureBoundToCurrentStorage();
+    final result = <int>{};
+
+    void collectRows(List<Map<String, Object?>> rows) {
+      for (final row in rows) {
+        final id = _asInt(row['id']);
+        final status = _asInt(row['status']);
+        final deleting = _asInt(row['deleting']) != 0;
+        final pageCount = _asInt(row['page_count']);
+        final lastPage = row['last_page'] == null
+            ? -1
+            : _asInt(row['last_page']);
+        final viewedAt = _asInt(row['viewed_at']);
+        if (id > 0 &&
+            isDownloadFinishedReading(
+              status: status,
+              deleting: deleting,
+              pageCount: pageCount,
+              lastPage: lastPage,
+              viewedAt: viewedAt,
+            )) {
+          result.add(id);
+        }
+      }
+    }
+
+    if (ids == null) {
+      final rows = await database.rawQuery(
+        'SELECT d.id, d.status, d.deleting, d.page_count, '
+        'v.last_page, v.viewed_at '
+        'FROM $_downloadsTable d '
+        'INNER JOIN $_viewLogTable v ON v.comic_id = d.id '
+        'WHERE d.deleting = 0 AND d.status = ? AND d.page_count > 0 '
+        'AND v.viewed_at > 0 AND v.last_page >= d.page_count - 1',
+        <Object?>[downloadStatusSuccess],
+      );
+      collectRows(rows);
+      return result;
+    }
+
+    final uniqueIds = ids.where((id) => id > 0).toSet().toList(growable: false);
+    if (uniqueIds.isEmpty) {
+      return result;
+    }
+    const chunkSize = 500;
+    for (var start = 0; start < uniqueIds.length; start += chunkSize) {
+      if (!_isStorageActive(database)) {
+        break;
+      }
+      final end = start + chunkSize < uniqueIds.length
+          ? start + chunkSize
+          : uniqueIds.length;
+      final chunk = uniqueIds.sublist(start, end);
+      final placeholders = List<String>.filled(chunk.length, '?').join(',');
+      final rows = await database.rawQuery(
+        'SELECT d.id, d.status, d.deleting, d.page_count, '
+        'v.last_page, v.viewed_at '
+        'FROM $_downloadsTable d '
+        'INNER JOIN $_viewLogTable v ON v.comic_id = d.id '
+        'WHERE d.id IN ($placeholders) '
+        'AND d.deleting = 0 AND d.status = ? AND d.page_count > 0 '
+        'AND v.viewed_at > 0 AND v.last_page >= d.page_count - 1',
+        <Object?>[...chunk, downloadStatusSuccess],
+      );
+      collectRows(rows);
+    }
+    return result;
+  }
+
+  Future<int> _directorySizeBytes(Directory dir) async {
+    if (!await dir.exists()) {
+      return 0;
+    }
+    var total = 0;
+    try {
+      await for (final entity in dir.list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entity is File) {
+          try {
+            final len = await entity.length();
+            if (len > 0) {
+              total += len;
+            }
+          } on FileSystemException {
+            // Ignore files removed concurrently while scanning.
+          }
+        }
+      }
+    } on FileSystemException {
+      return total;
+    }
+    return total;
+  }
+
+  Future<int> downloadSizeBytesForComic({
+    required int id,
+    bool forceRefresh = false,
+  }) async {
+    _ensureBoundToCurrentStorage();
+    if (!forceRefresh) {
+      final cached = _comicSizeBytesCache[id];
+      if (cached != null) {
+        return cached;
+      }
+    }
+    final bytes = await _directorySizeBytes(_comicDirectory(id));
+    _comicSizeBytesCache[id] = bytes;
+    return bytes;
+  }
+
+  Future<Map<int, int>> downloadSizeBytesByIds({
+    required Iterable<int> ids,
+    bool forceRefresh = false,
+  }) async {
+    _ensureBoundToCurrentStorage();
+    final uniqueIds = ids.where((id) => id > 0).toSet().toList(growable: false);
+    final result = <int, int>{};
+    for (final id in uniqueIds) {
+      if (!forceRefresh) {
+        final cached = _comicSizeBytesCache[id];
+        if (cached != null) {
+          result[id] = cached;
+          continue;
+        }
+      }
+      final bytes = await _directorySizeBytes(_comicDirectory(id));
+      _comicSizeBytesCache[id] = bytes;
+      result[id] = bytes;
+    }
+    return result;
+  }
+
+  Future<int> totalDownloadsSizeBytes({bool forceRefresh = false}) async {
+    _ensureBoundToCurrentStorage();
+    final basePath = _boundDataDirPath ?? dataDir.path;
+    final downloadsRoot = Directory(p.join(basePath, downloadsDirName));
+    if (!await downloadsRoot.exists()) {
+      _comicSizeBytesCache.clear();
+      return 0;
+    }
+    var total = 0;
+    final seenComicIds = <int>{};
+    try {
+      await for (final entity in downloadsRoot.list(followLinks: false)) {
+        if (entity is Directory) {
+          final comicId = int.tryParse(p.basename(entity.path));
+          if (comicId != null && comicId > 0) {
+            seenComicIds.add(comicId);
+            if (!forceRefresh && _comicSizeBytesCache.containsKey(comicId)) {
+              total += _comicSizeBytesCache[comicId]!;
+              continue;
+            }
+            final dirBytes = await _directorySizeBytes(entity);
+            _comicSizeBytesCache[comicId] = dirBytes;
+            total += dirBytes;
+          } else {
+            total += await _directorySizeBytes(entity);
+          }
+        } else if (entity is File) {
+          try {
+            final len = await entity.length();
+            if (len > 0) {
+              total += len;
+            }
+          } on FileSystemException {
+            // Ignore files removed concurrently while scanning.
+          }
+        }
+      }
+    } on FileSystemException {
+      return total;
+    }
+    _comicSizeBytesCache.removeWhere((id, _) => !seenComicIds.contains(id));
+    return total;
+  }
+
+  Future<bool> maybeAutoDeleteFinishedDownload({
+    required int comicId,
+    required int lastPage,
+    bool? enabledOverride,
+  }) async {
+    if (comicId <= 0 || lastPage < 0) {
+      return false;
+    }
+    final database = _ensureBoundToCurrentStorage();
+    final enabled =
+        enabledOverride ??
+        (await readProperty(autoDeleteReadDownloadsPropertyKey)) == 'true';
+    if (!enabled || !_isStorageActive(database)) {
+      return false;
+    }
+    final rows = await database.query(
+      _downloadsTable,
+      columns: const <String>['status', 'deleting', 'page_count', 'page_down'],
+      where: 'id = ?',
+      whereArgs: <Object?>[comicId],
+      limit: 1,
+    );
+    if (rows.isEmpty || !_isStorageActive(database)) {
+      return false;
+    }
+    final row = rows.first;
+    final status = _asInt(row['status']);
+    final deleting = _asInt(row['deleting']) != 0;
+    final pageCount = _asInt(row['page_count']);
+    final pageDown = _asInt(row['page_down']);
+    if (pageDown < pageCount) {
+      return false;
+    }
+    if (!isDownloadFinishedReading(
+      status: status,
+      deleting: deleting,
+      pageCount: pageCount,
+      lastPage: lastPage,
+    )) {
+      return false;
+    }
+    await deleteDownloadById(id: comicId);
+    return true;
   }
 
   Future<ComicDownloadsRes> downloads() async {
@@ -2266,6 +2571,7 @@ class _DownloadManager {
           );
         }
       });
+      _comicSizeBytesCache.remove(state.id);
     });
   }
 
@@ -2411,6 +2717,7 @@ class _DownloadManager {
     Database database,
     int comicId,
   ) async {
+    _comicSizeBytesCache.remove(comicId);
     final dir = _comicDirectory(comicId);
     if (await dir.exists()) {
       try {

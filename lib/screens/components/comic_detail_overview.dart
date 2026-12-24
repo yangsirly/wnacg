@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 
 import '../../configs/content_convert.dart' show CcBuilder, ccConvert;
 
@@ -17,6 +18,7 @@ const Key comicDetailOverviewChapterRowKey = Key(
 const Key comicDetailOverviewFavoriteRowKey = Key(
   'COMIC_DETAIL_OVERVIEW_FAVORITE_ROW',
 );
+const Key comicDetailOverviewIdChipKey = Key('COMIC_DETAIL_OVERVIEW_ID_CHIP');
 
 const double _defaultCoverAspectRatio = 4.0 / 3.0;
 const double _minCoverAspectRatio = 1.12;
@@ -264,6 +266,8 @@ class ComicDetailOverview extends StatelessWidget {
     this.uploader,
     this.labels = const <String>[],
     this.chapterCount = 0,
+    this.comicId,
+    this.onCopyComicId,
   });
 
   final double coverWidth;
@@ -272,12 +276,34 @@ class ComicDetailOverview extends StatelessWidget {
   final Widget? uploader;
   final List<String> labels;
   final int chapterCount;
+  final int? comicId;
+  final VoidCallback? onCopyComicId;
+
+  Future<void> _defaultCopyComicId(BuildContext context, int id) async {
+    var copied = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: '$id'));
+      copied = true;
+    } on PlatformException {
+      // The clipboard was unavailable.
+    } on MissingPluginException {
+      // This platform does not support the clipboard.
+    }
+    if (!context.mounted || ModalRoute.of(context)?.isCurrent == false) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 2),
+        content: Text(copied ? '已复制编号 #$id' : '无法复制编号'),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final scaler = MediaQuery.textScalerOf(context);
     final textDirection = Directionality.of(context);
     final items = _resolveMetadataItems(labels, chapterCount);
+    final validComicId = (comicId != null && comicId! > 0) ? comicId : null;
     final minTitleLineHeight =
         scaler.scale(_minTitleFontSize) * _titleLineHeightFactor;
     return LayoutBuilder(
@@ -304,6 +330,43 @@ class ComicDetailOverview extends StatelessWidget {
             effectiveCoverWidth > 0 && sideWidth >= minimumMetadataWidth;
         final metadataWidth = sideBySideHint ? sideWidth : innerWidth;
         final uploader = this.uploader;
+        final Widget? metadataWidget;
+        if (items.isNotEmpty && validComicId != null) {
+          metadataWidget = Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _OverviewMetadataGroup(
+                items: items,
+                availableWidth: metadataWidth,
+              ),
+              const SizedBox(height: 6),
+              _ComicIdCopyChip(
+                comicId: validComicId,
+                onCopy:
+                    onCopyComicId ??
+                    () => _defaultCopyComicId(context, validComicId),
+              ),
+            ],
+          );
+        } else if (items.isNotEmpty) {
+          metadataWidget = _OverviewMetadataGroup(
+            items: items,
+            availableWidth: metadataWidth,
+          );
+        } else if (validComicId != null) {
+          metadataWidget = Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: _ComicIdCopyChip(
+              comicId: validComicId,
+              onCopy:
+                  onCopyComicId ??
+                  () => _defaultCopyComicId(context, validComicId),
+            ),
+          );
+        } else {
+          metadataWidget = null;
+        }
         return Padding(
           padding: EdgeInsets.fromLTRB(inset, 16, inset, 0),
           child: _OverviewHeaderLayout(
@@ -315,13 +378,10 @@ class ComicDetailOverview extends StatelessWidget {
             children: [
               _OverviewSlotWidget(slot: _OverviewSlot.cover, child: cover),
               _OverviewSlotWidget(slot: _OverviewSlot.title, child: title),
-              if (items.isNotEmpty)
+              if (metadataWidget != null)
                 _OverviewSlotWidget(
                   slot: _OverviewSlot.metadata,
-                  child: _OverviewMetadataGroup(
-                    items: items,
-                    availableWidth: metadataWidth,
-                  ),
+                  child: metadataWidget,
                 ),
               if (uploader != null)
                 _OverviewSlotWidget(
@@ -332,6 +392,68 @@ class ComicDetailOverview extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _ComicIdCopyChip extends StatelessWidget {
+  const _ComicIdCopyChip({required this.comicId, required this.onCopy});
+
+  final int comicId;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final onSurface = theme.colorScheme.onSurface;
+    final fillColor = onSurface.withValues(alpha: isDark ? 0.08 : 0.05);
+    final borderColor = onSurface.withValues(alpha: isDark ? 0.16 : 0.12);
+    final textColor = onSurface.withValues(alpha: isDark ? 0.86 : 0.80);
+    return Semantics(
+      button: true,
+      label: '复制编号 #$comicId',
+      onTap: onCopy,
+      onLongPress: onCopy,
+      child: Tooltip(
+        message: '复制编号',
+        child: Material(
+          key: comicDetailOverviewIdChipKey,
+          color: fillColor,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: borderColor),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onCopy,
+            onLongPress: onCopy,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      '#$comicId',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.25,
+                        fontWeight: FontWeight.w500,
+                        color: textColor,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(Icons.copy_rounded, size: 13, color: textColor),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

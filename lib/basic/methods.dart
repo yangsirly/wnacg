@@ -321,6 +321,36 @@ class Methods {
     return queue.deleteDownloadsByIds(ids: comicIds);
   }
 
+  Future<Map<int, int>> downloadSizeBytesByIds(
+    Iterable<int> comicIds, {
+    bool forceRefresh = false,
+  }) {
+    return queue.downloadSizeBytesByIds(
+      ids: comicIds,
+      forceRefresh: forceRefresh,
+    );
+  }
+
+  Future<int> totalDownloadsSizeBytes({bool forceRefresh = false}) {
+    return queue.totalDownloadsSizeBytes(forceRefresh: forceRefresh);
+  }
+
+  Future<Set<int>> finishedReadDownloadIds({Iterable<int>? ids}) {
+    return queue.finishedReadDownloadIds(ids: ids);
+  }
+
+  Future<bool> maybeAutoDeleteFinishedDownload({
+    required int comicId,
+    required int lastPage,
+    bool? enabledOverride,
+  }) {
+    return queue.maybeAutoDeleteFinishedDownload(
+      comicId: comicId,
+      lastPage: lastPage,
+      enabledOverride: enabledOverride,
+    );
+  }
+
   Future androidDownloadNotice(bool on) {
     if (!Platform.isAndroid) {
       return Future.value();

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -19,6 +20,7 @@ import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart' as login_state;
 import 'package:wnacg/configs/themes.dart' as app_themes;
 import 'package:wnacg/screens/comic_info_screen.dart';
+import 'package:wnacg/screens/components/comic_detail_overview.dart';
 import 'package:wnacg/screens/components/favorite_folder_picker.dart';
 import 'package:wnacg/screens/downloads_screen.dart';
 
@@ -934,6 +936,105 @@ void main() {
           }
           expect(tester.takeException(), isNull);
         }
+      },
+    );
+  });
+
+  group('Comic detail canonical link copy and comic ID chip', () {
+    test('buildCanonicalWnacgComicUrl formats clean mirror URLs and rejects invalid IDs or origins', () {
+      expect(
+        buildCanonicalWnacgComicUrl(
+          318492,
+          preferredHost: 'https://www.wnacg.site',
+        ),
+        'https://www.wnacg.site/photos-index-aid-318492.html',
+      );
+      expect(
+        buildCanonicalWnacgComicUrl(
+          318492,
+          preferredHost: 'https://user:pass@www.wnacg.site/extra?a=1#frag',
+        ),
+        '${host_config.activeHostOrNull() ?? host_config.defaultSiteHost}/photos-index-aid-318492.html',
+      );
+      expect(buildCanonicalWnacgComicUrl(0), isNull);
+      expect(buildCanonicalWnacgComicUrl(-5), isNull);
+    });
+
+    testWidgets(
+      'AppBar copy-link button and #<id> chip copy canonical URL and raw ID with SnackBar confirmation',
+      (tester) async {
+        final copied = <String>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async {
+            if (call.method == 'Clipboard.setData') {
+              copied.add(
+                (call.arguments as Map<Object?, Object?>)['text'] as String,
+              );
+              return null;
+            }
+            return null;
+          },
+        );
+        addTearDown(() {
+          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          );
+        });
+
+        site.setSiteHttpClient(
+          MockClient((request) async => _utf8Html(_validDetailHtml)),
+        );
+
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: ComicInfoScreen(
+              ComicSimple(
+                id: 318492,
+                cover: '',
+                title: '复制链接测试作品',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await _settleAsync(tester);
+
+        // Tap AppBar copy-link button.
+        final linkBtn = find.byKey(comicInfoCopyLinkButtonKey);
+        expect(linkBtn, findsOneWidget);
+        await tester.tap(linkBtn);
+        await tester.pumpAndSettle();
+        expect(
+          copied.last,
+          '${host_config.host}/photos-index-aid-318492.html',
+        );
+        expect(find.text('已复制链接'), findsOneWidget);
+
+        // Tap #<id> chip.
+        final idChip = find.byKey(comicDetailOverviewIdChipKey);
+        expect(idChip, findsOneWidget);
+        await tester.tap(idChip);
+        await tester.pumpAndSettle();
+        expect(copied.last, '318492');
+        expect(find.text('已复制编号 #318492'), findsOneWidget);
+
+        // Non-positive ID disables copy-link button and hides #<id> chip.
+        await tester.pumpWidget(
+          const MaterialApp(
+            key: ValueKey('invalid-id-detail'),
+            home: ComicInfoScreen(
+              ComicSimple(id: 0, cover: '', title: '无效编号作品', favouriteId: 0),
+            ),
+          ),
+        );
+        await _settleAsync(tester);
+        final disabledBtn = tester.widget<IconButton>(
+          find.byKey(comicInfoCopyLinkButtonKey),
+        );
+        expect(disabledBtn.onPressed, isNull);
+        expect(find.byKey(comicDetailOverviewIdChipKey), findsNothing);
       },
     );
   });

@@ -5,6 +5,7 @@ import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/downloads.dart'
     show
@@ -56,6 +57,7 @@ import 'components/series_detail_preview.dart';
 import 'download_info_screen.dart';
 import 'downloads_screen.dart';
 import 'favourite_screen.dart';
+import 'search_screen.dart';
 
 const Key comicInfoCoverTapKey = Key('COMIC_INFO_COVER_TAP');
 const Key comicInfoUploaderLinkKey = Key('COMIC_INFO_UPLOADER_LINK');
@@ -120,6 +122,24 @@ const Key comicInfoQuickActionsKey = Key('COMIC_INFO_QUICK_ACTIONS');
 const Key comicInfoLaterButtonKey = Key('COMIC_INFO_LATER_BUTTON');
 const Key comicInfoCommentsButtonKey = Key('COMIC_INFO_COMMENTS_BUTTON');
 const Key comicInfoDownloadBusyKey = Key('COMIC_INFO_DOWNLOAD_BUSY');
+const Key comicInfoCopyLinkButtonKey = Key('COMIC_INFO_COPY_LINK_BUTTON');
+
+/// Builds a clean canonical HTTPS detail URL for [comicId] using
+/// [preferredHost], falling back to the active mirror origin or
+/// [host_config.defaultSiteHost].
+///
+/// Returns `null` when [comicId] is not positive. Strips credentials, query
+/// parameters, and fragments via [host_config.normalizeValidHttpsHost].
+String? buildCanonicalWnacgComicUrl(int comicId, {String? preferredHost}) {
+  if (comicId <= 0) return null;
+  final origin =
+      host_config.normalizeValidHttpsHost(preferredHost ?? '') ??
+      host_config.normalizeValidHttpsHost(
+        host_config.activeHostOrNull() ?? '',
+      ) ??
+      host_config.defaultSiteHost;
+  return '$origin/photos-index-aid-$comicId.html';
+}
 
 /// 写入后的同夹回查最多读取的页数：覆盖第 2 页成员，但不遍历整个收藏库；
 /// 超出范围时保留“待确认”，不猜成功。
@@ -926,10 +946,17 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
   }
 
   Widget _buildScaffold(BuildContext context) {
+    final canCopyComic = widget.comicSimple.id > 0;
     return Scaffold(
       appBar: AppBar(
         title: CcText(widget.comicSimple.title),
         actions: [
+          IconButton(
+            key: comicInfoCopyLinkButtonKey,
+            tooltip: '复制链接',
+            onPressed: canCopyComic ? () => unawaited(_copyComicLink()) : null,
+            icon: const Icon(Icons.link_rounded),
+          ),
           FutureBuilder<site.ComicDetailResult>(
             future: _detailFuture,
             builder:
@@ -1477,6 +1504,12 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
                     title: _buildHeaderTitle(),
                     labels: labels,
                     chapterCount: chapters.length,
+                    comicId: widget.comicSimple.id > 0
+                        ? widget.comicSimple.id
+                        : null,
+                    onCopyComicId: widget.comicSimple.id > 0
+                        ? () => unawaited(_copyComicId())
+                        : null,
                     uploader: _buildUploader(
                       context: context,
                       item: item,
@@ -2057,6 +2090,41 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
         },
       ),
     );
+  }
+
+  Future<void> _copyComicLink() async {
+    final url = buildCanonicalWnacgComicUrl(
+      widget.comicSimple.id,
+      preferredHost: _detailHost,
+    );
+    if (url == null) return;
+    var copied = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: url));
+      copied = true;
+    } on PlatformException {
+      // Clipboard unavailable.
+    } on MissingPluginException {
+      // Platform does not support clipboard.
+    }
+    if (!mounted) return;
+    _showDetailFeedback(copied ? '已复制链接' : '无法复制链接');
+  }
+
+  Future<void> _copyComicId() async {
+    final id = widget.comicSimple.id;
+    if (id <= 0) return;
+    var copied = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: '$id'));
+      copied = true;
+    } on PlatformException {
+      // Clipboard unavailable.
+    } on MissingPluginException {
+      // Platform does not support clipboard.
+    }
+    if (!mounted) return;
+    _showDetailFeedback(copied ? '已复制编号 #$id' : '无法复制编号');
   }
 
   void _showDetailFeedback(String message, {Key? key, SnackBarAction? action}) {
@@ -4401,6 +4469,24 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
             MaterialPageRoute(
               builder: (BuildContext context) {
                 return BrowserScreen(tag: rawTag);
+              },
+            ),
+          );
+        },
+        onSearchKeyword: (rawTag) {
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (BuildContext context) {
+                return SearchScreen(keyword: rawTag);
+              },
+            ),
+          );
+        },
+        onExcludeTag: (rawTag) {
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (BuildContext context) {
+                return SearchScreen(initialExcludedTags: <String>[rawTag]);
               },
             ),
           );

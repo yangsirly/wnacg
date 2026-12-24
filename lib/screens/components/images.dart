@@ -24,10 +24,13 @@ import '../file_photo_view_screen.dart';
 import 'ai_reader.dart';
 import 'feed_prefetch_controller.dart' show FeedVisibilityScope;
 import 'reader_trim_detector.dart'
-    show ReaderTrimEdges, detectPairedWhiteMargins;
+    show ReaderTrimEdges, detectReaderTrimFromRgba;
 
 export 'reader_trim_detector.dart'
-    show ReaderTrimEdges, detectPairedWhiteMargins;
+    show
+        ReaderTrimEdges,
+        detectPairedWhiteMargins,
+        detectReaderTrimMargins;
 
 const coverWidth = 300;
 const coverHeight = 400;
@@ -127,22 +130,16 @@ Future<ReaderTrimEdges?> _detectReaderTrim(String path) async {
       image = frame.image;
       final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
       if (data == null || image.width <= 0 || image.height <= 0) return null;
-      final rgba = data.buffer.asUint8List(
-        data.offsetInBytes,
-        data.lengthInBytes,
+      final rgba = Uint8List.fromList(
+        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
       );
-      final gray = List<int>.generate(image.width * image.height, (i) {
-        final offset = i * 4;
-        return ((rgba[offset] * 299 +
-                    rgba[offset + 1] * 587 +
-                    rgba[offset + 2] * 114) /
-                1000)
-            .round();
-      }, growable: false);
-      return detectPairedWhiteMargins(
-        grayscale: gray,
-        width: image.width,
-        height: image.height,
+      return await compute<Map<String, Object>, ReaderTrimEdges?>(
+        detectReaderTrimFromRgba,
+        <String, Object>{
+          'rgba': rgba,
+          'width': image.width,
+          'height': image.height,
+        },
       );
     } catch (_) {
       return null;
@@ -163,6 +160,28 @@ Future<ReaderTrimEdges?> _detectReaderTrim(String path) async {
     _readerTrimCache.remove(_readerTrimCache.keys.first);
   }
   return detected;
+}
+
+/// Non-destructively detects four-edge scanner borders for a cached or offline
+/// page URL using the bounded LRU cache and background isolate scanner.
+Future<ReaderTrimEdges?> detectReaderTrimForUrl(String url) async {
+  try {
+    final cached = _lookupResolvedImage(url, ignoreFormat: true);
+    String? localPath;
+    if (cached != null &&
+        await _isResolvedImageValidOnDiskAsync(cached.localPath)) {
+      localPath = cached.localPath;
+    } else {
+      final epoch = methods.imageCacheEpoch;
+      final resolved = await methods.cacheImage(url);
+      _rememberResolvedImage(url, resolved, expectedEpoch: epoch);
+      localPath = resolved.localPath;
+    }
+    if (localPath.isEmpty) return null;
+    return await _detectReaderTrim(localPath);
+  } catch (_) {
+    return null;
+  }
 }
 
 final LinkedHashMap<String, _ResolvedImageMemoryEntry>
@@ -949,8 +968,9 @@ class ComicImageProvider extends ImageProvider<ComicImageProvider> {
 //
 @visibleForTesting
 Size readerTrimmedSize(Size original, ReaderTrimEdges edges) {
-  final retainedFraction = 1 - edges.left - edges.right;
-  return Size(original.width * retainedFraction, original.height);
+  final retainedW = (1.0 - edges.left - edges.right).clamp(0.01, 1.0);
+  final retainedH = (1.0 - edges.top - edges.bottom).clamp(0.01, 1.0);
+  return Size(original.width * retainedW, original.height * retainedH);
 }
 
 class ComicImage extends StatefulWidget {
@@ -1340,7 +1360,7 @@ class _ComicImageState extends State<ComicImage> {
     CacheImageResult image,
     int generation,
   ) async {
-    if (!widget.trimReaderMargins || isOfflineDownloadUrl(widget.url)) {
+    if (!widget.trimReaderMargins) {
       _readerTrimEdges = null;
       _readerTrimPath = null;
       _reportTrueSize(Size(image.width.toDouble(), image.height.toDouble()));
@@ -1959,18 +1979,21 @@ Widget buildFile(
       ? ResizeImage.resizeIfNeeded(cacheWidth, null, baseProvider)
       : baseProvider;
   final edges = cropEdges;
-  final edgeTotal = edges == null ? 0.0 : edges.left + edges.right;
-  final retainedFraction = 1 - edgeTotal;
-  final trimEdges =
-      edges != null && width != null && edgeTotal > 0 && retainedFraction > 0
-      ? edges
-      : null;
-  final shouldTrim = trimEdges != null;
-  final expandedWidth = shouldTrim ? width! / retainedFraction : width;
+  final edgeHorizontal = edges == null ? 0.0 : edges.left + edges.right;
+  final edgeVertical = edges == null ? 0.0 : edges.top + edges.bottom;
+  final retainedW = 1.0 - edgeHorizontal;
+  final retainedH = 1.0 - edgeVertical;
+  final hasHorizontalTrim =
+      edges != null && width != null && edgeHorizontal > 0 && retainedW > 0;
+  final hasVerticalTrim =
+      edges != null && height != null && edgeVertical > 0 && retainedH > 0;
+  final shouldTrim = hasHorizontalTrim || hasVerticalTrim;
+  final expandedWidth = hasHorizontalTrim ? width / retainedW : width;
+  final expandedHeight = hasVerticalTrim ? height / retainedH : height;
   Widget image = Image(
     image: imageProvider,
     width: expandedWidth,
-    height: height,
+    height: expandedHeight,
     gaplessPlayback: true,
     frameBuilder: loadingBuilder == null && onImageLoaded == null
         ? null
@@ -1995,16 +2018,22 @@ Widget buildFile(
     fit: shouldTrim ? BoxFit.contain : fit,
   );
   if (shouldTrim) {
+    final alignX = hasHorizontalTrim
+        ? (2 * edges.left / edgeHorizontal) - 1
+        : 0.0;
+    final alignY = hasVerticalTrim
+        ? (2 * edges.top / edgeVertical) - 1
+        : 0.0;
     image = SizedBox(
       width: width,
       height: height,
       child: ClipRect(
         child: OverflowBox(
-          alignment: Alignment((2 * trimEdges.left / edgeTotal) - 1, 0),
+          alignment: Alignment(alignX, alignY),
           minWidth: expandedWidth,
           maxWidth: expandedWidth,
-          minHeight: height,
-          maxHeight: height,
+          minHeight: expandedHeight,
+          maxHeight: expandedHeight,
           child: image,
         ),
       ),

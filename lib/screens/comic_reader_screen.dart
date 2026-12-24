@@ -31,17 +31,20 @@ import '../../configs/reader_direction.dart';
 import '../../configs/reader_keep_screen_on.dart';
 import '../../configs/reader_scroll_by_screen_percentage.dart';
 import '../../configs/reader_slider_position.dart';
+import '../../configs/reader_tap_zone.dart';
 import '../../configs/reader_two_page_direction.dart';
 import '../../configs/reader_type.dart';
 import '../../configs/reader_trim.dart';
 import '../../configs/reader_side_inset.dart';
 import '../../configs/reader_wheel.dart';
+import '../../configs/reader_wide_page.dart';
 import '../../configs/reader_zoom_scale.dart';
 import '../../configs/two_page_direction.dart';
 import '../../configs/two_page_single_cover.dart';
 import '../configs/app_orientation.dart';
 import '../configs/appearance.dart' show AppAppearanceTheme, appearance;
 import '../configs/full_screen_page_number.dart';
+import '../configs/download_read_auto_clean.dart' show autoDeleteReadDownloads;
 import '../configs/drag_region_lock.dart';
 import '../configs/gesture_speed.dart';
 import '../configs/no_reader_anime.dart';
@@ -59,7 +62,10 @@ import 'components/images.dart';
 import 'components/reader_press_zoom.dart';
 import 'components/reader_position.dart';
 import 'components/reader_prefetch.dart';
+import 'components/reader_scale_helper.dart';
+import 'components/reader_tap_zone_overlay.dart';
 import 'components/reader_wheel.dart';
+import 'components/reader_wide_page_layout.dart';
 import 'file_photo_view_screen.dart';
 import '../configs/webtoon_scroll_mode.dart';
 import '../backend/cloud_sync/cloud_sync_activity.dart';
@@ -211,9 +217,21 @@ void _releaseKeepScreenOn() {
 class _ComicReaderScreenState extends State<ComicReaderScreen>
     with WidgetsBindingObserver {
   late final _ReaderProgressQueue _progress;
+  int _maxPageIndexReached = 0;
+
+  void _handleReaderProgress(int index) {
+    if (index > _maxPageIndexReached) {
+      _maxPageIndexReached = index;
+    }
+    _progress.enqueue(index);
+  }
+
   late ReaderType _readerType;
   late ReaderDirection _readerDirection;
   late bool _twoPageSingleCover;
+  late bool _splitWidePages;
+  late bool _invertWidePageSplit;
+  late bool _rotateWidePages;
   late Future<ComicPagesResult> _resultFuture;
   late final Future<ReaderPosition?> _positionFuture;
   late int _startIndex;
@@ -428,6 +446,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       _readerType = effective.type;
       _readerDirection = effective.direction;
       _twoPageSingleCover = effective.twoPageSingleCover;
+      _splitWidePages = effective.splitWidePages;
+      _invertWidePageSplit = effective.invertWidePageSplit;
+      _rotateWidePages = effective.rotateWidePages;
       _readerRevision++;
     });
   }
@@ -442,14 +463,19 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     readerKeepScreenOnNotifier.addListener(_syncKeepScreenOn);
     _syncKeepScreenOn();
     _startIndex = widget.initRank;
+    _maxPageIndexReached = widget.initRank < 0 ? 0 : widget.initRank;
     _fullScreenOnInit = widget.fullScreenOnInit;
     final effective = resolveReaderSettingsForComic(widget.comic.id);
     _readerType = effective.type;
     _readerDirection = effective.direction;
     _twoPageSingleCover = effective.twoPageSingleCover;
+    _splitWidePages = effective.splitWidePages;
+    _invertWidePageSplit = effective.invertWidePageSplit;
+    _rotateWidePages = effective.rotateWidePages;
     // Read before the existing initial progress write; do not delay page loading.
     _positionFuture = _loadPosition();
-    unawaited(loadReaderTrimEnabled());
+    unawaited(loadAllReaderTrimSettings());
+    unawaited(loadReaderWidePageConfig());
     if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
       _keyboardFocusNode = FocusNode();
     }
@@ -491,6 +517,16 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       _releaseKeepScreenOn();
     }
     CloudSyncActivity.leaveReader();
+    if (autoDeleteReadDownloads) {
+      unawaited(
+        methods
+            .maybeAutoDeleteFinishedDownload(
+              comicId: widget.comic.id,
+              lastPage: _maxPageIndexReached,
+            )
+            .catchError((_) => false),
+      );
+    }
     _keyboardFocusNode?.dispose();
     _keyboardFocusNode = null;
     _restoreSystemUi();
@@ -655,10 +691,13 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                       completionWorkId: _completionEligible
                           ? widget.completionWorkId
                           : null,
-                      onProgress: _progress.enqueue,
+                      onProgress: _handleReaderProgress,
                       readerType: _readerType,
                       readerDirection: _readerDirection,
                       twoPageSingleCover: _twoPageSingleCover,
+                      splitWidePages: _splitWidePages,
+                      invertWidePageSplit: _invertWidePageSplit,
+                      rotateWidePages: _rotateWidePages,
                       fullScreenOnInit: _fullScreenOnInit,
                     ),
                   );
@@ -826,6 +865,9 @@ class _ComicReader extends StatefulWidget {
   final ReaderType readerType;
   final ReaderDirection readerDirection;
   final bool twoPageSingleCover;
+  final bool splitWidePages;
+  final bool invertWidePageSplit;
+  final bool rotateWidePages;
   final bool fullScreenOnInit;
 
   const _ComicReader({
@@ -837,6 +879,9 @@ class _ComicReader extends StatefulWidget {
     required this.readerType,
     required this.readerDirection,
     this.twoPageSingleCover = false,
+    this.splitWidePages = false,
+    this.invertWidePageSplit = false,
+    this.rotateWidePages = false,
     required this.fullScreenOnInit,
     required this.onProgress,
     this.chapters = const <ComicSimple>[],
@@ -912,6 +957,9 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
   bool _positionApplying = false;
   int _positionLayoutRetries = 0;
   bool _readerTrimEnabled = false;
+  bool _readerPagedTrimEnabled = false;
+  bool _showTapZoneOverlay = false;
+  Timer? _tapZoneOverlayTimer;
   Timer? _positionSettle;
 
   bool get _positionEligible => readerPositionModeEligible(
@@ -919,13 +967,46 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     readerDirection: widget.readerDirection,
   );
 
-  bool get _readerTrimEligible => _positionEligible;
+  bool get _readerTrimEligible => true;
+
+  String? get _currentSplitHalfBadge => null;
+
+  bool _stepGalleryPage(int delta) => false;
 
   void _onReaderTrimChanged() {
     if (!mounted || !_readerTrimEligible) return;
-    final enabled = readerTrimEnabled.value;
-    if (enabled != _readerTrimEnabled) {
-      setState(() => _readerTrimEnabled = enabled);
+    final webtoonEnabled = readerTrimEnabled.value;
+    final pagedEnabled = readerPagedTrimEnabled.value;
+    if (webtoonEnabled != _readerTrimEnabled ||
+        pagedEnabled != _readerPagedTrimEnabled) {
+      setState(() {
+        _readerTrimEnabled = webtoonEnabled;
+        _readerPagedTrimEnabled = pagedEnabled;
+      });
+    }
+  }
+
+  void _onReaderScaleOrTapZoneChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _triggerTapZoneOverlay() {
+    if (!mounted) return;
+    _tapZoneOverlayTimer?.cancel();
+    setState(() => _showTapZoneOverlay = true);
+    _tapZoneOverlayTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted && _showTapZoneOverlay) {
+        setState(() => _showTapZoneOverlay = false);
+      }
+    });
+  }
+
+  void _dismissTapZoneOverlay() {
+    if (!_showTapZoneOverlay) return;
+    _tapZoneOverlayTimer?.cancel();
+    _tapZoneOverlayTimer = null;
+    if (mounted) {
+      setState(() => _showTapZoneOverlay = false);
     }
   }
 
@@ -1401,9 +1482,24 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     _syncVolumeListen();
     readerBackgroundNotifier.addListener(_onReaderBackgroundChanged);
     readerSideInsetListenable.addListener(_onSideInsetChanged);
+    readerScaleTypeNotifier.addListener(_onReaderScaleOrTapZoneChanged);
+    readerZoomStartNotifier.addListener(_onReaderScaleOrTapZoneChanged);
+    readerTapZonePresetNotifier.addListener(_onReaderScaleOrTapZoneChanged);
+    readerTapZoneInvertNotifier.addListener(_onReaderScaleOrTapZoneChanged);
     if (_readerTrimEligible) {
       _readerTrimEnabled = readerTrimEnabled.value;
+      _readerPagedTrimEnabled = readerPagedTrimEnabled.value;
       readerTrimEnabled.addListener(_onReaderTrimChanged);
+      readerPagedTrimEnabled.addListener(_onReaderTrimChanged);
+    }
+    if (readerTapZoneShowOverlayOnStart &&
+        currentReaderControllerType == ReaderControllerType.threeArea) {
+      _showTapZoneOverlay = true;
+      _tapZoneOverlayTimer = Timer(const Duration(seconds: 2), () {
+        if (mounted && _showTapZoneOverlay) {
+          setState(() => _showTapZoneOverlay = false);
+        }
+      });
     }
     super.initState();
   }
@@ -1453,14 +1549,21 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
   void dispose() {
     _positionSettle?.cancel();
     _positionSettle = null;
+    _tapZoneOverlayTimer?.cancel();
+    _tapZoneOverlayTimer = null;
     _modalRoute = null;
     if (_prefetchRoute != null) routeObserver.unsubscribe(this);
     _prefetchRoute = null;
     _prefetch.dispose();
     readerBackgroundNotifier.removeListener(_onReaderBackgroundChanged);
     readerSideInsetListenable.removeListener(_onSideInsetChanged);
+    readerScaleTypeNotifier.removeListener(_onReaderScaleOrTapZoneChanged);
+    readerZoomStartNotifier.removeListener(_onReaderScaleOrTapZoneChanged);
+    readerTapZonePresetNotifier.removeListener(_onReaderScaleOrTapZoneChanged);
+    readerTapZoneInvertNotifier.removeListener(_onReaderScaleOrTapZoneChanged);
     if (_readerTrimEligible) {
       readerTrimEnabled.removeListener(_onReaderTrimChanged);
+      readerPagedTrimEnabled.removeListener(_onReaderTrimChanged);
     }
     _readerControllerEvent.unsubscribe(_onPageControl);
     volumeControllerNotifier.removeListener(_syncVolumeListen);
@@ -1494,6 +1597,9 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
           _needScrollBackward();
           break;
         }
+        if (_stepGalleryPage(-1)) {
+          break;
+        }
         if (widget.readerType == ReaderType.twoPageGallery) {
           final currentSpread = twoPageToSpread(
             current,
@@ -1520,6 +1626,9 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
         if (isWebToonReader &&
             currentWebToonScrollMode == WebToonScrollMode.screen) {
           _needScrollForward();
+          break;
+        }
+        if (_stepGalleryPage(1)) {
           break;
         }
         if (widget.readerType == ReaderType.twoPageGallery) {
@@ -1554,11 +1663,26 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
+    final stack = Stack(
       children: [
         _buildControllerBody(),
+        ReaderTapZoneOverlay(
+          visible: _showTapZoneOverlay,
+          preset: currentReaderTapZonePreset,
+          invert: currentReaderTapZoneInvert,
+          direction: widget.readerDirection,
+          reduceMotion: _noAnimation(),
+        ),
         IgnorePointer(child: _buildFullScreenPageFloating()),
       ],
+    );
+    if (!_showTapZoneOverlay) {
+      return stack;
+    }
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _dismissTapZoneOverlay(),
+      child: stack,
     );
   }
 
@@ -1669,8 +1793,11 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
           child: ValueListenableBuilder<int>(
             valueListenable: _currentNotifier,
             builder: (BuildContext context, int current, Widget? _) {
+              final halfBadge = _currentSplitHalfBadge;
+              final baseText =
+                  "${current + 1} / ${widget.pagesResult.pages.length}";
               return Text(
-                "${current + 1} / ${widget.pagesResult.pages.length}",
+                halfBadge == null ? baseText : "$baseText · $halfBadge",
                 style: const TextStyle(
                   color: Colors.white,
                   fontSize: 10,
@@ -1801,52 +1928,40 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
         return GestureDetector(
           behavior: HitTestBehavior.translucent,
           onTapUp: (TapUpDetails details) {
+            if (_pressZoomController.isActive ||
+                _pressZoomController.isTransforming) {
+              return;
+            }
+            if (_showTapZoneOverlay) {
+              _dismissTapZoneOverlay();
+              return;
+            }
             final width = constraints.maxWidth;
             final height = constraints.maxHeight;
             if (width <= 0 || height <= 0) return;
             final pos = details.localPosition;
-            switch (widget.readerDirection) {
-              case ReaderDirection.topToBottom:
-                final third = height / 3;
-                if (pos.dy < third) {
-                  _readerControllerEvent.broadcast(
-                    _ReaderControllerEventArgs("UP"),
-                  );
-                } else if (pos.dy < third * 2) {
-                  _onFullScreenChange(!_fullScreen);
-                } else {
-                  _readerControllerEvent.broadcast(
-                    _ReaderControllerEventArgs("DOWN"),
-                  );
-                }
+            final action = resolveTapZoneAction(
+              nx: pos.dx / width,
+              ny: pos.dy / height,
+              preset: currentReaderTapZonePreset,
+              invert: currentReaderTapZoneInvert,
+              direction: widget.readerDirection,
+            );
+            switch (action) {
+              case ReaderTapZoneAction.prev:
+                _readerControllerEvent.broadcast(
+                  _ReaderControllerEventArgs("UP"),
+                );
                 break;
-              case ReaderDirection.leftToRight:
-                final third = width / 3;
-                if (pos.dx < third) {
-                  _readerControllerEvent.broadcast(
-                    _ReaderControllerEventArgs("UP"),
-                  );
-                } else if (pos.dx < third * 2) {
-                  _onFullScreenChange(!_fullScreen);
-                } else {
-                  _readerControllerEvent.broadcast(
-                    _ReaderControllerEventArgs("DOWN"),
-                  );
-                }
+              case ReaderTapZoneAction.next:
+                _readerControllerEvent.broadcast(
+                  _ReaderControllerEventArgs("DOWN"),
+                );
                 break;
-              case ReaderDirection.rightToLeft:
-                final third = width / 3;
-                if (pos.dx < third) {
-                  _readerControllerEvent.broadcast(
-                    _ReaderControllerEventArgs("DOWN"),
-                  );
-                } else if (pos.dx < third * 2) {
-                  _onFullScreenChange(!_fullScreen);
-                } else {
-                  _readerControllerEvent.broadcast(
-                    _ReaderControllerEventArgs("UP"),
-                  );
-                }
+              case ReaderTapZoneAction.menu:
+                _onFullScreenChange(!_fullScreen);
+                break;
+              case ReaderTapZoneAction.none:
                 break;
             }
           },
@@ -2220,6 +2335,9 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     final openedDirection = widget.readerDirection;
     final openedType = widget.readerType;
     final openedSingleCover = widget.twoPageSingleCover;
+    final openedSplitWide = widget.splitWidePages;
+    final openedInvertSplit = widget.invertWidePageSplit;
+    final openedRotateWide = widget.rotateWidePages;
     final pageOptions = _currentPageOptions();
     final pageSummary = pageOptions.isEmpty
         ? null
@@ -2243,6 +2361,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
               hasOverride: hasComicReaderOverride(widget.comic.id),
               currentPageSummary: pageSummary,
               scrollController: scrollController,
+              onPreviewTapZoneOverlay: _triggerTapZoneOverlay,
               onPreviewCurrentImage: pageOptions.isEmpty
                   ? null
                   : () async {
@@ -2267,7 +2386,10 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     final layoutChanged =
         openedDirection != effective.direction ||
         openedType != effective.type ||
-        openedSingleCover != effective.twoPageSingleCover;
+        openedSingleCover != effective.twoPageSingleCover ||
+        openedSplitWide != effective.splitWidePages ||
+        openedInvertSplit != effective.invertWidePageSplit ||
+        openedRotateWide != effective.rotateWidePages;
     if (shouldPreview == true) {
       if (layoutChanged) {
         widget.reload(_currentNotifier.value, _fullScreen);
@@ -2717,9 +2839,13 @@ class ReaderSettingCapabilities {
   final bool isMobilePlatform;
   final bool isAndroidPlatform;
   final bool isTwoPageMode;
+  final bool isSinglePageGallery;
+  final bool isPagedGallery;
   final bool isContinuousScroll;
   final bool isFreeZoom;
   final bool showReaderTrim;
+  final bool showWidePageControls;
+  final bool showPagedScaleControls;
   final bool showSideInsetSection;
   final bool showContinuousScrollSection;
   final bool showScrollByScreenPercentage;
@@ -2734,9 +2860,13 @@ class ReaderSettingCapabilities {
     required this.isMobilePlatform,
     required this.isAndroidPlatform,
     required this.isTwoPageMode,
+    required this.isSinglePageGallery,
+    required this.isPagedGallery,
     required this.isContinuousScroll,
     required this.isFreeZoom,
     required this.showReaderTrim,
+    required this.showWidePageControls,
+    required this.showPagedScaleControls,
     required this.showSideInsetSection,
     required this.showContinuousScrollSection,
     required this.showScrollByScreenPercentage,
@@ -2758,14 +2888,15 @@ class ReaderSettingCapabilities {
         platform == TargetPlatform.android || platform == TargetPlatform.iOS;
     final isAndroidPlatform = platform == TargetPlatform.android;
     final isTwoPageMode = readerType == ReaderType.twoPageGallery;
+    final isSinglePageGallery = readerType == ReaderType.gallery;
+    final isPagedGallery = isSinglePageGallery || isTwoPageMode;
     final isContinuousScroll =
         readerType == ReaderType.webtoon ||
         readerType == ReaderType.webToonFreeZoom;
     final isFreeZoom = readerType == ReaderType.webToonFreeZoom;
-    final showReaderTrim = readerPositionModeEligible(
-      readerType: readerType,
-      readerDirection: readerDirection,
-    );
+    const showReaderTrim = true;
+    final showWidePageControls = isPagedGallery;
+    final showPagedScaleControls = isPagedGallery;
     final showScrollByScreenPercentage =
         isContinuousScroll && webToonScrollMode == WebToonScrollMode.screen;
     final showZoomMaxScale = readerType != ReaderType.webtoon;
@@ -2776,9 +2907,13 @@ class ReaderSettingCapabilities {
       isMobilePlatform: isMobilePlatform,
       isAndroidPlatform: isAndroidPlatform,
       isTwoPageMode: isTwoPageMode,
+      isSinglePageGallery: isSinglePageGallery,
+      isPagedGallery: isPagedGallery,
       isContinuousScroll: isContinuousScroll,
       isFreeZoom: isFreeZoom,
       showReaderTrim: showReaderTrim,
+      showWidePageControls: showWidePageControls,
+      showPagedScaleControls: showPagedScaleControls,
       showSideInsetSection: true,
       showContinuousScrollSection: isContinuousScroll,
       showScrollByScreenPercentage: showScrollByScreenPercentage,
@@ -2801,6 +2936,7 @@ class _SettingPanel extends StatefulWidget {
   final String? currentPageSummary;
   final ScrollController? scrollController;
   final Future<bool> Function()? onPreviewCurrentImage;
+  final VoidCallback? onPreviewTapZoneOverlay;
 
   const _SettingPanel({
     required this.comicId,
@@ -2808,6 +2944,7 @@ class _SettingPanel extends StatefulWidget {
     this.currentPageSummary,
     this.scrollController,
     this.onPreviewCurrentImage,
+    this.onPreviewTapZoneOverlay,
   });
 
   @override
@@ -2953,6 +3090,15 @@ class _SettingPanelState extends State<_SettingPanel> {
     final activeSingleCover = isComicScope
         ? effectiveForComic.twoPageSingleCover
         : twoPageSingleCover;
+    final activeSplitWide = isComicScope
+        ? effectiveForComic.splitWidePages
+        : readerSplitWidePages.value;
+    final activeInvertSplit = isComicScope
+        ? effectiveForComic.invertWidePageSplit
+        : readerInvertWidePageSplit.value;
+    final activeRotateWide = isComicScope
+        ? effectiveForComic.rotateWidePages
+        : readerRotateWidePages.value;
     final hasActiveOverride = effectiveForComic.hasOverride;
     final panelTheme = _buildSettingPanelTheme(Theme.of(context));
     final capabilities = ReaderSettingCapabilities.resolve(
@@ -3111,6 +3257,8 @@ class _SettingPanelState extends State<_SettingPanel> {
                             Text(
                               isTwoPageMode
                                   ? '仅以下三项可单独为本漫画保存，其余设置均全局生效'
+                                  : capabilities.isSinglePageGallery
+                                  ? '以下排版与宽图跨页设置可单独为本漫画保存，其余设置均全局生效'
                                   : '仅以下两项可单独为本漫画保存，其余设置均全局生效',
                               style: const TextStyle(
                                 color: Colors.white70,
@@ -3287,6 +3435,74 @@ class _SettingPanelState extends State<_SettingPanel> {
                                 },
                               ),
                             ],
+                            if (capabilities.isSinglePageGallery) ...[
+                              const Divider(color: Colors.white12, height: 1),
+                              SwitchListTile(
+                                key: const ValueKey<String>(
+                                  'reader_setting_split_wide_pages',
+                                ),
+                                contentPadding: EdgeInsets.zero,
+                                secondary: const Icon(
+                                  Icons.vertical_split_outlined,
+                                ),
+                                title: const Text('切分宽图跨页'),
+                                subtitle: const Text(
+                                  '将双页跨页图按阅读方向自动拆分为两页显示，不修改原图',
+                                ),
+                                value: activeSplitWide,
+                                onChanged: (v) async {
+                                  if (isComicScope) {
+                                    await setComicReaderSplitWidePagesOverride(
+                                      widget.comicId,
+                                      v,
+                                    );
+                                  } else {
+                                    await setReaderSplitWidePages(v);
+                                  }
+                                  if (mounted) setState(() {});
+                                },
+                              ),
+                              const Divider(color: Colors.white12, height: 1),
+                              _switchTile(
+                                key: const ValueKey<String>(
+                                  'reader_setting_invert_wide_split',
+                                ),
+                                icon: Icons.swap_horiz_outlined,
+                                title: "反转跨页切分顺序",
+                                value: activeInvertSplit,
+                                onChanged: (v) async {
+                                  if (isComicScope) {
+                                    await setComicReaderInvertWidePageSplitOverride(
+                                      widget.comicId,
+                                      v,
+                                    );
+                                  } else {
+                                    await setReaderInvertWidePageSplit(v);
+                                  }
+                                  if (mounted) setState(() {});
+                                },
+                              ),
+                              const Divider(color: Colors.white12, height: 1),
+                              _switchTile(
+                                key: const ValueKey<String>(
+                                  'reader_setting_rotate_wide_pages',
+                                ),
+                                icon: Icons.rotate_90_degrees_cw_outlined,
+                                title: "竖屏自动旋转宽图",
+                                value: activeRotateWide,
+                                onChanged: (v) async {
+                                  if (isComicScope) {
+                                    await setComicReaderRotateWidePagesOverride(
+                                      widget.comicId,
+                                      v,
+                                    );
+                                  } else {
+                                    await setReaderRotateWidePages(v);
+                                  }
+                                  if (mounted) setState(() {});
+                                },
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -3325,7 +3541,12 @@ class _SettingPanelState extends State<_SettingPanel> {
                       ),
                     ),
                     _sectionSubHeader('显示与护眼'),
-                    if (capabilities.showReaderTrim) const ReaderTrimSetting(),
+                    if (capabilities.showReaderTrim) ...[
+                      if (capabilities.showContinuousScrollSection)
+                        const ReaderTrimSetting()
+                      else
+                        const ReaderPagedTrimSetting(),
+                    ],
                     _switchTile(
                       key: const ValueKey<String>('reader_setting_dim_enabled'),
                       icon: Icons.brightness_4_outlined,
@@ -3396,6 +3617,104 @@ class _SettingPanelState extends State<_SettingPanel> {
                       value: currentReaderControllerTypeName(),
                       onTap: () async {
                         await chooseReaderControllerType(context);
+                        if (mounted) setState(() {});
+                      },
+                    ),
+                    Padding(
+                      key: const ValueKey<String>(
+                        'reader_setting_tap_zone_section',
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 6,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          const Padding(
+                            padding: EdgeInsets.only(bottom: 8),
+                            child: Text(
+                              '触控分区方案',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              for (final preset in ReaderTapZonePreset.values)
+                                ChoiceChip(
+                                  key: ValueKey<String>(
+                                    'reader_tap_zone_preset_${preset.name}',
+                                  ),
+                                  label: Text(readerTapZonePresetName(preset)),
+                                  selected:
+                                      currentReaderTapZonePreset == preset,
+                                  onSelected: (selected) async {
+                                    if (!selected) return;
+                                    await setReaderTapZonePreset(preset);
+                                    widget.onPreviewTapZoneOverlay?.call();
+                                    if (mounted) setState(() {});
+                                  },
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          const Padding(
+                            padding: EdgeInsets.only(bottom: 6),
+                            child: Text(
+                              '反转触控分区',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          SegmentedButton<ReaderTapZoneInvert>(
+                            key: const ValueKey<String>(
+                              'reader_setting_tap_zone_invert',
+                            ),
+                            showSelectedIcon: false,
+                            segments: [
+                              for (final invert in ReaderTapZoneInvert.values)
+                                ButtonSegment<ReaderTapZoneInvert>(
+                                  value: invert,
+                                  label: Text(
+                                    readerTapZoneInvertName(invert),
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                            ],
+                            selected: <ReaderTapZoneInvert>{
+                              currentReaderTapZoneInvert,
+                            },
+                            onSelectionChanged: (selection) async {
+                              if (selection.isEmpty) return;
+                              await setReaderTapZoneInvert(selection.first);
+                              widget.onPreviewTapZoneOverlay?.call();
+                              if (mounted) setState(() {});
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                    _switchTile(
+                      key: const ValueKey<String>(
+                        'reader_setting_tap_zone_overlay',
+                      ),
+                      icon: Icons.grid_view_outlined,
+                      title: "打开章节时显示触控分区提示",
+                      value: readerTapZoneShowOverlayOnStart,
+                      onChanged: (v) async {
+                        await setReaderTapZoneShowOverlayOnStart(v);
+                        if (v) {
+                          widget.onPreviewTapZoneOverlay?.call();
+                        }
                         if (mounted) setState(() {});
                       },
                     ),
@@ -3605,6 +3924,104 @@ class _SettingPanelState extends State<_SettingPanel> {
                     if (capabilities.showZoomGestureSection) ...[
                       const Divider(color: Colors.white24),
                       _sectionSubHeader('缩放与手势'),
+                      if (capabilities.showPagedScaleControls)
+                        Padding(
+                          key: const ValueKey<String>(
+                            'reader_setting_paged_scale_section',
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 6,
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              const Padding(
+                                padding: EdgeInsets.only(bottom: 8),
+                                child: Text(
+                                  '翻页缩放方式',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: [
+                                  for (final scaleType
+                                      in ReaderScaleType.values)
+                                    ChoiceChip(
+                                      key: ValueKey<String>(
+                                        'reader_scale_type_${scaleType.name}',
+                                      ),
+                                      label: Text(
+                                        readerScaleTypeName(scaleType),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      selected:
+                                          currentReaderScaleType == scaleType,
+                                      onSelected: (selected) async {
+                                        if (!selected) return;
+                                        await setReaderScaleType(scaleType);
+                                        if (mounted) setState(() {});
+                                      },
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 12),
+                              const Padding(
+                                padding: EdgeInsets.only(bottom: 6),
+                                child: Text(
+                                  '缩放起始位置',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                              SegmentedButton<ReaderZoomStart>(
+                                key: const ValueKey<String>(
+                                  'reader_setting_zoom_start',
+                                ),
+                                showSelectedIcon: false,
+                                segments: [
+                                  for (final start in ReaderZoomStart.values)
+                                    ButtonSegment<ReaderZoomStart>(
+                                      value: start,
+                                      label: Text(
+                                        readerZoomStartName(start),
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                    ),
+                                ],
+                                selected: <ReaderZoomStart>{
+                                  currentReaderZoomStart,
+                                },
+                                onSelectionChanged: (selection) async {
+                                  if (selection.isEmpty) return;
+                                  await setReaderZoomStart(selection.first);
+                                  if (mounted) setState(() {});
+                                },
+                              ),
+                              if (currentReaderZoomStart ==
+                                  ReaderZoomStart.automatic)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 6),
+                                  child: Text(
+                                    '当前阅读方向（${readerDirectionName(activeDirection, context)}）将自动从${readerZoomStartName(resolveEffectiveZoomStart(ReaderZoomStart.automatic, activeDirection))}开始',
+                                    style: const TextStyle(
+                                      color: Colors.white60,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
                       if (capabilities.showFreeZoomControls)
                         _sliderTile(
                           icon: Icons.zoom_out_map,
@@ -4138,9 +4555,7 @@ class _ComicReaderWebToonState extends _ComicReaderState {
                       child: ComicImage(
                         url: pageUrl,
                         trimReaderMargins:
-                            vertical &&
                             _readerTrimEnabled &&
-                            !isOfflineDownloadUrl(pageUrl) &&
                             !shouldUseAiPageImageProvider(
                               AiReaderScope.of(context),
                               pageUrl,
@@ -4215,6 +4630,9 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
   late final ReaderWheel _wheel;
   PhotoViewScaleState _wheelScale = PhotoViewScaleState.initial;
   int? _galleryStamp;
+  Size _lastGalleryViewport = Size.zero;
+  final Map<int, PhotoViewController> _photoControllers =
+      <int, PhotoViewController>{};
 
   bool get _wheelPageEnabled =>
       _wheelScale == PhotoViewScaleState.initial ||
@@ -4228,6 +4646,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
   int get _initialGalleryIndex;
   int _pageToGalleryIndex(int pageIndex);
   int _galleryIndexToCanonicalPage(int galleryIndex);
+  Size? _naturalSizeForGalleryIndex(int galleryIndex) => null;
   Object? get _extraGalleryStamp => null;
   Key get _canvasBackgroundKey;
   int? _loadingPlaceholderPageNumber();
@@ -4241,15 +4660,64 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
     super.initState();
   }
 
+  void _disposePhotoControllers() {
+    for (final ctrl in _photoControllers.values) {
+      ctrl.dispose();
+    }
+    _photoControllers.clear();
+  }
+
+  PhotoViewController _controllerForGalleryIndex(int index) {
+    return _photoControllers.putIfAbsent(index, () {
+      final controller = PhotoViewController();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _photoControllers[index] == controller) {
+          _applyScaleTransformForGalleryIndex(index);
+        }
+      });
+      return controller;
+    });
+  }
+
+  void _applyScaleTransformForGalleryIndex(int galleryIndex) {
+    final controller = _photoControllers[galleryIndex];
+    if (controller == null) return;
+    final viewport = _lastGalleryViewport;
+    if (viewport.width <= 0 || viewport.height <= 0) return;
+    final maxZoom = math.max(4.0, readerZoomMaxScale);
+    final imageSize = _naturalSizeForGalleryIndex(galleryIndex);
+    final dpr = mounted
+        ? (MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0)
+        : 1.0;
+    final transform = computeReaderInitialTransform(
+      scaleType: currentReaderScaleType,
+      zoomStart: currentReaderZoomStart,
+      direction: widget.readerDirection,
+      viewport: viewport,
+      imageSize: imageSize,
+      maxScaleMultiplier: maxZoom,
+      devicePixelRatio: dpr,
+    );
+    controller.updateMultiple(
+      scale: transform.scaleMultiplier,
+      position: transform.position,
+    );
+  }
+
   Widget _syncedGallery() {
     final stamp = Object.hash(
       readerSideInsetListenable.value,
       currentReaderControllerType,
       readerZoomMaxScale,
+      currentReaderScaleType,
+      currentReaderZoomStart,
+      _readerPagedTrimEnabled,
+      _galleryItemCount,
       _extraGalleryStamp,
     );
     if (_galleryStamp != stamp) {
       _galleryStamp = stamp;
+      _disposePhotoControllers();
       _gallery = _createGallery();
     }
     return _gallery;
@@ -4278,7 +4746,9 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
       itemCount: _galleryItemCount,
       allowImplicitScrolling: true,
       builder: (BuildContext context, int index) {
+        final controller = _controllerForGalleryIndex(index);
         return PhotoViewGalleryPageOptions.customChild(
+          controller: controller,
           initialScale: PhotoViewComputedScale.contained,
           minScale: PhotoViewComputedScale.contained,
           maxScale: PhotoViewComputedScale.contained * maxZoom,
@@ -4292,6 +4762,21 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
         );
       },
     );
+  }
+
+  @override
+  bool _stepGalleryPage(int delta) {
+    if (!_pageController.hasClients) return false;
+    final last = _galleryItemCount - 1;
+    if (last < 0) return false;
+    final current =
+        _pageController.page?.round() ??
+        _pageToGalleryIndex(_currentNotifier.value);
+    final target = (current + delta).clamp(0, last);
+    if (target != current) {
+      _goToGalleryIndex(target, animate: !_noAnimation());
+    }
+    return true;
   }
 
   Future<void> _goToGalleryIndex(int target, {required bool animate}) {
@@ -4320,6 +4805,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
 
   @override
   void dispose() {
+    _disposePhotoControllers();
     _wheel.dispose();
     _pageController.dispose();
     super.dispose();
@@ -4331,18 +4817,39 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
       children: [
         Container(height: _fullScreen ? 0 : super._appBarHeight()),
         Expanded(
-          child: Stack(
-            children: [
-              _wrapPressZoom(
-                ColoredBox(
-                  key: _canvasBackgroundKey,
-                  color: _readerBackgroundColor,
-                  child: _syncedGallery(),
-                ),
-                reservesBottomBar: true,
-              ),
-              _buildNextEpController(),
-            ],
+          child: LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              final nextViewport = Size(
+                constraints.maxWidth,
+                constraints.maxHeight,
+              );
+              if (_lastGalleryViewport != nextViewport &&
+                  nextViewport.width > 0 &&
+                  nextViewport.height > 0) {
+                _lastGalleryViewport = nextViewport;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted) return;
+                  final activeIndex = _pageController.hasClients
+                      ? (_pageController.page?.round() ??
+                            _pageToGalleryIndex(_currentNotifier.value))
+                      : _pageToGalleryIndex(_currentNotifier.value);
+                  _applyScaleTransformForGalleryIndex(activeIndex);
+                });
+              }
+              return Stack(
+                children: [
+                  _wrapPressZoom(
+                    ColoredBox(
+                      key: _canvasBackgroundKey,
+                      color: _readerBackgroundColor,
+                      child: _syncedGallery(),
+                    ),
+                    reservesBottomBar: true,
+                  ),
+                  _buildNextEpController(),
+                ],
+              );
+            },
           ),
         ),
         Container(height: _fullScreen ? 0 : super._bottomBarHeight()),
@@ -4361,6 +4868,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
 
   void _onGalleryPageChange(int galleryIndex) {
     _wheelScale = PhotoViewScaleState.initial;
+    _applyScaleTransformForGalleryIndex(galleryIndex);
     super._onCurrentChange(_galleryIndexToCanonicalPage(galleryIndex));
   }
 
@@ -4379,18 +4887,173 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
 }
 
 class _ComicReaderGalleryState extends _BaseComicReaderGalleryState {
-  @override
-  int get _galleryItemCount => widget.pagesResult.pages.length;
+  final Set<int> _widePageIndices = <int>{};
+  final Map<int, Size> _pageNaturalSizes = <int, Size>{};
+  List<GalleryVirtualSlot> _virtualSlots = const <GalleryVirtualSlot>[];
+  WidePageHalf _currentHalf = WidePageHalf.full;
+
+  EffectiveReaderSettings get _effectiveWideSettings =>
+      resolveReaderSettingsForComic(widget.comic.id);
+
+  bool get _splitWideEnabled => _effectiveWideSettings.splitWidePages;
+  bool get _invertWideSplit => _effectiveWideSettings.invertWidePageSplit;
+  bool get _rotateWideEnabled => _effectiveWideSettings.rotateWidePages;
 
   @override
-  int get _initialGalleryIndex => _clampedStartIndex;
+  void initState() {
+    final pages = widget.pagesResult.pages;
+    for (var i = 0; i < pages.length; i++) {
+      final cached = _lookupCachedGalleryNaturalSize(pages[i].url);
+      if (cached != null) {
+        _pageNaturalSizes[i] = cached;
+        if (isWidePageSize(cached)) {
+          _widePageIndices.add(i);
+        }
+      }
+    }
+    _virtualSlots = _computeVirtualSlots();
+    final initialIdx = _initialGalleryIndex;
+    if (initialIdx >= 0 && initialIdx < _virtualSlots.length) {
+      _currentHalf = _virtualSlots[initialIdx].half;
+    }
+    readerSplitWidePages.addListener(_onWidePageConfigChanged);
+    readerInvertWidePageSplit.addListener(_onWidePageConfigChanged);
+    readerRotateWidePages.addListener(_onWidePageConfigChanged);
+    super.initState();
+  }
+
+  @override
+  void dispose() {
+    readerSplitWidePages.removeListener(_onWidePageConfigChanged);
+    readerInvertWidePageSplit.removeListener(_onWidePageConfigChanged);
+    readerRotateWidePages.removeListener(_onWidePageConfigChanged);
+    super.dispose();
+  }
+
+  List<GalleryVirtualSlot> _computeVirtualSlots() {
+    return buildSinglePageGallerySlots(
+      pageCount: widget.pagesResult.pages.length,
+      widePages: _widePageIndices,
+      splitWidePages: _splitWideEnabled,
+      direction: widget.readerDirection,
+      invertSplit: _invertWideSplit,
+    );
+  }
+
+  void _rebuildVirtualSlotsAndAnchor() {
+    if (!mounted) return;
+    final canonicalPage = _currentNotifier.value;
+    final preferredHalf = _currentHalf;
+    final nextSlots = _computeVirtualSlots();
+    final targetSlot = gallerySlotIndexForCanonicalPage(
+      nextSlots,
+      canonicalPage,
+      preferredHalf: preferredHalf,
+    );
+    setState(() {
+      _virtualSlots = nextSlots;
+      _currentHalf =
+          targetSlot >= 0 && targetSlot < nextSlots.length
+              ? nextSlots[targetSlot].half
+              : WidePageHalf.full;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_pageController.hasClients) return;
+      final currentSlot = _pageController.page?.round();
+      if (currentSlot != targetSlot &&
+          targetSlot >= 0 &&
+          targetSlot < _virtualSlots.length) {
+        _pageController.jumpToPage(targetSlot);
+      }
+    });
+  }
+
+  void _onWidePageConfigChanged() {
+    _rebuildVirtualSlotsAndAnchor();
+  }
+
+  void _onPageNaturalSizeResolved(int pageIndex, Size size) {
+    final prevSize = _pageNaturalSizes[pageIndex];
+    _pageNaturalSizes[pageIndex] = size;
+    final wasWide = _widePageIndices.contains(pageIndex);
+    final nowWide = isWidePageSize(size);
+    if (nowWide && !wasWide) {
+      _widePageIndices.add(pageIndex);
+      if (_splitWideEnabled || _rotateWideEnabled) {
+        _rebuildVirtualSlotsAndAnchor();
+      }
+    } else if (!nowWide && wasWide) {
+      _widePageIndices.remove(pageIndex);
+      if (_splitWideEnabled || _rotateWideEnabled) {
+        _rebuildVirtualSlotsAndAnchor();
+      }
+    }
+    if (prevSize != size && mounted) {
+      final slotIdx = _pageToGalleryIndex(pageIndex);
+      _applyScaleTransformForGalleryIndex(slotIdx);
+    }
+  }
+
+  @override
+  int get _galleryItemCount => _virtualSlots.length;
+
+  @override
+  int get _initialGalleryIndex =>
+      gallerySlotIndexForCanonicalPage(_virtualSlots, _clampedStartIndex);
 
   @override
   int _pageToGalleryIndex(int pageIndex) =>
-      pageIndex.clamp(0, math.max(0, widget.pagesResult.pages.length - 1));
+      gallerySlotIndexForCanonicalPage(_virtualSlots, pageIndex);
 
   @override
-  int _galleryIndexToCanonicalPage(int galleryIndex) => galleryIndex;
+  int _galleryIndexToCanonicalPage(int galleryIndex) {
+    if (_virtualSlots.isEmpty) return 0;
+    final clamped = galleryIndex.clamp(0, _virtualSlots.length - 1);
+    return _virtualSlots[clamped].pageIndex;
+  }
+
+  @override
+  Size? _naturalSizeForGalleryIndex(int galleryIndex) {
+    if (_virtualSlots.isEmpty) return null;
+    final clamped = galleryIndex.clamp(0, _virtualSlots.length - 1);
+    final slot = _virtualSlots[clamped];
+    final size = _pageNaturalSizes[slot.pageIndex];
+    if (size == null) return null;
+    if (slot.half != WidePageHalf.full) {
+      return Size(size.width / 2.0, size.height);
+    }
+    if (shouldRotateWidePageInPortrait(
+      rotateWidePages: _rotateWideEnabled,
+      splitWidePages: _splitWideEnabled,
+      isWide: isWidePageSize(size),
+      viewport: _lastGalleryViewport,
+    )) {
+      return Size(size.height, size.width);
+    }
+    return size;
+  }
+
+  @override
+  String? get _currentSplitHalfBadge => widePageHalfBadgeLabel(_currentHalf);
+
+  @override
+  void _onGalleryPageChange(int galleryIndex) {
+    if (galleryIndex >= 0 && galleryIndex < _virtualSlots.length) {
+      final nextHalf = _virtualSlots[galleryIndex].half;
+      if (nextHalf != _currentHalf && mounted) {
+        setState(() => _currentHalf = nextHalf);
+      }
+    }
+    super._onGalleryPageChange(galleryIndex);
+  }
+
+  @override
+  Object? get _extraGalleryStamp => Object.hash(
+    _splitWideEnabled,
+    _invertWideSplit,
+    _rotateWideEnabled,
+    _widePageIndices.length,
+  );
 
   @override
   Key get _canvasBackgroundKey =>
@@ -4402,9 +5065,29 @@ class _ComicReaderGalleryState extends _BaseComicReaderGalleryState {
   @override
   Widget _buildGalleryItemContent(BuildContext context, int index) {
     final vertical = widget.readerDirection == ReaderDirection.topToBottom;
-    final pageUrl = widget.pagesResult.pages[index].url;
+    final slot = _virtualSlots[index.clamp(0, _virtualSlots.length - 1)];
+    final pageIndex = slot.pageIndex;
+    final pageUrl = widget.pagesResult.pages[pageIndex].url;
+    final isWide = _widePageIndices.contains(pageIndex);
+    final trimEnabled =
+        _readerPagedTrimEnabled &&
+        !shouldUseAiPageImageProvider(AiReaderScope.of(context), pageUrl);
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
+        final viewport = Size(
+          constraints.hasBoundedWidth
+              ? constraints.maxWidth
+              : MediaQuery.sizeOf(context).width,
+          constraints.hasBoundedHeight
+              ? constraints.maxHeight
+              : MediaQuery.sizeOf(context).height,
+        );
+        final rotate = shouldRotateWidePageInPortrait(
+          rotateWidePages: _rotateWideEnabled,
+          splitWidePages: _splitWideEnabled,
+          isWide: isWide,
+          viewport: viewport,
+        );
         return Padding(
           padding: readerSidePaddingOf(
             context,
@@ -4413,8 +5096,13 @@ class _ComicReaderGalleryState extends _BaseComicReaderGalleryState {
           ),
           child: _ReaderGalleryPageImage(
             url: pageUrl,
-            pageNumber: index + 1,
+            pageNumber: pageIndex + 1,
             pressZoomController: _pressZoomController,
+            scaleType: currentReaderScaleType,
+            splitHalf: slot.half,
+            rotateToFitPortrait: rotate,
+            trimReaderMargins: trimEnabled,
+            onNaturalSize: (size) => _onPageNaturalSizeResolved(pageIndex, size),
           ),
         );
       },
@@ -4423,10 +5111,59 @@ class _ComicReaderGalleryState extends _BaseComicReaderGalleryState {
 }
 
 class _ComicReaderTwoPageGalleryState extends _BaseComicReaderGalleryState {
-  late final int _spreadCount = twoPageSpreadCount(
+  final Set<int> _widePageIndices = <int>{};
+  final Map<int, Size> _pageNaturalSizes = <int, Size>{};
+
+  int get _spreadCount => twoPageSpreadCount(
     widget.pagesResult.pages.length,
     singleCover: widget.twoPageSingleCover,
+    widePages: _widePageIndices,
   );
+
+  @override
+  void initState() {
+    final pages = widget.pagesResult.pages;
+    for (var i = 0; i < pages.length; i++) {
+      final cached = _lookupCachedGalleryNaturalSize(pages[i].url);
+      if (cached != null) {
+        _pageNaturalSizes[i] = cached;
+        if (isWidePageSize(cached)) {
+          _widePageIndices.add(i);
+        }
+      }
+    }
+    super.initState();
+  }
+
+  void _onPageNaturalSizeResolved(int pageIndex, Size size) {
+    final prevSize = _pageNaturalSizes[pageIndex];
+    _pageNaturalSizes[pageIndex] = size;
+    final wasWide = _widePageIndices.contains(pageIndex);
+    final nowWide = isWidePageSize(size);
+    if (nowWide != wasWide) {
+      final canonicalPage = _currentNotifier.value;
+      if (nowWide) {
+        _widePageIndices.add(pageIndex);
+      } else {
+        _widePageIndices.remove(pageIndex);
+      }
+      if (mounted) {
+        final targetSpread = _pageToGalleryIndex(canonicalPage);
+        setState(() {});
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_pageController.hasClients) return;
+          final currentSpread = _pageController.page?.round();
+          if (currentSpread != targetSpread &&
+              targetSpread >= 0 &&
+              targetSpread < _spreadCount) {
+            _pageController.jumpToPage(targetSpread);
+          }
+        });
+      }
+    } else if (prevSize != size && mounted) {
+      _applyScaleTransformForGalleryIndex(_pageToGalleryIndex(pageIndex));
+    }
+  }
 
   @override
   int get _galleryItemCount => _spreadCount;
@@ -4440,6 +5177,7 @@ class _ComicReaderTwoPageGalleryState extends _BaseComicReaderGalleryState {
     pageIndex,
     widget.pagesResult.pages.length,
     singleCover: widget.twoPageSingleCover,
+    widePages: _widePageIndices,
   );
 
   @override
@@ -4447,13 +5185,35 @@ class _ComicReaderTwoPageGalleryState extends _BaseComicReaderGalleryState {
     galleryIndex,
     widget.pagesResult.pages.length,
     singleCover: widget.twoPageSingleCover,
+    widePages: _widePageIndices,
   );
+
+  @override
+  Size? _naturalSizeForGalleryIndex(int galleryIndex) {
+    final pages = twoPageSpreadPages(
+      galleryIndex,
+      widget.pagesResult.pages.length,
+      singleCover: widget.twoPageSingleCover,
+      widePages: _widePageIndices,
+    );
+    if (pages.isEmpty) return null;
+    if (pages.length == 1) {
+      return _pageNaturalSizes[pages.first];
+    }
+    final first = _pageNaturalSizes[pages[0]];
+    final second = _pageNaturalSizes[pages[1]];
+    if (first == null && second == null) return null;
+    final w = (first?.width ?? second!.width) + (second?.width ?? first!.width);
+    final h = math.max(first?.height ?? 0.0, second?.height ?? 0.0);
+    return Size(w, h);
+  }
 
   @override
   Object? get _extraGalleryStamp => Object.hash(
     currentTwoPageDirection,
     currentReaderTwoPageDirection,
     widget.twoPageSingleCover,
+    _widePageIndices.length,
   );
 
   @override
@@ -4473,20 +5233,26 @@ class _ComicReaderTwoPageGalleryState extends _BaseComicReaderGalleryState {
       spreadIndex,
       pageCount,
       singleCover: widget.twoPageSingleCover,
+      widePages: _widePageIndices,
     );
     final isSoloCover =
         widget.twoPageSingleCover &&
         spreadIndex == 0 &&
         spreadIndices.length == 1;
+    final isSoloWide =
+        !isSoloCover &&
+        spreadIndices.length == 1 &&
+        _widePageIndices.contains(spreadIndices.first);
+    final isSoloFullWidth = isSoloCover || isSoloWide;
 
     Widget left = spreadIndices.isNotEmpty
-        ? _buildPageImage(spreadIndices[0])
+        ? _buildPageImage(context, spreadIndices[0])
         : const SizedBox.shrink();
     Widget right = spreadIndices.length > 1
-        ? _buildPageImage(spreadIndices[1])
+        ? _buildPageImage(context, spreadIndices[1])
         : const SizedBox.shrink();
 
-    if (!isSoloCover &&
+    if (!isSoloFullWidth &&
         currentTwoPageDirection == TwoPageDirection.rightToLeft) {
       final tmp = left;
       left = right;
@@ -4524,9 +5290,13 @@ class _ComicReaderTwoPageGalleryState extends _BaseComicReaderGalleryState {
         );
         final contentW = vertical ? frame.fit(w) : w;
         final contentH = vertical ? h : frame.fit(h);
-        final Widget spreadContent = isSoloCover
+        final Widget spreadContent = isSoloFullWidth
             ? SizedBox(
-                key: const ValueKey<String>('reader_two_page_solo_cover'),
+                key: ValueKey<String>(
+                  isSoloCover
+                      ? 'reader_two_page_solo_cover'
+                      : 'reader_two_page_solo_wide',
+                ),
                 width: contentW,
                 height: contentH,
                 child: Center(child: left),
@@ -4558,15 +5328,21 @@ class _ComicReaderTwoPageGalleryState extends _BaseComicReaderGalleryState {
     );
   }
 
-  Widget _buildPageImage(int index) {
+  Widget _buildPageImage(BuildContext context, int index) {
     if (index < 0 || index >= widget.pagesResult.pages.length) {
       return const SizedBox.shrink();
     }
     final pageUrl = widget.pagesResult.pages[index].url;
+    final trimEnabled =
+        _readerPagedTrimEnabled &&
+        !shouldUseAiPageImageProvider(AiReaderScope.of(context), pageUrl);
     return _ReaderGalleryPageImage(
       url: pageUrl,
       pageNumber: index + 1,
       pressZoomController: _pressZoomController,
+      scaleType: currentReaderScaleType,
+      trimReaderMargins: trimEnabled,
+      onNaturalSize: (size) => _onPageNaturalSizeResolved(index, size),
     );
   }
 
@@ -4585,6 +5361,7 @@ class _ComicReaderTwoPageGalleryState extends _BaseComicReaderGalleryState {
       clampedSpread,
       pages.length,
       singleCover: widget.twoPageSingleCover,
+      widePages: _widePageIndices,
     );
     if (spreadIndices.isEmpty) {
       return const <_ReaderPageOption>[];
@@ -4638,15 +5415,39 @@ class _ComicReaderTwoPageGalleryState extends _BaseComicReaderGalleryState {
   }
 }
 
+const int _maxGalleryNaturalSizeCacheEntries = 256;
+final Map<String, Size> _galleryNaturalSizeCache = <String, Size>{};
+
+Size? _lookupCachedGalleryNaturalSize(String url) =>
+    _galleryNaturalSizeCache[url];
+
+void _rememberGalleryNaturalSize(String url, Size size) {
+  _galleryNaturalSizeCache.remove(url);
+  _galleryNaturalSizeCache[url] = size;
+  while (_galleryNaturalSizeCache.length > _maxGalleryNaturalSizeCacheEntries) {
+    _galleryNaturalSizeCache.remove(_galleryNaturalSizeCache.keys.first);
+  }
+}
+
 class _ReaderGalleryPageImage extends StatefulWidget {
   final String url;
   final int pageNumber;
   final ReaderPressZoomController? pressZoomController;
+  final ReaderScaleType scaleType;
+  final WidePageHalf splitHalf;
+  final bool rotateToFitPortrait;
+  final bool trimReaderMargins;
+  final ValueChanged<Size>? onNaturalSize;
 
   const _ReaderGalleryPageImage({
     required this.url,
     required this.pageNumber,
     this.pressZoomController,
+    this.scaleType = ReaderScaleType.fitScreen,
+    this.splitHalf = WidePageHalf.full,
+    this.rotateToFitPortrait = false,
+    this.trimReaderMargins = false,
+    this.onNaturalSize,
   });
 
   @override
@@ -4657,18 +5458,97 @@ class _ReaderGalleryPageImage extends StatefulWidget {
 class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
   final ImageAutoRetryScheduler _autoRetry = ImageAutoRetryScheduler();
   int _reloadToken = 0;
+  ImageStream? _dimensionStream;
+  ImageStreamListener? _dimensionListener;
+  Size? _reportedNaturalSize;
+  ReaderTrimEdges? _trimEdges;
+  int _trimGeneration = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _reportedNaturalSize = _lookupCachedGalleryNaturalSize(widget.url);
+    if (widget.trimReaderMargins) {
+      _loadTrimEdges();
+    }
+  }
 
   @override
   void didUpdateWidget(covariant _ReaderGalleryPageImage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.url != widget.url) {
+      _detachDimensionStream();
       _autoRetry.reset();
       _reloadToken = 0;
+      _reportedNaturalSize = _lookupCachedGalleryNaturalSize(widget.url);
+      _trimEdges = null;
+      _trimGeneration++;
+      if (widget.trimReaderMargins) {
+        _loadTrimEdges();
+      }
+    } else if (oldWidget.trimReaderMargins != widget.trimReaderMargins) {
+      _trimGeneration++;
+      if (widget.trimReaderMargins) {
+        _loadTrimEdges();
+      } else {
+        _trimEdges = null;
+      }
     }
+  }
+
+  void _loadTrimEdges() {
+    final gen = ++_trimGeneration;
+    final targetUrl = widget.url;
+    unawaited(
+      detectReaderTrimForUrl(targetUrl).then((edges) {
+        if (!mounted || gen != _trimGeneration || targetUrl != widget.url) {
+          return;
+        }
+        if (_trimEdges != edges) {
+          setState(() => _trimEdges = edges);
+        }
+      }),
+    );
+  }
+
+  void _attachDimensionStream(ImageProvider<Object> provider) {
+    final stream = provider.resolve(ImageConfiguration.empty);
+    if (identical(stream, _dimensionStream)) return;
+    _detachDimensionStream();
+    _dimensionStream = stream;
+    _dimensionListener = ImageStreamListener(
+      (ImageInfo info, bool synchronousCall) {
+        final size = Size(
+          info.image.width.toDouble(),
+          info.image.height.toDouble(),
+        );
+        if (size.width <= 0 || size.height <= 0) return;
+        _rememberGalleryNaturalSize(widget.url, size);
+        if (_reportedNaturalSize != size) {
+          _reportedNaturalSize = size;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              widget.onNaturalSize?.call(size);
+            }
+          });
+        }
+      },
+      onError: (_, _) {},
+    );
+    stream.addListener(_dimensionListener!);
+  }
+
+  void _detachDimensionStream() {
+    if (_dimensionStream != null && _dimensionListener != null) {
+      _dimensionStream!.removeListener(_dimensionListener!);
+    }
+    _dimensionStream = null;
+    _dimensionListener = null;
   }
 
   @override
   void dispose() {
+    _detachDimensionStream();
     _autoRetry.dispose();
     super.dispose();
   }
@@ -4692,6 +5572,44 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
     });
   }
 
+  Widget _applyFourEdgeTrim(Widget child) {
+    final edges = _trimEdges;
+    if (!widget.trimReaderMargins || edges == null || !edges.hasTrim) {
+      return child;
+    }
+    final hTotal = edges.left + edges.right;
+    final vTotal = edges.top + edges.bottom;
+    final retainedW = 1.0 - hTotal;
+    final retainedH = 1.0 - vTotal;
+    if (retainedW <= 0 || retainedH <= 0) {
+      return child;
+    }
+    final alignX = hTotal > 0 ? (2 * edges.left / hTotal) - 1 : 0.0;
+    final alignY = vTotal > 0 ? (2 * edges.top / vTotal) - 1 : 0.0;
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        if (!constraints.hasBoundedWidth ||
+            !constraints.hasBoundedHeight ||
+            constraints.maxWidth <= 0 ||
+            constraints.maxHeight <= 0) {
+          return child;
+        }
+        final expandedW = constraints.maxWidth / retainedW;
+        final expandedH = constraints.maxHeight / retainedH;
+        return ClipRect(
+          child: OverflowBox(
+            alignment: Alignment(alignX, alignY),
+            minWidth: expandedW,
+            maxWidth: expandedW,
+            minHeight: expandedH,
+            maxHeight: expandedH,
+            child: child,
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final provider = comicPageImageProvider(
@@ -4699,45 +5617,64 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
       url: widget.url,
       upscale: true,
     );
+    _attachDimensionStream(provider);
     final attemptToken = _reloadToken;
+    Widget content = Image(
+      image: provider,
+      gaplessPlayback: true,
+      fit: boxFitForReaderScaleType(widget.scaleType),
+      filterQuality: FilterQuality.high,
+      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+        if (wasSynchronouslyLoaded || frame != null) {
+          _autoRetry.reset();
+          return child;
+        }
+        return buildReaderPageLoading(pageNumber: widget.pageNumber);
+      },
+      errorBuilder: (context, error, stackTrace) {
+        _autoRetry.scheduleRetry(
+          attemptKey: attemptToken,
+          url: widget.url,
+          error: error,
+          onRetry: () {
+            if (!mounted || _reloadToken != attemptToken) {
+              return;
+            }
+            _retry(provider, manual: false);
+          },
+        );
+        return buildError(
+          null,
+          null,
+          onRetry: () => _retry(provider, manual: true),
+          readerPageNumber: widget.pageNumber,
+        );
+      },
+    );
+
+    if (widget.trimReaderMargins &&
+        !shouldUseAiPageImageProvider(AiReaderScope.of(context), widget.url)) {
+      content = _applyFourEdgeTrim(content);
+    }
+
+    if (widget.splitHalf != WidePageHalf.full) {
+      content = ClipRect(
+        child: Align(
+          alignment: widget.splitHalf == WidePageHalf.left
+              ? Alignment.centerLeft
+              : Alignment.centerRight,
+          widthFactor: 0.5,
+          child: content,
+        ),
+      );
+    } else if (widget.rotateToFitPortrait) {
+      content = RotatedBox(quarterTurns: 1, child: content);
+    }
+
     return _ReaderAiPageOverlay(
       url: widget.url,
       pressZoomController: widget.pressZoomController,
-      child: KeyedSubtree(
-        key: ValueKey<int>(_reloadToken),
-        child: Image(
-          image: provider,
-          gaplessPlayback: true,
-          fit: BoxFit.contain,
-          filterQuality: FilterQuality.high,
-          frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-            if (wasSynchronouslyLoaded || frame != null) {
-              _autoRetry.reset();
-              return child;
-            }
-            return buildReaderPageLoading(pageNumber: widget.pageNumber);
-          },
-          errorBuilder: (context, error, stackTrace) {
-            _autoRetry.scheduleRetry(
-              attemptKey: attemptToken,
-              url: widget.url,
-              error: error,
-              onRetry: () {
-                if (!mounted || _reloadToken != attemptToken) {
-                  return;
-                }
-                _retry(provider, manual: false);
-              },
-            );
-            return buildError(
-              null,
-              null,
-              onRetry: () => _retry(provider, manual: true),
-              readerPageNumber: widget.pageNumber,
-            );
-          },
-        ),
-      ),
+      child: KeyedSubtree(key: ValueKey<int>(_reloadToken), child: content),
     );
   }
 }

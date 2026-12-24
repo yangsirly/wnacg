@@ -6,6 +6,7 @@ import '../lab/recommend/recommend_controller.dart'
 import 'android_display_mode.dart';
 import 'app_orientation.dart';
 import 'content_convert.dart';
+import 'download_read_auto_clean.dart';
 import 'drag_region_lock.dart';
 import 'feed_network.dart';
 import 'full_screen_page_number.dart';
@@ -22,10 +23,12 @@ import 'reader_keep_screen_on.dart';
 import 'reader_scroll_by_screen_percentage.dart';
 import 'reader_side_inset.dart';
 import 'reader_slider_position.dart';
+import 'reader_tap_zone.dart';
 import 'reader_trim.dart';
 import 'reader_two_page_direction.dart';
 import 'reader_type.dart';
 import 'reader_wheel.dart';
+import 'reader_wide_page.dart';
 import 'reader_zoom_scale.dart';
 import 'show_viewed_mark.dart';
 import 'themes.dart';
@@ -44,12 +47,15 @@ import 'webtoon_scroll_mode.dart';
 Future<void> initRestorablePreferenceConfigs() async {
   await initAndroidDisplayMode();
   await initReaderControllerType();
+  await initReaderTapZoneConfig();
   await initReaderDirection();
   await initReaderSliderPosition();
   await initReaderType();
   await initWebToonScrollMode();
   await initReaderScrollByScreenPercentage();
   await initReaderZoomScale();
+  await initReaderWidePageConfig();
+  await loadAllReaderTrimSettings();
   await initReaderSideInset();
   await initReaderWheel();
   await initDragRegionLock();
@@ -70,6 +76,7 @@ Future<void> initRestorablePreferenceConfigs() async {
   await initNoReaderAnime();
   await initAppOrientation();
   await initContentConvert();
+  await initAutoDeleteReadDownloads();
 }
 
 /// Reloads in-memory preference modules and cached lab state after a local
@@ -88,12 +95,14 @@ Future<void> reloadRestoredConfigs({
     final steps = <Future<dynamic> Function()>[
       initAndroidDisplayMode,
       initReaderControllerType,
+      reloadReaderTapZoneConfig,
       initReaderDirection,
       initReaderSliderPosition,
       initReaderType,
       initWebToonScrollMode,
       initReaderScrollByScreenPercentage,
       initReaderZoomScale,
+      reloadReaderWidePageConfig,
       initReaderSideInset,
       initReaderWheel,
       initDragRegionLock,
@@ -114,8 +123,9 @@ Future<void> reloadRestoredConfigs({
       initNoReaderAnime,
       initAppOrientation,
       initContentConvert,
-      reloadReaderTrimEnabled,
+      reloadAllReaderTrimSettings,
       reloadViewLogCleanConfig,
+      reloadAutoDeleteReadDownloads,
       feedNetwork.reloadAllowMobilePreload,
       feedNetwork.reloadDownloadOnlyWifi,
     ];

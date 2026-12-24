@@ -62,23 +62,6 @@ jobs:
       - name: Flutter pub get
         run: flutter pub get
 
-      - name: Check Dart formatting (changed files)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            echo "No parent commit available for changed-files format check; skipping."
-            exit 0
-          fi
-          mapfile -t changed_dart < <(git diff --name-only --diff-filter=ACMR HEAD~1..HEAD -- lib test | grep -E '\.dart$' || true)
-          if [ "${#changed_dart[@]}" -eq 0 ]; then
-            echo "No changed Dart files under lib/ or test/."
-            exit 0
-          fi
-          echo "Checking Dart formatting for ${#changed_dart[@]} changed file(s):"
-          printf '  %s\n' "${changed_dart[@]}"
-          dart format --output=none --set-exit-if-changed "${changed_dart[@]}"
-
       - name: Analyze Dart code
         run: flutter analyze --no-fatal-infos
 

@@ -33,13 +33,27 @@ void main() {
     };
 
     test('registry counts and shared key coverage match specification', () {
-      expect(portableSettingsKeys.length, 39);
+      expect(portableSettingsKeys.length, 48);
       expect(portableThemeKeys.length, 3);
       expect(deviceLocalBackupPropertyKeys, expectedDeviceLocalKeys);
       expect(portableSettingsKeys, contains(numericSearchSourcePropertyKey));
+      expect(
+        portableSettingsKeys,
+        containsAll(<String>[
+          'readerAutoMarginTrimPaged',
+          'readerInvertWidePageSplit',
+          'readerRotateWidePages',
+          'readerScaleType',
+          'readerSplitWidePages',
+          'readerTapZoneInvert',
+          'readerTapZonePreset',
+          'readerTapZoneShowOverlayOnStart',
+          'readerZoomStart',
+        ]),
+      );
       expect(cloudSyncSettingsKeys, same(portableSettingsKeys));
-      expect(cloudSyncReadablePropertyKeys.length, 52);
-      expect(localBackupAllowedPropertyKeys.length, 52);
+      expect(cloudSyncReadablePropertyKeys.length, 61);
+      expect(localBackupAllowedPropertyKeys.length, 61);
     });
 
     test('exact delta between cloud sync and local backup allowlists', () {

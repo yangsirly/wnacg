@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../basic/methods.dart';
 import 'reader_direction.dart';
 import 'reader_type.dart';
+import 'reader_wide_page.dart';
 import 'two_page_single_cover.dart';
 
 const String comicReaderOverridesPropertyName = 'comicReaderOverridesV1';
@@ -13,17 +14,28 @@ class ComicReaderOverride {
   final ReaderDirection? direction;
   final ReaderType? type;
   final bool? twoPageSingleCover;
+  final bool? splitWidePages;
+  final bool? invertWidePageSplit;
+  final bool? rotateWidePages;
   final int updatedAt;
 
   const ComicReaderOverride({
     this.direction,
     this.type,
     this.twoPageSingleCover,
+    this.splitWidePages,
+    this.invertWidePageSplit,
+    this.rotateWidePages,
     required this.updatedAt,
   });
 
   bool get isEmpty =>
-      direction == null && type == null && twoPageSingleCover == null;
+      direction == null &&
+      type == null &&
+      twoPageSingleCover == null &&
+      splitWidePages == null &&
+      invertWidePageSplit == null &&
+      rotateWidePages == null;
 
   Map<String, Object> toJson() {
     final map = <String, Object>{'updatedAt': updatedAt};
@@ -36,6 +48,15 @@ class ComicReaderOverride {
     if (twoPageSingleCover != null) {
       map['twoPageSingleCover'] = twoPageSingleCover!;
     }
+    if (splitWidePages != null) {
+      map['splitWidePages'] = splitWidePages!;
+    }
+    if (invertWidePageSplit != null) {
+      map['invertWidePageSplit'] = invertWidePageSplit!;
+    }
+    if (rotateWidePages != null) {
+      map['rotateWidePages'] = rotateWidePages!;
+    }
     return map;
   }
 }
@@ -44,12 +65,18 @@ class EffectiveReaderSettings {
   final ReaderDirection direction;
   final ReaderType type;
   final bool twoPageSingleCover;
+  final bool splitWidePages;
+  final bool invertWidePageSplit;
+  final bool rotateWidePages;
   final bool hasOverride;
 
   const EffectiveReaderSettings({
     required this.direction,
     required this.type,
     this.twoPageSingleCover = false,
+    this.splitWidePages = false,
+    this.invertWidePageSplit = false,
+    this.rotateWidePages = false,
     required this.hasOverride,
   });
 }
@@ -104,7 +131,20 @@ Map<int, ComicReaderOverride> _decodeOverrides(
       final type = _parseTypeValue(value['type']);
       final rawSingleCover = value['twoPageSingleCover'];
       final singleCover = rawSingleCover is bool ? rawSingleCover : null;
-      if (direction == null && type == null && singleCover == null) continue;
+      final rawSplitWide = value['splitWidePages'];
+      final splitWide = rawSplitWide is bool ? rawSplitWide : null;
+      final rawInvertSplit = value['invertWidePageSplit'];
+      final invertSplit = rawInvertSplit is bool ? rawInvertSplit : null;
+      final rawRotateWide = value['rotateWidePages'];
+      final rotateWide = rawRotateWide is bool ? rawRotateWide : null;
+      if (direction == null &&
+          type == null &&
+          singleCover == null &&
+          splitWide == null &&
+          invertSplit == null &&
+          rotateWide == null) {
+        continue;
+      }
       final rawUpdatedAt = value['updatedAt'];
       final updatedAt = rawUpdatedAt is int ? rawUpdatedAt : orderIndex;
       parsed.add(
@@ -114,6 +154,9 @@ Map<int, ComicReaderOverride> _decodeOverrides(
             direction: direction,
             type: type,
             twoPageSingleCover: singleCover,
+            splitWidePages: splitWide,
+            invertWidePageSplit: invertSplit,
+            rotateWidePages: rotateWide,
             updatedAt: updatedAt,
           ),
         ),
@@ -178,10 +221,17 @@ EffectiveReaderSettings resolveReaderSettingsForComic(int comicId) {
   final direction = override?.direction ?? currentReaderDirection;
   final type = override?.type ?? readerTypeForDirection(direction);
   final singleCover = override?.twoPageSingleCover ?? twoPageSingleCover;
+  final splitWide = override?.splitWidePages ?? readerSplitWidePages.value;
+  final invertSplit =
+      override?.invertWidePageSplit ?? readerInvertWidePageSplit.value;
+  final rotateWide = override?.rotateWidePages ?? readerRotateWidePages.value;
   return EffectiveReaderSettings(
     direction: direction,
     type: type,
     twoPageSingleCover: singleCover,
+    splitWidePages: splitWide,
+    invertWidePageSplit: invertSplit,
+    rotateWidePages: rotateWide,
     hasOverride: override != null,
   );
 }
@@ -216,6 +266,9 @@ Future<void> setComicReaderDirectionOverride(
       direction: direction,
       type: nextType,
       twoPageSingleCover: existing?.twoPageSingleCover,
+      splitWidePages: existing?.splitWidePages,
+      invertWidePageSplit: existing?.invertWidePageSplit,
+      rotateWidePages: existing?.rotateWidePages,
       updatedAt: nowMs ?? DateTime.now().millisecondsSinceEpoch,
     );
   });
@@ -235,6 +288,9 @@ Future<void> setComicReaderTypeOverride(
       direction: resolvedDirection,
       type: type,
       twoPageSingleCover: existing?.twoPageSingleCover,
+      splitWidePages: existing?.splitWidePages,
+      invertWidePageSplit: existing?.invertWidePageSplit,
+      rotateWidePages: existing?.rotateWidePages,
       updatedAt: nowMs ?? DateTime.now().millisecondsSinceEpoch,
     );
   });
@@ -251,6 +307,66 @@ Future<void> setComicReaderTwoPageSingleCoverOverride(
       direction: existing?.direction,
       type: existing?.type,
       twoPageSingleCover: singleCover,
+      splitWidePages: existing?.splitWidePages,
+      invertWidePageSplit: existing?.invertWidePageSplit,
+      rotateWidePages: existing?.rotateWidePages,
+      updatedAt: nowMs ?? DateTime.now().millisecondsSinceEpoch,
+    );
+  });
+}
+
+Future<void> setComicReaderSplitWidePagesOverride(
+  int comicId,
+  bool splitWidePages, {
+  int? nowMs,
+}) {
+  return _enqueueMutation((draft) {
+    final existing = draft.remove(comicId);
+    draft[comicId] = ComicReaderOverride(
+      direction: existing?.direction,
+      type: existing?.type,
+      twoPageSingleCover: existing?.twoPageSingleCover,
+      splitWidePages: splitWidePages,
+      invertWidePageSplit: existing?.invertWidePageSplit,
+      rotateWidePages: existing?.rotateWidePages,
+      updatedAt: nowMs ?? DateTime.now().millisecondsSinceEpoch,
+    );
+  });
+}
+
+Future<void> setComicReaderInvertWidePageSplitOverride(
+  int comicId,
+  bool invertWidePageSplit, {
+  int? nowMs,
+}) {
+  return _enqueueMutation((draft) {
+    final existing = draft.remove(comicId);
+    draft[comicId] = ComicReaderOverride(
+      direction: existing?.direction,
+      type: existing?.type,
+      twoPageSingleCover: existing?.twoPageSingleCover,
+      splitWidePages: existing?.splitWidePages,
+      invertWidePageSplit: invertWidePageSplit,
+      rotateWidePages: existing?.rotateWidePages,
+      updatedAt: nowMs ?? DateTime.now().millisecondsSinceEpoch,
+    );
+  });
+}
+
+Future<void> setComicReaderRotateWidePagesOverride(
+  int comicId,
+  bool rotateWidePages, {
+  int? nowMs,
+}) {
+  return _enqueueMutation((draft) {
+    final existing = draft.remove(comicId);
+    draft[comicId] = ComicReaderOverride(
+      direction: existing?.direction,
+      type: existing?.type,
+      twoPageSingleCover: existing?.twoPageSingleCover,
+      splitWidePages: existing?.splitWidePages,
+      invertWidePageSplit: existing?.invertWidePageSplit,
+      rotateWidePages: rotateWidePages,
       updatedAt: nowMs ?? DateTime.now().millisecondsSinceEpoch,
     );
   });
