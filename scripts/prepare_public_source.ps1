@@ -23,9 +23,45 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commitMtime)) {
 
 $required = @('README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'PROVENANCE.md', 'THIRD_PARTY_NOTICES.md', 'pubspec.yaml', 'pubspec.lock', 'lib', 'android', 'test')
 $denyPrefixes = @(
-    'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'STATE.md', 'TASK_STATE.md', 'GOAL.md', 'PRODUCT.md', 'SITE_COMPAT.md',
-    'docs/handoff/', 'build/', '.codex/', '.claude/', '.agents/', '.gemini/', '.agent/', '.orca/', 'graphify-out/',
-    '.github/workflows/Release.yml', 'scripts/github_release.sh', 'test/github_release_test.py'
+    'AGENTS.md',
+    'CLAUDE.md',
+    'GEMINI.md',
+    'STATE.md',
+    'TASK_STATE.md',
+    'GOAL.md',
+    'PRODUCT.md',
+    'SITE_COMPAT.md',
+    'docs/handoff/',
+    'build/',
+    '.codex/',
+    '.claude/',
+    '.agents/',
+    '.gemini/',
+    '.agent/',
+    '.orca/',
+    'graphify-out/',
+    '.github/workflows/Release.yml',
+    'scripts/github_release.sh',
+    'test/github_release_test.py',
+    '.wnacg-release.json',
+    '.wnacg-release-create.json',
+    '.wnacg-upload.json',
+    'android/key.properties',
+    '.wnacg-existing-checksums.txt'
+)
+$denyFilePatterns = @(
+    '(^|/)key\.properties$',
+    '\.(jks|keystore|p12|pfx|pem|idsig)$'
+)
+$secretPatterns = @(
+    @{ Name = 'PrivateKeyBlock'; Pattern = '-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----' },
+    @{ Name = 'GitHubToken'; Pattern = '\bgh[pousr]_[A-Za-z0-9]{20,}\b' },
+    @{ Name = 'AwsAccessKey'; Pattern = '\bAKIA[0-9A-Z]{16}\b' },
+    @{ Name = 'KeyFileBase64Value'; Pattern = 'KEY_FILE_BASE64\s*[:=]\s*["'']?[A-Za-z0-9+/=]{20,}' },
+    @{ Name = 'HardcodedKeystorePass'; Pattern = '(?:storePassword|keyPassword)\s*[:=]\s*(?!env:|System\.getenv|\$)[A-Za-z0-9!@#$%^&*._-]{6,}' },
+    @{ Name = 'PrivateRepoRemote'; Pattern = 'wnacg[-]private' },
+    @{ Name = 'LocalDeliveriesPath'; Pattern = '(?i)wnacg[-]deliveries' },
+    @{ Name = 'LocalUserHomePath'; Pattern = '(?i)[A-Z]:\\Users\\(?!me\\|user\\|alice\\|bob\\|test\\|example\\|\.\.\\|<)[^\\/\s"''`,)]+' }
 )
 
 $tracked = @(& git ls-tree -r --name-only $resolvedCommit)
@@ -126,12 +162,40 @@ try {
     foreach ($item in $required) {
         if (-not (Test-Path -LiteralPath (Join-Path $root.FullName $item))) { throw "Required public entry is missing: $item" }
     }
-    $archiveEntries = Get-ChildItem -LiteralPath $root.FullName -Recurse -File | ForEach-Object { $_.FullName.Substring($root.FullName.Length + 1).Replace('\', '/') }
-    $leaks = @($archiveEntries | Where-Object {
-            $entry = $_
-            $denyPrefixes | Where-Object { $entry -eq $_ -or $entry.StartsWith($_) }
-        })
-    if ($leaks.Count -gt 0) { throw "Archive contains denied paths: $($leaks.Count)" }
+    $rootPrefix = $root.FullName.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $extractedFiles = @(Get-ChildItem -LiteralPath $root.FullName -Recurse -File -Force)
+    $violations = [System.Collections.Generic.List[string]]::new()
+    $textExts = @('.dart', '.md', '.txt', '.yaml', '.yml', '.json', '.py', '.sh', '.ps1', '.kt', '.kts', '.java', '.gradle', '.xml', '.properties', '.plist', '.swift', '.cc', '.cpp', '.h', '.cmake', '.html', '.css', '.js', '.ts', '.toml', '.cfg', '.ini', '.pro', '.gitignore')
+
+    foreach ($file in $extractedFiles) {
+        $rel = $file.FullName.Substring($rootPrefix.Length).Replace('\', '/')
+        foreach ($prefix in $denyPrefixes) {
+            if ($rel -eq $prefix -or $rel.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $violations.Add("FORBIDDEN_PATH: $rel (matched prefix '$prefix')")
+                break
+            }
+        }
+        foreach ($pat in $denyFilePatterns) {
+            if ($rel -match $pat) {
+                $violations.Add("FORBIDDEN_FILE: $rel (matched pattern '$pat')")
+                break
+            }
+        }
+        $ext = $file.Extension.ToLowerInvariant()
+        if ($textExts -contains $ext -or $file.Name -eq 'Dockerfile' -or $file.Name -eq 'Makefile') {
+            if ($file.Length -gt 2MB) { continue }
+            $content = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)
+            foreach ($rule in $secretPatterns) {
+                if ([regex]::IsMatch($content, $rule.Pattern)) {
+                    $violations.Add("SECRET_PATTERN[$($rule.Name)]: $rel")
+                }
+            }
+        }
+    }
+    if ($violations.Count -gt 0) {
+        $summary = ($violations | Select-Object -First 30) -join "`n  - "
+        throw "Archive audit failed ($($violations.Count) violations):`n  - $summary"
+    }
 
     $missingLinks = [System.Collections.Generic.List[string]]::new()
     $markdownFiles = @(Get-ChildItem -LiteralPath $root.FullName -Recurse -File -Filter '*.md')

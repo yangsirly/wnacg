@@ -7,10 +7,11 @@ import 'enum_config_helper.dart';
 enum ReaderDirection { topToBottom, leftToRight, rightToLeft }
 
 const readerDirectionPropertyName = "readerDirection";
-ReaderDirection _readerDirection = ReaderDirection.topToBottom;
+final ValueNotifier<ReaderDirection> readerDirectionNotifier =
+    ValueNotifier<ReaderDirection>(ReaderDirection.topToBottom);
 
 Future<void> initReaderDirection() async {
-  _readerDirection = await loadStoredReaderDirection();
+  readerDirectionNotifier.value = await loadStoredReaderDirection();
 }
 
 ReaderDirection? tryParseReaderDirection(String valueForm) {
@@ -31,11 +32,11 @@ Future<ReaderDirection> loadStoredReaderDirection() async {
   );
 }
 
-ReaderDirection get currentReaderDirection => _readerDirection;
+ReaderDirection get currentReaderDirection => readerDirectionNotifier.value;
 
 Future<void> setReaderDirection(ReaderDirection direction) async {
   await methods.saveProperty(k: readerDirectionPropertyName, v: "$direction");
-  _readerDirection = direction;
+  readerDirectionNotifier.value = direction;
 }
 
 String readerDirectionName(ReaderDirection direction, BuildContext context) {
@@ -61,7 +62,7 @@ Future<ReaderDirection?> pickReaderDirection(
     context,
     title: "请选择阅读器方向",
     values: map,
-    currentValue: currentValue ?? _readerDirection,
+    currentValue: currentValue ?? readerDirectionNotifier.value,
   );
 }
 
@@ -72,7 +73,25 @@ Future<void> chooseReaderDirection(BuildContext context) async {
     propertyKey: readerDirectionPropertyName,
     values: ReaderDirection.values,
     labelBuilder: (element) => readerDirectionName(element, context),
-    currentValue: _readerDirection,
-    onSelected: (target) => _readerDirection = target,
+    currentValue: readerDirectionNotifier.value,
+    onSelected: (target) => readerDirectionNotifier.value = target,
+  );
+}
+
+const Key settingsReaderDirectionKey = ValueKey<String>(
+  'settings_reader_direction',
+);
+
+Widget readerDirectionSetting() {
+  return ValueListenableBuilder<ReaderDirection>(
+    valueListenable: readerDirectionNotifier,
+    builder: (BuildContext context, ReaderDirection direction, Widget? child) {
+      return ListTile(
+        key: settingsReaderDirectionKey,
+        title: const Text('阅读方向'),
+        subtitle: Text(readerDirectionName(direction, context)),
+        onTap: () => chooseReaderDirection(context),
+      );
+    },
   );
 }

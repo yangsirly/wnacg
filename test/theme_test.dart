@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/basic/commons.dart';
+import 'package:wnacg/configs/appearance.dart';
 import 'package:wnacg/configs/themes.dart';
 
 void main() {
@@ -64,7 +66,7 @@ void main() {
       expect(darkTheme!.useMaterial3, isFalse);
 
       if (entry.light == 'pink') {
-        expect(lightTheme!.appBarTheme.backgroundColor, Colors.pink.shade200);
+        expect(lightTheme!.appBarTheme.backgroundColor, Colors.pink.shade700);
         expect(
           lightTheme!.listTileTheme.selectedTileColor,
           Colors.black.withValues(alpha: 0.05),
@@ -112,15 +114,15 @@ void main() {
       );
 
       // Legacy mismatched codes display their localized names safely.
-      expect(find.text('主题'), findsOneWidget);
+      expect(find.text('浅色模式主题'), findsOneWidget);
       expect(find.text('深色模式主题'), findsOneWidget);
       expect(find.text('经典深色'), findsOneWidget);
       expect(find.text('樱花粉'), findsOneWidget);
 
       // Light picker offers only light presets (no 经典深色 / English codes).
-      await tester.tap(find.text('主题'));
+      await tester.tap(find.text('浅色模式主题'));
       await tester.pumpAndSettle();
-      expect(find.text('选择主题'), findsOneWidget);
+      expect(find.text('选择浅色模式主题'), findsOneWidget);
       final lightDialog = find.byType(AlertDialog);
       expect(
         find.descendant(of: lightDialog, matching: find.text('默认黑白')),
@@ -184,6 +186,7 @@ void main() {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
+      await tester.pump(const Duration(seconds: 3));
       await tester.pumpAndSettle();
       expect(await tester.runAsync(() => readProperty('theme.dark')), 'dark');
       expect(find.text('经典深色'), findsOneWidget);
@@ -265,6 +268,173 @@ void main() {
           );
         }
       }
+    },
+  );
+
+  testWidgets(
+    'theme.mode persists across initTheme, switches MaterialApp.themeMode, and shows inactive-slot toast',
+    (tester) async {
+      await tester.runAsync(() async {
+        await writeProperty('theme.mode', '');
+        await writeProperty('theme.light', 'origin');
+        await writeProperty('theme.dark', 'dark');
+        await initTheme();
+      });
+      expect(themeMode, ThemeMode.system);
+      expect(themeModeDisplayName(themeMode), '跟随系统');
+
+      Widget buildApp() => MaterialApp(
+        themeMode: themeMode,
+        theme: lightTheme,
+        darkTheme: darkTheme,
+        home: Scaffold(
+          body: Column(
+            children: [
+              themeModeSetting(),
+              lightThemeSetting(),
+              darkThemeSetting(),
+            ],
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(buildApp());
+      await tester.pumpAndSettle();
+
+      // Switch theme mode to 深色 via picker.
+      await tester.tap(find.byKey(settingsThemeModeKey));
+      await tester.pumpAndSettle();
+      expect(find.text('选择主题模式'), findsOneWidget);
+      await tester.tap(find.text('深色'));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(themeMode, ThemeMode.dark);
+      expect(await tester.runAsync(() => readProperty('theme.mode')), 'dark');
+
+      // Rebuild MaterialApp so themeMode: ThemeMode.dark takes effect.
+      await tester.pumpWidget(buildApp());
+      await tester.pumpAndSettle();
+      final appWidget = tester.widget<MaterialApp>(find.byType(MaterialApp));
+      expect(appWidget.themeMode, ThemeMode.dark);
+
+      // Editing inactive light slot while in dark mode shows toast.
+      await tester.tap(find.byKey(settingsLightThemeKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('樱花粉'));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      expect(find.text('已保存浅色模式主题，将在浅色模式下生效'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+
+      // Reload from storage restores persisted dark mode.
+      await tester.runAsync(() async {
+        await writeProperty('theme.mode', 'light');
+        await initTheme();
+      });
+      expect(themeMode, ThemeMode.light);
+    },
+  );
+
+  testWidgets(
+    'built-in presets meet WCAG AA contrast for primary/onPrimary, pink bars, dark onSurfaceVariant, and accent presets',
+    (tester) async {
+      const m2DefaultPurple = Color(0xFF6200EE);
+
+      for (final entry in const <({String light, String dark})>[
+        (light: '', dark: ''),
+        (light: 'origin', dark: 'dark'),
+        (light: 'pink', dark: 'dark'),
+      ]) {
+        await tester.runAsync(() async {
+          await writeProperty('theme.light', entry.light);
+          await writeProperty('theme.dark', entry.dark);
+          await saveAccentColor(null);
+          await initTheme();
+        });
+
+        for (final theme in <ThemeData>[lightTheme!, darkTheme!]) {
+          final cs = theme.colorScheme;
+          expect(cs.primary, isNot(m2DefaultPurple));
+          expect(
+            contrastRatio(cs.primary, cs.onPrimary),
+            greaterThanOrEqualTo(4.5),
+            reason:
+                'primary/onPrimary contrast too low for ${entry.light}/${entry.dark} (${theme.brightness})',
+          );
+          expect(
+            contrastRatio(theme.scaffoldBackgroundColor, cs.onSurfaceVariant),
+            greaterThanOrEqualTo(4.5),
+            reason:
+                'onSurfaceVariant contrast too low on scaffold for ${entry.light}/${entry.dark} (${theme.brightness})',
+          );
+        }
+
+        if (entry.light == 'pink') {
+          final pink = lightTheme!;
+          expect(
+            contrastRatio(pink.appBarTheme.backgroundColor!, Colors.white),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            contrastRatio(
+              pink.bottomNavigationBarTheme.selectedItemColor!,
+              Colors.white,
+            ),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            contrastRatio(
+              pink.bottomNavigationBarTheme.unselectedItemColor!,
+              Colors.white,
+            ),
+            greaterThanOrEqualTo(4.5),
+          );
+        }
+      }
+
+      // Every accent picker preset meets >= 3.0:1 on light, dark (#303030), and AMOLED (#000000).
+      expect(accentColorPickerPresets, isNotEmpty);
+      expect(accentColorPickerPresets, isNot(contains(Colors.white)));
+      expect(accentColorPickerPresets, isNot(contains(Colors.black)));
+      for (final swatch in accentColorPickerPresets) {
+        expect(contrastRatio(swatch, Colors.white), greaterThanOrEqualTo(3.0));
+        expect(
+          contrastRatio(swatch, const Color(0xFF303030)),
+          greaterThanOrEqualTo(3.0),
+        );
+        expect(contrastRatio(swatch, Colors.black), greaterThanOrEqualTo(3.0));
+      }
+
+      // Accent color tile renders trailing circular swatch and no leading Icon.
+      await tester.runAsync(() => saveAccentColor(const Color(0xFF1976D2)));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: lightTheme,
+          home: Scaffold(body: customAccentColorSetting()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey<String>('settings_accent_color_swatch')),
+        findsOneWidget,
+      );
+      final tile = tester.widget<ListTile>(find.byType(ListTile));
+      expect(tile.leading, isNull);
+
+      // Custom low-contrast hex shows warning without blocking save.
+      await tester.tap(find.byType(ListTile));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '#FFFFFF');
+      await tester.pump();
+      expect(find.textContaining('对比度较低'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
     },
   );
 }

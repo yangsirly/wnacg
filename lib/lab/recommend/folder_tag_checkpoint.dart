@@ -6,6 +6,7 @@ import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/serial_async_queue.dart';
 
+import '../discover/feed_exclusions.dart' show discoverFeedRuleCache;
 import 'folder_analysis_task.dart' show folderAnalysisTaskStore;
 import 'recommend_controller.dart' show labTagRecommendController;
 import 'recommend_models.dart';
@@ -417,6 +418,10 @@ void registerFolderTagCheckpointAccountHooks() {
   account.addSessionCheckpointInvalidator(
     labTagRecommendController.handleAccountSessionChanged,
     key: 'recommend_controller',
+  );
+  account.addSessionCheckpointInvalidator(
+    () async => discoverFeedRuleCache.clear(),
+    key: 'discover_feed_rule_cache',
   );
 }
 

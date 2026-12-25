@@ -4,16 +4,17 @@ import 'dart:io';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
+import 'package:wnacg/configs/doh.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/lab/lab_screen.dart';
 
+import '../backend/cloud_sync/cloud_sync_binding.dart';
 import '../configs/android_display_mode.dart';
 import '../configs/app_orientation.dart';
-import '../configs/content_convert.dart';
 import '../configs/auto_clean.dart';
+import '../configs/content_convert.dart';
 import '../configs/download_foreground_notice.dart';
 import '../configs/download_read_auto_clean.dart';
 import '../configs/feed_network.dart';
@@ -25,342 +26,274 @@ import '../configs/pager_column_number.dart';
 import '../configs/pager_controller_mode.dart';
 import '../configs/pager_view_mode.dart';
 import '../configs/reader_background.dart';
+import '../configs/reader_controller_type.dart';
+import '../configs/reader_direction.dart';
+import '../configs/reader_display_cutout.dart';
 import '../configs/reader_keep_screen_on.dart';
+import '../configs/reader_orientation.dart';
 import '../configs/reader_tap_zone.dart';
+import '../configs/reader_type.dart';
+import '../configs/reader_wide_page.dart';
 import '../configs/reader_zoom_scale.dart';
 import '../configs/show_viewed_mark.dart';
 import '../configs/third_party_licenses.dart';
+import '../configs/two_page_single_cover.dart';
 import '../configs/view_log_clean.dart';
 import '../configs/volume_controller.dart';
-import '../backend/cloud_sync/cloud_sync_binding.dart';
+import '../configs/webtoon_reading_options.dart';
 import 'cloud_sync_screen.dart';
 import 'downloads_screen.dart';
 import 'local_backup_screen.dart';
 
-enum _SettingsEntry {
-  divider,
-  versionInfo,
-  accountAndNetworkHeader,
-  loginState,
-  host,
-  numericSearchSource,
-  lab,
-  appearanceAndDisplayHeader,
-  lightTheme,
-  darkTheme,
-  contentConvert,
-  androidDisplayMode,
-  customAccentColor,
-  simpleMode,
-  reduceAnimations,
-  listLayoutHeader,
-  pagerViewMode,
-  pagerControllerMode,
-  pagerColumnNumber,
-  readingHeader,
-  volumeController,
-  readerKeepScreenOn,
-  readerBackground,
-  readerScaleType,
-  readerZoomStart,
-  readerTapZonePreset,
-  readerTapZoneInvert,
-  readerTapZoneOverlay,
-  fullScreenPageNumber,
-  showViewedMark,
-  appOrientation,
-  storageAndSyncHeader,
-  viewLogClean,
-  autoClean,
-  imageCacheClean,
-  offlineDownloadStorage,
-  autoDeleteReadDownloads,
-  localBackup,
-  cloudSync,
-  downloadForegroundNotice,
-  downloadOnlyWifi,
-  feedPreload,
-  aboutAndLicensesHeader,
-  thirdPartyLicenses,
-}
-
+const Key settingsCategoryAccountKey = Key('SETTINGS_CATEGORY_ACCOUNT');
+const Key settingsCategoryAppearanceKey = Key('SETTINGS_CATEGORY_APPEARANCE');
+const Key settingsCategoryReadingKey = Key('SETTINGS_CATEGORY_READING');
+const Key settingsCategoryStorageKey = Key('SETTINGS_CATEGORY_STORAGE');
 const Key settingsLabEntryKey = Key('SETTINGS_LAB_ENTRY');
+const Key settingsCategoryAboutKey = Key('SETTINGS_CATEGORY_ABOUT');
 const Key settingsThirdPartyLicensesKey = ValueKey<String>(
   'settings_third_party_licenses',
 );
 
-class SettingsScreen extends StatefulWidget {
+enum SettingsCategory { account, appearance, reading, storage, about }
+
+class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
 
-  @override
-  State<SettingsScreen> createState() => _SettingsScreenState();
-}
-
-class _SettingsScreenState extends State<SettingsScreen> {
-  // Pace initial list inflation across the opening ~40 ms of an animated push
-  // (starting from the offstage Hero layout frame) so no single 120 Hz frame
-  // bears the synchronous layout cost of every ListTile and SwitchListTile.
-  static const List<int> _revealStageCounts = <int>[0, 5, 9, 12, 16];
-
-  late final List<_SettingsEntry> _entries = _buildEntries();
-  late final List<Widget?> _builtEntries = List<Widget?>.filled(
-    _entries.length,
-    null,
-  );
-  final ImageCacheCleanController _imageCacheController =
-      ImageCacheCleanController();
-  final DownloadStorageSizeController _downloadStorageController =
-      DownloadStorageSizeController();
-  int _revealStageIndex = _revealStageCounts.length;
-  bool _revealInitialized = false;
-  bool _revealScheduled = false;
-
-  static List<_SettingsEntry> _buildEntries() {
-    return <_SettingsEntry>[
-      _SettingsEntry.versionInfo,
-      _SettingsEntry.divider,
-      _SettingsEntry.accountAndNetworkHeader,
-      _SettingsEntry.loginState,
-      _SettingsEntry.host,
-      _SettingsEntry.numericSearchSource,
-      _SettingsEntry.lab,
-      _SettingsEntry.divider,
-      _SettingsEntry.appearanceAndDisplayHeader,
-      _SettingsEntry.lightTheme,
-      _SettingsEntry.darkTheme,
-      _SettingsEntry.customAccentColor,
-      _SettingsEntry.simpleMode,
-      _SettingsEntry.reduceAnimations,
-      _SettingsEntry.contentConvert,
-      _SettingsEntry.androidDisplayMode,
-      _SettingsEntry.divider,
-      _SettingsEntry.listLayoutHeader,
-      _SettingsEntry.pagerViewMode,
-      _SettingsEntry.pagerControllerMode,
-      _SettingsEntry.pagerColumnNumber,
-      _SettingsEntry.divider,
-      _SettingsEntry.readingHeader,
-      if (defaultTargetPlatform == TargetPlatform.android)
-        _SettingsEntry.volumeController,
-      if (defaultTargetPlatform == TargetPlatform.android ||
-          defaultTargetPlatform == TargetPlatform.iOS)
-        _SettingsEntry.readerKeepScreenOn,
-      _SettingsEntry.readerBackground,
-      _SettingsEntry.readerScaleType,
-      _SettingsEntry.readerZoomStart,
-      _SettingsEntry.readerTapZonePreset,
-      _SettingsEntry.readerTapZoneInvert,
-      _SettingsEntry.readerTapZoneOverlay,
-      _SettingsEntry.fullScreenPageNumber,
-      _SettingsEntry.showViewedMark,
-      if (defaultTargetPlatform == TargetPlatform.android ||
-          defaultTargetPlatform == TargetPlatform.iOS)
-        _SettingsEntry.appOrientation,
-      _SettingsEntry.divider,
-      _SettingsEntry.storageAndSyncHeader,
-      _SettingsEntry.viewLogClean,
-      _SettingsEntry.autoClean,
-      _SettingsEntry.imageCacheClean,
-      _SettingsEntry.offlineDownloadStorage,
-      _SettingsEntry.autoDeleteReadDownloads,
-      _SettingsEntry.localBackup,
-      _SettingsEntry.cloudSync,
-      if (Platform.isAndroid) _SettingsEntry.downloadForegroundNotice,
-      _SettingsEntry.downloadOnlyWifi,
-      _SettingsEntry.feedPreload,
-      _SettingsEntry.divider,
-      _SettingsEntry.aboutAndLicensesHeader,
-      _SettingsEntry.thirdPartyLicenses,
-    ];
+  void _openCategory(BuildContext context, SettingsCategory category) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext context) =>
+            SettingsCategoryScreen(category: category),
+      ),
+    );
   }
 
-  int get _visibleItemCount {
-    if (_revealStageIndex >= _revealStageCounts.length) {
-      return _entries.length;
-    }
-    final target = _revealStageCounts[_revealStageIndex];
-    return target < _entries.length ? target : _entries.length;
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final disableAnimations = appShouldReduceMotion(context);
-    if (!_revealInitialized) {
-      _revealInitialized = true;
-      final isFirstRoute = ModalRoute.isFirstOf(context) ?? true;
-      final animatingIn = !disableAnimations && !isFirstRoute;
-      if (animatingIn) {
-        _revealStageIndex = 0;
-        _scheduleNextReveal();
-      } else {
-        _revealStageIndex = _revealStageCounts.length;
-      }
-      return;
-    }
-    if (disableAnimations && _revealStageIndex < _revealStageCounts.length) {
-      _revealStageIndex = _revealStageCounts.length;
-    }
-  }
-
-  @override
-  void dispose() {
-    _imageCacheController.dispose();
-    _downloadStorageController.dispose();
-    super.dispose();
-  }
-
-  void _scheduleNextReveal() {
-    if (_revealScheduled || _visibleItemCount >= _entries.length) {
-      return;
-    }
-    _revealScheduled = true;
-    SchedulerBinding.instance.addPostFrameCallback((_) {
-      _revealScheduled = false;
-      if (!mounted) {
-        return;
-      }
-      if (_revealStageIndex < _revealStageCounts.length) {
-        setState(() {
-          _revealStageIndex++;
-        });
-        if (_visibleItemCount < _entries.length) {
-          _scheduleNextReveal();
-        }
-      }
-    });
-  }
-
-  Widget _buildEntry(_SettingsEntry entry) {
-    switch (entry) {
-      case _SettingsEntry.divider:
-        return const Divider();
-      case _SettingsEntry.versionInfo:
-        return const VersionInfo();
-      case _SettingsEntry.accountAndNetworkHeader:
-        return const _SettingsSectionHeader(title: '账号与网络');
-      case _SettingsEntry.loginState:
-        return const LoginStateSetting();
-      case _SettingsEntry.host:
-        return hostSetting();
-      case _SettingsEntry.numericSearchSource:
-        return numericSearchSourceSetting();
-      case _SettingsEntry.lab:
-        return const _LabSettingTile();
-      case _SettingsEntry.appearanceAndDisplayHeader:
-        return const _SettingsSectionHeader(title: '外观与显示');
-      case _SettingsEntry.lightTheme:
-        return lightThemeSetting();
-      case _SettingsEntry.darkTheme:
-        return darkThemeSetting();
-      case _SettingsEntry.contentConvert:
-        return contentConvertSetting();
-      case _SettingsEntry.androidDisplayMode:
-        return androidDisplayModeSetting();
-      case _SettingsEntry.customAccentColor:
-        return customAccentColorSetting();
-      case _SettingsEntry.simpleMode:
-        return simpleModeSetting();
-      case _SettingsEntry.reduceAnimations:
-        return reduceAnimationsSetting();
-      case _SettingsEntry.listLayoutHeader:
-        return const _SettingsSectionHeader(title: '列表与排版');
-      case _SettingsEntry.pagerViewMode:
-        return pagerViewModeSetting();
-      case _SettingsEntry.pagerControllerMode:
-        return pagerControllerModeSetting();
-      case _SettingsEntry.pagerColumnNumber:
-        return pagerColumnNumberSetting();
-      case _SettingsEntry.readingHeader:
-        return const _SettingsSectionHeader(title: '阅读');
-      case _SettingsEntry.volumeController:
-        return volumeControllerSetting();
-      case _SettingsEntry.readerKeepScreenOn:
-        return readerKeepScreenOnSetting();
-      case _SettingsEntry.readerBackground:
-        return readerBackgroundSetting();
-      case _SettingsEntry.readerScaleType:
-        return readerScaleTypeSetting();
-      case _SettingsEntry.readerZoomStart:
-        return readerZoomStartSetting();
-      case _SettingsEntry.readerTapZonePreset:
-        return readerTapZonePresetSetting();
-      case _SettingsEntry.readerTapZoneInvert:
-        return readerTapZoneInvertSetting();
-      case _SettingsEntry.readerTapZoneOverlay:
-        return readerTapZoneOverlaySetting();
-      case _SettingsEntry.fullScreenPageNumber:
-        return fullScreenPageNumberSetting();
-      case _SettingsEntry.showViewedMark:
-        return showViewedMarkSetting();
-      case _SettingsEntry.appOrientation:
-        return appOrientationWidget();
-      case _SettingsEntry.storageAndSyncHeader:
-        return const _SettingsSectionHeader(title: '存储与同步');
-      case _SettingsEntry.viewLogClean:
-        return viewLogCleanSetting();
-      case _SettingsEntry.autoClean:
-        return autoCleanSetting();
-      case _SettingsEntry.imageCacheClean:
-        return imageCacheCleanSetting(controller: _imageCacheController);
-      case _SettingsEntry.offlineDownloadStorage:
-        return offlineDownloadStorageTile(
-          controller: _downloadStorageController,
-          onOpenDownloads: (BuildContext tileContext) async {
-            await Navigator.of(tileContext).push(
-              MaterialPageRoute<void>(builder: (_) => const DownloadsScreen()),
-            );
-          },
-        );
-      case _SettingsEntry.autoDeleteReadDownloads:
-        return autoDeleteReadDownloadsSetting();
-      case _SettingsEntry.localBackup:
-        return const _LocalBackupSettingTile();
-      case _SettingsEntry.cloudSync:
-        return const _CloudSyncSettingTile();
-      case _SettingsEntry.downloadForegroundNotice:
-        return downloadForegroundNoticeSetting();
-      case _SettingsEntry.downloadOnlyWifi:
-        return const _DownloadOnlyWifiSettingTile();
-      case _SettingsEntry.feedPreload:
-        return const _FeedPreloadSettingTile();
-      case _SettingsEntry.aboutAndLicensesHeader:
-        return const _SettingsSectionHeader(title: '关于与许可');
-      case _SettingsEntry.thirdPartyLicenses:
-        return const _ThirdPartyLicensesTile();
-    }
+  void _openLab(BuildContext context) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext context) => const LabScreen(),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(centerTitle: false, title: const Text('设置')),
-      body: ListView.builder(
-        cacheExtent: 0,
-        addAutomaticKeepAlives: false,
-        addRepaintBoundaries: false,
-        itemCount: _visibleItemCount,
-        itemBuilder: (BuildContext context, int index) {
-          return _builtEntries[index] ??= _buildEntry(_entries[index]);
-        },
+      body: ListView(
+        children: [
+          _SettingsHubTile(
+            tileKey: settingsCategoryAccountKey,
+            icon: Icons.person_outline,
+            title: '账号与同步',
+            subtitle: '登录状态、分流地址、云同步与本地备份',
+            onTap: () => _openCategory(context, SettingsCategory.account),
+          ),
+          _SettingsHubTile(
+            tileKey: settingsCategoryAppearanceKey,
+            icon: Icons.palette_outlined,
+            title: '外观与显示',
+            subtitle: '主题模式、配色、屏幕方向与列表排版',
+            onTap: () => _openCategory(context, SettingsCategory.appearance),
+          ),
+          _SettingsHubTile(
+            tileKey: settingsCategoryReadingKey,
+            icon: Icons.menu_book_outlined,
+            title: '阅读',
+            subtitle: '阅读方向、模式、背景、缩放与触控分区',
+            onTap: () => _openCategory(context, SettingsCategory.reading),
+          ),
+          _SettingsHubTile(
+            tileKey: settingsCategoryStorageKey,
+            icon: Icons.download_outlined,
+            title: '下载与存储',
+            subtitle: '离线下载、网络策略、缓存与自动清理',
+            onTap: () => _openCategory(context, SettingsCategory.storage),
+          ),
+          _SettingsHubTile(
+            tileKey: settingsLabEntryKey,
+            icon: Icons.science_outlined,
+            title: '实验室',
+            subtitle: '发现筛选与画师关注等可选实验功能',
+            onTap: () => _openLab(context),
+          ),
+          _SettingsHubTile(
+            tileKey: settingsCategoryAboutKey,
+            icon: Icons.info_outline,
+            title: '关于与许可',
+            subtitle: '软件版本与第三方开源许可',
+            onTap: () => _openCategory(context, SettingsCategory.about),
+          ),
+        ],
       ),
     );
   }
 }
 
-class _SettingsSectionHeader extends StatelessWidget {
+class _SettingsHubTile extends StatelessWidget {
+  final Key tileKey;
+  final IconData icon;
   final String title;
+  final String subtitle;
+  final VoidCallback onTap;
 
-  const _SettingsSectionHeader({required this.title});
+  const _SettingsHubTile({
+    required this.tileKey,
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-      child: Align(
-        alignment: AlignmentDirectional.centerStart,
-        child: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
-      ),
+    return ListTile(
+      key: tileKey,
+      leading: Icon(icon),
+      title: Text(title),
+      subtitle: Text(subtitle),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: onTap,
+    );
+  }
+}
+
+class SettingsCategoryScreen extends StatefulWidget {
+  final SettingsCategory category;
+
+  const SettingsCategoryScreen({super.key, required this.category});
+
+  @override
+  State<SettingsCategoryScreen> createState() => _SettingsCategoryScreenState();
+}
+
+class _SettingsCategoryScreenState extends State<SettingsCategoryScreen> {
+  ImageCacheCleanController? _imageCacheController;
+  DownloadStorageSizeController? _downloadStorageController;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.category == SettingsCategory.storage) {
+      _imageCacheController = ImageCacheCleanController();
+      _downloadStorageController = DownloadStorageSizeController();
+    }
+  }
+
+  @override
+  void dispose() {
+    _imageCacheController?.dispose();
+    _downloadStorageController?.dispose();
+    super.dispose();
+  }
+
+  String get _title {
+    switch (widget.category) {
+      case SettingsCategory.account:
+        return '账号与同步';
+      case SettingsCategory.appearance:
+        return '外观与显示';
+      case SettingsCategory.reading:
+        return '阅读';
+      case SettingsCategory.storage:
+        return '下载与存储';
+      case SettingsCategory.about:
+        return '关于与许可';
+    }
+  }
+
+  List<Widget> _buildChildren() {
+    switch (widget.category) {
+      case SettingsCategory.account:
+        return <Widget>[
+          const LoginStateSetting(),
+          hostSetting(),
+          dohSetting(),
+          numericSearchSourceSetting(),
+          const Divider(),
+          const _CloudSyncSettingTile(),
+          const _LocalBackupSettingTile(),
+        ];
+      case SettingsCategory.appearance:
+        return <Widget>[
+          themeModeSetting(),
+          lightThemeSetting(),
+          darkThemeSetting(),
+          customAccentColorSetting(),
+          simpleModeSetting(),
+          reduceAnimationsSetting(),
+          contentConvertSetting(),
+          androidDisplayModeSetting(),
+          if (defaultTargetPlatform == TargetPlatform.android ||
+              defaultTargetPlatform == TargetPlatform.iOS)
+            appOrientationWidget(),
+          const Divider(),
+          pagerViewModeSetting(),
+          pagerControllerModeSetting(),
+          pagerColumnNumberSetting(),
+          showViewedMarkSetting(),
+        ];
+      case SettingsCategory.reading:
+        return <Widget>[
+          readerDirectionSetting(),
+          readerTypeSetting(),
+          webtoonPageGapSetting(),
+          webtoonScrollHideToolbarSetting(),
+          twoPageSingleCoverSetting(),
+          readerSplitWidePagesSetting(),
+          const Divider(),
+          if (defaultTargetPlatform == TargetPlatform.android)
+            volumeControllerSetting(),
+          if (defaultTargetPlatform == TargetPlatform.android ||
+              defaultTargetPlatform == TargetPlatform.iOS) ...[
+            readerOrientationSetting(),
+            readerKeepScreenOnSetting(),
+            readerFullscreenSetting(),
+          ],
+          if (supportsReaderDisplayCutoutSetting) readerShowInCutoutSetting(),
+          readerBackgroundSetting(),
+          readerScaleTypeSetting(),
+          readerZoomStartSetting(),
+          readerControllerTypeSetting(),
+          readerTapZoneModeGateBanner(),
+          readerTapZonePresetSetting(),
+          readerTapZoneInvertSetting(),
+          readerTapZoneOverlaySetting(),
+          fullScreenPageNumberSetting(),
+        ];
+      case SettingsCategory.storage:
+        return <Widget>[
+          offlineDownloadStorageTile(
+            controller: _downloadStorageController!,
+            onOpenDownloads: (BuildContext tileContext) async {
+              await Navigator.of(tileContext).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const DownloadsScreen(),
+                ),
+              );
+            },
+          ),
+          const _DownloadOnlyWifiSettingTile(),
+          if (Platform.isAndroid) downloadForegroundNoticeSetting(),
+          const _FeedPreloadSettingTile(),
+          autoDeleteReadDownloadsSetting(),
+          const Divider(),
+          imageCacheCleanSetting(controller: _imageCacheController!),
+          viewLogCleanSetting(),
+          autoCleanSetting(),
+        ];
+      case SettingsCategory.about:
+        return const <Widget>[VersionInfo(), _ThirdPartyLicensesTile()];
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final children = _buildChildren();
+    return Scaffold(
+      appBar: AppBar(centerTitle: false, title: Text(_title)),
+      body: ListView(children: children),
     );
   }
 }
@@ -430,27 +363,6 @@ class _FeedPreloadSettingTileState extends State<_FeedPreloadSettingTile> {
           onChanged: (bool value) async {
             await feedNetwork.setAllowMobilePreload(value);
           },
-        );
-      },
-    );
-  }
-}
-
-class _LabSettingTile extends StatelessWidget {
-  const _LabSettingTile();
-
-  @override
-  Widget build(BuildContext context) {
-    return ListTile(
-      key: settingsLabEntryKey,
-      title: const Text('实验室'),
-      subtitle: const Text('发现筛选与画师关注等可选实验功能'),
-      trailing: const Icon(Icons.chevron_right),
-      onTap: () {
-        Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (BuildContext context) => const LabScreen(),
-          ),
         );
       },
     );

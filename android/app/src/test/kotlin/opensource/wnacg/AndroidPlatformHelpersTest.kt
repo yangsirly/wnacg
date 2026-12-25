@@ -50,4 +50,20 @@ class AndroidPlatformHelpersTest {
         )
         assertNull(AndroidPlatformHelpers.selectPreferredDisplayModeId("unknown-mode", modes))
     }
+
+    @Test
+    fun clampScreenBrightness_clampsRangeAndHandlesNonFiniteValues() {
+        assertEquals(0.01f, AndroidPlatformHelpers.clampScreenBrightness(0.0), 1e-6f)
+        assertEquals(0.01f, AndroidPlatformHelpers.clampScreenBrightness(-0.5), 1e-6f)
+        assertEquals(0.45f, AndroidPlatformHelpers.clampScreenBrightness(0.45), 1e-6f)
+        assertEquals(1.0f, AndroidPlatformHelpers.clampScreenBrightness(1.5), 1e-6f)
+        assertEquals(1.0f, AndroidPlatformHelpers.clampScreenBrightness(Double.NaN), 1e-6f)
+        assertEquals(1.0f, AndroidPlatformHelpers.clampScreenBrightness(Double.POSITIVE_INFINITY), 1e-6f)
+    }
+
+    @Test
+    fun resolveDisplayCutoutMode_mapsBooleanToShortEdgesOrNever() {
+        assertEquals(1, AndroidPlatformHelpers.resolveDisplayCutoutMode(true, 1, 2))
+        assertEquals(2, AndroidPlatformHelpers.resolveDisplayCutoutMode(false, 1, 2))
+    }
 }

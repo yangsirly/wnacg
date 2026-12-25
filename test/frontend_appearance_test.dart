@@ -40,7 +40,7 @@ void main() {
     await initFullScreenPageNumber();
     await initShowViewedMark();
     await initViewLogClean();
-    await initAutoClean();
+    await initAutoCleanConfig();
     if (Platform.isAndroid || Platform.isIOS) await initAppOrientation();
     if (Platform.isAndroid) await initVolumeController();
     await initTheme();
@@ -53,65 +53,72 @@ void main() {
     if (dir != null && await dir.exists()) await dir.delete(recursive: true);
   });
 
-  test('fresh palettes are neutral; explicitly stored presets still reopen', () async {
-    Color appBarBackground(ThemeData theme) =>
-        theme.appBarTheme.backgroundColor ?? theme.colorScheme.surface;
-    void expectNeutral(Color color) {
-      expect(color.r, closeTo(color.g, 0.001));
-      expect(color.g, closeTo(color.b, 0.001));
-    }
+  test(
+    'fresh palettes are neutral; explicitly stored presets still reopen',
+    () async {
+      Color appBarBackground(ThemeData theme) =>
+          theme.appBarTheme.backgroundColor ?? theme.colorScheme.surface;
+      void expectNeutral(Color color) {
+        expect(color.r, closeTo(color.g, 0.001));
+        expect(color.g, closeTo(color.b, 0.001));
+      }
 
-    final freshLight = lightTheme!;
-    final freshDark = darkTheme!;
-    for (final theme in [freshLight, freshDark]) {
-      expectNeutral(theme.scaffoldBackgroundColor);
-      final bar = appBarBackground(theme);
-      final barText = theme.appBarTheme.foregroundColor ?? theme.colorScheme.onSurface;
-      expectNeutral(bar);
-      expectNeutral(barText);
+      final freshLight = lightTheme!;
+      final freshDark = darkTheme!;
+      for (final theme in [freshLight, freshDark]) {
+        expectNeutral(theme.scaffoldBackgroundColor);
+        final bar = appBarBackground(theme);
+        final barText =
+            theme.appBarTheme.foregroundColor ?? theme.colorScheme.onSurface;
+        expectNeutral(bar);
+        expectNeutral(barText);
+        expect(
+          (bar.computeLuminance() - barText.computeLuminance()).abs(),
+          greaterThan(0.65),
+        );
+        expectNeutral(theme.colorScheme.primary);
+        expect(
+          (theme.scaffoldBackgroundColor.computeLuminance() -
+                  theme.colorScheme.primary.computeLuminance())
+              .abs(),
+          greaterThan(0.65),
+          reason: 'Neutral foreground must contrast with its own background',
+        );
+      }
+      expect(freshLight.brightness, Brightness.light);
+      expect(freshDark.brightness, Brightness.dark);
       expect(
-        (bar.computeLuminance() - barText.computeLuminance()).abs(),
-        greaterThan(0.65),
+        freshLight.scaffoldBackgroundColor.computeLuminance(),
+        greaterThan(0.85),
       );
-      expectNeutral(theme.colorScheme.primary);
       expect(
-        (theme.scaffoldBackgroundColor.computeLuminance() -
-                theme.colorScheme.primary.computeLuminance())
-            .abs(),
-        greaterThan(0.65),
-        reason: 'Neutral foreground must contrast with its own background',
+        freshDark.scaffoldBackgroundColor.computeLuminance(),
+        lessThan(0.12),
       );
-    }
-    expect(freshLight.brightness, Brightness.light);
-    expect(freshDark.brightness, Brightness.dark);
-    expect(freshLight.scaffoldBackgroundColor.computeLuminance(), greaterThan(0.85));
-    expect(freshDark.scaffoldBackgroundColor.computeLuminance(), lessThan(0.12));
-    expect(await readProperty('theme.light'), '');
-    expect(await readProperty('theme.dark'), '');
+      expect(await readProperty('theme.light'), '');
+      expect(await readProperty('theme.dark'), '');
 
-    await writeProperty('theme.light', 'origin');
-    await writeProperty('theme.dark', 'dark');
-    await closeStorage();
-    await initStorage(root: root!.path);
-    await initTheme();
-    expect(await readProperty('theme.light'), 'origin');
-    expect(await readProperty('theme.dark'), 'dark');
-    expect(
-      lightTheme!.colorScheme.primary,
-      ThemeData.light(useMaterial3: false).colorScheme.primary,
-    );
-    expect(appBarBackground(darkTheme!), const Color(0xFF1E1E1E));
-    expect(darkTheme!.colorScheme.secondary, Colors.pink.shade200);
+      await writeProperty('theme.light', 'origin');
+      await writeProperty('theme.dark', 'dark');
+      await closeStorage();
+      await initStorage(root: root!.path);
+      await initTheme();
+      expect(await readProperty('theme.light'), 'origin');
+      expect(await readProperty('theme.dark'), 'dark');
+      expect(lightTheme!.colorScheme.primary, Colors.blue.shade700);
+      expect(appBarBackground(darkTheme!), const Color(0xFF1E1E1E));
+      expect(darkTheme!.colorScheme.secondary, Colors.pink.shade200);
 
-    await writeProperty('theme.light', 'pink');
-    await closeStorage();
-    await initStorage(root: root!.path);
-    await initTheme();
-    expect(await readProperty('theme.light'), 'pink');
-    expect(await readProperty('theme.dark'), 'dark');
-    expect(appBarBackground(lightTheme!), Colors.pink.shade200);
-    expect(appBarBackground(darkTheme!), const Color(0xFF1E1E1E));
-  });
+      await writeProperty('theme.light', 'pink');
+      await closeStorage();
+      await initStorage(root: root!.path);
+      await initTheme();
+      expect(await readProperty('theme.light'), 'pink');
+      expect(await readProperty('theme.dark'), 'dark');
+      expect(appBarBackground(lightTheme!), Colors.pink.shade700);
+      expect(appBarBackground(darkTheme!), const Color(0xFF1E1E1E));
+    },
+  );
 
   testWidgets('narrow Settings saves color, simple, and motion separately', (
     tester,
@@ -140,18 +147,23 @@ void main() {
     Widget settingsApp() => MaterialApp(
       theme: lightTheme,
       builder: (context, child) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(
-          textScaler: const TextScaler.linear(1.5),
-        ),
+        data: MediaQuery.of(
+          context,
+        ).copyWith(textScaler: const TextScaler.linear(1.5)),
         child: child!,
       ),
       home: const SettingsScreen(),
     );
     await tester.pumpWidget(settingsApp());
-    final scrollable = find.descendant(
-      of: find.byType(SettingsScreen),
-      matching: find.byType(Scrollable),
-    ).first;
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(settingsCategoryAppearanceKey));
+    await tester.pumpAndSettle();
+    final scrollable = find
+        .descendant(
+          of: find.byType(SettingsCategoryScreen),
+          matching: find.byType(Scrollable),
+        )
+        .first;
     Future<void> bringIntoView(Finder tile) async {
       await tester.scrollUntilVisible(
         tile.hitTestable(),
@@ -175,10 +187,9 @@ void main() {
     );
     expect(input.hitTestable(), findsOneWidget);
     await tester.enterText(input, '#1F5D72');
-    await tester.tap(find.descendant(
-      of: colorDialog,
-      matching: find.text('确定'),
-    ));
+    await tester.tap(
+      find.descendant(of: colorDialog, matching: find.text('确定')),
+    );
     await waitFor(() => appearance.accentColor == const Color(0xFF1F5D72));
     expect(appearance.reduceAnimations, isFalse);
     expect(appearance.simpleMode, isFalse);
@@ -210,6 +221,9 @@ void main() {
     expect(appearance.accentColor, const Color(0xFF1F5D72));
 
     await tester.pumpWidget(settingsApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(settingsCategoryAppearanceKey));
+    await tester.pumpAndSettle();
     await bringIntoView(accent);
     final reset = find.descendant(
       of: accent,
@@ -226,83 +240,80 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
 
     await tester.runAsync(() => saveReduceAnimations(false));
-    await tester.pumpWidget(MaterialApp(
-      theme: lightTheme,
-      home: MediaQuery(
-        data: const MediaQueryData(disableAnimations: true),
-        child: Builder(
-          builder: (context) => Text(
-            appShouldReduceMotion(context) ? 'system-reduced' : 'animated',
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: lightTheme,
+        home: MediaQuery(
+          data: const MediaQueryData(disableAnimations: true),
+          child: Builder(
+            builder: (context) => Text(
+              appShouldReduceMotion(context) ? 'system-reduced' : 'animated',
+            ),
           ),
         ),
       ),
-    ));
+    );
     expect(appearance.simpleMode, isTrue);
     expect(appearance.reduceAnimations, isFalse);
     expect(find.text('system-reduced'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('SettingsScreen displays all labeled Chinese section headers and host input dialog shows title and hint', (
-    tester,
-  ) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: lightTheme,
-        home: const SettingsScreen(),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    final scrollable = find
-        .descendant(
-          of: find.byType(SettingsScreen),
-          matching: find.byType(Scrollable),
-        )
-        .first;
-
-    for (final header in const <String>[
-      '账号与网络',
-      '外观与显示',
-      '列表与排版',
-      '阅读',
-      '存储与同步',
-      '关于与许可',
-    ]) {
-      await tester.scrollUntilVisible(
-        find.text(header),
-        160,
-        scrollable: scrollable,
+  testWidgets(
+    'SettingsScreen displays all labeled Chinese section headers and host input dialog shows title and hint',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(theme: lightTheme, home: const SettingsScreen()),
       );
-      expect(find.text(header), findsOneWidget);
-    }
+      await tester.pumpAndSettle();
 
-    // Scroll back up to 分流 and verify manual host entry dialog shows explicit title and hint.
-    final hostTile = find.widgetWithText(ListTile, '分流');
-    await tester.scrollUntilVisible(
-      hostTile,
-      -200,
-      scrollable: scrollable,
-    );
-    await tester.ensureVisible(hostTile);
-    await tester.pumpAndSettle();
-    await tester.tap(hostTile);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('手动输入'));
-    await tester.pumpAndSettle();
+      final scrollable = find
+          .descendant(
+            of: find.byType(SettingsScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first;
 
-    expect(find.text('手动输入分流地址'), findsOneWidget);
-    final textField = tester.widget<TextField>(
-      find.descendant(
-        of: find.byType(AlertDialog),
-        matching: find.byType(TextField),
-      ),
-    );
-    expect(textField.decoration?.hintText, isNotNull);
-    expect(textField.decoration!.hintText, contains('https://'));
+      for (final header in const <String>[
+        '账号与同步',
+        '外观与显示',
+        '阅读',
+        '下载与存储',
+        '实验室',
+        '关于与许可',
+      ]) {
+        await tester.scrollUntilVisible(
+          find.text(header),
+          160,
+          scrollable: scrollable,
+        );
+        expect(find.text(header), findsOneWidget);
+      }
 
-    await tester.tap(find.widgetWithText(TextButton, '取消'));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-  });
+      // Open 账号与同步 and verify manual host entry dialog shows explicit title and hint.
+      await tester.tap(find.byKey(settingsCategoryAccountKey));
+      await tester.pumpAndSettle();
+      final hostTile = find.widgetWithText(ListTile, '分流');
+      await tester.ensureVisible(hostTile);
+      await tester.pumpAndSettle();
+      await tester.tap(hostTile);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('手动输入'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('手动输入分流'), findsOneWidget);
+      final textField = tester.widget<TextField>(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+      );
+      expect(textField.decoration?.hintText, isNotNull);
+      expect(textField.decoration!.hintText, contains('https://'));
+
+      await tester.tap(find.widgetWithText(TextButton, '取消'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

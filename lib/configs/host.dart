@@ -25,6 +25,50 @@ const Set<String> retiredPresetHosts = {
   "https://www.wn07.ru",
 };
 
+String _extractOfficialMirrorHostname(String? raw) {
+  if (raw == null) {
+    return '';
+  }
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return '';
+  }
+  final uri = Uri.tryParse(
+    trimmed.contains('://') ? trimmed : 'https://$trimmed',
+  );
+  if (uri == null || uri.host.isEmpty) {
+    return '';
+  }
+  if (uri.hasPort && uri.port != 443) {
+    return '';
+  }
+  return uri.host.trim().toLowerCase();
+}
+
+/// Canonical hostnames for all active and retired official wnacg preset
+/// mirrors.
+final Set<String> officialWnacgMirrorHostnames = Set<String>.unmodifiable(
+  <String>{
+    for (final origin in presetHostMap.keys)
+      _extractOfficialMirrorHostname(origin),
+    for (final origin in retiredPresetHosts)
+      _extractOfficialMirrorHostname(origin),
+  }..removeWhere((h) => h.isEmpty),
+);
+
+/// Returns `true` when [rawHostOrOrigin] (origin URL or bare hostname) belongs
+/// to the official active or retired wnacg preset mirror family.
+bool isOfficialWnacgMirrorHost(String? rawHostOrOrigin) {
+  final hostname = _extractOfficialMirrorHostname(rawHostOrOrigin);
+  return hostname.isNotEmpty && officialWnacgMirrorHostnames.contains(hostname);
+}
+
+/// Returns `true` when both [a] and [b] belong to the official wnacg preset
+/// mirror family (active or retired).
+bool areSameWnacgMirrorFamily(String? a, String? b) {
+  return isOfficialWnacgMirrorHost(a) && isOfficialWnacgMirrorHost(b);
+}
+
 const String _hostSourcePropertyKey = "host_source";
 const String _hostSourcePreset = "preset";
 const String _hostSourceCustom = "custom";

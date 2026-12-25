@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
@@ -15,7 +16,9 @@ import android.util.Log
 import android.view.Display
 import android.view.KeyEvent
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -111,6 +114,21 @@ class MainActivity : FlutterActivity() {
                     }
                     "keepScreenOn" -> {
                         keepScreenOn(call.argument<Boolean>("flag") == true)
+                        result.success(null)
+                    }
+                    "setScreenBrightness" -> {
+                        val value = call.argument<Number>("brightness")?.toDouble()
+                        if (value != null) {
+                            setScreenBrightness(value)
+                        }
+                        result.success(null)
+                    }
+                    "resetScreenBrightness" -> {
+                        resetScreenBrightness()
+                        result.success(null)
+                    }
+                    "androidSetDisplayCutoutMode" -> {
+                        setDisplayCutoutMode(call.argument<Boolean>("showInCutout") == true)
                         result.success(null)
                     }
                     "androidDownloadNotice" -> {
@@ -220,13 +238,16 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun appVersion(): Map<String, Any> {
-        val info = packageManager.getPackageInfo(packageName, 0)
-        val build = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            info.longVersionCode
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(
+                packageName,
+                PackageManager.PackageInfoFlags.of(0L),
+            )
         } else {
             @Suppress("DEPRECATION")
-            info.versionCode.toLong()
+            packageManager.getPackageInfo(packageName, 0)
         }
+        val build = PackageInfoCompat.getLongVersionCode(info)
         return mapOf(
             "versionName" to (info.versionName ?: ""),
             "versionCode" to build,
@@ -426,12 +447,12 @@ class MainActivity : FlutterActivity() {
         if (!powerSaveReceiverRegistered) {
             runCatching {
                 val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    registerReceiver(powerSaveModeReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-                } else {
-                    @Suppress("DEPRECATION")
-                    registerReceiver(powerSaveModeReceiver, filter)
-                }
+                ContextCompat.registerReceiver(
+                    this,
+                    powerSaveModeReceiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
                 powerSaveReceiverRegistered = true
             }
         }
@@ -490,11 +511,7 @@ class MainActivity : FlutterActivity() {
     private fun androidDownloadNotice(on: Boolean) {
         val intent = Intent(this, DownloadNoticeService::class.java)
         if (on) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
-            } else {
-                startService(intent)
-            }
+            ContextCompat.startForegroundService(this, intent)
             downloadNoticeActive = true
         } else {
             val wasActive = downloadNoticeActive
@@ -545,6 +562,44 @@ class MainActivity : FlutterActivity() {
             )
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun setScreenBrightness(value: Double) {
+        if (isFinishing || isDestroyed) return
+        val currentWindow = window ?: return
+        val attrs = currentWindow.attributes
+        val clamped = AndroidPlatformHelpers.clampScreenBrightness(value)
+        if (attrs.screenBrightness != clamped) {
+            attrs.screenBrightness = clamped
+            currentWindow.attributes = attrs
+        }
+    }
+
+    private fun resetScreenBrightness() {
+        if (isFinishing || isDestroyed) return
+        val currentWindow = window ?: return
+        val attrs = currentWindow.attributes
+        val resetValue = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        if (attrs.screenBrightness != resetValue) {
+            attrs.screenBrightness = resetValue
+            currentWindow.attributes = attrs
+        }
+    }
+
+    private fun setDisplayCutoutMode(showInCutout: Boolean) {
+        if (isFinishing || isDestroyed) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        val currentWindow = window ?: return
+        val attrs = currentWindow.attributes
+        val mode = AndroidPlatformHelpers.resolveDisplayCutoutMode(
+            showInCutout = showInCutout,
+            shortEdgesMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES,
+            neverMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER,
+        )
+        if (attrs.layoutInDisplayCutoutMode != mode) {
+            attrs.layoutInDisplayCutoutMode = mode
+            currentWindow.attributes = attrs
         }
     }
 

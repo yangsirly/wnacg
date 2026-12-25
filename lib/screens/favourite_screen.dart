@@ -184,6 +184,14 @@ class _FavouriteScreenState extends State<FavouriteScreen>
   String _filterQuery = '';
   bool _filterDownloadedOnly = false;
   Set<int> _downloadedIds = <int>{};
+  String? _cachedFilterQuery;
+  bool? _cachedFilterDownloadedOnly;
+  Set<int>? _cachedFilterDownloadedIds;
+  ContentConvertMode? _cachedFilterConvertMode;
+  bool Function(ComicSimple item)? _cachedLocalItemFilter;
+  final Map<String, String> _convertedTitleCache = <String, String>{};
+  ContentConvertMode? _convertedTitleCacheMode;
+  final Set<int> _loadedComicIds = <int>{};
   int _localStatusLoadSeq = 0;
   int _partitionId = 0;
   int _pagerGeneration = 0;
@@ -231,6 +239,9 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     _pagerGeneration++;
     _pagerKey = UniqueKey();
     _pagerSession = _capturePagerSession();
+    _loadedComicIds.clear();
+    _downloadedIds = <int>{};
+    _localStatusLoadSeq++;
     _pendingMembershipRefresh = false;
     _observedFavoritesRevision = fm.favorites.revision;
   }
@@ -381,19 +392,57 @@ class _FavouriteScreenState extends State<FavouriteScreen>
 
   Future<void> _refreshLocalStatuses() async {
     final seq = ++_localStatusLoadSeq;
+    final trackedIds = Set<int>.of(_loadedComicIds);
+    if (trackedIds.isEmpty) {
+      if (mounted && _downloadedIds.isNotEmpty) {
+        setState(() {
+          _downloadedIds = <int>{};
+        });
+      }
+      return;
+    }
     try {
       final downloaded = await Zone.root.run(
-        () => methods.completedDownloadIds().catchError((_) => <int>{}),
+        () => methods
+            .completedDownloadIds(ids: trackedIds)
+            .catchError((_) => <int>{}),
       );
       if (!mounted || seq != _localStatusLoadSeq) {
         return;
       }
+      final nextDownloaded = <int>{
+        for (final id in _downloadedIds)
+          if (!trackedIds.contains(id) && _loadedComicIds.contains(id)) id,
+        ...downloaded,
+      };
       final downloadedChanged =
-          downloaded.length != _downloadedIds.length ||
-          !_downloadedIds.containsAll(downloaded);
+          nextDownloaded.length != _downloadedIds.length ||
+          !_downloadedIds.containsAll(nextDownloaded);
       if (downloadedChanged) {
         setState(() {
-          _downloadedIds = downloaded;
+          _downloadedIds = nextDownloaded;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _mergeLoadedPageDownloadStatuses(
+    Set<int> pageIds,
+    _FavouriteSessionSnapshot session,
+  ) async {
+    if (pageIds.isEmpty) return;
+    try {
+      final matched = await Zone.root.run(
+        () => methods
+            .completedDownloadIds(ids: pageIds)
+            .catchError((_) => <int>{}),
+      );
+      if (!mounted || !_isSessionSnapshotCurrent(session) || matched.isEmpty) {
+        return;
+      }
+      if (!_downloadedIds.containsAll(matched)) {
+        setState(() {
+          _downloadedIds = <int>{..._downloadedIds, ...matched};
         });
       }
     } catch (_) {}
@@ -421,17 +470,36 @@ class _FavouriteScreenState extends State<FavouriteScreen>
   }
 
   bool Function(ComicSimple item)? _buildLocalItemFilter() {
+    final convertMode = currentContentConvertMode;
+    if (_cachedFilterQuery == _filterQuery &&
+        _cachedFilterDownloadedOnly == _filterDownloadedOnly &&
+        identical(_cachedFilterDownloadedIds, _downloadedIds) &&
+        _cachedFilterConvertMode == convertMode) {
+      return _cachedLocalItemFilter;
+    }
+    _cachedFilterQuery = _filterQuery;
+    _cachedFilterDownloadedOnly = _filterDownloadedOnly;
+    _cachedFilterDownloadedIds = _downloadedIds;
+    _cachedFilterConvertMode = convertMode;
+
+    if (_convertedTitleCacheMode != convertMode) {
+      _convertedTitleCache.clear();
+      _convertedTitleCacheMode = convertMode;
+    }
+
     final normalizedQuery = _filterQuery.trim().toLowerCase();
     final hasTextFilter = normalizedQuery.isNotEmpty;
     final filterDownloadedOnly = _filterDownloadedOnly;
     if (!hasTextFilter && !filterDownloadedOnly) {
+      _cachedLocalItemFilter = null;
       return null;
     }
     final convertedQuery = hasTextFilter
         ? ccConvert(normalizedQuery).toLowerCase()
         : '';
     final downloadedIds = _downloadedIds;
-    return (ComicSimple item) {
+    final titleCache = _convertedTitleCache;
+    _cachedLocalItemFilter = (ComicSimple item) {
       if (filterDownloadedOnly && !downloadedIds.contains(item.id)) {
         return false;
       }
@@ -443,10 +511,14 @@ class _FavouriteScreenState extends State<FavouriteScreen>
           rawTitle.contains(convertedQuery)) {
         return true;
       }
-      final convertedTitle = ccConvert(item.title).toLowerCase();
+      final convertedTitle = titleCache.putIfAbsent(
+        item.title,
+        () => ccConvert(item.title).toLowerCase(),
+      );
       return convertedTitle.contains(normalizedQuery) ||
           convertedTitle.contains(convertedQuery);
     };
+    return _cachedLocalItemFilter;
   }
 
   void _onFavoritesMembershipChanged() {
@@ -1489,6 +1561,19 @@ class _FavouriteScreenState extends State<FavouriteScreen>
                 (current.hasLoadedPage || current.pendingBaseInit != null))) {
           current = _createPageReader(session);
           _pageReader = current;
+          if (isFirstPage) {
+            _loadedComicIds.clear();
+            _localStatusLoadSeq++;
+            if (_downloadedIds.isNotEmpty) {
+              if (mounted) {
+                setState(() {
+                  _downloadedIds = <int>{};
+                });
+              } else {
+                _downloadedIds = <int>{};
+              }
+            }
+          }
         }
         final pendingInit = current.pendingBaseInit;
         if (pendingInit != null) {
@@ -1516,6 +1601,11 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       final token = session.sessionToken;
       if (token != null && result.comics.isNotEmpty) {
         fm.favorites.recordPage(token, result.comics.map((comic) => comic.id));
+      }
+      if (result.comics.isNotEmpty) {
+        final pageIds = result.comics.map((comic) => comic.id).toSet();
+        _loadedComicIds.addAll(pageIds);
+        unawaited(_mergeLoadedPageDownloadStatuses(pageIds, session));
       }
       return result;
     } on account.AccountSessionChangedException {

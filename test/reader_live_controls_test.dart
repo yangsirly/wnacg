@@ -23,6 +23,7 @@ import 'package:wnacg/configs/reader_controller_type.dart';
 import 'package:wnacg/configs/reader_dim_overlay.dart';
 import 'package:wnacg/configs/reader_direction.dart';
 import 'package:wnacg/configs/reader_keep_screen_on.dart';
+import 'package:wnacg/configs/reader_orientation.dart';
 import 'package:wnacg/configs/reader_scroll_by_screen_percentage.dart';
 import 'package:wnacg/configs/reader_side_inset.dart';
 import 'package:wnacg/configs/reader_slider_position.dart';
@@ -747,12 +748,60 @@ void main() {
   });
 
   group('Live orientation lock in _SettingPanel and Settings sync', () {
+    test(
+      'all six ReaderOrientation modes map to expected DeviceOrientation lists',
+      () {
+        expect(
+          preferredOrientationsForReaderOrientation(ReaderOrientation.free),
+          isEmpty,
+        );
+        expect(
+          preferredOrientationsForReaderOrientation(ReaderOrientation.portrait),
+          const <DeviceOrientation>[
+            DeviceOrientation.portraitUp,
+            DeviceOrientation.portraitDown,
+          ],
+        );
+        expect(
+          preferredOrientationsForReaderOrientation(
+            ReaderOrientation.landscape,
+          ),
+          const <DeviceOrientation>[
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+          ],
+        );
+        expect(
+          preferredOrientationsForReaderOrientation(
+            ReaderOrientation.lockedPortrait,
+          ),
+          const <DeviceOrientation>[DeviceOrientation.portraitUp],
+        );
+        expect(
+          preferredOrientationsForReaderOrientation(
+            ReaderOrientation.lockedLandscape,
+          ),
+          const <DeviceOrientation>[DeviceOrientation.landscapeLeft],
+        );
+        expect(
+          preferredOrientationsForReaderOrientation(
+            ReaderOrientation.reversePortrait,
+          ),
+          const <DeviceOrientation>[DeviceOrientation.portraitDown],
+        );
+      },
+    );
+
     testWidgets(
-      'changing orientation in _SettingPanel calls SystemChrome.setPreferredOrientations and syncs with Settings',
+      'changing orientation in _SettingPanel scopes to reader, leaves appOrientation untouched, and restores appOrientation on exit',
       (tester) async {
         await setupFreshStorage(tester);
         try {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
+          await tester.runAsync(() async {
+            await setAppOrientation(AppOrientation.portrait);
+            await setReaderOrientation(ReaderOrientation.free);
+          });
           final orientationCalls = <List<dynamic>>[];
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
               .setMockMethodCallHandler(SystemChannels.platform, (call) async {
@@ -791,33 +840,110 @@ void main() {
           await _scrollSettingsUntilVisible(tester, orientationTile);
           await tester.tap(orientationTile);
           await tester.pumpAndSettle();
-          await tester.tap(find.text('横屏'));
+          expect(find.text('请选择阅读器方向'), findsOneWidget);
+          expect(find.text('仅在阅读器内生效，退出后恢复APP方向'), findsOneWidget);
+          await tester.tap(find.text('锁定横屏'));
           await _flushIo(tester);
           await tester.pumpAndSettle();
 
-          expect(currentAppOrientation, AppOrientation.landscape);
+          expect(currentReaderOrientation, ReaderOrientation.lockedLandscape);
+          expect(currentAppOrientation, AppOrientation.portrait);
           expect(orientationCalls, isNotEmpty);
           expect(orientationCalls.last, <String>[
             'DeviceOrientation.landscapeLeft',
-            'DeviceOrientation.landscapeRight',
           ]);
 
-          // Global appOrientationWidget reflects the new value immediately.
+          // Global appOrientationWidget remains untouched at portrait.
           expect(
             find.descendant(
               of: find.byKey(
                 const ValueKey<String>('settings_app_orientation'),
               ),
-              matching: find.text('横屏'),
+              matching: find.text('竖屏'),
             ),
             findsOneWidget,
           );
 
           // Persisted across re-init.
-          await tester.runAsync(initAppOrientation);
-          expect(currentAppOrientation, AppOrientation.landscape);
+          await tester.runAsync(initReaderOrientation);
+          expect(currentReaderOrientation, ReaderOrientation.lockedLandscape);
+
+          // Disposing reader restores global AppOrientation (portrait).
+          await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+          await tester.pumpAndSettle();
+          expect(orientationCalls.last, <String>[
+            'DeviceOrientation.portraitUp',
+            'DeviceOrientation.portraitDown',
+          ]);
         } finally {
           debugDefaultTargetPlatformOverride = null;
+          await tester.runAsync(() async {
+            await setAppOrientation(AppOrientation.normal);
+            await setReaderOrientation(ReaderOrientation.free);
+          });
+          await teardownStorage(tester);
+        }
+      },
+    );
+
+    testWidgets(
+      'chapter pushReplacement skips restoring global appOrientation between chapters',
+      (tester) async {
+        await setupFreshStorage(tester);
+        try {
+          debugDefaultTargetPlatformOverride = TargetPlatform.android;
+          await tester.runAsync(() async {
+            await setAppOrientation(AppOrientation.portrait);
+            await setReaderOrientation(ReaderOrientation.lockedLandscape);
+          });
+          final orientationCalls = <List<dynamic>>[];
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+                if (call.method == 'SystemChrome.setPreferredOrientations') {
+                  orientationCalls.add(
+                    List<dynamic>.from(call.arguments as List),
+                  );
+                }
+                return null;
+              });
+
+          final ch1 = _sampleComic(502);
+          final ch2 = _sampleComic(503);
+          await tester.pumpWidget(
+            MaterialApp(
+              home: ComicReaderScreen(
+                comic: ch1,
+                chapters: <ComicSimple>[ch1, ch2],
+                chapterIndex: 0,
+                fullScreenOnInit: false,
+                loadResult: () async => _samplePages(),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          orientationCalls.clear();
+
+          await tester.tap(
+            find.byKey(const ValueKey<String>('reader_bottom_next_chapter')),
+          );
+          await tester.pumpAndSettle();
+
+          // No portrait restore occurred during chapter transition.
+          expect(
+            orientationCalls.any(
+              (call) => call.contains('DeviceOrientation.portraitUp'),
+            ),
+            isFalse,
+          );
+          expect(orientationCalls.last, <String>[
+            'DeviceOrientation.landscapeLeft',
+          ]);
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+          await tester.runAsync(() async {
+            await setAppOrientation(AppOrientation.normal);
+            await setReaderOrientation(ReaderOrientation.free);
+          });
           await teardownStorage(tester);
         }
       },
@@ -1035,6 +1161,91 @@ void main() {
           expect(label.style?.color, lightPalette.foreground);
         } finally {
           await teardownStorage(tester);
+        }
+      },
+    );
+
+    testWidgets(
+      'WebToon 结束阅读 footer is a full-width large tap area and tapping far edges exits',
+      (tester) async {
+        final tapOffsets = <Offset Function(Rect)>[
+          (r) => Offset(r.left + 12, r.top + 16),
+          (r) => Offset(r.right - 12, r.bottom - 16),
+          (r) => r.center,
+        ];
+
+        for (final offsetFor in tapOffsets) {
+          await setupFreshStorage(tester);
+          await tester.runAsync(
+            () => _initAllReaderConfigs(
+              readerType: ReaderType.webtoon,
+              direction: ReaderDirection.topToBottom,
+              background: ReaderBackgroundColor.black,
+            ),
+          );
+          try {
+            var completed = 0;
+            await tester.pumpWidget(
+              MaterialApp(
+                home: Builder(
+                  builder: (context) => Scaffold(
+                    body: TextButton(
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => ComicReaderScreen(
+                              comic: _sampleComic(604),
+                              initRank: 0,
+                              loadResult: () async => _samplePages(1),
+                              completionWorkId: 604,
+                              onCompletion: () => completed++,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('OPEN'),
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await tester.tap(find.text('OPEN'));
+            await tester.pumpAndSettle();
+
+            final endArea = find.byKey(
+              const ValueKey<String>('reader_webtoon_next_ep_button'),
+            );
+            for (var i = 0; i < 6 && endArea.evaluate().isEmpty; i++) {
+              await tester.drag(
+                find.byType(ComicReaderScreen),
+                const Offset(0, -400),
+              );
+              await tester.pumpAndSettle();
+            }
+            expect(endArea, findsOneWidget);
+            expect(tester.widget(endArea), isA<InkWell>());
+            expect(
+              find.descendant(
+                of: endArea,
+                matching: find.byType(OutlinedButton),
+              ),
+              findsNothing,
+            );
+
+            final screenRect = tester.getRect(find.byType(ComicReaderScreen));
+            final areaRect = tester.getRect(endArea);
+            expect(areaRect.width, screenRect.width);
+            expect(areaRect.height, greaterThanOrEqualTo(140));
+
+            await tester.tapAt(offsetFor(areaRect));
+            await tester.pumpAndSettle();
+
+            expect(completed, 1);
+            expect(find.byType(ComicReaderScreen), findsNothing);
+            expect(find.text('OPEN'), findsOneWidget);
+          } finally {
+            await teardownStorage(tester);
+          }
         }
       },
     );

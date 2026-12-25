@@ -1,5 +1,5 @@
-import 'dart:convert' show ascii, jsonEncode, utf8;
-import 'dart:io' hide BytesBuilder;
+import 'dart:convert' show jsonEncode, utf8;
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' show FramePhase, FrameTiming;
 
@@ -7,6 +7,8 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/cache.dart' as cache;
 import 'package:wnacg/backend/storage.dart';
+
+import 'synthetic_png.dart';
 
 /// Canonical ordered list of offline synthetic scenarios executed by the
 /// Android Profile motion harness (`integration_test/android_motion_profile_test.dart`).
@@ -315,43 +317,12 @@ ScenarioMotionSummary summarizeMotionScenario({
 }
 
 /// Deterministic textured 8-bit RGB PNG generator for offline synthetic tests.
-Uint8List generateSyntheticPng(int seed, int width, int height) {
-  final rowStride = 1 + width * 3;
-  final raw = Uint8List(height * rowStride);
-  var state = (0x9E3779B9 ^ ((seed + 1) * 0x85EBCA6B)) & 0xFFFFFFFF;
-  for (var y = 0; y < height; y++) {
-    final rowBase = y * rowStride;
-    raw[rowBase] = 0;
-    var pos = rowBase + 1;
-    final yBand = (y >> 4) + seed * 11;
-    for (var x = 0; x < width; x += 4) {
-      state ^= (state << 13) & 0xFFFFFFFF;
-      state ^= state >>> 17;
-      state ^= (state << 5) & 0xFFFFFFFF;
-      final r = (state ^ yBand) & 0xFF;
-      final g = ((state >>> 8) ^ (x >> 3)) & 0xFF;
-      final b = ((state >>> 16) ^ (seed * 19 + (y & 0x3F))) & 0xFF;
-      for (var k = 0; k < 4 && (x + k) < width; k++) {
-        raw[pos++] = (r + k * 3) & 0xFF;
-        raw[pos++] = (g + k * 5) & 0xFF;
-        raw[pos++] = (b + k * 7) & 0xFF;
-      }
-    }
-  }
-  final compressed = ZLibCodec(level: 1).encode(raw);
-  final out = BytesBuilder(copy: false);
-  out.add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-  final ihdr = Uint8List(13);
-  final bd = ByteData.sublistView(ihdr);
-  bd.setUint32(0, width, Endian.big);
-  bd.setUint32(4, height, Endian.big);
-  ihdr[8] = 8;
-  ihdr[9] = 2;
-  _writePngChunk(out, 'IHDR', ihdr);
-  _writePngChunk(out, 'IDAT', compressed);
-  _writePngChunk(out, 'IEND', const <int>[]);
-  return out.takeBytes();
-}
+Uint8List generateSyntheticPng(int seed, int width, int height) =>
+    encodeDeterministicTextureRgbPng(
+      seed: seed,
+      width: width,
+      height: height,
+    );
 
 /// Seeds a valid offline disk cache image entry under `dataDir/image_cache/`
 /// so `methods.cacheImage(url)` resolves locally without any network call.
@@ -389,42 +360,4 @@ Future<String> seedOfflineDiskCacheImage({
     flush: true,
   );
   return p.normalize(dataFile.path);
-}
-
-void _writePngChunk(BytesBuilder out, String type, List<int> data) {
-  final header = Uint8List(8);
-  ByteData.sublistView(header).setUint32(0, data.length, Endian.big);
-  final typeBytes = ascii.encode(type);
-  header.setRange(4, 8, typeBytes);
-  out.add(header);
-  out.add(data);
-  final crc = _crc32(typeBytes, data);
-  final crcBytes = Uint8List(4);
-  ByteData.sublistView(crcBytes).setUint32(0, crc, Endian.big);
-  out.add(crcBytes);
-}
-
-final Uint32List _crcTable = _buildCrcTable();
-
-Uint32List _buildCrcTable() {
-  final table = Uint32List(256);
-  for (var n = 0; n < 256; n++) {
-    var c = n;
-    for (var k = 0; k < 8; k++) {
-      c = (c & 1) != 0 ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table[n] = c;
-  }
-  return table;
-}
-
-int _crc32(List<int> typeBytes, List<int> data) {
-  var c = 0xFFFFFFFF;
-  for (var i = 0; i < typeBytes.length; i++) {
-    c = _crcTable[(c ^ typeBytes[i]) & 0xFF] ^ (c >>> 8);
-  }
-  for (var i = 0; i < data.length; i++) {
-    c = _crcTable[(c ^ data[i]) & 0xFF] ^ (c >>> 8);
-  }
-  return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF;
 }

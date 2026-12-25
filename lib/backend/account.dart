@@ -9,6 +9,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/doh.dart' show createDohAwareHttpClient;
 import 'package:wnacg/backend/favorite_status.dart';
 import 'package:wnacg/backend/html_parse_runner.dart';
 import 'package:wnacg/backend/html_parsing_helpers.dart';
@@ -680,7 +681,7 @@ class AccountService {
     String userAgent = accountDefaultUserAgent,
   }) : _store = store ?? const SecureSessionStore(),
        _sharedClient = client,
-       _clientFactory = clientFactory ?? http.Client.new,
+       _clientFactory = clientFactory ?? createDohAwareHttpClient,
        _timeout = timeout,
        _userAgent = userAgent;
 
@@ -1758,15 +1759,13 @@ class AccountService {
     }
 
     final doc = html_parser.parse(result.body);
-    if (_isChallengeDocument(doc, result.body)) {
-      throw AccountException.network(
-        'Verification challenge returned on save_fav',
-        stage: AccountFailureStage.challengeOrBlocked,
-      );
-    }
-    if (_isUnauthenticatedDocument(doc, result.uri, originUri: originUri)) {
-      throw AccountException.noLogin('NO_LOGIN: login required');
-    }
+    _assertAuthenticatedDocument(
+      doc,
+      rawBody: result.body,
+      pageUri: result.uri,
+      originUri: originUri,
+      challengeMessage: 'Verification challenge returned on save_fav',
+    );
 
     final formLookup = _findSaveFavoriteForm(
       doc: doc,
@@ -1964,15 +1963,13 @@ class AccountService {
     }
 
     final doc = html_parser.parse(result.body);
-    if (_isChallengeDocument(doc, result.body)) {
-      throw AccountException.network(
-        'Verification challenge returned on fav_del',
-        stage: AccountFailureStage.challengeOrBlocked,
-      );
-    }
-    if (_isUnauthenticatedDocument(doc, result.uri, originUri: originUri)) {
-      throw AccountException.noLogin('NO_LOGIN: login required');
-    }
+    _assertAuthenticatedDocument(
+      doc,
+      rawBody: result.body,
+      pageUri: result.uri,
+      originUri: originUri,
+      challengeMessage: 'Verification challenge returned on fav_del',
+    );
 
     if (_looksLikeMutationFailure(doc, result.body)) {
       throw AccountException.invalidResponse('站点返回操作失败');
@@ -2089,17 +2086,14 @@ class AccountService {
     }
 
     final doc = html_parser.parse(result.body);
-    if (_isChallengeDocument(doc, result.body)) {
-      throw AccountException.network(
-        'Verification challenge returned on fav_del',
-        stage: AccountFailureStage.challengeOrBlocked,
-      );
-    }
-    if (_isUnauthenticatedDocument(doc, result.uri, originUri: originUri) ||
-        (_hasLoginLink(doc) &&
-            !_hasLogoutLink(doc, pageUri: result.uri, originUri: originUri))) {
-      throw AccountException.noLogin('NO_LOGIN: login required');
-    }
+    _assertAuthenticatedDocument(
+      doc,
+      rawBody: result.body,
+      pageUri: result.uri,
+      originUri: originUri,
+      challengeMessage: 'Verification challenge returned on fav_del',
+      rejectGuestLoginPage: true,
+    );
     if (_looksLikeMutationFailure(doc, result.body)) {
       throw AccountException.invalidResponse('站点返回操作失败');
     }
@@ -2359,19 +2353,14 @@ class AccountService {
         }
         if (jsonStatus != _JsonStatus.success) {
           final delDoc = html_parser.parse(delResult.body);
-          if (_isChallengeDocument(delDoc, delResult.body)) {
-            throw AccountException.network(
-              'Verification challenge returned on partition delete',
-              stage: AccountFailureStage.challengeOrBlocked,
-            );
-          }
-          if (_isUnauthenticatedDocument(
+          _assertAuthenticatedDocument(
             delDoc,
-            delResult.uri,
+            rawBody: delResult.body,
+            pageUri: delResult.uri,
             originUri: originUri,
-          )) {
-            throw AccountException.noLogin('NO_LOGIN: login required');
-          }
+            challengeMessage:
+                'Verification challenge returned on partition delete',
+          );
           final confirmForm = _findDeletePartitionForm(
             doc: delDoc,
             pageUri: delResult.uri,
@@ -2565,23 +2554,14 @@ class AccountService {
       rethrow;
     }
 
-    if (_isChallengeDocument(favPage.doc, favPage.result.body)) {
-      throw AccountException.network(
-        'Verification challenge returned on favorites check',
-        stage: AccountFailureStage.challengeOrBlocked,
-      );
-    }
-
-    if (_isUnauthenticatedDocument(
+    _assertAuthenticatedDocument(
       favPage.doc,
-      favPage.result.uri,
+      rawBody: favPage.result.body,
+      pageUri: favPage.result.uri,
       originUri: originUri,
-    )) {
-      throw AccountException.noLogin(
-        'NO_LOGIN: favorites page requires login',
-        stage: AccountFailureStage.siteRejectedUnauthenticated,
-      );
-    }
+      challengeMessage: 'Verification challenge returned on favorites check',
+      noLoginMessage: 'NO_LOGIN: favorites page requires login',
+    );
 
     final verified = await _tryVerifyFromLoadedPage(
       originUri: originUri,
@@ -2660,23 +2640,15 @@ class AccountService {
       activeCookie = desktopPage.result.effectiveCookie;
       activeReferer = desktopPage.result.uri.toString();
 
-      if (_isChallengeDocument(desktopPage.doc, desktopPage.result.body)) {
-        throw AccountException.network(
-          'Verification challenge returned on desktop session check',
-          stage: AccountFailureStage.challengeOrBlocked,
-        );
-      }
-
-      if (_isUnauthenticatedDocument(
+      _assertAuthenticatedDocument(
         desktopPage.doc,
-        desktopPage.result.uri,
+        rawBody: desktopPage.result.body,
+        pageUri: desktopPage.result.uri,
         originUri: originUri,
-      )) {
-        throw AccountException.noLogin(
-          'NO_LOGIN: desktop auth-gated route requires login',
-          stage: AccountFailureStage.siteRejectedUnauthenticated,
-        );
-      }
+        challengeMessage:
+            'Verification challenge returned on desktop session check',
+        noLoginMessage: 'NO_LOGIN: desktop auth-gated route requires login',
+      );
 
       final verified = await _tryVerifyFromLoadedPage(
         originUri: originUri,
@@ -2752,22 +2724,14 @@ class AccountService {
             referer: currentPage.result.uri.toString(),
             userAgentOverride: userAgentOverride,
           );
-          if (_isChallengeDocument(userPage.doc, userPage.result.body)) {
-            throw AccountException.network(
-              'Verification challenge returned on user center',
-              stage: AccountFailureStage.challengeOrBlocked,
-            );
-          }
-          if (_isUnauthenticatedDocument(
+          _assertAuthenticatedDocument(
             userPage.doc,
-            userPage.result.uri,
+            rawBody: userPage.result.body,
+            pageUri: userPage.result.uri,
             originUri: originUri,
-          )) {
-            throw AccountException.noLogin(
-              'NO_LOGIN: user center requires login',
-              stage: AccountFailureStage.siteRejectedUnauthenticated,
-            );
-          }
+            challengeMessage: 'Verification challenge returned on user center',
+            noLoginMessage: 'NO_LOGIN: user center requires login',
+          );
           _recordDiscoveredRoutesFromDoc(
             origin: originUri.toString(),
             originUri: originUri,
@@ -2829,19 +2793,13 @@ class AccountService {
         referer: '$origin/',
         tagFavoriteListIssue: tagFavoriteListIssue,
       );
-      if (_isChallengeDocument(page.doc, page.result.body)) {
-        throw AccountException.network(
-          'Verification challenge returned on favorites page',
-          stage: AccountFailureStage.challengeOrBlocked,
-        );
-      }
-      if (_isUnauthenticatedDocument(
+      _assertAuthenticatedDocument(
         page.doc,
-        page.result.uri,
+        rawBody: page.result.body,
+        pageUri: page.result.uri,
         originUri: originUri,
-      )) {
-        throw AccountException.noLogin('NO_LOGIN: login required');
-      }
+        challengeMessage: 'Verification challenge returned on favorites page',
+      );
       _recordDiscoveredRoutesFromDoc(
         origin: origin,
         originUri: originUri,
@@ -2884,19 +2842,13 @@ class AccountService {
       referer: landing.result.uri.toString(),
       tagFavoriteListIssue: tagFavoriteListIssue,
     );
-    if (_isChallengeDocument(favPage.doc, favPage.result.body)) {
-      throw AccountException.network(
-        'Verification challenge returned on favorites page',
-        stage: AccountFailureStage.challengeOrBlocked,
-      );
-    }
-    if (_isUnauthenticatedDocument(
+    _assertAuthenticatedDocument(
       favPage.doc,
-      favPage.result.uri,
+      rawBody: favPage.result.body,
+      pageUri: favPage.result.uri,
       originUri: originUri,
-    )) {
-      throw AccountException.noLogin('NO_LOGIN: login required');
-    }
+      challengeMessage: 'Verification challenge returned on favorites page',
+    );
     _recordDiscoveredRoutesFromDoc(
       origin: origin,
       originUri: originUri,
@@ -2934,19 +2886,14 @@ class AccountService {
           cookieHeader: favPage.result.effectiveCookie,
           referer: favPage.result.uri.toString(),
         );
-        if (_isChallengeDocument(managePage.doc, managePage.result.body)) {
-          throw AccountException.network(
-            'Verification challenge returned on partition management page',
-            stage: AccountFailureStage.challengeOrBlocked,
-          );
-        }
-        if (_isUnauthenticatedDocument(
+        _assertAuthenticatedDocument(
           managePage.doc,
-          managePage.result.uri,
+          rawBody: managePage.result.body,
+          pageUri: managePage.result.uri,
           originUri: originUri,
-        )) {
-          throw AccountException.noLogin('NO_LOGIN: login required');
-        }
+          challengeMessage:
+              'Verification challenge returned on partition management page',
+        );
         _cacheFor(origin).favoritesManageUri = managePage.result.uri;
         pages.add(managePage);
       } on AccountException catch (e) {
@@ -3410,15 +3357,13 @@ class AccountService {
     }
 
     final doc = html_parser.parse(result.body);
-    if (_isChallengeDocument(doc, result.body)) {
-      throw AccountException.network(
-        'Verification challenge returned on mutation',
-        stage: AccountFailureStage.challengeOrBlocked,
-      );
-    }
-    if (_isUnauthenticatedDocument(doc, result.uri, originUri: originUri)) {
-      throw AccountException.noLogin('NO_LOGIN: login required');
-    }
+    _assertAuthenticatedDocument(
+      doc,
+      rawBody: result.body,
+      pageUri: result.uri,
+      originUri: originUri,
+      challengeMessage: 'Verification challenge returned on mutation',
+    );
     if (_looksLikeMutationFailure(doc, result.body)) {
       throw AccountException.invalidResponse('站点返回操作失败');
     }
@@ -4255,19 +4200,13 @@ _FavoritesPartitionsPageSnapshot _parseFavoritesPartitionsPageTask(
   _FavoritesPartitionsParseRequest request,
 ) {
   final doc = html_parser.parse(request.body);
-  if (_isChallengeDocument(doc, request.body)) {
-    throw AccountException.network(
-      'Verification challenge returned on favorites page',
-      stage: AccountFailureStage.challengeOrBlocked,
-    );
-  }
-  if (_isUnauthenticatedDocument(
+  _assertAuthenticatedDocument(
     doc,
-    request.pageUri,
+    rawBody: request.body,
+    pageUri: request.pageUri,
     originUri: request.originUri,
-  )) {
-    throw AccountException.noLogin('NO_LOGIN: login required');
-  }
+    challengeMessage: 'Verification challenge returned on favorites page',
+  );
   return _FavoritesPartitionsPageSnapshot(
     discoveredRoutes: _extractDiscoveredRoutesFromDoc(
       doc: doc,
@@ -4289,19 +4228,13 @@ _FavoriteBasePageParseOutcome _analyzeFavoriteBaseDocument({
   required _FavoriteBasePageParseRequest request,
 }) {
   if (request.checkAuthGuards) {
-    if (_isChallengeDocument(doc, request.body)) {
-      throw AccountException.network(
-        'Verification challenge returned on favorites page',
-        stage: AccountFailureStage.challengeOrBlocked,
-      );
-    }
-    if (_isUnauthenticatedDocument(
+    _assertAuthenticatedDocument(
       doc,
-      request.pageUri,
+      rawBody: request.body,
+      pageUri: request.pageUri,
       originUri: request.originUri,
-    )) {
-      throw AccountException.noLogin('NO_LOGIN: login required');
-    }
+      challengeMessage: 'Verification challenge returned on favorites page',
+    );
   }
   final discoveredRoutes = _extractDiscoveredRoutesFromDoc(
     doc: doc,
@@ -4405,27 +4338,15 @@ _FavoriteListParseOutcome _parseFavoriteListPageTask(
 ) {
   final doc = html_parser.parse(request.body);
   if (request.checkNumberedPageGuards) {
-    if (_isChallengeDocument(doc, request.body)) {
-      throw AccountException.network(
-        'Verification challenge returned on favorites page',
-        stage: AccountFailureStage.challengeOrBlocked,
-      );
-    }
-    if (_isUnauthenticatedDocument(
+    _assertAuthenticatedDocument(
       doc,
-      request.pageUri,
+      rawBody: request.body,
+      pageUri: request.pageUri,
       originUri: request.originUri,
-    )) {
-      throw AccountException.noLogin('NO_LOGIN: login required');
-    }
-    if (_hasLoginLink(doc) &&
-        !_hasLogoutLink(
-          doc,
-          pageUri: request.pageUri,
-          originUri: request.originUri,
-        )) {
-      throw AccountException.noLogin('NO_LOGIN: guest favorites page returned');
-    }
+      challengeMessage: 'Verification challenge returned on favorites page',
+      rejectGuestLoginPage: true,
+      guestLoginMessage: 'NO_LOGIN: guest favorites page returned',
+    );
     if (!_isConfirmedFavoritePageResponse(
       request.pageUri,
       baseUri: request.baseUriForPageCheck ?? request.requestedUri,
@@ -4477,27 +4398,15 @@ _ParsedFavoriteListPage _parseDesktopFavoriteListPageTask(
   _DesktopFavoriteListPageParseRequest request,
 ) {
   final doc = html_parser.parse(request.body);
-  if (_isChallengeDocument(doc, request.body)) {
-    throw AccountException.network(
-      'Verification challenge returned on favorites page',
-      stage: AccountFailureStage.challengeOrBlocked,
-    );
-  }
-  if (_isUnauthenticatedDocument(
+  _assertAuthenticatedDocument(
     doc,
-    request.pageUri,
+    rawBody: request.body,
+    pageUri: request.pageUri,
     originUri: request.originUri,
-  )) {
-    throw AccountException.noLogin('NO_LOGIN: login required');
-  }
-  if (_hasLoginLink(doc) &&
-      !_hasLogoutLink(
-        doc,
-        pageUri: request.pageUri,
-        originUri: request.originUri,
-      )) {
-    throw AccountException.noLogin('NO_LOGIN: guest favorites page returned');
-  }
+    challengeMessage: 'Verification challenge returned on favorites page',
+    rejectGuestLoginPage: true,
+    guestLoginMessage: 'NO_LOGIN: guest favorites page returned',
+  );
   if (_hasMetaRefresh(doc) ||
       _extractSameOriginJsRedirectUri(
             doc,
@@ -4782,6 +4691,32 @@ const List<String> _accountChallengeMarkers = <String>[
   'checking your browser before accessing',
   '_cf_chl_opt',
 ];
+
+void _assertAuthenticatedDocument(
+  dom.Document doc, {
+  required String rawBody,
+  required Uri pageUri,
+  required Uri originUri,
+  required String challengeMessage,
+  String noLoginMessage = 'NO_LOGIN: login required',
+  bool rejectGuestLoginPage = false,
+  String? guestLoginMessage,
+}) {
+  if (_isChallengeDocument(doc, rawBody)) {
+    throw AccountException.network(
+      challengeMessage,
+      stage: AccountFailureStage.challengeOrBlocked,
+    );
+  }
+  if (_isUnauthenticatedDocument(doc, pageUri, originUri: originUri)) {
+    throw AccountException.noLogin(noLoginMessage);
+  }
+  if (rejectGuestLoginPage &&
+      _hasLoginLink(doc) &&
+      !_hasLogoutLink(doc, pageUri: pageUri, originUri: originUri)) {
+    throw AccountException.noLogin(guestLoginMessage ?? noLoginMessage);
+  }
+}
 
 bool _isChallengeDocument(dom.Document doc, String rawBody) {
   if (_hasLoginPasswordForm(doc)) {

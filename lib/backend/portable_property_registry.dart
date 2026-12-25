@@ -8,6 +8,12 @@ import 'package:wnacg/lab/recommend/discovery_state_store.dart'
 import 'package:wnacg/lab/recommend/recommend_store.dart'
     show recommendStorageKeyForScope;
 
+export 'package:wnacg/lab/recommend/recommend_store.dart'
+    show
+        recommendSchemaV1RootKeys,
+        recommendSchemaV2RootKeys,
+        recommendSchemaV2StyleKeys;
+
 /// Neutral single source of truth for portable user-preference keys, shared
 /// theme/lab property keys, device-local backup keys, and account-scoped
 /// logical-to-physical SQLite key resolution.
@@ -21,11 +27,13 @@ const String portableDiscoverUpdatesKey = 'lab_discover_rules_v1:updates';
 const String portableDiscoverRankKey = 'lab_discover_rules_v1:rank';
 const String portableCreatorWatchKey = 'lab_creator_watch_v1';
 const String portableDiscoveryStateKey = 'lab_discovery_state_v1';
+const String portableThemeModeKey = 'theme.mode';
 const String portableThemeLightKey = 'theme.light';
 const String portableThemeDarkKey = 'theme.dark';
 const String portableThemeCustomsKey = 'theme.customs';
 
 const Set<String> portableThemeKeys = <String>{
+  portableThemeModeKey,
   portableThemeLightKey,
   portableThemeDarkKey,
   portableThemeCustomsKey,
@@ -76,6 +84,8 @@ const Set<String> portableSettingsKeys = <String>{
   'twoPageDirection',
   'twoPageSingleCover',
   'volumeController',
+  'webtoonPageGap',
+  'webtoonScrollHideToolbar',
   'webtoonScrollMode',
   portableViewLogCleanKey,
   'allow_mobile_preload',
@@ -88,6 +98,7 @@ const Set<String> deviceLocalBackupPropertyKeys = <String>{
   'androidDisplayMode',
   'appOrientation',
   'dragRegionLock',
+  'readerOrientation',
 };
 
 /// Resolves a portable logical property key to the active account-scoped

@@ -284,19 +284,20 @@ void main() {
         expect(openedScore, greaterThan(0.0));
         expect(halfScore, greaterThan(openedScore));
         expect(doneScore, greaterThan(halfScore));
+        double sat(double raw) => raw / (1.0 + raw);
         expect(
           halfScore / openedScore,
           closeTo(
-            engine.config.implicitHalfReadStrength /
-                engine.config.implicitOpenedStrength,
+            sat(engine.config.implicitHalfReadStrength) /
+                sat(engine.config.implicitOpenedStrength),
             1e-6,
           ),
         );
         expect(
           doneScore / openedScore,
           closeTo(
-            engine.config.implicitFinishedStrength /
-                engine.config.implicitOpenedStrength,
+            sat(engine.config.implicitFinishedStrength) /
+                sat(engine.config.implicitOpenedStrength),
             1e-6,
           ),
         );

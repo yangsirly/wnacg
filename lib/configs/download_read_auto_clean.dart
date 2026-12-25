@@ -1,12 +1,10 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
 
 import '../backend/downloads.dart' show autoDeleteReadDownloadsPropertyKey;
 import '../basic/commons.dart';
 import '../basic/methods.dart';
 import 'image_cache_clean.dart' show formatImageCacheSize;
+import 'storage_size_controller.dart';
 
 const Key offlineDownloadStorageTileKey = Key('offline_download_storage_tile');
 const Key autoDeleteReadDownloadsSettingKey = Key(
@@ -55,84 +53,19 @@ void resetAutoDeleteReadDownloadsForTest() {
 /// Manages on-demand asynchronous calculation of the total offline comic
 /// downloads directory size without blocking route transitions or touching
 /// temporary `image_cache`.
-class DownloadStorageSizeController extends ChangeNotifier {
+class DownloadStorageSizeController extends StorageSizeController {
   final Future<int> Function({bool forceRefresh}) _loadSizeBytes;
-
-  int? _sizeBytes;
-  bool _loading = false;
-  bool _loadFailed = false;
-  bool _hasRequestedLoad = false;
-  bool _loadScheduled = false;
-  bool _disposed = false;
-  int _generation = 0;
 
   DownloadStorageSizeController({
     Future<int> Function({bool forceRefresh})? loadSizeBytes,
   }) : _loadSizeBytes = loadSizeBytes ?? methods.totalDownloadsSizeBytes;
 
-  int? get sizeBytes => _sizeBytes;
-  bool get loading => _loading;
-  bool get loadFailed => _loadFailed;
-  bool get hasRequestedLoad => _hasRequestedLoad;
-
-  /// Schedules a single post-frame asynchronous scan if one has not already
-  /// been requested for this controller lifecycle.
-  void ensureLoaded() {
-    if (_disposed || _hasRequestedLoad || _loadScheduled) {
-      return;
-    }
-    _loadScheduled = true;
-    SchedulerBinding.instance.addPostFrameCallback((_) {
-      _loadScheduled = false;
-      if (_disposed || _hasRequestedLoad) {
-        return;
-      }
-      _hasRequestedLoad = true;
-      unawaited(refreshSize());
-    });
-  }
+  @override
+  Future<void> triggerInitialLoad() => refreshSize();
 
   /// Asynchronously calculates the current offline downloads size on disk.
-  Future<void> refreshSize({bool forceRefresh = false}) async {
-    if (_disposed) {
-      return;
-    }
-    final generation = ++_generation;
-    _hasRequestedLoad = true;
-    _loading = true;
-    _loadFailed = false;
-    _notifySafely();
-
-    try {
-      final bytes = await _loadSizeBytes(forceRefresh: forceRefresh);
-      if (_disposed || generation != _generation) {
-        return;
-      }
-      _sizeBytes = bytes < 0 ? 0 : bytes;
-      _loadFailed = false;
-    } catch (_) {
-      if (_disposed || generation != _generation) {
-        return;
-      }
-      _loadFailed = true;
-    } finally {
-      if (!_disposed && generation == _generation) {
-        _loading = false;
-        _notifySafely();
-      }
-    }
-  }
-
-  void _notifySafely() {
-    if (!_disposed) {
-      notifyListeners();
-    }
-  }
-
-  @override
-  void dispose() {
-    _disposed = true;
-    super.dispose();
+  Future<void> refreshSize({bool forceRefresh = false}) {
+    return runSizeLoad(() => _loadSizeBytes(forceRefresh: forceRefresh));
   }
 }
 
@@ -146,7 +79,7 @@ Widget offlineDownloadStorageTile({
   );
 }
 
-class OfflineDownloadStorageTile extends StatefulWidget {
+class OfflineDownloadStorageTile extends StatelessWidget {
   final DownloadStorageSizeController? controller;
   final Future<void> Function(BuildContext context)? onOpenDownloads;
 
@@ -155,48 +88,6 @@ class OfflineDownloadStorageTile extends StatefulWidget {
     this.controller,
     this.onOpenDownloads,
   });
-
-  @override
-  State<OfflineDownloadStorageTile> createState() =>
-      _OfflineDownloadStorageTileState();
-}
-
-class _OfflineDownloadStorageTileState
-    extends State<OfflineDownloadStorageTile> {
-  DownloadStorageSizeController? _ownedController;
-
-  DownloadStorageSizeController get _controller {
-    final external = widget.controller;
-    if (external != null) {
-      return external;
-    }
-    return _ownedController ??= DownloadStorageSizeController();
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _controller.ensureLoaded();
-  }
-
-  @override
-  void didUpdateWidget(covariant OfflineDownloadStorageTile oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller) {
-      if (widget.controller != null && _ownedController != null) {
-        _ownedController!.dispose();
-        _ownedController = null;
-      }
-      _controller.ensureLoaded();
-    }
-  }
-
-  @override
-  void dispose() {
-    _ownedController?.dispose();
-    _ownedController = null;
-    super.dispose();
-  }
 
   String _subtitleText(DownloadStorageSizeController controller) {
     final bytes = controller.sizeBytes;
@@ -209,15 +100,17 @@ class _OfflineDownloadStorageTileState
     return '正在计算...';
   }
 
-  Future<void> _handleTap() async {
-    final controller = _controller;
-    if (controller.loadFailed && widget.onOpenDownloads == null) {
+  Future<void> _handleTap(
+    BuildContext context,
+    DownloadStorageSizeController controller,
+  ) async {
+    if (controller.loadFailed && onOpenDownloads == null) {
       await controller.refreshSize(forceRefresh: true);
       return;
     }
-    if (widget.onOpenDownloads != null) {
-      await widget.onOpenDownloads!(context);
-      if (mounted) {
+    if (onOpenDownloads != null) {
+      await onOpenDownloads!(context);
+      if (context.mounted) {
         await controller.refreshSize(forceRefresh: true);
       }
       return;
@@ -227,16 +120,16 @@ class _OfflineDownloadStorageTileState
 
   @override
   Widget build(BuildContext context) {
-    final controller = _controller;
-    return ListenableBuilder(
-      listenable: controller,
-      builder: (BuildContext context, Widget? _) {
+    return StorageSizeSettingTile<DownloadStorageSizeController>(
+      controller: controller,
+      createController: DownloadStorageSizeController.new,
+      builder: (BuildContext context, DownloadStorageSizeController ctrl) {
         return ListTile(
           key: offlineDownloadStorageTileKey,
           title: const Text('离线下载占用'),
-          subtitle: Text(_subtitleText(controller)),
+          subtitle: Text(_subtitleText(ctrl)),
           trailing: const Icon(Icons.chevron_right),
-          onTap: _handleTap,
+          onTap: () => _handleTap(context, ctrl),
         );
       },
     );

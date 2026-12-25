@@ -1,8 +1,7 @@
 import 'dart:async';
-import 'dart:convert' show ascii, jsonEncode, utf8;
-import 'dart:io' hide BytesBuilder;
+import 'dart:convert' show jsonEncode, utf8;
+import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data' show ByteData, BytesBuilder, Endian, Uint32List, Uint8List;
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
@@ -43,6 +42,8 @@ import 'package:wnacg/screens/components/ai_reader.dart';
 import 'package:wnacg/screens/components/images.dart';
 import 'package:zoomable_positioned_list/zoomable_positioned_list.dart'
     as zoomable;
+
+import '../tool/synthetic_png.dart';
 
 const Size _androidPhysicalSize = Size(1080, 2376);
 const double _androidDpr = 3.0;
@@ -1808,36 +1809,14 @@ Uint8List _createSolidPng({
   required int width,
   required int height,
   required Color fill,
-}) {
-  final r = (fill.r * 255).round() & 0xFF;
-  final g = (fill.g * 255).round() & 0xFF;
-  final b = (fill.b * 255).round() & 0xFF;
-  final rowStride = 1 + width * 3;
-  final raw = Uint8List(height * rowStride);
-  for (var y = 0; y < height; y++) {
-    final rowBase = y * rowStride;
-    raw[rowBase] = 0;
-    var pos = rowBase + 1;
-    for (var x = 0; x < width; x++) {
-      raw[pos++] = r;
-      raw[pos++] = g;
-      raw[pos++] = b;
-    }
-  }
-  final compressed = ZLibCodec(level: 1).encode(raw);
-  final out = BytesBuilder(copy: false);
-  out.add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-  final ihdr = Uint8List(13);
-  final bd = ByteData.sublistView(ihdr);
-  bd.setUint32(0, width, Endian.big);
-  bd.setUint32(4, height, Endian.big);
-  ihdr[8] = 8;
-  ihdr[9] = 2; // 8-bit RGB
-  _writePngChunk(out, 'IHDR', ihdr);
-  _writePngChunk(out, 'IDAT', compressed);
-  _writePngChunk(out, 'IEND', const <int>[]);
-  return out.takeBytes();
-}
+}) => encodeSolidRgbPng(
+  width: width,
+  height: height,
+  r: (fill.r * 255).round() & 0xFF,
+  g: (fill.g * 255).round() & 0xFF,
+  b: (fill.b * 255).round() & 0xFF,
+  zlibLevel: 1,
+);
 
 Future<String> _seedDiskCacheImage({
   required String url,
@@ -1873,44 +1852,6 @@ Future<String> _seedDiskCacheImage({
     flush: true,
   );
   return p.normalize(dataFile.path);
-}
-
-void _writePngChunk(BytesBuilder out, String type, List<int> data) {
-  final header = Uint8List(8);
-  ByteData.sublistView(header).setUint32(0, data.length, Endian.big);
-  final typeBytes = ascii.encode(type);
-  header.setRange(4, 8, typeBytes);
-  out.add(header);
-  out.add(data);
-  final crc = _crc32(typeBytes, data);
-  final crcBytes = Uint8List(4);
-  ByteData.sublistView(crcBytes).setUint32(0, crc, Endian.big);
-  out.add(crcBytes);
-}
-
-final Uint32List _crcTable = _buildCrcTable();
-
-Uint32List _buildCrcTable() {
-  final table = Uint32List(256);
-  for (var n = 0; n < 256; n++) {
-    var c = n;
-    for (var k = 0; k < 8; k++) {
-      c = (c & 1) != 0 ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table[n] = c;
-  }
-  return table;
-}
-
-int _crc32(List<int> typeBytes, List<int> data) {
-  var c = 0xFFFFFFFF;
-  for (var i = 0; i < typeBytes.length; i++) {
-    c = _crcTable[(c ^ typeBytes[i]) & 0xFF] ^ (c >>> 8);
-  }
-  for (var i = 0; i < data.length; i++) {
-    c = _crcTable[(c ^ data[i]) & 0xFF] ^ (c >>> 8);
-  }
-  return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF;
 }
 
 Future<void> _deleteDirBestEffort(Directory dir) async {

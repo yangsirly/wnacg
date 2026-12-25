@@ -11,11 +11,13 @@ import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/components/content_error.dart';
 import 'package:wnacg/screens/components/content_loading.dart';
 
+import '../configs/content_convert.dart';
 import '../configs/download_read_auto_clean.dart' show autoDeleteReadDownloads;
 import '../configs/download_thread_count.dart';
 import '../configs/host.dart' as host_config;
 import '../configs/image_cache_clean.dart' show formatImageCacheSize;
 import 'components/detail_cover_motion.dart';
+import 'components/download_delete_dialog.dart';
 import 'components/download_info_card.dart';
 import 'components/download_live_sync_mixin.dart';
 import 'components/images.dart';
@@ -64,6 +66,9 @@ const Key downloadsReadCleanupCancelButtonKey = Key(
 const Key downloadsReadCleanupSettingsLinkKey = Key(
   'DOWNLOADS_READ_CLEANUP_SETTINGS_LINK',
 );
+const Key downloadsReadCleanupSelectAllToggleKey = Key(
+  'DOWNLOADS_READ_CLEANUP_SELECT_ALL_TOGGLE',
+);
 const Key downloadsFilteredEmptyStateKey = Key(
   'DOWNLOADS_FILTERED_EMPTY_STATE',
 );
@@ -82,6 +87,14 @@ const Key downloadsBulkResumeButtonKey = Key('DOWNLOADS_BULK_RESUME_BUTTON');
 const Key downloadsBulkRetryButtonKey = Key('DOWNLOADS_BULK_RETRY_BUTTON');
 const Key downloadsBulkExportButtonKey = Key('DOWNLOADS_BULK_EXPORT_BUTTON');
 const Key downloadsBulkDeleteButtonKey = Key('DOWNLOADS_BULK_DELETE_BUTTON');
+const Key downloadsViewModeAllKey = Key('DOWNLOADS_VIEW_MODE_ALL');
+const Key downloadsViewModeQueueKey = Key('DOWNLOADS_VIEW_MODE_QUEUE');
+const Key downloadsSortButtonKey = Key('DOWNLOADS_SORT_BUTTON');
+const String downloadsSortOrderPropertyKey = 'downloads_sort_order';
+
+enum DownloadListViewMode { all, activeQueue }
+
+enum DownloadSortOrder { queueOrder, latestAdded, title, size }
 
 enum DownloadStatusFilter {
   all,
@@ -95,6 +108,8 @@ enum DownloadStatusFilter {
 enum _DownloadCardAction {
   openOfflineDetail,
   openOnlineDetail,
+  moveToTop,
+  moveToBottom,
   pauseDownload,
   resumeDownload,
   retryFailed,
@@ -234,7 +249,15 @@ class DownloadsScreen extends StatefulWidget {
   final Future<void> Function(int comicId)? _deleteDownloadForTest;
   final Future<void> Function(List<int> comicIds)? _deleteDownloadsForTest;
   final Future<void> Function(int comicId)? _pauseDownloadForTest;
+  final Future<void> Function(List<int> comicIds)? _pauseDownloadsForTest;
   final Future<void> Function(int comicId)? _resumeDownloadForTest;
+  final Future<void> Function(List<int> comicIds)? _resumeDownloadsForTest;
+  final Future<void> Function(String host, List<ComicSimple> comics)?
+  _pushToDownloadsForTest;
+  final Future<void> Function(List<int> orderedIds)?
+  _reorderDownloadQueueForTest;
+  final Future<void> Function(int comicId)? _moveDownloadToTopForTest;
+  final Future<void> Function(int comicId)? _moveDownloadToBottomForTest;
   final Future<void> Function()? _pauseAllDownloadsForTest;
   final Future<void> Function()? _resumePausedDownloadsForTest;
   final Future<bool> Function(BuildContext context)? _chooseHostForTest;
@@ -260,7 +283,20 @@ class DownloadsScreen extends StatefulWidget {
     Future<void> Function(List<int> comicIds)? deleteDownloadsForTest,
     @visibleForTesting Future<void> Function(int comicId)? pauseDownloadForTest,
     @visibleForTesting
+    Future<void> Function(List<int> comicIds)? pauseDownloadsForTest,
+    @visibleForTesting
     Future<void> Function(int comicId)? resumeDownloadForTest,
+    @visibleForTesting
+    Future<void> Function(List<int> comicIds)? resumeDownloadsForTest,
+    @visibleForTesting
+    Future<void> Function(String host, List<ComicSimple> comics)?
+    pushToDownloadsForTest,
+    @visibleForTesting
+    Future<void> Function(List<int> orderedIds)? reorderDownloadQueueForTest,
+    @visibleForTesting
+    Future<void> Function(int comicId)? moveDownloadToTopForTest,
+    @visibleForTesting
+    Future<void> Function(int comicId)? moveDownloadToBottomForTest,
     @visibleForTesting Future<void> Function()? pauseAllDownloadsForTest,
     @visibleForTesting Future<void> Function()? resumePausedDownloadsForTest,
     @visibleForTesting
@@ -279,7 +315,13 @@ class DownloadsScreen extends StatefulWidget {
        _deleteDownloadForTest = deleteDownloadForTest,
        _deleteDownloadsForTest = deleteDownloadsForTest,
        _pauseDownloadForTest = pauseDownloadForTest,
+       _pauseDownloadsForTest = pauseDownloadsForTest,
        _resumeDownloadForTest = resumeDownloadForTest,
+       _resumeDownloadsForTest = resumeDownloadsForTest,
+       _pushToDownloadsForTest = pushToDownloadsForTest,
+       _reorderDownloadQueueForTest = reorderDownloadQueueForTest,
+       _moveDownloadToTopForTest = moveDownloadToTopForTest,
+       _moveDownloadToBottomForTest = moveDownloadToBottomForTest,
        _pauseAllDownloadsForTest = pauseAllDownloadsForTest,
        _resumePausedDownloadsForTest = resumePausedDownloadsForTest,
        _chooseHostForTest = chooseHostForTest,
@@ -324,10 +366,87 @@ class _DownloadsScreenState extends State<DownloadsScreen>
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
   DownloadStatusFilter _statusFilter = DownloadStatusFilter.all;
+  DownloadListViewMode _viewMode = DownloadListViewMode.all;
+  DownloadSortOrder _sortOrder = DownloadSortOrder.latestAdded;
 
   bool _selectionMode = false;
   final Set<int> _selectedIds = <int>{};
   bool _bulkActionBusy = false;
+
+  bool get _canDragReorder =>
+      _viewMode == DownloadListViewMode.activeQueue &&
+      !_selectionMode &&
+      _searchQuery.trim().isEmpty &&
+      _sortOrder == DownloadSortOrder.queueOrder;
+
+  bool _isQueueItem(ComicDownloadDto item) {
+    return !item.deleting &&
+        (item.status == downloads_backend.downloadStatusPending ||
+            item.status == downloads_backend.downloadStatusPaused);
+  }
+
+  String _sortOrderLabel(DownloadSortOrder order) {
+    switch (order) {
+      case DownloadSortOrder.queueOrder:
+        return '队列顺序';
+      case DownloadSortOrder.latestAdded:
+        return '最新添加';
+      case DownloadSortOrder.title:
+        return '按标题';
+      case DownloadSortOrder.size:
+        return '按大小';
+    }
+  }
+
+  DownloadSortOrder? _parseSortOrder(String raw) {
+    final trimmed = raw.trim();
+    for (final value in DownloadSortOrder.values) {
+      if (value.name == trimmed) {
+        return value;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _loadPersistedSortOrder() async {
+    try {
+      final raw = await methods.loadProperty(k: downloadsSortOrderPropertyKey);
+      final parsed = _parseSortOrder(raw);
+      if (parsed != null && mounted && parsed != _sortOrder) {
+        setState(() {
+          _sortOrder = parsed;
+        });
+      }
+    } catch (_) {
+      // Ignore when storage is unavailable in isolated widget tests.
+    }
+  }
+
+  void _setSortOrder(DownloadSortOrder next) {
+    if (_sortOrder == next) {
+      return;
+    }
+    setState(() {
+      _sortOrder = next;
+    });
+    unawaited(
+      methods
+          .saveProperty(k: downloadsSortOrderPropertyKey, v: next.name)
+          .catchError((Object _) {}),
+    );
+  }
+
+  void _setViewMode(DownloadListViewMode next) {
+    if (_viewMode == next) {
+      return;
+    }
+    setState(() {
+      _viewMode = next;
+      if (next == DownloadListViewMode.activeQueue) {
+        _sortOrder = DownloadSortOrder.queueOrder;
+      }
+    });
+  }
 
   @override
   ValueListenable<bool> get liveSyncBusyListenable =>
@@ -419,18 +538,72 @@ class _DownloadsScreenState extends State<DownloadsScreen>
   }
 
   List<int> _computeVisibleIds() {
-    if (_statusFilter == DownloadStatusFilter.all &&
-        _searchQuery.trim().isEmpty) {
-      return _itemIds;
-    }
-    final result = <int>[];
+    final query = _searchQuery.trim().toLowerCase();
+    final filtered = <int>[];
     for (final id in _itemIds) {
       final dto = _itemNotifiers[id]?.value;
-      if (dto != null && _matchesFilter(dto)) {
-        result.add(id);
+      if (dto == null) continue;
+      if (_viewMode == DownloadListViewMode.activeQueue) {
+        if (!_isQueueItem(dto)) continue;
+        if (query.isNotEmpty && !dto.title.toLowerCase().contains(query)) {
+          continue;
+        }
+        filtered.add(id);
+      } else {
+        if (_matchesFilter(dto)) {
+          filtered.add(id);
+        }
       }
     }
-    return result;
+
+    if (filtered.length <= 1) {
+      return filtered;
+    }
+
+    final originalIndex = <int, int>{
+      for (var i = 0; i < _itemIds.length; i++) _itemIds[i]: i,
+    };
+    final sizeMap = _sizeBytesNotifier.value;
+
+    filtered.sort((int aId, int bId) {
+      final a = _itemNotifiers[aId]?.value;
+      final b = _itemNotifiers[bId]?.value;
+      if (a == null || b == null) {
+        return (originalIndex[aId] ?? 0).compareTo(originalIndex[bId] ?? 0);
+      }
+      int cmp;
+      switch (_sortOrder) {
+        case DownloadSortOrder.queueOrder:
+          cmp = a.queueOrder.compareTo(b.queueOrder);
+          if (cmp == 0) {
+            cmp = a.id.compareTo(b.id);
+          }
+          break;
+        case DownloadSortOrder.latestAdded:
+          cmp = b.createdAt.compareTo(a.createdAt);
+          if (cmp == 0) {
+            cmp = (originalIndex[aId] ?? 0).compareTo(originalIndex[bId] ?? 0);
+          }
+          break;
+        case DownloadSortOrder.title:
+          cmp = a.title.toLowerCase().compareTo(b.title.toLowerCase());
+          if (cmp == 0) {
+            cmp = a.id.compareTo(b.id);
+          }
+          break;
+        case DownloadSortOrder.size:
+          final aBytes = sizeMap?[aId] ?? 0;
+          final bBytes = sizeMap?[bId] ?? 0;
+          cmp = bBytes.compareTo(aBytes);
+          if (cmp == 0) {
+            cmp = (originalIndex[aId] ?? 0).compareTo(originalIndex[bId] ?? 0);
+          }
+          break;
+      }
+      return cmp;
+    });
+
+    return filtered;
   }
 
   bool _pruneSelection() {
@@ -461,6 +634,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
   void initState() {
     super.initState();
     host_config.hostEvent.subscribe(_onHostChanged);
+    unawaited(_loadPersistedSortOrder());
     unawaited(_loadInitial());
   }
 
@@ -852,29 +1026,12 @@ class _DownloadsScreenState extends State<DownloadsScreen>
       return;
     }
 
-    final colorScheme = Theme.of(context).colorScheme;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (BuildContext dialogContext) {
-        return AlertDialog(
-          title: const Text('确认删除下载'),
-          content: Text('确定要删除《${latest.title}》的本地下载文件吗？删除后需重新下载才能离线阅读。'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              style: TextButton.styleFrom(foregroundColor: colorScheme.error),
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('删除'),
-            ),
-          ],
-        );
-      },
+    final confirmed = await confirmDeleteDownloadDialog(
+      context,
+      message: '确定要删除《${latest.title}》的本地下载文件吗？删除后需重新下载才能离线阅读。',
     );
 
-    if (confirmed != true || !mounted) {
+    if (!confirmed || !mounted) {
       return;
     }
 
@@ -1076,17 +1233,130 @@ class _DownloadsScreenState extends State<DownloadsScreen>
     });
   }
 
+  Future<void> _onReorderQueue(
+    List<int> visibleIds,
+    int oldIndex,
+    int newIndex,
+  ) async {
+    if (!_canDragReorder) return;
+    if (newIndex > oldIndex) {
+      newIndex -= 1;
+    }
+    if (oldIndex == newIndex ||
+        oldIndex < 0 ||
+        newIndex < 0 ||
+        oldIndex >= visibleIds.length ||
+        newIndex >= visibleIds.length) {
+      return;
+    }
+
+    final reordered = List<int>.of(visibleIds);
+    final movedId = reordered.removeAt(oldIndex);
+    reordered.insert(newIndex, movedId);
+
+    // Optimistically update local queueOrder values so the list stays in its
+    // new order immediately without visual jump.
+    for (var i = 0; i < reordered.length; i++) {
+      final notifier = _itemNotifiers[reordered[i]];
+      if (notifier != null) {
+        final cur = notifier.value;
+        notifier.value = ComicDownloadDto(
+          host: cur.host,
+          id: cur.id,
+          cover: cur.cover,
+          title: cur.title,
+          status: cur.status,
+          coverDownload: cur.coverDownload,
+          fetchedInfo: cur.fetchedInfo,
+          fetchPage: cur.fetchPage,
+          pageCount: cur.pageCount,
+          pageDown: cur.pageDown,
+          deleting: cur.deleting,
+          coverPath: cur.coverPath,
+          lastErrorCode: cur.lastErrorCode,
+          lastErrorMessage: cur.lastErrorMessage,
+          lastErrorHost: cur.lastErrorHost,
+          queueOrder: i + 1,
+          createdAt: cur.createdAt,
+        );
+      }
+    }
+    setState(() {});
+
+    try {
+      final reorderFn =
+          widget._reorderDownloadQueueForTest ?? methods.reorderDownloadQueue;
+      await reorderFn(reordered);
+    } catch (_) {
+      if (!mounted) return;
+      defaultToast(context, '调整下载队列顺序失败，请稍后再试');
+      await _refreshList();
+    }
+  }
+
+  Future<void> _moveItemToTop(ComicDownloadDto item) async {
+    final latest = _itemNotifiers[item.id]?.value ?? item;
+    if (!_isQueueItem(latest) ||
+        _busyActionIdsNotifier.value.contains(latest.id)) {
+      return;
+    }
+    _setItemActionBusy(latest.id, true);
+    try {
+      final moveFn =
+          widget._moveDownloadToTopForTest ?? methods.moveDownloadToTop;
+      await moveFn(latest.id);
+      if (!mounted) return;
+      defaultToast(context, '已将《${latest.title}》移至队首');
+      await _refreshList();
+    } catch (_) {
+      if (!mounted) return;
+      defaultToast(context, '移至队首失败，请稍后再试');
+    } finally {
+      if (mounted) {
+        _setItemActionBusy(latest.id, false);
+      }
+    }
+  }
+
+  Future<void> _moveItemToBottom(ComicDownloadDto item) async {
+    final latest = _itemNotifiers[item.id]?.value ?? item;
+    if (!_isQueueItem(latest) ||
+        _busyActionIdsNotifier.value.contains(latest.id)) {
+      return;
+    }
+    _setItemActionBusy(latest.id, true);
+    try {
+      final moveFn =
+          widget._moveDownloadToBottomForTest ?? methods.moveDownloadToBottom;
+      await moveFn(latest.id);
+      if (!mounted) return;
+      defaultToast(context, '已将《${latest.title}》移至队尾');
+      await _refreshList();
+    } catch (_) {
+      if (!mounted) return;
+      defaultToast(context, '移至队尾失败，请稍后再试');
+    } finally {
+      if (mounted) {
+        _setItemActionBusy(latest.id, false);
+      }
+    }
+  }
+
   Future<void> _bulkPauseSelected(List<int> targetIds) async {
     if (targetIds.isEmpty || _bulkActionBusy) return;
     setState(() {
       _bulkActionBusy = true;
     });
     try {
-      final pauseFn =
-          widget._pauseDownloadForTest ??
-          (int id) => methods.pauseDownloadById(id);
-      for (final id in targetIds) {
-        await pauseFn(id);
+      final bulkPauseFn = widget._pauseDownloadsForTest;
+      if (bulkPauseFn != null) {
+        await bulkPauseFn(targetIds);
+      } else if (widget._pauseDownloadForTest != null) {
+        for (final id in targetIds) {
+          await widget._pauseDownloadForTest!(id);
+        }
+      } else {
+        await methods.pauseDownloadsByIds(targetIds);
       }
       if (!mounted) return;
       _exitSelectionMode();
@@ -1110,11 +1380,15 @@ class _DownloadsScreenState extends State<DownloadsScreen>
       _bulkActionBusy = true;
     });
     try {
-      final resumeFn =
-          widget._resumeDownloadForTest ??
-          (int id) => methods.resumeDownloadById(id);
-      for (final id in targetIds) {
-        await resumeFn(id);
+      final bulkResumeFn = widget._resumeDownloadsForTest;
+      if (bulkResumeFn != null) {
+        await bulkResumeFn(targetIds);
+      } else if (widget._resumeDownloadForTest != null) {
+        for (final id in targetIds) {
+          await widget._resumeDownloadForTest!(id);
+        }
+      } else {
+        await methods.resumeDownloadsByIds(targetIds);
       }
       if (!mounted) return;
       _exitSelectionMode();
@@ -1139,22 +1413,32 @@ class _DownloadsScreenState extends State<DownloadsScreen>
     });
     try {
       final retryItem = widget._retryFailedItemForTest;
-      final activeMirror = host_config.activeHostOrNull();
-      for (final item in targetItems) {
-        if (retryItem != null) {
+      if (retryItem != null) {
+        for (final item in targetItems) {
           await retryItem(item);
-        } else {
-          await downloads_backend.pushToDownloads(
-            host: activeMirror ?? item.host,
-            comics: <ComicSimple>[
-              ComicSimple(
-                id: item.id,
-                cover: item.cover,
-                title: item.title,
-                favouriteId: 0,
-              ),
-            ],
-          );
+        }
+      } else {
+        final activeMirror = host_config.activeHostOrNull();
+        final groupedByHost = <String, List<ComicSimple>>{};
+        for (final item in targetItems) {
+          final targetHost = activeMirror ?? item.host;
+          groupedByHost
+              .putIfAbsent(targetHost, () => <ComicSimple>[])
+              .add(
+                ComicSimple(
+                  id: item.id,
+                  cover: item.cover,
+                  title: item.title,
+                  favouriteId: 0,
+                ),
+              );
+        }
+        final pushFn =
+            widget._pushToDownloadsForTest ??
+            (String h, List<ComicSimple> c) =>
+                downloads_backend.pushToDownloads(host: h, comics: c);
+        for (final entry in groupedByHost.entries) {
+          await pushFn(entry.key, entry.value);
         }
       }
       if (!mounted) return;
@@ -1173,9 +1457,21 @@ class _DownloadsScreenState extends State<DownloadsScreen>
     }
   }
 
+  Future<void> _deleteDownloadsByIds(List<int> ids) async {
+    final bulkDeleteFn = widget._deleteDownloadsForTest;
+    if (bulkDeleteFn != null) {
+      await bulkDeleteFn(ids);
+    } else if (widget._deleteDownloadForTest != null) {
+      for (final id in ids) {
+        await widget._deleteDownloadForTest!(id);
+      }
+    } else {
+      await methods.deleteDownloadsByIds(ids);
+    }
+  }
+
   Future<void> _confirmAndBulkDeleteSelected(List<int> targetIds) async {
     if (targetIds.isEmpty || _bulkActionBusy) return;
-    final colorScheme = Theme.of(context).colorScheme;
     final sizeMap = _sizeBytesNotifier.value;
     var selectedBytes = 0;
     if (sizeMap != null) {
@@ -1189,30 +1485,12 @@ class _DownloadsScreenState extends State<DownloadsScreen>
     final sizeHint = sizeMap != null
         ? '（共 ${formatImageCacheSize(selectedBytes)}）'
         : '';
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (BuildContext dialogContext) {
-        return AlertDialog(
-          title: const Text('确认删除下载'),
-          content: Text(
-            '确定要删除选中的 ${targetIds.length} 项本地下载文件$sizeHint吗？删除后需重新下载才能离线阅读。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              style: TextButton.styleFrom(foregroundColor: colorScheme.error),
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('删除'),
-            ),
-          ],
-        );
-      },
+    final confirmed = await confirmDeleteDownloadDialog(
+      context,
+      message: '确定要删除选中的 ${targetIds.length} 项本地下载文件$sizeHint吗？删除后需重新下载才能离线阅读。',
     );
 
-    if (confirmed != true || !mounted) {
+    if (!confirmed || !mounted) {
       return;
     }
 
@@ -1220,16 +1498,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
       _bulkActionBusy = true;
     });
     try {
-      final bulkDeleteFn = widget._deleteDownloadsForTest;
-      if (bulkDeleteFn != null) {
-        await bulkDeleteFn(targetIds);
-      } else if (widget._deleteDownloadForTest != null) {
-        for (final id in targetIds) {
-          await widget._deleteDownloadForTest!(id);
-        }
-      } else {
-        await methods.deleteDownloadsByIds(targetIds);
-      }
+      await _deleteDownloadsByIds(targetIds);
       if (!mounted) return;
       _exitSelectionMode();
       defaultToast(context, '已删除 ${targetIds.length} 项下载');
@@ -1553,26 +1822,75 @@ class _DownloadsScreenState extends State<DownloadsScreen>
               ? _buildFilteredEmptyState()
               : RefreshIndicator(
                   onRefresh: _refreshList,
-                  child: ListView.builder(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    itemCount: visibleIds.length,
-                    findChildIndexCallback: (key) => itemIndices[key],
-                    itemBuilder: (BuildContext context, int index) {
-                      final id = visibleIds[index];
-                      final notifier = _itemNotifiers[id];
-                      if (notifier == null) {
-                        return const SizedBox.shrink();
-                      }
-                      return ValueListenableBuilder<ComicDownloadDto>(
-                        key: ValueKey<int>(id),
-                        valueListenable: notifier,
-                        builder:
-                            (BuildContext context, ComicDownloadDto dto, _) {
-                              return _downloadCard(dto);
-                            },
-                      );
-                    },
-                  ),
+                  child: _canDragReorder
+                      ? ReorderableListView.builder(
+                          buildDefaultDragHandles: false,
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          itemCount: visibleIds.length,
+                          onReorder: (int oldIndex, int newIndex) {
+                            unawaited(
+                              _onReorderQueue(visibleIds, oldIndex, newIndex),
+                            );
+                          },
+                          proxyDecorator:
+                              (
+                                Widget child,
+                                int index,
+                                Animation<double> animation,
+                              ) {
+                                final disableAnimations =
+                                    MediaQuery.disableAnimationsOf(context);
+                                final elevation = disableAnimations ? 4.0 : 6.0;
+                                return Material(
+                                  elevation: elevation,
+                                  color: Theme.of(context).colorScheme.surface,
+                                  child: child,
+                                );
+                              },
+                          itemBuilder: (BuildContext context, int index) {
+                            final id = visibleIds[index];
+                            final notifier = _itemNotifiers[id];
+                            if (notifier == null) {
+                              return SizedBox.shrink(key: ValueKey<int>(id));
+                            }
+                            return ValueListenableBuilder<ComicDownloadDto>(
+                              key: ValueKey<int>(id),
+                              valueListenable: notifier,
+                              builder:
+                                  (
+                                    BuildContext context,
+                                    ComicDownloadDto dto,
+                                    _,
+                                  ) {
+                                    return _downloadCard(dto, dragIndex: index);
+                                  },
+                            );
+                          },
+                        )
+                      : ListView.builder(
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          itemCount: visibleIds.length,
+                          findChildIndexCallback: (key) => itemIndices[key],
+                          itemBuilder: (BuildContext context, int index) {
+                            final id = visibleIds[index];
+                            final notifier = _itemNotifiers[id];
+                            if (notifier == null) {
+                              return const SizedBox.shrink();
+                            }
+                            return ValueListenableBuilder<ComicDownloadDto>(
+                              key: ValueKey<int>(id),
+                              valueListenable: notifier,
+                              builder:
+                                  (
+                                    BuildContext context,
+                                    ComicDownloadDto dto,
+                                    _,
+                                  ) {
+                                    return _downloadCard(dto);
+                                  },
+                            );
+                          },
+                        ),
                 ),
         ),
       ],
@@ -1589,10 +1907,6 @@ class _DownloadsScreenState extends State<DownloadsScreen>
           _readDownloadIds.contains(dto.id)) {
         candidates.add(dto);
       }
-    }
-    if (candidates.isEmpty) {
-      defaultToast(context, '暂无已读完可清理的下载');
-      return;
     }
     final sizeMap = _sizeBytesNotifier.value ?? const <int, int>{};
     await showModalBottomSheet<void>(
@@ -1613,16 +1927,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
             );
           },
           onConfirmDelete: (List<int> selectedIds, int reclaimBytes) async {
-            final bulkDeleteFn = widget._deleteDownloadsForTest;
-            if (bulkDeleteFn != null) {
-              await bulkDeleteFn(selectedIds);
-            } else if (widget._deleteDownloadForTest != null) {
-              for (final id in selectedIds) {
-                await widget._deleteDownloadForTest!(id);
-              }
-            } else {
-              await methods.deleteDownloadsByIds(selectedIds);
-            }
+            await _deleteDownloadsByIds(selectedIds);
             if (!mounted) return;
             defaultToast(
               context,
@@ -1656,10 +1961,10 @@ class _DownloadsScreenState extends State<DownloadsScreen>
             : '离线下载 $totalLabel · 暂无已读可清理';
 
         return Padding(
-          padding: const EdgeInsets.fromLTRB(12, 3, 12, 0),
+          padding: const EdgeInsets.fromLTRB(12, 2, 12, 0),
           child: Container(
             key: downloadsStorageSummaryBarKey,
-            padding: const EdgeInsets.fromLTRB(10, 3, 6, 3),
+            padding: const EdgeInsets.fromLTRB(10, 0, 6, 2),
             decoration: BoxDecoration(
               color: colorScheme.surfaceContainerLow,
               borderRadius: BorderRadius.circular(10),
@@ -1684,15 +1989,11 @@ class _DownloadsScreenState extends State<DownloadsScreen>
                     const SizedBox(width: 8),
                     FilledButton.tonal(
                       key: downloadsReadCleanupButtonKey,
-                      onPressed: readCount > 0 ? _openReadCleanupSheet : null,
+                      onPressed: _openReadCleanupSheet,
                       style: FilledButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 0,
-                        ),
-                        minimumSize: const Size(0, 22),
+                        tapTargetSize: MaterialTapTargetSize.padded,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        minimumSize: const Size(0, 48),
                       ),
                       child: const Text('清理已读'),
                     ),
@@ -1729,116 +2030,211 @@ class _DownloadsScreenState extends State<DownloadsScreen>
           mainAxisSize: MainAxisSize.min,
           children: [
             _buildStorageSummaryBar(),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 3, 12, 2),
-              child: TextField(
-                key: downloadsSearchFieldKey,
-                controller: _searchController,
-                onChanged: (value) {
-                  setState(() {
-                    _searchQuery = value;
-                  });
-                },
-                textInputAction: TextInputAction.search,
-                decoration: InputDecoration(
-                  isDense: true,
-                  hintText: '搜索本地下载标题',
-                  prefixIcon: const Icon(Icons.search, size: 18),
-                  prefixIconConstraints: const BoxConstraints(
-                    minWidth: 34,
-                    minHeight: 28,
-                  ),
-                  suffixIcon: _searchQuery.isEmpty
-                      ? null
-                      : IconButton(
-                          key: downloadsSearchClearButtonKey,
-                          tooltip: '清除搜索',
-                          icon: const Icon(Icons.clear, size: 18),
-                          onPressed: () {
-                            _searchController.clear();
-                            setState(() {
-                              _searchQuery = '';
-                            });
-                          },
-                        ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 4,
-                  ),
-                ),
-              ),
-            ),
             ValueListenableBuilder<_DownloadListSummary>(
               valueListenable: _summaryNotifier,
               builder: (context, summary, _) {
-                Widget filterChip({
-                  required Key chipKey,
-                  required DownloadStatusFilter filter,
-                  required String label,
-                }) {
-                  return Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      key: chipKey,
-                      label: Text(label),
-                      selected: _statusFilter == filter,
-                      visualDensity: VisualDensity.compact,
-                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      onSelected: (selected) {
-                        if (!selected && _statusFilter == filter) {
-                          return;
-                        }
-                        setState(() {
-                          _statusFilter = filter;
-                        });
-                      },
-                    ),
-                  );
-                }
-
-                return SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.fromLTRB(12, 0, 4, 4),
+                final queueCount = summary.activeCount + summary.pausedCount;
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
                   child: Row(
                     children: [
-                      filterChip(
-                        chipKey: downloadsFilterAllChipKey,
-                        filter: DownloadStatusFilter.all,
-                        label: '全部 (${summary.totalCount})',
+                      Expanded(
+                        child: ChoiceChip(
+                          key: downloadsViewModeAllKey,
+                          label: Center(
+                            child: Text('全部下载 (${summary.totalCount})'),
+                          ),
+                          selected: _viewMode == DownloadListViewMode.all,
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          onSelected: (_) =>
+                              _setViewMode(DownloadListViewMode.all),
+                        ),
                       ),
-                      filterChip(
-                        chipKey: downloadsFilterActiveChipKey,
-                        filter: DownloadStatusFilter.active,
-                        label: '下载中 (${summary.activeCount})',
-                      ),
-                      filterChip(
-                        chipKey: downloadsFilterPausedChipKey,
-                        filter: DownloadStatusFilter.paused,
-                        label: '已暂停 (${summary.pausedCount})',
-                      ),
-                      filterChip(
-                        chipKey: downloadsFilterCompletedChipKey,
-                        filter: DownloadStatusFilter.completed,
-                        label: '已完成 (${summary.completedCount})',
-                      ),
-                      filterChip(
-                        chipKey: downloadsFilterReadCleanupChipKey,
-                        filter: DownloadStatusFilter.readCleanup,
-                        label: '已读可清理 (${summary.readCleanupCount})',
-                      ),
-                      filterChip(
-                        chipKey: downloadsFilterFailedChipKey,
-                        filter: DownloadStatusFilter.failed,
-                        label: '失败 (${summary.failedCount})',
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ChoiceChip(
+                          key: downloadsViewModeQueueKey,
+                          label: Center(child: Text('下载队列 ($queueCount)')),
+                          selected:
+                              _viewMode == DownloadListViewMode.activeQueue,
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          onSelected: (_) =>
+                              _setViewMode(DownloadListViewMode.activeQueue),
+                        ),
                       ),
                     ],
                   ),
                 );
               },
             ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: downloadsSearchFieldKey,
+                      controller: _searchController,
+                      onChanged: (value) {
+                        setState(() {
+                          _searchQuery = value;
+                        });
+                      },
+                      textInputAction: TextInputAction.search,
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: '搜索本地下载标题',
+                        prefixIcon: const Icon(Icons.search, size: 18),
+                        prefixIconConstraints: const BoxConstraints(
+                          minWidth: 34,
+                          minHeight: 28,
+                        ),
+                        suffixIcon: _searchQuery.isEmpty
+                            ? null
+                            : IconButton(
+                                key: downloadsSearchClearButtonKey,
+                                tooltip: '清除搜索',
+                                icon: const Icon(Icons.clear, size: 18),
+                                onPressed: () {
+                                  _searchController.clear();
+                                  setState(() {
+                                    _searchQuery = '';
+                                  });
+                                },
+                              ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 4,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  PopupMenuButton<DownloadSortOrder>(
+                    key: downloadsSortButtonKey,
+                    tooltip: '排序方式',
+                    initialValue: _sortOrder,
+                    onSelected: _setSortOrder,
+                    itemBuilder: (context) =>
+                        const <PopupMenuEntry<DownloadSortOrder>>[
+                          PopupMenuItem<DownloadSortOrder>(
+                            value: DownloadSortOrder.queueOrder,
+                            child: Text('队列顺序'),
+                          ),
+                          PopupMenuItem<DownloadSortOrder>(
+                            value: DownloadSortOrder.latestAdded,
+                            child: Text('最新添加'),
+                          ),
+                          PopupMenuItem<DownloadSortOrder>(
+                            value: DownloadSortOrder.title,
+                            child: Text('按标题'),
+                          ),
+                          PopupMenuItem<DownloadSortOrder>(
+                            value: DownloadSortOrder.size,
+                            child: Text('按大小'),
+                          ),
+                        ],
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: theme.dividerColor),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.sort, size: 16),
+                          const SizedBox(width: 4),
+                          Text(
+                            _sortOrderLabel(_sortOrder),
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (_viewMode == DownloadListViewMode.all)
+              ValueListenableBuilder<_DownloadListSummary>(
+                valueListenable: _summaryNotifier,
+                builder: (context, summary, _) {
+                  Widget filterChip({
+                    required Key chipKey,
+                    required DownloadStatusFilter filter,
+                    required String label,
+                  }) {
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        key: chipKey,
+                        label: Text(label),
+                        selected: _statusFilter == filter,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onSelected: (selected) {
+                          if (!selected && _statusFilter == filter) {
+                            return;
+                          }
+                          setState(() {
+                            _statusFilter = filter;
+                          });
+                        },
+                      ),
+                    );
+                  }
+
+                  return SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.fromLTRB(12, 0, 4, 4),
+                    child: Row(
+                      children: [
+                        filterChip(
+                          chipKey: downloadsFilterAllChipKey,
+                          filter: DownloadStatusFilter.all,
+                          label: '全部 (${summary.totalCount})',
+                        ),
+                        filterChip(
+                          chipKey: downloadsFilterActiveChipKey,
+                          filter: DownloadStatusFilter.active,
+                          label: '下载中 (${summary.activeCount})',
+                        ),
+                        filterChip(
+                          chipKey: downloadsFilterPausedChipKey,
+                          filter: DownloadStatusFilter.paused,
+                          label: '已暂停 (${summary.pausedCount})',
+                        ),
+                        filterChip(
+                          chipKey: downloadsFilterCompletedChipKey,
+                          filter: DownloadStatusFilter.completed,
+                          label: '已完成 (${summary.completedCount})',
+                        ),
+                        filterChip(
+                          chipKey: downloadsFilterReadCleanupChipKey,
+                          filter: DownloadStatusFilter.readCleanup,
+                          label: '已读可清理 (${summary.readCleanupCount})',
+                        ),
+                        filterChip(
+                          chipKey: downloadsFilterFailedChipKey,
+                          filter: DownloadStatusFilter.failed,
+                          label: '失败 (${summary.failedCount})',
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
           ],
         ),
       ),
@@ -2041,10 +2437,11 @@ class _DownloadsScreenState extends State<DownloadsScreen>
     );
   }
 
-  Widget _downloadCard(ComicDownloadDto e) {
+  Widget _downloadCard(ComicDownloadDto e, {int? dragIndex}) {
     final isFailed = _isRetryableFailed(e);
     final isPausable = _isPausable(e);
     final isResumable = _isResumable(e);
+    final isQueueMovable = _isQueueItem(e);
     final canOpenOffline = !e.deleting && e.fetchedInfo && e.fetchPage;
     final isSelected = _selectionMode && _selectedIds.contains(e.id);
     final theme = Theme.of(context);
@@ -2127,73 +2524,114 @@ class _DownloadsScreenState extends State<DownloadsScreen>
                                   : colorScheme.onSurfaceVariant,
                             ),
                           )
-                        : PopupMenuButton<_DownloadCardAction>(
-                            key: Key('DOWNLOAD_MORE_MENU_${e.id}'),
-                            tooltip: '更多操作',
-                            onSelected: (action) {
-                              switch (action) {
-                                case _DownloadCardAction.openOfflineDetail:
-                                  _openOfflineOrOnlineDetail(
-                                    e,
-                                    coverHandle: coverHandle,
-                                  );
-                                  break;
-                                case _DownloadCardAction.openOnlineDetail:
-                                  _openOnlineDetail(
-                                    e,
-                                    coverHandle: coverHandle,
-                                  );
-                                  break;
-                                case _DownloadCardAction.pauseDownload:
-                                  _pauseSingleItem(e);
-                                  break;
-                                case _DownloadCardAction.resumeDownload:
-                                  _resumeSingleItem(e);
-                                  break;
-                                case _DownloadCardAction.retryFailed:
-                                  _retrySingleFailedItem(e);
-                                  break;
-                                case _DownloadCardAction.deleteDownload:
-                                  _confirmAndDelete(e);
-                                  break;
-                              }
-                            },
-                            itemBuilder: (context) {
-                              return <PopupMenuEntry<_DownloadCardAction>>[
-                                if (canOpenOffline)
-                                  const PopupMenuItem<_DownloadCardAction>(
-                                    value:
-                                        _DownloadCardAction.openOfflineDetail,
-                                    child: Text('离线详情'),
+                        : Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              PopupMenuButton<_DownloadCardAction>(
+                                key: Key('DOWNLOAD_MORE_MENU_${e.id}'),
+                                tooltip: '更多操作',
+                                onSelected: (action) {
+                                  switch (action) {
+                                    case _DownloadCardAction.openOfflineDetail:
+                                      _openOfflineOrOnlineDetail(
+                                        e,
+                                        coverHandle: coverHandle,
+                                      );
+                                      break;
+                                    case _DownloadCardAction.openOnlineDetail:
+                                      _openOnlineDetail(
+                                        e,
+                                        coverHandle: coverHandle,
+                                      );
+                                      break;
+                                    case _DownloadCardAction.moveToTop:
+                                      _moveItemToTop(e);
+                                      break;
+                                    case _DownloadCardAction.moveToBottom:
+                                      _moveItemToBottom(e);
+                                      break;
+                                    case _DownloadCardAction.pauseDownload:
+                                      _pauseSingleItem(e);
+                                      break;
+                                    case _DownloadCardAction.resumeDownload:
+                                      _resumeSingleItem(e);
+                                      break;
+                                    case _DownloadCardAction.retryFailed:
+                                      _retrySingleFailedItem(e);
+                                      break;
+                                    case _DownloadCardAction.deleteDownload:
+                                      _confirmAndDelete(e);
+                                      break;
+                                  }
+                                },
+                                itemBuilder: (context) {
+                                  return <PopupMenuEntry<_DownloadCardAction>>[
+                                    if (canOpenOffline)
+                                      const PopupMenuItem<_DownloadCardAction>(
+                                        value: _DownloadCardAction
+                                            .openOfflineDetail,
+                                        child: Text('离线详情'),
+                                      ),
+                                    const PopupMenuItem<_DownloadCardAction>(
+                                      value:
+                                          _DownloadCardAction.openOnlineDetail,
+                                      child: Text('查看在线详情'),
+                                    ),
+                                    if (isQueueMovable)
+                                      const PopupMenuItem<_DownloadCardAction>(
+                                        value: _DownloadCardAction.moveToTop,
+                                        child: Text('移至队首'),
+                                      ),
+                                    if (isQueueMovable)
+                                      const PopupMenuItem<_DownloadCardAction>(
+                                        value: _DownloadCardAction.moveToBottom,
+                                        child: Text('移至队尾'),
+                                      ),
+                                    if (isPausable)
+                                      const PopupMenuItem<_DownloadCardAction>(
+                                        value:
+                                            _DownloadCardAction.pauseDownload,
+                                        child: Text('暂停下载'),
+                                      ),
+                                    if (isResumable)
+                                      const PopupMenuItem<_DownloadCardAction>(
+                                        value:
+                                            _DownloadCardAction.resumeDownload,
+                                        child: Text('继续下载'),
+                                      ),
+                                    if (isFailed)
+                                      const PopupMenuItem<_DownloadCardAction>(
+                                        value: _DownloadCardAction.retryFailed,
+                                        child: Text('重试此失败项'),
+                                      ),
+                                    PopupMenuItem<_DownloadCardAction>(
+                                      value: _DownloadCardAction.deleteDownload,
+                                      child: Text(
+                                        '删除下载',
+                                        style: TextStyle(
+                                          color: colorScheme.error,
+                                        ),
+                                      ),
+                                    ),
+                                  ];
+                                },
+                              ),
+                              if (dragIndex != null)
+                                ReorderableDragStartListener(
+                                  index: dragIndex,
+                                  child: SizedBox(
+                                    key: Key('DOWNLOAD_DRAG_HANDLE_${e.id}'),
+                                    width: 48,
+                                    height: 48,
+                                    child: Center(
+                                      child: Icon(
+                                        Icons.drag_handle,
+                                        color: colorScheme.onSurfaceVariant,
+                                      ),
+                                    ),
                                   ),
-                                const PopupMenuItem<_DownloadCardAction>(
-                                  value: _DownloadCardAction.openOnlineDetail,
-                                  child: Text('查看在线详情'),
                                 ),
-                                if (isPausable)
-                                  const PopupMenuItem<_DownloadCardAction>(
-                                    value: _DownloadCardAction.pauseDownload,
-                                    child: Text('暂停下载'),
-                                  ),
-                                if (isResumable)
-                                  const PopupMenuItem<_DownloadCardAction>(
-                                    value: _DownloadCardAction.resumeDownload,
-                                    child: Text('继续下载'),
-                                  ),
-                                if (isFailed)
-                                  const PopupMenuItem<_DownloadCardAction>(
-                                    value: _DownloadCardAction.retryFailed,
-                                    child: Text('重试此失败项'),
-                                  ),
-                                PopupMenuItem<_DownloadCardAction>(
-                                  value: _DownloadCardAction.deleteDownload,
-                                  child: Text(
-                                    '删除下载',
-                                    style: TextStyle(color: colorScheme.error),
-                                  ),
-                                ),
-                              ];
-                            },
+                            ],
                           ),
                   );
                 },
@@ -2294,6 +2732,21 @@ class _ReadCleanupBottomSheetState extends State<_ReadCleanupBottomSheet> {
     return total;
   }
 
+  void _toggleSelectAll() {
+    if (_deleting || widget.candidates.isEmpty) {
+      return;
+    }
+    setState(() {
+      if (_checkedIds.length == widget.candidates.length) {
+        _checkedIds.clear();
+      } else {
+        _checkedIds
+          ..clear()
+          ..addAll(widget.candidates.map((item) => item.id));
+      }
+    });
+  }
+
   Future<void> _handleConfirmDelete() async {
     if (_deleting || _checkedIds.isEmpty) {
       return;
@@ -2328,6 +2781,10 @@ class _ReadCleanupBottomSheetState extends State<_ReadCleanupBottomSheet> {
     final maxSheetHeight = MediaQuery.sizeOf(context).height * 0.72;
     final selectedCount = _checkedIds.length;
     final selectedBytes = _selectedReclaimableBytes;
+    final allSelected =
+        widget.candidates.isNotEmpty &&
+        _checkedIds.length == widget.candidates.length;
+    final autoEnabled = autoDeleteReadDownloads;
 
     return ConstrainedBox(
       key: downloadsReadCleanupSheetKey,
@@ -2347,154 +2804,182 @@ class _ReadCleanupBottomSheetState extends State<_ReadCleanupBottomSheet> {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-            child: Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    '清理已读下载',
-                    style: theme.textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
+            padding: const EdgeInsets.fromLTRB(16, 0, 12, 12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '清理已读下载',
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '共 ${widget.candidates.length} 本已读完 · 可释放 ${formatImageCacheSize(_totalReclaimableBytes)}',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colorScheme.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '共 ${widget.candidates.length} 本已读完 · 可释放 ${formatImageCacheSize(_totalReclaimableBytes)}',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: colorScheme.onSurfaceVariant,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+                if (widget.candidates.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  TextButton(
+                    key: downloadsReadCleanupSelectAllToggleKey,
+                    onPressed: _deleting ? null : _toggleSelectAll,
+                    style: TextButton.styleFrom(
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                      minimumSize: const Size(0, 48),
                     ),
+                    child: Text(allSelected ? '取消全选' : '全选'),
                   ),
                 ],
-              ),
+              ],
             ),
           ),
           Divider(height: 1, color: theme.dividerColor),
-          Flexible(
-            child: ListView.separated(
-              shrinkWrap: true,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              itemCount: widget.candidates.length + 1,
-              separatorBuilder: (context, index) =>
-                  Divider(height: 1, color: theme.dividerColor.withAlpha(140)),
-              itemBuilder: (context, index) {
-                if (index == widget.candidates.length) {
-                  final autoEnabled = autoDeleteReadDownloads;
+          if (widget.candidates.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 28),
+              child: Center(
+                child: Text(
+                  '暂无已读完可清理的下载',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            )
+          else
+            Flexible(
+              child: ListView.separated(
+                shrinkWrap: true,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                itemCount: widget.candidates.length,
+                separatorBuilder: (context, index) => Divider(
+                  height: 1,
+                  color: theme.dividerColor.withAlpha(140),
+                ),
+                itemBuilder: (context, index) {
+                  final item = widget.candidates[index];
+                  final checked = _checkedIds.contains(item.id);
+                  final itemBytes = widget.sizeBytesById[item.id] ?? 0;
                   return InkWell(
-                    key: downloadsReadCleanupSettingsLinkKey,
-                    onTap: _deleting ? null : widget.onOpenAutoDeleteSettings,
+                    key: Key('READ_CLEANUP_ITEM_${item.id}'),
+                    onTap: _deleting
+                        ? null
+                        : () {
+                            setState(() {
+                              if (checked) {
+                                _checkedIds.remove(item.id);
+                              } else {
+                                _checkedIds.add(item.id);
+                              }
+                            });
+                          },
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 14,
-                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 10),
                       child: Row(
                         children: [
-                          Expanded(
-                            child: Text(
-                              autoEnabled
-                                  ? '已开启「已读后自动清理」，前往设置调整'
-                                  : '设置中开启「已读后自动清理」（默认关闭）',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: colorScheme.onSurfaceVariant,
-                              ),
+                          Checkbox(
+                            key: Key('READ_CLEANUP_CHECKBOX_${item.id}'),
+                            value: checked,
+                            onChanged: _deleting
+                                ? null
+                                : (bool? value) {
+                                    setState(() {
+                                      if (value == true) {
+                                        _checkedIds.add(item.id);
+                                      } else {
+                                        _checkedIds.remove(item.id);
+                                      }
+                                    });
+                                  },
+                          ),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(4),
+                            child: ComicImage(
+                              url: methods.offlineDownloadCoverUri(item.id),
+                              width: 40,
+                              height: 56,
+                              resizeToDisplay: true,
                             ),
                           ),
-                          Icon(
-                            Icons.chevron_right,
-                            size: 18,
-                            color: colorScheme.onSurfaceVariant,
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                CcText(
+                                  item.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.titleSmall,
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '已读完 · ${item.pageDown} / ${item.pageCount}',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: colorScheme.onSurfaceVariant,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            formatImageCacheSize(itemBytes),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
                           ),
                         ],
                       ),
                     ),
                   );
-                }
-                final item = widget.candidates[index];
-                final checked = _checkedIds.contains(item.id);
-                final itemBytes = widget.sizeBytesById[item.id] ?? 0;
-                return InkWell(
-                  key: Key('READ_CLEANUP_ITEM_${item.id}'),
-                  onTap: _deleting
-                      ? null
-                      : () {
-                          setState(() {
-                            if (checked) {
-                              _checkedIds.remove(item.id);
-                            } else {
-                              _checkedIds.add(item.id);
-                            }
-                          });
-                        },
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    child: Row(
-                      children: [
-                        Checkbox(
-                          key: Key('READ_CLEANUP_CHECKBOX_${item.id}'),
-                          value: checked,
-                          onChanged: _deleting
-                              ? null
-                              : (bool? value) {
-                                  setState(() {
-                                    if (value == true) {
-                                      _checkedIds.add(item.id);
-                                    } else {
-                                      _checkedIds.remove(item.id);
-                                    }
-                                  });
-                                },
-                        ),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(4),
-                          child: ComicImage(
-                            url: methods.offlineDownloadCoverUri(item.id),
-                            width: 40,
-                            height: 56,
-                            resizeToDisplay: true,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                item.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.titleSmall,
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '已读完 · ${item.pageDown} / ${item.pageCount}',
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: colorScheme.onSurfaceVariant,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          formatImageCacheSize(itemBytes),
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
+                },
+              ),
+            ),
+          Divider(height: 1, color: theme.dividerColor),
+          InkWell(
+            key: downloadsReadCleanupSettingsLinkKey,
+            onTap: _deleting ? null : widget.onOpenAutoDeleteSettings,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      autoEnabled
+                          ? '已开启「已读后自动清理」，前往设置调整'
+                          : '设置中开启「已读后自动清理」（默认关闭）',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ),
-                );
-              },
+                  Icon(
+                    Icons.chevron_right,
+                    size: 18,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
             ),
           ),
           Divider(height: 1, color: theme.dividerColor),

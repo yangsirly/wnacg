@@ -185,16 +185,19 @@ void main() {
       await initNoReaderAnime();
       await initFullScreenPageNumber();
       await initViewLogClean();
-      await initAutoClean();
+      await initAutoCleanConfig();
       if (Platform.isAndroid || Platform.isIOS) await initAppOrientation();
       if (Platform.isAndroid) await initVolumeController();
     });
     await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(settingsCategoryAppearanceKey));
+    await tester.pumpAndSettle();
+
     final scrollable = find
         .descendant(
-          of: find.byType(SettingsScreen),
+          of: find.byType(SettingsCategoryScreen),
           matching: find.byType(Scrollable),
         )
         .first;
@@ -209,7 +212,6 @@ void main() {
 
     final viewTile = find.byKey(settingsPagerViewModeKey);
     final columnTile = find.byKey(settingsPagerColumnNumberKey);
-    await bringIntoView(find.text('列表与排版'));
     await bringIntoView(columnTile);
     expect(tester.widget<ListTile>(columnTile).enabled, isFalse);
     expect(tester.widget<ListTile>(columnTile).onTap, isNull);

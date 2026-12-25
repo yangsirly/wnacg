@@ -8,6 +8,8 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:wnacg/backend/cache.dart' as cache;
 import 'package:wnacg/backend/downloads.dart' as downloads;
+import 'package:wnacg/backend/jm_id_lookup.dart'
+    show configureJmIdLookupForTest, resetJmIdLookupForTest;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/commons.dart' show routeObserver;
@@ -315,6 +317,12 @@ void main() {
     cache.configureImageCacheForTest(
       httpClientFactory: () => throw const SocketException('Offline image'),
     );
+    configureJmIdLookupForTest(
+      loadProperty: (_) async => '',
+      saveProperty: (_, _) async {},
+      resolver: ({required String title, String? author}) async => null,
+      hostProvider: () async => const <String>[],
+    );
     // Initialize the lazy DownloadManager singleton in the real async zone so
     // its idle _dbWriteLock Future is never bound to an ephemeral FakeAsync
     // zone that would deadlock tearDown()'s stopDownloads().
@@ -330,6 +338,7 @@ void main() {
     site.setSiteHttpClient(null);
     site.closeSiteHttpClient();
     cache.resetImageCacheForTest();
+    resetJmIdLookupForTest();
     await downloads.stopDownloads();
     downloads.resetDownloadManagerConfig();
     await closeStorage();
@@ -1189,6 +1198,475 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(comicInfoChapterSheetSelectionBarKey), findsNothing);
 
+        await unmountAndDrain(tester);
+        drained = true;
+        expect(tester.takeException(), isNull);
+        expect(offlineGuard.blockedRequests, 0);
+      } finally {
+        if (!drained) {
+          await drainDbBarrier(tester, rounds: 2);
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'L05: chapter selection bar bulk mark-read, mark-unread, and mark-previous-read work in asc and desc order without polluting fetchHistory',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      // Seed chapter 2 (880002) as already read at page 5 (index 4).
+      await awaitFutureInZone<void>(
+        tester,
+        () => methods.saveChapterProgress(880002, 4),
+        reason: 'Timed out seeding chapter 2 progress',
+      );
+
+      site.setSiteHttpClient(
+        buildLongSeriesClient(totalChapters: 300, pageRequests: <String>[]),
+      );
+
+      var drained = false;
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: 880000,
+                cover: '',
+                title: '章节批量已读未读测试',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await pumpUntil(
+          tester,
+          () => find.byKey(comicInfoDirectoryButtonKey).evaluate().isNotEmpty,
+        );
+
+        // Chapter list still starts collapsed.
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
+        await tester.pumpAndSettle();
+        await pumpUntil(
+          tester,
+          () => find.text('上次读到：第 2 章 · 第 5 页').evaluate().isNotEmpty,
+          reason: 'Seeded chapter 2 progress did not load',
+        );
+
+        // Enter multi-select by long-pressing chapter 1 (880001).
+        await tester.longPress(
+          find.byKey(const ValueKey('CHAPTER_ROW_880001')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(comicInfoChapterSheetSelectionBarKey),
+          findsOneWidget,
+        );
+
+        // Chapter 1 is unread and has sourceIndex 0 -> markRead enabled,
+        // markUnread disabled, markPreviousRead disabled, deleteDownloads disabled.
+        expect(
+          tester
+              .widget<TextButton>(find.byKey(comicInfoChapterSheetMarkReadKey))
+              .onPressed,
+          isNotNull,
+        );
+        expect(
+          tester
+              .widget<TextButton>(
+                find.byKey(comicInfoChapterSheetMarkUnreadKey),
+              )
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<TextButton>(
+                find.byKey(comicInfoChapterSheetMarkPreviousReadKey),
+              )
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<TextButton>(
+                find.byKey(comicInfoChapterSheetDeleteSelectedKey),
+              )
+              .onPressed,
+          isNull,
+        );
+
+        // Also select chapter 2 (already read at page 5) and chapter 3 (unread).
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880002')));
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880003')));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 3 话'), findsOneWidget);
+
+        // Tap 标记已读 -> marks 1 and 3 read, preserves chapter 2's lastPage=4.
+        await tester.tap(find.byKey(comicInfoChapterSheetMarkReadKey));
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(comicInfoChapterSheetSelectionBarKey)
+              .evaluate()
+              .isEmpty,
+          reason: 'Bulk mark-read did not complete and close selection bar',
+        );
+        await drainDbBarrier(tester, rounds: 2);
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasViewLog(880001),
+          ),
+          isTrue,
+        );
+        expect(
+          await awaitFutureInZone<int>(
+            tester,
+            () => methods.loadViewLog(880002),
+          ),
+          4,
+        );
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasViewLog(880003),
+          ),
+          isTrue,
+        );
+        // Metadata-less chapter progress must not pollute fetchHistory.
+        final historyResult = await awaitFutureInZone<FetchComicResult>(
+          tester,
+          () => methods.fetchHistory(0),
+        );
+        expect(historyResult.comics, isEmpty);
+
+        // Re-enter multi-select and select chapters 1, 2, 3 (all read) ->
+        // markRead disabled, markUnread enabled.
+        await tester.tap(find.byKey(comicInfoChapterSheetSelectToggleKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880001')));
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880002')));
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880003')));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<TextButton>(find.byKey(comicInfoChapterSheetMarkReadKey))
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<TextButton>(
+                find.byKey(comicInfoChapterSheetMarkUnreadKey),
+              )
+              .onPressed,
+          isNotNull,
+        );
+
+        // Tap 标记未读 -> clears chapters 1, 2, 3.
+        await tester.tap(find.byKey(comicInfoChapterSheetMarkUnreadKey));
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(comicInfoChapterSheetSelectionBarKey)
+              .evaluate()
+              .isEmpty,
+          reason: 'Bulk mark-unread did not complete and close selection bar',
+        );
+        await drainDbBarrier(tester, rounds: 2);
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasViewLog(880001),
+          ),
+          isFalse,
+        );
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasViewLog(880002),
+          ),
+          isFalse,
+        );
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasViewLog(880003),
+          ),
+          isFalse,
+        );
+
+        // Toggle sort to descending (倒序) and select Chapter 3 (sourceIndex 2).
+        // 标记此前已读 must mark Chapters 1 and 2 (sourceIndex < 2), not Chapters 4..10.
+        await tester.tap(find.byKey(comicInfoChapterSheetSortKey));
+        await tester.pumpAndSettle();
+        expect(find.text('倒序'), findsOneWidget);
+
+        await tester.tap(find.byKey(comicInfoChapterSheetSelectToggleKey));
+        await tester.pumpAndSettle();
+
+        final sheetScroll = find
+            .descendant(
+              of: find.byKey(comicInfoChapterSheetKey),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        final pos = tester.state<ScrollableState>(sheetScroll).position;
+        for (
+          var i = 0;
+          i < 60 &&
+              find
+                  .byKey(const ValueKey('CHAPTER_ROW_880003'))
+                  .evaluate()
+                  .isEmpty;
+          i++
+        ) {
+          pos.jumpTo(pos.maxScrollExtent);
+          await tester.pump();
+        }
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('CHAPTER_ROW_880003')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880003')));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<TextButton>(
+                find.byKey(comicInfoChapterSheetMarkPreviousReadKey),
+              )
+              .onPressed,
+          isNotNull,
+        );
+
+        await tester.tap(find.byKey(comicInfoChapterSheetMarkPreviousReadKey));
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(comicInfoChapterSheetSelectionBarKey)
+              .evaluate()
+              .isEmpty,
+          reason:
+              'Bulk mark-previous-read did not complete and close selection bar',
+        );
+        await drainDbBarrier(tester, rounds: 2);
+
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasViewLog(880001),
+          ),
+          isTrue,
+        );
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasViewLog(880002),
+          ),
+          isTrue,
+        );
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasViewLog(880003),
+          ),
+          isFalse,
+        );
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasViewLog(880004),
+          ),
+          isFalse,
+        );
+
+        // Drain defaultToast overlay timer before unmounting.
+        await tester.pump(const Duration(seconds: 5));
+        await unmountAndDrain(tester);
+        drained = true;
+        expect(tester.takeException(), isNull);
+        expect(offlineGuard.blockedRequests, 0);
+      } finally {
+        if (!drained) {
+          await drainDbBarrier(tester, rounds: 2);
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'L05: chapter selection bar bulk delete-downloads confirms, cancels cleanly, and deletes only selected downloaded chapters',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      // Seed chapter 1 (completed), chapter 2 (paused), chapter 4 (completed),
+      // plus an unrelated download row (999999) to ensure scoped lookup.
+      await awaitFutureInZone<void>(tester, () async {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        Future<void> seedDownload(int id, int status) {
+          return db.insert('downloads', <String, Object?>{
+            'id': id,
+            'host': _testHost,
+            'cover': '',
+            'title': 'Comic $id',
+            'status': status,
+            'cover_download': 0,
+            'fetched_info': 1,
+            'fetch_page': 1,
+            'page_count': 2,
+            'page_down': status == downloads.downloadStatusSuccess ? 2 : 0,
+            'deleting': 0,
+            'cover_path': '',
+            'labels_json': '[]',
+            'tags_json': '[]',
+            'description': '',
+            'created_at': now,
+            'updated_at': now,
+          });
+        }
+
+        await seedDownload(880001, downloads.downloadStatusSuccess);
+        await seedDownload(880002, downloads.downloadStatusPaused);
+        await seedDownload(880004, downloads.downloadStatusSuccess);
+        await seedDownload(999999, downloads.downloadStatusSuccess);
+      }, reason: 'Timed out seeding downloads');
+
+      site.setSiteHttpClient(
+        buildLongSeriesClient(totalChapters: 300, pageRequests: <String>[]),
+      );
+
+      var drained = false;
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: 880000,
+                cover: '',
+                title: '章节批量删除下载测试',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await pumpUntil(
+          tester,
+          () => find.byKey(comicInfoDirectoryButtonKey).evaluate().isNotEmpty,
+        );
+
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
+        await tester.pumpAndSettle();
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(const ValueKey('CHAPTER_DOWNLOAD_BADGE_880001'))
+              .evaluate()
+              .isNotEmpty,
+          reason: 'Completed download badge for chapter 1 did not appear',
+        );
+
+        // Long-press chapter 3 (not downloaded) -> deleteDownloads disabled.
+        await tester.longPress(
+          find.byKey(const ValueKey('CHAPTER_ROW_880003')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<TextButton>(
+                find.byKey(comicInfoChapterSheetDeleteSelectedKey),
+              )
+              .onPressed,
+          isNull,
+        );
+
+        // Also select chapter 1 (completed) and chapter 2 (paused) ->
+        // deleteDownloads enabled with 2 deletable chapters.
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880001')));
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880002')));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<TextButton>(
+                find.byKey(comicInfoChapterSheetDeleteSelectedKey),
+              )
+              .onPressed,
+          isNotNull,
+        );
+
+        // Tap 删除下载 -> cancel -> nothing deleted and selection preserved.
+        await tester.tap(find.byKey(comicInfoChapterSheetDeleteSelectedKey));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('2 话本地下载'), findsOneWidget);
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(comicInfoChapterSheetSelectionBarKey),
+          findsOneWidget,
+        );
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasDownload(880001),
+          ),
+          isTrue,
+        );
+
+        // Tap 删除下载 again -> confirm -> deletes 880001 and 880002, keeps 880004 and 999999.
+        await tester.tap(find.byKey(comicInfoChapterSheetDeleteSelectedKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确定'));
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(comicInfoChapterSheetSelectionBarKey)
+              .evaluate()
+              .isEmpty,
+          reason:
+              'Bulk delete-downloads did not complete and close selection bar',
+        );
+        await drainDbBarrier(tester, rounds: 2);
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasDownload(880001),
+          ),
+          isFalse,
+        );
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasDownload(880002),
+          ),
+          isFalse,
+        );
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasDownload(880004),
+          ),
+          isTrue,
+        );
+        expect(
+          await awaitFutureInZone<bool>(
+            tester,
+            () => methods.hasDownload(999999),
+          ),
+          isTrue,
+        );
+
+        await tester.pump(const Duration(seconds: 5));
         await unmountAndDrain(tester);
         drained = true;
         expect(tester.takeException(), isNull);

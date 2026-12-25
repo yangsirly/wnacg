@@ -1530,10 +1530,28 @@ class TagRecommendController extends ChangeNotifier {
       }
     }
 
+    Future<void> hydratePageTags(FetchComicResult pageResult) async {
+      if (sharedCache != null &&
+          siteOrigin.isNotEmpty &&
+          pageResult.comics.isNotEmpty) {
+        try {
+          await sharedCache.lookupEntryBatchAsync(
+            siteOrigin,
+            pageResult.comics.map((comic) => comic.id),
+            nowMs: _now().millisecondsSinceEpoch,
+          );
+        } catch (_) {
+          // Disposable tag cache lookup failure must not abort folder scan.
+        }
+        ensureContextValid();
+      }
+    }
+
     Future<FetchComicResult> readPage(int page) async {
       ensureContextValid();
       final cachedPage = pageCache?.pages[page];
       if (cachedPage != null) {
+        await hydratePageTags(cachedPage);
         return cachedPage;
       }
       try {
@@ -1555,20 +1573,7 @@ class TagRecommendController extends ChangeNotifier {
             (page == 1 || result.comics.isNotEmpty)) {
           pageCache?.pages[page] = result;
         }
-        if (sharedCache != null &&
-            siteOrigin.isNotEmpty &&
-            result.comics.isNotEmpty) {
-          try {
-            await sharedCache.lookupEntryBatchAsync(
-              siteOrigin,
-              result.comics.map((comic) => comic.id),
-              nowMs: _now().millisecondsSinceEpoch,
-            );
-          } catch (_) {
-            // Disposable tag cache lookup failure must not abort folder scan.
-          }
-          ensureContextValid();
-        }
+        await hydratePageTags(result);
         return result;
       } catch (_) {
         ensureContextValid();
@@ -3064,6 +3069,169 @@ void _replaceRecommendSnackBar(
     ..removeCurrentSnackBar()
     ..showSnackBar(snackBar);
 }
+
+/// Adds one or more [tags] to the active Reading Preferences style's excluded
+/// tags (removing any conflicting entries from ordered tags) and displays a
+/// concise SnackBar with an undo action.
+Future<bool> addExcludedTagsToRecommendWithUndo(
+  BuildContext context, {
+  required Iterable<String> tags,
+  TagRecommendController? controller,
+}) async {
+  final target = controller ?? labTagRecommendController;
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  final token = target._claimSnackToken();
+  try {
+    await target.ensureOptInLoaded();
+    if (!target.isEnabled || target.storageIssue != null) {
+      return false;
+    }
+    final styleEpoch = target.styleEpoch;
+    final previousOrdered = List<String>.of(
+      target.snapshot.stored.importedTags.orderedTags,
+    );
+    final previousExcluded = List<String>.of(
+      target.snapshot.stored.importedTags.excludedTags,
+    );
+    final existingKeys = <String>{
+      for (final existing in previousExcluded) defaultCanonicalizeTag(existing),
+    };
+    final added = <String>[];
+    final addedKeys = <String>{};
+    for (final raw in tags) {
+      final normalized = normalizeRecommendTag(raw);
+      if (normalized == null) {
+        continue;
+      }
+      final key = defaultCanonicalizeTag(normalized);
+      if (key.isEmpty || existingKeys.contains(key) || !addedKeys.add(key)) {
+        continue;
+      }
+      added.add(normalized);
+    }
+    if (added.isEmpty) {
+      if (context.mounted &&
+          messenger != null &&
+          messenger.mounted &&
+          token == target._feedbackSnackEpoch) {
+        _replaceRecommendSnackBar(
+          messenger,
+          const SnackBar(
+            content: Text('该标签已在阅读偏好排除列表中'),
+            duration: Duration(seconds: 2),
+            persist: false,
+          ),
+        );
+      }
+      return false;
+    }
+    final nextExcluded = <String>[...previousExcluded, ...added];
+    final nextOrdered = previousOrdered
+        .where((item) => !addedKeys.contains(defaultCanonicalizeTag(item)))
+        .toList(growable: false);
+    await target.applyImportedTags(
+      orderedTags: nextOrdered,
+      excludedTags: nextExcluded,
+    );
+    if (!context.mounted ||
+        messenger == null ||
+        !messenger.mounted ||
+        token != target._feedbackSnackEpoch) {
+      return true;
+    }
+    final label = added.length == 1
+        ? '已将「${added.first}」加入阅读偏好排除'
+        : '已将 ${added.length} 个标签加入阅读偏好排除';
+    final accessibleNavigation =
+        context
+            .getInheritedWidgetOfExactType<MediaQuery>()
+            ?.data
+            .accessibleNavigation ??
+        false;
+    _replaceRecommendSnackBar(
+      messenger,
+      SnackBar(
+        content: Text(label),
+        duration: const Duration(seconds: 3),
+        persist: accessibleNavigation,
+        showCloseIcon: accessibleNavigation,
+        action: SnackBarAction(
+          label: '撤销',
+          onPressed: () {
+            if (token != target._feedbackSnackEpoch ||
+                target.styleEpoch != styleEpoch) {
+              return;
+            }
+            final undoToken = target._claimSnackToken();
+            unawaited(
+              target
+                  .applyImportedTags(
+                    orderedTags: previousOrdered,
+                    excludedTags: previousExcluded,
+                  )
+                  .then((_) {
+                    if (!messenger.mounted ||
+                        undoToken != target._feedbackSnackEpoch) {
+                      return;
+                    }
+                    _replaceRecommendSnackBar(
+                      messenger,
+                      const SnackBar(
+                        content: Text('已撤销'),
+                        duration: Duration(seconds: 2),
+                        persist: false,
+                      ),
+                    );
+                  })
+                  .catchError((Object error) {
+                    if (!messenger.mounted ||
+                        undoToken != target._feedbackSnackEpoch) {
+                      return;
+                    }
+                    _replaceRecommendSnackBar(
+                      messenger,
+                      SnackBar(
+                        content: Text('撤销失败：$error'),
+                        duration: const Duration(seconds: 3),
+                        persist: false,
+                      ),
+                    );
+                  }),
+            );
+          },
+        ),
+      ),
+    );
+    return true;
+  } catch (error) {
+    if (context.mounted &&
+        messenger != null &&
+        messenger.mounted &&
+        token == target._feedbackSnackEpoch) {
+      _replaceRecommendSnackBar(
+        messenger,
+        SnackBar(
+          content: Text('保存排除标签失败：$error'),
+          duration: const Duration(seconds: 3),
+          persist: false,
+        ),
+      );
+    }
+    return false;
+  }
+}
+
+/// Convenience wrapper adding a single [tag] to Reading Preferences excluded
+/// tags with an undo SnackBar.
+Future<bool> addExcludedTagToRecommendWithUndo(
+  BuildContext context, {
+  required String tag,
+  TagRecommendController? controller,
+}) => addExcludedTagsToRecommendWithUndo(
+  context,
+  tags: <String>[tag],
+  controller: controller,
+);
 
 /// Toggles explicit like/dislike feedback for a tagged work and displays a
 /// concise SnackBar with an undo action (respecting `accessibleNavigation`).

@@ -75,7 +75,7 @@ class CloudSyncLocalSnapshot {
 }
 
 abstract class CloudSyncLocalStore {
-  Future<CloudSyncLocalSnapshot> read();
+  Future<CloudSyncLocalSnapshot> read({Set<String>? buckets});
   Future<void> writeProperties(Map<String, String> properties);
   Future<void> writeHistory(List<CloudSyncHistoryRow> history);
 }
@@ -85,10 +85,24 @@ class MemoryCloudSyncLocalStore implements CloudSyncLocalStore {
   final List<CloudSyncHistoryRow> history = <CloudSyncHistoryRow>[];
 
   @override
-  Future<CloudSyncLocalSnapshot> read() async {
+  Future<CloudSyncLocalSnapshot> read({Set<String>? buckets}) async {
+    if (buckets == null) {
+      return CloudSyncLocalSnapshot(
+        properties: Map<String, String>.from(properties),
+        history: List<CloudSyncHistoryRow>.from(history),
+      );
+    }
+    final allowedKeys = cloudSyncPropertyKeysForBuckets(buckets);
+    final filteredProperties = <String, String>{
+      for (final entry in properties.entries)
+        if (allowedKeys.contains(entry.key)) entry.key: entry.value,
+    };
+    final filteredHistory = cloudSyncBucketsNeedHistory(buckets)
+        ? List<CloudSyncHistoryRow>.from(history)
+        : const <CloudSyncHistoryRow>[];
     return CloudSyncLocalSnapshot(
-      properties: Map<String, String>.from(properties),
-      history: List<CloudSyncHistoryRow>.from(history),
+      properties: filteredProperties,
+      history: filteredHistory,
     );
   }
 
@@ -121,32 +135,34 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
     : _scopeProvider = scopeProvider ?? account.activeAccountScope;
 
   @override
-  Future<CloudSyncLocalSnapshot> read() async {
+  Future<CloudSyncLocalSnapshot> read({Set<String>? buckets}) async {
     final activeScope = _scopeProvider();
-    final physicalToLogical = physicalToLogicalPropertyKeyMap(
-      cloudSyncReadablePropertyKeys,
-      accountScope: activeScope,
-    );
-    final rawProperties = await storage.readBackupProperties(
-      physicalToLogical.keys.toSet(),
-    );
-    final properties = <String, String>{
-      for (final entry in rawProperties.entries)
-        physicalToLogical[entry.key] ?? entry.key: entry.value,
-    };
-    final history = await storage.readBackupHistory();
-    return CloudSyncLocalSnapshot(
-      properties: properties,
-      history: <CloudSyncHistoryRow>[
-        for (final row in history)
-          CloudSyncHistoryRow(
-            id: row.comicId,
-            title: row.title,
-            page: row.lastPage,
-            at: row.viewedAt,
-          ),
-      ],
-    );
+    final logicalKeys = cloudSyncPropertyKeysForBuckets(buckets);
+    final properties = <String, String>{};
+    if (logicalKeys.isNotEmpty) {
+      final physicalToLogical = physicalToLogicalPropertyKeyMap(
+        logicalKeys,
+        accountScope: activeScope,
+      );
+      final rawProperties = await storage.readBackupProperties(
+        physicalToLogical.keys.toSet(),
+      );
+      for (final entry in rawProperties.entries) {
+        properties[physicalToLogical[entry.key] ?? entry.key] = entry.value;
+      }
+    }
+    final historyRows = cloudSyncBucketsNeedHistory(buckets)
+        ? <CloudSyncHistoryRow>[
+            for (final row in await storage.readBackupHistory())
+              CloudSyncHistoryRow(
+                id: row.comicId,
+                title: row.title,
+                page: row.lastPage,
+                at: row.viewedAt,
+              ),
+          ]
+        : const <CloudSyncHistoryRow>[];
+    return CloudSyncLocalSnapshot(properties: properties, history: historyRows);
   }
 
   @override

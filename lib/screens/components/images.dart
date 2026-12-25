@@ -27,10 +27,7 @@ import 'reader_trim_detector.dart'
     show ReaderTrimEdges, detectReaderTrimFromRgba;
 
 export 'reader_trim_detector.dart'
-    show
-        ReaderTrimEdges,
-        detectPairedWhiteMargins,
-        detectReaderTrimMargins;
+    show ReaderTrimEdges, detectPairedWhiteMargins, detectReaderTrimMargins;
 
 const coverWidth = 300;
 const coverHeight = 400;
@@ -107,6 +104,19 @@ Future<T?> _withReaderTrimSlot<T>(Future<T?> Function() task) async {
   }
 }
 
+ReaderTrimEdges? Function(Map<String, Object>)? _debugReaderTrimRgbaScanner;
+
+@visibleForTesting
+set debugReaderTrimRgbaScanner(
+  ReaderTrimEdges? Function(Map<String, Object>)? scanner,
+) {
+  _debugReaderTrimRgbaScanner = scanner;
+}
+
+@visibleForTesting
+Future<ReaderTrimEdges?> debugDetectReaderTrimForPath(String path) =>
+    _detectReaderTrim(path);
+
 Future<ReaderTrimEdges?> _detectReaderTrim(String path) async {
   if (_readerTrimCache.containsKey(path)) {
     final cached = _readerTrimCache.remove(path);
@@ -130,17 +140,16 @@ Future<ReaderTrimEdges?> _detectReaderTrim(String path) async {
       image = frame.image;
       final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
       if (data == null || image.width <= 0 || image.height <= 0) return null;
-      final rgba = Uint8List.fromList(
-        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+      final rgba = data.buffer.asUint8List(
+        data.offsetInBytes,
+        data.lengthInBytes,
       );
-      return await compute<Map<String, Object>, ReaderTrimEdges?>(
-        detectReaderTrimFromRgba,
-        <String, Object>{
-          'rgba': rgba,
-          'width': image.width,
-          'height': image.height,
-        },
-      );
+      final scanner = _debugReaderTrimRgbaScanner ?? detectReaderTrimFromRgba;
+      return scanner(<String, Object>{
+        'rgba': rgba,
+        'width': image.width,
+        'height': image.height,
+      });
     } catch (_) {
       return null;
     } finally {
@@ -163,7 +172,7 @@ Future<ReaderTrimEdges?> _detectReaderTrim(String path) async {
 }
 
 /// Non-destructively detects four-edge scanner borders for a cached or offline
-/// page URL using the bounded LRU cache and background isolate scanner.
+/// page URL using the bounded LRU cache directly on the root isolate.
 Future<ReaderTrimEdges?> detectReaderTrimForUrl(String url) async {
   try {
     final cached = _lookupResolvedImage(url, ignoreFormat: true);
@@ -991,6 +1000,7 @@ class ComicImage extends StatefulWidget {
   final bool useReaderPageLoading;
   final void Function(ImageDownloadMetric metric)? onNetworkMetric;
   final VoidCallback? onNetworkError;
+  final ColorFilter? colorFilter;
 
   const ComicImage({
     required this.url,
@@ -1010,6 +1020,7 @@ class ComicImage extends StatefulWidget {
     this.useReaderPageLoading = false,
     this.onNetworkMetric,
     this.onNetworkError,
+    this.colorFilter,
     super.key,
   });
 
@@ -1612,7 +1623,10 @@ class _ComicImageState extends State<ComicImage> {
           frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
             if (wasSynchronouslyLoaded || frame != null) {
               _autoRetry.reset();
-              return child;
+              final filter = widget.colorFilter;
+              return filter != null
+                  ? ColorFiltered(colorFilter: filter, child: child)
+                  : child;
             }
             return useReaderLoading
                 ? buildReaderPageLoading(
@@ -1667,6 +1681,7 @@ class _ComicImageState extends State<ComicImage> {
         onRetry: widget.allowErrorRetry ? _manualRetryLoad : null,
         readerPageNumber: widget.readerPageNumber,
         enableLongPressMenu: widget.enableLongPressMenu,
+        colorFilter: widget.colorFilter,
         loadingBuilder: useReaderLoading
             ? (double? w, double? h) => buildReaderPageLoading(
                 width: w,
@@ -1702,6 +1717,7 @@ Widget _fileFutureImage<T extends Object>(
   required bool enableLongPressMenu,
   Widget Function(double? width, double? height)? loadingBuilder,
   ReaderTrimEdges? cropEdges,
+  ColorFilter? colorFilter,
 }) {
   Widget buildPlaceholder() => loadingBuilder != null
       ? loadingBuilder(width, height)
@@ -1742,6 +1758,7 @@ Widget _fileFutureImage<T extends Object>(
           onRetry: onRetry,
           readerPageNumber: readerPageNumber,
           loadingBuilder: loadingBuilder,
+          colorFilter: colorFilter,
         );
       }
       return buildPlaceholder();
@@ -1973,6 +1990,7 @@ Widget buildFile(
   VoidCallback? onRetry,
   int? readerPageNumber,
   Widget Function(double? width, double? height)? loadingBuilder,
+  ColorFilter? colorFilter,
 }) {
   final ImageProvider<Object> baseProvider = FileImage(File(file));
   final ImageProvider<Object> imageProvider = cacheWidth != null
@@ -1995,12 +2013,15 @@ Widget buildFile(
     width: expandedWidth,
     height: expandedHeight,
     gaplessPlayback: true,
-    frameBuilder: loadingBuilder == null && onImageLoaded == null
+    frameBuilder:
+        loadingBuilder == null && onImageLoaded == null && colorFilter == null
         ? null
         : (context, child, frame, wasSynchronouslyLoaded) {
             if (wasSynchronouslyLoaded || frame != null) {
               onImageLoaded?.call();
-              return child;
+              return colorFilter != null
+                  ? ColorFiltered(colorFilter: colorFilter, child: child)
+                  : child;
             }
             return loadingBuilder == null
                 ? child
@@ -2021,9 +2042,7 @@ Widget buildFile(
     final alignX = hasHorizontalTrim
         ? (2 * edges.left / edgeHorizontal) - 1
         : 0.0;
-    final alignY = hasVerticalTrim
-        ? (2 * edges.top / edgeVertical) - 1
-        : 0.0;
+    final alignY = hasVerticalTrim ? (2 * edges.top / edgeVertical) - 1 : 0.0;
     image = SizedBox(
       width: width,
       height: height,

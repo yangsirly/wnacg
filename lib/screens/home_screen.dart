@@ -12,6 +12,7 @@ import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/search_screen.dart';
 
 import 'components/content_error.dart';
+import 'components/content_loading.dart';
 import 'components/detail_cover_motion.dart';
 import 'components/error_types.dart';
 import 'components/images.dart';
@@ -237,16 +238,7 @@ class _HomeScreenState extends State<HomeScreen>
     final result = _result;
     if (result == null) {
       if (_loading) {
-        return const Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              CircularProgressIndicator(),
-              SizedBox(height: 10),
-              Text('加载中'),
-            ],
-          ),
-        );
+        return const ContentLoading();
       }
       return ContentError(
         error: _error,

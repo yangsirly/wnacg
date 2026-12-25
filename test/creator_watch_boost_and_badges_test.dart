@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/convert.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
@@ -213,6 +214,116 @@ void main() {
         expect(ranked[1].matchedCreators, ['CircleAlpha']);
         expect(ranked[2].comic.id, 10);
         expect(ranked[2].matchedCreators, isEmpty);
+      },
+    );
+
+    test(
+      'bareBracket and cross-script Chinese artist names receive titleOnly/marker boosts in Discover, rankWidePicks, and wideCreatorBoost',
+      () {
+        final zhConverter = ZhConverter.fromDictionaries(
+          phrasesText: '畫師\t画师\n漢化組\t汉化组\n',
+          charactersText: '畫\t画\n師\t师\n',
+        );
+        final watched = <WatchedArtist>[
+          WatchedArtist(name: '山田'),
+          WatchedArtist(name: '画师'),
+        ];
+
+        // DiscoverRecommendationMatcher uses textMatcher.t2sConverter.
+        final discoverItems = <DiscoverLoadedItem>[
+          _item(101, '普通作品'),
+          _item(102, '[山田] 裸括号作品'),
+          _item(103, '[畫師] 繁体裸括号作品'),
+          _item(104, '[Circle (畫師)] 繁体标记作品'),
+          _item(105, '[漢化組 (畫師)] 排除角色作品'),
+        ];
+        final recs =
+            DiscoverRecommendationMatcher(
+              textMatcher: DiscoverTextMatcher(t2sConverter: zhConverter),
+            ).recommend(
+              items: discoverItems,
+              rules: DiscoverRuleSet.empty,
+              watchedArtists: watched,
+            );
+        final byId = <int, DiscoverRecommendation>{
+          for (final r in recs) r.item.comic.id: r,
+        };
+        expect(
+          byId[102]!.preferenceScore,
+          closeTo(discoverCreatorWatchTitleBoost, 1e-6),
+        );
+        expect(byId[102]!.matchedCreators, ['山田']);
+        expect(
+          byId[103]!.preferenceScore,
+          closeTo(discoverCreatorWatchTitleBoost, 1e-6),
+        );
+        expect(byId[103]!.matchedCreators, ['画师']);
+        expect(
+          byId[104]!.preferenceScore,
+          closeTo(discoverCreatorWatchMarkerBoost, 1e-6),
+        );
+        expect(byId[104]!.matchedCreators, ['画师']);
+        expect(byId[105]!.preferenceScore, 0.0);
+        expect(byId[105]!.matchedCreators, isEmpty);
+        expect(recs.first.item.comic.id, 104);
+
+        // wideCreatorBoost and rankWidePicks with explicit zhConverter.
+        expect(
+          wideCreatorBoost('[山田] 裸括号作品', watched),
+          closeTo(wideCreatorWatchTitleBoost, 1e-6),
+        );
+        expect(
+          wideCreatorBoost('[畫師] 繁体裸括号作品', watched, zhConverter: zhConverter),
+          closeTo(wideCreatorWatchTitleBoost, 1e-6),
+        );
+        expect(
+          wideCreatorBoost(
+            '[Circle (畫師)] 繁体标记作品',
+            watched,
+            zhConverter: zhConverter,
+          ),
+          closeTo(wideCreatorWatchMarkerBoost, 1e-6),
+        );
+        expect(
+          wideCreatorBoost(
+            '[漢化組 (畫師)] 排除角色作品',
+            watched,
+            zhConverter: zhConverter,
+          ),
+          0.0,
+        );
+
+        final profile = _simpleProfile(const <String>['纯爱']);
+        final ranked = rankWidePicks(
+          profile: profile,
+          byTag: <String, List<ComicSimple>>{
+            '纯爱': <ComicSimple>[
+              _comic(201, '普通纯爱作品'),
+              _comic(202, '[山田] 裸括号纯爱'),
+              _comic(203, '[畫師] 繁体裸括号纯爱'),
+              _comic(204, '[Circle (畫師)] 繁体标记纯爱'),
+            ],
+          },
+          excludedIds: const <int>{},
+          seenIds: const <int>{},
+          deeperIds: const <int>{},
+          watchedArtists: watched,
+          zhConverter: zhConverter,
+          limit: 10,
+        );
+        expect(ranked.map((p) => p.comic.id), [204, 202, 203, 201]);
+        expect(ranked[0].matchedCreators, ['画师']);
+        expect(ranked[1].matchedCreators, ['山田']);
+        expect(ranked[2].matchedCreators, ['画师']);
+        expect(ranked[3].matchedCreators, isEmpty);
+
+        // Also verifies fallback to shared discoverMatcherProvider when zhConverter is omitted.
+        discoverMatcherProvider.resetForTest(converter: zhConverter);
+        addTearDown(() => discoverMatcherProvider.resetForTest());
+        expect(
+          wideCreatorBoost('[畫師] 繁体裸括号作品', watched),
+          closeTo(wideCreatorWatchTitleBoost, 1e-6),
+        );
       },
     );
   });

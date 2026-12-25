@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/configs/config_reload.dart';
+import 'package:wnacg/configs/reader_controller_type.dart';
 import 'package:wnacg/configs/reader_direction.dart';
 import 'package:wnacg/configs/reader_tap_zone.dart';
 import 'package:wnacg/screens/components/reader_tap_zone_engine.dart';
@@ -269,6 +270,183 @@ void main() {
       expect(find.text('菜单'), findsOneWidget);
       expect(find.text('下一页'), findsOneWidget);
     });
+
+    testWidgets(
+      'keeps AnimatedOpacity mounted across visible transitions and respects reduceMotion',
+      (tester) async {
+        Widget buildOverlay({required bool visible, bool reduceMotion = false}) {
+          return MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 360,
+                height: 640,
+                child: Stack(
+                  children: <Widget>[
+                    ReaderTapZoneOverlay(
+                      visible: visible,
+                      preset: ReaderTapZonePreset.defaultPreset,
+                      invert: ReaderTapZoneInvert.none,
+                      direction: ReaderDirection.leftToRight,
+                      reduceMotion: reduceMotion,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
+        await tester.pumpWidget(buildOverlay(visible: false));
+        expect(find.byKey(kReaderTapZoneOverlayKey), findsOneWidget);
+        var anim = tester.widget<AnimatedOpacity>(
+          find.byKey(kReaderTapZoneOverlayKey),
+        );
+        expect(anim.opacity, 0.0);
+        expect(anim.duration, const Duration(milliseconds: 220));
+
+        await tester.pumpWidget(buildOverlay(visible: true));
+        anim = tester.widget<AnimatedOpacity>(
+          find.byKey(kReaderTapZoneOverlayKey),
+        );
+        expect(anim.opacity, 1.0);
+        expect(anim.duration, const Duration(milliseconds: 220));
+
+        await tester.pumpWidget(
+          buildOverlay(visible: false, reduceMotion: true),
+        );
+        anim = tester.widget<AnimatedOpacity>(
+          find.byKey(kReaderTapZoneOverlayKey),
+        );
+        expect(anim.opacity, 0.0);
+        expect(anim.duration, Duration.zero);
+      },
+    );
+
+    testWidgets('ReaderTapZoneMiniPreview renders live zones and dims when disabled', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: ReaderTapZoneMiniPreview(
+                preset: ReaderTapZonePreset.lShaped,
+                invert: ReaderTapZoneInvert.none,
+                direction: ReaderDirection.leftToRight,
+                enabled: false,
+              ),
+            ),
+          ),
+        ),
+      );
+      final opacity = tester.widget<Opacity>(find.byType(Opacity));
+      expect(opacity.opacity, 0.45);
+      expect(find.text('上一页'), findsWidgets);
+      expect(find.text('菜单'), findsOneWidget);
+      expect(find.text('下一页'), findsWidgets);
+    });
+  });
+
+  group('Global tap-zone mode gating and controller picker', () {
+    Directory? tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp(
+        'wnacg_tap_zone_gate_test_',
+      );
+      await initStorage(root: tempDir!.path);
+      resetReaderControllerTypeForTest();
+      resetReaderTapZoneConfigForTest();
+    });
+
+    tearDown(() async {
+      resetReaderControllerTypeForTest();
+      resetReaderTapZoneConfigForTest();
+      await closeStorage();
+      if (tempDir != null && tempDir!.existsSync()) {
+        await tempDir!.delete(recursive: true);
+      }
+    });
+
+    testWidgets(
+      'disables global tap-zone settings outside threeArea and unlocks via one-tap banner',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ListView(
+                children: <Widget>[
+                  readerControllerTypeSetting(),
+                  readerTapZoneModeGateBanner(),
+                  readerTapZonePresetSetting(),
+                  readerTapZoneInvertSetting(),
+                  readerTapZoneOverlaySetting(),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        // Default controller is touchOnce: banner visible, all 3 tap-zone controls disabled.
+        expect(
+          find.byKey(const ValueKey<String>('settings_reader_controller_type')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('settings_tap_zone_mode_banner')),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining(
+            readerTapZonePresetDescription(ReaderTapZonePreset.defaultPreset),
+          ),
+          findsOneWidget,
+        );
+
+        final presetFinder = find.byKey(
+          const ValueKey<String>('settings_reader_tap_zone_preset'),
+        );
+        final invertFinder = find.byKey(
+          const ValueKey<String>('settings_reader_tap_zone_invert'),
+        );
+        final overlayFinder = find.byKey(
+          const ValueKey<String>('settings_reader_tap_zone_overlay'),
+        );
+
+        expect(tester.widget<ListTile>(presetFinder).enabled, isFalse);
+        expect(tester.widget<ListTile>(invertFinder).enabled, isFalse);
+        expect(tester.widget<SwitchListTile>(overlayFinder).onChanged, isNull);
+
+        // Tap one-tap enable button -> switches to threeArea and unlocks all 3 controls.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('settings_enable_three_area_button')),
+        );
+        await tester.pump();
+
+        expect(currentReaderControllerType, ReaderControllerType.threeArea);
+        expect(
+          find.byKey(const ValueKey<String>('settings_tap_zone_mode_banner')),
+          findsNothing,
+        );
+        expect(tester.widget<ListTile>(presetFinder).enabled, isTrue);
+        expect(tester.widget<ListTile>(invertFinder).enabled, isTrue);
+        expect(
+          tester.widget<SwitchListTile>(overlayFinder).onChanged,
+          isNotNull,
+        );
+
+        // Switching away from threeArea disables controls and restores banner.
+        readerControllerTypeNotifier.value = ReaderControllerType.touchDouble;
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey<String>('settings_tap_zone_mode_banner')),
+          findsOneWidget,
+        );
+        expect(tester.widget<ListTile>(presetFinder).enabled, isFalse);
+        expect(tester.widget<ListTile>(invertFinder).enabled, isFalse);
+        expect(tester.widget<SwitchListTile>(overlayFinder).onChanged, isNull);
+      },
+    );
   });
 
   group('Reader tap-zone config persistence and reload', () {

@@ -9,6 +9,8 @@ import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/export.dart';
 import 'package:wnacg/backend/storage.dart';
 
+import '../tool/synthetic_png.dart';
+
 // Standard 1x1 baseline RGB JPEG (SOF0 + EOI).
 final Uint8List _sampleJpegBytes = Uint8List.fromList(
   base64Decode(
@@ -42,10 +44,7 @@ void main() {
     return dir;
   }
 
-  Future<File> writePageFile(
-    String relativeSubPath,
-    List<int> bytes,
-  ) async {
+  Future<File> writePageFile(String relativeSubPath, List<int> bytes) async {
     final file = File(p.join(dataDir.path, relativeSubPath));
     await file.parent.create(recursive: true);
     await file.writeAsBytes(bytes, flush: true);
@@ -134,10 +133,15 @@ void main() {
         b: 230,
       );
 
-      final file0 = await writePageFile('downloads/101/raw_a', _sampleJpegBytes);
+      final file0 = await writePageFile(
+        'downloads/101/raw_a',
+        _sampleJpegBytes,
+      );
       final file1 = await writePageFile('downloads/101/raw_b', pngRed);
-      final file2 =
-          await writePageFile('downloads/101/raw_c', _sampleWebpLosslessBytes);
+      final file2 = await writePageFile(
+        'downloads/101/raw_c',
+        _sampleWebpLosslessBytes,
+      );
       final file3 = await writePageFile('downloads/101/raw_d', pngBlue);
 
       // Insert pages intentionally out of order (including multi-digit index)
@@ -196,8 +200,10 @@ void main() {
       );
 
       final f1 = await writePageFile('downloads/202/p1.png', pngGreen);
-      final f2 =
-          await writePageFile('downloads/202/p2.webp', _sampleWebpLossyBytes);
+      final f2 = await writePageFile(
+        'downloads/202/p2.webp',
+        _sampleWebpLossyBytes,
+      );
       final f3 = await writePageFile('downloads/202/p3.jpg', _sampleJpegBytes);
 
       await seedComic(
@@ -235,113 +241,111 @@ void main() {
       expect(files[2].readBytes(), equals(_sampleJpegBytes));
     });
 
-    test(
-      'exports streaming .pdf (type 3) with valid structure, page order, '
-      'JPEG DCTDecode passthrough, and dart:ui WebP/PNG decoding',
-      () async {
-        final storageRoot = await createTempDir('pdf_storage_');
-        final outDir = await createTempDir('pdf_out_');
-        await initStorage(root: storageRoot.path);
+    test('exports streaming .pdf (type 3) with valid structure, page order, '
+        'JPEG DCTDecode passthrough, and dart:ui WebP/PNG decoding', () async {
+      final storageRoot = await createTempDir('pdf_storage_');
+      final outDir = await createTempDir('pdf_out_');
+      await initStorage(root: storageRoot.path);
 
-        final pngRed = _createSolidPngBytes(
-          width: 4,
-          height: 6,
-          r: 210,
-          g: 25,
-          b: 35,
-        );
-        final pngTransparent = _createSolidPngBytes(
-          width: 3,
-          height: 5,
-          r: 10,
-          g: 20,
-          b: 200,
-          a: 0,
-        );
+      final pngRed = _createSolidPngBytes(
+        width: 4,
+        height: 6,
+        r: 210,
+        g: 25,
+        b: 35,
+      );
+      final pngTransparent = _createSolidPngBytes(
+        width: 3,
+        height: 5,
+        r: 10,
+        g: 20,
+        b: 200,
+        a: 0,
+      );
 
-        final fJpeg =
-            await writePageFile('downloads/303/0.jpg', _sampleJpegBytes);
-        final fPng = await writePageFile('downloads/303/1.png', pngRed);
-        final fWebp = await writePageFile(
-          'downloads/303/2.webp',
-          _sampleWebpLosslessBytes,
-        );
-        final fAlpha =
-            await writePageFile('downloads/303/3.png', pngTransparent);
+      final fJpeg = await writePageFile(
+        'downloads/303/0.jpg',
+        _sampleJpegBytes,
+      );
+      final fPng = await writePageFile('downloads/303/1.png', pngRed);
+      final fWebp = await writePageFile(
+        'downloads/303/2.webp',
+        _sampleWebpLosslessBytes,
+      );
+      final fAlpha = await writePageFile('downloads/303/3.png', pngTransparent);
 
-        // Insert intentionally out of order.
-        await seedComic(
-          id: 303,
-          title: 'Mixed Formats PDF',
-          pages: <_SeedPage>[
-            _SeedPage(pageIndex: 3, path: fAlpha.path),
-            _SeedPage(pageIndex: 1, path: fPng.path),
-            _SeedPage(pageIndex: 2, path: fWebp.path),
-            _SeedPage(pageIndex: 0, path: fJpeg.path),
-          ],
-        );
+      // Insert intentionally out of order.
+      await seedComic(
+        id: 303,
+        title: 'Mixed Formats PDF',
+        pages: <_SeedPage>[
+          _SeedPage(pageIndex: 3, path: fAlpha.path),
+          _SeedPage(pageIndex: 1, path: fPng.path),
+          _SeedPage(pageIndex: 2, path: fWebp.path),
+          _SeedPage(pageIndex: 0, path: fJpeg.path),
+        ],
+      );
 
-        await exportToDir(
-          folder: outDir.path,
-          comicIds: const <int>[303],
-          exportType: exportTypePdf,
-        );
+      await exportToDir(
+        folder: outDir.path,
+        comicIds: const <int>[303],
+        exportType: exportTypePdf,
+      );
 
-        final entries = await outDir.list().toList();
-        expect(entries, hasLength(1));
-        final pdfFile = File(p.join(outDir.path, 'Mixed Formats PDF.pdf'));
-        expect(await pdfFile.exists(), isTrue);
+      final entries = await outDir.list().toList();
+      expect(entries, hasLength(1));
+      final pdfFile = File(p.join(outDir.path, 'Mixed Formats PDF.pdf'));
+      expect(await pdfFile.exists(), isTrue);
 
-        final pdfBytes = await pdfFile.readAsBytes();
-        final parsed = _inspectPdf(pdfBytes);
+      final pdfBytes = await pdfFile.readAsBytes();
+      final parsed = _inspectPdf(pdfBytes);
 
-        expect(parsed.pageCount, 4);
-        expect(parsed.pages, hasLength(4));
+      expect(parsed.pageCount, 4);
+      expect(parsed.pages, hasLength(4));
 
-        // Page 0: 1x1 JPEG embedded directly via /DCTDecode.
-        expect(parsed.pages[0].mediaBox, equals(<num>[0, 0, 1, 1]));
-        expect(parsed.pages[0].imageWidth, 1);
-        expect(parsed.pages[0].imageHeight, 1);
-        expect(parsed.pages[0].colorSpace, '/DeviceRGB');
-        expect(parsed.pages[0].filter, '/DCTDecode');
-        expect(parsed.pages[0].streamBytes, equals(_sampleJpegBytes));
+      // Page 0: 1x1 JPEG embedded directly via /DCTDecode.
+      expect(parsed.pages[0].mediaBox, equals(<num>[0, 0, 1, 1]));
+      expect(parsed.pages[0].imageWidth, 1);
+      expect(parsed.pages[0].imageHeight, 1);
+      expect(parsed.pages[0].colorSpace, '/DeviceRGB');
+      expect(parsed.pages[0].filter, '/DCTDecode');
+      expect(parsed.pages[0].streamBytes, equals(_sampleJpegBytes));
 
-        // Page 1: 4x6 solid Red PNG decoded via dart:ui and zlib-compressed.
-        expect(parsed.pages[1].mediaBox, equals(<num>[0, 0, 4, 6]));
-        expect(parsed.pages[1].imageWidth, 4);
-        expect(parsed.pages[1].imageHeight, 6);
-        expect(parsed.pages[1].colorSpace, '/DeviceRGB');
-        expect(parsed.pages[1].filter, '/FlateDecode');
-        final page1Rgb = zlib.decode(parsed.pages[1].streamBytes);
-        expect(page1Rgb, hasLength(4 * 6 * 3));
-        for (var i = 0; i < page1Rgb.length; i += 3) {
-          expect(page1Rgb[i], 210);
-          expect(page1Rgb[i + 1], 25);
-          expect(page1Rgb[i + 2], 35);
-        }
+      // Page 1: 4x6 solid Red PNG decoded via dart:ui and zlib-compressed.
+      expect(parsed.pages[1].mediaBox, equals(<num>[0, 0, 4, 6]));
+      expect(parsed.pages[1].imageWidth, 4);
+      expect(parsed.pages[1].imageHeight, 6);
+      expect(parsed.pages[1].colorSpace, '/DeviceRGB');
+      expect(parsed.pages[1].filter, '/FlateDecode');
+      final page1Rgb = zlib.decode(parsed.pages[1].streamBytes);
+      expect(page1Rgb, hasLength(4 * 6 * 3));
+      for (var i = 0; i < page1Rgb.length; i += 3) {
+        expect(page1Rgb[i], 210);
+        expect(page1Rgb[i + 1], 25);
+        expect(page1Rgb[i + 2], 35);
+      }
 
-        // Page 2: 1x1 WebP decoded via dart:ui and compressed with FlateDecode.
-        expect(parsed.pages[2].mediaBox, equals(<num>[0, 0, 1, 1]));
-        expect(parsed.pages[2].imageWidth, 1);
-        expect(parsed.pages[2].imageHeight, 1);
-        expect(parsed.pages[2].colorSpace, '/DeviceRGB');
-        expect(parsed.pages[2].filter, '/FlateDecode');
-        final page2Rgb = zlib.decode(parsed.pages[2].streamBytes);
-        expect(page2Rgb, hasLength(3));
+      // Page 2: 1x1 WebP decoded via dart:ui and compressed with FlateDecode.
+      expect(parsed.pages[2].mediaBox, equals(<num>[0, 0, 1, 1]));
+      expect(parsed.pages[2].imageWidth, 1);
+      expect(parsed.pages[2].imageHeight, 1);
+      expect(parsed.pages[2].colorSpace, '/DeviceRGB');
+      expect(parsed.pages[2].filter, '/FlateDecode');
+      final page2Rgb = zlib.decode(parsed.pages[2].streamBytes);
+      expect(page2Rgb, hasLength(3));
 
-        // Page 3: 3x5 transparent PNG composited onto white background.
-        expect(parsed.pages[3].mediaBox, equals(<num>[0, 0, 3, 5]));
-        expect(parsed.pages[3].imageWidth, 3);
-        expect(parsed.pages[3].imageHeight, 5);
-        expect(parsed.pages[3].colorSpace, '/DeviceRGB');
-        expect(parsed.pages[3].filter, '/FlateDecode');
-        final page3Rgb = zlib.decode(parsed.pages[3].streamBytes);
-        expect(page3Rgb, hasLength(3 * 5 * 3));
-        for (var i = 0; i < page3Rgb.length; i++) {
-          expect(page3Rgb[i], 255);
-        }
-      },
-    );
+      // Page 3: 3x5 transparent PNG composited onto white background.
+      expect(parsed.pages[3].mediaBox, equals(<num>[0, 0, 3, 5]));
+      expect(parsed.pages[3].imageWidth, 3);
+      expect(parsed.pages[3].imageHeight, 5);
+      expect(parsed.pages[3].colorSpace, '/DeviceRGB');
+      expect(parsed.pages[3].filter, '/FlateDecode');
+      final page3Rgb = zlib.decode(parsed.pages[3].streamBytes);
+      expect(page3Rgb, hasLength(3 * 5 * 3));
+      for (var i = 0; i < page3Rgb.length; i++) {
+        expect(page3Rgb[i], 255);
+      }
+    });
   });
 
   group('exportToDir filename safety and conflict avoidance', () {
@@ -409,10 +413,7 @@ void main() {
         );
 
         // Windows reserved name prefixed, blank/dots title falls back to ID.
-        expect(
-          await File(p.join(outDir.path, '_CON.cbz')).exists(),
-          isTrue,
-        );
+        expect(await File(p.join(outDir.path, '_CON.cbz')).exists(), isTrue);
         expect(
           await File(p.join(outDir.path, 'comic_405.cbz')).exists(),
           isTrue,
@@ -438,8 +439,10 @@ void main() {
       final outDir = await createTempDir('incomplete_out_');
       await initStorage(root: storageRoot.path);
 
-      final validFile =
-          await writePageFile('downloads/500/0.jpg', _sampleJpegBytes);
+      final validFile = await writePageFile(
+        'downloads/500/0.jpg',
+        _sampleJpegBytes,
+      );
 
       // Invalid arguments.
       await expectLater(
@@ -601,9 +604,7 @@ void main() {
         await seedComic(
           id: 601,
           title: 'External Absolute',
-          pages: <_SeedPage>[
-            _SeedPage(pageIndex: 0, path: externalImage.path),
-          ],
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: externalImage.path)],
         );
         await expectLater(
           exportToDir(
@@ -652,7 +653,12 @@ void main() {
         );
 
         // 4. Symlink inside dataDir pointing to an external file (when OS allows).
-        final symlinkPath = p.join(dataDir.path, 'downloads', '604', 'link.jpg');
+        final symlinkPath = p.join(
+          dataDir.path,
+          'downloads',
+          '604',
+          'link.jpg',
+        );
         await Directory(p.dirname(symlinkPath)).create(recursive: true);
         var symlinkCreated = false;
         try {
@@ -667,9 +673,7 @@ void main() {
           await seedComic(
             id: 604,
             title: 'Symlink Escape',
-            pages: <_SeedPage>[
-              _SeedPage(pageIndex: 0, path: symlinkPath),
-            ],
+            pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: symlinkPath)],
           );
           await expectLater(
             exportToDir(
@@ -755,8 +759,11 @@ void main() {
           cancelToken: token,
         ),
         throwsA(
-          isA<ExportCancelledException>()
-              .having((e) => e.completedCount, 'completedCount', 0),
+          isA<ExportCancelledException>().having(
+            (e) => e.completedCount,
+            'completedCount',
+            0,
+          ),
         ),
       );
 
@@ -783,11 +790,7 @@ void main() {
           pages.add(_SeedPage(pageIndex: i, path: f.path));
         }
 
-        await seedComic(
-          id: 802,
-          title: 'Cancel Mid Page Comic',
-          pages: pages,
-        );
+        await seedComic(id: 802, title: 'Cancel Mid Page Comic', pages: pages);
 
         for (final type in const <int>[
           exportTypeZip,
@@ -811,8 +814,11 @@ void main() {
               },
             ),
             throwsA(
-              isA<ExportCancelledException>()
-                  .having((e) => e.completedCount, 'completedCount', 0),
+              isA<ExportCancelledException>().having(
+                (e) => e.completedCount,
+                'completedCount',
+                0,
+              ),
             ),
           );
 
@@ -848,7 +854,10 @@ void main() {
           b: 70,
         );
 
-        final b1p0 = await writePageFile('downloads/810/0.jpg', _sampleJpegBytes);
+        final b1p0 = await writePageFile(
+          'downloads/810/0.jpg',
+          _sampleJpegBytes,
+        );
         final b1p1 = await writePageFile('downloads/810/1.png', png1);
         await seedComic(
           id: 810,
@@ -894,15 +903,19 @@ void main() {
               },
             ),
             throwsA(
-              isA<ExportCancelledException>()
-                  .having((e) => e.completedCount, 'completedCount', 1),
+              isA<ExportCancelledException>().having(
+                (e) => e.completedCount,
+                'completedCount',
+                1,
+              ),
             ),
           );
 
-          final names = (await outDir.list().toList())
-              .map((e) => p.basename(e.path))
-              .toList()
-            ..sort();
+          final names =
+              (await outDir.list().toList())
+                  .map((e) => p.basename(e.path))
+                  .toList()
+                ..sort();
           expect(names, equals(<String>[entry.value]));
 
           final preservedFile = File(p.join(outDir.path, entry.value));
@@ -951,11 +964,7 @@ void main() {
           pages.add(_SeedPage(pageIndex: i, path: file.path));
         }
 
-        await seedComic(
-          id: 820,
-          title: 'Responsive Zip Comic',
-          pages: pages,
-        );
+        await seedComic(id: 820, title: 'Responsive Zip Comic', pages: pages);
 
         var timerTicks = 0;
         final seenPages = <int>[];
@@ -978,12 +987,11 @@ void main() {
         }
 
         expect(timerTicks, greaterThan(0));
-        expect(
-          seenPages,
-          equals(List<int>.generate(pageCount, (i) => i + 1)),
-        );
+        expect(seenPages, equals(List<int>.generate(pageCount, (i) => i + 1)));
 
-        final outFile = File(p.join(outDir.path, 'Responsive Zip Comic.jpegs.zip'));
+        final outFile = File(
+          p.join(outDir.path, 'Responsive Zip Comic.jpegs.zip'),
+        );
         expect(await outFile.exists(), isTrue);
 
         final archive = ZipDecoder().decodeBytes(
@@ -1057,8 +1065,11 @@ void main() {
               },
             ),
             throwsA(
-              isA<ExportCancelledException>()
-                  .having((e) => e.completedCount, 'completedCount', 0),
+              isA<ExportCancelledException>().having(
+                (e) => e.completedCount,
+                'completedCount',
+                0,
+              ),
             ),
           );
         } finally {
@@ -1085,8 +1096,9 @@ void main() {
         final outDir = await createTempDir('orphan_out_');
         await initStorage(root: storageRoot.path);
 
-        final canonicalOutDir =
-            p.normalize(await outDir.resolveSymbolicLinks());
+        final canonicalOutDir = p.normalize(
+          await outDir.resolveSymbolicLinks(),
+        );
         final lockDir = Directory(p.join(dataDir.path, '.export_locks'));
         await lockDir.create(recursive: true);
 
@@ -1183,18 +1195,20 @@ void main() {
 
         // If OS allows symlinks, also register a ledger entry pointing at a
         // symlink to an external file to verify orphan cleanup refuses symlinks.
-        final canonicalOutDir =
-            p.normalize(await outDir.resolveSymbolicLinks());
+        final canonicalOutDir = p.normalize(
+          await outDir.resolveSymbolicLinks(),
+        );
         final lockDir = Directory(p.join(dataDir.path, '.export_locks'));
         await lockDir.create(recursive: true);
-        final externalSecret = File(p.join(externalDir.path, 'user_secret.dat'));
+        final externalSecret = File(
+          p.join(externalDir.path, 'user_secret.dat'),
+        );
         await externalSecret.writeAsString('DO_NOT_DELETE', flush: true);
 
         const symNonce = '1122334455667788';
         const symRunId = '999993_1700000000000002_3_$symNonce';
         const symLockName = 'export_run_$symRunId.lock';
-        const symTmpName =
-            '.wnacg_export_904_1700000000000002_3_$symNonce.tmp';
+        const symTmpName = '.wnacg_export_904_1700000000000002_3_$symNonce.tmp';
         final symPath = p.join(canonicalOutDir, symTmpName);
         var symlinkCreated = false;
         try {
@@ -1282,6 +1296,316 @@ void main() {
       },
     );
   });
+
+  group('exportToDir preflight batching and parallel validation', () {
+    test(
+      'chunks preflight SQLite queries across >chunkSize comics and exports all',
+      () async {
+        final storageRoot = await createTempDir('preflight_chunk_storage_');
+        final outDir = await createTempDir('preflight_chunk_out_');
+        await initStorage(root: storageRoot.path);
+
+        final comicIds = <int>[1001, 1002, 1003, 1004, 1005];
+        for (final id in comicIds) {
+          final p0 = await writePageFile(
+            'downloads/$id/0.jpg',
+            _sampleJpegBytes,
+          );
+          final p1 = await writePageFile(
+            'downloads/$id/1.jpg',
+            _sampleJpegBytes,
+          );
+          await seedComic(
+            id: id,
+            title: 'Chunked Comic $id',
+            pages: <_SeedPage>[
+              _SeedPage(pageIndex: 0, path: p0.path),
+              _SeedPage(pageIndex: 1, path: p1.path),
+            ],
+          );
+        }
+
+        exportPreflightChunkSizeForTest = 2;
+        addTearDown(() => exportPreflightChunkSizeForTest = 500);
+        resetDebugExportPreflightQueryCountForTest();
+
+        await exportToDir(
+          folder: outDir.path,
+          comicIds: comicIds,
+          exportType: exportTypeCbz,
+        );
+
+        // 5 comics with chunk size 2 => 3 chunks x 2 queries (downloads + pages) = 6 queries.
+        expect(debugExportPreflightQueryCountForTest, 6);
+        for (final id in comicIds) {
+          expect(
+            await File(p.join(outDir.path, 'Chunked Comic $id.cbz')).exists(),
+            isTrue,
+          );
+        }
+      },
+    );
+
+    test(
+      'rejects symlinked parent directory escaping dataDir with cached parent resolution',
+      () async {
+        final storageRoot = await createTempDir('preflight_symparent_storage_');
+        final outsideDir = await createTempDir('preflight_symparent_outside_');
+        final outDir = await createTempDir('preflight_symparent_out_');
+        await initStorage(root: storageRoot.path);
+
+        final outsidePage = File(p.join(outsideDir.path, '0.jpg'));
+        await outsidePage.writeAsBytes(_sampleJpegBytes, flush: true);
+
+        final downloadsParent = Directory(p.join(dataDir.path, 'downloads'));
+        await downloadsParent.create(recursive: true);
+        final symComicDir = Link(p.join(downloadsParent.path, '1101'));
+        try {
+          await symComicDir.create(outsideDir.path);
+        } on FileSystemException {
+          // Symlink creation may require elevated permissions on some Windows hosts.
+          return;
+        }
+
+        final escapedPagePath = p.join(symComicDir.path, '0.jpg');
+        await seedComic(
+          id: 1101,
+          title: 'Escaped Parent Symlink',
+          pages: <_SeedPage>[
+            _SeedPage(pageIndex: 0, path: escapedPagePath),
+            _SeedPage(pageIndex: 1, path: escapedPagePath),
+          ],
+        );
+
+        await expectLater(
+          exportToDir(
+            folder: outDir.path,
+            comicIds: const <int>[1101],
+            exportType: exportTypeCbz,
+          ),
+          throwsA(
+            isA<ExportException>().having(
+              (e) => e.message,
+              'message',
+              contains('outside app storage'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'rejects broken leaf symlink cleanly as missing file ExportException',
+      () async {
+        final storageRoot = await createTempDir(
+          'preflight_brokenleaf_storage_',
+        );
+        final outDir = await createTempDir('preflight_brokenleaf_out_');
+        await initStorage(root: storageRoot.path);
+
+        final comicDir = Directory(p.join(dataDir.path, 'downloads', '1102'));
+        await comicDir.create(recursive: true);
+        final brokenLink = Link(p.join(comicDir.path, '0.jpg'));
+        try {
+          await brokenLink.create(p.join(comicDir.path, 'nonexistent.jpg'));
+        } on FileSystemException {
+          return;
+        }
+
+        await seedComic(
+          id: 1102,
+          title: 'Broken Leaf Symlink',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: brokenLink.path)],
+        );
+
+        await expectLater(
+          exportToDir(
+            folder: outDir.path,
+            comicIds: const <int>[1102],
+            exportType: exportTypeCbz,
+          ),
+          throwsA(
+            isA<ExportException>().having(
+              (e) => e.message,
+              'message',
+              contains('missing or not a regular file'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'reports deterministic earliest comic/page error under concurrent validation',
+      () async {
+        final storageRoot = await createTempDir('preflight_deterr_storage_');
+        final outDir = await createTempDir('preflight_deterr_out_');
+        await initStorage(root: storageRoot.path);
+
+        final c1p0 = await writePageFile(
+          'downloads/1201/0.jpg',
+          _sampleJpegBytes,
+        );
+        final missingC1p1 = p.join(dataDir.path, 'downloads', '1201', '1.jpg');
+        await seedComic(
+          id: 1201,
+          title: 'Comic One',
+          pages: <_SeedPage>[
+            _SeedPage(pageIndex: 0, path: c1p0.path),
+            _SeedPage(pageIndex: 1, path: missingC1p1),
+          ],
+        );
+
+        final missingC2p0 = p.join(dataDir.path, 'downloads', '1202', '0.jpg');
+        await seedComic(
+          id: 1202,
+          title: 'Comic Two',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: missingC2p0)],
+        );
+
+        await expectLater(
+          exportToDir(
+            folder: outDir.path,
+            comicIds: const <int>[1201, 1202],
+            exportType: exportTypeCbz,
+          ),
+          throwsA(
+            isA<ExportException>().having(
+              (e) => e.message,
+              'message',
+              allOf(contains('Comic 1201'), contains('page 1')),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'honors ExportCancelToken during preflight without writing output files',
+      () async {
+        final storageRoot = await createTempDir('preflight_cancel_storage_');
+        final outDir = await createTempDir('preflight_cancel_out_');
+        await initStorage(root: storageRoot.path);
+
+        final p0 = await writePageFile(
+          'downloads/1301/0.jpg',
+          _sampleJpegBytes,
+        );
+        await seedComic(
+          id: 1301,
+          title: 'Cancelled Preflight',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: p0.path)],
+        );
+
+        final cancelToken = ExportCancelToken()..cancel();
+        await expectLater(
+          exportToDir(
+            folder: outDir.path,
+            comicIds: const <int>[1301],
+            exportType: exportTypeCbz,
+            cancelToken: cancelToken,
+          ),
+          throwsA(isA<ExportCancelledException>()),
+        );
+
+        expect(await outDir.list().toList(), isEmpty);
+      },
+    );
+
+    test(
+      'benchmark: batched preflight validates 20 comics x 200 pages in 2 SQLite queries',
+      () async {
+        final storageRoot = await createTempDir('preflight_bench_storage_');
+        final outDir = await createTempDir('preflight_bench_out_');
+        await initStorage(root: storageRoot.path);
+
+        const comicCount = 20;
+        const pagesPerComic = 200;
+        final comicIds = <int>[];
+
+        await db.transaction((txn) async {
+          for (var c = 0; c < comicCount; c++) {
+            final comicId = 2000 + c;
+            comicIds.add(comicId);
+            final comicDir = Directory(
+              p.join(dataDir.path, 'downloads', '$comicId'),
+            );
+            await comicDir.create(recursive: true);
+
+            await txn.insert('downloads', <String, Object?>{
+              'id': comicId,
+              'host': 'https://example.invalid',
+              'cover': '',
+              'title': 'Bench Comic $comicId',
+              'status': 1,
+              'cover_download': 1,
+              'fetched_info': 1,
+              'fetch_page': 1,
+              'page_count': pagesPerComic,
+              'page_down': pagesPerComic,
+              'deleting': 0,
+              'cover_path': '',
+              'labels_json': '[]',
+              'tags_json': '[]',
+              'description': '',
+              'created_at': 1000 + c,
+              'updated_at': 1000 + c,
+            });
+
+            final batch = txn.batch();
+            for (var i = 0; i < pagesPerComic; i++) {
+              final pageFile = File(p.join(comicDir.path, '$i.jpg'));
+              await pageFile.writeAsBytes(_sampleJpegBytes);
+              batch.insert('download_pages', <String, Object?>{
+                'comic_id': comicId,
+                'page_index': i,
+                'width': 1,
+                'height': 1,
+                'format': 'jpg',
+                'path': pageFile.path,
+                'url': '',
+                'caption': '',
+                'status': 1,
+              });
+            }
+            await batch.commit(noResult: true);
+          }
+        });
+
+        resetDebugExportPreflightQueryCountForTest();
+        final cancelToken = ExportCancelToken();
+        final sw = Stopwatch()..start();
+        try {
+          await exportToDir(
+            folder: outDir.path,
+            comicIds: comicIds,
+            exportType: exportTypeCbz,
+            cancelToken: cancelToken,
+            onProgress: (ExportProgress progress) {
+              // Stop right after preflight completes and first progress fires.
+              if (progress.totalPages == comicCount * pagesPerComic) {
+                sw.stop();
+                cancelToken.cancel();
+              }
+            },
+          );
+        } on ExportCancelledException {
+          // Expected: benchmark measures preflight phase only.
+        }
+        if (sw.isRunning) {
+          sw.stop();
+        }
+
+        // 20 comics < 500 chunk size => exactly 2 SQLite queries (downloads + download_pages).
+        expect(debugExportPreflightQueryCountForTest, 2);
+        // ignore: avoid_print
+        print(
+          '[BENCH] export preflight (20 comics x 200 pages = 4000 pages): '
+          '${sw.elapsedMilliseconds}ms, queries=$debugExportPreflightQueryCountForTest',
+        );
+      },
+    );
+  });
 }
 
 class _SeedPage {
@@ -1296,9 +1620,9 @@ class _SeedPage {
     required this.pageIndex,
     required this.path,
     this.status = 1,
-  })  : width = 0,
-        height = 0,
-        format = '';
+  }) : width = 0,
+       height = 0,
+       format = '';
 }
 
 /// Generates a minimal, spec-compliant 8-bit PNG (RGB or RGBA) filled with a
@@ -1311,94 +1635,24 @@ Uint8List _createSolidPngBytes({
   required int b,
   int a = 255,
 }) {
-  final hasAlpha = a < 255;
-  final bytesPerPixel = hasAlpha ? 4 : 3;
-
-  final ihdr = BytesBuilder(copy: false)
-    ..add(_uint32Be(width))
-    ..add(_uint32Be(height))
-    ..addByte(8) // bit depth
-    ..addByte(hasAlpha ? 6 : 2) // color type: 6=RGBA, 2=RGB
-    ..addByte(0) // compression
-    ..addByte(0) // filter
-    ..addByte(0); // interlace
-
-  final scanlines = BytesBuilder(copy: false);
-  for (var y = 0; y < height; y++) {
-    scanlines.addByte(0); // filter type None
-    for (var x = 0; x < width; x++) {
-      scanlines.addByte(r);
-      scanlines.addByte(g);
-      scanlines.addByte(b);
-      if (hasAlpha) {
-        scanlines.addByte(a);
-      }
-    }
+  if (a < 255) {
+    return encodeSolidRgbaPng(
+      width: width,
+      height: height,
+      r: r,
+      g: g,
+      b: b,
+      a: a,
+    );
   }
-  assert(scanlines.length == height * (1 + width * bytesPerPixel));
-
-  final idatData = zlib.encode(scanlines.takeBytes());
-
-  final out = BytesBuilder(copy: false)
-    ..add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-    ..add(_pngChunk('IHDR', ihdr.takeBytes()))
-    ..add(_pngChunk('IDAT', idatData))
-    ..add(_pngChunk('IEND', const <int>[]));
-  return out.takeBytes();
-}
-
-Uint8List _pngChunk(String type, List<int> data) {
-  final typeBytes = type.codeUnits;
-  final crcInput = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  final crc = _crc32(crcInput.takeBytes());
-
-  final chunk = BytesBuilder(copy: false)
-    ..add(_uint32Be(data.length))
-    ..add(typeBytes)
-    ..add(data)
-    ..add(_uint32Be(crc));
-  return chunk.takeBytes();
-}
-
-Uint8List _uint32Be(int value) {
-  return Uint8List.fromList(<int>[
-    (value >>> 24) & 0xFF,
-    (value >>> 16) & 0xFF,
-    (value >>> 8) & 0xFF,
-    value & 0xFF,
-  ]);
-}
-
-final List<int> _crc32Table = List<int>.generate(
-  256,
-  (n) {
-    var c = n;
-    for (var k = 0; k < 8; k++) {
-      c = (c & 1) != 0 ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    return c;
-  },
-  growable: false,
-);
-
-int _crc32(List<int> data) {
-  var crc = 0xFFFFFFFF;
-  for (final byte in data) {
-    crc = _crc32Table[(crc ^ byte) & 0xFF] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+  return encodeSolidRgbPng(width: width, height: height, r: r, g: g, b: b);
 }
 
 class _ParsedPdf {
   final int pageCount;
   final List<_ParsedPdfPage> pages;
 
-  const _ParsedPdf({
-    required this.pageCount,
-    required this.pages,
-  });
+  const _ParsedPdf({required this.pageCount, required this.pages});
 }
 
 class _ParsedPdfPage {
@@ -1426,8 +1680,7 @@ _ParsedPdf _inspectPdf(Uint8List pdfBytes) {
   expect(text.startsWith('%PDF-1.4\n'), isTrue);
   expect(text.endsWith('%%EOF\n'), isTrue);
 
-  final startXrefMatch =
-      RegExp(r'startxref\n(\d+)\n%%EOF\n$').firstMatch(text);
+  final startXrefMatch = RegExp(r'startxref\n(\d+)\n%%EOF\n$').firstMatch(text);
   expect(startXrefMatch, isNotNull);
   final xrefOffset = int.parse(startXrefMatch!.group(1)!);
   expect(text.startsWith('xref\n', xrefOffset), isTrue);
@@ -1435,8 +1688,8 @@ _ParsedPdf _inspectPdf(Uint8List pdfBytes) {
   final trailerIdx = text.indexOf('trailer\n', xrefOffset);
   expect(trailerIdx, greaterThan(xrefOffset));
 
-  final xrefLines =
-      text.substring(xrefOffset, trailerIdx).split('\n')..removeLast();
+  final xrefLines = text.substring(xrefOffset, trailerIdx).split('\n')
+    ..removeLast();
   expect(xrefLines[0], 'xref');
 
   final headerParts = xrefLines[1].split(' ');
@@ -1507,14 +1760,21 @@ _ParsedPdf _inspectPdf(Uint8List pdfBytes) {
     expect(streamMarkerIdx, greaterThan(imgStart));
     final imgDict = text.substring(imgStart, streamMarkerIdx);
 
-    final width = int.parse(RegExp(r'/Width (\d+)').firstMatch(imgDict)!.group(1)!);
-    final height = int.parse(RegExp(r'/Height (\d+)').firstMatch(imgDict)!.group(1)!);
-    final colorSpace =
-        RegExp(r'/ColorSpace (/[A-Za-z0-9]+)').firstMatch(imgDict)!.group(1)!;
-    final filter =
-        RegExp(r'/Filter (/[A-Za-z0-9]+)').firstMatch(imgDict)!.group(1)!;
-    final length =
-        int.parse(RegExp(r'/Length (\d+)').firstMatch(imgDict)!.group(1)!);
+    final width = int.parse(
+      RegExp(r'/Width (\d+)').firstMatch(imgDict)!.group(1)!,
+    );
+    final height = int.parse(
+      RegExp(r'/Height (\d+)').firstMatch(imgDict)!.group(1)!,
+    );
+    final colorSpace = RegExp(
+      r'/ColorSpace (/[A-Za-z0-9]+)',
+    ).firstMatch(imgDict)!.group(1)!;
+    final filter = RegExp(
+      r'/Filter (/[A-Za-z0-9]+)',
+    ).firstMatch(imgDict)!.group(1)!;
+    final length = int.parse(
+      RegExp(r'/Length (\d+)').firstMatch(imgDict)!.group(1)!,
+    );
 
     final streamStart = streamMarkerIdx + 'stream\n'.length;
     final streamEnd = streamStart + length;

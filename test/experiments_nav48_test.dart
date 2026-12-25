@@ -204,7 +204,7 @@ void main() {
       await initNoReaderAnime();
       await initFullScreenPageNumber();
       await initViewLogClean();
-      await initAutoClean();
+      await initAutoCleanConfig();
       if (Platform.isAndroid || Platform.isIOS) {
         await initAppOrientation();
       }
@@ -323,7 +323,9 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      // Old account operations remain intact inside SettingsScreen.
+      // Old account operations remain intact inside 账号与同步.
+      await tester.tap(find.byKey(settingsCategoryAccountKey));
+      await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('登录成功'));
       await tester.tap(find.text('登录成功'));
       await pumpUntil(tester, () => find.text('账号会话').evaluate().isNotEmpty);
@@ -349,6 +351,9 @@ void main() {
       expect(clearCalls, 1);
       expect(login_state.loginState, login_state.LoginState.noLogin);
       expect(find.text('未登录'), findsOneWidget);
+
+      Navigator.of(tester.element(find.byType(SettingsCategoryScreen))).pop();
+      await tester.pumpAndSettle();
 
       // Navigate into LabScreen from the single 实验室 tile.
       await tester.ensureVisible(find.byKey(settingsLabEntryKey));

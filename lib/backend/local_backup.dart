@@ -6,6 +6,8 @@ import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/configs/config_reload.dart';
+import 'package:wnacg/lab/recommend/discovery_state_store.dart'
+    show maxDiscoveryDismissedIds, maxDiscoverySeenIds;
 import 'package:wnacg/lab/recommend/recommend_store.dart'
     show recommendAccountScopeId, recommendStorageKeyForScope;
 
@@ -51,6 +53,7 @@ const Set<String> _discoverRuleProperties = <String>{
   portableDiscoverUpdatesKey,
   portableDiscoverRankKey,
   portableCreatorWatchKey,
+  portableDiscoveryStateKey,
 };
 
 const Set<String> _recommendStyleProperties = <String>{portableRecommendKey};
@@ -68,12 +71,22 @@ const Set<String> _allowedProperties = <String>{
 @visibleForTesting
 const Set<String> localBackupAllowedPropertyKeys = _allowedProperties;
 
+@visibleForTesting
+const Set<String> localBackupRecommendV1RootKeys = recommendSchemaV1RootKeys;
+
+@visibleForTesting
+const Set<String> localBackupRecommendV2RootKeys = recommendSchemaV2RootKeys;
+
+@visibleForTesting
+const Set<String> localBackupRecommendV2StyleKeys = recommendSchemaV2StyleKeys;
+
 const Set<String> _labJsonProperties = <String>{
   portableShelfKey,
   portableListsKey,
   portableDiscoverUpdatesKey,
   portableDiscoverRankKey,
   portableCreatorWatchKey,
+  portableDiscoveryStateKey,
 };
 
 const int _maxPropertyChars = 512 * 1024;
@@ -260,6 +273,10 @@ class LocalBackupEngine {
     final activeScope = _activeScope();
     final activeScopeId = recommendAccountScopeId(activeScope);
     final activeRecommendKey = recommendStorageKeyForScope(activeScope);
+    final activeDiscoveryStateKey = physicalPropertyKeyForLogical(
+      portableDiscoveryStateKey,
+      accountScope: activeScope,
+    );
     final allowedKeys = _propertyKeysForCategories(selected);
     final selectedProperties = <String, String>{
       for (final entry in preview._snapshot.properties.entries)
@@ -268,14 +285,17 @@ class LocalBackupEngine {
               entry.value,
     };
 
+    final mergeProperties = <String, String? Function(String?, String)>{
+      if (selected.contains(LocalBackupCategory.recommendStyles))
+        activeRecommendKey: _mergeRecommendForRestore,
+      if (selected.contains(LocalBackupCategory.discoverRules))
+        activeDiscoveryStateKey: _mergeDiscoveryStateForRestore,
+    };
+
     final result = await storage.applyBackup(
       history: selectedHistory,
       properties: selectedProperties,
-      mergeProperties: selected.contains(LocalBackupCategory.recommendStyles)
-          ? <String, String? Function(String?, String)>{
-              activeRecommendKey: _mergeRecommendForRestore,
-            }
-          : const <String, String? Function(String?, String)>{},
+      mergeProperties: mergeProperties,
       recommendPropertyKey: activeRecommendKey,
       recommendAccountScope: activeScopeId,
     );
@@ -535,6 +555,9 @@ bool _isSafePropertyPayload(String key, String value) {
                     ))),
       );
     }
+    if (key == portableDiscoveryStateKey) {
+      return _isSafeDiscoveryStateMap(decoded);
+    }
     final rules = decoded['rules'];
     if (decoded.keys.any(
           (item) => item is! String || !{'v', 'rules'}.contains(item),
@@ -603,8 +626,83 @@ bool _safeShelfItem(Map item) {
   return true;
 }
 
+bool _isSafeDiscoveryStateMap(Map decoded) {
+  if (decoded['v'] != 1 ||
+      decoded.keys.any(
+        (item) => item is! String || !{'v', 'seen', 'dismissed'}.contains(item),
+      )) {
+    return false;
+  }
+  final seen = decoded['seen'];
+  final dismissed = decoded['dismissed'];
+  if (seen is! List ||
+      dismissed is! List ||
+      seen.length > maxDiscoverySeenIds ||
+      dismissed.length > maxDiscoveryDismissedIds) {
+    return false;
+  }
+  return seen.every((item) => item is int && item > 0) &&
+      dismissed.every((item) => item is int && item > 0);
+}
+
+List<int> _mergeBoundedDiscoveryIds(
+  Iterable<int> existing,
+  Iterable<int> incoming,
+  int cap,
+) {
+  final deduped = <int>[];
+  final seen = <int>{};
+  for (final id in <int>[...existing, ...incoming]) {
+    if (id <= 0) continue;
+    if (seen.remove(id)) {
+      deduped.remove(id);
+    }
+    seen.add(id);
+    deduped.add(id);
+  }
+  if (deduped.length <= cap) {
+    return deduped;
+  }
+  return deduped.sublist(deduped.length - cap);
+}
+
+String? _mergeDiscoveryStateForRestore(String? currentRaw, String incomingRaw) {
+  if (currentRaw == null || currentRaw.trim().isEmpty) return incomingRaw;
+  if (currentRaw.length > _maxPropertyChars) return null;
+  try {
+    final current = jsonDecode(currentRaw);
+    final incoming = jsonDecode(incomingRaw);
+    if (current is! Map ||
+        incoming is! Map ||
+        !_isSafeDiscoveryStateMap(current) ||
+        !_isSafeDiscoveryStateMap(incoming)) {
+      return null;
+    }
+    final mergedSeen = _mergeBoundedDiscoveryIds(
+      (current['seen'] as List).cast<int>(),
+      (incoming['seen'] as List).cast<int>(),
+      maxDiscoverySeenIds,
+    );
+    final mergedDismissed = _mergeBoundedDiscoveryIds(
+      (current['dismissed'] as List).cast<int>(),
+      (incoming['dismissed'] as List).cast<int>(),
+      maxDiscoveryDismissedIds,
+    );
+    final encoded = jsonEncode(<String, Object?>{
+      'v': 1,
+      'seen': mergedSeen,
+      'dismissed': mergedDismissed,
+    });
+    return encoded.length <= _maxPropertyChars ? encoded : null;
+  } on FormatException {
+    return null;
+  } on TypeError {
+    return null;
+  }
+}
+
 String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
-  if (currentRaw == null) return incomingRaw;
+  if (currentRaw == null || currentRaw.trim().isEmpty) return incomingRaw;
   if (currentRaw.length > _maxPropertyChars) return null;
 
   try {
@@ -614,11 +712,30 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
         incoming is! Map ||
         (current['v'] != 1 && current['v'] != 2) ||
         (incoming['v'] != 1 && incoming['v'] != 2)) {
-      return incomingRaw;
+      return null;
     }
     if (incoming['v'] == 1) {
       final merged = Map<String, Object?>.from(current);
       merged['enabled'] = incoming['enabled'] == true;
+      if (incoming['imp'] is bool) {
+        if (merged['v'] == 1) {
+          merged['imp'] = incoming['imp'];
+        } else if (merged['v'] == 2 && merged['styles'] is List) {
+          final updatedStyles = <Object?>[];
+          for (final style in merged['styles'] as List) {
+            if (style is Map && style['id'] == 'default') {
+              final copy = Map<String, Object?>.from(style);
+              if (!copy.containsKey('imp')) {
+                copy['imp'] = incoming['imp'];
+              }
+              updatedStyles.add(copy);
+            } else {
+              updatedStyles.add(style);
+            }
+          }
+          merged['styles'] = updatedStyles;
+        }
+      }
       final encoded = jsonEncode(merged);
       return encoded.length <= _maxPropertyChars ? encoded : null;
     }
@@ -626,18 +743,10 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
     final backupStyles = (incoming['styles'] as List).cast<Map>();
     if (current['v'] == 1) {
       if (current.keys.any(
-        (key) =>
-            key is! String ||
-            !{
-              'v',
-              'enabled',
-              'feedback',
-              'folder',
-              'imported',
-              'at',
-            }.contains(key),
-      )) {
-        return incomingRaw;
+            (key) => key is! String || !recommendSchemaV1RootKeys.contains(key),
+          ) ||
+          (current.containsKey('imp') && current['imp'] is! bool)) {
+        return null;
       }
       final defaultStyle = <String, Object?>{
         'id': 'default',
@@ -646,6 +755,7 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
           'feedback',
           'folder',
           'imported',
+          'imp',
           'at',
         ])
           if (current.containsKey(key)) key: current[key],
@@ -676,20 +786,13 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
       return encoded.length <= _maxPropertyChars ? encoded : null;
     }
 
-    const rootKeys = <String>{
-      'v',
-      'enabled',
-      'activeStyleId',
-      'styles',
-      'at',
-      'rev',
-      'seq',
-    };
-    if (current.keys.any((key) => key is! String || !rootKeys.contains(key)) ||
+    if (current.keys.any(
+          (key) => key is! String || !recommendSchemaV2RootKeys.contains(key),
+        ) ||
         current['styles'] is! List ||
         (current['styles'] as List).isEmpty ||
         (current['styles'] as List).length > 12) {
-      return incomingRaw;
+      return null;
     }
     final localStyles = (current['styles'] as List).cast<Map>();
     final byId = <String, Map<String, Object?>>{};
@@ -697,26 +800,19 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
     for (final style in localStyles) {
       if (style.keys.any(
             (key) =>
-                key is! String ||
-                !{
-                  'id',
-                  'name',
-                  'feedback',
-                  'folder',
-                  'imported',
-                  'at',
-                }.contains(key),
+                key is! String || !recommendSchemaV2StyleKeys.contains(key),
           ) ||
           style['id'] is! String ||
           !_validRecommendStyleId(style['id'] as String) ||
           style['name'] is! String ||
-          !_validRecommendStyleName(style['name'] as String)) {
-        return incomingRaw;
+          !_validRecommendStyleName(style['name'] as String) ||
+          (style.containsKey('imp') && style['imp'] is! bool)) {
+        return null;
       }
       final id = style['id'] as String;
       final name = style['name'] as String;
       if (byId.containsKey(id) || names.containsKey(name.toLowerCase())) {
-        return incomingRaw;
+        return null;
       }
       byId[id] = Map<String, Object?>.from(style);
       names[name.toLowerCase()] = id;
@@ -727,6 +823,9 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
       final local = byId[id];
       if (local != null) {
         if (local['name'] != name) return null;
+        if (!local.containsKey('imp') && backupStyle['imp'] is bool) {
+          local['imp'] = backupStyle['imp'];
+        }
         continue;
       }
       final nameOwner = names[name.toLowerCase()];
@@ -736,7 +835,7 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
       names[name.toLowerCase()] = id;
     }
     final active = incoming['activeStyleId'] as String;
-    if (!byId.containsKey(active)) return incomingRaw;
+    if (!byId.containsKey(active)) return null;
     final merged = Map<String, Object?>.from(current)
       ..['enabled'] = incoming['enabled'] == true
       ..['activeStyleId'] = active
@@ -755,9 +854,9 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
     final encoded = jsonEncode(merged);
     return encoded.length <= _maxPropertyChars ? encoded : null;
   } on FormatException {
-    return incomingRaw;
+    return null;
   } on TypeError {
-    return incomingRaw;
+    return null;
   }
 }
 
@@ -773,9 +872,16 @@ String? _sanitizeRecommend(String raw) {
     final enabled = decoded['enabled'];
     if (enabled != null && enabled is! bool) return null;
     if (decoded['v'] == 1) {
-      // Preserve only the legacy schema's validated switch; all account-derived
-      // feedback and folder metadata are intentionally excluded.
-      return jsonEncode(<String, Object?>{'v': 1, 'enabled': enabled == true});
+      final imp = decoded['imp'];
+      if (imp != null && imp is! bool) return null;
+      // Preserve only the legacy schema's validated switch and implicit-history
+      // toggle; all account-derived feedback and folder metadata are
+      // intentionally excluded.
+      return jsonEncode(<String, Object?>{
+        'v': 1,
+        'enabled': enabled == true,
+        if (imp is bool) 'imp': imp,
+      });
     }
 
     final active = decoded['activeStyleId'];
@@ -787,12 +893,16 @@ String? _sanitizeRecommend(String raw) {
         styles.length > 12) {
       return null;
     }
-    final safeStyles = <Map<String, String>>[];
+    final safeStyles = <Map<String, Object?>>[];
     final seenIds = <String>{};
     final seenNames = <String>{};
     var hasDefault = false;
     for (final style in styles) {
       if (style is! Map || style['id'] is! String || style['name'] is! String) {
+        return null;
+      }
+      final imp = style['imp'];
+      if (imp != null && imp is! bool) {
         return null;
       }
       final id = style['id'] as String;
@@ -807,7 +917,11 @@ String? _sanitizeRecommend(String raw) {
         if (name != '综合') return null;
         hasDefault = true;
       }
-      safeStyles.add(<String, String>{'id': id, 'name': name});
+      safeStyles.add(<String, Object?>{
+        'id': id,
+        'name': name,
+        if (imp is bool) 'imp': imp,
+      });
     }
     if (!hasDefault || !seenIds.contains(active)) return null;
     return jsonEncode(<String, Object?>{

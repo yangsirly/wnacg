@@ -291,33 +291,41 @@ class _ColorPickerDialog extends StatefulWidget {
   State<_ColorPickerDialog> createState() => _ColorPickerDialogState();
 }
 
+/// Chromatic accent swatches verified to maintain at least 3.0:1 contrast on
+/// light (#FFFFFF), classic dark (#303030), and AMOLED dark (#000000) surfaces.
+final List<Color> accentColorPickerPresets = List<Color>.unmodifiable(<Color>[
+  Colors.pink.shade400,
+  Colors.pink.shade500,
+  Colors.red.shade400,
+  Colors.deepOrange.shade500,
+  Colors.orange.shade800,
+  Colors.lightGreen.shade700,
+  Colors.green.shade600,
+  Colors.teal.shade500,
+  Colors.cyan.shade700,
+  Colors.blue.shade600,
+  Colors.indigo.shade300,
+  Colors.purple.shade300,
+  Colors.deepPurple.shade300,
+  Colors.brown.shade300,
+]);
+
+double _colorContrastRatio(Color a, Color b) {
+  final la = a.computeLuminance();
+  final lb = b.computeLuminance();
+  final lighter = la > lb ? la : lb;
+  final darker = la > lb ? lb : la;
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+bool _isLowContrastAccent(Color color) {
+  return _colorContrastRatio(color, Colors.white) < 3.0 ||
+      _colorContrastRatio(color, Colors.black) < 3.0;
+}
+
 class _ColorPickerDialogState extends State<_ColorPickerDialog> {
   late Color _current;
   late final TextEditingController _controller;
-  final _presets = <Color>[
-    Colors.pink.shade200,
-    Colors.pink.shade300,
-    Colors.red.shade400,
-    Colors.orange.shade400,
-    Colors.amber.shade600,
-    Colors.green.shade400,
-    Colors.teal.shade400,
-    Colors.blue.shade200,
-    Colors.blue.shade400,
-    Colors.indigo.shade400,
-    Colors.purple.shade300,
-    Colors.brown.shade400,
-    Colors.grey.shade200,
-    Colors.grey.shade500,
-    Colors.grey.shade800,
-    Colors.black,
-    Colors.white,
-    const Color(0xFF1E1E1E),
-    const Color(0xFF20253B),
-    const Color(0xFF191B26),
-    const Color(0xFFFAFAFA),
-    const Color(0xFF303030),
-  ];
 
   @override
   void initState() {
@@ -335,6 +343,8 @@ class _ColorPickerDialogState extends State<_ColorPickerDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final lowContrast = _isLowContrastAccent(_current);
     return AlertDialog(
       title: Text(widget.title),
       content: SingleChildScrollView(
@@ -347,15 +357,19 @@ class _ColorPickerDialogState extends State<_ColorPickerDialog> {
               decoration: BoxDecoration(
                 color: _current,
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: Colors.grey.shade400),
+                border: Border.all(
+                  color: colorScheme.onSurface.withValues(alpha: 0.45),
+                ),
               ),
             ),
             const SizedBox(height: 12),
             TextField(
               controller: _controller,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: '颜色值',
                 hintText: '#AARRGGBB',
+                helperText: lowContrast ? '该颜色在浅色或深色背景上对比度较低，建议选择中等亮度颜色' : null,
+                helperMaxLines: 2,
               ),
               onChanged: (value) {
                 final parsed = parseColorHex(value);
@@ -370,7 +384,7 @@ class _ColorPickerDialogState extends State<_ColorPickerDialog> {
             Wrap(
               spacing: 8,
               runSpacing: 8,
-              children: _presets.map((color) {
+              children: accentColorPickerPresets.map((color) {
                 final selected = color.toARGB32() == _current.toARGB32();
                 return InkWell(
                   onTap: () {
@@ -387,8 +401,8 @@ class _ColorPickerDialogState extends State<_ColorPickerDialog> {
                       shape: BoxShape.circle,
                       border: Border.all(
                         color: selected
-                            ? Theme.of(context).colorScheme.primary
-                            : Colors.grey.shade500,
+                            ? colorScheme.primary
+                            : colorScheme.onSurface.withValues(alpha: 0.45),
                         width: selected ? 2.5 : 1,
                       ),
                     ),

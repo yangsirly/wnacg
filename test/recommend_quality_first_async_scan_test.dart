@@ -572,11 +572,13 @@ void main() {
 
         expect(find.byKey(wideDiscoveryEnrichProgressKey), findsNothing);
         expect(find.byKey(wideDiscoveryEnrichStatusKey), findsOneWidget);
-        expect(find.byKey(wideDiscoveryEnrichButtonKey), findsOneWidget);
+        expect(find.byKey(wideDiscoveryMoreActionsButtonKey), findsOneWidget);
         final afterAutoCalls = detailCalls;
         expect(afterAutoCalls, greaterThan(0));
 
         // Manual rerun uses cache and does not re-fetch already-cached works.
+        await tester.tap(find.byKey(wideDiscoveryMoreActionsButtonKey));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(wideDiscoveryEnrichButtonKey));
         await tester.pumpAndSettle();
         expect(detailCalls, afterAutoCalls);
@@ -778,6 +780,8 @@ void main() {
 
         // With remaining uncached picks, manual rerun awaits network before first onProgress.
         round = 1;
+        await tester.tap(find.byKey(wideDiscoveryMoreActionsButtonKey));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(wideDiscoveryEnrichButtonKey));
         await tester.pump();
         await tester.pump();

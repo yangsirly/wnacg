@@ -355,12 +355,14 @@ class CloudSyncController extends CloudSyncScreenModel {
       await _requireReadyConfig();
       await _withClient((client) async {
         await _ensureSession(client: client);
-        final snapshot = await local.read();
+        final dueSet = due.toSet();
+        final snapshot = await local.read(buckets: dueSet);
         final exported = exportCloudSyncBuckets(
           properties: snapshot.properties,
           history: snapshot.history,
           stamps: _stamps,
           nowMs: _clock.now().millisecondsSinceEpoch,
+          bucketNames: dueSet,
         );
         _stamps = exported.stamps;
         metaDirty = true;
@@ -393,28 +395,6 @@ class CloudSyncController extends CloudSyncScreenModel {
     }
     _publishBuckets();
     notifyListeners();
-  }
-
-  void onForeground() {
-    final last = _syncedAt.values.fold<int?>(null, (previous, value) {
-      if (previous == null || value > previous) {
-        return value;
-      }
-      return previous;
-    });
-    final ahead = scheduler.dueBuckets(ignoreReader: true).isNotEmpty;
-    if (scheduler.shouldPull(
-      lastSuccess: last == null
-          ? null
-          : DateTime.fromMillisecondsSinceEpoch(last),
-      localAhead: ahead,
-    )) {
-      _armWrites();
-    }
-  }
-
-  void disposeController() {
-    _timer?.cancel();
   }
 
   Future<void> _guard(Future<void> Function() action) async {

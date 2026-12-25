@@ -6,6 +6,7 @@ import 'dart:typed_data' show BytesBuilder;
 
 import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/doh.dart' show createDohAwareHttpClient;
 import 'package:wnacg/backend/account.dart'
     show
         AccountException,
@@ -231,7 +232,7 @@ class AiApi {
         aid = _validateAid(aid),
         _sessionStore = sessionStore ?? const SecureSessionStore(),
         _injectedClient = client,
-        _clientFactory = clientFactory ?? http.Client.new,
+        _clientFactory = clientFactory ?? createDohAwareHttpClient,
         _timeout = _validateTimeout(timeout),
         _maxRedirects = _validateMaxRedirects(maxRedirects),
         _maxResponseBytes = _validateMaxResponseBytes(maxResponseBytes),

@@ -21,9 +21,9 @@ class ContentLoading extends StatelessWidget {
         final gap = (min / 10).clamp(8.0, 24.0).toDouble();
         final fontSize = (min / 15).clamp(12.0, 18.0).toDouble();
         final theme = Theme.of(context);
+        final colorScheme = theme.colorScheme;
         final content = Column(
-          mainAxisSize:
-              hasBoundedHeight ? MainAxisSize.max : MainAxisSize.min,
+          mainAxisSize: hasBoundedHeight ? MainAxisSize.max : MainAxisSize.min,
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             if (hasBoundedHeight) const Spacer(),
@@ -31,8 +31,8 @@ class ContentLoading extends StatelessWidget {
               width: indicatorSize,
               height: indicatorSize,
               child: CircularProgressIndicator(
-                color: theme.colorScheme.secondary,
-                backgroundColor: Colors.grey[100],
+                color: colorScheme.secondary,
+                backgroundColor: colorScheme.onSurface.withValues(alpha: 0.14),
               ),
             ),
             SizedBox(height: gap),
@@ -42,7 +42,11 @@ class ContentLoading extends StatelessWidget {
                 label,
                 textAlign: TextAlign.center,
                 softWrap: true,
-                style: TextStyle(fontSize: fontSize),
+                style: (theme.textTheme.bodyMedium ?? const TextStyle())
+                    .copyWith(
+                      fontSize: fontSize,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
               ),
             ),
             if (hasBoundedHeight) const Spacer(),

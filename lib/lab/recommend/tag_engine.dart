@@ -130,6 +130,8 @@ class TagEngineConfig {
 
   final double explicitHalfLifeDays;
   final double explicitDecayFloor;
+  final double folderHalfLifeDays;
+  final double folderDecayFloor;
   final double implicitHalfLifeDays;
   final double implicitDecayFloor;
 
@@ -154,8 +156,10 @@ class TagEngineConfig {
     this.explicitDislikeStrength = 2.0,
     this.explicitHalfLifeDays = 90.0,
     this.explicitDecayFloor = 0.25,
-    this.implicitHalfLifeDays = 60.0,
-    this.implicitDecayFloor = 0.15,
+    this.folderHalfLifeDays = 180.0,
+    this.folderDecayFloor = 0.35,
+    this.implicitHalfLifeDays = 90.0,
+    this.implicitDecayFloor = 0.20,
     this.implicitOpenedStrength = 0.10,
     this.implicitHalfReadStrength = 0.30,
     this.implicitFinishedStrength = 0.50,
@@ -285,6 +289,8 @@ class TagPreferenceProfile {
   /// Such works stay in the ranked feed for undo, but are ordered behind
   /// non-disliked works regardless of shared positive tags.
   final Set<int> dislikedWorkIds;
+  final Map<String, int> tagWorkCounts;
+  final int taggedWorkCount;
   final TagChannelStats channelStats;
   final DateTime? referenceTime;
   final TagCanonicalizer _canonicalizer;
@@ -314,6 +320,8 @@ class TagPreferenceProfile {
     required List<String> orderedTags,
     required Map<int, TagSignalSource> resolvedWorkSources,
     Set<int> dislikedWorkIds = const <int>{},
+    Map<String, int> tagWorkCounts = const <String, int>{},
+    int taggedWorkCount = 0,
     required this.channelStats,
     required this.referenceTime,
     TagCanonicalizer canonicalizer = defaultCanonicalizeTag,
@@ -325,6 +333,8 @@ class TagPreferenceProfile {
          resolvedWorkSources,
        ),
        dislikedWorkIds = Set<int>.unmodifiable(dislikedWorkIds),
+       tagWorkCounts = Map<String, int>.unmodifiable(tagWorkCounts),
+       taggedWorkCount = taggedWorkCount < 0 ? 0 : taggedWorkCount,
        _canonicalizer = canonicalizer,
        _tagLabels = Map<String, String>.unmodifiable(tagLabels);
 
@@ -619,10 +629,12 @@ class TagRecommendationEngine {
       }
     }
 
-    // 2. Deduplicate folder snapshot per workId (bounded to maxFolderWorks).
-    final seenFolderWorks = <int>{};
+    // 2. Deduplicate folder snapshot per workId (bounded to maxFolderWorks),
+    //    retaining the latest non-future capturedAt timestamp per work.
+    final folderByWork = <int, ({DateTime? capturedAt, int inputIndex})>{};
     final folderLimit = config.maxFolderWorks < 0 ? 0 : config.maxFolderWorks;
-    for (final record in folderList) {
+    for (var i = 0; i < folderList.length; i++) {
+      final record = folderList[i];
       if (record.workId <= 0) {
         ignoredInvalidWorkCount++;
         continue;
@@ -631,14 +643,29 @@ class TagRecommendationEngine {
         ignoredFutureEventCount++;
         continue;
       }
-      if (!seenFolderWorks.contains(record.workId)) {
-        if (seenFolderWorks.length >= folderLimit) {
+      final existing = folderByWork[record.workId];
+      if (existing == null) {
+        if (folderByWork.length >= folderLimit) {
           continue;
         }
-        seenFolderWorks.add(record.workId);
+        folderByWork[record.workId] = (
+          capturedAt: record.capturedAt,
+          inputIndex: i,
+        );
+      } else if (_isNewerEvent(
+        candidateTime: record.capturedAt,
+        candidateIndex: i,
+        existingTime: existing.capturedAt,
+        existingIndex: existing.inputIndex,
+      )) {
+        folderByWork[record.workId] = (
+          capturedAt: record.capturedAt,
+          inputIndex: i,
+        );
       }
       recordWorkTags(record.workId, record.tags);
     }
+    final seenFolderWorks = folderByWork.keys.toSet();
 
     // 3. Deduplicate implicit reading per workId: strongest bounded progress
     //    wins (no stacking from repeated opens; equal strength uses latest
@@ -739,18 +766,27 @@ class TagRecommendationEngine {
       taggedWorkIds.add(workId);
     }
 
-    // Pass 4b: accumulate channel support units symmetrically without
-    // user-local profile IDF dampening.
+    // Pass 4b: accumulate channel support units without user-local profile IDF
+    // dampening, while recording per-tag work document counts for downstream
+    // seed-selection coverage dampening. Explicit likes/dislikes use sublinear
+    // 1/sqrt(N) tag-share damping so richly tagged works stay responsive to
+    // explicit feedback.
+    var folderDecaySum = 0.0;
+    final tagWorkCounts = <String, int>{};
     for (final workId in taggedWorkIds) {
       final explicitEntry = latestExplicitByWork[workId];
       final hasActiveExplicit =
           explicitEntry != null &&
           explicitEntry.vote != TagFeedbackVote.neutral;
-      final hasFolder = seenFolderWorks.contains(workId);
+      final folderEntry = folderByWork[workId];
+      final hasFolder = folderEntry != null;
       final implicitEntry = implicitByWork[workId];
       final hasImplicit = implicitEntry != null;
 
       final sortedTags = tagsByWorkId[workId]!.toList()..sort();
+      for (final tag in sortedTags) {
+        tagWorkCounts[tag] = (tagWorkCounts[tag] ?? 0) + 1;
+      }
       final share = 1.0 / sortedTags.length;
 
       if (hasActiveExplicit) {
@@ -769,7 +805,8 @@ class TagRecommendationEngine {
           minRetention: config.explicitDecayFloor,
         );
         final isLike = explicitEntry.vote == TagFeedbackVote.like;
-        final unitDelta = decay * share;
+        final explicitShare = 1.0 / math.sqrt(sortedTags.length);
+        final unitDelta = decay * explicitShare;
         final targetUnits = isLike ? explicitLikeUnits : explicitDislikeUnits;
         for (final tag in sortedTags) {
           targetUnits[tag] = (targetUnits[tag] ?? 0.0) + unitDelta;
@@ -780,8 +817,16 @@ class TagRecommendationEngine {
           supersededImplicitWorkCount++;
         }
         folderWorkCount++;
+        final decay = _halfLifeDecay(
+          eventTime: folderEntry.capturedAt,
+          referenceTime: effectiveRef,
+          halfLifeDays: config.folderHalfLifeDays,
+          minRetention: config.folderDecayFloor,
+        );
+        folderDecaySum += decay;
+        final unitDelta = decay * share;
         for (final tag in sortedTags) {
-          folderRawUnits[tag] = (folderRawUnits[tag] ?? 0.0) + share;
+          folderRawUnits[tag] = (folderRawUnits[tag] ?? 0.0) + unitDelta;
         }
       } else if (hasImplicit) {
         resolvedWorkSources[workId] = TagSignalSource.implicitReading;
@@ -875,8 +920,11 @@ class TagRecommendationEngine {
 
       final rawF = folderRaw[tag] ?? 0.0;
       final normalizedF = folderMax > 0.0 ? rawF / folderMax : 0.0;
+      final folderFreshness = folderWorkCount > 0
+          ? folderDecaySum / folderWorkCount
+          : 1.0;
       final folderContrib = quantizeRecommendScore(
-        config.folderWeight * folderReliability * normalizedF,
+        config.folderWeight * folderReliability * normalizedF * folderFreshness,
       );
 
       final boundedM = importedBounded[tag] ?? 0.0;
@@ -891,9 +939,11 @@ class TagRecommendationEngine {
       }
 
       final rawI = _monotonicLogDamp(implicitRawUnits[tag] ?? 0.0);
-      final clampedI = rawI.clamp(0.0, maxImplicit).toDouble();
+      final saturatedI = (rawI <= 0.0 || maxImplicit <= 0.0)
+          ? 0.0
+          : (maxImplicit * rawI) / (1.0 + rawI);
       final implicitContrib = quantizeRecommendScore(
-        config.implicitWeight * implicitReliability * clampedI,
+        config.implicitWeight * implicitReliability * saturatedI,
       );
 
       final totalScore = quantizeRecommendScore(
@@ -917,6 +967,8 @@ class TagRecommendationEngine {
       orderedTags: normalizedOrderedTags,
       resolvedWorkSources: resolvedWorkSources,
       dislikedWorkIds: dislikedWorkIds,
+      tagWorkCounts: tagWorkCounts,
+      taggedWorkCount: taggedWorkIds.length,
       channelStats: TagChannelStats(
         explicitWorkCount: explicitWorkCount,
         folderWorkCount: folderWorkCount,

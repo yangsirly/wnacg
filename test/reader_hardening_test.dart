@@ -1,6 +1,6 @@
-import 'dart:convert' show ascii, jsonEncode, utf8;
-import 'dart:io' hide BytesBuilder;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:convert' show jsonEncode, utf8;
+import 'dart:io';
+import 'dart:typed_data' show Uint8List;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -37,6 +37,8 @@ import 'package:wnacg/screens/comic_reader_screen.dart';
 import 'package:wnacg/screens/components/content_error.dart';
 import 'package:wnacg/screens/components/images.dart'
     show clearResolvedImageMemoryCache;
+
+import '../tool/synthetic_png.dart';
 
 const Key _kPageIndicatorKey = ValueKey<String>('reader_bottom_page_indicator');
 const Key _kNextChapterKey = ValueKey<String>('reader_bottom_next_chapter');
@@ -149,42 +151,8 @@ Future<void> _seedDiskCacheImage({
   );
 }
 
-Uint8List _createTinyPng() {
-  final output = BytesBuilder(copy: false);
-  output.add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-  _writeChunk(output, 'IHDR', const <int>[
-    0, 0, 0, 1,
-    0, 0, 0, 1,
-    8, 2, 0, 0, 0,
-  ]);
-  _writeChunk(output, 'IDAT', zlib.encode(const <int>[0, 40, 120, 200]));
-  _writeChunk(output, 'IEND', const <int>[]);
-  return output.takeBytes();
-}
-
-void _writeChunk(BytesBuilder output, String type, List<int> data) {
-  final typeBytes = ascii.encode(type);
-  _writeU32(output, data.length);
-  output.add(typeBytes);
-  output.add(data);
-  var crc = 0xFFFFFFFF;
-  for (final byte in <int>[...typeBytes, ...data]) {
-    crc ^= byte & 0xFF;
-    for (var i = 0; i < 8; i++) {
-      crc = (crc & 1) != 0 ? (crc >>> 1) ^ 0xEDB88320 : crc >>> 1;
-    }
-  }
-  _writeU32(output, (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF);
-}
-
-void _writeU32(BytesBuilder output, int value) {
-  output.add(<int>[
-    (value >>> 24) & 0xFF,
-    (value >>> 16) & 0xFF,
-    (value >>> 8) & 0xFF,
-    value & 0xFF,
-  ]);
-}
+Uint8List _createTinyPng() =>
+    encodeSolidRgbPng(width: 1, height: 1, r: 40, g: 120, b: 200);
 
 Future<void> _deleteDirBestEffort(Directory dir) async {
   for (var attempt = 0; attempt < 5; attempt++) {

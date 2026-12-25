@@ -7,32 +7,18 @@
 | 组件 / 材料 | 版本 | 仓库位置 | 许可类型 | 许可来源 | 用途 |
 | --- | --- | --- | --- | --- | --- |
 | OpenCC 简繁词典 | ver.1.1.9 | `lib/assets/{ST,TS}{Characters,Phrases}.txt` | Apache-2.0 | [lib/assets/OpenCC-LICENSE.txt](lib/assets/OpenCC-LICENSE.txt) | 随应用资源打包，用于 `lib/backend/convert.dart` 简繁转换 |
-| `flutter_search_bar` | 3.0.0 | `third_party/flutter_search_bar/` | BSD 3-Clause | [third_party/flutter_search_bar/LICENSE](third_party/flutter_search_bar/LICENSE) | 通过 `pubspec.yaml` 本地路径引用，用于页面搜索栏 |
 | Flutter 官方模板文件与占位图 | 3.38.4（`66dd93f9`） | iOS `LaunchImage` 占位图、标准 Web 图标（`favicon.png`、`Icon-192.png`、`Icon-512.png`）及各平台未改动骨架文件 | BSD 3-Clause | Flutter `3.38.4` SDK `LICENSE`（`Copyright 2014 The Flutter Authors`） | 与 Flutter `3.38.4` 模板逐字节一致的工程骨架与占位资源 |
 
 ### 须保留的归属与声明说明
 
 - **OpenCC (Open Chinese Convert) `ver.1.1.9`**（上游：`https://github.com/BYVoid/OpenCC`）：依 Apache License 2.0 再分发 `STCharacters.txt`、`TSCharacters.txt`、`STPhrases.txt`、`TSPhrases.txt`。再分发源码或安装包时须保留来源说明与完整 Apache-2.0 文本（见 [lib/assets/OpenCC-LICENSE.txt](lib/assets/OpenCC-LICENSE.txt)）；离线同步脚本见 [scripts/prepare_opencc.ps1](scripts/prepare_opencc.ps1)。
-- **`flutter_search_bar` `3.0.0`**（上游：`https://github.com/ArcticZeroo/flutter-search-bar`）：源码与二进制再分发时须完整保留原版权声明、三项再分发条件及免责条款，原文见 [third_party/flutter_search_bar/LICENSE](third_party/flutter_search_bar/LICENSE)：
-
-```text
-Copyright (c) 2017, Spencer.
-All rights reserved.
-Redistribution and use in source and binary forms, with or without modification,
-are permitted subject to the conditions and disclaimer in
-third_party/flutter_search_bar/LICENSE.
-```
-
-> 注：上游原文件 `third_party/flutter_search_bar/LICENSE` 保留了模板占位符 `<organization>` 与 `<COPYRIGHT HOLDER>`，此处按原样引用而不修改原文。
-
 - **Flutter `3.38.4` 官方模板（`66dd93f9a27ffe2a9bfc8297506ce066ff51265f`）**：上述与本地 Flutter `3.38.4` 模板逐字节一致的文件适用 Flutter SDK 的 BSD 3-Clause 许可（`Copyright 2014 The Flutter Authors. All rights reserved.`）。另有 `web/icons/Icon-maskable-192.png` 与 `web/icons/Icon-maskable-512.png` 外观为 Flutter 标志、对应 `.img.tmpl` 模板槽位，但离线状态下无法仅凭本地 SDK 逐字节确认其来源。
 
 ## 2. Dart / Flutter 依赖清单（来自 `pubspec.yaml` 与 `pubspec.lock`）
 
 仓库通过 [pubspec.yaml](pubspec.yaml) 声明直接依赖，并在 [pubspec.lock](pubspec.lock) 中锁定全部直接与传递依赖的具体版本。由于 `pubspec.lock` **不包含**各包的许可类型或版权文本，本节仅列出已声明的直接依赖名称；对外分发安装包前，必须在具备依赖缓存的环境中按 [pubspec.lock](pubspec.lock) 逐项采集全部直接与传递依赖的完整 `LICENSE`/`NOTICE`。
 
-- **直接运行依赖（`pub.dev`）**：`another_xlider`、`archive`、`convert`、`crypto`、`cupertino_icons`、`event`、`file_picker`、`flutter_inappwebview`、`flutter_secure_storage`、`flutter_styled_toast`、`flutter_svg`、`html`、`http`、`intl`、`modal_bottom_sheet`、`path`、`path_provider`、`permission_handler`、`photo_view`、`sqflite`、`sqflite_common_ffi`、`window_manager`、`zoomable_positioned_list`。
-- **直接本地路径依赖**：`flutter_search_bar`（见第 1 节）。
+- **直接运行依赖（`pub.dev`）**：`another_xlider`、`archive`、`convert`、`crypto`、`cupertino_icons`、`event`、`file_picker`、`flutter_inappwebview`、`flutter_secure_storage`、`flutter_styled_toast`、`flutter_svg`、`html`、`http`、`intl`、`path`、`path_provider`、`permission_handler`、`photo_view`、`sqflite`、`sqflite_common_ffi`、`window_manager`、`zoomable_positioned_list`。
 - **直接开发依赖（`pub.dev`）**：`flutter_lints`。
 - **Flutter SDK 依赖**：`flutter`、`flutter_test`、`integration_test` 及 SDK 传递包（Flutter 版本见 [.fvmrc](.fvmrc)）。
 - **传递依赖**：全部锁定包名与版本以 [pubspec.lock](pubspec.lock) 为准。
@@ -53,5 +39,5 @@ third_party/flutter_search_bar/LICENSE.
 ## 4. 维护与对外分发前核查步骤
 
 1. **保持原始许可文件不变**：更新 OpenCC 词典或 `third_party/` 组件时，完整保留其原始 `LICENSE`/`NOTICE`。
-2. **保持应用内展示同步并补齐剩余依赖许可**：应用设置页（[lib/screens/settings_screen.dart](lib/screens/settings_screen.dart)）已通过 [lib/configs/third_party_licenses.dart](lib/configs/third_party_licenses.dart)（基于 `LicenseRegistry` 与 `showLicensePage`）提供离线「第三方许可」入口，按需加载并展示随包附带的 OpenCC（[lib/assets/OpenCC-LICENSE.txt](lib/assets/OpenCC-LICENSE.txt)）、`flutter_search_bar`（[third_party/flutter_search_bar/LICENSE](third_party/flutter_search_bar/LICENSE)）及上述 JM Android 元数据组件与依赖（[third_party/jm_metadata/](third_party/jm_metadata/)）许可；共用许可按组件名分别关联，Commons Lang NOTICE 单独展示，并注明不构成本应用整体授权。对外分发二进制包前，仍需在具备依赖解析环境的构建流程中补齐其余外部 Dart 与原生依赖的完整许可文本，并在应用内许可页或发行包中完整提供。
+2. **保持应用内展示同步并补齐剩余依赖许可**：应用设置页（[lib/screens/settings_screen.dart](lib/screens/settings_screen.dart)）已通过 [lib/configs/third_party_licenses.dart](lib/configs/third_party_licenses.dart)（基于 `LicenseRegistry` 与 `showLicensePage`）提供离线「第三方许可」入口，按需加载并展示随包附带的 OpenCC（[lib/assets/OpenCC-LICENSE.txt](lib/assets/OpenCC-LICENSE.txt)）及上述 JM Android 元数据组件与依赖（[third_party/jm_metadata/](third_party/jm_metadata/)）许可；共用许可按组件名分别关联，Commons Lang NOTICE 单独展示，并注明不构成本应用整体授权。对外分发二进制包前，仍需在具备依赖解析环境的构建流程中补齐其余外部 Dart 与原生依赖的完整许可文本，并在应用内许可页或发行包中完整提供。
 3. **变更同步**：每次调整 `pubspec.yaml`、`pubspec.lock`、`third_party/`、`lib/assets/` 或平台构建/打包工具依赖后，同步复核本文件与 [PROVENANCE.md](PROVENANCE.md)。

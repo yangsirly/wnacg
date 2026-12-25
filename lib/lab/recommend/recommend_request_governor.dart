@@ -41,6 +41,14 @@ const int defaultAutoWideTapRequestBudget = 12;
 /// Hard upper bound for one automatic wide discovery tap budget.
 const int maxAutoWideTapRequestBudget = 14;
 
+/// Default bounded per-tap upstream request budget for manual full-candidate
+/// rerank (`enrichAllCandidates`), preventing a single tap from issuing 150
+/// unbudgeted detail requests.
+const int defaultManualFullRerankTapBudget = 24;
+
+/// Hard upper bound for one manual full-candidate rerank tap budget.
+const int maxManualFullRerankTapBudget = 36;
+
 /// Reason an origin-scoped circuit breaker tripped.
 enum RecommendCircuitTripReason { rateLimited, siteBlocked }
 
@@ -98,6 +106,14 @@ class RecommendTapBudget {
           ? 0
           : (limit > maxAutoWideTapRequestBudget
                 ? maxAutoWideTapRequestBudget
+                : limit);
+
+  /// Bounded per-tap budget for manual full-candidate rerank slices.
+  RecommendTapBudget.manual({int limit = defaultManualFullRerankTapBudget})
+    : limit = limit < 0
+          ? 0
+          : (limit > maxManualFullRerankTapBudget
+                ? maxManualFullRerankTapBudget
                 : limit);
 
   int get used => _used;
@@ -238,7 +254,7 @@ class RecommendRequestGovernor {
           retryAfter: openCircuit.retryAfter,
         );
       }
-      if (tapBudget != null && !tapBudget.tryConsume()) {
+      if (tapBudget != null && tapBudget.isExhausted) {
         throw RecommendGovernorBudgetExhaustedException(
           used: tapBudget.used,
           limit: tapBudget.limit,
@@ -262,6 +278,12 @@ class RecommendRequestGovernor {
             );
           }
         }
+      }
+      if (tapBudget != null && !tapBudget.tryConsume()) {
+        throw RecommendGovernorBudgetExhaustedException(
+          used: tapBudget.used,
+          limit: tapBudget.limit,
+        );
       }
       try {
         return await action();

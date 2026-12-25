@@ -123,21 +123,6 @@ Future<bool> _runStartupAutoCleanIfDueInternal({
   return generationMatches();
 }
 
-Future initAutoClean() async {
-  await initAutoCleanConfig();
-  final generation = _autoCleanSettingGeneration;
-  await methods.autoClean(time: _parseAutoCleanMs(autoClean));
-  if (generation != _autoCleanSettingGeneration) {
-    return;
-  }
-  try {
-    await methods.saveProperty(
-      k: _lastCleanPropertyName,
-      v: "${cache.cacheNowMilliseconds()}",
-    );
-  } catch (_) {}
-}
-
 String autoCleanName(BuildContext context) {
   return _nameMap(context)[autoClean] ?? "-";
 }

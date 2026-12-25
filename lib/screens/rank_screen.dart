@@ -569,13 +569,12 @@ class _RankScreenState extends State<RankScreen>
         observeLoadedCreatorPage(result.comics).catchError((Object _) {}),
       );
     }
-    if (!discoverFeedExclusionsEnabled) {
-      return result;
-    }
-    final rules = await discoverFeedRuleCache.load(
-      DiscoverSource.rank,
-      () => discoverRuleRepository.load(DiscoverSource.rank),
-    );
+    final rules = discoverFeedExclusionsEnabled
+        ? await discoverFeedRuleCache.load(
+            DiscoverSource.rank,
+            () => discoverRuleRepository.load(DiscoverSource.rank),
+          )
+        : DiscoverRuleSet.empty;
     if (!mounted ||
         contentGeneration != _contentGeneration ||
         slot.origin != _origin) {
@@ -587,9 +586,15 @@ class _RankScreenState extends State<RankScreen>
         slot.origin != _origin) {
       return result;
     }
-    discoverFilterMetadata.setRules(DiscoverSource.rank, rules);
+    final effectiveRules = discoverFeedExclusionsEnabled
+        ? rules
+        : DiscoverRuleSet.empty;
+    discoverFilterMetadata.setRules(DiscoverSource.rank, effectiveRules);
     discoverFilterMetadata.setBridgedNeedsMetadata(bridged.needsTagMetadata);
-    if (!discoverFeedExclusionsEnabled) {
+    if (!feedExclusionsActiveFor(
+      discoverRules: effectiveRules,
+      bridgedPreferences: bridged,
+    )) {
       return result;
     }
     final matcher = await discoverMatcherProvider.ensureLoaded();
@@ -599,11 +604,11 @@ class _RankScreenState extends State<RankScreen>
       return result;
     }
     final visible = await filterLoadedFeed(
-      enabled: discoverFeedExclusionsEnabled,
+      enabled: true,
       origin: slot.origin,
       source: DiscoverSource.rank,
       comics: result.comics,
-      rules: rules,
+      rules: effectiveRules,
       matcher: matcher,
       bridgedPreferences: bridged,
       channelKey: slot.period,

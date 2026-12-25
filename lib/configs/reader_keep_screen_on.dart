@@ -35,8 +35,9 @@ Widget readerKeepScreenOnSetting() {
   return ValueListenableBuilder<bool>(
     valueListenable: readerKeepScreenOnNotifier,
     builder: (BuildContext context, bool enabled, Widget? child) {
-      return SwitchListTile(
+      return SwitchListTile.adaptive(
         key: const ValueKey<String>('settings_reader_keep_screen_on'),
+        dense: true,
         title: const Text('阅读时保持屏幕常亮'),
         value: enabled,
         onChanged: (target) async {

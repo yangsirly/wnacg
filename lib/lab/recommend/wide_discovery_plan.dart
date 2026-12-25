@@ -459,7 +459,23 @@ class WideDiscoveryPlan {
       (lower: clampBand(0.15), upper: clampBand(0.45)), // mid stratum
       (lower: 2, upper: clampBand(0.15)), // recent-deep
     ];
-    final startBand = preferOlder ? 0 : (state.deeperBandCursor % bands.length);
+    if (preferOlder) {
+      final primaryBand = state.olderBandCursor % 2;
+      final bandOrder = <int>[primaryBand, 1 - primaryBand, 2, 3];
+      for (final bandIndex in bandOrder) {
+        final band = bands[bandIndex];
+        final picked = _pickPageInRange(state, band.lower, band.upper);
+        if (picked != null) {
+          state.olderBandCursor =
+              (bandIndex < 2 ? (bandIndex + 1) : (state.olderBandCursor + 1)) %
+              2;
+          state.deeperBandCursor = (bandIndex + 1) % bands.length;
+          return picked;
+        }
+      }
+      return _pickPageInRange(state, 2, maxPage);
+    }
+    final startBand = state.deeperBandCursor % bands.length;
     for (var offset = 0; offset < bands.length; offset++) {
       final bandIndex = (startBand + offset) % bands.length;
       final band = bands[bandIndex];
@@ -682,6 +698,7 @@ class _WideTagState {
   int? observedMaxPage;
   int retryAttemptsUsed = 0;
   int deeperBandCursor = 0;
+  int olderBandCursor = 0;
   bool exhausted = false;
 
   _WideTagState(this.tag);

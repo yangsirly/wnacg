@@ -319,10 +319,21 @@ class RecommendPreferenceBridge {
       _boundCustomKey = current.customKey;
       return true;
     }
-    if (current.origin != _boundOrigin ||
-        current.customKey != _boundCustomKey) {
+    if (current.customKey != _boundCustomKey) {
       _suspendedForSessionSwitch = true;
       return false;
+    }
+    if (current.origin != _boundOrigin) {
+      final isGuestMirrorRotation =
+          !_boundWasLoggedIn &&
+          !current.isLoggedIn &&
+          host_config.areSameWnacgMirrorFamily(_boundOrigin, current.origin);
+      if (isGuestMirrorRotation) {
+        _boundOrigin = current.origin;
+      } else {
+        _suspendedForSessionSwitch = true;
+        return false;
+      }
     }
     if (_boundWasLoggedIn && !current.isLoggedIn) {
       // Logged out from a previously logged-in session.

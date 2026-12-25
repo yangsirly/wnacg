@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:archive/archive_io.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart' show Database;
 
@@ -31,6 +32,24 @@ const int _maxTempLedgerEntries = 64;
 const double _maxPdfPagePoints = 14400.0;
 const int _maxPdfDecodedDimension = 8192;
 const int _maxPdfDecodedPixels = 8 * 1024 * 1024;
+const int _defaultExportPreflightSqlChunkSize = 500;
+const int _exportPreflightValidationConcurrency = 16;
+
+/// Overrides the SQLite `IN (...)` chunk size during export preflight.
+/// Exposed for regression tests covering multi-chunk batches.
+@visibleForTesting
+int exportPreflightChunkSizeForTest = _defaultExportPreflightSqlChunkSize;
+
+/// Counts SQLite queries executed by `_loadValidatedComics` since the last
+/// reset. Exposed for regression tests and preflight benchmarks.
+@visibleForTesting
+int debugExportPreflightQueryCountForTest = 0;
+
+/// Resets [debugExportPreflightQueryCountForTest] to zero for tests.
+@visibleForTesting
+void resetDebugExportPreflightQueryCountForTest() {
+  debugExportPreflightQueryCountForTest = 0;
+}
 
 final RegExp _exportTempFileNamePattern = RegExp(
   r'^\.wnacg_export_\d+_\d+_\d+_[0-9a-f]{16}\.tmp$',
@@ -541,6 +560,38 @@ Future<Directory> _prepareOutputDirectory(String folderPath) async {
   }
 }
 
+class _PageValidationTask {
+  final int flatIndex;
+  final int comicIndex;
+  final int pageListIndex;
+  final int comicId;
+  final int pageIndex;
+  final String rawPath;
+
+  const _PageValidationTask({
+    required this.flatIndex,
+    required this.comicIndex,
+    required this.pageListIndex,
+    required this.comicId,
+    required this.pageIndex,
+    required this.rawPath,
+  });
+}
+
+Future<String> _resolveCanonicalParentDir(
+  String parentPath,
+  Map<String, Future<String>> cache,
+) {
+  return cache.putIfAbsent(parentPath, () {
+    final future = Directory(
+      parentPath,
+    ).resolveSymbolicLinks().then(p.normalize);
+    // Prevent unhandled async errors if multiple workers observe a missing dir.
+    future.ignore();
+    return future;
+  });
+}
+
 Future<List<_ExportComic>> _loadValidatedComics({
   required Database database,
   required String rawDataDir,
@@ -551,11 +602,24 @@ Future<List<_ExportComic>> _loadValidatedComics({
   final canonicalDbPath = p.normalize(
     p.join(canonicalDataDir, storageDbFileName),
   );
-  final comics = <_ExportComic>[];
+  if (comicIds.isEmpty) {
+    return const <_ExportComic>[];
+  }
 
-  for (final comicId in comicIds) {
+  await _checkCancelled(cancelToken);
+  final chunkSize = exportPreflightChunkSizeForTest > 0
+      ? exportPreflightChunkSizeForTest
+      : _defaultExportPreflightSqlChunkSize;
+
+  final uniqueIds = comicIds.toSet().toList(growable: false);
+  final downloadsById = <int, Map<String, Object?>>{};
+  for (var start = 0; start < uniqueIds.length; start += chunkSize) {
     await _checkCancelled(cancelToken);
-    final downloadRows = await database.query(
+    final end = min(start + chunkSize, uniqueIds.length);
+    final chunk = uniqueIds.sublist(start, end);
+    final placeholders = List<String>.filled(chunk.length, '?').join(',');
+    debugExportPreflightQueryCountForTest++;
+    final rows = await database.query(
       _downloadsTable,
       columns: const <String>[
         'id',
@@ -565,16 +629,26 @@ Future<List<_ExportComic>> _loadValidatedComics({
         'page_down',
         'deleting',
       ],
-      where: 'id = ?',
-      whereArgs: <Object>[comicId],
-      limit: 1,
+      where: 'id IN ($placeholders)',
+      whereArgs: chunk,
     );
+    for (final row in rows) {
+      final rawId = row['id'];
+      if (rawId is num) {
+        downloadsById[rawId.toInt()] = row;
+      }
+    }
+  }
 
-    if (downloadRows.isEmpty) {
+  // Validate comic metadata in original comicIds order before querying pages.
+  final comicMeta = <({int id, String title, int pageCount})>[];
+  for (final comicId in comicIds) {
+    await _checkCancelled(cancelToken);
+    final row = downloadsById[comicId];
+    if (row == null) {
       throw ExportException('Comic $comicId was not found in downloads.');
     }
 
-    final row = downloadRows.first;
     final title = (row['title'] as String?) ?? '';
     final status = (row['status'] as int?) ?? 0;
     final pageCount = (row['page_count'] as int?) ?? 0;
@@ -599,51 +673,154 @@ Future<List<_ExportComic>> _loadValidatedComics({
         'Comic $comicId download is incomplete ($pageDown/$pageCount pages).',
       );
     }
+    comicMeta.add((id: comicId, title: title, pageCount: pageCount));
+  }
 
-    final pageRows = await database.query(
+  await _checkCancelled(cancelToken);
+  final pagesByComicId = <int, List<Map<String, Object?>>>{};
+  for (var start = 0; start < uniqueIds.length; start += chunkSize) {
+    await _checkCancelled(cancelToken);
+    final end = min(start + chunkSize, uniqueIds.length);
+    final chunk = uniqueIds.sublist(start, end);
+    final placeholders = List<String>.filled(chunk.length, '?').join(',');
+    debugExportPreflightQueryCountForTest++;
+    final rows = await database.query(
       _downloadPagesTable,
-      columns: const <String>['page_index', 'path', 'status'],
-      where: 'comic_id = ?',
-      whereArgs: <Object>[comicId],
-      orderBy: 'page_index ASC',
+      columns: const <String>['comic_id', 'page_index', 'path', 'status'],
+      where: 'comic_id IN ($placeholders)',
+      whereArgs: chunk,
+      orderBy: 'comic_id ASC, page_index ASC',
     );
+    for (final row in rows) {
+      final rawComicId = row['comic_id'];
+      if (rawComicId is num) {
+        pagesByComicId
+            .putIfAbsent(rawComicId.toInt(), () => <Map<String, Object?>>[])
+            .add(row);
+      }
+    }
+  }
 
-    if (pageRows.isEmpty || pageRows.length != pageCount) {
+  final comicPages = List<List<_ExportPage?>>.generate(
+    comicMeta.length,
+    (index) => List<_ExportPage?>.filled(comicMeta[index].pageCount, null),
+    growable: false,
+  );
+  final tasks = <_PageValidationTask>[];
+
+  for (var comicIndex = 0; comicIndex < comicMeta.length; comicIndex++) {
+    await _checkCancelled(cancelToken);
+    final meta = comicMeta[comicIndex];
+    final pageRows = pagesByComicId[meta.id] ?? const <Map<String, Object?>>[];
+    if (pageRows.isEmpty || pageRows.length != meta.pageCount) {
       throw ExportException(
-        'Comic $comicId page list is incomplete '
-        '(${pageRows.length}/$pageCount pages).',
+        'Comic ${meta.id} page list is incomplete '
+        '(${pageRows.length}/${meta.pageCount} pages).',
       );
     }
 
-    final pages = <_ExportPage>[];
-    for (final pageRow in pageRows) {
-      await _checkCancelled(cancelToken);
+    for (var pageListIdx = 0; pageListIdx < pageRows.length; pageListIdx++) {
+      final pageRow = pageRows[pageListIdx];
       final pageIndex = (pageRow['page_index'] as int?) ?? -1;
       final pageStatus = (pageRow['status'] as int?) ?? 0;
       if (pageStatus != _downloadStatusComplete) {
         throw ExportException(
-          'Comic $comicId page $pageIndex is not completely downloaded '
+          'Comic ${meta.id} page $pageIndex is not completely downloaded '
           '(status=$pageStatus).',
         );
       }
-
       final rawPath = ((pageRow['path'] as String?) ?? '').trim();
-      final validatedFile = await _validatePageFile(
-        comicId: comicId,
-        pageIndex: pageIndex,
-        rawPath: rawPath,
-        rawDataDir: rawDataDir,
-        canonicalDataDir: canonicalDataDir,
-        canonicalDbPath: canonicalDbPath,
+      tasks.add(
+        _PageValidationTask(
+          flatIndex: tasks.length,
+          comicIndex: comicIndex,
+          pageListIndex: pageListIdx,
+          comicId: meta.id,
+          pageIndex: pageIndex,
+          rawPath: rawPath,
+        ),
       );
-
-      pages.add(_ExportPage(pageIndex: pageIndex, file: validatedFile));
     }
-
-    comics.add(_ExportComic(id: comicId, title: title, pages: pages));
   }
 
-  return comics;
+  if (tasks.isNotEmpty) {
+    final parentCanonicalCache = <String, Future<String>>{};
+    final workerCount = min(
+      tasks.length,
+      _exportPreflightValidationConcurrency,
+    );
+    var nextTaskIndex = 0;
+    var stopRequested = false;
+    int? earliestErrorIndex;
+    Object? earliestError;
+    StackTrace? earliestStackTrace;
+
+    void recordFailure(int flatIndex, Object error, StackTrace stackTrace) {
+      stopRequested = true;
+      if (earliestErrorIndex == null || flatIndex < earliestErrorIndex!) {
+        earliestErrorIndex = flatIndex;
+        earliestError = error;
+        earliestStackTrace = stackTrace;
+      }
+    }
+
+    Future<void> worker() async {
+      while (true) {
+        if (stopRequested) {
+          return;
+        }
+        if (cancelToken?.isCancelled == true) {
+          stopRequested = true;
+          return;
+        }
+        final idx = nextTaskIndex++;
+        if (idx >= tasks.length) {
+          return;
+        }
+        final task = tasks[idx];
+        try {
+          await _checkCancelled(cancelToken);
+          final validatedFile = await _validatePageFile(
+            comicId: task.comicId,
+            pageIndex: task.pageIndex,
+            rawPath: task.rawPath,
+            rawDataDir: rawDataDir,
+            canonicalDataDir: canonicalDataDir,
+            canonicalDbPath: canonicalDbPath,
+            parentCanonicalCache: parentCanonicalCache,
+          );
+          comicPages[task.comicIndex][task.pageListIndex] = _ExportPage(
+            pageIndex: task.pageIndex,
+            file: validatedFile,
+          );
+        } catch (error, stackTrace) {
+          recordFailure(task.flatIndex, error, stackTrace);
+        }
+      }
+    }
+
+    await Future.wait<void>(
+      List<Future<void>>.generate(workerCount, (_) => worker()),
+    );
+
+    if (earliestError != null) {
+      if (earliestError is ExportCancelledException ||
+          (cancelToken?.isCancelled == true &&
+              earliestError is! ExportException)) {
+        await _checkCancelled(cancelToken);
+      }
+      Error.throwWithStackTrace(earliestError!, earliestStackTrace!);
+    }
+    await _checkCancelled(cancelToken);
+  }
+
+  return List<_ExportComic>.generate(comicMeta.length, (comicIndex) {
+    final meta = comicMeta[comicIndex];
+    final pages = comicPages[comicIndex].cast<_ExportPage>().toList(
+      growable: false,
+    );
+    return _ExportComic(id: meta.id, title: meta.title, pages: pages);
+  }, growable: false);
 }
 
 Future<File> _validatePageFile({
@@ -653,6 +830,7 @@ Future<File> _validatePageFile({
   required String rawDataDir,
   required String canonicalDataDir,
   required String canonicalDbPath,
+  required Map<String, Future<String>> parentCanonicalCache,
 }) async {
   if (rawPath.isEmpty || rawPath.contains('\u0000')) {
     throw ExportException(
@@ -679,19 +857,39 @@ Future<File> _validatePageFile({
     );
   }
 
-  final resolvedType = await FileSystemEntity.type(
+  final entryType = await FileSystemEntity.type(
     candidatePath,
-    followLinks: true,
+    followLinks: false,
   );
-  if (resolvedType != FileSystemEntityType.file) {
+  if (entryType != FileSystemEntityType.file &&
+      entryType != FileSystemEntityType.link) {
     throw ExportException(
       'Comic $comicId page $pageIndex file is missing or not a regular file.',
     );
   }
 
-  final canonicalFilePath = p.normalize(
-    await File(candidatePath).resolveSymbolicLinks(),
-  );
+  final String canonicalFilePath;
+  try {
+    if (entryType == FileSystemEntityType.link) {
+      canonicalFilePath = p.normalize(
+        await File(candidatePath).resolveSymbolicLinks(),
+      );
+    } else {
+      final parentDir = p.dirname(candidatePath);
+      final canonicalParent = await _resolveCanonicalParentDir(
+        parentDir,
+        parentCanonicalCache,
+      );
+      canonicalFilePath = p.normalize(
+        p.join(canonicalParent, p.basename(candidatePath)),
+      );
+    }
+  } on FileSystemException {
+    throw ExportException(
+      'Comic $comicId page $pageIndex file is missing or not a regular file.',
+    );
+  }
+
   if (!p.isWithin(canonicalDataDir, canonicalFilePath)) {
     throw ExportException(
       'Comic $comicId page $pageIndex resolves outside app storage.',
@@ -709,6 +907,12 @@ Future<File> _validatePageFile({
 
   final file = File(canonicalFilePath);
   final stat = await file.stat();
+  if (entryType == FileSystemEntityType.link &&
+      stat.type != FileSystemEntityType.file) {
+    throw ExportException(
+      'Comic $comicId page $pageIndex file is missing or not a regular file.',
+    );
+  }
   if (stat.type != FileSystemEntityType.file || stat.size <= 0) {
     throw ExportException(
       'Comic $comicId page $pageIndex file is empty or unreadable.',

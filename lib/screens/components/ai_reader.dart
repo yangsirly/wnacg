@@ -16,6 +16,7 @@ import 'package:wnacg/configs/login_state.dart';
 
 import 'ai_overlay.dart';
 import 'images.dart' show ImageAutoRetryScheduler, targetGalleryDecodeSize;
+import 'reader_dark_sheet.dart';
 
 typedef AiCacheImageFn = Future<CacheImageResult> Function(String url);
 typedef AiRenderTranslationFn =
@@ -3182,10 +3183,7 @@ class AiReaderButton extends StatelessWidget {
         showModalBottomSheet<void>(
           context: context,
           isScrollControlled: true,
-          backgroundColor: const Color(0xEE181818),
-          shape: const RoundedRectangleBorder(
-            borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-          ),
+          backgroundColor: Colors.transparent,
           builder: (_) => _AiReaderPanel(controller: controller),
         );
       },
@@ -3208,14 +3206,14 @@ class _AiReaderPanel extends StatelessWidget {
             state.enabled ||
             state.colorStatus.state != AiTaskState.idle ||
             state.colorStatus.error != null;
-        return SafeArea(
-          top: false,
+        return ReaderDarkSheetChrome(
+          dragHandleKey: const ValueKey<String>('ai_reader_drag_handle'),
           child: ConstrainedBox(
             constraints: BoxConstraints(
               maxHeight: MediaQuery.sizeOf(context).height * 0.8,
             ),
             child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,

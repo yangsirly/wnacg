@@ -152,6 +152,7 @@ void main() {
         );
         expect(field.autofocus, isTrue);
         expect(field.decoration?.hintText, '搜索漫画、作者或禁漫号');
+        expect(find.byKey(searchExclusionFilterActionKey), findsOneWidget);
         expect(find.byKey(searchJmBridgeActionKey), findsOneWidget);
         expect(find.byKey(searchLandingJmActionKey), findsOneWidget);
 
@@ -178,6 +179,7 @@ void main() {
 
         expect(find.byType(SearchScreen), findsOneWidget);
         expect(find.byKey(searchLandingInputKey), findsOneWidget);
+        expect(find.byKey(searchExclusionFilterActionKey), findsOneWidget);
         expect(find.byKey(searchLandingJmActionKey), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox.shrink());
@@ -198,7 +200,19 @@ void main() {
 
         expect(find.byType(SearchScreen), findsOneWidget);
         expect(find.byKey(searchLandingInputKey), findsOneWidget);
+        expect(find.byKey(searchExclusionFilterActionKey), findsOneWidget);
         expect(find.byKey(searchLandingJmActionKey), findsOneWidget);
+
+        // Tapping 排除标签 toggles the exclusion chip bar on the landing screen.
+        expect(find.byKey(searchExclusionChipBarKey), findsNothing);
+        await tester.tap(find.byKey(searchExclusionFilterActionKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(searchExclusionChipBarKey), findsOneWidget);
+        expect(find.byKey(searchExclusionAddChipKey), findsOneWidget);
+
+        await tester.tap(find.byKey(searchExclusionFilterActionKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(searchExclusionChipBarKey), findsNothing);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 11));
@@ -290,7 +304,11 @@ void main() {
             home: Row(
               children: const [
                 Expanded(child: SearchScreen(keyword: '')),
-                Expanded(child: SettingsScreen()),
+                Expanded(
+                  child: SettingsCategoryScreen(
+                    category: SettingsCategory.account,
+                  ),
+                ),
               ],
             ),
           ),
@@ -495,39 +513,43 @@ void main() {
   });
 
   group('Direct WNACG comic URL and numeric ID jump', () {
-    test('parseWnacgComicId handles index, slide, foreign mirrors, query params, and rejects invalid inputs', () {
-      expect(
-        site.parseWnacgComicId('https://www.wnacg.buzz/photos-index-aid-318492.html'),
-        318492,
-      );
-      expect(
-        site.parseWnacgComicId(
-          'https://foreign.mirror.example/photos-slide-aid-123456-sid-2.html?ref=share#top',
-        ),
-        123456,
-      );
-      expect(
-        site.parseWnacgComicId('www.wnacg.site/photos-index-aid-777.html'),
-        777,
-      );
-      expect(
-        site.parseWnacgComicId('/photos-index-aid-888.html'),
-        888,
-      );
-      expect(site.parseWnacgComicId('aid-999'), 999);
-      expect(site.parseWnacgComicId('photos-index-aid-0.html'), isNull);
-      expect(site.parseWnacgComicId('aid-0'), isNull);
-      expect(
-        site.parseWnacgComicId('https://www.wnacg.buzz/albums-index-tag-test.html'),
-        isNull,
-      );
-      expect(
-        site.parseWnacgComicId('https://www.wnacg.buzz/search/?q=123456'),
-        isNull,
-      );
-      expect(site.parseWnacgComicId('123456'), isNull);
-      expect(site.parseWnacgComicId('random keywords'), isNull);
-    });
+    test(
+      'parseWnacgComicId handles index, slide, foreign mirrors, query params, and rejects invalid inputs',
+      () {
+        expect(
+          site.parseWnacgComicId(
+            'https://www.wnacg.buzz/photos-index-aid-318492.html',
+          ),
+          318492,
+        );
+        expect(
+          site.parseWnacgComicId(
+            'https://foreign.mirror.example/photos-slide-aid-123456-sid-2.html?ref=share#top',
+          ),
+          123456,
+        );
+        expect(
+          site.parseWnacgComicId('www.wnacg.site/photos-index-aid-777.html'),
+          777,
+        );
+        expect(site.parseWnacgComicId('/photos-index-aid-888.html'), 888);
+        expect(site.parseWnacgComicId('aid-999'), 999);
+        expect(site.parseWnacgComicId('photos-index-aid-0.html'), isNull);
+        expect(site.parseWnacgComicId('aid-0'), isNull);
+        expect(
+          site.parseWnacgComicId(
+            'https://www.wnacg.buzz/albums-index-tag-test.html',
+          ),
+          isNull,
+        );
+        expect(
+          site.parseWnacgComicId('https://www.wnacg.buzz/search/?q=123456'),
+          isNull,
+        );
+        expect(site.parseWnacgComicId('123456'), isNull);
+        expect(site.parseWnacgComicId('random keywords'), isNull);
+      },
+    );
 
     testWidgets(
       'explicit paste reads clipboard only on tap, shows direct-jump card, and URL submission opens ComicInfoScreen on active host',
@@ -645,6 +667,117 @@ void main() {
         await tester.tap(find.byKey(searchNumericDirectJumpBannerKey));
         await tester.pumpAndSettle();
         expect(find.byType(ComicInfoScreen), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+  });
+
+  group('Results-mode native AppBar search', () {
+    testWidgets(
+      'opens search bar, clears input, closes via back without popping SearchScreen, and submits a new query',
+      (tester) async {
+        final seenQueries = <String?>[];
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            final q = request.url.queryParameters['q'];
+            seenQueries.add(q);
+            return _htmlResponse(_fakeSearchHtml(301, 'Result $q'));
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const SearchScreen(keyword: 'alpha'),
+                        ),
+                      );
+                    },
+                    child: const Text('Open Results'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Open Results'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(SearchScreen), findsOneWidget);
+        expect(find.text('alpha'), findsOneWidget);
+        expect(find.text('Result alpha'), findsOneWidget);
+
+        // Open results search bar.
+        await tester.tap(find.byIcon(Icons.search));
+        await tester.pumpAndSettle();
+
+        final searchFieldFinder = find.byKey(const Key('SearchBarTextField'));
+        expect(searchFieldFinder, findsOneWidget);
+        final searchField = tester.widget<TextField>(searchFieldFinder);
+        expect(searchField.autofocus, isTrue);
+        expect(searchField.controller?.text, 'alpha');
+
+        final searchAppBar = tester.widget<AppBar>(find.byType(AppBar));
+        final theme = Theme.of(tester.element(searchFieldFinder));
+        expect(searchAppBar.backgroundColor, theme.canvasColor);
+
+        // Clear button clears text and becomes disabled when empty.
+        final clearButtonFinder = find.ancestor(
+          of: find.byIcon(Icons.clear),
+          matching: find.byType(IconButton),
+        );
+        expect(
+          tester.widget<IconButton>(clearButtonFinder).onPressed,
+          isNotNull,
+        );
+        await tester.tap(clearButtonFinder);
+        await tester.pumpAndSettle();
+        expect(searchField.controller?.text, isEmpty);
+        expect(tester.widget<IconButton>(clearButtonFinder).onPressed, isNull);
+
+        // Enter text then close via back button: closes search bar without popping SearchScreen.
+        await tester.enterText(searchFieldFinder, 'temporary');
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<IconButton>(clearButtonFinder).onPressed,
+          isNotNull,
+        );
+
+        await tester.tap(find.byType(BackButtonIcon));
+        await tester.pumpAndSettle();
+        expect(find.byType(SearchScreen), findsOneWidget);
+        expect(searchFieldFinder, findsNothing);
+        expect(find.text('alpha'), findsOneWidget);
+
+        // Reopen search bar: previous text was cleared on back close.
+        await tester.tap(find.byIcon(Icons.search));
+        await tester.pumpAndSettle();
+        expect(searchFieldFinder, findsOneWidget);
+        expect(
+          tester.widget<TextField>(searchFieldFinder).controller?.text,
+          isEmpty,
+        );
+
+        // Submit a new query replaces the results screen with the submitted keyword.
+        await tester.enterText(searchFieldFinder, 'beta');
+        await tester.pumpAndSettle();
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(SearchScreen), findsOneWidget);
+        expect(searchFieldFinder, findsNothing);
+        expect(seenQueries, contains('beta'));
+        expect(find.text('beta'), findsOneWidget);
+        expect(find.text('Result beta'), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 11));

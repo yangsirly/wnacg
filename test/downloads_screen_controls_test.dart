@@ -13,6 +13,7 @@ import 'package:wnacg/screens/exporting_screen.dart';
 ComicDownloadDto _dto({
   required int id,
   required String title,
+  String host = 'https://offline.invalid',
   int status = downloads_backend.downloadStatusPending,
   int pageCount = 10,
   int pageDown = 4,
@@ -22,9 +23,11 @@ ComicDownloadDto _dto({
   String lastErrorCode = '',
   String lastErrorMessage = '',
   String lastErrorHost = '',
+  int queueOrder = 0,
+  int createdAt = 0,
 }) {
   return ComicDownloadDto(
-    host: 'https://offline.invalid',
+    host: host,
     id: id,
     cover: '',
     title: title,
@@ -39,6 +42,8 @@ ComicDownloadDto _dto({
     lastErrorCode: lastErrorCode,
     lastErrorMessage: lastErrorMessage,
     lastErrorHost: lastErrorHost,
+    queueOrder: queueOrder,
+    createdAt: createdAt,
   );
 }
 
@@ -316,6 +321,14 @@ void main() {
       expect(find.text('Alpha Active'), findsOneWidget);
       expect(find.text('Beta Paused'), findsOneWidget);
       expect(find.text('Alpha Completed'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Gamma Failed'),
+        120,
+        scrollable: find.descendant(
+          of: find.byType(ListView),
+          matching: find.byType(Scrollable),
+        ),
+      );
       expect(find.text('Gamma Failed'), findsOneWidget);
 
       // Background update transitions Alpha Active -> Completed; chip counts update live.
@@ -538,6 +551,266 @@ void main() {
       expect(find.text('您一共选择了 1 部漫画'), findsOneWidget);
 
       await tester.pump(const Duration(seconds: 5));
+    },
+  );
+
+  testWidgets(
+    'multi-select bulk pause, resume, and retry invoke batched calls (grouped by host for retry)',
+    (tester) async {
+      final bulkPauseBatches = <List<int>>[];
+      final bulkResumeBatches = <List<int>>[];
+      final retryPushCalls = <({String host, List<int> ids})>[];
+
+      final items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Active 1',
+          status: downloads_backend.downloadStatusPending,
+        ),
+        _dto(
+          id: 2,
+          title: 'Active 2',
+          status: downloads_backend.downloadStatusPending,
+        ),
+        _dto(
+          id: 3,
+          title: 'Paused 3',
+          status: downloads_backend.downloadStatusPaused,
+        ),
+        _dto(
+          id: 4,
+          title: 'Paused 4',
+          status: downloads_backend.downloadStatusPaused,
+        ),
+        _dto(
+          id: 5,
+          title: 'Failed A1',
+          host: 'https://mirror-a.test',
+          status: downloads_backend.downloadStatusFailed,
+        ),
+        _dto(
+          id: 6,
+          title: 'Failed B1',
+          host: 'https://mirror-b.test',
+          status: downloads_backend.downloadStatusFailed,
+        ),
+        _dto(
+          id: 7,
+          title: 'Failed A2',
+          host: 'https://mirror-a.test',
+          status: downloads_backend.downloadStatusFailed,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            loadDownloadsForTest: () async =>
+                ComicDownloadsRes(downloads: items),
+            pauseDownloadsForTest: (ids) async {
+              bulkPauseBatches.add(List<int>.of(ids));
+            },
+            resumeDownloadsForTest: (ids) async {
+              bulkResumeBatches.add(List<int>.of(ids));
+            },
+            pushToDownloadsForTest: (host, comics) async {
+              retryPushCalls.add((
+                host: host,
+                ids: comics.map((c) => c.id).toList(),
+              ));
+            },
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      // Select all items -> bulk pause invokes ONE bulk call with [1, 2].
+      await tester.longPress(find.text('Active 1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadsBulkPauseButtonKey));
+      await _settle(tester);
+      expect(
+        bulkPauseBatches,
+        equals(<List<int>>[
+          <int>[1, 2],
+        ]),
+      );
+
+      // Re-select all -> bulk resume invokes ONE bulk call with [3, 4].
+      await tester.longPress(find.text('Active 1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadsBulkResumeButtonKey));
+      await _settle(tester);
+      expect(
+        bulkResumeBatches,
+        equals(<List<int>>[
+          <int>[3, 4],
+        ]),
+      );
+
+      // Re-select all -> bulk retry groups by host preserving item order.
+      await tester.longPress(find.text('Active 1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadsBulkRetryButtonKey));
+      await _settle(tester);
+      expect(retryPushCalls.length, 2);
+      expect(retryPushCalls[0].host, 'https://mirror-a.test');
+      expect(retryPushCalls[0].ids, equals(<int>[5, 7]));
+      expect(retryPushCalls[1].host, 'https://mirror-b.test');
+      expect(retryPushCalls[1].ids, equals(<int>[6]));
+
+      await tester.pump(const Duration(seconds: 5));
+    },
+  );
+
+  testWidgets(
+    'Active Queue view supports drag handles, move-to-top/bottom, long-press multi-select, and persisted sort control',
+    (tester) async {
+      final reorderedCalls = <List<int>>[];
+      final movedTopIds = <int>[];
+      final movedBottomIds = <int>[];
+
+      final items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Charlie Active',
+          status: downloads_backend.downloadStatusPending,
+          queueOrder: 1,
+          createdAt: 100,
+        ),
+        _dto(
+          id: 2,
+          title: 'Alpha Paused',
+          status: downloads_backend.downloadStatusPaused,
+          queueOrder: 2,
+          createdAt: 300,
+        ),
+        _dto(
+          id: 3,
+          title: 'Bravo Active',
+          status: downloads_backend.downloadStatusPending,
+          queueOrder: 3,
+          createdAt: 200,
+        ),
+        _dto(
+          id: 4,
+          title: 'Delta Completed',
+          status: downloads_backend.downloadStatusSuccess,
+          queueOrder: 4,
+          createdAt: 400,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            loadDownloadsForTest: () async =>
+                ComicDownloadsRes(downloads: items),
+            loadDownloadSizesForTest: (_) async => const <int, int>{
+              1: 500,
+              2: 3000,
+              3: 1000,
+              4: 2000,
+            },
+            reorderDownloadQueueForTest: (orderedIds) async {
+              reorderedCalls.add(List<int>.of(orderedIds));
+            },
+            moveDownloadToTopForTest: (id) async {
+              movedTopIds.add(id);
+            },
+            moveDownloadToBottomForTest: (id) async {
+              movedBottomIds.add(id);
+            },
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      // In All view, drag handles are hidden.
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_1')), findsNothing);
+
+      // Sort by Size in All view -> persists in properties and reorders cards.
+      await tester.tap(find.byKey(downloadsSortButtonKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('按大小'));
+      await _settle(tester);
+      expect(await readProperty(downloadsSortOrderPropertyKey), 'size');
+      final cardsBySize = tester
+          .widgetList<DownloadInfoCard>(find.byType(DownloadInfoCard))
+          .map((c) => c.comic.id)
+          .toList();
+      expect(cardsBySize, equals(<int>[2, 4, 3, 1]));
+
+      // Sort by Title -> Alpha, Bravo, Charlie, Delta.
+      await tester.tap(find.byKey(downloadsSortButtonKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('按标题'));
+      await _settle(tester);
+      expect(await readProperty(downloadsSortOrderPropertyKey), 'title');
+      final cardsByTitle = tester
+          .widgetList<DownloadInfoCard>(find.byType(DownloadInfoCard))
+          .map((c) => c.comic.id)
+          .toList();
+      expect(cardsByTitle, equals(<int>[2, 3, 1, 4]));
+
+      // Switch to Active Queue view -> only pending/paused shown, ordered by queueOrder, with drag handles.
+      await tester.tap(find.byKey(downloadsViewModeQueueKey));
+      await _settle(tester);
+      expect(find.text('Delta Completed'), findsNothing);
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_1')), findsOneWidget);
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_2')), findsOneWidget);
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_3')), findsOneWidget);
+
+      // Trigger ReorderableListView onReorder (move item at index 2 to index 0).
+      final reorderable = tester.widget<ReorderableListView>(
+        find.byType(ReorderableListView),
+      );
+      final void Function(int, int)? onReorder = reorderable.onReorder;
+      expect(onReorder, isNotNull);
+      onReorder!(2, 0);
+      await _settle(tester);
+      expect(
+        reorderedCalls,
+        equals(<List<int>>[
+          <int>[3, 1, 2],
+        ]),
+      );
+
+      // Overflow menu exposes 移至队首 and 移至队尾.
+      await tester.tap(find.byKey(const Key('DOWNLOAD_MORE_MENU_2')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('移至队首'));
+      await _settle(tester);
+      expect(movedTopIds, equals(<int>[2]));
+
+      await tester.tap(find.byKey(const Key('DOWNLOAD_MORE_MENU_1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('移至队尾'));
+      await _settle(tester);
+      expect(movedBottomIds, equals(<int>[1]));
+
+      // Searching disables drag handles.
+      await tester.enterText(find.byKey(downloadsSearchFieldKey), 'Alpha');
+      await _settle(tester);
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_2')), findsNothing);
+      await tester.tap(find.byKey(downloadsSearchClearButtonKey));
+      await _settle(tester);
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_2')), findsOneWidget);
+
+      // Long-pressing card body enters multi-select mode and hides drag handles.
+      await tester.longPress(find.text('Charlie Active'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(downloadsBulkActionBarKey), findsOneWidget);
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_1')), findsNothing);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 12));
     },
   );
 }

@@ -1,4 +1,4 @@
-import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 
 import '../basic/methods.dart';
 
@@ -18,13 +18,14 @@ int _invertRevision = 0;
 int _rotateRevision = 0;
 
 Future<void> initReaderWidePageConfig() =>
-    _widePageLoadFuture ??= _loadReaderWidePageConfig();
+    _widePageLoadFuture = _loadReaderWidePageConfig();
 
-Future<void> loadReaderWidePageConfig() => initReaderWidePageConfig();
+Future<void> loadReaderWidePageConfig() =>
+    _widePageLoadFuture ??= _loadReaderWidePageConfig();
 
 Future<void> reloadReaderWidePageConfig() {
   _widePageLoadFuture = null;
-  return initReaderWidePageConfig();
+  return loadReaderWidePageConfig();
 }
 
 Future<void> _loadReaderWidePageConfig() async {
@@ -113,6 +114,28 @@ Future<void> setReaderRotateWidePages(bool enabled) async {
     }
     rethrow;
   }
+}
+
+const Key settingsReaderSplitWidePagesKey = ValueKey<String>(
+  'settings_reader_split_wide_pages',
+);
+
+Widget readerSplitWidePagesSetting() {
+  return ValueListenableBuilder<bool>(
+    valueListenable: readerSplitWidePages,
+    builder: (BuildContext context, bool enabled, Widget? child) {
+      return SwitchListTile.adaptive(
+        key: settingsReaderSplitWidePagesKey,
+        dense: true,
+        title: const Text('切分宽图跨页'),
+        subtitle: const Text('将双页跨页图按阅读方向自动拆分为两页显示，不修改原图'),
+        value: enabled,
+        onChanged: (target) async {
+          await setReaderSplitWidePages(target);
+        },
+      );
+    },
+  );
 }
 
 void resetReaderWidePageConfigForTest() {

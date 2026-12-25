@@ -14,6 +14,7 @@ import 'package:wnacg/backend/downloads.dart'
         downloadStatusPending,
         downloadStatusSuccess;
 import 'package:wnacg/backend/favorite_membership.dart' as fm;
+import 'package:wnacg/backend/jm_id_lookup.dart';
 import 'package:wnacg/backend/offline.dart' show OfflineDownloadImageException;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/methods.dart';
@@ -42,6 +43,7 @@ import '../configs/login_state.dart';
 import '../configs/themes.dart' show appShouldReduceMotion;
 import 'browser_screen.dart';
 import 'comic_reader_screen.dart';
+import 'components/comic_description_card.dart';
 import 'components/comic_detail_overview.dart';
 import 'components/comic_detail_selectable_title.dart';
 import 'components/comic_detail_tag_chip.dart';
@@ -116,6 +118,18 @@ const Key comicInfoChapterSheetClearSelectionKey = Key(
 );
 const Key comicInfoChapterSheetDownloadSelectedKey = Key(
   'COMIC_INFO_CHAPTER_SHEET_DOWNLOAD_SELECTED',
+);
+const Key comicInfoChapterSheetMarkReadKey = Key(
+  'COMIC_INFO_CHAPTER_SHEET_MARK_READ',
+);
+const Key comicInfoChapterSheetMarkUnreadKey = Key(
+  'COMIC_INFO_CHAPTER_SHEET_MARK_UNREAD',
+);
+const Key comicInfoChapterSheetMarkPreviousReadKey = Key(
+  'COMIC_INFO_CHAPTER_SHEET_MARK_PREVIOUS_READ',
+);
+const Key comicInfoChapterSheetDeleteSelectedKey = Key(
+  'COMIC_INFO_CHAPTER_SHEET_DELETE_SELECTED',
 );
 const Key comicInfoFloatingActionsKey = Key('COMIC_INFO_FLOATING_ACTIONS');
 const Key comicInfoQuickActionsKey = Key('COMIC_INFO_QUICK_ACTIONS');
@@ -254,6 +268,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
   Object? _openingPreviewId;
   bool _downloadBusy = false;
   bool _enqueuingDownload = false;
+  bool _chapterBulkActionBusy = false;
   final Set<int> _enqueuingChapterIds = <int>{};
   final ValueNotifier<int> _enqueuingChaptersRevision = ValueNotifier<int>(0);
   int _downloadActionSeq = 0;
@@ -283,6 +298,8 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
   int _hostGeneration = 0;
   int _renderedHostGeneration = 0;
   int _favoriteGeneration = 0;
+  String? _jmId;
+  int _jmIdGeneration = 0;
 
   @override
   void didChangeDependencies() {
@@ -321,6 +338,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
         unawaited(_refreshStandalonePosition());
       }
       unawaited(_refreshDownloadStatus(_detailFuture));
+      unawaited(_loadCachedJmId());
       _maybeScheduleFavoriteProbe();
     });
   }
@@ -346,6 +364,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
     _downloadActionSeq++;
     _downloadBusy = false;
     _enqueuingDownload = false;
+    _chapterBulkActionBusy = false;
     _enqueuingChapterIds.clear();
     _enqueuingChaptersRevision.value++;
     _openingPreview = false;
@@ -667,25 +686,23 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
           failedIds: isFailed ? <int>{comicId} : const <int>{},
         );
       }
-      final res = await methods.downloads();
-      final rowById = <int, ComicDownloadDto>{
-        for (final d in res.downloads)
-          if (!d.deleting) d.id: d,
-      };
+      final statuses = await methods.downloadStatusesByIds(
+        chapters.map((chapter) => chapter.id),
+      );
       final completedIds = <int>{};
       final pendingIds = <int>{};
       final pausedIds = <int>{};
       final failedIds = <int>{};
       for (final chapter in chapters) {
-        final row = rowById[chapter.id];
-        if (row == null) continue;
-        if (row.status == downloadStatusSuccess) {
+        final status = statuses[chapter.id];
+        if (status == null) continue;
+        if (status == downloadStatusSuccess) {
           completedIds.add(chapter.id);
-        } else if (row.status == downloadStatusPending) {
+        } else if (status == downloadStatusPending) {
           pendingIds.add(chapter.id);
-        } else if (row.status == downloadStatusPaused) {
+        } else if (status == downloadStatusPaused) {
           pausedIds.add(chapter.id);
-        } else if (row.status == downloadStatusFailed) {
+        } else if (status == downloadStatusFailed) {
           failedIds.add(chapter.id);
         }
       }
@@ -840,10 +857,12 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
     _cachedTranslationStatus = peekCachedComicTranslationStatus(
       widget.comicSimple.id,
     );
+    _jmId = peekCachedJmId(widget.comicSimple.id);
     _detailFuture = _startDetailLoad();
     unawaited(_refreshStandalonePosition());
     unawaited(_refreshDownloadStatus(_detailFuture));
     unawaited(_loadCachedTranslationStatus());
+    unawaited(_loadCachedJmId());
   }
 
   @override
@@ -860,6 +879,8 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
       _openingPreview = false;
       _openingPreviewId = null;
       _favoriteGeneration++;
+      _jmIdGeneration++;
+      _jmId = peekCachedJmId(widget.comicSimple.id);
       _resetFavoriteTransientState();
       _resetChapterSheetState();
       _loadedChapters = const <ComicSimple>[];
@@ -888,6 +909,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
       unawaited(_refreshStandalonePosition());
       unawaited(_refreshDownloadStatus(_detailFuture));
       unawaited(_loadCachedTranslationStatus());
+      unawaited(_loadCachedJmId());
     }
   }
 
@@ -897,6 +919,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
     _downloadStatusSeq++;
     _downloadActionSeq++;
     _favoriteGeneration++;
+    _jmIdGeneration++;
     if (_subscribedRoute != null) {
       routeObserver.unsubscribe(this);
       _subscribedRoute = null;
@@ -1249,6 +1272,321 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
     }
   }
 
+  Future<void> _handleMarkSelectedRead(
+    BuildContext context,
+    List<ComicSimple> chapters,
+    _SeriesProgress progress,
+  ) async {
+    if (_chapterBulkActionBusy) return;
+    final selectedIds = Set<int>.of(_selectedChapterIds);
+    if (selectedIds.isEmpty) return;
+    final targetIds = chapters
+        .where(
+          (chapter) =>
+              selectedIds.contains(chapter.id) &&
+              !progress.logs.containsKey(chapter.id),
+        )
+        .map((chapter) => chapter.id)
+        .toList(growable: false);
+    if (targetIds.isEmpty) {
+      if (context.mounted) {
+        defaultToast(context, '所选章节均已标记已读');
+      }
+      return;
+    }
+    final detailGeneration = _detailGeneration;
+    final hostGeneration = _hostGeneration;
+    setState(() {
+      _chapterBulkActionBusy = true;
+    });
+    try {
+      for (final id in targetIds) {
+        await methods.saveChapterProgress(id, 0);
+      }
+      if (!mounted ||
+          !_isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+          )) {
+        return;
+      }
+      await _refreshSeriesProgress(chapters);
+      if (!mounted ||
+          !_isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+          )) {
+        return;
+      }
+      setState(() {
+        _clearChapterMultiSelectState();
+      });
+      if (context.mounted) {
+        defaultToast(context, '已标记 ${targetIds.length} 话为已读');
+      }
+    } catch (_) {
+      if (mounted &&
+          _isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+          )) {
+        _showDetailFeedback('更新阅读状态失败，请稍后重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _chapterBulkActionBusy = false;
+        });
+      } else {
+        _chapterBulkActionBusy = false;
+      }
+    }
+  }
+
+  Future<void> _handleMarkSelectedUnread(
+    BuildContext context,
+    List<ComicSimple> chapters,
+    _SeriesProgress progress,
+  ) async {
+    if (_chapterBulkActionBusy) return;
+    final selectedIds = Set<int>.of(_selectedChapterIds);
+    if (selectedIds.isEmpty) return;
+    final targetIds = chapters
+        .where(
+          (chapter) =>
+              selectedIds.contains(chapter.id) &&
+              progress.logs.containsKey(chapter.id),
+        )
+        .map((chapter) => chapter.id)
+        .toList(growable: false);
+    if (targetIds.isEmpty) {
+      if (context.mounted) {
+        defaultToast(context, '所选章节均未读');
+      }
+      return;
+    }
+    final detailGeneration = _detailGeneration;
+    final hostGeneration = _hostGeneration;
+    setState(() {
+      _chapterBulkActionBusy = true;
+    });
+    try {
+      for (final id in targetIds) {
+        await methods.clearHistoryById(id);
+      }
+      if (!mounted ||
+          !_isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+          )) {
+        return;
+      }
+      await _refreshSeriesProgress(chapters);
+      if (!mounted ||
+          !_isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+          )) {
+        return;
+      }
+      setState(() {
+        _clearChapterMultiSelectState();
+      });
+      if (context.mounted) {
+        defaultToast(context, '已标记 ${targetIds.length} 话为未读');
+      }
+    } catch (_) {
+      if (mounted &&
+          _isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+          )) {
+        _showDetailFeedback('更新阅读状态失败，请稍后重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _chapterBulkActionBusy = false;
+        });
+      } else {
+        _chapterBulkActionBusy = false;
+      }
+    }
+  }
+
+  int? _minSelectedSourceIndex(List<ComicSimple> chapters) {
+    if (_selectedChapterIds.isEmpty) return null;
+    for (var i = 0; i < chapters.length; i++) {
+      if (_selectedChapterIds.contains(chapters[i].id)) {
+        return i;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _handleMarkPreviousRead(
+    BuildContext context,
+    List<ComicSimple> chapters,
+    _SeriesProgress progress,
+  ) async {
+    if (_chapterBulkActionBusy) return;
+    final minSelectedIndex = _minSelectedSourceIndex(chapters);
+    if (minSelectedIndex == null || minSelectedIndex <= 0) return;
+    final targetIds = <int>[];
+    for (var i = 0; i < minSelectedIndex; i++) {
+      final id = chapters[i].id;
+      if (!progress.logs.containsKey(id)) {
+        targetIds.add(id);
+      }
+    }
+    if (targetIds.isEmpty) {
+      if (context.mounted) {
+        defaultToast(context, '此前章节均已标记已读');
+      }
+      return;
+    }
+    final detailGeneration = _detailGeneration;
+    final hostGeneration = _hostGeneration;
+    setState(() {
+      _chapterBulkActionBusy = true;
+    });
+    try {
+      for (final id in targetIds) {
+        await methods.saveChapterProgress(id, 0);
+      }
+      if (!mounted ||
+          !_isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+          )) {
+        return;
+      }
+      await _refreshSeriesProgress(chapters);
+      if (!mounted ||
+          !_isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+          )) {
+        return;
+      }
+      setState(() {
+        _clearChapterMultiSelectState();
+      });
+      if (context.mounted) {
+        defaultToast(context, '已标记此前 ${targetIds.length} 话为已读');
+      }
+    } catch (_) {
+      if (mounted &&
+          _isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+          )) {
+        _showDetailFeedback('更新阅读状态失败，请稍后重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _chapterBulkActionBusy = false;
+        });
+      } else {
+        _chapterBulkActionBusy = false;
+      }
+    }
+  }
+
+  List<int> _selectedDeletableDownloadIds(
+    List<ComicSimple> chapters,
+    _ComicDownloadStatus? status,
+  ) {
+    if (status == null || _selectedChapterIds.isEmpty) {
+      return const <int>[];
+    }
+    return chapters
+        .where(
+          (chapter) =>
+              _selectedChapterIds.contains(chapter.id) &&
+              (status.completedIds.contains(chapter.id) ||
+                  status.pendingIds.contains(chapter.id) ||
+                  status.pausedIds.contains(chapter.id) ||
+                  status.failedIds.contains(chapter.id)),
+        )
+        .map((chapter) => chapter.id)
+        .toList(growable: false);
+  }
+
+  Future<void> _handleDeleteSelectedDownloads(
+    BuildContext context,
+    site.ComicDetailResult detail,
+    _ComicDownloadStatus status,
+  ) async {
+    if (_downloadBusy || _chapterBulkActionBusy) return;
+    final targetIds = _selectedDeletableDownloadIds(
+      detail.chapters.comics,
+      status,
+    );
+    if (targetIds.isEmpty) return;
+    if (!context.mounted) return;
+    final hostGeneration = _hostGeneration;
+    final detailGeneration = _detailGeneration;
+    final detailOrigin = _detailHost;
+    final actionSeq = ++_downloadActionSeq;
+    setState(() {
+      _downloadBusy = true;
+    });
+    try {
+      final confirm = await confirmDialog(
+        context,
+        '删除下载',
+        '确定删除已选中的 ${targetIds.length} 话本地下载吗？',
+      );
+      if (!mounted || !context.mounted) return;
+      if (!confirm) return;
+      if (!_isCurrentDetailScope(
+        detailGeneration: detailGeneration,
+        hostGeneration: hostGeneration,
+        expectedHost: detailOrigin,
+      )) {
+        _showDetailFeedback('分流已切换，已取消本次删除');
+        return;
+      }
+      try {
+        await methods.deleteDownloadsByIds(targetIds);
+      } catch (_) {
+        if (mounted &&
+            _isCurrentDetailScope(
+              detailGeneration: detailGeneration,
+              hostGeneration: hostGeneration,
+              expectedHost: detailOrigin,
+            )) {
+          _showDetailFeedback('删除下载失败，请稍后重试');
+        }
+        return;
+      }
+      if (!mounted || !context.mounted) return;
+      if (_isCurrentDetailScope(
+        detailGeneration: detailGeneration,
+        hostGeneration: hostGeneration,
+        expectedHost: detailOrigin,
+      )) {
+        setState(() {
+          _clearChapterMultiSelectState();
+        });
+        unawaited(_refreshDownloadStatus(_detailFuture));
+      }
+      defaultToast(context, '已删除 ${targetIds.length} 话下载');
+    } finally {
+      if (actionSeq == _downloadActionSeq) {
+        if (mounted) {
+          setState(() {
+            _downloadBusy = false;
+          });
+        } else {
+          _downloadBusy = false;
+        }
+      }
+    }
+  }
+
   Widget _buildStaleSourceBanner(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     return Container(
@@ -1504,11 +1842,9 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
                     title: _buildHeaderTitle(),
                     labels: labels,
                     chapterCount: chapters.length,
-                    comicId: widget.comicSimple.id > 0
-                        ? widget.comicSimple.id
-                        : null,
-                    onCopyComicId: widget.comicSimple.id > 0
-                        ? () => unawaited(_copyComicId())
+                    jmId: _jmId,
+                    onCopyJmId: _jmId != null
+                        ? () => unawaited(_copyJmId(_jmId!))
                         : null,
                     uploader: _buildUploader(
                       context: context,
@@ -1579,38 +1915,9 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
                   ),
                 if (description.isNotEmpty)
                   SliverToBoxAdapter(
-                    child: Container(
+                    child: ComicDescriptionCard(
+                      description: description,
                       margin: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: Colors.grey.withAlpha(20),
-                        borderRadius: const BorderRadius.all(
-                          Radius.circular(6.0),
-                        ),
-                      ),
-                      child: GestureDetector(
-                        onLongPress: () {
-                          confirmCopy(context, description);
-                        },
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '简介',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.bold,
-                                color: subColor,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            CcText(
-                              description,
-                              style: const TextStyle(fontSize: 13, height: 1.4),
-                            ),
-                          ],
-                        ),
-                      ),
                     ),
                   ),
                 SliverToBoxAdapter(
@@ -2111,12 +2418,13 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
     _showDetailFeedback(copied ? '已复制链接' : '无法复制链接');
   }
 
-  Future<void> _copyComicId() async {
-    final id = widget.comicSimple.id;
-    if (id <= 0) return;
+  Future<void> _copyJmId(String jmId) async {
+    final normalized = normalizeJmNumericId(jmId);
+    if (normalized == null) return;
+    final text = 'JM$normalized';
     var copied = false;
     try {
-      await Clipboard.setData(ClipboardData(text: '$id'));
+      await Clipboard.setData(ClipboardData(text: text));
       copied = true;
     } on PlatformException {
       // Clipboard unavailable.
@@ -2124,7 +2432,52 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
       // Platform does not support clipboard.
     }
     if (!mounted) return;
-    _showDetailFeedback(copied ? '已复制编号 #$id' : '无法复制编号');
+    _showDetailFeedback(copied ? '已复制 $text' : '无法复制 JM 号');
+  }
+
+  Future<void> _loadCachedJmId() async {
+    final comicId = widget.comicSimple.id;
+    final generation = _jmIdGeneration;
+    if (comicId <= 0) {
+      if (_jmId != null && mounted) {
+        setState(() {
+          _jmId = null;
+        });
+      }
+      return;
+    }
+    final cached = await loadCachedJmId(comicId);
+    if (!mounted ||
+        generation != _jmIdGeneration ||
+        widget.comicSimple.id != comicId) {
+      return;
+    }
+    if (cached != _jmId) {
+      setState(() {
+        _jmId = cached;
+      });
+    }
+  }
+
+  Future<void> _triggerJmIdLookupInBackground() async {
+    final comicId = widget.comicSimple.id;
+    final title = widget.comicSimple.title;
+    final generation = _jmIdGeneration;
+    if (comicId <= 0 || title.trim().isEmpty) return;
+    final resolved = await resolveJmIdForComicInBackground(
+      comicId: comicId,
+      title: title,
+    );
+    if (!mounted ||
+        generation != _jmIdGeneration ||
+        widget.comicSimple.id != comicId ||
+        resolved == null ||
+        resolved == _jmId) {
+      return;
+    }
+    setState(() {
+      _jmId = resolved;
+    });
   }
 
   void _showDetailFeedback(String message, {Key? key, SnackBarAction? action}) {
@@ -2933,6 +3286,8 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
         },
       ),
     );
+    // Fire-and-forget: never block entering the reader.
+    unawaited(_triggerJmIdLookupInBackground());
   }
 
   void _clearChapterMultiSelectState() {
@@ -3273,6 +3628,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
                   outerContext: outerContext,
                   detail: detail,
                   visibleEntries: visibleEntries,
+                  progress: progress,
                   downloadStatus: downloadStatus,
                 ),
             ],
@@ -3346,7 +3702,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
             final double minCardHeight = math.min(120.0, maxHeight);
             final double headerEstimate =
                 (hasResume ? 172.0 : 128.0) +
-                (_chapterMultiSelectMode ? 52.0 : 0.0);
+                (_chapterMultiSelectMode ? 96.0 : 0.0);
             final double estimatedHeight =
                 (chapters.isEmpty
                         ? 216.0
@@ -3926,14 +4282,60 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
     required BuildContext outerContext,
     required site.ComicDetailResult detail,
     required List<({int sourceIndex, ComicSimple chapter})> visibleEntries,
+    required _SeriesProgress progress,
     required _ComicDownloadStatus? downloadStatus,
   }) {
     final theme = Theme.of(outerContext);
     final colorScheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
+    final chapters = detail.chapters.comics;
     final selectedCount = _selectedChapterIds.length;
+    final hasSelectedUnread = _selectedChapterIds.any(
+      (id) => !progress.logs.containsKey(id),
+    );
+    final hasSelectedRead = _selectedChapterIds.any(
+      (id) => progress.logs.containsKey(id),
+    );
+    final minSelectedIndex = _minSelectedSourceIndex(chapters);
+    final deletableIds = _selectedDeletableDownloadIds(
+      chapters,
+      downloadStatus,
+    );
+    final canMarkRead =
+        selectedCount > 0 && hasSelectedUnread && !_chapterBulkActionBusy;
+    final canMarkUnread =
+        selectedCount > 0 && hasSelectedRead && !_chapterBulkActionBusy;
+    final canMarkPreviousRead =
+        minSelectedIndex != null &&
+        minSelectedIndex > 0 &&
+        !_chapterBulkActionBusy;
     final canDownload =
-        selectedCount > 0 && downloadStatus != null && !_enqueuingDownload;
+        selectedCount > 0 &&
+        downloadStatus != null &&
+        !_enqueuingDownload &&
+        !_downloadBusy &&
+        !_chapterBulkActionBusy;
+    final canDeleteDownloads =
+        deletableIds.isNotEmpty &&
+        downloadStatus != null &&
+        !_enqueuingDownload &&
+        !_downloadBusy &&
+        !_chapterBulkActionBusy;
+
+    ButtonStyle pillStyle({
+      required bool enabled,
+      required Color bg,
+      required Color fg,
+    }) {
+      return TextButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        foregroundColor: fg,
+        backgroundColor: enabled ? bg : colorScheme.surfaceContainerHighest,
+        disabledForegroundColor: colorScheme.onSurfaceVariant,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        shape: const StadiumBorder(),
+      );
+    }
 
     return Container(
       key: comicInfoChapterSheetSelectionBarKey,
@@ -3952,58 +4354,129 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
         ),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      child: Wrap(
-        spacing: 6,
-        runSpacing: 4,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        alignment: WrapAlignment.spaceBetween,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            '已选 $selectedCount 话',
-            maxLines: 1,
-            softWrap: false,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-              color: colorScheme.onSurface,
-            ),
-          ),
           Wrap(
-            spacing: 4,
+            spacing: 6,
             runSpacing: 4,
             crossAxisAlignment: WrapCrossAlignment.center,
+            alignment: WrapAlignment.spaceBetween,
             children: [
-              TextButton(
-                key: comicInfoChapterSheetSelectAllVisibleKey,
-                onPressed: visibleEntries.isEmpty
-                    ? null
-                    : () {
-                        setState(() {
-                          for (final entry in visibleEntries) {
-                            _selectedChapterIds.add(entry.chapter.id);
-                          }
-                        });
-                      },
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
+              Text(
+                '已选 $selectedCount 话',
+                maxLines: 1,
+                softWrap: false,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: colorScheme.onSurface,
                 ),
-                child: const Text('全选当前'),
               ),
-              TextButton(
-                key: comicInfoChapterSheetClearSelectionKey,
-                onPressed: selectedCount == 0
-                    ? null
-                    : () {
-                        setState(() {
-                          _selectedChapterIds.clear();
-                        });
-                      },
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
+              Wrap(
+                spacing: 4,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TextButton(
+                    key: comicInfoChapterSheetSelectAllVisibleKey,
+                    onPressed: visibleEntries.isEmpty || _chapterBulkActionBusy
+                        ? null
+                        : () {
+                            setState(() {
+                              for (final entry in visibleEntries) {
+                                _selectedChapterIds.add(entry.chapter.id);
+                              }
+                            });
+                          },
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    child: const Text('全选当前'),
+                  ),
+                  TextButton(
+                    key: comicInfoChapterSheetClearSelectionKey,
+                    onPressed: selectedCount == 0 || _chapterBulkActionBusy
+                        ? null
+                        : () {
+                            setState(() {
+                              _selectedChapterIds.clear();
+                            });
+                          },
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    child: const Text('清空'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              TextButton.icon(
+                key: comicInfoChapterSheetMarkReadKey,
+                onPressed: canMarkRead
+                    ? () => unawaited(
+                        _handleMarkSelectedRead(
+                          outerContext,
+                          chapters,
+                          progress,
+                        ),
+                      )
+                    : null,
+                icon: const Icon(Icons.done_all_rounded, size: 15),
+                label: const Text('标记已读'),
+                style: pillStyle(
+                  enabled: canMarkRead,
+                  bg: colorScheme.secondaryContainer,
+                  fg: colorScheme.onSecondaryContainer,
                 ),
-                child: const Text('清空'),
+              ),
+              TextButton.icon(
+                key: comicInfoChapterSheetMarkUnreadKey,
+                onPressed: canMarkUnread
+                    ? () => unawaited(
+                        _handleMarkSelectedUnread(
+                          outerContext,
+                          chapters,
+                          progress,
+                        ),
+                      )
+                    : null,
+                icon: const Icon(Icons.remove_done_rounded, size: 15),
+                label: const Text('标记未读'),
+                style: pillStyle(
+                  enabled: canMarkUnread,
+                  bg: colorScheme.secondaryContainer,
+                  fg: colorScheme.onSecondaryContainer,
+                ),
+              ),
+              TextButton.icon(
+                key: comicInfoChapterSheetMarkPreviousReadKey,
+                onPressed: canMarkPreviousRead
+                    ? () => unawaited(
+                        _handleMarkPreviousRead(
+                          outerContext,
+                          chapters,
+                          progress,
+                        ),
+                      )
+                    : null,
+                icon: const Icon(Icons.vertical_align_top_rounded, size: 15),
+                label: const Text('标记此前已读'),
+                style: pillStyle(
+                  enabled: canMarkPreviousRead,
+                  bg: colorScheme.secondaryContainer,
+                  fg: colorScheme.onSecondaryContainer,
+                ),
               ),
               TextButton.icon(
                 key: comicInfoChapterSheetDownloadSelectedKey,
@@ -4018,18 +4491,29 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
                     : null,
                 icon: const Icon(Icons.download_outlined, size: 15),
                 label: const Text('下载所选'),
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  foregroundColor: colorScheme.onPrimary,
-                  backgroundColor: canDownload
-                      ? colorScheme.primary
-                      : colorScheme.surfaceContainerHighest,
-                  disabledForegroundColor: colorScheme.onSurfaceVariant,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  shape: const StadiumBorder(),
+                style: pillStyle(
+                  enabled: canDownload,
+                  bg: colorScheme.primary,
+                  fg: colorScheme.onPrimary,
+                ),
+              ),
+              TextButton.icon(
+                key: comicInfoChapterSheetDeleteSelectedKey,
+                onPressed: canDeleteDownloads
+                    ? () => unawaited(
+                        _handleDeleteSelectedDownloads(
+                          outerContext,
+                          detail,
+                          downloadStatus,
+                        ),
+                      )
+                    : null,
+                icon: const Icon(Icons.delete_outline_rounded, size: 15),
+                label: const Text('删除下载'),
+                style: pillStyle(
+                  enabled: canDeleteDownloads,
+                  bg: colorScheme.errorContainer,
+                  fg: colorScheme.onErrorContainer,
                 ),
               ),
             ],
@@ -4460,38 +4944,51 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
   }
 
   Widget _buildTag(String tag) {
-    return CcBuilder(
-      (context) => ComicDetailTagChip(
-        tag: tag,
-        label: ccConvert(tag),
-        onSearch: (rawTag) {
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (BuildContext context) {
-                return BrowserScreen(tag: rawTag);
-              },
-            ),
-          );
-        },
-        onSearchKeyword: (rawTag) {
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (BuildContext context) {
-                return SearchScreen(keyword: rawTag);
-              },
-            ),
-          );
-        },
-        onExcludeTag: (rawTag) {
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (BuildContext context) {
-                return SearchScreen(initialExcludedTags: <String>[rawTag]);
-              },
-            ),
-          );
-        },
-      ),
+    return ListenableBuilder(
+      listenable: labTagRecommendController,
+      builder: (context, _) {
+        final recommendEnabled = labTagRecommendController.isEnabled;
+        return CcBuilder(
+          (context) => ComicDetailTagChip(
+            tag: tag,
+            label: ccConvert(tag),
+            onSearch: (rawTag) {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (BuildContext context) {
+                    return BrowserScreen(tag: rawTag);
+                  },
+                ),
+              );
+            },
+            onSearchKeyword: (rawTag) {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (BuildContext context) {
+                    return SearchScreen(keyword: rawTag);
+                  },
+                ),
+              );
+            },
+            onExcludeTag: (rawTag) {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (BuildContext context) {
+                    return SearchScreen(initialExcludedTags: <String>[rawTag]);
+                  },
+                ),
+              );
+            },
+            onExcludeInPreferences: recommendEnabled
+                ? (rawTag) {
+                    unawaited(
+                      addExcludedTagToRecommendWithUndo(context, tag: rawTag),
+                    );
+                  }
+                : null,
+          ),
+        );
+      },
     );
   }
 }
@@ -4525,11 +5022,10 @@ class _ComicInfoSecondaryActionsState
   bool _optInRequested = false;
   bool _showRecommendFeedback = false;
 
-  bool get _hasEligibleTags =>
-      widget.comic.id > 0 && widget.tags.any((tag) => tag.trim().isNotEmpty);
+  bool get _hasEligibleFeedback => widget.comic.id > 0;
 
   void _syncRecommendState() {
-    final eligible = _hasEligibleTags;
+    final eligible = _hasEligibleFeedback;
     if (eligible && !_listeningRecommend) {
       labTagRecommendController.addListener(_onRecommendChanged);
       _listeningRecommend = true;
@@ -4547,7 +5043,7 @@ class _ComicInfoSecondaryActionsState
   }
 
   void _onRecommendChanged() {
-    final next = _hasEligibleTags && labTagRecommendController.isEnabled;
+    final next = _hasEligibleFeedback && labTagRecommendController.isEnabled;
     if (next != _showRecommendFeedback && mounted) {
       setState(() {
         _showRecommendFeedback = next;

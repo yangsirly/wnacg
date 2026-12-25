@@ -127,6 +127,8 @@ class _BrowserScreenState extends State<BrowserScreen>
             reqCate.isEmpty
         ? '$reqHost:updates:$reqTag:$reqCate'
         : null;
+    final applyFeedExclusions =
+        uploader == null && widget.inMainTab && reqTag.isEmpty;
     return Scaffold(
       appBar: buildMainTabAppBar(
         context: context,
@@ -157,7 +159,7 @@ class _BrowserScreenState extends State<BrowserScreen>
                       requestOrigin: reqHost,
                       generation: reqGeneration,
                       page: page,
-                      updatesFeed: updatesScope != null,
+                      updatesFeed: applyFeedExclusions,
                     )
                   : (page) => _fetchUploaderPage(uploader, page),
               showViewedMark: true,
@@ -235,11 +237,13 @@ class _BrowserScreenState extends State<BrowserScreen>
         observeLoadedCreatorPage(result.comics).catchError((Object _) {}),
       );
     }
-    if (!updatesFeed || !discoverFeedExclusionsEnabled) return result;
-    final rules = await discoverFeedRuleCache.load(
-      DiscoverSource.updates,
-      () => discoverRuleRepository.load(DiscoverSource.updates),
-    );
+    if (!updatesFeed) return result;
+    final rules = discoverFeedExclusionsEnabled
+        ? await discoverFeedRuleCache.load(
+            DiscoverSource.updates,
+            () => discoverRuleRepository.load(DiscoverSource.updates),
+          )
+        : DiscoverRuleSet.empty;
     if (!mounted ||
         generation != _feedGeneration ||
         tag != _tag ||
@@ -255,9 +259,15 @@ class _BrowserScreenState extends State<BrowserScreen>
             normalizeDiscoverOrigin(host)) {
       return result;
     }
-    discoverFilterMetadata.setRules(DiscoverSource.updates, rules);
+    final effectiveRules = discoverFeedExclusionsEnabled
+        ? rules
+        : DiscoverRuleSet.empty;
+    discoverFilterMetadata.setRules(DiscoverSource.updates, effectiveRules);
     discoverFilterMetadata.setBridgedNeedsMetadata(bridged.needsTagMetadata);
-    if (!discoverFeedExclusionsEnabled) {
+    if (!feedExclusionsActiveFor(
+      discoverRules: effectiveRules,
+      bridgedPreferences: bridged,
+    )) {
       return result;
     }
     final matcher = await discoverMatcherProvider.ensureLoaded();
@@ -270,11 +280,11 @@ class _BrowserScreenState extends State<BrowserScreen>
       return result;
     }
     final visible = await filterLoadedFeed(
-      enabled: discoverFeedExclusionsEnabled,
+      enabled: true,
       origin: requestOrigin,
       source: DiscoverSource.updates,
       comics: result.comics,
-      rules: rules,
+      rules: effectiveRules,
       matcher: matcher,
       bridgedPreferences: bridged,
       channelKey: tag.isNotEmpty

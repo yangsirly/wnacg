@@ -163,6 +163,92 @@ void main() {
         isFalse,
       );
     });
+
+    test('maps persisted wide-page flags onto ReaderWidePageMode with split precedence', () {
+      expect(
+        resolveReaderWidePageMode(
+          splitWidePages: false,
+          rotateWidePages: false,
+        ),
+        ReaderWidePageMode.keep,
+      );
+      expect(
+        resolveReaderWidePageMode(
+          splitWidePages: true,
+          rotateWidePages: false,
+        ),
+        ReaderWidePageMode.split,
+      );
+      expect(
+        resolveReaderWidePageMode(
+          splitWidePages: false,
+          rotateWidePages: true,
+        ),
+        ReaderWidePageMode.rotate,
+      );
+      // Legacy both-true config maps to split, matching shouldRotateWidePageInPortrait.
+      expect(
+        resolveReaderWidePageMode(
+          splitWidePages: true,
+          rotateWidePages: true,
+        ),
+        ReaderWidePageMode.split,
+      );
+    });
+
+    test('normalizeSinglePageWideGalleryStamp ignores inactive flags', () {
+      // When split is off and rotate is off, toggling invert or widePageCount causes zero churn.
+      final keepBase = normalizeSinglePageWideGalleryStamp(
+        splitWidePages: false,
+        invertWideSplit: false,
+        rotateWidePages: false,
+        widePageCount: 0,
+      );
+      final keepInvertTrue = normalizeSinglePageWideGalleryStamp(
+        splitWidePages: false,
+        invertWideSplit: true,
+        rotateWidePages: false,
+        widePageCount: 5,
+      );
+      expect(keepInvertTrue, keepBase);
+
+      // When split is on, toggling rotateWidePages causes zero churn, while invert changes stamp.
+      final splitBase = normalizeSinglePageWideGalleryStamp(
+        splitWidePages: true,
+        invertWideSplit: false,
+        rotateWidePages: false,
+        widePageCount: 2,
+      );
+      final splitRotateTrue = normalizeSinglePageWideGalleryStamp(
+        splitWidePages: true,
+        invertWideSplit: false,
+        rotateWidePages: true,
+        widePageCount: 2,
+      );
+      final splitInvertTrue = normalizeSinglePageWideGalleryStamp(
+        splitWidePages: true,
+        invertWideSplit: true,
+        rotateWidePages: false,
+        widePageCount: 2,
+      );
+      expect(splitRotateTrue, splitBase);
+      expect(splitInvertTrue, isNot(splitBase));
+
+      // When rotate is on and split is off, toggling invert causes zero churn.
+      final rotateBase = normalizeSinglePageWideGalleryStamp(
+        splitWidePages: false,
+        invertWideSplit: false,
+        rotateWidePages: true,
+        widePageCount: 2,
+      );
+      final rotateInvertTrue = normalizeSinglePageWideGalleryStamp(
+        splitWidePages: false,
+        invertWideSplit: true,
+        rotateWidePages: true,
+        widePageCount: 2,
+      );
+      expect(rotateInvertTrue, rotateBase);
+    });
   });
 
   group('Two-page spread pairing with wide pages', () {

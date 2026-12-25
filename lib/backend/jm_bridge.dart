@@ -393,72 +393,85 @@ Future<JmAlbumMetadata> fetchJmAlbumMetadata(
   if (staticHosts.isEmpty) {
     throw const JmBridgeHostNotAllowedException('没有可用的 JM 地址');
   }
-  final owned = client == null && _injectedJmClient == null;
-  final effectiveClient = client ?? _injectedJmClient ?? http.Client();
+  final injectedClient = client ?? _injectedJmClient;
+  final effectiveClient = injectedClient ?? sharedJmHttpClient();
   final triedHosts = <String>{};
   final challengedHosts = <String>{};
   JmBridgeException? lastError;
   JmBridgeHostNotAllowedException? unsafeRedirect;
   JmBridgeChallengeException? challenge;
-  try {
-    final discoveryBudget = Duration(microseconds:
-        (htmlBudget.inMicroseconds ~/ 4).clamp(0, 2000000).toInt());
-    final provider = hostProvider ?? (identical(allowedHosts, defaultJmMetadataHosts)
-        ? () => JmPublishPageHostProvider(
-            client: effectiveClient, timeout: discoveryBudget)()
-        : null);
-    var advertised = const <String>[];
-    if (provider != null && discoveryBudget > Duration.zero) {
-      try {
-        advertised = await Future<List<String>>.sync(provider).timeout(discoveryBudget);
-      } catch (_) {
-        // An injected provider is fallible too; reserve time for static routes.
+  final discoveryBudget = Duration(
+    microseconds: (htmlBudget.inMicroseconds ~/ 4).clamp(0, 2000000).toInt(),
+  );
+  final provider =
+      hostProvider ??
+      (identical(allowedHosts, defaultJmMetadataHosts)
+          ? () => defaultJmPublishPageHostProvider(
+              overrideClient: injectedClient,
+            )
+          : null);
+  var advertised = const <String>[];
+  if (provider != null && discoveryBudget > Duration.zero) {
+    try {
+      advertised = await Future<List<String>>.sync(
+        provider,
+      ).timeout(discoveryBudget);
+    } catch (_) {
+      // An injected provider is fallible too; reserve time for static routes.
+    }
+  }
+  final ordered = <String>{};
+  for (final raw in advertised) {
+    final host = raw.trim().toLowerCase();
+    if (isJmPublishPageHost(host)) continue;
+    if (staticHosts.contains(host) || isValidJmDynamicHost(host)) {
+      ordered.add(host);
+    }
+    if (ordered.length >= _maxHosts - 1) break; // Reserve a static fallback.
+  }
+  ordered.addAll(staticHosts);
+  final candidates = ordered.take(_maxHosts).toList();
+  final allowed = candidates.toSet();
+  for (final host in candidates) {
+    if (triedHosts.contains(host)) continue;
+    final remaining = htmlBudget - (clock.elapsed - htmlStartedAt);
+    if (remaining <= Duration.zero || triedHosts.length >= _maxHosts) break;
+    final routesLeft = candidates.where((h) => !triedHosts.contains(h)).length;
+    final routeBudget = Duration(
+      microseconds: remaining.inMicroseconds ~/ routesLeft,
+    );
+    try {
+      final response = await _cookieLessGetHtml(
+        initialUri: Uri.https(host, '/album/$id/'),
+        allowedHosts: allowed,
+        triedHosts: triedHosts,
+        expectedId: id,
+        client: effectiveClient,
+        timeout: routeBudget,
+      );
+      final metadata = parseJmAlbumMetadata(
+        response.body,
+        expectedId: id,
+        sourceUri: response.finalUri,
+      );
+      if (clock.elapsed - htmlStartedAt >= htmlBudget) {
+        throw TimeoutException('JM overall deadline');
       }
+      return metadata;
+    } on JmBridgeChallengeException catch (error) {
+      challengedHosts.add(error.uri!.host);
+      challenge = error;
+    } on JmBridgeHttpException catch (error) {
+      if (error.statusCode == 429) rethrow;
+      lastError = error;
+    } on JmBridgeHostNotAllowedException catch (error) {
+      unsafeRedirect = error;
+    } on JmBridgeException catch (error) {
+      lastError = error;
+    } on Exception {
+      // Includes ClientException, Socket/TLS errors, timeouts and body errors.
+      lastError = const JmBridgeException('JM 镜像连接失败或超时，请稍后重试');
     }
-    final ordered = <String>{};
-    for (final raw in advertised) {
-      final host = raw.trim().toLowerCase();
-      if (isJmPublishPageHost(host)) continue;
-      if (staticHosts.contains(host) || isValidJmDynamicHost(host)) ordered.add(host);
-      if (ordered.length >= _maxHosts - 1) break; // Reserve a static fallback.
-    }
-    ordered.addAll(staticHosts);
-    final candidates = ordered.take(_maxHosts).toList();
-    final allowed = candidates.toSet();
-    for (final host in candidates) {
-      if (triedHosts.contains(host)) continue;
-      final remaining = htmlBudget - (clock.elapsed - htmlStartedAt);
-      if (remaining <= Duration.zero || triedHosts.length >= _maxHosts) break;
-      final routesLeft = candidates.where((h) => !triedHosts.contains(h)).length;
-      final routeBudget = Duration(microseconds: remaining.inMicroseconds ~/ routesLeft);
-      try {
-        final response = await _cookieLessGetHtml(
-            initialUri: Uri.https(host, '/album/$id/'), allowedHosts: allowed,
-            triedHosts: triedHosts, expectedId: id, client: effectiveClient,
-            timeout: routeBudget);
-        final metadata = parseJmAlbumMetadata(response.body,
-            expectedId: id, sourceUri: response.finalUri);
-        if (clock.elapsed - htmlStartedAt >= htmlBudget) {
-          throw TimeoutException('JM overall deadline');
-        }
-        return metadata;
-      } on JmBridgeChallengeException catch (error) {
-        challengedHosts.add(error.uri!.host);
-        challenge = error;
-      } on JmBridgeHttpException catch (error) {
-        if (error.statusCode == 429) rethrow;
-        lastError = error;
-      } on JmBridgeHostNotAllowedException catch (error) {
-        unsafeRedirect = error;
-      } on JmBridgeException catch (error) {
-        lastError = error;
-      } on Exception {
-        // Includes ClientException, Socket/TLS errors, timeouts and body errors.
-        lastError = const JmBridgeException('JM 镜像连接失败或超时，请稍后重试');
-      }
-    }
-  } finally {
-    if (owned) effectiveClient.close();
   }
   if (challengedHosts.isNotEmpty) {
     final total = triedHosts.length;

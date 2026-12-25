@@ -14,6 +14,7 @@ import 'package:wnacg/backend/cloud_sync/cloud_sync_crypto.dart';
 const int cloudSyncPlainLimitBytes = 2 * 1024 * 1024;
 const int cloudSyncHistoryPlainLimitBytes = 4 * 1024 * 1024;
 const int _maxUncompressedBytes = 8 * 1024 * 1024;
+final ZLibEncoder _envelopeGzipEncoder = ZLibEncoder(gzip: true, level: 0);
 
 class OpenedCloudSyncEnvelope {
   final Uint8List plaintext;
@@ -61,7 +62,7 @@ Uint8List sealCloudSyncEnvelope({
     ..add(nonce)
     ..add(tag)
     ..add(ciphertext);
-  return Uint8List.fromList(gzip.encode(env.toBytes()));
+  return Uint8List.fromList(_envelopeGzipEncoder.convert(env.toBytes()));
 }
 
 OpenedCloudSyncEnvelope openCloudSyncEnvelope({

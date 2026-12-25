@@ -3,18 +3,23 @@ import 'dart:async';
 import 'package:wnacg/backend/convert.dart';
 
 import 'creator_watch.dart'
-    show CreatorTitleEvidence, WatchedArtist, matchWatchedCreatorTitle;
+    show
+        WatchedArtist,
+        creatorWatchMarkerBoost,
+        creatorWatchTitleBoost,
+        registerCreatorWatchZhConverterProvider,
+        scoreWatchedCreatorBoost;
 import 'discover_filter.dart';
 import 'discover_models.dart';
 import 'recommend_preference_bridge.dart';
 
 /// Bounded additive boost for a comic whose title matches a user-confirmed
 /// [WatchedArtist] via an explicit artist marker (e.g. `[Circle (Artist)]`).
-const double discoverCreatorWatchMarkerBoost = 0.35;
+const double discoverCreatorWatchMarkerBoost = creatorWatchMarkerBoost;
 
 /// Bounded additive boost for a comic whose title matches a user-confirmed
 /// [WatchedArtist] via unstructured title text.
-const double discoverCreatorWatchTitleBoost = 0.20;
+const double discoverCreatorWatchTitleBoost = creatorWatchTitleBoost;
 
 final RegExp _discoverWhitespacePattern = RegExp(r'\s+');
 
@@ -27,6 +32,8 @@ class DiscoverTextMatcher {
     : _t2sConverter = t2sConverter;
 
   bool get supportsZhScriptFolding => _t2sConverter != null;
+
+  ZhConverter? get t2sConverter => _t2sConverter;
 
   /// Normalizes whitespace and ASCII letter case without script conversion.
   static String normalizeRaw(String input) {
@@ -506,6 +513,8 @@ class DiscoverMatcherProvider {
   DiscoverTextMatcher get current =>
       DiscoverTextMatcher(t2sConverter: _converter);
 
+  ZhConverter? get currentConverter => _converter;
+
   bool get loadFailed => _loadFailed;
 
   Future<DiscoverTextMatcher> ensureLoaded() {
@@ -555,7 +564,13 @@ class DiscoverMatcherProvider {
 }
 
 final DiscoverMatcherProvider discoverMatcherProvider =
-    DiscoverMatcherProvider();
+    _createDiscoverMatcherProvider();
+
+DiscoverMatcherProvider _createDiscoverMatcherProvider() {
+  final provider = DiscoverMatcherProvider();
+  registerCreatorWatchZhConverterProvider(() => provider.currentConverter);
+  return provider;
+}
 
 /// Opt-in, in-memory recommendation ordering for the already loaded Discover
 /// candidates. This does not alter [DiscoverTextMatcher.evaluate] or its order.
@@ -659,9 +674,10 @@ class DiscoverRecommendationMatcher {
             );
       final creatorResult = activeWatchedArtists.isEmpty
           ? (boost: 0.0, matchedCreators: const <String>[])
-          : _scoreWatchedCreatorBoost(
+          : scoreWatchedCreatorBoost(
               evaluated.item.comic.title,
               activeWatchedArtists,
+              zhConverter: textMatcher.t2sConverter,
             );
       final prefScore = prefResult.score + creatorResult.boost;
       final recommendation = DiscoverRecommendation(
@@ -755,50 +771,6 @@ class DiscoverRecommendationMatcher {
     }
 
     return List<DiscoverRecommendation>.unmodifiable(ranked.take(limit));
-  }
-
-  ({double boost, List<String> matchedCreators}) _scoreWatchedCreatorBoost(
-    String title,
-    List<WatchedArtist> watchedArtists,
-  ) {
-    if (title.isEmpty || watchedArtists.isEmpty) {
-      return (boost: 0.0, matchedCreators: const <String>[]);
-    }
-    var best = 0.0;
-    final markerMatched = <String>[];
-    final titleMatched = <String>[];
-    final seen = <String>{};
-    for (final artist in watchedArtists) {
-      final match = matchWatchedCreatorTitle(title, artist);
-      if (match == null) {
-        continue;
-      }
-      final isMarker = match.evidence == CreatorTitleEvidence.artistMarker;
-      final boost = isMarker
-          ? discoverCreatorWatchMarkerBoost
-          : discoverCreatorWatchTitleBoost;
-      if (boost > best) {
-        best = boost;
-      }
-      final name = artist.name.trim();
-      if (name.isNotEmpty && seen.add(name.toLowerCase())) {
-        if (isMarker) {
-          markerMatched.add(name);
-        } else {
-          titleMatched.add(name);
-        }
-      }
-    }
-    if (best <= 0.0) {
-      return (boost: 0.0, matchedCreators: const <String>[]);
-    }
-    return (
-      boost: best,
-      matchedCreators: List<String>.unmodifiable(<String>[
-        ...markerMatched,
-        ...titleMatched,
-      ]),
-    );
   }
 
   List<_PreparedTagWeight> _prepareTagWeights(Map<String, double> weights) {

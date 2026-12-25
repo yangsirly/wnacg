@@ -1,6 +1,6 @@
-import 'dart:convert' show ascii, jsonEncode, utf8;
-import 'dart:io' hide BytesBuilder;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:convert' show jsonEncode, utf8;
+import 'dart:io';
+import 'dart:typed_data' show Uint8List;
 
 import 'package:another_xlider/another_xlider.dart';
 import 'package:crypto/crypto.dart';
@@ -41,6 +41,8 @@ import 'package:wnacg/screens/file_photo_view_screen.dart';
 import 'package:wnacg/screens/init_screen.dart';
 import 'package:zoomable_positioned_list/zoomable_positioned_list.dart'
     as zoomable;
+
+import '../tool/synthetic_png.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -1352,62 +1354,13 @@ Uint8List _createTestPng({
   required int width,
   required int height,
   required int seed,
-}) {
-  final raw = BytesBuilder(copy: false);
-  for (var y = 0; y < height; y++) {
-    raw.addByte(0);
-    for (var x = 0; x < width; x++) {
-      raw
-        ..addByte((seed * 37 + x * 17 + y * 9) & 0xFF)
-        ..addByte((seed * 73 + x * 11 + y * 13) & 0xFF)
-        ..addByte((seed * 19 + x * 23 + y * 5) & 0xFF)
-        ..addByte(0xFF);
-    }
-  }
-  final ihdr = BytesBuilder(copy: false)
-    ..add(_uint32be(width))
-    ..add(_uint32be(height))
-    ..addByte(8)
-    ..addByte(6)
-    ..addByte(0)
-    ..addByte(0)
-    ..addByte(0);
-  final idat = zlib.encode(raw.toBytes());
-  final out = BytesBuilder(copy: false)
-    ..add(const <int>[137, 80, 78, 71, 13, 10, 26, 10])
-    ..add(_pngChunk('IHDR', ihdr.toBytes()))
-    ..add(_pngChunk('IDAT', idat))
-    ..add(_pngChunk('IEND', const <int>[]));
-  return out.toBytes();
-}
-
-Uint8List _pngChunk(String type, List<int> data) {
-  final typeBytes = ascii.encode(type);
-  final crcInput = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  final out = BytesBuilder(copy: false)
-    ..add(_uint32be(data.length))
-    ..add(typeBytes)
-    ..add(data)
-    ..add(_uint32be(_crc32(crcInput.toBytes())));
-  return out.toBytes();
-}
-
-List<int> _uint32be(int v) => <int>[
-  (v >> 24) & 0xFF,
-  (v >> 16) & 0xFF,
-  (v >> 8) & 0xFF,
-  v & 0xFF,
-];
-
-int _crc32(List<int> bytes) {
-  var crc = 0xFFFFFFFF;
-  for (final b in bytes) {
-    crc ^= b;
-    for (var i = 0; i < 8; i++) {
-      crc = (crc & 1) != 0 ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
-    }
-  }
-  return crc ^ 0xFFFFFFFF;
-}
+}) => encodeRgbaPng(
+  width: width,
+  height: height,
+  pixelAt: (x, y) => (
+    (seed * 37 + x * 17 + y * 9) & 0xFF,
+    (seed * 73 + x * 11 + y * 13) & 0xFF,
+    (seed * 19 + x * 23 + y * 5) & 0xFF,
+    0xFF,
+  ),
+);

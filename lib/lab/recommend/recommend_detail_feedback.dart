@@ -13,8 +13,10 @@ const Key comicInfoRecommendStyleKey = Key('COMIC_INFO_RECOMMEND_STYLE');
 /// Compact opt-in feedback buttons for [ComicInfoScreen].
 ///
 /// Renders nothing when the reading preference experiment is disabled (default)
-/// or when the work has no tags. Only checks the experiment's own KV key
-/// (`lab_tag_recommend_v1`) and never reads history, downloads, or shelf markers.
+/// or when [comicId] is invalid. Untagged works still render the work-level
+/// dislike control so users can hide unwanted untagged comics across feeds.
+/// Only checks the experiment's own KV key (`lab_tag_recommend_v1`) and never
+/// reads history, downloads, or shelf markers.
 class RecommendDetailFeedbackButtons extends StatefulWidget {
   final int comicId;
   final List<String> tags;
@@ -74,9 +76,7 @@ class _RecommendDetailFeedbackButtonsState
       return const SizedBox.shrink();
     }
     final normalizedTags = normalizeRecommendTagList(widget.tags);
-    if (normalizedTags.isEmpty) {
-      return const SizedBox.shrink();
-    }
+    final hasTags = normalizedTags.isNotEmpty;
 
     final activeVote = _controller.activeVoteFor(widget.comicId);
     final liked = activeVote == TagFeedbackVote.like;
@@ -94,8 +94,9 @@ class _RecommendDetailFeedbackButtonsState
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         minimumSize: const Size(0, 34),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        foregroundColor:
-            active ? accent : colorScheme.onSurface.withValues(alpha: 0.85),
+        foregroundColor: active
+            ? accent
+            : colorScheme.onSurface.withValues(alpha: 0.85),
         backgroundColor: active
             ? accent.withValues(alpha: isDark ? 0.18 : 0.10)
             : Colors.transparent,
@@ -104,9 +105,7 @@ class _RecommendDetailFeedbackButtonsState
               ? accent.withValues(alpha: 0.55)
               : colorScheme.onSurface.withValues(alpha: isDark ? 0.18 : 0.14),
         ),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
         textStyle: theme.textTheme.bodySmall?.copyWith(
           fontSize: 13,
           fontWeight: active ? FontWeight.w600 : FontWeight.w500,
@@ -133,11 +132,7 @@ class _RecommendDetailFeedbackButtonsState
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(
-                  Icons.tune,
-                  size: 12,
-                  color: colorScheme.onSurfaceVariant,
-                ),
+                Icon(Icons.tune, size: 12, color: colorScheme.onSurfaceVariant),
                 const SizedBox(width: 3),
                 Flexible(
                   child: Text(
@@ -154,28 +149,29 @@ class _RecommendDetailFeedbackButtonsState
             ),
           ),
         ),
-        TextButton.icon(
-          key: comicInfoRecommendLikeKey,
-          style: buildStyle(active: liked, isDislike: false),
-          onPressed: switchingStyle
-              ? null
-              : () {
-                  unawaited(
-                    toggleRecommendFeedbackWithUndo(
-                      context,
-                      workId: widget.comicId,
-                      targetVote: TagFeedbackVote.like,
-                      tags: normalizedTags,
-                      controller: _controller,
-                    ),
-                  );
-                },
-          icon: Icon(
-            liked ? Icons.thumb_up_alt : Icons.thumb_up_alt_outlined,
-            size: 15,
+        if (hasTags)
+          TextButton.icon(
+            key: comicInfoRecommendLikeKey,
+            style: buildStyle(active: liked, isDislike: false),
+            onPressed: switchingStyle
+                ? null
+                : () {
+                    unawaited(
+                      toggleRecommendFeedbackWithUndo(
+                        context,
+                        workId: widget.comicId,
+                        targetVote: TagFeedbackVote.like,
+                        tags: normalizedTags,
+                        controller: _controller,
+                      ),
+                    );
+                  },
+            icon: Icon(
+              liked ? Icons.thumb_up_alt : Icons.thumb_up_alt_outlined,
+              size: 15,
+            ),
+            label: Text(liked ? '已喜欢' : '喜欢'),
           ),
-          label: Text(liked ? '已喜欢' : '喜欢'),
-        ),
         TextButton.icon(
           key: comicInfoRecommendDislikeKey,
           style: buildStyle(active: disliked, isDislike: true),

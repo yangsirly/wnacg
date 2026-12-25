@@ -37,6 +37,7 @@ import 'package:wnacg/screens/components/comic_detail_selectable_title.dart';
 import 'package:wnacg/screens/components/comic_detail_tag_chip.dart';
 import 'package:wnacg/screens/components/quick_resume.dart';
 import 'package:wnacg/screens/download_info_screen.dart';
+import 'package:wnacg/screens/exporting_screen.dart';
 
 class _BlockingHttpOverrides extends HttpOverrides {
   int blockedRequests = 0;
@@ -765,6 +766,219 @@ void main() {
       await tester.tap(find.byKey(downloadInfoSwitchMirrorButtonKey));
       await tester.pump();
       expect(switchMirrorCalls, 1);
+
+      await _unmountAndDrain(tester);
+    },
+  );
+
+  testWidgets(
+    'completed download renders compact metadata chips, AppBar online detail, export navigation, and delete confirmation with pop',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final busy = ValueNotifier<bool>(false);
+      addTearDown(busy.dispose);
+      final sizeCompleter = Completer<int>();
+      final deletedIds = <int>[];
+      var parentPoppedBack = false;
+
+      final completedDto = _makeDownloadDto(
+        id: 810120,
+        title: '已完成离线管理测试漫画',
+        status: downloads_backend.downloadStatusSuccess,
+        pageCount: 48,
+        pageDown: 48,
+      );
+      final completedInfo = _makeDownloadInfo(
+        id: 810120,
+        title: '已完成离线管理测试漫画',
+        status: downloads_backend.downloadStatusSuccess,
+        pageCount: 48,
+        pageDown: 48,
+        labels: const <String>['同人誌'],
+        tags: const <String>['全彩'],
+        description: '离线详情管理测试简介。',
+      );
+
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        StyledToast(
+          child: MaterialApp(
+            navigatorKey: navKey,
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: const TextScaler.linear(1.35)),
+              child: child!,
+            ),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    key: const Key('OPEN_DOWNLOAD_INFO_BUTTON'),
+                    onPressed: () async {
+                      await Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => DownloadInfoScreen(
+                            completedDto,
+                            downloadBusyForTest: busy,
+                            loadDownloadInfoForTest: (_) async => completedInfo,
+                            loadDownloadSizeForTest: (_) =>
+                                sizeCompleter.future,
+                            deleteDownloadForTest: (id) async {
+                              deletedIds.add(id);
+                            },
+                          ),
+                        ),
+                      );
+                      parentPoppedBack = true;
+                    },
+                    child: const Text('打开详情'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      await tester.tap(find.byKey(const Key('OPEN_DOWNLOAD_INFO_BUTTON')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      // Metadata chips appear immediately for 已下载 and page count; size chip appears asynchronously.
+      expect(find.byKey(downloadInfoMetadataChipsKey), findsOneWidget);
+      expect(find.text('已下载'), findsOneWidget);
+      expect(find.text('48 页'), findsOneWidget);
+      expect(find.byKey(downloadInfoSizeChipKey), findsNothing);
+
+      // Complete async size lookup -> formatted size chip renders without overflow.
+      sizeCompleter.complete((86.4 * 1024 * 1024).round());
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(downloadInfoSizeChipKey), findsOneWidget);
+      expect(find.text('86.40 MB'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // AppBar actions exist for completed download.
+      expect(find.byKey(downloadInfoOnlineDetailButtonKey), findsOneWidget);
+      expect(find.byKey(downloadInfoMoreMenuButtonKey), findsOneWidget);
+
+      // Tapping AppBar online detail pushes ComicInfoScreen.
+      await tester.tap(find.byKey(downloadInfoOnlineDetailButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(ComicInfoScreen), findsOneWidget);
+      navKey.currentState!.pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 500));
+
+      // Overflow menu -> 导出漫画 pushes ExportingScreen([info.id]).
+      await tester.tap(find.byKey(downloadInfoMoreMenuButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byKey(downloadInfoExportMenuItemKey), findsOneWidget);
+      expect(find.byKey(downloadInfoDeleteMenuItemKey), findsOneWidget);
+      await tester.tap(find.byKey(downloadInfoExportMenuItemKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      final exportingFinder = find.byType(ExportingScreen);
+      expect(exportingFinder, findsOneWidget);
+      expect(
+        tester.widget<ExportingScreen>(exportingFinder).selected,
+        equals(<int>[810120]),
+      );
+      navKey.currentState!.pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 500));
+
+      // Overflow menu -> 删除下载 -> cancel keeps screen open.
+      await tester.tap(find.byKey(downloadInfoMoreMenuButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.byKey(downloadInfoDeleteMenuItemKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('确认删除下载'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(deletedIds, isEmpty);
+      expect(find.byType(DownloadInfoScreen), findsOneWidget);
+
+      // Overflow menu -> 删除下载 -> confirm deletes and pops back to parent.
+      await tester.tap(find.byKey(downloadInfoMoreMenuButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.byKey(downloadInfoDeleteMenuItemKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.text('删除'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(deletedIds, equals(<int>[810120]));
+      expect(parentPoppedBack, isTrue);
+      expect(find.byType(DownloadInfoScreen), findsNothing);
+      expect(offlineGuard.blockedRequests, 0);
+
+      await _unmountAndDrain(tester);
+    },
+  );
+
+  testWidgets(
+    'incomplete download disables export in overflow menu and hides metadata chips',
+    (WidgetTester tester) async {
+      final busy = ValueNotifier<bool>(false);
+      addTearDown(busy.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: <NavigatorObserver>[routeObserver],
+          home: DownloadInfoScreen(
+            _makeDownloadDto(
+              id: 810121,
+              title: '未完成下载测试',
+              status: downloads_backend.downloadStatusPaused,
+              pageCount: 20,
+              pageDown: 8,
+            ),
+            downloadBusyForTest: busy,
+            loadDownloadInfoForTest: (_) async => _makeDownloadInfo(
+              id: 810121,
+              title: '未完成下载测试',
+              status: downloads_backend.downloadStatusPaused,
+              pageCount: 20,
+              pageDown: 8,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(downloadInfoMetadataChipsKey), findsNothing);
+      await tester.tap(find.byKey(downloadInfoMoreMenuButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      final exportItem = tester.widget<PopupMenuItem<dynamic>>(
+        find.byKey(downloadInfoExportMenuItemKey),
+      );
+      final deleteItem = tester.widget<PopupMenuItem<dynamic>>(
+        find.byKey(downloadInfoDeleteMenuItemKey),
+      );
+      expect(exportItem.enabled, isFalse);
+      expect(deleteItem.enabled, isTrue);
 
       await _unmountAndDrain(tester);
     },

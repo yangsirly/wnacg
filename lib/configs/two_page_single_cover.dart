@@ -4,15 +4,20 @@ import '../basic/methods.dart';
 
 const String twoPageSingleCoverPropertyName = 'twoPageSingleCover';
 
-bool twoPageSingleCover = false;
+final ValueNotifier<bool> twoPageSingleCoverNotifier = ValueNotifier<bool>(
+  false,
+);
+
+bool get twoPageSingleCover => twoPageSingleCoverNotifier.value;
+set twoPageSingleCover(bool value) => twoPageSingleCoverNotifier.value = value;
 
 Future<void> initTwoPageSingleCover() async {
-  twoPageSingleCover =
+  twoPageSingleCoverNotifier.value =
       (await methods.loadProperty(k: twoPageSingleCoverPropertyName)) == 'true';
 }
 
 Future<void> setTwoPageSingleCover(bool value) async {
-  twoPageSingleCover = value;
+  twoPageSingleCoverNotifier.value = value;
   await methods.saveProperty(k: twoPageSingleCoverPropertyName, v: '$value');
 }
 
@@ -156,16 +161,22 @@ int twoPageSpreadFirstPage(
   return pages.first;
 }
 
+const Key settingsTwoPageSingleCoverKey = ValueKey<String>(
+  'settings_two_page_single_cover',
+);
+
 Widget twoPageSingleCoverSetting() {
-  return StatefulBuilder(
-    builder: (BuildContext context, void Function(void Function()) setState) {
-      return SwitchListTile(
+  return ValueListenableBuilder<bool>(
+    valueListenable: twoPageSingleCoverNotifier,
+    builder: (BuildContext context, bool enabled, Widget? child) {
+      return SwitchListTile.adaptive(
+        key: settingsTwoPageSingleCoverKey,
+        dense: true,
         title: const Text('封面单页'),
         subtitle: const Text('双页模式下首页单独显示，后续页面按 (2,3)、(4,5) 配对'),
-        value: twoPageSingleCover,
+        value: enabled,
         onChanged: (target) async {
           await setTwoPageSingleCover(target);
-          setState(() {});
         },
       );
     },

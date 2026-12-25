@@ -1,6 +1,7 @@
 import 'dart:async';
 import '../backend/downloads.dart' show resumeDownloads;
 import 'package:flutter/material.dart';
+import 'package:wnacg/configs/doh.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/numeric_search_source.dart';
 
@@ -40,6 +41,7 @@ class _InitScreenState extends State<InitScreen> {
     await initComicReaderOverrides();
     await initNumericSearchSource();
     await initHost();
+    await initDoh();
     await initDownloadThreadCount();
     await initDownloadForegroundNotice();
     // Restore local opt-in before AppScreen can start any feed capture.

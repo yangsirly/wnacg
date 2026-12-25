@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/doh.dart' show createDohAwareHttpClient;
 import 'package:wnacg/backend/site.dart' show isValidPublicImageHostname;
 import 'package:wnacg/backend/storage.dart' show readProperty, writeProperty;
 
@@ -668,7 +669,7 @@ class MirrorDiscoveryService {
     }
 
     final ownsClient = _clientFactory == null;
-    final client = ownsClient ? http.Client() : _clientFactory();
+    final client = ownsClient ? createDohAwareHttpClient() : _clientFactory();
     try {
       final request = http.Request('GET', releasePageUri)
         ..followRedirects = false

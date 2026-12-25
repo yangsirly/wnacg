@@ -12,7 +12,9 @@
 
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/lab/discover/creator_watch.dart' show WatchedArtist;
 import 'package:wnacg/lab/discover/discover_filter.dart'
@@ -228,18 +230,18 @@ class DetailEnrichProgress {
 
   /// Human-readable phase label for async progress display.
   String get stageLabel => switch (phase) {
-    DetailEnrichPhase.cacheLookup => '读取本地缓存',
-    DetailEnrichPhase.fetchingDetails => '补充详情信息',
+    DetailEnrichPhase.cacheLookup => '读取已有标签',
+    DetailEnrichPhase.fetchingDetails => '补充作品标签',
     DetailEnrichPhase.waitingRateLimit =>
       retryCountdownSeconds > 0
-          ? '限流退避中（${retryCountdownSeconds}s 后重试）'
-          : '限流退避等待中',
+          ? '站点请求较忙，$retryCountdownSeconds 秒后自动继续'
+          : '站点请求较忙，请稍候',
     DetailEnrichPhase.reranking => '整理排序',
     DetailEnrichPhase.finished => switch (stopReason) {
       DetailEnrichStopReason.cancelled => '已停止',
-      DetailEnrichStopReason.rateLimited => '已暂停（请求受限）',
+      DetailEnrichStopReason.rateLimited => '已暂停（站点较忙）',
       DetailEnrichStopReason.siteBlocked => '已停止（站点限制）',
-      DetailEnrichStopReason.allFailed => '全部失败',
+      DetailEnrichStopReason.allFailed => '未能获取标签',
       _ => '已完成',
     },
   };
@@ -247,19 +249,12 @@ class DetailEnrichProgress {
   /// Human-readable one-line status summary for the discovery UI.
   String formatStatusSummary() {
     final parts = <String>[];
-    if (cacheHits > 0) {
-      parts.add('命中缓存 $cacheHits 本');
-    }
-    if (fetchedCount > 0) {
-      parts.add('补全详情 $fetchedCount/$budget 本');
-    } else if (fetchAttempted > 0) {
-      parts.add('尝试补全 $fetchAttempted/$budget 本');
-    }
-    if (emptyTagCount > 0) {
-      parts.add('确认无标签 $emptyTagCount 本');
+    final updatedCount = cacheHits + fetchedCount;
+    if (updatedCount > 0) {
+      parts.add('更新了 $updatedCount 本作品标签');
     }
     if (olderEnrichedCount > 0) {
-      parts.add('含 ≥90 天老作品 $olderEnrichedCount 本');
+      parts.add('含较早作品 $olderEnrichedCount 本');
     }
     if (excludedCount > 0) {
       parts.add('排除含屏蔽标签 $excludedCount 本');
@@ -268,33 +263,25 @@ class DetailEnrichProgress {
       parts.add('已过滤不太符合的 $filteredLowScoreCount 本');
     }
     if (failedCount > 0) {
-      parts.add('未获取到详情 $failedCount 本，已保留原结果');
+      parts.add('另有 $failedCount 本暂未获取到标签，已保留原结果');
     }
     final prefix = switch (stopReason) {
-      DetailEnrichStopReason.rateLimited =>
-        lastErrorMessage ?? '触发上游限流（HTTP 429），已停止补全并保留已有结果',
+      DetailEnrichStopReason.rateLimited => '站点请求较忙，已暂停整理并保留已有结果',
       DetailEnrichStopReason.siteBlocked =>
         lastErrorMessage ?? '触发站点安全限制，已停止详情补全并保留已有结果',
-      DetailEnrichStopReason.cancelled => '已取消精准重排，已保留已有结果',
-      DetailEnrichStopReason.allFailed =>
-        lastErrorMessage ?? '未能获取详情标签，已保留现有结果',
+      DetailEnrichStopReason.cancelled => '已停止精准整理，已保留已有结果',
+      DetailEnrichStopReason.allFailed => '未能获取作品标签，已保留现有结果',
       DetailEnrichStopReason.nothingToEnrich => '暂无需要补充标签的作品',
       DetailEnrichStopReason.budgetZero =>
-        cacheHits > 0 ? '当前未开启详情请求，仅使用本地缓存重排' : '当前未开启详情请求，已保留现有结果',
-      DetailEnrichStopReason.budgetExhausted => '已完成本轮精准重排',
-      DetailEnrichStopReason.completed => '已完成精准重排',
+        cacheHits > 0 ? '已完成本轮精准整理，已使用已有标签重排' : '当前未开启标签补充，已保留现有结果',
+      DetailEnrichStopReason.budgetExhausted =>
+        analyzeAll ? '已完成本轮分批分析，再次点击「全量分析」可继续剩余作品' : '已完成本轮精准整理',
+      DetailEnrichStopReason.completed => '已完成精准整理',
     };
-    final base = parts.isEmpty ? prefix : '$prefix（${parts.join('，')}）';
+    final base = parts.isEmpty ? prefix : '$prefix，${parts.join('，')}';
     final notices = <String>[];
-    if (stopReason != DetailEnrichStopReason.rateLimited &&
-        stopReason != DetailEnrichStopReason.siteBlocked &&
-        stopReason != DetailEnrichStopReason.allFailed &&
-        lastErrorMessage != null &&
-        failedCount > 0) {
-      notices.add(lastErrorMessage!);
-    }
     if (cacheCorrupted) {
-      notices.add('本地标签缓存已损坏，已跳过写入以保留原数据');
+      notices.add('本地标签数据异常，已跳过保存以保留原数据');
     }
     if (cacheErrorMessage != null) {
       notices.add(cacheErrorMessage!);
@@ -345,12 +332,18 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
   void Function(DetailEnrichProgress progress)? onProgress,
 }) async {
   final budgetCeiling = enrichAllCandidates
-      ? coarsePicks.length
+      ? ((maxBudget != null && maxBudget > 0)
+            ? math.min(coarsePicks.length, maxBudget)
+            : coarsePicks.length)
       : ((maxBudget == null || maxBudget <= 0)
             ? maxDetailEnrichBudget
             : maxBudget);
   final effectiveBudget = enrichAllCandidates
-      ? coarsePicks.length
+      ? ((maxBudget != null && maxBudget > 0)
+            ? (maxUncachedRequests <= 0
+                  ? 0
+                  : math.min(maxUncachedRequests, budgetCeiling))
+            : coarsePicks.length)
       : (maxUncachedRequests <= 0
             ? 0
             : (maxUncachedRequests > budgetCeiling
@@ -676,15 +669,81 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     return isCurrent();
   }
 
+  var tapBudgetExhausted = false;
+
+  Future<bool> handleRateLimitRetry(
+    Duration? serverRetryAfter,
+    int currentAttempt,
+  ) async {
+    if (!retryOnRateLimit || currentAttempt >= safeMaxRateLimitRetries) {
+      return false;
+    }
+    final governorCooldown = governor?.remainingCooldown(siteOrigin);
+    final requiredCooldown = governorCooldown ?? serverRetryAfter;
+    if (requiredCooldown != null &&
+        requiredCooldown > safeMaxRateLimitBackoff) {
+      final label = formatRetryAfterLabel(requiredCooldown);
+      lastErrorMessage = '站点请求较忙（需等待约 $label），已暂停整理并保留已有结果';
+      return false;
+    }
+    final nextAttempt = currentAttempt + 1;
+    final baseSeconds = 5 * (1 << (nextAttempt - 1));
+    var wait = Duration(seconds: baseSeconds);
+    if (serverRetryAfter != null && serverRetryAfter > wait) {
+      wait = serverRetryAfter;
+    }
+    if (governorCooldown != null && governorCooldown > wait) {
+      wait = governorCooldown;
+    }
+    if (wait > safeMaxRateLimitBackoff) {
+      wait = safeMaxRateLimitBackoff;
+    }
+    lastErrorMessage =
+        '站点请求较忙，稍后将自动继续（第 $nextAttempt/$safeMaxRateLimitRetries 次）';
+    final ok = await waitRateLimitBackoff(wait, attempt: nextAttempt);
+    if (!ok) {
+      cancelled = true;
+      return false;
+    }
+    if (governor != null && governor.isCircuitOpen(siteOrigin)) {
+      for (var tail = 0; tail < 3; tail++) {
+        final stillLeft = governor.remainingCooldown(siteOrigin);
+        if (stillLeft == null || stillLeft <= Duration.zero) {
+          break;
+        }
+        if (stillLeft > const Duration(seconds: 2)) {
+          break;
+        }
+        final tailOk = await cancellableSleep(stillLeft);
+        if (!tailOk) {
+          cancelled = true;
+          return false;
+        }
+        if (!governor.isCircuitOpen(siteOrigin)) {
+          break;
+        }
+      }
+      if (governor.isCircuitOpen(siteOrigin)) {
+        final rem = governor.remainingCooldown(siteOrigin);
+        lastErrorMessage = rem != null && rem > Duration.zero
+            ? '站点请求较忙（需等待约 ${formatRetryAfterLabel(rem)}），已暂停整理并保留已有结果'
+            : '站点请求较忙，已暂停整理并保留已有结果';
+        return false;
+      }
+    }
+    return true;
+  }
+
   for (final target in targetsToFetch) {
     if (!isCurrent()) {
       cancelled = true;
       break;
     }
-    if (rateLimited || siteBlocked) {
+    if (rateLimited || siteBlocked || tapBudgetExhausted) {
       break;
     }
     if (tapBudget != null && tapBudget.isExhausted) {
+      tapBudgetExhausted = true;
       break;
     }
     if (governor == null && fetchAttempted > 0 && delay > Duration.zero) {
@@ -728,6 +787,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
         } else {
           if (tapBudget != null && !tapBudget.tryConsume()) {
             fetchAttempted--;
+            tapBudgetExhausted = true;
             break;
           }
           fetched = await performFetch();
@@ -769,6 +829,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
         break;
       } on RecommendGovernorBudgetExhaustedException {
         fetchAttempted--;
+        tapBudgetExhausted = true;
         break;
       } on RecommendGovernorCircuitOpenException catch (error) {
         if (error.isRateLimited) {
@@ -776,40 +837,19 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           if (clamped != null) {
             retryAfterApplied = clamped;
           }
-          if (retryOnRateLimit && workRetryAttempt < safeMaxRateLimitRetries) {
+          final shouldRetry = await handleRateLimitRetry(
+            error.retryAfter,
+            workRetryAttempt,
+          );
+          if (cancelled) {
+            break;
+          }
+          if (shouldRetry) {
             workRetryAttempt++;
-            final governorCooldown = governor?.remainingCooldown(siteOrigin);
-            final baseSeconds = 5 * (1 << (workRetryAttempt - 1));
-            var wait = Duration(seconds: baseSeconds);
-            if (error.retryAfter != null && error.retryAfter! > wait) {
-              wait = error.retryAfter!;
-            }
-            if (governorCooldown != null && governorCooldown > wait) {
-              wait = governorCooldown;
-            }
-            if (wait > safeMaxRateLimitBackoff) {
-              wait = safeMaxRateLimitBackoff;
-            }
-            lastErrorMessage =
-                '触发上游限流（HTTP 429），正在退避等待并自动重试（$workRetryAttempt/$safeMaxRateLimitRetries）';
-            final ok = await waitRateLimitBackoff(
-              wait,
-              attempt: workRetryAttempt,
-            );
-            if (!ok) {
-              cancelled = true;
-              break;
-            }
-            if (governor != null && governor.isCircuitOpen(siteOrigin)) {
-              rateLimited = true;
-              lastErrorMessage = '触发上游限流（HTTP 429），已停止补全并保留已有结果';
-              failedCount++;
-              break;
-            }
             continue;
           }
           rateLimited = true;
-          lastErrorMessage = '触发上游限流（HTTP 429），已停止补全并保留已有结果';
+          lastErrorMessage ??= '站点请求较忙，已暂停整理并保留已有结果';
         } else {
           siteBlocked = true;
           lastErrorMessage = '触发站点安全限制，已停止详情补全并保留已有结果';
@@ -834,36 +874,15 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           if (clamped != null) {
             retryAfterApplied = clamped;
           }
-          if (retryOnRateLimit && workRetryAttempt < safeMaxRateLimitRetries) {
+          final shouldRetry = await handleRateLimitRetry(
+            serverRetryAfter,
+            workRetryAttempt,
+          );
+          if (cancelled) {
+            break;
+          }
+          if (shouldRetry) {
             workRetryAttempt++;
-            final governorCooldown = governor?.remainingCooldown(siteOrigin);
-            final baseSeconds = 5 * (1 << (workRetryAttempt - 1));
-            var wait = Duration(seconds: baseSeconds);
-            if (serverRetryAfter != null && serverRetryAfter > wait) {
-              wait = serverRetryAfter;
-            }
-            if (governorCooldown != null && governorCooldown > wait) {
-              wait = governorCooldown;
-            }
-            if (wait > safeMaxRateLimitBackoff) {
-              wait = safeMaxRateLimitBackoff;
-            }
-            lastErrorMessage =
-                '触发上游限流（HTTP 429），正在退避等待并自动重试（$workRetryAttempt/$safeMaxRateLimitRetries）';
-            final ok = await waitRateLimitBackoff(
-              wait,
-              attempt: workRetryAttempt,
-            );
-            if (!ok) {
-              cancelled = true;
-              break;
-            }
-            if (governor != null && governor.isCircuitOpen(siteOrigin)) {
-              rateLimited = true;
-              lastErrorMessage = '触发上游限流（HTTP 429），已停止补全并保留已有结果';
-              failedCount++;
-              break;
-            }
             continue;
           }
           rateLimited = true;
@@ -883,7 +902,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       }
     }
 
-    if (cancelled || rateLimited || siteBlocked) {
+    if (cancelled || rateLimited || siteBlocked || tapBudgetExhausted) {
       break;
     }
 
@@ -954,7 +973,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     stopReason = DetailEnrichStopReason.allFailed;
   } else if (effectiveBudget == 0 && uncachedTargets.isNotEmpty) {
     stopReason = DetailEnrichStopReason.budgetZero;
-  } else if (uncachedTargets.length > effectiveBudget) {
+  } else if (tapBudgetExhausted || uncachedTargets.length > effectiveBudget) {
     stopReason = DetailEnrichStopReason.budgetExhausted;
   } else if (cacheHits == 0 && uncachedTargets.isEmpty) {
     stopReason = DetailEnrichStopReason.nothingToEnrich;
@@ -987,6 +1006,7 @@ class _RerankOutput {
 filterLowWeightDiscoveryPicks({
   required List<DiscoveryPick> picks,
   required Set<int> enrichedIds,
+  int feedTargetCount = 20,
 }) {
   if (picks.isEmpty || enrichedIds.isEmpty) {
     return (kept: picks, filteredCount: 0, filteredIds: const <int>{});
@@ -1024,6 +1044,7 @@ filterLowWeightDiscoveryPicks({
   final deferredUnenriched = <DiscoveryPick>[];
   final filteredIds = <int>{};
   var filteredCount = 0;
+  var verifiedPositiveCount = 0;
   for (final pick in picks) {
     final id = pick.comic.id;
     final isEnriched = enrichedIds.contains(id);
@@ -1055,10 +1076,20 @@ filterLowWeightDiscoveryPicks({
       }
       continue;
     }
+    verifiedPositiveCount++;
     kept.add(pick);
   }
   if (deferredUnenriched.isNotEmpty) {
-    kept.addAll(deferredUnenriched);
+    if (feedTargetCount > 0 && verifiedPositiveCount >= feedTargetCount) {
+      for (final pick in deferredUnenriched) {
+        filteredCount++;
+        if (pick.comic.id > 0) {
+          filteredIds.add(pick.comic.id);
+        }
+      }
+    } else {
+      kept.addAll(deferredUnenriched);
+    }
   }
   return (
     kept: kept,
@@ -1360,32 +1391,54 @@ List<String> _buildMatchedTags({
   return result;
 }
 
+/// Maximum anchored comparison score an unenriched pick can receive when both
+/// enriched and unenriched positive cohorts coexist in [_diversifyTier].
+const double _unenrichedCohortAnchorCap = 0.85;
+
 /// Diversifies same-tier entries so tied scores never collapse into a pure
 /// newest-first listing run of one dominant tag or one age stratum.
+///
+/// Uses precomputed invariants, an inverted route index, and indexed lazy
+/// max-heaps to run in `O(N log N)` instead of quadratic linear rescans while
+/// preserving exact tie-breaking semantics.
 List<DiscoveryPick> _diversifyTier(
   List<_RerankEntry> entries, {
   Map<String, int> initialTagExposure = const <String, int>{},
 }) {
-  if (entries.length <= 1) {
+  final n = entries.length;
+  if (n <= 1) {
     return <DiscoveryPick>[for (final e in entries) e.pick];
   }
-  final remaining = List<_RerankEntry>.of(entries);
-  final selected = <DiscoveryPick>[];
-  final tagExposure = <String, int>{};
+
+  // Fast path for non-positive tiers (neutrals, negatives, disliked) where
+  // route exposure, older-cadence slots, and route saturation never apply.
+  var hasPositive = false;
+  for (var i = 0; i < n; i++) {
+    if (entries[i].pick.score > 0.0) {
+      hasPositive = true;
+      break;
+    }
+  }
+  if (!hasPositive) {
+    return _diversifyNonPositiveTier(entries);
+  }
+
   final ubiquitousTags = <String>{};
-  if (entries.length >= _ubiquitousRerankMinCandidates) {
+  if (n >= _ubiquitousRerankMinCandidates) {
     final counts = <String, int>{};
-    for (final entry in entries) {
-      for (final key in entry.positiveKeys) {
+    for (var i = 0; i < n; i++) {
+      for (final key in entries[i].positiveKeys) {
         counts[key] = (counts[key] ?? 0) + 1;
       }
     }
     for (final entry in counts.entries) {
-      if (entry.value * 5 >= entries.length * 4) {
+      if (entry.value * 5 >= n * 4) {
         ubiquitousTags.add(entry.key);
       }
     }
   }
+
+  final tagExposure = <String, int>{};
   if (initialTagExposure.isNotEmpty) {
     for (final entry in initialTagExposure.entries) {
       if (entry.value > 0 && !ubiquitousTags.contains(entry.key)) {
@@ -1393,29 +1446,15 @@ List<DiscoveryPick> _diversifyTier(
       }
     }
   }
-  final routesByEntry = <_RerankEntry, List<String>>{};
-  for (final entry in entries) {
-    if (entry.pick.score <= 0.0) {
-      routesByEntry[entry] = const <String>[];
-      continue;
-    }
-    final positive = entry.positiveKeys.toList()..sort();
-    final specific = <String>[];
-    for (final key in positive) {
-      if (!ubiquitousTags.contains(key)) {
-        specific.add(key);
-      }
-    }
-    routesByEntry[entry] = specific.isNotEmpty
-        ? specific
-        : (positive.isNotEmpty ? <String>[positive.first] : const <String>[]);
-  }
-  final activeFeedSize = math.min(entries.length, 150);
+
+  final activeFeedSize = math.min(n, 150);
   final routeExposureLimit = math.max(1, (activeFeedSize / 3).ceil());
 
   var maxEnrichedPositive = 0.0;
+  var maxEnrichedSingleTag = 0.0;
   var maxUnenrichedPositive = 0.0;
-  for (final entry in entries) {
+  for (var i = 0; i < n; i++) {
+    final entry = entries[i];
     final score = entry.pick.score;
     if (score <= 0.0) {
       continue;
@@ -1423,6 +1462,13 @@ List<DiscoveryPick> _diversifyTier(
     if (entry.isEnriched) {
       if (score > maxEnrichedPositive) {
         maxEnrichedPositive = score;
+      }
+      final tagCount = entry.positiveMatchCount > 1
+          ? entry.positiveMatchCount
+          : 1;
+      final singleTagEquiv = score / tagCount;
+      if (singleTagEquiv > maxEnrichedSingleTag) {
+        maxEnrichedSingleTag = singleTagEquiv;
       }
     } else {
       if (score > maxUnenrichedPositive) {
@@ -1432,46 +1478,124 @@ List<DiscoveryPick> _diversifyTier(
   }
   final normalizeCohorts =
       maxEnrichedPositive > 0.0 && maxUnenrichedPositive > 0.0;
+  final cohortAnchor = math.max(maxEnrichedSingleTag, maxUnenrichedPositive);
 
-  double comparisonScore(_RerankEntry entry) {
-    final score = entry.pick.score;
-    if (!normalizeCohorts || score <= 0.0) {
-      return score;
-    }
-    final cohortMax = entry.isEnriched
-        ? maxEnrichedPositive
-        : maxUnenrichedPositive;
-    return cohortMax > 0.0 ? score / cohortMax : score;
-  }
+  final comparisonScores = Float64List(n);
+  final entryRoutes = List<List<String>>.filled(n, const <String>[]);
+  final exposureSum = Int32List(n);
+  final saturatedCount = Int32List(n);
+  final routeToCandidates = <String, List<int>>{};
 
   var strongestPositiveScore = 0.0;
   var strongestSingleTagScore = 0.0;
-  for (final entry in entries) {
-    final score = comparisonScore(entry);
-    if (score <= 0.0) {
-      continue;
+  for (var i = 0; i < n; i++) {
+    final entry = entries[i];
+    final rawScore = entry.pick.score;
+    final double compScore;
+    if (!normalizeCohorts || rawScore <= 0.0) {
+      compScore = rawScore;
+    } else if (entry.isEnriched) {
+      compScore = maxEnrichedPositive > 0.0
+          ? rawScore / maxEnrichedPositive
+          : rawScore;
+    } else {
+      final anchored = cohortAnchor > 0.0 ? rawScore / cohortAnchor : rawScore;
+      compScore = anchored > _unenrichedCohortAnchorCap
+          ? _unenrichedCohortAnchorCap
+          : anchored;
     }
-    if (score > strongestPositiveScore) {
-      strongestPositiveScore = score;
+    comparisonScores[i] = compScore;
+
+    if (compScore > 0.0) {
+      if (compScore > strongestPositiveScore) {
+        strongestPositiveScore = compScore;
+      }
+      final tagCount = entry.positiveMatchCount > 1
+          ? entry.positiveMatchCount
+          : 1;
+      final singleEquiv = normalizeCohorts ? compScore : (compScore / tagCount);
+      if (singleEquiv > strongestSingleTagScore) {
+        strongestSingleTagScore = singleEquiv;
+      }
     }
-    final tagCount = entry.positiveMatchCount > 1
-        ? entry.positiveMatchCount
-        : 1;
-    final singleEquiv = normalizeCohorts ? score : (score / tagCount);
-    if (singleEquiv > strongestSingleTagScore) {
-      strongestSingleTagScore = singleEquiv;
+
+    if (rawScore > 0.0) {
+      final positive = entry.positiveKeys.toList()..sort();
+      final specific = <String>[];
+      for (final key in positive) {
+        if (!ubiquitousTags.contains(key)) {
+          specific.add(key);
+        }
+      }
+      final routes = specific.isNotEmpty
+          ? specific
+          : (positive.isNotEmpty ? <String>[positive.first] : const <String>[]);
+      entryRoutes[i] = routes;
+      var sum = 0;
+      var sat = 0;
+      for (final route in routes) {
+        final exp = tagExposure[route] ?? 0;
+        sum += exp;
+        if (exp >= routeExposureLimit) {
+          sat++;
+        }
+        (routeToCandidates[route] ??= <int>[]).add(i);
+      }
+      exposureSum[i] = sum;
+      saturatedCount[i] = sat;
     }
   }
+
   final multiTagOlderFloor = strongestPositiveScore * 0.5;
   final singleTagOlderFloor = strongestSingleTagScore * 0.5;
-  bool qualifiesForOlderSlot(_RerankEntry entry) {
+  final qualifiesForOlder = List<bool>.filled(n, false);
+  for (var i = 0; i < n; i++) {
+    final entry = entries[i];
     if (!entry.isOlderTier || entry.pick.score <= 0.0) {
-      return false;
+      continue;
     }
     final floor = entry.positiveMatchCount <= 1
         ? singleTagOlderFloor
         : multiTagOlderFloor;
-    return comparisonScore(entry) >= floor;
+    qualifiesForOlder[i] = comparisonScores[i] >= floor;
+  }
+
+  double currentEff(int i) {
+    final score = comparisonScores[i];
+    final routes = entryRoutes[i];
+    if (score <= 0.0 || routes.isEmpty) {
+      return score;
+    }
+    final meanExposure = exposureSum[i] / routes.length;
+    return score / (1.0 + _tieDiversityDecay * meanExposure);
+  }
+
+  final picked = List<bool>.filled(n, false);
+  final mainHeap = _TierMaxHeap(
+    entries: entries,
+    comparisonScores: comparisonScores,
+    normalizeCohorts: normalizeCohorts,
+  );
+  final olderHeap = _TierMaxHeap(
+    entries: entries,
+    comparisonScores: comparisonScores,
+    normalizeCohorts: normalizeCohorts,
+  );
+  final unsaturatedHeap = _TierMaxHeap(
+    entries: entries,
+    comparisonScores: comparisonScores,
+    normalizeCohorts: normalizeCohorts,
+  );
+
+  for (var i = 0; i < n; i++) {
+    final eff = currentEff(i);
+    mainHeap.push(i, eff);
+    if (qualifiesForOlder[i]) {
+      olderHeap.push(i, eff);
+    }
+    if (saturatedCount[i] == 0) {
+      unsaturatedHeap.push(i, eff);
+    }
   }
 
   String lastPrimaryKey = '';
@@ -1480,151 +1604,413 @@ List<DiscoveryPick> _diversifyTier(
   const olderSlotCadence = 6;
   const maxPeriodicOlderSlot = 150;
 
-  while (remaining.isNotEmpty) {
-    final slotIndex = selected.length;
+  int popBestFromHeap(
+    _TierMaxHeap heap, {
+    bool skipSaturated = false,
+    double? minComparisonScore,
+  }) {
+    final skippedIdx = <int>[];
+    final skippedEff = <double>[];
+
+    int firstIdx = -1;
+    double topEff = double.negativeInfinity;
+
+    while (heap.isNotEmpty) {
+      final idx = heap.peekIndex;
+      final poppedEff = heap.peekEff;
+      heap.pop();
+      if (picked[idx]) {
+        continue;
+      }
+      if (skipSaturated && saturatedCount[idx] > 0) {
+        continue;
+      }
+      final actualEff = currentEff(idx);
+      if (actualEff < poppedEff) {
+        heap.push(idx, actualEff);
+        continue;
+      }
+      if (minComparisonScore != null &&
+          comparisonScores[idx] < minComparisonScore) {
+        skippedIdx.add(idx);
+        skippedEff.add(actualEff);
+        continue;
+      }
+      firstIdx = idx;
+      topEff = actualEff;
+      break;
+    }
+
+    if (firstIdx < 0) {
+      for (var k = 0; k < skippedIdx.length; k++) {
+        heap.push(skippedIdx[k], skippedEff[k]);
+      }
+      return -1;
+    }
+
+    final tied = <int>[firstIdx];
+    while (heap.isNotEmpty) {
+      final peekIdx = heap.peekIndex;
+      final peekEff = heap.peekEff;
+      if (heap.compareStatic(peekIdx, peekEff, firstIdx, topEff) < 0) {
+        break;
+      }
+      heap.pop();
+      if (picked[peekIdx]) {
+        continue;
+      }
+      if (skipSaturated && saturatedCount[peekIdx] > 0) {
+        continue;
+      }
+      final actualEff = currentEff(peekIdx);
+      if (actualEff < peekEff) {
+        heap.push(peekIdx, actualEff);
+        continue;
+      }
+      if (minComparisonScore != null &&
+          comparisonScores[peekIdx] < minComparisonScore) {
+        skippedIdx.add(peekIdx);
+        skippedEff.add(actualEff);
+        continue;
+      }
+      if (heap.compareStatic(peekIdx, actualEff, firstIdx, topEff) == 0) {
+        tied.add(peekIdx);
+      } else {
+        heap.push(peekIdx, actualEff);
+        break;
+      }
+    }
+
+    var bestIdx = tied[0];
+    for (var k = 1; k < tied.length; k++) {
+      final candIdx = tied[k];
+      if (_isBetterCandidate(
+        entries[candIdx],
+        topEff,
+        entries[bestIdx],
+        topEff,
+        lastPrimaryKey,
+        lastWasOlderTier,
+        normalizeCohorts: normalizeCohorts,
+        candComparisonScore: comparisonScores[candIdx],
+        bestComparisonScore: comparisonScores[bestIdx],
+      )) {
+        bestIdx = candIdx;
+      }
+    }
+
+    for (var k = 0; k < tied.length; k++) {
+      final idx = tied[k];
+      if (idx != bestIdx) {
+        heap.push(idx, topEff);
+      }
+    }
+    for (var k = 0; k < skippedIdx.length; k++) {
+      heap.push(skippedIdx[k], skippedEff[k]);
+    }
+    return bestIdx;
+  }
+
+  final selected = <DiscoveryPick>[];
+  for (var slotIndex = 0; slotIndex < n; slotIndex++) {
     final isOlderCadenceSlot =
         slotIndex < maxPeriodicOlderSlot &&
         (slotIndex + 1) % olderSlotCadence == 0;
     final expectedOlderCount = (slotIndex + 1) ~/ olderSlotCadence;
     final reserveOlderSlot =
         isOlderCadenceSlot && olderSelectedCount < expectedOlderCount;
-    var bestIdx = -1;
-    var bestEff = double.negativeInfinity;
-    if (reserveOlderSlot) {
-      for (var i = 0; i < remaining.length; i++) {
-        final candidate = remaining[i];
-        if (!qualifiesForOlderSlot(candidate)) {
-          continue;
-        }
-        final eff = _effectiveTierScore(
-          candidate,
-          tagExposure,
-          routesByEntry[candidate]!,
-          baseScoreOverride: comparisonScore(candidate),
-        );
-        if (bestIdx < 0 ||
-            _isBetterCandidate(
-              candidate,
-              eff,
-              remaining[bestIdx],
-              bestEff,
-              lastPrimaryKey,
-              lastWasOlderTier,
-              normalizeCohorts: normalizeCohorts,
-              candComparisonScore: comparisonScore(candidate),
-              bestComparisonScore: comparisonScore(remaining[bestIdx]),
-            )) {
-          bestIdx = i;
-          bestEff = eff;
-        }
-      }
-    }
-    if (bestIdx < 0) {
-      bestIdx = 0;
-      bestEff = _effectiveTierScore(
-        remaining[0],
-        tagExposure,
-        routesByEntry[remaining[0]]!,
-        baseScoreOverride: comparisonScore(remaining[0]),
-      );
-      for (var i = 1; i < remaining.length; i++) {
-        final candidate = remaining[i];
-        final eff = _effectiveTierScore(
-          candidate,
-          tagExposure,
-          routesByEntry[candidate]!,
-          baseScoreOverride: comparisonScore(candidate),
-        );
-        if (_isBetterCandidate(
-          candidate,
-          eff,
-          remaining[bestIdx],
-          bestEff,
-          lastPrimaryKey,
-          lastWasOlderTier,
-          normalizeCohorts: normalizeCohorts,
-          candComparisonScore: comparisonScore(candidate),
-          bestComparisonScore: comparisonScore(remaining[bestIdx]),
-        )) {
-          bestIdx = i;
-          bestEff = eff;
-        }
-      }
 
-      final currentBest = remaining[bestIdx];
-      final bestRoutes = routesByEntry[currentBest]!;
-      if (currentBest.pick.score > 0.0 &&
-          _hasSaturatedRoute(bestRoutes, tagExposure, routeExposureLimit)) {
-        final qualityFloor = comparisonScore(currentBest) * 0.80;
-        var alternativeIdx = -1;
-        var alternativeEff = double.negativeInfinity;
-        for (var i = 0; i < remaining.length; i++) {
-          final candidate = remaining[i];
-          final routes = routesByEntry[candidate]!;
-          if (comparisonScore(candidate) < qualityFloor ||
-              _hasSaturatedRoute(routes, tagExposure, routeExposureLimit)) {
-            continue;
-          }
-          final eff = _effectiveTierScore(
-            candidate,
-            tagExposure,
-            routes,
-            baseScoreOverride: comparisonScore(candidate),
-          );
-          if (alternativeIdx < 0 ||
-              _isBetterCandidate(
-                candidate,
-                eff,
-                remaining[alternativeIdx],
-                alternativeEff,
-                lastPrimaryKey,
-                lastWasOlderTier,
-                normalizeCohorts: normalizeCohorts,
-                candComparisonScore: comparisonScore(candidate),
-                bestComparisonScore: comparisonScore(remaining[alternativeIdx]),
-              )) {
-            alternativeIdx = i;
-            alternativeEff = eff;
-          }
-        }
-        if (alternativeIdx >= 0) {
-          bestIdx = alternativeIdx;
+    var chosenIdx = -1;
+    if (reserveOlderSlot) {
+      chosenIdx = popBestFromHeap(olderHeap);
+    }
+    if (chosenIdx < 0) {
+      final mainBestIdx = popBestFromHeap(mainHeap);
+      chosenIdx = mainBestIdx;
+      final currentBest = entries[mainBestIdx];
+      if (currentBest.pick.score > 0.0 && saturatedCount[mainBestIdx] > 0) {
+        final qualityFloor = comparisonScores[mainBestIdx] * 0.80;
+        final altIdx = popBestFromHeap(
+          unsaturatedHeap,
+          skipSaturated: true,
+          minComparisonScore: qualityFloor,
+        );
+        if (altIdx >= 0) {
+          mainHeap.push(mainBestIdx, currentEff(mainBestIdx));
+          chosenIdx = altIdx;
         }
       }
     }
-    final picked = remaining.removeAt(bestIdx);
-    selected.add(picked.pick);
-    if (picked.isOlderTier && picked.pick.score > 0.0) {
+
+    picked[chosenIdx] = true;
+    final chosen = entries[chosenIdx];
+    selected.add(chosen.pick);
+    if (chosen.isOlderTier && chosen.pick.score > 0.0) {
       olderSelectedCount++;
     }
     // Exposure is occurrence-based: a multi-tag work increments every
-    // meaningful positive route, not an arbitrarily assigned quota route.
-    for (final route in routesByEntry[picked]!) {
-      tagExposure[route] = (tagExposure[route] ?? 0) + 1;
+    // meaningful positive route, updating only candidates sharing those routes.
+    for (final route in entryRoutes[chosenIdx]) {
+      final prev = tagExposure[route] ?? 0;
+      final next = prev + 1;
+      tagExposure[route] = next;
+      final justSaturated =
+          prev < routeExposureLimit && next >= routeExposureLimit;
+      final affected = routeToCandidates[route];
+      if (affected != null) {
+        for (var k = 0; k < affected.length; k++) {
+          final candIdx = affected[k];
+          if (picked[candIdx]) {
+            continue;
+          }
+          exposureSum[candIdx] += 1;
+          if (justSaturated) {
+            saturatedCount[candIdx] += 1;
+          }
+        }
+      }
     }
-    if (picked.primaryKey.isNotEmpty) {
-      lastPrimaryKey = picked.primaryKey;
-    } else {
-      lastPrimaryKey = '';
-    }
-    lastWasOlderTier = picked.isOlderTier;
+    lastPrimaryKey = chosen.primaryKey.isNotEmpty ? chosen.primaryKey : '';
+    lastWasOlderTier = chosen.isOlderTier;
   }
   return selected;
 }
 
-bool _hasSaturatedRoute(
-  List<String> routes,
-  Map<String, int> tagExposure,
-  int limit,
-) {
-  for (final route in routes) {
-    if ((tagExposure[route] ?? 0) >= limit) {
-      return true;
+List<DiscoveryPick> _diversifyNonPositiveTier(List<_RerankEntry> entries) {
+  final n = entries.length;
+  final indices = List<int>.generate(n, (i) => i, growable: false);
+  int compareStatic(int a, int b) {
+    final ea = entries[a];
+    final eb = entries[b];
+    final byScore = eb.pick.score.compareTo(ea.pick.score);
+    if (byScore != 0) {
+      return byScore;
     }
+    final byPos = eb.positiveMatchCount.compareTo(ea.positiveMatchCount);
+    if (byPos != 0) {
+      return byPos;
+    }
+    final byNeg = ea.negativeMatchCount.compareTo(eb.negativeMatchCount);
+    if (byNeg != 0) {
+      return byNeg;
+    }
+    if (ea.isEnriched != eb.isEnriched) {
+      return ea.isEnriched ? -1 : 1;
+    }
+    final byCoarse = ea.coarseIndex.compareTo(eb.coarseIndex);
+    if (byCoarse != 0) {
+      return byCoarse;
+    }
+    return ea.pick.comic.id.compareTo(eb.pick.comic.id);
   }
-  return false;
+
+  indices.sort(compareStatic);
+
+  final selected = <DiscoveryPick>[];
+  String lastPrimaryKey = '';
+  bool? lastWasOlderTier;
+  var start = 0;
+  while (start < n) {
+    final first = entries[indices[start]];
+    var end = start + 1;
+    while (end < n) {
+      final next = entries[indices[end]];
+      if (next.pick.score != first.pick.score ||
+          next.positiveMatchCount != first.positiveMatchCount ||
+          next.negativeMatchCount != first.negativeMatchCount) {
+        break;
+      }
+      end++;
+    }
+    if (end - start == 1) {
+      final chosen = first;
+      selected.add(chosen.pick);
+      lastPrimaryKey = chosen.primaryKey.isNotEmpty ? chosen.primaryKey : '';
+      lastWasOlderTier = chosen.isOlderTier;
+    } else {
+      final group = indices.sublist(start, end);
+      final used = List<bool>.filled(group.length, false);
+      for (var pickedCount = 0; pickedCount < group.length; pickedCount++) {
+        var bestPos = -1;
+        for (var j = 0; j < group.length; j++) {
+          if (used[j]) {
+            continue;
+          }
+          if (bestPos < 0 ||
+              _isBetterCandidate(
+                entries[group[j]],
+                entries[group[j]].pick.score,
+                entries[group[bestPos]],
+                entries[group[bestPos]].pick.score,
+                lastPrimaryKey,
+                lastWasOlderTier,
+              )) {
+            bestPos = j;
+          }
+        }
+        used[bestPos] = true;
+        final chosen = entries[group[bestPos]];
+        selected.add(chosen.pick);
+        lastPrimaryKey = chosen.primaryKey.isNotEmpty ? chosen.primaryKey : '';
+        lastWasOlderTier = chosen.isOlderTier;
+      }
+    }
+    start = end;
+  }
+  return selected;
 }
 
+class _TierMaxHeap {
+  final List<_RerankEntry> entries;
+  final Float64List comparisonScores;
+  final bool normalizeCohorts;
+  final List<int> _indices = <int>[];
+  final List<double> _effs = <double>[];
+
+  _TierMaxHeap({
+    required this.entries,
+    required this.comparisonScores,
+    required this.normalizeCohorts,
+  });
+
+  bool get isNotEmpty => _indices.isNotEmpty;
+  int get peekIndex => _indices[0];
+  double get peekEff => _effs[0];
+
+  /// Compares two candidates on the static (order-independent) portion of
+  /// [_isBetterCandidate]. Returns > 0 if `(idxA, effA)` is strictly better
+  /// than `(idxB, effB)`, 0 if tied on the static tuple, < 0 otherwise.
+  int compareStatic(int idxA, double effA, int idxB, double effB) {
+    final byEff = effA.compareTo(effB);
+    if (byEff != 0) {
+      return byEff;
+    }
+    final a = entries[idxA];
+    final b = entries[idxB];
+    if (normalizeCohorts) {
+      final byNorm = comparisonScores[idxA].compareTo(comparisonScores[idxB]);
+      if (byNorm != 0) {
+        return byNorm;
+      }
+      if (a.isEnriched != b.isEnriched) {
+        return a.isEnriched ? 1 : -1;
+      }
+    } else {
+      final byRaw = a.pick.score.compareTo(b.pick.score);
+      if (byRaw != 0) {
+        return byRaw;
+      }
+    }
+    final byPos = a.positiveMatchCount.compareTo(b.positiveMatchCount);
+    if (byPos != 0) {
+      return byPos;
+    }
+    final byNeg = b.negativeMatchCount.compareTo(a.negativeMatchCount);
+    if (byNeg != 0) {
+      return byNeg;
+    }
+    return 0;
+  }
+
+  bool _isHigherPriority(int idxA, double effA, int idxB, double effB) {
+    final cmp = compareStatic(idxA, effA, idxB, effB);
+    if (cmp != 0) {
+      return cmp > 0;
+    }
+    final a = entries[idxA];
+    final b = entries[idxB];
+    if (a.isEnriched != b.isEnriched) {
+      return a.isEnriched;
+    }
+    final byCoarse = a.coarseIndex.compareTo(b.coarseIndex);
+    if (byCoarse != 0) {
+      return byCoarse < 0;
+    }
+    return a.pick.comic.id.compareTo(b.pick.comic.id) < 0;
+  }
+
+  void push(int index, double eff) {
+    _indices.add(index);
+    _effs.add(eff);
+    _siftUp(_indices.length - 1);
+  }
+
+  void pop() {
+    final last = _indices.length - 1;
+    if (last <= 0) {
+      _indices.clear();
+      _effs.clear();
+      return;
+    }
+    _indices[0] = _indices[last];
+    _effs[0] = _effs[last];
+    _indices.removeLast();
+    _effs.removeLast();
+    _siftDown(0);
+  }
+
+  void _siftUp(int pos) {
+    while (pos > 0) {
+      final parent = (pos - 1) >> 1;
+      if (_isHigherPriority(
+        _indices[pos],
+        _effs[pos],
+        _indices[parent],
+        _effs[parent],
+      )) {
+        _swap(pos, parent);
+        pos = parent;
+      } else {
+        break;
+      }
+    }
+  }
+
+  void _siftDown(int pos) {
+    final len = _indices.length;
+    while (true) {
+      final left = (pos << 1) + 1;
+      if (left >= len) {
+        break;
+      }
+      var best = left;
+      final right = left + 1;
+      if (right < len &&
+          _isHigherPriority(
+            _indices[right],
+            _effs[right],
+            _indices[left],
+            _effs[left],
+          )) {
+        best = right;
+      }
+      if (_isHigherPriority(
+        _indices[best],
+        _effs[best],
+        _indices[pos],
+        _effs[pos],
+      )) {
+        _swap(pos, best);
+        pos = best;
+      } else {
+        break;
+      }
+    }
+  }
+
+  void _swap(int a, int b) {
+    final tmpIdx = _indices[a];
+    _indices[a] = _indices[b];
+    _indices[b] = tmpIdx;
+    final tmpEff = _effs[a];
+    _effs[a] = _effs[b];
+    _effs[b] = tmpEff;
+  }
+}
+
+/// Computes the effective tier score using mean positive-route exposure so
+/// multi-tag enriched works do not decay faster than single-tag picks with the
+/// same average route exposure.
 double _effectiveTierScore(
   _RerankEntry entry,
   Map<String, int> tagExposure,
@@ -1635,14 +2021,71 @@ double _effectiveTierScore(
   if (score <= 0.0 || routes.isEmpty) {
     return score;
   }
-  var exposure = 0;
+  var totalExposure = 0;
   for (final route in routes) {
-    final candidateExposure = tagExposure[route] ?? 0;
-    if (candidateExposure > exposure) {
-      exposure = candidateExposure;
-    }
+    totalExposure += tagExposure[route] ?? 0;
   }
-  return score / (1.0 + _tieDiversityDecay * exposure);
+  final meanExposure = totalExposure / routes.length;
+  return score / (1.0 + _tieDiversityDecay * meanExposure);
+}
+
+/// Test-only entry point for differential equivalence, anchored cohort scaling,
+/// and benchmark verification of [_diversifyTier].
+@visibleForTesting
+List<DiscoveryPick> diversifyTierForTest(
+  List<
+    ({
+      DiscoveryPick pick,
+      String primaryKey,
+      Set<String> positiveKeys,
+      int positiveMatchCount,
+      int negativeMatchCount,
+      int coarseIndex,
+      bool isEnriched,
+      bool isOlderTier,
+    })
+  >
+  entries, {
+  Map<String, int> initialTagExposure = const <String, int>{},
+}) {
+  return _diversifyTier(<_RerankEntry>[
+    for (final e in entries)
+      _RerankEntry(
+        pick: e.pick,
+        primaryKey: e.primaryKey,
+        positiveKeys: e.positiveKeys,
+        positiveMatchCount: e.positiveMatchCount,
+        negativeMatchCount: e.negativeMatchCount,
+        coarseIndex: e.coarseIndex,
+        isEnriched: e.isEnriched,
+        isOlderTier: e.isOlderTier,
+      ),
+  ], initialTagExposure: initialTagExposure);
+}
+
+/// Test-only entry point for verifying [_effectiveTierScore] mean positive-route
+/// exposure decay directly.
+@visibleForTesting
+double effectiveTierScoreForTest({
+  required DiscoveryPick pick,
+  required Map<String, int> tagExposure,
+  required List<String> routes,
+  double? baseScoreOverride,
+}) {
+  return _effectiveTierScore(
+    _RerankEntry(
+      pick: pick,
+      primaryKey: routes.isNotEmpty ? routes.first : '',
+      positiveKeys: routes.toSet(),
+      positiveMatchCount: routes.length,
+      negativeMatchCount: 0,
+      coarseIndex: 0,
+      isEnriched: true,
+    ),
+    tagExposure,
+    routes,
+    baseScoreOverride: baseScoreOverride,
+  );
 }
 
 bool _isBetterCandidate(

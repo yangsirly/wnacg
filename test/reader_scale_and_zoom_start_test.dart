@@ -190,6 +190,18 @@ void main() {
   });
 
   group('ReaderScaleType and ReaderZoomStart widgets', () {
+    test('readerScaleTypeUsesZoomStart gates fitScreen and stretch only', () {
+      expect(readerScaleTypeUsesZoomStart(ReaderScaleType.fitScreen), isFalse);
+      expect(readerScaleTypeUsesZoomStart(ReaderScaleType.stretch), isFalse);
+      expect(readerScaleTypeUsesZoomStart(ReaderScaleType.fitWidth), isTrue);
+      expect(readerScaleTypeUsesZoomStart(ReaderScaleType.fitHeight), isTrue);
+      expect(readerScaleTypeUsesZoomStart(ReaderScaleType.smartFit), isTrue);
+      expect(
+        readerScaleTypeUsesZoomStart(ReaderScaleType.originalSize),
+        isTrue,
+      );
+    });
+
     testWidgets('renders scale type and zoom start setting tiles', (
       tester,
     ) async {
@@ -211,5 +223,64 @@ void main() {
       expect(find.text('缩放起始位置'), findsOneWidget);
       expect(find.text('自动'), findsOneWidget);
     });
+
+    testWidgets(
+      'gates global readerZoomStartSetting on readerScaleTypeNotifier with inline reason',
+      (tester) async {
+        resetReaderScaleConfigForTest();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ListView(
+                children: <Widget>[
+                  readerScaleTypeSetting(),
+                  readerZoomStartSetting(),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        final tileFinder = find.byKey(
+          const ValueKey<String>('settings_reader_zoom_start'),
+        );
+        var tile = tester.widget<ListTile>(tileFinder);
+        expect(tile.enabled, isFalse);
+        expect(tile.onTap, isNull);
+        expect(
+          find.text(readerZoomStartInactiveReason(ReaderScaleType.fitScreen)),
+          findsOneWidget,
+        );
+
+        // Switching to stretch keeps tile disabled with updated reason.
+        readerScaleTypeNotifier.value = ReaderScaleType.stretch;
+        await tester.pump();
+        tile = tester.widget<ListTile>(tileFinder);
+        expect(tile.enabled, isFalse);
+        expect(tile.onTap, isNull);
+        expect(
+          find.text(readerZoomStartInactiveReason(ReaderScaleType.stretch)),
+          findsOneWidget,
+        );
+
+        // Switching to fitWidth immediately enables tile and hides inactive reason.
+        for (final activeType in const <ReaderScaleType>[
+          ReaderScaleType.fitWidth,
+          ReaderScaleType.fitHeight,
+          ReaderScaleType.smartFit,
+          ReaderScaleType.originalSize,
+        ]) {
+          readerScaleTypeNotifier.value = activeType;
+          await tester.pump();
+          tile = tester.widget<ListTile>(tileFinder);
+          expect(tile.enabled, isTrue);
+          expect(tile.onTap, isNotNull);
+          expect(
+            find.text(readerZoomStartInactiveReason(activeType)),
+            findsNothing,
+          );
+        }
+      },
+    );
   });
 }

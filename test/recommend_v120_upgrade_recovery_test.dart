@@ -975,5 +975,154 @@ void main() {
         );
       },
     );
+
+    test(
+      'v2 recovery skips tombstoned neutral votes and deleted styles while recovering untouched legacy entries and preserving 40 SQLite feedback tags',
+      () async {
+        final dir = await Directory.systemTemp.createTemp(
+          'wnacg-v2-tombstone-',
+        );
+        addTearDown(() async {
+          await storage.closeStorage();
+          if (dir.existsSync()) {
+            await dir.delete(recursive: true);
+          }
+        });
+        await storage.initStorage(root: dir.path);
+        host_config.host = origin;
+
+        final legacyScope = recommendLegacyOriginScopeId(origin);
+        final newScopeId = recommendAccountScopeId(accountScopeA);
+
+        // Seed legacy v1.2.0 bucket with default feedback (101, 202, 404)
+        // and custom style s2 ('深夜') with feedback 303.
+        await storage.writeProperty(
+          '${labTagRecommendPropertyKey}_$legacyScope',
+          jsonEncode(<String, Object?>{
+            'v': 2,
+            'enabled': true,
+            'activeStyleId': 'default',
+            'seq': 3,
+            'rev': 2,
+            'at': 1700000000100,
+            'styles': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'default',
+                'name': '综合',
+                'feedback': <String, Object?>{
+                  '101': <String, Object?>{
+                    'v': 1,
+                    'tags': <String>['保留101'],
+                    'at': 1700000000010,
+                  },
+                  '202': <String, Object?>{
+                    'v': -1,
+                    'tags': <String>['撤回202'],
+                    'at': 1700000000020,
+                  },
+                  '404': <String, Object?>{
+                    'v': 1,
+                    'tags': <String>['未动404'],
+                    'at': 1700000000030,
+                  },
+                },
+                'at': 1700000000030,
+              },
+              <String, Object?>{
+                'id': 's2',
+                'name': '深夜',
+                'feedback': <String, Object?>{
+                  '303': <String, Object?>{
+                    'v': 1,
+                    'tags': <String>['已删风格303'],
+                    'at': 1700000000040,
+                  },
+                },
+                'at': 1700000000040,
+              },
+            ],
+          }),
+        );
+
+        // Mark v1 claimed and create active v1.3.x store where user retracts
+        // 202 via neutral vote, creates and deletes '深夜', and stores 45 tags
+        // on 808 (capped at 40).
+        await storage.writeProperty(
+          '$recommendLegacyOriginClaimedKeyPrefix$legacyScope',
+          newScopeId,
+        );
+        await storage.writeProperty(
+          '$recommendLegacyFeedbackRecoveredKeyPrefix$legacyScope',
+          newScopeId,
+        );
+
+        final store = RecommendStore(
+          scopeProvider: () => accountScopeA,
+          legacyOriginScopesProvider: () => <String>[legacyScope],
+        );
+        await store.setEnabled(true);
+        await store.setFeedback(
+          workId: 202,
+          vote: TagFeedbackVote.dislike,
+          tags: const <String>['撤回202'],
+        );
+        await store.setFeedback(
+          workId: 202,
+          vote: TagFeedbackVote.neutral,
+          tags: const <String>[],
+        );
+        final raw45Tags = List<String>.generate(
+          45,
+          (i) => 'sqlite_tag_${i + 1}',
+        );
+        await store.setFeedback(
+          workId: 808,
+          vote: TagFeedbackVote.like,
+          tags: raw45Tags,
+        );
+        final created = await store.createStyle('深夜');
+        await store.deleteStyle(created.activeStyleId);
+
+        // Simulate v2 recovery running now (clear v2 marker while keeping v1).
+        await storage.writeProperty(
+          '$recommendLegacyFeedbackRecoveredKeyPrefix$legacyScope',
+          '',
+        );
+        store.invalidateMemoryCache();
+
+        final recovered = await store.loadState();
+        // Retracted vote 202 and deleted style '深夜' must NOT be resurrected.
+        expect(recovered.feedback.containsKey(202), isFalse);
+        expect(
+          recovered.styleNames.values.map((v) => v.toLowerCase()),
+          isNot(contains('深夜')),
+        );
+        expect(recovered.otherStyles.containsKey('s2'), isFalse);
+        // Untouched legacy entries 101 and 404 still recover.
+        expect(recovered.feedback[101]?.vote, TagFeedbackVote.like);
+        expect(recovered.feedback[404]?.vote, TagFeedbackVote.like);
+        // SQLite reload keeps up to 40 tags and drops tag 41.
+        expect(recovered.feedback[808]?.tags, hasLength(40));
+        expect(recovered.feedback[808]?.tags.last, 'sqlite_tag_40');
+
+        // Corrupt tombstone JSON must not block loadState.
+        await storage.writeProperty(
+          '$recommendTombstonesKeyPrefix$newScopeId',
+          '{corrupt-json',
+        );
+        store.invalidateMemoryCache();
+        final afterCorrupt = await store.loadState();
+        expect(afterCorrupt.enabled, isTrue);
+
+        // clearAndDisable removes the tombstone key.
+        await store.clearAndDisable();
+        expect(
+          await storage.readProperty(
+            '$recommendTombstonesKeyPrefix$newScopeId',
+          ),
+          isEmpty,
+        );
+      },
+    );
   });
 }

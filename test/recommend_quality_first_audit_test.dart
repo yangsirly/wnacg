@@ -84,9 +84,7 @@ Future<TagRecommendController> _buildController() async {
   return controller;
 }
 
-Widget _wrapScreen(Widget child) => MaterialApp(
-  home: Scaffold(body: child),
-);
+Widget _wrapScreen(Widget child) => MaterialApp(home: Scaffold(body: child));
 
 void _useTallSurface(WidgetTester tester) {
   tester.view.physicalSize = const Size(1080, 2600);
@@ -101,7 +99,9 @@ String _enrichBannerText(WidgetTester tester) {
   final banner = find.byKey(wideDiscoveryEnrichStatusKey);
   expect(banner, findsOneWidget);
   final texts = tester
-      .widgetList<Text>(find.descendant(of: banner, matching: find.byType(Text)))
+      .widgetList<Text>(
+        find.descendant(of: banner, matching: find.byType(Text)),
+      )
       .map((t) => t.data ?? '')
       .join(' ');
   return texts;
@@ -176,7 +176,7 @@ void main() {
     (
       name: 'rateLimited (429)',
       error: const site.SiteHttpException('too many', statusCode: 429),
-      expectedText: '429',
+      expectedText: '站点请求较忙',
     ),
     (
       name: 'siteBlocked (challenge)',
@@ -203,10 +203,10 @@ void main() {
                 final base = tag == 'Alpha'
                     ? 100
                     : tag == 'Beta'
-                        ? 200
-                        : tag == 'Gamma'
-                            ? 300
-                            : 400;
+                    ? 200
+                    : tag == 'Gamma'
+                    ? 300
+                    : 400;
                 return FetchComicResult(
                   comics: <ComicSimple>[_comic(base + page)],
                   currentPage: page,
@@ -234,7 +234,11 @@ void main() {
         await tester.tap(find.byKey(wideDiscoveryNextButtonKey));
         await tester.pumpAndSettle();
 
-        expect(detailCalls, 1, reason: 'circuit breaker must block auto-enrich');
+        expect(
+          detailCalls,
+          1,
+          reason: 'circuit breaker must block auto-enrich',
+        );
         final statusAfterAppend = _enrichBannerText(tester);
         expect(statusAfterAppend, contains('尚未精准重排'));
         expect(statusAfterAppend, contains(scenario.expectedText));
@@ -262,10 +266,10 @@ void main() {
               final base = tag == 'Alpha'
                   ? 10
                   : tag == 'Beta'
-                      ? 20
-                      : tag == 'Gamma'
-                          ? 30
-                          : 40;
+                  ? 20
+                  : tag == 'Gamma'
+                  ? 30
+                  : 40;
               return FetchComicResult(
                 comics: <ComicSimple>[_comic(base + page)],
                 currentPage: page,

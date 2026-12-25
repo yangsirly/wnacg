@@ -1,7 +1,6 @@
 import 'dart:async';
-import 'dart:convert' show ascii, jsonEncode, utf8;
-import 'dart:io' hide BytesBuilder;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:convert' show jsonEncode, utf8;
+import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
@@ -52,6 +51,8 @@ import 'package:wnacg/screens/components/images.dart'
         maxGalleryDecodeDimension,
         maxGalleryDecodePixels;
 import 'package:wnacg/screens/file_photo_view_screen.dart';
+
+import '../tool/synthetic_png.dart';
 
 const Key _kPageIndicatorKey = ValueKey<String>('reader_bottom_page_indicator');
 const Key _kPreviewButtonKey = ValueKey<String>('reader_more_preview_image');
@@ -209,63 +210,7 @@ Uint8List _createSolidPng({
   int r = 40,
   int g = 120,
   int b = 200,
-}) {
-  final output = BytesBuilder(copy: false);
-  output.add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-
-  final ihdr = BytesBuilder(copy: false);
-  _writeUint32BE(ihdr, width);
-  _writeUint32BE(ihdr, height);
-  ihdr.add(const <int>[8, 2, 0, 0, 0]);
-  _writePngChunk(output, 'IHDR', ihdr.takeBytes());
-
-  final row = Uint8List(1 + width * 3);
-  row[0] = 0; // filter type: None
-  for (var x = 0; x < width; x++) {
-    final offset = 1 + x * 3;
-    row[offset] = r;
-    row[offset + 1] = g;
-    row[offset + 2] = b;
-  }
-  final rawScanlines = BytesBuilder(copy: false);
-  for (var y = 0; y < height; y++) {
-    rawScanlines.add(row);
-  }
-  _writePngChunk(output, 'IDAT', zlib.encode(rawScanlines.takeBytes()));
-  _writePngChunk(output, 'IEND', const <int>[]);
-  return output.takeBytes();
-}
-
-void _writePngChunk(BytesBuilder output, String type, List<int> data) {
-  final typeBytes = ascii.encode(type);
-  _writeUint32BE(output, data.length);
-  output.add(typeBytes);
-  output.add(data);
-  final crcInput = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  _writeUint32BE(output, _crc32(crcInput.takeBytes()));
-}
-
-void _writeUint32BE(BytesBuilder output, int value) {
-  output.add(<int>[
-    (value >>> 24) & 0xFF,
-    (value >>> 16) & 0xFF,
-    (value >>> 8) & 0xFF,
-    value & 0xFF,
-  ]);
-}
-
-int _crc32(List<int> bytes) {
-  var crc = 0xFFFFFFFF;
-  for (final byte in bytes) {
-    crc ^= byte & 0xFF;
-    for (var i = 0; i < 8; i++) {
-      crc = (crc & 1) != 0 ? (crc >>> 1) ^ 0xEDB88320 : crc >>> 1;
-    }
-  }
-  return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
-}
+}) => encodeSolidRgbPng(width: width, height: height, r: r, g: g, b: b);
 
 Future<void> _deleteDirBestEffort(Directory dir) async {
   if (!await dir.exists()) return;

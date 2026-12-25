@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../basic/methods.dart';
 import '../screens/components/reader_tap_zone_engine.dart';
 import 'enum_config_helper.dart';
+import 'reader_controller_type.dart';
 
 export '../screens/components/reader_tap_zone_engine.dart';
 
@@ -108,43 +109,132 @@ Future<void> chooseReaderTapZoneInvert(BuildContext context) async {
   );
 }
 
+Widget readerTapZoneModeGateBanner() {
+  return ValueListenableBuilder<ReaderControllerType>(
+    valueListenable: readerControllerTypeNotifier,
+    builder: (BuildContext context, ReaderControllerType type, Widget? _) {
+      if (type == ReaderControllerType.threeArea) {
+        return const SizedBox.shrink();
+      }
+      final theme = Theme.of(context);
+      final scheme = theme.colorScheme;
+      final isDark = theme.brightness == Brightness.dark;
+      final surface = isDark
+          ? Colors.white.withValues(alpha: 0.08)
+          : scheme.primary.withValues(alpha: 0.06);
+      final border = isDark
+          ? Colors.white24
+          : scheme.primary.withValues(alpha: 0.22);
+      return Padding(
+        key: const ValueKey<String>('settings_tap_zone_mode_banner'),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: Material(
+          color: surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: border),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.info_outline,
+                  size: 18,
+                  color: theme.textTheme.bodyMedium?.color,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '触控分区仅在“三区域”控制器模式下生效',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  key: const ValueKey<String>(
+                    'settings_enable_three_area_button',
+                  ),
+                  onPressed: () {
+                    setReaderControllerType(ReaderControllerType.threeArea);
+                  },
+                  child: const Text('一键开启'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
 Widget readerTapZonePresetSetting() {
-  return ValueListenableBuilder<ReaderTapZonePreset>(
-    valueListenable: readerTapZonePresetNotifier,
-    builder: (BuildContext context, ReaderTapZonePreset preset, Widget? _) {
+  return AnimatedBuilder(
+    animation: Listenable.merge(<Listenable>[
+      readerControllerTypeNotifier,
+      readerTapZonePresetNotifier,
+    ]),
+    builder: (BuildContext context, Widget? _) {
+      final enabled =
+          currentReaderControllerType == ReaderControllerType.threeArea;
+      final preset = readerTapZonePresetNotifier.value;
       return ListTile(
+        key: const ValueKey<String>('settings_reader_tap_zone_preset'),
+        enabled: enabled,
         title: const Text('触控分区方案'),
-        subtitle: Text(readerTapZonePresetName(preset)),
-        onTap: () => chooseReaderTapZonePreset(context),
+        subtitle: Text(
+          '${readerTapZonePresetName(preset)} · ${readerTapZonePresetDescription(preset)}',
+        ),
+        onTap: enabled ? () => chooseReaderTapZonePreset(context) : null,
       );
     },
   );
 }
 
 Widget readerTapZoneInvertSetting() {
-  return ValueListenableBuilder<ReaderTapZoneInvert>(
-    valueListenable: readerTapZoneInvertNotifier,
-    builder: (BuildContext context, ReaderTapZoneInvert invert, Widget? _) {
+  return AnimatedBuilder(
+    animation: Listenable.merge(<Listenable>[
+      readerControllerTypeNotifier,
+      readerTapZoneInvertNotifier,
+    ]),
+    builder: (BuildContext context, Widget? _) {
+      final enabled =
+          currentReaderControllerType == ReaderControllerType.threeArea;
+      final invert = readerTapZoneInvertNotifier.value;
       return ListTile(
+        key: const ValueKey<String>('settings_reader_tap_zone_invert'),
+        enabled: enabled,
         title: const Text('反转触控分区'),
         subtitle: Text(readerTapZoneInvertName(invert)),
-        onTap: () => chooseReaderTapZoneInvert(context),
+        onTap: enabled ? () => chooseReaderTapZoneInvert(context) : null,
       );
     },
   );
 }
 
 Widget readerTapZoneOverlaySetting() {
-  return ValueListenableBuilder<bool>(
-    valueListenable: readerTapZoneShowOverlayNotifier,
-    builder: (BuildContext context, bool show, Widget? _) {
-      return SwitchListTile(
+  return AnimatedBuilder(
+    animation: Listenable.merge(<Listenable>[
+      readerControllerTypeNotifier,
+      readerTapZoneShowOverlayNotifier,
+    ]),
+    builder: (BuildContext context, Widget? _) {
+      final enabled =
+          currentReaderControllerType == ReaderControllerType.threeArea;
+      final show = readerTapZoneShowOverlayNotifier.value;
+      return SwitchListTile.adaptive(
+        key: const ValueKey<String>('settings_reader_tap_zone_overlay'),
+        dense: true,
         title: const Text('打开章节时显示触控分区提示'),
         subtitle: const Text('在三区域触控模式下短暂显示上一页、菜单、下一页分区'),
         value: show,
-        onChanged: (value) {
-          setReaderTapZoneShowOverlayOnStart(value);
-        },
+        onChanged: enabled
+            ? (value) {
+                setReaderTapZoneShowOverlayOnStart(value);
+              }
+            : null,
       );
     },
   );

@@ -6,6 +6,7 @@ import 'dart:typed_data' show BytesBuilder;
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/doh.dart' show createDohAwareHttpClient;
 import 'package:wnacg/backend/html_parse_runner.dart';
 import 'package:wnacg/backend/html_parsing_helpers.dart';
 import 'package:wnacg/basic/entities.dart';
@@ -453,7 +454,7 @@ http.Client _resolveClient(http.Client? override) {
   if (injected != null) {
     return injected;
   }
-  return _defaultClient ??= http.Client();
+  return _defaultClient ??= createDohAwareHttpClient();
 }
 
 /// Validates and normalizes a configured site [host] into an origin [Uri]

@@ -11,16 +11,20 @@ import '../basic/commons.dart';
 import '../basic/methods.dart';
 import '../configs/content_convert.dart';
 import '../configs/host.dart' as host_config;
+import '../configs/image_cache_clean.dart' show formatImageCacheSize;
 import 'browser_screen.dart';
 import 'comic_info_screen.dart';
 import 'comic_reader_screen.dart';
+import 'components/comic_description_card.dart';
 import 'components/comic_detail_selectable_title.dart';
 import 'components/comic_detail_tag_chip.dart';
 import 'components/content_error.dart';
 import 'components/content_loading.dart';
+import 'components/download_delete_dialog.dart';
 import 'components/download_live_sync_mixin.dart';
 import 'components/images.dart';
 import 'components/quick_resume.dart';
+import 'exporting_screen.dart';
 
 const Key downloadInfoStatusBannerKey = Key('DOWNLOAD_INFO_STATUS_BANNER');
 const Key downloadInfoRetryButtonKey = Key('DOWNLOAD_INFO_RETRY_BUTTON');
@@ -30,8 +34,15 @@ const Key downloadInfoSwitchMirrorButtonKey = Key(
 const Key downloadInfoOnlineDetailButtonKey = Key(
   'DOWNLOAD_INFO_ONLINE_DETAIL_BUTTON',
 );
+const Key downloadInfoMoreMenuButtonKey = Key('DOWNLOAD_INFO_MORE_MENU_BUTTON');
+const Key downloadInfoExportMenuItemKey = Key('DOWNLOAD_INFO_EXPORT_MENU_ITEM');
+const Key downloadInfoDeleteMenuItemKey = Key('DOWNLOAD_INFO_DELETE_MENU_ITEM');
+const Key downloadInfoMetadataChipsKey = Key('DOWNLOAD_INFO_METADATA_CHIPS');
+const Key downloadInfoSizeChipKey = Key('DOWNLOAD_INFO_SIZE_CHIP');
 const Key downloadInfoLabelsKey = Key('DOWNLOAD_INFO_LABELS');
 const Key downloadInfoDescriptionKey = Key('DOWNLOAD_INFO_DESCRIPTION');
+
+enum _DownloadInfoMenuAction { exportComic, deleteDownload }
 
 class DownloadInfoScreen extends StatefulWidget {
   final ComicDownloadDto e;
@@ -42,6 +53,8 @@ class DownloadInfoScreen extends StatefulWidget {
   final Future<ComicPagesResult> Function(int comicId)?
   _loadOfflinePagesForTest;
   final Future<bool> Function(BuildContext context)? _chooseHostForTest;
+  final Future<int> Function(int comicId)? _loadDownloadSizeForTest;
+  final Future<void> Function(int comicId)? _deleteDownloadForTest;
   final ValueListenable<bool>? _downloadBusyForTest;
   final Duration? _progressThrottleForTest;
 
@@ -57,12 +70,18 @@ class DownloadInfoScreen extends StatefulWidget {
     Future<ComicPagesResult> Function(int comicId)? loadOfflinePagesForTest,
     @visibleForTesting
     Future<bool> Function(BuildContext context)? chooseHostForTest,
+    @visibleForTesting
+    Future<int> Function(int comicId)? loadDownloadSizeForTest,
+    @visibleForTesting
+    Future<void> Function(int comicId)? deleteDownloadForTest,
     @visibleForTesting ValueListenable<bool>? downloadBusyForTest,
     @visibleForTesting Duration? progressThrottleForTest,
   }) : _loadDownloadInfoForTest = loadDownloadInfoForTest,
        _retryFailedDownloadForTest = retryFailedDownloadForTest,
        _loadOfflinePagesForTest = loadOfflinePagesForTest,
        _chooseHostForTest = chooseHostForTest,
+       _loadDownloadSizeForTest = loadDownloadSizeForTest,
+       _deleteDownloadForTest = deleteDownloadForTest,
        _downloadBusyForTest = downloadBusyForTest,
        _progressThrottleForTest = progressThrottleForTest;
 
@@ -85,9 +104,12 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
   StackTrace? _loadStackTrace;
 
   int _positionLoadSeq = 0;
+  int _sizeLoadSeq = 0;
+  int? _sizeBytes;
   bool _openingReader = false;
   int _openReaderSeq = 0;
   bool _retrying = false;
+  bool _deleting = false;
 
   @override
   ValueListenable<bool> get liveSyncBusyListenable =>
@@ -158,8 +180,11 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
     if (oldWidget.e.id != widget.e.id) {
       resetLiveSync();
       _openReaderSeq++;
+      _sizeLoadSeq++;
+      _sizeBytes = null;
       _openingReader = false;
       _retrying = false;
+      _deleting = false;
       _info = null;
       _hasLoaded = false;
       _positionNotifier.value = 0;
@@ -199,6 +224,9 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
         _loadError = null;
         _loadStackTrace = null;
       });
+      if (_canReadOffline(info)) {
+        unawaited(_loadDownloadSize(info.id));
+      }
       completeLiveSyncLoad();
     } catch (e, s) {
       if (!mounted || seq != _loadSeq || comicId != widget.e.id) return;
@@ -217,9 +245,41 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
     final nextInfo = await _loadDownloadInfo(comicId);
     if (!mounted || seq != _loadSeq || comicId != widget.e.id) return;
     if (!_downloadInfoEquals(_info, nextInfo)) {
+      final wasCompleted = _canReadOffline(_info);
+      final isCompleted = _canReadOffline(nextInfo);
       setState(() {
         _info = nextInfo;
+        if (!isCompleted) {
+          _sizeBytes = null;
+        }
       });
+      if (isCompleted && (!wasCompleted || _sizeBytes == null)) {
+        unawaited(_loadDownloadSize(nextInfo.id));
+      }
+    }
+  }
+
+  Future<void> _loadDownloadSize(int comicId) async {
+    final seq = ++_sizeLoadSeq;
+    final testSizeLoader = widget._loadDownloadSizeForTest;
+    if (testSizeLoader == null && widget._loadDownloadInfoForTest != null) {
+      return;
+    }
+    try {
+      final bytes = testSizeLoader != null
+          ? await testSizeLoader(comicId)
+          : await downloads_backend.downloadSizeBytesForComic(id: comicId);
+      if (!mounted || seq != _sizeLoadSeq || comicId != widget.e.id) {
+        return;
+      }
+      final normalized = bytes >= 0 ? bytes : null;
+      if (_sizeBytes != normalized) {
+        setState(() {
+          _sizeBytes = normalized;
+        });
+      }
+    } catch (_) {
+      // Best-effort metadata lookup; keep screen usable if size scan fails.
     }
   }
 
@@ -247,6 +307,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
     host_config.hostEvent.unsubscribe(_onHostChanged);
     _loadSeq++;
     _positionLoadSeq++;
+    _sizeLoadSeq++;
     _openReaderSeq++;
     _openingReader = false;
     _positionNotifier.dispose();
@@ -331,6 +392,9 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
   }
 
   void _openOnlineDetail(ComicDownloadInfoDto info) {
+    if (info.deleting || _deleting) {
+      return;
+    }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (BuildContext context) {
@@ -347,14 +411,140 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
     );
   }
 
+  void _openExport(ComicDownloadInfoDto info) {
+    if (!_canReadOffline(info) || _deleting) {
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext context) {
+          return ExportingScreen(<int>[info.id]);
+        },
+      ),
+    );
+  }
+
+  Future<void> _confirmAndDelete(ComicDownloadInfoDto info) async {
+    if (info.deleting || _deleting) {
+      return;
+    }
+    final displayTitle = info.title.isNotEmpty ? info.title : widget.e.title;
+    final confirmed = await confirmDeleteDownloadDialog(
+      context,
+      message: '确定要删除《$displayTitle》的本地下载文件吗？删除后需重新下载才能离线阅读。',
+    );
+
+    if (!confirmed || !mounted) {
+      return;
+    }
+
+    setState(() {
+      _deleting = true;
+    });
+    var deleted = false;
+    try {
+      final deleteFn =
+          widget._deleteDownloadForTest ??
+          (int id) => methods.deleteDownloadById(id);
+      await deleteFn(info.id);
+      deleted = true;
+      if (!mounted) return;
+      await Navigator.of(context).maybePop();
+    } catch (_) {
+      if (!mounted) return;
+      defaultToast(context, '删除下载失败，请稍后再试');
+    } finally {
+      if (mounted && !deleted) {
+        setState(() {
+          _deleting = false;
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final info = _info;
     final appBarTitle = (info != null && info.title.isNotEmpty)
         ? info.title
         : widget.e.title;
+    final colorScheme = Theme.of(context).colorScheme;
+    final actionsEnabled = info != null && !info.deleting && !_deleting;
+    final canExport = info != null && _canReadOffline(info) && !_deleting;
     return Scaffold(
-      appBar: AppBar(title: CcText(appBarTitle)),
+      appBar: AppBar(
+        title: CcText(appBarTitle),
+        actions: info == null
+            ? null
+            : <Widget>[
+                IconButton(
+                  key: downloadInfoOnlineDetailButtonKey,
+                  tooltip: '查看在线详情',
+                  icon: const Icon(Icons.public),
+                  onPressed: actionsEnabled
+                      ? () => _openOnlineDetail(info)
+                      : null,
+                ),
+                PopupMenuButton<_DownloadInfoMenuAction>(
+                  key: downloadInfoMoreMenuButtonKey,
+                  tooltip: '更多操作',
+                  enabled: actionsEnabled,
+                  onSelected: (action) {
+                    switch (action) {
+                      case _DownloadInfoMenuAction.exportComic:
+                        _openExport(info);
+                        break;
+                      case _DownloadInfoMenuAction.deleteDownload:
+                        unawaited(_confirmAndDelete(info));
+                        break;
+                    }
+                  },
+                  itemBuilder: (context) {
+                    return <PopupMenuEntry<_DownloadInfoMenuAction>>[
+                      PopupMenuItem<_DownloadInfoMenuAction>(
+                        key: downloadInfoExportMenuItemKey,
+                        value: _DownloadInfoMenuAction.exportComic,
+                        enabled: canExport,
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.upload_file_outlined,
+                              size: 20,
+                              color: canExport
+                                  ? colorScheme.onSurfaceVariant
+                                  : colorScheme.onSurface.withValues(
+                                      alpha: 0.38,
+                                    ),
+                            ),
+                            const SizedBox(width: 12),
+                            const Text('导出漫画'),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem<_DownloadInfoMenuAction>(
+                        key: downloadInfoDeleteMenuItemKey,
+                        value: _DownloadInfoMenuAction.deleteDownload,
+                        enabled: actionsEnabled,
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.delete_outline,
+                              size: 20,
+                              color: colorScheme.error,
+                            ),
+                            const SizedBox(width: 12),
+                            Text(
+                              '删除下载',
+                              style: TextStyle(color: colorScheme.error),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ];
+                  },
+                ),
+              ],
+      ),
       body: Stack(
         children: [
           _buildBody(context),
@@ -424,6 +614,13 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
             child: _buildLabels(context, visibleLabels),
           ),
         ],
+        if (!showStatusSection) ...[
+          const SizedBox(height: 10),
+          Container(
+            margin: const EdgeInsets.symmetric(horizontal: 20),
+            child: _buildMetadataChips(context, item),
+          ),
+        ],
         if (showStatusSection) ...[
           const SizedBox(height: 12),
           Container(
@@ -476,42 +673,81 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
     );
   }
 
-  Widget _buildDescription(BuildContext context, String description) {
-    final subColor = Color.alphaBlend(
-      Colors.grey.shade500.withAlpha(80),
-      Theme.of(context).textTheme.bodyLarge?.color ?? Colors.black,
-    );
-    return Container(
-      key: downloadInfoDescriptionKey,
-      margin: const EdgeInsets.symmetric(horizontal: 20),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: Colors.grey.withAlpha(20),
-        borderRadius: const BorderRadius.all(Radius.circular(6.0)),
-      ),
-      child: GestureDetector(
-        onLongPress: () {
-          confirmCopy(context, description);
-        },
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '简介',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-                color: subColor,
-              ),
-            ),
-            const SizedBox(height: 4),
-            CcText(
-              description,
-              style: const TextStyle(fontSize: 13, height: 1.4),
-            ),
-          ],
+  Widget _buildMetadataChips(BuildContext context, ComicDownloadInfoDto item) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final downloadedBg = isDark
+        ? Colors.green.shade900.withValues(alpha: 0.45)
+        : Colors.green.shade50;
+    final downloadedFg = isDark ? Colors.green.shade300 : Colors.green.shade800;
+    final neutralBg = colorScheme.surfaceContainerHighest;
+    final neutralFg = colorScheme.onSurfaceVariant;
+    final chipTextStyle =
+        theme.textTheme.labelMedium?.copyWith(
+          fontWeight: FontWeight.w500,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ) ??
+        const TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w500,
+          fontFeatures: [FontFeature.tabularFigures()],
+        );
+
+    return Wrap(
+      key: downloadInfoMetadataChipsKey,
+      spacing: 8,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: downloadedBg,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.check_circle_outline, size: 14, color: downloadedFg),
+              const SizedBox(width: 4),
+              Text('已下载', style: chipTextStyle.copyWith(color: downloadedFg)),
+            ],
+          ),
         ),
-      ),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: neutralBg,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Text(
+            '${item.pageCount} 页',
+            style: chipTextStyle.copyWith(color: neutralFg),
+          ),
+        ),
+        if (_sizeBytes != null)
+          Container(
+            key: downloadInfoSizeChipKey,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: neutralBg,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              formatImageCacheSize(_sizeBytes!),
+              style: chipTextStyle.copyWith(color: neutralFg),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildDescription(BuildContext context, String description) {
+    return ComicDescriptionCard(
+      key: downloadInfoDescriptionKey,
+      description: description,
+      margin: const EdgeInsets.symmetric(horizontal: 20),
     );
   }
 
@@ -659,7 +895,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
               ),
             ),
           ],
-          if (!isDeleting) ...[
+          if (!isDeleting && (isFailed || isPaused)) ...[
             const SizedBox(height: 10),
             Wrap(
               spacing: 8,
@@ -702,12 +938,6 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
                         : const Icon(Icons.play_arrow, size: 18),
                     label: Text(_retrying ? '正在继续…' : '继续下载'),
                   ),
-                OutlinedButton.icon(
-                  key: downloadInfoOnlineDetailButtonKey,
-                  onPressed: () => _openOnlineDetail(info),
-                  icon: const Icon(Icons.public, size: 18),
-                  label: const Text('查看在线详情'),
-                ),
               ],
             ),
           ],

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_client.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_model.dart';
 
 const Key cloudSyncEntryKey = Key('SETTINGS_CLOUD_SYNC_ENTRY');
@@ -31,6 +32,9 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   final TextEditingController _recoveryInput = TextEditingController();
   final TextEditingController _pairInput = TextEditingController();
   bool _urlTouched = false;
+  String? _urlValidationError;
+  bool _setupHelpExpanded = false;
+  String? _copiedRecoveryCode;
   bool _loggingIn = false;
   bool _bannerDismissed = false;
   bool _confirmingLeave = false;
@@ -71,6 +75,11 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     }
     if (!_urlTouched && _url.text != _model.serverUrl) {
       _url.text = _model.serverUrl;
+      _urlValidationError = null;
+    }
+    if (_model.recoveryCode == null ||
+        _model.recoveryCode != _copiedRecoveryCode) {
+      _copiedRecoveryCode = null;
     }
     if (_model.error != _lastError || _model.message != _lastMessage) {
       _lastError = _model.error;
@@ -149,6 +158,116 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         });
       }
     }
+  }
+
+  String? _validateServerUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    try {
+      validateCloudSyncBaseUrl(trimmed);
+      return null;
+    } on CloudSyncUrlException catch (error) {
+      return error.message;
+    }
+  }
+
+  Future<void> _copyRecoveryCode(String code) async {
+    await _run(() => _model.copyText(code));
+    if (!mounted || _model.error != null) {
+      return;
+    }
+    setState(() {
+      _copiedRecoveryCode = code;
+    });
+  }
+
+  Future<void> _confirmRecoverySaved() async {
+    final code = _model.recoveryCode;
+    if (_model.busy || code == null) {
+      return;
+    }
+    final hasCopied = _copiedRecoveryCode == code;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        final theme = Theme.of(dialogContext);
+        final colorScheme = theme.colorScheme;
+        return AlertDialog(
+          title: const Text('确认已保存恢复码？'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              const Text('确认后一次性恢复码将立即关闭且无法再次查看。如果没有妥善保存，之后将无法在新设备上恢复云端数据。'),
+              if (!hasCopied) ...<Widget>[
+                const SizedBox(height: 12),
+                Text(
+                  '你还没有点击“复制恢复码”，建议先复制并妥善保存后再确认。',
+                  key: const Key(
+                    'cloud_sync_confirm_recovery_uncopied_warning',
+                  ),
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: colorScheme.error,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const Key('cloud_sync_confirm_recovery_cancel'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('返回保存'),
+            ),
+            TextButton(
+              key: const Key('cloud_sync_confirm_recovery_confirm'),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('确认已保存'),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted || confirmed != true) {
+      return;
+    }
+    await _run(_model.confirmRecoverySaved);
+  }
+
+  Future<void> _confirmRestoreFromCloud() async {
+    if (_model.busy || !_model.enabled || _model.needsRecoveryConfirm) {
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          title: const Text('确认从云端恢复？'),
+          content: const Text(
+            '从云端恢复会下载云端各分类数据，与本机记录合并后再上传合并结果，不会删除本机已有记录。相比之下，“立即同步”主要用于将本机改动推送到云端。',
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const Key('cloud_sync_restore_cancel'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('cloud_sync_restore_confirm'),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('开始恢复'),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted || confirmed != true) {
+      return;
+    }
+    await _run(_model.restoreFromCloud, commitUrl: true);
   }
 
   Future<void> _confirmSignOut() async {
@@ -337,21 +456,88 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                     ),
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: TextField(
-                        key: const Key('cloud_sync_server_url'),
-                        controller: _url,
-                        focusNode: _urlFocusNode,
-                        enabled: !busy,
-                        keyboardType: TextInputType.url,
-                        decoration: const InputDecoration(
-                          labelText: '同步服务地址',
-                          hintText: 'https://',
-                          helperText: '执行操作时自动保存地址',
-                        ),
-                        onChanged: (_) => _urlTouched = true,
-                        onSubmitted: (_) {
-                          unawaited(_commitServerUrl());
-                        },
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          TextField(
+                            key: const Key('cloud_sync_server_url'),
+                            controller: _url,
+                            focusNode: _urlFocusNode,
+                            enabled: !busy,
+                            keyboardType: TextInputType.url,
+                            decoration: InputDecoration(
+                              labelText: '同步服务地址',
+                              hintText: 'https://sync.example.com',
+                              helperText: '需使用自建 HTTPS 同步服务，执行操作时自动保存地址',
+                              errorText: _urlTouched
+                                  ? _urlValidationError
+                                  : null,
+                            ),
+                            onChanged: (String value) {
+                              setState(() {
+                                _urlTouched = true;
+                                _urlValidationError = _validateServerUrl(value);
+                              });
+                            },
+                            onSubmitted: (_) {
+                              unawaited(_commitServerUrl());
+                            },
+                          ),
+                          const SizedBox(height: 4),
+                          InkWell(
+                            key: const Key('cloud_sync_setup_help_toggle'),
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () {
+                              setState(() {
+                                _setupHelpExpanded = !_setupHelpExpanded;
+                              });
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 6),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Text(
+                                    '如何获取同步服务地址？',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelMedium
+                                        ?.copyWith(
+                                          color: Theme.of(
+                                            context,
+                                          ).colorScheme.onSurface,
+                                        ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Icon(
+                                    _setupHelpExpanded
+                                        ? Icons.expand_less
+                                        : Icons.expand_more,
+                                    size: 18,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (_setupHelpExpanded)
+                            Padding(
+                              key: const Key('cloud_sync_setup_help_content'),
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Text(
+                                '云同步需要连接到你自建的 HTTPS 同步服务（可使用项目中的 server/cloud_sync/wnacg_sync.py 部署在自己的服务器上并配置 HTTPS）。部署完成后填入完整地址，例如 https://sync.example.com（不支持 http://、查询参数或账号信息）。',
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.onSurfaceVariant,
+                                      height: 1.45,
+                                    ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     SwitchListTile(
@@ -381,72 +567,12 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                       initiallyExpanded: _model.pairCode != null,
                       title: const Text('其他设备配对与恢复'),
                       subtitle: const Text('生成 6 位配对码，或使用配对码/恢复码接入云端数据'),
-                      childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      childrenPadding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                      expandedCrossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        if (_model.pairCode != null)
-                          ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            title: const Text('6 位配对码'),
-                            subtitle: Text(_model.pairCode!),
-                          ),
-                        TextField(
-                          key: const Key('cloud_sync_recovery_input'),
-                          controller: _recoveryInput,
-                          enabled: !busy,
-                          decoration: const InputDecoration(labelText: '恢复码'),
-                        ),
-                        TextField(
-                          key: const Key('cloud_sync_pair_input'),
-                          controller: _pairInput,
-                          enabled: !busy,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(
-                            labelText: '6 位设备配对短码',
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 8,
-                          children: <Widget>[
-                            TextButton(
-                              onPressed: busy
-                                  ? null
-                                  : () => unawaited(
-                                      _run(
-                                        () => _model.showPairCode(),
-                                        commitUrl: true,
-                                      ),
-                                    ),
-                              child: const Text('生成配对码'),
-                            ),
-                            TextButton(
-                              onPressed: busy
-                                  ? null
-                                  : () => unawaited(
-                                      _run(
-                                        () => _model.joinWithPairCode(
-                                          _pairInput.text,
-                                        ),
-                                        commitUrl: true,
-                                      ),
-                                    ),
-                              child: const Text('用配对码加入'),
-                            ),
-                            TextButton(
-                              onPressed: busy
-                                  ? null
-                                  : () => unawaited(
-                                      _run(
-                                        () => _model.restoreWithRecoveryCode(
-                                          _recoveryInput.text,
-                                        ),
-                                        commitUrl: true,
-                                      ),
-                                    ),
-                              child: const Text('用恢复码恢复'),
-                            ),
-                          ],
-                        ),
+                        _buildPairingExistingDeviceSection(context, busy: busy),
+                        const Divider(height: 24),
+                        _buildPairingNewDeviceSection(context, busy: busy),
                       ],
                     ),
                     const Divider(),
@@ -462,9 +588,9 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                       ),
                     const Divider(),
                     Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
                           if (readinessHint != null)
                             Padding(
@@ -480,40 +606,66 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                                     ),
                               ),
                             ),
-                          OverflowBar(
-                            spacing: 8,
+                          Row(
                             children: <Widget>[
-                              FilledButton(
-                                key: const Key('cloud_sync_now'),
-                                onPressed: canSync
-                                    ? () => unawaited(
-                                        _run(_model.syncNow, commitUrl: true),
-                                      )
-                                    : null,
-                                child: const Text('立即同步'),
+                              Expanded(
+                                child: FilledButton(
+                                  key: const Key('cloud_sync_now'),
+                                  onPressed: canSync
+                                      ? () => unawaited(
+                                          _run(_model.syncNow, commitUrl: true),
+                                        )
+                                      : null,
+                                  child: const Text('立即同步'),
+                                ),
                               ),
-                              OutlinedButton(
-                                key: const Key('cloud_sync_restore'),
-                                onPressed: canSync
-                                    ? () => unawaited(
-                                        _run(
-                                          _model.restoreFromCloud,
-                                          commitUrl: true,
-                                        ),
-                                      )
-                                    : null,
-                                child: const Text('从云端恢复'),
-                              ),
-                              TextButton(
-                                key: const Key('cloud_sync_sign_out'),
-                                onPressed: busy
-                                    ? null
-                                    : () => unawaited(_confirmSignOut()),
-                                child: const Text('退出并清除本地同步凭证'),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: OutlinedButton(
+                                  key: const Key('cloud_sync_restore'),
+                                  onPressed: canSync
+                                      ? () => unawaited(
+                                          _confirmRestoreFromCloud(),
+                                        )
+                                      : null,
+                                  child: const Text('从云端恢复'),
+                                ),
                               ),
                             ],
                           ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '从云端恢复会将云端数据合并至本地记录',
+                            textAlign: TextAlign.center,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                                ),
+                          ),
                         ],
+                      ),
+                    ),
+                    const Divider(key: Key('cloud_sync_sign_out_divider')),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 4,
+                      ),
+                      child: Center(
+                        child: TextButton(
+                          key: const Key('cloud_sync_sign_out'),
+                          style: TextButton.styleFrom(
+                            foregroundColor: Theme.of(
+                              context,
+                            ).colorScheme.error,
+                          ),
+                          onPressed: busy
+                              ? null
+                              : () => unawaited(_confirmSignOut()),
+                          child: const Text('退出并清除本地同步凭证'),
+                        ),
                       ),
                     ),
                   ],
@@ -555,37 +707,233 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     );
   }
 
-  Widget _recoveryPanel({required bool busy}) {
-    final code = _model.recoveryCode!;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          const Text('这是一次性恢复码。请现在保存，关闭后不会再显示。'),
-          const SizedBox(height: 8),
-          SelectableText(code, key: const Key('cloud_sync_recovery_code')),
-          const SizedBox(height: 8),
+  Widget _buildPairingExistingDeviceSection(
+    BuildContext context, {
+    required bool busy,
+  }) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final pairCode = _model.pairCode;
+    return Column(
+      key: const Key('cloud_sync_pairing_existing_section'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text('在当前设备生成配对码', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 6),
+        if (pairCode != null) ...<Widget>[
           Wrap(
-            spacing: 8,
+            spacing: 12,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              FilledButton(
-                key: const Key('cloud_sync_copy_recovery'),
-                onPressed: busy
-                    ? null
-                    : () => unawaited(_run(() => _model.copyText(code))),
-                child: const Text('复制恢复码'),
+              SelectableText(
+                pairCode,
+                key: const Key('cloud_sync_pair_code'),
+                style: theme.textTheme.titleLarge?.copyWith(
+                  fontFamily: 'monospace',
+                  letterSpacing: 2,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
-              FilledButton(
-                key: const Key('cloud_sync_confirm_recovery'),
+              OutlinedButton.icon(
+                key: const Key('cloud_sync_copy_pair_code'),
                 onPressed: busy
                     ? null
-                    : () => unawaited(_run(_model.confirmRecoverySaved)),
-                child: const Text('我已保存恢复码'),
+                    : () => unawaited(_run(() => _model.copyText(pairCode))),
+                icon: const Icon(Icons.copy_outlined, size: 16),
+                label: const Text('复制配对码'),
+              ),
+              TextButton(
+                key: const Key('cloud_sync_generate_pair_code'),
+                onPressed: busy
+                    ? null
+                    : () => unawaited(
+                        _run(() => _model.showPairCode(), commitUrl: true),
+                      ),
+                child: const Text('重新生成'),
               ),
             ],
           ),
+          const SizedBox(height: 4),
+          Text(
+            '5 分钟内有效',
+            key: const Key('cloud_sync_pair_code_expiry'),
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ] else ...<Widget>[
+          Text(
+            '在已开启同步的设备上生成 6 位配对码（5 分钟内有效），供新设备快速接入。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton(
+            key: const Key('cloud_sync_generate_pair_code'),
+            onPressed: busy
+                ? null
+                : () => unawaited(
+                    _run(() => _model.showPairCode(), commitUrl: true),
+                  ),
+            child: const Text('生成配对码'),
+          ),
         ],
+      ],
+    );
+  }
+
+  Widget _buildPairingNewDeviceSection(
+    BuildContext context, {
+    required bool busy,
+  }) {
+    final theme = Theme.of(context);
+    return Column(
+      key: const Key('cloud_sync_pairing_new_section'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text('在新设备上加入或恢复', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 8),
+        TextField(
+          key: const Key('cloud_sync_pair_input'),
+          controller: _pairInput,
+          enabled: !busy,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(labelText: '6 位设备配对短码'),
+        ),
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton(
+            onPressed: busy
+                ? null
+                : () => unawaited(
+                    _run(
+                      () => _model.joinWithPairCode(_pairInput.text),
+                      commitUrl: true,
+                    ),
+                  ),
+            child: const Text('用配对码加入'),
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          key: const Key('cloud_sync_recovery_input'),
+          controller: _recoveryInput,
+          enabled: !busy,
+          decoration: const InputDecoration(labelText: '恢复码'),
+        ),
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton(
+            onPressed: busy
+                ? null
+                : () => unawaited(
+                    _run(
+                      () => _model.restoreWithRecoveryCode(_recoveryInput.text),
+                      commitUrl: true,
+                    ),
+                  ),
+            child: const Text('用恢复码恢复'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _recoveryPanel({required bool busy}) {
+    final code = _model.recoveryCode!;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      child: Container(
+        decoration: BoxDecoration(
+          color: colorScheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: colorScheme.outlineVariant),
+        ),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Icon(
+                  Icons.warning_amber_outlined,
+                  size: 20,
+                  color: colorScheme.onSurface,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '这是一次性恢复码，请先复制保存，关闭后无法再次查看。',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Container(
+              decoration: BoxDecoration(
+                color: colorScheme.surfaceContainerLowest,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: colorScheme.outlineVariant),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: SelectableText(
+                code,
+                key: const Key('cloud_sync_recovery_code'),
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontFamily: 'monospace',
+                  letterSpacing: 0.6,
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: FilledButton(
+                    key: const Key('cloud_sync_copy_recovery'),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(_copyRecoveryCode(code)),
+                    child: const Text('复制恢复码', textAlign: TextAlign.center),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: OutlinedButton(
+                    key: const Key('cloud_sync_confirm_recovery'),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(_confirmRecoverySaved()),
+                    child: const Text('我已保存恢复码', textAlign: TextAlign.center),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

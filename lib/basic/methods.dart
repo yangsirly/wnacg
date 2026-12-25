@@ -149,19 +149,6 @@ class Methods {
     }
   }
 
-  Future<void> autoClean({required int time}) async {
-    if (time < 0) {
-      await cache.autoClean(expire: time);
-      return;
-    }
-    _notifyImageCacheInvalidated();
-    try {
-      await cache.autoClean(expire: time);
-    } finally {
-      _notifyImageCacheInvalidated();
-    }
-  }
-
   Future<void> cleanAllCache() async {
     _notifyImageCacheInvalidated();
     try {
@@ -255,6 +242,10 @@ class Methods {
     return queue.completedDownloadIds(ids: ids);
   }
 
+  Future<Map<int, int>> downloadStatusesByIds(Iterable<int> ids) {
+    return queue.downloadStatusesByIds(ids);
+  }
+
   Future updateViewLog(int id, int initRank) {
     return history.updateViewLog(id, initRank);
   }
@@ -317,8 +308,28 @@ class Methods {
 
   Future<void> resumePausedDownloads() => queue.resumePausedDownloads();
 
+  Future<void> pauseDownloadsByIds(List<int> comicIds) {
+    return queue.pauseDownloadsByIds(ids: comicIds);
+  }
+
+  Future<void> resumeDownloadsByIds(List<int> comicIds) {
+    return queue.resumeDownloadsByIds(ids: comicIds);
+  }
+
   Future<void> deleteDownloadsByIds(List<int> comicIds) {
     return queue.deleteDownloadsByIds(ids: comicIds);
+  }
+
+  Future<void> reorderDownloadQueue(List<int> orderedIds) {
+    return queue.reorderDownloadQueue(orderedIds: orderedIds);
+  }
+
+  Future<void> moveDownloadToTop(int comicId) {
+    return queue.moveDownloadToTop(id: comicId);
+  }
+
+  Future<void> moveDownloadToBottom(int comicId) {
+    return queue.moveDownloadToBottom(id: comicId);
   }
 
   Future<Map<int, int>> downloadSizeBytesByIds(
@@ -369,6 +380,52 @@ class Methods {
       // Ignore when the native platform channel is unavailable (e.g. unit tests).
     } on PlatformException {
       // Best-effort wake flag; never disrupt reading.
+    }
+  }
+
+  Future<void> setScreenBrightness(double brightness) async {
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    final clamped = brightness.isNaN || brightness.isInfinite
+        ? 1.0
+        : brightness.clamp(0.01, 1.0).toDouble();
+    try {
+      await _channel.invokeMethod<void>("setScreenBrightness", {
+        "brightness": clamped,
+      });
+    } on MissingPluginException {
+      // Ignore when the native platform channel is unavailable (e.g. unit tests).
+    } on PlatformException {
+      // Best-effort brightness override; never disrupt reading.
+    }
+  }
+
+  Future<void> resetScreenBrightness() async {
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<void>("resetScreenBrightness");
+    } on MissingPluginException {
+      // Ignore when the native platform channel is unavailable (e.g. unit tests).
+    } on PlatformException {
+      // Best-effort brightness reset; never disrupt reading.
+    }
+  }
+
+  Future<void> androidSetDisplayCutoutMode({required bool showInCutout}) async {
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<void>("androidSetDisplayCutoutMode", {
+        "showInCutout": showInCutout,
+      });
+    } on MissingPluginException {
+      // Ignore when the native platform channel is unavailable (e.g. unit tests).
+    } on PlatformException {
+      // Best-effort cutout override; never disrupt reading.
     }
   }
 

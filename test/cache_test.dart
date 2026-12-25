@@ -1,13 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' hide BytesBuilder;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:io';
+import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/cache.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
+
+import '../tool/synthetic_png.dart';
 
 const String _defaultSiteHost = 'https://www.cloudwn.shop';
 
@@ -648,7 +650,7 @@ void main() {
     );
 
     test(
-      'autoClean expires by milliseconds and cleanAllCache clears cache without touching downloads or storage',
+      'autoCleanStartupBounded expires by milliseconds and cleanAllCache clears cache without touching downloads or storage',
       () async {
         final root = await createTempRoot('cleanup_');
         await initStorage(root: root.path);
@@ -687,7 +689,7 @@ void main() {
         );
 
         // Expire entries older than 3000ms -> old.png removed, fresh.png kept.
-        await autoClean(expire: 3000);
+        expect(await autoCleanStartupBounded(expire: 3000), isTrue);
 
         expect(await File(oldRes.localPath).exists(), isFalse);
         expect(await File(freshRes.localPath).exists(), isTrue);
@@ -699,10 +701,10 @@ void main() {
         expect(await legacyFile.exists(), isTrue);
         expect(await legacyFile.readAsBytes(), equals(legacyBytes));
 
-        // Explicit file mtime aging is also respected by autoClean.
+        // Explicit file mtime aging is also respected by autoCleanStartupBounded.
         final agedTime = fakeNow.subtract(const Duration(milliseconds: 10000));
         await File(freshRes.localPath).setLastModified(agedTime);
-        await autoClean(expire: 3000);
+        expect(await autoCleanStartupBounded(expire: 3000), isTrue);
         expect(await File(freshRes.localPath).exists(), isFalse);
 
         // Re-cache fresh.png so cleanAllCache has real files to wipe.
@@ -713,7 +715,10 @@ void main() {
         expect(await File(recachedRes.localPath).exists(), isTrue);
 
         // Negative expire is rejected.
-        await expectLater(autoClean(expire: -1), throwsArgumentError);
+        await expectLater(
+          autoCleanStartupBounded(expire: -1),
+          throwsArgumentError,
+        );
 
         // cleanAllCache removes all remaining cached images, still preserving downloads & DB.
         await cleanAllCache();
@@ -1147,7 +1152,10 @@ void main() {
         ),
         throwsStateError,
       );
-      await expectLater(autoClean(expire: 1000), throwsStateError);
+      await expectLater(
+        autoCleanStartupBounded(expire: 1000),
+        throwsStateError,
+      );
       await expectLater(cleanAllCache(), throwsStateError);
       await expectLater(imageCacheSizeBytes(), throwsStateError);
     });
@@ -1465,74 +1473,4 @@ Uint8List _createTestPng({
   required int width,
   required int height,
   int seed = 0,
-}) {
-  final output = BytesBuilder(copy: false);
-  output.add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-
-  final ihdr = BytesBuilder(copy: false);
-  _writeUint32BE(ihdr, width);
-  _writeUint32BE(ihdr, height);
-  ihdr.add(const <int>[
-    8, // bit depth
-    2, // color type: RGB
-    0, // compression method
-    0, // filter method
-    0, // interlace method
-  ]);
-  _writePngChunk(output, 'IHDR', ihdr.takeBytes());
-
-  final rawScanlines = BytesBuilder(copy: false);
-  var state = (seed + 1) * 0x9E3779B1;
-  for (var y = 0; y < height; y++) {
-    rawScanlines.addByte(0); // filter type: None
-    for (var x = 0; x < width; x++) {
-      state = (state * 1664525 + 1013904223) & 0xFFFFFFFF;
-      rawScanlines.addByte((state >>> 16) & 0xFF);
-      state = (state * 1664525 + 1013904223) & 0xFFFFFFFF;
-      rawScanlines.addByte((state >>> 16) & 0xFF);
-      state = (state * 1664525 + 1013904223) & 0xFFFFFFFF;
-      rawScanlines.addByte((state >>> 16) & 0xFF);
-    }
-  }
-  final compressed = zlib.encode(rawScanlines.takeBytes());
-  _writePngChunk(output, 'IDAT', compressed);
-
-  _writePngChunk(output, 'IEND', const <int>[]);
-  return output.takeBytes();
-}
-
-void _writePngChunk(BytesBuilder output, String type, List<int> data) {
-  final typeBytes = ascii.encode(type);
-  _writeUint32BE(output, data.length);
-  output.add(typeBytes);
-  output.add(data);
-
-  final crcInput = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  _writeUint32BE(output, _crc32(crcInput.takeBytes()));
-}
-
-void _writeUint32BE(BytesBuilder output, int value) {
-  output.add(<int>[
-    (value >>> 24) & 0xFF,
-    (value >>> 16) & 0xFF,
-    (value >>> 8) & 0xFF,
-    value & 0xFF,
-  ]);
-}
-
-int _crc32(List<int> bytes) {
-  var crc = 0xFFFFFFFF;
-  for (final byte in bytes) {
-    crc ^= byte & 0xFF;
-    for (var i = 0; i < 8; i++) {
-      if ((crc & 1) != 0) {
-        crc = (crc >>> 1) ^ 0xEDB88320;
-      } else {
-        crc = crc >>> 1;
-      }
-    }
-  }
-  return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
-}
+}) => encodeSeededRgbPng(width: width, height: height, seed: seed);

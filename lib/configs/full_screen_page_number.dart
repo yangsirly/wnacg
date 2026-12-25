@@ -53,7 +53,8 @@ Widget fullScreenPageNumberSetting() {
     builder: (BuildContext context, void Function(void Function()) setState) {
       return Column(
         children: [
-          SwitchListTile(
+          SwitchListTile.adaptive(
+            dense: true,
             title: const Text("全屏时仍然显示页数"),
             value: fullScreenShowPageNumber,
             onChanged: (target) async {

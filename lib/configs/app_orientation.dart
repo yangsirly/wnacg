@@ -53,7 +53,7 @@ Future chooseAppOrientation(BuildContext context) async {
   final newAppOrientation = await chooseMapDialog(
     context,
     values: map,
-    title: "请选择APP方向",
+    title: "请选择屏幕方向",
     currentValue: appOrientationNotifier.value,
   );
   if (newAppOrientation != null) {
@@ -71,7 +71,7 @@ Widget appOrientationWidget() {
     builder: (BuildContext context, AppOrientation orientation, Widget? child) {
       return ListTile(
         key: const ValueKey<String>('settings_app_orientation'),
-        title: const Text("APP方向"),
+        title: const Text("屏幕方向"),
         subtitle: Text(appOrientationName(orientation)),
         onTap: () async {
           await chooseAppOrientation(context);
@@ -79,6 +79,10 @@ Widget appOrientationWidget() {
       );
     },
   );
+}
+
+void applyAppOrientation() {
+  _set();
 }
 
 void _set() {

@@ -37,11 +37,18 @@
 
 import 'dart:math' as math;
 
+import 'package:wnacg/backend/convert.dart' show ZhConverter;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart'
-    show CreatorTitleEvidence, WatchedArtist, matchWatchedCreatorTitle;
+    show
+        WatchedArtist,
+        creatorWatchMarkerBoost,
+        creatorWatchTitleBoost,
+        scoreWatchedCreatorBoost;
 import 'package:wnacg/lab/discover/discover_filter.dart'
     show DiscoverDetailMetadata;
+import 'package:wnacg/lab/discover/discover_matcher.dart'
+    show discoverMatcherProvider;
 
 import 'discover_exclusion_bridge.dart';
 import 'discovery_mixer.dart';
@@ -52,11 +59,11 @@ import 'wide_feed_gate.dart';
 
 /// Bounded additive creator boost for a positive wide candidate matching a
 /// user-confirmed [WatchedArtist] via explicit artist marker.
-const double wideCreatorWatchMarkerBoost = 0.35;
+const double wideCreatorWatchMarkerBoost = creatorWatchMarkerBoost;
 
 /// Bounded additive creator boost for a positive wide candidate matching a
 /// user-confirmed [WatchedArtist] via unstructured title text.
-const double wideCreatorWatchTitleBoost = 0.20;
+const double wideCreatorWatchTitleBoost = creatorWatchTitleBoost;
 
 /// Hard upper bound on distinct unseen candidates passed to [mixDiscovery].
 const int _maxWideCandidates = 360;
@@ -115,6 +122,7 @@ List<DiscoveryPick> rankWidePicks({
   Map<String, int>? tagMaxPages,
   List<DiscoveryPick> priorPicks = const <DiscoveryPick>[],
   List<WatchedArtist> watchedArtists = const <WatchedArtist>[],
+  ZhConverter? zhConverter,
   BridgedDiscoverExclusions? discoverExclusions,
   DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
 }) {
@@ -154,6 +162,8 @@ List<DiscoveryPick> rankWidePicks({
     return const <DiscoveryPick>[];
   }
 
+  final activeZhConverter =
+      zhConverter ?? discoverMatcherProvider.currentConverter;
   final positives = <_WideCandidate>[];
   final seenPositives = <_WideCandidate>[];
   for (var i = 0; i < base.length; i++) {
@@ -192,7 +202,11 @@ List<DiscoveryPick> rankWidePicks({
         !effectiveSelected.contains(pick.comic.id);
     final creatorResult = watchedArtists.isEmpty
         ? (boost: 0.0, matchedCreators: const <String>[])
-        : _wideCreatorBoost(pick.comic.title, watchedArtists);
+        : scoreWatchedCreatorBoost(
+            pick.comic.title,
+            watchedArtists,
+            zhConverter: activeZhConverter,
+          );
     final enrichedPick = creatorResult.matchedCreators.isEmpty
         ? pick
         : DiscoveryPick(
@@ -619,52 +633,15 @@ DateTime? _utcCalendarDate(DateTime? value) {
 
 /// Computes the bounded additive creator boost (`+0.35` marker / `+0.20` title)
 /// for a positive work matching a user-confirmed [WatchedArtist].
-double wideCreatorBoost(String title, List<WatchedArtist> watchedArtists) =>
-    _wideCreatorBoost(title, watchedArtists).boost;
-
-({double boost, List<String> matchedCreators}) _wideCreatorBoost(
+double wideCreatorBoost(
   String title,
-  List<WatchedArtist> watchedArtists,
-) {
-  if (title.isEmpty || watchedArtists.isEmpty) {
-    return (boost: 0.0, matchedCreators: const <String>[]);
-  }
-  var best = 0.0;
-  final markerMatched = <String>[];
-  final titleMatched = <String>[];
-  final seen = <String>{};
-  for (final artist in watchedArtists) {
-    final match = matchWatchedCreatorTitle(title, artist);
-    if (match == null) {
-      continue;
-    }
-    final isMarker = match.evidence == CreatorTitleEvidence.artistMarker;
-    final boost = isMarker
-        ? wideCreatorWatchMarkerBoost
-        : wideCreatorWatchTitleBoost;
-    if (boost > best) {
-      best = boost;
-    }
-    final name = artist.name.trim();
-    if (name.isNotEmpty && seen.add(name.toLowerCase())) {
-      if (isMarker) {
-        markerMatched.add(name);
-      } else {
-        titleMatched.add(name);
-      }
-    }
-  }
-  if (best <= 0.0) {
-    return (boost: 0.0, matchedCreators: const <String>[]);
-  }
-  return (
-    boost: best,
-    matchedCreators: List<String>.unmodifiable(<String>[
-      ...markerMatched,
-      ...titleMatched,
-    ]),
-  );
-}
+  List<WatchedArtist> watchedArtists, {
+  ZhConverter? zhConverter,
+}) => scoreWatchedCreatorBoost(
+  title,
+  watchedArtists,
+  zhConverter: zhConverter ?? discoverMatcherProvider.currentConverter,
+).boost;
 
 int _compareWideCandidates(_WideCandidate a, _WideCandidate b) {
   final byScore = b.rankingScore.compareTo(a.rankingScore);

@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:convert' show ascii, jsonEncode, utf8;
-import 'dart:io' hide BytesBuilder;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:convert' show jsonEncode, utf8;
+import 'dart:io';
+import 'dart:typed_data' show Uint8List;
 
 import 'package:another_xlider/another_xlider.dart';
 import 'package:crypto/crypto.dart';
@@ -56,6 +56,8 @@ import 'package:wnacg/screens/components/quick_resume.dart';
 import 'package:wnacg/screens/favourite_screen.dart';
 import 'package:wnacg/screens/home_screen.dart';
 import 'package:wnacg/screens/settings_screen.dart';
+
+import '../tool/synthetic_png.dart';
 
 const String _originA = 'https://www.wnacg.buzz';
 const String _originB = 'https://www.wnacg.site';
@@ -1014,14 +1016,21 @@ void main() {
             findsOneWidget,
           );
 
-          // Log out via real Settings -> LoginStateSetting -> 退出登录 UI flow.
+          // Log out via real Settings -> 账号与同步 -> LoginStateSetting -> 退出登录 UI flow.
           await tester.tap(find.byIcon(Icons.settings));
           await pumpUntil(
             tester,
             () =>
                 find.byType(SettingsScreen).evaluate().isNotEmpty &&
-                find.text('登录成功').evaluate().isNotEmpty,
-            debugLabel: 'SettingsScreen opened showing logged-in state',
+                find.byKey(settingsCategoryAccountKey).evaluate().isNotEmpty,
+            debugLabel: 'SettingsScreen hub opened',
+          );
+          await tester.tap(find.byKey(settingsCategoryAccountKey));
+          await pumpUntil(
+            tester,
+            () => find.text('登录成功').evaluate().isNotEmpty,
+            debugLabel:
+                'Account settings subpage opened showing logged-in state',
           );
           await tester.tap(find.text('登录成功'));
           await pumpUntil(
@@ -1049,7 +1058,11 @@ void main() {
             debugLabel: 'logout completed in Settings',
           );
 
-          await tester.pageBack();
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
+          Navigator.of(tester.element(find.byType(SettingsScreen))).pop();
           await pumpUntil(
             tester,
             () => find.byType(SettingsScreen).evaluate().isEmpty,
@@ -2330,67 +2343,4 @@ Uint8List _createTestPng({
   required int width,
   required int height,
   int seed = 0,
-}) {
-  final output = BytesBuilder(copy: false);
-  output.add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-
-  final ihdr = BytesBuilder(copy: false);
-  _writeUint32BE(ihdr, width);
-  _writeUint32BE(ihdr, height);
-  ihdr.add(const <int>[8, 2, 0, 0, 0]);
-  _writePngChunk(output, 'IHDR', ihdr.takeBytes());
-
-  final rawScanlines = BytesBuilder(copy: false);
-  var state = (seed + 1) * 0x9E3779B1;
-  for (var y = 0; y < height; y++) {
-    rawScanlines.addByte(0);
-    for (var x = 0; x < width; x++) {
-      state = (state * 1664525 + 1013904223) & 0xFFFFFFFF;
-      rawScanlines.addByte((state >>> 16) & 0xFF);
-      state = (state * 1664525 + 1013904223) & 0xFFFFFFFF;
-      rawScanlines.addByte((state >>> 16) & 0xFF);
-      state = (state * 1664525 + 1013904223) & 0xFFFFFFFF;
-      rawScanlines.addByte((state >>> 16) & 0xFF);
-    }
-  }
-  final compressed = zlib.encode(rawScanlines.takeBytes());
-  _writePngChunk(output, 'IDAT', compressed);
-  _writePngChunk(output, 'IEND', const <int>[]);
-  return output.takeBytes();
-}
-
-void _writePngChunk(BytesBuilder output, String type, List<int> data) {
-  final typeBytes = ascii.encode(type);
-  _writeUint32BE(output, data.length);
-  output.add(typeBytes);
-  output.add(data);
-
-  final crcInput = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  _writeUint32BE(output, _crc32(crcInput.takeBytes()));
-}
-
-void _writeUint32BE(BytesBuilder output, int value) {
-  output.add(<int>[
-    (value >>> 24) & 0xFF,
-    (value >>> 16) & 0xFF,
-    (value >>> 8) & 0xFF,
-    value & 0xFF,
-  ]);
-}
-
-int _crc32(List<int> bytes) {
-  var crc = 0xFFFFFFFF;
-  for (final byte in bytes) {
-    crc ^= byte & 0xFF;
-    for (var i = 0; i < 8; i++) {
-      if ((crc & 1) != 0) {
-        crc = (crc >>> 1) ^ 0xEDB88320;
-      } else {
-        crc = crc >>> 1;
-      }
-    }
-  }
-  return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
-}
+}) => encodeSeededRgbPng(width: width, height: height, seed: seed);

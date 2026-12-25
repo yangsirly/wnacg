@@ -85,6 +85,9 @@ void main() {
       await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
       await tester.pumpAndSettle();
 
+      await tester.tap(find.byKey(settingsCategoryAccountKey));
+      await tester.pumpAndSettle();
+
       final tile = find.byKey(settingsNumericSearchSourceKey);
       expect(tile, findsOneWidget);
       expect(find.text('纯数字搜索来源'), findsOneWidget);

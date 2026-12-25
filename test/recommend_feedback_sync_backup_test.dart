@@ -7,6 +7,7 @@ import 'package:wnacg/backend/cloud_sync/cloud_sync_store.dart';
 import 'package:wnacg/backend/local_backup.dart';
 import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
+import 'package:wnacg/lab/recommend/discovery_state_store.dart';
 import 'package:wnacg/lab/recommend/recommend_models.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
@@ -507,5 +508,319 @@ void main() {
         },
       );
     }
+  });
+
+  group('Scoped StorageCloudSyncLocalStore.read', () {
+    test(
+      'skips view_log history and unrequested properties when reading settings only',
+      () async {
+        await storage.writeProperty('readerDirection', 'vertical');
+        await storage.writeProperty(portableThemeModeKey, 'dark');
+        await storage.writeProperty(
+          portableRecommendKey,
+          jsonEncode(<String, Object?>{'v': 1, 'enabled': true}),
+        );
+        await storage.applyBackup(
+          history: const <storage.StorageBackupHistoryEntry>[
+            storage.StorageBackupHistoryEntry(
+              comicId: 501,
+              title: 'History Entry',
+              lastPage: 10,
+              viewedAt: 1000,
+            ),
+          ],
+          properties: const <String, String>{},
+        );
+
+        final localSync = StorageCloudSyncLocalStore(scopeProvider: () => null);
+        final settingsOnly = await localSync.read(
+          buckets: const <String>{'settings'},
+        );
+        expect(settingsOnly.properties['readerDirection'], 'vertical');
+        expect(
+          settingsOnly.properties.containsKey(portableThemeModeKey),
+          isFalse,
+        );
+        expect(
+          settingsOnly.properties.containsKey(portableRecommendKey),
+          isFalse,
+        );
+        expect(settingsOnly.history, isEmpty);
+
+        final withHistory = await localSync.read(
+          buckets: const <String>{'history'},
+        );
+        expect(withHistory.properties, isEmpty);
+        expect(withHistory.history.length, 1);
+        expect(withHistory.history.single.id, 501);
+      },
+    );
+  });
+
+  group('LocalBackupEngine imp and restore fallback hardening', () {
+    test(
+      'retains SQLite recommend_feedback, folder snapshots, imported tags, and imp toggles across local backup restore',
+      () async {
+        const accountScope = 'https://example.invalid::uid=imp_user';
+        final scopeId = recommendAccountScopeId(accountScope);
+        final recommendKey = recommendStorageKeyForScope(accountScope);
+        final store = RecommendStore(
+          scopeProvider: () => accountScope,
+          legacyOriginScopesProvider: () => const <String>[],
+          nowMs: () => 20000,
+        );
+        final engine = LocalBackupEngine(scopeProvider: () => accountScope);
+
+        await store.setEnabled(true);
+        await store.setIncludeImplicitHistory(false);
+        await store.setFeedback(
+          workId: 301,
+          vote: TagFeedbackVote.like,
+          tags: const <String>['纯爱'],
+        );
+        await store.createStyle('夜间');
+        await store.setIncludeImplicitHistory(true);
+        await store.setFeedback(
+          workId: 302,
+          vote: TagFeedbackVote.dislike,
+          tags: const <String>['恐怖'],
+        );
+
+        // Attach folder snapshot and imported tags on default style directly.
+        final currentMap =
+            jsonDecode(await storage.readProperty(recommendKey))
+                as Map<String, Object?>;
+        final currentStyles = (currentMap['styles'] as List).cast<Map>();
+        final defaultStyle = currentStyles.firstWhere(
+          (s) => s['id'] == 'default',
+        );
+        defaultStyle['folder'] = <String, Object?>{
+          'fid': 7,
+          'name': 'Fav',
+          'ids': <int>[10, 20],
+          'miss': 0,
+        };
+        defaultStyle['imported'] = <String, Object?>{
+          'ord': <String>['纯爱'],
+          'exc': <String>['NTR'],
+          'at': 20000,
+        };
+        await storage.writeProperty(recommendKey, jsonEncode(currentMap));
+
+        // Export strips feedback/folder/imported but keeps imp.
+        final bytes = await engine.exportBackup(
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.recommendStyles,
+          },
+        );
+        final exportedJson =
+            jsonDecode(utf8.decode(bytes)) as Map<String, Object?>;
+        final exportedRec =
+            jsonDecode(
+                  (exportedJson['properties'] as Map)[portableRecommendKey]
+                      as String,
+                )
+                as Map<String, Object?>;
+        final exportedStyles = (exportedRec['styles'] as List).cast<Map>();
+        expect(
+          exportedStyles.firstWhere((s) => s['id'] == 'default')['imp'],
+          isFalse,
+        );
+        expect(
+          exportedStyles.firstWhere((s) => s['id'] == 'default')['feedback'],
+          isNull,
+        );
+        expect(
+          exportedStyles.firstWhere((s) => s['name'] == '夜间')['imp'],
+          isTrue,
+        );
+
+        // Restore back into the same local store: must preserve all SQLite
+        // feedback, folder snapshot, imported tags, and imp toggles.
+        final preview = await engine.previewBackup(bytes);
+        await engine.restoreBackup(
+          preview,
+          confirmed: true,
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.recommendStyles,
+          },
+        );
+
+        final rows = await storage.readRecommendFeedbackRows(scopeId);
+        expect(rows.length, 2);
+        expect(rows.map((r) => r.workId).toSet(), <int>{301, 302});
+
+        final restoredRaw =
+            jsonDecode(await storage.readProperty(recommendKey))
+                as Map<String, Object?>;
+        final restoredStyles = (restoredRaw['styles'] as List).cast<Map>();
+        final restoredDefault = restoredStyles.firstWhere(
+          (s) => s['id'] == 'default',
+        );
+        expect(restoredDefault['imp'], isFalse);
+        expect((restoredDefault['folder'] as Map)['ids'], <int>[10, 20]);
+        expect((restoredDefault['imported'] as Map)['ord'], <String>['纯爱']);
+        expect(
+          restoredStyles.firstWhere((s) => s['name'] == '夜间')['imp'],
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'does not wipe SQLite recommend_feedback when local storage contains an unrecognized future style key',
+      () async {
+        const accountScope = 'https://example.invalid::uid=future_key_user';
+        final scopeId = recommendAccountScopeId(accountScope);
+        final recommendKey = recommendStorageKeyForScope(accountScope);
+        final store = RecommendStore(
+          scopeProvider: () => accountScope,
+          legacyOriginScopesProvider: () => const <String>[],
+          nowMs: () => 30000,
+        );
+        final engine = LocalBackupEngine(scopeProvider: () => accountScope);
+
+        await store.setEnabled(true);
+        await store.createStyle('自定义');
+        await store.setFeedback(
+          workId: 401,
+          vote: TagFeedbackVote.like,
+          tags: const <String>['日常'],
+        );
+
+        final backupBytes = await engine.exportBackup(
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.recommendStyles,
+          },
+        );
+
+        // Simulate a newer app version writing an unrecognized future key on a
+        // local style.
+        final localMap =
+            jsonDecode(await storage.readProperty(recommendKey))
+                as Map<String, Object?>;
+        ((localMap['styles'] as List).first as Map)['futureFlag'] = 'v3';
+        await storage.writeProperty(recommendKey, jsonEncode(localMap));
+
+        final preview = await engine.previewBackup(backupBytes);
+        await engine.restoreBackup(
+          preview,
+          confirmed: true,
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.recommendStyles,
+          },
+        );
+
+        // Local SQLite feedback and local future key must both remain intact.
+        final rows = await storage.readRecommendFeedbackRows(scopeId);
+        expect(rows.length, 1);
+        expect(rows.single.workId, 401);
+
+        final afterMap =
+            jsonDecode(await storage.readProperty(recommendKey))
+                as Map<String, Object?>;
+        expect(((afterMap['styles'] as List).first as Map)['futureFlag'], 'v3');
+      },
+    );
+
+    test(
+      'exports, validates, and merges portableDiscoveryStateKey under discoverRules category within caps',
+      () async {
+        const accountScope = 'https://example.invalid::uid=disc_user';
+        final physicalKey = physicalPropertyKeyForLogical(
+          portableDiscoveryStateKey,
+          accountScope: accountScope,
+        );
+        final engine = LocalBackupEngine(scopeProvider: () => accountScope);
+
+        // Seed source discovery state and export.
+        await storage.writeProperty(
+          physicalKey,
+          jsonEncode(<String, Object?>{
+            'v': 1,
+            'seen': <int>[10, 20],
+            'dismissed': <int>[100, 200],
+          }),
+        );
+        final bytes = await engine.exportBackup(
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.discoverRules,
+          },
+        );
+        final exported = jsonDecode(utf8.decode(bytes)) as Map<String, Object?>;
+        final exportedProps = (exported['properties'] as Map)
+            .cast<String, String>();
+        expect(exportedProps.containsKey(portableDiscoveryStateKey), isTrue);
+
+        // Replace local state with different IDs and restore to verify merge.
+        await storage.writeProperty(
+          physicalKey,
+          jsonEncode(<String, Object?>{
+            'v': 1,
+            'seen': <int>[1, 10],
+            'dismissed': <int>[50],
+          }),
+        );
+        final preview = await engine.previewBackup(bytes);
+        await engine.restoreBackup(
+          preview,
+          confirmed: true,
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.discoverRules,
+          },
+        );
+
+        final merged =
+            jsonDecode(await storage.readProperty(physicalKey))
+                as Map<String, Object?>;
+        expect(merged['v'], 1);
+        expect(merged['seen'], <int>[1, 10, 20]);
+        expect(merged['dismissed'], <int>[50, 100, 200]);
+
+        // Reject malformed or over-cap discovery state payloads on preview.
+        final overCap = utf8.encode(
+          jsonEncode(<String, Object?>{
+            'format': 'wnacg-local-backup',
+            'v': localBackupFormatVersion,
+            'createdAt': 1700000000000,
+            'history': const <Object?>[],
+            'properties': <String, String>{
+              portableDiscoveryStateKey: jsonEncode(<String, Object?>{
+                'v': 1,
+                'seen': List<int>.generate(
+                  maxDiscoverySeenIds + 1,
+                  (i) => i + 1,
+                ),
+                'dismissed': const <int>[],
+              }),
+            },
+          }),
+        );
+        await expectLater(
+          engine.previewBackup(overCap),
+          throwsA(isA<FormatException>()),
+        );
+
+        final badValue = utf8.encode(
+          jsonEncode(<String, Object?>{
+            'format': 'wnacg-local-backup',
+            'v': localBackupFormatVersion,
+            'createdAt': 1700000000000,
+            'history': const <Object?>[],
+            'properties': <String, String>{
+              portableDiscoveryStateKey: jsonEncode(<String, Object?>{
+                'v': 1,
+                'seen': const <int>[0],
+                'dismissed': const <int>[],
+              }),
+            },
+          }),
+        );
+        await expectLater(
+          engine.previewBackup(badValue),
+          throwsA(isA<FormatException>()),
+        );
+      },
+    );
   });
 }

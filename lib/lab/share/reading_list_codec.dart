@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:wnacg/configs/host.dart' as host_config;
+
 /// Maximum number of works accepted in a shared reading list.
 const int maxSharedWorks = 500;
 
@@ -53,12 +55,16 @@ String readingListCompositeKey(int id, {String? sourceHost}) {
   return '$host#$id';
 }
 
-/// Returns true when two normalized hosts refer to the same site or when either
-/// side lacks host provenance (backward compatibility with legacy `WNACG1:`).
+/// Returns true when two normalized hosts refer to the same site, belong to
+/// the same official wnacg preset mirror family, or when either side lacks
+/// host provenance (backward compatibility with legacy `WNACG1:`).
 bool readingListHostsCompatible(String a, String b) {
   final na = canonicalizeReadingListHost(a);
   final nb = canonicalizeReadingListHost(b);
-  return na.isEmpty || nb.isEmpty || na == nb;
+  if (na.isEmpty || nb.isEmpty || na == nb) {
+    return true;
+  }
+  return host_config.areSameWnacgMirrorFamily(na, nb);
 }
 
 /// A single work reference inside a shared reading list.

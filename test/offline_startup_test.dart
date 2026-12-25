@@ -16,6 +16,7 @@ import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/auto_clean.dart' as auto_clean;
 import 'package:wnacg/configs/login_state.dart' as login_state;
 import 'package:wnacg/configs/pager_controller_mode.dart';
+import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/lab/share/shelf_lists.dart' show ReadingListsScreen;
 import 'package:wnacg/main.dart';
@@ -112,10 +113,7 @@ void main() {
     return result as T;
   }
 
-  Future<void> drainAsyncAndPump(
-    WidgetTester tester, {
-    int cycles = 6,
-  }) async {
+  Future<void> drainAsyncAndPump(WidgetTester tester, {int cycles = 6}) async {
     for (var i = 0; i < cycles; i++) {
       await tester.pump();
       await tester.runAsync(
@@ -184,10 +182,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
     await drainAsyncAndPump(tester);
 
-    await awaitLoginCheckWithPump(
-      tester,
-      stage: '$stage:awaitLogin',
-    );
+    await awaitLoginCheckWithPump(tester, stage: '$stage:awaitLogin');
     await runRealAsyncWithPump<void>(
       tester,
       () => downloads.stopDownloads(),
@@ -242,10 +237,7 @@ void main() {
     });
     sessionStore = _InMemorySessionStore();
     account.configureAccountServiceForTest(
-      account.AccountService(
-        store: sessionStore,
-        client: accountClient,
-      ),
+      account.AccountService(store: sessionStore, client: accountClient),
     );
     downloads.resetDownloadManagerConfig();
     cache.resetImageCacheForTest();
@@ -273,8 +265,7 @@ void main() {
   });
 
   group('offline error classification', () {
-    test('classifies real Dart offline and network failures as network errors',
-        () {
+    test('classifies real Dart offline and network failures as network errors', () {
       final dnsError = _offlineDnsException(
         Uri.parse('https://www.wnacg.buzz/albums.html'),
       );
@@ -428,7 +419,8 @@ void main() {
           await _tapMainTab(tester, '我的书架');
           await _pumpUntil(
             tester,
-            () => find.byKey(favouriteGuestLoginPromptKey).evaluate().isNotEmpty,
+            () =>
+                find.byKey(favouriteGuestLoginPromptKey).evaluate().isNotEmpty,
             stage: 'cold_start_1:bookshelf_guest_ready',
           );
           for (final (key, page) in const [
@@ -447,7 +439,8 @@ void main() {
             await tester.pageBack();
             await _pumpUntil(
               tester,
-              () => find.byType(page).evaluate().isEmpty &&
+              () =>
+                  find.byType(page).evaluate().isEmpty &&
                   find.byType(FavouriteScreen).evaluate().isNotEmpty,
               stage: 'cold_start_1:returned_from_$page',
             );
@@ -468,10 +461,7 @@ void main() {
           logStage('cold_start_1:browser_ready');
           expect(find.byType(BrowserScreen), findsOneWidget);
           expect(
-            find.descendant(
-              of: find.byType(AppBar),
-              matching: find.text('更新'),
-            ),
+            find.descendant(of: find.byType(AppBar), matching: find.text('更新')),
             findsOneWidget,
           );
           expect(find.byIcon(Icons.settings), findsOneWidget);
@@ -486,8 +476,9 @@ void main() {
           expect(find.byIcon(Icons.wifi_off_rounded), findsOneWidget);
           expect(find.text('(点击重试)'), findsOneWidget);
           final initialStreamAttempts = siteRequests.length;
-          final initialUpdatesRequests =
-              siteRequests.sublist(attemptsBeforeUpdatesTab);
+          final initialUpdatesRequests = siteRequests.sublist(
+            attemptsBeforeUpdatesTab,
+          );
           expect(initialUpdatesRequests, isNotEmpty);
           expect(
             initialUpdatesRequests.every(
@@ -506,8 +497,9 @@ void main() {
                 find.text('(点击重试)').evaluate().isNotEmpty,
             stage: 'cold_start_1:stream_retry_prompt',
           );
-          final streamRetryRequests =
-              siteRequests.sublist(initialStreamAttempts);
+          final streamRetryRequests = siteRequests.sublist(
+            initialStreamAttempts,
+          );
           expect(streamRetryRequests, isNotEmpty);
           expect(
             streamRetryRequests.every(
@@ -529,86 +521,41 @@ void main() {
           );
           expect(find.byType(SettingsScreen), findsOneWidget);
           expect(find.text('设置'), findsOneWidget);
-          expect(find.text('软件版本'), findsOneWidget);
-          expect(find.text(currentVersion()), findsOneWidget);
-          expect(find.text('未登录'), findsOneWidget);
-          expect(find.text('点击打开登录页'), findsOneWidget);
           expect(find.textContaining('发电'), findsNothing);
           expect(find.textContaining('网络加速'), findsNothing);
 
-          final settingsScrollable = find.descendant(
-            of: find.byType(SettingsScreen),
+          // Verify version fallback in 关于与许可.
+          await _tapWhenReady(tester, find.byKey(settingsCategoryAboutKey));
+          await _pumpUntilHitTestableAndSettled(
+            tester,
+            find.text('软件版本'),
+            stage: 'cold_start_1:about_open',
+          );
+          expect(find.text('软件版本'), findsOneWidget);
+          expect(find.text(currentVersion()), findsOneWidget);
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
+
+          // Verify guest state and mirror switch in 账号与同步.
+          await _tapWhenReady(tester, find.byKey(settingsCategoryAccountKey));
+          await _pumpUntilHitTestableAndSettled(
+            tester,
+            find.text('未登录'),
+            stage: 'cold_start_1:account_open',
+          );
+          expect(find.text('未登录'), findsOneWidget);
+          expect(find.text('点击打开登录页'), findsOneWidget);
+
+          final accountScrollable = find.descendant(
+            of: find.byType(SettingsCategoryScreen),
             matching: find.byType(Scrollable),
-          );
-
-          // Apply an explicit origin preset after a neutral first launch.
-          final themeTile = find.widgetWithText(ListTile, '主题');
-          await _scrollToVisible(tester, themeTile, settingsScrollable, 200);
-          expect(
-            find.descendant(of: themeTile, matching: find.text('默认黑白')),
-            findsOneWidget,
-          );
-          await _tapWhenReady(tester, themeTile);
-          await _pumpUntil(
-            tester,
-            () => find.text('选择主题').evaluate().isNotEmpty,
-            stage: 'cold_start_1:theme_dialog_open',
-          );
-          await _tapWhenReady(tester, find.text('经典浅色'));
-          await _pumpUntil(
-            tester,
-            () =>
-                find.text('选择主题').evaluate().isEmpty &&
-                find
-                    .descendant(of: themeTile, matching: find.text('经典浅色'))
-                    .evaluate()
-                    .isNotEmpty,
-            stage: 'cold_start_1:theme_origin_saved',
-          );
-
-          // Toggle a retained global preference; reader-only animation controls
-          // belong to the reader settings, not SettingsScreen.
-          final reduceAnimationsSwitch =
-              find.widgetWithText(SwitchListTile, '减少动画');
-          await _scrollToVisible(
-            tester,
-            reduceAnimationsSwitch,
-            settingsScrollable,
-            200,
-          );
-          expect(
-            tester.widget<SwitchListTile>(reduceAnimationsSwitch).value,
-            isFalse,
-          );
-          await _tapWhenReady(tester, reduceAnimationsSwitch);
-          await _pumpUntil(
-            tester,
-            () => tester.widget<SwitchListTile>(reduceAnimationsSwitch).value,
-            stage: 'cold_start_1:reduce_animations_saved',
-          );
-
-          final viewedMarkSwitch =
-              find.widgetWithText(SwitchListTile, '显示看过标识');
-          await _scrollToVisible(
-            tester,
-            viewedMarkSwitch,
-            settingsScrollable,
-            200,
-          );
-          expect(
-            tester.widget<SwitchListTile>(viewedMarkSwitch).value,
-            isFalse,
-          );
-          await _tapWhenReady(tester, viewedMarkSwitch);
-          await _pumpUntil(
-            tester,
-            () => tester.widget<SwitchListTile>(viewedMarkSwitch).value,
-            stage: 'cold_start_1:viewed_mark_saved',
           );
 
           // Switch mirror host: ACGBUZZ -> ACGSITE (current publish-page preset).
           final hostTile = find.widgetWithText(ListTile, '分流');
-          await _scrollToVisible(tester, hostTile, settingsScrollable, -200);
+          await _scrollToVisible(tester, hostTile, accountScrollable, 200);
           expect(
             find.descendant(
               of: hostTile,
@@ -647,8 +594,97 @@ void main() {
           expect(accountRequests, isEmpty);
           expect(rawHttpRequests, isEmpty);
 
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
+
+          // Open 外观与显示 for theme, motion, viewed mark, and pager controls.
+          await _tapWhenReady(
+            tester,
+            find.byKey(settingsCategoryAppearanceKey),
+          );
+          await _pumpUntilHitTestableAndSettled(
+            tester,
+            find.byKey(settingsLightThemeKey),
+            stage: 'cold_start_1:appearance_open',
+          );
+          final settingsScrollable = find.descendant(
+            of: find.byType(SettingsCategoryScreen),
+            matching: find.byType(Scrollable),
+          );
+
+          // Apply an explicit origin preset after a neutral first launch.
+          final themeTile = find.byKey(settingsLightThemeKey);
+          await _scrollToVisible(tester, themeTile, settingsScrollable, 200);
+          expect(
+            find.descendant(of: themeTile, matching: find.text('默认黑白')),
+            findsOneWidget,
+          );
+          await _tapWhenReady(tester, themeTile);
+          await _pumpUntil(
+            tester,
+            () => find.text('选择浅色模式主题').evaluate().isNotEmpty,
+            stage: 'cold_start_1:theme_dialog_open',
+          );
+          await _tapWhenReady(tester, find.text('经典浅色'));
+          await _pumpUntil(
+            tester,
+            () =>
+                find.text('选择浅色模式主题').evaluate().isEmpty &&
+                find
+                    .descendant(of: themeTile, matching: find.text('经典浅色'))
+                    .evaluate()
+                    .isNotEmpty,
+            stage: 'cold_start_1:theme_origin_saved',
+          );
+
+          // Toggle a retained global preference; reader-only animation controls
+          // belong to the reader settings, not SettingsScreen.
+          final reduceAnimationsSwitch = find.widgetWithText(
+            SwitchListTile,
+            '减少动画',
+          );
+          await _scrollToVisible(
+            tester,
+            reduceAnimationsSwitch,
+            settingsScrollable,
+            200,
+          );
+          expect(
+            tester.widget<SwitchListTile>(reduceAnimationsSwitch).value,
+            isFalse,
+          );
+          await _tapWhenReady(tester, reduceAnimationsSwitch);
+          await _pumpUntil(
+            tester,
+            () => tester.widget<SwitchListTile>(reduceAnimationsSwitch).value,
+            stage: 'cold_start_1:reduce_animations_saved',
+          );
+
+          final viewedMarkSwitch = find.widgetWithText(
+            SwitchListTile,
+            '显示看过标识',
+          );
+          await _scrollToVisible(
+            tester,
+            viewedMarkSwitch,
+            settingsScrollable,
+            200,
+          );
+          expect(
+            tester.widget<SwitchListTile>(viewedMarkSwitch).value,
+            isFalse,
+          );
+          await _tapWhenReady(tester, viewedMarkSwitch);
+          await _pumpUntil(
+            tester,
+            () => tester.widget<SwitchListTile>(viewedMarkSwitch).value,
+            stage: 'cold_start_1:viewed_mark_saved',
+          );
+
           // +44 moved pager controls from the browser sheet into SettingsScreen
-          // ("列表与排版"), so switch pager mode here before closing Settings.
+          // ("外观与显示"), so switch pager mode here before closing Settings.
           final pagerModeTile = find.byKey(settingsPagerControllerModeKey);
           await _scrollToVisible(
             tester,
@@ -672,10 +708,7 @@ void main() {
             () =>
                 find.text('请选择分页模式').evaluate().isEmpty &&
                 find
-                    .descendant(
-                      of: pagerModeTile,
-                      matching: find.text('分页器'),
-                    )
+                    .descendant(of: pagerModeTile, matching: find.text('分页器'))
                     .evaluate()
                     .isNotEmpty,
             stage: 'cold_start_1:pager_mode_saved',
@@ -683,6 +716,10 @@ void main() {
 
           // Return to 更新 tab (BrowserScreen): persisted pager mode displays
           // the offline prompt with "(点击刷新)".
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
           Navigator.of(tester.element(find.byType(SettingsScreen))).pop();
           await tester.pump();
           await _pumpUntil(
@@ -696,10 +733,7 @@ void main() {
           );
           expect(find.byType(BrowserScreen), findsOneWidget);
           expect(
-            find.descendant(
-              of: find.byType(AppBar),
-              matching: find.text('更新'),
-            ),
+            find.descendant(of: find.byType(AppBar), matching: find.text('更新')),
             findsOneWidget,
           );
           expect(find.byIcon(Icons.wifi_off_rounded), findsOneWidget);
@@ -715,8 +749,9 @@ void main() {
                 find.text('(点击刷新)').evaluate().isNotEmpty,
             stage: 'cold_start_1:pager_refresh_prompt',
           );
-          final postSwitchPagerRequests =
-              siteRequests.sublist(pagerAttemptsBeforeRetry);
+          final postSwitchPagerRequests = siteRequests.sublist(
+            pagerAttemptsBeforeRetry,
+          );
           expect(postSwitchPagerRequests, isNotEmpty);
           expect(
             postSwitchPagerRequests.every(
@@ -787,24 +822,19 @@ void main() {
             stage: 'restart_2:pager_offline_prompt',
           );
           expect(
-            find.descendant(
-              of: find.byType(AppBar),
-              matching: find.text('更新'),
-            ),
+            find.descendant(of: find.byType(AppBar), matching: find.text('更新')),
             findsOneWidget,
           );
           expect(find.byIcon(Icons.wifi_off_rounded), findsOneWidget);
           expect(find.text('(点击刷新)'), findsOneWidget);
 
-          await awaitLoginCheckWithPump(
-            tester,
-            stage: 'restart_2:awaitLogin',
-          );
+          await awaitLoginCheckWithPump(tester, stage: 'restart_2:awaitLogin');
           expect(login_state.loginState, login_state.LoginState.noLogin);
           expect(accountRequests, isEmpty);
           expect(rawHttpRequests, isEmpty);
-          final updatesTabRequests =
-              siteRequests.sublist(requestsBeforeUpdatesTab);
+          final updatesTabRequests = siteRequests.sublist(
+            requestsBeforeUpdatesTab,
+          );
           expect(updatesTabRequests, isNotEmpty);
           expect(
             updatesTabRequests.every(
@@ -822,6 +852,12 @@ void main() {
             stage: 'restart_2:settings_open',
           );
           expect(find.byType(SettingsScreen), findsOneWidget);
+          await _tapWhenReady(tester, find.byKey(settingsCategoryAccountKey));
+          await _pumpUntilHitTestableAndSettled(
+            tester,
+            find.text('未登录'),
+            stage: 'restart_2:account_open',
+          );
           expect(find.text('未登录'), findsOneWidget);
           expect(
             find.descendant(
@@ -830,9 +866,22 @@ void main() {
             ),
             findsOneWidget,
           );
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
 
+          await _tapWhenReady(
+            tester,
+            find.byKey(settingsCategoryAppearanceKey),
+          );
+          await _pumpUntilHitTestableAndSettled(
+            tester,
+            find.byKey(settingsLightThemeKey),
+            stage: 'restart_2:appearance_open',
+          );
           final restartScrollable = find.descendant(
-            of: find.byType(SettingsScreen),
+            of: find.byType(SettingsCategoryScreen),
             matching: find.byType(Scrollable),
           );
           await _scrollToVisible(tester, themeTile, restartScrollable, 200);
@@ -867,12 +916,15 @@ void main() {
                 'theme.light': await methods.loadProperty(k: 'theme.light'),
                 'host': await methods.loadProperty(k: 'host'),
                 'host_source': await methods.loadProperty(k: 'host_source'),
-                'appearance.reduce_animations':
-                    await methods.loadProperty(k: 'appearance.reduce_animations'),
-                'showViewedMark':
-                    await methods.loadProperty(k: 'showViewedMark'),
-                'pager_controller_mode':
-                    await methods.loadProperty(k: 'pager_controller_mode'),
+                'appearance.reduce_animations': await methods.loadProperty(
+                  k: 'appearance.reduce_animations',
+                ),
+                'showViewedMark': await methods.loadProperty(
+                  k: 'showViewedMark',
+                ),
+                'pager_controller_mode': await methods.loadProperty(
+                  k: 'pager_controller_mode',
+                ),
               };
             },
             stage: 'restart_2:verify_persisted_properties',
@@ -1004,10 +1056,7 @@ void main() {
           );
           expect(find.byType(BrowserScreen), findsOneWidget);
           expect(
-            find.descendant(
-              of: find.byType(AppBar),
-              matching: find.text('更新'),
-            ),
+            find.descendant(of: find.byType(AppBar), matching: find.text('更新')),
             findsOneWidget,
           );
 
@@ -1019,8 +1068,9 @@ void main() {
             stage: 'retry:stream_offline_prompt',
           );
           expect(find.byIcon(Icons.wifi_off_rounded), findsOneWidget);
-          final updatesRequests =
-              siteRequests.sublist(attemptsBeforeUpdatesTab);
+          final updatesRequests = siteRequests.sublist(
+            attemptsBeforeUpdatesTab,
+          );
           expect(updatesRequests, isNotEmpty);
           expect(
             updatesRequests.every(
@@ -1029,10 +1079,7 @@ void main() {
             ),
             isTrue,
           );
-          await awaitLoginCheckWithPump(
-            tester,
-            stage: 'retry:awaitLogin',
-          );
+          await awaitLoginCheckWithPump(tester, stage: 'retry:awaitLogin');
           expect(login_state.loginState, login_state.LoginState.noLogin);
           expect(accountRequests, isEmpty);
           expect(rawHttpRequests, isEmpty);
@@ -1070,15 +1117,11 @@ void main() {
           final legacyVersion = File(p.join(root.path, 'version.txt'));
           const legacyBytes = <int>[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02];
 
-          await runRealAsyncWithPump<void>(
-            tester,
-            () async {
-              await legacyDb.writeAsBytes(legacyBytes, flush: true);
-              await legacyVersion.writeAsString('1.3.20', flush: true);
-              await initStorage(root: root.path);
-            },
-            stage: 'legacy:setup_and_initStorage',
-          );
+          await runRealAsyncWithPump<void>(tester, () async {
+            await legacyDb.writeAsBytes(legacyBytes, flush: true);
+            await legacyVersion.writeAsString('1.3.20', flush: true);
+            await initStorage(root: root.path);
+          }, stage: 'legacy:setup_and_initStorage');
 
           await launchApp(
             tester,
@@ -1121,8 +1164,9 @@ void main() {
             stage: 'legacy_start_1:stream_offline_prompt',
           );
           expect(find.byIcon(Icons.wifi_off_rounded), findsOneWidget);
-          final legacyStart1Updates =
-              siteRequests.sublist(legacyStart1BeforeUpdates);
+          final legacyStart1Updates = siteRequests.sublist(
+            legacyStart1BeforeUpdates,
+          );
           expect(legacyStart1Updates, isNotEmpty);
           expect(
             legacyStart1Updates.every(
@@ -1185,8 +1229,9 @@ void main() {
                 find.text('(点击重试)').evaluate().isNotEmpty,
             stage: 'legacy_restart_2:stream_offline_prompt',
           );
-          final legacyRestart2Updates =
-              siteRequests.sublist(legacyRestart2BeforeUpdates);
+          final legacyRestart2Updates = siteRequests.sublist(
+            legacyRestart2BeforeUpdates,
+          );
           expect(legacyRestart2Updates, isNotEmpty);
           expect(
             legacyRestart2Updates.every(
@@ -1253,20 +1298,16 @@ void main() {
           final root = await createTempRoot(tester, 'legacy_host_migration_');
 
           // Seed a retired legacy preset saved before host_source tracking.
-          await runRealAsyncWithPump<void>(
-            tester,
-            () async {
-              await initStorage(root: root.path);
-              await methods.saveProperty(k: 'fc_host', v: 'true');
-              await methods.saveProperty(
-                k: 'host',
-                v: 'https://www.cloudwn.shop',
-              );
-              await methods.saveProperty(k: 'host_source', v: '');
-              await closeStorage();
-            },
-            stage: 'migration:seed_retired_host',
-          );
+          await runRealAsyncWithPump<void>(tester, () async {
+            await initStorage(root: root.path);
+            await methods.saveProperty(k: 'fc_host', v: 'true');
+            await methods.saveProperty(
+              k: 'host',
+              v: 'https://www.cloudwn.shop',
+            );
+            await methods.saveProperty(k: 'host_source', v: '');
+            await closeStorage();
+          }, stage: 'migration:seed_retired_host');
 
           // Cold start #1 must migrate retired preset -> default ACGBUZZ host.
           await runRealAsyncWithPump<void>(
@@ -1322,8 +1363,9 @@ void main() {
                 find.text('(点击重试)').evaluate().isNotEmpty,
             stage: 'migration_start_1:browser_offline_prompt',
           );
-          final migrationStart1Updates =
-              siteRequests.sublist(migrationStart1BeforeUpdates);
+          final migrationStart1Updates = siteRequests.sublist(
+            migrationStart1BeforeUpdates,
+          );
           expect(migrationStart1Updates, isNotEmpty);
           expect(
             migrationStart1Updates.every(
@@ -1347,6 +1389,12 @@ void main() {
             tester,
             find.text('设置'),
             stage: 'migration_start_1:settings_open',
+          );
+          await _tapWhenReady(tester, find.byKey(settingsCategoryAccountKey));
+          await _pumpUntilHitTestableAndSettled(
+            tester,
+            find.widgetWithText(ListTile, '分流'),
+            stage: 'migration_start_1:account_open',
           );
           final hostTile = find.widgetWithText(ListTile, '分流');
           expect(
@@ -1411,7 +1459,10 @@ void main() {
           );
 
           // Cold restart #2 must preserve explicit custom host without migrating it away.
-          await stopAppAndCloseStorage(tester, stage: 'migration_restart_2:stop');
+          await stopAppAndCloseStorage(
+            tester,
+            stage: 'migration_restart_2:stop',
+          );
           login_state.resetLoginStateForTest();
           siteRequests.clear();
 
@@ -1464,8 +1515,9 @@ void main() {
                 find.text('(点击重试)').evaluate().isNotEmpty,
             stage: 'migration_restart_2:browser_offline_prompt',
           );
-          final migrationRestart2Updates =
-              siteRequests.sublist(migrationRestart2BeforeUpdates);
+          final migrationRestart2Updates = siteRequests.sublist(
+            migrationRestart2BeforeUpdates,
+          );
           expect(migrationRestart2Updates, isNotEmpty);
           expect(
             migrationRestart2Updates.every(
@@ -1478,16 +1530,12 @@ void main() {
           expect(rawHttpRequests, isEmpty);
 
           final persistedCustom =
-              await runRealAsyncWithPump<Map<String, String>>(
-            tester,
-            () async {
-              return <String, String>{
-                'host': await methods.loadProperty(k: 'host'),
-                'host_source': await methods.loadProperty(k: 'host_source'),
-              };
-            },
-            stage: 'migration_restart_2:verify_custom_properties',
-          );
+              await runRealAsyncWithPump<Map<String, String>>(tester, () async {
+                return <String, String>{
+                  'host': await methods.loadProperty(k: 'host'),
+                  'host_source': await methods.loadProperty(k: 'host_source'),
+                };
+              }, stage: 'migration_restart_2:verify_custom_properties');
           expect(
             persistedCustom,
             equals(<String, String>{
@@ -1586,8 +1634,9 @@ void main() {
                 find.text('(点击重试)').evaluate().isNotEmpty,
             stage: 'isolation_start_1:browser_offline_prompt',
           );
-          final isolationStart1Updates =
-              siteRequests.sublist(isolationStart1BeforeUpdates);
+          final isolationStart1Updates = siteRequests.sublist(
+            isolationStart1BeforeUpdates,
+          );
           expect(isolationStart1Updates, isNotEmpty);
           expect(
             isolationStart1Updates.every(
@@ -1608,6 +1657,12 @@ void main() {
             tester,
             find.text('设置'),
             stage: 'isolation_start_1:settings_open',
+          );
+          await _tapWhenReady(tester, find.byKey(settingsCategoryAccountKey));
+          await _pumpUntilHitTestableAndSettled(
+            tester,
+            find.text('登录失败'),
+            stage: 'isolation_start_1:account_open',
           );
           expect(find.text('登录失败'), findsOneWidget);
 
@@ -1664,6 +1719,10 @@ void main() {
           expect(await sessionStore.readCookie(siteOrigin), isNull);
 
           // Pop Settings back to 更新 tab and verify retry stays strictly on ACGSITE.
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
           Navigator.of(tester.element(find.byType(SettingsScreen))).pop();
           await tester.pump();
           await _pumpUntil(
@@ -1685,8 +1744,9 @@ void main() {
                 find.text('(点击重试)').evaluate().isNotEmpty,
             stage: 'isolation_start_1:browser_retry_after_host_switch',
           );
-          final postSwitchBrowserRequests =
-              siteRequests.sublist(postSwitchRetryStart);
+          final postSwitchBrowserRequests = siteRequests.sublist(
+            postSwitchRetryStart,
+          );
           expect(postSwitchBrowserRequests, isNotEmpty);
           expect(
             postSwitchBrowserRequests.every(
@@ -1698,7 +1758,10 @@ void main() {
           expect(accountRequests, isEmpty);
 
           // Cold restart #2 stays on ACGSITE with zero cross-origin session leak.
-          await stopAppAndCloseStorage(tester, stage: 'isolation_restart_2:stop');
+          await stopAppAndCloseStorage(
+            tester,
+            stage: 'isolation_restart_2:stop',
+          );
           login_state.resetLoginStateForTest();
           accountRequests.clear();
           siteRequests.clear();
@@ -1755,8 +1818,9 @@ void main() {
                 find.text('(点击重试)').evaluate().isNotEmpty,
             stage: 'isolation_restart_2:browser_offline_prompt',
           );
-          final isolationRestart2Updates =
-              siteRequests.sublist(isolationRestart2BeforeUpdates);
+          final isolationRestart2Updates = siteRequests.sublist(
+            isolationRestart2BeforeUpdates,
+          );
           expect(isolationRestart2Updates, isNotEmpty);
           expect(
             isolationRestart2Updates.every(
@@ -2023,8 +2087,8 @@ class _InMemorySessionStore implements account.SessionStore {
 
   @override
   Future<void> writeCookie(String origin, String cookieHeader) async {
-    _entries[account.normalizeHttpsOrigin(origin)] =
-        account.sanitizeCookieHeader(cookieHeader);
+    _entries[account.normalizeHttpsOrigin(origin)] = account
+        .sanitizeCookieHeader(cookieHeader);
   }
 
   @override

@@ -13,6 +13,8 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:wnacg/backend/account.dart' as account;
+import 'package:wnacg/configs/login_state.dart' as login_config;
 import 'package:wnacg/lab/discover/creator_watch.dart' show WatchedArtist;
 import 'package:wnacg/lab/discover/discover_filter.dart'
     show DiscoverDetailMetadata;
@@ -22,6 +24,7 @@ import 'discover_exclusion_bridge.dart';
 import 'discovery_mixer.dart';
 import 'discovery_session.dart';
 import 'recommend_controller.dart';
+import 'recommend_store.dart' show recommendAccountScopeId;
 import 'recommend_request_governor.dart';
 import 'tag_engine.dart';
 import 'wide_detail_enrichment.dart';
@@ -152,6 +155,68 @@ class DiscoveryScopedState {
 class RecommendDiscoverySessionController extends ChangeNotifier {
   final Map<String, DiscoveryScopedState> _statesByScope =
       <String, DiscoveryScopedState>{};
+  final Map<String, int> _scopeRevisions = <String, int>{};
+  int _globalRevision = 0;
+  final String Function()? _activeAccountScopeProvider;
+  final bool _subscribeToLoginEvents;
+  bool _lastKnownLoggedIn = false;
+
+  RecommendDiscoverySessionController({
+    String Function()? activeAccountScopeProvider,
+    bool subscribeToLoginEvents = true,
+  }) : _activeAccountScopeProvider = activeAccountScopeProvider,
+       _subscribeToLoginEvents = subscribeToLoginEvents {
+    _lastKnownLoggedIn = _safeIsLoggedIn();
+    if (_subscribeToLoginEvents) {
+      login_config.loginEvent.subscribe(_handleLoginEvent);
+    }
+  }
+
+  bool _safeIsLoggedIn() {
+    try {
+      return login_config.loginState == login_config.LoginState.success;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  String _resolveActiveAccountScopeKey() {
+    final override = _activeAccountScopeProvider;
+    if (override != null) {
+      return recommendAccountScopeId(override());
+    }
+    try {
+      return recommendAccountScopeId(account.activeAccountScope());
+    } catch (_) {
+      return recommendAccountScopeId(null);
+    }
+  }
+
+  void _handleLoginEvent(dynamic _) {
+    final nowLoggedIn = _safeIsLoggedIn();
+    final loggedOut = _lastKnownLoggedIn && !nowLoggedIn;
+    _lastKnownLoggedIn = nowLoggedIn;
+    final activeScope = _resolveActiveAccountScopeKey();
+    onActiveAccountScopeChanged(activeScope, loggedOut: loggedOut);
+  }
+
+  @override
+  void dispose() {
+    if (_subscribeToLoginEvents) {
+      login_config.loginEvent.unsubscribe(_handleLoginEvent);
+    }
+    super.dispose();
+  }
+
+  /// Monotonic revision counter for [scopeKey] so listeners mounted for a
+  /// different account scope can skip unnecessary rebuilds.
+  int revisionForScope(String scopeKey) =>
+      _globalRevision + (_scopeRevisions[scopeKey] ?? 0);
+
+  void _notifyScopeChanged(String scopeKey) {
+    _scopeRevisions[scopeKey] = (_scopeRevisions[scopeKey] ?? 0) + 1;
+    notifyListeners();
+  }
 
   DiscoveryScopedState stateForScope(String scopeKey) =>
       _statesByScope.putIfAbsent(scopeKey, DiscoveryScopedState.new);
@@ -159,8 +224,123 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
   DiscoveryScopedState? existingStateForScope(String scopeKey) =>
       _statesByScope[scopeKey];
 
-  void notifyStateChanged() {
+  void notifyStateChanged({String? scopeKey}) {
+    if (scopeKey != null) {
+      _notifyScopeChanged(scopeKey);
+      return;
+    }
+    _globalRevision++;
     notifyListeners();
+  }
+
+  /// Applies a deferred wide rerank snapshot for [scopeKey], clearing the
+  /// deferred banner state in the persistent controller so future notifications
+  /// or screen re-entry never restore the dismissed banner.
+  bool applyDeferredWideRerank(String scopeKey) {
+    final state = _statesByScope[scopeKey];
+    final pending = state?.widePendingRerankResult;
+    if (state == null || pending == null) {
+      return false;
+    }
+    state.wideDisplayedEnrichResult = pending;
+    state.widePendingRerankResult = null;
+    state.wideHasDeferredRerank = false;
+    _notifyScopeChanged(scopeKey);
+    return true;
+  }
+
+  /// Increments the unenriched appended counter for [scopeKey] when new coarse
+  /// picks are appended after an enrichment pass already exists.
+  void recordWideUnenrichedAppended(String scopeKey, int addedCount) {
+    if (addedCount <= 0) {
+      return;
+    }
+    final state = stateForScope(scopeKey);
+    if (state.wideEnrichResult == null) {
+      return;
+    }
+    state.wideUnenrichedAppendedCount += addedCount;
+    _notifyScopeChanged(scopeKey);
+  }
+
+  /// Resets the unenriched appended counter for [scopeKey] to zero.
+  void resetWideUnenrichedAppendedCount(String scopeKey) {
+    final state = _statesByScope[scopeKey];
+    if (state == null || state.wideUnenrichedAppendedCount == 0) {
+      return;
+    }
+    state.wideUnenrichedAppendedCount = 0;
+    _notifyScopeChanged(scopeKey);
+  }
+
+  /// Validates that stored state for [scopeKey] still matches [siteOrigin],
+  /// [activeStyleId], and [activeStyleEpoch].
+  ///
+  /// When the context does not match, cancels any active enrichment for that
+  /// scope, resets stale manual and wide session work, updates the stored
+  /// context metadata, and returns `false` so callers do not restore stale
+  /// results.
+  bool validateOrResetContext({
+    required String scopeKey,
+    required String siteOrigin,
+    required String activeStyleId,
+    required int activeStyleEpoch,
+    String? notice,
+  }) {
+    final stored = _statesByScope[scopeKey];
+    if (stored == null) {
+      return false;
+    }
+    final sameContext =
+        (stored.siteOrigin.isEmpty || stored.siteOrigin == siteOrigin) &&
+        (stored.activeStyleId.isEmpty ||
+            stored.activeStyleId == activeStyleId) &&
+        (stored.activeStyleEpoch == 0 ||
+            stored.activeStyleEpoch == activeStyleEpoch);
+    if (sameContext) {
+      return true;
+    }
+    if (stored.hasAnyWork || stored.wideEnriching) {
+      clearAndResetScope(scopeKey, notice: notice, clearNotice: notice == null);
+    }
+    final updated = stateForScope(scopeKey);
+    updated.siteOrigin = siteOrigin;
+    updated.activeStyleId = activeStyleId;
+    updated.activeStyleEpoch = activeStyleEpoch;
+    updated.profileInitialized = false;
+    updated.profileFingerprint = '';
+    updated.profileExcludedKey = '';
+    return false;
+  }
+
+  /// Cancels active background enrichment for all scopes other than
+  /// [activeScopeKey].
+  void cancelNonActiveScopes(String activeScopeKey, {String? notice}) {
+    final keys = _statesByScope.keys.toList(growable: false);
+    for (final key in keys) {
+      if (key == activeScopeKey) {
+        continue;
+      }
+      cancelWideEnrichment(key, notice: notice);
+    }
+  }
+
+  /// Handles an active account-scope change or logout even when
+  /// `RecommendDiscoveryScreen` is disposed, ensuring background enrichment for
+  /// prior accounts stops immediately.
+  void onActiveAccountScopeChanged(
+    String activeScopeKey, {
+    bool loggedOut = false,
+    String? notice,
+  }) {
+    if (loggedOut) {
+      final keys = _statesByScope.keys.toList(growable: false);
+      for (final key in keys) {
+        cancelWideEnrichment(key, notice: notice);
+      }
+      return;
+    }
+    cancelNonActiveScopes(activeScopeKey, notice: notice);
   }
 
   /// Cancels any active Stage-2 enrichment task for [scopeKey], preserving all
@@ -211,7 +391,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
     } else if (notice != null) {
       state.wideResetNotice = notice;
     }
-    notifyListeners();
+    _notifyScopeChanged(scopeKey);
   }
 
   /// Explicitly cancels all in-flight tasks and wipes current search/rerank
@@ -242,7 +422,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
       clearNotice: clearNotice,
       clearDetailExcluded: true,
     );
-    notifyListeners();
+    _notifyScopeChanged(scopeKey);
   }
 
   /// Clears all scopes (useful for deterministic test cleanup).
@@ -253,6 +433,8 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
       state.wideEnrichEpoch++;
     }
     _statesByScope.clear();
+    _scopeRevisions.clear();
+    _globalRevision++;
     notifyListeners();
   }
 
@@ -329,7 +511,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
       excludedIds: const <int>{},
       resolvedTagsById: const <int, List<String>>{},
     );
-    notifyListeners();
+    _notifyScopeChanged(scopeKey);
 
     bool isCurrent() =>
         enrichEpoch == state.wideEnrichEpoch && isContextStillValid();
@@ -391,7 +573,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
               (progress.fetchedCount > 0 || progress.emptyTagCount > 0)) {
             state.wideUnenrichedAppendedCount = 0;
           }
-          notifyListeners();
+          _notifyScopeChanged(scopeKey);
         },
       );
     } catch (_) {
@@ -402,7 +584,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
       state.wideEnrichRetryCountdownSeconds = 0;
       state.wideEnrichStage = '异常中止';
       state.wideResetNotice = '精准重排中断，已保留现有结果';
-      notifyListeners();
+      _notifyScopeChanged(scopeKey);
       return;
     }
 
@@ -414,7 +596,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
       state.wideEnrichRetryCountdownSeconds = 0;
       state.wideEnrichStage = '已停止';
       state.wideResetNotice = '上下文或结果已切换，已停止扫描并保留先前状态';
-      notifyListeners();
+      _notifyScopeChanged(scopeKey);
       return;
     }
     final completedResult = finalResult;
@@ -446,7 +628,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
         (completedNewWork || allCachedWithoutFailure)) {
       state.wideUnenrichedAppendedCount = 0;
     }
-    notifyListeners();
+    _notifyScopeChanged(scopeKey);
   }
 }
 

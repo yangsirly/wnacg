@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_search_bar/flutter_search_bar.dart' as sb;
 import 'package:wnacg/backend/jm_bridge.dart' as jm;
 import 'package:wnacg/backend/jm_title_query.dart' as jm_query;
 import 'package:wnacg/backend/search_query.dart';
@@ -17,6 +16,9 @@ import 'package:wnacg/configs/search_history.dart' as search_history;
 import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/lab/discover/discover_matcher.dart';
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
+import 'package:wnacg/lab/recommend/recommend_controller.dart';
+import 'package:wnacg/lab/recommend/tag_engine.dart'
+    show defaultCanonicalizeTag;
 
 import 'package:wnacg/basic/entities.dart';
 import 'comic_info_screen.dart';
@@ -41,13 +43,25 @@ const Key searchLandingJmActionKey = Key('SEARCH_LANDING_JM_ACTION');
 const Key searchLandingNumericSourceKey = Key('SEARCH_LANDING_NUMERIC_SOURCE');
 const Key searchHistoryClearAllKey = Key('SEARCH_HISTORY_CLEAR_ALL');
 const Key searchJmBannerToggleKey = Key('SEARCH_JM_BANNER_TOGGLE');
-const Key searchExclusionFilterActionKey = Key('SEARCH_EXCLUSION_FILTER_ACTION');
+const Key searchExclusionFilterActionKey = Key(
+  'SEARCH_EXCLUSION_FILTER_ACTION',
+);
 const Key searchExclusionChipBarKey = Key('SEARCH_EXCLUSION_CHIP_BAR');
 const Key searchExclusionAddChipKey = Key('SEARCH_EXCLUSION_ADD_CHIP');
+const Key searchExclusionImportPreferencesChipKey = Key(
+  'SEARCH_EXCLUSION_IMPORT_PREFERENCES_CHIP',
+);
+const Key searchExclusionSaveToPreferencesChipKey = Key(
+  'SEARCH_EXCLUSION_SAVE_TO_PREFERENCES_CHIP',
+);
 const Key searchExclusionStatusStripKey = Key('SEARCH_EXCLUSION_STATUS_STRIP');
 const Key searchExclusionShowAllKey = Key('SEARCH_EXCLUSION_SHOW_ALL');
 const Key searchExclusionUndoKey = Key('SEARCH_EXCLUSION_UNDO');
 const Key searchExclusionEmptyViewKey = Key('SEARCH_EXCLUSION_EMPTY_VIEW');
+const Key searchExclusionEmptyLoadNextKey = Key(
+  'SEARCH_EXCLUSION_EMPTY_LOAD_NEXT',
+);
+const Key searchExclusionEmptyErrorKey = Key('SEARCH_EXCLUSION_EMPTY_ERROR');
 const Key searchExclusionEmptyShowAllKey = Key(
   'SEARCH_EXCLUSION_EMPTY_SHOW_ALL',
 );
@@ -89,6 +103,7 @@ class SearchScreen extends StatefulWidget {
   final JmMetadataFetcher? jmMetadataFetcher;
   final ComicTagCache? tagCache;
   final DiscoverTextMatcher? textMatcher;
+  final TagRecommendController? recommendController;
 
   const SearchScreen({
     this.keyword = '',
@@ -97,6 +112,7 @@ class SearchScreen extends StatefulWidget {
     this.jmMetadataFetcher,
     this.tagCache,
     this.textMatcher,
+    this.recommendController,
     super.key,
   });
 
@@ -105,6 +121,39 @@ class SearchScreen extends StatefulWidget {
 }
 
 enum _JmQueryMode { title, author, related }
+
+class _SourceExclusionSnapshot {
+  final int hiddenCount;
+  final Set<int> excludedComicIds;
+  final Set<ComicSimple> excludedFallbackComics;
+  final Set<int> evaluatedComicIds;
+  final Set<ComicSimple> evaluatedFallbackComics;
+
+  const _SourceExclusionSnapshot({
+    required this.hiddenCount,
+    required this.excludedComicIds,
+    required this.excludedFallbackComics,
+    required this.evaluatedComicIds,
+    required this.evaluatedFallbackComics,
+  });
+
+  static const _SourceExclusionSnapshot empty = _SourceExclusionSnapshot(
+    hiddenCount: 0,
+    excludedComicIds: <int>{},
+    excludedFallbackComics: <ComicSimple>{},
+    evaluatedComicIds: <int>{},
+    evaluatedFallbackComics: <ComicSimple>{},
+  );
+
+  bool? lookup(ComicSimple comic) {
+    if (comic.id > 0) {
+      if (!evaluatedComicIds.contains(comic.id)) return null;
+      return excludedComicIds.contains(comic.id);
+    }
+    if (!evaluatedFallbackComics.contains(comic)) return null;
+    return excludedFallbackComics.contains(comic);
+  }
+}
 
 class _SearchScreenState extends State<SearchScreen> {
   late String _sort = site.supportedSearchSorts.contains(widget.initialSort)
@@ -140,12 +189,43 @@ class _SearchScreenState extends State<SearchScreen> {
   final Map<String, List<ComicSimple>> _loadedComicsBySource = {};
   final Map<int, List<String>> _cachedTagsByComicId = {};
   late final ComicTagCache _tagCache = widget.tagCache ?? ComicTagCache();
+  late TagRecommendController _recommendController;
   late String _positiveKeyword;
   late List<String> _excludedTags;
   List<String>? _previousExcludedTags;
   bool _showAllExcluded = false;
   bool _showExclusionBar = false;
   DiscoverTextMatcher? _loadedTextMatcher;
+  DiscoverTextMatcher? _cachedNormalizedMatcher;
+  List<String>? _cachedNormalizedExcludedTags;
+  final Map<String, _SourceExclusionSnapshot> _sourceExclusionCache = {};
+  final Map<String, bool Function(ComicSimple)> _itemFilterBySource = {};
+
+  void _invalidateAllExclusionCaches() {
+    _cachedNormalizedMatcher = null;
+    _cachedNormalizedExcludedTags = null;
+    _sourceExclusionCache.clear();
+    _itemFilterBySource.clear();
+  }
+
+  void _invalidateSourceExclusionCache(String sourceKey) {
+    _sourceExclusionCache.remove(sourceKey);
+    _itemFilterBySource.remove(sourceKey);
+  }
+
+  List<String> _ensureNormalizedExcludedTags() {
+    final matcher = _effectiveTextMatcher;
+    if (!identical(_cachedNormalizedMatcher, matcher)) {
+      _cachedNormalizedMatcher = matcher;
+      _cachedNormalizedExcludedTags = null;
+      _sourceExclusionCache.clear();
+      _itemFilterBySource.clear();
+    }
+    return _cachedNormalizedExcludedTags ??= prepareExcludedTagsForMatching(
+      _excludedTags,
+      matcher: matcher,
+    );
+  }
 
   DiscoverTextMatcher get _effectiveTextMatcher =>
       widget.textMatcher ??
@@ -182,6 +262,7 @@ class _SearchScreenState extends State<SearchScreen> {
     _previousExcludedTags = null;
     _showAllExcluded = false;
     _showExclusionBar = _excludedTags.isNotEmpty;
+    _invalidateAllExclusionCaches();
   }
 
   Future<void> _ensureTextMatcherLoaded() async {
@@ -196,6 +277,7 @@ class _SearchScreenState extends State<SearchScreen> {
           !identical(_loadedTextMatcher, matcher)) {
         setState(() {
           _loadedTextMatcher = matcher;
+          _invalidateAllExclusionCaches();
         });
       }
     } catch (_) {
@@ -206,6 +288,9 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void initState() {
     super.initState();
+    _recommendController =
+        widget.recommendController ?? labTagRecommendController;
+    _recommendController.addListener(_onRecommendChanged);
     _syncQueryFromWidget();
     _host = _readCurrentHost();
     _numericSearchSource = numeric_source.numericSearchSource;
@@ -215,15 +300,95 @@ class _SearchScreenState extends State<SearchScreen> {
     );
     if (_excludedTags.isNotEmpty) {
       unawaited(_ensureTextMatcherLoaded());
+      _ensureRecommendOptInLoaded();
     }
     if (_isLanding) {
       unawaited(_loadSearchHistory());
     }
   }
 
+  void _onRecommendChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _ensureRecommendOptInLoaded() {
+    if (!_recommendController.isOptInLoaded) {
+      unawaited(_loadRecommendOptInBestEffort());
+    }
+  }
+
+  Future<void> _loadRecommendOptInBestEffort() async {
+    try {
+      await _recommendController.ensureOptInLoaded();
+    } catch (_) {
+      // Best-effort opt-in hydration; never fail search UI.
+    }
+  }
+
+  List<String> get _activePreferenceExcludedTags {
+    if (!_recommendController.isEnabled ||
+        _recommendController.storageIssue != null) {
+      return const <String>[];
+    }
+    final snap = _recommendController.snapshot;
+    return normalizeExcludedTags(<String>[
+      ...snap.stored.importedTags.excludedTags,
+      if (snap.ranking?.profile != null) ...snap.ranking!.profile.excludedTags,
+    ]);
+  }
+
+  List<String> get _unsavedPreferenceExcludedTags {
+    if (!_recommendController.isEnabled ||
+        _recommendController.storageIssue != null ||
+        _excludedTags.isEmpty) {
+      return const <String>[];
+    }
+    final existing = <String>{
+      for (final tag in _activePreferenceExcludedTags)
+        defaultCanonicalizeTag(tag),
+    };
+    return _excludedTags
+        .where((tag) => !existing.contains(defaultCanonicalizeTag(tag)))
+        .toList(growable: false);
+  }
+
+  void _importPreferenceExcludedTags() {
+    final prefTags = _activePreferenceExcludedTags;
+    if (prefTags.isEmpty) {
+      return;
+    }
+    final merged = normalizeExcludedTags(<String>[
+      ..._excludedTags,
+      ...prefTags,
+    ]);
+    if (merged.length == _excludedTags.length &&
+        List<int>.generate(
+          merged.length,
+          (i) => i,
+        ).every((i) => merged[i] == _excludedTags[i])) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('已包含全部阅读偏好排除标签'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    _applyExclusionUpdate(merged);
+  }
+
   @override
   void didUpdateWidget(covariant SearchScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final nextRecommend =
+        widget.recommendController ?? labTagRecommendController;
+    if (!identical(nextRecommend, _recommendController)) {
+      _recommendController.removeListener(_onRecommendChanged);
+      _recommendController = nextRecommend;
+      _recommendController.addListener(_onRecommendChanged);
+    }
     if (oldWidget.keyword != widget.keyword ||
         oldWidget.jmMetadataFetcher != widget.jmMetadataFetcher ||
         oldWidget.initialExcludedTags != widget.initialExcludedTags) {
@@ -274,12 +439,7 @@ class _SearchScreenState extends State<SearchScreen> {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (context) => ComicInfoScreen(
-          ComicSimple(
-            id: aid,
-            cover: '',
-            title: '作品 #$aid',
-            favouriteId: 0,
-          ),
+          ComicSimple(id: aid, cover: '', title: '作品 #$aid', favouriteId: 0),
         ),
       ),
     );
@@ -298,10 +458,7 @@ class _SearchScreenState extends State<SearchScreen> {
     if (!mounted) return;
     if (pasted.isEmpty) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        const SnackBar(
-          duration: Duration(seconds: 2),
-          content: Text('剪贴板为空'),
-        ),
+        const SnackBar(duration: Duration(seconds: 2), content: Text('剪贴板为空')),
       );
       return;
     }
@@ -332,6 +489,7 @@ class _SearchScreenState extends State<SearchScreen> {
           _excludedTags = List<String>.of(mergedExclusions);
           _showExclusionBar = true;
           _showAllExcluded = false;
+          _invalidateAllExclusionCaches();
         });
         unawaited(_ensureTextMatcherLoaded());
         _textEditController.clear();
@@ -376,6 +534,7 @@ class _SearchScreenState extends State<SearchScreen> {
     _pageCursors.clear();
     _pageFlights.clear();
     _loadedComicsBySource.clear();
+    _invalidateAllExclusionCaches();
   }
 
   void _resetScope() {
@@ -429,50 +588,136 @@ class _SearchScreenState extends State<SearchScreen> {
         ? ''
         : formatSearchQueryWithExclusions(_positiveKeyword, _excludedTags),
   );
-  late final sb.SearchBar _searchBar = sb.SearchBar(
-    hintText: '搜索漫画、作者或禁漫号',
-    controller: _textEditController,
-    inBar: false,
-    setState: setState,
-    onSubmitted: _submitSearch,
-    buildDefaultAppBar: (BuildContext context) {
-      final sortLabel = _currentSortLabel();
-      final displayTitle = _positiveKeyword.isNotEmpty
-          ? _positiveKeyword
-          : (_titleQuery ?? '禁漫号查找');
-      return AppBar(
-        title: Text(
-          _sort == site.searchSortCreateTimeDesc
-              ? displayTitle
-              : '$displayTitle · $sortLabel',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
+  bool _isSearchingResults = false;
+
+  void _beginResultsSearch(BuildContext context) {
+    if (_isSearchingResults) return;
+    ModalRoute.of(context)?.addLocalHistoryEntry(
+      LocalHistoryEntry(
+        onRemove: () {
+          if (!mounted) return;
+          setState(() {
+            _isSearchingResults = false;
+          });
+        },
+      ),
+    );
+    setState(() {
+      _isSearchingResults = true;
+    });
+  }
+
+  AppBar _buildResultsDefaultAppBar(BuildContext context) {
+    final sortLabel = _currentSortLabel();
+    final displayTitle = _positiveKeyword.isNotEmpty
+        ? _positiveKeyword
+        : (_titleQuery ?? '禁漫号查找');
+    return AppBar(
+      title: Text(
+        _sort == site.searchSortCreateTimeDesc
+            ? displayTitle
+            : '$displayTitle · $sortLabel',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      actions: [
+        IconButton(
+          icon: const Icon(Icons.search, semanticLabel: 'Search'),
+          onPressed: () => _beginResultsSearch(context),
         ),
-        actions: [
-          _searchBar.getSearchAction(context),
-          IconButton(
-            key: searchExclusionFilterActionKey,
-            tooltip: '排除标签',
-            icon: Icon(
-              _excludedTags.isNotEmpty
-                  ? Icons.filter_alt_rounded
-                  : Icons.filter_alt_outlined,
+        _buildExclusionFilterAction(),
+        IconButton(
+          key: searchJmBridgeActionKey,
+          tooltip: '禁漫号查找',
+          icon: const Icon(Icons.tag_rounded),
+          onPressed: () => unawaited(_openJmBridge()),
+        ),
+        _buildSortMenu(),
+      ],
+    );
+  }
+
+  AppBar _buildResultsSearchAppBar(BuildContext context) {
+    final theme = Theme.of(context);
+    final buttonColor = theme.iconTheme.color;
+    return AppBar(
+      leading: IconButton(
+        icon: const BackButtonIcon(),
+        color: buttonColor,
+        tooltip: MaterialLocalizations.of(context).backButtonTooltip,
+        onPressed: () async {
+          _textEditController.clear();
+          final popped = await Navigator.maybePop(context);
+          if (!popped && mounted && _isSearchingResults) {
+            setState(() {
+              _isSearchingResults = false;
+            });
+          }
+        },
+      ),
+      backgroundColor: theme.canvasColor,
+      title: Directionality(
+        textDirection: Directionality.of(context),
+        child: TextField(
+          key: const Key('SearchBarTextField'),
+          keyboardType: TextInputType.text,
+          textInputAction: TextInputAction.search,
+          decoration: InputDecoration(
+            hintText: '搜索漫画、作者或禁漫号',
+            hintStyle: TextStyle(
+              color:
+                  theme.textTheme.headlineMedium?.color ??
+                  theme.colorScheme.onSurface,
             ),
-            onPressed: () {
-              setState(() {
-                _showExclusionBar = !_showExclusionBar;
-              });
-            },
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            border: InputBorder.none,
           ),
-          IconButton(
-            key: searchJmBridgeActionKey,
-            tooltip: '禁漫号查找',
-            icon: const Icon(Icons.tag_rounded),
-            onPressed: () => unawaited(_openJmBridge()),
-          ),
-          _buildSortMenu(),
-        ],
-      );
+          onSubmitted: (String value) async {
+            await Navigator.maybePop(context);
+            _textEditController.clear();
+            if (!mounted) return;
+            _submitSearch(value);
+          },
+          autofocus: true,
+          controller: _textEditController,
+        ),
+      ),
+      actions: <Widget>[
+        ValueListenableBuilder<TextEditingValue>(
+          valueListenable: _textEditController,
+          builder: (context, value, _) {
+            return IconButton(
+              icon: const Icon(Icons.clear, semanticLabel: 'Clear'),
+              color: buttonColor,
+              disabledColor: theme.disabledColor,
+              onPressed: value.text.isEmpty
+                  ? null
+                  : () {
+                      _textEditController.clear();
+                    },
+            );
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _buildExclusionFilterAction() => IconButton(
+    key: searchExclusionFilterActionKey,
+    tooltip: '排除标签',
+    icon: Icon(
+      _excludedTags.isNotEmpty
+          ? Icons.filter_alt_rounded
+          : Icons.filter_alt_outlined,
+    ),
+    onPressed: () {
+      setState(() {
+        _showExclusionBar = !_showExclusionBar;
+      });
+      if (_showExclusionBar) {
+        _ensureRecommendOptInLoaded();
+      }
     },
   );
 
@@ -514,6 +759,7 @@ class _SearchScreenState extends State<SearchScreen> {
   void dispose() {
     _requestGeneration++;
     _lookupGeneration++;
+    _recommendController.removeListener(_onRecommendChanged);
     host_config.hostEvent.unsubscribe(_onHostChanged);
     numeric_source.numericSearchSourceEvent.unsubscribe(
       _onNumericSearchSourceChanged,
@@ -895,6 +1141,7 @@ class _SearchScreenState extends State<SearchScreen> {
       _previousExcludedTags = List<String>.of(_excludedTags);
       _excludedTags = normalized;
       _showAllExcluded = false;
+      _invalidateAllExclusionCaches();
       if (_excludedTags.isNotEmpty) {
         _showExclusionBar = true;
       }
@@ -928,6 +1175,7 @@ class _SearchScreenState extends State<SearchScreen> {
       _excludedTags = List<String>.of(previous);
       _previousExcludedTags = null;
       _showAllExcluded = false;
+      _invalidateAllExclusionCaches();
       if (_excludedTags.isNotEmpty) {
         _showExclusionBar = true;
       }
@@ -985,14 +1233,80 @@ class _SearchScreenState extends State<SearchScreen> {
     _applyExclusionUpdate(<String>[..._excludedTags, ...parts]);
   }
 
-  bool _matchesActiveExclusions(ComicSimple comic) {
-    if (_excludedTags.isEmpty) return false;
-    return comicMatchesExcludedTags(
-      comic: comic,
-      excludedTags: _excludedTags,
-      cachedTags: comic.id > 0 ? _cachedTagsByComicId[comic.id] : null,
-      matcher: _effectiveTextMatcher,
+  _SourceExclusionSnapshot _exclusionSnapshotForSource(String sourceKey) {
+    if (_excludedTags.isEmpty) {
+      return _SourceExclusionSnapshot.empty;
+    }
+    final normalizedExcludes = _ensureNormalizedExcludedTags();
+    if (normalizedExcludes.isEmpty) {
+      return _SourceExclusionSnapshot.empty;
+    }
+    final cached = _sourceExclusionCache[sourceKey];
+    if (cached != null) {
+      return cached;
+    }
+    final loaded = _loadedComicsBySource[sourceKey];
+    if (loaded == null || loaded.isEmpty) {
+      return _SourceExclusionSnapshot.empty;
+    }
+    final matcher = _effectiveTextMatcher;
+    final excludedIds = <int>{};
+    final excludedFallback = <ComicSimple>{};
+    final evaluatedIds = <int>{};
+    final evaluatedFallback = <ComicSimple>{};
+    var hidden = 0;
+    for (final comic in loaded) {
+      final matched = comicMatchesPreNormalizedExcludedTags(
+        comic: comic,
+        normalizedExcludedTags: normalizedExcludes,
+        cachedTags: comic.id > 0 ? _cachedTagsByComicId[comic.id] : null,
+        matcher: matcher,
+      );
+      if (comic.id > 0) {
+        evaluatedIds.add(comic.id);
+        if (matched) {
+          excludedIds.add(comic.id);
+          hidden++;
+        }
+      } else {
+        evaluatedFallback.add(comic);
+        if (matched) {
+          excludedFallback.add(comic);
+          hidden++;
+        }
+      }
+    }
+    final snapshot = _SourceExclusionSnapshot(
+      hiddenCount: hidden,
+      excludedComicIds: excludedIds,
+      excludedFallbackComics: excludedFallback,
+      evaluatedComicIds: evaluatedIds,
+      evaluatedFallbackComics: evaluatedFallback,
     );
+    _sourceExclusionCache[sourceKey] = snapshot;
+    return snapshot;
+  }
+
+  bool Function(ComicSimple) _itemFilterForSource(String sourceKey) {
+    final normalizedExcludes = _ensureNormalizedExcludedTags();
+    final matcher = _effectiveTextMatcher;
+    return _itemFilterBySource.putIfAbsent(sourceKey, () {
+      if (normalizedExcludes.isEmpty) {
+        return (_) => true;
+      }
+      return (ComicSimple comic) {
+        final cached = _exclusionSnapshotForSource(sourceKey).lookup(comic);
+        if (cached != null) {
+          return !cached;
+        }
+        return !comicMatchesPreNormalizedExcludedTags(
+          comic: comic,
+          normalizedExcludedTags: normalizedExcludes,
+          cachedTags: comic.id > 0 ? _cachedTagsByComicId[comic.id] : null,
+          matcher: matcher,
+        );
+      };
+    });
   }
 
   String _activeSourceKey(bool bridge) {
@@ -1005,16 +1319,7 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   int _hiddenCountForSource(String sourceKey) {
-    if (_excludedTags.isEmpty) return 0;
-    final loaded = _loadedComicsBySource[sourceKey];
-    if (loaded == null || loaded.isEmpty) return 0;
-    var hidden = 0;
-    for (final comic in loaded) {
-      if (_matchesActiveExclusions(comic)) {
-        hidden++;
-      }
-    }
-    return hidden;
+    return _exclusionSnapshotForSource(sourceKey).hiddenCount;
   }
 
   Future<void> _hydrateTagCacheForComics(
@@ -1050,7 +1355,9 @@ class _SearchScreenState extends State<SearchScreen> {
         }
       }
       if (changed && mounted) {
-        setState(() {});
+        setState(() {
+          _invalidateAllExclusionCaches();
+        });
       }
     } catch (_) {
       // Tag cache lookup is best-effort and must never fail search rendering.
@@ -1060,6 +1367,11 @@ class _SearchScreenState extends State<SearchScreen> {
   Widget _buildExclusionChipBar(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final recommendEnabled =
+        _recommendController.isEnabled &&
+        _recommendController.storageIssue == null;
+    final prefExcludedTags = _activePreferenceExcludedTags;
+    final unsavedToPreferences = _unsavedPreferenceExcludedTags;
     return Material(
       key: searchExclusionChipBarKey,
       color: colors.surfaceContainerLow,
@@ -1078,6 +1390,17 @@ class _SearchScreenState extends State<SearchScreen> {
                   clipBehavior: Clip.antiAlias,
                   child: InkWell(
                     onTap: () => _removeExcludedTag(tag),
+                    onLongPress: recommendEnabled
+                        ? () {
+                            unawaited(
+                              addExcludedTagToRecommendWithUndo(
+                                context,
+                                tag: tag,
+                                controller: _recommendController,
+                              ),
+                            );
+                          }
+                        : null,
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(minHeight: 44),
                       child: Padding(
@@ -1138,6 +1461,92 @@ class _SearchScreenState extends State<SearchScreen> {
                 ),
               ),
             ),
+            if (recommendEnabled && prefExcludedTags.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              Material(
+                key: searchExclusionImportPreferencesChipKey,
+                color: colors.surface,
+                shape: StadiumBorder(
+                  side: BorderSide(
+                    color: colors.primary.withValues(alpha: 0.5),
+                  ),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: _importPreferenceExcludedTags,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 44),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.tune, size: 15, color: colors.primary),
+                          const SizedBox(width: 4),
+                          Text(
+                            '套用偏好排除 (${prefExcludedTags.length})',
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              color: colors.primary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            if (unsavedToPreferences.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              Material(
+                key: searchExclusionSaveToPreferencesChipKey,
+                color: colors.surface,
+                shape: StadiumBorder(
+                  side: BorderSide(color: colors.outlineVariant),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: () {
+                    unawaited(
+                      addExcludedTagsToRecommendWithUndo(
+                        context,
+                        tags: unsavedToPreferences,
+                        controller: _recommendController,
+                      ),
+                    );
+                  },
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 44),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.bookmark_add_outlined,
+                            size: 15,
+                            color: colors.onSurface,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '存到阅读偏好',
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              color: colors.onSurface,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -1210,9 +1619,25 @@ class _SearchScreenState extends State<SearchScreen> {
     );
   }
 
-  Widget _buildFilteredEmptyView(BuildContext context, int totalLoadedCount) {
+  Widget _buildFilteredEmptyView(
+    BuildContext context,
+    ComicPagerFilterEmptyContext filterContext,
+  ) {
     final theme = Theme.of(context);
-    final iconColor = theme.colorScheme.onSurface.withValues(alpha: 0.45);
+    final colors = theme.colorScheme;
+    final iconColor = colors.onSurface.withValues(alpha: 0.55);
+    final totalLoadedCount = filterContext.totalLoadedCount;
+    final loadedPages = filterContext.loadedPages;
+    final maxPage = filterContext.maxPage;
+    final hasMorePages = filterContext.hasMorePages;
+    final isLoadingNextPage = filterContext.isLoadingNextPage;
+    final hasError = filterContext.loadNextPageError != null;
+    final titleText = maxPage > 1
+        ? '已加载 $loadedPages / $maxPage 页，共隐藏 $totalLoadedCount 项结果'
+        : '当前页已隐藏 $totalLoadedCount 项结果';
+    final subtitleText = hasMorePages
+        ? '当前页内容均被排除标签隐藏，可继续加载下一页或调整过滤条件。'
+        : '已加载全部 $loadedPages / $maxPage 页，所有结果均被排除标签隐藏，可临时查看全部或清除当前排除标签。';
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         return SingleChildScrollView(
@@ -1229,52 +1654,143 @@ class _SearchScreenState extends State<SearchScreen> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(
-                      Icons.filter_alt_off_outlined,
-                      size: 52,
-                      color: iconColor,
+                    Container(
+                      width: 64,
+                      height: 64,
+                      decoration: BoxDecoration(
+                        color: colors.surfaceContainerLow,
+                        shape: BoxShape.circle,
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        Icons.filter_alt_off_outlined,
+                        size: 32,
+                        color: iconColor,
+                      ),
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 16),
                     Text(
-                      '当前页已隐藏 $totalLoadedCount 项结果',
+                      titleText,
                       textAlign: TextAlign.center,
                       style: theme.textTheme.titleMedium,
                     ),
                     const SizedBox(height: 6),
-                    Text(
-                      '可临时查看全部结果，或清除当前排除标签。',
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 280),
+                      child: Text(
+                        subtitleText,
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 16),
-                    Wrap(
-                      spacing: 12,
-                      runSpacing: 8,
-                      alignment: WrapAlignment.center,
-                      children: [
-                        FilledButton.tonal(
-                          key: searchExclusionEmptyShowAllKey,
-                          style: FilledButton.styleFrom(
-                            minimumSize: const Size(88, 44),
+                    if (hasError) ...[
+                      const SizedBox(height: 10),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 280),
+                        child: Text(
+                          '加载下一页失败，请检查网络后重试。',
+                          key: searchExclusionEmptyErrorKey,
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.error,
                           ),
-                          onPressed: () {
-                            setState(() {
-                              _showAllExcluded = true;
-                            });
-                          },
-                          child: const Text('查看全部'),
                         ),
-                        OutlinedButton(
-                          key: searchExclusionEmptyClearKey,
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(88, 44),
+                      ),
+                    ],
+                    const SizedBox(height: 20),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 260),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (hasMorePages) ...[
+                            SizedBox(
+                              width: double.infinity,
+                              child: FilledButton(
+                                key: searchExclusionEmptyLoadNextKey,
+                                style: FilledButton.styleFrom(
+                                  minimumSize: const Size(double.infinity, 44),
+                                ),
+                                onPressed: isLoadingNextPage
+                                    ? null
+                                    : filterContext.onLoadNextPage,
+                                child: isLoadingNextPage
+                                    ? const Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          SizedBox(
+                                            width: 16,
+                                            height: 16,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                            ),
+                                          ),
+                                          SizedBox(width: 8),
+                                          Flexible(
+                                            child: Text(
+                                              '正在加载下一页…',
+                                              textAlign: TextAlign.center,
+                                            ),
+                                          ),
+                                        ],
+                                      )
+                                    : Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              hasError ? '重试加载下一页' : '加载下一页',
+                                              textAlign: TextAlign.center,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Icon(
+                                            hasError
+                                                ? Icons.refresh_rounded
+                                                : Icons.arrow_downward_rounded,
+                                            size: 18,
+                                          ),
+                                        ],
+                                      ),
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+                          Wrap(
+                            spacing: 12,
+                            runSpacing: 8,
+                            alignment: WrapAlignment.center,
+                            children: [
+                              FilledButton.tonal(
+                                key: searchExclusionEmptyShowAllKey,
+                                style: FilledButton.styleFrom(
+                                  minimumSize: const Size(88, 44),
+                                ),
+                                onPressed: () {
+                                  setState(() {
+                                    _showAllExcluded = true;
+                                  });
+                                },
+                                child: const Text('查看全部'),
+                              ),
+                              OutlinedButton(
+                                key: searchExclusionEmptyClearKey,
+                                style: OutlinedButton.styleFrom(
+                                  minimumSize: const Size(88, 44),
+                                ),
+                                onPressed: _clearExcludedTags,
+                                child: const Text('清除排除'),
+                              ),
+                            ],
                           ),
-                          onPressed: _clearExcludedTags,
-                          child: const Text('清除排除'),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ],
                 ),
@@ -1344,6 +1860,7 @@ class _SearchScreenState extends State<SearchScreen> {
     final sort = _sort;
     final activeHost = _host;
     final hasActiveFilter = _excludedTags.isNotEmpty && !_showAllExcluded;
+    final sourceKey = title ? 'title' : 'digits';
     return ComicPager(
       key: ValueKey<String>(
         'search:$title:$query:$sort:$activeHost:$generation:${title ? revision : 0}',
@@ -1353,9 +1870,7 @@ class _SearchScreenState extends State<SearchScreen> {
           : _jmQueryMode == _JmQueryMode.author
           ? 'WNACG 暂无作者匹配结果「$query」'
           : 'WNACG 暂无匹配「$query」的结果',
-      itemFilter: hasActiveFilter
-          ? (comic) => !_matchesActiveExclusions(comic)
-          : null,
+      itemFilter: hasActiveFilter ? _itemFilterForSource(sourceKey) : null,
       onClearFilter: hasActiveFilter ? _clearExcludedTags : null,
       filterEmptyBuilder: hasActiveFilter ? _buildFilteredEmptyView : null,
       onPage: (page) => _fetch(
@@ -1407,6 +1922,7 @@ class _SearchScreenState extends State<SearchScreen> {
             );
           },
         ),
+        _buildExclusionFilterAction(),
         IconButton(
           key: searchJmBridgeActionKey,
           tooltip: '禁漫号查找',
@@ -1620,7 +2136,9 @@ class _SearchScreenState extends State<SearchScreen> {
         (_excludedTags.isNotEmpty && (hiddenCount > 0 || _showAllExcluded)) ||
         _previousExcludedTags != null;
     return Scaffold(
-      appBar: _searchBar.build(context),
+      appBar: _isSearchingResults
+          ? _buildResultsSearchAppBar(context)
+          : _buildResultsDefaultAppBar(context),
       body: Column(
         children: [
           if (_excludedTags.isNotEmpty || _showExclusionBar)
@@ -1734,6 +2252,7 @@ class _SearchScreenState extends State<SearchScreen> {
             }
           }
         }
+        _invalidateSourceExclusionCache(source);
         if (page == 1) {
           if (title) {
             _titlePageLoading = false;

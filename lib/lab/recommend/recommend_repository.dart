@@ -85,6 +85,7 @@ class ShelfBackedRecommendLocalDataSource implements RecommendLocalDataSource {
         cachedMetadataById = await cache.lookupEntryBatchAsync(
           origin,
           snapshot.items.map((item) => item.comicId),
+          allowExpiredNonEmpty: true,
         );
       } catch (_) {
         // Corrupt or unavailable tag cache must never break local dataset load.

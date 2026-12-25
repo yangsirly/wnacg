@@ -1,6 +1,5 @@
 import 'dart:async';
-import 'dart:convert' show ascii;
-import 'dart:io' hide BytesBuilder;
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -13,6 +12,8 @@ import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/screens/components/ai_reader.dart';
 import 'package:wnacg/screens/components/images.dart';
+
+import '../tool/synthetic_png.dart';
 
 class _StubAiClient implements AiReaderClient {
   int statusCalls = 0;
@@ -238,25 +239,7 @@ class _FakeHttpHeaders implements HttpHeaders {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _RectFill {
-  final double x;
-  final double y;
-  final double w;
-  final double h;
-  final int r;
-  final int g;
-  final int b;
-
-  const _RectFill({
-    required this.x,
-    required this.y,
-    required this.w,
-    required this.h,
-    required this.r,
-    required this.g,
-    required this.b,
-  });
-}
+typedef _RectFill = SyntheticPngRectFill;
 
 /// Encodes an RGB PNG directly in Dart without allocating an uncompressed GPU
 /// texture first, allowing oversized (e.g. 6000x3000 or 1200x8000) test PNGs
@@ -268,84 +251,14 @@ Uint8List _encodeSyntheticRgbPng({
   int bgG = 255,
   int bgB = 255,
   List<_RectFill> rects = const <_RectFill>[],
-}) {
-  final rowStride = 1 + width * 3;
-  final raw = Uint8List(rowStride * height);
-
-  final baseRow = Uint8List(rowStride);
-  baseRow[0] = 0; // Filter type 0 (None)
-  for (var x = 0; x < width; x++) {
-    final off = 1 + x * 3;
-    baseRow[off] = bgR;
-    baseRow[off + 1] = bgG;
-    baseRow[off + 2] = bgB;
-  }
-  for (var y = 0; y < height; y++) {
-    raw.setRange(y * rowStride, (y + 1) * rowStride, baseRow);
-  }
-
-  for (final rect in rects) {
-    final x0 = (rect.x * width).floor().clamp(0, width);
-    final x1 = ((rect.x + rect.w) * width).ceil().clamp(0, width);
-    final y0 = (rect.y * height).floor().clamp(0, height);
-    final y1 = ((rect.y + rect.h) * height).ceil().clamp(0, height);
-    for (var y = y0; y < y1; y++) {
-      final rowOff = y * rowStride;
-      for (var x = x0; x < x1; x++) {
-        final off = rowOff + 1 + x * 3;
-        raw[off] = rect.r;
-        raw[off + 1] = rect.g;
-        raw[off + 2] = rect.b;
-      }
-    }
-  }
-
-  final compressed = Uint8List.fromList(zlib.encode(raw));
-  final out = BytesBuilder(copy: false);
-  out.add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-
-  final ihdr = ByteData(13)
-    ..setUint32(0, width, Endian.big)
-    ..setUint32(4, height, Endian.big)
-    ..setUint8(8, 8) // bit depth
-    ..setUint8(9, 2) // color type: Truecolor RGB
-    ..setUint8(10, 0)
-    ..setUint8(11, 0)
-    ..setUint8(12, 0);
-  _writePngChunk(out, 'IHDR', ihdr.buffer.asUint8List());
-  _writePngChunk(out, 'IDAT', compressed);
-  _writePngChunk(out, 'IEND', Uint8List(0));
-  return out.takeBytes();
-}
-
-void _writePngChunk(BytesBuilder out, String type, Uint8List data) {
-  final typeBytes = ascii.encode(type);
-  final lenBuf = ByteData(4)..setUint32(0, data.length, Endian.big);
-  out.add(lenBuf.buffer.asUint8List());
-  out.add(typeBytes);
-  out.add(data);
-  final crcInput = Uint8List(4 + data.length)
-    ..setRange(0, 4, typeBytes)
-    ..setRange(4, 4 + data.length, data);
-  final crcBuf = ByteData(4)..setUint32(0, _crc32(crcInput), Endian.big);
-  out.add(crcBuf.buffer.asUint8List());
-}
-
-final List<int> _crcTable = List<int>.generate(256, (int n) {
-  var c = n;
-  for (var k = 0; k < 8; k++) {
-    c = (c & 1) != 0 ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-  }
-  return c;
-});
-
-int _crc32(Uint8List bytes) {
-  var c = 0xFFFFFFFF;
-  for (var i = 0; i < bytes.length; i++) {
-    c = _crcTable[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
-  }
-  return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF;
-}
+}) => encodeRgbRectsPng(
+  width: width,
+  height: height,
+  bgR: bgR,
+  bgG: bgG,
+  bgB: bgB,
+  rects: rects,
+);
 
 Future<ImageInfo> _resolveProvider(ImageProvider provider) {
   final completer = Completer<ImageInfo>();

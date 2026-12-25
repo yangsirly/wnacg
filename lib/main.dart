@@ -53,12 +53,13 @@ Future<void> bootstrapApp({
 
 Future<void> _initAppStorage({String? storageRoot}) async {
   // Keep legacy files in place until their format is known.
-  final root = storageRoot ??
+  final root =
+      storageRoot ??
       (Platform.isIOS
           ? await methods.iosGetApplicationSupportDir()
           : Platform.isAndroid
-              ? await methods.androidDataLocal()
-              : null);
+          ? await methods.androidDataLocal()
+          : null);
   await initStorage(root: root);
 }
 
@@ -70,12 +71,15 @@ Future<void> _restoreDesktopWindow({required bool loadSavedBounds}) async {
     var full = false;
     if (loadSavedBounds) {
       try {
-        width = int.tryParse(await methods.loadProperty(k: 'window_width')) ?? 600;
+        width =
+            int.tryParse(await methods.loadProperty(k: 'window_width')) ?? 600;
         height =
             int.tryParse(await methods.loadProperty(k: 'window_height')) ?? 900;
         full = await methods.loadProperty(k: 'full_screen') == 'true';
       } catch (error) {
-        debugPrint('Failed to load desktop window bounds: ${error.runtimeType}');
+        debugPrint(
+          'Failed to load desktop window bounds: ${error.runtimeType}',
+        );
       }
     }
     await windowManager.waitUntilReadyToShow(
@@ -109,11 +113,7 @@ class MyApp extends StatefulWidget {
   final bool manageDesktopWindow;
   final Future<void> Function()? ensureStorage;
 
-  const MyApp({
-    super.key,
-    this.manageDesktopWindow = true,
-    this.ensureStorage,
-  });
+  const MyApp({super.key, this.manageDesktopWindow = true, this.ensureStorage});
 
   @override
   State<StatefulWidget> createState() => _MyAppState();
@@ -151,7 +151,9 @@ class _MyAppState extends State<MyApp> with WindowListener {
     try {
       await methods.saveProperty(k: key, v: value);
     } catch (error) {
-      debugPrint('Failed to persist window property $key: ${error.runtimeType}');
+      debugPrint(
+        'Failed to persist window property $key: ${error.runtimeType}',
+      );
     }
   }
 
@@ -161,7 +163,10 @@ class _MyAppState extends State<MyApp> with WindowListener {
     unawaited(() async {
       try {
         final size = await windowManager.getSize();
-        await _saveWindowProperty('window_width', size.width.round().toString());
+        await _saveWindowProperty(
+          'window_width',
+          size.width.round().toString(),
+        );
         await _saveWindowProperty(
           'window_height',
           size.height.round().toString(),
@@ -189,6 +194,7 @@ class _MyAppState extends State<MyApp> with WindowListener {
     return MaterialApp(
       scrollBehavior: mouseAndTouchScrollBehavior,
       navigatorObservers: [routeObserver],
+      themeMode: themeMode,
       theme: lightTheme,
       darkTheme: darkTheme,
       home: InitScreen(ensureStorage: widget.ensureStorage),

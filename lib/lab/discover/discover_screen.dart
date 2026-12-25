@@ -734,13 +734,19 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
             icon: const Icon(Icons.explore_outlined),
             onPressed: () {
               unawaited(
-                Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => RecommendDiscoveryScreen(
-                      controller: labTagRecommendController,
-                    ),
-                  ),
-                ),
+                Navigator.of(context)
+                    .push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => RecommendDiscoveryScreen(
+                          controller: labTagRecommendController,
+                        ),
+                      ),
+                    )
+                    .then((_) {
+                      if (mounted) {
+                        unawaited(_loadBridgedPreferences());
+                      }
+                    }),
               );
             },
           ),

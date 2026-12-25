@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import 'package:wnacg/backend/downloads.dart' as downloads_backend;
 import 'package:wnacg/backend/history.dart' as history_backend;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 import 'package:wnacg/configs/app_orientation.dart';
 import 'package:wnacg/configs/auto_clean.dart';
 import 'package:wnacg/configs/content_convert.dart';
@@ -62,6 +64,7 @@ Future<void> _insertDownloadRow({
   required int pageCount,
   required int pageDown,
   int deleting = 0,
+  List<String> tags = const <String>[],
 }) async {
   final now = DateTime.now().millisecondsSinceEpoch;
   await db.insert('downloads', <String, Object?>{
@@ -77,6 +80,7 @@ Future<void> _insertDownloadRow({
     'page_down': pageDown,
     'deleting': deleting,
     'cover_path': '',
+    'tags_json': jsonEncode(tags),
     'created_at': now,
     'updated_at': now,
   });
@@ -344,6 +348,61 @@ void main() {
         expect(await downloads_backend.hasDownload(id: 301), isFalse);
       },
     );
+
+    test(
+      'deleting finished downloads via auto-delete or deleteDownloadsByIds preserves tags and page_count in sharedComicTagCache',
+      () async {
+        await initAutoDeleteReadDownloads();
+        await setAutoDeleteReadDownloads(true);
+        await sharedComicTagCache.clear();
+
+        await _insertDownloadRow(
+          id: 311,
+          title: 'Auto Deleted Tagged Comic',
+          status: downloads_backend.downloadStatusSuccess,
+          pageCount: 28,
+          pageDown: 28,
+          tags: const <String>['DownloadTagA', 'DownloadTagB'],
+        );
+        await _writeComicBytes(311, 1024);
+
+        await _insertDownloadRow(
+          id: 312,
+          title: 'Manually Deleted Tagged Comic',
+          status: downloads_backend.downloadStatusSuccess,
+          pageCount: 36,
+          pageDown: 36,
+          tags: const <String>['ManualDeleteTag'],
+        );
+        await _writeComicBytes(312, 1024);
+
+        expect(
+          await downloads_backend.maybeAutoDeleteFinishedDownload(
+            comicId: 311,
+            lastPage: 27,
+          ),
+          isTrue,
+        );
+        await downloads_backend.deleteDownloadsByIds(ids: const <int>[312]);
+
+        expect(await downloads_backend.hasDownload(id: 311), isFalse);
+        expect(await downloads_backend.hasDownload(id: 312), isFalse);
+
+        final cached311 = await sharedComicTagCache.lookupEntryAsync(
+          'https://offline.invalid',
+          311,
+        );
+        expect(cached311?.tags, const <String>['DownloadTagA', 'DownloadTagB']);
+        expect(cached311?.pageCount, 28);
+
+        final cached312 = await sharedComicTagCache.lookupEntryAsync(
+          'https://offline.invalid',
+          312,
+        );
+        expect(cached312?.tags, const <String>['ManualDeleteTag']);
+        expect(cached312?.pageCount, 36);
+      },
+    );
   });
 
   group('DownloadInfoCard & DownloadsScreen UI', () {
@@ -494,6 +553,192 @@ void main() {
         await tester.pumpAndSettle();
       },
     );
+
+    testWidgets(
+      'read cleanup button uses 48dp target with 8dp search gap, bulk toggle, CcText titles, and pinned settings link for many items',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        await tester.runAsync(() async {
+          await initContentConvert();
+          await setContentConvertMode(ContentConvertMode.t2s, persist: false);
+        });
+        addTearDown(() async {
+          await setContentConvertMode(ContentConvertMode.off, persist: false);
+        });
+
+        final items = List<ComicDownloadDto>.generate(
+          20,
+          (index) => _dto(
+            id: 100 + index,
+            title: index == 0 ? '漫畫翻譯測試第 1 本' : 'Read Item ${index + 1}',
+            pageCount: 20,
+            pageDown: 20,
+          ),
+        );
+        final sizeMap = <int, int>{
+          for (final item in items) item.id: 10 * 1024 * 1024,
+        };
+        final readIds = items.map((item) => item.id).toSet();
+
+        await tester.pumpWidget(
+          StyledToast(
+            child: MaterialApp(
+              home: DownloadsScreen(
+                loadDownloadsForTest: () async => ComicDownloadsRes(
+                  downloads: List<ComicDownloadDto>.of(items),
+                ),
+                loadDownloadSizesForTest: (ids) async => <int, int>{
+                  for (final id in ids)
+                    if (sizeMap.containsKey(id)) id: sizeMap[id]!,
+                },
+                loadReadDownloadIdsForTest: (ids) async =>
+                    readIds.intersection(ids.toSet()),
+                downloadBusyForTest: ValueNotifier<bool>(false),
+                downloadWaitingForWifiForTest: ValueNotifier<bool>(false),
+              ),
+            ),
+          ),
+        );
+        await _settle(tester);
+
+        // 48dp touch target on 清理已读 button and >= 8dp gap above search field.
+        final cleanupBtnFinder = find.byKey(downloadsReadCleanupButtonKey);
+        final searchFieldFinder = find.byKey(downloadsSearchFieldKey);
+        expect(cleanupBtnFinder, findsOneWidget);
+        expect(searchFieldFinder, findsOneWidget);
+        final cleanupRect = tester.getRect(cleanupBtnFinder);
+        final storageBarRect = tester.getRect(
+          find.byKey(downloadsStorageSummaryBarKey),
+        );
+        final searchRect = tester.getRect(searchFieldFinder);
+        expect(cleanupRect.height, greaterThanOrEqualTo(48.0));
+        expect(
+          searchRect.top - storageBarRect.bottom,
+          greaterThanOrEqualTo(8.0),
+        );
+
+        // Open cleanup bottom sheet.
+        await tester.tap(cleanupBtnFinder);
+        await tester.pumpAndSettle();
+        expect(find.byKey(downloadsReadCleanupSheetKey), findsOneWidget);
+
+        // CcText converts traditional Chinese title to simplified Chinese.
+        expect(
+          find.descendant(
+            of: find.byKey(downloadsReadCleanupSheetKey),
+            matching: find.text('漫画翻译测试第 1 本'),
+          ),
+          findsOneWidget,
+        );
+
+        // Pinned auto-delete settings link is immediately visible without scrolling even with 20 items.
+        final settingsLinkFinder = find.byKey(
+          downloadsReadCleanupSettingsLinkKey,
+        );
+        expect(settingsLinkFinder, findsOneWidget);
+        final sheetRect = tester.getRect(
+          find.byKey(downloadsReadCleanupSheetKey),
+        );
+        final settingsRect = tester.getRect(settingsLinkFinder);
+        expect(settingsRect.bottom, lessThanOrEqualTo(sheetRect.bottom));
+
+        // Bulk toggle starts as 取消全选 -> tapping clears all selections and disables confirm.
+        final toggleFinder = find.byKey(downloadsReadCleanupSelectAllToggleKey);
+        expect(toggleFinder, findsOneWidget);
+        expect(tester.getRect(toggleFinder).height, greaterThanOrEqualTo(48.0));
+        expect(find.text('取消全选'), findsOneWidget);
+        expect(find.text('删除所选 (20) · 释放 200.00 MB'), findsOneWidget);
+
+        await tester.tap(toggleFinder);
+        await tester.pump();
+        expect(find.text('全选'), findsOneWidget);
+        expect(find.text('删除所选 (0) · 释放 0 B'), findsOneWidget);
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.byKey(downloadsReadCleanupConfirmButtonKey),
+              )
+              .onPressed,
+          isNull,
+        );
+
+        // Tapping 全选 re-selects all candidates and re-enables confirm.
+        await tester.tap(toggleFinder);
+        await tester.pump();
+        expect(find.text('取消全选'), findsOneWidget);
+        expect(find.text('删除所选 (20) · 释放 200.00 MB'), findsOneWidget);
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.byKey(downloadsReadCleanupConfirmButtonKey),
+              )
+              .onPressed,
+          isNotNull,
+        );
+
+        await tester.tap(find.byKey(downloadsReadCleanupCancelButtonKey));
+        await _settle(tester, rounds: 6);
+        await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'read cleanup button stays enabled at zero read items and opens sheet with empty message and pinned settings link',
+      (tester) async {
+        final items = <ComicDownloadDto>[
+          _dto(id: 501, title: 'Unread Completed', pageCount: 30, pageDown: 30),
+        ];
+
+        await tester.pumpWidget(
+          StyledToast(
+            child: MaterialApp(
+              home: DownloadsScreen(
+                loadDownloadsForTest: () async => ComicDownloadsRes(
+                  downloads: List<ComicDownloadDto>.of(items),
+                ),
+                loadDownloadSizesForTest: (ids) async => const <int, int>{
+                  501: 20 * 1024 * 1024,
+                },
+                loadReadDownloadIdsForTest: (ids) async => const <int>{},
+                downloadBusyForTest: ValueNotifier<bool>(false),
+                downloadWaitingForWifiForTest: ValueNotifier<bool>(false),
+              ),
+            ),
+          ),
+        );
+        await _settle(tester);
+
+        final cleanupBtnFinder = find.byKey(downloadsReadCleanupButtonKey);
+        expect(cleanupBtnFinder, findsOneWidget);
+        expect(
+          tester.widget<FilledButton>(cleanupBtnFinder).onPressed,
+          isNotNull,
+        );
+
+        await tester.tap(cleanupBtnFinder);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(downloadsReadCleanupSheetKey), findsOneWidget);
+        expect(find.text('暂无已读完可清理的下载'), findsOneWidget);
+        expect(
+          find.byKey(downloadsReadCleanupSelectAllToggleKey),
+          findsNothing,
+        );
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.byKey(downloadsReadCleanupConfirmButtonKey),
+              )
+              .onPressed,
+          isNull,
+        );
+        expect(find.byKey(downloadsReadCleanupSettingsLinkKey), findsOneWidget);
+      },
+    );
   });
 
   group('SettingsScreen 存储与同步 offline storage and opt-in auto-delete', () {
@@ -512,7 +757,7 @@ void main() {
       await initShowViewedMark();
       await initAppOrientation();
       await initViewLogClean();
-      await initAutoClean();
+      await initAutoCleanConfig();
       await initAutoDeleteReadDownloads();
     }
 
@@ -536,8 +781,11 @@ void main() {
         );
         await _settle(tester);
 
+        await tester.tap(find.byKey(settingsCategoryStorageKey));
+        await _settle(tester, rounds: 8);
+
         final scrollable = find.descendant(
-          of: find.byType(SettingsScreen),
+          of: find.byType(SettingsCategoryScreen),
           matching: find.byType(Scrollable),
         );
         await tester.scrollUntilVisible(
@@ -552,8 +800,8 @@ void main() {
         expect(find.text('当前缓存：2.00 MB'), findsOneWidget);
 
         await tester.scrollUntilVisible(
-          find.byKey(autoDeleteReadDownloadsSettingKey),
-          150,
+          find.byKey(offlineDownloadStorageTileKey),
+          -150,
           scrollable: scrollable,
         );
         await _settle(tester, rounds: 8);
@@ -561,6 +809,13 @@ void main() {
         expect(find.byKey(offlineDownloadStorageTileKey), findsOneWidget);
         expect(find.text('离线下载占用'), findsOneWidget);
         expect(find.text('当前占用：5.00 MB（独立于图片缓存，点击管理）'), findsOneWidget);
+
+        await tester.scrollUntilVisible(
+          find.byKey(autoDeleteReadDownloadsSettingKey),
+          150,
+          scrollable: scrollable,
+        );
+        await _settle(tester, rounds: 8);
 
         // Opt-in auto-delete defaults to OFF.
         final switchFinder = find.byKey(autoDeleteReadDownloadsSettingKey);

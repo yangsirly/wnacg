@@ -43,8 +43,9 @@ Widget volumeControllerSetting() {
     return ValueListenableBuilder<bool>(
       valueListenable: volumeControllerNotifier,
       builder: (BuildContext context, bool enabled, Widget? child) {
-        return SwitchListTile(
+        return SwitchListTile.adaptive(
           key: const ValueKey<String>('settings_volume_controller'),
+          dense: true,
           title: const Text("阅读器音量键翻页"),
           value: enabled,
           onChanged: (target) async {

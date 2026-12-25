@@ -25,16 +25,17 @@ void main() {
       'androidDisplayMode',
       'appOrientation',
       'dragRegionLock',
+      'readerOrientation',
     };
     const expectedSyncOnlyKeys = <String>{
       'cloud_sync_device_meta_v1',
       'lab_shared_reading_lists_meta_v1',
-      'lab_discovery_state_v1',
     };
 
     test('registry counts and shared key coverage match specification', () {
-      expect(portableSettingsKeys.length, 48);
-      expect(portableThemeKeys.length, 3);
+      expect(portableSettingsKeys.length, 50);
+      expect(portableThemeKeys.length, 4);
+      expect(portableThemeKeys, contains(portableThemeModeKey));
       expect(deviceLocalBackupPropertyKeys, expectedDeviceLocalKeys);
       expect(portableSettingsKeys, contains(numericSearchSourcePropertyKey));
       expect(
@@ -49,12 +50,35 @@ void main() {
           'readerTapZonePreset',
           'readerTapZoneShowOverlayOnStart',
           'readerZoomStart',
+          'webtoonPageGap',
+          'webtoonScrollHideToolbar',
         ]),
       );
       expect(cloudSyncSettingsKeys, same(portableSettingsKeys));
-      expect(cloudSyncReadablePropertyKeys.length, 61);
-      expect(localBackupAllowedPropertyKeys.length, 61);
+      expect(cloudSyncReadablePropertyKeys.length, 64);
+      expect(localBackupAllowedPropertyKeys.length, 66);
+      expect(
+        localBackupAllowedPropertyKeys,
+        contains(portableDiscoveryStateKey),
+      );
     });
+
+    test(
+      'recommend schema key sets stay identical across RecommendStore, portable registry, local backup, and cloud sync',
+      () {
+        expect(localBackupRecommendV1RootKeys, same(recommendSchemaV1RootKeys));
+        expect(cloudSyncRecommendV1RootKeys, same(recommendSchemaV1RootKeys));
+        expect(localBackupRecommendV2RootKeys, same(recommendSchemaV2RootKeys));
+        expect(cloudSyncRecommendV2RootKeys, same(recommendSchemaV2RootKeys));
+        expect(
+          localBackupRecommendV2StyleKeys,
+          same(recommendSchemaV2StyleKeys),
+        );
+        expect(cloudSyncRecommendV2StyleKeys, same(recommendSchemaV2StyleKeys));
+        expect(recommendSchemaV1RootKeys, contains('imp'));
+        expect(recommendSchemaV2StyleKeys, contains('imp'));
+      },
+    );
 
     test('exact delta between cloud sync and local backup allowlists', () {
       expect(
@@ -205,7 +229,6 @@ void main() {
         await storage.writeProperty('dragRegionLock', 'true');
         await storage.writeProperty(cloudSyncDeviceMetaKey, '{"v":1}');
         await storage.writeProperty(cloudSyncListsMetaKey, '{"v":1}');
-        await storage.writeProperty(cloudSyncDiscoveryStateKey, '{"v":1}');
 
         final bytes = await engine.exportBackup(
           categories: const <LocalBackupCategory>{
@@ -224,7 +247,6 @@ void main() {
         expect(exported['dragRegionLock'], 'true');
         expect(exported.containsKey(cloudSyncDeviceMetaKey), isFalse);
         expect(exported.containsKey(cloudSyncListsMetaKey), isFalse);
-        expect(exported.containsKey(cloudSyncDiscoveryStateKey), isFalse);
 
         await storage.writeProperty(
           numericSearchSourcePropertyKey,
@@ -249,7 +271,6 @@ void main() {
       for (final syncOnlyKey in const <String>[
         cloudSyncDeviceMetaKey,
         cloudSyncListsMetaKey,
-        cloudSyncDiscoveryStateKey,
       ]) {
         final raw = utf8.encode(
           jsonEncode(<String, Object?>{

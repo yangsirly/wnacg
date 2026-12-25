@@ -191,7 +191,7 @@ List<String> _dedupeRecommendTags(
 /// [defaultCanonicalizeTag]), preserving first-seen display text.
 List<String> normalizeRecommendTagList(
   Iterable<String> rawTags, {
-  int maxCount = maxShelfTagsPerItem,
+  int maxCount = maxRecommendTagsPerWork,
   Set<String> excludeCanonical = const <String>{},
   TagCanonicalizer canonicalizer = defaultCanonicalizeTag,
 }) => _dedupeRecommendTags(
@@ -272,7 +272,9 @@ class RecommendFeedbackEntry {
   });
 
   bool get isValid =>
-      workId > 0 && vote != TagFeedbackVote.neutral && tags.isNotEmpty;
+      workId > 0 &&
+      vote != TagFeedbackVote.neutral &&
+      (tags.isNotEmpty || vote == TagFeedbackVote.dislike);
 
   Map<String, Object?> toJson() {
     return <String, Object?>{
@@ -294,7 +296,10 @@ class RecommendFeedbackEntry {
         : TagFeedbackVote.neutral;
     final rawTags = json['tags'];
     final tags = rawTags is List
-        ? normalizeRecommendTagList(rawTags.whereType<String>())
+        ? normalizeRecommendTagList(
+            rawTags.whereType<String>(),
+            maxCount: maxRecommendTagsPerWork,
+          )
         : const <String>[];
     final rawAt = json['at'];
     final at = rawAt is int && rawAt > 0 ? rawAt : 0;
@@ -451,7 +456,10 @@ Map<int, List<String>> sanitizeRecommendFolderFetchedTags(
   keptKeys.sort();
   final result = <int, List<String>>{};
   for (final id in keptKeys) {
-    final normalized = normalizeRecommendTagList(rawFetchedTags[id]!);
+    final normalized = normalizeRecommendTagList(
+      rawFetchedTags[id]!,
+      maxCount: maxRecommendTagsPerWork,
+    );
     if (normalized.isNotEmpty) {
       result[id] = normalized;
     }

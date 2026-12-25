@@ -622,6 +622,29 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
 
   Future<void> _deleteSingleHistory(ShelfItem item) async {
     if (!item.hasViewRecord) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('删除阅读历史'),
+        content: Text(
+          '确定删除《${item.displayTitle}》的本地阅读历史与阅读进度吗？\n\n仅清除此条阅读历史，不会删除本地下载、稍后再看、自定义标签或官网收藏。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(dialogContext).colorScheme.error,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('删除历史'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
     try {
       final remover =
           widget._onDeleteHistoryByIdForTest ?? methods.clearHistoryById;
@@ -1688,24 +1711,26 @@ class _FilterChipBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      height: 46,
-      child: ListView.separated(
+      width: double.infinity,
+      child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        itemCount: filters.length,
-        separatorBuilder: (_, _) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          final filter = filters[index];
-          final count = counts[filter] ?? 0;
-          final selected = filter == selectedFilter;
-          return ChoiceChip(
-            key: ValueKey<String>('shelf_filter_${filter.name}'),
-            label: Text('${filter.label} ($count)'),
-            selected: selected,
-            visualDensity: VisualDensity.compact,
-            onSelected: (_) => onSelected(filter),
-          );
-        },
+        child: Row(
+          children: [
+            for (var i = 0; i < filters.length; i++) ...[
+              if (i > 0) const SizedBox(width: 8),
+              ChoiceChip(
+                key: ValueKey<String>('shelf_filter_${filters[i].name}'),
+                label: Text(
+                  '${filters[i].label} (${counts[filters[i]] ?? 0})',
+                ),
+                selected: filters[i] == selectedFilter,
+                visualDensity: VisualDensity.compact,
+                onSelected: (_) => onSelected(filters[i]),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -1727,37 +1752,44 @@ class _TagChipBar extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     return SizedBox(
-      height: 40,
-      child: ListView.separated(
+      width: double.infinity,
+      child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-        itemCount: tags.length,
-        separatorBuilder: (_, _) => const SizedBox(width: 6),
-        itemBuilder: (context, index) {
-          final entry = tags[index];
-          final selected = selectedTag != null &&
-              selectedTag!.toLowerCase() == entry.tag.toLowerCase();
-          return FilterChip(
-            key: ValueKey<String>('shelf_tag_${entry.tag}'),
-            label: Text(
-              entry.isCustom
-                  ? '#${entry.tag} (${entry.count})'
-                  : '${entry.tag} (${entry.count})',
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: selected
-                    ? colorScheme.onSecondaryContainer
-                    : (entry.isCustom
-                        ? colorScheme.primary
-                        : colorScheme.onSurfaceVariant),
+        child: Row(
+          children: [
+            for (var i = 0; i < tags.length; i++) ...[
+              if (i > 0) const SizedBox(width: 6),
+              Builder(
+                builder: (context) {
+                  final entry = tags[i];
+                  final selected = selectedTag != null &&
+                      selectedTag!.toLowerCase() == entry.tag.toLowerCase();
+                  return FilterChip(
+                    key: ValueKey<String>('shelf_tag_${entry.tag}'),
+                    label: Text(
+                      entry.isCustom
+                          ? '#${entry.tag} (${entry.count})'
+                          : '${entry.tag} (${entry.count})',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: selected
+                            ? colorScheme.onSecondaryContainer
+                            : (entry.isCustom
+                                ? colorScheme.primary
+                                : colorScheme.onSurfaceVariant),
+                      ),
+                    ),
+                    selected: selected,
+                    showCheckmark: false,
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    onSelected: (_) => onSelected(entry.tag),
+                  );
+                },
               ),
-            ),
-            selected: selected,
-            showCheckmark: false,
-            visualDensity: VisualDensity.compact,
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            onSelected: (_) => onSelected(entry.tag),
-          );
-        },
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -1908,8 +1940,12 @@ class _ShelfItemCard extends StatelessWidget {
                         tooltip: '条目操作',
                         padding: EdgeInsets.zero,
                         constraints: const BoxConstraints(
-                          minWidth: 32,
-                          minHeight: 32,
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        style: IconButton.styleFrom(
+                          minimumSize: const Size(44, 44),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         ),
                         iconSize: 20,
                         onSelected: onActionSelected,
@@ -1938,6 +1974,8 @@ class _ShelfItemCard extends StatelessWidget {
                             value: _ShelfCardAction.openOnlineDetail,
                             child: Text('打开在线详情'),
                           ),
+                          if (item.hasViewRecord || item.hasLocalMarker)
+                            const PopupMenuDivider(),
                           if (item.hasViewRecord)
                             PopupMenuItem<_ShelfCardAction>(
                               value: _ShelfCardAction.deleteHistory,
@@ -2297,9 +2335,12 @@ class _CompactIconButton extends StatelessWidget {
       tooltip: tooltip,
       icon: Icon(icon, size: 20, color: color),
       onPressed: onPressed,
-      padding: const EdgeInsets.all(4),
-      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-      visualDensity: VisualDensity.compact,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+      style: IconButton.styleFrom(
+        minimumSize: const Size(44, 44),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
     );
   }
 }

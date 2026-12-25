@@ -1,9 +1,53 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_inappwebview/flutter_inappwebview.dart'
-    show NavigationActionPolicy, WebResourceErrorType;
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/favorite_import/credential_store.dart';
 import 'package:wnacg/screens/eh_cookie_login_screen.dart';
+import 'package:wnacg/screens/site_login_screen.dart' show LoginWebViewPolicy;
+
+class _FakeWebViewWidget extends PlatformInAppWebViewWidget {
+  _FakeWebViewWidget(super.params) : super.implementation();
+
+  @override
+  Widget build(BuildContext context) {
+    return const SizedBox.expand(key: ValueKey('fake_eh_inapp_webview'));
+  }
+
+  @override
+  void dispose() {}
+
+  @override
+  T controllerFromPlatform<T>(PlatformInAppWebViewController controller) {
+    throw UnimplementedError();
+  }
+}
+
+class _FakeWebViewController extends PlatformInAppWebViewController {
+  _FakeWebViewController(super.params) : super.implementation();
+}
+
+class _FakeInAppWebViewPlatform extends InAppWebViewPlatform {
+  final List<PlatformInAppWebViewWidgetCreationParams> createdWidgets =
+      <PlatformInAppWebViewWidgetCreationParams>[];
+
+  @override
+  PlatformInAppWebViewWidget createPlatformInAppWebViewWidget(
+    PlatformInAppWebViewWidgetCreationParams params,
+  ) {
+    createdWidgets.add(params);
+    return _FakeWebViewWidget(params);
+  }
+}
+
+class _ThrowingWebUri extends WebUri {
+  _ThrowingWebUri() : super('https://forums.e-hentai.org/index.php');
+
+  @override
+  String get scheme => throw StateError('simulated malformed URI error');
+
+  @override
+  String toString() => throw StateError('simulated malformed URI error');
+}
 
 void main() {
   group('EhCookieLoginScreen recovery, progress, and blocked-navigation UX', () {
@@ -61,14 +105,44 @@ void main() {
         await tester.pump();
         expect(find.byKey(ehCookieLoginBlockedBannerKey), findsNothing);
 
-        // Subframe and allowlisted URLs remain allowed.
-        expect(
-          await bridge!.handleNavigationAction(
-            Uri.parse('https://third-party.example/widget'),
-            isForMainFrame: false,
-          ),
-          NavigationActionPolicy.ALLOW,
-        );
+        // Unapproved external, cleartext, and local-scheme subframes are cancelled
+        // without triggering the main-frame blocked-navigation banner.
+        for (final blockedSubframe in const <String>[
+          'https://third-party.example/widget',
+          'https://example.invalid/inert',
+          'file:///inert-probe.txt',
+          'content://com.android.contacts/data/1',
+          'http://forums.e-hentai.org/index.php',
+          'intent://scan/#Intent;scheme=zxing;package=com.example;end',
+        ]) {
+          expect(
+            await bridge!.handleNavigationAction(
+              Uri.parse(blockedSubframe),
+              isForMainFrame: false,
+            ),
+            NavigationActionPolicy.CANCEL,
+            reason: 'Expected CANCEL for subframe $blockedSubframe',
+          );
+        }
+        await tester.pump();
+        expect(find.byKey(ehCookieLoginBlockedBannerKey), findsNothing);
+
+        // about:blank and allowlisted E-Hentai / Cloudflare subframes remain allowed.
+        for (final allowedSubframe in const <String>[
+          'about:blank',
+          'ABOUT:BLANK',
+          'https://challenges.cloudflare.com/cdn-cgi/challenge',
+          'https://forums.e-hentai.org/index.php?act=Login&CODE=00',
+        ]) {
+          expect(
+            await bridge!.handleNavigationAction(
+              Uri.parse(allowedSubframe),
+              isForMainFrame: false,
+            ),
+            NavigationActionPolicy.ALLOW,
+            reason: 'Expected ALLOW for subframe $allowedSubframe',
+          );
+        }
         expect(
           await bridge!.handleNavigationAction(
             Uri.parse('https://challenges.cloudflare.com/cdn-cgi/challenge'),
@@ -229,6 +303,304 @@ void main() {
           routeResult,
           'ipb_member_id=12345; ipb_pass_hash=abcdef0123456789',
         );
+      },
+    );
+  });
+
+  group('isAllowedEhLoginUrl and isAllowedEhSubresourceUrl', () {
+    test(
+      'rejects userInfo, non-443 ports, and non-challenge cloudflare subdomains',
+      () {
+        for (final allowed in const <String>[
+          'https://e-hentai.org/',
+          'https://e-hentai.org:443/favorites.php',
+          'https://e-hentai.org?ref=a@b.com',
+          'https://forums.e-hentai.org/index.php?act=Login&CODE=00',
+          'https://forums.e-hentai.org./index.php',
+          'https://challenges.cloudflare.com/cdn-cgi/challenge',
+          'https://challenges.cloudflare.com/turnstile/v0/api.js',
+        ]) {
+          expect(
+            isAllowedEhLoginUrl(Uri.parse(allowed)),
+            isTrue,
+            reason: 'Expected allow for $allowed',
+          );
+        }
+
+        for (final rejected in const <String>[
+          'https://user:pass@e-hentai.org:8443/',
+          'https://user:pass@e-hentai.org/',
+          'https://user@e-hentai.org/',
+          'https://e-hentai.org:8443/',
+          'https://forums.e-hentai.org:8080/index.php',
+          'https://challenges.cloudflare.com:8443/turnstile',
+          'https://dash.cloudflare.com/',
+          'https://evil.cloudflare.com/',
+          'https://sub.challenges.cloudflare.com/',
+          'http://e-hentai.org/',
+          'file:///etc/hosts',
+          'content://com.android.contacts/data/1',
+          'about:blank',
+        ]) {
+          expect(
+            isAllowedEhLoginUrl(Uri.parse(rejected)),
+            isFalse,
+            reason: 'Expected reject for $rejected',
+          );
+        }
+        expect(isAllowedEhLoginUrl(null), isFalse);
+      },
+    );
+
+    test(
+      'scopes subresource allowlist to login hosts, exact static asset hosts, about:blank, and data:image',
+      () {
+        for (final allowed in const <String>[
+          'about:blank',
+          'data:image/png;base64,iVBORw0KGgo=',
+          'https://forums.e-hentai.org/style_images/1/logo.png',
+          'https://e-hentai.org/favicon.ico',
+          'https://challenges.cloudflare.com/turnstile/v0/api.js',
+          'https://ehgt.org/g/mr.gif',
+          'https://ehgt.org:443/c/favicon.ico',
+          'https://s.exhentai.org/t/1234.jpg',
+        ]) {
+          expect(
+            isAllowedEhSubresourceUrl(Uri.parse(allowed)),
+            isTrue,
+            reason: 'Expected subresource allow for $allowed',
+          );
+        }
+
+        for (final rejected in const <String>[
+          'http://ehgt.org/g/mr.gif',
+          'https://ehgt.org:8443/g/mr.gif',
+          'https://user:pass@ehgt.org/g/mr.gif',
+          'https://evil.ehgt.org/tracker.js',
+          'https://evil.s.exhentai.org/tracker.js',
+          'https://dash.cloudflare.com/script.js',
+          'https://example.invalid/inert.js',
+          'file:///inert-probe.txt',
+          'content://com.android.contacts/data/1',
+          'data:text/html,<script>alert(1)</script>',
+          'javascript:alert(1)',
+        ]) {
+          expect(
+            isAllowedEhSubresourceUrl(Uri.parse(rejected)),
+            isFalse,
+            reason: 'Expected subresource reject for $rejected',
+          );
+        }
+        expect(isAllowedEhSubresourceUrl(null), isFalse);
+      },
+    );
+  });
+
+  group('EhCookieLoginScreen hardened WebView wiring', () {
+    late _FakeInAppWebViewPlatform fakePlatform;
+    late InAppWebViewController fakeController;
+    InAppWebViewPlatform? previousPlatform;
+
+    setUp(() {
+      previousPlatform = InAppWebViewPlatform.instance;
+      fakePlatform = _FakeInAppWebViewPlatform();
+      InAppWebViewPlatform.instance = fakePlatform;
+      fakeController = InAppWebViewController.fromPlatform(
+        platform: _FakeWebViewController(
+          const PlatformInAppWebViewControllerCreationParams(id: 1),
+        ),
+      );
+    });
+
+    tearDown(() {
+      if (previousPlatform != null) {
+        InAppWebViewPlatform.instance = previousPlatform;
+      }
+    });
+
+    testWidgets(
+      'configures hardened InAppWebViewSettings, fail-closed onCreateWindow, and shouldInterceptRequest on Android',
+      (WidgetTester tester) async {
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: EhCookieLoginScreen(operatingSystemOverride: 'android'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(fakePlatform.createdWidgets, hasLength(1));
+        final params = fakePlatform.createdWidgets.single;
+        final settings = params.initialSettings!;
+
+        expect(settings.userAgent, buildEhWebViewUserAgent());
+        expect(settings.preferredContentMode, UserPreferredContentMode.MOBILE);
+        expect(settings.javaScriptEnabled, isTrue);
+        expect(settings.domStorageEnabled, isTrue);
+        expect(settings.allowFileAccess, isFalse);
+        expect(settings.allowContentAccess, isFalse);
+        expect(settings.allowFileAccessFromFileURLs, isFalse);
+        expect(settings.allowUniversalAccessFromFileURLs, isFalse);
+        expect(settings.geolocationEnabled, isFalse);
+        expect(settings.thirdPartyCookiesEnabled, isFalse);
+        expect(settings.javaScriptCanOpenWindowsAutomatically, isFalse);
+        expect(settings.supportMultipleWindows, isTrue);
+        expect(
+          settings.mixedContentMode,
+          MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
+        );
+        expect(
+          settings.regexToCancelSubFramesLoading,
+          LoginWebViewPolicy.androidSubframeCancelUrlRegex,
+        );
+        expect(settings.useShouldOverrideUrlLoading, isTrue);
+        expect(settings.useShouldInterceptRequest, isTrue);
+
+        // Fail-closed onCreateWindow handler.
+        expect(params.onCreateWindow, isNotNull);
+        expect(
+          await params.onCreateWindow!(
+            fakeController,
+            CreateWindowAction(
+              request: URLRequest(url: WebUri('https://example.invalid/popup')),
+              windowId: 1,
+              isForMainFrame: true,
+            ),
+          ),
+          isFalse,
+        );
+        await tester.pump();
+        expect(find.byKey(ehCookieLoginBlockedBannerKey), findsOneWidget);
+
+        // shouldOverrideUrlLoading blocks local/cleartext/external subframes
+        // and fails closed on throwing URIs.
+        final override = params.shouldOverrideUrlLoading!;
+        expect(
+          await override(
+            fakeController,
+            NavigationAction(
+              request: URLRequest(url: WebUri('file:///inert-probe.txt')),
+              isForMainFrame: false,
+            ),
+          ),
+          NavigationActionPolicy.CANCEL,
+        );
+        expect(
+          await override(
+            fakeController,
+            NavigationAction(
+              request: URLRequest(url: WebUri('https://example.invalid/inert')),
+              isForMainFrame: false,
+            ),
+          ),
+          NavigationActionPolicy.CANCEL,
+        );
+        expect(
+          await override(
+            fakeController,
+            NavigationAction(
+              request: URLRequest(url: _ThrowingWebUri()),
+              isForMainFrame: false,
+            ),
+          ),
+          NavigationActionPolicy.CANCEL,
+        );
+
+        // shouldInterceptRequest allows E-Hentai login/static asset/Turnstile hosts
+        // and blocks non-HTTPS and unapproved third-party subresources with 403.
+        final intercept = params.shouldInterceptRequest;
+        expect(intercept, isNotNull);
+
+        for (final allowedSub in const <String>[
+          'https://forums.e-hentai.org/style_images/1/logo.png',
+          'https://ehgt.org/g/mr.gif',
+          'https://s.exhentai.org/t/1234.jpg',
+          'https://challenges.cloudflare.com/turnstile/v0/api.js',
+          'data:image/png;base64,iVBORw0KGgo=',
+          'about:blank',
+        ]) {
+          expect(
+            await intercept!(
+              fakeController,
+              WebResourceRequest(
+                url: WebUri(allowedSub),
+                method: 'GET',
+                isForMainFrame: false,
+              ),
+            ),
+            isNull,
+            reason: 'Expected subresource $allowedSub to be allowed',
+          );
+        }
+
+        for (final blockedSub in const <String>[
+          'http://forums.e-hentai.org/style.css',
+          'http://ehgt.org/g/mr.gif',
+          'file:///inert-probe.txt',
+          'content://com.android.contacts/data/1',
+          'https://example.invalid/tracker.js',
+          'https://dash.cloudflare.com/script.js',
+          'data:text/html,<script>alert(1)</script>',
+        ]) {
+          final response = await intercept!(
+            fakeController,
+            WebResourceRequest(
+              url: WebUri(blockedSub),
+              method: 'GET',
+              isForMainFrame: false,
+            ),
+          );
+          expect(
+            response?.statusCode,
+            403,
+            reason: 'Expected 403 for subresource $blockedSub',
+          );
+        }
+
+        // Main-frame interception blocks unapproved external hosts and throwing URIs.
+        expect(
+          (await intercept!(
+            fakeController,
+            WebResourceRequest(
+              url: WebUri('https://example.invalid/phish'),
+              method: 'GET',
+              isForMainFrame: true,
+            ),
+          ))?.statusCode,
+          403,
+        );
+        expect(
+          (await intercept(
+            fakeController,
+            WebResourceRequest(
+              url: _ThrowingWebUri(),
+              method: 'GET',
+              isForMainFrame: false,
+            ),
+          ))?.statusCode,
+          403,
+        );
+      },
+    );
+
+    testWidgets(
+      'configures iOS content blockers and omits Dart shouldInterceptRequest',
+      (WidgetTester tester) async {
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: EhCookieLoginScreen(operatingSystemOverride: 'ios'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final params = fakePlatform.createdWidgets.single;
+        final settings = params.initialSettings!;
+        expect(settings.supportMultipleWindows, isFalse);
+        expect(settings.regexToCancelSubFramesLoading, isNull);
+        expect(settings.mixedContentMode, isNull);
+        expect(settings.useShouldInterceptRequest, isFalse);
+        expect(settings.contentBlockers, isNotEmpty);
+        expect(params.shouldInterceptRequest, isNull);
+        expect(params.onCreateWindow, isNotNull);
       },
     );
   });

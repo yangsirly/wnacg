@@ -670,7 +670,7 @@ void main() {
         await initStorage(root: root.path);
 
         final versionRows = await db.rawQuery('PRAGMA user_version');
-        expect(versionRows.first.values.first, 3);
+        expect(versionRows.first.values.first, storageSchemaVersion);
 
         final tableInfo = await db.rawQuery('PRAGMA table_info(downloads)');
         final columnNames = tableInfo
@@ -682,6 +682,8 @@ void main() {
             'last_error_code',
             'last_error_message',
             'last_error_host',
+            'size_bytes',
+            'queue_order',
           ]),
         );
 
@@ -697,6 +699,125 @@ void main() {
         expect(rows.single['last_error_code'], '');
         expect(rows.single['last_error_message'], '');
         expect(rows.single['last_error_host'], '');
+        expect(rows.single['size_bytes'], -1);
+        expect(rows.single['queue_order'], 1);
+      },
+    );
+
+    test(
+      'migrates schema v3 downloads table to v4 non-destructively with size_bytes default -1, deterministic queue_order backfill, and index',
+      () async {
+        // 1. Fresh database starts at schema version 4 with both columns.
+        final freshRoot = await createTempRoot('fresh_v4_');
+        await initStorage(root: freshRoot.path);
+        final freshVersion = await db.rawQuery('PRAGMA user_version');
+        expect(storageSchemaVersion, 4);
+        expect(freshVersion.first.values.first, 4);
+        final freshCols = (await db.rawQuery(
+          'PRAGMA table_info(downloads)',
+        )).map((row) => row['name'] as String).toSet();
+        expect(freshCols, contains('size_bytes'));
+        expect(freshCols, contains('queue_order'));
+        await closeStorage();
+
+        // 2. Existing schema v3 database upgrades non-destructively to v4.
+        final root = await createTempRoot('v3_to_v4_');
+        final dataDirPath = p.join(root.path, 'dart_v1');
+        await Directory(dataDirPath).create(recursive: true);
+        final dbPath = p.join(dataDirPath, 'wnacg.db');
+
+        sqfliteFfiInit();
+        final legacyDb = await databaseFactoryFfi.openDatabase(
+          dbPath,
+          options: OpenDatabaseOptions(
+            version: 3,
+            onCreate: (database, version) async {
+              await database.execute('''
+                CREATE TABLE properties (
+                  k TEXT PRIMARY KEY NOT NULL,
+                  v TEXT NOT NULL
+                )
+              ''');
+              await database.execute('''
+                CREATE TABLE downloads (
+                  id INTEGER PRIMARY KEY NOT NULL,
+                  host TEXT NOT NULL DEFAULT '',
+                  cover TEXT NOT NULL DEFAULT '',
+                  title TEXT NOT NULL DEFAULT '',
+                  status INTEGER NOT NULL DEFAULT 0,
+                  cover_download INTEGER NOT NULL DEFAULT 0,
+                  cover_path TEXT NOT NULL DEFAULT '',
+                  fetched_info INTEGER NOT NULL DEFAULT 0,
+                  fetch_page INTEGER NOT NULL DEFAULT 0,
+                  page_count INTEGER NOT NULL DEFAULT 0,
+                  page_down INTEGER NOT NULL DEFAULT 0,
+                  deleting INTEGER NOT NULL DEFAULT 0,
+                  labels_json TEXT NOT NULL DEFAULT '[]',
+                  tags_json TEXT NOT NULL DEFAULT '[]',
+                  description TEXT NOT NULL DEFAULT '',
+                  created_at INTEGER NOT NULL DEFAULT 0,
+                  updated_at INTEGER NOT NULL DEFAULT 0,
+                  last_error_code TEXT NOT NULL DEFAULT '',
+                  last_error_message TEXT NOT NULL DEFAULT '',
+                  last_error_host TEXT NOT NULL DEFAULT ''
+                )
+              ''');
+              await database.insert('downloads', <String, Object?>{
+                'id': 30,
+                'title': 'Third Created',
+                'status': 0,
+                'page_count': 12,
+                'page_down': 5,
+                'created_at': 3000,
+                'updated_at': 3000,
+              });
+              await database.insert('downloads', <String, Object?>{
+                'id': 10,
+                'title': 'First Created',
+                'status': 0,
+                'page_count': 8,
+                'page_down': 2,
+                'created_at': 1000,
+                'updated_at': 1000,
+              });
+              await database.insert('downloads', <String, Object?>{
+                'id': 20,
+                'title': 'Second Created (tie-break)',
+                'status': 3,
+                'page_count': 6,
+                'page_down': 6,
+                'created_at': 1000,
+                'updated_at': 2000,
+              });
+            },
+          ),
+        );
+        await legacyDb.close();
+
+        await initStorage(root: root.path);
+
+        final versionRows = await db.rawQuery('PRAGMA user_version');
+        expect(versionRows.first.values.first, 4);
+
+        final indexes = await db.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'downloads'",
+        );
+        final indexNames = indexes.map((r) => r['name'] as String).toSet();
+        expect(indexNames, contains('idx_downloads_status_queue_order'));
+
+        final rows = await db.query(
+          'downloads',
+          orderBy: 'queue_order ASC, id ASC',
+        );
+        expect(rows.map((r) => r['id']).toList(), equals(<int>[10, 20, 30]));
+        expect(
+          rows.map((r) => r['queue_order']).toList(),
+          equals(<int>[1, 2, 3]),
+        );
+        expect(rows.map((r) => r['size_bytes']).toList(), equals(<int>[-1, -1, -1]));
+        expect(rows[0]['page_down'], 2);
+        expect(rows[1]['page_down'], 6);
+        expect(rows[2]['page_down'], 5);
       },
     );
   });

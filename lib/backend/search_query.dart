@@ -152,6 +152,60 @@ List<String> normalizeExcludedTags(Iterable<String> tags) {
   return List<String>.unmodifiable(result);
 }
 
+/// Pre-normalizes [excludedTags] once with [matcher] (or the current
+/// [discoverMatcherProvider] matcher) for repeated matching across many comics.
+List<String> prepareExcludedTagsForMatching(
+  List<String> excludedTags, {
+  DiscoverTextMatcher? matcher,
+}) {
+  if (excludedTags.isEmpty) return const <String>[];
+  final effectiveMatcher = matcher ?? discoverMatcherProvider.current;
+  final normalizedExcludes = <String>[];
+  for (final tag in excludedTags) {
+    final folded = effectiveMatcher.normalizeFolded(tag);
+    if (folded.isNotEmpty) {
+      normalizedExcludes.add(folded);
+    }
+  }
+  return List<String>.unmodifiable(normalizedExcludes);
+}
+
+/// Returns `true` when [comic] matches at least one already-normalized tag in
+/// [normalizedExcludedTags] using its title or locally cached detail
+/// [cachedTags].
+bool comicMatchesPreNormalizedExcludedTags({
+  required ComicSimple comic,
+  required List<String> normalizedExcludedTags,
+  Iterable<String>? cachedTags,
+  DiscoverTextMatcher? matcher,
+}) {
+  if (normalizedExcludedTags.isEmpty) return false;
+  final effectiveMatcher = matcher ?? discoverMatcherProvider.current;
+
+  final normalizedTitle = effectiveMatcher.normalizeFolded(comic.title);
+  if (normalizedTitle.isNotEmpty) {
+    for (final excluded in normalizedExcludedTags) {
+      if (normalizedTitle.contains(excluded)) {
+        return true;
+      }
+    }
+  }
+
+  if (cachedTags != null) {
+    for (final rawTag in cachedTags) {
+      final normalizedTag = effectiveMatcher.normalizeFolded(rawTag);
+      if (normalizedTag.isEmpty) continue;
+      for (final excluded in normalizedExcludedTags) {
+        if (normalizedTag == excluded || normalizedTag.contains(excluded)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 /// Returns `true` when [comic] matches at least one tag in [excludedTags]
 /// using its title or locally cached detail [cachedTags].
 ///
@@ -165,38 +219,17 @@ bool comicMatchesExcludedTags({
 }) {
   if (excludedTags.isEmpty) return false;
   final effectiveMatcher = matcher ?? discoverMatcherProvider.current;
-
-  final normalizedExcludes = <String>[];
-  for (final tag in excludedTags) {
-    final folded = effectiveMatcher.normalizeFolded(tag);
-    if (folded.isNotEmpty) {
-      normalizedExcludes.add(folded);
-    }
-  }
+  final normalizedExcludes = prepareExcludedTagsForMatching(
+    excludedTags,
+    matcher: effectiveMatcher,
+  );
   if (normalizedExcludes.isEmpty) return false;
-
-  final normalizedTitle = effectiveMatcher.normalizeFolded(comic.title);
-  if (normalizedTitle.isNotEmpty) {
-    for (final excluded in normalizedExcludes) {
-      if (normalizedTitle.contains(excluded)) {
-        return true;
-      }
-    }
-  }
-
-  if (cachedTags != null) {
-    for (final rawTag in cachedTags) {
-      final normalizedTag = effectiveMatcher.normalizeFolded(rawTag);
-      if (normalizedTag.isEmpty) continue;
-      for (final excluded in normalizedExcludes) {
-        if (normalizedTag == excluded || normalizedTag.contains(excluded)) {
-          return true;
-        }
-      }
-    }
-  }
-
-  return false;
+  return comicMatchesPreNormalizedExcludedTags(
+    comic: comic,
+    normalizedExcludedTags: normalizedExcludes,
+    cachedTags: cachedTags,
+    matcher: effectiveMatcher,
+  );
 }
 
 /// Result of filtering a list of loaded search comics locally.
@@ -221,14 +254,22 @@ FilteredSearchComics filterSearchComics({
   if (excludedTags.isEmpty || comics.isEmpty) {
     return FilteredSearchComics(visible: comics, hiddenCount: 0);
   }
+  final effectiveMatcher = matcher ?? discoverMatcherProvider.current;
+  final normalizedExcludes = prepareExcludedTagsForMatching(
+    excludedTags,
+    matcher: effectiveMatcher,
+  );
+  if (normalizedExcludes.isEmpty) {
+    return FilteredSearchComics(visible: comics, hiddenCount: 0);
+  }
   final visible = <ComicSimple>[];
   var hidden = 0;
   for (final comic in comics) {
-    final matched = comicMatchesExcludedTags(
+    final matched = comicMatchesPreNormalizedExcludedTags(
       comic: comic,
-      excludedTags: excludedTags,
+      normalizedExcludedTags: normalizedExcludes,
       cachedTags: comic.id > 0 ? cachedTagsByComicId[comic.id] : null,
-      matcher: matcher,
+      matcher: effectiveMatcher,
     );
     if (matched) {
       hidden++;

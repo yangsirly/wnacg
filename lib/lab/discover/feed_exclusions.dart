@@ -1,6 +1,9 @@
 import 'package:flutter/foundation.dart';
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
+import 'package:wnacg/lab/recommend/recommend_store.dart'
+    show recommendAccountScopeId;
 
 import 'discover_access.dart';
 import 'discover_filter.dart';
@@ -19,12 +22,25 @@ final ValueNotifier<bool> discoverFeedExclusionsOptIn = ValueNotifier<bool>(
   false,
 );
 
-/// Effective exclusion filtering flag for Updates / Rank feeds.
+/// Effective Lab Discover exclusion filtering flag for Updates / Rank feeds.
 ///
 /// Automatically deactivates whenever the Discover lab switch
 /// ([discoverEnabled]) is turned off without deleting saved rules.
+///
+/// Graduated Reading Preferences exclusions are evaluated independently via
+/// [recommendPreferenceBridge] and [feedExclusionsActiveFor].
 bool get discoverFeedExclusionsEnabled =>
     discoverEnabled.value && discoverFeedExclusionsOptIn.value;
+
+/// Returns `true` when Updates / Rank feeds have any active exclusion rules,
+/// either from Lab Discover (when [discoverFeedExclusionsEnabled] is on) or
+/// from graduated Reading Preferences ([bridgedPreferences]).
+bool feedExclusionsActiveFor({
+  required DiscoverRuleSet discoverRules,
+  required BridgedRecommendPreferences bridgedPreferences,
+}) =>
+    (discoverFeedExclusionsEnabled && discoverRules.hasExcludes) ||
+    bridgedPreferences.hasExclusions;
 
 final DiscoverKvToggle _feedExclusionsToggle = DiscoverKvToggle(
   propertyKey: discoverFeedExclusionsEnabledPropertyKey,
@@ -65,27 +81,41 @@ void resetDiscoverFeedExclusionsForTest() {
   configureDiscoverFeedExclusionsForTest();
 }
 
-/// Shares loaded rules across feed pages and screens. Failed reads are evicted,
-/// so the next feed fetch can retry instead of retaining a failed future.
+/// Shares loaded rules across feed pages and screens, partitioned by active
+/// account scope and [DiscoverSource]. Failed reads are evicted, so the next
+/// feed fetch can retry instead of retaining a failed future.
 class DiscoverFeedRuleCache {
-  final Map<DiscoverSource, Future<DiscoverRuleSet>> _loads =
-      <DiscoverSource, Future<DiscoverRuleSet>>{};
+  final String? Function() _scopeProvider;
+  final Map<({String scope, DiscoverSource source}), Future<DiscoverRuleSet>>
+  _loads = <({String scope, DiscoverSource source}), Future<DiscoverRuleSet>>{};
+
+  DiscoverFeedRuleCache({String? Function()? scopeProvider})
+    : _scopeProvider = scopeProvider ?? account.activeAccountScope;
+
+  String _currentScopeKey() => recommendAccountScopeId(_scopeProvider());
 
   Future<DiscoverRuleSet> load(
     DiscoverSource source,
     Future<DiscoverRuleSet> Function() read,
   ) {
-    final cached = _loads[source];
+    final key = (scope: _currentScopeKey(), source: source);
+    final cached = _loads[key];
     if (cached != null) return cached;
     final future = Future<DiscoverRuleSet>.sync(read);
-    _loads[source] = future;
+    _loads[key] = future;
     return future.catchError((Object error, StackTrace stackTrace) {
-      if (identical(_loads[source], future)) _loads.remove(source);
+      if (identical(_loads[key], future)) _loads.remove(key);
       Error.throwWithStackTrace(error, stackTrace);
     });
   }
 
-  void invalidate(DiscoverSource source) => _loads.remove(source);
+  void invalidate(DiscoverSource source) {
+    _loads.removeWhere((key, _) => key.source == source);
+  }
+
+  void clear() {
+    _loads.clear();
+  }
 }
 
 final discoverFeedRuleCache = DiscoverFeedRuleCache();

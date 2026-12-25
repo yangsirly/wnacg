@@ -16,10 +16,13 @@ import 'pager_column_number.dart';
 import 'pager_controller_mode.dart';
 import 'pager_view_mode.dart';
 import 'reader_background.dart';
+import 'reader_color_filter.dart';
 import 'reader_controller_type.dart';
 import 'reader_dim_overlay.dart';
 import 'reader_direction.dart';
+import 'reader_display_cutout.dart';
 import 'reader_keep_screen_on.dart';
+import 'reader_orientation.dart';
 import 'reader_scroll_by_screen_percentage.dart';
 import 'reader_side_inset.dart';
 import 'reader_slider_position.dart';
@@ -36,6 +39,7 @@ import 'two_page_direction.dart';
 import 'two_page_single_cover.dart';
 import 'view_log_clean.dart';
 import 'volume_controller.dart';
+import 'webtoon_reading_options.dart';
 import 'webtoon_scroll_mode.dart';
 
 /// Loads all restorable local preference modules from SQLite `properties` into
@@ -52,10 +56,12 @@ Future<void> initRestorablePreferenceConfigs() async {
   await initReaderSliderPosition();
   await initReaderType();
   await initWebToonScrollMode();
+  await initWebToonPageGap();
+  await initWebToonScrollHideToolbar();
   await initReaderScrollByScreenPercentage();
   await initReaderZoomScale();
   await initReaderWidePageConfig();
-  await loadAllReaderTrimSettings();
+  await reloadAllReaderTrimSettings();
   await initReaderSideInset();
   await initReaderWheel();
   await initDragRegionLock();
@@ -71,10 +77,14 @@ Future<void> initRestorablePreferenceConfigs() async {
   await initPagerViewMode();
   await initVolumeController();
   await initReaderKeepScreenOn();
+  await initReaderFullscreen();
+  await initReaderShowInCutout();
   await initReaderBackground();
   await initReaderDimOverlay();
+  await initReaderColorFilter();
   await initNoReaderAnime();
   await initAppOrientation();
+  await initReaderOrientation();
   await initContentConvert();
   await initAutoDeleteReadDownloads();
 }
@@ -100,6 +110,8 @@ Future<void> reloadRestoredConfigs({
       initReaderSliderPosition,
       initReaderType,
       initWebToonScrollMode,
+      initWebToonPageGap,
+      initWebToonScrollHideToolbar,
       initReaderScrollByScreenPercentage,
       initReaderZoomScale,
       reloadReaderWidePageConfig,
@@ -118,10 +130,14 @@ Future<void> reloadRestoredConfigs({
       initPagerViewMode,
       initVolumeController,
       initReaderKeepScreenOn,
+      initReaderFullscreen,
+      initReaderShowInCutout,
       initReaderBackground,
       initReaderDimOverlay,
+      initReaderColorFilter,
       initNoReaderAnime,
       initAppOrientation,
+      initReaderOrientation,
       initContentConvert,
       reloadAllReaderTrimSettings,
       reloadViewLogCleanConfig,

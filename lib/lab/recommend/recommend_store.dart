@@ -34,6 +34,14 @@ const String recommendLegacyOriginClaimedKeyPrefix =
 const String recommendLegacyFeedbackRecoveredKeyPrefix =
     'recommend_legacy_feedback_recovered_v2_';
 
+/// Per-account KV property key prefix storing bounded tombstones for retracted
+/// explicit feedback votes and deleted styles so v2 legacy recovery does not
+/// resurrect intentionally removed items.
+const String recommendTombstonesKeyPrefix = 'recommend_tombstones_v1_';
+
+const int _maxRecommendTombstoneWorkIdsPerStyle = 500;
+const int _maxRecommendTombstoneStyles = 64;
+
 /// Computes the legacy v1.2.0 origin-based `RecommendStore` scope ID
 /// (`sha256(sha256(canonicalOrigin))`) for an HTTPS [origin].
 String recommendLegacyOriginScopeId(String origin) {
@@ -99,7 +107,10 @@ const int _schemaVersionStyles = 2;
 /// Cold parses at or above this payload size run in a one-shot isolate so
 /// large multi-style values do not block the UI thread.
 const int _largePayloadComputeThreshold = 128 * 1024;
-const Set<String> _knownRootKeys = <String>{
+
+/// Canonical schema key contract for `lab_tag_recommend_v1` payloads shared
+/// across [RecommendStore], local backup, and cloud sync.
+const Set<String> recommendSchemaV1RootKeys = <String>{
   'v',
   'enabled',
   'feedback',
@@ -108,7 +119,9 @@ const Set<String> _knownRootKeys = <String>{
   'imp',
   'at',
 };
-const Set<String> _knownRootKeysV2 = <String>{
+
+/// Canonical v2 root schema key contract for `lab_tag_recommend_v1` payloads.
+const Set<String> recommendSchemaV2RootKeys = <String>{
   'v',
   'enabled',
   'activeStyleId',
@@ -117,7 +130,9 @@ const Set<String> _knownRootKeysV2 = <String>{
   'rev',
   'seq',
 };
-const Set<String> _knownStyleKeys = <String>{
+
+/// Canonical v2 style entry schema key contract for `lab_tag_recommend_v1`.
+const Set<String> recommendSchemaV2StyleKeys = <String>{
   'id',
   'name',
   'feedback',
@@ -126,6 +141,10 @@ const Set<String> _knownStyleKeys = <String>{
   'imp',
   'at',
 };
+
+const Set<String> _knownRootKeys = recommendSchemaV1RootKeys;
+const Set<String> _knownRootKeysV2 = recommendSchemaV2RootKeys;
+const Set<String> _knownStyleKeys = recommendSchemaV2StyleKeys;
 const Set<String> _knownFeedbackKeys = <String>{'v', 'tags', 'at'};
 const Set<String> _knownFolderKeys = <String>{
   'fid',
@@ -448,8 +467,14 @@ class RecommendStore {
       if (decoded is! List) {
         continue;
       }
-      final tags = normalizeRecommendTagList(decoded.whereType<String>());
-      if (tags.isEmpty) {
+      final tags = normalizeRecommendTagList(
+        decoded.whereType<String>(),
+        maxCount: maxRecommendTagsPerWork,
+      );
+      final vote = row.vote == 1
+          ? TagFeedbackVote.like
+          : TagFeedbackVote.dislike;
+      if (tags.isEmpty && vote != TagFeedbackVote.dislike) {
         continue;
       }
       final at = row.updatedAt < 0 ? 0 : row.updatedAt;
@@ -462,7 +487,7 @@ class RecommendStore {
       );
       bucket[row.workId] = RecommendFeedbackEntry(
         workId: row.workId,
-        vote: row.vote == 1 ? TagFeedbackVote.like : TagFeedbackVote.dislike,
+        vote: vote,
         tags: tags,
         updatedAtMs: at,
       );
@@ -643,10 +668,12 @@ class RecommendStore {
         }
         final legacyState = await _loadLegacyOriginScopeState(legacyScopeId);
         if (legacyState != null && _hasAnyRecommendFeedback(legacyState)) {
+          final tombstones = await _loadTombstonesUnlocked(accountScope);
           final withFeedback = _mergeLegacyFeedbackOnly(
             current: mergedState,
             legacy: legacyState,
             nowMs: _nowMs(),
+            tombstones: tombstones,
           );
           if (withFeedback != null) {
             mergedState = withFeedback;
@@ -1047,6 +1074,39 @@ class RecommendStore {
     });
   }
 
+  String _tombstonesKey(String accountScope) =>
+      '$recommendTombstonesKeyPrefix$accountScope';
+
+  Future<_RecommendTombstones> _loadTombstonesUnlocked(
+    String accountScope,
+  ) async {
+    try {
+      final raw = await _kv.read(_tombstonesKey(accountScope));
+      return _RecommendTombstones.fromJsonString(raw);
+    } catch (_) {
+      return _RecommendTombstones.empty;
+    }
+  }
+
+  Future<void> _updateTombstonesUnlocked(
+    String accountScope,
+    _RecommendTombstones Function(_RecommendTombstones current) transform,
+  ) async {
+    try {
+      final current = await _loadTombstonesUnlocked(accountScope);
+      final next = transform(current);
+      if (identical(next, current)) {
+        return;
+      }
+      await _kv.write(
+        _tombstonesKey(accountScope),
+        next.isEmpty ? '' : next.toJsonString(),
+      );
+    } catch (_) {
+      // Tombstone persistence must never block user feedback or style edits.
+    }
+  }
+
   /// Records explicit like/dislike feedback for a tagged work, or retracts
   /// feedback when [vote] is [TagFeedbackVote.neutral].
   ///
@@ -1063,16 +1123,20 @@ class RecommendStore {
     if (workId <= 0) {
       throw ArgumentError.value(workId, 'workId', 'must be > 0');
     }
-    final normalizedTags = normalizeRecommendTagList(tags);
-    if (vote != TagFeedbackVote.neutral && normalizedTags.isEmpty) {
+    final normalizedTags = normalizeRecommendTagList(
+      tags,
+      maxCount: maxRecommendTagsPerWork,
+    );
+    if (vote == TagFeedbackVote.like && normalizedTags.isEmpty) {
       throw ArgumentError.value(
         tags,
         'tags',
-        'cannot record explicit feedback for an untagged work',
+        'cannot record explicit like feedback for an untagged work',
       );
     }
     return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
+      final accountScope = currentAccountScope;
       final previousEntry = current.feedback[workId];
       final nextFeedback = Map<int, RecommendFeedbackEntry>.of(
         current.feedback,
@@ -1091,7 +1155,6 @@ class RecommendStore {
         nextFeedback[workId] = nextEntry;
       }
       if (_useSqliteTables) {
-        final accountScope = currentAccountScope;
         await _ensureFeedbackMigratedUnlocked(accountScope, current);
         if (nextEntry == null) {
           await storage.deleteRecommendFeedbackRow(
@@ -1133,6 +1196,18 @@ class RecommendStore {
         _cachedStorageKey = currentStorageKey;
         _cachedDb = storage.db;
         _cachedFeedbackSyncEpoch = storage.recommendFeedbackSyncEpoch;
+        await _updateTombstonesUnlocked(
+          accountScope,
+          (t) => nextEntry == null
+              ? t.recordRetractedFeedback(
+                  styleId: current.activeStyleId,
+                  workId: workId,
+                )
+              : t.clearRetractedFeedback(
+                  styleId: current.activeStyleId,
+                  workId: workId,
+                ),
+        );
         return RecommendFeedbackMutationResult(
           workId: workId,
           previousEntry: previousEntry,
@@ -1142,6 +1217,18 @@ class RecommendStore {
       }
       final saved = await _writeStateUnlocked(
         current.copyWith(feedback: nextFeedback, updatedAtMs: now),
+      );
+      await _updateTombstonesUnlocked(
+        accountScope,
+        (t) => nextEntry == null
+            ? t.recordRetractedFeedback(
+                styleId: current.activeStyleId,
+                workId: workId,
+              )
+            : t.clearRetractedFeedback(
+                styleId: current.activeStyleId,
+                workId: workId,
+              ),
       );
       return RecommendFeedbackMutationResult(
         workId: workId,
@@ -1215,11 +1302,30 @@ class RecommendStore {
         _cachedStorageKey = currentStorageKey;
         _cachedDb = storage.db;
         _cachedFeedbackSyncEpoch = storage.recommendFeedbackSyncEpoch;
+        if (prev != null && prev.isValid) {
+          await _updateTombstonesUnlocked(
+            accountScope,
+            (t) => t.clearRetractedFeedback(
+              styleId: current.activeStyleId,
+              workId: mutation.workId,
+            ),
+          );
+        }
         return saved;
       }
-      return _writeStateUnlocked(
+      final saved = await _writeStateUnlocked(
         current.copyWith(feedback: nextFeedback, updatedAtMs: now),
       );
+      if (prev != null && prev.isValid) {
+        await _updateTombstonesUnlocked(
+          currentAccountScope,
+          (t) => t.clearRetractedFeedback(
+            styleId: current.activeStyleId,
+            workId: mutation.workId,
+          ),
+        );
+      }
+      return saved;
     });
   }
 
@@ -1406,7 +1512,12 @@ class RecommendStore {
         rev: current.rev,
         usesStyleProfiles: true,
       );
-      return _writeStateUnlocked(next);
+      final saved = await _writeStateUnlocked(next);
+      await _updateTombstonesUnlocked(
+        currentAccountScope,
+        (t) => t.clearDeletedStyle(styleId: newId, styleName: trimmedName),
+      );
+      return saved;
     });
   }
 
@@ -1473,7 +1584,12 @@ class RecommendStore {
         rev: current.rev,
         usesStyleProfiles: true,
       );
-      return _writeStateUnlocked(next);
+      final saved = await _writeStateUnlocked(next);
+      await _updateTombstonesUnlocked(
+        currentAccountScope,
+        (t) => t.clearDeletedStyle(styleName: trimmedName),
+      );
+      return saved;
     });
   }
 
@@ -1487,6 +1603,7 @@ class RecommendStore {
       if (!current.styleNames.containsKey(id)) {
         throw StateError('风格不存在');
       }
+      final deletedName = current.styleNames[id] ?? '';
       final now = _nowMs();
       final styleNames = <String, String>{...current.styleNames}..remove(id);
       final otherStyles = <String, RecommendStyleData>{...current.otherStyles};
@@ -1531,8 +1648,8 @@ class RecommendStore {
         );
       }
       final saved = await _writeStateUnlocked(next);
+      final accountScope = currentAccountScope;
       if (_useSqliteTables) {
-        final accountScope = currentAccountScope;
         await storage.deleteRecommendFeedbackForStyle(
           accountScope: accountScope,
           styleId: id,
@@ -1542,6 +1659,10 @@ class RecommendStore {
           styleId: id,
         );
       }
+      await _updateTombstonesUnlocked(
+        accountScope,
+        (t) => t.recordDeletedStyle(styleId: id, styleName: deletedName),
+      );
       return saved;
     });
   }
@@ -1550,12 +1671,20 @@ class RecommendStore {
   /// imported tags) and disables the experiment back to default OFF.
   Future<RecommendStoredState> clearAndDisable() {
     return _mutationQueue.run(() async {
+      final accountScope = currentAccountScope;
       if (_useSqliteTables) {
-        final accountScope = currentAccountScope;
         await storage.deleteRecommendFeedbackForScope(accountScope);
         await storage.deleteRecommendFolderSnapshotsForScope(accountScope);
       }
       await _writePayloadUnlocked('');
+      try {
+        final tombstonesKey = _tombstonesKey(accountScope);
+        if ((await _kv.read(tombstonesKey)).isNotEmpty) {
+          await _kv.write(tombstonesKey, '');
+        }
+      } catch (_) {
+        // Best-effort tombstone cleanup.
+      }
       return RecommendStoredState.disabledEmpty;
     });
   }
@@ -1639,7 +1768,10 @@ bool _isCanonicalFeedback(Map<int, RecommendFeedbackEntry> feedback) {
       return false;
     }
     final tags = item.tags;
-    if (tags.isEmpty || tags.length > maxShelfTagsPerItem) return false;
+    if ((tags.isEmpty && item.vote != TagFeedbackVote.dislike) ||
+        tags.length > maxShelfTagsPerItem) {
+      return false;
+    }
     for (final tag in tags) {
       if (!_isCanonicalTag(tag)) return false;
     }
@@ -2301,8 +2433,13 @@ Map<int, RecommendFeedbackEntry> _cleanFeedbackMap(
     final workId = entry.key;
     final item = entry.value;
     if (workId <= 0 || !item.isValid) continue;
-    final normalizedTags = normalizeRecommendTagList(item.tags);
-    if (normalizedTags.isEmpty) continue;
+    final normalizedTags = normalizeRecommendTagList(
+      item.tags,
+      maxCount: maxRecommendTagsPerWork,
+    );
+    if (normalizedTags.isEmpty && item.vote != TagFeedbackVote.dislike) {
+      continue;
+    }
     validEntries.add(
       RecommendFeedbackEntry(
         workId: workId,
@@ -2418,7 +2555,7 @@ String? _validateFeedbackMap(int workId, Map<dynamic, dynamic> value) {
     return 'Feedback $workId has invalid vote "$vote".';
   }
   final rawTags = value['tags'];
-  if (rawTags is! List || rawTags.isEmpty) {
+  if (rawTags is! List || (rawTags.isEmpty && vote != -1)) {
     return 'Feedback $workId has missing or non-list "tags".';
   }
   for (final tag in rawTags) {
@@ -3049,6 +3186,260 @@ RecommendStoredState _unionSqliteFeedbackIntoLegacyState({
   );
 }
 
+/// Bounded per-account tombstone record preventing v2 legacy recovery from
+/// resurrecting intentionally retracted feedback votes or deleted styles.
+class _RecommendTombstones {
+  final Map<String, List<int>> retractedFeedbackByStyle;
+  final List<String> deletedStyleIds;
+  final List<String> deletedStyleNamesLower;
+
+  const _RecommendTombstones({
+    this.retractedFeedbackByStyle = const <String, List<int>>{},
+    this.deletedStyleIds = const <String>[],
+    this.deletedStyleNamesLower = const <String>[],
+  });
+
+  static const _RecommendTombstones empty = _RecommendTombstones();
+
+  bool get isEmpty =>
+      retractedFeedbackByStyle.isEmpty &&
+      deletedStyleIds.isEmpty &&
+      deletedStyleNamesLower.isEmpty;
+
+  bool isStyleDeleted({required String styleId, required String styleName}) {
+    if (styleId.isNotEmpty && deletedStyleIds.contains(styleId)) {
+      return true;
+    }
+    final normalizedName = styleName.trim().toLowerCase();
+    if (normalizedName.isNotEmpty &&
+        deletedStyleNamesLower.contains(normalizedName)) {
+      return true;
+    }
+    return false;
+  }
+
+  bool isFeedbackRetracted({required String styleId, required int workId}) {
+    if (styleId.isEmpty || workId <= 0) {
+      return false;
+    }
+    final list = retractedFeedbackByStyle[styleId];
+    return list != null && list.contains(workId);
+  }
+
+  _RecommendTombstones recordRetractedFeedback({
+    required String styleId,
+    required int workId,
+  }) {
+    if (styleId.isEmpty || workId <= 0) {
+      return this;
+    }
+    final nextByStyle = <String, List<int>>{
+      for (final entry in retractedFeedbackByStyle.entries)
+        entry.key: List<int>.of(entry.value),
+    };
+    final list = nextByStyle.putIfAbsent(styleId, () => <int>[]);
+    list.remove(workId);
+    list.add(workId);
+    if (list.length > _maxRecommendTombstoneWorkIdsPerStyle) {
+      list.removeRange(0, list.length - _maxRecommendTombstoneWorkIdsPerStyle);
+    }
+    while (nextByStyle.length > _maxRecommendTombstoneStyles) {
+      nextByStyle.remove(nextByStyle.keys.first);
+    }
+    return _RecommendTombstones(
+      retractedFeedbackByStyle:
+          Map<String, List<int>>.unmodifiable(<String, List<int>>{
+            for (final entry in nextByStyle.entries)
+              entry.key: List<int>.unmodifiable(entry.value),
+          }),
+      deletedStyleIds: deletedStyleIds,
+      deletedStyleNamesLower: deletedStyleNamesLower,
+    );
+  }
+
+  _RecommendTombstones clearRetractedFeedback({
+    required String styleId,
+    required int workId,
+  }) {
+    if (!isFeedbackRetracted(styleId: styleId, workId: workId)) {
+      return this;
+    }
+    final nextByStyle = <String, List<int>>{
+      for (final entry in retractedFeedbackByStyle.entries)
+        entry.key: List<int>.of(entry.value),
+    };
+    final list = nextByStyle[styleId];
+    if (list != null) {
+      list.remove(workId);
+      if (list.isEmpty) {
+        nextByStyle.remove(styleId);
+      }
+    }
+    return _RecommendTombstones(
+      retractedFeedbackByStyle:
+          Map<String, List<int>>.unmodifiable(<String, List<int>>{
+            for (final entry in nextByStyle.entries)
+              entry.key: List<int>.unmodifiable(entry.value),
+          }),
+      deletedStyleIds: deletedStyleIds,
+      deletedStyleNamesLower: deletedStyleNamesLower,
+    );
+  }
+
+  _RecommendTombstones recordDeletedStyle({
+    required String styleId,
+    required String styleName,
+  }) {
+    final nextIds = List<String>.of(deletedStyleIds);
+    final nextNames = List<String>.of(deletedStyleNamesLower);
+    final cleanId = styleId.trim();
+    if (cleanId.isNotEmpty && cleanId != recommendDefaultStyleId) {
+      nextIds.remove(cleanId);
+      nextIds.add(cleanId);
+      if (nextIds.length > _maxRecommendTombstoneStyles) {
+        nextIds.removeRange(0, nextIds.length - _maxRecommendTombstoneStyles);
+      }
+    }
+    final cleanName = styleName.trim().toLowerCase();
+    if (cleanName.isNotEmpty) {
+      nextNames.remove(cleanName);
+      nextNames.add(cleanName);
+      if (nextNames.length > _maxRecommendTombstoneStyles) {
+        nextNames.removeRange(
+          0,
+          nextNames.length - _maxRecommendTombstoneStyles,
+        );
+      }
+    }
+    return _RecommendTombstones(
+      retractedFeedbackByStyle: retractedFeedbackByStyle,
+      deletedStyleIds: List<String>.unmodifiable(nextIds),
+      deletedStyleNamesLower: List<String>.unmodifiable(nextNames),
+    );
+  }
+
+  _RecommendTombstones clearDeletedStyle({String? styleId, String? styleName}) {
+    final cleanId = styleId?.trim() ?? '';
+    final cleanName = styleName?.trim().toLowerCase() ?? '';
+    final hasId = cleanId.isNotEmpty && deletedStyleIds.contains(cleanId);
+    final hasName =
+        cleanName.isNotEmpty && deletedStyleNamesLower.contains(cleanName);
+    if (!hasId && !hasName) {
+      return this;
+    }
+    final nextIds = List<String>.of(deletedStyleIds);
+    if (hasId) {
+      nextIds.remove(cleanId);
+    }
+    final nextNames = List<String>.of(deletedStyleNamesLower);
+    if (hasName) {
+      nextNames.remove(cleanName);
+    }
+    return _RecommendTombstones(
+      retractedFeedbackByStyle: retractedFeedbackByStyle,
+      deletedStyleIds: List<String>.unmodifiable(nextIds),
+      deletedStyleNamesLower: List<String>.unmodifiable(nextNames),
+    );
+  }
+
+  String toJsonString() {
+    return jsonEncode(<String, Object?>{
+      'v': 1,
+      if (retractedFeedbackByStyle.isNotEmpty) 'fb': retractedFeedbackByStyle,
+      if (deletedStyleIds.isNotEmpty) 'sids': deletedStyleIds,
+      if (deletedStyleNamesLower.isNotEmpty) 'snames': deletedStyleNamesLower,
+    });
+  }
+
+  static _RecommendTombstones fromJsonString(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return empty;
+    }
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(trimmed);
+    } catch (_) {
+      return empty;
+    }
+    if (decoded is! Map) {
+      return empty;
+    }
+    final byStyle = <String, List<int>>{};
+    final rawFb = decoded['fb'];
+    if (rawFb is Map) {
+      for (final entry in rawFb.entries) {
+        if (byStyle.length >= _maxRecommendTombstoneStyles) {
+          break;
+        }
+        final styleId = entry.key is String ? (entry.key as String).trim() : '';
+        final rawIds = entry.value;
+        if (styleId.isEmpty || rawIds is! List) {
+          continue;
+        }
+        final seen = <int>{};
+        final ids = <int>[];
+        for (final item in rawIds) {
+          if (item is int && item > 0 && seen.add(item)) {
+            ids.add(item);
+          }
+        }
+        if (ids.length > _maxRecommendTombstoneWorkIdsPerStyle) {
+          ids.removeRange(
+            0,
+            ids.length - _maxRecommendTombstoneWorkIdsPerStyle,
+          );
+        }
+        if (ids.isNotEmpty) {
+          byStyle[styleId] = List<int>.unmodifiable(ids);
+        }
+      }
+    }
+    final sids = <String>[];
+    final seenSids = <String>{};
+    final rawSids = decoded['sids'];
+    if (rawSids is List) {
+      for (final item in rawSids) {
+        if (item is String) {
+          final clean = item.trim();
+          if (clean.isNotEmpty &&
+              clean != recommendDefaultStyleId &&
+              seenSids.add(clean)) {
+            sids.add(clean);
+          }
+        }
+      }
+      if (sids.length > _maxRecommendTombstoneStyles) {
+        sids.removeRange(0, sids.length - _maxRecommendTombstoneStyles);
+      }
+    }
+    final snames = <String>[];
+    final seenSnames = <String>{};
+    final rawSnames = decoded['snames'];
+    if (rawSnames is List) {
+      for (final item in rawSnames) {
+        if (item is String) {
+          final clean = item.trim().toLowerCase();
+          if (clean.isNotEmpty && seenSnames.add(clean)) {
+            snames.add(clean);
+          }
+        }
+      }
+      if (snames.length > _maxRecommendTombstoneStyles) {
+        snames.removeRange(0, snames.length - _maxRecommendTombstoneStyles);
+      }
+    }
+    if (byStyle.isEmpty && sids.isEmpty && snames.isEmpty) {
+      return empty;
+    }
+    return _RecommendTombstones(
+      retractedFeedbackByStyle: Map<String, List<int>>.unmodifiable(byStyle),
+      deletedStyleIds: List<String>.unmodifiable(sids),
+      deletedStyleNamesLower: List<String>.unmodifiable(snames),
+    );
+  }
+}
+
 /// Merges ONLY missing legacy feedback entries into [current] without
 /// overwriting any existing v1.3.x feedback entry, folder snapshot, imported
 /// tags, or switch state. Returns `null` if nothing new was added.
@@ -3056,6 +3447,7 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
   required RecommendStoredState current,
   required RecommendStoredState legacy,
   required int nowMs,
+  _RecommendTombstones tombstones = _RecommendTombstones.empty,
 }) {
   RecommendStyleData styleDataOf(RecommendStoredState s, String id) {
     if (id == s.activeStyleId) {
@@ -3083,6 +3475,7 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
 
   void mergeFeedbackInto(
     String targetId,
+    String legacyId,
     Map<int, RecommendFeedbackEntry> incomingFeedback,
   ) {
     if (incomingFeedback.isEmpty) return;
@@ -3094,6 +3487,16 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
       if (!incoming.isValid) continue;
       // Preserve any feedback entry already present in v1.3.x.
       if (nextFeedback.containsKey(entry.key)) {
+        continue;
+      }
+      if (tombstones.isFeedbackRetracted(
+            styleId: targetId,
+            workId: entry.key,
+          ) ||
+          tombstones.isFeedbackRetracted(
+            styleId: legacyId,
+            workId: entry.key,
+          )) {
         continue;
       }
       nextFeedback[entry.key] = incoming;
@@ -3119,11 +3522,15 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
     if (legacyStyle.feedback.isEmpty) {
       continue;
     }
+    if (legacyId != recommendDefaultStyleId &&
+        tombstones.isStyleDeleted(styleId: legacyId, styleName: legacyName)) {
+      continue;
+    }
     final hasCurrentId = mergedNames.containsKey(legacyId);
     if (legacyId == recommendDefaultStyleId ||
         (hasCurrentId &&
             mergedNames[legacyId]!.toLowerCase() == legacyName.toLowerCase())) {
-      mergeFeedbackInto(legacyId, legacyStyle.feedback);
+      mergeFeedbackInto(legacyId, legacyId, legacyStyle.feedback);
       continue;
     }
     String? sameNameId;
@@ -3134,11 +3541,15 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
       }
     }
     if (sameNameId != null) {
-      mergeFeedbackInto(sameNameId, legacyStyle.feedback);
+      mergeFeedbackInto(sameNameId, legacyId, legacyStyle.feedback);
       continue;
     }
     if (mergedNames.length >= maxRecommendStyles) {
-      mergeFeedbackInto(recommendDefaultStyleId, legacyStyle.feedback);
+      mergeFeedbackInto(
+        recommendDefaultStyleId,
+        legacyId,
+        legacyStyle.feedback,
+      );
       continue;
     }
     var targetId = legacyId;
@@ -3154,10 +3565,26 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
         nextSeq = parsed + 1;
       }
     }
+    final filteredFeedback = <int, RecommendFeedbackEntry>{
+      for (final fbEntry in legacyStyle.feedback.entries)
+        if (fbEntry.value.isValid &&
+            !tombstones.isFeedbackRetracted(
+              styleId: targetId,
+              workId: fbEntry.key,
+            ) &&
+            !tombstones.isFeedbackRetracted(
+              styleId: legacyId,
+              workId: fbEntry.key,
+            ))
+          fbEntry.key: fbEntry.value,
+    };
+    if (filteredFeedback.isEmpty) {
+      continue;
+    }
     mergedNames[targetId] = legacyName;
     mergedData[targetId] = RecommendStyleData(
       id: targetId,
-      feedback: legacyStyle.feedback,
+      feedback: Map<int, RecommendFeedbackEntry>.unmodifiable(filteredFeedback),
       updatedAtMs: legacyStyle.updatedAtMs,
     );
     addedAny = true;

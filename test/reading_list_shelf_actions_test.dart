@@ -429,7 +429,7 @@ void main() {
       await initNoReaderAnime();
       await initFullScreenPageNumber();
       await initViewLogClean();
-      await initAutoClean();
+      await initAutoCleanConfig();
     });
   }
 

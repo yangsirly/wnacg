@@ -57,14 +57,12 @@ class CloudSyncScheduler {
     required this.connectivity,
     this.debounce = const Duration(seconds: 45),
     this.backoff = const Duration(minutes: 15),
-    this.foregroundPullAfter = const Duration(hours: 6),
   });
 
   final CloudSyncClock clock;
   final CloudSyncConnectivity connectivity;
   final Duration debounce;
   final Duration backoff;
-  final Duration foregroundPullAfter;
 
   final Map<String, DateTime> _dirtyAt = <String, DateTime>{};
   final Map<String, DateTime> _retryNotBefore = <String, DateTime>{};
@@ -96,8 +94,8 @@ class CloudSyncScheduler {
 
   /// Buckets whose debounce has elapsed and which are allowed on this network.
   /// Returns nothing while a reader is active. Pending writes stay queued.
-  List<String> dueBuckets({DateTime? now, bool ignoreReader = false}) {
-    if (!ignoreReader && readerSilent) {
+  List<String> dueBuckets({DateTime? now}) {
+    if (readerSilent) {
       return const <String>[];
     }
     final time = now ?? clock.now();
@@ -116,20 +114,5 @@ class CloudSyncScheduler {
       due.add(entry.key);
     }
     return due;
-  }
-
-  bool shouldPull({
-    required DateTime? lastSuccess,
-    required bool localAhead,
-    DateTime? now,
-  }) {
-    if (localAhead) {
-      return true;
-    }
-    if (lastSuccess == null) {
-      return false;
-    }
-    final time = now ?? clock.now();
-    return !time.isBefore(lastSuccess.add(foregroundPullAfter));
   }
 }

@@ -115,3 +115,63 @@ bool shouldRotateWidePageInPortrait({
   if (!rotateWidePages || splitWidePages || !isWide) return false;
   return viewport.height > viewport.width && viewport.width > 0;
 }
+
+/// Mutually exclusive wide-page handling modes for single-page gallery view.
+enum ReaderWidePageMode { keep, split, rotate }
+
+/// Maps persisted [splitWidePages] and [rotateWidePages] flags onto a single
+/// [ReaderWidePageMode]. Matches runtime precedence in
+/// [shouldRotateWidePageInPortrait]: when both legacy flags are `true`,
+/// [ReaderWidePageMode.split] wins.
+ReaderWidePageMode resolveReaderWidePageMode({
+  required bool splitWidePages,
+  required bool rotateWidePages,
+}) {
+  if (splitWidePages) return ReaderWidePageMode.split;
+  if (rotateWidePages) return ReaderWidePageMode.rotate;
+  return ReaderWidePageMode.keep;
+}
+
+String readerWidePageModeName(ReaderWidePageMode mode) {
+  switch (mode) {
+    case ReaderWidePageMode.keep:
+      return '保持原样';
+    case ReaderWidePageMode.split:
+      return '切分跨页';
+    case ReaderWidePageMode.rotate:
+      return '竖屏自动旋转';
+  }
+}
+
+String readerWidePageModeDescription(ReaderWidePageMode mode) {
+  switch (mode) {
+    case ReaderWidePageMode.keep:
+      return '宽图跨页默认保持完整显示';
+    case ReaderWidePageMode.split:
+      return '将双页跨页图按阅读方向自动拆分为两页显示，不修改原图';
+    case ReaderWidePageMode.rotate:
+      return '竖屏阅读宽图时自动旋转 90° 以更好利用屏幕空间';
+  }
+}
+
+/// Computes a normalized stamp for single-page gallery wide-page settings so
+/// inactive flags (`invertWideSplit` when split is off, `rotateWidePages` when
+/// split is on) do not churn gallery builders or photo controllers.
+Object normalizeSinglePageWideGalleryStamp({
+  required bool splitWidePages,
+  required bool invertWideSplit,
+  required bool rotateWidePages,
+  required int widePageCount,
+}) {
+  final effectiveInvert = splitWidePages ? invertWideSplit : false;
+  final effectiveRotate = splitWidePages ? false : rotateWidePages;
+  final effectiveWideCount = (splitWidePages || effectiveRotate)
+      ? widePageCount
+      : 0;
+  return Object.hash(
+    splitWidePages,
+    effectiveInvert,
+    effectiveRotate,
+    effectiveWideCount,
+  );
+}

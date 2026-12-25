@@ -583,10 +583,49 @@ void main() {
         expect(find.text('已下载且有标记历史'), findsOneWidget);
         expect(find.text('已下载未读保留'), findsNothing);
 
-        // Delete a single history record via card menu -> preserves marker.
+        // Delete a single history record via card menu -> requires confirmation and preserves marker.
+        await tester.tap(find.byKey(const ValueKey<String>('shelf_menu_401')));
+        await tester.pumpAndSettle();
+        expect(find.byType(PopupMenuDivider), findsOneWidget);
+        final openOnlineDy = tester.getTopLeft(find.text('打开在线详情')).dy;
+        final dividerDy =
+            tester.getTopLeft(find.byType(PopupMenuDivider)).dy;
+        final deleteHistoryDy =
+            tester.getTopLeft(find.text('删除此条历史记录')).dy;
+        expect(dividerDy, greaterThan(openOnlineDy));
+        expect(deleteHistoryDy, greaterThan(dividerDy));
+
+        await tester.tap(find.text('删除此条历史记录'));
+        await tester.pumpAndSettle();
+        expect(find.widgetWithText(AlertDialog, '删除阅读历史'), findsOneWidget);
+        expect(find.textContaining('《待删单条历史》'), findsOneWidget);
+        expect(
+          find.textContaining('不会删除本地下载、稍后再看、自定义标签或官网收藏'),
+          findsOneWidget,
+        );
+        final confirmButton = tester.widget<TextButton>(
+          find.widgetWithText(TextButton, '删除历史'),
+        );
+        final expectedErrorColor = Theme.of(
+          tester.element(find.byType(AlertDialog)),
+        ).colorScheme.error;
+        expect(
+          confirmButton.style?.foregroundColor?.resolve(<WidgetState>{}),
+          expectedErrorColor,
+        );
+
+        // Cancel keeps item 401 and does not call deletion.
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        expect(deletedIds, isEmpty);
+        expect(find.text('待删单条历史'), findsOneWidget);
+
+        // Confirm deletes item 401 while preserving markers and item 402.
         await tester.tap(find.byKey(const ValueKey<String>('shelf_menu_401')));
         await tester.pumpAndSettle();
         await tester.tap(find.text('删除此条历史记录'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('删除历史'));
         await tester.pumpAndSettle();
 
         expect(deletedIds, <int>[401]);
@@ -974,6 +1013,48 @@ void main() {
           expect(find.byIcon(Icons.delete_forever), findsNothing);
           expect(tester.takeException(), isNull);
 
+          // Card action buttons keep >= 44x44dp touch targets even on 320px width.
+          for (final cardAction in <Finder>[
+            find.byKey(const ValueKey<String>('shelf_read_later_701')),
+            find.byKey(const ValueKey<String>('shelf_menu_701')),
+          ]) {
+            expect(cardAction.hitTestable(), findsOneWidget);
+            final size = tester.getSize(cardAction);
+            expect(size.width, greaterThanOrEqualTo(44));
+            expect(size.height, greaterThanOrEqualTo(44));
+          }
+
+          // Filter and tag chip bars grow with 2.0x text scale without vertical clipping.
+          for (final chipFinder in <Finder>[
+            find.byKey(const ValueKey<String>('shelf_filter_all')),
+            find.byKey(const ValueKey<String>('shelf_tag_保留')),
+          ]) {
+            expect(chipFinder, findsOneWidget);
+            final labelFinder = find.descendant(
+              of: chipFinder,
+              matching: find.byType(Text),
+            );
+            expect(labelFinder, findsOneWidget);
+            final labelWidget = tester.widget<Text>(labelFinder);
+            final labelPainter = TextPainter(
+              text: TextSpan(
+                text: labelWidget.data,
+                style: DefaultTextStyle.of(tester.element(labelFinder))
+                    .style
+                    .merge(labelWidget.style),
+              ),
+              textDirection: TextDirection.ltr,
+              textScaler: const TextScaler.linear(2.0),
+            )..layout();
+            final chipRect = tester.getRect(chipFinder);
+            final labelRect = tester.getRect(labelFinder);
+            expect(chipRect.height, greaterThanOrEqualTo(labelPainter.height));
+            expect(labelRect.height, greaterThanOrEqualTo(labelPainter.height));
+            expect(chipRect.top, lessThanOrEqualTo(labelRect.top));
+            expect(chipRect.bottom, greaterThanOrEqualTo(labelRect.bottom));
+            labelPainter.dispose();
+          }
+
           await tester.tap(find.byKey(shelfSearchButtonKey));
           await tester.pumpAndSettle();
           expect(find.byKey(shelfSearchFieldKey).hitTestable(), findsOneWidget);
@@ -1019,6 +1100,58 @@ void main() {
         } finally {
           semantics.dispose();
         }
+      },
+    );
+
+    testWidgets(
+      'confirmed deletion of the last history record refreshes cleanly to empty state',
+      (tester) async {
+        final deletedIds = <int>[];
+        final repo = _FakeHistoryShelfRepository(
+          histories: const <ShelfHistoryRecord>[
+            ShelfHistoryRecord(
+              comicId: 801,
+              title: '最后一条历史记录',
+              cover: '',
+              lastPage: 4,
+              viewedAt: 1734150000000,
+            ),
+          ],
+          downloads: const <ShelfDownloadRecord>[],
+          initialMarkers: const <int, ShelfMarker>{
+            801: ShelfMarker(readLater: true, tags: <String>['保留']),
+          },
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ShelfScreen(
+              historyOnly: true,
+              repositoryForTest: repo,
+              onDeleteHistoryByIdForTest: (id) async {
+                deletedIds.add(id);
+                await repo.deleteHistoryById(id);
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('最后一条历史记录'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey<String>('shelf_menu_801')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('删除此条历史记录'));
+        await tester.pumpAndSettle();
+        expect(find.widgetWithText(AlertDialog, '删除阅读历史'), findsOneWidget);
+        await tester.tap(find.text('删除历史'));
+        await tester.pumpAndSettle();
+
+        expect(deletedIds, <int>[801]);
+        expect(find.byKey(shelfEmptyStateKey), findsOneWidget);
+        expect(find.text('暂无阅读历史'), findsOneWidget);
+        expect((await repo.currentMarkers())[801]?.readLater, isTrue);
+        expect(tester.takeException(), isNull);
       },
     );
   });

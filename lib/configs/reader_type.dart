@@ -3,12 +3,7 @@ import 'package:flutter/material.dart';
 import '../basic/methods.dart';
 import 'reader_direction.dart';
 
-enum ReaderType {
-  webtoon,
-  gallery,
-  webToonFreeZoom,
-  twoPageGallery,
-}
+enum ReaderType { webtoon, gallery, webToonFreeZoom, twoPageGallery }
 
 const legacyReaderTypePropertyName = "readerType";
 
@@ -27,6 +22,7 @@ ReaderType defaultReaderTypeForDirection(ReaderDirection direction) {
 }
 
 final Map<ReaderDirection, ReaderType> _readerTypesByDirection = {};
+final ValueNotifier<int> readerTypeVersionNotifier = ValueNotifier<int>(0);
 
 ReaderType? tryParseReaderType(String valueForm) {
   for (var value in ReaderType.values) {
@@ -64,6 +60,7 @@ Future<void> initReaderType() async {
   _readerTypesByDirection
     ..clear()
     ..addAll(loaded);
+  readerTypeVersionNotifier.value++;
 }
 
 ReaderType readerTypeForDirection(ReaderDirection direction) {
@@ -82,11 +79,9 @@ Future<void> setReaderTypeForDirection(
   ReaderDirection direction,
   ReaderType type,
 ) async {
-  await methods.saveProperty(
-    k: readerTypePropertyKey(direction),
-    v: "$type",
-  );
+  await methods.saveProperty(k: readerTypePropertyKey(direction), v: "$type");
   _readerTypesByDirection[direction] = type;
+  readerTypeVersionNotifier.value++;
 }
 
 Future<void> setReaderType(ReaderType type) async {
@@ -127,10 +122,9 @@ Future<ReaderType?> pickReaderType(
   return showDialog<ReaderType>(
     context: context,
     builder: (BuildContext dialogContext) {
-      final subtitleStyle = Theme.of(dialogContext)
-          .textTheme
-          .bodySmall
-          ?.copyWith(color: Theme.of(dialogContext).hintColor);
+      final subtitleStyle = Theme.of(
+        dialogContext,
+      ).textTheme.bodySmall?.copyWith(color: Theme.of(dialogContext).hintColor);
       return SimpleDialog(
         title: Text(
           "请选择阅读模式（${readerDirectionName(resolvedDirection, dialogContext)}）",
@@ -167,4 +161,26 @@ Future<void> chooseReaderType(BuildContext context) async {
   if (newReaderType != null) {
     await setReaderTypeForDirection(direction, newReaderType);
   }
+}
+
+const Key settingsReaderTypeKey = ValueKey<String>('settings_reader_type');
+
+Widget readerTypeSetting() {
+  return ValueListenableBuilder<ReaderDirection>(
+    valueListenable: readerDirectionNotifier,
+    builder: (BuildContext context, ReaderDirection direction, Widget? _) {
+      return ValueListenableBuilder<int>(
+        valueListenable: readerTypeVersionNotifier,
+        builder: (BuildContext context, int _, Widget? _) {
+          final type = readerTypeForDirection(direction);
+          return ListTile(
+            key: settingsReaderTypeKey,
+            title: const Text('阅读模式'),
+            subtitle: Text(readerTypeName(type, context)),
+            onTap: () => chooseReaderType(context),
+          );
+        },
+      );
+    },
+  );
 }

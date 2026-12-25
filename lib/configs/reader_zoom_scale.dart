@@ -53,6 +53,25 @@ String readerScaleTypeName(ReaderScaleType type) {
   }
 }
 
+/// Returns whether [type] uses [ReaderZoomStart] for initial pan alignment.
+/// `fitScreen` and `stretch` always show the full page and ignore zoom start.
+bool readerScaleTypeUsesZoomStart(ReaderScaleType type) {
+  switch (type) {
+    case ReaderScaleType.fitScreen:
+    case ReaderScaleType.stretch:
+      return false;
+    case ReaderScaleType.fitWidth:
+    case ReaderScaleType.fitHeight:
+    case ReaderScaleType.smartFit:
+    case ReaderScaleType.originalSize:
+      return true;
+  }
+}
+
+String readerZoomStartInactiveReason(ReaderScaleType type) {
+  return '当前缩放方式（${readerScaleTypeName(type)}）会完整显示整页，无需设置起始位置';
+}
+
 String readerZoomStartName(ReaderZoomStart start) {
   switch (start) {
     case ReaderZoomStart.automatic:
@@ -184,13 +203,30 @@ Widget readerScaleTypeSetting() {
 }
 
 Widget readerZoomStartSetting() {
-  return ValueListenableBuilder<ReaderZoomStart>(
-    valueListenable: readerZoomStartNotifier,
-    builder: (BuildContext context, ReaderZoomStart zoomStart, Widget? _) {
+  return AnimatedBuilder(
+    animation: Listenable.merge(<Listenable>[
+      readerScaleTypeNotifier,
+      readerZoomStartNotifier,
+    ]),
+    builder: (BuildContext context, Widget? _) {
+      final scaleType = readerScaleTypeNotifier.value;
+      final zoomStart = readerZoomStartNotifier.value;
+      final enabled = readerScaleTypeUsesZoomStart(scaleType);
       return ListTile(
+        key: const ValueKey<String>('settings_reader_zoom_start'),
+        enabled: enabled,
         title: const Text('缩放起始位置'),
-        subtitle: Text(readerZoomStartName(zoomStart)),
-        onTap: () => chooseReaderZoomStart(context),
+        subtitle: enabled
+            ? Text(readerZoomStartName(zoomStart))
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(readerZoomStartName(zoomStart)),
+                  Text(readerZoomStartInactiveReason(scaleType)),
+                ],
+              ),
+        onTap: enabled ? () => chooseReaderZoomStart(context) : null,
       );
     },
   );

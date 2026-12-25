@@ -23,7 +23,7 @@
 1. 安装 Flutter `3.38.4`（见 [.fvmrc](.fvmrc)，含 Dart `^3.10.3`，见 [pubspec.yaml](pubspec.yaml)）、JDK 17 或兼容版本（见 [android/app/build.gradle.kts](android/app/build.gradle.kts)）及 Android SDK。无需 Rust 工具链。
 2. 运行 `flutter doctor` 确认 Android 工具链就绪，再运行 `flutter pub get` 拉取依赖。
 3. 遵循 [analysis_options.yaml](analysis_options.yaml) 中的 `flutter_lints` 规则；仅格式化自己修改的 Dart 文件（`dart format <改动的文件>`），保持改动聚焦。
-4. 如改动词典、第三方组件或依赖，请保留原许可文件（如 [lib/assets/OpenCC-LICENSE.txt](lib/assets/OpenCC-LICENSE.txt) 与 [third_party/flutter_search_bar/LICENSE](third_party/flutter_search_bar/LICENSE)），同步更新 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，并在涉及随包许可资产时同步核对 [pubspec.yaml](pubspec.yaml) 与 [lib/configs/third_party_licenses.dart](lib/configs/third_party_licenses.dart)。
+4. 如改动词典、第三方组件或依赖，请保留原许可文件（如 [lib/assets/OpenCC-LICENSE.txt](lib/assets/OpenCC-LICENSE.txt) 与 [third_party/jm_metadata/](third_party/jm_metadata/)），同步更新 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，并在涉及随包许可资产时同步核对 [pubspec.yaml](pubspec.yaml) 与 [lib/configs/third_party_licenses.dart](lib/configs/third_party_licenses.dart)。
 
 ## 本地验证与定向测试
 

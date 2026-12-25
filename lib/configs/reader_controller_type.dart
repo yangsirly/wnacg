@@ -24,20 +24,32 @@ const Map<ReaderControllerType, String> _readerControllerTypeNames = {
 
 const _defaultController = ReaderControllerType.touchOnce;
 const _propertyName = "reader_controller_type";
-late ReaderControllerType _readerControllerType;
+
+final ValueNotifier<ReaderControllerType> readerControllerTypeNotifier =
+    ValueNotifier<ReaderControllerType>(_defaultController);
 
 Future<void> initReaderControllerType() async {
-  _readerControllerType = parseEnumValue(
+  readerControllerTypeNotifier.value = parseEnumValue(
     await methods.loadProperty(k: _propertyName),
     ReaderControllerType.values,
     _defaultController,
   );
 }
 
-ReaderControllerType get currentReaderControllerType => _readerControllerType;
+ReaderControllerType get currentReaderControllerType =>
+    readerControllerTypeNotifier.value;
+
+String readerControllerTypeName(ReaderControllerType type) {
+  return _readerControllerTypeNames[type] ?? '';
+}
 
 String currentReaderControllerTypeName() {
-  return _readerControllerTypeNames[_readerControllerType] ?? '';
+  return readerControllerTypeName(currentReaderControllerType);
+}
+
+Future<void> setReaderControllerType(ReaderControllerType type) async {
+  readerControllerTypeNotifier.value = type;
+  await methods.saveProperty(k: _propertyName, v: '$type');
 }
 
 Future<void> chooseReaderControllerType(BuildContext context) async {
@@ -47,7 +59,25 @@ Future<void> chooseReaderControllerType(BuildContext context) async {
     propertyKey: _propertyName,
     values: ReaderControllerType.values,
     labelBuilder: (value) => _readerControllerTypeNames[value]!,
-    currentValue: _readerControllerType,
-    onSelected: (target) => _readerControllerType = target,
+    currentValue: currentReaderControllerType,
+    onSelected: (target) => readerControllerTypeNotifier.value = target,
   );
+}
+
+Widget readerControllerTypeSetting() {
+  return ValueListenableBuilder<ReaderControllerType>(
+    valueListenable: readerControllerTypeNotifier,
+    builder: (BuildContext context, ReaderControllerType type, Widget? _) {
+      return ListTile(
+        key: const ValueKey<String>('settings_reader_controller_type'),
+        title: const Text('控制器'),
+        subtitle: Text(readerControllerTypeName(type)),
+        onTap: () => chooseReaderControllerType(context),
+      );
+    },
+  );
+}
+
+void resetReaderControllerTypeForTest() {
+  readerControllerTypeNotifier.value = _defaultController;
 }

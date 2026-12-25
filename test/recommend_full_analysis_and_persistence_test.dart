@@ -256,9 +256,12 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(discoveryItemKey(301)), findsOneWidget);
-      expect(find.byKey(wideDiscoveryEnrichAllButtonKey), findsOneWidget);
+      expect(find.byKey(wideDiscoveryMoreActionsButtonKey), findsOneWidget);
 
-      // Start one-click full analysis.
+      // Start one-click full analysis via overflow menu.
+      await tester.tap(find.byKey(wideDiscoveryMoreActionsButtonKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(wideDiscoveryEnrichAllButtonKey), findsOneWidget);
       await tester.tap(find.byKey(wideDiscoveryEnrichAllButtonKey));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
@@ -328,13 +331,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(discoveryItemKey(401)), findsOneWidget);
 
+      await tester.tap(find.byKey(wideDiscoveryMoreActionsButtonKey));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(wideDiscoveryEnrichAllButtonKey));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       expect(find.byKey(wideDiscoveryEnrichProgressKey), findsOneWidget);
 
-      // Tap explicit clear-and-reset button in AppBar.
+      // Tap explicit clear-and-reset button in AppBar and confirm in dialog.
       await tester.tap(find.byKey(discoveryClearAndResetButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byKey(discoveryClearResetDialogKey), findsOneWidget);
+      await tester.tap(find.byKey(discoveryClearResetConfirmButtonKey));
       gate.complete();
       await tester.pumpAndSettle();
 

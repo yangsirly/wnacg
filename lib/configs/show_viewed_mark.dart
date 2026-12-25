@@ -19,7 +19,8 @@ Future<void> initShowViewedMark() async {
 Widget showViewedMarkSetting() {
   return StatefulBuilder(
     builder: (BuildContext context, void Function(void Function()) setState) {
-      return SwitchListTile(
+      return SwitchListTile.adaptive(
+        dense: true,
         title: const Text("显示看过标识"),
         value: showViewedMark,
         onChanged: (target) async {

@@ -748,7 +748,7 @@ ${isSeries ? '''
   );
 
   testWidgets(
-    'comicId copy chip renders below metadata, copies raw ID on tap and long-press across normal and 2.0x text scales, and hides for non-positive IDs',
+    'jmId copy chip renders JM<id>, copies JM<id> on tap and long-press, keeps cover and right column bottom-aligned, and hides when absent or invalid',
     (tester) async {
       final copied = <String>[];
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -770,6 +770,9 @@ ${isSeries ? '''
         );
       });
 
+      const coverKey = Key('ALIGN_TEST_COVER');
+      const uploaderKey = Key('ALIGN_TEST_UPLOADER');
+
       for (final scale in [1.0, 2.0]) {
         tester.view.devicePixelRatio = 1;
         tester.view.physicalSize = const Size(360, 640);
@@ -788,12 +791,12 @@ ${isSeries ? '''
               body: SingleChildScrollView(
                 child: ComicDetailOverview(
                   coverWidth: detailCoverWidth(const Size(360, 640)),
-                  cover: const ColoredBox(color: Colors.blue),
+                  cover: const ColoredBox(key: coverKey, color: Colors.blue),
                   title: const Text('测试标题', style: TextStyle(fontSize: 16)),
                   labels: const ['分类：同人志', '章节：3 话'],
                   chapterCount: 3,
-                  comicId: 318492,
-                  uploader: const Text('上传者：测试'),
+                  jmId: '412345',
+                  uploader: const Text('上传者：测试', key: uploaderKey),
                 ),
               ),
             ),
@@ -801,35 +804,106 @@ ${isSeries ? '''
         );
         await tester.pumpAndSettle();
 
-        final chipFinder = find.byKey(comicDetailOverviewIdChipKey);
+        final chipFinder = find.byKey(comicDetailOverviewJmIdChipKey);
         expect(chipFinder, findsOneWidget);
-        expect(find.text('#318492'), findsOneWidget);
+        expect(find.text('JM412345'), findsOneWidget);
+        expect(find.textContaining('#'), findsNothing);
         expect(tester.takeException(), isNull);
+
+        if (scale == 1.0) {
+          final coverBottom = tester.getBottomRight(find.byKey(coverKey)).dy;
+          final uploaderBottom =
+              tester.getBottomRight(find.byKey(uploaderKey)).dy;
+          final chipBottom = tester.getBottomRight(chipFinder).dy;
+          final rightBottom = uploaderBottom > chipBottom
+              ? uploaderBottom
+              : chipBottom;
+          expect(
+            (coverBottom - rightBottom).abs(),
+            lessThanOrEqualTo(0.5),
+            reason: 'Cover bottom and right info bottom must align with JM chip',
+          );
+        }
 
         await tester.tap(chipFinder);
         await tester.pumpAndSettle();
-        expect(copied.last, '318492');
+        expect(copied.last, 'JM412345');
 
         await tester.longPress(chipFinder);
         await tester.pumpAndSettle();
-        expect(copied.last, '318492');
+        expect(copied.last, 'JM412345');
       }
 
-      // Non-positive comicId hides the chip.
+      // Verify strict bottom alignment when JM chip is hidden (with uploader).
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 640);
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
             body: ComicDetailOverview(
-              coverWidth: 140,
-              cover: const ColoredBox(color: Colors.blue),
-              title: const Text('无效编号'),
-              comicId: 0,
+              coverWidth: detailCoverWidth(const Size(360, 640)),
+              cover: const ColoredBox(key: coverKey, color: Colors.blue),
+              title: const Text('无 JM 号标题', style: TextStyle(fontSize: 16)),
+              labels: const ['分类：同人志', '章节：3 话'],
+              chapterCount: 3,
+              uploader: const Text('上传者：测试', key: uploaderKey),
             ),
           ),
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byKey(comicDetailOverviewIdChipKey), findsNothing);
+      expect(find.byKey(comicDetailOverviewJmIdChipKey), findsNothing);
+      final coverBottomNoJm = tester.getBottomRight(find.byKey(coverKey)).dy;
+      final uploaderBottomNoJm =
+          tester.getBottomRight(find.byKey(uploaderKey)).dy;
+      expect(
+        (coverBottomNoJm - uploaderBottomNoJm).abs(),
+        lessThanOrEqualTo(0.5),
+        reason: 'Cover bottom and uploader bottom must align without JM chip',
+      );
+
+      // Verify strict bottom alignment when JM chip is shown WITHOUT uploader.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ComicDetailOverview(
+              coverWidth: detailCoverWidth(const Size(360, 640)),
+              cover: const ColoredBox(key: coverKey, color: Colors.blue),
+              title: const Text('无上传者但有 JM 号', style: TextStyle(fontSize: 16)),
+              labels: const ['分类：同人志', '章节：3 话'],
+              chapterCount: 3,
+              jmId: '654321',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final soloChip = find.byKey(comicDetailOverviewJmIdChipKey);
+      expect(soloChip, findsOneWidget);
+      final coverBottomSoloJm = tester.getBottomRight(find.byKey(coverKey)).dy;
+      final chipBottomSoloJm = tester.getBottomRight(soloChip).dy;
+      expect(
+        (coverBottomSoloJm - chipBottomSoloJm).abs(),
+        lessThanOrEqualTo(0.5),
+        reason:
+            'Cover bottom and JM chip bottom must align when uploader is absent',
+      );
+
+      // Invalid jmId hides the chip.
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: ComicDetailOverview(
+              coverWidth: 140,
+              cover: ColoredBox(color: Colors.blue),
+              title: Text('无效编号'),
+              jmId: '0',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(comicDetailOverviewJmIdChipKey), findsNothing);
     },
   );
 }

@@ -12,10 +12,6 @@ typedef LicenseAssetLoader = Future<String> Function(String assetPath);
 const String openCcLicensePackage = 'OpenCC';
 const String openCcLicenseAsset = 'lib/assets/OpenCC-LICENSE.txt';
 
-const String flutterSearchBarLicensePackage = 'flutter_search_bar';
-const String flutterSearchBarLicenseAsset =
-    'third_party/flutter_search_bar/LICENSE';
-
 const String jmComicApiLicenseAsset =
     'third_party/jm_metadata/JMComic-Api-Java-LICENSE.txt';
 const String jsoupLicenseAsset = 'third_party/jm_metadata/jsoup-LICENSE.txt';
@@ -23,12 +19,6 @@ const String slf4jLicenseAsset = 'third_party/jm_metadata/slf4j-LICENSE.txt';
 const String commonsLangNoticeAsset =
     'third_party/jm_metadata/commons-lang3-NOTICE.txt';
 const String apacheLicenseAsset = 'third_party/jm_metadata/Apache-2.0-LICENSE.txt';
-
-const String _flutterSearchBarAttributionHeader =
-    'Package : flutter_search_bar\n'
-    'Version : 3.0.0\n'
-    'Source  : https://github.com/ArcticZeroo/flutter-search-bar\n'
-    'Bundled : third_party/flutter_search_bar/\n\n';
 
 const String _jmComicAttributionHeader =
     'JMComic-Api-Java v1.1.15\n'
@@ -50,11 +40,6 @@ const List<_BundledLicenseSpec> _bundledSpecs = <_BundledLicenseSpec>[
   _BundledLicenseSpec(
     packageNames: <String>[openCcLicensePackage],
     assetPath: openCcLicenseAsset,
-  ),
-  _BundledLicenseSpec(
-    packageNames: <String>[flutterSearchBarLicensePackage],
-    assetPath: flutterSearchBarLicenseAsset,
-    attributionHeader: _flutterSearchBarAttributionHeader,
   ),
   _BundledLicenseSpec(
     packageNames: <String>[

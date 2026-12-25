@@ -1,7 +1,6 @@
 import 'dart:async';
-import 'dart:convert' show ascii, utf8;
-import 'dart:io' hide BytesBuilder;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:convert' show utf8;
+import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -29,6 +28,8 @@ import 'package:wnacg/screens/app_screen.dart';
 import 'package:wnacg/screens/components/comic_pager.dart';
 import 'package:wnacg/screens/components/feed_prefetch_controller.dart';
 import 'package:wnacg/screens/components/images.dart';
+
+import '../tool/synthetic_png.dart';
 
 const String _testHost = 'https://www.wnacg.buzz';
 const String _cdnBase = 'https://t4.wnimg2.cfd/data/shortfeed';
@@ -1305,66 +1306,13 @@ Uint8List _createTestPng({
   required int width,
   required int height,
   required int seed,
-}) {
-  final rawScanlines = BytesBuilder(copy: false);
-  for (var y = 0; y < height; y++) {
-    rawScanlines.addByte(0);
-    for (var x = 0; x < width; x++) {
-      rawScanlines.addByte((seed * 31 + x * 17) & 0xFF);
-      rawScanlines.addByte((seed * 13 + y * 23) & 0xFF);
-      rawScanlines.addByte((seed * 7 + x + y) & 0xFF);
-      rawScanlines.addByte(0xFF);
-    }
-  }
-  final compressed = Uint8List.fromList(zlib.encode(rawScanlines.toBytes()));
-  final ihdr = BytesBuilder(copy: false)
-    ..add(_uint32Be(width))
-    ..add(_uint32Be(height))
-    ..addByte(8)
-    ..addByte(6)
-    ..addByte(0)
-    ..addByte(0)
-    ..addByte(0);
-
-  final png = BytesBuilder(copy: false)
-    ..add(const <int>[137, 80, 78, 71, 13, 10, 26, 10])
-    ..add(_pngChunk('IHDR', ihdr.toBytes()))
-    ..add(_pngChunk('IDAT', compressed))
-    ..add(_pngChunk('IEND', Uint8List(0)));
-  return png.toBytes();
-}
-
-Uint8List _pngChunk(String type, Uint8List data) {
-  final typeBytes = ascii.encode(type);
-  final crcInput = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  final chunk = BytesBuilder(copy: false)
-    ..add(_uint32Be(data.length))
-    ..add(typeBytes)
-    ..add(data)
-    ..add(_uint32Be(_crc32(crcInput.toBytes())));
-  return chunk.toBytes();
-}
-
-Uint8List _uint32Be(int value) => Uint8List.fromList(<int>[
-      (value >> 24) & 0xFF,
-      (value >> 16) & 0xFF,
-      (value >> 8) & 0xFF,
-      value & 0xFF,
-    ]);
-
-int _crc32(Uint8List bytes) {
-  var crc = 0xFFFFFFFF;
-  for (final byte in bytes) {
-    crc ^= byte;
-    for (var i = 0; i < 8; i++) {
-      if ((crc & 1) != 0) {
-        crc = (crc >>> 1) ^ 0xEDB88320;
-      } else {
-        crc >>>= 1;
-      }
-    }
-  }
-  return (~crc) & 0xFFFFFFFF;
-}
+}) => encodeRgbaPng(
+  width: width,
+  height: height,
+  pixelAt: (x, y) => (
+    (seed * 31 + x * 17) & 0xFF,
+    (seed * 13 + y * 23) & 0xFF,
+    (seed * 7 + x + y) & 0xFF,
+    0xFF,
+  ),
+);

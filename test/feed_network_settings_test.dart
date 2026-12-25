@@ -92,7 +92,7 @@ void main() {
       await initContentConvert();
       await initDownloadForegroundNotice();
       await initViewLogClean();
-      await initAutoClean();
+      await initAutoCleanConfig();
       if (Platform.isAndroid || Platform.isIOS) await initAppOrientation();
       if (Platform.isAndroid) await initVolumeController();
       await writeProperty('allow_mobile_preload', 'false');
@@ -111,7 +111,15 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(settingsCategoryAccountKey));
+    await tester.pumpAndSettle();
     expect(find.textContaining('feed-settings.invalid'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(settingsCategoryStorageKey));
+    await tester.pumpAndSettle();
+
     final setting = find.byKey(const Key('allow_mobile_preload_setting'));
     await tester.scrollUntilVisible(
       setting,

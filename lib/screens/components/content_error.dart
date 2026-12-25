@@ -4,6 +4,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/site.dart' as site;
+import 'package:wnacg/configs/doh.dart' show chooseDohProvider;
 import 'package:wnacg/configs/host.dart' show chooseHost;
 import 'package:wnacg/configs/login_state.dart' as login_state;
 import 'package:wnacg/screens/site_challenge_screen.dart';
@@ -14,6 +15,7 @@ import 'error_types.dart';
 const Key contentErrorSwitchMirrorButtonKey = Key(
   'CONTENT_ERROR_SWITCH_MIRROR_BUTTON',
 );
+const Key contentErrorDohButtonKey = Key('CONTENT_ERROR_DOH_BUTTON');
 const Key contentErrorVerifyWebViewButtonKey = Key(
   'CONTENT_ERROR_VERIFY_WEBVIEW_BUTTON',
 );
@@ -202,16 +204,33 @@ bool isMirrorSwitchableError(Object? error) {
   return errorType('$error') == ERROR_TYPE_NETWORK;
 }
 
+/// Returns true when [error] represents a network connectivity or DNS failure
+/// where enabling or switching encrypted DNS (DoH) can help recover.
+bool isDohRecoverableError(Object? error) {
+  if (error == null ||
+      error is account.AccountStorageException ||
+      error is account.AccountSessionChangedException ||
+      isChallengeOrBlockError(error)) {
+    return false;
+  }
+  if (error is account.AccountException) {
+    return error.kind == account.AccountErrorKind.network;
+  }
+  return errorType('$error') == ERROR_TYPE_NETWORK;
+}
+
 class ContentError extends StatelessWidget {
   final Object? error;
   final StackTrace? stackTrace;
   final Future<void> Function() onRefresh;
   final bool showDetail;
   final bool allowSwitchMirror;
+  final bool allowDohRecovery;
   final bool allowChallengeRecovery;
   final bool allowReloginRecovery;
   final bool refreshOnHostChange;
   final Future<void> Function(BuildContext context)? onSwitchMirror;
+  final Future<void> Function(BuildContext context)? onConfigureDoh;
   final Future<bool?> Function(BuildContext context)? onVerifyChallenge;
   final Future<bool?> Function(BuildContext context)? onRelogin;
   final String fallbackMessage;
@@ -221,6 +240,7 @@ class ContentError extends StatelessWidget {
   final Key verifyWebViewButtonKey;
   final Key reloginButtonKey;
   final Key switchMirrorButtonKey;
+  final Key dohButtonKey;
   @visibleForTesting
   final String? operatingSystemOverride;
 
@@ -231,21 +251,37 @@ class ContentError extends StatelessWidget {
     required this.onRefresh,
     this.showDetail = true,
     this.allowSwitchMirror = true,
+    this.allowDohRecovery = true,
     this.allowChallengeRecovery = true,
     this.allowReloginRecovery = true,
     this.refreshOnHostChange = true,
     this.onSwitchMirror,
+    this.onConfigureDoh,
     this.onVerifyChallenge,
     this.onRelogin,
-    this.fallbackMessage = '啊哦, 被玩坏了',
+    this.fallbackMessage = '内容加载失败，请稍后重试',
     this.retryHint = '(点击刷新)',
     this.fallbackIcon = Icons.highlight_off,
     this.retryAreaKey,
     this.verifyWebViewButtonKey = contentErrorVerifyWebViewButtonKey,
     this.reloginButtonKey = contentErrorReloginButtonKey,
     this.switchMirrorButtonKey = contentErrorSwitchMirrorButtonKey,
+    this.dohButtonKey = contentErrorDohButtonKey,
     this.operatingSystemOverride,
   });
+
+  Future<void> _handleConfigureDoh(BuildContext context) async {
+    final handler = onConfigureDoh;
+    if (handler != null) {
+      await handler(context);
+      return;
+    }
+    final changed = await chooseDohProvider(context);
+    if (!changed || !context.mounted) {
+      return;
+    }
+    await onRefresh();
+  }
 
   Future<void> _handleSwitchMirror(BuildContext context) async {
     final handler = onSwitchMirror;
@@ -334,6 +370,7 @@ class ContentError extends StatelessWidget {
         allowReloginRecovery && isReloginRecoverableError(error);
     final showSwitchMirror =
         allowSwitchMirror && isMirrorSwitchableError(error);
+    final showDohRecovery = allowDohRecovery && isDohRecoverableError(error);
     final actionButtons = <Widget>[
       if (showVerifyWebView)
         FilledButton.icon(
@@ -359,9 +396,17 @@ class ContentError extends StatelessWidget {
           icon: const Icon(Icons.swap_horiz_rounded, size: 18),
           label: const Text('切换分流'),
         ),
+      if (showDohRecovery)
+        OutlinedButton.icon(
+          key: dohButtonKey,
+          onPressed: () => unawaited(_handleConfigureDoh(context)),
+          style: OutlinedButton.styleFrom(minimumSize: const Size(48, 44)),
+          icon: const Icon(Icons.dns_outlined, size: 18),
+          label: const Text('加密 DNS'),
+        ),
     ];
     final theme = Theme.of(context);
-    final iconColor = Colors.grey.shade600;
+    final iconColor = theme.colorScheme.onSurfaceVariant;
     return Semantics(
       container: true,
       button: true,

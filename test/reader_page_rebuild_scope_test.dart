@@ -1,6 +1,6 @@
-import 'dart:convert' show ascii, jsonEncode, utf8;
-import 'dart:io' hide BytesBuilder;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:convert' show jsonEncode, utf8;
+import 'dart:io';
+import 'dart:typed_data' show Uint8List;
 
 import 'package:another_xlider/another_xlider.dart';
 import 'package:crypto/crypto.dart';
@@ -39,6 +39,8 @@ import 'package:wnacg/screens/components/images.dart';
 import 'package:wnacg/screens/components/reader_press_zoom.dart';
 import 'package:zoomable_positioned_list/zoomable_positioned_list.dart'
     as zoomable;
+
+import '../tool/synthetic_png.dart';
 
 const Key _kBottomPageIndicatorKey = ValueKey<String>(
   'reader_bottom_page_indicator',
@@ -636,68 +638,16 @@ Uint8List _createTestPng({
   required int width,
   required int height,
   int seed = 1,
-}) {
-  final raw = BytesBuilder(copy: false);
-  for (var y = 0; y < height; y++) {
-    raw.addByte(0);
-    for (var x = 0; x < width; x++) {
-      raw.addByte((seed * 37 + x * 13) & 0xFF);
-      raw.addByte((seed * 53 + y * 17) & 0xFF);
-      raw.addByte((seed * 71 + x + y) & 0xFF);
-      raw.addByte(0xFF);
-    }
-  }
-  final ihdr = BytesBuilder(copy: false)
-    ..add(_be32(width))
-    ..add(_be32(height))
-    ..addByte(8)
-    ..addByte(6)
-    ..addByte(0)
-    ..addByte(0)
-    ..addByte(0);
-  final compressed = Uint8List.fromList(zlib.encode(raw.toBytes()));
-  final out = BytesBuilder(copy: false)
-    ..add(const <int>[137, 80, 78, 71, 13, 10, 26, 10])
-    ..add(_pngChunk('IHDR', ihdr.toBytes()))
-    ..add(_pngChunk('IDAT', compressed))
-    ..add(_pngChunk('IEND', Uint8List(0)));
-  return out.toBytes();
-}
-
-Uint8List _pngChunk(String type, Uint8List data) {
-  final typeBytes = ascii.encode(type);
-  final body = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  final bodyBytes = body.toBytes();
-  final out = BytesBuilder(copy: false)
-    ..add(_be32(data.length))
-    ..add(bodyBytes)
-    ..add(_be32(_crc32(bodyBytes)));
-  return out.toBytes();
-}
-
-Uint8List _be32(int v) => Uint8List.fromList(<int>[
-      (v >> 24) & 0xFF,
-      (v >> 16) & 0xFF,
-      (v >> 8) & 0xFF,
-      v & 0xFF,
-    ]);
-
-int _crc32(Uint8List bytes) {
-  var crc = 0xFFFFFFFF;
-  for (final b in bytes) {
-    crc ^= b;
-    for (var i = 0; i < 8; i++) {
-      if ((crc & 1) != 0) {
-        crc = (crc >>> 1) ^ 0xEDB88320;
-      } else {
-        crc = crc >>> 1;
-      }
-    }
-  }
-  return (~crc) & 0xFFFFFFFF;
-}
+}) => encodeRgbaPng(
+  width: width,
+  height: height,
+  pixelAt: (x, y) => (
+    (seed * 37 + x * 13) & 0xFF,
+    (seed * 53 + y * 17) & 0xFF,
+    (seed * 71 + x + y) & 0xFF,
+    0xFF,
+  ),
+);
 
 class _BlockAllHttpOverrides extends HttpOverrides {
   @override

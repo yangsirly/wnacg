@@ -863,5 +863,275 @@ void main() {
         expect(allRows.length, lessThanOrEqualTo(40));
       },
     );
+
+    test(
+      'view_log works stay pinned past 14-day TTL and LRU pruning and load via allowExpiredNonEmpty',
+      () async {
+        final root = await createTempRoot('sqlite_view_log_pin_');
+        await initStorage(root: root.path);
+        const origin = 'https://www.wnacg.buzz';
+        const t0 = 1700000000000;
+        final tAfter30Days = t0 + const Duration(days: 30).inMilliseconds;
+
+        // Record work 101 in view_log so it is pinned.
+        await db.insert('view_log', <String, Object?>{
+          'comic_id': 101,
+          'title': 'Pinned History Comic',
+          'cover': '',
+          'favourite_id': 0,
+          'last_page': 20,
+          'viewed_at': t0,
+        });
+
+        await upsertRecommendTagCacheRows(
+          <RecommendTagCacheRow>[
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 101,
+              tagsJson: jsonEncode(const <String>['PinnedTag', 'LongTerm']),
+              pageCount: 48,
+              fetchedAt: t0,
+              lastAccessAt: t0,
+              byteSize: 120,
+            ),
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 102,
+              tagsJson: jsonEncode(const <String>['UnpinnedTag']),
+              pageCount: 24,
+              fetchedAt: t0,
+              lastAccessAt: t0,
+              byteSize: 120,
+            ),
+          ],
+          maxEntries: 10,
+          maxBytes: 1024 * 1024,
+          forcePrune: true,
+        );
+
+        // 1) TTL pruning past 14 days deletes unpinned 102 but keeps pinned 101.
+        await deleteExpiredRecommendTagCacheRows(
+          nonEmptyCutoffMs:
+              tAfter30Days - defaultComicTagCacheTtl.inMilliseconds,
+          emptyCutoffMs:
+              tAfter30Days - defaultEmptyComicTagCacheTtl.inMilliseconds,
+        );
+        final afterTtl = await readAllRecommendTagCacheRows();
+        expect(afterTtl.map((r) => r.workId).toSet(), <int>{101});
+
+        // 2) LRU pruning above cap evicts unpinned rows while keeping pinned 101.
+        await upsertRecommendTagCacheRows(
+          <RecommendTagCacheRow>[
+            for (var id = 200; id < 210; id++)
+              RecommendTagCacheRow(
+                origin: origin,
+                workId: id,
+                tagsJson: jsonEncode(<String>['Unpinned$id']),
+                pageCount: 20,
+                fetchedAt: tAfter30Days + id,
+                lastAccessAt: tAfter30Days + id,
+                byteSize: 100,
+              ),
+          ],
+          maxEntries: 5,
+          maxBytes: 1024 * 1024,
+          forcePrune: true,
+        );
+        final afterPrune = await readAllRecommendTagCacheRows();
+        expect(afterPrune.length, 5);
+        expect(afterPrune.map((r) => r.workId), contains(101));
+
+        // 3) Normal lookup rejects expired 101, while allowExpiredNonEmpty
+        // returns pinned tags and pageCount.
+        final cache = ComicTagCache(maxEntries: 50);
+        final normalHits = await cache.lookupEntryBatchAsync(
+          origin,
+          const <int>[101],
+          nowMs: tAfter30Days,
+        );
+        expect(normalHits[101], isNull);
+
+        final pinnedHits = await cache.lookupEntryBatchAsync(
+          origin,
+          const <int>[101],
+          nowMs: tAfter30Days,
+          allowExpiredNonEmpty: true,
+        );
+        expect(pinnedHits[101]?.tags, const <String>['PinnedTag', 'LongTerm']);
+        expect(pinnedHits[101]?.pageCount, 48);
+      },
+    );
+
+    test(
+      'backfillPageCount on a new mirror does not shadow cross-mirror tagsFetched=true row in lookupEntryBatchAsync',
+      () async {
+        final root = await createTempRoot('sqlite_backfill_shadow_');
+        await initStorage(root: root.path);
+        const mirrorA = 'https://mirror-a.example';
+        const mirrorB = 'https://mirror-b.example';
+        const t0 = 1700000000000;
+
+        final cache = ComicTagCache(maxEntries: 100);
+        await cache.putMetadataBatch(mirrorA, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          701: (
+            tags: <String>['CrossMirrorA', 'CrossMirrorB'],
+            pageCount: null,
+            favoriteCount: 12,
+          ),
+        }, nowMs: t0);
+
+        // Reader opens work 701 on mirrorB and backfills pageCount only
+        // (tagsFetched: false).
+        await cache.backfillPageCount(mirrorB, 701, 64, nowMs: t0 + 1000);
+
+        final hits = await cache.lookupEntryBatchAsync(mirrorB, const <int>[
+          701,
+        ], nowMs: t0 + 2000);
+        final merged = hits[701];
+        expect(merged, isNotNull);
+        expect(merged!.tagsFetched, isTrue);
+        expect(merged.tags, const <String>['CrossMirrorA', 'CrossMirrorB']);
+        expect(merged.pageCount, 64);
+        expect(merged.favoriteCount, 12);
+      },
+    );
+
+    test(
+      'resuming folder scan with _FolderPageResumeCache hit hydrates SQLite tags beyond 512-entry LRU without redundant fetches',
+      () async {
+        final root = await createTempRoot('sqlite_resume_hydrate_');
+        await initStorage(root: root.path);
+        const origin = 'https://www.wnacg.buzz';
+        final now = DateTime.utc(2026, 6, 1, 12);
+
+        final cache = ComicTagCache(maxEntries: maxUnifiedComicTagCacheEntries);
+        // Seed 600 works into SQLite so work 1 is evicted from the 512-entry
+        // in-memory _lru while remaining in SQLite.
+        await cache.putMetadataBatch(
+          origin,
+          <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+            for (var id = 1; id <= 600; id++)
+              id: (tags: <String>['Tag_$id'], pageCount: 20, favoriteCount: 1),
+          },
+          nowMs: now.millisecondsSinceEpoch,
+        );
+        expect(
+          cache.lookupEntry(origin, 1, nowMs: now.millisecondsSinceEpoch),
+          isNull,
+        );
+
+        var metadataFetches = 0;
+        var pageFetches = 0;
+        var cancelFirstRun = false;
+        var firstRunTriggeredCancel = false;
+        final source = _ResumeCountingFolderSource(
+          pages: <int, FetchComicResult>{
+            1: FetchComicResult(
+              comics: <ComicSimple>[
+                ComicSimple(
+                  id: 1,
+                  cover: '',
+                  title: 'CachedSQLite1',
+                  favouriteId: 1,
+                ),
+                ComicSimple(
+                  id: 999,
+                  cover: '',
+                  title: 'Uncached999',
+                  favouriteId: 2,
+                ),
+              ],
+              currentPage: 1,
+              maxPage: 1,
+            ),
+          },
+          onFetchPage: (_) => pageFetches++,
+          comicInfoLoader: (id) async {
+            metadataFetches++;
+            if (id == 999 && !firstRunTriggeredCancel) {
+              firstRunTriggeredCancel = true;
+              cancelFirstRun = true;
+              throw Exception('cancelled mid-scan');
+            }
+            return ComicInfoResult(
+              comicInfo: ComicInfo(
+                labels: const <String>[],
+                tags: <String>['Fetched_$id'],
+                description: '',
+                pageCount: 16,
+                favoriteCount: 3,
+              ),
+              uploader: const Uploader(name: ''),
+            );
+          },
+        );
+
+        host_config.host = origin;
+        final store = RecommendStore(
+          kv: _MemoryKv(),
+          scopeProvider: () => 'resume-user',
+          nowMs: () => now.millisecondsSinceEpoch,
+        );
+        final controller = TagRecommendController(
+          store: store,
+          localDataSource: _EmptyLocalDataSource(),
+          folderSource: source,
+          tagCache: cache,
+          now: () => now,
+        );
+        await controller.setEnabled(true);
+
+        // First scan populates _FolderPageResumeCache for page 1, then cancels
+        // on uncached work 999 so the resume cache stays warm.
+        await expectLater(
+          controller.captureEntireOfficialFolder(
+            folderId: 5,
+            folderName: 'Resume Folder',
+            fetchMissingTags: true,
+            cancelled: () => cancelFirstRun,
+          ),
+          throwsA(isA<RecommendFolderSessionChangedException>()),
+        );
+        expect(pageFetches, 1);
+
+        // Evict work 1 from in-memory _lru again before resuming.
+        await cache.load(force: true);
+        expect(
+          cache.lookupEntry(origin, 1, nowMs: now.millisecondsSinceEpoch),
+          isNull,
+        );
+
+        final fetchesBeforeResume = metadataFetches;
+        await controller.captureEntireOfficialFolder(
+          folderId: 5,
+          folderName: 'Resume Folder',
+          fetchMissingTags: true,
+        );
+        // Page 1 was served from _FolderPageResumeCache (still 1 page fetch),
+        // and only uncached work 999 triggered a metadata fetch (work 1 was
+        // hydrated from SQLite via lookupEntryBatchAsync).
+        expect(pageFetches, 1);
+        expect(metadataFetches - fetchesBeforeResume, 1);
+      },
+    );
   });
+}
+
+class _ResumeCountingFolderSource extends _FakeAccountFolderSource {
+  final void Function(int page) onFetchPage;
+
+  _ResumeCountingFolderSource({
+    required super.pages,
+    required super.comicInfoLoader,
+    required this.onFetchPage,
+  });
+
+  @override
+  Future<FetchComicResult> fetchFolderPage(int folderId, int page) async {
+    onFetchPage(page);
+    return super.fetchFolderPage(folderId, page);
+  }
 }

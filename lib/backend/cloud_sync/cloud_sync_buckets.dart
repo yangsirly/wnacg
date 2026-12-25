@@ -43,6 +43,7 @@ const String cloudSyncDiscoverUpdatesKey = portableDiscoverUpdatesKey;
 const String cloudSyncDiscoverRankKey = portableDiscoverRankKey;
 const String cloudSyncCreatorWatchKey = portableCreatorWatchKey;
 const String cloudSyncDiscoveryStateKey = portableDiscoveryStateKey;
+const String cloudSyncThemeModeKey = portableThemeModeKey;
 const String cloudSyncThemeLightKey = portableThemeLightKey;
 const String cloudSyncThemeDarkKey = portableThemeDarkKey;
 const String cloudSyncThemeCustomsKey = portableThemeCustomsKey;
@@ -55,8 +56,63 @@ const String cloudSyncViewLogCleanNotice =
 /// here. Whole-folder ids move to the recommend_folder bucket instead.
 const int cloudSyncQuickFolderIdCap = 500;
 
+const Set<String> cloudSyncRecommendV1RootKeys = recommendSchemaV1RootKeys;
+const Set<String> cloudSyncRecommendV2RootKeys = recommendSchemaV2RootKeys;
+const Set<String> cloudSyncRecommendV2StyleKeys = recommendSchemaV2StyleKeys;
+
+/// Maps each cloud sync bucket name to the exact logical property keys
+/// required to export it. `history` is backed by `view_log` instead of
+/// `properties`, so its property key set is empty.
+const Map<String, Set<String>> cloudSyncBucketPropertyKeys =
+    <String, Set<String>>{
+      'settings': cloudSyncSettingsKeys,
+      'themes': <String>{
+        cloudSyncThemeModeKey,
+        cloudSyncThemeLightKey,
+        cloudSyncThemeDarkKey,
+        cloudSyncThemeCustomsKey,
+      },
+      'recommend': <String>{cloudSyncRecommendKey},
+      'recommend_folder': <String>{cloudSyncRecommendKey},
+      'lists': <String>{cloudSyncListsKey, cloudSyncListsMetaKey},
+      'shelf': <String>{cloudSyncShelfKey},
+      'history': <String>{},
+      'discover': <String>{
+        cloudSyncDiscoverEnabledKey,
+        cloudSyncDiscoverUpdatesKey,
+        cloudSyncDiscoverRankKey,
+        cloudSyncCreatorWatchKey,
+        cloudSyncDiscoveryStateKey,
+      },
+    };
+
+/// Returns the logical property keys needed to read [buckets], or all
+/// readable cloud sync property keys when [buckets] is omitted.
+Set<String> cloudSyncPropertyKeysForBuckets(Iterable<String>? buckets) {
+  if (buckets == null) {
+    return cloudSyncReadablePropertyKeys;
+  }
+  final keys = <String>{};
+  for (final bucket in buckets) {
+    final bucketKeys = cloudSyncBucketPropertyKeys[bucket];
+    if (bucketKeys != null) {
+      keys.addAll(bucketKeys);
+    }
+  }
+  return keys;
+}
+
+/// Whether reading [buckets] requires scanning the `view_log` history table.
+bool cloudSyncBucketsNeedHistory(Iterable<String>? buckets) {
+  if (buckets == null) {
+    return true;
+  }
+  return buckets.contains('history');
+}
+
 const Set<String> cloudSyncReadablePropertyKeys = <String>{
   ...cloudSyncSettingsKeys,
+  cloudSyncThemeModeKey,
   cloudSyncThemeLightKey,
   cloudSyncThemeDarkKey,
   cloudSyncThemeCustomsKey,
@@ -220,92 +276,139 @@ CloudSyncExported exportCloudSyncBuckets({
   required CloudSyncStampBook stamps,
   required int nowMs,
   CloudSyncMergeLimits limits = const CloudSyncMergeLimits(),
+  Iterable<String>? bucketNames,
 }) {
-  final settingsAt = Map<String, int>.from(stamps.settingsAt);
-  final settingsValues = Map<String, String>.from(stamps.settingsValues);
-  final keys = <String, Object?>{};
-  for (final key in cloudSyncSettingsKeys) {
-    final value = properties[key];
-    if (value == null || value.isEmpty || value.length > 4096) {
-      continue;
+  final requested = bucketNames?.toSet();
+  bool wants(String name) => requested == null || requested.contains(name);
+
+  final buckets = <String, Map<String, Object?>>{};
+  final bucketErrors = <String, String>{};
+
+  Map<String, int> settingsAt = stamps.settingsAt;
+  Map<String, String> settingsValues = stamps.settingsValues;
+  if (wants('settings')) {
+    settingsAt = Map<String, int>.from(stamps.settingsAt);
+    settingsValues = Map<String, String>.from(stamps.settingsValues);
+    final keys = <String, Object?>{};
+    for (final key in cloudSyncSettingsKeys) {
+      final value = properties[key];
+      if (value == null || value.isEmpty || value.length > 4096) {
+        continue;
+      }
+      final previous = settingsValues[key];
+      final at = previous == value ? (settingsAt[key] ?? nowMs) : nowMs;
+      settingsAt[key] = at;
+      settingsValues[key] = value;
+      keys[key] = <String, Object?>{
+        'value': value,
+        'at': at,
+        if (key == cloudSyncViewLogCleanKey) 'clearsHistory': true,
+      };
     }
-    final previous = settingsValues[key];
-    final at = previous == value ? (settingsAt[key] ?? nowMs) : nowMs;
-    settingsAt[key] = at;
-    settingsValues[key] = value;
-    keys[key] = <String, Object?>{
-      'value': value,
-      'at': at,
-      if (key == cloudSyncViewLogCleanKey) 'clearsHistory': true,
+    for (final key in settingsValues.keys.toList()) {
+      if (!keys.containsKey(key)) {
+        settingsValues.remove(key);
+        settingsAt.remove(key);
+      }
+    }
+    buckets['settings'] = <String, Object?>{'v': 1, 'keys': keys};
+  }
+
+  int themesAt = stamps.themesAt;
+  Map<String, String> themeValues = stamps.themeValues;
+  if (wants('themes')) {
+    final mode = properties[cloudSyncThemeModeKey] ?? '';
+    final light = properties[cloudSyncThemeLightKey] ?? '';
+    final dark = properties[cloudSyncThemeDarkKey] ?? '';
+    final customs = properties[cloudSyncThemeCustomsKey] ?? '';
+    final previousThemes = stamps.themeValues;
+    final themesChanged =
+        previousThemes['mode'] != mode ||
+        previousThemes['light'] != light ||
+        previousThemes['dark'] != dark ||
+        previousThemes['customs'] != customs;
+    themesAt = themesChanged
+        ? nowMs
+        : (stamps.themesAt == 0 ? nowMs : stamps.themesAt);
+    themeValues = <String, String>{
+      'mode': mode,
+      'light': light,
+      'dark': dark,
+      'customs': customs,
+    };
+    buckets['themes'] = <String, Object?>{
+      'v': 1,
+      'at': themesAt,
+      if (mode.isNotEmpty && mode.length <= 256 * 1024) 'mode': mode,
+      if (light.isNotEmpty && light.length <= 256 * 1024) 'light': light,
+      if (dark.isNotEmpty && dark.length <= 256 * 1024) 'dark': dark,
+      if (customs.isNotEmpty && customs.length <= 256 * 1024)
+        'customs': customs,
     };
   }
-  for (final key in settingsValues.keys.toList()) {
-    if (!keys.containsKey(key)) {
-      settingsValues.remove(key);
-      settingsAt.remove(key);
+
+  final wantsRecommend = wants('recommend');
+  final wantsRecommendFolder = wants('recommend_folder');
+  if (wantsRecommend || wantsRecommendFolder) {
+    SplitRecommend split;
+    try {
+      split = splitRecommendDocument(properties[cloudSyncRecommendKey]);
+    } on CloudSyncBucketException catch (error) {
+      if (wantsRecommend) {
+        bucketErrors['recommend'] = error.message;
+      }
+      if (wantsRecommendFolder) {
+        bucketErrors['recommend_folder'] = error.message;
+      }
+      split = const SplitRecommend(
+        document: <String, Object?>{},
+        folderIds: <String, List<int>>{},
+      );
+    }
+    if (wantsRecommend) {
+      buckets['recommend'] = split.document;
+    }
+    if (wantsRecommendFolder) {
+      buckets['recommend_folder'] = <String, Object?>{
+        'v': 1,
+        'styles': split.folderIds,
+      };
     }
   }
 
-  final light = properties[cloudSyncThemeLightKey] ?? '';
-  final dark = properties[cloudSyncThemeDarkKey] ?? '';
-  final customs = properties[cloudSyncThemeCustomsKey] ?? '';
-  final previousThemes = stamps.themeValues;
-  final themesChanged =
-      previousThemes['light'] != light ||
-      previousThemes['dark'] != dark ||
-      previousThemes['customs'] != customs;
-  final themesAt = themesChanged
-      ? nowMs
-      : (stamps.themesAt == 0 ? nowMs : stamps.themesAt);
-  final themes = <String, Object?>{
-    'v': 1,
-    'at': themesAt,
-    if (light.isNotEmpty && light.length <= 256 * 1024) 'light': light,
-    if (dark.isNotEmpty && dark.length <= 256 * 1024) 'dark': dark,
-    if (customs.isNotEmpty && customs.length <= 256 * 1024) 'customs': customs,
-  };
-
-  final bucketErrors = <String, String>{};
-  SplitRecommend split;
-  try {
-    split = splitRecommendDocument(properties[cloudSyncRecommendKey]);
-  } on CloudSyncBucketException catch (error) {
-    bucketErrors['recommend'] = error.message;
-    bucketErrors['recommend_folder'] = error.message;
-    split = const SplitRecommend(
-      document: <String, Object?>{},
-      folderIds: <String, List<int>>{},
-    );
+  if (wants('lists')) {
+    buckets['lists'] = _exportLists(properties);
   }
-  final historyDoc = _historyDocument(history, limits);
+  if (wants('shelf')) {
+    buckets['shelf'] = _exportShelf(properties[cloudSyncShelfKey]);
+  }
+  if (wants('history')) {
+    buckets['history'] = _historyDocument(history, limits);
+  }
+
+  int discoverEnabledAt = stamps.discoverEnabledAt;
+  String discoverEnabledValue = stamps.discoverEnabledValue;
+  if (wants('discover')) {
+    buckets['discover'] = _exportDiscover(properties, stamps, nowMs);
+    final currentDiscoverEnabled =
+        properties[cloudSyncDiscoverEnabledKey] ?? '';
+    discoverEnabledAt =
+        currentDiscoverEnabled == stamps.discoverEnabledValue &&
+            stamps.discoverEnabledAt > 0
+        ? stamps.discoverEnabledAt
+        : nowMs;
+    discoverEnabledValue = currentDiscoverEnabled;
+  }
 
   return CloudSyncExported(
-    buckets: <String, Map<String, Object?>>{
-      'settings': <String, Object?>{'v': 1, 'keys': keys},
-      'themes': themes,
-      'recommend': split.document,
-      'recommend_folder': <String, Object?>{'v': 1, 'styles': split.folderIds},
-      'lists': _exportLists(properties),
-      'shelf': _exportShelf(properties[cloudSyncShelfKey]),
-      'history': historyDoc,
-      'discover': _exportDiscover(properties, stamps, nowMs),
-    },
+    buckets: buckets,
     stamps: CloudSyncStampBook(
       settingsAt: settingsAt,
       settingsValues: settingsValues,
       themesAt: themesAt,
-      themeValues: <String, String>{
-        'light': light,
-        'dark': dark,
-        'customs': customs,
-      },
-      discoverEnabledAt:
-          (properties[cloudSyncDiscoverEnabledKey] ?? '') ==
-                  stamps.discoverEnabledValue &&
-              stamps.discoverEnabledAt > 0
-          ? stamps.discoverEnabledAt
-          : nowMs,
-      discoverEnabledValue: properties[cloudSyncDiscoverEnabledKey] ?? '',
+      themeValues: themeValues,
+      discoverEnabledAt: discoverEnabledAt,
+      discoverEnabledValue: discoverEnabledValue,
     ),
     bucketErrors: bucketErrors,
   );
@@ -341,6 +444,7 @@ SplitRecommend _splitRecommendMap(Map<String, Object?> decoded) {
     final folder = _splitFolder(decoded['folder'], 'default', folderIds);
     final rawFeedback = decoded['feedback'];
     final rawImported = decoded['imported'];
+    final rawImp = decoded['imp'];
     final at = _asInt(decoded['at']);
     return SplitRecommend(
       document: _cleanRecommendRoot(<String, Object?>{
@@ -349,6 +453,7 @@ SplitRecommend _splitRecommendMap(Map<String, Object?> decoded) {
         if (rawFeedback is Map) 'feedback': _cleanFeedback(rawFeedback),
         'folder': ?folder,
         if (rawImported is Map) 'imported': _cleanImported(rawImported),
+        if (rawImp is bool) 'imp': rawImp,
         if (at > 0) 'at': at,
       }),
       folderIds: folderIds,
@@ -368,6 +473,7 @@ SplitRecommend _splitRecommendMap(Map<String, Object?> decoded) {
       final folder = _splitFolder(raw['folder'], id, folderIds);
       final rawFeedback = raw['feedback'];
       final rawImported = raw['imported'];
+      final rawImp = raw['imp'];
       final styleAt = _asInt(raw['at']);
       styles.add(<String, Object?>{
         'id': id,
@@ -375,6 +481,7 @@ SplitRecommend _splitRecommendMap(Map<String, Object?> decoded) {
         if (rawFeedback is Map) 'feedback': _cleanFeedback(rawFeedback),
         'folder': ?folder,
         if (rawImported is Map) 'imported': _cleanImported(rawImported),
+        if (rawImp is bool) 'imp': rawImp,
         if (styleAt > 0) 'at': styleAt,
       });
     }
@@ -501,6 +608,7 @@ CloudSyncMaterialized materializeCloudSyncBuckets({
   }
   if (buckets.containsKey('themes')) {
     final themes = buckets['themes']!;
+    _putTheme(properties, cloudSyncThemeModeKey, themes['mode']);
     _putTheme(properties, cloudSyncThemeLightKey, themes['light']);
     _putTheme(properties, cloudSyncThemeDarkKey, themes['dark']);
     _putTheme(properties, cloudSyncThemeCustomsKey, themes['customs']);
@@ -678,6 +786,7 @@ String stitchRecommendProperty({
       if (base['feedback'] is Map) 'feedback': base['feedback'],
       'folder': ?folderMap,
       if (base['imported'] is Map) 'imported': base['imported'],
+      if (base['imp'] is bool) 'imp': base['imp'],
       if (_asInt(base['at']) > 0) 'at': _asInt(base['at']),
     }),
   );
@@ -852,6 +961,7 @@ CloudSyncMergeResult _mergeRecommend(
         if (only['feedback'] is Map) 'feedback': only['feedback'],
         if (only['folder'] is Map) 'folder': only['folder'],
         if (only['imported'] is Map) 'imported': only['imported'],
+        if (only['imp'] is bool) 'imp': only['imp'],
         if (maxAt > 0) 'at': maxAt,
       }),
       warnings: warnings,
@@ -900,6 +1010,11 @@ Map<String, Object?> _mergeStyle(
   final folder = _prepareSyncedFolder(
     _newerMap(_copyMap(local['folder']), _copyMap(remote['folder'])),
   );
+  final localImp = local['imp'] is bool ? local['imp'] as bool : null;
+  final remoteImp = remote['imp'] is bool ? remote['imp'] as bool : null;
+  final bool? imp = remoteAt > localAt
+      ? (remoteImp ?? localImp)
+      : (localImp ?? remoteImp);
   final maxStyleAt = localAt > remoteAt ? localAt : remoteAt;
   return _cleanStyle(<String, Object?>{
     'id': _string(local['id']),
@@ -907,6 +1022,7 @@ Map<String, Object?> _mergeStyle(
     if (feedback.isNotEmpty) 'feedback': feedback,
     if (folder != null && folder.isNotEmpty) 'folder': folder,
     if (imported != null && imported.isNotEmpty) 'imported': imported,
+    'imp': ?imp,
     if (maxStyleAt > 0) 'at': maxStyleAt,
   });
 }
@@ -1878,6 +1994,7 @@ List<Map<String, Object?>> _styleList(Map<String, Object?> document) {
   final feedback = _copyMap(document['feedback']);
   final folder = _copyMap(document['folder']);
   final imported = _copyMap(document['imported']);
+  final rawImp = document['imp'];
   final at = _asInt(document['at']);
   return <Map<String, Object?>>[
     <String, Object?>{
@@ -1886,6 +2003,7 @@ List<Map<String, Object?>> _styleList(Map<String, Object?> document) {
       'feedback': ?feedback,
       'folder': ?folder,
       'imported': ?imported,
+      if (rawImp is bool) 'imp': rawImp,
       if (at > 0) 'at': at,
     },
   ];

@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data' show BytesBuilder;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/doh.dart' show createDohAwareHttpClient;
 import 'package:wnacg/backend/site.dart' show defaultSiteUserAgent;
 
 const String defaultJmPublishPageUrl = 'https://jmcomicgo.org/';
@@ -278,47 +280,50 @@ class JmPublishPageHostProvider {
   }
 
   Future<List<String>> _discover() async {
-    final effectiveClient = client ?? http.Client();
+    final effectiveClient = client ?? sharedJmHttpClient();
     final clock = Stopwatch()..start();
     final visited = <Uri>{};
     List<String> hosts = const [];
-    try {
-      for (final initial in publishUrls) {
-        var uri = initial;
-        try {
-          for (var hop = 0; hop <= maxRedirects; hop++) {
-            if (!_isPublishTarget(uri) || !visited.add(uri) ||
-                clock.elapsed >= timeout) {
-              break;
-            }
-            final response = await sendJmHtmlRequest(
-              effectiveClient, uri, timeout - clock.elapsed,
-            );
-            if (jmRedirectStatusCodes.contains(response.statusCode)) {
-              discardJmResponse(response);
-              final next = resolveJmRedirect(uri, response.headers['location']);
-              if (next == null) break;
-              uri = next;
-              continue;
-            }
-            if (response.statusCode != 200 || hasJmChallengeHeader(response.headers)) {
-              discardJmResponse(response);
-              break;
-            }
-            final html = await readJmHtml(response,
-              timeout: timeout - clock.elapsed, maxBytes: maxResponseBytes);
-            if (!isJmChallengeHtml(html)) {
-              hosts = extractJmDynamicHostsFromHtml(html, maxHosts: maxHosts);
-            }
+    for (final initial in publishUrls) {
+      var uri = initial;
+      try {
+        for (var hop = 0; hop <= maxRedirects; hop++) {
+          if (!_isPublishTarget(uri) ||
+              !visited.add(uri) ||
+              clock.elapsed >= timeout) {
             break;
           }
-        } on Exception {
-          // A publication failure never prevents static album fallback.
+          final response = await sendJmHtmlRequest(
+            effectiveClient,
+            uri,
+            timeout - clock.elapsed,
+          );
+          if (jmRedirectStatusCodes.contains(response.statusCode)) {
+            discardJmResponse(response);
+            final next = resolveJmRedirect(uri, response.headers['location']);
+            if (next == null) break;
+            uri = next;
+            continue;
+          }
+          if (response.statusCode != 200 ||
+              hasJmChallengeHeader(response.headers)) {
+            discardJmResponse(response);
+            break;
+          }
+          final html = await readJmHtml(
+            response,
+            timeout: timeout - clock.elapsed,
+            maxBytes: maxResponseBytes,
+          );
+          if (!isJmChallengeHtml(html)) {
+            hosts = extractJmDynamicHostsFromHtml(html, maxHosts: maxHosts);
+          }
+          break;
         }
-        if (hosts.isNotEmpty) break;
+      } on Exception {
+        // A publication failure never prevents static album fallback.
       }
-    } finally {
-      if (client == null) effectiveClient.close();
+      if (hosts.isNotEmpty) break;
     }
     final immutable = List<String>.unmodifiable(hosts);
     if (maxCacheEntries > 0) {
@@ -329,8 +334,37 @@ class JmPublishPageHostProvider {
   }
 }
 
+http.Client? _defaultJmHttpClient;
+http.Client Function()? _jmHttpClientFactoryForTest;
+
+/// Returns the lazy shared cookie-less [http.Client] for JM host discovery,
+/// metadata fallback, and background ID lookup when no test client is injected.
+///
+/// Kept strictly separate from `site.dart` so wnacg cookies or headers never
+/// leak to JM hosts.
+http.Client sharedJmHttpClient() {
+  return _defaultJmHttpClient ??=
+      (_jmHttpClientFactoryForTest ?? createDohAwareHttpClient)();
+}
+
+/// Closes and discards the lazily created shared JM [http.Client], if any.
+void closeJmHttpClient() {
+  _defaultJmHttpClient?.close();
+  _defaultJmHttpClient = null;
+}
+
+/// Overrides the factory used by [sharedJmHttpClient] in tests and resets any
+/// existing shared client instance.
+@visibleForTesting
+void setJmHttpClientFactoryForTest(http.Client Function()? factory) {
+  _jmHttpClientFactoryForTest = factory;
+  closeJmHttpClient();
+}
+
 final JmPublishPageHostProvider defaultJmPublishPageHostProvider =
     JmPublishPageHostProvider();
 
-void resetDefaultJmHostDiscoveryCache() =>
-    defaultJmPublishPageHostProvider.clearCache();
+void resetDefaultJmHostDiscoveryCache() {
+  defaultJmPublishPageHostProvider.clearCache();
+  closeJmHttpClient();
+}

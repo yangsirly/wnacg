@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' hide BytesBuilder;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:io';
+import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/cache.dart';
 import 'package:wnacg/backend/storage.dart';
+
+import '../tool/synthetic_png.dart';
 
 const String _testHost = 'https://www.cloudwn.shop';
 
@@ -185,7 +187,7 @@ void main() {
   );
 
   test(
-    'I03 autoClean respects cutoff and deferred hits while keeping budget accurate',
+    'I03 autoCleanStartupBounded respects cutoff and deferred hits while keeping budget accurate',
     () async {
       configureImageCacheForTest(maxCacheBytes: 3 * _png.length);
       final counted = _CountedDirectory(cacheDir);
@@ -210,12 +212,15 @@ void main() {
 
           const age = Duration(days: 7);
           now = cutoff.add(age);
-          await autoClean(expire: age.inMilliseconds);
+          expect(
+            await autoCleanStartupBounded(expire: age.inMilliseconds),
+            isTrue,
+          );
           expect(await before.exists(), isFalse);
           expect(await equal.exists(), isFalse);
           expect(await after.readAsBytes(), _png);
 
-          // Budget after autoClean reflects retained 1 entry: 2 more writes fit without scan.
+          // Budget after autoCleanStartupBounded reflects retained 1 entry: 2 more writes fit without scan.
           final afterCleanListings = counted.listings;
           now = now.add(const Duration(seconds: 1));
           final next1 = await load('next1');
@@ -1118,48 +1123,5 @@ class _Response extends Stream<List<int>> implements HttpClientResponse {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-Uint8List _encodeSolidGrayPng({required int width, required int height}) {
-  final output = BytesBuilder(copy: false)
-    ..add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-  final ihdr = BytesBuilder(copy: false);
-  _writeUint32BE(ihdr, width);
-  _writeUint32BE(ihdr, height);
-  ihdr.add(const <int>[8, 0, 0, 0, 0]);
-  _writePngChunk(output, 'IHDR', ihdr.takeBytes());
-  final compressed = zlib.encode(Uint8List(height * (width + 1)));
-  _writePngChunk(output, 'IDAT', compressed);
-  _writePngChunk(output, 'IEND', const <int>[]);
-  return output.takeBytes();
-}
-
-void _writePngChunk(BytesBuilder output, String type, List<int> data) {
-  final typeBytes = ascii.encode(type);
-  _writeUint32BE(output, data.length);
-  output
-    ..add(typeBytes)
-    ..add(data);
-  final crcInput = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  _writeUint32BE(output, _crc32(crcInput.takeBytes()));
-}
-
-void _writeUint32BE(BytesBuilder output, int value) {
-  output.add(<int>[
-    (value >>> 24) & 0xFF,
-    (value >>> 16) & 0xFF,
-    (value >>> 8) & 0xFF,
-    value & 0xFF,
-  ]);
-}
-
-int _crc32(List<int> bytes) {
-  var crc = 0xFFFFFFFF;
-  for (final byte in bytes) {
-    crc ^= byte & 0xFF;
-    for (var i = 0; i < 8; i++) {
-      crc = (crc & 1) != 0 ? (crc >>> 1) ^ 0xEDB88320 : crc >>> 1;
-    }
-  }
-  return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
-}
+Uint8List _encodeSolidGrayPng({required int width, required int height}) =>
+    encodeSolidGrayPng(width: width, height: height);

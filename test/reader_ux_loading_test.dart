@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:convert' show ascii, jsonEncode, utf8;
-import 'dart:io' hide BytesBuilder;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:convert' show jsonEncode, utf8;
+import 'dart:io';
+import 'dart:typed_data' show Uint8List;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -35,6 +35,8 @@ import 'package:wnacg/configs/webtoon_scroll_mode.dart';
 import 'package:wnacg/screens/comic_reader_screen.dart';
 import 'package:wnacg/screens/components/content_loading.dart';
 import 'package:wnacg/screens/components/images.dart';
+
+import '../tool/synthetic_png.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -1005,66 +1007,4 @@ Uint8List _createTestPng({
   required int r,
   required int g,
   required int b,
-}) {
-  final raw = BytesBuilder(copy: false);
-  for (var y = 0; y < height; y++) {
-    raw.addByte(0);
-    for (var x = 0; x < width; x++) {
-      raw.addByte(r);
-      raw.addByte(g);
-      raw.addByte(b);
-      raw.addByte(255);
-    }
-  }
-  final compressed = Uint8List.fromList(zlib.encode(raw.takeBytes()));
-  final ihdr = BytesBuilder(copy: false)
-    ..add(_be32(width))
-    ..add(_be32(height))
-    ..addByte(8)
-    ..addByte(6)
-    ..addByte(0)
-    ..addByte(0)
-    ..addByte(0);
-  final out = BytesBuilder(copy: false)
-    ..add(const <int>[137, 80, 78, 71, 13, 10, 26, 10])
-    ..add(_pngChunk('IHDR', ihdr.takeBytes()))
-    ..add(_pngChunk('IDAT', compressed))
-    ..add(_pngChunk('IEND', Uint8List(0)));
-  return out.takeBytes();
-}
-
-Uint8List _pngChunk(String type, Uint8List data) {
-  final typeBytes = ascii.encode(type);
-  final crcInput = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  final crc = _crc32(crcInput.takeBytes());
-  final chunk = BytesBuilder(copy: false)
-    ..add(_be32(data.length))
-    ..add(typeBytes)
-    ..add(data)
-    ..add(_be32(crc));
-  return chunk.takeBytes();
-}
-
-Uint8List _be32(int value) => Uint8List.fromList(<int>[
-      (value >> 24) & 0xFF,
-      (value >> 16) & 0xFF,
-      (value >> 8) & 0xFF,
-      value & 0xFF,
-    ]);
-
-int _crc32(Uint8List data) {
-  var crc = 0xFFFFFFFF;
-  for (final byte in data) {
-    crc ^= byte;
-    for (var bit = 0; bit < 8; bit++) {
-      if ((crc & 1) != 0) {
-        crc = (crc >>> 1) ^ 0xEDB88320;
-      } else {
-        crc = crc >>> 1;
-      }
-    }
-  }
-  return crc ^ 0xFFFFFFFF;
-}
+}) => encodeSolidRgbaPng(width: width, height: height, r: r, g: g, b: b);

@@ -134,15 +134,24 @@ class WideDiscoverySession {
     BridgedDiscoverExclusions discoverExclusions =
         BridgedDiscoverExclusions.empty,
     DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
+    Map<String, int>? initialTagMaxPages,
   }) : _profile = profile,
        _seed = seed,
        _watchedArtists = List<WatchedArtist>.unmodifiable(watchedArtists),
        _discoverExclusions = discoverExclusions,
        _discoverMetadataLookup = discoverMetadataLookup {
+    if (initialTagMaxPages != null && initialTagMaxPages.isNotEmpty) {
+      _observedTagMaxPages.addAll(initialTagMaxPages);
+    }
     _profileKnownIds = Set<int>.unmodifiable(
       profile.resolvedWorkSources.keys.where((id) => id > 0),
     );
-    _tags = List<String>.unmodifiable(_buildWideTags(profile));
+    _tags = List<String>.unmodifiable(
+      _buildWideTags(
+        profile,
+        tagMaxPages: _observedTagMaxPages.isEmpty ? null : _observedTagMaxPages,
+      ),
+    );
     _plan = WideDiscoveryPlan(_tags, seed: seed);
   }
 
@@ -1195,7 +1204,12 @@ class WideDiscoverySession {
       }
       int? pageCount;
       DateTime? oldestDate;
+      var title = '';
       for (final placement in entry.placements.values) {
+        final t = placement.comic.title.trim();
+        if (t.length > title.length) {
+          title = t;
+        }
         final p = placement.comic.pageCount;
         if (p != null && p > 0 && (pageCount == null || p > pageCount)) {
           pageCount = p;
@@ -1218,6 +1232,9 @@ class WideDiscoverySession {
         excludedIds: revealExcluded,
         hardExcludedIds: _hardExcludedIds,
         pageCount: pageCount,
+        title: title,
+        discoverExclusions: _discoverExclusions,
+        discoverMetadata: _discoverMetadataLookup?.call(entry.id),
       )) {
         continue;
       }
@@ -1466,10 +1483,17 @@ int _seededWideOffset(String tag, int seed, int count) {
   return (hash & 0x7fffffff) % count;
 }
 
-List<String> _buildWideTags(TagPreferenceProfile profile) {
+List<String> _buildWideTags(
+  TagPreferenceProfile profile, {
+  Map<String, int>? tagMaxPages,
+}) {
   final tags = <String>[];
   final seenKeys = <String>{};
-  for (final raw in suggestedDiscoveryTags(profile, limit: _wideMaxTagPool)) {
+  for (final raw in suggestedDiscoveryTags(
+    profile,
+    limit: _wideMaxTagPool,
+    tagMaxPages: tagMaxPages,
+  )) {
     if (tags.length >= _wideMaxTagPool) {
       break;
     }

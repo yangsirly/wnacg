@@ -65,19 +65,21 @@ Future<void> initDownloadForegroundNotice() async {
 // the permission status. It never prompts and never rewrites the user's choice;
 // without permission it just skips this time.
 void _scheduleNotice() {
-  _pending = _pending.then((_) async {
-    var target = downloadForegroundNotice && downloadBusy.value;
-    if (target == _notifying) return;
-    if (target) {
-      if (!await _hasNotificationPermission()) return;
-      target = downloadForegroundNotice && downloadBusy.value;
-      if (!target) return;
-    }
-    await _hooks.setNotice(target);
-    _notifying = target;
-  }).catchError((Object error) {
-    debugPrint('Download notification failed: ${error.runtimeType}');
-  });
+  _pending = _pending
+      .then((_) async {
+        var target = downloadForegroundNotice && downloadBusy.value;
+        if (target == _notifying) return;
+        if (target) {
+          if (!await _hasNotificationPermission()) return;
+          target = downloadForegroundNotice && downloadBusy.value;
+          if (!target) return;
+        }
+        await _hooks.setNotice(target);
+        _notifying = target;
+      })
+      .catchError((Object error) {
+        debugPrint('Download notification failed: ${error.runtimeType}');
+      });
 }
 
 Future<bool> _hasNotificationPermission() async {
@@ -111,7 +113,8 @@ Future<String?> _setDownloadForegroundNotice(bool target) async {
 Widget downloadForegroundNoticeSetting() {
   return StatefulBuilder(
     builder: (BuildContext context, void Function(void Function()) setState) {
-      return SwitchListTile(
+      return SwitchListTile.adaptive(
+        dense: true,
         title: const Text("下载时使用常驻提醒"),
         value: downloadForegroundNotice,
         onChanged: (target) async {

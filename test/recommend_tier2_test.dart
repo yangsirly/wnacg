@@ -615,7 +615,9 @@ void main() {
           result.picks.map((p) => p.comic.id).toList(),
           equals(<int>[1, 2]),
         );
-        expect(result.formatStatusSummary(), contains('HTTP 404'));
+        expect(result.lastErrorMessage, contains('HTTP 404'));
+        expect(result.formatStatusSummary(), contains('未能获取作品标签'));
+        expect(result.formatStatusSummary(), isNot(contains('HTTP 404')));
         expect(cache.length, equals(0));
       },
     );
@@ -872,9 +874,9 @@ void main() {
         expect(result.emptyTagCount, equals(1));
         expect(result.failedCount, equals(1));
         expect(result.lastErrorMessage, contains('HTTP 404'));
-        expect(result.formatStatusSummary(), contains('HTTP 404'));
-        expect(result.formatStatusSummary(), contains('确认无标签 1 本'));
-        expect(result.formatStatusSummary(), contains('未获取到详情 1 本，已保留原结果'));
+        expect(result.formatStatusSummary(), isNot(contains('HTTP 404')));
+        expect(result.formatStatusSummary(), isNot(contains('确认无标签')));
+        expect(result.formatStatusSummary(), contains('另有 1 本暂未获取到标签，已保留原结果'));
       },
     );
 
@@ -1031,7 +1033,7 @@ void main() {
 
         expect(calls, equals(0));
         expect(noCache.stopReason, equals(DetailEnrichStopReason.budgetZero));
-        expect(noCache.formatStatusSummary(), contains('未开启详情请求'));
+        expect(noCache.formatStatusSummary(), contains('未开启标签补充'));
         expect(noCache.formatStatusSummary(), contains('已保留现有结果'));
         expect(
           noCache.picks.map((p) => p.comic.id).toList(),
@@ -1060,7 +1062,8 @@ void main() {
         expect(withCache.stopReason, equals(DetailEnrichStopReason.budgetZero));
         expect(withCache.cacheHits, equals(1));
         expect(withCache.picks.first.comic.id, equals(2));
-        expect(withCache.formatStatusSummary(), contains('仅使用本地缓存重排'));
+        expect(withCache.formatStatusSummary(), contains('已使用已有标签重排'));
+        expect(withCache.formatStatusSummary(), isNot(contains('命中缓存')));
       },
     );
   });
@@ -1191,19 +1194,22 @@ void main() {
       final callsBeforeEnrich = pageCalls;
       expect(callsBeforeEnrich, greaterThan(0));
 
+      await tester.tap(find.byKey(wideDiscoveryMoreActionsButtonKey));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(wideDiscoveryEnrichButtonKey));
+      await tester.pump();
       await tester.pump();
 
       // While enriching, stop button appears and search/scan controls cannot fire.
       expect(find.byKey(wideDiscoveryStopEnrichButtonKey), findsOneWidget);
-      final nextBtn = tester.widget<OutlinedButton>(
+      final nextBtn = tester.widget<FilledButton>(
         find.byKey(wideDiscoveryNextButtonKey),
       );
       expect(nextBtn.onPressed, isNull);
-      final scanBtn = tester.widget<OutlinedButton>(
-        find.byKey(wideDiscoveryQualityScanButtonKey),
+      final moreBtn = tester.widget<PopupMenuButton<dynamic>>(
+        find.byKey(wideDiscoveryMoreActionsButtonKey),
       );
-      expect(scanBtn.onPressed, isNull);
+      expect(moreBtn.enabled, isFalse);
       expect(pageCalls, equals(callsBeforeEnrich));
 
       enrichCompleter.complete(const <String>['tagA']);
@@ -1266,6 +1272,8 @@ void main() {
         await tester.pumpAndSettle();
 
         // First precise rerank covers the first 10 works (default budget).
+        await tester.tap(find.byKey(wideDiscoveryMoreActionsButtonKey));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(wideDiscoveryEnrichButtonKey));
         await tester.pumpAndSettle();
         expect(detailCalls.length, equals(defaultDetailEnrichBudget));

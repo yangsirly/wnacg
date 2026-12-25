@@ -11,7 +11,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart'
 import 'package:wnacg/basic/serial_async_queue.dart';
 
 /// Current SQLite schema version for the pure-Dart storage layer.
-const int storageSchemaVersion = 3;
+const int storageSchemaVersion = 4;
 
 /// Isolated versioned directory name created inside the root storage directory
 /// so unknown legacy files from earlier app versions are never modified,
@@ -484,7 +484,7 @@ Future<void> writeRecommendPropertyAndSyncFeedback({
   required String accountScope,
 }) {
   return _runSerializedWrite<void>((database) async {
-    var feedbackMigrated = false;
+    bool? feedbackMigrated;
     await database.transaction((txn) async {
       await txn.insert(_propertiesTable, <String, Object?>{
         'k': propertyKey,
@@ -497,11 +497,13 @@ Future<void> writeRecommendPropertyAndSyncFeedback({
       );
     });
     _cachePut(database, propertyKey, value);
-    final flagKey = '$recommendFeedbackMigratedKeyPrefix$accountScope';
-    if (feedbackMigrated) {
-      _cachePut(database, flagKey, '1');
-    } else {
-      _cacheRemove(database, flagKey);
+    if (feedbackMigrated != null) {
+      final flagKey = '$recommendFeedbackMigratedKeyPrefix$accountScope';
+      if (feedbackMigrated!) {
+        _cachePut(database, flagKey, '1');
+      } else {
+        _cacheRemove(database, flagKey);
+      }
     }
     _recommendFeedbackSyncEpoch++;
   });
@@ -751,8 +753,13 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
           txn,
           recommendBackupPayload,
           accountScope: recommendAccountScope,
+          preserveExistingIfNoFeedback: mergeProperties.containsKey(
+            recommendPropertyKey,
+          ),
         );
-        syncedRecommendFeedback = true;
+        if (feedbackMigrated != null) {
+          syncedRecommendFeedback = true;
+        }
       }
 
       committedProperties = propertiesToWrite;
@@ -927,6 +934,9 @@ Future<void> _onCreate(Database database, int version) async {
   if (version >= 3) {
     await _createSchemaV3(database);
   }
+  if (version >= 4) {
+    await _createSchemaV4(database);
+  }
 }
 
 Future<void> _onUpgrade(
@@ -942,6 +952,9 @@ Future<void> _onUpgrade(
   }
   if (oldVersion < 3) {
     await _createSchemaV3(database);
+  }
+  if (oldVersion < 4) {
+    await _createSchemaV4(database);
   }
   // Future milestones should increment [storageSchemaVersion] and append
   // incremental migration steps here without mutating legacy data outside
@@ -1254,6 +1267,65 @@ Future<void> _createSchemaV3(Database database) async {
   }
 }
 
+/// Non-destructive, idempotent schema v4 migration adding the persisted
+/// `size_bytes` column (`-1` = uncached, `>= 0` = cached byte total),
+/// `queue_order`, and an index on `(status, queue_order ASC, id ASC)` to the
+/// `downloads` table, deterministically backfilling existing rows in
+/// `created_at ASC, id ASC` order.
+Future<void> _createSchemaV4(Database database) async {
+  final info = await database.rawQuery('PRAGMA table_info($_downloadsTable)');
+  final existingColumns = <String>{
+    for (final row in info)
+      if (row['name'] is String) row['name']! as String,
+  };
+  if (!existingColumns.contains('size_bytes')) {
+    await database.execute(
+      'ALTER TABLE $_downloadsTable '
+      'ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT -1',
+    );
+  }
+  if (!existingColumns.contains('queue_order')) {
+    await database.execute(
+      'ALTER TABLE $_downloadsTable '
+      'ADD COLUMN queue_order INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+
+  final maxRows = await database.rawQuery(
+    'SELECT COALESCE(MAX(queue_order), 0) AS max_order FROM $_downloadsTable',
+  );
+  final rawMax = maxRows.isNotEmpty ? maxRows.first['max_order'] : 0;
+  var nextOrder = rawMax is int ? rawMax : (rawMax is num ? rawMax.toInt() : 0);
+
+  final rowsToBackfill = await database.query(
+    _downloadsTable,
+    columns: const <String>['id'],
+    where: 'queue_order <= 0',
+    orderBy: 'created_at ASC, id ASC',
+  );
+  if (rowsToBackfill.isNotEmpty) {
+    final batch = database.batch();
+    for (final row in rowsToBackfill) {
+      final rawId = row['id'];
+      if (rawId is num) {
+        nextOrder++;
+        batch.update(
+          _downloadsTable,
+          <String, Object?>{'queue_order': nextOrder},
+          where: 'id = ?',
+          whereArgs: <Object?>[rawId.toInt()],
+        );
+      }
+    }
+    await batch.commit(noResult: true);
+  }
+
+  await database.execute('''
+    CREATE INDEX IF NOT EXISTS idx_downloads_status_queue_order
+    ON $_downloadsTable (status, queue_order ASC, id ASC)
+  ''');
+}
+
 /// Reads all rows from `recommend_tag_cache` ordered from oldest to newest LRU.
 Future<List<RecommendTagCacheRow>> readAllRecommendTagCacheRows() async {
   final rows = await db.query(
@@ -1361,84 +1433,126 @@ Future<void> _pruneRecommendTagCacheInTxn(
     await txn.delete(recommendTagCacheTable);
     return;
   }
-  final summary = await txn.rawQuery(
-    'SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes '
-    'FROM $recommendTagCacheTable',
-  );
-  if (summary.isEmpty) {
-    return;
-  }
-  var totalCount = (summary.first['cnt'] as int?) ?? 0;
-  var totalBytes = (summary.first['total_bytes'] as int?) ?? 0;
-  if (totalCount <= maxEntries && totalBytes <= maxBytes) {
-    return;
-  }
 
-  if (totalCount > maxEntries) {
-    final excessCount = totalCount - maxEntries;
-    await txn.rawDelete(
-      'DELETE FROM $recommendTagCacheTable '
-      'WHERE rowid IN ('
-      '  SELECT rowid FROM $recommendTagCacheTable '
-      '  ORDER BY last_access_at ASC, fetched_at ASC '
-      '  LIMIT ?'
-      ')',
-      <Object?>[excessCount],
-    );
-    if (totalBytes <= maxBytes) {
-      return;
-    }
-    final refreshed = await txn.rawQuery(
+  Future<({int count, int bytes})?> readSummary() async {
+    final summary = await txn.rawQuery(
       'SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes '
       'FROM $recommendTagCacheTable',
     );
-    if (refreshed.isEmpty) {
-      return;
+    if (summary.isEmpty) {
+      return null;
     }
-    totalCount = (refreshed.first['cnt'] as int?) ?? 0;
-    totalBytes = (refreshed.first['total_bytes'] as int?) ?? 0;
+    return (
+      count: (summary.first['cnt'] as int?) ?? 0,
+      bytes: (summary.first['total_bytes'] as int?) ?? 0,
+    );
   }
 
-  while (totalBytes > maxBytes && totalCount > 0) {
-    final candidates = await txn.rawQuery(
-      'SELECT rowid, byte_size FROM $recommendTagCacheTable '
-      'ORDER BY last_access_at ASC, fetched_at ASC '
-      'LIMIT ?',
-      <Object?>[_recommendTagCachePruneChunkSize],
-    );
-    if (candidates.isEmpty) {
-      break;
+  Future<void> evictToLimits({
+    required int entryLimit,
+    required int byteLimit,
+    required String whereClause,
+  }) async {
+    final current = await readSummary();
+    if (current == null) {
+      return;
     }
-    final victimRowIds = <int>[];
-    for (final row in candidates) {
-      if (totalBytes <= maxBytes) {
+    var totalCount = current.count;
+    var totalBytes = current.bytes;
+    if (totalCount <= entryLimit && totalBytes <= byteLimit) {
+      return;
+    }
+
+    if (totalCount > entryLimit) {
+      final excessCount = totalCount - entryLimit;
+      await txn.rawDelete(
+        'DELETE FROM $recommendTagCacheTable '
+        'WHERE rowid IN ('
+        '  SELECT rowid FROM $recommendTagCacheTable '
+        '  $whereClause '
+        '  ORDER BY last_access_at ASC, fetched_at ASC '
+        '  LIMIT ?'
+        ')',
+        <Object?>[excessCount],
+      );
+      final refreshed = await readSummary();
+      if (refreshed == null) {
+        return;
+      }
+      totalCount = refreshed.count;
+      totalBytes = refreshed.bytes;
+      if (totalBytes <= byteLimit) {
+        return;
+      }
+    }
+
+    while (totalBytes > byteLimit && totalCount > 0) {
+      final candidates = await txn.rawQuery(
+        'SELECT rowid, byte_size FROM $recommendTagCacheTable '
+        '$whereClause '
+        'ORDER BY last_access_at ASC, fetched_at ASC '
+        'LIMIT ?',
+        <Object?>[_recommendTagCachePruneChunkSize],
+      );
+      if (candidates.isEmpty) {
         break;
       }
-      final rowId = row['rowid'] as int?;
-      final byteSize = (row['byte_size'] as int?) ?? 0;
-      if (rowId == null) {
-        continue;
+      final victimRowIds = <int>[];
+      for (final row in candidates) {
+        if (totalBytes <= byteLimit) {
+          break;
+        }
+        final rowId = row['rowid'] as int?;
+        final byteSize = (row['byte_size'] as int?) ?? 0;
+        if (rowId == null) {
+          continue;
+        }
+        victimRowIds.add(rowId);
+        totalCount--;
+        totalBytes -= byteSize;
       }
-      victimRowIds.add(rowId);
-      totalCount--;
-      totalBytes -= byteSize;
+      if (victimRowIds.isEmpty) {
+        break;
+      }
+      final placeholders = List<String>.filled(
+        victimRowIds.length,
+        '?',
+      ).join(', ');
+      await txn.rawDelete(
+        'DELETE FROM $recommendTagCacheTable WHERE rowid IN ($placeholders)',
+        victimRowIds,
+      );
     }
-    if (victimRowIds.isEmpty) {
-      break;
-    }
-    final placeholders = List<String>.filled(
-      victimRowIds.length,
-      '?',
-    ).join(', ');
-    await txn.rawDelete(
-      'DELETE FROM $recommendTagCacheTable WHERE rowid IN ($placeholders)',
-      victimRowIds,
-    );
   }
+
+  // First evict unpinned rows (works not in view_log) to satisfy normal caps.
+  await evictToLimits(
+    entryLimit: maxEntries,
+    byteLimit: maxBytes,
+    whereClause:
+        'WHERE NOT EXISTS ('
+        '  SELECT 1 FROM $_viewLogTable '
+        '  WHERE $_viewLogTable.comic_id = $recommendTagCacheTable.work_id'
+        ')',
+  );
+
+  // Only enforce a hard safety cap on pinned view_log rows if pinned entries
+  // alone exceed 4x the normal storage budget.
+  final hardMaxEntries = maxEntries * 4;
+  final hardMaxBytes = maxBytes * 4;
+  await evictToLimits(
+    entryLimit: hardMaxEntries,
+    byteLimit: hardMaxBytes,
+    whereClause: '',
+  );
 }
 
 /// Removes expired rows from `recommend_tag_cache` using separate cutoffs for
 /// non-empty (or page-count-bearing) and empty tag lists.
+///
+/// Non-empty / page-count-bearing rows whose `work_id` is pinned in `view_log`
+/// are exempt from TTL deletion so long-term online reading history keeps its
+/// tags and page counts.
 Future<int> deleteExpiredRecommendTagCacheRows({
   required int nonEmptyCutoffMs,
   required int emptyCutoffMs,
@@ -1448,7 +1562,8 @@ Future<int> deleteExpiredRecommendTagCacheRows({
       recommendTagCacheTable,
       where:
           "(tags_json IN ('[]', 'null') AND (page_count IS NULL OR page_count <= 0) AND fetched_at <= ?) OR "
-          "((tags_json NOT IN ('[]', 'null') OR (page_count IS NOT NULL AND page_count > 0)) AND fetched_at <= ?)",
+          "((tags_json NOT IN ('[]', 'null') OR (page_count IS NOT NULL AND page_count > 0)) AND fetched_at <= ? "
+          "AND NOT EXISTS (SELECT 1 FROM $_viewLogTable WHERE $_viewLogTable.comic_id = $recommendTagCacheTable.work_id))",
       whereArgs: <Object?>[emptyCutoffMs, nonEmptyCutoffMs],
     );
   });
@@ -1736,47 +1851,49 @@ Future<String?> _mergeSqliteFeedbackIntoBackupJson(
   return null;
 }
 
-Future<bool> _syncBackupRecommendFeedbackToSqlite(
+Future<bool?> _syncBackupRecommendFeedbackToSqlite(
   Transaction txn,
   String rawJson, {
   required String accountScope,
+  bool preserveExistingIfNoFeedback = false,
 }) async {
-  await txn.delete(
-    recommendFeedbackTable,
-    where: 'account_scope = ?',
-    whereArgs: <Object?>[accountScope],
-  );
-  await txn.delete(
-    _propertiesTable,
-    where: 'k = ?',
-    whereArgs: <Object?>['$recommendFeedbackMigratedKeyPrefix$accountScope'],
-  );
   if (rawJson.trim().isEmpty) {
-    return false;
+    return null;
   }
   final Object? decoded;
   try {
     decoded = jsonDecode(rawJson);
   } catch (_) {
-    return false;
+    return null;
   }
   if (decoded is! Map) {
-    return false;
+    return null;
   }
   final version = decoded['v'];
   final styleFeedbacks = <String, Map<Object?, Object?>>{};
-  if (version == 1 && decoded['feedback'] is Map) {
-    styleFeedbacks['default'] = (decoded['feedback'] as Map);
-  } else if (version == 2 && decoded['styles'] is List) {
-    for (final item in decoded['styles'] as List) {
+  if (version == 1) {
+    final feedback = decoded['feedback'];
+    if (feedback != null && feedback is! Map) {
+      return null;
+    }
+    if (feedback is Map) {
+      styleFeedbacks['default'] = feedback;
+    }
+  } else if (version == 2) {
+    final styles = decoded['styles'];
+    if (styles is! List) {
+      return null;
+    }
+    for (final item in styles) {
       if (item is Map && item['id'] is String && item['feedback'] is Map) {
         styleFeedbacks[item['id'] as String] = item['feedback'] as Map;
       }
     }
   } else {
-    return false;
+    return null;
   }
-  var insertedAny = false;
+
+  final rowsToInsert = <Map<String, Object?>>[];
   for (final styleEntry in styleFeedbacks.entries) {
     for (final fbEntry in styleEntry.value.entries) {
       final workId = fbEntry.key is String
@@ -1795,17 +1912,40 @@ Future<bool> _syncBackupRecommendFeedbackToSqlite(
       if (vote == 0 || tags is! List || tags.isEmpty) {
         continue;
       }
-      await txn.insert(recommendFeedbackTable, <String, Object?>{
+      rowsToInsert.add(<String, Object?>{
         'account_scope': accountScope,
         'style_id': styleEntry.key,
         'work_id': workId,
         'vote': vote,
         'tags_json': jsonEncode(tags),
         'updated_at': at is int && at >= 0 ? at : 0,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-      insertedAny = true;
+      });
     }
   }
+
+  if (rowsToInsert.isEmpty && preserveExistingIfNoFeedback) {
+    return null;
+  }
+
+  await txn.delete(
+    recommendFeedbackTable,
+    where: 'account_scope = ?',
+    whereArgs: <Object?>[accountScope],
+  );
+  await txn.delete(
+    _propertiesTable,
+    where: 'k = ?',
+    whereArgs: <Object?>['$recommendFeedbackMigratedKeyPrefix$accountScope'],
+  );
+
+  for (final row in rowsToInsert) {
+    await txn.insert(
+      recommendFeedbackTable,
+      row,
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+  final insertedAny = rowsToInsert.isNotEmpty;
   if (insertedAny) {
     await txn.insert(_propertiesTable, <String, Object?>{
       'k': '$recommendFeedbackMigratedKeyPrefix$accountScope',

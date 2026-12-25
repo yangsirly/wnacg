@@ -18,8 +18,11 @@ import 'package:wnacg/lab/discover/discover_matcher.dart';
 import 'package:wnacg/lab/discover/discover_models.dart';
 import 'package:wnacg/lab/discover/discover_store.dart';
 import 'package:wnacg/lab/discover/recommend_preference_bridge.dart';
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
+import 'package:wnacg/lab/recommend/discovery_mixer.dart';
 import 'package:wnacg/lab/recommend/discovery_screen.dart';
 import 'package:wnacg/lab/recommend/discovery_session.dart';
+import 'package:wnacg/lab/recommend/discovery_session_controller.dart';
 import 'package:wnacg/lab/recommend/discovery_state_store.dart';
 import 'package:wnacg/lab/recommend/folder_analysis_task.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
@@ -656,6 +659,109 @@ void main() {
         expect(stateStore.current.dismissedIds, contains(502));
         expect(controller.snapshot.stored.feedback[502], isNull);
         expect(loaderCalls, callsAfterSearch);
+      },
+    );
+
+    testWidgets(
+      'dismissing a discovery pick with empty matchedTags resolves prior-mirror tags asynchronously and supports snackbar undo',
+      (tester) async {
+        host_config.host = 'https://new-mirror.example';
+        final kv = _MemKv();
+        final stateStore = DiscoveryStateStore(
+          kv: kv,
+          scopeProvider: () => null,
+        );
+        final modeStore = DiscoveryModePreferenceStore(
+          kv: kv,
+          scopeProvider: () => null,
+        );
+        await modeStore.save(false);
+        final readingListStore = ReadingListStore(
+          read: kv.read,
+          write: kv.write,
+        );
+        final localWork = _makeLocalWork(
+          id: 1,
+          title: 'Local Seed',
+          tags: const <String>['纯爱', '短篇'],
+        );
+        final controller = TagRecommendController(
+          store: RecommendStore(kv: kv),
+          localDataSource: _EmptyLocalSource(<RecommendLocalWork>[localWork]),
+          folderSource: _DummyFolderSource(),
+        );
+        await controller.setEnabled(true);
+
+        final tagCache = ComicTagCache(kv: _MemKv());
+        // Seed tags ONLY under a prior mirror (not active origin).
+        await tagCache.putMetadataBatch('https://old-mirror.example', const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          601: (
+            tags: <String>['PriorMirrorTagA', 'PriorMirrorTagB'],
+            pageCount: 24,
+            favoriteCount: 5,
+          ),
+        });
+        // Active-origin sync lookup returns null, forcing async fallback.
+        expect(tagCache.lookup('https://new-mirror.example', 601), isNull);
+
+        // Pre-seed a manual session containing a pick with empty matchedTags.
+        final sessionController = RecommendDiscoverySessionController();
+        final scoped = sessionController.stateForScope(
+          recommendAccountScopeId(null),
+        );
+        scoped.siteOrigin = 'https://new-mirror.example';
+        scoped.selectedTags = const <String>['纯爱'];
+        scoped.manualSession = DiscoverySessionState(
+          activeTags: const <String>['纯爱'],
+          picks: <DiscoveryPick>[
+            DiscoveryPick(
+              comic: _comic(601, title: 'Prior Mirror Work 601'),
+              score: 0.5,
+              matchedTags: const <String>[],
+            ),
+          ],
+          shownIds: const <int>{601},
+          hasSearched: true,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RecommendDiscoveryScreen(
+              controller: controller,
+              stateStoreForTest: stateStore,
+              modePreferenceStoreForTest: modeStore,
+              readingListStoreForTest: readingListStore,
+              tagCacheForTest: tagCache,
+              currentSiteOriginForTest: () => 'https://new-mirror.example',
+              sessionControllerForTest: sessionController,
+              watchedArtistsForTest: () => const <WatchedArtist>[],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(discoveryDislikeDismissKey(601)), findsOneWidget);
+        await tester.tap(find.byKey(discoveryDislikeDismissKey(601)));
+        await tester.pumpAndSettle();
+
+        expect(stateStore.current.dismissedIds, contains(601));
+        expect(
+          controller.snapshot.stored.feedback[601]?.vote,
+          TagFeedbackVote.dislike,
+        );
+        expect(controller.snapshot.stored.feedback[601]?.tags, const <String>[
+          'PriorMirrorTagA',
+          'PriorMirrorTagB',
+        ]);
+
+        // Undo restores both visibility and feedback.
+        await tester.tap(find.text('撤销'));
+        await tester.pumpAndSettle();
+        expect(stateStore.current.dismissedIds, isNot(contains(601)));
+        expect(controller.snapshot.stored.feedback[601], isNull);
       },
     );
   });

@@ -5,6 +5,9 @@ const Key comicDetailTagSheetKey = Key('COMIC_DETAIL_TAG_SHEET');
 const Key comicDetailTagSheetCopyKey = Key('COMIC_DETAIL_TAG_SHEET_COPY');
 const Key comicDetailTagSheetSearchKey = Key('COMIC_DETAIL_TAG_SHEET_SEARCH');
 const Key comicDetailTagSheetExcludeKey = Key('COMIC_DETAIL_TAG_SHEET_EXCLUDE');
+const Key comicDetailTagSheetExcludeRecommendKey = Key(
+  'COMIC_DETAIL_TAG_SHEET_EXCLUDE_RECOMMEND',
+);
 
 /// Keeps search on the original tag and copies only its visible label.
 ///
@@ -18,6 +21,7 @@ class ComicDetailTagChip extends StatelessWidget {
     required this.onSearch,
     this.onSearchKeyword,
     this.onExcludeTag,
+    this.onExcludeInPreferences,
     this.maxLines,
   }) : assert(maxLines == null || maxLines > 0);
 
@@ -26,11 +30,15 @@ class ComicDetailTagChip extends StatelessWidget {
   final ValueChanged<String> onSearch;
   final ValueChanged<String>? onSearchKeyword;
   final ValueChanged<String>? onExcludeTag;
+  final ValueChanged<String>? onExcludeInPreferences;
 
   /// Defaults to the enclosing text layout; expanded tags remain unrestricted.
   final int? maxLines;
 
-  bool get _hasActionSheet => onExcludeTag != null || onSearchKeyword != null;
+  bool get _hasActionSheet =>
+      onExcludeTag != null ||
+      onSearchKeyword != null ||
+      onExcludeInPreferences != null;
 
   Future<void> _copy(BuildContext context) async {
     var copied = false;
@@ -92,6 +100,14 @@ class ComicDetailTagChip extends StatelessWidget {
                   title: const Text('搜索并排除此标签'),
                   onTap: () => Navigator.of(sheetContext).pop('exclude'),
                 ),
+              if (onExcludeInPreferences != null)
+                ListTile(
+                  key: comicDetailTagSheetExcludeRecommendKey,
+                  leading: const Icon(Icons.visibility_off_outlined),
+                  title: const Text('在阅读偏好中排除此标签'),
+                  onTap: () =>
+                      Navigator.of(sheetContext).pop('exclude_preferences'),
+                ),
             ],
           ),
         );
@@ -105,6 +121,8 @@ class ComicDetailTagChip extends StatelessWidget {
         (onSearchKeyword ?? onSearch)(tag);
       case 'exclude':
         onExcludeTag?.call(tag);
+      case 'exclude_preferences':
+        onExcludeInPreferences?.call(tag);
     }
   }
 

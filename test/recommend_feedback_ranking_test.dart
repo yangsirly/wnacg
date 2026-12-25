@@ -23,7 +23,7 @@ void main() {
       'moves a disliked work behind positive and neutral works even with shared popular tags and keeps it for undo',
       () {
         final feedback = <TagFeedbackRecord>[
-          for (var i = 0; i < 4; i++)
+          for (var i = 0; i < 7; i++)
             TagFeedbackRecord(
               workId: 1 + i,
               vote: TagFeedbackVote.like,
@@ -238,7 +238,7 @@ void main() {
             ),
           ],
           folderItems: <TagFolderRecord>[
-            for (var i = 0; i < 3; i++)
+            for (var i = 0; i < 5; i++)
               TagFolderRecord(
                 workId: 10 + i,
                 tags: const <String>['shared'],
@@ -270,6 +270,12 @@ void main() {
             ),
             TagFeedbackRecord(
               workId: 2,
+              vote: TagFeedbackVote.like,
+              tags: const <String>['shared'],
+              timestamp: baseTime,
+            ),
+            TagFeedbackRecord(
+              workId: 3,
               vote: TagFeedbackVote.like,
               tags: const <String>['shared'],
               timestamp: baseTime,

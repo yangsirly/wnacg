@@ -102,7 +102,7 @@ void main() {
     await initFullScreenPageNumber();
     await initShowViewedMark();
     await initViewLogClean();
-    await initAutoClean();
+    await initAutoCleanConfig();
     if (Platform.isAndroid || Platform.isIOS) {
       await initAppOrientation();
     }
@@ -154,14 +154,13 @@ void main() {
         final entries = await LicenseRegistry.licenses.toList();
         expect(loadedPaths, const <String>[
           openCcLicenseAsset,
-          flutterSearchBarLicenseAsset,
           jmComicApiLicenseAsset,
           jsoupLicenseAsset,
           slf4jLicenseAsset,
           commonsLangNoticeAsset,
           apacheLicenseAsset,
         ]);
-        expect(entries, hasLength(7));
+        expect(entries, hasLength(6));
 
         final byPackage = <String, String>{
           for (final entry in entries)
@@ -172,19 +171,12 @@ void main() {
                   .map((p) => p.text)
                   .join('\n'),
         };
-        expect(
-          byPackage.keys,
-          containsAll(<String>[
-            openCcLicensePackage,
-            flutterSearchBarLicensePackage,
-          ]),
-        );
+        expect(byPackage.keys, contains(openCcLicensePackage));
         expect(byPackage.containsKey('wnacg'), isFalse);
         expect(
           byPackage.keys,
           unorderedEquals(<String>[
             openCcLicensePackage,
-            flutterSearchBarLicensePackage,
             'jmcomic-api',
             'jmcomic-core',
             'jmcomic-android-support',
@@ -240,19 +232,6 @@ void main() {
         expect(openCcText, contains('https://github.com/BYVoid/OpenCC'));
         expect(openCcText, contains('Apache License'));
         expect(openCcText, contains('Version 2.0'));
-
-        final searchBarText = byPackage[flutterSearchBarLicensePackage]!;
-        expect(searchBarText, contains('flutter_search_bar'));
-        expect(searchBarText, contains('3.0.0'));
-        expect(
-          searchBarText,
-          contains('https://github.com/ArcticZeroo/flutter-search-bar'),
-        );
-        expect(searchBarText, contains('Copyright (c) 2017, Spencer.'));
-        expect(
-          searchBarText,
-          contains('Redistribution and use in source and binary forms'),
-        );
       },
     );
 
@@ -268,9 +247,11 @@ void main() {
 
       registerBundledThirdPartyLicenses();
       final entries = await LicenseRegistry.licenses.toList();
-      expect(entries, hasLength(6));
+      expect(entries, hasLength(5));
       expect(entries.first.packages, const <String>[
-        flutterSearchBarLicensePackage,
+        'jmcomic-api',
+        'jmcomic-core',
+        'jmcomic-android-support',
       ]);
       expect(
         entries.expand((entry) => entry.packages),
@@ -307,17 +288,11 @@ void main() {
         expect(areBundledThirdPartyLicensesRegistered, isFalse);
         expect(loadedPaths, isEmpty);
 
-        final scrollable = find.descendant(
-          of: find.byType(SettingsScreen),
-          matching: find.byType(Scrollable),
-        );
-        final licenseTile = find.byKey(settingsThirdPartyLicensesKey);
-        await tester.scrollUntilVisible(
-          licenseTile,
-          200,
-          scrollable: scrollable,
-        );
+        await tester.tap(find.byKey(settingsCategoryAboutKey));
         await tester.pumpAndSettle();
+
+        final licenseTile = find.byKey(settingsThirdPartyLicensesKey);
+        expect(licenseTile, findsOneWidget);
 
         expect(find.text('第三方许可'), findsOneWidget);
         expect(find.text('查看随应用附带的第三方组件许可与声明'), findsOneWidget);
@@ -328,10 +303,8 @@ void main() {
           tester,
           () =>
               find.byType(LicensePage).evaluate().isNotEmpty &&
-              find.text(openCcLicensePackage).evaluate().isNotEmpty &&
-              find.text(flutterSearchBarLicensePackage).evaluate().isNotEmpty,
-          reason:
-              'LicensePage should load bundled OpenCC and flutter_search_bar notices',
+              find.text(openCcLicensePackage).evaluate().isNotEmpty,
+          reason: 'LicensePage should load bundled OpenCC notices',
         );
         await tester.pumpAndSettle();
 
@@ -343,16 +316,8 @@ void main() {
           of: find.text(openCcLicensePackage),
           matching: find.byType(ListTile),
         );
-        final searchBarTile = find.ancestor(
-          of: find.text(flutterSearchBarLicensePackage),
-          matching: find.byType(ListTile),
-        );
         expect(
           find.descendant(of: openCcTile, matching: find.text('1 license.')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: searchBarTile, matching: find.text('1 license.')),
           findsOneWidget,
         );
 
@@ -367,34 +332,6 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.textContaining('Apache License'), findsWidgets);
-
-        await tester.pageBack();
-        await tester.pumpAndSettle();
-        expect(find.text(flutterSearchBarLicensePackage), findsOneWidget);
-
-        await tester.tap(find.text(flutterSearchBarLicensePackage));
-        await _waitFor(
-          tester,
-          () => find
-              .textContaining('Copyright (c) 2017, Spencer.')
-              .evaluate()
-              .isNotEmpty,
-          reason:
-              'flutter_search_bar license detail text should render offline',
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.textContaining(
-            'https://github.com/ArcticZeroo/flutter-search-bar',
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.textContaining(
-            'Redistribution and use in source and binary forms',
-          ),
-          findsOneWidget,
-        );
 
         // Return all the way to SettingsScreen and reopen to verify no duplicate registration.
         await tester.pageBack();
@@ -415,10 +352,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           find.descendant(of: openCcTile, matching: find.text('1 license.')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: searchBarTile, matching: find.text('1 license.')),
           findsOneWidget,
         );
       },

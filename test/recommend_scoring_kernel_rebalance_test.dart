@@ -530,8 +530,11 @@ void main() {
         final aged365Score = aged365Profile.affinityOf('t_read');
         final explicit90Score = explicit90Profile.affinityOf('t_explicit');
 
-        expect(aged90Score / freshScore, greaterThanOrEqualTo(0.20));
-        expect(aged365Score / freshScore, closeTo(0.15, 1e-6));
+        // With 90-day implicit half-life, 0.20 floor, and smooth asymptotic
+        // saturation (maxImplicit * rawI / (1 + rawI)), a 90d read retains
+        // >= 50% of its weight and a 365d read hits the 0.20 floor (~0.2727x).
+        expect(aged90Score / freshScore, greaterThanOrEqualTo(0.50));
+        expect(aged365Score / freshScore, closeTo(3 / 11, 1e-6));
         expect(aged90Score, lessThan(explicit90Score));
       },
     );

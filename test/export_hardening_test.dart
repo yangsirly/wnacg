@@ -8,6 +8,8 @@ import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/export.dart';
 import 'package:wnacg/backend/storage.dart';
 
+import '../tool/synthetic_png.dart';
+
 // Standard 1x1 baseline RGB JPEG (SOF0 + EOI).
 final Uint8List _sampleJpegBytes = Uint8List.fromList(
   base64Decode(
@@ -780,112 +782,10 @@ Uint8List _createSolidRgbPngBytes({
   required int r,
   required int g,
   required int b,
-}) {
-  final rowLength = 1 + width * 3;
-  final row = Uint8List(rowLength);
-  row[0] = 0;
-  for (var x = 0; x < width; x++) {
-    final offset = 1 + x * 3;
-    row[offset] = r;
-    row[offset + 1] = g;
-    row[offset + 2] = b;
-  }
+}) => encodeSolidRgbPng(width: width, height: height, r: r, g: g, b: b);
 
-  final scanlines = Uint8List(height * rowLength);
-  for (var y = 0; y < height; y++) {
-    scanlines.setRange(y * rowLength, (y + 1) * rowLength, row);
-  }
-
-  return _encodeRawPng(
-    width: width,
-    height: height,
-    colorType: 2,
-    scanlines: scanlines,
-  );
-}
-
-Uint8List _createRgbaRowPngBytes(List<List<int>> pixels) {
-  final width = pixels.length;
-  final scanlines = Uint8List(1 + width * 4);
-  scanlines[0] = 0;
-  for (var x = 0; x < width; x++) {
-    final px = pixels[x];
-    final offset = 1 + x * 4;
-    scanlines[offset] = px[0];
-    scanlines[offset + 1] = px[1];
-    scanlines[offset + 2] = px[2];
-    scanlines[offset + 3] = px[3];
-  }
-  return _encodeRawPng(
-    width: width,
-    height: 1,
-    colorType: 6,
-    scanlines: scanlines,
-  );
-}
-
-Uint8List _encodeRawPng({
-  required int width,
-  required int height,
-  required int colorType,
-  required Uint8List scanlines,
-}) {
-  final ihdr = BytesBuilder(copy: false)
-    ..add(_uint32Be(width))
-    ..add(_uint32Be(height))
-    ..addByte(8)
-    ..addByte(colorType)
-    ..addByte(0)
-    ..addByte(0)
-    ..addByte(0);
-
-  final idatData = zlib.encode(scanlines);
-  final out = BytesBuilder(copy: false)
-    ..add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-    ..add(_pngChunk('IHDR', ihdr.takeBytes()))
-    ..add(_pngChunk('IDAT', idatData))
-    ..add(_pngChunk('IEND', const <int>[]));
-  return out.takeBytes();
-}
-
-Uint8List _pngChunk(String type, List<int> data) {
-  final typeBytes = type.codeUnits;
-  final crcInput = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  final crc = _crc32(crcInput.takeBytes());
-  final chunk = BytesBuilder(copy: false)
-    ..add(_uint32Be(data.length))
-    ..add(typeBytes)
-    ..add(data)
-    ..add(_uint32Be(crc));
-  return chunk.takeBytes();
-}
-
-Uint8List _uint32Be(int value) {
-  return Uint8List.fromList(<int>[
-    (value >>> 24) & 0xFF,
-    (value >>> 16) & 0xFF,
-    (value >>> 8) & 0xFF,
-    value & 0xFF,
-  ]);
-}
-
-final List<int> _crc32Table = List<int>.generate(256, (n) {
-  var c = n;
-  for (var k = 0; k < 8; k++) {
-    c = (c & 1) != 0 ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-  }
-  return c;
-}, growable: false);
-
-int _crc32(List<int> data) {
-  var crc = 0xFFFFFFFF;
-  for (final byte in data) {
-    crc = _crc32Table[(crc ^ byte) & 0xFF] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
-}
+Uint8List _createRgbaRowPngBytes(List<List<int>> pixels) =>
+    encodeRgbaRowPng(pixels);
 
 class _ParsedPdf {
   final int pageCount;

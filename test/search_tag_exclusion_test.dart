@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -28,6 +29,8 @@ import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/screens/browser_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/components/comic_detail_tag_chip.dart';
+import 'package:wnacg/screens/components/comic_pager.dart'
+    show comicPagerLoadMoreKey;
 import 'package:wnacg/screens/search_screen.dart';
 
 class _InMemoryKvStore implements RecommendKvStore {
@@ -48,7 +51,11 @@ http.Response _htmlResponse(String body) => http.Response.bytes(
   headers: const {'content-type': 'text/html; charset=utf-8'},
 );
 
-String _searchListHtml(List<({int id, String title})> items) {
+String _searchListHtml(
+  List<({int id, String title})> items, {
+  int page = 1,
+  int maxPage = 1,
+}) {
   final buffer = StringBuffer()
     ..writeln('<!doctype html><html><body>')
     ..writeln('<div class="gallary_wrap"><ul class="cc">');
@@ -62,9 +69,16 @@ String _searchListHtml(List<({int id, String title})> items) {
   }
   buffer
     ..writeln('</ul></div>')
-    ..writeln(
-      '<div class="f_left paginator"><span class="thispage">1</span></div>',
-    )
+    ..write('<div class="f_left paginator">');
+  for (var p = 1; p <= maxPage; p++) {
+    if (p == page) {
+      buffer.write('<span class="thispage">$p</span>');
+    } else {
+      buffer.write('<a href="/search/?q=test&amp;p=$p">$p</a>');
+    }
+  }
+  buffer
+    ..writeln('</div>')
     ..writeln('</body></html>');
   return buffer.toString();
 }
@@ -424,6 +438,296 @@ void main() {
 
         final saved = await tester.runAsync(loadSearchHistory);
         expect(saved, contains('纯爱 -NTR'));
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+
+    testWidgets(
+      'stream mode filtered-empty view exposes 加载下一页 and pager bar 下一页, prevents duplicate fetches, and transitions to ComicList on page 2 matches',
+      (tester) async {
+        await tester.runAsync(() async {
+          await writeProperty(
+            'pager_controller_mode',
+            PagerControllerMode.stream.toString(),
+          );
+          await initPagerControllerMode();
+        });
+
+        final seenPages = <int>[];
+        final page2Completer = Completer<http.Response>();
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            final page =
+                int.tryParse(request.url.queryParameters['p'] ?? '') ?? 1;
+            seenPages.add(page);
+            if (page == 1) {
+              return _htmlResponse(
+                _searchListHtml(
+                  const [
+                    (id: 401, title: '[NTR] 第一页隐藏 1'),
+                    (id: 402, title: '[NTR] 第一页隐藏 2'),
+                  ],
+                  page: 1,
+                  maxPage: 3,
+                ),
+              );
+            }
+            return page2Completer.future;
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SearchScreen(
+              keyword: '纯爱 -NTR',
+              tagCache: ComicTagCache(kv: _InMemoryKvStore()),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(seenPages, [1]);
+        expect(find.byKey(searchExclusionEmptyViewKey), findsOneWidget);
+        expect(find.text('已加载 1 / 3 页，共隐藏 2 项结果'), findsOneWidget);
+        expect(find.byKey(searchExclusionEmptyLoadNextKey), findsOneWidget);
+        expect(find.text('加载下一页'), findsOneWidget);
+        expect(find.byKey(comicPagerLoadMoreKey), findsOneWidget);
+        expect(find.text('下一页'), findsOneWidget);
+
+        // Tap 加载下一页 -> enters inline loading state and ignores duplicate taps.
+        await tester.tap(find.byKey(searchExclusionEmptyLoadNextKey));
+        await tester.pump();
+        expect(find.text('正在加载下一页…'), findsOneWidget);
+        expect(seenPages, [1, 2]);
+
+        await tester.tap(
+          find.byKey(searchExclusionEmptyLoadNextKey),
+          warnIfMissed: false,
+        );
+        await tester.tap(
+          find.byKey(comicPagerLoadMoreKey),
+          warnIfMissed: false,
+        );
+        await tester.pump();
+        expect(seenPages, [1, 2]);
+
+        // Resolve page 2 with one visible item and one excluded item.
+        page2Completer.complete(
+          _htmlResponse(
+            _searchListHtml(
+              const [
+                (id: 403, title: '[NTR] 第二页隐藏'),
+                (id: 404, title: '[汉化] 第二页可见纯爱'),
+              ],
+              page: 2,
+              maxPage: 3,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(searchExclusionEmptyViewKey), findsNothing);
+        expect(find.text('[汉化] 第二页可见纯爱'), findsOneWidget);
+        expect(find.text('[NTR] 第二页隐藏'), findsNothing);
+        expect(find.text('-NTR'), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+
+    testWidgets(
+      'stream mode hides 加载下一页 when final page is also filtered empty while keeping 查看全部 and 清除排除',
+      (tester) async {
+        await tester.runAsync(() async {
+          await writeProperty(
+            'pager_controller_mode',
+            PagerControllerMode.stream.toString(),
+          );
+          await initPagerControllerMode();
+        });
+
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            final page =
+                int.tryParse(request.url.queryParameters['p'] ?? '') ?? 1;
+            if (page == 1) {
+              return _htmlResponse(
+                _searchListHtml(
+                  const [
+                    (id: 501, title: '[NTR] 末页测试 1'),
+                    (id: 502, title: '[NTR] 末页测试 2'),
+                  ],
+                  page: 1,
+                  maxPage: 2,
+                ),
+              );
+            }
+            return _htmlResponse(
+              _searchListHtml(
+                const [
+                  (id: 503, title: '[NTR] 末页测试 3'),
+                  (id: 504, title: '[NTR] 末页测试 4'),
+                ],
+                page: 2,
+                maxPage: 2,
+              ),
+            );
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SearchScreen(
+              keyword: '纯爱 -NTR',
+              tagCache: ComicTagCache(kv: _InMemoryKvStore()),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('已加载 1 / 2 页，共隐藏 2 项结果'), findsOneWidget);
+        expect(find.byKey(searchExclusionEmptyLoadNextKey), findsOneWidget);
+
+        // Load page 2 via pager bar 下一页.
+        await tester.tap(find.byKey(comicPagerLoadMoreKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(searchExclusionEmptyViewKey), findsOneWidget);
+        expect(find.text('已加载 2 / 2 页，共隐藏 4 项结果'), findsOneWidget);
+        expect(find.byKey(searchExclusionEmptyLoadNextKey), findsNothing);
+        expect(find.byKey(comicPagerLoadMoreKey), findsNothing);
+        expect(find.byKey(searchExclusionEmptyShowAllKey), findsOneWidget);
+        expect(find.byKey(searchExclusionEmptyClearKey), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+
+    testWidgets(
+      'stream mode shows inline error and 重试加载下一页 on page 2 failure without clearing exclusions',
+      (tester) async {
+        await tester.runAsync(() async {
+          await writeProperty(
+            'pager_controller_mode',
+            PagerControllerMode.stream.toString(),
+          );
+          await initPagerControllerMode();
+        });
+
+        var page2Attempts = 0;
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            final page =
+                int.tryParse(request.url.queryParameters['p'] ?? '') ?? 1;
+            if (page == 1) {
+              return _htmlResponse(
+                _searchListHtml(
+                  const [(id: 601, title: '[NTR] 错误测试第一页')],
+                  page: 1,
+                  maxPage: 2,
+                ),
+              );
+            }
+            page2Attempts++;
+            if (page2Attempts == 1) {
+              return http.Response('server error', 500);
+            }
+            return _htmlResponse(
+              _searchListHtml(
+                const [(id: 602, title: '[汉化] 重试成功作品')],
+                page: 2,
+                maxPage: 2,
+              ),
+            );
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SearchScreen(
+              keyword: '纯爱 -NTR',
+              tagCache: ComicTagCache(kv: _InMemoryKvStore()),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(searchExclusionEmptyLoadNextKey));
+        await tester.pumpAndSettle();
+
+        expect(page2Attempts, 1);
+        expect(find.byKey(searchExclusionEmptyErrorKey), findsOneWidget);
+        expect(find.text('重试加载下一页'), findsOneWidget);
+        expect(find.text('-NTR'), findsOneWidget);
+
+        // Retry succeeds without losing exclusions.
+        await tester.tap(find.byKey(searchExclusionEmptyLoadNextKey));
+        await tester.pumpAndSettle();
+
+        expect(page2Attempts, 2);
+        expect(find.text('[汉化] 重试成功作品'), findsOneWidget);
+        expect(find.text('[NTR] 错误测试第一页'), findsNothing);
+        expect(find.text('-NTR'), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+
+    testWidgets(
+      'pager mode filtered-empty view advances to next page on 加载下一页 while keeping exclusions active',
+      (tester) async {
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            final page =
+                int.tryParse(request.url.queryParameters['p'] ?? '') ?? 1;
+            if (page == 1) {
+              return _htmlResponse(
+                _searchListHtml(
+                  const [(id: 701, title: '[NTR] 分页模式第一页隐藏')],
+                  page: 1,
+                  maxPage: 2,
+                ),
+              );
+            }
+            return _htmlResponse(
+              _searchListHtml(
+                const [
+                  (id: 702, title: '[NTR] 分页模式第二页隐藏'),
+                  (id: 703, title: '[汉化] 分页模式第二页可见'),
+                ],
+                page: 2,
+                maxPage: 2,
+              ),
+            );
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SearchScreen(
+              keyword: '纯爱 -NTR',
+              tagCache: ComicTagCache(kv: _InMemoryKvStore()),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(searchExclusionEmptyViewKey), findsOneWidget);
+        expect(find.text('已加载 1 / 2 页，共隐藏 1 项结果'), findsOneWidget);
+        expect(find.byKey(searchExclusionEmptyLoadNextKey), findsOneWidget);
+
+        await tester.tap(find.byKey(searchExclusionEmptyLoadNextKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(searchExclusionEmptyViewKey), findsNothing);
+        expect(find.text('[汉化] 分页模式第二页可见'), findsOneWidget);
+        expect(find.text('[NTR] 分页模式第二页隐藏'), findsNothing);
+        expect(find.text('-NTR'), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 11));

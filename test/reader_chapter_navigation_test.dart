@@ -1,6 +1,6 @@
-import 'dart:convert' show ascii, jsonEncode, utf8;
-import 'dart:io' hide BytesBuilder;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:convert' show jsonEncode, utf8;
+import 'dart:io';
+import 'dart:typed_data' show Uint8List;
 
 import 'package:another_xlider/another_xlider.dart';
 import 'package:crypto/crypto.dart';
@@ -42,6 +42,8 @@ import 'package:wnacg/configs/volume_controller.dart';
 import 'package:wnacg/configs/webtoon_scroll_mode.dart';
 import 'package:wnacg/screens/comic_reader_screen.dart';
 import 'package:wnacg/screens/components/images.dart';
+
+import '../tool/synthetic_png.dart';
 
 const Key _kPrevChapterKey = ValueKey<String>('reader_bottom_prev_chapter');
 const Key _kNextChapterKey = ValueKey<String>('reader_bottom_next_chapter');
@@ -630,72 +632,4 @@ Uint8List _createTestPng({
   required int r,
   required int g,
   required int b,
-}) {
-  final raw = BytesBuilder();
-  for (var y = 0; y < height; y++) {
-    raw.addByte(0);
-    for (var x = 0; x < width; x++) {
-      raw.addByte(r);
-      raw.addByte(g);
-      raw.addByte(b);
-      raw.addByte(255);
-    }
-  }
-  final compressed = zlib.encode(raw.toBytes());
-  final out = BytesBuilder();
-  out.add(const <int>[137, 80, 78, 71, 13, 10, 26, 10]);
-
-  void writeChunk(String type, List<int> data) {
-    final typeBytes = ascii.encode(type);
-    final length = data.length;
-    out.add(<int>[
-      (length >> 24) & 0xff,
-      (length >> 16) & 0xff,
-      (length >> 8) & 0xff,
-      length & 0xff,
-    ]);
-    out.add(typeBytes);
-    out.add(data);
-    final crc = _crc32(<int>[...typeBytes, ...data]);
-    out.add(<int>[
-      (crc >> 24) & 0xff,
-      (crc >> 16) & 0xff,
-      (crc >> 8) & 0xff,
-      crc & 0xff,
-    ]);
-  }
-
-  writeChunk('IHDR', <int>[
-    (width >> 24) & 0xff,
-    (width >> 16) & 0xff,
-    (width >> 8) & 0xff,
-    width & 0xff,
-    (height >> 24) & 0xff,
-    (height >> 16) & 0xff,
-    (height >> 8) & 0xff,
-    height & 0xff,
-    8,
-    6,
-    0,
-    0,
-    0,
-  ]);
-  writeChunk('IDAT', compressed);
-  writeChunk('IEND', const <int>[]);
-  return out.toBytes();
-}
-
-int _crc32(List<int> bytes) {
-  var crc = 0xffffffff;
-  for (final byte in bytes) {
-    crc ^= byte;
-    for (var i = 0; i < 8; i++) {
-      if ((crc & 1) != 0) {
-        crc = (crc >>> 1) ^ 0xedb88320;
-      } else {
-        crc >>>= 1;
-      }
-    }
-  }
-  return crc ^ 0xffffffff;
-}
+}) => encodeSolidRgbaPng(width: width, height: height, r: r, g: g, b: b);

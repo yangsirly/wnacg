@@ -246,7 +246,7 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(find.byType(ContentError), findsOneWidget);
         expect(find.byIcon(Icons.highlight_off), findsOneWidget);
-        expect(find.text('啊哦, 被玩坏了'), findsOneWidget);
+        expect(find.text('内容加载失败，请稍后重试'), findsOneWidget);
         expect(find.text('(点击刷新)'), findsOneWidget);
         expect(find.textContaining('sync parse failure'), findsNothing);
         expect(
@@ -268,7 +268,7 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(find.byType(ContentError), findsOneWidget);
         expect(find.byIcon(Icons.highlight_off), findsOneWidget);
-        expect(find.text('啊哦, 被玩坏了'), findsOneWidget);
+        expect(find.text('内容加载失败，请稍后重试'), findsOneWidget);
         expect(find.text('(点击刷新)'), findsOneWidget);
         expect(find.textContaining('bad payload'), findsNothing);
         expect(find.bySemanticsLabel(RegExp('bad payload')), findsNothing);

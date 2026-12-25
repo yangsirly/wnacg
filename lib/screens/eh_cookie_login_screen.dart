@@ -1,4 +1,5 @@
 import 'dart:async' show unawaited;
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -8,6 +9,7 @@ import 'package:wnacg/backend/account.dart';
 import 'package:wnacg/backend/favorite_import/credential_store.dart';
 import 'package:wnacg/backend/favorite_import/eh_favorites.dart';
 import 'package:wnacg/screens/components/official_webview_scaffold.dart';
+import 'package:wnacg/screens/site_login_screen.dart' show LoginWebViewPolicy;
 
 const Key ehCookieLoginDoneKey = Key('EH_COOKIE_LOGIN_DONE');
 const Key ehCookieLoginReloadButtonKey = Key('EH_COOKIE_LOGIN_RELOAD');
@@ -73,18 +75,58 @@ String buildEhWebViewUserAgent({TargetPlatform? platform}) {
   return ehAndroidWebViewUserAgent;
 }
 
-/// Checks whether a main-frame URL is allowed inside the E-Hentai login
-/// WebView (E-Hentai domains plus Cloudflare challenge endpoints).
+bool _hasValidHttpsAuthority(Uri url) {
+  if (url.scheme.toLowerCase() != 'https') {
+    return false;
+  }
+  if (url.host.isEmpty) {
+    return false;
+  }
+  if (url.userInfo.isNotEmpty || url.authority.contains('@')) {
+    return false;
+  }
+  if (url.hasPort && url.port != 443) {
+    return false;
+  }
+  return true;
+}
+
+/// Checks whether a main-frame or subframe navigation URL is allowed inside
+/// the E-Hentai login WebView (E-Hentai domains plus Cloudflare challenge
+/// endpoint).
 bool isAllowedEhLoginUrl(Uri? url) {
-  if (url == null || url.scheme != 'https') {
+  if (url == null || !_hasValidHttpsAuthority(url)) {
     return false;
   }
   final host = url.host.toLowerCase();
   return host == 'e-hentai.org' ||
       host == 'forums.e-hentai.org' ||
       host == 'forums.e-hentai.org.' ||
-      host == 'challenges.cloudflare.com' ||
-      host.endsWith('.cloudflare.com');
+      host == 'challenges.cloudflare.com';
+}
+
+/// Checks whether a subresource URL is allowed inside the E-Hentai login
+/// WebView (allowlisted login/challenge hosts, exact E-Hentai static asset
+/// hosts `ehgt.org` / `s.exhentai.org`, `about:blank`, and `data:image/`).
+bool isAllowedEhSubresourceUrl(Uri? url) {
+  if (url == null) {
+    return false;
+  }
+  final raw = url.toString().toLowerCase();
+  if (raw == 'about:blank') {
+    return true;
+  }
+  if (url.scheme.toLowerCase() == 'data') {
+    return raw.startsWith('data:image/');
+  }
+  if (isAllowedEhLoginUrl(url)) {
+    return true;
+  }
+  if (!_hasValidHttpsAuthority(url)) {
+    return false;
+  }
+  final host = url.host.toLowerCase();
+  return host == 'ehgt.org' || host == 's.exhentai.org';
 }
 
 /// Opens the phone-friendly manual E-Hentai Cookie import dialog.
@@ -154,11 +196,14 @@ class EhCookieLoginScreen extends StatefulWidget {
   @visibleForTesting
   final Future<EhCredentials?> Function(BuildContext context)?
   openManualCookieDialogForTest;
+  @visibleForTesting
+  final String? operatingSystemOverride;
 
   const EhCookieLoginScreen({
     super.key,
     this.webViewBuilderForTest,
     this.openManualCookieDialogForTest,
+    this.operatingSystemOverride,
   });
 
   @override
@@ -202,23 +247,83 @@ class _EhCookieLoginScreenState extends State<EhCookieLoginScreen> {
     Navigator.of(context).pop(ready);
   }
 
+  String get _operatingSystem =>
+      widget.operatingSystemOverride ?? Platform.operatingSystem;
+
   Future<NavigationActionPolicy> _handleNavigationAction({
     required Uri? target,
     required bool isForMainFrame,
   }) async {
-    if (!isForMainFrame) {
-      return NavigationActionPolicy.ALLOW;
-    }
-    if (isAllowedEhLoginUrl(target)) {
-      if (_blockedNavigation && mounted) {
-        setState(() => _blockedNavigation = false);
+    try {
+      if (!isForMainFrame) {
+        if (target != null &&
+            target.toString().toLowerCase() == 'about:blank') {
+          return NavigationActionPolicy.ALLOW;
+        }
+        return isAllowedEhLoginUrl(target)
+            ? NavigationActionPolicy.ALLOW
+            : NavigationActionPolicy.CANCEL;
       }
-      return NavigationActionPolicy.ALLOW;
+      if (isAllowedEhLoginUrl(target)) {
+        if (_blockedNavigation && mounted) {
+          setState(() => _blockedNavigation = false);
+        }
+        return NavigationActionPolicy.ALLOW;
+      }
+      if (mounted) {
+        setState(() => _blockedNavigation = true);
+      }
+      return NavigationActionPolicy.CANCEL;
+    } catch (_) {
+      if (isForMainFrame && mounted) {
+        setState(() => _blockedNavigation = true);
+      }
+      return NavigationActionPolicy.CANCEL;
     }
-    if (mounted) {
-      setState(() => _blockedNavigation = true);
+  }
+
+  Future<bool> _handleCreateWindow(
+    InAppWebViewController controller,
+    CreateWindowAction createWindowAction,
+  ) async {
+    try {
+      if (mounted && !_blockedNavigation) {
+        setState(() => _blockedNavigation = true);
+      }
+    } catch (_) {
+      // Fail closed even if state notification throws.
     }
-    return NavigationActionPolicy.CANCEL;
+    return false;
+  }
+
+  Future<WebResourceResponse?> Function(
+    InAppWebViewController controller,
+    WebResourceRequest request,
+  )?
+  _buildShouldInterceptRequest(String operatingSystem) {
+    if (!LoginWebViewPolicy.usesDartRequestInterception(operatingSystem)) {
+      return null;
+    }
+    final isAndroid = OfficialWebViewConfig.isAndroidOperatingSystem(
+      operatingSystem,
+    );
+    return (_, request) async {
+      try {
+        final target = request.url;
+        if (isAndroid && request.isForMainFrame == true) {
+          if (target.toString().toLowerCase() == 'about:blank' ||
+              isAllowedEhLoginUrl(target)) {
+            return null;
+          }
+          return LoginWebViewPolicy.buildBlockedSubresourceResponse();
+        }
+        return isAllowedEhSubresourceUrl(target)
+            ? null
+            : LoginWebViewPolicy.buildBlockedSubresourceResponse();
+      } catch (_) {
+        return LoginWebViewPolicy.buildBlockedSubresourceResponse();
+      }
+    };
   }
 
   void _handleLoadStart(Uri? url) {
@@ -374,23 +479,19 @@ class _EhCookieLoginScreenState extends State<EhCookieLoginScreen> {
       );
     }
 
-    final userAgent = buildEhWebViewUserAgent();
+    final operatingSystem = _operatingSystem;
+    final settings =
+        OfficialWebViewConfig.buildHardenedSettings(
+            operatingSystem: operatingSystem,
+          )
+          ..userAgent = buildEhWebViewUserAgent()
+          ..preferredContentMode = UserPreferredContentMode.MOBILE;
     return InAppWebView(
       initialUrlRequest: URLRequest(
         url: WebUri(_ehLoginEntryUrl),
         headers: ehWebViewRequestHeaders,
       ),
-      initialSettings: InAppWebViewSettings(
-        userAgent: userAgent,
-        javaScriptEnabled: true,
-        domStorageEnabled: true,
-        thirdPartyCookiesEnabled: true,
-        sharedCookiesEnabled: true,
-        javaScriptCanOpenWindowsAutomatically: true,
-        supportMultipleWindows: false,
-        mixedContentMode: MixedContentMode.MIXED_CONTENT_COMPATIBILITY_MODE,
-        preferredContentMode: UserPreferredContentMode.MOBILE,
-      ),
+      initialSettings: settings,
       onWebViewCreated: (controller) => _controller = controller,
       onProgressChanged: (_, progress) => _progress.value = progress / 100.0,
       onLoadStart: (_, url) => _handleLoadStart(url),
@@ -411,6 +512,8 @@ class _EhCookieLoginScreenState extends State<EhCookieLoginScreen> {
         target: action.request.url,
         isForMainFrame: action.isForMainFrame,
       ),
+      shouldInterceptRequest: _buildShouldInterceptRequest(operatingSystem),
+      onCreateWindow: _handleCreateWindow,
     );
   }
 

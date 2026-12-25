@@ -1,8 +1,8 @@
 import 'dart:async';
-import 'dart:convert' show ascii, jsonEncode, utf8;
-import 'dart:io' hide BytesBuilder;
+import 'dart:convert' show jsonEncode, utf8;
+import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:typed_data' show Uint8List;
 
 import 'package:another_xlider/another_xlider.dart';
 import 'package:crypto/crypto.dart';
@@ -41,6 +41,8 @@ import 'package:wnacg/configs/webtoon_scroll_mode.dart';
 import 'package:wnacg/screens/comic_reader_screen.dart';
 import 'package:wnacg/screens/components/images.dart';
 import 'package:wnacg/screens/components/reader_wheel.dart';
+
+import '../tool/synthetic_png.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -557,18 +559,16 @@ void main() {
     );
 
     testWidgets(
-      'methods.cleanAllCache and methods.autoClean immediately invalidate resolved image memory cache',
+      'methods.cleanAllCache immediately invalidates resolved image memory cache',
       (tester) async {
         final root = await createTempRoot(tester, 'clean_linkage_');
         const url1 = 'https://img4.wnimg2.cfd/data/followup3/clean_all_1.png';
-        const url2 = 'https://img4.wnimg2.cfd/data/followup3/auto_clean_2.png';
 
         await tester.runAsync(() async {
           await initStorage(root: root.path);
           await initReaderConfigs();
           final png = _createTestPng(width: 4, height: 6, seed: 11);
           await _seedDiskCacheImage(url: url1, pngBytes: png, width: 4, height: 6);
-          await _seedDiskCacheImage(url: url2, pngBytes: png, width: 4, height: 6);
         });
 
         try {
@@ -599,48 +599,6 @@ void main() {
             const MaterialApp(
               home: Scaffold(
                 body: ComicImage(url: url1, width: 200, height: 300, upscale: true),
-              ),
-            ),
-          );
-          await _pumpUntil(
-            tester,
-            () => find.byIcon(Icons.error_outline).evaluate().isNotEmpty,
-          );
-          expect(find.byIcon(Icons.error_outline), findsOneWidget);
-
-          // 2. Mount url2 -> populates memory cache.
-          await tester.pumpWidget(const SizedBox.shrink());
-          await tester.pump();
-          await tester.runAsync(() async {
-            final png = _createTestPng(width: 4, height: 6, seed: 12);
-            await _seedDiskCacheImage(url: url2, pngBytes: png, width: 4, height: 6);
-          });
-          await tester.pumpWidget(
-            const MaterialApp(
-              home: Scaffold(
-                body: ComicImage(url: url2, width: 200, height: 300, upscale: true),
-              ),
-            ),
-          );
-          await _pumpUntil(tester, () => find.byType(Image).evaluate().isNotEmpty);
-          await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 50)),
-          );
-          await tester.pump();
-          expect(debugHasResolvedImageInMemoryCache(url2), isTrue);
-
-          await tester.pumpWidget(const SizedBox.shrink());
-          await tester.pump();
-
-          // Call methods.autoClean(time: 0) directly (no manual clearResolvedImageMemoryCache).
-          await tester.runAsync(() => methods.autoClean(time: 0));
-          expect(debugHasResolvedImageInMemoryCache(url2), isFalse);
-
-          // Remount while offline -> must fall back & error.
-          await tester.pumpWidget(
-            const MaterialApp(
-              home: Scaffold(
-                body: ComicImage(url: url2, width: 200, height: 300, upscale: true),
               ),
             ),
           );
@@ -1211,66 +1169,13 @@ Uint8List _createTestPng({
   required int width,
   required int height,
   required int seed,
-}) {
-  final raw = BytesBuilder(copy: false);
-  for (var y = 0; y < height; y++) {
-    raw.addByte(0);
-    for (var x = 0; x < width; x++) {
-      raw.addByte((seed * 41 + x * 17) & 0xff);
-      raw.addByte((seed * 23 + y * 29) & 0xff);
-      raw.addByte((seed * 13 + x + y) & 0xff);
-      raw.addByte(0xff);
-    }
-  }
-  final ihdr = BytesBuilder(copy: false)
-    ..add(_uint32be(width))
-    ..add(_uint32be(height))
-    ..addByte(8)
-    ..addByte(6)
-    ..addByte(0)
-    ..addByte(0)
-    ..addByte(0);
-  final compressed = Uint8List.fromList(zlib.encode(raw.toBytes()));
-  final out = BytesBuilder(copy: false)
-    ..add(const <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-    ..add(_pngChunk('IHDR', ihdr.toBytes()))
-    ..add(_pngChunk('IDAT', compressed))
-    ..add(_pngChunk('IEND', Uint8List(0)));
-  return out.toBytes();
-}
-
-Uint8List _pngChunk(String type, Uint8List data) {
-  final typeBytes = ascii.encode(type);
-  final crcInput = BytesBuilder(copy: false)
-    ..add(typeBytes)
-    ..add(data);
-  final crc = _crc32(crcInput.toBytes());
-  final chunk = BytesBuilder(copy: false)
-    ..add(_uint32be(data.length))
-    ..add(typeBytes)
-    ..add(data)
-    ..add(_uint32be(crc));
-  return chunk.toBytes();
-}
-
-Uint8List _uint32be(int value) => Uint8List.fromList(<int>[
-      (value >> 24) & 0xff,
-      (value >> 16) & 0xff,
-      (value >> 8) & 0xff,
-      value & 0xff,
-    ]);
-
-int _crc32(List<int> bytes) {
-  var crc = 0xffffffff;
-  for (final byte in bytes) {
-    crc ^= byte;
-    for (var bit = 0; bit < 8; bit++) {
-      if ((crc & 1) != 0) {
-        crc = (crc >>> 1) ^ 0xedb88320;
-      } else {
-        crc = crc >>> 1;
-      }
-    }
-  }
-  return (crc ^ 0xffffffff) & 0xffffffff;
-}
+}) => encodeRgbaPng(
+  width: width,
+  height: height,
+  pixelAt: (x, y) => (
+    (seed * 41 + x * 17) & 0xff,
+    (seed * 23 + y * 29) & 0xff,
+    (seed * 13 + x + y) & 0xff,
+    0xff,
+  ),
+);

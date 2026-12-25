@@ -124,12 +124,34 @@ final class DiscoveryPick {
 List<String> suggestedDiscoveryTags(
   TagPreferenceProfile profile, {
   int limit = 3,
+  Map<String, int>? tagMaxPages,
 }) {
   if (limit <= 0) {
     return const <String>[];
   }
 
   final orderedRankMap = _buildOrderedRankMap(profile);
+  var maxTagDocCount = 0;
+  for (final count in profile.tagWorkCounts.values) {
+    if (count > maxTagDocCount) {
+      maxTagDocCount = count;
+    }
+  }
+  final hasConcentratedCoverage =
+      profile.taggedWorkCount >= recommendRarityMinPoolDocs &&
+      maxTagDocCount * 2 >= profile.taggedWorkCount;
+  final rarityFactors = hasConcentratedCoverage
+      ? computeLocalTagRarityFactors(
+          profile.tagWorkCounts,
+          profile.taggedWorkCount,
+        )
+      : const <String, double>{};
+  final generalityFactors = buildCanonicalTagGeneralityFactors(
+    tagMaxPages: tagMaxPages,
+    canonicalizeTag: profile.tagKey,
+  );
+  final hasUbiquitySignal =
+      profile.taggedWorkCount >= recommendRarityMinPoolDocs;
   final positive = <_SuggestedTagEntry>[];
   final affinityByCanonical = <String, TagAffinity>{};
 
@@ -157,12 +179,23 @@ List<String> suggestedDiscoveryTags(
     if (label.isEmpty) {
       continue;
     }
+    final rarityFactor = rarityFactors[key] ?? 1.0;
+    final generalityFactor = generalityFactors[key] ?? 1.0;
+    final seedScore = computeEffectiveTagWeight(
+      entry.score,
+      generalityFactor: math.min(generalityFactor, rarityFactor),
+      rarityFactor: rarityFactor,
+    );
+    final docCount = profile.tagWorkCounts[key] ?? 0;
+    final isUbiquitous =
+        hasUbiquitySignal && docCount * 5 >= profile.taggedWorkCount * 4;
     positive.add(
       _SuggestedTagEntry(
         canonicalKey: key,
         displayTag: label,
-        score: quantizeRecommendScore(entry.score),
+        score: seedScore,
         orderedRank: orderedRankMap[key],
+        isUbiquitous: isUbiquitous,
       ),
     );
   }
@@ -179,14 +212,67 @@ List<String> suggestedDiscoveryTags(
     return a.canonicalKey.compareTo(b.canonicalKey);
   });
 
+  final dedupedPositive = <_SuggestedTagEntry>[];
+  final dedupeKeys = <String>{};
+  for (final item in positive) {
+    if (dedupeKeys.add(item.canonicalKey)) {
+      dedupedPositive.add(item);
+    }
+  }
+
   final result = <String>[];
   final seenKeys = <String>{};
-  for (final item in positive) {
-    if (result.length >= limit) {
-      break;
+  final applyColdSeedCap = limit >= 3;
+  final coldWindow = applyColdSeedCap ? 3 : 0;
+  final deferredUbiquitous = <_SuggestedTagEntry>[];
+  var ubiquitousInColdWindow = 0;
+  var cursor = 0;
+
+  // Fill the initial 3-slot cold-seed window while capping ubiquitous tags
+  // (>=80% library coverage) to at most 1 slot when enough specific positive
+  // tags exist.
+  while (cursor < dedupedPositive.length && result.length < coldWindow) {
+    final item = dedupedPositive[cursor++];
+    if (item.isUbiquitous && ubiquitousInColdWindow >= 1) {
+      deferredUbiquitous.add(item);
+      continue;
     }
     if (seenKeys.add(item.canonicalKey)) {
       result.add(item.displayTag);
+      if (item.isUbiquitous) {
+        ubiquitousInColdWindow++;
+      }
+    }
+  }
+
+  // Merge any deferred ubiquitous positive tags back in score order for
+  // remaining slots (or to backfill the cold window when fewer than 3 specific
+  // positive tags exist), before falling back to profile.orderedTags.
+  if (result.length < limit) {
+    var defIdx = 0;
+    while (result.length < limit &&
+        (defIdx < deferredUbiquitous.length ||
+            cursor < dedupedPositive.length)) {
+      final _SuggestedTagEntry next;
+      if (defIdx >= deferredUbiquitous.length) {
+        next = dedupedPositive[cursor++];
+      } else if (cursor >= dedupedPositive.length) {
+        next = deferredUbiquitous[defIdx++];
+      } else {
+        final a = deferredUbiquitous[defIdx];
+        final b = dedupedPositive[cursor];
+        final cmp = _compareSuggestedTagEntries(a, b);
+        if (cmp <= 0) {
+          next = a;
+          defIdx++;
+        } else {
+          next = b;
+          cursor++;
+        }
+      }
+      if (seenKeys.add(next.canonicalKey)) {
+        result.add(next.displayTag);
+      }
     }
   }
 
@@ -956,17 +1042,31 @@ int _compareBaseCandidate(_ScoredCandidate a, _ScoredCandidate b) {
   return a.pick.comic.id.compareTo(b.pick.comic.id);
 }
 
+int _compareSuggestedTagEntries(_SuggestedTagEntry a, _SuggestedTagEntry b) {
+  final byScore = b.score.compareTo(a.score);
+  if (byScore != 0) {
+    return byScore;
+  }
+  final byOrdered = _compareNullableRank(a.orderedRank, b.orderedRank);
+  if (byOrdered != 0) {
+    return byOrdered;
+  }
+  return a.canonicalKey.compareTo(b.canonicalKey);
+}
+
 class _SuggestedTagEntry {
   final String canonicalKey;
   final String displayTag;
   final double score;
   final int? orderedRank;
+  final bool isUbiquitous;
 
   const _SuggestedTagEntry({
     required this.canonicalKey,
     required this.displayTag,
     required this.score,
     required this.orderedRank,
+    this.isUbiquitous = false,
   });
 }
 

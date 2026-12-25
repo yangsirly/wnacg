@@ -112,6 +112,14 @@ const _appCardTheme = CardThemeData(clipBehavior: Clip.antiAlias);
 
 final _origin = ThemeData.light(useMaterial3: false).copyWith(
   cardTheme: _appCardTheme,
+  colorScheme: ColorScheme.light(
+    primary: Colors.blue.shade700,
+    onPrimary: Colors.white,
+    secondary: Colors.blue.shade700,
+    onSecondary: Colors.white,
+    onSurfaceVariant: const Color(0xFF595959),
+  ),
+  primaryColor: Colors.blue.shade700,
   pageTransitionsTheme: appPageTransitionsTheme,
   snackBarTheme: _buildSnackBarTheme(
     backgroundColor: const Color(0xFF2B2B2B),
@@ -122,21 +130,27 @@ final _origin = ThemeData.light(useMaterial3: false).copyWith(
 final _pink = ThemeData.light(useMaterial3: false).copyWith(
   brightness: Brightness.light,
   cardTheme: _appCardTheme,
-  colorScheme: ColorScheme.light(secondary: Colors.pink.shade200),
+  colorScheme: ColorScheme.light(
+    primary: Colors.pink.shade700,
+    onPrimary: Colors.white,
+    secondary: Colors.pink.shade700,
+    onSecondary: Colors.white,
+    onSurfaceVariant: const Color(0xFF594045),
+  ),
   listTileTheme: ListTileThemeData(
     selectedTileColor: Colors.black.withValues(alpha: 0.05),
     selectedColor: Colors.black87,
   ),
   appBarTheme: AppBarTheme(
     systemOverlayStyle: SystemUiOverlayStyle.light,
-    backgroundColor: Colors.pink.shade200,
+    backgroundColor: Colors.pink.shade700,
     foregroundColor: Colors.white,
     iconTheme: const IconThemeData(color: Colors.white),
     actionsIconTheme: const IconThemeData(color: Colors.white),
   ),
   bottomNavigationBarTheme: BottomNavigationBarThemeData(
-    selectedItemColor: Colors.pink[300],
-    unselectedItemColor: Colors.grey[500],
+    selectedItemColor: Colors.pink.shade700,
+    unselectedItemColor: Colors.grey.shade700,
   ),
   dividerColor: Colors.grey.shade200,
   pageTransitionsTheme: appPageTransitionsTheme,
@@ -144,15 +158,15 @@ final _pink = ThemeData.light(useMaterial3: false).copyWith(
     backgroundColor: const Color(0xFF2B2B2B),
     actionTextColor: Colors.pink.shade100,
   ),
-  primaryColor: Colors.pink.shade200,
+  primaryColor: Colors.pink.shade700,
   textSelectionTheme: TextSelectionThemeData(
-    cursorColor: Colors.pink.shade200,
+    cursorColor: Colors.pink.shade700,
     selectionColor: Colors.pink.shade300.withAlpha(150),
-    selectionHandleColor: Colors.pink.shade300.withAlpha(200),
+    selectionHandleColor: Colors.pink.shade700,
   ),
   inputDecorationTheme: InputDecorationTheme(
     focusedBorder: UnderlineInputBorder(
-      borderSide: BorderSide(color: Colors.pink.shade200),
+      borderSide: BorderSide(color: Colors.pink.shade700),
     ),
   ),
 );
@@ -160,7 +174,13 @@ final _pink = ThemeData.light(useMaterial3: false).copyWith(
 final _dark = ThemeData.dark(useMaterial3: false).copyWith(
   brightness: Brightness.dark,
   cardTheme: _appCardTheme,
-  colorScheme: ColorScheme.dark(secondary: Colors.pink.shade200),
+  colorScheme: ColorScheme.dark(
+    primary: Colors.pink.shade200,
+    onPrimary: const Color(0xFF1F1F1F),
+    secondary: Colors.pink.shade200,
+    onSecondary: const Color(0xFF1F1F1F),
+    onSurfaceVariant: const Color(0xFFBDBDBD),
+  ),
   listTileTheme: const ListTileThemeData(
     selectedTileColor: Color(0x1FFFFFFF),
     selectedColor: Colors.white,
@@ -208,6 +228,9 @@ ThemeData _buildNeutralTheme(Brightness brightness) {
         onPrimary: background,
         surface: background,
         onSurface: foreground,
+        onSurfaceVariant: dark
+            ? const Color(0xFFBDBDBD)
+            : const Color(0xFF595959),
       );
   return ThemeData(
     useMaterial3: false,
@@ -239,9 +262,56 @@ const _pinkPresetCode = 'pink';
 const _pinkPresetLabel = '樱花粉';
 const _darkPresetCode = 'dark';
 const _darkPresetLabel = '经典深色';
+const _propertyNameMode = 'theme.mode';
 const _propertyNameLight = 'theme.light';
 const _propertyNameDark = 'theme.dark';
+const _themeModeSystemCode = 'system';
+const _themeModeLightCode = 'light';
+const _themeModeDarkCode = 'dark';
+ThemeMode _themeMode = ThemeMode.system;
 String _themeLight = '', _themeDark = '';
+
+ThemeMode parseThemeModeCode(String code) {
+  switch (code.trim().toLowerCase()) {
+    case _themeModeLightCode:
+      return ThemeMode.light;
+    case _themeModeDarkCode:
+      return ThemeMode.dark;
+    case _themeModeSystemCode:
+    default:
+      return ThemeMode.system;
+  }
+}
+
+String themeModeCode(ThemeMode mode) {
+  switch (mode) {
+    case ThemeMode.light:
+      return _themeModeLightCode;
+    case ThemeMode.dark:
+      return _themeModeDarkCode;
+    case ThemeMode.system:
+      return _themeModeSystemCode;
+  }
+}
+
+String themeModeDisplayName(ThemeMode mode) {
+  switch (mode) {
+    case ThemeMode.system:
+      return '跟随系统';
+    case ThemeMode.light:
+      return '浅色';
+    case ThemeMode.dark:
+      return '深色';
+  }
+}
+
+ThemeMode get themeMode => _themeMode;
+
+Future<void> setThemeMode(ThemeMode mode) async {
+  await methods.saveProperty(k: _propertyNameMode, v: themeModeCode(mode));
+  _themeMode = mode;
+  themeEvent.broadcast();
+}
 
 bool _isNeutralPreset(String code) =>
     code.isEmpty || code == _neutralPresetCode;
@@ -263,6 +333,9 @@ String themeDisplayName(String code) {
 }
 
 Future initTheme() async {
+  _themeMode = parseThemeModeCode(
+    await methods.loadProperty(k: _propertyNameMode),
+  );
   _themeLight = await methods.loadProperty(k: _propertyNameLight);
   _themeDark = await methods.loadProperty(k: _propertyNameDark);
   await loadAppearance();
@@ -331,6 +404,37 @@ ThemeData? _themeByCode(String code, {required bool darkSlot}) {
 
 Event themeEvent = Event();
 
+const Key settingsThemeModeKey = Key('SETTINGS_THEME_MODE_ENTRY');
+const Key settingsLightThemeKey = Key('SETTINGS_LIGHT_THEME_ENTRY');
+const Key settingsDarkThemeKey = Key('SETTINGS_DARK_THEME_ENTRY');
+
+Widget themeModeSetting() {
+  return StatefulBuilder(
+    builder: (context, setState) {
+      return ListTile(
+        key: settingsThemeModeKey,
+        title: const Text('主题模式'),
+        subtitle: Text(themeModeDisplayName(_themeMode)),
+        onTap: () async {
+          final choice = await chooseMapDialog<ThemeMode>(
+            context,
+            title: '选择主题模式',
+            currentValue: _themeMode,
+            values: const {
+              '跟随系统': ThemeMode.system,
+              '浅色': ThemeMode.light,
+              '深色': ThemeMode.dark,
+            },
+          );
+          if (choice == null || !context.mounted) return;
+          await setThemeMode(choice);
+          if (context.mounted) setState(() {});
+        },
+      );
+    },
+  );
+}
+
 Widget lightThemeSetting() => _themeSetting(darkSlot: false);
 
 Widget darkThemeSetting() => _themeSetting(darkSlot: true);
@@ -340,12 +444,13 @@ Widget _themeSetting({required bool darkSlot}) {
     builder: (context, setState) {
       final code = darkSlot ? _themeDark : _themeLight;
       return ListTile(
-        title: Text(darkSlot ? '深色模式主题' : '主题'),
+        key: darkSlot ? settingsDarkThemeKey : settingsLightThemeKey,
+        title: Text(darkSlot ? '深色模式主题' : '浅色模式主题'),
         subtitle: Text(themeDisplayName(code)),
         onTap: () async {
           final choice = await chooseMapDialog<String>(
             context,
-            title: darkSlot ? '选择深色模式主题' : '选择主题',
+            title: darkSlot ? '选择深色模式主题' : '选择浅色模式主题',
             currentValue: _isNeutralPreset(code) ? _neutralPresetCode : code,
             values: darkSlot
                 ? const {
@@ -371,7 +476,19 @@ Widget _themeSetting({required bool darkSlot}) {
           } else {
             _themeLight = stored;
           }
-          if (context.mounted) setState(() {});
+          if (context.mounted) {
+            final activeBrightness = Theme.of(context).brightness;
+            final editedInactiveSlot =
+                (darkSlot && activeBrightness != Brightness.dark) ||
+                (!darkSlot && activeBrightness != Brightness.light);
+            setState(() {});
+            if (editedInactiveSlot) {
+              defaultToast(
+                context,
+                darkSlot ? '已保存深色模式主题，将在深色模式下生效' : '已保存浅色模式主题，将在浅色模式下生效',
+              );
+            }
+          }
           themeEvent.broadcast();
         },
       );
@@ -439,8 +556,9 @@ class _AppearanceSwitchState extends State<_AppearanceSwitch> {
 
   @override
   Widget build(BuildContext context) {
-    return SwitchListTile(
+    return SwitchListTile.adaptive(
       key: widget.tileKey,
+      dense: true,
       title: Text(widget.title),
       subtitle: Text(widget.subtitle),
       value: widget.currentValue(),
@@ -484,19 +602,37 @@ class _AccentColorTileState extends State<_AccentColorTile> {
   @override
   Widget build(BuildContext context) {
     final accent = appearance.accentColor;
+    final colorScheme = Theme.of(context).colorScheme;
+    final swatchColor = accent ?? colorScheme.primary;
     return ListTile(
       key: settingsAccentColorKey,
       title: const Text('自定义强调色'),
       subtitle: Text(accent == null ? '使用默认强调色' : accentHex(accent)),
-      leading: Icon(Icons.color_lens_outlined, color: accent),
       onTap: _busy ? null : () => _change(reset: false),
-      trailing: accent == null
-          ? null
-          : IconButton(
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            key: const ValueKey<String>('settings_accent_color_swatch'),
+            width: 22,
+            height: 22,
+            decoration: BoxDecoration(
+              color: swatchColor,
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: colorScheme.onSurface.withValues(alpha: 0.65),
+                width: 1.5,
+              ),
+            ),
+          ),
+          if (accent != null)
+            IconButton(
               tooltip: '恢复默认强调色',
               onPressed: _busy ? null : () => _change(reset: true),
               icon: const Icon(Icons.restart_alt),
             ),
+        ],
+      ),
     );
   }
 }

@@ -249,6 +249,7 @@ class DiscoverySessionState {
 List<String> buildDiscoveryCandidateTags(
   TagPreferenceProfile profile, {
   int limit = maxDiscoveryCandidateTags,
+  Map<String, int>? tagMaxPages,
 }) {
   if (limit <= 0) {
     return const <String>[];
@@ -273,9 +274,17 @@ List<String> buildDiscoveryCandidateTags(
     }
   }
 
-  addTags(suggestedDiscoveryTags(profile, limit: maxDiscoverySelectedTags));
+  addTags(
+    suggestedDiscoveryTags(
+      profile,
+      limit: maxDiscoverySelectedTags,
+      tagMaxPages: tagMaxPages,
+    ),
+  );
   if (candidates.length < limit) {
-    addTags(suggestedDiscoveryTags(profile, limit: limit));
+    addTags(
+      suggestedDiscoveryTags(profile, limit: limit, tagMaxPages: tagMaxPages),
+    );
   }
   if (candidates.length < limit) {
     addTags(profile.topPositiveTags(limit: limit).map((t) => t.displayTag));
@@ -286,8 +295,9 @@ List<String> buildDiscoveryCandidateTags(
 /// Computes the initial pre-selected subset of suggested tags (max 3).
 List<String> initialSelectedDiscoveryTags(
   TagPreferenceProfile profile,
-  List<String> candidates,
-) {
+  List<String> candidates, {
+  Map<String, int>? tagMaxPages,
+}) {
   final byKey = <String, String>{
     for (final tag in candidates) profile.tagKey(tag): tag,
   };
@@ -296,6 +306,7 @@ List<String> initialSelectedDiscoveryTags(
   for (final raw in suggestedDiscoveryTags(
     profile,
     limit: maxDiscoverySelectedTags,
+    tagMaxPages: tagMaxPages,
   )) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty || profile.isExcluded(trimmed)) {

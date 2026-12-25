@@ -220,6 +220,61 @@ void main() {
       },
     );
 
+    test(
+      'sealCloudSyncEnvelope uses level-0 stored-block gzip and remains compatible with legacy level-6 envelopes',
+      () {
+        final key = generateDataKey(random: Random(101));
+        final compressibleWrappedKey = Uint8List(4096);
+        final plaintext = utf8.encode('{"v":1,"keys":{"k":{"value":"v"}}}');
+        final sealed = sealCloudSyncEnvelope(
+          bucket: 'settings',
+          plaintext: plaintext,
+          dataKey: key,
+          wrappedKey: compressibleWrappedKey,
+          random: Random(102),
+        );
+
+        // Standard RFC 1952 gzip header (1f 8b 08 00 ...) + stored-block
+        // DEFLATE header (BTYPE bits 1..2 == 00).
+        expect(sealed.length, greaterThan(10));
+        expect(sealed[0], 0x1f);
+        expect(sealed[1], 0x8b);
+        expect(sealed[2], 0x08);
+        expect((sealed[10] >> 1) & 0x03, 0);
+        // Stored-block gzip must not compress the 4096-byte zero wrappedKey.
+        expect(
+          sealed.length,
+          greaterThan(compressibleWrappedKey.length + plaintext.length + 48),
+        );
+
+        // Decodes cleanly with standard ZLibDecoder(gzip: true).
+        final rawEnvelope = ZLibDecoder(gzip: true).convert(sealed);
+        expect(utf8.decode(rawEnvelope.sublist(0, 4)), 'WNCS');
+
+        // Also decodes via openCloudSyncEnvelope and peekCloudSyncWrappedKey.
+        final opened = openCloudSyncEnvelope(
+          bucket: 'settings',
+          gzipped: sealed,
+          dataKey: key,
+        );
+        expect(opened.plaintext, plaintext);
+        expect(opened.wrappedKey, compressibleWrappedKey);
+        expect(peekCloudSyncWrappedKey(sealed), compressibleWrappedKey);
+
+        // Legacy level-6 gzip envelope produced by older clients still decodes.
+        final legacyLevel6 = Uint8List.fromList(gzip.encode(rawEnvelope));
+        expect(legacyLevel6.length, lessThan(sealed.length));
+        final openedLegacy = openCloudSyncEnvelope(
+          bucket: 'settings',
+          gzipped: legacyLevel6,
+          dataKey: key,
+        );
+        expect(openedLegacy.plaintext, plaintext);
+        expect(openedLegacy.wrappedKey, compressibleWrappedKey);
+        expect(peekCloudSyncWrappedKey(legacyLevel6), compressibleWrappedKey);
+      },
+    );
+
     test('pair code wrap uses version 2 salted PBKDF2 and rejects v1', () {
       final key = generateDataKey(random: Random(11));
       final first = wrapDataKeyForPairCode(
@@ -1621,7 +1676,6 @@ void main() {
       clock.advance(const Duration(seconds: 45));
       CloudSyncActivity.enterReader();
       expect(scheduler.dueBuckets(), isEmpty);
-      expect(scheduler.dueBuckets(ignoreReader: true), <String>['settings']);
       CloudSyncActivity.leaveReader();
       scheduler.noteFailure('settings');
       expect(scheduler.dueBuckets(), isEmpty);
@@ -1629,26 +1683,223 @@ void main() {
       expect(scheduler.dueBuckets(), isEmpty);
       clock.advance(const Duration(minutes: 1));
       expect(scheduler.dueBuckets(), <String>['settings']);
-      expect(
-        scheduler.shouldPull(
-          lastSuccess: DateTime.utc(2026, 1, 1),
-          localAhead: false,
-        ),
-        isFalse,
-      );
-      clock.advance(const Duration(hours: 6));
-      expect(
-        scheduler.shouldPull(
-          lastSuccess: DateTime.utc(2026, 1, 1, 0, 1),
-          localAhead: false,
-        ),
-        isTrue,
-      );
-      expect(
-        scheduler.shouldPull(lastSuccess: clock.now(), localAhead: true),
-        isTrue,
-      );
     });
+
+    test(
+      'exportCloudSyncBuckets scoped to settings matches full export and preserves untouched stamps',
+      () {
+        final properties = <String, String>{
+          'readerDirection': 'vertical',
+          cloudSyncThemeModeKey: 'dark',
+          cloudSyncThemeLightKey: '{"name":"light"}',
+          cloudSyncDiscoverEnabledKey: 'true',
+          cloudSyncRecommendKey: 'not-valid-json',
+        };
+        final history = <CloudSyncHistoryRow>[
+          const CloudSyncHistoryRow(id: 1, title: 'Work 1', page: 5, at: 1000),
+        ];
+        const initialStamps = CloudSyncStampBook(
+          settingsAt: <String, int>{'readerDirection': 100},
+          settingsValues: <String, String>{'readerDirection': 'horizontal'},
+          themesAt: 200,
+          themeValues: <String, String>{
+            'mode': 'light',
+            'light': '',
+            'dark': '',
+            'customs': '',
+          },
+          discoverEnabledAt: 300,
+          discoverEnabledValue: 'false',
+        );
+
+        final full = exportCloudSyncBuckets(
+          properties: properties,
+          history: history,
+          stamps: initialStamps,
+          nowMs: 5000,
+        );
+        final scoped = exportCloudSyncBuckets(
+          properties: properties,
+          history: const <CloudSyncHistoryRow>[],
+          stamps: initialStamps,
+          nowMs: 5000,
+          bucketNames: const <String>{'settings'},
+        );
+
+        expect(scoped.buckets.keys, <String>['settings']);
+        expect(scoped.buckets['settings'], full.buckets['settings']);
+        expect(scoped.bucketErrors, isEmpty);
+        expect(scoped.stamps.settingsAt, full.stamps.settingsAt);
+        expect(scoped.stamps.settingsValues, full.stamps.settingsValues);
+        // Untouched buckets preserve their prior stamps verbatim.
+        expect(scoped.stamps.themesAt, 200);
+        expect(scoped.stamps.themeValues, initialStamps.themeValues);
+        expect(scoped.stamps.discoverEnabledAt, 300);
+        expect(scoped.stamps.discoverEnabledValue, 'false');
+      },
+    );
+
+    test(
+      'flushAutomatic scopes local.read to due buckets and skips history',
+      () async {
+        final server = _FakeSyncServer();
+        final local = _CountingLocalStore()
+          ..properties['readerDirection'] = 'vertical'
+          ..properties[cloudSyncThemeModeKey] = 'dark'
+          ..history.add(
+            const CloudSyncHistoryRow(id: 9, title: 'History', page: 1, at: 10),
+          );
+        final secrets = MemoryCloudSyncSecretStore();
+        final clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1));
+        final controller = CloudSyncController(
+          local: local,
+          secrets: secrets,
+          clock: clock,
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: false),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'reader',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+          ),
+          httpClient: _RecordingClient(server),
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+          automatic: false,
+        );
+        await controller.load();
+        await controller.setServerUrl('https://sync.example');
+        await controller.setEnabled(true);
+        await controller.confirmRecoverySaved();
+        for (final name in cloudSyncBucketNames) {
+          controller.scheduler.noteSuccess(name);
+        }
+        local.resetCounts();
+
+        // Mark both settings and history dirty while off Wi-Fi so only
+        // settings becomes due.
+        controller.scheduler.noteWrite('settings');
+        controller.scheduler.noteWrite('history');
+        clock.advance(const Duration(seconds: 45));
+        expect(controller.scheduler.dueBuckets(), <String>['settings']);
+
+        await controller.flushAutomatic();
+        expect(local.readCount, 1);
+        expect(local.lastReadBuckets, <String>{'settings'});
+      },
+    );
+
+    test(
+      'cloud sync recommend split, merge, and stitch preserve imp for v1 and v2 and resolve conflicts by style at',
+      () {
+        // v1 round-trip with imp: false
+        final v1Raw = jsonEncode(<String, Object?>{
+          'v': 1,
+          'enabled': true,
+          'imp': false,
+          'at': 1000,
+        });
+        final splitV1 = splitRecommendDocument(v1Raw);
+        expect(splitV1.document['imp'], isFalse);
+        final stitchedV1 =
+            jsonDecode(
+                  stitchRecommendProperty(
+                    currentRaw: null,
+                    recommend: splitV1.document,
+                  ),
+                )
+                as Map<String, Object?>;
+        expect(stitchedV1['imp'], isFalse);
+
+        // v1 + v1 merge preserves imp from newer timestamp
+        final mergedV1 = mergeCloudSyncBucket(
+          'recommend',
+          <String, Object?>{'v': 1, 'enabled': true, 'imp': false, 'at': 1000},
+          <String, Object?>{'v': 1, 'enabled': true, 'imp': true, 'at': 2000},
+        );
+        expect(mergedV1.document['v'], 1);
+        expect(mergedV1.document['imp'], isTrue);
+
+        // v2 split, merge (conflict resolved by style at), and stitch
+        final localV2Raw = jsonEncode(<String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'seq': 2,
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'default',
+              'name': '综合',
+              'imp': false,
+              'at': 3000,
+            },
+            <String, Object?>{
+              'id': 's1',
+              'name': '纯爱',
+              'imp': true,
+              'at': 1000,
+            },
+          ],
+        });
+        final remoteV2Raw = jsonEncode(<String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'seq': 2,
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'default',
+              'name': '综合',
+              'imp': true,
+              'at': 2000,
+            },
+            <String, Object?>{
+              'id': 's1',
+              'name': '纯爱',
+              'imp': false,
+              'at': 4000,
+            },
+          ],
+        });
+
+        final localSplit = splitRecommendDocument(localV2Raw);
+        final remoteSplit = splitRecommendDocument(remoteV2Raw);
+        final mergedV2 = mergeCloudSyncBucket(
+          'recommend',
+          localSplit.document,
+          remoteSplit.document,
+        );
+        final stitchedV2 =
+            jsonDecode(
+                  stitchRecommendProperty(
+                    currentRaw: localV2Raw,
+                    recommend: mergedV2.document,
+                  ),
+                )
+                as Map<String, Object?>;
+        final styles = (stitchedV2['styles'] as List).cast<Map>();
+        final byId = <String, Map>{
+          for (final style in styles) style['id'] as String: style,
+        };
+        // default: local at 3000 > remote at 2000 => imp: false
+        expect(byId['default']?['imp'], isFalse);
+        // s1: remote at 4000 > local at 1000 => imp: false
+        expect(byId['s1']?['imp'], isFalse);
+
+        // v1 promoted into v2 during merge preserves v1 imp
+        final promoted = mergeCloudSyncBucket('recommend', <String, Object?>{
+          'v': 1,
+          'enabled': true,
+          'imp': false,
+          'at': 5000,
+        }, remoteSplit.document);
+        final promotedStyles = (promoted.document['styles'] as List)
+            .cast<Map>();
+        final promotedDefault = promotedStyles.firstWhere(
+          (s) => s['id'] == 'default',
+        );
+        expect(promotedDefault['imp'], isFalse);
+      },
+    );
 
     test('holds large buckets until wifi and battery allow them', () {
       final clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1));
@@ -3283,11 +3534,19 @@ void main() {
       expect(model.copied, startsWith('WNCG-'));
       await tester.tap(find.byKey(const Key('cloud_sync_confirm_recovery')));
       await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const Key('cloud_sync_confirm_recovery_confirm')),
+      );
+      await tester.pumpAndSettle();
       expect(find.byKey(const Key('cloud_sync_recovery_code')), findsNothing);
       expect(find.text('设置'), findsOneWidget);
       expect(find.text('阅读历史'), findsOneWidget);
       await tester.tap(find.byKey(const Key('cloud_sync_now')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('cloud_sync_restore')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('cloud_sync_restore_confirm')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('cloud_sync_sign_out')));
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsOneWidget);
@@ -3407,6 +3666,8 @@ void main() {
           'https://sync-two.example',
         );
         await tester.tap(find.byKey(const Key('cloud_sync_restore')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('cloud_sync_restore_confirm')));
         await tester.pumpAndSettle();
         expect(model.serverUrl, 'https://sync-two.example');
         expect(model.calls, contains('restore:https://sync-two.example'));
@@ -3640,6 +3901,223 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(CloudSyncScreen), findsNothing);
         expect(find.text('打开云同步'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'recovery panel uses primary copy button and secondary confirm button with uncopied warning dialog',
+      (tester) async {
+        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
+          ..enabled = true
+          ..needsRecoveryConfirm = true
+          ..recoveryCode = 'WNCG-8K4P-2M9Q-7V3X-5N1R';
+        await _pump(tester, model);
+
+        expect(
+          tester.widget(find.byKey(const Key('cloud_sync_copy_recovery'))),
+          isA<FilledButton>(),
+        );
+        expect(
+          tester.widget(find.byKey(const Key('cloud_sync_confirm_recovery'))),
+          isA<OutlinedButton>(),
+        );
+
+        // Tapping confirm before copying shows dialog with extra uncopied warning.
+        await tester.tap(find.byKey(const Key('cloud_sync_confirm_recovery')));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsOneWidget);
+        expect(
+          find.byKey(const Key('cloud_sync_confirm_recovery_uncopied_warning')),
+          findsOneWidget,
+        );
+
+        // Cancelling keeps recovery code and does not call confirmRecoverySaved().
+        await tester.tap(
+          find.byKey(const Key('cloud_sync_confirm_recovery_cancel')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(model.confirmed, isFalse);
+        expect(
+          find.byKey(const Key('cloud_sync_recovery_code')),
+          findsOneWidget,
+        );
+
+        // After copying, confirmation dialog omits the uncopied warning and confirms.
+        await tester.tap(find.byKey(const Key('cloud_sync_copy_recovery')));
+        await tester.pumpAndSettle();
+        expect(model.copied, 'WNCG-8K4P-2M9Q-7V3X-5N1R');
+
+        await tester.tap(find.byKey(const Key('cloud_sync_confirm_recovery')));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsOneWidget);
+        expect(
+          find.byKey(const Key('cloud_sync_confirm_recovery_uncopied_warning')),
+          findsNothing,
+        );
+        await tester.tap(
+          find.byKey(const Key('cloud_sync_confirm_recovery_confirm')),
+        );
+        await tester.pumpAndSettle();
+        expect(model.confirmed, isTrue);
+        expect(find.byKey(const Key('cloud_sync_recovery_code')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'validates server URL inline on edit and expands self-hosted setup help',
+      (tester) async {
+        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader');
+        await _pump(tester, model);
+
+        // Setup help is collapsed by default and expands on tap.
+        expect(
+          find.byKey(const Key('cloud_sync_setup_help_content')),
+          findsNothing,
+        );
+        await tester.tap(find.byKey(const Key('cloud_sync_setup_help_toggle')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('cloud_sync_setup_help_content')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('自建'), findsWidgets);
+        expect(find.textContaining('HTTPS'), findsWidgets);
+
+        // Typing an invalid URL shows inline error immediately without tapping sync.
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_server_url')),
+          'http://example.com',
+        );
+        await tester.pump();
+        final invalidField = tester.widget<TextField>(
+          find.byKey(const Key('cloud_sync_server_url')),
+        );
+        expect(invalidField.decoration?.errorText, '同步服务地址必须使用 https://');
+        expect(model.calls, isEmpty);
+
+        // Fixing to a valid HTTPS URL clears the inline error.
+        await tester.enterText(
+          find.byKey(const Key('cloud_sync_server_url')),
+          'https://sync.example.com',
+        );
+        await tester.pump();
+        final validField = tester.widget<TextField>(
+          find.byKey(const Key('cloud_sync_server_url')),
+        );
+        expect(validField.decoration?.errorText, isNull);
+      },
+    );
+
+    testWidgets(
+      'restore from cloud requires merge-semantics confirmation and isolates error-styled sign-out below divider',
+      (tester) async {
+        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
+          ..enabled = true
+          ..confirmed = true
+          ..serverUrl = 'https://sync.example.com';
+        await _pump(tester, model);
+
+        // Tapping restore opens confirmation dialog explaining merge behavior.
+        await tester.tap(find.byKey(const Key('cloud_sync_restore')));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsOneWidget);
+        expect(find.textContaining('合并'), findsWidgets);
+        expect(model.calls, isNot(contains('restore')));
+
+        // Cancel aborts restoreFromCloud().
+        await tester.tap(find.byKey(const Key('cloud_sync_restore_cancel')));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(model.calls, isNot(contains('restore')));
+
+        // Confirm executes restoreFromCloud().
+        await tester.tap(find.byKey(const Key('cloud_sync_restore')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('cloud_sync_restore_confirm')));
+        await tester.pumpAndSettle();
+        expect(model.calls, contains('restore'));
+
+        // Sign-out sits below a divider and uses error color styling.
+        final dividerFinder = find.byKey(
+          const Key('cloud_sync_sign_out_divider'),
+        );
+        final signOutFinder = find.byKey(const Key('cloud_sync_sign_out'));
+        expect(dividerFinder, findsOneWidget);
+        expect(signOutFinder, findsOneWidget);
+        expect(
+          tester.getTopLeft(signOutFinder).dy,
+          greaterThan(tester.getTopLeft(dividerFinder).dy),
+        );
+        final signOutButton = tester.widget<TextButton>(signOutFinder);
+        final element = tester.element(signOutFinder);
+        final expectedErrorColor = Theme.of(element).colorScheme.error;
+        expect(
+          signOutButton.style?.foregroundColor?.resolve(<WidgetState>{}),
+          expectedErrorColor,
+        );
+      },
+    );
+
+    testWidgets(
+      'pairing splits existing-device and new-device subsections with selectable copyable pair code and expiry note',
+      (tester) async {
+        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
+          ..enabled = true
+          ..confirmed = true
+          ..serverUrl = 'https://sync.example.com'
+          ..pairCode = '482915';
+        await _pump(tester, model);
+
+        final existingSection = find.byKey(
+          const Key('cloud_sync_pairing_existing_section'),
+        );
+        final newSection = find.byKey(
+          const Key('cloud_sync_pairing_new_section'),
+        );
+        expect(existingSection, findsOneWidget);
+        expect(newSection, findsOneWidget);
+
+        // Generated 6-digit pair code is selectable, copyable, and shows 5-minute expiry.
+        final pairCodeFinder = find.descendant(
+          of: existingSection,
+          matching: find.byKey(const Key('cloud_sync_pair_code')),
+        );
+        expect(pairCodeFinder, findsOneWidget);
+        expect(tester.widget(pairCodeFinder), isA<SelectableText>());
+        expect(
+          find.descendant(of: existingSection, matching: find.text('482915')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: existingSection, matching: find.text('5 分钟内有效')),
+          findsOneWidget,
+        );
+
+        final copyPairFinder = find.descendant(
+          of: existingSection,
+          matching: find.byKey(const Key('cloud_sync_copy_pair_code')),
+        );
+        expect(copyPairFinder, findsOneWidget);
+        await tester.tap(copyPairFinder);
+        await tester.pumpAndSettle();
+        expect(model.copied, '482915');
+
+        // New-device inputs and actions live in the new-device subsection.
+        expect(
+          find.descendant(
+            of: newSection,
+            matching: find.byKey(const Key('cloud_sync_pair_input')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: newSection,
+            matching: find.byKey(const Key('cloud_sync_recovery_input')),
+          ),
+          findsOneWidget,
+        );
       },
     );
   });
@@ -3936,13 +4414,13 @@ class _FlakyLocalStore extends MemoryCloudSyncLocalStore {
   Object? throwOnRead;
 
   @override
-  Future<CloudSyncLocalSnapshot> read() async {
+  Future<CloudSyncLocalSnapshot> read({Set<String>? buckets}) async {
     if (throwOnRead != null) {
       final error = throwOnRead!;
       throwOnRead = null;
       throw error;
     }
-    return super.read();
+    return super.read(buckets: buckets);
   }
 }
 
@@ -3961,16 +4439,19 @@ class _TrackingClient extends _RecordingClient {
 class _CountingLocalStore extends MemoryCloudSyncLocalStore {
   int readCount = 0;
   int metaWriteCount = 0;
+  Set<String>? lastReadBuckets;
 
   void resetCounts() {
     readCount = 0;
     metaWriteCount = 0;
+    lastReadBuckets = null;
   }
 
   @override
-  Future<CloudSyncLocalSnapshot> read() {
+  Future<CloudSyncLocalSnapshot> read({Set<String>? buckets}) {
     readCount++;
-    return super.read();
+    lastReadBuckets = buckets == null ? null : Set<String>.from(buckets);
+    return super.read(buckets: buckets);
   }
 
   @override

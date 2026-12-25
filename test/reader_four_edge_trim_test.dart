@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,6 +42,38 @@ Uint8List _lumaToRgba(Uint8List luma) {
     rgba[off + 3] = 255;
   }
   return rgba;
+}
+
+Future<void> _writeRgbaPng(
+  File file,
+  Uint8List rgba,
+  int width,
+  int height,
+) async {
+  final completer = Completer<ui.Image>();
+  ui.decodeImageFromPixels(
+    rgba,
+    width,
+    height,
+    ui.PixelFormat.rgba8888,
+    completer.complete,
+  );
+  final image = await completer.future;
+  try {
+    final pngBytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    if (pngBytes == null) {
+      throw StateError('Failed to encode test PNG');
+    }
+    await file.writeAsBytes(
+      pngBytes.buffer.asUint8List(
+        pngBytes.offsetInBytes,
+        pngBytes.lengthInBytes,
+      ),
+      flush: true,
+    );
+  } finally {
+    image.dispose();
+  }
 }
 
 void main() {
@@ -224,5 +259,130 @@ void main() {
         }
       });
     });
+  });
+
+  group('Root-isolate thumbnail margin detection and cache invalidation', () {
+    Directory? tempDir;
+
+    setUp(() async {
+      clearResolvedImageMemoryCache();
+      debugReaderTrimRgbaScanner = null;
+      tempDir = await Directory.systemTemp.createTemp('wnacg_trim_root_test_');
+    });
+
+    tearDown(() async {
+      debugReaderTrimRgbaScanner = null;
+      clearResolvedImageMemoryCache();
+      if (tempDir != null && tempDir!.existsSync()) {
+        await tempDir!.delete(recursive: true);
+      }
+    });
+
+    test(
+      'runs directly on root isolate without spawning per-page isolates and invalidates on clearResolvedImageMemoryCache',
+      () async {
+        const width = 50;
+        const height = 100;
+        final gray = _makeGrayscaleImage(
+          width: width,
+          height: height,
+          bg: 252,
+          leftMargin: 5,
+          rightMargin: 3,
+          topMargin: 10,
+          bottomMargin: 5,
+        );
+        final expected = detectReaderTrimMargins(
+          grayscale: gray,
+          width: width,
+          height: height,
+        );
+        final pageFile = File('${tempDir!.path}/page_1.png');
+        await _writeRgbaPng(pageFile, _lumaToRgba(gray), width, height);
+
+        final rootIsolate = Isolate.current;
+        var scanCount = 0;
+        Isolate? scannerIsolate;
+        debugReaderTrimRgbaScanner = (args) {
+          scanCount++;
+          scannerIsolate = Isolate.current;
+          return detectReaderTrimFromRgba(args);
+        };
+
+        final first = await debugDetectReaderTrimForPath(pageFile.path);
+        expect(first, expected);
+        expect(scanCount, 1);
+        expect(identical(scannerIsolate, rootIsolate), isTrue);
+
+        // Second call should hit _readerTrimCache without re-scanning.
+        final cached = await debugDetectReaderTrimForPath(pageFile.path);
+        expect(cached, expected);
+        expect(scanCount, 1);
+
+        // Clearing the memory cache must invalidate _readerTrimCache and re-scan.
+        final updatedGray = _makeGrayscaleImage(
+          width: width,
+          height: height,
+          bg: 252,
+          leftMargin: 6,
+          rightMargin: 6,
+          topMargin: 8,
+          bottomMargin: 8,
+        );
+        final updatedExpected = detectReaderTrimMargins(
+          grayscale: updatedGray,
+          width: width,
+          height: height,
+        );
+        await _writeRgbaPng(pageFile, _lumaToRgba(updatedGray), width, height);
+
+        clearResolvedImageMemoryCache();
+        final afterClear = await debugDetectReaderTrimForPath(pageFile.path);
+        expect(afterClear, updatedExpected);
+        expect(scanCount, 2);
+        expect(identical(scannerIsolate, rootIsolate), isTrue);
+      },
+    );
+
+    test(
+      'handles missing files safely and completes an 18-page burst without drops',
+      () async {
+        expect(
+          await debugDetectReaderTrimForPath('${tempDir!.path}/missing.png'),
+          isNull,
+        );
+
+        const width = 50;
+        const height = 100;
+        final gray = _makeGrayscaleImage(
+          width: width,
+          height: height,
+          bg: 252,
+          leftMargin: 5,
+          rightMargin: 5,
+          topMargin: 10,
+          bottomMargin: 10,
+        );
+        final expected = detectReaderTrimMargins(
+          grayscale: gray,
+          width: width,
+          height: height,
+        );
+        final rgba = _lumaToRgba(gray);
+
+        // 2 active slots + 16 queued waiters = 18 concurrent requests.
+        final files = <File>[];
+        for (var i = 0; i < 18; i++) {
+          final file = File('${tempDir!.path}/burst_$i.png');
+          await _writeRgbaPng(file, rgba, width, height);
+          files.add(file);
+        }
+
+        final results = await Future.wait(
+          files.map((f) => debugDetectReaderTrimForPath(f.path)),
+        );
+        expect(results, everyElement(expected));
+      },
+    );
   });
 }

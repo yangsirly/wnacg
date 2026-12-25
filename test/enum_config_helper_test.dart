@@ -14,6 +14,7 @@ import 'package:wnacg/configs/pager_view_mode.dart';
 import 'package:wnacg/configs/reader_background.dart';
 import 'package:wnacg/configs/reader_controller_type.dart';
 import 'package:wnacg/configs/reader_direction.dart';
+import 'package:wnacg/configs/reader_orientation.dart';
 import 'package:wnacg/configs/reader_slider_position.dart';
 import 'package:wnacg/configs/reader_two_page_direction.dart';
 import 'package:wnacg/configs/two_page_direction.dart';
@@ -427,6 +428,14 @@ void main() {
         await writeProperty('appOrientation', ' landscape ');
         await initAppOrientation();
         expect(currentAppOrientation, AppOrientation.landscape);
+
+        await writeProperty(readerOrientationProperty, ' lockedLandscape ');
+        await initReaderOrientation();
+        expect(currentReaderOrientation, ReaderOrientation.lockedLandscape);
+
+        await writeProperty(readerOrientationProperty, 'invalid_orientation');
+        await initReaderOrientation();
+        expect(currentReaderOrientation, ReaderOrientation.free);
 
         await writeProperty(readerBackgroundProperty, '  white  ');
         await initReaderBackground();

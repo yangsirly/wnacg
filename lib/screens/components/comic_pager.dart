@@ -1096,6 +1096,26 @@ mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
   }
 }
 
+class ComicPagerFilterEmptyContext {
+  final int totalLoadedCount;
+  final int loadedPages;
+  final int maxPage;
+  final bool hasMorePages;
+  final bool isLoadingNextPage;
+  final Object? loadNextPageError;
+  final VoidCallback? onLoadNextPage;
+
+  const ComicPagerFilterEmptyContext({
+    required this.totalLoadedCount,
+    required this.loadedPages,
+    required this.maxPage,
+    required this.hasMorePages,
+    required this.isLoadingNextPage,
+    this.loadNextPageError,
+    this.onLoadNextPage,
+  });
+}
+
 class ComicPager extends StatefulWidget {
   /// Opt in only for Updates. Include origin + effective filter identity, and
   /// key the pager by the same scope. Null leaves ranking/search/shelf untouched.
@@ -1114,7 +1134,10 @@ class ComicPager extends StatefulWidget {
   final bool Function(ComicSimple item)? itemFilter;
   final VoidCallback? onClearFilter;
   final String? filterEmptyTitle;
-  final Widget Function(BuildContext context, int totalLoadedCount)?
+  final Widget Function(
+    BuildContext context,
+    ComicPagerFilterEmptyContext filterContext,
+  )?
   filterEmptyBuilder;
   final ComicPagerController? controller;
   // Opt-in cursor lists may advance only by an explicit adjacent Next action.
@@ -1407,7 +1430,10 @@ abstract class _ComicPagerModeWidget extends StatefulWidget {
   final bool Function(ComicSimple item)? itemFilter;
   final VoidCallback? onClearFilter;
   final String? filterEmptyTitle;
-  final Widget Function(BuildContext context, int totalLoadedCount)?
+  final Widget Function(
+    BuildContext context,
+    ComicPagerFilterEmptyContext filterContext,
+  )?
   filterEmptyBuilder;
   final ComicPagerController? controller;
   // Opt-in cursor lists may advance only by an explicit adjacent Next action.
@@ -1462,6 +1488,10 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
   bool _pendingSilentRefresh = false;
 
   final List<ComicSimple> _data = [];
+  int _dataVersion = 0;
+  int _cachedVisibleDataVersion = -1;
+  bool Function(ComicSimple item)? _cachedItemFilter;
+  List<ComicSimple>? _cachedVisibleData;
   final Set<String> _removedDuringLoad = <String>{};
   final Map<String, bool> _viewedMap = {};
 
@@ -1501,12 +1531,26 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
 
   bool get _canMoveItems => widget.onMoveItems != null;
 
+  void _markDataChanged() {
+    _dataVersion++;
+    _cachedVisibleData = null;
+  }
+
   List<ComicSimple> get _visibleData {
     final filter = widget.itemFilter;
-    if (filter == null) {
-      return _data;
+    final cached = _cachedVisibleData;
+    if (cached != null &&
+        _cachedVisibleDataVersion == _dataVersion &&
+        identical(_cachedItemFilter, filter)) {
+      return cached;
     }
-    return _data.where(filter).toList(growable: false);
+    final computed = filter == null
+        ? _data
+        : _data.where(filter).toList(growable: false);
+    _cachedVisibleData = computed;
+    _cachedVisibleDataVersion = _dataVersion;
+    _cachedItemFilter = filter;
+    return computed;
   }
 
   bool get _isHistoryPager =>
@@ -1736,6 +1780,9 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
         _onBeforeRemoveItemsFromData(movedKeys);
         _data.removeWhere((item) => movedKeys.contains(_comicItemKey(item)));
         final removedAnyFromCurrent = _data.length != oldLength;
+        if (removedAnyFromCurrent) {
+          _markDataChanged();
+        }
         shouldReload = _reconcileAfterItemsRemoved(
           removedAnyFromCurrent: removedAnyFromCurrent,
           stale: stale,
@@ -1830,6 +1877,9 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
         _onBeforeRemoveItemsFromData(removedKeys);
         _data.removeWhere((item) => removedKeys.contains(_comicItemKey(item)));
         final removedAnyFromCurrent = _data.length != oldLength;
+        if (removedAnyFromCurrent) {
+          _markDataChanged();
+        }
         if (_selected != null) {
           _updateSelected(
             _nextSelectionAfterDelete(
@@ -2560,6 +2610,9 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
         _loadedPagesInStream++;
       }
       _data.addAll(uniqueComics);
+      if (uniqueComics.isNotEmpty) {
+        _markDataChanged();
+      }
       if (viewedMarks != null && viewedMarks.isNotEmpty) {
         _viewedMap.addAll(viewedMarks);
       }
@@ -2779,6 +2832,7 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
         _data
           ..clear()
           ..addAll(uniqueComics);
+        _markDataChanged();
         if (viewedMarks != null) {
           _viewedMap
             ..clear()
@@ -3251,6 +3305,7 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
     _refetchPrevPageForShift = false;
     _hasLoadedOnce = false;
     _data.clear();
+    _markDataChanged();
     _seenComicIds.clear();
     _positionByComic.clear();
     _nextPage = page;
@@ -3321,6 +3376,17 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
     );
   }
 
+  void _loadNextPageManually() {
+    if (_joining || _refreshing || _nextPage > _maxPage) {
+      return;
+    }
+    _recovery.clear();
+    _retryOnNetworkReturn = false;
+    _networkEstimator.resetBackoffOnManualAction();
+    _autoPrefetchAttempts.remove(_effectiveNextPageToFetch);
+    unawaited(_join());
+  }
+
   Future<void> _handleSwitchMirror() async {
     final changed = await chooseHost(context);
     if (!changed || !widget.refreshOnHostChange || !mounted) {
@@ -3368,10 +3434,20 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
     }
     final visibleData = _visibleData;
     if (visibleData.isEmpty && widget.itemFilter != null) {
+      final hasMorePages = _hasLoadedOnce && _nextPage <= _maxPage;
+      final filterContext = ComicPagerFilterEmptyContext(
+        totalLoadedCount: _data.length,
+        loadedPages: (_nextPage - 1).clamp(0, _maxPage),
+        maxPage: _maxPage,
+        hasMorePages: hasMorePages,
+        isLoadingNextPage: _joining,
+        loadNextPageError: !_joining && !_joinSuccess ? _joinError : null,
+        onLoadNextPage: hasMorePages ? _loadNextPageManually : null,
+      );
       return RefreshIndicator(
         onRefresh: _onRefresh,
         child:
-            widget.filterEmptyBuilder?.call(context, _data.length) ??
+            widget.filterEmptyBuilder?.call(context, filterContext) ??
             _buildFilterEmptyView(
               context,
               title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
@@ -3450,14 +3526,25 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
               ),
             ),
           ),
-          if (widget.sequentialOnly && _hasLoadedOnce && _nextPage <= _maxPage)
+          if ((widget.sequentialOnly ||
+                  (_data.isNotEmpty &&
+                      visibleData.isEmpty &&
+                      widget.itemFilter != null)) &&
+              _hasLoadedOnce &&
+              _nextPage <= _maxPage)
             _buildPagerBarAction(
               key: comicPagerLoadMoreKey,
               label: '下一页',
-              onTap: _joining || _refreshing || !_joinSuccess
+              onTap:
+                  _joining ||
+                      _refreshing ||
+                      (widget.sequentialOnly && !_joinSuccess)
                   ? null
-                  : () => unawaited(_join()),
-              color: _joining || _refreshing || !_joinSuccess
+                  : _loadNextPageManually,
+              color:
+                  _joining ||
+                      _refreshing ||
+                      (widget.sequentialOnly && !_joinSuccess)
                   ? disabledColor
                   : null,
             ),
@@ -3771,6 +3858,7 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
       _data
         ..clear()
         ..addAll(comics);
+      _markDataChanged();
       if (viewedMarks != null) {
         _viewedMap
           ..clear()
@@ -4201,7 +4289,20 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
                   onRefresh: _onPullRefresh,
                 )
               : (visibleData.isEmpty && widget.itemFilter != null)
-              ? (widget.filterEmptyBuilder?.call(context, _data.length) ??
+              ? (widget.filterEmptyBuilder?.call(
+                      context,
+                      ComicPagerFilterEmptyContext(
+                        totalLoadedCount: _data.length,
+                        loadedPages: _currentPage,
+                        maxPage: _maxPage,
+                        hasMorePages: _currentPage < _maxPage,
+                        isLoadingNextPage: _loading,
+                        loadNextPageError: _error,
+                        onLoadNextPage: _currentPage < _maxPage
+                            ? _loadNextPageManually
+                            : null,
+                      ),
+                    ) ??
                     _buildFilterEmptyView(
                       context,
                       title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
@@ -4238,6 +4339,14 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
         ),
       ),
     );
+  }
+
+  void _loadNextPageManually() {
+    if (_loading || _refreshing || _currentPage >= _maxPage) {
+      return;
+    }
+    _currentPage = _currentPage + 1;
+    unawaited(_load(allowPrefetchReuse: true));
   }
 
   Future<void> _onJump() async {

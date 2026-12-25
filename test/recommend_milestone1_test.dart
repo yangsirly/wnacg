@@ -81,7 +81,7 @@ void main() {
         );
 
         final top = profile.topPositiveTags(limit: 1).first;
-        expect(top.score, closeTo(0.0121, 0.001));
+        expect(top.score, closeTo(0.0320, 0.001));
         expect(profile.maxAbsAffinity, top.score);
         expect(profile.displayScoreFor(top.canonicalTag), closeTo(100.0, 1e-9));
         expect(

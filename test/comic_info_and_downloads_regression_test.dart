@@ -11,6 +11,7 @@ import 'package:http/testing.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/downloads.dart' as downloads;
 import 'package:wnacg/backend/favorite_membership.dart';
+import 'package:wnacg/backend/jm_id_lookup.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/commons.dart';
@@ -20,6 +21,7 @@ import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart' as login_state;
 import 'package:wnacg/configs/themes.dart' as app_themes;
 import 'package:wnacg/screens/comic_info_screen.dart';
+import 'package:wnacg/screens/comic_reader_screen.dart';
 import 'package:wnacg/screens/components/comic_detail_overview.dart';
 import 'package:wnacg/screens/components/favorite_folder_picker.dart';
 import 'package:wnacg/screens/downloads_screen.dart';
@@ -961,7 +963,7 @@ void main() {
     });
 
     testWidgets(
-      'AppBar copy-link button and #<id> chip copy canonical URL and raw ID with SnackBar confirmation',
+      'AppBar copy-link button works, wnacg #<id> is hidden, and start reading triggers non-blocking async JM lookup',
       (tester) async {
         final copied = <String>[];
         tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -976,7 +978,19 @@ void main() {
             return null;
           },
         );
+        final jmStorage = <String, String>{};
+        final jmCompleter = Completer<String?>();
+        var jmLookupCalls = 0;
+        configureJmIdLookupForTest(
+          loadProperty: (key) async => jmStorage[key] ?? '',
+          saveProperty: (key, value) async => jmStorage[key] = value,
+          resolver: ({required title, author}) {
+            jmLookupCalls++;
+            return jmCompleter.future;
+          },
+        );
         addTearDown(() {
+          resetJmIdLookupForTest();
           tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
             SystemChannels.platform,
             null,
@@ -988,8 +1002,9 @@ void main() {
         );
 
         await tester.pumpWidget(
-          const MaterialApp(
-            home: ComicInfoScreen(
+          MaterialApp(
+            navigatorObservers: [routeObserver],
+            home: const ComicInfoScreen(
               ComicSimple(
                 id: 318492,
                 cover: '',
@@ -1000,6 +1015,10 @@ void main() {
           ),
         );
         await _settleAsync(tester);
+
+        // wnacg #<id> chip must NOT be displayed.
+        expect(find.text('#318492'), findsNothing);
+        expect(find.byKey(comicDetailOverviewJmIdChipKey), findsNothing);
 
         // Tap AppBar copy-link button.
         final linkBtn = find.byKey(comicInfoCopyLinkButtonKey);
@@ -1012,15 +1031,31 @@ void main() {
         );
         expect(find.text('已复制链接'), findsOneWidget);
 
-        // Tap #<id> chip.
-        final idChip = find.byKey(comicDetailOverviewIdChipKey);
-        expect(idChip, findsOneWidget);
-        await tester.tap(idChip);
-        await tester.pumpAndSettle();
-        expect(copied.last, '318492');
-        expect(find.text('已复制编号 #318492'), findsOneWidget);
+        // Start reading must open reader immediately without waiting for JM lookup.
+        final startBtn = find.text('开始阅读');
+        expect(startBtn, findsOneWidget);
+        await tester.tap(startBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(jmLookupCalls, 1);
+        expect(find.byType(ComicReaderScreen), findsOneWidget);
 
-        // Non-positive ID disables copy-link button and hides #<id> chip.
+        // Resolve JM lookup while reader is open, then return to detail page.
+        jmCompleter.complete('654321');
+        await _settleAsync(tester);
+        Navigator.of(tester.element(find.byType(Scaffold).last)).pop();
+        await _settleAsync(tester);
+        await tester.pump(const Duration(milliseconds: 500));
+
+        final jmChip = find.byKey(comicDetailOverviewJmIdChipKey);
+        expect(jmChip, findsOneWidget);
+        expect(find.text('JM654321'), findsOneWidget);
+        await tester.tap(jmChip);
+        await tester.pumpAndSettle();
+        expect(copied.last, 'JM654321');
+        expect(find.text('已复制 JM654321'), findsOneWidget);
+
+        // Non-positive ID disables copy-link button and hides JM chip.
         await tester.pumpWidget(
           const MaterialApp(
             key: ValueKey('invalid-id-detail'),
@@ -1034,7 +1069,52 @@ void main() {
           find.byKey(comicInfoCopyLinkButtonKey),
         );
         expect(disabledBtn.onPressed, isNull);
-        expect(find.byKey(comicDetailOverviewIdChipKey), findsNothing);
+        expect(find.byKey(comicDetailOverviewJmIdChipKey), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'failed background JM lookup stays silently hidden without error SnackBar',
+      (tester) async {
+        final jmStorage = <String, String>{};
+        configureJmIdLookupForTest(
+          loadProperty: (key) async => jmStorage[key] ?? '',
+          saveProperty: (key, value) async => jmStorage[key] = value,
+          resolver: ({required title, author}) async {
+            throw Exception('JM unavailable');
+          },
+        );
+        addTearDown(resetJmIdLookupForTest);
+
+        site.setSiteHttpClient(
+          MockClient((request) async => _utf8Html(_validDetailHtml)),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: [routeObserver],
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: 318493,
+                cover: '',
+                title: 'JM 失败静默测试',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await _settleAsync(tester);
+
+        await tester.tap(find.text('开始阅读'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await _settleAsync(tester);
+        Navigator.of(tester.element(find.byType(Scaffold).last)).pop();
+        await _settleAsync(tester);
+
+        expect(find.byKey(comicDetailOverviewJmIdChipKey), findsNothing);
+        expect(find.textContaining(RegExp(r'^JM\d+$')), findsNothing);
+        expect(find.byType(SnackBar), findsNothing);
       },
     );
   });

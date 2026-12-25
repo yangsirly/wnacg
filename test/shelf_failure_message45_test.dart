@@ -67,10 +67,7 @@ Future<void> _pumpTicks(WidgetTester tester, [int count = 8]) async {
   }
 }
 
-Future<void> _tapRetry(
-  WidgetTester tester,
-  PagerControllerMode mode,
-) async {
+Future<void> _tapRetry(WidgetTester tester, PagerControllerMode mode) async {
   if (mode == PagerControllerMode.stream) {
     await tester.tap(find.byKey(comicPagerRetryKey));
   } else {
@@ -102,10 +99,7 @@ void main() {
         final semanticsHandle = tester.ensureSemantics();
         try {
           await tester.runAsync(() async {
-            await writeProperty(
-              'pager_controller_mode',
-              mode.toString(),
-            );
+            await writeProperty('pager_controller_mode', mode.toString());
             await initPagerControllerMode();
           });
 
@@ -168,7 +162,7 @@ void main() {
               error: StateError(_sensitiveError('unexpected Dart failure')),
               message: mode == PagerControllerMode.stream
                   ? '加载失败'
-                  : '啊哦, 被玩坏了',
+                  : '内容加载失败，请稍后重试',
               isNetwork: false,
             ),
             (
@@ -287,7 +281,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('页面结构无法确认，请稍后重试'), findsOneWidget);
-        expect(find.text('啊哦, 被玩坏了'), findsNothing);
+        expect(find.text('内容加载失败，请稍后重试'), findsNothing);
         expect(find.text('(点击刷新)'), findsOneWidget);
         _expectNoLeak(tester);
         expect(tester.takeException(), isNull);
@@ -307,7 +301,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.text('啊哦, 被玩坏了'), findsOneWidget);
+        expect(find.text('内容加载失败，请稍后重试'), findsOneWidget);
         expect(find.text('页面结构无法确认，请稍后重试'), findsNothing);
         expect(find.text('(点击刷新)'), findsOneWidget);
         _expectNoLeak(tester);

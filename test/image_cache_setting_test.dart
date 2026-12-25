@@ -56,7 +56,7 @@ void main() {
     await initShowViewedMark();
     await initAppOrientation();
     await initViewLogClean();
-    await initAutoClean();
+    await initAutoCleanConfig();
   }
 
   Future<void> pumpUntil(
@@ -81,7 +81,7 @@ void main() {
     double delta = 200,
   }) async {
     final scrollable = find.descendant(
-      of: find.byType(SettingsScreen),
+      of: find.byType(SettingsCategoryScreen),
       matching: find.byType(Scrollable),
     );
     await tester.scrollUntilVisible(target, delta, scrollable: scrollable);
@@ -426,23 +426,30 @@ void main() {
             ),
           );
 
-          // Push SettingsScreen with animations enabled: staged reveal still keeps Frame 0 empty.
+          // Push SettingsScreen with animations enabled: hub renders the 6 categories immediately.
           await tester.tap(find.text('OpenSettings'));
           await tester.pump();
           expect(
             find.byType(SettingsScreen, skipOffstage: false),
             findsOneWidget,
           );
-          expect(find.byType(ListTile, skipOffstage: false), findsNothing);
-
           await tester.pumpAndSettle();
 
-          // High-refresh entry remains intact.
+          // High-refresh entry remains intact under 外观与显示.
+          await tester.tap(find.byKey(settingsCategoryAppearanceKey));
+          await tester.pumpAndSettle();
           final refreshTile = find.widgetWithText(ListTile, '屏幕刷新率(安卓)');
           await scrollSettingsTo(tester, refreshTile);
           expect(refreshTile, findsOneWidget);
 
-          // Scroll to auto-clean and manual image cache clean.
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
+
+          // Open 下载与存储 and scroll to auto-clean and manual image cache clean.
+          await tester.tap(find.byKey(settingsCategoryStorageKey));
+          await tester.pumpAndSettle();
           final cleanTile = find.widgetWithText(ListTile, '清理图片缓存');
           await scrollSettingsTo(tester, cleanTile);
           expect(cleanTile, findsOneWidget);
@@ -529,9 +536,21 @@ void main() {
             'keep_intact',
           );
 
-          // Scroll away (off-screen with addAutomaticKeepAlives: false) and back -> keeps 0 B cleanly.
-          await scrollSettingsTo(tester, find.text('软件版本'), delta: -300);
+          // Leave and re-enter 下载与存储 -> keeps 0 B cleanly.
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(settingsCategoryStorageKey));
+          await tester.pumpAndSettle();
           await scrollSettingsTo(tester, cleanTile, delta: 300);
+          await pumpUntil(
+            tester,
+            () => find
+                .descendant(of: cleanTile, matching: find.text('当前缓存：0 B'))
+                .evaluate()
+                .isNotEmpty,
+          );
           expect(
             find.descendant(of: cleanTile, matching: find.text('当前缓存：0 B')),
             findsOneWidget,

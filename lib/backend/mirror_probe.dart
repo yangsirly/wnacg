@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/doh.dart' show createDohAwareHttpClient;
 import 'package:wnacg/configs/host.dart' show normalizeValidHttpsHost;
 
 /// Default per-origin timeout for on-demand mirror reachability probes.
@@ -81,7 +82,8 @@ class MirrorProbeService {
 
     final ownsClient = client == null && _clientFactory == null;
     final activeClient =
-        client ?? (_clientFactory != null ? _clientFactory() : http.Client());
+        client ??
+        (_clientFactory != null ? _clientFactory() : createDohAwareHttpClient());
     final targetUri = Uri.parse('$normalized/');
     final startedAt = _clock();
 

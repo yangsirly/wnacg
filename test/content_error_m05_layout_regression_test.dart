@@ -64,7 +64,7 @@ void main() {
         );
         expect(errors, isEmpty, reason: 'No overflow at $profile');
         expect(tester.takeException(), isNull);
-        expect(find.text('啊哦, 被玩坏了'), findsOneWidget);
+        expect(find.text('内容加载失败，请稍后重试'), findsOneWidget);
         expect(find.text('(点击刷新)'), findsOneWidget);
         expect(find.textContaining('Bad state'), findsNothing);
         expect(find.textContaining('fakeStackFrame'), findsNothing);
@@ -133,7 +133,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('啊哦, 被玩坏了'), findsOneWidget);
+      expect(find.text('内容加载失败，请稍后重试'), findsOneWidget);
       expect(find.textContaining('PHPSESSID'), findsNothing);
       expect(find.textContaining('wnacg_auth'), findsNothing);
       expect(find.textContaining('topsecret'), findsNothing);
@@ -185,7 +185,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.text('啊哦, 被玩坏了'), findsOneWidget);
+        expect(find.text('内容加载失败，请稍后重试'), findsOneWidget);
         expect(find.text('(点击刷新)'), findsOneWidget);
         expect(find.text('sync parse failure'), findsOneWidget);
         expect(find.textContaining('Bad state'), findsNothing);
@@ -211,7 +211,9 @@ void main() {
     (tester) async {
       final semanticsHandle = tester.ensureSemantics();
       try {
-        final unknownError = StateError('pagination parser secret-parser-token');
+        final unknownError = StateError(
+          'pagination parser secret-parser-token',
+        );
         var refreshes = 0;
         await tester.pumpWidget(
           MaterialApp(
@@ -230,10 +232,13 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byIcon(Icons.highlight_off), findsOneWidget);
-        expect(find.text('啊哦, 被玩坏了'), findsOneWidget);
+        expect(find.text('内容加载失败，请稍后重试'), findsOneWidget);
         expect(find.text('(点击刷新)'), findsOneWidget);
         expect(find.textContaining('pagination parser'), findsNothing);
-        expect(find.bySemanticsLabel(RegExp('pagination parser')), findsNothing);
+        expect(
+          find.bySemanticsLabel(RegExp('pagination parser')),
+          findsNothing,
+        );
         expect(find.textContaining('Bad state'), findsNothing);
         expect(
           tester.widget<ContentError>(find.byType(ContentError)).error,

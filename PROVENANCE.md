@@ -43,9 +43,8 @@
 仓库内已核验的第三方组件、模板归属与依赖清单维护在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：
 
 - **OpenCC `ver.1.1.9` 简繁词典**（Apache-2.0）：词典及原始许可保留在 [lib/assets/OpenCC-LICENSE.txt](lib/assets/OpenCC-LICENSE.txt)，离线同步脚本位于 [scripts/prepare_opencc.ps1](scripts/prepare_opencc.ps1)。
-- **`flutter_search_bar` `3.0.0`**（BSD 3-Clause）：随仓库保留在 `third_party/flutter_search_bar/`，原始许可文件见 [third_party/flutter_search_bar/LICENSE](third_party/flutter_search_bar/LICENSE)。
 - **Flutter `3.38.4` SDK 与官方模板**（BSD 3-Clause）：见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 第 1 节。
-- **应用内离线展示与其余依赖**：应用设置页已提供离线「第三方许可」入口（见 [lib/screens/settings_screen.dart](lib/screens/settings_screen.dart) 与 [lib/configs/third_party_licenses.dart](lib/configs/third_party_licenses.dart)），展示随仓库附带的 OpenCC 与 `flutter_search_bar` 许可原文，并注明不构成本应用整体授权。其余 Dart/Flutter 直接与传递依赖以 [pubspec.yaml](pubspec.yaml) 和 [pubspec.lock](pubspec.lock) 为准，原生构建与辅助脚本依赖见各平台配置；仓库跟踪文件不含这些外部包的完整许可文本，仍待分发前补齐。
+- **应用内离线展示与其余依赖**：应用设置页已提供离线「第三方许可」入口（见 [lib/screens/settings_screen.dart](lib/screens/settings_screen.dart) 与 [lib/configs/third_party_licenses.dart](lib/configs/third_party_licenses.dart)），展示随仓库附带的 OpenCC 等第三方许可原文，并注明不构成本应用整体授权。其余 Dart/Flutter 直接与传递依赖以 [pubspec.yaml](pubspec.yaml) 和 [pubspec.lock](pubspec.lock) 为准，原生构建与辅助脚本依赖见各平台配置；仓库跟踪文件不含这些外部包的完整许可文本，仍待分发前补齐。
 
 ## 5. 对外发布前的阻塞项与最小核查步骤（供权利复核方参考）
 

@@ -616,7 +616,7 @@ void main() {
       await initShowViewedMark();
       await initAppOrientation();
       await initViewLogClean();
-      await initAutoClean();
+      await initAutoCleanConfig();
     });
 
     tearDownAll(() async {

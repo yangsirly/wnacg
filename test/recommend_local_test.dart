@@ -355,7 +355,7 @@ void main() {
       await initFullScreenPageNumber();
       await initShowViewedMark();
       await initViewLogClean();
-      await initAutoClean();
+      await initAutoCleanConfig();
     });
     return dir;
   }

@@ -9,16 +9,25 @@ import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
 
 final List<int> _jpegBytes = <int>[
-  0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
-  0x11, 0x22, 0x33,
+  0xFF,
+  0xD8,
+  0xFF,
+  0xE0,
+  0x00,
+  0x10,
+  0x4A,
+  0x46,
+  0x49,
+  0x46,
+  0x00,
+  0x01,
+  0x11,
+  0x22,
+  0x33,
 ];
 
 class _FakeComic {
-  _FakeComic({
-    required this.id,
-    required this.title,
-    required this.pageCount,
-  });
+  _FakeComic({required this.id, required this.title, required this.pageCount});
 
   final int id;
   final String title;
@@ -27,28 +36,24 @@ class _FakeComic {
   String get coverUrl => 'https://img.test/comic_$id/cover.jpg';
   String pageUrl(int index) => 'https://img.test/comic_$id/page_$index.jpg';
 
-  ComicSimple toSimple() => ComicSimple(
-        id: id,
-        cover: coverUrl,
-        title: title,
-        favouriteId: 0,
-      );
+  ComicSimple toSimple() =>
+      ComicSimple(id: id, cover: coverUrl, title: title, favouriteId: 0);
 
   ComicInfoResult toInfo() => ComicInfoResult(
-        comicInfo: ComicInfo(
-          labels: const <String>['TagA'],
-          tags: const <String>['TagB'],
-          description: 'Desc $id',
-        ),
-        uploader: const Uploader(name: 'TestUploader'),
-      );
+    comicInfo: ComicInfo(
+      labels: const <String>['TagA'],
+      tags: const <String>['TagB'],
+      description: 'Desc $id',
+    ),
+    uploader: const Uploader(name: 'TestUploader'),
+  );
 
   ComicPagesResult toPages() => ComicPagesResult(
-        pages: List<ComicPage>.generate(
-          pageCount,
-          (i) => ComicPage(caption: 'P$i', url: pageUrl(i)),
-        ),
-      );
+    pages: List<ComicPage>.generate(
+      pageCount,
+      (i) => ComicPage(caption: 'P$i', url: pageUrl(i)),
+    ),
+  );
 }
 
 class _FakeSource {
@@ -79,11 +84,7 @@ class _FakeSource {
         }
         final file = File(p.join(cacheDir.path, 'img_${_seq++}.jpg'));
         await file.writeAsBytes(_jpegBytes, flush: true);
-        return CacheImageResult(
-          localPath: file.path,
-          width: 800,
-          height: 1200,
-        );
+        return CacheImageResult(localPath: file.path, width: 800, height: 1200);
       },
     );
   }
@@ -121,7 +122,11 @@ void main() {
   test(
     'pausing stops new page requests, persists paused state across restart, preserves completed pages, cleans part files, and resume downloads only remaining pages',
     () async {
-      final comic = _FakeComic(id: 101, title: 'Pause Resume Comic', pageCount: 3);
+      final comic = _FakeComic(
+        id: 101,
+        title: 'Pause Resume Comic',
+        pageCount: 3,
+      );
       source.comics[comic.id] = comic;
 
       final page1Started = Completer<void>();
@@ -211,7 +216,11 @@ void main() {
   test(
     'pauseAllDownloads and resumePausedDownloads affect only pending/paused items and leave completed and failed items unchanged',
     () async {
-      final completedComic = _FakeComic(id: 201, title: 'Completed', pageCount: 1);
+      final completedComic = _FakeComic(
+        id: 201,
+        title: 'Completed',
+        pageCount: 1,
+      );
       final failedComic = _FakeComic(id: 202, title: 'Failed', pageCount: 1);
       final activeA = _FakeComic(id: 203, title: 'Active A', pageCount: 2);
       final activeB = _FakeComic(id: 204, title: 'Active B', pageCount: 2);
@@ -225,7 +234,10 @@ void main() {
       // Complete 201 and fail 202 first.
       await pushToDownloads(
         host: 'https://example.test',
-        comics: <ComicSimple>[completedComic.toSimple(), failedComic.toSimple()],
+        comics: <ComicSimple>[
+          completedComic.toSimple(),
+          failedComic.toSimple(),
+        ],
       );
       await waitForDownloadsIdle();
 
@@ -326,6 +338,211 @@ void main() {
         Directory(p.join(dataDir.path, downloadsDirName, '303')).existsSync(),
         isTrue,
       );
+    },
+  );
+
+  test(
+    'bulk pushToDownloads, pause, resume, retry, and delete commit in O(ceil(N/500)) _runDbWrite transactions',
+    () async {
+      const count = 25;
+      final comicList = <ComicSimple>[];
+      for (var i = 0; i < count; i++) {
+        final id = 1000 + i;
+        final c = _FakeComic(id: id, title: 'Bulk $id', pageCount: 2);
+        source.comics[id] = c;
+        comicList.add(c.toSimple());
+      }
+
+      // Block network so background workers don't add unrelated _runDbWrite calls
+      // while we measure bulk API commits.
+      final holdGate = Completer<void>();
+      source.onImageRequest = (_) => holdGate.future;
+      configureDownloadManager(
+        dataSource: DownloadDataSource(
+          fetchComicInfo: ({required String host, required int id}) async {
+            await holdGate.future;
+            return source.comics[id]!.toInfo();
+          },
+          fetchComicPages: ({required String host, required int id}) async {
+            await holdGate.future;
+            return source.comics[id]!.toPages();
+          },
+          cacheImage: source.toDataSource().cacheImage,
+        ),
+        maxRetryAttempts: 1,
+        retryBaseDelay: Duration.zero,
+      );
+
+      // 1. Bulk pushToDownloads for 25 comics -> 1 _runDbWrite commit.
+      resetDebugDbWriteCountForTest();
+      await pushToDownloads(host: 'https://example.test', comics: comicList);
+      expect(debugDbWriteCountForTest, 1);
+
+      // 2. Bulk pauseDownloadsByIds for 20 comics -> 1 _runDbWrite commit.
+      final first20Ids = List<int>.generate(20, (i) => 1000 + i);
+      resetDebugDbWriteCountForTest();
+      await methods.pauseDownloadsByIds(first20Ids);
+      expect(debugDbWriteCountForTest, 1);
+
+      // 3. Global pauseAllDownloads for remaining 5 comics -> 1 _runDbWrite commit.
+      resetDebugDbWriteCountForTest();
+      await methods.pauseAllDownloads();
+      expect(debugDbWriteCountForTest, 1);
+
+      var byId = <int, ComicDownloadDto>{
+        for (final d in (await downloads()).downloads) d.id: d,
+      };
+      expect(
+        byId.values.every((d) => d.status == downloadStatusPaused),
+        isTrue,
+      );
+
+      // 4. Bulk resumeDownloadsByIds for 15 comics -> 1 _runDbWrite commit.
+      final first15Ids = List<int>.generate(15, (i) => 1000 + i);
+      resetDebugDbWriteCountForTest();
+      await methods.resumeDownloadsByIds(first15Ids);
+      expect(debugDbWriteCountForTest, 1);
+
+      // 5. Global resumePausedDownloads for remaining 10 comics -> 1 _runDbWrite commit.
+      resetDebugDbWriteCountForTest();
+      await methods.resumePausedDownloads();
+      expect(debugDbWriteCountForTest, 1);
+
+      // Pause all again before seeding failed state for retry verification.
+      await methods.pauseAllDownloads();
+
+      // Seed 20 comics as failed with failed page rows to verify bulk retry.
+      await db.transaction((txn) async {
+        final batch = txn.batch();
+        for (final id in first20Ids) {
+          batch.update(
+            'downloads',
+            <String, Object?>{
+              'status': downloadStatusFailed,
+              'last_error_code': 'TIMEOUT',
+              'last_error_message': 'timeout',
+            },
+            where: 'id = ?',
+            whereArgs: <Object?>[id],
+          );
+          batch.insert('download_pages', <String, Object?>{
+            'comic_id': id,
+            'page_index': 0,
+            'status': downloadStatusFailed,
+          });
+        }
+        await batch.commit(noResult: true);
+      });
+
+      // 6. Bulk retry via pushToDownloads for 20 failed comics -> 1 _runDbWrite commit.
+      resetDebugDbWriteCountForTest();
+      await pushToDownloads(
+        host: 'https://mirror2.test',
+        comics: comicList.take(20).toList(),
+      );
+      expect(debugDbWriteCountForTest, 1);
+
+      final failedPageRows = await db.query(
+        'download_pages',
+        where: 'status = ?',
+        whereArgs: const <Object?>[downloadStatusFailed],
+      );
+      expect(failedPageRows, isEmpty);
+
+      // 7. Bulk deleteDownloadsByIds for all 25 comics -> 2 _runDbWrite commits
+      // (1 to mark deleting=1, 1 to delete download_pages & downloads).
+      final allIds = List<int>.generate(count, (i) => 1000 + i);
+      resetDebugDbWriteCountForTest();
+      await methods.deleteDownloadsByIds(allIds);
+      expect(debugDbWriteCountForTest, 2);
+
+      holdGate.complete();
+      await waitForDownloadsIdle();
+      expect((await downloads()).downloads, isEmpty);
+    },
+  );
+
+  test(
+    'benchmark: bulk pause, resume, retry, and delete on 100 comics',
+    () async {
+      const count = 100;
+      final comicList = List<ComicSimple>.generate(
+        count,
+        (i) => ComicSimple(
+          id: 2000 + i,
+          cover: '',
+          title: 'Bench Comic $i',
+          favouriteId: 0,
+        ),
+      );
+      final allIds = comicList.map((c) => c.id).toList(growable: false);
+
+      final holdGate = Completer<void>();
+      configureDownloadManager(
+        dataSource: DownloadDataSource(
+          fetchComicInfo: ({required String host, required int id}) async {
+            await holdGate.future;
+            return const ComicInfoResult(
+              comicInfo: ComicInfo(labels: [], tags: [], description: ''),
+              uploader: Uploader(name: ''),
+            );
+          },
+          fetchComicPages: ({required String host, required int id}) async {
+            await holdGate.future;
+            return const ComicPagesResult(pages: []);
+          },
+          cacheImage: source.toDataSource().cacheImage,
+        ),
+        maxRetryAttempts: 1,
+        retryBaseDelay: Duration.zero,
+      );
+
+      final sw = Stopwatch()..start();
+      resetDebugDbWriteCountForTest();
+      await pushToDownloads(host: 'https://bench.test', comics: comicList);
+      final pushMs = sw.elapsedMilliseconds;
+      final pushWrites = debugDbWriteCountForTest;
+
+      sw
+        ..reset()
+        ..start();
+      resetDebugDbWriteCountForTest();
+      await methods.pauseDownloadsByIds(allIds);
+      final pauseMs = sw.elapsedMilliseconds;
+      final pauseWrites = debugDbWriteCountForTest;
+
+      sw
+        ..reset()
+        ..start();
+      resetDebugDbWriteCountForTest();
+      await methods.resumeDownloadsByIds(allIds);
+      final resumeMs = sw.elapsedMilliseconds;
+      final resumeWrites = debugDbWriteCountForTest;
+
+      sw
+        ..reset()
+        ..start();
+      resetDebugDbWriteCountForTest();
+      await methods.deleteDownloadsByIds(allIds);
+      final deleteMs = sw.elapsedMilliseconds;
+      final deleteWrites = debugDbWriteCountForTest;
+
+      // ignore: avoid_print
+      print(
+        'Bulk 100-comic benchmark: '
+        'push=${pushMs}ms ($pushWrites writes), '
+        'pause=${pauseMs}ms ($pauseWrites writes), '
+        'resume=${resumeMs}ms ($resumeWrites writes), '
+        'delete=${deleteMs}ms ($deleteWrites writes)',
+      );
+
+      expect(pushWrites, 1);
+      expect(pauseWrites, 1);
+      expect(resumeWrites, 1);
+      expect(deleteWrites, 2);
+
+      holdGate.complete();
+      await waitForDownloadsIdle();
     },
   );
 }

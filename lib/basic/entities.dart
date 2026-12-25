@@ -38,6 +38,8 @@ class ComicDownloadDto {
   final String lastErrorCode;
   final String lastErrorMessage;
   final String lastErrorHost;
+  final int queueOrder;
+  final int createdAt;
 
   const ComicDownloadDto({
     required this.host,
@@ -55,6 +57,8 @@ class ComicDownloadDto {
     this.lastErrorCode = '',
     this.lastErrorMessage = '',
     this.lastErrorHost = '',
+    this.queueOrder = 0,
+    this.createdAt = 0,
   });
 
   @override
@@ -73,7 +77,9 @@ class ComicDownloadDto {
       coverPath.hashCode ^
       lastErrorCode.hashCode ^
       lastErrorMessage.hashCode ^
-      lastErrorHost.hashCode;
+      lastErrorHost.hashCode ^
+      queueOrder.hashCode ^
+      createdAt.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -94,7 +100,9 @@ class ComicDownloadDto {
           coverPath == other.coverPath &&
           lastErrorCode == other.lastErrorCode &&
           lastErrorMessage == other.lastErrorMessage &&
-          lastErrorHost == other.lastErrorHost;
+          lastErrorHost == other.lastErrorHost &&
+          queueOrder == other.queueOrder &&
+          createdAt == other.createdAt;
 }
 
 class ComicDownloadInfoDto {
