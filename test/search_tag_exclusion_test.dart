@@ -216,8 +216,11 @@ void main() {
         );
 
         final tagCache = ComicTagCache(kv: _InMemoryKvStore());
-        await tagCache.putBatch(host_config.host, const {
-          103: ['NTR'],
+        await tagCache.putMetadataBatch(host_config.host, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          103: (tags: <String>['NTR'], pageCount: null, favoriteCount: null),
         });
 
         await tester.pumpWidget(

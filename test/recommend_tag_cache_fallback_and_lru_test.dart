@@ -666,7 +666,7 @@ void main() {
           1,
           nowMs: t0 + const Duration(minutes: 5).inMilliseconds,
         );
-        await cache.flushPendingMutations();
+        await cache.load();
         var row1 = (await readRecommendTagCacheRowsByOriginAndWorkIds(
           origin,
           const <int>[1],
@@ -676,7 +676,7 @@ void main() {
         // Hit after 20 minutes (past 15m debounce window) -> updates last_access_at.
         final tTouch = t0 + const Duration(minutes: 20).inMilliseconds;
         await cache.lookupEntryAsync(origin, 1, nowMs: tTouch);
-        await cache.flushPendingMutations();
+        await cache.load();
         row1 = (await readRecommendTagCacheRowsByOriginAndWorkIds(
           origin,
           const <int>[1],

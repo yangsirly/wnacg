@@ -862,9 +862,9 @@ void main() {
         login_state.resetLoginStateForTest();
 
         final observedStates = <login_state.LoginState>[];
-        void listener(Object? _) => observedStates.add(login_state.loginState);
-        login_state.loginEvent.subscribe(listener);
-        addTearDown(() => login_state.loginEvent.unsubscribe(listener));
+        void listener() => observedStates.add(login_state.loginState);
+        login_state.loginEvent.addListener(listener);
+        addTearDown(() => login_state.loginEvent.removeListener(listener));
 
         // 1. Start on mirror B (no session): async initLogin resolves to noLogin
         //    with 0 HTTP requests and broadcasts transitions.
@@ -885,7 +885,7 @@ void main() {
         // 2. Switch mirror to mirror A -> hostEvent triggers automatic re-verify.
         observedStates.clear();
         host_config.host = _mirrorA;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await login_state.activeLoginCheckFuture;
         expect(login_state.loginState, login_state.LoginState.success);
         expect(login_state.loginUserInfo?.nicename, 'AliceTester');
@@ -901,7 +901,7 @@ void main() {
         // 3. Switch back to mirror B -> no session on mirror B -> noLogin (no leak!).
         requestedHosts.clear();
         host_config.host = _mirrorB;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await login_state.activeLoginCheckFuture;
         expect(login_state.loginState, login_state.LoginState.noLogin);
         expect(login_state.loginUserInfo, isNull);
@@ -942,7 +942,7 @@ void main() {
 
         // Switch to mirror B (no session) before mirror A responds.
         host_config.host = _mirrorB;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await login_state.activeLoginCheckFuture;
         expect(login_state.loginState, login_state.LoginState.noLogin);
 
@@ -1569,4 +1569,218 @@ void main() {
       },
     );
   });
+
+  group('AccountService lazy persistent HTTP client', () {
+    test(
+      'reuses one lazily owned HTTP client across sequential authenticated requests without closing per request',
+      () async {
+        final store = InMemorySessionStore();
+        final createdClients = <_TrackingHttpClient>[];
+        final receivedCookies = <String>[];
+
+        final service = account.AccountService(
+          store: store,
+          clientFactory: () {
+            final tracking = _TrackingHttpClient(
+              MockClient((request) async {
+                receivedCookies.add(request.headers['Cookie'] ?? '');
+                if (request.url.path == '/users-users_fav.html') {
+                  return _utf8Response(_favoritesPage1Html, 200);
+                }
+                return _utf8Response(_userCenterHtml, 200);
+              }),
+            );
+            createdClients.add(tracking);
+            return tracking;
+          },
+        );
+        addTearDown(service.closeHttpClient);
+
+        await store.writeCookie(_mirrorA, 'session=reuse123');
+        expect(createdClients, isEmpty);
+
+        final firstUser = await service.loginUser(host: _mirrorA);
+        final secondUser = await service.loginUser(host: _mirrorA);
+        final favorites = await service.favoriteList(
+          host: _mirrorA,
+          partitionId: 0,
+          page: 1,
+        );
+
+        expect(firstUser.nicename, 'AliceTester');
+        expect(secondUser.nicename, 'AliceTester');
+        expect(favorites.comics, hasLength(2));
+        expect(createdClients, hasLength(1));
+        expect(createdClients.single.sendCount, greaterThanOrEqualTo(3));
+        expect(createdClients.single.closeCount, 0);
+        expect(receivedCookies, everyElement(contains('session=reuse123')));
+      },
+    );
+
+    test(
+      'closeHttpClient closes owned client once, lazily recreates on next request, and never closes injected client',
+      () async {
+        final store = InMemorySessionStore();
+        final createdClients = <_TrackingHttpClient>[];
+
+        final ownedService = account.AccountService(
+          store: store,
+          clientFactory: () {
+            final tracking = _TrackingHttpClient(
+              MockClient((_) async => _utf8Response(_userCenterHtml, 200)),
+            );
+            createdClients.add(tracking);
+            return tracking;
+          },
+        );
+        addTearDown(ownedService.closeHttpClient);
+
+        await store.writeCookie(_mirrorA, 'session=recycle1');
+
+        // Closing before any request is a safe no-op.
+        ownedService.closeHttpClient();
+        expect(createdClients, isEmpty);
+
+        await ownedService.loginUser(host: _mirrorA);
+        expect(createdClients, hasLength(1));
+        expect(createdClients[0].closeCount, 0);
+
+        // Closing disposes the owned client once and is idempotent.
+        ownedService.closeHttpClient();
+        ownedService.closeHttpClient();
+        expect(createdClients[0].closeCount, 1);
+
+        // Subsequent request lazily allocates a fresh owned client.
+        final userAfterClose = await ownedService.loginUser(host: _mirrorA);
+        expect(userAfterClose.nicename, 'AliceTester');
+        expect(createdClients, hasLength(2));
+        expect(createdClients[1].closeCount, 0);
+        expect(createdClients[1].sendCount, greaterThanOrEqualTo(1));
+
+        // Externally injected client is never closed by closeHttpClient().
+        final injectedClient = _TrackingHttpClient(
+          MockClient((_) async => _utf8Response(_userCenterHtml, 200)),
+        );
+        addTearDown(injectedClient.close);
+
+        final injectedService = account.AccountService(
+          store: store,
+          client: injectedClient,
+          clientFactory: () =>
+              fail('clientFactory must not be called when client is injected'),
+        );
+
+        await injectedService.loginUser(host: _mirrorA);
+        injectedService.closeHttpClient();
+        expect(injectedClient.closeCount, 0);
+
+        final userAfterInjectedClose = await injectedService.loginUser(
+          host: _mirrorA,
+        );
+        expect(userAfterInjectedClose.nicename, 'AliceTester');
+        expect(injectedClient.sendCount, greaterThanOrEqualTo(2));
+        expect(injectedClient.closeCount, 0);
+      },
+    );
+
+    test(
+      'closeAccountHttpClient, configureAccountServiceForTest, and resetAccountServiceForTest close owned singleton client without closing injected client',
+      () async {
+        addTearDown(account.resetAccountServiceForTest);
+
+        final store = InMemorySessionStore();
+        final clientsA = <_TrackingHttpClient>[];
+        final clientsB = <_TrackingHttpClient>[];
+
+        final serviceA = account.AccountService(
+          store: store,
+          clientFactory: () {
+            final tracking = _TrackingHttpClient(
+              MockClient((_) async => _utf8Response(_userCenterHtml, 200)),
+            );
+            clientsA.add(tracking);
+            return tracking;
+          },
+        );
+        final serviceB = account.AccountService(
+          store: store,
+          clientFactory: () {
+            final tracking = _TrackingHttpClient(
+              MockClient((_) async => _utf8Response(_userCenterHtml, 200)),
+            );
+            clientsB.add(tracking);
+            return tracking;
+          },
+        );
+
+        await store.writeCookie(_mirrorA, 'session=singleton1');
+
+        account.configureAccountServiceForTest(serviceA);
+        await account.loginUser(host: _mirrorA);
+        expect(clientsA, hasLength(1));
+        expect(clientsA[0].closeCount, 0);
+
+        account.closeAccountHttpClient();
+        expect(clientsA[0].closeCount, 1);
+
+        // Next request lazily creates a new client on serviceA.
+        await account.loginUser(host: _mirrorA);
+        expect(clientsA, hasLength(2));
+        expect(clientsA[1].closeCount, 0);
+
+        // Re-configuring with the identical instance does not close its client.
+        account.configureAccountServiceForTest(serviceA);
+        expect(clientsA[1].closeCount, 0);
+
+        // Replacing singleton closes previous singleton's owned client.
+        account.configureAccountServiceForTest(serviceB);
+        expect(clientsA[1].closeCount, 1);
+
+        await account.loginUser(host: _mirrorA);
+        expect(clientsB, hasLength(1));
+        expect(clientsB[0].closeCount, 0);
+
+        // Resetting singleton closes previous singleton's owned client.
+        account.resetAccountServiceForTest();
+        expect(clientsB[0].closeCount, 1);
+
+        // Singleton with an injected client never closes it on close/reset.
+        final injectedClient = _TrackingHttpClient(
+          MockClient((_) async => _utf8Response(_userCenterHtml, 200)),
+        );
+        addTearDown(injectedClient.close);
+
+        final injectedService = account.AccountService(
+          store: store,
+          client: injectedClient,
+        );
+        account.configureAccountServiceForTest(injectedService);
+        await account.loginUser(host: _mirrorA);
+        account.closeAccountHttpClient();
+        account.resetAccountServiceForTest();
+        expect(injectedClient.closeCount, 0);
+      },
+    );
+  });
+}
+
+class _TrackingHttpClient extends http.BaseClient {
+  _TrackingHttpClient(this._inner);
+
+  final http.Client _inner;
+  int sendCount = 0;
+  int closeCount = 0;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    sendCount++;
+    return _inner.send(request);
+  }
+
+  @override
+  void close() {
+    closeCount++;
+    _inner.close();
+    super.close();
+  }
 }

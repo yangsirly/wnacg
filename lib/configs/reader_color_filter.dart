@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../basic/methods.dart';
+import 'reader_dim_overlay.dart';
 
 const readerCustomBrightnessEnabledProperty = 'readerCustomBrightnessEnabled';
 const readerCustomBrightnessProperty = 'readerCustomBrightness';
@@ -99,6 +100,9 @@ Future<void> initReaderColorFilter() async {
   final warmStrengthRaw = await methods.loadProperty(
     k: readerFilterWarmStrengthProperty,
   );
+  final legacyDimWarmRaw = await methods.loadProperty(
+    k: readerDimOverlayWarmProperty,
+  );
 
   readerCustomBrightnessEnabledNotifier.value = brightnessEnabledRaw == 'true';
   final parsedBrightness = double.tryParse(brightnessRaw);
@@ -118,6 +122,26 @@ Future<void> initReaderColorFilter() async {
       : _clampWarmStrength(parsedWarmStrength);
   readerFilterWarmStrengthNotifier.value = clampedWarmStrength;
   _persistedWarmStrength = _serializeWarmStrength(clampedWarmStrength);
+
+  if (legacyDimWarmRaw == 'true') {
+    if (!readerFilterWarmNotifier.value) {
+      readerFilterWarmNotifier.value = true;
+      await methods.saveProperty(k: readerFilterWarmProperty, v: 'true');
+      if (parsedWarmStrength == null) {
+        final serializedDefault = _serializeWarmStrength(
+          readerFilterWarmDefaultStrength,
+        );
+        readerFilterWarmStrengthNotifier.value =
+            readerFilterWarmDefaultStrength;
+        _persistedWarmStrength = serializedDefault;
+        await methods.saveProperty(
+          k: readerFilterWarmStrengthProperty,
+          v: serializedDefault,
+        );
+      }
+    }
+    await setReaderDimOverlayWarm(false);
+  }
 }
 
 Future<void> setReaderCustomBrightnessEnabled(bool value) async {

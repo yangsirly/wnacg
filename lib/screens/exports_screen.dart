@@ -18,12 +18,17 @@ const Key exportsEmptyStateKey = Key('EXPORTS_EMPTY_STATE');
 
 class ExportsScreen extends StatefulWidget {
   final Future<ComicDownloadsRes> Function()? _loadDownloadsForTest;
+  final Future<Map<int, int>> Function(List<int> ids)?
+  _loadDownloadSizesForTest;
 
   const ExportsScreen({
     super.key,
     @visibleForTesting
     Future<ComicDownloadsRes> Function()? loadDownloadsForTest,
-  }) : _loadDownloadsForTest = loadDownloadsForTest;
+    @visibleForTesting
+    Future<Map<int, int>> Function(List<int> ids)? loadDownloadSizesForTest,
+  }) : _loadDownloadsForTest = loadDownloadsForTest,
+       _loadDownloadSizesForTest = loadDownloadSizesForTest;
 
   @override
   State<StatefulWidget> createState() => _ExportsScreenState();
@@ -31,6 +36,7 @@ class ExportsScreen extends StatefulWidget {
 
 class _ExportsScreenState extends State<ExportsScreen> {
   int _loadSeq = 0;
+  int _sizeLoadSeq = 0;
   bool _loading = true;
   bool _hasLoaded = false;
   Object? _loadError;
@@ -38,6 +44,7 @@ class _ExportsScreenState extends State<ExportsScreen> {
 
   int _totalDownloadCount = 0;
   List<ComicDownloadDto> _exportableItems = const <ComicDownloadDto>[];
+  Map<int, int> _sizeBytesById = const <int, int>{};
   final List<int> _selected = <int>[];
 
   bool _isExportableDownload(ComicDownloadDto value) {
@@ -55,11 +62,50 @@ class _ExportsScreenState extends State<ExportsScreen> {
   }
 
   void _applyDownloads(List<ComicDownloadDto> downloads) {
-    final items = downloads.where(_isExportableDownload).toList(growable: false);
+    final items = downloads
+        .where(_isExportableDownload)
+        .toList(growable: false);
     final validIds = items.map((e) => e.id).toSet();
     _selected.removeWhere((id) => !validIds.contains(id));
     _totalDownloadCount = downloads.length;
     _exportableItems = items;
+  }
+
+  Future<void> _loadDownloadSizes(
+    List<int> ids, {
+    bool forceRefresh = false,
+  }) async {
+    final seq = ++_sizeLoadSeq;
+    if (ids.isEmpty) {
+      if (mounted && _sizeBytesById.isNotEmpty) {
+        setState(() {
+          _sizeBytesById = const <int, int>{};
+        });
+      }
+      return;
+    }
+
+    try {
+      final Future<Map<int, int>> sizeFuture;
+      if (widget._loadDownloadSizesForTest != null) {
+        sizeFuture = widget._loadDownloadSizesForTest!(ids);
+      } else if (widget._loadDownloadsForTest != null) {
+        return;
+      } else {
+        sizeFuture = methods.downloadSizeBytesByIds(
+          ids,
+          forceRefresh: forceRefresh,
+        );
+      }
+      sizeFuture.ignore();
+      final sizeMap = await sizeFuture;
+      if (!mounted || seq != _sizeLoadSeq) return;
+      setState(() {
+        _sizeBytesById = Map<int, int>.unmodifiable(sizeMap);
+      });
+    } catch (_) {
+      // Keep UI responsive when storage is unavailable (e.g. isolated tests).
+    }
   }
 
   Future<void> _loadInitial() async {
@@ -81,6 +127,11 @@ class _ExportsScreenState extends State<ExportsScreen> {
         _loadError = null;
         _loadStackTrace = null;
       });
+      unawaited(
+        _loadDownloadSizes(
+          _exportableItems.map((e) => e.id).toList(growable: false),
+        ),
+      );
     } catch (error, stackTrace) {
       if (!mounted || seq != _loadSeq) return;
       setState(() {
@@ -104,6 +155,12 @@ class _ExportsScreenState extends State<ExportsScreen> {
       setState(() {
         _applyDownloads(res.downloads);
       });
+      unawaited(
+        _loadDownloadSizes(
+          _exportableItems.map((e) => e.id).toList(growable: false),
+          forceRefresh: true,
+        ),
+      );
     } catch (_) {
       if (!mounted || seq != _loadSeq) return;
       defaultToast(context, '刷新可导出列表失败');
@@ -142,18 +199,15 @@ class _ExportsScreenState extends State<ExportsScreen> {
   @override
   void dispose() {
     _loadSeq++;
+    _sizeLoadSeq++;
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final String appBarTitle = _selected.isEmpty
-        ? "导出"
-        : "导出（已选 ${_selected.length}/${_exportableItems.length}）";
-
     return Scaffold(
       appBar: AppBar(
-        title: Text(appBarTitle),
+        title: const Text('导出'),
         actions: [
           IconButton(
             key: exportsRefreshButtonKey,
@@ -164,21 +218,19 @@ class _ExportsScreenState extends State<ExportsScreen> {
           IconButton(
             key: exportsConfirmButtonKey,
             tooltip: '开始导出',
-            onPressed: () {
-              if (_selected.isEmpty) {
-                defaultToast(context, "请选择要导出的漫画");
-                return;
-              }
-              final selectedSnapshot = List<int>.of(_selected);
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (context) {
-                    return ExportingScreen(selectedSnapshot);
+            onPressed: _selected.isEmpty
+                ? null
+                : () {
+                    final selectedSnapshot = List<int>.of(_selected);
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (context) {
+                          return ExportingScreen(selectedSnapshot);
+                        },
+                      ),
+                    );
                   },
-                ),
-              );
-            },
             icon: const Icon(Icons.check),
           ),
         ],
@@ -218,9 +270,7 @@ class _ExportsScreenState extends State<ExportsScreen> {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             decoration: BoxDecoration(
-              border: Border(
-                bottom: BorderSide(color: theme.dividerColor),
-              ),
+              border: Border(bottom: BorderSide(color: theme.dividerColor)),
             ),
             child: Row(
               children: [
@@ -316,6 +366,7 @@ class _ExportsScreenState extends State<ExportsScreen> {
         e,
         selected: isSelected,
         showProgressBar: false,
+        sizeBytes: _sizeBytesById[e.id],
         trailing: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6),
           child: Icon(

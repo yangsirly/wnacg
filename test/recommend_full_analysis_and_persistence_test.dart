@@ -123,13 +123,36 @@ void main() {
         (index) => _pick(1000 + index),
       );
       // Pre-cache 5 works so they must be skipped without hitting tagLoader.
-      await cache.putBatch(origin, <int, List<String>>{
-        1000: const <String>['Alpha', 'Beta'],
-        1001: const <String>['Alpha'],
-        1002: const <String>['Alpha'],
-        1003: const <String>['Alpha'],
-        1004: const <String>['Alpha'],
-      });
+      await cache.putMetadataBatch(
+        origin,
+        <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+          1000: (
+            tags: const <String>['Alpha', 'Beta'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+          1001: (
+            tags: const <String>['Alpha'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+          1002: (
+            tags: const <String>['Alpha'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+          1003: (
+            tags: const <String>['Alpha'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+          1004: (
+            tags: const <String>['Alpha'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+        },
+      );
 
       final fetchedIds = <int>[];
       final result = await enrichAndRerankDiscoveryPicks(
@@ -398,14 +421,14 @@ void main() {
 
       // Switch to account-2: must not leak account-1's picks.
       activeScope = 'account-2';
-      login_config.loginEvent.broadcast();
+      login_config.loginEvent.value++;
       await tester.pumpAndSettle();
       expect(find.byKey(discoveryItemKey(501)), findsNothing);
       expect(find.byKey(wideDiscoverySearchButtonKey), findsOneWidget);
 
       // Switch back to account-1: account-1's own picks are restored intact.
       activeScope = 'account-1';
-      login_config.loginEvent.broadcast();
+      login_config.loginEvent.value++;
       await tester.pumpAndSettle();
       expect(find.byKey(discoveryItemKey(501)), findsOneWidget);
     },

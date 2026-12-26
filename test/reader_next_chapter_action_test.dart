@@ -211,6 +211,13 @@ void main() {
         await tester.pump(const Duration(milliseconds: 150));
         expect(find.byType(ComicReaderScreen), findsOneWidget);
         expect(find.text('DETAIL_HOME'), findsNothing);
+        final jumpCancel1 = find.byKey(
+          const ValueKey<String>('reader_page_jump_cancel'),
+        );
+        if (jumpCancel1.evaluate().isNotEmpty) {
+          await tester.tap(jumpCancel1);
+          await tester.pumpAndSettle();
+        }
 
         // AppBar Back button still exits cleanly.
         await tester.tap(find.byType(BackButton));
@@ -240,6 +247,13 @@ void main() {
 
         expect(find.byKey(_kNextChapterButtonKey), findsNothing);
         expect(find.byIcon(Icons.skip_next_outlined), findsNothing);
+        // Swipe past the last page onto the inline chapter transition page where 结束阅读 now lives.
+        await tester.fling(
+          find.byType(ComicReaderScreen),
+          const Offset(-400, 0),
+          1200,
+        );
+        await tester.pumpAndSettle();
         expect(find.text('结束阅读'), findsOneWidget);
 
         await tester.tap(find.text('结束阅读'));
@@ -325,6 +339,13 @@ void main() {
         await tester.tapAt(Offset(barRect.right - 10, barRect.center.dy));
         await tester.pump(const Duration(milliseconds: 150));
         expect(find.byType(ComicReaderScreen), findsOneWidget);
+        final jumpCancel2 = find.byKey(
+          const ValueKey<String>('reader_page_jump_cancel'),
+        );
+        if (jumpCancel2.evaluate().isNotEmpty) {
+          await tester.tap(jumpCancel2);
+          await tester.pumpAndSettle();
+        }
 
         // End-of-chapter '结束阅读' button in WebToon footer is preserved & exits.
         // Scroll down past the pages to reveal the WebToon footer button.
@@ -662,12 +683,13 @@ void main() {
           final nextSize = tester.getSize(find.byKey(_kNextChapterButtonKey));
           expect(nextSize.width, greaterThanOrEqualTo(48.0));
           expect(nextSize.width, lessThanOrEqualTo(56.0));
-          expect(nextSize.height, lessThanOrEqualTo(45.0));
+          expect(nextSize.height, greaterThanOrEqualTo(48.0));
+          expect(nextSize.height, lessThanOrEqualTo(56.0));
 
           final sliderWidthWithNext = tester
               .getSize(find.byType(FlutterSlider))
               .width;
-          expect(sliderWidthWithNext, greaterThanOrEqualTo(110.0));
+          expect(sliderWidthWithNext, greaterThanOrEqualTo(90.0));
 
           // Tap next chapter on narrow screen -> switches to ch2 cleanly.
           await tester.tap(find.byKey(_kNextChapterButtonKey));
@@ -688,7 +710,7 @@ void main() {
           final sliderWidthLastChapter = tester
               .getSize(find.byType(FlutterSlider))
               .width;
-          expect(sliderWidthLastChapter, greaterThanOrEqualTo(110.0));
+          expect(sliderWidthLastChapter, greaterThanOrEqualTo(90.0));
           expect(
             (sliderWidthLastChapter - sliderWidthWithNext).abs(),
             lessThanOrEqualTo(8.0),

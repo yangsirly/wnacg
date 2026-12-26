@@ -11,6 +11,7 @@ import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/lab/discover/discover_access.dart';
 import 'package:wnacg/lab/discover/discover_filter.dart';
 import 'package:wnacg/lab/discover/discover_matcher.dart';
@@ -241,7 +242,8 @@ void main() {
         });
         expect(reads, 3);
 
-        // registerFolderTagCheckpointAccountHooks wires discoverFeedRuleCache.clear.
+        // registerFolderTagCheckpointAccountHooks wires discoverFeedRuleCache.clear
+        // and creatorWatchController.handleAccountSessionChanged.
         registerFolderTagCheckpointAccountHooks();
         var globalReads = 0;
         await discoverFeedRuleCache.load(DiscoverSource.rank, () async {
@@ -249,8 +251,16 @@ void main() {
           return DiscoverRuleSet.empty;
         });
         expect(globalReads, 1);
+        var creatorWatchNotified = 0;
+        void onCreatorWatchChanged() => creatorWatchNotified++;
+        creatorWatchController.addListener(onCreatorWatchChanged);
+        addTearDown(
+          () => creatorWatchController.removeListener(onCreatorWatchChanged),
+        );
         final client = account.AccountService(store: _MemorySessionStore());
         await client.clearSession(host: host_config.defaultSiteHost);
+        expect(creatorWatchNotified, greaterThanOrEqualTo(1));
+        expect(creatorWatchController.state, isNull);
         await discoverFeedRuleCache.load(DiscoverSource.rank, () async {
           globalReads++;
           return DiscoverRuleSet.empty;
@@ -260,7 +270,7 @@ void main() {
     );
 
     test(
-      'RecommendPreferenceBridge rebinds guest sessions across official wnacg mirrors and suspends on logged-in or custom transitions',
+      'RecommendPreferenceBridge rebinds guest and same-account sessions across official wnacg mirrors and suspends on unverified, cross-account, or custom transitions',
       () async {
         final kv = _MemoryRecommendKv();
         final store = RecommendStore(kv: kv);
@@ -325,28 +335,110 @@ void main() {
           BridgedRecommendPreferences.empty,
         );
 
-        // Logged-in session switching even between official mirrors -> suspends.
-        var loggedInSession = const BridgeSessionSnapshot(
+        // Legacy logged-in snapshot omitting accountScope switching mirrors -> fails closed.
+        var legacyLoggedInSession = const BridgeSessionSnapshot(
           origin: 'https://www.wnacg.buzz',
           isLoggedIn: true,
           loginSessionVersion: 1,
         );
-        final loggedInBridge = RecommendPreferenceBridge(
+        final legacyLoggedInBridge = RecommendPreferenceBridge(
           controller: controller,
           discoveryStateStore: DiscoveryStateStore(kv: _MemoryRecommendKv()),
-          sessionReader: () => loggedInSession,
+          sessionReader: () => legacyLoggedInSession,
           subscribeGlobalEvents: false,
         );
-        addTearDown(loggedInBridge.dispose);
-        expect((await loggedInBridge.loadForFiltering()).active, isTrue);
+        addTearDown(legacyLoggedInBridge.dispose);
+        expect((await legacyLoggedInBridge.loadForFiltering()).active, isTrue);
 
-        loggedInSession = const BridgeSessionSnapshot(
+        legacyLoggedInSession = const BridgeSessionSnapshot(
           origin: 'https://www.wnacg.site',
           isLoggedIn: true,
           loginSessionVersion: 1,
         );
         expect(
-          await loggedInBridge.loadForFiltering(),
+          await legacyLoggedInBridge.loadForFiltering(),
+          BridgedRecommendPreferences.empty,
+        );
+
+        // Verified logged-in session switching official mirrors through
+        // LoginState.logging pauses fail-closed and resumes for the same accountScope.
+        final scopeA = 'a' * 64;
+        final scopeB = 'b' * 64;
+        var verifiedSession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: true,
+          loginSessionVersion: 1,
+          accountScope: scopeA,
+        );
+        final verifiedBridge = RecommendPreferenceBridge(
+          controller: controller,
+          discoveryStateStore: DiscoveryStateStore(kv: _MemoryRecommendKv()),
+          sessionReader: () => verifiedSession,
+          subscribeGlobalEvents: false,
+        );
+        addTearDown(verifiedBridge.dispose);
+        expect((await verifiedBridge.loadForFiltering()).active, isTrue);
+
+        // Transient LoginState.logging pause during mirror switch.
+        verifiedSession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.site',
+          isLoggedIn: false,
+          loginSessionVersion: 2,
+          accountScope: scopeA,
+          isVerifying: true,
+        );
+        expect(
+          await verifiedBridge.loadForFiltering(),
+          BridgedRecommendPreferences.empty,
+        );
+
+        // Verification succeeds on wnacg.site with same accountScope -> resumes.
+        verifiedSession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.site',
+          isLoggedIn: true,
+          loginSessionVersion: 2,
+          accountScope: scopeA,
+        );
+        final resumed = await verifiedBridge.loadForFiltering();
+        expect(resumed.active, isTrue);
+        expect(resumed.excludedTags, contains('重口'));
+
+        // Switching to a custom host suspends even with the same accountScope.
+        verifiedSession = BridgeSessionSnapshot(
+          origin: 'https://custom.example.test',
+          isLoggedIn: true,
+          loginSessionVersion: 3,
+          accountScope: scopeA,
+        );
+        expect(
+          await verifiedBridge.loadForFiltering(),
+          BridgedRecommendPreferences.empty,
+        );
+
+        // Switching to a different accountScope on an official mirror suspends.
+        var crossAccountSession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: true,
+          loginSessionVersion: 1,
+          accountScope: scopeA,
+        );
+        final crossAccountBridge = RecommendPreferenceBridge(
+          controller: controller,
+          discoveryStateStore: DiscoveryStateStore(kv: _MemoryRecommendKv()),
+          sessionReader: () => crossAccountSession,
+          subscribeGlobalEvents: false,
+        );
+        addTearDown(crossAccountBridge.dispose);
+        expect((await crossAccountBridge.loadForFiltering()).active, isTrue);
+
+        crossAccountSession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.site',
+          isLoggedIn: true,
+          loginSessionVersion: 2,
+          accountScope: scopeB,
+        );
+        expect(
+          await crossAccountBridge.loadForFiltering(),
           BridgedRecommendPreferences.empty,
         );
       },

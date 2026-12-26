@@ -28,12 +28,34 @@ Future<R> cloudSyncInlineCryptoRunner<Q, R>(
 }
 
 class SealedCloudSyncDocument {
-  const SealedCloudSyncDocument({required this.digest, this.ciphertext});
+  const SealedCloudSyncDocument({
+    required this.digest,
+    this.ciphertext,
+    this.ciphertextSha256,
+    this.wireBodyBytes,
+  });
 
   final String digest;
   final Uint8List? ciphertext;
+  final String? ciphertextSha256;
+  final Uint8List? wireBodyBytes;
 
   bool get skippedUnchanged => ciphertext == null;
+}
+
+/// Encodes a sealed bucket ciphertext into its SHA-256 digest and UTF-8 JSON
+/// wire payload (`{"sha256": ..., "ciphertext": ...}`).
+({String sha256, Uint8List wireBodyBytes}) encodeCloudSyncBucketWireBody(
+  Uint8List ciphertext,
+) {
+  final digest = sha256.convert(ciphertext).toString();
+  final wireBodyBytes = utf8.encode(
+    jsonEncode(<String, Object?>{
+      'sha256': digest,
+      'ciphertext': base64Encode(ciphertext),
+    }),
+  );
+  return (sha256: digest, wireBodyBytes: wireBodyBytes);
 }
 
 class OpenedCloudSyncDocument {
@@ -82,44 +104,7 @@ class CloudSyncCryptoWorker {
 
   final CloudSyncCryptoTaskRunner _runner;
 
-  Future<Uint8List> sealEnvelope({
-    required String bucket,
-    required Uint8List plaintext,
-    required Uint8List dataKey,
-    Uint8List? wrappedKey,
-  }) async {
-    final result = await _runner(
-      _sealEnvelopeTask,
-      _SealEnvelopeRequest(
-        bucket: bucket,
-        plaintext: TransferableTypedData.fromList(<TypedData>[plaintext]),
-        dataKey: TransferableTypedData.fromList(<TypedData>[dataKey]),
-        wrappedKey: wrappedKey == null
-            ? null
-            : TransferableTypedData.fromList(<TypedData>[wrappedKey]),
-      ),
-    );
-    return result.materialize().asUint8List();
-  }
-
-  Future<OpenedCloudSyncEnvelope> openEnvelope({
-    required String bucket,
-    required Uint8List gzipped,
-    required Uint8List dataKey,
-  }) async {
-    final result = await _runner(
-      _openEnvelopeTask,
-      _OpenEnvelopeRequest(
-        bucket: bucket,
-        gzipped: TransferableTypedData.fromList(<TypedData>[gzipped]),
-        dataKey: TransferableTypedData.fromList(<TypedData>[dataKey]),
-      ),
-    );
-    return OpenedCloudSyncEnvelope(
-      plaintext: result.plaintext.materialize().asUint8List(),
-      wrappedKey: result.wrappedKey.materialize().asUint8List(),
-    );
-  }
+  CloudSyncCryptoTaskRunner get runner => _runner;
 
   Future<SealedCloudSyncDocument> sealDocument({
     required String bucket,
@@ -143,6 +128,8 @@ class CloudSyncCryptoWorker {
     return SealedCloudSyncDocument(
       digest: result.digest,
       ciphertext: result.ciphertext?.materialize().asUint8List(),
+      ciphertextSha256: result.ciphertextSha256,
+      wireBodyBytes: result.wireBodyBytes?.materialize().asUint8List(),
     );
   }
 
@@ -196,6 +183,8 @@ class CloudSyncCryptoWorker {
         item.bucket: SealedCloudSyncDocument(
           digest: item.digest,
           ciphertext: item.ciphertext?.materialize().asUint8List(),
+          ciphertextSha256: item.ciphertextSha256,
+          wireBodyBytes: item.wireBodyBytes?.materialize().asUint8List(),
         ),
     };
   }
@@ -269,20 +258,6 @@ class CloudSyncCryptoWorker {
   }
 }
 
-class _SealEnvelopeRequest {
-  const _SealEnvelopeRequest({
-    required this.bucket,
-    required this.plaintext,
-    required this.dataKey,
-    this.wrappedKey,
-  });
-
-  final String bucket;
-  final TransferableTypedData plaintext;
-  final TransferableTypedData dataKey;
-  final TransferableTypedData? wrappedKey;
-}
-
 class _OpenEnvelopeRequest {
   const _OpenEnvelopeRequest({
     required this.bucket,
@@ -293,16 +268,6 @@ class _OpenEnvelopeRequest {
   final String bucket;
   final TransferableTypedData gzipped;
   final TransferableTypedData dataKey;
-}
-
-class _OpenEnvelopeResponse {
-  const _OpenEnvelopeResponse({
-    required this.plaintext,
-    required this.wrappedKey,
-  });
-
-  final TransferableTypedData plaintext;
-  final TransferableTypedData wrappedKey;
 }
 
 class _SealDocumentRequest {
@@ -322,10 +287,17 @@ class _SealDocumentRequest {
 }
 
 class _SealDocumentResponse {
-  const _SealDocumentResponse({required this.digest, this.ciphertext});
+  const _SealDocumentResponse({
+    required this.digest,
+    this.ciphertext,
+    this.ciphertextSha256,
+    this.wireBodyBytes,
+  });
 
   final String digest;
   final TransferableTypedData? ciphertext;
+  final String? ciphertextSha256;
+  final TransferableTypedData? wireBodyBytes;
 }
 
 class _OpenDocumentResponse {
@@ -376,11 +348,15 @@ class _SealDocumentBatchResponseItem {
     required this.bucket,
     required this.digest,
     this.ciphertext,
+    this.ciphertextSha256,
+    this.wireBodyBytes,
   });
 
   final String bucket;
   final String digest;
   final TransferableTypedData? ciphertext;
+  final String? ciphertextSha256;
+  final TransferableTypedData? wireBodyBytes;
 }
 
 class _OpenDocumentBatchItem {
@@ -414,28 +390,6 @@ class _OpenDocumentBatchResponseItem {
   final String digest;
 }
 
-TransferableTypedData _sealEnvelopeTask(_SealEnvelopeRequest request) {
-  final sealed = sealCloudSyncEnvelope(
-    bucket: request.bucket,
-    plaintext: request.plaintext.materialize().asUint8List(),
-    dataKey: request.dataKey.materialize().asUint8List(),
-    wrappedKey: request.wrappedKey?.materialize().asUint8List(),
-  );
-  return TransferableTypedData.fromList(<TypedData>[sealed]);
-}
-
-_OpenEnvelopeResponse _openEnvelopeTask(_OpenEnvelopeRequest request) {
-  final opened = openCloudSyncEnvelope(
-    bucket: request.bucket,
-    gzipped: request.gzipped.materialize().asUint8List(),
-    dataKey: request.dataKey.materialize().asUint8List(),
-  );
-  return _OpenEnvelopeResponse(
-    plaintext: TransferableTypedData.fromList(<TypedData>[opened.plaintext]),
-    wrappedKey: TransferableTypedData.fromList(<TypedData>[opened.wrappedKey]),
-  );
-}
-
 _SealDocumentResponse _sealDocumentTask(_SealDocumentRequest request) {
   final plain = utf8.encode(jsonEncode(request.document));
   final digest = sha256.convert(plain).toString();
@@ -449,9 +403,14 @@ _SealDocumentResponse _sealDocumentTask(_SealDocumentRequest request) {
     dataKey: request.dataKey.materialize().asUint8List(),
     wrappedKey: request.wrappedKey?.materialize().asUint8List(),
   );
+  final wire = encodeCloudSyncBucketWireBody(sealed);
   return _SealDocumentResponse(
     digest: digest,
     ciphertext: TransferableTypedData.fromList(<TypedData>[sealed]),
+    ciphertextSha256: wire.sha256,
+    wireBodyBytes: TransferableTypedData.fromList(<TypedData>[
+      wire.wireBodyBytes,
+    ]),
   );
 }
 
@@ -518,11 +477,16 @@ List<_SealDocumentBatchResponseItem> _sealDocumentsBatchTask(
       dataKey: dataKey,
       wrappedKey: wrappedKey,
     );
+    final wire = encodeCloudSyncBucketWireBody(sealed);
     results.add(
       _SealDocumentBatchResponseItem(
         bucket: item.bucket,
         digest: digest,
         ciphertext: TransferableTypedData.fromList(<TypedData>[sealed]),
+        ciphertextSha256: wire.sha256,
+        wireBodyBytes: TransferableTypedData.fromList(<TypedData>[
+          wire.wireBodyBytes,
+        ]),
       ),
     );
   }

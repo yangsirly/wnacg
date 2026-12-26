@@ -51,9 +51,12 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
   }
 
   Future<void> _load() async {
-    setState(() { _busy = true; _loadFailed = false; });
+    setState(() {
+      _busy = true;
+      _loadFailed = false;
+    });
     try {
-      await _controller.load();
+      await _controller.load(forceRetry: true);
       if (mounted) setState(() => _ready = true);
     } catch (_) {
       if (mounted) setState(() => _loadFailed = true);
@@ -72,7 +75,9 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
         final message = error is FormatException
             ? error.message
             : '本地保存失败，记录未更改，请重试。';
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -104,8 +109,14 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
         title: const Text('删除画师关注？'),
         content: Text('同时删除“${artist.name}”的本地候选记录。不会更改网站数据。'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('删除')),
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
         ],
       ),
     );
@@ -121,10 +132,14 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
         context: context,
         builder: (context) => SimpleDialog(
           title: const Text('选择名称，在网站主动搜索'),
-          children: artist.terms.map((term) => SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, term),
-            child: Text(term),
-          )).toList(),
+          children: artist.terms
+              .map(
+                (term) => SimpleDialogOption(
+                  onPressed: () => Navigator.pop(context, term),
+                  child: Text(term),
+                ),
+              )
+              .toList(),
         ),
       );
       if (selected == null || !mounted) return;
@@ -133,9 +148,10 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
     if (widget.onLookup != null) {
       await widget.onLookup!(keyword);
     } else {
-      await Navigator.push<void>(context, MaterialPageRoute(
-        builder: (_) => SearchScreen(keyword: keyword),
-      ));
+      await Navigator.push<void>(
+        context,
+        MaterialPageRoute(builder: (_) => SearchScreen(keyword: keyword)),
+      );
     }
   }
 
@@ -147,11 +163,19 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
     if (widget.onOpenHit != null) {
       await widget.onOpenHit!(hit);
     } else {
-      await Navigator.push<void>(context, MaterialPageRoute(
-        builder: (_) => ComicInfoScreen(ComicSimple(
-          id: hit.id, cover: '', title: hit.title, favouriteId: 0,
-        )),
-      ));
+      await Navigator.push<void>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => ComicInfoScreen(
+            ComicSimple(
+              id: hit.id,
+              cover: '',
+              title: hit.title,
+              favouriteId: 0,
+            ),
+          ),
+        ),
+      );
     }
   }
 
@@ -205,68 +229,83 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
       if (index == 0) {
         return Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            if (widget.titleCandidates.isNotEmpty)
-              TextButton(
-                style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
-                onPressed: _busy
-                    ? null
-                    : () => _edit(
-                          initial: widget.suggestedName ??
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (widget.titleCandidates.isNotEmpty)
+                TextButton(
+                  style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
+                  onPressed: _busy
+                      ? null
+                      : () => _edit(
+                          initial:
+                              widget.suggestedName ??
                               widget.titleCandidates.first.value,
                           candidates: widget.titleCandidates,
                         ),
-                child: Text(
-                  widget.titleCandidates.length > 1
-                      ? '核对标题候选（需要核对，共 ${widget.titleCandidates.length} 项）'
-                      : '核对标题候选（需要核对）：${widget.titleCandidates.first.value}',
+                  child: Text(
+                    widget.titleCandidates.length > 1
+                        ? '核对标题候选（需要核对，共 ${widget.titleCandidates.length} 项）'
+                        : '核对标题候选（需要核对）：${widget.titleCandidates.first.value}',
+                  ),
+                )
+              else if (widget.suggestedName != null)
+                TextButton(
+                  style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
+                  onPressed: _busy
+                      ? null
+                      : () => _edit(initial: widget.suggestedName!),
+                  child: Text('核对标题中的画师候选：${widget.suggestedName}'),
                 ),
-              )
-            else if (widget.suggestedName != null)
-              TextButton(
-                style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
-                onPressed:
-                    _busy ? null : () => _edit(initial: widget.suggestedName!),
-                child: Text('核对标题中的画师候选：${widget.suggestedName}'),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+                onPressed: _busy ? null : () => _edit(),
+                icon: const Icon(Icons.person_add_alt_1),
+                label: const Text('添加画师'),
               ),
-            FilledButton.icon(
-              style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
-              onPressed: _busy ? null : () => _edit(),
-              icon: const Icon(Icons.person_add_alt_1),
-              label: const Text('添加画师'),
-            ),
-          ]),
+            ],
+          ),
         );
       }
       final artist = state.authors[index - 1];
-      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        ListTile(
-          title: Text(artist.name),
-          subtitle: Text(artist.aliases.isEmpty ? '未设置别名' : '已核对别名：${artist.aliases.join('、')}'),
-          onTap: _busy ? null : () => _edit(artist: artist),
-          trailing: IconButton(
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            tooltip: '按 ${artist.name} 主动搜索作品',
-            onPressed: _busy ? null : () => _search(artist),
-            icon: const Icon(Icons.search),
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ListTile(
+            title: Text(artist.name),
+            subtitle: Text(
+              artist.aliases.isEmpty
+                  ? '未设置别名'
+                  : '已核对别名：${artist.aliases.join('、')}',
+            ),
+            onTap: _busy ? null : () => _edit(artist: artist),
+            trailing: IconButton(
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              tooltip: '按 ${artist.name} 主动搜索作品',
+              onPressed: _busy ? null : () => _search(artist),
+              icon: const Icon(Icons.search),
+            ),
           ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Wrap(spacing: 8, children: [
-            TextButton(
-              style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
-              onPressed: _busy ? null : () => _edit(artist: artist),
-              child: const Text('管理别名'),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Wrap(
+              spacing: 8,
+              children: [
+                TextButton(
+                  style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
+                  onPressed: _busy ? null : () => _edit(artist: artist),
+                  child: const Text('管理别名'),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
+                  onPressed: _busy ? null : () => _remove(artist),
+                  child: const Text('删除关注'),
+                ),
+              ],
             ),
-            TextButton(
-              style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
-              onPressed: _busy ? null : () => _remove(artist),
-              child: const Text('删除关注'),
-            ),
-          ]),
-        ),
-      ]);
+          ),
+        ],
+      );
     },
   );
 
@@ -279,9 +318,11 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
         if (index == 0) {
           return ListTile(
             title: Text(viewed ? '已查看的标题候选' : '新观察到的标题候选'),
-            subtitle: Text(hits.isEmpty
-                ? '暂无记录。可在关注管理中主动搜索，或浏览已接入观察的列表。'
-                : '“新”仅指本地尚未进入，不代表网站新发布。进入作品才记为已查看；候选归属未经证实。'),
+            subtitle: Text(
+              hits.isEmpty
+                  ? '暂无记录。可在关注管理中主动搜索，或浏览已接入观察的列表。'
+                  : '“新”仅指本地尚未进入，不代表网站新发布。进入作品才记为已查看；候选归属未经证实。',
+            ),
           );
         }
         final hit = hits[index - 1];
@@ -293,8 +334,10 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
           onTap: _busy ? null : () => _openHit(hit),
           title: Text(hit.title, maxLines: 3, overflow: TextOverflow.ellipsis),
           subtitle: Text('$matchLabel · 按标题匹配 · 仅供参考'),
-          trailing: Icon(viewed ? Icons.visibility_outlined : Icons.fiber_new_outlined,
-              semanticLabel: viewed ? '已查看' : '未进入的新候选'),
+          trailing: Icon(
+            viewed ? Icons.visibility_outlined : Icons.fiber_new_outlined,
+            semanticLabel: viewed ? '已查看' : '未进入的新候选',
+          ),
         );
       },
     );
@@ -316,20 +359,37 @@ class _CreatorWatchScreenState extends State<CreatorWatchScreen> {
         ],
       ),
       body: !_ready || state == null
-          ? Center(child: _loadFailed
-              ? Column(mainAxisSize: MainAxisSize.min, children: [
-                  const Text('本地关注读取失败，未覆盖已有数据。'),
-                  TextButton(onPressed: _busy ? null : _load, child: const Text('重试')),
-                ])
-              : const CircularProgressIndicator())
+          ? Center(
+              child: _loadFailed
+                  ? Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text('本地关注读取失败，未覆盖已有数据。'),
+                        TextButton(
+                          onPressed: _busy ? null : _load,
+                          child: const Text('重试'),
+                        ),
+                      ],
+                    )
+                  : const CircularProgressIndicator(),
+            )
           : (_view == 0 ? _manage(state) : _candidates(state)),
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: _view,
         onTap: (value) => setState(() => _view = value),
         items: const [
-          BottomNavigationBarItem(icon: Icon(Icons.people_outline), label: '关注管理'),
-          BottomNavigationBarItem(icon: Icon(Icons.fiber_new_outlined), label: '新候选'),
-          BottomNavigationBarItem(icon: Icon(Icons.visibility_outlined), label: '已查看'),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.people_outline),
+            label: '关注管理',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.fiber_new_outlined),
+            label: '新候选',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.visibility_outlined),
+            label: '已查看',
+          ),
         ],
       ),
     );
@@ -351,8 +411,12 @@ class _ArtistEditor extends StatefulWidget {
 }
 
 class _ArtistEditorState extends State<_ArtistEditor> {
-  late final _name = TextEditingController(text: widget.artist?.name ?? widget.initial);
-  late final _aliases = TextEditingController(text: widget.artist?.aliases.join('，') ?? '');
+  late final _name = TextEditingController(
+    text: widget.artist?.name ?? widget.initial,
+  );
+  late final _aliases = TextEditingController(
+    text: widget.artist?.aliases.join('，') ?? '',
+  );
   String? _error;
 
   @override
@@ -406,7 +470,9 @@ class _ArtistEditorState extends State<_ArtistEditor> {
 
   Widget _candidateSection() {
     final currentName = _name.text.trim().toLowerCase();
-    final existingAliases = _parseAliasList().map((e) => e.toLowerCase()).toSet();
+    final existingAliases = _parseAliasList()
+        .map((e) => e.toLowerCase())
+        .toSet();
     final aliasOptions = <String>[];
     final seenAliasValues = <String>{};
     for (final candidate in widget.candidates) {
@@ -435,7 +501,8 @@ class _ArtistEditorState extends State<_ArtistEditor> {
                   label: Text(
                     '${widget.candidates[i].value} · ${widget.candidates[i].label}',
                   ),
-                  selected: widget.candidates[i].value.toLowerCase() == currentName,
+                  selected:
+                      widget.candidates[i].value.toLowerCase() == currentName,
                   onSelected: (_) => _selectPrimary(widget.candidates[i].value),
                 ),
             ],
@@ -464,28 +531,37 @@ class _ArtistEditorState extends State<_ArtistEditor> {
   Widget build(BuildContext context) => AlertDialog(
     scrollable: true,
     title: const Text('核对画师名称与别名'),
-    content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const Text('请确认这些是画师本人名称或别名，不是作品、社团、翻译或上传者。标题候选需要核对，未自动确认作者归属。保存仅确认名称，不确认作品归属。'),
-      if (widget.artist == null && widget.candidates.isNotEmpty)
-        _candidateSection(),
-      TextField(
-        controller: _name,
-        readOnly: widget.artist != null,
-        maxLength: 100,
-        onChanged: (_) => setState(() {}),
-        decoration: const InputDecoration(labelText: '画师名称'),
-      ),
-      TextField(
-        controller: _aliases,
-        maxLength: 1211,
-        maxLines: 3,
-        onChanged: (_) => setState(() {}),
-        decoration: const InputDecoration(labelText: '已核对别名（逗号分隔，最多 12 个）'),
-      ),
-      if (_error != null) Text(_error!, semanticsLabel: '输入错误：$_error'),
-    ]),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          '请确认这些是画师本人名称或别名，不是作品、社团、翻译或上传者。标题候选需要核对，未自动确认作者归属。保存仅确认名称，不确认作品归属。',
+        ),
+        if (widget.artist == null && widget.candidates.isNotEmpty)
+          _candidateSection(),
+        TextField(
+          controller: _name,
+          readOnly: widget.artist != null,
+          maxLength: 100,
+          onChanged: (_) => setState(() {}),
+          decoration: const InputDecoration(labelText: '画师名称'),
+        ),
+        TextField(
+          controller: _aliases,
+          maxLength: 1211,
+          maxLines: 3,
+          onChanged: (_) => setState(() {}),
+          decoration: const InputDecoration(labelText: '已核对别名（逗号分隔，最多 12 个）'),
+        ),
+        if (_error != null) Text(_error!, semanticsLabel: '输入错误：$_error'),
+      ],
+    ),
     actions: [
-      TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
       FilledButton(onPressed: _confirm, child: const Text('已核对，保存关注')),
     ],
   );
@@ -503,12 +579,15 @@ class CreatorWatchButton extends StatelessWidget {
     if (candidates.isEmpty) return const SizedBox.shrink();
     final suggested = suggestArtistFromTitle(title) ?? candidates.first.value;
     return TextButton.icon(
-      onPressed: () => Navigator.push<void>(context, MaterialPageRoute(
-        builder: (_) => CreatorWatchScreen(
-          suggestedName: suggested,
-          titleCandidates: candidates,
+      onPressed: () => Navigator.push<void>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => CreatorWatchScreen(
+            suggestedName: suggested,
+            titleCandidates: candidates,
+          ),
         ),
-      )),
+      ),
       icon: const Icon(Icons.person_add_alt_1),
       label: const Text('核对并关注画师'),
     );

@@ -1130,9 +1130,12 @@ void main() {
             .imageProvider!;
         await _pumpUntil(
           tester,
-          () => find.byIcon(Icons.broken_image).evaluate().isNotEmpty,
+          () => find.text('图片加载失败').evaluate().isNotEmpty,
         );
-        expect(tester.takeException(), isA<StateError>());
+        expect(find.byIcon(Icons.broken_image), findsNothing);
+        expect(find.text('重试'), findsOneWidget);
+        expect(find.text('返回'), findsOneWidget);
+        expect(tester.takeException(), isNull);
         final emptyStatus = PaintingBinding.instance.imageCache.statusForKey(
           emptyProvider,
         );
@@ -1161,6 +1164,7 @@ void main() {
         );
         expect(recoveredEmptyDecoded, equals((width: 24, height: 16)));
         await tester.pump();
+        expect(find.text('图片加载失败'), findsNothing);
         expect(find.byIcon(Icons.broken_image), findsNothing);
 
         // Non-empty corrupt image fails during decode, evicts the failed entry
@@ -1173,11 +1177,12 @@ void main() {
             .imageProvider!;
         await _pumpUntil(
           tester,
-          () => find.byIcon(Icons.broken_image).evaluate().isNotEmpty,
+          () => find.text('图片加载失败').evaluate().isNotEmpty,
         );
-        final corruptError = tester.takeException();
-        expect(corruptError, isNotNull);
-        expect(corruptError, isNot(isA<StateError>()));
+        expect(find.byIcon(Icons.broken_image), findsNothing);
+        expect(find.text('重试'), findsOneWidget);
+        expect(find.text('返回'), findsOneWidget);
+        expect(tester.takeException(), isNull);
         final corruptStatus = PaintingBinding.instance.imageCache.statusForKey(
           corruptProvider,
         );
@@ -1206,6 +1211,7 @@ void main() {
         );
         expect(recoveredCorruptDecoded, equals((width: 32, height: 20)));
         await tester.pump();
+        expect(find.text('图片加载失败'), findsNothing);
         expect(find.byIcon(Icons.broken_image), findsNothing);
         expect(tester.takeException(), isNull);
 

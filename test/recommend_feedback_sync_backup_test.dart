@@ -161,7 +161,7 @@ void main() {
           expect(exportedFeedback['12']['v'], equals(-1));
 
           // Warm the in-memory cache on `store` before Cloud Sync writes.
-          final beforeSync = await store.loadState();
+          final beforeSync = (await store.inspectState()).state;
           expect(beforeSync.feedback.keys, containsAll(<int>[11, 12]));
 
           // 2. Write a merged remote recommendation document via Cloud Sync.
@@ -214,7 +214,7 @@ void main() {
 
           // The ALREADY-CACHED RecommendStore instance must immediately read
           // the remote votes without requiring manual invalidation.
-          final afterSyncCached = await store.loadState();
+          final afterSyncCached = (await store.inspectState()).state;
           expect(afterSyncCached.feedback.keys, equals(<int>[11, 99]));
           expect(afterSyncCached.feedback[11]?.vote, TagFeedbackVote.like);
           expect(afterSyncCached.feedback[99]?.vote, TagFeedbackVote.dislike);
@@ -228,7 +228,7 @@ void main() {
             scopeProvider: () => accountScope,
             legacyOriginScopesProvider: () => const <String>[],
           );
-          final afterSyncFresh = await freshStore.loadState();
+          final afterSyncFresh = (await freshStore.inspectState()).state;
           expect(afterSyncFresh.feedback.keys, equals(<int>[11, 99]));
           expect(
             afterSyncFresh.otherStyles['s1']?.feedback[77]?.vote,
@@ -345,7 +345,7 @@ void main() {
               legacyOriginScopesProvider: () => const <String>[],
             ),
           ]) {
-            final state = await target.loadState();
+            final state = (await target.inspectState()).state;
             expect(state.styleNames['s1'], equals('轻松'));
             expect(state.feedback.keys, containsAll(<int>[501, 502, 503]));
             expect(state.feedback[501]?.vote, TagFeedbackVote.like);
@@ -408,10 +408,10 @@ void main() {
             equals(<String>{'default:601:1', 'default:602:-1'}),
           );
 
-          final reloaded = await RecommendStore(
+          final reloaded = (await RecommendStore(
             scopeProvider: () => accountScope,
             legacyOriginScopesProvider: () => const <String>[],
-          ).loadState();
+          ).inspectState()).state;
           expect(reloaded.styleNames['s1'], equals('风格乙'));
           expect(reloaded.feedback.keys, containsAll(<int>[601, 602]));
         },
@@ -495,10 +495,10 @@ void main() {
           expect(rows.any((r) => r.workId == 2), isFalse);
           expect(rows.any((r) => r.workId == 1), isTrue);
 
-          final coldState = await RecommendStore(
+          final coldState = (await RecommendStore(
             scopeProvider: () => accountScope,
             legacyOriginScopesProvider: () => const <String>[],
-          ).loadState();
+          ).inspectState()).state;
           expect(
             coldState.feedback.length,
             equals(maxRecommendFeedbackEntries),

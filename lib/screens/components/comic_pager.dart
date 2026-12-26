@@ -14,7 +14,10 @@ import '../../configs/feed_network.dart';
 import '../../configs/host.dart' show chooseHost;
 import '../../configs/pager_controller_mode.dart';
 import '../../configs/show_viewed_mark.dart';
+import '../../configs/themes.dart' show appShouldReduceMotion;
+import '../../lab/shelf/later_controller.dart';
 import 'comic_list.dart';
+import 'comic_quick_action_sheet.dart';
 import 'content_error.dart';
 import 'content_loading.dart';
 import 'error_types.dart';
@@ -27,6 +30,10 @@ const Key comicPagerRetryKey = Key('COMIC_PAGER_RETRY');
 const Key comicPagerSwitchMirrorKey = Key('COMIC_PAGER_SWITCH_MIRROR');
 const Key comicPagerLoadMoreKey = Key('COMIC_PAGER_LOAD_MORE');
 const Key comicPagerMoveActionKey = Key('COMIC_PAGER_MOVE_ACTION');
+const Key comicPagerBatchFavoriteActionKey = Key(
+  'COMIC_PAGER_BATCH_FAVORITE_ACTION',
+);
+const Key comicPagerBatchLaterActionKey = Key('COMIC_PAGER_BATCH_LATER_ACTION');
 const Key comicPagerClearFilterButtonKey = Key(
   'COMIC_PAGER_CLEAR_FILTER_BUTTON',
 );
@@ -212,6 +219,91 @@ class ComicPagerController {
     _disposed = true;
     _delegate = null;
     showBackToTop.dispose();
+  }
+}
+
+/// Shared compact Material 3 back-to-top floating action button wired to
+/// [ComicPagerController.showBackToTop].
+class ComicPagerBackToTopButton extends StatefulWidget {
+  final ComicPagerController controller;
+  final Key? buttonKey;
+  final String tooltip;
+  final bool enabled;
+  final Future<void> Function()? onPressed;
+
+  const ComicPagerBackToTopButton({
+    super.key,
+    required this.controller,
+    this.buttonKey,
+    this.tooltip = '回到顶部',
+    this.enabled = true,
+    this.onPressed,
+  });
+
+  @override
+  State<ComicPagerBackToTopButton> createState() =>
+      _ComicPagerBackToTopButtonState();
+}
+
+class _ComicPagerBackToTopButtonState extends State<ComicPagerBackToTopButton> {
+  Object? _activeReturn;
+
+  @override
+  void didUpdateWidget(covariant ComicPagerBackToTopButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      _activeReturn = null;
+    }
+  }
+
+  Future<void> _handlePressed() async {
+    if (!widget.enabled || _activeReturn != null) return;
+    final request = Object();
+    final customOnPressed = widget.onPressed;
+    final controller = widget.controller;
+    final reduceMotion = appShouldReduceMotion(context);
+    setState(() {
+      _activeReturn = request;
+    });
+    try {
+      if (customOnPressed != null) {
+        await customOnPressed();
+      } else {
+        await controller.restorePosition(
+          const ComicPagerRestoreTarget(page: 1),
+          reduceMotion: reduceMotion,
+        );
+      }
+    } catch (_) {
+      // An interrupted viewport must not leave the button disabled.
+    } finally {
+      if (mounted && identical(_activeReturn, request)) {
+        setState(() {
+          _activeReturn = null;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: widget.controller.showBackToTop,
+      builder: (BuildContext context, bool show, Widget? _) {
+        if (!show) {
+          return const SizedBox.shrink();
+        }
+        return FloatingActionButton.small(
+          key: widget.buttonKey,
+          heroTag: null,
+          tooltip: widget.tooltip,
+          onPressed: (!widget.enabled || _activeReturn != null)
+              ? null
+              : () => unawaited(_handlePressed()),
+          child: const Icon(Icons.vertical_align_top_rounded),
+        );
+      },
+    );
   }
 }
 
@@ -739,15 +831,33 @@ Future<ComicDeleteResult> _runDefaultDelete({
   required List<ComicSimple> items,
   required bool isHistoryPager,
 }) async {
+  if (isHistoryPager) {
+    if (items.isEmpty) {
+      return const ComicDeleteResult(
+        removed: <ComicSimple>[],
+        failed: <ComicSimple>[],
+      );
+    }
+    try {
+      await methods.clearHistoryByIds(items.map((item) => item.id));
+      return ComicDeleteResult(
+        removed: List<ComicSimple>.of(items),
+        failed: const <ComicSimple>[],
+      );
+    } catch (e) {
+      return ComicDeleteResult(
+        removed: const <ComicSimple>[],
+        failed: List<ComicSimple>.of(items),
+        lastError: e,
+      );
+    }
+  }
   final removed = <ComicSimple>[];
   final failed = <ComicSimple>[];
   Object? lastError;
   for (final item in items) {
     try {
-      if (isHistoryPager) {
-        await methods.clearHistoryById(item.id);
-        removed.add(item);
-      } else if (item.favouriteId > 0) {
+      if (item.favouriteId > 0) {
         await methods.deleteFavourite(item.favouriteId);
         removed.add(item);
       } else {
@@ -960,13 +1070,15 @@ mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
   bool _deleting = false;
   bool _moving = false;
   bool _enqueuing = false;
+  bool _favoriting = false;
+  bool _savingLater = false;
 
   int get _loadVersion;
   String? get _deleteActionLabel;
   String? get _deletingActionLabel;
   String? get _moveActionLabel;
   String? get _movingActionLabel;
-  bool get _isMutating => _deleting || _moving;
+  bool get _isMutating => _deleting || _moving || _favoriting || _savingLater;
   bool get _isShelfRemoveMode => _deleteActionLabel != null;
   String get _effectiveDeleteLabel => _deleteActionLabel ?? '删除';
   String get _effectiveDeletingLabel =>
@@ -1094,6 +1206,115 @@ mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
     final targets = List<ComicSimple>.from(selected);
     await _moveItems(targets);
   }
+
+  Future<void> _onTapBatchFavoriteSelected() async {
+    final selected = _selected;
+    if (selected == null || _isMutating || _enqueuing) {
+      return;
+    }
+    if (selected.isEmpty) {
+      defaultToast(context, '请选择要收藏的漫画');
+      return;
+    }
+    final loadVersion = _loadVersion;
+    final batch = List<ComicSimple>.unmodifiable(selected);
+    setState(() {
+      _favoriting = true;
+    });
+    OfficialFavoriteBatchResult result;
+    try {
+      result = await runOfficialFavoriteWithFolderPicker(
+        context,
+        comics: batch,
+        isStillActive: () => mounted && loadVersion == _loadVersion,
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _favoriting = false;
+        });
+      }
+    }
+    if (!mounted || loadVersion != _loadVersion) {
+      return;
+    }
+    if (result.cancelled) {
+      return;
+    }
+    if (identical(_selected, selected) && listEquals(selected, batch)) {
+      if (result.failed.isEmpty && result.succeeded.isNotEmpty) {
+        setState(() {
+          _updateSelected(null);
+        });
+      } else if (result.failed.isNotEmpty) {
+        setState(() {
+          _updateSelected(List<ComicSimple>.from(result.failed));
+        });
+      }
+    }
+  }
+
+  Future<void> _onTapBatchLaterSelected() async {
+    final selected = _selected;
+    if (selected == null || _isMutating || _enqueuing) {
+      return;
+    }
+    if (selected.isEmpty) {
+      defaultToast(context, '请选择要加入稍后再看的漫画');
+      return;
+    }
+    final loadVersion = _loadVersion;
+    final batch = List<ComicSimple>.unmodifiable(selected);
+    setState(() {
+      _savingLater = true;
+    });
+    final failed = <ComicSimple>[];
+    var succeededCount = 0;
+    try {
+      for (final comic in batch) {
+        if (!mounted || loadVersion != _loadVersion) {
+          return;
+        }
+        try {
+          await labShelfLaterController.setLater(
+            comic.id,
+            true,
+            titleSnapshot: comic.title,
+          );
+          succeededCount++;
+        } catch (_) {
+          failed.add(comic);
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _savingLater = false;
+        });
+      }
+    }
+    if (!mounted || loadVersion != _loadVersion) {
+      return;
+    }
+    if (succeededCount > 0 && failed.isEmpty) {
+      defaultToast(context, '已加入稍后再看（$succeededCount 项）');
+    } else if (succeededCount > 0 && failed.isNotEmpty) {
+      defaultToast(context, '已加入 $succeededCount 项，${failed.length} 项失败已保留');
+    } else if (failed.isNotEmpty) {
+      defaultToast(context, '加入稍后再看失败，请稍后重试');
+    }
+    if (identical(_selected, selected) && listEquals(selected, batch)) {
+      if (failed.isEmpty && succeededCount > 0) {
+        setState(() {
+          _updateSelected(null);
+        });
+      } else if (failed.isNotEmpty) {
+        setState(() {
+          _updateSelected(failed);
+        });
+      }
+    }
+  }
 }
 
 class ComicPagerFilterEmptyContext {
@@ -1139,10 +1360,13 @@ class ComicPager extends StatefulWidget {
     ComicPagerFilterEmptyContext filterContext,
   )?
   filterEmptyBuilder;
+  final ValueChanged<List<ComicSimple>>? onLoadedItemsChanged;
+  final VoidCallback? onManualRefresh;
   final ComicPagerController? controller;
   // Opt-in cursor lists may advance only by an explicit adjacent Next action.
   final bool sequentialOnly;
   final bool longPressToSelect;
+  final bool enableDiscoveryQuickActions;
   final bool showShelfItemRemoveAction;
   final String? deleteActionLabel;
   final String? deletingActionLabel;
@@ -1167,9 +1391,12 @@ class ComicPager extends StatefulWidget {
     this.onClearFilter,
     this.filterEmptyTitle,
     this.filterEmptyBuilder,
+    this.onLoadedItemsChanged,
+    this.onManualRefresh,
     this.controller,
     this.sequentialOnly = false,
     this.longPressToSelect = false,
+    this.enableDiscoveryQuickActions = false,
     this.showShelfItemRemoveAction = false,
     this.deleteActionLabel,
     this.deletingActionLabel,
@@ -1204,7 +1431,7 @@ class _ComicPagerState extends State<ComicPager>
   @override
   void initState() {
     super.initState();
-    currentPagerControllerModeEvent.subscribe(_setState);
+    currentPagerControllerModeEvent.addListener(_setState);
     WidgetsBinding.instance.addObserver(this);
     _loadMarker();
   }
@@ -1313,12 +1540,12 @@ class _ComicPagerState extends State<ComicPager>
     _scopeVersion++;
     routeObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
-    currentPagerControllerModeEvent.unsubscribe(_setState);
+    currentPagerControllerModeEvent.removeListener(_setState);
     _markerController?.dispose();
     super.dispose();
   }
 
-  _setState(_) {
+  void _setState() {
     if (mounted) {
       widget.onSelectionModeChanged?.call(false);
       setState(() {});
@@ -1345,9 +1572,12 @@ class _ComicPagerState extends State<ComicPager>
           onClearFilter: widget.onClearFilter,
           filterEmptyTitle: widget.filterEmptyTitle,
           filterEmptyBuilder: widget.filterEmptyBuilder,
+          onLoadedItemsChanged: widget.onLoadedItemsChanged,
+          onManualRefresh: widget.onManualRefresh,
           controller: _control,
           sequentialOnly: widget.sequentialOnly,
           longPressToSelect: widget.longPressToSelect,
+          enableDiscoveryQuickActions: widget.enableDiscoveryQuickActions,
           showShelfItemRemoveAction: widget.showShelfItemRemoveAction,
           deleteActionLabel: widget.deleteActionLabel,
           deletingActionLabel: widget.deletingActionLabel,
@@ -1373,9 +1603,12 @@ class _ComicPagerState extends State<ComicPager>
           onClearFilter: widget.onClearFilter,
           filterEmptyTitle: widget.filterEmptyTitle,
           filterEmptyBuilder: widget.filterEmptyBuilder,
+          onLoadedItemsChanged: widget.onLoadedItemsChanged,
+          onManualRefresh: widget.onManualRefresh,
           controller: _control,
           sequentialOnly: widget.sequentialOnly,
           longPressToSelect: widget.longPressToSelect,
+          enableDiscoveryQuickActions: widget.enableDiscoveryQuickActions,
           showShelfItemRemoveAction: widget.showShelfItemRemoveAction,
           deleteActionLabel: widget.deleteActionLabel,
           deletingActionLabel: widget.deletingActionLabel,
@@ -1435,10 +1668,13 @@ abstract class _ComicPagerModeWidget extends StatefulWidget {
     ComicPagerFilterEmptyContext filterContext,
   )?
   filterEmptyBuilder;
+  final ValueChanged<List<ComicSimple>>? onLoadedItemsChanged;
+  final VoidCallback? onManualRefresh;
   final ComicPagerController? controller;
   // Opt-in cursor lists may advance only by an explicit adjacent Next action.
   final bool sequentialOnly;
   final bool longPressToSelect;
+  final bool enableDiscoveryQuickActions;
   final bool showShelfItemRemoveAction;
   final String? deleteActionLabel;
   final String? deletingActionLabel;
@@ -1462,9 +1698,12 @@ abstract class _ComicPagerModeWidget extends StatefulWidget {
     this.onClearFilter,
     this.filterEmptyTitle,
     this.filterEmptyBuilder,
+    this.onLoadedItemsChanged,
+    this.onManualRefresh,
     this.controller,
     this.sequentialOnly = false,
     this.longPressToSelect = false,
+    this.enableDiscoveryQuickActions = false,
     this.showShelfItemRemoveAction = false,
     this.deleteActionLabel,
     this.deletingActionLabel,
@@ -1534,6 +1773,10 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
   void _markDataChanged() {
     _dataVersion++;
     _cachedVisibleData = null;
+    final listener = widget.onLoadedItemsChanged;
+    if (listener != null) {
+      listener(List<ComicSimple>.unmodifiable(_data));
+    }
   }
 
   List<ComicSimple> get _visibleData {
@@ -1667,10 +1910,25 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
     final nowSelecting = _selected != null;
     if (wasSelecting != nowSelecting) {
       widget.onSelectionModeChanged?.call(nowSelecting);
+      _syncBackToTop();
     }
   }
 
-  void _onShowViewedMarkChanged(_) {
+  void _onItemQuickActions(ComicSimple comic) {
+    if (_isMutating || _selected != null) {
+      return;
+    }
+    unawaited(
+      showComicQuickActionSheet(
+        context,
+        comic: comic,
+        onEnterMultiSelect: () => _onLongPressSelectItem(comic),
+        enqueueDownload: widget.testDependencies?.enqueue,
+      ),
+    );
+  }
+
+  void _onShowViewedMarkChanged() {
     if (!mounted || !widget.showViewedMark) {
       return;
     }
@@ -1931,6 +2189,11 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
         visibleData.isNotEmpty &&
         visibleData.every((item) => selectedKeys.contains(_comicItemKey(item)));
     final errorColor = Theme.of(context).colorScheme.error;
+    final showDiscoveryBatchActions =
+        widget.enableDiscoveryQuickActions &&
+        !_canMoveItems &&
+        !_canDeleteItems;
+    final compactActions = _isShelfRemoveMode || showDiscoveryBatchActions;
     final tightActions = _isShelfRemoveMode && _canMoveItems;
     return [
       Padding(
@@ -1952,9 +2215,9 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
               children: [
                 _buildPagerBarAction(
                   label: allSelected ? '全不选' : '全选',
-                  compact: _isShelfRemoveMode,
+                  compact: compactActions,
                   tight: tightActions,
-                  onTap: (visibleData.isEmpty || _moving)
+                  onTap: visibleData.isEmpty
                       ? null
                       : () {
                           _updateSelected(
@@ -1964,24 +2227,46 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
                           );
                           setState(() {});
                         },
-                  color: (visibleData.isEmpty || _moving) ? Colors.grey : null,
+                  color: visibleData.isEmpty ? Colors.grey : null,
                 ),
                 _buildPagerBarAction(
                   label: '下载',
-                  compact: _isShelfRemoveMode,
+                  compact: compactActions,
                   tight: tightActions,
                   onTap: (_enqueuing || _isMutating)
                       ? null
                       : _onTapDownloadSelected,
                   color: (_enqueuing || _isMutating) ? Colors.grey : null,
                 ),
+                if (showDiscoveryBatchActions)
+                  _buildPagerBarAction(
+                    key: comicPagerBatchFavoriteActionKey,
+                    label: _favoriting ? '收藏中' : '收藏',
+                    compact: compactActions,
+                    tight: tightActions,
+                    onTap: (_enqueuing || _isMutating)
+                        ? null
+                        : _onTapBatchFavoriteSelected,
+                    color: (_enqueuing || _isMutating) ? Colors.grey : null,
+                  ),
+                if (showDiscoveryBatchActions)
+                  _buildPagerBarAction(
+                    key: comicPagerBatchLaterActionKey,
+                    label: _savingLater ? '保存中' : '稍后再看',
+                    compact: compactActions,
+                    tight: tightActions,
+                    onTap: (_enqueuing || _isMutating)
+                        ? null
+                        : _onTapBatchLaterSelected,
+                    color: (_enqueuing || _isMutating) ? Colors.grey : null,
+                  ),
                 if (_canMoveItems)
                   _buildPagerBarAction(
                     key: comicPagerMoveActionKey,
                     label: _moving
                         ? _effectiveMovingLabel
                         : _effectiveMoveLabel,
-                    compact: _isShelfRemoveMode,
+                    compact: compactActions,
                     tight: tightActions,
                     onTap: (_isMutating || _enqueuing) ? null : _onTapBatchMove,
                     color: (_isMutating || _enqueuing) ? Colors.grey : null,
@@ -1991,7 +2276,7 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
                     label: _deleting
                         ? _effectiveDeletingLabel
                         : _effectiveDeleteLabel,
-                    compact: _isShelfRemoveMode,
+                    compact: compactActions,
                     tight: tightActions,
                     onTap: (_isMutating || _enqueuing)
                         ? null
@@ -2002,16 +2287,16 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
                   ),
                 _buildPagerBarAction(
                   label: '取消',
-                  compact: _isShelfRemoveMode,
+                  compact: compactActions,
                   tight: tightActions,
-                  onTap: _moving
+                  onTap: _isMutating
                       ? null
                       : () {
                           _updateSelected(null);
                           setState(() {});
                           _flushPendingSilentRefreshIfReady();
                         },
-                  color: _moving ? Colors.grey : null,
+                  color: _isMutating ? Colors.grey : null,
                 ),
               ],
             ),
@@ -2025,7 +2310,7 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    showViewedMarkEvent.subscribe(_onShowViewedMarkChanged);
+    showViewedMarkEvent.addListener(_onShowViewedMarkChanged);
     _networkPolicy.addListener(_onFeedNetworkPolicyChanged);
     unawaited(_networkPolicy.ensureInitialized());
     _lastNetworkKind = _networkPolicy.kind;
@@ -2099,7 +2384,7 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
     _clearActiveRequest();
     widget.controller?._detach(this);
     _networkPolicy.removeListener(_onFeedNetworkPolicyChanged);
-    showViewedMarkEvent.unsubscribe(_onShowViewedMarkChanged);
+    showViewedMarkEvent.removeListener(_onShowViewedMarkChanged);
     _cancelPendingPrefetch(resetFailures: true);
     _coverPrefetcher.dispose();
     _feedVisibleNotifier.dispose();
@@ -2129,9 +2414,12 @@ class _StreamPager extends _ComicPagerModeWidget {
     super.onClearFilter,
     super.filterEmptyTitle,
     super.filterEmptyBuilder,
+    super.onLoadedItemsChanged,
+    super.onManualRefresh,
     super.controller,
     super.sequentialOnly,
     super.longPressToSelect,
+    super.enableDiscoveryQuickActions,
     super.showShelfItemRemoveAction,
     super.deleteActionLabel,
     super.deletingActionLabel,
@@ -2453,7 +2741,15 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
   void _syncBackToTop() {
     final control = widget.controller;
     if (control == null) return;
+    if (_selected != null) {
+      control._showFor(this, false);
+      return;
+    }
     final page = _data.isEmpty ? null : _positionByComic[_data.first]?.page;
+    if (widget.sequentialOnly && page != 1) {
+      control._showFor(this, false);
+      return;
+    }
     control._showFor(this, _viewport.isPastTop(page));
   }
 
@@ -2501,12 +2797,32 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
     required bool reduceMotion,
   }) async {
     if (!_isFeedVisible ||
-        widget.sequentialOnly ||
         _refreshing ||
         _deleting ||
         _moving ||
         target.page < 1) {
       return false;
+    }
+    if (widget.sequentialOnly) {
+      if (!_hasLoadedOnce || _data.isEmpty) {
+        return false;
+      }
+      final index = _indexForTarget(target);
+      if (index == null) {
+        return false;
+      }
+      final loadVersion = _loadVersion;
+      final moved = await _viewport.reveal(
+        context,
+        index,
+        stillCurrent: () =>
+            mounted && _isFeedVisible && loadVersion == _loadVersion,
+        reduceMotion: reduceMotion,
+      );
+      if (mounted && loadVersion == _loadVersion) {
+        _syncBackToTop();
+      }
+      return moved;
     }
     if (!_hasLoadedOnce) {
       final pending = _activeJoinCompleter?.future;
@@ -2785,6 +3101,7 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
     if (_refreshing || (_joining && _data.isEmpty)) {
       return;
     }
+    widget.onManualRefresh?.call();
     await _runRefresh(silent: false);
   }
 
@@ -3480,6 +3797,10 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
           onItemLongPressSelect: widget.longPressToSelect
               ? _onLongPressSelectItem
               : null,
+          onItemQuickActions:
+              widget.enableDiscoveryQuickActions && !widget.longPressToSelect
+              ? _onItemQuickActions
+              : null,
           onSelectionChanged: () {
             if (mounted) {
               setState(() {});
@@ -3581,9 +3902,12 @@ class _PagerPager extends _ComicPagerModeWidget {
     super.onClearFilter,
     super.filterEmptyTitle,
     super.filterEmptyBuilder,
+    super.onLoadedItemsChanged,
+    super.onManualRefresh,
     super.controller,
     super.sequentialOnly,
     super.longPressToSelect,
+    super.enableDiscoveryQuickActions,
     super.showShelfItemRemoveAction,
     super.deleteActionLabel,
     super.deletingActionLabel,
@@ -3666,10 +3990,18 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
 
   @override
   void _syncBackToTop() {
-    widget.controller?._showFor(
-      this,
-      _viewport.isPastTop(_data.isEmpty ? null : _verifiedPage),
-    );
+    final control = widget.controller;
+    if (control == null) return;
+    if (_selected != null) {
+      control._showFor(this, false);
+      return;
+    }
+    final page = _data.isEmpty ? null : _verifiedPage;
+    if (widget.sequentialOnly && page != null && page > 1) {
+      control._showFor(this, false);
+      return;
+    }
+    control._showFor(this, _viewport.isPastTop(page));
   }
 
   @override
@@ -3703,12 +4035,38 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
     required bool reduceMotion,
   }) async {
     if (!_isFeedVisible ||
-        widget.sequentialOnly ||
         _refreshing ||
         _deleting ||
         _moving ||
         target.page < 1) {
       return false;
+    }
+    if (widget.sequentialOnly) {
+      if (_loading ||
+          _error != null ||
+          _data.isEmpty ||
+          _verifiedPage != target.page) {
+        return false;
+      }
+      final indexed = target.comicId == null
+          ? -1
+          : _data.indexWhere((item) => item.id == target.comicId);
+      if (target.requireComicId && indexed < 0) return false;
+      final index = indexed >= 0
+          ? indexed
+          : target.indexInPage.clamp(0, _data.length - 1).toInt();
+      final loadVersion = _loadVersion;
+      final moved = await _viewport.reveal(
+        context,
+        index,
+        stillCurrent: () =>
+            mounted && _isFeedVisible && loadVersion == _loadVersion,
+        reduceMotion: reduceMotion,
+      );
+      if (mounted && loadVersion == _loadVersion) {
+        _syncBackToTop();
+      }
+      return moved;
     }
     if (_loading && _verifiedPage == null && _data.isEmpty) {
       final pending = _activeLoadCompleter?.future;
@@ -4184,6 +4542,7 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
     if (_loading || _refreshing) {
       return;
     }
+    widget.onManualRefresh?.call();
     await _runPullRefresh(targetPage: _currentPage, silent: false);
   }
 
@@ -4325,6 +4684,11 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
                       _deleteItems(<ComicSimple>[comic], isBatch: false),
                   onItemLongPressSelect: widget.longPressToSelect
                       ? _onLongPressSelectItem
+                      : null,
+                  onItemQuickActions:
+                      widget.enableDiscoveryQuickActions &&
+                          !widget.longPressToSelect
+                      ? _onItemQuickActions
                       : null,
                   onSelectionChanged: () {
                     if (mounted) {

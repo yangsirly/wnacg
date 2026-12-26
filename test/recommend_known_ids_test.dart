@@ -451,10 +451,12 @@ void main() {
             maxPage: 3,
           );
           await expectLater(
-            controller.captureOfficialFolderPage(
+            controller.captureOfficialFolderBatch(
               folderId: 42,
               folderName: '异常目录',
-              page: 1,
+              startPage: 1,
+              appendToExisting: false,
+              maxPages: 1,
             ),
             throwsFormatException,
           );

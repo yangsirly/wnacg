@@ -1,7 +1,6 @@
 package opensource.wnacg
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -32,23 +31,6 @@ class AndroidPlatformHelpersTest {
 
         marker.writeText("   \n", StandardCharsets.UTF_8)
         assertEquals(defaultDir.absolutePath, AndroidPlatformHelpers.resolveDataLocalPath(defaultDir))
-    }
-
-    @Test
-    fun selectPreferredDisplayModeId_handlesEmptyMatchAndMissing() {
-        val modes = listOf(
-            1 to "{id=1, width=1080, height=2400, fps=60.0}",
-            2 to "{id=2, width=1080, height=2400, fps=120.0}",
-        )
-        assertEquals(0, AndroidPlatformHelpers.selectPreferredDisplayModeId("", modes))
-        assertEquals(
-            2,
-            AndroidPlatformHelpers.selectPreferredDisplayModeId(
-                "{id=2, width=1080, height=2400, fps=120.0}",
-                modes,
-            ),
-        )
-        assertNull(AndroidPlatformHelpers.selectPreferredDisplayModeId("unknown-mode", modes))
     }
 
     @Test

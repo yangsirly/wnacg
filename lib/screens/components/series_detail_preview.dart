@@ -124,7 +124,7 @@ class _SeriesDetailPreviewState extends State<SeriesDetailPreview> {
     super.initState();
     _originHost = _currentHostOrNull();
     widget.coverSettled.addListener(_onCoverSettledChanged);
-    host_config.hostEvent.subscribe(_onHostChanged);
+    host_config.hostEvent.addListener(_onHostChanged);
   }
 
   @override
@@ -170,7 +170,7 @@ class _SeriesDetailPreviewState extends State<SeriesDetailPreview> {
     _openingPreview = false;
     _modalRoute = null;
     widget.coverSettled.removeListener(_onCoverSettledChanged);
-    host_config.hostEvent.unsubscribe(_onHostChanged);
+    host_config.hostEvent.removeListener(_onHostChanged);
     super.dispose();
   }
 
@@ -189,7 +189,7 @@ class _SeriesDetailPreviewState extends State<SeriesDetailPreview> {
     _handleActivationChange(fromBuildPhase: false);
   }
 
-  void _onHostChanged(Object? _) {
+  void _onHostChanged() {
     if (!mounted) return;
     final currentMatch = _isHostCurrent;
     if (currentMatch == _wasHostCurrent) return;

@@ -1,4 +1,3 @@
-import 'package:event/event.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -310,7 +309,7 @@ ThemeMode get themeMode => _themeMode;
 Future<void> setThemeMode(ThemeMode mode) async {
   await methods.saveProperty(k: _propertyNameMode, v: themeModeCode(mode));
   _themeMode = mode;
-  themeEvent.broadcast();
+  themeEvent.value++;
 }
 
 bool _isNeutralPreset(String code) =>
@@ -339,7 +338,7 @@ Future initTheme() async {
   _themeLight = await methods.loadProperty(k: _propertyNameLight);
   _themeDark = await methods.loadProperty(k: _propertyNameDark);
   await loadAppearance();
-  themeEvent.broadcast();
+  themeEvent.value++;
 }
 
 ThemeData? get lightTheme =>
@@ -402,7 +401,7 @@ ThemeData? _themeByCode(String code, {required bool darkSlot}) {
   return null;
 }
 
-Event themeEvent = Event();
+final ValueNotifier<int> themeEvent = ValueNotifier<int>(0);
 
 const Key settingsThemeModeKey = Key('SETTINGS_THEME_MODE_ENTRY');
 const Key settingsLightThemeKey = Key('SETTINGS_LIGHT_THEME_ENTRY');
@@ -489,7 +488,7 @@ Widget _themeSetting({required bool darkSlot}) {
               );
             }
           }
-          themeEvent.broadcast();
+          themeEvent.value++;
         },
       );
     },
@@ -546,7 +545,7 @@ class _AppearanceSwitchState extends State<_AppearanceSwitch> {
     setState(() => _saving = true);
     try {
       await widget.save(value);
-      themeEvent.broadcast();
+      themeEvent.value++;
     } catch (_) {
       if (mounted) defaultToast(context, '保存外观设置失败');
     } finally {
@@ -591,7 +590,7 @@ class _AccentColorTileState extends State<_AccentColorTile> {
             );
       if (!mounted || (!reset && chosen == null)) return;
       await saveAccentColor(chosen);
-      themeEvent.broadcast();
+      themeEvent.value++;
     } catch (_) {
       if (mounted) defaultToast(context, '保存外观设置失败');
     } finally {

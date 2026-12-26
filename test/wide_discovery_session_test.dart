@@ -56,7 +56,7 @@ void main() {
         }
         expect(session.picks, isEmpty);
         expect(session.failedCount, 0);
-        expect(session.deeperCount, 0);
+        expect(session.deeperIds.length, 0);
         expect(session.deeperIds, isEmpty);
         expect(session.hasMore, isTrue);
       },
@@ -137,7 +137,7 @@ void main() {
         expect(actual, isNotEmpty);
         for (final matched in pick.matchedTags) {
           expect(
-            actual.any((t) => profile.tagsEquivalent(t, matched)),
+            actual.any((t) => profile.tagKey(t) == profile.tagKey(matched)),
             isTrue,
             reason: 'pick ${pick.comic.id} matched unobserved tag $matched',
           );
@@ -205,7 +205,9 @@ void main() {
           profile.tagKey(t0),
         ]);
         expect(
-          single.matchedTags.any((m) => profile.tagsEquivalent(m, t1)),
+          single.matchedTags.any(
+            (m) => profile.tagKey(m) == profile.tagKey(t1),
+          ),
           isFalse,
         );
         for (final pick in session.picks) {
@@ -491,7 +493,8 @@ void main() {
       expect(session.picks, isNotEmpty);
       expect(
         session.picks.any(
-          (p) => p.matchedTags.any((m) => profile.tagsEquivalent(m, t0)),
+          (p) =>
+              p.matchedTags.any((m) => profile.tagKey(m) == profile.tagKey(t0)),
         ),
         isFalse,
       );
@@ -512,7 +515,8 @@ void main() {
       expect(session.picks.length, greaterThan(beforePicks));
       expect(
         session.picks.any(
-          (p) => p.matchedTags.any((m) => profile.tagsEquivalent(m, t0)),
+          (p) =>
+              p.matchedTags.any((m) => profile.tagKey(m) == profile.tagKey(t0)),
         ),
         isTrue,
       );

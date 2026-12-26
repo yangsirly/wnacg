@@ -1,8 +1,11 @@
 const ERROR_TYPE_NETWORK = "NETWORK_ERROR";
+const ERROR_TYPE_DOH = "DOH_ERROR";
 const ERROR_TYPE_PERMISSION = "PERMISSION_ERROR";
 const ERROR_TYPE_TIME = "TIME_ERROR";
 const ERROR_TYPE_UNDER_REVIEW = "UNDER_VIEW_ERROR";
 const ERROR_TYPE_CHALLENGE = "CHALLENGE_ERROR";
+const ERROR_TYPE_RATE_LIMIT = "RATE_LIMIT_ERROR";
+const ERROR_TYPE_SERVER = "SERVER_ERROR";
 
 // 错误的类型, 方便照展示和谐的提示
 String errorType(String error) {
@@ -11,6 +14,27 @@ String errorType(String error) {
       lower.contains("sitehttpexception(403") ||
       lower.contains("sitehttpexception(503")) {
     return ERROR_TYPE_CHALLENGE;
+  }
+  if (lower.contains("sitehttpexception(429")) {
+    return ERROR_TYPE_RATE_LIMIT;
+  }
+  if (lower.contains("sitehttpexception(500") ||
+      lower.contains("sitehttpexception(502") ||
+      lower.contains("sitehttpexception(504")) {
+    return ERROR_TYPE_SERVER;
+  }
+  if (lower.contains("dohexception") ||
+      lower.contains("doh error:") ||
+      lower.contains("doh resolution failed") ||
+      lower.contains("doh returned no valid") ||
+      lower.contains("doh http status") ||
+      lower.contains("doh response exceeds") ||
+      lower.contains("doh provider is disabled") ||
+      lower.contains("doh endpoint must use https") ||
+      lower.contains("non-https doh") ||
+      lower.contains("bootstrap ips configured for doh") ||
+      lower.contains("host for doh resolution")) {
+    return ERROR_TYPE_DOH;
   }
   if (lower.contains("socketexception") ||
       lower.contains("clientexception") ||

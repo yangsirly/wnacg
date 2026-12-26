@@ -825,10 +825,10 @@ void main() {
 
         // Simulate account logout + re-login as another account while dialog is open.
         loggedIn = false;
-        loginEvent.broadcast();
+        loginEvent.value++;
         await tester.pump();
         loggedIn = true;
-        loginEvent.broadcast();
+        loginEvent.value++;
         await tester.pump();
 
         await tester.tap(find.text('确认投入'));
@@ -844,7 +844,7 @@ void main() {
         await tester.tap(contributeBtn);
         await tester.pumpAndSettle();
 
-        hostEvent.broadcast();
+        hostEvent.value++;
         await tester.pump();
 
         await tester.tap(find.text('确认投入'));

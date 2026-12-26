@@ -18,7 +18,6 @@ abstract class StorageSizeController extends ChangeNotifier {
   int? get sizeBytes => _sizeBytes;
   bool get loading => _loading;
   bool get loadFailed => _loadFailed;
-  bool get hasRequestedLoad => _hasRequestedLoad;
 
   @protected
   bool get isDisposed => _disposed;
@@ -27,9 +26,6 @@ abstract class StorageSizeController extends ChangeNotifier {
   /// operations (such as active cache cleanup).
   @protected
   bool get canStartLoad => true;
-
-  @protected
-  int get currentGeneration => _generation;
 
   @protected
   int nextGeneration() => ++_generation;

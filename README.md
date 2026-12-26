@@ -68,11 +68,11 @@ Release tag 使用 `v<semver>+<build>` 标识版本和构建号。正式 ARM64 A
 
 ```powershell
 flutter pub get
-flutter analyze
-flutter build apk --release --target-platform android-arm64
+flutter analyze --no-fatal-infos
+flutter build apk --release --flavor stable --target-platform android-arm64
 ```
 
-公开版本的构建产物以 GitHub Release 为准。本地构建包可能使用开发环境签名，不应直接用于覆盖正式安装包。
+Android 构建需显式指定 `channel` flavor（默认示例使用 `stable`，也可按需替换为 `beta`）。公开版本的构建产物以 GitHub Release 为准。本地构建包可能使用开发环境签名，不应直接用于覆盖正式安装包。
 
 ## 许可与第三方组件
 

@@ -55,11 +55,9 @@ Map<String, Object?> _feedbackJson(
 Map<String, Object?> _bulkFeedback(int count) {
   return <String, Object?>{
     for (var workId = 1; workId <= count; workId++)
-      '$workId': _feedbackJson(
-        1,
-        const <String>['纯爱'],
-        at: 1700000000000 + workId,
-      ),
+      '$workId': _feedbackJson(1, const <String>[
+        '纯爱',
+      ], at: 1700000000000 + workId),
   };
 }
 
@@ -128,7 +126,10 @@ void main() {
         final second = await store.inspectState();
         expect(identical(first.state, second.state), isTrue);
         expect(kv.readCalls, readsBefore + 2);
-        expect(identical(first.state, await store.loadState()), isTrue);
+        expect(
+          identical(first.state, (await store.inspectState()).state),
+          isTrue,
+        );
         expect(() => first.state.feedback.clear(), throwsUnsupportedError);
         expect(
           () => first.state.feedback[1]!.tags.add('x'),
@@ -142,14 +143,11 @@ void main() {
           () => first.state.importedTags.orderedTags.add('x'),
           throwsUnsupportedError,
         );
-        expect(
-          () => first.state.styleNames['x'] = 'y',
-          throwsUnsupportedError,
-        );
+        expect(() => first.state.styleNames['x'] = 'y', throwsUnsupportedError);
 
         await store.createStyle('奇幻');
-        final v2a = await store.loadState();
-        final v2b = await store.loadState();
+        final v2a = (await store.inspectState()).state;
+        final v2b = (await store.inspectState()).state;
         expect(identical(v2a, v2b), isTrue);
         expect(() => v2a.styleNames['x'] = 'y', throwsUnsupportedError);
         expect(() => v2a.otherStyles.clear(), throwsUnsupportedError);
@@ -177,19 +175,21 @@ void main() {
         expect(reparsed.state.styleNames, equals(v2a.styleNames));
 
         // Externally replaced valid payload with the same schema/rev/seq wins.
-        final externalRaw = jsonEncode(_v2Payload(
-          styles: <Map<String, Object?>>[
-            _styleJson(
-              recommendDefaultStyleId,
-              recommendDefaultStyleName,
-              feedback: <String, Object?>{
-                '42': _feedbackJson(1, const <String>['奇幻']),
-              },
-            ),
-          ],
-        ));
+        final externalRaw = jsonEncode(
+          _v2Payload(
+            styles: <Map<String, Object?>>[
+              _styleJson(
+                recommendDefaultStyleId,
+                recommendDefaultStyleName,
+                feedback: <String, Object?>{
+                  '42': _feedbackJson(1, const <String>['奇幻']),
+                },
+              ),
+            ],
+          ),
+        );
         kv.values[_key] = externalRaw;
-        final replaced = await store.loadState();
+        final replaced = (await store.inspectState()).state;
         expect(replaced.feedback.keys.toList(), equals(<int>[42]));
         expect(replaced.feedback[42]?.vote, TagFeedbackVote.like);
         expect(replaced.feedback[1], isNull);
@@ -218,7 +218,7 @@ void main() {
         );
         expect(kv.writeCalls, writesBeforeCorrupt);
         expect(kv.values[_key], '{broken');
-        expect((await store.loadState()).hasAnyData, isFalse);
+        expect((await store.inspectState()).state.hasAnyData, isFalse);
 
         kv.values[_key] = externalRaw;
         final recovered = await store.inspectState();
@@ -240,37 +240,39 @@ void main() {
         );
         final raw = kv.values[_key]!;
         final newStore = _store(kv);
-        final reloaded = await newStore.loadState();
+        final reloaded = (await newStore.inspectState()).state;
         expect(reloaded.feedback[1]?.tags, equals(const <String>['纯爱']));
 
         kv.failReads = true;
         await expectLater(store.inspectState(), throwsA(isA<StateError>()));
         kv.failReads = false;
 
-        final externalRaw = jsonEncode(_v2Payload(
-          styles: <Map<String, Object?>>[
-            _styleJson(
-              recommendDefaultStyleId,
-              recommendDefaultStyleName,
-              feedback: <String, Object?>{
-                '7': _feedbackJson(-1, const <String>['奇幻']),
-              },
-            ),
-          ],
-          rev: 2,
-        ));
+        final externalRaw = jsonEncode(
+          _v2Payload(
+            styles: <Map<String, Object?>>[
+              _styleJson(
+                recommendDefaultStyleId,
+                recommendDefaultStyleName,
+                feedback: <String, Object?>{
+                  '7': _feedbackJson(-1, const <String>['奇幻']),
+                },
+              ),
+            ],
+            rev: 2,
+          ),
+        );
         kv.values[_key] = externalRaw;
-        final afterReadError = await store.loadState();
+        final afterReadError = (await store.inspectState()).state;
         expect(afterReadError.feedback[7]?.vote, TagFeedbackVote.dislike);
         expect(afterReadError.feedback[1], isNull);
 
         final cleared = await store.clearAndDisable();
         expect(cleared.hasAnyData, isFalse);
         expect(kv.values[_key] ?? '', isEmpty);
-        expect((await store.loadState()).hasAnyData, isFalse);
+        expect((await store.inspectState()).state.hasAnyData, isFalse);
 
         kv.values[_key] = raw;
-        final afterReset = await store.loadState();
+        final afterReset = (await store.inspectState()).state;
         expect(afterReset.feedback[1]?.tags, equals(const <String>['纯爱']));
       },
     );
@@ -286,7 +288,7 @@ void main() {
           vote: TagFeedbackVote.like,
           tags: const <String>['纯爱'],
         );
-        final warm = await store.loadState();
+        final warm = (await store.inspectState()).state;
         expect(warm.feedback[1]?.vote, TagFeedbackVote.like);
         final rawBefore = kv.values[_key]!;
         final writesBefore = kv.writeCalls;
@@ -302,7 +304,7 @@ void main() {
         );
         expect(kv.writeCalls, writesBefore + 1);
         expect(kv.values[_key], rawBefore);
-        final afterFail = await store.loadState();
+        final afterFail = (await store.inspectState()).state;
         expect(afterFail.feedback.keys.toList(), equals(<int>[1]));
         expect(afterFail.feedback[2], isNull);
 
@@ -312,7 +314,7 @@ void main() {
           tags: const <String>['机甲'],
         );
         expect(next.state.feedback.keys.toList(), equals(<int>[1, 3]));
-        final reloaded = await _store(kv).loadState();
+        final reloaded = (await _store(kv).inspectState()).state;
         expect(reloaded.feedback.keys.toList(), equals(<int>[1, 3]));
 
         kv.failNextWriteAfterStore = true;
@@ -324,7 +326,7 @@ void main() {
           ),
           throwsA(isA<StateError>()),
         );
-        final afterStoredFailure = await store.loadState();
+        final afterStoredFailure = (await store.inspectState()).state;
         expect(
           afterStoredFailure.feedback.keys.toList(),
           equals(<int>[1, 3, 4]),
@@ -347,24 +349,26 @@ void main() {
       'oversized inactive and prior v1 profiles are still cleaned and capped',
       () async {
         final kv = _FaultyMemoryKv();
-        kv.values[_key] = jsonEncode(_v2Payload(
-          styles: <Map<String, Object?>>[
-            _styleJson(
-              recommendDefaultStyleId,
-              recommendDefaultStyleName,
-              feedback: <String, Object?>{
-                '900': _feedbackJson(1, const <String>['奇幻']),
-              },
-            ),
-            _styleJson(
-              's1',
-              '奇幻',
-              feedback: _bulkFeedback(maxRecommendFeedbackEntries + 5),
-            ),
-          ],
-          seq: 2,
-          rev: 3,
-        ));
+        kv.values[_key] = jsonEncode(
+          _v2Payload(
+            styles: <Map<String, Object?>>[
+              _styleJson(
+                recommendDefaultStyleId,
+                recommendDefaultStyleName,
+                feedback: <String, Object?>{
+                  '900': _feedbackJson(1, const <String>['奇幻']),
+                },
+              ),
+              _styleJson(
+                's1',
+                '奇幻',
+                feedback: _bulkFeedback(maxRecommendFeedbackEntries + 5),
+              ),
+            ],
+            seq: 2,
+            rev: 3,
+          ),
+        );
         final store = _store(kv);
         final mutation = await store.setFeedback(
           workId: 901,
@@ -378,7 +382,7 @@ void main() {
         expect(capped.containsKey(5), isFalse);
         expect(capped[6]?.updatedAtMs, 1700000000006);
 
-        final reloaded = await _store(kv).loadState();
+        final reloaded = (await _store(kv).inspectState()).state;
         final reloadedCapped = reloaded.otherStyles['s1']!.feedback;
         expect(reloadedCapped.length, maxRecommendFeedbackEntries);
         expect(reloadedCapped.keys.first, 6);
@@ -398,7 +402,7 @@ void main() {
         expect(migrated.feedback.keys.first, 6);
         expect(migrated.feedback.keys.last, 505);
 
-        final v1Reloaded = await _store(v1Kv).loadState();
+        final v1Reloaded = (await _store(v1Kv).inspectState()).state;
         expect(v1Reloaded.activeStyleId, created.activeStyleId);
         final v1Migrated =
             v1Reloaded.otherStyles[recommendDefaultStyleId]!.feedback;
@@ -412,15 +416,17 @@ void main() {
       'active feedback and folder snapshot caps stay enforced without aliasing caller lists',
       () async {
         final kv = _FaultyMemoryKv();
-        kv.values[_key] = jsonEncode(_v2Payload(
-          styles: <Map<String, Object?>>[
-            _styleJson(
-              recommendDefaultStyleId,
-              recommendDefaultStyleName,
-              feedback: _bulkFeedback(maxRecommendFeedbackEntries + 5),
-            ),
-          ],
-        ));
+        kv.values[_key] = jsonEncode(
+          _v2Payload(
+            styles: <Map<String, Object?>>[
+              _styleJson(
+                recommendDefaultStyleId,
+                recommendDefaultStyleName,
+                feedback: _bulkFeedback(maxRecommendFeedbackEntries + 5),
+              ),
+            ],
+          ),
+        );
         final store = _store(kv, now: 1700009999999);
         final mutation = await store.setFeedback(
           workId: 900,
@@ -434,7 +440,7 @@ void main() {
         expect(active.containsKey(6), isFalse);
         expect(active.containsKey(7), isTrue);
         expect(active.keys.last, 900);
-        final activeReloaded = await _store(kv).loadState();
+        final activeReloaded = (await _store(kv).inspectState()).state;
         expect(activeReloaded.feedback.length, maxRecommendFeedbackEntries);
         expect(activeReloaded.feedback.containsKey(900), isTrue);
         expect(activeReloaded.feedback.containsKey(1), isFalse);
@@ -462,7 +468,7 @@ void main() {
         expect(savedIds.first, 1);
         expect(savedIds.last, maxRecommendFolderWorkIds);
         expect(() => savedIds.add(999), throwsUnsupportedError);
-        final folderReloaded = await _store(folderKv).loadState();
+        final folderReloaded = (await _store(folderKv).inspectState()).state;
         final reloadedIds = folderReloaded.folderSnapshot!.taggedWorkIds;
         expect(reloadedIds.length, maxRecommendFolderWorkIds);
         expect(reloadedIds.first, 1);
@@ -492,7 +498,7 @@ void main() {
         expect(saved.folderSnapshot!.fetchedPages, 1);
         expect(saved.folderSnapshot!.maxPage, 1);
 
-        final parsed = await _store(kv).loadState();
+        final parsed = (await _store(kv).inspectState()).state;
         expect(parsed.folderSnapshot!.fetchedPages, 1);
         expect(parsed.folderSnapshot!.maxPage, 1);
 
@@ -502,7 +508,7 @@ void main() {
           tags: const <String>['纯爱'],
         );
         expect(next.state.feedback[2]?.vote, TagFeedbackVote.like);
-        final reloaded = await _store(kv).loadState();
+        final reloaded = (await _store(kv).inspectState()).state;
         expect(reloaded.feedback[2]?.vote, TagFeedbackVote.like);
       },
     );

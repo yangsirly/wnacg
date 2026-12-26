@@ -5,10 +5,12 @@ import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/cloud_sync/cloud_sync_buckets.dart';
 import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
+import 'package:wnacg/lab/discover/discover_reload.dart'
+    show reloadDiscoverAfterExternalStorageWrite;
 import 'package:wnacg/lab/recommend/recommend_controller.dart'
     show labTagRecommendController;
 import 'package:wnacg/lab/recommend/recommend_store.dart'
-    show recommendAccountScopeId;
+    show inspectRecommendPayload, recommendAccountScopeId;
 
 /// Separate from `wnacg.account.session.v1.`, which holds site cookies.
 const String cloudSyncSecretPrefix = 'wnacg.cloud_sync.v1.';
@@ -185,10 +187,32 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
         physicalProperties[physicalKey] = entry.value;
       }
     }
+    final reloadDiscoverEnabledFlag = properties.containsKey(
+      portableDiscoverEnabledKey,
+    );
+    final clearDiscoverFeedRulesFlag =
+        properties.containsKey(portableDiscoverUpdatesKey) ||
+        properties.containsKey(portableDiscoverRankKey);
+    final reloadCreatorWatchFlag = properties.containsKey(
+      portableCreatorWatchKey,
+    );
     if (physicalProperties.isNotEmpty) {
       await storage.writeProperties(physicalProperties);
     }
+    if (reloadDiscoverEnabledFlag ||
+        clearDiscoverFeedRulesFlag ||
+        reloadCreatorWatchFlag) {
+      await reloadDiscoverAfterExternalStorageWrite(
+        reloadEnabled: reloadDiscoverEnabledFlag,
+        clearFeedRules: clearDiscoverFeedRulesFlag,
+        reloadCreatorWatch: reloadCreatorWatchFlag,
+      );
+    }
     if (recommendEntry != null) {
+      final inspection = inspectRecommendPayload(recommendEntry.value);
+      if (inspection.issue != null) {
+        throw inspection.issue!;
+      }
       await storage.writeRecommendPropertyAndSyncFeedback(
         propertyKey: recommendEntry.physicalKey,
         value: recommendEntry.value,

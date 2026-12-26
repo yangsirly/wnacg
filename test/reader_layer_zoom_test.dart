@@ -263,7 +263,9 @@ void main() {
 
           await tester.pumpWidget(
             MaterialApp(
-              theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
+              theme: ThemeData.dark().copyWith(
+                platform: TargetPlatform.android,
+              ),
               navigatorObservers: [routeObserver],
               home: ComicReaderScreen(
                 comic: ComicSimple(
@@ -279,327 +281,367 @@ void main() {
           );
 
           try {
-          await _pumpUntil(
-            tester,
-            () =>
-                find.byType(ReaderPressZoom).evaluate().isNotEmpty &&
-                find.byType(AiReaderButton).evaluate().isNotEmpty &&
-                _findPageRawImage(tester, page1Url)?.image != null,
-          );
+            await _pumpUntil(
+              tester,
+              () =>
+                  find.byType(ReaderPressZoom).evaluate().isNotEmpty &&
+                  find.byType(AiReaderButton).evaluate().isNotEmpty &&
+                  _findPageRawImage(tester, page1Url)?.image != null,
+            );
 
-          // Stage 1: AI is OFF by default -> zero AI API requests, original gray image.
-          expect(aiStub.requestedActs, isEmpty);
-          final originalImage = _findPageRawImage(tester, page1Url)!.image!;
-          final originalPixels = await _readRgba(tester, originalImage);
-          expect(
-            _pixelColor(originalPixels, 160, 12, 12),
-            equals(origGray),
-          );
-          expect(
-            _pixelColor(originalPixels, 160, 80, 100),
-            equals(origGray),
-          );
-          expect(
-            _findPageImageWidget(tester, page1Url)!.image,
-            isNot(isA<AiPageImageProvider>()),
-          );
+            // Stage 1: AI is OFF by default -> zero AI API requests, original gray image.
+            expect(aiStub.requestedActs, isEmpty);
+            final originalImage = _findPageRawImage(tester, page1Url)!.image!;
+            final originalPixels = await _readRgba(tester, originalImage);
+            expect(_pixelColor(originalPixels, 160, 12, 12), equals(origGray));
+            expect(_pixelColor(originalPixels, 160, 80, 100), equals(origGray));
+            expect(
+              _findPageImageWidget(tester, page1Url)!.image,
+              isNot(isA<AiPageImageProvider>()),
+            );
 
-          // Stage 2: Open real AiReaderButton sheet -> enable AI Color ONLY.
-          await tester.tap(find.byType(AiReaderButton));
-          await tester.pumpAndSettle();
+            // Stage 2: Open real AiReaderButton sheet -> enable AI Color ONLY.
+            await tester.tap(find.byType(AiReaderButton));
+            await tester.pumpAndSettle();
 
-          final colorSwitch = find.byKey(const ValueKey<String>('ai_switch_color'));
-          await tester.ensureVisible(colorSwitch);
-          await tester.tap(colorSwitch);
-          await _pumpUntil(
-            tester,
-            () {
+            final colorSwitch = find.byKey(
+              const ValueKey<String>('ai_switch_color'),
+            );
+            await tester.ensureVisible(colorSwitch);
+            await tester.tap(colorSwitch);
+            await _pumpUntil(tester, () {
               final img = _findPageRawImage(tester, page1Url)?.image;
               return img != null && !identical(img, originalImage);
-            },
-          );
+            });
 
-          expect(aiStub.requestedActs, contains('mcolor_status'));
-          expect(aiStub.requestedActs, contains('mcolor_result'));
-          expect(aiStub.requestedActs, isNot(contains('mtr_status')));
-          expect(aiStub.requestedActs, isNot(contains('mtr_result')));
+            expect(aiStub.requestedActs, contains('mcolor_status'));
+            expect(aiStub.requestedActs, contains('mcolor_result'));
+            expect(aiStub.requestedActs, isNot(contains('mtr_status')));
+            expect(aiStub.requestedActs, isNot(contains('mtr_result')));
 
-          final colorOnlyImage = _findPageRawImage(tester, page1Url)!.image!;
-          final colorOnlyPixels = await _readRgba(tester, colorOnlyImage);
-          // Marker and background match synthetic colorized base; no text composited yet.
-          expect(
-            _pixelColor(colorOnlyPixels, 160, 12, 12),
-            equals(markerYellow),
-          );
-          expect(
-            _pixelColor(colorOnlyPixels, 160, 140, 220),
-            equals(colorBlue),
-          );
-          expect(
-            _countDifferingPixelsInRect(
-              colorOnlyPixels,
-              width: 160,
-              rect: const Rect.fromLTWH(24, 76, 112, 56),
-              reference: colorBlue,
-            ),
-            equals(0),
-          );
+            final colorOnlyImage = _findPageRawImage(tester, page1Url)!.image!;
+            final colorOnlyPixels = await _readRgba(tester, colorOnlyImage);
+            // Marker and background match synthetic colorized base; no text composited yet.
+            expect(
+              _pixelColor(colorOnlyPixels, 160, 12, 12),
+              equals(markerYellow),
+            );
+            expect(
+              _pixelColor(colorOnlyPixels, 160, 140, 220),
+              equals(colorBlue),
+            );
+            expect(
+              _countDifferingPixelsInRect(
+                colorOnlyPixels,
+                width: 160,
+                rect: const Rect.fromLTWH(24, 76, 112, 56),
+                reference: colorBlue,
+              ),
+              equals(0),
+            );
 
-          // Stage 3: Enable AI Translation simultaneously (color + translation BOTH ON).
-          final trSwitch =
-              find.byKey(const ValueKey<String>('ai_switch_translation'));
-          await tester.ensureVisible(trSwitch);
-          await tester.tap(trSwitch);
-          await _pumpUntil(
-            tester,
-            () {
+            // Stage 3: Enable AI Translation simultaneously (color + translation BOTH ON).
+            final trSwitch = find.byKey(
+              const ValueKey<String>('ai_switch_translation'),
+            );
+            await tester.ensureVisible(trSwitch);
+            await tester.tap(trSwitch);
+            await _pumpUntil(tester, () {
               final img = _findPageRawImage(tester, page1Url)?.image;
               return img != null &&
                   !identical(img, originalImage) &&
                   !identical(img, colorOnlyImage);
-            },
-          );
+            });
 
-          // Close AI panel sheet.
-          Navigator.of(tester.element(find.byType(ReaderPressZoom))).pop();
-          await tester.pumpAndSettle();
+            // Close AI panel sheet.
+            Navigator.of(tester.element(find.byType(ReaderPressZoom))).pop();
+            await tester.pumpAndSettle();
 
-          expect(aiStub.requestedActs, contains('mtr_status'));
-          expect(aiStub.requestedActs, contains('mtr_result'));
+            expect(aiStub.requestedActs, contains('mtr_status'));
+            expect(aiStub.requestedActs, contains('mtr_result'));
 
-          // Page 1 must now use AiPageImageProvider with BOTH color base & translation boxes.
-          final dualImageWidget = _findPageImageWidget(tester, page1Url)!;
-          expect(dualImageWidget.image, isA<AiPageImageProvider>());
-          expect(dualImageWidget.image.toString(), contains('color: true'));
-          expect(dualImageWidget.image.toString(), contains('boxes: 1'));
+            // Page 1 must now use AiPageImageProvider with BOTH color base & translation boxes.
+            final dualImageWidget = _findPageImageWidget(tester, page1Url)!;
+            expect(dualImageWidget.image, isA<AiPageImageProvider>());
+            expect(dualImageWidget.image.toString(), contains('color: true'));
+            expect(dualImageWidget.image.toString(), contains('boxes: 1'));
 
-          // Page 2 has neither color nor translation -> stays on non-AI path (no unnecessary compositing).
-          final readerCtx = tester.element(find.byType(ReaderPressZoom));
-          final aiState = AiReaderScope.of(readerCtx)!;
-          expect(aiState.colorEnabled, isTrue);
-          expect(aiState.translationEnabled, isTrue);
-          expect(shouldUseAiPageImageProvider(aiState, page1Url), isTrue);
-          expect(shouldUseAiPageImageProvider(aiState, page2Url), isFalse);
+            // Page 2 has neither color nor translation -> stays on non-AI path (no unnecessary compositing).
+            final readerCtx = tester.element(find.byType(ReaderPressZoom));
+            final aiState = AiReaderScope.of(readerCtx)!;
+            expect(aiState.colorEnabled, isTrue);
+            expect(aiState.translationEnabled, isTrue);
+            expect(shouldUseAiPageImageProvider(aiState, page1Url), isTrue);
+            expect(shouldUseAiPageImageProvider(aiState, page2Url), isFalse);
 
-          // Inspect actual composited pixels:
-          // - Synthetic colorized base (marker + outer background) preserved underneath.
-          // - Translated text glyphs rendered inside the box region.
-          // - Zero separate floating Text overlay widget (text is baked into single image).
-          final compositedImage = _findPageRawImage(tester, page1Url)!.image!;
-          final compositedProvider = dualImageWidget.image;
-          final compositedPixels = await _readRgba(tester, compositedImage);
-          expect(
-            _pixelColor(compositedPixels, 160, 12, 12),
-            equals(markerYellow),
-          );
-          expect(
-            _pixelColor(compositedPixels, 160, 140, 220),
-            equals(colorBlue),
-          );
-          final textInkPixels = _countDifferingPixelsInRect(
-            compositedPixels,
-            width: 160,
-            rect: const Rect.fromLTWH(20, 72, 120, 68),
-            reference: colorBlue,
-          );
-          expect(
-            textInkPixels,
-            greaterThan(25),
-            reason:
-                'Translated text must be visibly composited onto the colorized base inside the box.',
-          );
-          expect(find.text('双层合成不漂移'), findsNothing);
-          expect(find.text('雙層合成不漂移'), findsNothing);
+            // Inspect actual composited pixels:
+            // - Synthetic colorized base (marker + outer background) preserved underneath.
+            // - Translated text glyphs rendered inside the box region.
+            // - Zero separate floating Text overlay widget (text is baked into single image).
+            final compositedImage = _findPageRawImage(tester, page1Url)!.image!;
+            final compositedProvider = dualImageWidget.image;
+            final compositedPixels = await _readRgba(tester, compositedImage);
+            expect(
+              _pixelColor(compositedPixels, 160, 12, 12),
+              equals(markerYellow),
+            );
+            expect(
+              _pixelColor(compositedPixels, 160, 140, 220),
+              equals(colorBlue),
+            );
+            final textInkPixels = _countDifferingPixelsInRect(
+              compositedPixels,
+              width: 160,
+              rect: const Rect.fromLTWH(20, 72, 120, 68),
+              reference: colorBlue,
+            );
+            expect(
+              textInkPixels,
+              greaterThan(25),
+              reason:
+                  'Translated text must be visibly composited onto the colorized base inside the box.',
+            );
+            expect(find.text('双层合成不漂移'), findsNothing);
+            expect(find.text('雙層合成不漂移'), findsNothing);
 
-          final requestsBeforeZoom = aiStub.requestedActs.length;
+            final requestsBeforeZoom = aiStub.requestedActs.length;
 
-          // Record pre-zoom geometry of two points on the single composited page:
-          // marker (colorized base) & translation box center.
-          final viewportBox =
-              tester.renderObject<RenderBox>(find.byType(ReaderPressZoom));
-          final rawImageElement = _findPageRawImageElement(tester, page1Url)!;
-          final rawImageBox = rawImageElement.renderObject! as RenderBox;
-          final imgSize = rawImageBox.size;
-          final markerLocalOnImg = Offset(imgSize.width * 0.075, imgSize.height * 0.05);
-          final boxCenterLocalOnImg = Offset(imgSize.width * 0.50, imgSize.height * 0.44);
+            // Record pre-zoom geometry of two points on the single composited page:
+            // marker (colorized base) & translation box center.
+            final viewportBox = tester.renderObject<RenderBox>(
+              find.byType(ReaderPressZoom),
+            );
+            final rawImageElement = _findPageRawImageElement(tester, page1Url)!;
+            final rawImageBox = rawImageElement.renderObject! as RenderBox;
+            final imgSize = rawImageBox.size;
+            final markerLocalOnImg = Offset(
+              imgSize.width * 0.075,
+              imgSize.height * 0.05,
+            );
+            final boxCenterLocalOnImg = Offset(
+              imgSize.width * 0.50,
+              imgSize.height * 0.44,
+            );
 
-          final initialMarkerGlobal = rawImageBox.localToGlobal(markerLocalOnImg);
-          final initialBoxGlobal = rawImageBox.localToGlobal(boxCenterLocalOnImg);
-          final initialVector = initialBoxGlobal - initialMarkerGlobal;
-          final initialMarkerInVp = viewportBox.globalToLocal(initialMarkerGlobal);
-          final initialBoxInVp = viewportBox.globalToLocal(initialBoxGlobal);
+            final initialMarkerGlobal = rawImageBox.localToGlobal(
+              markerLocalOnImg,
+            );
+            final initialBoxGlobal = rawImageBox.localToGlobal(
+              boxCenterLocalOnImg,
+            );
+            final initialVector = initialBoxGlobal - initialMarkerGlobal;
+            final initialMarkerInVp = viewportBox.globalToLocal(
+              initialMarkerGlobal,
+            );
+            final initialBoxInVp = viewportBox.globalToLocal(initialBoxGlobal);
 
-          // Stage 4: Real reader long-press -> hold -> drag -> edge clamp -> release.
-          final pressLocal = Offset(
-            viewportBox.size.width * 0.45,
-            viewportBox.size.height * 0.50,
-          );
-          final gesture = await tester.startGesture(
-            viewportBox.localToGlobal(pressLocal),
-          );
+            // Stage 4: Real reader long-press -> hold -> drag -> edge clamp -> release.
+            final pressLocal = Offset(
+              viewportBox.size.width * 0.45,
+              viewportBox.size.height * 0.50,
+            );
+            final gesture = await tester.startGesture(
+              viewportBox.localToGlobal(pressLocal),
+            );
 
-          // Before 300ms hold threshold: scale stays 1.0, zero re-decode.
-          await tester.pump(const Duration(milliseconds: 240));
-          expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-          expect(
-            identical(_findPageRawImage(tester, page1Url)!.image, compositedImage),
-            isTrue,
-          );
+            // Before 300ms hold threshold: scale stays 1.0, zero re-decode.
+            await tester.pump(const Duration(milliseconds: 240));
+            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+            expect(
+              identical(
+                _findPageRawImage(tester, page1Url)!.image,
+                compositedImage,
+              ),
+              isTrue,
+            );
 
-          // Cross 300ms threshold + finish zoom-in animation -> 2x zoomed.
-          await tester.pump(const Duration(milliseconds: 80));
-          await tester.pump(const Duration(milliseconds: 220));
-          final zoomedMatrix = _pressZoomMatrix(tester);
-          expect(zoomedMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
+            // Cross 300ms threshold + finish zoom-in animation -> 2x zoomed.
+            await tester.pump(const Duration(milliseconds: 80));
+            await tester.pump(const Duration(milliseconds: 220));
+            final zoomedMatrix = _pressZoomMatrix(tester);
+            expect(zoomedMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
 
-          // Ergonomic upward avoidance & zero-blank translation.
-          final mappedFocal = MatrixUtils.transformPoint(zoomedMatrix, pressLocal);
-          expect(
-            pressLocal.dy - mappedFocal.dy,
-            inInclusiveRange(
-              kReaderPressZoomMinVerticalAvoidance,
-              kReaderPressZoomMaxVerticalAvoidance,
-            ),
-          );
-          expect(
-            zoomedMatrix.getTranslation().x,
-            inInclusiveRange(-viewportBox.size.width, 0.0),
-          );
-          expect(
-            zoomedMatrix.getTranslation().y,
-            inInclusiveRange(-viewportBox.size.height, 0.0),
-          );
+            // Ergonomic upward avoidance & zero-blank translation.
+            final mappedFocal = MatrixUtils.transformPoint(
+              zoomedMatrix,
+              pressLocal,
+            );
+            expect(
+              pressLocal.dy - mappedFocal.dy,
+              inInclusiveRange(
+                kReaderPressZoomMinVerticalAvoidance,
+                kReaderPressZoomMaxVerticalAvoidance,
+              ),
+            );
+            expect(
+              zoomedMatrix.getTranslation().x,
+              inInclusiveRange(-viewportBox.size.width, 0.0),
+            );
+            expect(
+              zoomedMatrix.getTranslation().y,
+              inInclusiveRange(-viewportBox.size.height, 0.0),
+            );
 
-          // Zero re-decode, zero provider change, zero extra AI network calls, zero drift!
-          expect(
-            identical(_findPageRawImage(tester, page1Url)!.image, compositedImage),
-            isTrue,
-          );
-          expect(
-            identical(_findPageImageWidget(tester, page1Url)!.image, compositedProvider),
-            isTrue,
-          );
-          expect(aiStub.requestedActs.length, equals(requestsBeforeZoom));
-          _expectZeroDriftTransform(
-            rawImageBox: rawImageBox,
-            viewportBox: viewportBox,
-            zoomMatrix: zoomedMatrix,
-            markerLocalOnImg: markerLocalOnImg,
-            boxCenterLocalOnImg: boxCenterLocalOnImg,
-            initialMarkerInVp: initialMarkerInVp,
-            initialBoxInVp: initialBoxInVp,
-            initialVector: initialVector,
-            expectedScale: 2.0,
-          );
+            // Zero re-decode, zero provider change, zero extra AI network calls, zero drift!
+            expect(
+              identical(
+                _findPageRawImage(tester, page1Url)!.image,
+                compositedImage,
+              ),
+              isTrue,
+            );
+            expect(
+              identical(
+                _findPageImageWidget(tester, page1Url)!.image,
+                compositedProvider,
+              ),
+              isTrue,
+            );
+            expect(aiStub.requestedActs.length, equals(requestsBeforeZoom));
+            _expectZeroDriftTransform(
+              rawImageBox: rawImageBox,
+              viewportBox: viewportBox,
+              zoomMatrix: zoomedMatrix,
+              markerLocalOnImg: markerLocalOnImg,
+              boxCenterLocalOnImg: boxCenterLocalOnImg,
+              initialMarkerInVp: initialMarkerInVp,
+              initialBoxInVp: initialBoxInVp,
+              initialVector: initialVector,
+              expectedScale: 2.0,
+            );
 
-          // Drag smoothly while holding across multiple steps.
-          final beforeDragTx = zoomedMatrix.getTranslation().x;
-          final beforeDragTy = zoomedMatrix.getTranslation().y;
-          await gesture.moveBy(const Offset(-40, 30));
-          await tester.pump();
-          await gesture.moveBy(const Offset(65, -45));
-          await tester.pump();
-          final draggedMatrix = _pressZoomMatrix(tester);
-          expect(draggedMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
-          expect(draggedMatrix.getTranslation().x, closeTo(beforeDragTx + 25, 0.5));
-          expect(draggedMatrix.getTranslation().y, closeTo(beforeDragTy - 15, 0.5));
-          expect(
-            identical(_findPageRawImage(tester, page1Url)!.image, compositedImage),
-            isTrue,
-          );
-          expect(
-            identical(_findPageImageWidget(tester, page1Url)!.image, compositedProvider),
-            isTrue,
-          );
-          _expectZeroDriftTransform(
-            rawImageBox: rawImageBox,
-            viewportBox: viewportBox,
-            zoomMatrix: draggedMatrix,
-            markerLocalOnImg: markerLocalOnImg,
-            boxCenterLocalOnImg: boxCenterLocalOnImg,
-            initialMarkerInVp: initialMarkerInVp,
-            initialBoxInVp: initialBoxInVp,
-            initialVector: initialVector,
-            expectedScale: 2.0,
-          );
+            // Drag smoothly while holding across multiple steps.
+            final beforeDragTx = zoomedMatrix.getTranslation().x;
+            final beforeDragTy = zoomedMatrix.getTranslation().y;
+            await gesture.moveBy(const Offset(-40, 30));
+            await tester.pump();
+            await gesture.moveBy(const Offset(65, -45));
+            await tester.pump();
+            final draggedMatrix = _pressZoomMatrix(tester);
+            expect(draggedMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
+            expect(
+              draggedMatrix.getTranslation().x,
+              closeTo(beforeDragTx + 25, 0.5),
+            );
+            expect(
+              draggedMatrix.getTranslation().y,
+              closeTo(beforeDragTy - 15, 0.5),
+            );
+            expect(
+              identical(
+                _findPageRawImage(tester, page1Url)!.image,
+                compositedImage,
+              ),
+              isTrue,
+            );
+            expect(
+              identical(
+                _findPageImageWidget(tester, page1Url)!.image,
+                compositedProvider,
+              ),
+              isTrue,
+            );
+            _expectZeroDriftTransform(
+              rawImageBox: rawImageBox,
+              viewportBox: viewportBox,
+              zoomMatrix: draggedMatrix,
+              markerLocalOnImg: markerLocalOnImg,
+              boxCenterLocalOnImg: boxCenterLocalOnImg,
+              initialMarkerInVp: initialMarkerInVp,
+              initialBoxInVp: initialBoxInVp,
+              initialVector: initialVector,
+              expectedScale: 2.0,
+            );
 
-          // Release -> verify mid-restore frame & settled identity both stay drift-free & zero re-decode.
-          await gesture.up();
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 60));
-          final midRestoreMatrix = _pressZoomMatrix(tester);
-          final midScale = midRestoreMatrix.getMaxScaleOnAxis();
-          expect(midScale, greaterThan(1.0));
-          expect(midScale, lessThan(2.0));
-          expect(
-            identical(_findPageRawImage(tester, page1Url)!.image, compositedImage),
-            isTrue,
-          );
-          _expectZeroDriftTransform(
-            rawImageBox: rawImageBox,
-            viewportBox: viewportBox,
-            zoomMatrix: midRestoreMatrix,
-            markerLocalOnImg: markerLocalOnImg,
-            boxCenterLocalOnImg: boxCenterLocalOnImg,
-            initialMarkerInVp: initialMarkerInVp,
-            initialBoxInVp: initialBoxInVp,
-            initialVector: initialVector,
-            expectedScale: midScale,
-          );
+            // Release -> verify mid-restore frame & settled identity both stay drift-free & zero re-decode.
+            await gesture.up();
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 60));
+            final midRestoreMatrix = _pressZoomMatrix(tester);
+            final midScale = midRestoreMatrix.getMaxScaleOnAxis();
+            expect(midScale, greaterThan(1.0));
+            expect(midScale, lessThan(2.0));
+            expect(
+              identical(
+                _findPageRawImage(tester, page1Url)!.image,
+                compositedImage,
+              ),
+              isTrue,
+            );
+            _expectZeroDriftTransform(
+              rawImageBox: rawImageBox,
+              viewportBox: viewportBox,
+              zoomMatrix: midRestoreMatrix,
+              markerLocalOnImg: markerLocalOnImg,
+              boxCenterLocalOnImg: boxCenterLocalOnImg,
+              initialMarkerInVp: initialMarkerInVp,
+              initialBoxInVp: initialBoxInVp,
+              initialVector: initialVector,
+              expectedScale: midScale,
+            );
 
-          await tester.pump(const Duration(milliseconds: 260));
-          expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-          expect(
-            identical(_findPageRawImage(tester, page1Url)!.image, compositedImage),
-            isTrue,
-          );
-          expect(
-            rawImageBox.localToGlobal(markerLocalOnImg).dx,
-            closeTo(initialMarkerGlobal.dx, 0.5),
-          );
-          expect(
-            rawImageBox.localToGlobal(markerLocalOnImg).dy,
-            closeTo(initialMarkerGlobal.dy, 0.5),
-          );
-          expect(
-            rawImageBox.localToGlobal(boxCenterLocalOnImg).dx,
-            closeTo(initialBoxGlobal.dx, 0.5),
-          );
-          expect(
-            rawImageBox.localToGlobal(boxCenterLocalOnImg).dy,
-            closeTo(initialBoxGlobal.dy, 0.5),
-          );
+            await tester.pump(const Duration(milliseconds: 260));
+            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+            expect(
+              identical(
+                _findPageRawImage(tester, page1Url)!.image,
+                compositedImage,
+              ),
+              isTrue,
+            );
+            expect(
+              rawImageBox.localToGlobal(markerLocalOnImg).dx,
+              closeTo(initialMarkerGlobal.dx, 0.5),
+            );
+            expect(
+              rawImageBox.localToGlobal(markerLocalOnImg).dy,
+              closeTo(initialMarkerGlobal.dy, 0.5),
+            );
+            expect(
+              rawImageBox.localToGlobal(boxCenterLocalOnImg).dx,
+              closeTo(initialBoxGlobal.dx, 0.5),
+            );
+            expect(
+              rawImageBox.localToGlobal(boxCenterLocalOnImg).dy,
+              closeTo(initialBoxGlobal.dy, 0.5),
+            );
 
-          // Second press-zoom cycle near bottom reading edge (above bottom bar inset):
-          // exercises horizontal/edge avoidance with still zero re-decode.
-          final pzWidget = tester.widget<ReaderPressZoom>(
-            find.byType(ReaderPressZoom),
-          );
-          final bottomLocal = Offset(
-            viewportBox.size.width * 0.50,
-            viewportBox.size.height - pzWidget.visibleInsets.bottom - 18,
-          );
-          final g2 = await tester.startGesture(
-            viewportBox.localToGlobal(bottomLocal),
-          );
-          await tester.pump(const Duration(milliseconds: 320));
-          await tester.pump(const Duration(milliseconds: 220));
-          final m2 = _pressZoomMatrix(tester);
-          expect(m2.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
-          expect(
-            identical(_findPageRawImage(tester, page1Url)!.image, compositedImage),
-            isTrue,
-          );
-          await g2.up();
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 260));
-          expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-          expect(
-            identical(_findPageRawImage(tester, page1Url)!.image, compositedImage),
-            isTrue,
-          );
-          expect(aiStub.requestedActs.length, equals(requestsBeforeZoom));
-          expect(tester.takeException(), isNull);
+            // Second press-zoom cycle near bottom reading edge (above bottom bar inset):
+            // exercises horizontal/edge avoidance with still zero re-decode.
+            final pzWidget = tester.widget<ReaderPressZoom>(
+              find.byType(ReaderPressZoom),
+            );
+            final bottomLocal = Offset(
+              viewportBox.size.width * 0.50,
+              viewportBox.size.height - pzWidget.visibleInsets.bottom - 18,
+            );
+            final g2 = await tester.startGesture(
+              viewportBox.localToGlobal(bottomLocal),
+            );
+            await tester.pump(const Duration(milliseconds: 320));
+            await tester.pump(const Duration(milliseconds: 220));
+            final m2 = _pressZoomMatrix(tester);
+            expect(m2.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
+            expect(
+              identical(
+                _findPageRawImage(tester, page1Url)!.image,
+                compositedImage,
+              ),
+              isTrue,
+            );
+            await g2.up();
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 260));
+            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+            expect(
+              identical(
+                _findPageRawImage(tester, page1Url)!.image,
+                compositedImage,
+              ),
+              isTrue,
+            );
+            expect(aiStub.requestedActs.length, equals(requestsBeforeZoom));
+            expect(tester.takeException(), isNull);
           } finally {
             await unmountAndFlush(tester);
           }
@@ -658,10 +700,18 @@ void main() {
         Future<CacheImageResult> spyCacheImage(String url) async {
           cachedUrls.add(url);
           if (url == colorUrl) {
-            return CacheImageResult(localPath: colorPath, width: 120, height: 180);
+            return CacheImageResult(
+              localPath: colorPath,
+              width: 120,
+              height: 180,
+            );
           }
           if (url == origUrl) {
-            return CacheImageResult(localPath: origPath, width: 120, height: 180);
+            return CacheImageResult(
+              localPath: origPath,
+              width: 120,
+              height: 180,
+            );
           }
           throw StateError('Unexpected cacheImage url: $url');
         }
@@ -675,8 +725,15 @@ void main() {
           required double scale,
         }) async {
           compositeCount++;
-          final rgba = await source.toByteData(format: ui.ImageByteFormat.rawRgba);
-          lastSourcePixel = _pixelColor(rgba!.buffer.asUint8List(), source.width, 10, 10);
+          final rgba = await source.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          );
+          lastSourcePixel = _pixelColor(
+            rgba!.buffer.asUint8List(),
+            source.width,
+            10,
+            10,
+          );
           return renderAiTranslation(
             source,
             inputBoxes,
@@ -728,105 +785,115 @@ void main() {
         );
 
         try {
-        // 1. Color-only mode: decodes colorUrl, 0 compositing calls!
-        await _pumpUntil(
-          tester,
-          () =>
-              find.byType(RawImage).evaluate().isNotEmpty &&
-              tester.widget<RawImage>(find.byType(RawImage)).image != null,
-        );
-        expect(cachedUrls, equals(<String>[colorUrl]));
-        expect(compositeCount, equals(0));
-        final colorOnlyImg = tester.widget<RawImage>(find.byType(RawImage)).image!;
+          // 1. Color-only mode: decodes colorUrl, 0 compositing calls!
+          await _pumpUntil(
+            tester,
+            () =>
+                find.byType(RawImage).evaluate().isNotEmpty &&
+                tester.widget<RawImage>(find.byType(RawImage)).image != null,
+          );
+          expect(cachedUrls, equals(<String>[colorUrl]));
+          expect(compositeCount, equals(0));
+          final colorOnlyImg = tester
+              .widget<RawImage>(find.byType(RawImage))
+              .image!;
 
-        // 2. Both enabled but empty boxes -> still 0 compositing calls!
-        stateNotifier.value = const AiReaderState(
-          aid: 88201,
-          colorEnabled: true,
-          translationEnabled: true,
-          colorPages: <String, String>{'data/lzc/01.png': colorUrl},
-          translationPages: <String, List<Map<String, dynamic>>>{
-            'data/lzc/01.png': <Map<String, dynamic>>[],
-          },
-        );
-        await tester.pump();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 30)),
-        );
-        await tester.pump();
-        expect(compositeCount, equals(0));
+          // 2. Both enabled but empty boxes -> still 0 compositing calls!
+          stateNotifier.value = const AiReaderState(
+            aid: 88201,
+            colorEnabled: true,
+            translationEnabled: true,
+            colorPages: <String, String>{'data/lzc/01.png': colorUrl},
+            translationPages: <String, List<Map<String, dynamic>>>{
+              'data/lzc/01.png': <Map<String, dynamic>>[],
+            },
+          );
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+          await tester.pump();
+          expect(compositeCount, equals(0));
 
-        // 3. Both enabled with non-empty boxes -> compositing runs ONCE on the colorized base!
-        stateNotifier.value = const AiReaderState(
-          aid: 88201,
-          colorEnabled: true,
-          translationEnabled: true,
-          colorPages: <String, String>{'data/lzc/01.png': colorUrl},
-          translationPages: <String, List<Map<String, dynamic>>>{
-            'data/lzc/01.png': boxes,
-          },
-        );
-        await _pumpUntil(
-          tester,
-          () {
+          // 3. Both enabled with non-empty boxes -> compositing runs ONCE on the colorized base!
+          stateNotifier.value = const AiReaderState(
+            aid: 88201,
+            colorEnabled: true,
+            translationEnabled: true,
+            colorPages: <String, String>{'data/lzc/01.png': colorUrl},
+            translationPages: <String, List<Map<String, dynamic>>>{
+              'data/lzc/01.png': boxes,
+            },
+          );
+          await _pumpUntil(tester, () {
             final img = tester.widget<RawImage>(find.byType(RawImage)).image;
             return img != null && !identical(img, colorOnlyImg);
-          },
-        );
-        expect(compositeCount, equals(1));
-        expect(lastSourcePixel, equals(baseColor));
-        final compositedImg = tester.widget<RawImage>(find.byType(RawImage)).image!;
-        final cacheCallsAfterComposite = cachedUrls.length;
+          });
+          expect(compositeCount, equals(1));
+          expect(lastSourcePixel, equals(baseColor));
+          final compositedImg = tester
+              .widget<RawImage>(find.byType(RawImage))
+              .image!;
+          final cacheCallsAfterComposite = cachedUrls.length;
 
-        // 4. Full ReaderPressZoom hold -> drag -> release -> second edge press-zoom:
-        //    ZERO additional compositing calls and ZERO cache/decode calls!
-        final vpBox = tester.renderObject<RenderBox>(find.byType(ReaderPressZoom));
-        final g1 = await tester.startGesture(
-          vpBox.localToGlobal(Offset(vpBox.size.width * 0.5, vpBox.size.height * 0.5)),
-        );
-        await tester.pump(const Duration(milliseconds: 320));
-        await tester.pump(const Duration(milliseconds: 220));
-        expect(_pressZoomMatrix(tester).getMaxScaleOnAxis(), closeTo(2.0, 0.01));
-        await g1.moveBy(const Offset(-50, 35));
-        await tester.pump();
-        await g1.moveBy(const Offset(30, -25));
-        await tester.pump();
-        await g1.up();
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 260));
-        expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+          // 4. Full ReaderPressZoom hold -> drag -> release -> second edge press-zoom:
+          //    ZERO additional compositing calls and ZERO cache/decode calls!
+          final vpBox = tester.renderObject<RenderBox>(
+            find.byType(ReaderPressZoom),
+          );
+          final g1 = await tester.startGesture(
+            vpBox.localToGlobal(
+              Offset(vpBox.size.width * 0.5, vpBox.size.height * 0.5),
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 320));
+          await tester.pump(const Duration(milliseconds: 220));
+          expect(
+            _pressZoomMatrix(tester).getMaxScaleOnAxis(),
+            closeTo(2.0, 0.01),
+          );
+          await g1.moveBy(const Offset(-50, 35));
+          await tester.pump();
+          await g1.moveBy(const Offset(30, -25));
+          await tester.pump();
+          await g1.up();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 260));
+          expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
 
-        expect(compositeCount, equals(1));
-        expect(cachedUrls.length, equals(cacheCallsAfterComposite));
-        expect(
-          identical(tester.widget<RawImage>(find.byType(RawImage)).image, compositedImg),
-          isTrue,
-        );
+          expect(compositeCount, equals(1));
+          expect(cachedUrls.length, equals(cacheCallsAfterComposite));
+          expect(
+            identical(
+              tester.widget<RawImage>(find.byType(RawImage)).image,
+              compositedImg,
+            ),
+            isTrue,
+          );
 
-        // 5. Changing fontScale requires a new composite -> compositeCount increments to 2.
-        stateNotifier.value = stateNotifier.value.copyWith(fontScale: 1.4);
-        await _pumpUntil(
-          tester,
-          () {
+          // 5. Changing fontScale requires a new composite -> compositeCount increments to 2.
+          stateNotifier.value = stateNotifier.value.copyWith(fontScale: 1.4);
+          await _pumpUntil(tester, () {
             final img = tester.widget<RawImage>(find.byType(RawImage)).image;
             return img != null && !identical(img, compositedImg);
-          },
-        );
-        expect(compositeCount, equals(2));
+          });
+          expect(compositeCount, equals(2));
 
-        // 6. Switching back to fontScale 1.0 hits Flutter imageCache -> 0 new compositing calls,
-        //    and returns a clone of the exact same cached composited ui.Image!
-        stateNotifier.value = stateNotifier.value.copyWith(fontScale: 1.0);
-        await tester.pump();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 30)),
-        );
-        await tester.pump();
-        expect(compositeCount, equals(2));
-        final restoredImg = tester.widget<RawImage>(find.byType(RawImage)).image;
-        expect(restoredImg, isNotNull);
-        expect(restoredImg!.isCloneOf(compositedImg), isTrue);
-        expect(tester.takeException(), isNull);
+          // 6. Switching back to fontScale 1.0 hits Flutter imageCache -> 0 new compositing calls,
+          //    and returns a clone of the exact same cached composited ui.Image!
+          stateNotifier.value = stateNotifier.value.copyWith(fontScale: 1.0);
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+          await tester.pump();
+          expect(compositeCount, equals(2));
+          final restoredImg = tester
+              .widget<RawImage>(find.byType(RawImage))
+              .image;
+          expect(restoredImg, isNotNull);
+          expect(restoredImg!.isCloneOf(compositedImg), isTrue);
+          expect(tester.takeException(), isNull);
         } finally {
           await unmountAndFlush(tester);
         }
@@ -834,17 +901,460 @@ void main() {
     );
   });
 
-  group('Gap 2: Non-fullscreen left/right side slider avoidance & non-accidental page jump', () {
-    for (final sliderPos in const <ReaderSliderPosition>[
-      ReaderSliderPosition.left,
-      ReaderSliderPosition.right,
-    ]) {
-      for (final readerType in const <ReaderType>[
-        ReaderType.webtoon,
-        ReaderType.gallery,
+  group(
+    'Gap 2: Non-fullscreen left/right side slider avoidance & non-accidental page jump',
+    () {
+      for (final sliderPos in const <ReaderSliderPosition>[
+        ReaderSliderPosition.left,
+        ReaderSliderPosition.right,
+      ]) {
+        for (final readerType in const <ReaderType>[
+          ReaderType.webtoon,
+          ReaderType.gallery,
+        ]) {
+          testWidgets(
+            '${sliderPos.name} slider + ${readerType.name}: non-fullscreen visibleInsets avoids side slider on edge press-zoom, fullscreen clears inset, and slider jumps pages without triggering press-zoom',
+            (tester) async {
+              tester.view.physicalSize = const Size(420, 820);
+              tester.view.devicePixelRatio = 1.0;
+              addTearDown(() {
+                tester.view.resetPhysicalSize();
+                tester.view.resetDevicePixelRatio();
+              });
+
+              final isLeft = sliderPos == ReaderSliderPosition.left;
+              final root = await createTempRoot(
+                tester,
+                'side_${sliderPos.name}_${readerType.name}_',
+              );
+              final comicId = (isLeft ? 89100 : 89200) + readerType.index;
+              final pages = List<ComicPage>.generate(
+                8,
+                (i) => ComicPage(
+                  caption: '${i + 1}.png',
+                  url:
+                      'https://img4.wnimg2.cfd/data/lzs/${sliderPos.name}_${readerType.name}_$i.png',
+                ),
+              );
+
+              await tester.runAsync(() async {
+                await initStorage(root: root.path);
+                await initReaderConfigs(
+                  readerType: readerType,
+                  direction: readerType == ReaderType.gallery
+                      ? ReaderDirection.leftToRight
+                      : ReaderDirection.topToBottom,
+                  controllerType: ReaderControllerType.controller,
+                  sliderPosition: sliderPos,
+                );
+                for (var i = 0; i < pages.length; i++) {
+                  await _seedDiskCacheImage(
+                    url: pages[i].url,
+                    pngBytes: _createSolidPng(
+                      width: 24,
+                      height: 36,
+                      fill: Color.fromARGB(255, 40 + i * 20, 60 + i * 15, 100),
+                    ),
+                    width: 24,
+                    height: 36,
+                  );
+                }
+              });
+
+              await tester.pumpWidget(
+                MaterialApp(
+                  theme: ThemeData.dark().copyWith(
+                    platform: TargetPlatform.android,
+                  ),
+                  navigatorObservers: [routeObserver],
+                  home: ComicReaderScreen(
+                    comic: ComicSimple(
+                      id: comicId,
+                      cover: pages.first.url,
+                      title: '侧滑块避让与跳页验证',
+                      favouriteId: 0,
+                    ),
+                    initRank: 0,
+                    loadResult: () async => ComicPagesResult(pages: pages),
+                  ),
+                ),
+              );
+
+              try {
+                await _pumpUntil(
+                  tester,
+                  () =>
+                      find.byType(ReaderPressZoom).evaluate().isNotEmpty &&
+                      find.byType(FlutterSlider).evaluate().isNotEmpty &&
+                      _noLoadingIconsInReader(tester),
+                );
+
+                // 1. Verify non-fullscreen visibleInsets & vertical slider placement.
+                final pzWidget = tester.widget<ReaderPressZoom>(
+                  find.byType(ReaderPressZoom),
+                );
+                final vpBox = tester.renderObject<RenderBox>(
+                  find.byType(ReaderPressZoom),
+                );
+                final vpSize = vpBox.size;
+
+                expect(
+                  pzWidget.visibleInsets.top,
+                  greaterThanOrEqualTo(kToolbarHeight),
+                );
+                expect(pzWidget.visibleInsets.bottom, equals(0.0));
+                if (isLeft) {
+                  expect(pzWidget.visibleInsets.left, equals(48.0));
+                  expect(pzWidget.visibleInsets.right, equals(0.0));
+                } else {
+                  expect(pzWidget.visibleInsets.right, equals(48.0));
+                  expect(pzWidget.visibleInsets.left, equals(0.0));
+                }
+
+                final sliderFinder = find.byType(FlutterSlider);
+                expect(sliderFinder, findsOneWidget);
+                final sliderWidget = tester.widget<FlutterSlider>(sliderFinder);
+                expect(sliderWidget.axis, equals(Axis.vertical));
+                final sliderRect = tester.getRect(sliderFinder);
+                if (isLeft) {
+                  expect(sliderRect.left, lessThan(48.0));
+                  expect(sliderRect.right, lessThanOrEqualTo(49.0));
+                } else {
+                  expect(sliderRect.right, greaterThan(vpSize.width - 48.0));
+                  expect(
+                    sliderRect.left,
+                    greaterThanOrEqualTo(vpSize.width - 49.0),
+                  );
+                }
+
+                final expectedSafeEdge =
+                    48.0 + kReaderPressZoomEdgeMargin; // 64.0
+
+                // 2. Press right adjacent to the side slider (54dp from side edge, inside [48, 64)):
+                //    target must nudge INWARD past the 48dp slider + 16dp edge margin with zero blank!
+                final adjacentLocal = Offset(
+                  isLeft ? 54.0 : vpSize.width - 54.0,
+                  vpSize.height * 0.50,
+                );
+                final gAdj = await tester.startGesture(
+                  vpBox.localToGlobal(adjacentLocal),
+                );
+                await tester.pump(const Duration(milliseconds: 320));
+                await tester.pump(const Duration(milliseconds: 220));
+                final adjMatrix = _pressZoomMatrix(tester);
+                expect(adjMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
+                final adjMapped = MatrixUtils.transformPoint(
+                  adjMatrix,
+                  adjacentLocal,
+                );
+                if (isLeft) {
+                  expect(
+                    adjMapped.dx,
+                    greaterThanOrEqualTo(expectedSafeEdge - 0.5),
+                  );
+                  expect(adjMapped.dx, greaterThan(adjacentLocal.dx + 8.0));
+                } else {
+                  expect(
+                    adjMapped.dx,
+                    lessThanOrEqualTo(vpSize.width - expectedSafeEdge + 0.5),
+                  );
+                  expect(adjMapped.dx, lessThan(adjacentLocal.dx - 8.0));
+                }
+                expect(
+                  adjacentLocal.dy - adjMapped.dy,
+                  inInclusiveRange(
+                    kReaderPressZoomMinVerticalAvoidance,
+                    kReaderPressZoomMaxVerticalAvoidance,
+                  ),
+                );
+                expect(
+                  adjMatrix.getTranslation().x,
+                  inInclusiveRange(-vpSize.width, 0.0),
+                );
+                expect(
+                  adjMatrix.getTranslation().y,
+                  inInclusiveRange(-vpSize.height, 0.0),
+                );
+                await gAdj.up();
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 260));
+                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+
+                // 3. Press near the side bezel ABOVE the centered 300dp slider (x = 28dp from edge,
+                //    y = 160dp): target must pull out past the 35dp side-slider lane, zero blank!
+                final bezelLocal = Offset(
+                  isLeft ? 28.0 : vpSize.width - 28.0,
+                  160.0,
+                );
+                final gBezel = await tester.startGesture(
+                  vpBox.localToGlobal(bezelLocal),
+                );
+                await tester.pump(const Duration(milliseconds: 320));
+                await tester.pump(const Duration(milliseconds: 220));
+                final bezelMatrix = _pressZoomMatrix(tester);
+                expect(bezelMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
+                final bezelMapped = MatrixUtils.transformPoint(
+                  bezelMatrix,
+                  bezelLocal,
+                );
+                if (isLeft) {
+                  expect(bezelMapped.dx, closeTo(expectedSafeEdge, 0.5));
+                  expect(bezelMapped.dx, greaterThan(48.0));
+                } else {
+                  expect(
+                    bezelMapped.dx,
+                    closeTo(vpSize.width - expectedSafeEdge, 0.5),
+                  );
+                  expect(bezelMapped.dx, lessThan(vpSize.width - 48.0));
+                }
+                expect(
+                  bezelMatrix.getTranslation().x,
+                  inInclusiveRange(-vpSize.width, 0.0),
+                );
+                expect(
+                  bezelMatrix.getTranslation().y,
+                  inInclusiveRange(-vpSize.height, 0.0),
+                );
+                await gBezel.up();
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 260));
+                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+
+                // 3b. Press near top-side corner (just below AppBar + inside the 35dp side lane):
+                //     must simultaneously flip BELOW fingertip (avoiding AppBar) AND nudge INWARD
+                //     past the 35dp side slider + 16dp edge margin with zero blank!
+                final topSideLocal = Offset(
+                  isLeft ? 28.0 : vpSize.width - 28.0,
+                  pzWidget.visibleInsets.top + 24.0,
+                );
+                final gTopSide = await tester.startGesture(
+                  vpBox.localToGlobal(topSideLocal),
+                );
+                await tester.pump(const Duration(milliseconds: 320));
+                await tester.pump(const Duration(milliseconds: 220));
+                final topSideMatrix = _pressZoomMatrix(tester);
+                expect(topSideMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
+                final topSideMapped = MatrixUtils.transformPoint(
+                  topSideMatrix,
+                  topSideLocal,
+                );
+                expect(topSideMapped.dy, greaterThan(topSideLocal.dy + 50.0));
+                if (isLeft) {
+                  expect(topSideMapped.dx, closeTo(expectedSafeEdge, 0.5));
+                } else {
+                  expect(
+                    topSideMapped.dx,
+                    closeTo(vpSize.width - expectedSafeEdge, 0.5),
+                  );
+                }
+                expect(
+                  topSideMatrix.getTranslation().x,
+                  inInclusiveRange(-vpSize.width, 0.0),
+                );
+                expect(
+                  topSideMatrix.getTranslation().y,
+                  inInclusiveRange(-vpSize.height, 0.0),
+                );
+                await gTopSide.up();
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 260));
+                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+
+                // 4. Press near bottom-side corner (clear of the ~50dp bottom-corner fullscreen
+                //    toggle button, while still inside the bottom geometric strip where horizontal
+                //    avoidance activates): shifts strictly INWARD away from the side slider!
+                final cornerLocal = Offset(
+                  isLeft ? 60.0 : vpSize.width - 60.0,
+                  vpSize.height - 20.0,
+                );
+                final gCorner = await tester.startGesture(
+                  vpBox.localToGlobal(cornerLocal),
+                );
+                await tester.pump(const Duration(milliseconds: 320));
+                await tester.pump(const Duration(milliseconds: 220));
+                final cornerMatrix = _pressZoomMatrix(tester);
+                expect(cornerMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
+                final cornerMapped = MatrixUtils.transformPoint(
+                  cornerMatrix,
+                  cornerLocal,
+                );
+                if (isLeft) {
+                  expect(cornerMapped.dx, greaterThan(cornerLocal.dx + 25.0));
+                  expect(cornerMapped.dx, greaterThan(expectedSafeEdge));
+                } else {
+                  expect(cornerMapped.dx, lessThan(cornerLocal.dx - 25.0));
+                  expect(
+                    cornerMapped.dx,
+                    lessThan(vpSize.width - expectedSafeEdge),
+                  );
+                }
+                expect(cornerMapped.dy, lessThan(cornerLocal.dy));
+                expect(
+                  cornerMatrix.getTranslation().x,
+                  inInclusiveRange(-vpSize.width, 0.0),
+                );
+                expect(
+                  cornerMatrix.getTranslation().y,
+                  inInclusiveRange(-vpSize.height, 0.0),
+                );
+                await gCorner.up();
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 260));
+                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+
+                // 5. Hold directly on the side slider handler for >400ms (exceeding 300ms hold
+                //    threshold): must NOT accidentally trigger press-zoom AND must keep page 0!
+                expect(_sliderValue(tester), equals(0));
+                final handlerFinder = find.descendant(
+                  of: sliderFinder,
+                  matching: find.byKey(const Key('rightHandler')),
+                );
+                final handlerHoldGesture = await tester.startGesture(
+                  tester.getCenter(handlerFinder),
+                );
+                await tester.pump(const Duration(milliseconds: 420));
+                await tester.pump(const Duration(milliseconds: 200));
+                expect(
+                  _pressZoomMatrix(tester).isIdentity(),
+                  isTrue,
+                  reason:
+                      'Holding on the ${sliderPos.name} side slider handler must not trigger press-zoom.',
+                );
+                await handlerHoldGesture.up();
+                await tester.pump(const Duration(milliseconds: 100));
+                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+                expect(_sliderValue(tester), equals(0));
+
+                // 6. Drag the vertical side slider slowly (total >350ms) to jump forward,
+                //    then drag back: verifies real page jump, DB progress save, and zero press-zoom!
+                await _dragVerticalSliderToFraction(
+                  tester,
+                  fraction: 0.78,
+                  stepDelay: const Duration(milliseconds: 50),
+                  onStep: () {
+                    expect(
+                      _pressZoomMatrix(tester).isIdentity(),
+                      isTrue,
+                      reason:
+                          'Dragging the ${sliderPos.name} side slider must not trigger press-zoom.',
+                    );
+                  },
+                );
+                await _pumpUntil(tester, () => _sliderValue(tester) >= 4);
+                final forwardPage = _sliderValue(tester);
+                expect(forwardPage, greaterThanOrEqualTo(4));
+                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+                await _waitForViewLog(
+                  tester,
+                  comicId,
+                  expectedRank: forwardPage,
+                );
+                if (readerType == ReaderType.webtoon) {
+                  expect(
+                    _mountedWebToonUrls(tester),
+                    contains(pages[forwardPage].url),
+                  );
+                } else {
+                  expect(find.byType(PhotoViewGallery), findsOneWidget);
+                }
+
+                // Drag back up toward page ~2.
+                await _dragVerticalSliderToFraction(
+                  tester,
+                  fraction: 0.22,
+                  stepDelay: const Duration(milliseconds: 50),
+                  onStep: () {
+                    expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+                  },
+                );
+                await _pumpUntil(
+                  tester,
+                  () => _sliderValue(tester) < forwardPage,
+                );
+                final backPage = _sliderValue(tester);
+                expect(backPage, lessThan(forwardPage));
+                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+                await _waitForViewLog(tester, comicId, expectedRank: backPage);
+
+                // Also verify holding on the 35x300 side slider container padding & track (>400ms)
+                // never leaks through to trigger press-zoom.
+                final containerPaddingPoint = Offset(
+                  isLeft ? 3.0 : vpSize.width - 3.0,
+                  sliderRect.top - 4.0,
+                );
+                final containerHoldGesture = await tester.startGesture(
+                  containerPaddingPoint,
+                );
+                await tester.pump(const Duration(milliseconds: 420));
+                await tester.pump(const Duration(milliseconds: 200));
+                expect(
+                  _pressZoomMatrix(tester).isIdentity(),
+                  isTrue,
+                  reason:
+                      'Holding on the ${sliderPos.name} side slider container padding must not trigger press-zoom.',
+                );
+                await containerHoldGesture.up();
+                await tester.pump(const Duration(milliseconds: 100));
+                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+
+                final trackHoldGesture = await tester.startGesture(
+                  sliderRect.center,
+                );
+                await tester.pump(const Duration(milliseconds: 420));
+                await tester.pump(const Duration(milliseconds: 200));
+                expect(
+                  _pressZoomMatrix(tester).isIdentity(),
+                  isTrue,
+                  reason:
+                      'Holding on the ${sliderPos.name} side slider track must not trigger press-zoom.',
+                );
+                await trackHoldGesture.up();
+                await tester.pump(const Duration(milliseconds: 100));
+                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+
+                // 7. Toggle fullscreen via bottom-corner fullscreen button:
+                //    side slider hides and side inset returns to 0.
+                await tester.tap(find.byIcon(Icons.fullscreen_outlined));
+                await _pumpUntil(
+                  tester,
+                  () => find.byType(FlutterSlider).evaluate().isEmpty,
+                );
+                final fullscreenPz = tester.widget<ReaderPressZoom>(
+                  find.byType(ReaderPressZoom),
+                );
+                expect(fullscreenPz.visibleInsets.left, equals(0.0));
+                expect(fullscreenPz.visibleInsets.right, equals(0.0));
+
+                // Exit fullscreen -> side slider & 48dp inset return cleanly.
+                await tester.tap(find.byIcon(Icons.fullscreen_exit));
+                await _pumpUntil(
+                  tester,
+                  () => find.byType(FlutterSlider).evaluate().isNotEmpty,
+                );
+                final restoredPz = tester.widget<ReaderPressZoom>(
+                  find.byType(ReaderPressZoom),
+                );
+                expect(
+                  isLeft
+                      ? restoredPz.visibleInsets.left
+                      : restoredPz.visibleInsets.right,
+                  equals(48.0),
+                );
+                expect(tester.takeException(), isNull);
+              } finally {
+                await unmountAndFlush(tester);
+              }
+            },
+          );
+        }
+      }
+
+      for (final sliderPos in const <ReaderSliderPosition>[
+        ReaderSliderPosition.left,
+        ReaderSliderPosition.right,
       ]) {
         testWidgets(
-          '${sliderPos.name} slider + ${readerType.name}: non-fullscreen visibleInsets avoids side slider on edge press-zoom, fullscreen clears inset, and slider jumps pages without triggering press-zoom',
+          '${sliderPos.name} slider + threeArea controller: side slider jumps pages without triggering press-zoom or toggling fullscreen',
           (tester) async {
             tester.view.physicalSize = const Size(420, 820);
             tester.view.devicePixelRatio = 1.0;
@@ -856,26 +1366,24 @@ void main() {
             final isLeft = sliderPos == ReaderSliderPosition.left;
             final root = await createTempRoot(
               tester,
-              'side_${sliderPos.name}_${readerType.name}_',
+              'side_three_${sliderPos.name}_',
             );
-            final comicId = (isLeft ? 89100 : 89200) + readerType.index;
+            final comicId = isLeft ? 89301 : 89302;
             final pages = List<ComicPage>.generate(
-              8,
+              6,
               (i) => ComicPage(
                 caption: '${i + 1}.png',
                 url:
-                    'https://img4.wnimg2.cfd/data/lzs/${sliderPos.name}_${readerType.name}_$i.png',
+                    'https://img4.wnimg2.cfd/data/lzs/three_${sliderPos.name}_$i.png',
               ),
             );
 
             await tester.runAsync(() async {
               await initStorage(root: root.path);
               await initReaderConfigs(
-                readerType: readerType,
-                direction: readerType == ReaderType.gallery
-                    ? ReaderDirection.leftToRight
-                    : ReaderDirection.topToBottom,
-                controllerType: ReaderControllerType.controller,
+                readerType: ReaderType.webtoon,
+                direction: ReaderDirection.topToBottom,
+                controllerType: ReaderControllerType.threeArea,
                 sliderPosition: sliderPos,
               );
               for (var i = 0; i < pages.length; i++) {
@@ -884,7 +1392,7 @@ void main() {
                   pngBytes: _createSolidPng(
                     width: 24,
                     height: 36,
-                    fill: Color.fromARGB(255, 40 + i * 20, 60 + i * 15, 100),
+                    fill: Color.fromARGB(255, 50 + i * 25, 80, 120),
                   ),
                   width: 24,
                   height: 36,
@@ -894,13 +1402,14 @@ void main() {
 
             await tester.pumpWidget(
               MaterialApp(
-                theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
-                navigatorObservers: [routeObserver],
+                theme: ThemeData.dark().copyWith(
+                  platform: TargetPlatform.android,
+                ),
                 home: ComicReaderScreen(
                   comic: ComicSimple(
                     id: comicId,
                     cover: pages.first.url,
-                    title: '侧滑块避让与跳页验证',
+                    title: '三区控制侧滑块验证',
                     favouriteId: 0,
                   ),
                   initRank: 0,
@@ -910,415 +1419,50 @@ void main() {
             );
 
             try {
-            await _pumpUntil(
-              tester,
-              () =>
-                  find.byType(ReaderPressZoom).evaluate().isNotEmpty &&
-                  find.byType(FlutterSlider).evaluate().isNotEmpty &&
-                  _noLoadingIconsInReader(tester),
-            );
-
-            // 1. Verify non-fullscreen visibleInsets & vertical slider placement.
-            final pzWidget = tester.widget<ReaderPressZoom>(
-              find.byType(ReaderPressZoom),
-            );
-            final vpBox =
-                tester.renderObject<RenderBox>(find.byType(ReaderPressZoom));
-            final vpSize = vpBox.size;
-
-            expect(pzWidget.visibleInsets.top, greaterThanOrEqualTo(kToolbarHeight));
-            expect(pzWidget.visibleInsets.bottom, equals(0.0));
-            if (isLeft) {
-              expect(pzWidget.visibleInsets.left, equals(35.0));
-              expect(pzWidget.visibleInsets.right, equals(0.0));
-            } else {
-              expect(pzWidget.visibleInsets.right, equals(35.0));
-              expect(pzWidget.visibleInsets.left, equals(0.0));
-            }
-
-            final sliderFinder = find.byType(FlutterSlider);
-            expect(sliderFinder, findsOneWidget);
-            final sliderWidget = tester.widget<FlutterSlider>(sliderFinder);
-            expect(sliderWidget.axis, equals(Axis.vertical));
-            final sliderRect = tester.getRect(sliderFinder);
-            if (isLeft) {
-              expect(sliderRect.left, lessThan(35.0));
-              expect(sliderRect.right, lessThanOrEqualTo(36.0));
-            } else {
-              expect(sliderRect.right, greaterThan(vpSize.width - 35.0));
-              expect(sliderRect.left, greaterThanOrEqualTo(vpSize.width - 36.0));
-            }
-
-            final expectedSafeEdge = 35.0 + kReaderPressZoomEdgeMargin; // 51.0
-
-            // 2. Press right adjacent to the side slider (40dp from side edge, inside [35, 51)):
-            //    target must nudge INWARD past the 35dp slider + 16dp edge margin with zero blank!
-            final adjacentLocal = Offset(
-              isLeft ? 40.0 : vpSize.width - 40.0,
-              vpSize.height * 0.50,
-            );
-            final gAdj = await tester.startGesture(
-              vpBox.localToGlobal(adjacentLocal),
-            );
-            await tester.pump(const Duration(milliseconds: 320));
-            await tester.pump(const Duration(milliseconds: 220));
-            final adjMatrix = _pressZoomMatrix(tester);
-            expect(adjMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
-            final adjMapped = MatrixUtils.transformPoint(adjMatrix, adjacentLocal);
-            if (isLeft) {
-              expect(adjMapped.dx, greaterThanOrEqualTo(expectedSafeEdge - 0.5));
-              expect(adjMapped.dx, greaterThan(adjacentLocal.dx + 8.0));
-            } else {
-              expect(
-                adjMapped.dx,
-                lessThanOrEqualTo(vpSize.width - expectedSafeEdge + 0.5),
+              await _pumpUntil(
+                tester,
+                () =>
+                    find.byType(ReaderPressZoom).evaluate().isNotEmpty &&
+                    find.byType(FlutterSlider).evaluate().isNotEmpty &&
+                    _noLoadingIconsInReader(tester),
               );
-              expect(adjMapped.dx, lessThan(adjacentLocal.dx - 8.0));
-            }
-            expect(
-              adjacentLocal.dy - adjMapped.dy,
-              inInclusiveRange(
-                kReaderPressZoomMinVerticalAvoidance,
-                kReaderPressZoomMaxVerticalAvoidance,
-              ),
-            );
-            expect(adjMatrix.getTranslation().x, inInclusiveRange(-vpSize.width, 0.0));
-            expect(adjMatrix.getTranslation().y, inInclusiveRange(-vpSize.height, 0.0));
-            await gAdj.up();
-            await tester.pump();
-            await tester.pump(const Duration(milliseconds: 260));
-            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
 
-            // 3. Press near the side bezel ABOVE the centered 300dp slider (x = 28dp from edge,
-            //    y = 160dp): target must pull out past the 35dp side-slider lane, zero blank!
-            final bezelLocal = Offset(
-              isLeft ? 28.0 : vpSize.width - 28.0,
-              160.0,
-            );
-            final gBezel = await tester.startGesture(
-              vpBox.localToGlobal(bezelLocal),
-            );
-            await tester.pump(const Duration(milliseconds: 320));
-            await tester.pump(const Duration(milliseconds: 220));
-            final bezelMatrix = _pressZoomMatrix(tester);
-            expect(bezelMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
-            final bezelMapped = MatrixUtils.transformPoint(bezelMatrix, bezelLocal);
-            if (isLeft) {
-              expect(bezelMapped.dx, closeTo(expectedSafeEdge, 0.5));
-              expect(bezelMapped.dx, greaterThan(35.0));
-            } else {
-              expect(bezelMapped.dx, closeTo(vpSize.width - expectedSafeEdge, 0.5));
-              expect(bezelMapped.dx, lessThan(vpSize.width - 35.0));
-            }
-            expect(bezelMatrix.getTranslation().x, inInclusiveRange(-vpSize.width, 0.0));
-            expect(bezelMatrix.getTranslation().y, inInclusiveRange(-vpSize.height, 0.0));
-            await gBezel.up();
-            await tester.pump();
-            await tester.pump(const Duration(milliseconds: 260));
-            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-
-            // 3b. Press near top-side corner (just below AppBar + inside the 35dp side lane):
-            //     must simultaneously flip BELOW fingertip (avoiding AppBar) AND nudge INWARD
-            //     past the 35dp side slider + 16dp edge margin with zero blank!
-            final topSideLocal = Offset(
-              isLeft ? 28.0 : vpSize.width - 28.0,
-              pzWidget.visibleInsets.top + 24.0,
-            );
-            final gTopSide = await tester.startGesture(
-              vpBox.localToGlobal(topSideLocal),
-            );
-            await tester.pump(const Duration(milliseconds: 320));
-            await tester.pump(const Duration(milliseconds: 220));
-            final topSideMatrix = _pressZoomMatrix(tester);
-            expect(topSideMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
-            final topSideMapped =
-                MatrixUtils.transformPoint(topSideMatrix, topSideLocal);
-            expect(topSideMapped.dy, greaterThan(topSideLocal.dy + 50.0));
-            if (isLeft) {
-              expect(topSideMapped.dx, closeTo(expectedSafeEdge, 0.5));
-            } else {
-              expect(
-                topSideMapped.dx,
-                closeTo(vpSize.width - expectedSafeEdge, 0.5),
+              final pzWidget = tester.widget<ReaderPressZoom>(
+                find.byType(ReaderPressZoom),
               );
-            }
-            expect(topSideMatrix.getTranslation().x, inInclusiveRange(-vpSize.width, 0.0));
-            expect(topSideMatrix.getTranslation().y, inInclusiveRange(-vpSize.height, 0.0));
-            await gTopSide.up();
-            await tester.pump();
-            await tester.pump(const Duration(milliseconds: 260));
-            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+              expect(
+                isLeft
+                    ? pzWidget.visibleInsets.left
+                    : pzWidget.visibleInsets.right,
+                equals(48.0),
+              );
+              expect(find.byType(AppBar), findsOneWidget);
 
-            // 4. Press near bottom-side corner (clear of the ~50dp bottom-corner fullscreen
-            //    toggle button, while still inside the bottom geometric strip where horizontal
-            //    avoidance activates): shifts strictly INWARD away from the side slider!
-            final cornerLocal = Offset(
-              isLeft ? 60.0 : vpSize.width - 60.0,
-              vpSize.height - 20.0,
-            );
-            final gCorner = await tester.startGesture(
-              vpBox.localToGlobal(cornerLocal),
-            );
-            await tester.pump(const Duration(milliseconds: 320));
-            await tester.pump(const Duration(milliseconds: 220));
-            final cornerMatrix = _pressZoomMatrix(tester);
-            expect(cornerMatrix.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
-            final cornerMapped = MatrixUtils.transformPoint(cornerMatrix, cornerLocal);
-            if (isLeft) {
-              expect(cornerMapped.dx, greaterThan(cornerLocal.dx + 25.0));
-              expect(cornerMapped.dx, greaterThan(expectedSafeEdge));
-            } else {
-              expect(cornerMapped.dx, lessThan(cornerLocal.dx - 25.0));
-              expect(cornerMapped.dx, lessThan(vpSize.width - expectedSafeEdge));
-            }
-            expect(cornerMapped.dy, lessThan(cornerLocal.dy));
-            expect(cornerMatrix.getTranslation().x, inInclusiveRange(-vpSize.width, 0.0));
-            expect(cornerMatrix.getTranslation().y, inInclusiveRange(-vpSize.height, 0.0));
-            await gCorner.up();
-            await tester.pump();
-            await tester.pump(const Duration(milliseconds: 260));
-            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-
-            // 5. Hold directly on the side slider handler for >400ms (exceeding 300ms hold
-            //    threshold): must NOT accidentally trigger press-zoom AND must keep page 0!
-            expect(_sliderValue(tester), equals(0));
-            final handlerFinder = find.descendant(
-              of: sliderFinder,
-              matching: find.byKey(const Key('rightHandler')),
-            );
-            final handlerHoldGesture = await tester.startGesture(
-              tester.getCenter(handlerFinder),
-            );
-            await tester.pump(const Duration(milliseconds: 420));
-            await tester.pump(const Duration(milliseconds: 200));
-            expect(
-              _pressZoomMatrix(tester).isIdentity(),
-              isTrue,
-              reason:
-                  'Holding on the ${sliderPos.name} side slider handler must not trigger press-zoom.',
-            );
-            await handlerHoldGesture.up();
-            await tester.pump(const Duration(milliseconds: 100));
-            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-            expect(_sliderValue(tester), equals(0));
-
-            // 6. Drag the vertical side slider slowly (total >350ms) to jump forward,
-            //    then drag back: verifies real page jump, DB progress save, and zero press-zoom!
-            await _dragVerticalSliderToFraction(
-              tester,
-              fraction: 0.78,
-              stepDelay: const Duration(milliseconds: 50),
-              onStep: () {
-                expect(
-                  _pressZoomMatrix(tester).isIdentity(),
-                  isTrue,
-                  reason:
-                      'Dragging the ${sliderPos.name} side slider must not trigger press-zoom.',
-                );
-              },
-            );
-            await _pumpUntil(tester, () => _sliderValue(tester) >= 4);
-            final forwardPage = _sliderValue(tester);
-            expect(forwardPage, greaterThanOrEqualTo(4));
-            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-            await _waitForViewLog(tester, comicId, expectedRank: forwardPage);
-            if (readerType == ReaderType.webtoon) {
-              expect(_mountedWebToonUrls(tester), contains(pages[forwardPage].url));
-            } else {
-              expect(find.byType(PhotoViewGallery), findsOneWidget);
-            }
-
-            // Drag back up toward page ~2.
-            await _dragVerticalSliderToFraction(
-              tester,
-              fraction: 0.22,
-              stepDelay: const Duration(milliseconds: 50),
-              onStep: () {
-                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-              },
-            );
-            await _pumpUntil(tester, () => _sliderValue(tester) < forwardPage);
-            final backPage = _sliderValue(tester);
-            expect(backPage, lessThan(forwardPage));
-            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-            await _waitForViewLog(tester, comicId, expectedRank: backPage);
-
-            // Also verify holding on the 35x300 side slider container padding & track (>400ms)
-            // never leaks through to trigger press-zoom.
-            final containerPaddingPoint = Offset(
-              isLeft ? 3.0 : vpSize.width - 3.0,
-              sliderRect.top - 4.0,
-            );
-            final containerHoldGesture =
-                await tester.startGesture(containerPaddingPoint);
-            await tester.pump(const Duration(milliseconds: 420));
-            await tester.pump(const Duration(milliseconds: 200));
-            expect(
-              _pressZoomMatrix(tester).isIdentity(),
-              isTrue,
-              reason:
-                  'Holding on the ${sliderPos.name} side slider container padding must not trigger press-zoom.',
-            );
-            await containerHoldGesture.up();
-            await tester.pump(const Duration(milliseconds: 100));
-            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-
-            final trackHoldGesture = await tester.startGesture(sliderRect.center);
-            await tester.pump(const Duration(milliseconds: 420));
-            await tester.pump(const Duration(milliseconds: 200));
-            expect(
-              _pressZoomMatrix(tester).isIdentity(),
-              isTrue,
-              reason:
-                  'Holding on the ${sliderPos.name} side slider track must not trigger press-zoom.',
-            );
-            await trackHoldGesture.up();
-            await tester.pump(const Duration(milliseconds: 100));
-            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-
-            // 7. Toggle fullscreen via bottom-corner fullscreen button:
-            //    side slider hides and side inset returns to 0.
-            await tester.tap(find.byIcon(Icons.fullscreen_outlined));
-            await _pumpUntil(
-              tester,
-              () => find.byType(FlutterSlider).evaluate().isEmpty,
-            );
-            final fullscreenPz = tester.widget<ReaderPressZoom>(
-              find.byType(ReaderPressZoom),
-            );
-            expect(fullscreenPz.visibleInsets.left, equals(0.0));
-            expect(fullscreenPz.visibleInsets.right, equals(0.0));
-
-            // Exit fullscreen -> side slider & 35dp inset return cleanly.
-            await tester.tap(find.byIcon(Icons.fullscreen_exit));
-            await _pumpUntil(
-              tester,
-              () => find.byType(FlutterSlider).evaluate().isNotEmpty,
-            );
-            final restoredPz = tester.widget<ReaderPressZoom>(
-              find.byType(ReaderPressZoom),
-            );
-            expect(
-              isLeft ? restoredPz.visibleInsets.left : restoredPz.visibleInsets.right,
-              equals(35.0),
-            );
-            expect(tester.takeException(), isNull);
+              // Drag side slider slowly (>350ms): jumps page, keeps non-fullscreen AppBar,
+              // and never triggers press-zoom.
+              await _dragVerticalSliderToFraction(
+                tester,
+                fraction: 0.80,
+                stepDelay: const Duration(milliseconds: 50),
+                onStep: () {
+                  expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+                },
+              );
+              await _pumpUntil(tester, () => _sliderValue(tester) >= 3);
+              final jumped = _sliderValue(tester);
+              expect(jumped, greaterThanOrEqualTo(3));
+              expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
+              expect(find.byType(AppBar), findsOneWidget);
+              await _waitForViewLog(tester, comicId, expectedRank: jumped);
+              expect(tester.takeException(), isNull);
             } finally {
               await unmountAndFlush(tester);
             }
           },
         );
       }
-    }
-
-    for (final sliderPos in const <ReaderSliderPosition>[
-      ReaderSliderPosition.left,
-      ReaderSliderPosition.right,
-    ]) {
-      testWidgets(
-        '${sliderPos.name} slider + threeArea controller: side slider jumps pages without triggering press-zoom or toggling fullscreen',
-        (tester) async {
-          tester.view.physicalSize = const Size(420, 820);
-          tester.view.devicePixelRatio = 1.0;
-          addTearDown(() {
-            tester.view.resetPhysicalSize();
-            tester.view.resetDevicePixelRatio();
-          });
-
-          final isLeft = sliderPos == ReaderSliderPosition.left;
-          final root = await createTempRoot(
-            tester,
-            'side_three_${sliderPos.name}_',
-          );
-          final comicId = isLeft ? 89301 : 89302;
-          final pages = List<ComicPage>.generate(
-            6,
-            (i) => ComicPage(
-              caption: '${i + 1}.png',
-              url: 'https://img4.wnimg2.cfd/data/lzs/three_${sliderPos.name}_$i.png',
-            ),
-          );
-
-          await tester.runAsync(() async {
-            await initStorage(root: root.path);
-            await initReaderConfigs(
-              readerType: ReaderType.webtoon,
-              direction: ReaderDirection.topToBottom,
-              controllerType: ReaderControllerType.threeArea,
-              sliderPosition: sliderPos,
-            );
-            for (var i = 0; i < pages.length; i++) {
-              await _seedDiskCacheImage(
-                url: pages[i].url,
-                pngBytes: _createSolidPng(
-                  width: 24,
-                  height: 36,
-                  fill: Color.fromARGB(255, 50 + i * 25, 80, 120),
-                ),
-                width: 24,
-                height: 36,
-              );
-            }
-          });
-
-          await tester.pumpWidget(
-            MaterialApp(
-              theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
-              home: ComicReaderScreen(
-                comic: ComicSimple(
-                  id: comicId,
-                  cover: pages.first.url,
-                  title: '三区控制侧滑块验证',
-                  favouriteId: 0,
-                ),
-                initRank: 0,
-                loadResult: () async => ComicPagesResult(pages: pages),
-              ),
-            ),
-          );
-
-          try {
-            await _pumpUntil(
-              tester,
-              () =>
-                  find.byType(ReaderPressZoom).evaluate().isNotEmpty &&
-                  find.byType(FlutterSlider).evaluate().isNotEmpty &&
-                  _noLoadingIconsInReader(tester),
-            );
-
-            final pzWidget = tester.widget<ReaderPressZoom>(
-              find.byType(ReaderPressZoom),
-            );
-            expect(
-              isLeft ? pzWidget.visibleInsets.left : pzWidget.visibleInsets.right,
-              equals(35.0),
-            );
-            expect(find.byType(AppBar), findsOneWidget);
-
-            // Drag side slider slowly (>350ms): jumps page, keeps non-fullscreen AppBar,
-            // and never triggers press-zoom.
-            await _dragVerticalSliderToFraction(
-              tester,
-              fraction: 0.80,
-              stepDelay: const Duration(milliseconds: 50),
-              onStep: () {
-                expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-              },
-            );
-            await _pumpUntil(tester, () => _sliderValue(tester) >= 3);
-            final jumped = _sliderValue(tester);
-            expect(jumped, greaterThanOrEqualTo(3));
-            expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
-            expect(find.byType(AppBar), findsOneWidget);
-            await _waitForViewLog(tester, comicId, expectedRank: jumped);
-            expect(tester.takeException(), isNull);
-          } finally {
-            await unmountAndFlush(tester);
-          }
-        },
-      );
-    }
-  });
+    },
+  );
 }
 
 void _expectZeroDriftTransform({
@@ -1395,7 +1539,8 @@ Element? _findPageRawImageElement(WidgetTester tester, String pageUrl) {
   for (final element in find.byType(Image).evaluate()) {
     final imageWidget = element.widget as Image;
     final provider = imageWidget.image;
-    final matches = (provider is ComicImageProvider && provider.url == pageUrl) ||
+    final matches =
+        (provider is ComicImageProvider && provider.url == pageUrl) ||
         (provider is AiPageImageProvider && provider.url == pageUrl);
     if (matches) {
       final rawFinder = find.descendant(
@@ -1601,11 +1746,7 @@ Uint8List _createSolidPng({
   required int height,
   required Color fill,
 }) {
-  return _encodeRgbaPng(
-    width: width,
-    height: height,
-    pixelAt: (_, _) => fill,
-  );
+  return _encodeRgbaPng(width: width, height: height, pixelAt: (_, _) => fill);
 }
 
 Uint8List _createColorBaseWithMarkerPng({
@@ -1618,10 +1759,9 @@ Uint8List _createColorBaseWithMarkerPng({
   return _encodeRgbaPng(
     width: width,
     height: height,
-    pixelAt: (x, y) =>
-        markerRect.contains(Offset(x.toDouble(), y.toDouble()))
-            ? markerColor
-            : baseColor,
+    pixelAt: (x, y) => markerRect.contains(Offset(x.toDouble(), y.toDouble()))
+        ? markerColor
+        : baseColor,
   );
 }
 
@@ -1735,10 +1875,7 @@ class _AiStubHttpOverrides extends HttpOverrides {
         };
         break;
       case 'mcolor_result':
-        payload = <String, dynamic>{
-          'ok': 1,
-          'pages': colorPages,
-        };
+        payload = <String, dynamic>{'ok': 1, 'pages': colorPages};
         break;
       case 'mtr_status':
         payload = const <String, dynamic>{
@@ -1749,10 +1886,7 @@ class _AiStubHttpOverrides extends HttpOverrides {
         };
         break;
       case 'mtr_result':
-        payload = <String, dynamic>{
-          'ok': 1,
-          'pages': translationPages,
-        };
+        payload = <String, dynamic>{'ok': 1, 'pages': translationPages};
         break;
       default:
         throw SocketException('Offline AI stub rejected act=$act');
@@ -1840,8 +1974,8 @@ class _AiStubHttpClientRequest implements HttpClientRequest {
 class _AiStubHttpClientResponse extends Stream<List<int>>
     implements HttpClientResponse {
   _AiStubHttpClientResponse(this._bytes)
-      : headers = _InMemoryHttpHeaders()
-          ..set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
+    : headers = _InMemoryHttpHeaders()
+        ..set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
 
   final Uint8List _bytes;
 

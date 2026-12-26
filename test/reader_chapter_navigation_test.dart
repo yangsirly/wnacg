@@ -312,7 +312,13 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
-        // Swipe left in LTR single-page gallery to reach final page 2/2.
+        // Swipe left in LTR single-page gallery to reach final page 2/2,
+        // then swipe once more to reveal the inline chapter transition page.
+        await tester.drag(
+          find.byType(ComicReaderScreen),
+          const Offset(-250, 0),
+        );
+        await tester.pumpAndSettle();
         await tester.drag(
           find.byType(ComicReaderScreen),
           const Offset(-250, 0),

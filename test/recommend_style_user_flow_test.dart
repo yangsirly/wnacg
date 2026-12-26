@@ -67,9 +67,7 @@ class _FakeOfficialFolderSource implements OfficialFolderSource {
   int listCalls = 0;
   final List<(int folderId, int page)> fetchCalls = <(int, int)>[];
 
-  _FakeOfficialFolderSource({
-    this.pages = const <String, FetchComicResult>{},
-  });
+  _FakeOfficialFolderSource({this.pages = const <String, FetchComicResult>{}});
 
   @override
   Future<List<FavoritesPartitionDto>> listFolders() async {
@@ -251,9 +249,7 @@ Future<void> _selectStyle(WidgetTester tester, String styleId) async {
   // one in the overlay tree. The DropdownMenuItem layout widget itself is not
   // a hit target, so tap its hit-testable Text descendant (inside the menu
   // item's InkWell) instead.
-  final option = find
-      .byKey(Key('RECOMMEND_STYLE_OPTION_$styleId'))
-      .last;
+  final option = find.byKey(Key('RECOMMEND_STYLE_OPTION_$styleId')).last;
   expect(option, findsOneWidget);
   final optionText = find
       .descendant(of: option, matching: find.byType(Text))
@@ -288,10 +284,7 @@ void _expectFolderSnapshot(WidgetTester tester, String folderName) {
     findsOneWidget,
   );
   expect(
-    find.descendant(
-      of: card,
-      matching: find.text('$folderName · 第 1/1 页'),
-    ),
+    find.descendant(of: card, matching: find.text('$folderName · 第 1/1 页')),
     findsOneWidget,
   );
   expect(
@@ -379,10 +372,12 @@ void main() {
       expect(folderFake.listCalls, 0);
       expect(folderFake.fetchCalls, isEmpty);
 
-      await controller.captureOfficialFolderPage(
+      await controller.captureOfficialFolderBatch(
         folderId: 42,
         folderName: '默认目录',
-        page: 1,
+        startPage: 1,
+        appendToExisting: false,
+        maxPages: 1,
       );
       await tester.pumpAndSettle();
       expect(folderFake.fetchCalls, equals(const <(int, int)>[(42, 1)]));
@@ -443,10 +438,12 @@ void main() {
       expect(controller.storedState.folderSnapshot, isNull);
       expect(find.textContaining('默认目录'), findsNothing);
 
-      await controller.captureOfficialFolderPage(
+      await controller.captureOfficialFolderBatch(
         folderId: 43,
         folderName: '奇幻目录',
-        page: 1,
+        startPage: 1,
+        appendToExisting: false,
+        maxPages: 1,
       );
       await tester.pumpAndSettle();
       _expectFolderSnapshot(tester, '奇幻目录');
@@ -458,10 +455,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(controller.activeVoteFor(102), TagFeedbackVote.dislike);
       expect(controller.activeVoteFor(101), isNull);
-      expect(
-        controller.storedState.feedback.keys.toList(),
-        equals(<int>[102]),
-      );
+      expect(controller.storedState.feedback.keys.toList(), equals(<int>[102]));
       expect(
         find.descendant(
           of: find.byKey(const Key('RECOMMEND_ITEM_102')),
@@ -552,10 +546,7 @@ void main() {
       expect(controller.activeStyleId, 'default');
       expect(controller.activeStyleName, '综合');
       expect(controller.styleNames.keys.toList(), equals(<String>['default']));
-      expect(
-        controller.storedState.feedback.keys.toList(),
-        equals(<int>[101]),
-      );
+      expect(controller.storedState.feedback.keys.toList(), equals(<int>[101]));
       expect(controller.storedState.feedback[102], isNull);
       expect(controller.activeVoteFor(101), TagFeedbackVote.like);
       _expectVisibleStyle(tester, '综合');
@@ -641,10 +632,12 @@ void main() {
         vote: TagFeedbackVote.dislike,
         tags: const <String>['奇幻'],
       );
-      await controller.captureOfficialFolderPage(
+      await controller.captureOfficialFolderBatch(
         folderId: 43,
         folderName: '预览目录',
-        page: 1,
+        startPage: 1,
+        appendToExisting: false,
+        maxPages: 1,
       );
 
       final writesBefore = kv.writeCalls;
@@ -666,10 +659,7 @@ void main() {
       final dropdown = find.byKey(recommendStyleDropdownKey);
       await tester.tap(dropdown);
       await tester.pumpAndSettle();
-      expect(
-        find.byKey(Key('RECOMMEND_STYLE_OPTION_$styleId')),
-        findsWidgets,
-      );
+      expect(find.byKey(Key('RECOMMEND_STYLE_OPTION_$styleId')), findsWidgets);
       await tester.tapAt(const Offset(790, 590));
       await tester.pumpAndSettle();
       expect(controller.activeStyleId, styleId);
@@ -769,10 +759,12 @@ void main() {
         vote: TagFeedbackVote.dislike,
         tags: const <String>['奇幻'],
       );
-      await controller.captureOfficialFolderPage(
+      await controller.captureOfficialFolderBatch(
         folderId: 43,
         folderName: '窄屏目录',
-        page: 1,
+        startPage: 1,
+        appendToExisting: false,
+        maxPages: 1,
       );
 
       await tester.pumpWidget(
@@ -781,9 +773,9 @@ void main() {
           // Inject above the Navigator so showDialog and screen routes both
           // inherit the 2.0x text scaler.
           builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(context).copyWith(
-              textScaler: const TextScaler.linear(2.0),
-            ),
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: const TextScaler.linear(2.0)),
             child: child!,
           ),
           home: RecommendScreen(controllerForTest: controller),

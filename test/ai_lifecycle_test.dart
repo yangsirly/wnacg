@@ -192,7 +192,7 @@ void main() {
 
         // Logout: must reset, close old client, cancel timers, and clear state.
         loggedIn = false;
-        loginEvent.broadcast();
+        loginEvent.value++;
         await tester.pump();
 
         expect(firstClient.closeCalls, 1);
@@ -307,7 +307,7 @@ void main() {
         final oldCalls = oldClient.statusCalls;
         expect(oldCalls, 3);
 
-        hostEvent.broadcast();
+        hostEvent.value++;
         await tester.pump();
 
         expect(oldClient.closeCalls, 1);
@@ -387,14 +387,14 @@ void main() {
         expect(latest!.translationStatus.state, AiTaskState.login);
 
         // Intermediate LoginState.logging broadcast while still not logged in must NOT reset.
-        loginEvent.broadcast();
+        loginEvent.value++;
         await tester.pump();
         expect(client.closeCalls, 0);
         expect(latest!.translationEnabled, isTrue);
 
         // Login completes -> keeps translation enabled and refreshes quota without auto-request.
         loggedIn = true;
-        loginEvent.broadcast();
+        loginEvent.value++;
         await tester.pumpAndSettle();
 
         expect(client.closeCalls, 0);

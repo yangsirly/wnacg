@@ -1153,7 +1153,7 @@ void main() {
       expect(find.byKey(comicInfoFavoriteConfirmedIconKey), findsOneWidget);
 
       host_config.host = _originB;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await pumpUntil(
         tester,
         () => find.byKey(comicInfoFavoriteUnfilledIconKey).evaluate().isNotEmpty,

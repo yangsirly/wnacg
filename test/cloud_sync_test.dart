@@ -1963,6 +1963,192 @@ void main() {
         );
       },
     );
+
+    test(
+      'putBucket and getBucket offload wire codec via runner and preserve exact PUT JSON, 409, and metadata-only 200 fallback',
+      () async {
+        final server = _FakeSyncServer();
+        var runnerCalls = 0;
+        Future<R> countingRunner<Q, R>(
+          R Function(Q message) callback,
+          Q message,
+        ) async {
+          runnerCalls++;
+          return callback(message);
+        }
+
+        final worker = CloudSyncCryptoWorker(runner: countingRunner);
+        final client = CloudSyncClient(
+          baseUrl: 'https://sync.example',
+          httpClient: _RecordingClient(server),
+          tokenReader: () async => 'sync-token-1',
+          cryptoRunner: countingRunner,
+        );
+
+        // 1. Pre-encoded upload from CloudSyncCryptoWorker.sealDocument:
+        //    putBucket skips encode task and only runs decode task (1 runner call).
+        final key = generateDataKey(random: Random(71));
+        final sealed = await worker.sealDocument(
+          bucket: 'settings',
+          document: <String, Object?>{'v': 1, 'showViewedMark': true},
+          dataKey: key,
+        );
+        expect(sealed.ciphertext, isNotNull);
+        expect(
+          sealed.ciphertextSha256,
+          sha256.convert(sealed.ciphertext!).toString(),
+        );
+        final expectedWireJson = jsonEncode(<String, Object?>{
+          'sha256': sealed.ciphertextSha256,
+          'ciphertext': base64Encode(sealed.ciphertext!),
+        });
+        expect(sealed.wireBodyBytes, utf8.encode(expectedWireJson));
+
+        runnerCalls = 0;
+        final savedPreEncoded = await client.putBucket(
+          name: 'settings',
+          ciphertext: sealed.ciphertext!,
+          ifMatch: 0,
+          ciphertextSha256: sealed.ciphertextSha256,
+          wireBodyBytes: sealed.wireBodyBytes,
+        );
+        expect(runnerCalls, 1);
+        expect(server.calls.last.body, expectedWireJson);
+        expect(savedPreEncoded.rev, 1);
+        expect(savedPreEncoded.ciphertext, sealed.ciphertext);
+        expect(savedPreEncoded.sha256, sealed.ciphertextSha256);
+
+        // 2. Fallback putBucket without pre-encoded bytes invokes runner twice
+        //    (1 encode + 1 decode) and sends identical wire JSON.
+        final rawPayload = Uint8List.fromList(utf8.encode('raw-fallback-blob'));
+        final rawSha = sha256.convert(rawPayload).toString();
+        final expectedRawWireJson = jsonEncode(<String, Object?>{
+          'sha256': rawSha,
+          'ciphertext': base64Encode(rawPayload),
+        });
+        runnerCalls = 0;
+        final savedRaw = await client.putBucket(
+          name: 'themes',
+          ciphertext: rawPayload,
+          ifMatch: 0,
+        );
+        expect(runnerCalls, 2);
+        expect(server.calls.last.body, expectedRawWireJson);
+        expect(savedRaw.rev, 1);
+        expect(savedRaw.ciphertext, rawPayload);
+        expect(savedRaw.sha256, rawSha);
+
+        // 3. 409 conflict decoding runs through runner and returns remote bucket.
+        runnerCalls = 0;
+        await expectLater(
+          () => client.putBucket(
+            name: 'settings',
+            ciphertext: sealed.ciphertext!,
+            ifMatch: 0,
+            ciphertextSha256: sealed.ciphertextSha256,
+            wireBodyBytes: sealed.wireBodyBytes,
+          ),
+          throwsA(
+            isA<CloudSyncConflict>()
+                .having((c) => c.remote.rev, 'rev', 1)
+                .having(
+                  (c) => c.remote.ciphertext,
+                  'ciphertext',
+                  sealed.ciphertext,
+                )
+                .having(
+                  (c) => c.remote.sha256,
+                  'sha256',
+                  sealed.ciphertextSha256,
+                ),
+          ),
+        );
+        expect(runnerCalls, 1);
+
+        // 4. getBucket 200 decodes via runner; 404 returns null with 0 runner calls.
+        runnerCalls = 0;
+        final fetched = await client.getBucket('settings');
+        expect(runnerCalls, 1);
+        expect(fetched, isNotNull);
+        expect(fetched!.rev, 1);
+        expect(fetched.ciphertext, sealed.ciphertext);
+        expect(fetched.sha256, sealed.ciphertextSha256);
+
+        runnerCalls = 0;
+        expect(await client.getBucket('history'), isNull);
+        expect(runnerCalls, 0);
+      },
+    );
+
+    test(
+      'getBucket and putBucket preserve CloudSyncProtocolException messages across real isolate boundary',
+      () async {
+        Future<void> expectGetError(
+          http.Client httpClient,
+          String expectedMessage,
+        ) async {
+          final client = CloudSyncClient(
+            baseUrl: 'https://sync.example',
+            httpClient: httpClient,
+            tokenReader: () async => 'sync-token-1',
+          );
+          await expectLater(
+            () => client.getBucket('settings'),
+            throwsA(
+              isA<CloudSyncProtocolException>().having(
+                (error) => error.message,
+                'message',
+                expectedMessage,
+              ),
+            ),
+          );
+        }
+
+        // Invalid JSON
+        await expectGetError(
+          _FixedResponseClient(200, '{not-json'),
+          '同步服务返回了无法读取的内容',
+        );
+        // Missing rev
+        await expectGetError(
+          _FixedResponseClient(
+            200,
+            jsonEncode(<String, Object?>{
+              'ciphertext': base64Encode(<int>[1]),
+            }),
+          ),
+          '同步服务没有返回修订号',
+        );
+        // Invalid base64
+        await expectGetError(
+          _FixedResponseClient(
+            200,
+            jsonEncode(<String, Object?>{'rev': 1, 'ciphertext': '%%%bad%%%'}),
+          ),
+          '云端密文无法读取',
+        );
+        // Empty ciphertext
+        await expectGetError(
+          _FixedResponseClient(
+            200,
+            jsonEncode(<String, Object?>{'rev': 1, 'ciphertext': ''}),
+          ),
+          '云端密文为空',
+        );
+        // SHA-256 mismatch
+        await expectGetError(
+          _FixedResponseClient(
+            200,
+            jsonEncode(<String, Object?>{
+              'rev': 1,
+              'ciphertext': base64Encode(utf8.encode('hello')),
+              'sha256': '0' * 64,
+            }),
+          ),
+          '云端密文校验失败',
+        );
+      },
+    );
   });
 
   group('controller', () {
@@ -2509,25 +2695,28 @@ void main() {
         await controller.setEnabled(true);
         await controller.confirmRecoverySaved();
 
-        // First syncNow (obtains session token and pushes all 8 buckets).
+        // First syncNow (obtains session token and pushes all 8 buckets):
+        // 1 batched sealDocuments call (pre-encodes wire bodies) + 8 putBucket response decodes.
         runnerCalls = 0;
         secrets.resetCounts();
         await controller.syncNow();
         expect(controller.error, isNull);
         expect(server.buckets.keys.toSet(), cloudSyncBucketNames.toSet());
-        expect(runnerCalls, 1);
+        expect(runnerCalls, 9);
         expect(secrets.readCounts[cloudSyncTokenName], 1);
 
-        // Second syncNow with existing token and modified buckets.
+        // Second syncNow with existing token and 1 modified bucket:
+        // 1 batched sealDocuments call + 1 putBucket response decode.
         local.properties['showViewedMark'] = 'false';
         runnerCalls = 0;
         secrets.resetCounts();
         await controller.syncNow();
         expect(controller.error, isNull);
-        expect(runnerCalls, 1);
+        expect(runnerCalls, 2);
         expect(secrets.readCounts[cloudSyncTokenName], 1);
 
-        // restoreFromCloud with uploadMerged=true: 1 open batch + 1 seal batch (digest-skipped), 0 PUTs, 1 token read.
+        // restoreFromCloud with uploadMerged=true:
+        // 8 getBucket response decodes + 1 open batch + 1 seal batch (digest-skipped), 0 PUTs, 1 token read.
         runnerCalls = 0;
         secrets.resetCounts();
         final putsBeforeRestore = server.calls
@@ -2539,7 +2728,7 @@ void main() {
         };
         await controller.restoreFromCloud();
         expect(controller.error, isNull);
-        expect(runnerCalls, 2);
+        expect(runnerCalls, 10);
         expect(
           server.calls.where((call) => call.method == 'PUT').length,
           putsBeforeRestore,
@@ -3204,7 +3393,7 @@ void main() {
           ),
         );
 
-        final nonMapEnvelope = await worker.sealEnvelope(
+        final nonMapEnvelope = sealCloudSyncEnvelope(
           bucket: 'settings',
           plaintext: Uint8List.fromList(utf8.encode('[1, 2, 3]')),
           dataKey: key,
@@ -3225,9 +3414,11 @@ void main() {
         );
 
         await expectLater(
-          () => worker.sealEnvelope(
+          () => worker.sealDocument(
             bucket: 'settings',
-            plaintext: Uint8List(cloudSyncPlainLimitBytes + 1),
+            document: <String, Object?>{
+              'payload': 'x' * (cloudSyncPlainLimitBytes + 1),
+            },
             dataKey: key,
           ),
           throwsA(
@@ -3267,14 +3458,18 @@ void main() {
     );
 
     test(
-      'keeps main isolate timer responsive during pairing PBKDF2 and 1 MiB envelope work',
+      'keeps main isolate timer responsive during pairing PBKDF2 and 1 MiB document work',
       () async {
         const worker = CloudSyncCryptoWorker();
         final key = generateDataKey(random: Random(51));
-        final payload = Uint8List(1024 * 1024);
-        for (var i = 0; i < payload.length; i++) {
-          payload[i] = (i * 31 + 17) & 0xff;
+        final payloadBytes = Uint8List(768 * 1024);
+        for (var i = 0; i < payloadBytes.length; i++) {
+          payloadBytes[i] = (i * 31 + 17) & 0xff;
         }
+        final document = <String, Object?>{
+          'v': 1,
+          'blob': base64Encode(payloadBytes),
+        };
 
         Future<int> countTicksDuring(Future<void> Function() work) async {
           var ticks = 0;
@@ -3309,25 +3504,26 @@ void main() {
         expect(unwrapped, key);
         expect(pairUnwrapTicks, greaterThanOrEqualTo(3));
 
-        late Uint8List sealed;
+        late SealedCloudSyncDocument sealed;
         final sealTicks = await countTicksDuring(() async {
-          sealed = await worker.sealEnvelope(
+          sealed = await worker.sealDocument(
             bucket: 'history',
-            plaintext: payload,
+            document: document,
             dataKey: key,
           );
         });
+        expect(sealed.ciphertext, isNotNull);
         expect(sealTicks, greaterThanOrEqualTo(3));
 
-        late OpenedCloudSyncEnvelope opened;
+        late OpenedCloudSyncDocument opened;
         final openTicks = await countTicksDuring(() async {
-          opened = await worker.openEnvelope(
+          opened = await worker.openDocument(
             bucket: 'history',
-            gzipped: sealed,
+            ciphertext: sealed.ciphertext!,
             dataKey: key,
           );
         });
-        expect(opened.plaintext, payload);
+        expect(opened.document, document);
         expect(openTicks, greaterThanOrEqualTo(3));
       },
     );

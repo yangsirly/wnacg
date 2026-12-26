@@ -145,6 +145,10 @@ class Store:
         self.max_db_bytes = int(max_db_bytes)
         self.max_users = int(max_users)
         self._lock = threading.Lock()
+        self._reader_local = threading.local()
+        self._reader_lock = threading.Lock()
+        self._closed = False
+        self._reader_conns: dict[int, tuple[threading.Thread, sqlite3.Connection]] = {}
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -173,8 +177,76 @@ class Store:
         if os.name != "nt":
             os.chmod(self.path, 0o600)
 
+    def _reader_conn(self) -> sqlite3.Connection:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        conn = getattr(self._reader_local, "conn", None)
+        if conn is not None:
+            return conn
+        tid = threading.get_ident()
+        stale_conns: list[sqlite3.Connection] = []
+        with self._reader_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            stale_ids = [
+                key
+                for key, (thread, _) in self._reader_conns.items()
+                if key == tid or not thread.is_alive()
+            ]
+            for key in stale_ids:
+                stale_conns.append(self._reader_conns.pop(key)[1])
+        for stale in stale_conns:
+            try:
+                stale.close()
+            except sqlite3.Error:
+                pass
+        conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=3000")
+            conn.execute("PRAGMA cache_size=-256")
+            conn.execute("PRAGMA mmap_size=0")
+        except Exception:
+            conn.close()
+            raise
+        with self._reader_lock:
+            if self._closed:
+                conn.close()
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            self._reader_conns[tid] = (threading.current_thread(), conn)
+        self._reader_local.conn = conn
+        return conn
+
+    def close_thread_reader(self) -> None:
+        tid = threading.get_ident()
+        local_conn = getattr(self._reader_local, "conn", None)
+        if local_conn is not None:
+            self._reader_local.conn = None
+        with self._reader_lock:
+            entry = self._reader_conns.pop(tid, None)
+        tracked_conn = entry[1] if entry is not None else None
+        for conn in (tracked_conn, local_conn):
+            if conn is None:
+                continue
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
     def close(self) -> None:
         with self._lock:
+            with self._reader_lock:
+                self._closed = True
+                reader_conns = [conn for _, conn in self._reader_conns.values()]
+                self._reader_conns.clear()
+            if getattr(self._reader_local, "conn", None) is not None:
+                self._reader_local.conn = None
+            for conn in reader_conns:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
             self._conn.close()
 
     def checkpoint(self) -> None:
@@ -277,37 +349,56 @@ class Store:
 
     def authenticate(self, token: str, moment_ms: int, refresh: bool = True):
         digest = token_hash(token)
+        row = self._reader_conn().execute(
+            "SELECT token_hash, sync_user_id, expires_at FROM tokens WHERE token_hash = ?",
+            (digest,),
+        ).fetchone()
+        if row is None:
+            return None
+        expires = int(row["expires_at"])
+        refresh_threshold_ms = (TOKEN_TTL_SECONDS - TOKEN_REFRESH_INTERVAL_SECONDS) * 1000
+        needs_delete = expires <= moment_ms
+        needs_refresh = (
+            not needs_delete and refresh and expires - moment_ms <= refresh_threshold_ms
+        )
+        if not needs_delete and not needs_refresh:
+            return {
+                "token_hash": digest,
+                "sync_user_id": row["sync_user_id"],
+                "expires_at": expires,
+            }
         with self._lock:
-            row = self._conn.execute(
-                "SELECT token_hash, sync_user_id, expires_at FROM tokens WHERE token_hash = ?",
-                (digest,),
-            ).fetchone()
-            if row is None:
-                return None
-            expires = int(row["expires_at"])
-            if expires <= moment_ms:
-                self._conn.execute("BEGIN IMMEDIATE")
-                try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT token_hash, sync_user_id, expires_at FROM tokens WHERE token_hash = ?",
+                    (digest,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("ROLLBACK")
+                    return None
+                expires = int(row["expires_at"])
+                if expires <= moment_ms:
                     self._conn.execute("DELETE FROM tokens WHERE token_hash = ?", (digest,))
                     self._conn.execute("COMMIT")
-                except Exception:
-                    self._conn.execute("ROLLBACK")
-                    raise
-                return None
-            refresh_threshold_ms = (TOKEN_TTL_SECONDS - TOKEN_REFRESH_INTERVAL_SECONDS) * 1000
-            if refresh and expires - moment_ms <= refresh_threshold_ms:
-                expires = moment_ms + TOKEN_TTL_SECONDS * 1000
-                self._conn.execute("BEGIN IMMEDIATE")
-                try:
+                    return None
+                if refresh and expires - moment_ms <= refresh_threshold_ms:
+                    expires = moment_ms + TOKEN_TTL_SECONDS * 1000
                     self._conn.execute(
                         "UPDATE tokens SET expires_at = ? WHERE token_hash = ?",
                         (expires, digest),
                     )
                     self._conn.execute("COMMIT")
-                except Exception:
+                else:
                     self._conn.execute("ROLLBACK")
-                    raise
-            return {"token_hash": digest, "sync_user_id": row["sync_user_id"], "expires_at": expires}
+                return {
+                    "token_hash": digest,
+                    "sync_user_id": row["sync_user_id"],
+                    "expires_at": expires,
+                }
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def delete_token(self, token: str) -> bool:
         digest = token_hash(token)
@@ -322,14 +413,13 @@ class Store:
             return cur.rowcount > 0
 
     def get_blob(self, user_id: str, name: str):
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT rev, ciphertext, sha256, updated_at
-                FROM blobs WHERE sync_user_id = ? AND name = ?
-                """,
-                (user_id, name),
-            ).fetchone()
+        row = self._reader_conn().execute(
+            """
+            SELECT rev, ciphertext, sha256, updated_at
+            FROM blobs WHERE sync_user_id = ? AND name = ?
+            """,
+            (user_id, name),
+        ).fetchone()
         if row is None:
             return None
         return {
@@ -728,7 +818,10 @@ class SyncHTTPServer(ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._worker_slots.release()
+            try:
+                self.app.store.close_thread_reader()
+            finally:
+                self._worker_slots.release()
 
     def shutdown(self) -> None:
         self._closing.set()

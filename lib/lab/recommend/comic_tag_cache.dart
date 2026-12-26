@@ -287,10 +287,6 @@ class ComicTagCache {
     await _loadUnlocked();
   });
 
-  /// Waits for all queued async cache mutations (including debounced SQLite
-  /// `last_access_at` touch updates) to complete.
-  Future<void> flushPendingMutations() => _mutationQueue.run(() async {});
-
   /// Clears all cached entries from memory and persistent storage.
   Future<void> clear() {
     return _mutationQueue.run(() async {
@@ -693,57 +689,6 @@ class ComicTagCache {
     });
   }
 
-  /// Safely removes expired entries from memory and optionally persists.
-  ///
-  /// Intended to run outside first-screen rendering paths.
-  Future<int> pruneExpired({int? nowMs, bool persist = true}) {
-    return _mutationQueue.run(() async {
-      _syncDbBinding();
-      if (!_loaded) {
-        await _loadUnlocked();
-      }
-      final timestamp = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-      final removed = _pruneExpiredUnlocked(nowMs: timestamp);
-      if (_useSqlite) {
-        if (persist) {
-          final nonEmptyCutoff = timestamp - ttl.inMilliseconds;
-          final emptyCutoff = timestamp - emptyTtl.inMilliseconds;
-          final dbRemoved = await storage.deleteExpiredRecommendTagCacheRows(
-            nonEmptyCutoffMs: nonEmptyCutoff,
-            emptyCutoffMs: emptyCutoff,
-          );
-          _dirty = false;
-          return dbRemoved > removed ? dbRemoved : removed;
-        }
-        return removed;
-      }
-      if (persist && (removed > 0 || _dirty)) {
-        await _saveKvUnlocked();
-        _dirty = false;
-      }
-      return removed;
-    });
-  }
-
-  /// Stores [entries] (`workId -> tags`) under [siteOrigin] and persists.
-  ///
-  /// Empty lists represent confirmed no-tag detail results and are cached with
-  /// [emptyTtl].
-  Future<void> putBatch(
-    String siteOrigin,
-    Map<int, List<String>> entries, {
-    int? nowMs,
-  }) {
-    return putMetadataBatch(
-      siteOrigin,
-      <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
-        for (final item in entries.entries)
-          item.key: (tags: item.value, pageCount: null, favoriteCount: null),
-      },
-      nowMs: nowMs,
-    );
-  }
-
   /// Stores detail metadata entries (`tags`, optional `pageCount` and
   /// `favoriteCount`) under [siteOrigin] and persists.
   Future<void> putMetadataBatch(
@@ -1091,6 +1036,51 @@ class ComicTagCache {
       }
       if (_useSqlite) {
         await storage.deleteRecommendTagCacheByWorkId(workId);
+      } else if (toRemove.isNotEmpty) {
+        await _saveKvUnlocked();
+      }
+      _dirty = false;
+    });
+  }
+
+  /// Removes cached metadata for all positive [workIds] across all origins in
+  /// one serialized queue turn and one SQLite/KV batch write.
+  Future<void> removeWorks(Iterable<int> workIds) {
+    return _mutationQueue.run(() async {
+      _syncDbBinding();
+      final uniqueIds = <int>{
+        for (final workId in workIds)
+          if (workId > 0) workId,
+      };
+      if (uniqueIds.isEmpty) {
+        return;
+      }
+      if (!_useSqlite && !_loaded) {
+        await _loadUnlocked();
+      }
+      if (_corruptDetected) {
+        return;
+      }
+      final toRemove = <String>[];
+      for (final key in _lru.keys) {
+        final sep = key.lastIndexOf('\x00');
+        if (sep < 0 || sep + 1 >= key.length) {
+          continue;
+        }
+        final parsedId = int.tryParse(key.substring(sep + 1));
+        if (parsedId != null && uniqueIds.contains(parsedId)) {
+          toRemove.add(key);
+        }
+      }
+      if (toRemove.isEmpty && !_useSqlite) {
+        return;
+      }
+      for (final key in toRemove) {
+        _lru.remove(key);
+        _sqliteRowMeta.remove(key);
+      }
+      if (_useSqlite) {
+        await storage.deleteRecommendTagCacheByWorkIds(uniqueIds);
       } else if (toRemove.isNotEmpty) {
         await _saveKvUnlocked();
       }

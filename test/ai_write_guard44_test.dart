@@ -520,10 +520,10 @@ void main() {
       expect(client.requestCalls, 1);
 
       loggedIn = false;
-      loginEvent.broadcast();
+      loginEvent.value++;
       await tester.pump();
       loggedIn = true;
-      loginEvent.broadcast();
+      loginEvent.value++;
       await tester.pump();
 
       pendingPost.completeError(TimeoutException('held POST timed out'));

@@ -871,6 +871,12 @@ class FolderAnalysisTaskStore {
   Future<void> clear() => _queue.run(() async {
     await _kv.write(currentStorageKey, '');
   });
+
+  /// Clears the persisted folder analysis task for an explicit account [scope]
+  /// without reading the live ambient session scope.
+  Future<void> clearScope(String? scope) => _queue.run(() async {
+    await _kv.write(folderAnalysisTaskStorageKeyForScope(scope), '');
+  });
 }
 
 String? _defaultFolderAnalysisAccountScope() =>

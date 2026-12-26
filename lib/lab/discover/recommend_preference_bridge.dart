@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart' as login_config;
 import 'package:wnacg/lab/recommend/discovery_state_store.dart';
@@ -186,30 +187,54 @@ class BridgeSessionSnapshot {
   final bool isLoggedIn;
   final int loginSessionVersion;
   final String customKey;
+  final String? accountScope;
+  final bool isVerifying;
 
   const BridgeSessionSnapshot({
     required this.origin,
     required this.isLoggedIn,
     required this.loginSessionVersion,
     this.customKey = '',
+    this.accountScope,
+    this.isVerifying = false,
   });
+}
+
+String? _normalizeAccountScope(String? raw) {
+  final trimmed = raw?.trim();
+  if (trimmed == null || trimmed.isEmpty) {
+    return null;
+  }
+  return trimmed;
 }
 
 BridgeSessionSnapshot defaultBridgeSessionReader() {
   final origin = currentDiscoverOrigin();
   var loggedIn = false;
+  var verifying = false;
   var version = 0;
+  String? accountScope;
   try {
-    loggedIn = login_config.loginState == login_config.LoginState.success;
+    final state = login_config.loginState;
+    loggedIn = state == login_config.LoginState.success;
+    verifying = state == login_config.LoginState.logging;
     version = login_config.loginSessionVersion;
   } catch (_) {
     loggedIn = false;
+    verifying = false;
     version = 0;
+  }
+  try {
+    accountScope = account.activeAccountScope();
+  } catch (_) {
+    accountScope = null;
   }
   return BridgeSessionSnapshot(
     origin: origin,
     isLoggedIn: loggedIn,
     loginSessionVersion: version,
+    accountScope: accountScope,
+    isVerifying: verifying,
   );
 }
 
@@ -232,6 +257,7 @@ class RecommendPreferenceBridge {
   bool _boundWasLoggedIn = false;
   int _boundLoginVersion = 0;
   String _boundCustomKey = '';
+  String? _boundAccountScope;
   bool _suspendedForSessionSwitch = false;
   int _lastObservedStyleEpoch = -1;
   bool _lastObservedEnabled = false;
@@ -258,8 +284,8 @@ class RecommendPreferenceBridge {
     _lastObservedEnabled = _controller.isEnabled;
     _controller.addListener(_onControllerChanged);
     if (_subscribeGlobalEvents) {
-      login_config.loginEvent.subscribe(_onSessionEvent);
-      host_config.hostEvent.subscribe(_onSessionEvent);
+      login_config.loginEvent.addListener(_onSessionEvent);
+      host_config.hostEvent.addListener(_onSessionEvent);
     }
   }
 
@@ -270,8 +296,8 @@ class RecommendPreferenceBridge {
     _listenersAttached = false;
     _controller.removeListener(_onControllerChanged);
     if (_subscribeGlobalEvents) {
-      login_config.loginEvent.unsubscribe(_onSessionEvent);
-      host_config.hostEvent.unsubscribe(_onSessionEvent);
+      login_config.loginEvent.removeListener(_onSessionEvent);
+      host_config.hostEvent.removeListener(_onSessionEvent);
     }
   }
 
@@ -285,6 +311,7 @@ class RecommendPreferenceBridge {
       _boundWasLoggedIn = false;
       _boundLoginVersion = 0;
       _boundCustomKey = '';
+      _boundAccountScope = null;
       _suspendedForSessionSwitch = false;
     } else if (!_lastObservedEnabled || styleEpoch != _lastObservedStyleEpoch) {
       // Explicit enable or style mutation in the current session re-binds.
@@ -294,16 +321,28 @@ class RecommendPreferenceBridge {
     _lastObservedStyleEpoch = styleEpoch;
   }
 
-  void _onSessionEvent(_) {
+  void _onSessionEvent() {
     _evaluateSessionBoundary();
   }
 
   void _bindCurrentSession() {
     final current = _sessionReader();
+    if (current.isVerifying) {
+      _boundOrigin = null;
+      _boundWasLoggedIn = false;
+      _boundLoginVersion = 0;
+      _boundCustomKey = '';
+      _boundAccountScope = null;
+      _suspendedForSessionSwitch = false;
+      return;
+    }
     _boundOrigin = current.origin;
     _boundWasLoggedIn = current.isLoggedIn;
     _boundLoginVersion = current.loginSessionVersion;
     _boundCustomKey = current.customKey;
+    _boundAccountScope = current.isLoggedIn
+        ? _normalizeAccountScope(current.accountScope)
+        : null;
     _suspendedForSessionSwitch = false;
   }
 
@@ -312,45 +351,79 @@ class RecommendPreferenceBridge {
       return false;
     }
     final current = _sessionReader();
+    if (current.isVerifying) {
+      // Transient LoginState.logging verification: fail closed without
+      // latching suspension so the same account resumes once verified.
+      return false;
+    }
+    final currentScope = _normalizeAccountScope(current.accountScope);
     if (_boundOrigin == null) {
       _boundOrigin = current.origin;
       _boundWasLoggedIn = current.isLoggedIn;
       _boundLoginVersion = current.loginSessionVersion;
       _boundCustomKey = current.customKey;
+      _boundAccountScope = current.isLoggedIn ? currentScope : null;
       return true;
     }
     if (current.customKey != _boundCustomKey) {
       _suspendedForSessionSwitch = true;
       return false;
     }
+    if (_boundWasLoggedIn && !current.isLoggedIn) {
+      // Logged out from a previously logged-in session.
+      _suspendedForSessionSwitch = true;
+      return false;
+    }
+
+    final hasMatchingVerifiedScope =
+        _boundAccountScope != null &&
+        currentScope != null &&
+        currentScope == _boundAccountScope;
+
     if (current.origin != _boundOrigin) {
-      final isGuestMirrorRotation =
-          !_boundWasLoggedIn &&
-          !current.isLoggedIn &&
-          host_config.areSameWnacgMirrorFamily(_boundOrigin, current.origin);
-      if (isGuestMirrorRotation) {
+      final isSameMirrorFamily = host_config.areSameWnacgMirrorFamily(
+        _boundOrigin,
+        current.origin,
+      );
+      final canRotateMirror =
+          isSameMirrorFamily &&
+          ((!_boundWasLoggedIn && !current.isLoggedIn) ||
+              (!_boundWasLoggedIn && current.isLoggedIn) ||
+              (_boundWasLoggedIn &&
+                  current.isLoggedIn &&
+                  hasMatchingVerifiedScope));
+      if (canRotateMirror) {
         _boundOrigin = current.origin;
       } else {
         _suspendedForSessionSwitch = true;
         return false;
       }
     }
-    if (_boundWasLoggedIn && !current.isLoggedIn) {
-      // Logged out from a previously logged-in session.
-      _suspendedForSessionSwitch = true;
-      return false;
-    }
-    if (_boundWasLoggedIn &&
-        current.isLoggedIn &&
-        current.loginSessionVersion != _boundLoginVersion) {
-      // Switched to a different logged-in account session.
-      _suspendedForSessionSwitch = true;
-      return false;
-    }
-    if (!_boundWasLoggedIn && current.isLoggedIn) {
-      // Initial cold-start login hydration on the same origin.
+
+    if (_boundWasLoggedIn && current.isLoggedIn) {
+      if (hasMatchingVerifiedScope) {
+        // Same verified account across mirror rotation or reloadLogin.
+        _boundLoginVersion = current.loginSessionVersion;
+      } else if (_boundAccountScope != null) {
+        // Switched to a different account or lost verified account scope.
+        _suspendedForSessionSwitch = true;
+        return false;
+      } else {
+        // Legacy snapshot omitting accountScope: fall back to
+        // loginSessionVersion check so callers remain fail-closed.
+        if (current.loginSessionVersion != _boundLoginVersion) {
+          _suspendedForSessionSwitch = true;
+          return false;
+        }
+        if (currentScope != null) {
+          _boundAccountScope = currentScope;
+        }
+      }
+    } else if (!_boundWasLoggedIn && current.isLoggedIn) {
+      // Initial cold-start login hydration on the same origin or mirror family.
       _boundWasLoggedIn = true;
       _boundLoginVersion = current.loginSessionVersion;
+      _boundAccountScope = currentScope;
     }
     return true;
   }

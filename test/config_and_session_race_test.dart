@@ -365,16 +365,16 @@ void main() {
         // Switch to mirror B and complete B's verification while A is still clearing.
         currentUser = const LoginUser(nicename: 'UserB');
         host_config.host = _mirrorB;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await login_state.activeLoginCheckFuture;
 
         expect(login_state.loginState, login_state.LoginState.success);
         expect(login_state.loginUserInfo?.nicename, 'UserB');
 
         var broadcastsAfterB = 0;
-        void listener(_) => broadcastsAfterB++;
-        login_state.loginEvent.subscribe(listener);
-        addTearDown(() => login_state.loginEvent.unsubscribe(listener));
+        void listener() => broadcastsAfterB++;
+        login_state.loginEvent.addListener(listener);
+        addTearDown(() => login_state.loginEvent.removeListener(listener));
 
         // Finish mirror A cleanup; mirror B state must remain untouched.
         clearMirrorACompleter.complete();
@@ -399,9 +399,9 @@ void main() {
         expect(login_state.loginState, login_state.LoginState.success);
 
         var broadcasts = 0;
-        void listener(_) => broadcasts++;
-        login_state.loginEvent.subscribe(listener);
-        addTearDown(() => login_state.loginEvent.unsubscribe(listener));
+        void listener() => broadcasts++;
+        login_state.loginEvent.addListener(listener);
+        addTearDown(() => login_state.loginEvent.removeListener(listener));
 
         await login_state.logout();
         expect(login_state.loginState, login_state.LoginState.noLogin);

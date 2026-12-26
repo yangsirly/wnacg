@@ -332,9 +332,9 @@ void main() {
         expect(readerTrimEnabled.value, isFalse);
 
         var themeBroadcasts = 0;
-        void onThemeChanged(dynamic _) => themeBroadcasts++;
-        themeEvent.subscribe(onThemeChanged);
-        addTearDown(() => themeEvent.unsubscribe(onThemeChanged));
+        void onThemeChanged() => themeBroadcasts++;
+        themeEvent.addListener(onThemeChanged);
+        addTearDown(() => themeEvent.removeListener(onThemeChanged));
 
         await engine.restoreBackup(preview, confirmed: true);
 

@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:event/event.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/storage.dart';
@@ -94,11 +93,12 @@ void main() {
       'persists selection, invokes onSelected, and broadcasts event',
       (tester) async {
         const propertyKey = 'test_sample_mode';
-        final event = Event();
+        final notifier = ValueNotifier<int>(0);
+        addTearDown(notifier.dispose);
         var broadcastCount = 0;
-        void listener(_) => broadcastCount++;
-        event.subscribe(listener);
-        addTearDown(() => event.unsubscribe(listener));
+        void listener() => broadcastCount++;
+        notifier.addListener(listener);
+        addTearDown(() => notifier.removeListener(listener));
 
         var current = _SampleMode.alpha;
         _SampleMode? returned;
@@ -118,7 +118,7 @@ void main() {
                       currentValue: current,
                       onlySaveOnChange: true,
                       onSelected: (target) => current = target,
-                      event: event,
+                      notify: () => notifier.value++,
                     );
                   },
                   child: const Text('打开选择'),
@@ -149,12 +149,13 @@ void main() {
       'respects onlySaveOnChange true vs false and dialog dismissal',
       (tester) async {
         const propertyKey = 'test_sample_change_mode';
-        final event = Event();
+        final notifier = ValueNotifier<int>(0);
+        addTearDown(notifier.dispose);
         var broadcastCount = 0;
         var callbackCount = 0;
-        void listener(_) => broadcastCount++;
-        event.subscribe(listener);
-        addTearDown(() => event.unsubscribe(listener));
+        void listener() => broadcastCount++;
+        notifier.addListener(listener);
+        addTearDown(() => notifier.removeListener(listener));
 
         var onlySaveOnChange = true;
         var current = _SampleMode.alpha;
@@ -177,7 +178,7 @@ void main() {
                         callbackCount++;
                         current = target;
                       },
-                      event: event,
+                      notify: () => notifier.value++,
                     );
                   },
                   child: const Text('打开'),
@@ -260,8 +261,10 @@ void main() {
     testWidgets(
       'subscribes to multiple events, toggles enabled state, and unsubscribes on dispose',
       (tester) async {
-        final eventA = Event();
-        final eventB = Event();
+        final notifierA = ValueNotifier<int>(0);
+        final notifierB = ValueNotifier<int>(0);
+        addTearDown(notifierA.dispose);
+        addTearDown(notifierB.dispose);
         var enabled = false;
         var label = '初始值';
         var tapCount = 0;
@@ -271,7 +274,7 @@ void main() {
           MaterialApp(
             home: Scaffold(
               body: EventSettingListTile(
-                events: [eventA, eventB],
+                listenables: [notifierA, notifierB],
                 tileKey: tileKey,
                 title: '测试设置',
                 enabledBuilder: () => enabled,
@@ -294,10 +297,10 @@ void main() {
         await tester.pump();
         expect(tapCount, 0);
 
-        // Broadcast first event to enable tile.
+        // Notify first listenable to enable tile.
         enabled = true;
         label = '已启用';
-        eventA.broadcast();
+        notifierA.value++;
         await tester.pump();
 
         expect(find.text('已启用'), findsOneWidget);
@@ -307,18 +310,18 @@ void main() {
         await tester.pump();
         expect(tapCount, 1);
 
-        // Broadcast second event to update subtitle.
+        // Notify second listenable to update subtitle.
         label = '第二次更新';
-        eventB.broadcast();
+        notifierB.value++;
         await tester.pump();
         expect(find.text('第二次更新'), findsOneWidget);
 
-        // Unmount widget and verify broadcasting after dispose does not throw.
+        // Unmount widget and verify notifying after dispose does not throw.
         await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
         await tester.pump();
 
-        eventA.broadcast();
-        eventB.broadcast();
+        notifierA.value++;
+        notifierB.value++;
         expect(tester.takeException(), isNull);
       },
     );
@@ -326,7 +329,8 @@ void main() {
     testWidgets('guards mounted when disposed while async onTap is in flight', (
       tester,
     ) async {
-      final event = Event();
+      final notifier = ValueNotifier<int>(0);
+      addTearDown(notifier.dispose);
       final completer = Completer<void>();
       const tileKey = ValueKey<String>('async_tile');
 
@@ -334,7 +338,7 @@ void main() {
         MaterialApp(
           home: Scaffold(
             body: EventSettingListTile(
-              events: [event],
+              listenables: [notifier],
               tileKey: tileKey,
               title: '异步设置',
               subtitleBuilder: () => '等待中',
@@ -471,7 +475,7 @@ void main() {
           await writeProperty('pager_view_mode', 'cover');
           await initPagerViewMode();
         });
-        currentPagerViewModeEvent.broadcast();
+        currentPagerViewModeEvent.value++;
         await tester.pump();
 
         expect(
@@ -482,12 +486,12 @@ void main() {
         );
         expect(find.text('2 列'), findsOneWidget);
 
-        // Update column count and broadcast.
+        // Update column count and notify.
         await tester.runAsync(() async {
           await writeProperty('pager_column_number', '3');
           await initPagerColumnCount();
         });
-        pageColumnEvent.broadcast();
+        pageColumnEvent.value++;
         await tester.pump();
 
         expect(find.text('3 列'), findsOneWidget);

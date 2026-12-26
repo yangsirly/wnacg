@@ -3,6 +3,9 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/doh.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/configs/doh.dart';
@@ -478,5 +481,100 @@ void main() {
         expect(currentDohProvider, DohProvider.off);
       },
     );
+
+    test(
+      'applyDohProvider recycles owned AccountService HTTP client for subsequent requests',
+      () async {
+        addTearDown(account.resetAccountServiceForTest);
+
+        const host = 'https://mirror-a.example';
+        final store = _InMemorySessionStore();
+        final createdClients = <_DohTrackingClient>[];
+
+        final service = account.AccountService(
+          store: store,
+          clientFactory: () {
+            final tracking = _DohTrackingClient(
+              providerAtCreation: activeDohProvider,
+              inner: MockClient(
+                (_) async => http.Response.bytes(
+                  utf8.encode(
+                    '<!doctype html><html><body>'
+                    '<div class="user_name">AliceTester</div>'
+                    '<a href="/users-logout.html">退出</a>'
+                    '</body></html>',
+                  ),
+                  200,
+                ),
+              ),
+            );
+            createdClients.add(tracking);
+            return tracking;
+          },
+        );
+        account.configureAccountServiceForTest(service);
+        await store.writeCookie(host, 'session=doh123');
+        expect(createdClients, isEmpty);
+
+        await account.loginUser(host: host);
+        expect(createdClients, hasLength(1));
+        expect(createdClients[0].providerAtCreation, DohProvider.off);
+        expect(createdClients[0].closeCount, 0);
+
+        await applyDohProvider(DohProvider.cloudflare);
+        expect(createdClients[0].closeCount, 1);
+
+        await account.loginUser(host: host);
+        expect(createdClients, hasLength(2));
+        expect(createdClients[1].providerAtCreation, DohProvider.cloudflare);
+        expect(createdClients[1].closeCount, 0);
+
+        await applyDohProvider(DohProvider.off);
+        expect(createdClients[1].closeCount, 1);
+      },
+    );
   });
+}
+
+class _InMemorySessionStore implements account.SessionStore {
+  final Map<String, String> _entries = <String, String>{};
+
+  @override
+  Future<String?> readCookie(String origin) async {
+    return _entries[account.normalizeHttpsOrigin(origin)];
+  }
+
+  @override
+  Future<void> writeCookie(String origin, String cookieHeader) async {
+    _entries[account.normalizeHttpsOrigin(origin)] = account
+        .sanitizeCookieHeader(cookieHeader);
+  }
+
+  @override
+  Future<void> deleteCookie(String origin) async {
+    _entries.remove(account.normalizeHttpsOrigin(origin));
+  }
+}
+
+class _DohTrackingClient extends http.BaseClient {
+  _DohTrackingClient({
+    required this.providerAtCreation,
+    required http.Client inner,
+  }) : _inner = inner;
+
+  final DohProvider providerAtCreation;
+  final http.Client _inner;
+  int closeCount = 0;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    return _inner.send(request);
+  }
+
+  @override
+  void close() {
+    closeCount++;
+    _inner.close();
+    super.close();
+  }
 }

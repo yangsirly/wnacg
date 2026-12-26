@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -992,6 +993,166 @@ void main() {
       );
     },
   );
+
+  group('Solution 3: Creator Watch retry recovery and account scope reset', () {
+    testWidgets(
+      'CreatorWatchScreen Retry clears cached read failure via forceRetry: true while passive observeLoaded keeps failure cached',
+      (tester) async {
+        final memory = _Memory()..raw = 'corrupt json';
+        final controller = memory.controller();
+        addTearDown(controller.dispose);
+
+        // Passive observations fail once and cache the failure (no retry storm).
+        for (var i = 0; i < 3; i++) {
+          await observeLoadedCreatorPage([
+            _comic(i + 1, '[Art] title'),
+          ], controller: controller);
+        }
+        await _settle(controller);
+        expect(memory.reads, 1);
+
+        // Opening CreatorWatchScreen retries explicitly (forceRetry: true), still fails while corrupt.
+        await tester.pumpWidget(
+          MaterialApp(home: CreatorWatchScreen(controller: controller)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('本地关注读取失败，未覆盖已有数据。'), findsOneWidget);
+        expect(find.text('重试'), findsOneWidget);
+        expect(memory.reads, 2);
+
+        // Storage recovers; tapping Retry clears cached failure and loads artist.
+        memory.raw = jsonEncode(<String, Object?>{
+          'v': 1,
+          'authors': <Map<String, Object?>>[
+            <String, Object?>{'name': 'RecoveredArt', 'aliases': <String>[]},
+          ],
+          'hits': const <Object>[],
+        });
+        await tester.tap(find.text('重试'));
+        await tester.pumpAndSettle();
+
+        expect(memory.reads, 3);
+        expect(find.text('RecoveredArt'), findsOneWidget);
+        expect(find.text('本地关注读取失败，未覆盖已有数据。'), findsNothing);
+      },
+    );
+
+    test(
+      'observeLoaded validates active storage key on scope switch without opening Discover',
+      () async {
+        var currentScope = 'acct_alpha';
+        final kv = <String, String>{
+          creatorWatchStorageKeyForScope('acct_alpha'): '',
+          creatorWatchStorageKeyForScope('acct_beta'): jsonEncode(
+            <String, Object?>{
+              'v': 1,
+              'authors': <Map<String, Object?>>[
+                <String, Object?>{'name': 'BetaArt', 'aliases': <String>[]},
+              ],
+              'hits': const <Object>[],
+            },
+          ),
+        };
+        var reads = 0;
+        final controller = CreatorWatchController(
+          repository: CreatorWatchRepository(
+            read: (key) async {
+              reads++;
+              return kv[key] ?? '';
+            },
+            write: (key, value) async => kv[key] = value,
+            scopeProvider: () => currentScope,
+          ),
+        );
+        addTearDown(controller.dispose);
+
+        // Account A loads empty (and would short-circuit further observations on A).
+        await controller.observeLoaded([_comic(10, '[BetaArt] work')]);
+        await _settle(controller);
+        expect(reads, 1);
+        expect(controller.state!.authors, isEmpty);
+
+        // Switch to Account B without opening Discover or calling reloadForScopeChange.
+        currentScope = 'acct_beta';
+        await controller.observeLoaded([_comic(10, '[BetaArt] work')]);
+        await _settle(controller);
+
+        expect(reads, 2);
+        expect(controller.state!.authors.single.name, 'BetaArt');
+        expect(controller.state!.hits.single.id, 10);
+      },
+    );
+
+    test(
+      'handleAccountSessionChanged completes pending observation completers and prevents stale in-flight read from overwriting new scope',
+      () async {
+        var currentScope = 'acct_a';
+        final readGate = Completer<void>();
+        final kv = <String, String>{
+          creatorWatchStorageKeyForScope('acct_a'): jsonEncode(
+            <String, Object?>{
+              'v': 1,
+              'authors': <Map<String, Object?>>[
+                <String, Object?>{'name': 'AlphaArt', 'aliases': <String>[]},
+              ],
+              'hits': const <Object>[],
+            },
+          ),
+          creatorWatchStorageKeyForScope('acct_b'): jsonEncode(
+            <String, Object?>{
+              'v': 1,
+              'authors': <Map<String, Object?>>[
+                <String, Object?>{'name': 'BetaArt', 'aliases': <String>[]},
+              ],
+              'hits': const <Object>[],
+            },
+          ),
+        };
+        var gateConsumed = false;
+        final controller = CreatorWatchController(
+          repository: CreatorWatchRepository(
+            read: (key) async {
+              if (!gateConsumed) {
+                gateConsumed = true;
+                await readGate.future;
+              }
+              return kv[key] ?? '';
+            },
+            write: (key, value) async => kv[key] = value,
+            scopeProvider: () => currentScope,
+          ),
+        );
+        addTearDown(controller.dispose);
+
+        // Start an observation that blocks inside repository.load() on acct_a.
+        final pendingA = controller.observeLoaded([
+          _comic(1, '[AlphaArt] work'),
+        ]);
+        final pendingQueued = controller.observeLoaded([
+          _comic(2, '[AlphaArt] second'),
+        ]);
+
+        // Switch account and reset session while acct_a read is still in-flight.
+        currentScope = 'acct_b';
+        var notified = 0;
+        controller.addListener(() => notified++);
+        await controller.handleAccountSessionChanged();
+        expect(notified, 1);
+
+        // Queued observation completer must resolve immediately without hanging.
+        await pendingQueued.timeout(const Duration(seconds: 2));
+
+        // Unblock the old in-flight acct_a read; it must not pollute acct_b state.
+        readGate.complete();
+        await pendingA.timeout(const Duration(seconds: 2));
+        expect(controller.state, isNull);
+
+        // Loading acct_b yields BetaArt.
+        final beta = await controller.load();
+        expect(beta.authors.single.name, 'BetaArt');
+      },
+    );
+  });
 }
 
 // Explicit feature load is serialized behind any queued observation write.

@@ -20,16 +20,6 @@ internal object AndroidPlatformHelpers {
         return defaultDir.absolutePath
     }
 
-    fun selectPreferredDisplayModeId(
-        requestedMode: String,
-        supportedModes: List<Pair<Int, String>>,
-    ): Int? {
-        if (requestedMode.isEmpty()) {
-            return 0
-        }
-        return supportedModes.firstOrNull { it.second == requestedMode }?.first
-    }
-
     const val MIN_SCREEN_BRIGHTNESS = 0.01f
     const val MAX_SCREEN_BRIGHTNESS = 1.0f
 

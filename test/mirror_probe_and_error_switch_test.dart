@@ -18,6 +18,7 @@ import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart' as login_state;
 import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/screens/components/content_error.dart';
+import 'package:wnacg/screens/components/error_types.dart';
 import 'package:wnacg/screens/components/mirror_picker_sheet.dart';
 import 'package:wnacg/screens/favourite_screen.dart';
 import 'package:wnacg/screens/home_screen.dart';
@@ -411,9 +412,9 @@ void main() {
         expect(fakeClockTimes, isNotEmpty);
 
         var hostEvents = 0;
-        void onHostChanged(_) => hostEvents++;
-        host_config.hostEvent.subscribe(onHostChanged);
-        addTearDown(() => host_config.hostEvent.unsubscribe(onHostChanged));
+        void onHostChanged() => hostEvents++;
+        host_config.hostEvent.addListener(onHostChanged);
+        addTearDown(() => host_config.hostEvent.removeListener(onHostChanged));
 
         await tester.pumpWidget(
           MaterialApp(
@@ -991,6 +992,158 @@ void main() {
         await tester.pumpAndSettle();
         expect(login_state.loginState, login_state.LoginState.fail);
         expect(find.byKey(favouriteSwitchMirrorButtonKey), findsOneWidget);
+      },
+    );
+  });
+
+  group('HTTP 429 and 5xx Error Classification', () {
+    test(
+      'errorType, firstLoadFailureCopy, isMirrorSwitchableError, isChallengeOrBlockError, and isDohRecoverableError classify 429 and 500/502/504',
+      () {
+        const http429 = site.SiteHttpException(
+          'Too Many Requests secret_cookie=abc123',
+          statusCode: 429,
+        );
+        const http500 = site.SiteHttpException(
+          'Internal Server Error secret_cookie=abc123',
+          statusCode: 500,
+        );
+        const http502 = site.SiteHttpException(
+          'Bad Gateway secret_cookie=abc123',
+          statusCode: 502,
+        );
+        const http504 = site.SiteHttpException(
+          'Gateway Timeout secret_cookie=abc123',
+          statusCode: 504,
+        );
+        const http404 = site.SiteHttpException('Not Found', statusCode: 404);
+
+        expect(errorType('$http429'), ERROR_TYPE_RATE_LIMIT);
+        expect(errorType('$http500'), ERROR_TYPE_SERVER);
+        expect(errorType('$http502'), ERROR_TYPE_SERVER);
+        expect(errorType('$http504'), ERROR_TYPE_SERVER);
+        expect(errorType('$http404'), isEmpty);
+
+        // Typed and stringified HTTP 429.
+        for (final err in <Object>[http429, '$http429']) {
+          final copy = firstLoadFailureCopy(err);
+          expect(copy, isNotNull);
+          expect(copy!.isNetwork, isFalse);
+          expect(copy.message, '请求过于频繁，请稍后重试、完成验证或切换分流');
+          expect(copy.message, isNot(contains('secret_cookie')));
+          expect(isMirrorSwitchableError(err), isTrue);
+          expect(isChallengeOrBlockError(err), isTrue);
+          expect(isDohRecoverableError(err), isFalse);
+        }
+
+        // Typed and stringified HTTP 500, 502, 504.
+        for (final err in <Object>[
+          http500,
+          '$http500',
+          http502,
+          '$http502',
+          http504,
+          '$http504',
+        ]) {
+          final copy = firstLoadFailureCopy(err);
+          expect(copy, isNotNull, reason: 'Expected copy for $err');
+          expect(copy!.isNetwork, isFalse);
+          expect(copy.message, '当前分流服务器异常，请稍后重试或切换分流');
+          expect(copy.message, isNot(contains('secret_cookie')));
+          expect(isMirrorSwitchableError(err), isTrue);
+          expect(isChallengeOrBlockError(err), isFalse);
+          expect(isDohRecoverableError(err), isFalse);
+        }
+
+        // HTTP 404 remains unclassified and non-recoverable.
+        expect(firstLoadFailureCopy(http404), isNull);
+        expect(isMirrorSwitchableError(http404), isFalse);
+        expect(isChallengeOrBlockError(http404), isFalse);
+        expect(isDohRecoverableError(http404), isFalse);
+
+        // Network errors remain DoH-recoverable.
+        expect(
+          isDohRecoverableError(const SocketException('Failed host lookup')),
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      'ContentError renders targeted copy, icons, and recovery buttons for HTTP 429 and 500/502/504',
+      (WidgetTester tester) async {
+        Future<void> pumpError(
+          Object error, {
+          String operatingSystem = 'android',
+        }) async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: ContentError(
+                  error: error,
+                  stackTrace: null,
+                  operatingSystemOverride: operatingSystem,
+                  onRefresh: () async {},
+                  onSwitchMirror: (_) async {},
+                  onVerifyChallenge: (_) async => false,
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        // HTTP 429 on WebView-supported platform -> verify + switch mirror, no DoH.
+        const http429 = site.SiteHttpException(
+          'Too Many Requests',
+          statusCode: 429,
+        );
+        await pumpError(http429, operatingSystem: 'android');
+        expect(find.byIcon(Icons.gpp_maybe_outlined), findsOneWidget);
+        expect(find.text('请求过于频繁，请稍后重试、完成验证或切换分流'), findsOneWidget);
+        expect(find.byKey(contentErrorVerifyWebViewButtonKey), findsOneWidget);
+        expect(find.byKey(contentErrorSwitchMirrorButtonKey), findsOneWidget);
+        expect(find.byKey(contentErrorDohButtonKey), findsNothing);
+
+        // HTTP 429 on unsupported WebView platform -> switch mirror only.
+        await pumpError(http429, operatingSystem: 'linux');
+        expect(find.text('请求过于频繁，请稍后重试、完成验证或切换分流'), findsOneWidget);
+        expect(find.byKey(contentErrorVerifyWebViewButtonKey), findsNothing);
+        expect(find.byKey(contentErrorSwitchMirrorButtonKey), findsOneWidget);
+        expect(find.byKey(contentErrorDohButtonKey), findsNothing);
+
+        // HTTP 500, 502, 504 -> server copy, cloud_off icon, switch mirror only.
+        for (final code in const <int>[500, 502, 504]) {
+          await pumpError(
+            site.SiteHttpException('Server error $code', statusCode: code),
+            operatingSystem: 'android',
+          );
+          expect(
+            find.byIcon(Icons.cloud_off_rounded),
+            findsOneWidget,
+            reason: 'Expected server icon for HTTP $code',
+          );
+          expect(
+            find.text('当前分流服务器异常，请稍后重试或切换分流'),
+            findsOneWidget,
+            reason: 'Expected server copy for HTTP $code',
+          );
+          expect(
+            find.byKey(contentErrorSwitchMirrorButtonKey),
+            findsOneWidget,
+            reason: 'Expected switch mirror button for HTTP $code',
+          );
+          expect(
+            find.byKey(contentErrorVerifyWebViewButtonKey),
+            findsNothing,
+            reason: 'Must hide verify button for HTTP $code',
+          );
+          expect(
+            find.byKey(contentErrorDohButtonKey),
+            findsNothing,
+            reason: 'Must hide DoH button for HTTP $code',
+          );
+        }
       },
     );
   });

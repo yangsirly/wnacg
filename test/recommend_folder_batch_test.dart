@@ -255,60 +255,66 @@ void main() {
       },
     );
 
-    test('preserves single-page captureOfficialFolderPage behavior', () async {
-      final kv = _FakeRecommendKv();
-      final local = _FakeLocalDataSource(
-        _buildDataset(<int, List<String>>{
-          201: const <String>['纯爱'],
-          202: const <String>['奇幻'],
-        }),
-      );
-      final folder = _FakeOfficialFolderSource(
-        onFetchPage: (_, page) async {
-          if (page == 1) {
+    test(
+      'preserves single-page captureOfficialFolderBatch(maxPages: 1) behavior',
+      () async {
+        final kv = _FakeRecommendKv();
+        final local = _FakeLocalDataSource(
+          _buildDataset(<int, List<String>>{
+            201: const <String>['纯爱'],
+            202: const <String>['奇幻'],
+          }),
+        );
+        final folder = _FakeOfficialFolderSource(
+          onFetchPage: (_, page) async {
+            if (page == 1) {
+              return FetchComicResult(
+                comics: <ComicSimple>[_comic(201), _comic(9001)],
+                currentPage: 1,
+                maxPage: 3,
+              );
+            }
             return FetchComicResult(
-              comics: <ComicSimple>[_comic(201), _comic(9001)],
-              currentPage: 1,
+              comics: <ComicSimple>[_comic(202), _comic(9002)],
+              currentPage: page,
               maxPage: 3,
             );
-          }
-          return FetchComicResult(
-            comics: <ComicSimple>[_comic(202), _comic(9002)],
-            currentPage: page,
-            maxPage: 3,
-          );
-        },
-      );
-      final controller = TagRecommendController(
-        store: RecommendStore(kv: kv, nowMs: () => 1700001100000),
-        localDataSource: local,
-        folderSource: folder,
-        now: () => DateTime.fromMillisecondsSinceEpoch(1700001100000),
-      );
-      await controller.setEnabled(true);
+          },
+        );
+        final controller = TagRecommendController(
+          store: RecommendStore(kv: kv, nowMs: () => 1700001100000),
+          localDataSource: local,
+          folderSource: folder,
+          now: () => DateTime.fromMillisecondsSinceEpoch(1700001100000),
+        );
+        await controller.setEnabled(true);
 
-      final first = await controller.captureOfficialFolderPage(
-        folderId: 42,
-        folderName: '单页目录',
-        page: 1,
-      );
-      expect(folder.fetchCalls, equals(const <(int, int)>[(42, 1)]));
-      expect(first.taggedWorkIds, equals(const <int>[201]));
-      expect(first.missingTagCount, 1);
-      expect(first.fetchedPages, 1);
-      expect(first.maxPage, 3);
+        final first = await controller.captureOfficialFolderBatch(
+          folderId: 42,
+          folderName: '单页目录',
+          startPage: 1,
+          appendToExisting: false,
+          maxPages: 1,
+        );
+        expect(folder.fetchCalls, equals(const <(int, int)>[(42, 1)]));
+        expect(first.taggedWorkIds, equals(const <int>[201]));
+        expect(first.missingTagCount, 1);
+        expect(first.fetchedPages, 1);
+        expect(first.maxPage, 3);
 
-      final second = await controller.captureOfficialFolderPage(
-        folderId: 42,
-        folderName: '单页目录',
-        page: 2,
-        appendToExisting: true,
-      );
-      expect(folder.fetchCalls, equals(const <(int, int)>[(42, 1), (42, 2)]));
-      expect(second.taggedWorkIds, equals(const <int>[201, 202]));
-      expect(second.missingTagCount, 2);
-      expect(second.fetchedPages, 2);
-    });
+        final second = await controller.captureOfficialFolderBatch(
+          folderId: 42,
+          folderName: '单页目录',
+          startPage: 2,
+          appendToExisting: true,
+          maxPages: 1,
+        );
+        expect(folder.fetchCalls, equals(const <(int, int)>[(42, 1), (42, 2)]));
+        expect(second.taggedWorkIds, equals(const <int>[201, 202]));
+        expect(second.missingTagCount, 2);
+        expect(second.fetchedPages, 2);
+      },
+    );
   });
 
   group('Sequential batch completion, page cap, and append', () {
@@ -1103,10 +1109,12 @@ void main() {
         await controller.setEnabled(true);
 
         // Seed an existing snapshot, then start append batch and clear mid-flight.
-        await controller.captureOfficialFolderPage(
+        await controller.captureOfficialFolderBatch(
           folderId: 41,
           folderName: '清除测试',
-          page: 1,
+          startPage: 1,
+          appendToExisting: false,
+          maxPages: 1,
         );
         expect(controller.snapshot.stored.folderSnapshot, isNotNull);
 

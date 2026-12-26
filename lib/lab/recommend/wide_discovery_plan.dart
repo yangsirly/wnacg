@@ -582,6 +582,9 @@ class WideDiscoveryPlan {
     } on RecommendGovernorBudgetExhaustedException {
       rollbackAttempt();
       return null;
+    } on RecommendGovernorCircuitOpenException {
+      rollbackAttempt();
+      return null;
     } catch (caught) {
       error = caught;
     }

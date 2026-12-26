@@ -499,7 +499,7 @@ void main() {
         final logoutFuture = logout();
         currentUser = const LoginUser(nicename: 'ReaderB');
         host = 'https://www.wnacg.site';
-        hostEvent.broadcast();
+        hostEvent.value++;
         await activeLoginCheckFuture;
         clearCompleter.complete();
         await logoutFuture;

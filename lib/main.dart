@@ -55,11 +55,7 @@ Future<void> _initAppStorage({String? storageRoot}) async {
   // Keep legacy files in place until their format is known.
   final root =
       storageRoot ??
-      (Platform.isIOS
-          ? await methods.iosGetApplicationSupportDir()
-          : Platform.isAndroid
-          ? await methods.androidDataLocal()
-          : null);
+      (Platform.isAndroid ? await methods.androidDataLocal() : null);
   await initStorage(root: root);
 }
 
@@ -125,7 +121,7 @@ class _MyAppState extends State<MyApp> with WindowListener {
 
   @override
   void initState() {
-    themeEvent.subscribe(_setState);
+    themeEvent.addListener(_setState);
     if (_shouldManageWindow) {
       windowManager.addListener(this);
     }
@@ -134,14 +130,14 @@ class _MyAppState extends State<MyApp> with WindowListener {
 
   @override
   void dispose() {
-    themeEvent.unsubscribe(_setState);
+    themeEvent.removeListener(_setState);
     if (_shouldManageWindow) {
       windowManager.removeListener(this);
     }
     super.dispose();
   }
 
-  void _setState(_) {
+  void _setState() {
     if (mounted) {
       setState(() {});
     }

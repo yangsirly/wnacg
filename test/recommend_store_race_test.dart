@@ -49,7 +49,7 @@ void main() {
         final kv = _GatedRecommendKv();
         final store = RecommendStore(kv: kv, nowMs: () => 1700000000000);
 
-        final initial = await store.loadState();
+        final initial = (await store.inspectState()).state;
         expect(initial.enabled, isFalse);
         expect(initial.hasAnyData, isFalse);
 
@@ -239,7 +239,7 @@ void main() {
         expect(cleared.hasAnyData, isFalse);
         expect(kv.values[labTagRecommendPropertyKey] ?? '', isEmpty);
         expect(kv.writeCalls, writesWhileClearBlocked);
-        final reloaded = await store.loadState();
+        final reloaded = (await store.inspectState()).state;
         expect(reloaded.enabled, isFalse);
         expect(reloaded.hasAnyData, isFalse);
 
@@ -320,7 +320,7 @@ void main() {
         expect(kv.values[labTagRecommendPropertyKey] ?? '', isEmpty);
         // Only the blocked save already counted plus the clear write itself.
         expect(kv.writeCalls, writesWhileSaveBlocked + 1);
-        expect((await store.loadState()).hasAnyData, isFalse);
+        expect((await store.inspectState()).state.hasAnyData, isFalse);
 
         final reenabled = await store.setEnabled(true);
         expect(reenabled.enabled, isTrue);
@@ -394,7 +394,7 @@ void main() {
         expect(disabled.folderSnapshot, isNull);
         expect(kv.writeCalls, writesWhileDisableBlocked);
 
-        final persisted = await store.loadState();
+        final persisted = (await store.inspectState()).state;
         expect(persisted.enabled, isFalse);
         expect(persisted.feedback.keys, equals(const <int>[1]));
         expect(

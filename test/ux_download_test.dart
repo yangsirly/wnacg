@@ -142,9 +142,31 @@ void main() {
         expect(retriedSingleIds, isEmpty);
 
         // Single retry button only appears for failed items (2 & 3), NOT done item (1).
+        final verticalScrollable = find.descendant(
+          of: find.byType(CustomScrollView),
+          matching: find.byWidgetPredicate(
+            (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+          ),
+        );
         expect(find.byKey(const Key('DOWNLOAD_RETRY_ITEM_1')), findsNothing);
         expect(find.byKey(const Key('DOWNLOAD_RETRY_ITEM_2')), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('DOWNLOAD_RETRY_ITEM_3')),
+          120,
+          scrollable: verticalScrollable,
+        );
         expect(find.byKey(const Key('DOWNLOAD_RETRY_ITEM_3')), findsOneWidget);
+
+        // Scroll back to top so item 2 and failed banner are visible.
+        await tester.scrollUntilVisible(
+          find.byKey(downloadsRetryAllFailedButtonKey),
+          -120,
+          scrollable: verticalScrollable,
+        );
+        await tester.ensureVisible(
+          find.byKey(const Key('DOWNLOAD_RETRY_ITEM_2')),
+        );
+        await tester.pumpAndSettle();
 
         // Tap single failed item retry -> only retries comic 2.
         await tester.tap(find.byKey(const Key('DOWNLOAD_RETRY_ITEM_2')));
@@ -176,69 +198,68 @@ void main() {
       },
     );
 
-    testWidgets(
-      'delete via menu and long-press always requires confirmation',
-      (tester) async {
-        final deletedIds = <int>[];
-        final items = <ComicDownloadDto>[
-          _dto(
-            id: 42,
-            title: 'Confirm Delete Comic',
-            status: downloads_backend.downloadStatusSuccess,
-            pageCount: 5,
-            pageDown: 5,
+    testWidgets('delete via menu and long-press always requires confirmation', (
+      tester,
+    ) async {
+      final deletedIds = <int>[];
+      final items = <ComicDownloadDto>[
+        _dto(
+          id: 42,
+          title: 'Confirm Delete Comic',
+          status: downloads_backend.downloadStatusSuccess,
+          pageCount: 5,
+          pageDown: 5,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            loadDownloadsForTest: () async =>
+                ComicDownloadsRes(downloads: List.of(items)),
+            deleteDownloadForTest: (id) async {
+              deletedIds.add(id);
+              items.removeWhere((e) => e.id == id);
+            },
           ),
-        ];
+        ),
+      );
+      await _settle(tester);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: DownloadsScreen(
-              loadDownloadsForTest: () async =>
-                  ComicDownloadsRes(downloads: List.of(items)),
-              deleteDownloadForTest: (id) async {
-                deletedIds.add(id);
-                items.removeWhere((e) => e.id == id);
-              },
-            ),
-          ),
-        );
-        await _settle(tester);
+      // Open menu -> tap 删除下载 -> cancel dialog -> no deletion.
+      await tester.tap(find.byKey(const Key('DOWNLOAD_MORE_MENU_42')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除下载'));
+      await tester.pumpAndSettle();
+      expect(find.text('确认删除下载'), findsOneWidget);
 
-        // Open menu -> tap 删除下载 -> cancel dialog -> no deletion.
-        await tester.tap(find.byKey(const Key('DOWNLOAD_MORE_MENU_42')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('删除下载'));
-        await tester.pumpAndSettle();
-        expect(find.text('确认删除下载'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(deletedIds, isEmpty);
 
-        await tester.tap(find.text('取消'));
-        await tester.pumpAndSettle();
-        expect(deletedIds, isEmpty);
+      // Long-press enters multi-select mode -> bulk delete requires confirmation -> deletes comic 42.
+      await tester.longPress(find.text('Confirm Delete Comic'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(downloadsBulkActionBarKey), findsOneWidget);
+      expect(find.text('已选 1 项'), findsOneWidget);
 
-        // Long-press enters multi-select mode -> bulk delete requires confirmation -> deletes comic 42.
-        await tester.longPress(find.text('Confirm Delete Comic'));
-        await tester.pumpAndSettle();
-        expect(find.byKey(downloadsBulkActionBarKey), findsOneWidget);
-        expect(find.text('已选 1 项'), findsOneWidget);
+      await tester.tap(find.byKey(downloadsBulkDeleteButtonKey));
+      await tester.pumpAndSettle();
+      expect(find.text('确认删除下载'), findsOneWidget);
 
-        await tester.tap(find.byKey(downloadsBulkDeleteButtonKey));
-        await tester.pumpAndSettle();
-        expect(find.text('确认删除下载'), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('删除'),
+        ),
+      );
+      await _settle(tester);
+      expect(deletedIds, equals(<int>[42]));
+      expect(find.byKey(downloadsEmptyStateKey), findsOneWidget);
 
-        await tester.tap(
-          find.descendant(
-            of: find.byType(AlertDialog),
-            matching: find.text('删除'),
-          ),
-        );
-        await _settle(tester);
-        expect(deletedIds, equals(<int>[42]));
-        expect(find.byKey(downloadsEmptyStateKey), findsOneWidget);
-
-        // Flush defaultToast dismiss timer before test teardown.
-        await tester.pump(const Duration(seconds: 5));
-      },
-    );
+      // Flush defaultToast dismiss timer before test teardown.
+      await tester.pump(const Duration(seconds: 5));
+    });
 
     testWidgets(
       'event-driven progress updates are throttled when visible+busy, paused when hidden, and never poll when idle',
@@ -396,11 +417,12 @@ void main() {
         expect(attempts, 2);
         expect(find.text('已选 0 / 2 部可导出漫画'), findsOneWidget);
 
-        // Tap item 1 -> count updates to 1 / 2.
+        // Tap item 1 -> count updates to 1 / 2 in selection bar, AppBar title stays static.
         await tester.tap(find.text('Export Comic 1'));
         await tester.pump();
         expect(find.text('已选 1 / 2 部可导出漫画'), findsOneWidget);
-        expect(find.text('导出（已选 1/2）'), findsOneWidget);
+        expect(find.text('导出'), findsOneWidget);
+        expect(find.textContaining('导出（已选'), findsNothing);
 
         // Tap 全选 -> selects all 2 / 2.
         await tester.tap(find.byKey(exportsSelectAllButtonKey));

@@ -36,6 +36,7 @@ class MainActivity : FlutterActivity() {
     private var feedNetworkEventChannel: EventChannel? = null
     private var jmPreferencesChannel: JmPreferencesChannel? = null
     private var jmMetadataChannel: JmMetadataChannel? = null
+    private var safExportChannel: SafExportChannel? = null
     private val feedNetworkStream by lazy { FeedNetworkStream(this) }
     private var volumeEvents: EventChannel.EventSink? = null
     private var downloadNoticeActive = false
@@ -108,10 +109,6 @@ class MainActivity : FlutterActivity() {
                         val state = setMode(call.argument<String>("mode") ?: "")
                         result.success(state)
                     }
-                    "androidSecureFlag" -> {
-                        androidSecureFlag(call.argument<Boolean>("flag") == true)
-                        result.success(null)
-                    }
                     "keepScreenOn" -> {
                         keepScreenOn(call.argument<Boolean>("flag") == true)
                         result.success(null)
@@ -166,6 +163,9 @@ class MainActivity : FlutterActivity() {
         jmPreferencesChannel = JmPreferencesChannel(this).also { handler ->
             handler.attach(flutterEngine.dartExecutor.binaryMessenger)
         }
+        safExportChannel = SafExportChannel(this).also { handler ->
+            handler.attach(flutterEngine.dartExecutor.binaryMessenger)
+        }
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
@@ -179,6 +179,8 @@ class MainActivity : FlutterActivity() {
         jmMetadataChannel = null
         jmPreferencesChannel?.detach()
         jmPreferencesChannel = null
+        safExportChannel?.detach()
+        safExportChannel = null
         feedNetworkStream.setForeground(false)
         volumeEvents = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -187,6 +189,9 @@ class MainActivity : FlutterActivity() {
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (jmPreferencesChannel?.onActivityResult(requestCode, resultCode, data) == true) {
+            return
+        }
+        if (safExportChannel?.onActivityResult(requestCode, resultCode, data) == true) {
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
@@ -224,6 +229,8 @@ class MainActivity : FlutterActivity() {
         jmMetadataChannel = null
         jmPreferencesChannel?.dispose()
         jmPreferencesChannel = null
+        safExportChannel?.dispose()
+        safExportChannel = null
         super.onDestroy()
     }
 
@@ -538,18 +545,6 @@ class MainActivity : FlutterActivity() {
             } catch (e2: Exception) {
                 Log.e(TAG, "Failed to stop download notice", e2)
             }
-        }
-    }
-
-    private fun androidSecureFlag(flag: Boolean) {
-        if (isFinishing || isDestroyed) return
-        if (flag) {
-            window.setFlags(
-                WindowManager.LayoutParams.FLAG_SECURE,
-                WindowManager.LayoutParams.FLAG_SECURE,
-            )
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
     }
 

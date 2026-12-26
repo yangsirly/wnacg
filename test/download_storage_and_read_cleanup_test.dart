@@ -687,8 +687,13 @@ void main() {
     );
 
     testWidgets(
-      'read cleanup button stays enabled at zero read items and opens sheet with empty message and pinned settings link',
+      'read cleanup button is disabled at zero read items and storage settings shortcut opens SettingsCategoryScreen(storage)',
       (tester) async {
+        await tester.runAsync(() async {
+          await initViewLogClean();
+          await initAutoCleanConfig();
+          await initAutoDeleteReadDownloads();
+        });
         final items = <ComicDownloadDto>[
           _dto(id: 501, title: 'Unread Completed', pageCount: 30, pageDown: 30),
         ];
@@ -714,29 +719,24 @@ void main() {
 
         final cleanupBtnFinder = find.byKey(downloadsReadCleanupButtonKey);
         expect(cleanupBtnFinder, findsOneWidget);
-        expect(
-          tester.widget<FilledButton>(cleanupBtnFinder).onPressed,
-          isNotNull,
-        );
+        expect(tester.widget<FilledButton>(cleanupBtnFinder).onPressed, isNull);
 
-        await tester.tap(cleanupBtnFinder);
+        await tester.tap(cleanupBtnFinder, warnIfMissed: false);
         await tester.pumpAndSettle();
+        expect(find.byKey(downloadsReadCleanupSheetKey), findsNothing);
 
-        expect(find.byKey(downloadsReadCleanupSheetKey), findsOneWidget);
-        expect(find.text('暂无已读完可清理的下载'), findsOneWidget);
+        final storageBtnFinder = find.byKey(downloadsStorageSettingsButtonKey);
+        expect(storageBtnFinder, findsOneWidget);
+        await tester.tap(storageBtnFinder);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        final storageScreenFinder = find.byType(SettingsCategoryScreen);
+        expect(storageScreenFinder, findsOneWidget);
         expect(
-          find.byKey(downloadsReadCleanupSelectAllToggleKey),
-          findsNothing,
+          tester.widget<SettingsCategoryScreen>(storageScreenFinder).category,
+          SettingsCategory.storage,
         );
-        expect(
-          tester
-              .widget<FilledButton>(
-                find.byKey(downloadsReadCleanupConfirmButtonKey),
-              )
-              .onPressed,
-          isNull,
-        );
-        expect(find.byKey(downloadsReadCleanupSettingsLinkKey), findsOneWidget);
       },
     );
   });

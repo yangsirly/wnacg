@@ -1,7 +1,7 @@
 import 'dart:io';
 
-/// Android storage permission required before opening the direct-path folder
-/// picker for export.
+/// Android storage permission required before opening the folder picker for
+/// export.
 enum AndroidExportStoragePermission {
   /// System API level could not be determined (`sdkInt <= 0`). Fail closed
   /// instead of requesting broad storage access.
@@ -10,20 +10,31 @@ enum AndroidExportStoragePermission {
   /// Android 10 (API 29) and below.
   legacyStorage,
 
-  /// Android 11 (API 30) and above.
-  manageExternalStorage,
+  /// Android 11 (API 30) and above: uses Storage Access Framework
+  /// (`ACTION_OPEN_DOCUMENT_TREE`) with no broad runtime storage permission.
+  safScopedStorage,
 }
 
-/// Outcome of requesting Android export storage permission.
-enum AndroidExportPermissionOutcome { granted, denied, unknownVersion }
+/// Result of requesting a single Android storage permission from the OS.
+enum AndroidExportPermissionStatus { granted, denied, permanentlyDenied }
 
-/// Result of validating a chosen export directory path before starting export.
+/// Outcome of requesting Android export storage permission.
+enum AndroidExportPermissionOutcome {
+  granted,
+  denied,
+  permanentlyDenied,
+  unknownVersion,
+}
+
+/// Result of validating a chosen export directory path or SAF tree URI before
+/// starting export.
 enum ExportFolderValidationResult { valid, invalidOrUnsafe, notFound }
 
 /// Selects the required Android storage permission for [sdkInt].
 ///
-/// Never escalates to [AndroidExportStoragePermission.manageExternalStorage]
-/// when version detection fails (`sdkInt <= 0`).
+/// Android 11 (API 30) and above use Storage Access Framework scoped access
+/// instead of requesting `MANAGE_EXTERNAL_STORAGE`. Never escalates to broad
+/// storage access when version detection fails (`sdkInt <= 0`).
 AndroidExportStoragePermission selectAndroidExportStoragePermission(
   int sdkInt,
 ) {
@@ -33,20 +44,41 @@ AndroidExportStoragePermission selectAndroidExportStoragePermission(
   if (sdkInt < 30) {
     return AndroidExportStoragePermission.legacyStorage;
   }
-  return AndroidExportStoragePermission.manageExternalStorage;
+  return AndroidExportStoragePermission.safScopedStorage;
+}
+
+/// Returns `true` when [sdkInt] should use Android Storage Access Framework
+/// (`ACTION_OPEN_DOCUMENT_TREE`) for export instead of legacy storage.
+bool shouldUseAndroidSafExport(int sdkInt) => sdkInt >= 30;
+
+AndroidExportPermissionOutcome _outcomeForPermissionStatus(
+  AndroidExportPermissionStatus status,
+) {
+  switch (status) {
+    case AndroidExportPermissionStatus.granted:
+      return AndroidExportPermissionOutcome.granted;
+    case AndroidExportPermissionStatus.denied:
+      return AndroidExportPermissionOutcome.denied;
+    case AndroidExportPermissionStatus.permanentlyDenied:
+      return AndroidExportPermissionOutcome.permanentlyDenied;
+  }
 }
 
 /// Resolves Android API level (probing once if [cachedSdkInt] is unavailable)
 /// and requests only the matching storage permission.
 ///
+/// On Android 11+ (API 30+), returns [AndroidExportPermissionOutcome.granted]
+/// without invoking broad all-files storage permission prompts.
 /// If version probing fails or returns `<= 0`, returns
 /// [AndroidExportPermissionOutcome.unknownVersion] without requesting any
 /// storage permission.
 Future<AndroidExportPermissionOutcome> requestAndroidExportStoragePermission({
   required int cachedSdkInt,
   required Future<int> Function() readSdkInt,
-  required Future<bool> Function() requestLegacyStorage,
-  required Future<bool> Function() requestManageExternalStorage,
+  required Future<AndroidExportPermissionStatus> Function()
+  requestLegacyStorage,
+  Future<AndroidExportPermissionStatus> Function()?
+  requestManageExternalStorage,
 }) async {
   var sdkInt = cachedSdkInt;
   if (sdkInt <= 0) {
@@ -61,14 +93,28 @@ Future<AndroidExportPermissionOutcome> requestAndroidExportStoragePermission({
     case AndroidExportStoragePermission.unknownVersion:
       return AndroidExportPermissionOutcome.unknownVersion;
     case AndroidExportStoragePermission.legacyStorage:
-      return (await requestLegacyStorage())
-          ? AndroidExportPermissionOutcome.granted
-          : AndroidExportPermissionOutcome.denied;
-    case AndroidExportStoragePermission.manageExternalStorage:
-      return (await requestManageExternalStorage())
-          ? AndroidExportPermissionOutcome.granted
-          : AndroidExportPermissionOutcome.denied;
+      return _outcomeForPermissionStatus(await requestLegacyStorage());
+    case AndroidExportStoragePermission.safScopedStorage:
+      return AndroidExportPermissionOutcome.granted;
   }
+}
+
+/// Returns `true` when [value] is a syntactically valid Android Storage Access
+/// Framework document-tree URI (`content://<authority>/tree/<treeId>`).
+bool isAndroidSafTreeUri(String value) {
+  if (value.isEmpty ||
+      value.trim() != value ||
+      !value.startsWith('content://') ||
+      value.codeUnits.any((unit) => unit < 0x20 || unit == 0x7f)) {
+    return false;
+  }
+  final afterScheme = value.substring('content://'.length);
+  final slashIndex = afterScheme.indexOf('/');
+  if (slashIndex <= 0) {
+    return false;
+  }
+  final path = afterScheme.substring(slashIndex);
+  return path.startsWith('/tree/') && path.length > '/tree/'.length;
 }
 
 /// Accepts only absolute paths inside Android shared storage (the storage
@@ -115,14 +161,27 @@ bool isAndroidExportDirectoryPath(String path) {
   return primary || removable;
 }
 
-/// Validates a chosen Android export directory path syntactically and against
-/// the filesystem, ensuring it exists and its canonical target stays inside
-/// Android shared storage.
+/// Validates a chosen Android export directory path or SAF tree URI
+/// syntactically and against the filesystem (or SAF provider), ensuring it
+/// exists and its canonical target stays inside Android shared storage.
 Future<ExportFolderValidationResult> validateAndroidExportDirectory(
   String folder, {
   Future<bool> Function(String path)? directoryExists,
   Future<String> Function(String path)? resolveSymbolicLinks,
+  Future<bool> Function(String treeUri)? checkSafTreeAccess,
 }) async {
+  if (isAndroidSafTreeUri(folder)) {
+    if (checkSafTreeAccess == null) {
+      return ExportFolderValidationResult.valid;
+    }
+    try {
+      return (await checkSafTreeAccess(folder))
+          ? ExportFolderValidationResult.valid
+          : ExportFolderValidationResult.notFound;
+    } catch (_) {
+      return ExportFolderValidationResult.invalidOrUnsafe;
+    }
+  }
   if (!isAndroidExportDirectoryPath(folder)) {
     return ExportFolderValidationResult.invalidOrUnsafe;
   }

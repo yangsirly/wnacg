@@ -41,6 +41,10 @@ const int defaultAutoWideTapRequestBudget = 12;
 /// Hard upper bound for one automatic wide discovery tap budget.
 const int maxAutoWideTapRequestBudget = 14;
 
+/// Default bounded per-tap upstream request budget for manual targeted rerank,
+/// strictly lower than [defaultManualFullRerankTapBudget].
+const int defaultManualTargetedRerankTapBudget = 16;
+
 /// Default bounded per-tap upstream request budget for manual full-candidate
 /// rerank (`enrichAllCandidates`), preventing a single tap from issuing 150
 /// unbudgeted detail requests.

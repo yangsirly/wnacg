@@ -1,5 +1,5 @@
-import 'package:event/event.dart';
 import 'package:flutter/material.dart';
+import 'package:wnacg/backend/account.dart' show closeAccountHttpClient;
 import 'package:wnacg/backend/cache.dart' show closeImageCacheHttpClients;
 import 'package:wnacg/backend/doh.dart'
     show DohProvider, activeDohProvider, defaultDohResolver, parseDohProvider;
@@ -12,7 +12,7 @@ import 'package:wnacg/screens/components/doh_picker_sheet.dart'
 const String dohProviderPropertyKey = 'doh_provider';
 const Key settingsDohTileKey = Key('SETTINGS_DOH_TILE');
 
-final Event dohEvent = Event();
+final ValueNotifier<int> dohEvent = ValueNotifier<int>(0);
 
 /// Returns the currently active [DohProvider]. Defaults to [DohProvider.off].
 DohProvider get currentDohProvider => activeDohProvider;
@@ -39,9 +39,10 @@ Future<bool> applyDohProvider(DohProvider provider) async {
   activeDohProvider = provider;
   defaultDohResolver.clearCache();
   closeSiteHttpClient();
+  closeAccountHttpClient();
   closeImageCacheHttpClients();
   closeJmHttpClient();
-  dohEvent.broadcast();
+  dohEvent.value++;
   return previous != provider;
 }
 
@@ -66,16 +67,16 @@ class _DohSettingTileState extends State<_DohSettingTile> {
   @override
   void initState() {
     super.initState();
-    dohEvent.subscribe(_onDohChanged);
+    dohEvent.addListener(_onDohChanged);
   }
 
   @override
   void dispose() {
-    dohEvent.unsubscribe(_onDohChanged);
+    dohEvent.removeListener(_onDohChanged);
     super.dispose();
   }
 
-  void _onDohChanged(EventArgs? _) {
+  void _onDohChanged() {
     if (mounted) {
       setState(() {});
     }

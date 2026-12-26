@@ -171,8 +171,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     discoverFeedExclusionsOptIn.addListener(_onFeedExclusionsChanged);
     labTagRecommendController.addListener(_onRecommendChanged);
     creatorWatchController.addListener(_onCreatorWatchChanged);
-    hostEvent.subscribe(_onHostChanged);
-    loginEvent.subscribe(_onLoginChanged);
+    hostEvent.addListener(_onHostChanged);
+    loginEvent.addListener(_onLoginChanged);
     unawaited(_initAsync());
   }
 
@@ -182,8 +182,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     discoverFeedExclusionsOptIn.removeListener(_onFeedExclusionsChanged);
     labTagRecommendController.removeListener(_onRecommendChanged);
     creatorWatchController.removeListener(_onCreatorWatchChanged);
-    hostEvent.unsubscribe(_onHostChanged);
-    loginEvent.unsubscribe(_onLoginChanged);
+    hostEvent.removeListener(_onHostChanged);
+    loginEvent.removeListener(_onLoginChanged);
     super.dispose();
   }
 
@@ -218,7 +218,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     }
   }
 
-  void _onLoginChanged(_) {
+  void _onLoginChanged() {
     if (!mounted) {
       return;
     }
@@ -347,7 +347,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     }
   }
 
-  void _onHostChanged(_) {
+  void _onHostChanged() {
     _metadataBySource.clear();
     for (final source in DiscoverSource.values) {
       _metadataGeneration[source] = (_metadataGeneration[source] ?? 0) + 1;

@@ -95,6 +95,13 @@ void main() {
       );
       await _waitForViewLog(tester, comic.id, expectedRank: 1);
 
+      // Swipe past the last page onto the inline chapter transition page.
+      await tester.fling(
+        find.byType(ComicReaderScreen),
+        const Offset(0, -400),
+        1200,
+      );
+      await tester.pumpAndSettle();
       expect(find.text('结束阅读'), findsOneWidget);
       expect(completions, 0);
       await tester.tap(find.text('结束阅读'));
@@ -124,6 +131,13 @@ void main() {
       );
       await _waitForViewLog(tester, comic.id, expectedRank: 1);
 
+      // Swipe past the last page onto the inline chapter transition page.
+      await tester.fling(
+        find.byType(ComicReaderScreen),
+        const Offset(0, -400),
+        1200,
+      );
+      await tester.pumpAndSettle();
       expect(find.text('结束阅读'), findsOneWidget);
       expect(completions, 0); // Reaching/displaying the terminal page is inert.
       await tester.tap(find.byType(BackButton));

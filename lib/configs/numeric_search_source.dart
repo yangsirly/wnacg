@@ -1,4 +1,3 @@
-import 'package:event/event.dart';
 import 'package:flutter/material.dart';
 
 import '../basic/methods.dart';
@@ -18,7 +17,7 @@ const Map<NumericSearchSource, String> _nameMap = {
 };
 
 NumericSearchSource _value = NumericSearchSource.both;
-final Event numericSearchSourceEvent = Event();
+final ValueNotifier<int> numericSearchSourceEvent = ValueNotifier<int>(0);
 
 NumericSearchSource get numericSearchSource => _value;
 
@@ -30,7 +29,7 @@ Future<void> setNumericSearchSource(NumericSearchSource target) async {
   await methods.saveProperty(k: numericSearchSourcePropertyKey, v: '$target');
   if (_value != target) {
     _value = target;
-    numericSearchSourceEvent.broadcast();
+    numericSearchSourceEvent.value++;
   }
 }
 
@@ -44,7 +43,7 @@ Future<void> chooseNumericSearchSource(BuildContext context) async {
     currentValue: _value,
     onlySaveOnChange: true,
     onSelected: (target) => _value = target,
-    event: numericSearchSourceEvent,
+    notify: () => numericSearchSourceEvent.value++,
   );
 }
 
@@ -64,7 +63,7 @@ Future<void> initNumericSearchSource() async {
 
 Widget numericSearchSourceSetting() {
   return EventSettingListTile(
-    events: [numericSearchSourceEvent],
+    listenables: [numericSearchSourceEvent],
     tileKey: settingsNumericSearchSourceKey,
     title: '纯数字搜索来源',
     subtitleBuilder: () => numericSearchSourceName,

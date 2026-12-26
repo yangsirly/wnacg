@@ -646,6 +646,8 @@ class CloudSyncController extends CloudSyncScreenModel {
           name: name,
           ciphertext: prepared.ciphertext!,
           ifMatch: rev,
+          ciphertextSha256: prepared.ciphertextSha256,
+          wireBodyBytes: prepared.wireBodyBytes,
         );
         _revs[name] = saved.rev;
         _syncedAt[name] = saved.updatedAt > 0
@@ -889,6 +891,7 @@ class CloudSyncController extends CloudSyncScreenModel {
       baseUrl: serverUrl,
       httpClient: _httpClient ?? createdHttpClient,
       tokenReader: () => secrets.read(cloudSyncTokenName),
+      cryptoRunner: _cryptoWorker.runner,
     );
     try {
       return await action(client);

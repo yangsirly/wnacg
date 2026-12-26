@@ -18,7 +18,8 @@ internal class JmMetadataChannel {
         { runnable -> Thread(runnable, "wnacg-jm-metadata").apply { isDaemon = true } },
         ThreadPoolExecutor.AbortPolicy(),
     )
-    private val lookup by lazy { JmMetadataLookup() }
+    private val lookupDelegate = lazy { JmMetadataLookup() }
+    private val lookup by lookupDelegate
     private var channel: MethodChannel? = null
     private var active: Request? = null
     private var closed = false
@@ -113,6 +114,9 @@ internal class JmMetadataChannel {
         }
         active = null
         worker.shutdownNow()
-        // SDK resources close in the IO worker (or late initialization callback), never here.
+        if (lookupDelegate.isInitialized()) {
+            // Detaches any cached SDK client and closes it on a daemon thread, never blocking main.
+            lookupDelegate.value.close()
+        }
     }
 }

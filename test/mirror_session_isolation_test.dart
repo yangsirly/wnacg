@@ -172,7 +172,7 @@ void main() {
       // 2. Switching to never-used mirror B makes zero HTTP requests and requires login.
       requestedHosts.clear();
       host_config.host = _mirrorB;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await login_state.activeLoginCheckFuture;
       expect(login_state.loginState, login_state.LoginState.noLogin);
       expect(
@@ -184,7 +184,7 @@ void main() {
 
       // 3. Switching back to mirror A reuses A's saved session automatically.
       host_config.host = _mirrorA;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await login_state.activeLoginCheckFuture;
       expect(login_state.loginState, login_state.LoginState.success);
       expect(login_state.loginUserInfo?.nicename, 'SyntheticTester');
@@ -264,7 +264,7 @@ void main() {
       // Switching to mirror B automatically reuses mirror B's independent session.
       requestedHosts.clear();
       host_config.host = _mirrorB;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await login_state.activeLoginCheckFuture;
       expect(login_state.loginState, login_state.LoginState.success);
       expect(requestedHosts, equals(<String>['mirror-b.example']));

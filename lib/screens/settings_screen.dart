@@ -4,11 +4,15 @@ import 'dart:io';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/configs/doh.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/lab/lab_screen.dart';
+import 'package:wnacg/screens/components/official_webview_scaffold.dart';
+import 'package:wnacg/screens/site_login_screen.dart';
 
 import '../backend/cloud_sync/cloud_sync_binding.dart';
 import '../configs/android_display_mode.dart';
@@ -54,6 +58,107 @@ const Key settingsCategoryAboutKey = Key('SETTINGS_CATEGORY_ABOUT');
 const Key settingsThirdPartyLicensesKey = ValueKey<String>(
   'settings_third_party_licenses',
 );
+const Key settingsResetWebViewKey = Key('SETTINGS_RESET_WEBVIEW');
+const Key settingsResetWebViewDialogKey = Key('SETTINGS_RESET_WEBVIEW_DIALOG');
+const Key settingsResetWebViewCancelKey = Key('SETTINGS_RESET_WEBVIEW_CANCEL');
+const Key settingsResetWebViewConfirmKey = Key(
+  'SETTINGS_RESET_WEBVIEW_CONFIRM',
+);
+
+typedef OriginWebViewCookieDeleter = Future<void> Function(Uri origin);
+typedef OriginWebViewStorageDeleter = Future<void> Function(Uri origin);
+
+Future<void> _defaultDeleteOriginWebViewCookies(Uri origin) async {
+  await CookieManager.instance().deleteCookies(url: WebUri('$origin/'));
+}
+
+Future<void> _defaultDeleteOriginWebViewStorage(Uri origin) async {
+  final storageManager = WebStorageManager.instance();
+  final os = Platform.operatingSystem.trim().toLowerCase();
+  if (os == 'android') {
+    await storageManager.deleteOrigin(origin: origin.toString());
+  } else if (os == 'ios' || os == 'macos') {
+    final records = await storageManager.fetchDataRecords(
+      dataTypes: WebsiteDataType.ALL,
+    );
+    final targetHost = origin.host.toLowerCase();
+    final matching = records
+        .where(
+          (record) => record.displayName?.trim().toLowerCase() == targetHost,
+        )
+        .toList(growable: false);
+    if (matching.isNotEmpty) {
+      await storageManager.removeDataFor(
+        dataTypes: WebsiteDataType.ALL,
+        dataRecords: matching,
+      );
+    }
+  }
+}
+
+OriginWebViewCookieDeleter _originWebViewCookieDeleter =
+    _defaultDeleteOriginWebViewCookies;
+OriginWebViewStorageDeleter _originWebViewStorageDeleter =
+    _defaultDeleteOriginWebViewStorage;
+String? _webViewResetOsOverride;
+
+@visibleForTesting
+void configureOriginWebViewResetForTest({
+  OriginWebViewCookieDeleter? deleteCookies,
+  OriginWebViewStorageDeleter? deleteStorage,
+  String? operatingSystemOverride,
+}) {
+  _originWebViewCookieDeleter =
+      deleteCookies ?? _defaultDeleteOriginWebViewCookies;
+  _originWebViewStorageDeleter =
+      deleteStorage ?? _defaultDeleteOriginWebViewStorage;
+  _webViewResetOsOverride = operatingSystemOverride;
+}
+
+@visibleForTesting
+void resetOriginWebViewResetForTest() {
+  _originWebViewCookieDeleter = _defaultDeleteOriginWebViewCookies;
+  _originWebViewStorageDeleter = _defaultDeleteOriginWebViewStorage;
+  _webViewResetOsOverride = null;
+}
+
+/// Clears WebView cookies, origin-scoped WebView storage, and in-memory
+/// challenge clearance strictly for the resolved active HTTPS origin.
+///
+/// Never calls `deleteAllCookies`, never touches other origins, and never
+/// invokes `account.clearSession`.
+Future<bool> resetOriginWebViewData({
+  String? hostOverride,
+  String? operatingSystemOverride,
+  OriginWebViewCookieDeleter? deleteCookies,
+  OriginWebViewStorageDeleter? deleteStorage,
+}) async {
+  final origin = OfficialWebViewConfig.resolveOrigin(
+    hostOverride: hostOverride,
+    requireValidPublicHttpsHost: true,
+  );
+  if (origin == null) {
+    return false;
+  }
+  final originText = origin.toString();
+  final os = (operatingSystemOverride ?? Platform.operatingSystem)
+      .trim()
+      .toLowerCase();
+  if (LoginWebViewPolicy.isSupportedOperatingSystem(os)) {
+    try {
+      await (deleteCookies ?? _defaultDeleteOriginWebViewCookies)(origin);
+    } catch (_) {
+      // Best-effort cleanup; never crash or leak cookie values on plugin errors.
+    }
+    try {
+      await (deleteStorage ?? _defaultDeleteOriginWebViewStorage)(origin);
+    } catch (_) {
+      // Best-effort cleanup; never crash or leak storage data on plugin errors.
+    }
+  }
+  site.clearSiteClearanceCookies(originText);
+  return true;
+}
 
 enum SettingsCategory { account, appearance, reading, storage, about }
 
@@ -87,7 +192,7 @@ class SettingsScreen extends StatelessWidget {
             tileKey: settingsCategoryAccountKey,
             icon: Icons.person_outline,
             title: '账号与同步',
-            subtitle: '登录状态、分流地址、云同步与本地备份',
+            subtitle: '登录状态、分流地址、加密 DNS、云同步与本地备份',
             onTap: () => _openCategory(context, SettingsCategory.account),
           ),
           _SettingsHubTile(
@@ -211,6 +316,7 @@ class _SettingsCategoryScreenState extends State<SettingsCategoryScreen> {
           hostSetting(),
           dohSetting(),
           numericSearchSourceSetting(),
+          const _ResetOriginWebViewTile(),
           const Divider(),
           const _CloudSyncSettingTile(),
           const _LocalBackupSettingTile(),
@@ -410,6 +516,72 @@ class _CloudSyncSettingTile extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _ResetOriginWebViewTile extends StatelessWidget {
+  const _ResetOriginWebViewTile();
+
+  Future<void> _handleReset(BuildContext context) async {
+    final origin = OfficialWebViewConfig.resolveOrigin(
+      requireValidPublicHttpsHost: true,
+    );
+    if (origin == null) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('当前分流地址无效，无法重置 WebView 与 Cookie')),
+      );
+      return;
+    }
+    final originText = origin.toString();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          key: settingsResetWebViewDialogKey,
+          title: const Text('重置当前分流 WebView 与 Cookie'),
+          content: Text(
+            '将仅清理当前分流（$originText）的 WebView 缓存、Cookie 与安全验证状态，用于解除循环验证。\n\n'
+            '已保存的登录会话以及其他分流的数据不会受到影响。',
+          ),
+          actions: [
+            TextButton(
+              key: settingsResetWebViewCancelKey,
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: settingsResetWebViewConfirmKey,
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('确认重置'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed != true) {
+      return;
+    }
+    await resetOriginWebViewData(
+      hostOverride: originText,
+      operatingSystemOverride: _webViewResetOsOverride,
+      deleteCookies: _originWebViewCookieDeleter,
+      deleteStorage: _originWebViewStorageDeleter,
+    );
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已重置当前分流（$originText）的 WebView 与 Cookie')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      key: settingsResetWebViewKey,
+      title: const Text('重置当前分流 WebView 与 Cookie'),
+      subtitle: const Text('仅清理当前分流的 WebView 缓存、Cookie 与验证状态，不影响已保存的登录会话或其他分流'),
+      onTap: () => unawaited(_handleReset(context)),
     );
   }
 }

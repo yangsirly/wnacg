@@ -10,6 +10,7 @@ import 'package:wnacg/lab/recommend/discovery_screen.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/lab/recommend/recommend_models.dart';
 import 'package:wnacg/lab/recommend/recommend_repository.dart';
+import 'package:wnacg/lab/recommend/recommend_request_governor.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/recommend/wide_detail_enrichment.dart';
@@ -789,7 +790,7 @@ void main() {
         expect(find.byKey(wideDiscoveryEnrichProgressKey), findsOneWidget);
         expect(find.textContaining('精准重排进行中'), findsOneWidget);
         expect(
-          find.textContaining('已完成 0/$defaultManualHighBudgetEnrichBudget 本'),
+          find.textContaining('已完成 0/$defaultManualTargetedRerankTapBudget 本'),
           findsOneWidget,
         );
         expect(manualCalls, 1);

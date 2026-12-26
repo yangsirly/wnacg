@@ -1,4 +1,3 @@
-import 'package:event/event.dart';
 import 'package:flutter/material.dart';
 import 'package:wnacg/backend/site.dart' show isValidPublicImageHostname;
 import 'package:wnacg/basic/methods.dart';
@@ -76,7 +75,7 @@ const String _hostSourceCustom = "custom";
 final RegExp _hostControlOrSpacePattern = RegExp(r'[\x00-\x20\x7F\\]');
 
 late String host;
-final hostEvent = Event();
+final ValueNotifier<int> hostEvent = ValueNotifier<int>(0);
 
 /// Validates and normalizes [raw] into a canonical standard-port HTTPS origin
 /// (`https://host`), returning `null` if invalid or unsupported.
@@ -168,7 +167,7 @@ Future<bool> applyHostSelection(
     v: isCustom ? _hostSourceCustom : _hostSourcePreset,
   );
   host = normalized;
-  hostEvent.broadcast();
+  hostEvent.value++;
   return true;
 }
 

@@ -168,7 +168,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
        _subscribeToLoginEvents = subscribeToLoginEvents {
     _lastKnownLoggedIn = _safeIsLoggedIn();
     if (_subscribeToLoginEvents) {
-      login_config.loginEvent.subscribe(_handleLoginEvent);
+      login_config.loginEvent.addListener(_handleLoginEvent);
     }
   }
 
@@ -192,7 +192,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
     }
   }
 
-  void _handleLoginEvent(dynamic _) {
+  void _handleLoginEvent() {
     final nowLoggedIn = _safeIsLoggedIn();
     final loggedOut = _lastKnownLoggedIn && !nowLoggedIn;
     _lastKnownLoggedIn = nowLoggedIn;
@@ -203,7 +203,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
   @override
   void dispose() {
     if (_subscribeToLoginEvents) {
-      login_config.loginEvent.unsubscribe(_handleLoginEvent);
+      login_config.loginEvent.removeListener(_handleLoginEvent);
     }
     super.dispose();
   }
@@ -223,15 +223,6 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
 
   DiscoveryScopedState? existingStateForScope(String scopeKey) =>
       _statesByScope[scopeKey];
-
-  void notifyStateChanged({String? scopeKey}) {
-    if (scopeKey != null) {
-      _notifyScopeChanged(scopeKey);
-      return;
-    }
-    _globalRevision++;
-    notifyListeners();
-  }
 
   /// Applies a deferred wide rerank snapshot for [scopeKey], clearing the
   /// deferred banner state in the persistent controller so future notifications
@@ -260,16 +251,6 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
       return;
     }
     state.wideUnenrichedAppendedCount += addedCount;
-    _notifyScopeChanged(scopeKey);
-  }
-
-  /// Resets the unenriched appended counter for [scopeKey] to zero.
-  void resetWideUnenrichedAppendedCount(String scopeKey) {
-    final state = _statesByScope[scopeKey];
-    if (state == null || state.wideUnenrichedAppendedCount == 0) {
-      return;
-    }
-    state.wideUnenrichedAppendedCount = 0;
     _notifyScopeChanged(scopeKey);
   }
 
@@ -425,19 +406,6 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
     _notifyScopeChanged(scopeKey);
   }
 
-  /// Clears all scopes (useful for deterministic test cleanup).
-  void clearAll() {
-    for (final state in _statesByScope.values) {
-      state.requestEpoch++;
-      state.wideEpoch++;
-      state.wideEnrichEpoch++;
-    }
-    _statesByScope.clear();
-    _scopeRevisions.clear();
-    _globalRevision++;
-    notifyListeners();
-  }
-
   /// Runs Stage-2 detail enrichment inside this persistent controller so it
   /// survives leaving and re-entering `RecommendDiscoveryScreen`.
   Future<void> runWideDetailEnrichment({
@@ -475,9 +443,17 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
     }
     final state = stateForScope(scopeKey);
     final enrichEpoch = ++state.wideEnrichEpoch;
-    final initialTargetCount = enrichAllCandidates
-        ? coarsePicks.length
+    var initialTargetCount = enrichAllCandidates
+        ? (coarsePicks.length < effectiveBudget
+              ? coarsePicks.length
+              : effectiveBudget)
         : effectiveBudget;
+    if (tapBudget != null && tapBudget.remaining < initialTargetCount) {
+      initialTargetCount = tapBudget.remaining;
+    }
+    if (initialTargetCount < 0) {
+      initialTargetCount = 0;
+    }
     state.wideEnriching = true;
     state.wideEnrichIsAuto = automatic;
     state.wideEnrichFromDeepScan = automatic && fromDeepScan;

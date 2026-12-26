@@ -292,7 +292,7 @@ void main() {
 
       // Host switch resets all panes and fetches fresh page 1 for active tab.
       host_config.host = _hostB;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await waitUntil(
         tester,
         () => find.text('b-day-1-1').evaluate().isNotEmpty,
@@ -469,7 +469,7 @@ void main() {
 
       // Toggle showViewedMark ON while day tab is offstage and kept alive.
       showViewedMark = true;
-      showViewedMarkEvent.broadcast();
+      showViewedMarkEvent.value++;
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 80)),
       );
@@ -487,7 +487,7 @@ void main() {
 
       // Toggle showViewedMark OFF: viewed badge disappears immediately.
       showViewedMark = false;
-      showViewedMarkEvent.broadcast();
+      showViewedMarkEvent.value++;
       await tester.pumpAndSettle();
       expect(find.byIcon(Icons.visibility), findsNothing);
 

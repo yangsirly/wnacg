@@ -758,9 +758,9 @@ void main() {
         }
 
         var hostBroadcasts = 0;
-        void onHostChanged(_) => hostBroadcasts++;
-        host_config.hostEvent.subscribe(onHostChanged);
-        addTearDown(() => host_config.hostEvent.unsubscribe(onHostChanged));
+        void onHostChanged() => hostBroadcasts++;
+        host_config.hostEvent.addListener(onHostChanged);
+        addTearDown(() => host_config.hostEvent.removeListener(onHostChanged));
 
         // Explicit :443 custom domain saves cleanly as canonical origin.
         final saved443 = await host_config.applyHostSelection(

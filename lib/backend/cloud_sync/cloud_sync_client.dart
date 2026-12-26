@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
+import 'package:wnacg/backend/cloud_sync/cloud_sync_crypto_worker.dart';
 
 /// Sync service client.
 ///
@@ -90,16 +92,19 @@ class CloudSyncClient {
     required String baseUrl,
     http.Client? httpClient,
     Future<String?> Function()? tokenReader,
+    CloudSyncCryptoTaskRunner cryptoRunner = cloudSyncIsolateCryptoRunner,
     this.timeout = const Duration(seconds: 20),
   }) : _base = Uri.parse(validateAndReturn(baseUrl)),
        _http = httpClient ?? http.Client(),
        _ownsClient = httpClient == null,
-       _tokenReader = tokenReader;
+       _tokenReader = tokenReader,
+       _cryptoRunner = cryptoRunner;
 
   final Uri _base;
   final http.Client _http;
   final bool _ownsClient;
   final Future<String?> Function()? _tokenReader;
+  final CloudSyncCryptoTaskRunner _cryptoRunner;
   final Duration timeout;
   String? _cachedToken;
   Future<String?>? _tokenReadInFlight;
@@ -208,7 +213,7 @@ class CloudSyncClient {
   }
 
   Future<CloudSyncRemoteBucket?> getBucket(String name) async {
-    final response = await _send(
+    final response = await _sendRaw(
       'GET',
       '/v1/buckets/$name',
       allowNotFound: true,
@@ -216,40 +221,85 @@ class CloudSyncClient {
     if (response.statusCode == 404) {
       return null;
     }
-    return _bucketFromJson(response.json);
+    return _decodeBucketResponse(response.bodyBytes);
   }
 
   Future<CloudSyncRemoteBucket> putBucket({
     required String name,
     required Uint8List ciphertext,
     required int ifMatch,
+    String? ciphertextSha256,
+    Uint8List? wireBodyBytes,
   }) async {
-    final digest = sha256.convert(ciphertext).toString();
-    final response = await _send(
+    final String digest;
+    final Uint8List bodyBytes;
+    if (ciphertextSha256 != null &&
+        ciphertextSha256.isNotEmpty &&
+        wireBodyBytes != null) {
+      digest = ciphertextSha256.toLowerCase();
+      bodyBytes = wireBodyBytes;
+    } else {
+      final encoded = await _cryptoRunner(
+        _encodeBucketUploadTask,
+        TransferableTypedData.fromList(<TypedData>[ciphertext]),
+      );
+      digest = encoded.sha256;
+      bodyBytes = encoded.wireBodyBytes.materialize().asUint8List();
+    }
+    final response = await _sendRaw(
       'PUT',
       '/v1/buckets/$name',
-      body: <String, Object?>{
-        'sha256': digest,
-        'ciphertext': base64Encode(ciphertext),
-      },
+      bodyBytes: bodyBytes,
+      contentType: 'application/json',
       ifMatch: ifMatch,
       allowConflict: true,
     );
     if (response.statusCode == 409) {
-      throw CloudSyncConflict(_bucketFromJson(response.json));
+      final remote = await _decodeBucketResponse(
+        response.bodyBytes,
+        allowEmptyBody: false,
+      );
+      throw CloudSyncConflict(remote);
     }
-    final saved = _bucketFromJson(
-      response.json,
+    return _decodeBucketResponse(
+      response.bodyBytes,
       ciphertextFallback: ciphertext,
       sha256Fallback: digest,
     );
-    return saved;
   }
 
-  Future<_JsonResponse> _send(
+  Future<CloudSyncRemoteBucket> _decodeBucketResponse(
+    Uint8List bodyBytes, {
+    Uint8List? ciphertextFallback,
+    String? sha256Fallback,
+    bool allowEmptyBody = true,
+  }) async {
+    final decoded = await _cryptoRunner(
+      _decodeBucketResponseTask,
+      _DecodeBucketResponseRequest(
+        bodyBytes: TransferableTypedData.fromList(<TypedData>[bodyBytes]),
+        sha256Fallback: sha256Fallback,
+        allowEmptyBody: allowEmptyBody,
+      ),
+    );
+    final ciphertext =
+        decoded.ciphertext?.materialize().asUint8List() ?? ciphertextFallback;
+    if (ciphertext == null) {
+      throw const CloudSyncProtocolException('云端密文为空');
+    }
+    return CloudSyncRemoteBucket(
+      rev: decoded.rev,
+      ciphertext: ciphertext,
+      sha256: decoded.sha256,
+      updatedAt: decoded.updatedAt,
+    );
+  }
+
+  Future<_RawResponse> _sendRaw(
     String method,
     String path, {
-    Map<String, Object?>? body,
+    Uint8List? bodyBytes,
+    String? contentType,
     bool authenticated = true,
     int? ifMatch,
     bool allowNotFound = false,
@@ -268,9 +318,11 @@ class CloudSyncClient {
       }
       request.headers['authorization'] = 'Bearer $token';
     }
-    if (body != null) {
-      request.headers['content-type'] = 'application/json';
-      request.body = jsonEncode(body);
+    if (bodyBytes != null) {
+      if (contentType != null) {
+        request.headers['content-type'] = contentType;
+      }
+      request.bodyBytes = bodyBytes;
     }
     final http.Response response;
     try {
@@ -300,10 +352,10 @@ class CloudSyncClient {
       );
     }
     if (allowNotFound && response.statusCode == 404) {
-      return const _JsonResponse(404, <String, Object?>{});
+      return _RawResponse(404, Uint8List(0));
     }
     if (allowConflict && response.statusCode == 409) {
-      return _JsonResponse(409, _decodeObject(response.body));
+      return _RawResponse(409, response.bodyBytes);
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw CloudSyncProtocolException(
@@ -311,10 +363,41 @@ class CloudSyncClient {
         statusCode: response.statusCode,
       );
     }
-    if (response.body.isEmpty) {
+    return _RawResponse(response.statusCode, response.bodyBytes);
+  }
+
+  Future<_JsonResponse> _send(
+    String method,
+    String path, {
+    Map<String, Object?>? body,
+    bool authenticated = true,
+    int? ifMatch,
+    bool allowNotFound = false,
+    bool allowConflict = false,
+  }) async {
+    final response = await _sendRaw(
+      method,
+      path,
+      bodyBytes: body == null ? null : utf8.encode(jsonEncode(body)),
+      contentType: body == null ? null : 'application/json',
+      authenticated: authenticated,
+      ifMatch: ifMatch,
+      allowNotFound: allowNotFound,
+      allowConflict: allowConflict,
+    );
+    if (allowNotFound && response.statusCode == 404) {
+      return const _JsonResponse(404, <String, Object?>{});
+    }
+    if (allowConflict && response.statusCode == 409) {
+      return _JsonResponse(409, _decodeObject(_decodeUtf8(response.bodyBytes)));
+    }
+    if (response.bodyBytes.isEmpty) {
       return _JsonResponse(response.statusCode, const <String, Object?>{});
     }
-    return _JsonResponse(response.statusCode, _decodeObject(response.body));
+    return _JsonResponse(
+      response.statusCode,
+      _decodeObject(_decodeUtf8(response.bodyBytes)),
+    );
   }
 
   Future<String?> _readToken() async {
@@ -357,11 +440,118 @@ class CloudSyncClient {
   }
 }
 
+class _RawResponse {
+  const _RawResponse(this.statusCode, this.bodyBytes);
+
+  final int statusCode;
+  final Uint8List bodyBytes;
+}
+
 class _JsonResponse {
   const _JsonResponse(this.statusCode, this.json);
 
   final int statusCode;
   final Map<String, Object?> json;
+}
+
+class _EncodedBucketUpload {
+  const _EncodedBucketUpload({
+    required this.sha256,
+    required this.wireBodyBytes,
+  });
+
+  final String sha256;
+  final TransferableTypedData wireBodyBytes;
+}
+
+class _DecodeBucketResponseRequest {
+  const _DecodeBucketResponseRequest({
+    required this.bodyBytes,
+    this.sha256Fallback,
+    this.allowEmptyBody = true,
+  });
+
+  final TransferableTypedData bodyBytes;
+  final String? sha256Fallback;
+  final bool allowEmptyBody;
+}
+
+class _DecodedBucketResponse {
+  const _DecodedBucketResponse({
+    required this.rev,
+    required this.ciphertext,
+    required this.sha256,
+    required this.updatedAt,
+  });
+
+  final int rev;
+  final TransferableTypedData? ciphertext;
+  final String sha256;
+  final int updatedAt;
+}
+
+_EncodedBucketUpload _encodeBucketUploadTask(TransferableTypedData ciphertext) {
+  final wire = encodeCloudSyncBucketWireBody(
+    ciphertext.materialize().asUint8List(),
+  );
+  return _EncodedBucketUpload(
+    sha256: wire.sha256,
+    wireBodyBytes: TransferableTypedData.fromList(<TypedData>[
+      wire.wireBodyBytes,
+    ]),
+  );
+}
+
+_DecodedBucketResponse _decodeBucketResponseTask(
+  _DecodeBucketResponseRequest request,
+) {
+  final rawBytes = request.bodyBytes.materialize().asUint8List();
+  final Map<String, Object?> json = rawBytes.isEmpty && request.allowEmptyBody
+      ? const <String, Object?>{}
+      : _decodeObject(_decodeUtf8(rawBytes));
+  final rev = json['rev'];
+  if (rev is! int || rev < 0) {
+    throw const CloudSyncProtocolException('同步服务没有返回修订号');
+  }
+  final encoded = json['ciphertext'];
+  final TransferableTypedData? ciphertext;
+  final String digest;
+  if (encoded is String && encoded.isNotEmpty) {
+    final Uint8List decodedBytes;
+    try {
+      decodedBytes = base64Decode(encoded);
+    } on FormatException {
+      throw const CloudSyncProtocolException('云端密文无法读取');
+    }
+    digest = sha256.convert(decodedBytes).toString();
+    ciphertext = TransferableTypedData.fromList(<TypedData>[decodedBytes]);
+  } else if (request.sha256Fallback != null) {
+    ciphertext = null;
+    digest = request.sha256Fallback!.toLowerCase();
+  } else {
+    throw const CloudSyncProtocolException('云端密文为空');
+  }
+  final claimed = json['sha256'];
+  if (claimed is String &&
+      claimed.isNotEmpty &&
+      claimed.toLowerCase() != digest) {
+    throw const CloudSyncProtocolException('云端密文校验失败');
+  }
+  final updated = json['updated_at'];
+  return _DecodedBucketResponse(
+    rev: rev,
+    ciphertext: ciphertext,
+    sha256: digest,
+    updatedAt: updated is int ? updated : 0,
+  );
+}
+
+String _decodeUtf8(Uint8List bytes) {
+  try {
+    return utf8.decode(bytes);
+  } on FormatException {
+    throw const CloudSyncProtocolException('同步服务返回了无法读取的内容');
+  }
 }
 
 Map<String, Object?> _decodeObject(String raw) {
@@ -376,47 +566,6 @@ Map<String, Object?> _decodeObject(String raw) {
     throw const CloudSyncProtocolException('同步服务返回了无法读取的内容');
   }
   throw const CloudSyncProtocolException('同步服务返回了无法读取的内容');
-}
-
-CloudSyncRemoteBucket _bucketFromJson(
-  Map<String, Object?> json, {
-  Uint8List? ciphertextFallback,
-  String? sha256Fallback,
-}) {
-  final rev = json['rev'];
-  if (rev is! int || rev < 0) {
-    throw const CloudSyncProtocolException('同步服务没有返回修订号');
-  }
-  final encoded = json['ciphertext'];
-  final Uint8List ciphertext;
-  final String digest;
-  if (encoded is String && encoded.isNotEmpty) {
-    try {
-      ciphertext = Uint8List.fromList(base64Decode(encoded));
-    } on FormatException {
-      throw const CloudSyncProtocolException('云端密文无法读取');
-    }
-    digest = sha256.convert(ciphertext).toString();
-  } else if (ciphertextFallback != null) {
-    ciphertext = ciphertextFallback;
-    digest =
-        sha256Fallback?.toLowerCase() ?? sha256.convert(ciphertext).toString();
-  } else {
-    throw const CloudSyncProtocolException('云端密文为空');
-  }
-  final claimed = json['sha256'];
-  if (claimed is String &&
-      claimed.isNotEmpty &&
-      claimed.toLowerCase() != digest) {
-    throw const CloudSyncProtocolException('云端密文校验失败');
-  }
-  final updated = json['updated_at'];
-  return CloudSyncRemoteBucket(
-    rev: rev,
-    ciphertext: ciphertext,
-    sha256: digest,
-    updatedAt: updated is int ? updated : 0,
-  );
 }
 
 String _string(Object? value) => value is String ? value : '';

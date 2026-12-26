@@ -597,7 +597,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 30));
 
         // No-op hostEvent with unchanged host must not trigger any reload.
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await tester.pump(const Duration(milliseconds: 50));
 
         expect(
@@ -727,7 +727,7 @@ void main() {
 
         // Switch source while originA request is still in-flight.
         host_config.host = _originB;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
 
         await pumpUntil(
           tester,
@@ -918,10 +918,10 @@ void main() {
 
         // Switch A -> B -> C while Settings is on top: zero background requests.
         host_config.host = _originB;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await tester.pump(const Duration(milliseconds: 30));
         host_config.host = _originC;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await tester.pump(const Duration(milliseconds: 30));
 
         expect(
@@ -977,10 +977,10 @@ void main() {
         );
         await tester.pumpAndSettle();
         host_config.host = _originB;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await tester.pump(const Duration(milliseconds: 20));
         host_config.host = _originC;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await tester.pump(const Duration(milliseconds: 20));
         navKey.currentState!.pop();
         await tester.pumpAndSettle();
@@ -1121,7 +1121,7 @@ void main() {
         await tester.tap(find.byKey(const Key('DOWNLOAD_BUTTON')));
         await tester.pumpAndSettle();
         host_config.host = _originB;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await tester.pump();
         await tester.tap(find.text('确定'));
         await pumpUntil(
@@ -1148,7 +1148,7 @@ void main() {
           () => find.text('上传者：分流B上传者').evaluate().isNotEmpty,
         );
         host_config.host = _originA;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await pumpUntil(
           tester,
           () => find.text('上传者：分流A上传者').evaluate().isNotEmpty,
@@ -1162,7 +1162,7 @@ void main() {
         );
         expect(find.byKey(favoriteFolderPickerDialogKey), findsOneWidget);
         host_config.host = _originB;
-        host_config.hostEvent.broadcast();
+        host_config.hostEvent.value++;
         await tester.pump();
         final confirmButton = find.byKey(favoriteFolderConfirmButtonKey);
         expect(confirmButton, findsOneWidget);

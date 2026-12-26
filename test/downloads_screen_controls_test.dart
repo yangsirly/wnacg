@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_styled_toast/flutter_styled_toast.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/downloads.dart' as downloads_backend;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/download_thread_count.dart';
 import 'package:wnacg/screens/components/download_info_card.dart';
 import 'package:wnacg/screens/downloads_screen.dart';
@@ -316,20 +319,33 @@ void main() {
       expect(find.text('没有符合条件的下载'), findsOneWidget);
 
       // Clear filters button restores all items.
+      final verticalScrollable = find.descendant(
+        of: find.byType(CustomScrollView),
+        matching: find.byWidgetPredicate(
+          (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+        ),
+      );
       await tester.tap(find.byKey(downloadsClearFiltersButtonKey));
       await _settle(tester);
       expect(find.text('Alpha Active'), findsOneWidget);
       expect(find.text('Beta Paused'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Alpha Completed'),
+        120,
+        scrollable: verticalScrollable,
+      );
       expect(find.text('Alpha Completed'), findsOneWidget);
       await tester.scrollUntilVisible(
         find.text('Gamma Failed'),
         120,
-        scrollable: find.descendant(
-          of: find.byType(ListView),
-          matching: find.byType(Scrollable),
-        ),
+        scrollable: verticalScrollable,
       );
       expect(find.text('Gamma Failed'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.byKey(downloadsFilterActiveChipKey),
+        -120,
+        scrollable: verticalScrollable,
+      );
 
       // Background update transitions Alpha Active -> Completed; chip counts update live.
       items = <ComicDownloadDto>[
@@ -441,6 +457,17 @@ void main() {
       expect(resumedIds, equals(<int>[2]));
 
       // Re-enter multi-select, select visible (1, 2, 3), bulk retry -> retries failed item 3.
+      final verticalScrollable = find.descendant(
+        of: find.byType(CustomScrollView),
+        matching: find.byWidgetPredicate(
+          (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+        ),
+      );
+      await tester.scrollUntilVisible(
+        find.text('Item Failed'),
+        120,
+        scrollable: verticalScrollable,
+      );
       await tester.longPress(find.text('Item Failed'));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
@@ -742,7 +769,9 @@ void main() {
       await _settle(tester);
       expect(await readProperty(downloadsSortOrderPropertyKey), 'size');
       final cardsBySize = tester
-          .widgetList<DownloadInfoCard>(find.byType(DownloadInfoCard))
+          .widgetList<DownloadInfoCard>(
+            find.byType(DownloadInfoCard, skipOffstage: false),
+          )
           .map((c) => c.comic.id)
           .toList();
       expect(cardsBySize, equals(<int>[2, 4, 3, 1]));
@@ -754,7 +783,9 @@ void main() {
       await _settle(tester);
       expect(await readProperty(downloadsSortOrderPropertyKey), 'title');
       final cardsByTitle = tester
-          .widgetList<DownloadInfoCard>(find.byType(DownloadInfoCard))
+          .widgetList<DownloadInfoCard>(
+            find.byType(DownloadInfoCard, skipOffstage: false),
+          )
           .map((c) => c.comic.id)
           .toList();
       expect(cardsByTitle, equals(<int>[2, 3, 1, 4]));
@@ -767,9 +798,9 @@ void main() {
       expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_2')), findsOneWidget);
       expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_3')), findsOneWidget);
 
-      // Trigger ReorderableListView onReorder (move item at index 2 to index 0).
-      final reorderable = tester.widget<ReorderableListView>(
-        find.byType(ReorderableListView),
+      // Trigger SliverReorderableList onReorder (move item at index 2 to index 0).
+      final reorderable = tester.widget<SliverReorderableList>(
+        find.byType(SliverReorderableList),
       );
       final void Function(int, int)? onReorder = reorderable.onReorder;
       expect(onReorder, isNotNull);
@@ -808,6 +839,791 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(downloadsBulkActionBarKey), findsOneWidget);
       expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_1')), findsNothing);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 12));
+    },
+  );
+
+  testWidgets(
+    'all-downloads sort persists across activeQueue toggle, queue shows non-interactive badge, and empty queue switches to all',
+    (tester) async {
+      final items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Small Active',
+          status: downloads_backend.downloadStatusPending,
+          queueOrder: 1,
+          createdAt: 100,
+        ),
+        _dto(
+          id: 2,
+          title: 'Big Completed',
+          status: downloads_backend.downloadStatusSuccess,
+          pageDown: 10,
+          queueOrder: 2,
+          createdAt: 200,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        StyledToast(
+          child: MaterialApp(
+            home: DownloadsScreen(
+              loadDownloadsForTest: () async =>
+                  ComicDownloadsRes(downloads: List.of(items)),
+              loadDownloadSizesForTest: (_) async => const <int, int>{
+                1: 10 * 1024 * 1024,
+                2: 80 * 1024 * 1024,
+              },
+              downloadBusyForTest: ValueNotifier<bool>(false),
+              downloadWaitingForWifiForTest: ValueNotifier<bool>(false),
+            ),
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      // Select 按大小 in All view.
+      await tester.tap(find.byKey(downloadsSortButtonKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('按大小'));
+      await _settle(tester);
+      expect(await readProperty(downloadsSortOrderPropertyKey), 'size');
+      expect(
+        tester
+            .widgetList<DownloadInfoCard>(
+              find.byType(DownloadInfoCard, skipOffstage: false),
+            )
+            .map((c) => c.comic.id)
+            .toList(),
+        equals(<int>[2, 1]),
+      );
+
+      // Switch to Active Queue -> sort trigger replaced with non-interactive 队列顺序 badge; persisted sort unchanged.
+      await tester.tap(find.byKey(downloadsViewModeQueueKey));
+      await _settle(tester);
+      expect(find.byKey(downloadsSortButtonKey), findsNothing);
+      expect(find.byKey(downloadsQueueOrderBadgeKey), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(downloadsQueueOrderBadgeKey),
+          matching: find.text('队列顺序'),
+        ),
+        findsOneWidget,
+      );
+      expect(await readProperty(downloadsSortOrderPropertyKey), 'size');
+
+      // Switch back to All -> 按大小 restored.
+      await tester.tap(find.byKey(downloadsViewModeAllKey));
+      await _settle(tester);
+      expect(find.byKey(downloadsSortButtonKey), findsOneWidget);
+      expect(find.byKey(downloadsQueueOrderBadgeKey), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(downloadsSortButtonKey),
+          matching: find.text('按大小'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widgetList<DownloadInfoCard>(
+              find.byType(DownloadInfoCard, skipOffstage: false),
+            )
+            .map((c) => c.comic.id)
+            .toList(),
+        equals(<int>[2, 1]),
+      );
+
+      // Now test empty Active Queue state when all downloads are completed.
+      await tester.pumpWidget(
+        StyledToast(
+          child: MaterialApp(
+            home: DownloadsScreen(
+              key: const ValueKey<String>('empty-queue-screen'),
+              loadDownloadsForTest: () async => ComicDownloadsRes(
+                downloads: <ComicDownloadDto>[
+                  _dto(
+                    id: 2,
+                    title: 'Big Completed',
+                    status: downloads_backend.downloadStatusSuccess,
+                    pageDown: 10,
+                  ),
+                ],
+              ),
+              downloadBusyForTest: ValueNotifier<bool>(false),
+              downloadWaitingForWifiForTest: ValueNotifier<bool>(false),
+            ),
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      await tester.tap(find.byKey(downloadsViewModeQueueKey));
+      await _settle(tester);
+      expect(find.byKey(downloadsQueueEmptyStateKey), findsOneWidget);
+      expect(find.text('当前没有进行中的下载任务'), findsOneWidget);
+      expect(find.byKey(downloadsQueueEmptyActionButtonKey), findsOneWidget);
+
+      await tester.tap(find.byKey(downloadsQueueEmptyActionButtonKey));
+      await _settle(tester);
+      expect(find.byKey(downloadsQueueEmptyStateKey), findsNothing);
+      expect(find.byKey(downloadsSortButtonKey), findsOneWidget);
+      expect(find.text('Big Completed'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'activeQueue search shows inline drag-paused hint with one-tap clear and matches ccConvert titles',
+    (tester) async {
+      await tester.runAsync(() async {
+        await setContentConvertMode(ContentConvertMode.t2s, persist: false);
+      });
+      addTearDown(() async {
+        await setContentConvertMode(ContentConvertMode.off, persist: false);
+      });
+
+      final items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: '漫畫測試一',
+          status: downloads_backend.downloadStatusPending,
+          queueOrder: 1,
+        ),
+        _dto(
+          id: 2,
+          title: '動畫測試二',
+          status: downloads_backend.downloadStatusPaused,
+          queueOrder: 2,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        StyledToast(
+          child: MaterialApp(
+            home: DownloadsScreen(
+              loadDownloadsForTest: () async =>
+                  ComicDownloadsRes(downloads: List.of(items)),
+              downloadBusyForTest: ValueNotifier<bool>(false),
+              downloadWaitingForWifiForTest: ValueNotifier<bool>(false),
+            ),
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      await tester.tap(find.byKey(downloadsViewModeQueueKey));
+      await _settle(tester);
+      expect(find.byKey(downloadsQueueSearchHintKey), findsNothing);
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_1')), findsOneWidget);
+
+      // Search with Simplified query matching Traditional stored title via ccConvert.
+      await tester.enterText(find.byKey(downloadsSearchFieldKey), '漫画');
+      await _settle(tester);
+      expect(find.byKey(downloadsQueueSearchHintKey), findsOneWidget);
+      expect(find.byKey(downloadsQueueSearchClearButtonKey), findsOneWidget);
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_1')), findsNothing);
+      expect(find.text('漫画测试一'), findsOneWidget);
+      expect(find.text('动画测试二'), findsNothing);
+
+      // One-tap clear inside the inline hint restores drag handles.
+      await tester.tap(find.byKey(downloadsQueueSearchClearButtonKey));
+      await _settle(tester);
+      expect(find.byKey(downloadsQueueSearchHintKey), findsNothing);
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_1')), findsOneWidget);
+      expect(find.byKey(const Key('DOWNLOAD_DRAG_HANDLE_2')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'scrollable CustomScrollView scrolls header off-screen, all controls meet 48dp hit targets, and banners have zero overflow at 360dp and 390dp',
+    (tester) async {
+      for (final width in <double>[360.0, 390.0]) {
+        tester.view.physicalSize = Size(width, 844);
+        tester.view.devicePixelRatio = 1.0;
+
+        final items = List<ComicDownloadDto>.generate(
+          8,
+          (i) => _dto(
+            id: i + 1,
+            title: '下载测试漫画条目 #$i 超长标题用于验证窄屏布局不会溢出',
+            status: i == 0
+                ? downloads_backend.downloadStatusFailed
+                : downloads_backend.downloadStatusSuccess,
+            pageDown: i == 0 ? 3 : 10,
+            lastErrorCode: i == 0 ? 'network' : '',
+            lastErrorMessage: i == 0 ? '连接超时' : '',
+            lastErrorHost: i == 0 ? 'https://mirror-a.invalid' : '',
+          ),
+        );
+
+        await tester.pumpWidget(
+          StyledToast(
+            child: MaterialApp(
+              home: DownloadsScreen(
+                key: ValueKey<double>(width),
+                loadDownloadsForTest: () async =>
+                    ComicDownloadsRes(downloads: List.of(items)),
+                loadDownloadSizesForTest: (ids) async => <int, int>{
+                  for (final id in ids) id: 12 * 1024 * 1024,
+                },
+                loadReadDownloadIdsForTest: (_) async => const <int>{2},
+                downloadBusyForTest: ValueNotifier<bool>(false),
+                downloadWaitingForWifiForTest: ValueNotifier<bool>(true),
+              ),
+            ),
+          ),
+        );
+        await _settle(tester);
+
+        expect(tester.takeException(), isNull);
+
+        // Verify 48dp touch targets for view-mode chips, sort trigger, status chips, banner buttons, and retry button.
+        for (final key in <Key>[
+          downloadsViewModeAllKey,
+          downloadsViewModeQueueKey,
+          downloadsSortButtonKey,
+          downloadsFilterAllChipKey,
+          downloadsFilterActiveChipKey,
+          downloadsFilterPausedChipKey,
+          downloadsFilterFailedChipKey,
+          downloadsFilterCompletedChipKey,
+          downloadsAllowMobileOnceButtonKey,
+          downloadsSwitchMirrorButtonKey,
+          downloadsRetryAllFailedButtonKey,
+          const Key('DOWNLOAD_RETRY_ITEM_1'),
+        ]) {
+          final finder = find.byKey(key);
+          expect(
+            finder,
+            findsOneWidget,
+            reason: 'Expected $key at width $width',
+          );
+          expect(
+            tester.getSize(finder).height,
+            greaterThanOrEqualTo(48.0),
+            reason: 'Expected $key height >= 48dp at width $width',
+          );
+        }
+
+        // Scroll down -> storage summary scrolls off-screen while AppBar stays visible.
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, -450));
+        await tester.pumpAndSettle();
+        expect(find.byKey(downloadsStorageSummaryBarKey), findsNothing);
+        expect(find.text('下载'), findsOneWidget);
+      }
+
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    },
+  );
+
+  testWidgets(
+    'multi-select prunes hidden items on filter change with toast, and bulk/global/retry-all show inline busy indicators',
+    (tester) async {
+      final pauseCompleter = Completer<void>();
+      final globalPauseCompleter = Completer<void>();
+      final retryAllCompleter = Completer<void>();
+      final resumedIds = <int>[];
+      final deletedIds = <int>[];
+
+      final items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Active One',
+          status: downloads_backend.downloadStatusPending,
+        ),
+        _dto(
+          id: 2,
+          title: 'Paused Two',
+          status: downloads_backend.downloadStatusPaused,
+        ),
+        _dto(
+          id: 3,
+          title: 'Failed Three',
+          status: downloads_backend.downloadStatusFailed,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        StyledToast(
+          child: MaterialApp(
+            home: DownloadsScreen(
+              loadDownloadsForTest: () async =>
+                  ComicDownloadsRes(downloads: List.of(items)),
+              pauseAllDownloadsForTest: () => globalPauseCompleter.future,
+              resetFailedDownloadsForTest: () => retryAllCompleter.future,
+              pauseDownloadsForTest: (_) => pauseCompleter.future,
+              resumeDownloadsForTest: (ids) async => resumedIds.addAll(ids),
+              deleteDownloadForTest: (id) async => deletedIds.add(id),
+              downloadBusyForTest: ValueNotifier<bool>(false),
+              downloadWaitingForWifiForTest: ValueNotifier<bool>(false),
+            ),
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      // 1. Global pause button shows inline CircularProgressIndicator while busy.
+      await tester.tap(find.byKey(downloadsGlobalPauseResumeButtonKey));
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(downloadsGlobalPauseResumeButtonKey),
+          matching: find.byType(CircularProgressIndicator),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<IconButton>(find.byKey(downloadsGlobalPauseResumeButtonKey))
+            .onPressed,
+        isNull,
+      );
+      globalPauseCompleter.complete();
+      await _settle(tester);
+
+      // 2. Retry-all-failed button shows inline spinner + 正在重试… while busy.
+      await tester.tap(find.byKey(downloadsRetryAllFailedButtonKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确定重试'));
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(downloadsRetryAllFailedButtonKey),
+          matching: find.byType(CircularProgressIndicator),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('正在重试…'), findsOneWidget);
+      retryAllCompleter.complete();
+      await _settle(tester);
+
+      // 3. Multi-select prunes hidden items when filter changes and shows toast.
+      await tester.longPress(find.text('Active One'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
+      await tester.pump();
+      expect(find.text('已选 3 项'), findsOneWidget);
+
+      await tester.tap(find.byKey(downloadsFilterPausedChipKey));
+      await tester.pump();
+      expect(find.text('已选 1 项'), findsOneWidget);
+      expect(find.text('筛选变更，已取消选中 2 项不可见下载'), findsOneWidget);
+      expect(
+        tester
+            .widget<TextButton>(find.byKey(downloadsBulkPauseButtonKey))
+            .onPressed,
+        isNull,
+      );
+      await tester.tap(find.byKey(downloadsBulkResumeButtonKey));
+      await _settle(tester);
+      expect(resumedIds, equals(<int>[2]));
+
+      // Clear filter and test bulk action bar LinearProgressIndicator + button spinner.
+      await tester.tap(find.byKey(downloadsFilterAllChipKey));
+      await _settle(tester);
+      await tester.longPress(find.text('Active One'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(downloadsBulkPauseButtonKey));
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(downloadsBulkActionBarKey),
+          matching: find.byType(LinearProgressIndicator),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(downloadsBulkPauseButtonKey),
+          matching: find.byType(CircularProgressIndicator),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('暂停中…'), findsOneWidget);
+      pauseCompleter.complete();
+      await _settle(tester);
+
+      // 4. Single-item delete shows confirmation toast.
+      await tester.tap(find.byKey(const Key('DOWNLOAD_MORE_MENU_1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除下载'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('删除'),
+        ),
+      );
+      await _settle(tester);
+      expect(deletedIds, equals(<int>[1]));
+      expect(find.text('已删除《Active One》'), findsOneWidget);
+
+      ToastManager().dismissAll(showAnim: false);
+      await tester.pump(const Duration(seconds: 5));
+    },
+  );
+
+  testWidgets(
+    'memoizes visible IDs across pure pageDown ticks, selection toggles, and busy toggles while invalidating on filter, search, sort, reorder, status, title, size, and read updates',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final busyNotifier = ValueNotifier<bool>(false);
+      addTearDown(busyNotifier.dispose);
+
+      var computeVisibleCalls = 0;
+      var items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Charlie Active',
+          status: downloads_backend.downloadStatusPending,
+          pageCount: 10,
+          pageDown: 2,
+          queueOrder: 1,
+          createdAt: 100,
+        ),
+        _dto(
+          id: 2,
+          title: 'Alpha Paused',
+          status: downloads_backend.downloadStatusPaused,
+          pageCount: 10,
+          pageDown: 3,
+          queueOrder: 2,
+          createdAt: 300,
+        ),
+        _dto(
+          id: 3,
+          title: 'Bravo Completed',
+          status: downloads_backend.downloadStatusSuccess,
+          pageCount: 10,
+          pageDown: 10,
+          queueOrder: 3,
+          createdAt: 200,
+        ),
+        _dto(
+          id: 4,
+          title: 'Delta Completed',
+          status: downloads_backend.downloadStatusSuccess,
+          pageCount: 10,
+          pageDown: 10,
+          queueOrder: 4,
+          createdAt: 400,
+        ),
+      ];
+      var sizesById = <int, int>{1: 500, 2: 3000, 3: 1000, 4: 2000};
+      var readIds = <int>{3};
+
+      List<int> visibleCardIds() => tester
+          .widgetList<DownloadInfoCard>(find.byType(DownloadInfoCard))
+          .map((c) => c.comic.id)
+          .toList();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            downloadBusyForTest: busyNotifier,
+            progressThrottleForTest: const Duration(milliseconds: 50),
+            loadDownloadsForTest: () async =>
+                ComicDownloadsRes(downloads: List<ComicDownloadDto>.of(items)),
+            loadDownloadSizesForTest: (_) async => Map<int, int>.of(sizesById),
+            loadReadDownloadIdsForTest: (_) async => Set<int>.of(readIds),
+            reorderDownloadQueueForTest: (_) async {},
+            onComputeVisibleIdsForTest: () => computeVisibleCalls++,
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      final initialOrder = visibleCardIds();
+      expect(initialOrder, equals(<int>[4, 2, 3, 1]));
+      final callsAfterLoad = computeVisibleCalls;
+
+      // 1. Pure pageDown progress tick updates card progress without recomputing visible IDs.
+      items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Charlie Active',
+          status: downloads_backend.downloadStatusPending,
+          pageCount: 10,
+          pageDown: 7,
+          queueOrder: 1,
+          createdAt: 100,
+        ),
+        items[1],
+        items[2],
+        items[3],
+      ];
+      busyNotifier.value = true;
+      await tester.pump(const Duration(milliseconds: 80));
+      await _settle(tester);
+      expect(find.text('7 / 10'), findsOneWidget);
+      expect(visibleCardIds(), equals(initialOrder));
+      expect(computeVisibleCalls, callsAfterLoad);
+
+      // 2. Busy toggle back to false triggers full sync with unchanged data -> zero recomputes.
+      busyNotifier.value = false;
+      await tester.pump(const Duration(milliseconds: 80));
+      await _settle(tester);
+      expect(computeVisibleCalls, callsAfterLoad);
+
+      // 3. Selection toggles (enter, toggle, select-all, exit) trigger rebuilds -> zero recomputes.
+      await tester.longPress(find.text('Delta Completed'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Alpha Paused'));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadsSelectAllVisibleButtonKey));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadsExitSelectionButtonKey));
+      await tester.pump();
+      expect(visibleCardIds(), equals(initialOrder));
+      expect(computeVisibleCalls, callsAfterLoad);
+
+      // 4. Search input and clear invalidate cache once each.
+      var expectedCalls = callsAfterLoad;
+      await tester.enterText(find.byKey(downloadsSearchFieldKey), 'alpha');
+      await tester.pump();
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+      expect(visibleCardIds(), equals(<int>[2]));
+
+      await tester.tap(find.byKey(downloadsSearchClearButtonKey));
+      await tester.pump();
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+      expect(visibleCardIds(), equals(initialOrder));
+
+      // 5. Status filter chips invalidate cache.
+      await tester.tap(find.byKey(downloadsFilterReadCleanupChipKey));
+      await tester.pump();
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+      expect(visibleCardIds(), equals(<int>[3]));
+
+      // 6. Async read-state update invalidates cache when viewing readCleanup filter.
+      readIds = <int>{3, 4};
+      await tester.tap(find.byKey(downloadsRefreshButtonKey));
+      await _settle(tester);
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+      expect(visibleCardIds(), equals(<int>[4, 3]));
+
+      // Switch back to All filter.
+      await tester.tap(find.byKey(downloadsFilterAllChipKey));
+      await tester.pump();
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+
+      // 7. Sort by Size invalidates cache, and async size update reorders list.
+      await tester.tap(find.byKey(downloadsSortButtonKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('按大小'));
+      await _settle(tester);
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+      expect(visibleCardIds(), equals(<int>[2, 4, 3, 1]));
+
+      sizesById = <int, int>{1: 9000, 2: 3000, 3: 1000, 4: 2000};
+      await tester.tap(find.byKey(downloadsRefreshButtonKey));
+      await _settle(tester);
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+      expect(visibleCardIds(), equals(<int>[1, 2, 4, 3]));
+
+      // 8. Sort by Title and title change invalidate cache and refresh lowercase title key.
+      await tester.tap(find.byKey(downloadsSortButtonKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('按标题'));
+      await _settle(tester);
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+      expect(visibleCardIds(), equals(<int>[2, 3, 1, 4]));
+
+      items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'AAA Renamed Active',
+          status: downloads_backend.downloadStatusPending,
+          pageCount: 10,
+          pageDown: 7,
+          queueOrder: 1,
+          createdAt: 100,
+        ),
+        items[1],
+        items[2],
+        items[3],
+      ];
+      busyNotifier.value = true;
+      await tester.pump(const Duration(milliseconds: 80));
+      await _settle(tester);
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+      expect(visibleCardIds(), equals(<int>[1, 2, 3, 4]));
+      busyNotifier.value = false;
+      await _settle(tester);
+
+      // 9. Status transition invalidates cache.
+      await tester.tap(find.byKey(downloadsFilterActiveChipKey));
+      await tester.pump();
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+      expect(visibleCardIds(), equals(<int>[1]));
+
+      items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'AAA Renamed Active',
+          status: downloads_backend.downloadStatusSuccess,
+          pageCount: 10,
+          pageDown: 10,
+          queueOrder: 1,
+          createdAt: 100,
+        ),
+        items[1],
+        items[2],
+        items[3],
+      ];
+      busyNotifier.value = true;
+      await tester.pump(const Duration(milliseconds: 80));
+      await _settle(tester);
+      expectedCalls++;
+      expect(computeVisibleCalls, expectedCalls);
+      expect(find.byKey(downloadsFilteredEmptyStateKey), findsOneWidget);
+      busyNotifier.value = false;
+      await _settle(tester);
+
+      // 10. Drag reorder in Active Queue invalidates cache immediately.
+      items = <ComicDownloadDto>[
+        _dto(
+          id: 1,
+          title: 'Queue First',
+          status: downloads_backend.downloadStatusPending,
+          queueOrder: 1,
+          createdAt: 100,
+        ),
+        _dto(
+          id: 2,
+          title: 'Queue Second',
+          status: downloads_backend.downloadStatusPaused,
+          queueOrder: 2,
+          createdAt: 300,
+        ),
+        items[2],
+        items[3],
+      ];
+      await tester.tap(find.byKey(downloadsViewModeQueueKey));
+      await _settle(tester);
+      await tester.tap(find.byKey(downloadsRefreshButtonKey));
+      await _settle(tester);
+      expect(visibleCardIds(), equals(<int>[1, 2]));
+      final callsBeforeReorder = computeVisibleCalls;
+
+      final reorderable = tester.widget<SliverReorderableList>(
+        find.byType(SliverReorderableList),
+      );
+      final void Function(int, int)? onReorder = reorderable.onReorder;
+      expect(onReorder, isNotNull);
+      onReorder!(1, 0);
+      await _settle(tester);
+      expect(computeVisibleCalls, callsBeforeReorder + 1);
+      expect(visibleCardIds(), equals(<int>[2, 1]));
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 12));
+    },
+  );
+
+  testWidgets(
+    '500-item download list avoids visible-ID recomputation across repeated progress ticks and rebuilds',
+    (tester) async {
+      final busyNotifier = ValueNotifier<bool>(false);
+      addTearDown(busyNotifier.dispose);
+
+      var computeVisibleCalls = 0;
+      const itemCount = 500;
+      var items = List<ComicDownloadDto>.generate(itemCount, (index) {
+        final id = index + 1;
+        final isActive = index == 0;
+        return _dto(
+          id: id,
+          title: isActive
+              ? 'AAA Active Comic'
+              : 'Comic ${(itemCount - index).toString().padLeft(4, '0')} Title',
+          status: isActive
+              ? downloads_backend.downloadStatusPending
+              : downloads_backend.downloadStatusSuccess,
+          pageCount: 100,
+          pageDown: isActive ? 1 : 100,
+          queueOrder: id,
+          createdAt: id,
+        );
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            downloadBusyForTest: busyNotifier,
+            progressThrottleForTest: const Duration(milliseconds: 25),
+            loadDownloadsForTest: () async =>
+                ComicDownloadsRes(downloads: List<ComicDownloadDto>.of(items)),
+            onComputeVisibleIdsForTest: () => computeVisibleCalls++,
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      // Sort by Title so lowercase title keys are exercised on all 500 items.
+      await tester.tap(find.byKey(downloadsSortButtonKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('按标题'));
+      await _settle(tester);
+      expect(find.text('AAA Active Comic'), findsOneWidget);
+
+      final callsBeforeBurst = computeVisibleCalls;
+      final stopwatch = Stopwatch()..start();
+
+      // 10 pure pageDown progress ticks while busy.
+      busyNotifier.value = true;
+      for (var tick = 2; tick <= 11; tick++) {
+        items = List<ComicDownloadDto>.of(items);
+        items[0] = _dto(
+          id: 1,
+          title: 'AAA Active Comic',
+          status: downloads_backend.downloadStatusPending,
+          pageCount: 100,
+          pageDown: tick,
+          queueOrder: 1,
+          createdAt: 1,
+        );
+        await tester.pump(const Duration(milliseconds: 30));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump();
+      }
+      busyNotifier.value = false;
+      await _settle(tester);
+
+      // Selection enter/exit rebuilds on the 500-item list.
+      await tester.longPress(find.text('AAA Active Comic'));
+      await tester.pump();
+      await tester.tap(find.byKey(downloadsExitSelectionButtonKey));
+      await tester.pump();
+
+      stopwatch.stop();
+
+      expect(find.text('11 / 100'), findsOneWidget);
+      expect(
+        computeVisibleCalls,
+        callsBeforeBurst,
+        reason:
+            'Pure pageDown ticks and selection rebuilds on 500 items must not recompute visible IDs',
+      );
+      expect(stopwatch.elapsedMilliseconds, lessThan(10000));
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 12));

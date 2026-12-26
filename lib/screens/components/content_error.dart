@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:wnacg/backend/account.dart' as account;
+import 'package:wnacg/backend/doh.dart' show DohException;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/configs/doh.dart' show chooseDohProvider;
 import 'package:wnacg/configs/host.dart' show chooseHost;
@@ -47,19 +48,42 @@ String? _favoriteListFailureMessage(account.AccountException error) {
   return '${_favoriteListIssueReason(code)}（$code）';
 }
 
-/// Returns true when [error] represents a Cloudflare/WAF challenge or HTTP
-/// 403/503 block that can be resolved in an inline same-origin WebView.
+bool _isRateLimitError(Object? error) {
+  if (error == null) return false;
+  if (error is site.SiteHttpException) {
+    return error.statusCode == 429;
+  }
+  return errorType('$error') == ERROR_TYPE_RATE_LIMIT;
+}
+
+bool _isServerError(Object? error) {
+  if (error == null) return false;
+  if (error is site.SiteHttpException) {
+    return error.statusCode == 500 ||
+        error.statusCode == 502 ||
+        error.statusCode == 504;
+  }
+  return errorType('$error') == ERROR_TYPE_SERVER;
+}
+
+/// Returns true when [error] represents a Cloudflare/WAF challenge, HTTP
+/// 403/503 block, or HTTP 429 rate limit that can be resolved in an inline
+/// same-origin WebView.
 bool isChallengeOrBlockError(Object? error) {
   if (error == null) return false;
   if (error is site.SiteChallengeException) return true;
   if (error is site.SiteHttpException) {
-    return error.statusCode == 403 || error.statusCode == 503;
+    return error.statusCode == 403 ||
+        error.statusCode == 503 ||
+        error.statusCode == 429;
   }
   if (error is account.AccountException &&
       error.stage == account.AccountFailureStage.challengeOrBlocked) {
     return true;
   }
-  return errorType('$error') == ERROR_TYPE_CHALLENGE;
+  final classified = errorType('$error');
+  return classified == ERROR_TYPE_CHALLENGE ||
+      classified == ERROR_TYPE_RATE_LIMIT;
 }
 
 /// Returns true when [error] indicates an expired or changed login session
@@ -74,6 +98,27 @@ bool isReloginRecoverableError(Object? error) {
   return false;
 }
 
+/// Returns true when [error] represents an encrypted DNS (DoH) resolution or
+/// transport failure, including typed [DohException], wrapped
+/// [account.AccountException] network errors carrying a DoH marker, and
+/// stringified DoH error messages.
+bool isDohError(Object? error) {
+  if (error == null ||
+      error is account.AccountStorageException ||
+      error is account.AccountSessionChangedException ||
+      isChallengeOrBlockError(error)) {
+    return false;
+  }
+  if (error is DohException) {
+    return true;
+  }
+  if (error is account.AccountException) {
+    return error.kind == account.AccountErrorKind.network &&
+        errorType('$error') == ERROR_TYPE_DOH;
+  }
+  return errorType('$error') == ERROR_TYPE_DOH;
+}
+
 /// Fixed, data-safe first-load failure copy. Never derives text from the raw
 /// error, stack trace, page content, host, id or credentials.
 ({bool isNetwork, String message})? firstLoadFailureCopy(Object? error) {
@@ -84,11 +129,23 @@ bool isReloginRecoverableError(Object? error) {
       (error.statusCode == 403 || error.statusCode == 503)) {
     return (isNetwork: false, message: '站点拒绝访问或触发安全验证，请先完成验证或切换分流后重试');
   }
+  if (error is site.SiteHttpException && error.statusCode == 429) {
+    return (isNetwork: false, message: '请求过于频繁，请稍后重试、完成验证或切换分流');
+  }
+  if (error is site.SiteHttpException &&
+      (error.statusCode == 500 ||
+          error.statusCode == 502 ||
+          error.statusCode == 504)) {
+    return (isNetwork: false, message: '当前分流服务器异常，请稍后重试或切换分流');
+  }
   if (error is account.AccountSessionChangedException) {
     return (isNetwork: false, message: '登录状态已变化，请重新登录或重新加载');
   }
   if (error is account.AccountStorageException) {
     return (isNetwork: false, message: '本机会话存储读写失败，请重试');
+  }
+  if (isDohError(error)) {
+    return (isNetwork: true, message: '加密 DNS 解析失败，请切换或关闭加密 DNS 后重试');
   }
   if (error is account.AccountException) {
     if (error.stage == account.AccountFailureStage.challengeOrBlocked) {
@@ -125,6 +182,12 @@ bool isReloginRecoverableError(Object? error) {
   if (classified == ERROR_TYPE_CHALLENGE) {
     return (isNetwork: false, message: '站点触发安全验证，请先完成验证或切换分流后重试');
   }
+  if (classified == ERROR_TYPE_RATE_LIMIT) {
+    return (isNetwork: false, message: '请求过于频繁，请稍后重试、完成验证或切换分流');
+  }
+  if (classified == ERROR_TYPE_SERVER) {
+    return (isNetwork: false, message: '当前分流服务器异常，请稍后重试或切换分流');
+  }
   if (classified == ERROR_TYPE_NETWORK) {
     return (isNetwork: true, message: '连接不上啦, 请检查网络');
   }
@@ -144,7 +207,7 @@ final RegExp _unixPathPattern = RegExp(
   r'''(^|[\s"'=(])(/(?:data|storage|sdcard|Users|home|var|tmp|private|opt|etc)/[^\s"'()]+)''',
 );
 final RegExp _rawExceptionPrefixPattern = RegExp(
-  r'^(?:(?:Bad state|StateError|FormatException|RangeError|ArgumentError|UnsupportedError|TypeError|Exception|Error)\s*(?::\s*|$))+',
+  r'^(?:(?:Bad state|StateError|FormatException|RangeError|ArgumentError|UnsupportedError|TypeError|DohException|Exception|Error)\s*(?::\s*|$))+',
 );
 final RegExp _whitespacePattern = RegExp(r'\s+');
 
@@ -184,8 +247,8 @@ String _formatErrorDetail(Object? error) {
 }
 
 /// Returns true when [error] indicates a network failure, anti-bot challenge /
-/// HTTP 403 or 503 block, cross-origin redirect block, or invalid mirror host
-/// where switching mirrors can help.
+/// HTTP 403, 429, or 503 block, HTTP 500/502/504 server error, cross-origin
+/// redirect block, or invalid mirror host where switching mirrors can help.
 /// Returns false for local-only errors (permissions, storage, parsing, etc.).
 bool isMirrorSwitchableError(Object? error) {
   if (error == null ||
@@ -193,7 +256,9 @@ bool isMirrorSwitchableError(Object? error) {
       error is account.AccountSessionChangedException) {
     return false;
   }
-  if (isChallengeOrBlockError(error)) {
+  if (isChallengeOrBlockError(error) ||
+      _isServerError(error) ||
+      isDohError(error)) {
     return true;
   }
   if (error is account.AccountException) {
@@ -210,8 +275,12 @@ bool isDohRecoverableError(Object? error) {
   if (error == null ||
       error is account.AccountStorageException ||
       error is account.AccountSessionChangedException ||
-      isChallengeOrBlockError(error)) {
+      isChallengeOrBlockError(error) ||
+      _isServerError(error)) {
     return false;
+  }
+  if (isDohError(error)) {
+    return true;
   }
   if (error is account.AccountException) {
     return error.kind == account.AccountErrorKind.network;
@@ -336,18 +405,29 @@ class ContentError extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isDoh = isDohError(error);
     final mapped = firstLoadFailureCopy(error);
     final type = errorType('$error');
     final (IconData iconData, String message) = mapped != null
         ? (
-            mapped.isNetwork
+            isDoh
+                ? Icons.dns_outlined
+                : mapped.isNetwork
                 ? Icons.wifi_off_rounded
+                : _isRateLimitError(error)
+                ? Icons.gpp_maybe_outlined
+                : _isServerError(error)
+                ? Icons.cloud_off_rounded
                 : (isChallengeOrBlockError(error)
                       ? Icons.verified_user_outlined
                       : fallbackIcon),
             mapped.message,
           )
         : switch (type) {
+            ERROR_TYPE_DOH => (
+              Icons.dns_outlined,
+              '加密 DNS 解析失败，请切换或关闭加密 DNS 后重试',
+            ),
             ERROR_TYPE_NETWORK => (Icons.wifi_off_rounded, '连接不上啦, 请检查网络'),
             ERROR_TYPE_PERMISSION => (Icons.highlight_off, '没有权限或路径不可用'),
             ERROR_TYPE_TIME => (Icons.timer_off, '请检查设备时间'),
@@ -355,6 +435,14 @@ class ContentError extends StatelessWidget {
             ERROR_TYPE_CHALLENGE => (
               Icons.verified_user_outlined,
               '站点触发安全验证，请先完成验证或切换分流后重试',
+            ),
+            ERROR_TYPE_RATE_LIMIT => (
+              Icons.gpp_maybe_outlined,
+              '请求过于频繁，请稍后重试、完成验证或切换分流',
+            ),
+            ERROR_TYPE_SERVER => (
+              Icons.cloud_off_rounded,
+              '当前分流服务器异常，请稍后重试或切换分流',
             ),
             _ => (fallbackIcon, fallbackMessage),
           };
@@ -388,6 +476,14 @@ class ContentError extends StatelessWidget {
           icon: const Icon(Icons.login_rounded, size: 18),
           label: const Text('重新登录'),
         ),
+      if (showDohRecovery && isDoh)
+        FilledButton.icon(
+          key: dohButtonKey,
+          onPressed: () => unawaited(_handleConfigureDoh(context)),
+          style: FilledButton.styleFrom(minimumSize: const Size(48, 44)),
+          icon: const Icon(Icons.dns_outlined, size: 18),
+          label: const Text('加密 DNS'),
+        ),
       if (showSwitchMirror)
         OutlinedButton.icon(
           key: switchMirrorButtonKey,
@@ -396,7 +492,7 @@ class ContentError extends StatelessWidget {
           icon: const Icon(Icons.swap_horiz_rounded, size: 18),
           label: const Text('切换分流'),
         ),
-      if (showDohRecovery)
+      if (showDohRecovery && !isDoh)
         OutlinedButton.icon(
           key: dohButtonKey,
           onPressed: () => unawaited(_handleConfigureDoh(context)),

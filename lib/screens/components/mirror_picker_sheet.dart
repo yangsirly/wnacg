@@ -8,11 +8,8 @@ import 'package:wnacg/backend/mirror_probe.dart'
 import 'package:wnacg/basic/commons.dart'
     show defaultToast, displayTextInputDialog;
 import 'package:wnacg/configs/host.dart'
-    show
-        applyHostSelection,
-        host,
-        normalizeValidHttpsHost,
-        presetHostMap;
+    show applyHostSelection, host, normalizeValidHttpsHost, presetHostMap;
+import 'package:wnacg/screens/components/picker_option_tile.dart';
 
 const Key mirrorPickerSheetKey = Key('MIRROR_PICKER_SHEET');
 const Key mirrorSheetProbeButtonKey = Key('MIRROR_SHEET_PROBE_BUTTON');
@@ -241,9 +238,7 @@ class _MirrorPickerSheetState extends State<_MirrorPickerSheet> {
       final bool isError;
       if (result.hasError) {
         isError = true;
-        status = result.mirrors.isNotEmpty
-            ? '刷新失败，已保留当前线路与缓存'
-            : '刷新失败，暂无可用缓存';
+        status = result.mirrors.isNotEmpty ? '刷新失败，已保留当前线路与缓存' : '刷新失败，暂无可用缓存';
       } else if (result.mirrors.isEmpty) {
         isError = false;
         status = '未发现新的可用线路';
@@ -343,7 +338,9 @@ class _MirrorPickerSheetState extends State<_MirrorPickerSheet> {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final fastest = _fastestReachableCandidate();
-    final fastestResult = fastest != null ? _probeResults[fastest.origin] : null;
+    final fastestResult = fastest != null
+        ? _probeResults[fastest.origin]
+        : null;
     final maxSheetHeight = MediaQuery.sizeOf(context).height * 0.82;
 
     return ConstrainedBox(
@@ -516,95 +513,17 @@ class _MirrorCandidateTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final tileBackground = isActive
-        ? colorScheme.primaryContainer.withValues(alpha: 0.35)
-        : colorScheme.surfaceContainerLow;
-    final borderColor = isActive
-        ? colorScheme.primary
-        : colorScheme.outlineVariant;
 
-    return Material(
-      color: tileBackground,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: borderColor, width: isActive ? 1.5 : 1),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        key: mirrorRowKey(candidate.origin),
-        onTap: onTap,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 56),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            child: Row(
-              children: [
-                Icon(
-                  isActive
-                      ? Icons.check_circle_rounded
-                      : Icons.public_rounded,
-                  color: isActive
-                      ? colorScheme.primary
-                      : colorScheme.onSurfaceVariant,
-                  size: 22,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Text(
-                            candidate.label,
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: isActive
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
-                            ),
-                          ),
-                          if (isActive)
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: colorScheme.primary,
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                '当前',
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: colorScheme.onPrimary,
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        candidate.displayHost,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                      if (isProbing || probeResult != null) ...[
-                        const SizedBox(height: 4),
-                        _buildProbeStatus(theme, colorScheme),
-                      ],
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
+    return PickerOptionTile(
+      inkWellKey: mirrorRowKey(candidate.origin),
+      leadingIcon: isActive ? Icons.check_circle_rounded : Icons.public_rounded,
+      title: candidate.label,
+      subtitle: candidate.displayHost,
+      isActive: isActive,
+      onTap: onTap,
+      footer: (isProbing || probeResult != null)
+          ? _buildProbeStatus(theme, colorScheme)
+          : null,
     );
   }
 

@@ -465,7 +465,7 @@ void main() {
       expect(find.byKey(rankClearPositionButtonKey), findsOneWidget);
 
       host_config.host = _hostB;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await tester.pump();
 
       await tester.tap(find.byKey(rankClearPositionButtonKey));
@@ -484,7 +484,7 @@ void main() {
 
       // Switching back to Host A restores its intact page 2 bookmark state.
       host_config.host = _hostA;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await waitUntil(
         tester,
         () =>

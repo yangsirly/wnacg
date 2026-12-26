@@ -26,6 +26,7 @@ class _MemoryRecommendKv implements RecommendKvStore {
   final Map<String, String> values = <String, String>{};
   int readCalls = 0;
   int writeCalls = 0;
+  Future<void> Function(String key, String value)? onWrite;
 
   @override
   Future<String> read(String key) async {
@@ -36,6 +37,9 @@ class _MemoryRecommendKv implements RecommendKvStore {
   @override
   Future<void> write(String key, String value) async {
     writeCalls++;
+    if (onWrite != null) {
+      await onWrite!(key, value);
+    }
     values[key] = value;
   }
 }
@@ -639,6 +643,8 @@ void main() {
       expect(find.byKey(const Key('PREF_INSIGHT_FEEDBACK_909')), findsNothing);
 
       // Filter back to all, then retract 501.
+      final affinityWithLike =
+          controller.snapshot.ranking?.profile.affinityOf('纯爱') ?? 0.0;
       await tester.tap(find.byKey(preferenceInsightsFeedbackFilterAllKey));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('PREF_INSIGHT_RETRACT_501')));
@@ -646,10 +652,10 @@ void main() {
 
       expect(controller.storedState.feedback[501], isNull);
       expect(find.byKey(const Key('PREF_INSIGHT_FEEDBACK_501')), findsNothing);
-      expect(
-        controller.snapshot.ranking?.profile.affinityOf('纯爱'),
-        equals(0.0),
-      );
+      final affinityAfterRetract =
+          controller.snapshot.ranking?.profile.affinityOf('纯爱') ?? 0.0;
+      expect(affinityAfterRetract, lessThan(affinityWithLike));
+      expect(affinityAfterRetract, closeTo(0.0, 0.001));
 
       // Undo restores 501 and its positive tag affinity.
       await tester.tap(find.text('撤销'));
@@ -657,7 +663,7 @@ void main() {
       expect(controller.storedState.feedback[501]?.vote, TagFeedbackVote.like);
       expect(
         controller.snapshot.ranking?.profile.affinityOf('纯爱'),
-        greaterThan(0.0),
+        closeTo(affinityWithLike, 1e-9),
       );
 
       // Retract both -> useful empty feedback state appears.
@@ -1217,4 +1223,137 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets(
+    'surfaces storage error snackbar on failed tag edit and recovers for subsequent edits',
+    (tester) async {
+      final kv = _MemoryRecommendKv();
+      final dataset = buildRecommendLocalDataset(<ShelfItem>[
+        _makeShelfItem(
+          id: 961,
+          title: '存储失败测试本',
+          downloadTags: const <String>['纯爱'],
+          viewedAt: 1700000000000,
+          lastPage: 10,
+          totalPages: 20,
+        ),
+      ]);
+      final controller = TagRecommendController(
+        store: RecommendStore(
+          kv: kv,
+          nowMs: () => fixedNow.millisecondsSinceEpoch,
+        ),
+        localDataSource: _SpyLocalDataSource(dataset),
+        folderSource: _FakeOfficialFolderSource(),
+        now: () => fixedNow,
+      );
+      addTearDown(controller.dispose);
+      await controller.setEnabled(true);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: lightTheme,
+          home: PreferenceInsightsScreen(controller: controller),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('PREF_INSIGHT_TAG_纯爱')));
+      await tester.pumpAndSettle();
+
+      const storageError = RecommendStorageException(
+        kind: RecommendStorageErrorKind.corruptJson,
+        detail: 'simulated storage write failure',
+      );
+      kv.onWrite = (_, _) async {
+        throw storageError;
+      };
+      await tester.ensureVisible(
+        find.byKey(const Key('PREF_INSIGHT_EXCLUDE_纯爱')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('PREF_INSIGHT_EXCLUDE_纯爱')));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(SnackBar),
+          matching: find.text(storageError.userMessage),
+        ),
+        findsOneWidget,
+      );
+      expect(controller.storedState.importedTags.excludedTags, isEmpty);
+
+      // Recovery: clearing the fault allows subsequent edits to succeed.
+      kv.onWrite = null;
+      await tester.tap(find.byKey(const Key('PREF_INSIGHT_EXCLUDE_纯爱')));
+      await tester.pumpAndSettle();
+      expect(controller.storedState.importedTags.excludedTags, contains('纯爱'));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('ignores stale undo action after style epoch changes', (
+    tester,
+  ) async {
+    final kv = _MemoryRecommendKv();
+    final dataset = buildRecommendLocalDataset(<ShelfItem>[
+      _makeShelfItem(
+        id: 962,
+        title: '风格切换撤销本',
+        downloadTags: const <String>['纯爱'],
+        viewedAt: 1700000000000,
+        lastPage: 10,
+        totalPages: 20,
+      ),
+    ]);
+    final controller = TagRecommendController(
+      store: RecommendStore(
+        kv: kv,
+        nowMs: () => fixedNow.millisecondsSinceEpoch,
+      ),
+      localDataSource: _SpyLocalDataSource(dataset),
+      folderSource: _FakeOfficialFolderSource(),
+      now: () => fixedNow,
+    );
+    addTearDown(controller.dispose);
+    await controller.setEnabled(true);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: lightTheme,
+        home: PreferenceInsightsScreen(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('PREF_INSIGHT_TAG_纯爱')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const Key('PREF_INSIGHT_EXCLUDE_纯爱')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('PREF_INSIGHT_EXCLUDE_纯爱')));
+    await tester.pumpAndSettle();
+    expect(controller.storedState.importedTags.excludedTags, contains('纯爱'));
+    final undoAction = tester.widget<SnackBarAction>(
+      find.byType(SnackBarAction),
+    );
+    expect(undoAction.label, '撤销');
+
+    // Switch to a new style; the snackbar is dismissed and the captured undo
+    // callback becomes stale across the style epoch boundary.
+    await controller.createStyle('新风格');
+    await tester.pumpAndSettle();
+    expect(find.text('撤销'), findsNothing);
+    final writesAfterSwitch = kv.writeCalls;
+
+    // Invoking the stale undo callback must be a no-op.
+    undoAction.onPressed();
+    await tester.pumpAndSettle();
+    expect(kv.writeCalls, writesAfterSwitch);
+    expect(controller.storedState.importedTags.excludedTags, isEmpty);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }

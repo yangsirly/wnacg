@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:event/event.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:wnacg/backend/account.dart' as account;
@@ -99,7 +98,7 @@ int get loginSessionVersion => _requestSeq;
 account.AccountSessionToken? get loginSessionToken =>
     _loginState == LoginState.success ? _loginToken : null;
 
-final Event loginEvent = Event();
+final ValueNotifier<int> loginEvent = ValueNotifier<int>(0);
 
 @visibleForTesting
 Future<void>? get activeLoginCheckFuture => _activeCheck;
@@ -116,10 +115,10 @@ void _attachHostListener() {
     return;
   }
   _hostListenerAttached = true;
-  hostEvent.subscribe(_onHostChanged);
+  hostEvent.addListener(_onHostChanged);
 }
 
-void _onHostChanged(EventArgs? _) {
+void _onHostChanged() {
   unawaited(reloadLogin());
 }
 
@@ -160,7 +159,7 @@ Future<void> _verifyCurrentHost() {
   _loginToken = null;
   _lastFailureStage = null;
   _lastFailureIsStorage = false;
-  loginEvent.broadcast();
+  loginEvent.value++;
 
   final future = () async {
     try {
@@ -194,7 +193,7 @@ Future<void> _verifyCurrentHost() {
       }
     } finally {
       if (seq == _requestSeq) {
-        loginEvent.broadcast();
+        loginEvent.value++;
       }
     }
   }();
@@ -240,7 +239,7 @@ Future<void> logout() async {
     _lastFailureStage = null;
     _lastFailureIsStorage = true;
     _loginState = LoginState.fail;
-    loginEvent.broadcast();
+    loginEvent.value++;
     return;
   }
   if (seq != _requestSeq) {
@@ -273,7 +272,7 @@ Future<void> logout() async {
   _lastFailureStage = null;
   _lastFailureIsStorage = false;
   _loginState = LoginState.noLogin;
-  loginEvent.broadcast();
+  loginEvent.value++;
 }
 
 @visibleForTesting
@@ -285,7 +284,7 @@ void resetLoginStateForTest({
   Future<void> Function(String key, String value)? propertyWriter,
 }) {
   if (_hostListenerAttached) {
-    hostEvent.unsubscribe(_onHostChanged);
+    hostEvent.removeListener(_onHostChanged);
     _hostListenerAttached = false;
   }
   _requestSeq++;
@@ -345,7 +344,7 @@ Future<bool> _openSiteLogin(
       } catch (_) {
         _blockedAccountPageOrigins.add(capturedOrigin);
       }
-      loginEvent.broadcast();
+      loginEvent.value++;
     }
   }
 
@@ -409,7 +408,7 @@ Future<bool> _openSiteLogin(
     // session is still valid. Keep the app session but block its account page
     // until this same-origin re-login succeeds or the user logs out.
     // The per-origin durable guard was written before opening the WebView.
-    loginEvent.broadcast();
+    loginEvent.value++;
   }
   return false;
 }
@@ -444,17 +443,17 @@ class LoginStateSetting extends StatefulWidget {
 class _LoginStateSettingState extends State<LoginStateSetting> {
   @override
   void initState() {
-    loginEvent.subscribe(_setState);
+    loginEvent.addListener(_setState);
     super.initState();
   }
 
   @override
   void dispose() {
-    loginEvent.unsubscribe(_setState);
+    loginEvent.removeListener(_setState);
     super.dispose();
   }
 
-  void _setState(EventArgs? _) {
+  void _setState() {
     if (mounted) {
       setState(() {});
     }

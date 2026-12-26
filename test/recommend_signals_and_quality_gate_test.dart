@@ -278,9 +278,12 @@ void main() {
           referenceTime: now,
         );
 
-        final openedScore = profile.affinityFor('opentag')?.score ?? 0.0;
-        final halfScore = profile.affinityFor('halftag')?.score ?? 0.0;
-        final doneScore = profile.affinityFor('donetag')?.score ?? 0.0;
+        final openedScore =
+            profile.tagAffinities[profile.tagKey('opentag')]?.score ?? 0.0;
+        final halfScore =
+            profile.tagAffinities[profile.tagKey('halftag')]?.score ?? 0.0;
+        final doneScore =
+            profile.tagAffinities[profile.tagKey('donetag')]?.score ?? 0.0;
         expect(openedScore, greaterThan(0.0));
         expect(halfScore, greaterThan(openedScore));
         expect(doneScore, greaterThan(halfScore));
@@ -343,13 +346,14 @@ void main() {
           readingHistory: records,
           referenceTime: now,
         );
-        final dlScore = profile.affinityFor('dltag')?.score ?? 0.0;
+        final dlScore =
+            profile.tagAffinities[profile.tagKey('dltag')]?.score ?? 0.0;
         expect(dlScore, greaterThan(0.0));
         expect(
           dlScore,
           lessThanOrEqualTo(engine.config.implicitHalfReadStrength),
         );
-        expect(profile.affinityFor('failedtag'), isNull);
+        expect(profile.tagAffinities[profile.tagKey('failedtag')], isNull);
       },
     );
 
@@ -392,10 +396,13 @@ void main() {
         await controller.setEnabled(true);
         // Default style includes implicit history by default.
         expect(controller.snapshot.stored.includeImplicitHistory, isTrue);
+        final defaultProfile = controller.snapshot.ranking?.profile;
         expect(
-          controller.snapshot.ranking?.profile
-                  .affinityFor('implicitonly')
-                  ?.score ??
+          (defaultProfile == null
+                  ? null
+                  : defaultProfile
+                        .tagAffinities[defaultProfile.tagKey('implicitonly')]
+                        ?.score) ??
               0.0,
           greaterThan(0.0),
         );
@@ -403,24 +410,30 @@ void main() {
         // Named style defaults includeImplicitHistory to false.
         await controller.createStyle('NamedStyle');
         expect(controller.snapshot.stored.includeImplicitHistory, isFalse);
+        final namedProfile = controller.snapshot.ranking?.profile;
         expect(
-          controller.snapshot.ranking?.profile.affinityFor('implicitonly'),
+          namedProfile == null
+              ? null
+              : namedProfile.tagAffinities[namedProfile.tagKey('implicitonly')],
           isNull,
         );
 
         // Opting in on named style feeds implicit records and persists across reload.
         await controller.setIncludeImplicitHistory(true);
         expect(controller.snapshot.stored.includeImplicitHistory, isTrue);
+        final optedInProfile = controller.snapshot.ranking?.profile;
         expect(
-          controller.snapshot.ranking?.profile
-                  .affinityFor('implicitonly')
-                  ?.score ??
+          (optedInProfile == null
+                  ? null
+                  : optedInProfile
+                        .tagAffinities[optedInProfile.tagKey('implicitonly')]
+                        ?.score) ??
               0.0,
           greaterThan(0.0),
         );
 
         final reloadedStore = RecommendStore(kv: kv, nowMs: () => nowMs + 100);
-        final reloaded = await reloadedStore.loadState();
+        final reloaded = (await reloadedStore.inspectState()).state;
         expect(reloaded.activeStyleId, isNot(recommendDefaultStyleId));
         expect(reloaded.includeImplicitHistory, isTrue);
 
@@ -509,7 +522,7 @@ void main() {
     );
 
     test(
-      'clearHistoryById and clearHistory clear matching ComicTagCache entries',
+      'clearHistoryById and clearHistory remove view_log rows while preserving warm ComicTagCache entries',
       () async {
         final dir = await Directory.systemTemp.createTemp('wnacg_rec_hist_');
         tempDirs.add(dir);
@@ -537,9 +550,11 @@ void main() {
         );
 
         await clearHistoryById(801);
+        expect(await hasViewLog(801), isFalse);
+        expect(await hasViewLog(802), isTrue);
         expect(
           sharedComicTagCache.lookup(_testOrigin, 801, nowMs: nowMs),
-          isNull,
+          equals(const <String>['a']),
         );
         expect(
           sharedComicTagCache.lookup(_testOrigin, 802, nowMs: nowMs),
@@ -547,11 +562,15 @@ void main() {
         );
 
         await clearHistory();
+        expect(await hasViewLog(802), isFalse);
+        expect(
+          sharedComicTagCache.lookup(_testOrigin, 801, nowMs: nowMs),
+          equals(const <String>['a']),
+        );
         expect(
           sharedComicTagCache.lookup(_testOrigin, 802, nowMs: nowMs),
-          isNull,
+          equals(const <String>['b']),
         );
-        expect(sharedComicTagCache.length, 0);
       },
     );
   });
@@ -583,10 +602,10 @@ void main() {
         expect(folderJson['uids'], equals(const <int>[9001, 9002, 9003]));
 
         // Survives reload and is excluded by collectKnownExcludedWorkIds.
-        final reloaded = await RecommendStore(
+        final reloaded = (await RecommendStore(
           kv: kv,
           nowMs: () => nowMs,
-        ).loadState();
+        ).inspectState()).state;
         expect(
           reloaded.folderSnapshot?.untaggedWorkIds,
           equals(const <int>[9001, 9002, 9003]),
@@ -606,7 +625,7 @@ void main() {
 
         // Clearing folder snapshot clears untaggedWorkIds.
         await store.clearFolderSnapshot();
-        final afterClear = await store.loadState();
+        final afterClear = (await store.inspectState()).state;
         expect(afterClear.folderSnapshot, isNull);
 
         // Corrupt uids payload is rejected without overwriting KV.

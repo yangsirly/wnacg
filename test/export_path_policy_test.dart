@@ -19,14 +19,18 @@ void main() {
       );
       expect(
         selectAndroidExportStoragePermission(30),
-        AndroidExportStoragePermission.manageExternalStorage,
+        AndroidExportStoragePermission.safScopedStorage,
       );
+      expect(shouldUseAndroidSafExport(29), isFalse);
+      expect(shouldUseAndroidSafExport(30), isTrue);
+      expect(shouldUseAndroidSafExport(35), isTrue);
     });
 
     Future<(AndroidExportPermissionOutcome, List<String>)> runRequest({
       required int cachedSdkInt,
       required Future<int> Function() readSdkInt,
-      bool grant = true,
+      AndroidExportPermissionStatus status =
+          AndroidExportPermissionStatus.granted,
     }) async {
       final calls = <String>[];
       final outcome = await requestAndroidExportStoragePermission(
@@ -37,11 +41,11 @@ void main() {
         },
         requestLegacyStorage: () async {
           calls.add('legacy');
-          return grant;
+          return status;
         },
         requestManageExternalStorage: () async {
           calls.add('manage');
-          return grant;
+          return status;
         },
       );
       return (outcome, calls);
@@ -67,7 +71,7 @@ void main() {
     );
 
     test(
-      'requests only the permission matching the detected version',
+      'requests only the permission matching the detected version and distinguishes permanent denial',
       () async {
         final probed = await runRequest(
           cachedSdkInt: 0,
@@ -79,10 +83,85 @@ void main() {
         final cached = await runRequest(
           cachedSdkInt: 34,
           readSdkInt: () async => fail('cached version must not be re-probed'),
-          grant: false,
+          status: AndroidExportPermissionStatus.denied,
         );
-        expect(cached.$1, AndroidExportPermissionOutcome.denied);
-        expect(cached.$2, <String>['manage']);
+        expect(cached.$1, AndroidExportPermissionOutcome.granted);
+        expect(
+          cached.$2,
+          isEmpty,
+          reason: 'Android 11+ uses SAF and must never request broad storage',
+        );
+
+        final legacyPermDenied = await runRequest(
+          cachedSdkInt: 29,
+          readSdkInt: () async => fail('cached version must not be re-probed'),
+          status: AndroidExportPermissionStatus.permanentlyDenied,
+        );
+        expect(
+          legacyPermDenied.$1,
+          AndroidExportPermissionOutcome.permanentlyDenied,
+        );
+        expect(legacyPermDenied.$2, <String>['legacy']);
+      },
+    );
+  });
+
+  group('Android SAF tree URI validation', () {
+    test('accepts valid SAF tree URIs and rejects non-tree URIs', () {
+      expect(
+        isAndroidSafTreeUri(
+          'content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fwnacg',
+        ),
+        isTrue,
+      );
+      expect(
+        isAndroidSafTreeUri(
+          'content://com.android.externalstorage.documents/tree/1A2B-3C4D%3AComics',
+        ),
+        isTrue,
+      );
+      expect(isAndroidSafTreeUri(''), isFalse);
+      expect(isAndroidSafTreeUri('/storage/emulated/0/Download'), isFalse);
+      expect(
+        isAndroidSafTreeUri(
+          'content://com.android.externalstorage.documents/document/primary%3ADownload',
+        ),
+        isFalse,
+      );
+      expect(
+        isAndroidSafTreeUri(
+          ' content://com.android.externalstorage.documents/tree/primary%3ADownload',
+        ),
+        isFalse,
+      );
+    });
+
+    test(
+      'validateAndroidExportDirectory checks SAF tree URIs via callback',
+      () async {
+        const safUri =
+            'content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fwnacg';
+        expect(
+          await validateAndroidExportDirectory(
+            safUri,
+            checkSafTreeAccess: (_) async => true,
+          ),
+          ExportFolderValidationResult.valid,
+        );
+        expect(
+          await validateAndroidExportDirectory(
+            safUri,
+            checkSafTreeAccess: (_) async => false,
+          ),
+          ExportFolderValidationResult.notFound,
+        );
+        expect(
+          await validateAndroidExportDirectory(
+            safUri,
+            checkSafTreeAccess: (_) async => throw StateError('revoked'),
+          ),
+          ExportFolderValidationResult.invalidOrUnsafe,
+        );
       },
     );
   });

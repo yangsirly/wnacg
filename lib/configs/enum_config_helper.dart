@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:event/event.dart';
 import 'package:flutter/material.dart';
 
 import '../basic/commons.dart';
@@ -24,10 +23,10 @@ T parseEnumValue<T extends Enum>(String raw, List<T> values, T fallback) {
 }
 
 /// Shows a [chooseMapDialog] for [values], persists the selection via
-/// [methods.saveProperty], runs [onSelected], and broadcasts [event].
+/// [methods.saveProperty], runs [onSelected], and invokes [notify].
 ///
 /// When [onlySaveOnChange] is `true` and the selected value equals
-/// [currentValue], no property write, callback, or broadcast is performed.
+/// [currentValue], no property write, callback, or notification is performed.
 Future<T?> chooseAndSaveEnumConfig<T extends Enum>(
   BuildContext context, {
   required String title,
@@ -38,7 +37,7 @@ Future<T?> chooseAndSaveEnumConfig<T extends Enum>(
   bool onlySaveOnChange = false,
   String Function(T value)? serialize,
   FutureOr<void> Function(T value)? onSelected,
-  Event? event,
+  VoidCallback? notify,
 }) async {
   final options = <String, T>{
     for (final value in values) labelBuilder(value): value,
@@ -62,13 +61,13 @@ Future<T?> chooseAndSaveEnumConfig<T extends Enum>(
   if (onSelected != null) {
     await onSelected(selected);
   }
-  event?.broadcast();
+  notify?.call();
   return selected;
 }
 
-/// A reactive [ListTile] that rebuilds whenever any of [events] broadcasts.
+/// A reactive [ListTile] that rebuilds whenever any of [listenables] notifies.
 class EventSettingListTile extends StatefulWidget {
-  final List<Event> events;
+  final List<Listenable> listenables;
   final Key? tileKey;
   final String title;
   final String Function() subtitleBuilder;
@@ -77,7 +76,7 @@ class EventSettingListTile extends StatefulWidget {
 
   const EventSettingListTile({
     super.key,
-    required this.events,
+    required this.listenables,
     this.tileKey,
     required this.title,
     required this.subtitleBuilder,
@@ -91,72 +90,27 @@ class EventSettingListTile extends StatefulWidget {
 
 class _EventSettingListTileState extends State<EventSettingListTile> {
   @override
-  void initState() {
-    super.initState();
-    for (final event in widget.events) {
-      event.subscribe(_onChanged);
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant EventSettingListTile oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!_sameEvents(oldWidget.events, widget.events)) {
-      for (final event in oldWidget.events) {
-        event.unsubscribe(_onChanged);
-      }
-      for (final event in widget.events) {
-        event.subscribe(_onChanged);
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    for (final event in widget.events) {
-      event.unsubscribe(_onChanged);
-    }
-    super.dispose();
-  }
-
-  bool _sameEvents(List<Event> a, List<Event> b) {
-    if (identical(a, b)) {
-      return true;
-    }
-    if (a.length != b.length) {
-      return false;
-    }
-    for (var i = 0; i < a.length; i++) {
-      if (!identical(a[i], b[i])) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  void _onChanged(Object? _) {
-    if (mounted) {
-      setState(() {});
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final enabled = widget.enabledBuilder?.call() ?? true;
-    final onTap = widget.onTap;
-    return ListTile(
-      key: widget.tileKey,
-      enabled: enabled,
-      title: Text(widget.title),
-      subtitle: Text(widget.subtitleBuilder()),
-      onTap: !enabled || onTap == null
-          ? null
-          : () async {
-              await onTap(context);
-              if (mounted) {
-                setState(() {});
-              }
-            },
+    return ListenableBuilder(
+      listenable: Listenable.merge(widget.listenables),
+      builder: (BuildContext context, Widget? _) {
+        final enabled = widget.enabledBuilder?.call() ?? true;
+        final onTap = widget.onTap;
+        return ListTile(
+          key: widget.tileKey,
+          enabled: enabled,
+          title: Text(widget.title),
+          subtitle: Text(widget.subtitleBuilder()),
+          onTap: !enabled || onTap == null
+              ? null
+              : () async {
+                  await onTap(context);
+                  if (mounted) {
+                    setState(() {});
+                  }
+                },
+        );
+      },
     );
   }
 }

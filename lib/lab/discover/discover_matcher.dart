@@ -4,11 +4,11 @@ import 'package:wnacg/backend/convert.dart';
 
 import 'creator_watch.dart'
     show
+        PreparedCreatorWatchMatcher,
         WatchedArtist,
         creatorWatchMarkerBoost,
         creatorWatchTitleBoost,
-        registerCreatorWatchZhConverterProvider,
-        scoreWatchedCreatorBoost;
+        registerCreatorWatchZhConverterProvider;
 import 'discover_filter.dart';
 import 'discover_models.dart';
 import 'recommend_preference_bridge.dart';
@@ -53,6 +53,9 @@ class DiscoverTextMatcher {
     }
     return converter.convert(raw);
   }
+
+  /// Folds an already-normalized raw string using OpenCC `t2s` when available.
+  String foldRaw(String raw) => _foldRaw(raw);
 
   /// Normalizes [input] to a canonical lowercase + Simplified Chinese string
   /// when the OpenCC `t2s` dictionary is available.
@@ -505,17 +508,27 @@ class _NormalizedItemMetadata {
 /// app startup pays zero cost until Discover is opened.
 class DiscoverMatcherProvider {
   ZhConverter? _converter;
+  DiscoverTextMatcher _currentMatcher = const DiscoverTextMatcher();
   bool _loadAttempted = false;
   bool _loadFailed = false;
   Future<DiscoverTextMatcher>? _inFlight;
   DictAssetLoader? _assetLoaderOverride;
 
-  DiscoverTextMatcher get current =>
-      DiscoverTextMatcher(t2sConverter: _converter);
+  DiscoverTextMatcher get current => _currentMatcher;
 
   ZhConverter? get currentConverter => _converter;
 
   bool get loadFailed => _loadFailed;
+
+  void _setConverter(ZhConverter? converter) {
+    if (identical(_converter, converter)) {
+      return;
+    }
+    _converter = converter;
+    _currentMatcher = converter == null
+        ? const DiscoverTextMatcher()
+        : DiscoverTextMatcher(t2sConverter: converter);
+  }
 
   Future<DiscoverTextMatcher> ensureLoaded() {
     if (_converter != null || _loadAttempted) {
@@ -537,11 +550,11 @@ class DiscoverMatcherProvider {
         assetLoader: _assetLoaderOverride,
         cacheLimit: 2000,
       );
-      _converter = converter;
+      _setConverter(converter);
       _loadFailed = false;
       _loadAttempted = true;
     } catch (_) {
-      _converter = null;
+      _setConverter(null);
       _loadFailed = true;
       _loadAttempted = true;
     } finally {
@@ -556,7 +569,7 @@ class DiscoverMatcherProvider {
     bool loadFailed = false,
   }) {
     _inFlight = null;
-    _converter = converter;
+    _setConverter(converter);
     _assetLoaderOverride = assetLoader;
     _loadFailed = loadFailed;
     _loadAttempted = converter != null || loadFailed;
@@ -633,9 +646,12 @@ class DiscoverRecommendationMatcher {
         activeBridge != null && activeBridge.hasTagWeights
         ? _prepareTagWeights(activeBridge.tagWeights)
         : const <_PreparedTagWeight>[];
-    final activeWatchedArtists = watchedArtists.isEmpty
-        ? const <WatchedArtist>[]
-        : watchedArtists;
+    final preparedCreatorMatcher = watchedArtists.isEmpty
+        ? null
+        : PreparedCreatorWatchMatcher(
+            watchedArtists,
+            zhConverter: textMatcher.t2sConverter,
+          );
 
     final interests = rules.subscriptions;
     final records = <DiscoverRecommendation>[];
@@ -672,13 +688,9 @@ class DiscoverRecommendationMatcher {
               details: metadata?[evaluated.item.stableKey],
               weights: preparedTagWeights,
             );
-      final creatorResult = activeWatchedArtists.isEmpty
+      final creatorResult = preparedCreatorMatcher == null
           ? (boost: 0.0, matchedCreators: const <String>[])
-          : scoreWatchedCreatorBoost(
-              evaluated.item.comic.title,
-              activeWatchedArtists,
-              zhConverter: textMatcher.t2sConverter,
-            );
+          : preparedCreatorMatcher.scoreBoost(evaluated.item.comic.title);
       final prefScore = prefResult.score + creatorResult.boost;
       final recommendation = DiscoverRecommendation(
         item: evaluated.item,
@@ -710,7 +722,7 @@ class DiscoverRecommendationMatcher {
             : _leastLoadedInterest(record.matchedInterests, buckets);
         buckets.putIfAbsent(key, () => <DiscoverRecommendation>[]).add(record);
       }
-      if (preparedTagWeights.isNotEmpty || activeWatchedArtists.isNotEmpty) {
+      if (preparedTagWeights.isNotEmpty || preparedCreatorMatcher != null) {
         for (final bucket in buckets.values) {
           _sortByPreferenceDescStable(bucket);
         }

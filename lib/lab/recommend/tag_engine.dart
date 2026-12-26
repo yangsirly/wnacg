@@ -301,13 +301,6 @@ class TagPreferenceProfile {
   String tagKey(String rawTag) =>
       _canonicalizeWithWidth(_canonicalizer, rawTag);
 
-  bool tagsEquivalent(String a, String b) {
-    final key = tagKey(a);
-    return key.isNotEmpty && key == tagKey(b);
-  }
-
-  TagAffinity? affinityFor(String rawTag) => tagAffinities[tagKey(rawTag)];
-
   /// Prefer an observed site's spelling, then the original imported spelling.
   String tagLabel(String rawTag) {
     final key = tagKey(rawTag);
@@ -375,15 +368,6 @@ class TagPreferenceProfile {
       }
     }
     return maxAbs;
-  }
-
-  /// Normalized signed display score in `[-100, 100]` relative to
-  /// [maxAbsAffinity]. Does not alter stored [TagAffinity.score] semantics.
-  double displayScoreFor(String rawTag) {
-    return normalizeAffinityDisplayScore(
-      affinityOf(rawTag),
-      referenceMaxAbs: maxAbsAffinity,
-    );
   }
 
   /// Top positively weighted tags ordered deterministically by score desc, key asc.

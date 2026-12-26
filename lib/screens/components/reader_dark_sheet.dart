@@ -6,9 +6,10 @@ const Color kReaderDarkSheetSurfaceColor = Color(0xF21B1B1D);
 const double kReaderDarkSheetTopRadius = 24.0;
 
 /// Builds a high-contrast Material 2 dark [ThemeData] for reader bottom sheets
-/// (`_SettingPanel` and `_AiReaderPanel`), preserving luminance-checked custom
-/// accent colors from [AppAppearanceTheme] and falling back to white when the
-/// accent luminance is 0.2 or lower.
+/// (`_onOpenBrightnessSheet`, `_ChapterDrawerSheet`, `_SettingPanel`, and
+/// `_AiReaderPanel`), preserving luminance-checked custom accent colors from
+/// [AppAppearanceTheme] and falling back to white when the accent luminance is
+/// 0.2 or lower.
 ThemeData buildReaderDarkSheetTheme(ThemeData base) {
   final baseScheme = base.colorScheme;
   final hasCustomAccent =
@@ -140,8 +141,33 @@ ButtonStyle buildReaderDarkSegmentedButtonStyle(ColorScheme scheme) {
   );
 }
 
+/// Shared modal presentation helper for comic reader dark bottom sheets so
+/// every sheet uses a transparent barrier-free surface, zero elevation, and
+/// full-width constraints on wide and landscape viewports.
+Future<T?> showReaderDarkBottomSheet<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+  bool isScrollControlled = false,
+  bool isDismissible = true,
+  bool enableDrag = true,
+  bool useRootNavigator = false,
+}) {
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: isScrollControlled,
+    isDismissible: isDismissible,
+    enableDrag: enableDrag,
+    useRootNavigator: useRootNavigator,
+    backgroundColor: Colors.transparent,
+    elevation: 0,
+    constraints: const BoxConstraints(maxWidth: double.infinity),
+    builder: builder,
+  );
+}
+
 /// Shared dark-sheet chrome wrapper used by comic reader modal bottom sheets
-/// (`_SettingPanel` and `_AiReaderPanel`).
+/// (`_onOpenBrightnessSheet`, `_ChapterDrawerSheet`, `_SettingPanel`, and
+/// `_AiReaderPanel`).
 class ReaderDarkSheetChrome extends StatelessWidget {
   final Widget child;
   final Key? dragHandleKey;

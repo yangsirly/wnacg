@@ -811,6 +811,52 @@ class RecommendFolderSnapshot {
   );
 }
 
+/// Read-only, deterministic result of planning an exclusion addition against
+/// current [RecommendImportedTags] using a [TagCanonicalizer] and enforcing
+/// [maxRecommendExcludedTags].
+class RecommendExcludePlan {
+  /// Resulting normalized tags if the admitted exclusions are persisted.
+  final RecommendImportedTags tags;
+
+  /// Newly admitted excluded tags in order (empty when blocked or unchanged).
+  final List<String> admittedTags;
+
+  /// Number of valid unique incoming tags (deduplicated by canonicalizer).
+  final int validInputCount;
+
+  /// Number of valid unique incoming tags already present in `excludedTags`.
+  final int alreadyExcludedCount;
+
+  /// Number of unique new excluded tags omitted due to
+  /// [maxRecommendExcludedTags].
+  final int skippedExcludedCount;
+
+  /// Number of unique ordered tags removed because they conflicted with an
+  /// admitted excluded tag.
+  final int conflictDroppedOrderedCount;
+
+  const RecommendExcludePlan({
+    required this.tags,
+    this.admittedTags = const <String>[],
+    this.validInputCount = 0,
+    this.alreadyExcludedCount = 0,
+    this.skippedExcludedCount = 0,
+    this.conflictDroppedOrderedCount = 0,
+  });
+
+  bool get hasValidInput => validInputCount > 0;
+
+  bool get allAlreadyExcluded =>
+      validInputCount > 0 &&
+      admittedTags.isEmpty &&
+      skippedExcludedCount == 0 &&
+      alreadyExcludedCount > 0;
+
+  bool get isBlockedByCap => admittedTags.isEmpty && skippedExcludedCount > 0;
+
+  bool get hasChanges => admittedTags.isNotEmpty;
+}
+
 /// Read-only, deterministic result of planning an import against current
 /// [RecommendImportedTags] in either merge or replace mode.
 class RecommendImportPlan {
@@ -1003,6 +1049,74 @@ class RecommendImportedTags {
       skippedExcludedCount: skippedExcludedCount,
       skippedOrderedCount: skippedOrderedCount,
       conflictDroppedOrderedCount: conflictKeys.length,
+    );
+  }
+
+  /// Plans adding one or more [tags] to [excludedTags] using [canonicalizer]
+  /// and enforcing [maxRecommendExcludedTags], backed by [planImport].
+  RecommendExcludePlan planExcludeTags({
+    required Iterable<String> tags,
+    TagCanonicalizer canonicalizer = defaultCanonicalizeTag,
+  }) {
+    final validIncoming = normalizeRecommendTagListUnbounded(
+      tags,
+      canonicalizer: canonicalizer,
+    );
+    if (validIncoming.isEmpty) {
+      return RecommendExcludePlan(tags: this);
+    }
+
+    final existingExcluded = normalizeRecommendTagList(
+      excludedTags,
+      maxCount: maxRecommendExcludedTags,
+      canonicalizer: canonicalizer,
+    );
+    final existingExcludedKeys = <String>{
+      for (final tag in existingExcluded)
+        _canonicalRecommendTagKey(tag, canonicalizer),
+    };
+
+    final candidateNewTags = <String>[];
+    var alreadyExcludedCount = 0;
+    for (final tag in validIncoming) {
+      final key = _canonicalRecommendTagKey(tag, canonicalizer);
+      if (existingExcludedKeys.contains(key)) {
+        alreadyExcludedCount++;
+      } else {
+        candidateNewTags.add(tag);
+      }
+    }
+
+    if (candidateNewTags.isEmpty) {
+      return RecommendExcludePlan(
+        tags: this,
+        validInputCount: validIncoming.length,
+        alreadyExcludedCount: alreadyExcludedCount,
+      );
+    }
+
+    final importPlan = planImport(
+      newOrderedTags: const <String>[],
+      newExcludedTags: candidateNewTags,
+      replace: false,
+      canonicalizer: canonicalizer,
+    );
+
+    final admittedTags = List<String>.unmodifiable(<String>[
+      for (final tag in importPlan.tags.excludedTags)
+        if (!existingExcludedKeys.contains(
+          _canonicalRecommendTagKey(tag, canonicalizer),
+        ))
+          tag,
+    ]);
+
+    return RecommendExcludePlan(
+      tags: importPlan.tags,
+      admittedTags: admittedTags,
+      validInputCount: validIncoming.length,
+      alreadyExcludedCount: alreadyExcludedCount,
+      skippedExcludedCount: importPlan.skippedExcludedCount,
+      conflictDroppedOrderedCount: importPlan.conflictDroppedOrderedCount,
     );
   }
 

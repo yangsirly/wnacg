@@ -7,10 +7,14 @@ import 'package:wnacg/basic/commons.dart' show defaultToast;
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/themes.dart' show simpleModeEnabled;
+import 'package:wnacg/lab/discover/discover_store.dart'
+    show normalizeDiscoverOrigin;
+import 'package:wnacg/lab/discover/feed_personalization_coordinator.dart';
 import 'package:wnacg/screens/browser_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/search_screen.dart';
 
+import 'components/comic_quick_action_sheet.dart';
 import 'components/content_error.dart';
 import 'components/content_loading.dart';
 import 'components/detail_cover_motion.dart';
@@ -73,7 +77,7 @@ class _HomeScreenState extends State<HomeScreen>
   void initState() {
     super.initState();
     _loadedHost = host;
-    hostEvent.subscribe(_onHostChanged);
+    hostEvent.addListener(_onHostChanged);
     _quickResume = QuickResumeRefreshController(
       owner: 'home',
       onStateChanged: () {
@@ -95,11 +99,11 @@ class _HomeScreenState extends State<HomeScreen>
   void dispose() {
     _loadSeq++;
     _quickResume.dispose();
-    hostEvent.unsubscribe(_onHostChanged);
+    hostEvent.removeListener(_onHostChanged);
     super.dispose();
   }
 
-  void _onHostChanged(_) {
+  void _onHostChanged() {
     if (!mounted) {
       return;
     }
@@ -129,11 +133,26 @@ class _HomeScreenState extends State<HomeScreen>
     }
     try {
       final fetched = await home_backend.fetchHomePage(host: targetHost);
-      if (!mounted || seq != _loadSeq) {
+      if (!mounted ||
+          seq != _loadSeq ||
+          normalizeDiscoverOrigin(targetHost) !=
+              normalizeDiscoverOrigin(host)) {
+        return;
+      }
+      final personalized = await feedPersonalizationCoordinator
+          .personalizeHomePage(
+            origin: targetHost,
+            pageResult: fetched,
+            isStillCurrent: () => mounted && seq == _loadSeq,
+          );
+      if (!mounted ||
+          seq != _loadSeq ||
+          normalizeDiscoverOrigin(targetHost) !=
+              normalizeDiscoverOrigin(host)) {
         return;
       }
       setState(() {
-        _result = fetched;
+        _result = personalized;
         _loading = false;
         _error = null;
       });
@@ -228,6 +247,7 @@ class _HomeScreenState extends State<HomeScreen>
             icon: const Icon(Icons.category_outlined),
           ),
         ],
+        onDiscovery: () => openRecommendDiscoveryScreen(context),
         onSearch: _openSearch,
       ),
       body: _buildBody(context),
@@ -404,6 +424,11 @@ class _HomeComicCard extends StatelessWidget {
                     source: coverHandle,
                     builder: (BuildContext context) =>
                         ComicInfoScreen(item.comic),
+                  );
+                },
+                onLongPress: () {
+                  unawaited(
+                    showComicQuickActionSheet(context, comic: item.comic),
                   );
                 },
                 child: Column(

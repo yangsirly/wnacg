@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/convert.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/lab/discover/discover_access.dart';
@@ -30,6 +31,30 @@ class _RejectHttpOverrides extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
     throw const SocketException('Direct network calls disabled in test');
+  }
+}
+
+class _CountingZhConverter implements ZhConverter {
+  final ZhConverter _inner;
+  final Map<String, int> callsByInput = <String, int>{};
+  int totalCalls = 0;
+
+  _CountingZhConverter(this._inner);
+
+  @override
+  int get cacheLimit => _inner.cacheLimit;
+
+  @override
+  int get cacheLength => _inner.cacheLength;
+
+  @override
+  void clearCache() => _inner.clearCache();
+
+  @override
+  String convert(String input) {
+    totalCalls++;
+    callsByInput.update(input, (count) => count + 1, ifAbsent: () => 1);
+    return _inner.convert(input);
   }
 }
 
@@ -388,6 +413,221 @@ void main() {
 
         // Bridge never writes to DiscoverRuleRepository.
         expect(writeCount, equals(writesBeforeBridge));
+      },
+    );
+
+    test(
+      'pre-indexed BridgedDiscoverExclusions preserves all targets, script folding, keepException overrides, and edge cases',
+      () {
+        final zhConverter = ZhConverter.fromDictionaries(
+          phrasesText: '獵奇\t猎奇\n漢化\t汉化\n精校\t精校\n完結\t完结\n',
+          charactersText: '獵\t猎\n漢\t汉\n體\t体\n',
+        );
+        final bridged = BridgedDiscoverExclusions(
+          active: true,
+          accountScope: 'guest',
+          origin: 'https://mirror-a.example.test',
+          matcher: DiscoverTextMatcher(t2sConverter: zhConverter),
+          rules: const <DiscoverRule>[
+            DiscoverRule(
+              id: 'e_work',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '777',
+              target: DiscoverRuleTarget.workDislike,
+            ),
+            DiscoverRule(
+              id: 'e_work_zero',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '0',
+              target: DiscoverRuleTarget.workDislike,
+            ),
+            DiscoverRule(
+              id: 'e_series',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '汉化',
+              target: DiscoverRuleTarget.seriesDislike,
+            ),
+            DiscoverRule(
+              id: 'e_tag',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '猎奇',
+              target: DiscoverRuleTarget.tag,
+            ),
+            DiscoverRule(
+              id: 'e_uploader',
+              kind: DiscoverRuleKind.exclude,
+              keyword: 'uid_bad',
+              target: DiscoverRuleTarget.uploader,
+            ),
+            DiscoverRule(
+              id: 'e_completed',
+              kind: DiscoverRuleKind.exclude,
+              keyword: 'completed',
+              target: DiscoverRuleTarget.completed,
+            ),
+            DiscoverRule(
+              id: 'e_blank',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '   ',
+              target: DiscoverRuleTarget.tag,
+            ),
+            DiscoverRule(
+              id: 'k_tag',
+              kind: DiscoverRuleKind.keepException,
+              keyword: '保留体',
+              target: DiscoverRuleTarget.tag,
+            ),
+          ],
+        );
+
+        // Non-positive workId is ignored even if '0' is in rules.
+        expect(bridged.isExcluded(workId: 0, title: '正常'), isFalse);
+        expect(bridged.isExcluded(workId: -1, title: '正常'), isFalse);
+
+        // Positive workDislike matches and can be rescued by keepException tag (via T2S folding).
+        expect(bridged.isExcluded(workId: 777, title: '正常'), isTrue);
+        expect(
+          bridged.isExcluded(
+            workId: 777,
+            title: '正常',
+            knownTags: const <String>['保留體'],
+          ),
+          isFalse,
+        );
+
+        // seriesDislike matches title via T2S folding.
+        expect(bridged.isExcluded(workId: 10, title: '[漢化] 作品'), isTrue);
+
+        // tag matches via T2S folding and ignores blank tags.
+        expect(
+          bridged.isExcluded(
+            workId: 11,
+            title: '正常',
+            knownTags: const <String>['  ', '獵奇'],
+          ),
+          isTrue,
+        );
+
+        // uploader matches uploaderUid.
+        expect(
+          bridged.isExcluded(workId: 12, title: '正常', uploaderUid: 'UID_BAD'),
+          isTrue,
+        );
+
+        // completed matches when completed == true or detailMetadata.completed == true.
+        expect(
+          bridged.isExcluded(workId: 13, title: '正常', completed: true),
+          isTrue,
+        );
+        expect(
+          bridged.isExcluded(workId: 14, title: '正常', completed: false),
+          isFalse,
+        );
+        expect(
+          bridged.isExcluded(
+            workId: 15,
+            title: '正常',
+            detailMetadata: const DiscoverDetailMetadata(completed: true),
+          ),
+          isTrue,
+        );
+
+        // Empty const instance remains inactive.
+        expect(BridgedDiscoverExclusions.empty.isEmpty, isTrue);
+        expect(BridgedDiscoverExclusions.empty.hasExclusions, isFalse);
+      },
+    );
+
+    test(
+      'folds each unique tag at most once per isExcluded call across multiple tag rules and short-circuits workDislike',
+      () {
+        final counting = _CountingZhConverter(
+          ZhConverter.fromDictionaries(
+            phrasesText: '獵奇\t猎奇\n保留\t保留\n',
+            charactersText: '獵\t猎\n體\t体\n',
+          ),
+        );
+        final bridged = BridgedDiscoverExclusions(
+          active: true,
+          matcher: DiscoverTextMatcher(t2sConverter: counting),
+          rules: <DiscoverRule>[
+            const DiscoverRule(
+              id: 'e_work',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '900',
+              target: DiscoverRuleTarget.workDislike,
+            ),
+            for (var i = 0; i < 12; i++)
+              DiscoverRule(
+                id: 'e_tag_$i',
+                kind: DiscoverRuleKind.exclude,
+                keyword: '屏蔽标签$i',
+                target: DiscoverRuleTarget.tag,
+              ),
+            const DiscoverRule(
+              id: 'e_tag_match',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '猎奇',
+              target: DiscoverRuleTarget.tag,
+            ),
+            for (var i = 0; i < 5; i++)
+              DiscoverRule(
+                id: 'k_tag_$i',
+                kind: DiscoverRuleKind.keepException,
+                keyword: '例外标签$i',
+                target: DiscoverRuleTarget.tag,
+              ),
+          ],
+        );
+
+        counting.callsByInput.clear();
+        counting.totalCalls = 0;
+
+        // Tag appears in both knownTags and detailMetadata.tags with extra spaces,
+        // and there are 13 tag exclude rules + 5 tag keep-exception rules.
+        final excluded = bridged.isExcluded(
+          workId: 100,
+          title: '普通标题',
+          knownTags: const <String>['普通標籤A', '  普通標籤A  ', '獵奇'],
+          detailMetadata: const DiscoverDetailMetadata(
+            tags: <String>['普通標籤A', '普通標籤B'],
+          ),
+        );
+        expect(excluded, isTrue);
+        // Each unique normalized tag is folded at most once across all 18 tag rules.
+        expect(counting.callsByInput['普通標籤a'], 1);
+        expect(counting.callsByInput['普通標籤b'], 1);
+        expect(counting.callsByInput['獵奇'], 1);
+
+        // workDislike with no keep-exceptions short-circuits with zero ZhConverter calls.
+        final noExceptionBridge = BridgedDiscoverExclusions(
+          active: true,
+          matcher: DiscoverTextMatcher(t2sConverter: counting),
+          rules: const <DiscoverRule>[
+            DiscoverRule(
+              id: 'e_work',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '900',
+              target: DiscoverRuleTarget.workDislike,
+            ),
+            DiscoverRule(
+              id: 'e_tag',
+              kind: DiscoverRuleKind.exclude,
+              keyword: '猎奇',
+              target: DiscoverRuleTarget.tag,
+            ),
+          ],
+        );
+        counting.totalCalls = 0;
+        expect(
+          noExceptionBridge.isExcluded(
+            workId: 900,
+            title: '繁體標題',
+            knownTags: const <String>['繁體標籤1', '繁體標籤2'],
+          ),
+          isTrue,
+        );
+        expect(counting.totalCalls, 0);
       },
     );
   });

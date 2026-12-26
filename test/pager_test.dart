@@ -183,7 +183,7 @@ void main() {
         );
         await initPagerControllerMode();
       });
-      currentPagerControllerModeEvent.broadcast();
+      currentPagerControllerModeEvent.value++;
       await tester.pump();
       await tester.pump();
       expect(tester.takeException(), isNull);

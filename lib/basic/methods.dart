@@ -202,10 +202,6 @@ class Methods {
     return offline.buildOfflineDownloadCoverUri(comicId);
   }
 
-  String offlineDownloadPageUri(int comicId, int pageIndex) {
-    return offline.buildOfflineDownloadPageUri(comicId, pageIndex);
-  }
-
   Future<ComicPagesResult> offlineDownloadPages(int comicId) {
     return offline.loadOfflineDownloadPages(comicId);
   }
@@ -252,6 +248,10 @@ class Methods {
 
   Future saveChapterProgress(int id, int initRank) {
     return history.saveChapterProgress(id, initRank);
+  }
+
+  Future<void> saveChapterProgressBatch(Iterable<int> ids, int initRank) {
+    return history.saveChapterProgressBatch(ids, initRank);
   }
 
   Future<int> loadViewLog(int id) {
@@ -498,14 +498,6 @@ class Methods {
     );
   }
 
-  Future<String> iosGetDocumentDir() async {
-    return await _channel.invokeMethod('iosGetDocumentDir', '');
-  }
-
-  Future<String> iosGetApplicationSupportDir() async {
-    return await _channel.invokeMethod('iosGetApplicationSupportDir');
-  }
-
   Future<FetchComicResult> fetchHistory(int id) {
     return history.fetchHistory(id);
   }
@@ -514,5 +506,13 @@ class Methods {
 
   Future clearHistoryById(int id) {
     return history.clearHistoryById(id);
+  }
+
+  Future<void> clearHistoryByIds(Iterable<int> ids) {
+    return history.clearHistoryByIds(ids);
+  }
+
+  Future<String> iosGetDocumentDir() async {
+    return await _channel.invokeMethod('iosGetDocumentDir', '');
   }
 }

@@ -9,8 +9,19 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/export.dart'
-    show ExportException, cleanupOrphanExportTempFiles;
+    show
+        ExportCancelToken,
+        ExportCancelledException,
+        ExportException,
+        ExportProgress,
+        ExportProgressCallback,
+        cleanupOrphanExportTempFiles;
+import 'package:wnacg/backend/export_path_policy.dart'
+    show AndroidExportPermissionOutcome;
+import 'package:wnacg/backend/saf_export.dart';
 import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/screens/exporting_screen.dart';
 import 'package:wnacg/screens/exports_screen.dart';
 
@@ -41,6 +52,7 @@ class _FakeFilePicker extends FilePicker {
 
   final Future<String?> Function() _onGetDirectoryPath;
   int callCount = 0;
+  String? lastInitialDirectory;
 
   @override
   Future<String?> getDirectoryPath({
@@ -49,6 +61,7 @@ class _FakeFilePicker extends FilePicker {
     String? initialDirectory,
   }) {
     callCount++;
+    lastInitialDirectory = initialDirectory;
     return _onGetDirectoryPath();
   }
 }
@@ -156,6 +169,9 @@ void main() {
   });
 
   tearDown(() async {
+    debugExportIsAndroidOverride = null;
+    debugExportAndroidSdkIntOverride = null;
+    debugSafExportBridgeOverride = null;
     if (originalPicker != null) {
       FilePicker.platform = originalPicker!;
     }
@@ -391,7 +407,11 @@ void main() {
         p.join(outDir.path, 'Book One Done.cbz'),
       ).readAsBytesSync();
       final decoded = ZipDecoder().decodeBytes(cbzBytes, verify: true);
-      expect(decoded.files.where((f) => f.isFile).length, 1);
+      final cbzEntries = decoded.files
+          .where((f) => f.isFile)
+          .map((f) => f.name)
+          .toList();
+      expect(cbzEntries, equals(<String>['0001.jpg', 'ComicInfo.xml']));
 
       // Back navigation works immediately once cancelled.
       await navKey.currentState!.maybePop();
@@ -1005,7 +1025,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(ExportingScreen), findsNothing);
 
-      // Error recovery: missing comic fails -> Retry (same folder) and Change Folder work.
+      // Error recovery: missing comic fails -> remembered folder starts in one
+      // tap without reopening picker, Retry keeps same folder, Change Folder opens picker.
       pickerCalls = 0;
       nextPickedPath = outDir1.path;
       navKey.currentState!.push(
@@ -1014,6 +1035,16 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 5));
+        if (find.text('已记住此文件夹').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(find.byKey(exportingDestinationCardKey), findsOneWidget);
 
       await tester.tap(find.byKey(exportingZipFormatCardKey));
       await tester.pump();
@@ -1026,7 +1057,7 @@ void main() {
           break;
         }
       }
-      expect(pickerCalls, 1);
+      expect(pickerCalls, 0);
       expect(find.byKey(exportingRetryButtonKey), findsOneWidget);
       expect(find.byKey(exportingChangeFolderButtonKey), findsOneWidget);
       expect(find.byKey(exportingErrorBackButtonKey), findsOneWidget);
@@ -1043,7 +1074,7 @@ void main() {
           break;
         }
       }
-      expect(pickerCalls, 1);
+      expect(pickerCalls, 0);
 
       // Change folder re-opens picker.
       nextPickedPath = outDir2.path;
@@ -1058,7 +1089,7 @@ void main() {
           break;
         }
       }
-      expect(pickerCalls, 2);
+      expect(pickerCalls, 1);
 
       // Back button pops cleanly.
       await tester.tap(find.byKey(exportingErrorBackButtonKey));
@@ -1066,6 +1097,540 @@ void main() {
       expect(find.byType(ExportingScreen), findsNothing);
     },
   );
+
+  testWidgets(
+    'ExportingScreen on Android 11+ shows remembered SAF folder card, exports in one tap, and recovers from revoked grant',
+    (WidgetTester tester) async {
+      final storageRoot = createTempDirSync('ui_saf_storage_');
+      final safTargetDir1 = createTempDirSync('ui_saf_target1_');
+      final safTargetDir2 = createTempDirSync('ui_saf_target2_');
+      const safUri1 =
+          'content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fwnacg';
+      const safUri2 =
+          'content://com.android.externalstorage.documents/tree/primary%3ADocuments%2Fcomics';
+
+      await tester.runAsync(() async {
+        await initStorage(root: storageRoot.path);
+        await seedDownload(
+          id: 701,
+          title: 'Android SAF Comic',
+          pageCount: 1,
+          pageDown: 1,
+        );
+        await saveExportDestination(
+          const SavedExportDestination(
+            mode: ExportDestinationMode.safTree,
+            target: safUri1,
+            displayLabel: 'Download / wnacg',
+          ),
+        );
+      });
+
+      debugExportIsAndroidOverride = true;
+      debugExportAndroidSdkIntOverride = 34;
+
+      var pickCalls = 0;
+      var accessible = true;
+      var activeTargetDir = safTargetDir1;
+      String nextPickedUri = safUri2;
+      String nextPickedLabel = 'Documents / comics';
+
+      debugSafExportBridgeOverride = _FakeWidgetSafBridge(
+        onPick: () async {
+          pickCalls++;
+          return SafPickedTree(
+            treeUri: nextPickedUri,
+            displayLabel: nextPickedLabel,
+          );
+        },
+        onCheckAccess: (String uri) async {
+          if (uri == safUri1 && !accessible) {
+            return const SafTreeAccessResult(
+              accessible: false,
+              displayLabel: 'Download / wnacg',
+              reason: 'revoked',
+            );
+          }
+          return SafTreeAccessResult(
+            accessible: true,
+            displayLabel: uri == safUri1
+                ? 'Download / wnacg'
+                : 'Documents / comics',
+          );
+        },
+        resolveTargetDir: () => activeTargetDir,
+      );
+
+      // 1. Reopening ExportingScreen shows remembered SAF card and exports in one tap.
+      await tester.pumpWidget(
+        const MaterialApp(home: ExportingScreen(<int>[701])),
+      );
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 5));
+        if (find.text('Download / wnacg').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      expect(find.byKey(exportingDestinationCardKey), findsOneWidget);
+      expect(find.text('Download / wnacg'), findsOneWidget);
+      expect(find.text('已记住此文件夹 · 无需全部文件访问权限'), findsOneWidget);
+      expect(find.text('点击格式即可直接导出到上方文件夹'), findsOneWidget);
+      expect(find.text('通过系统文件夹授权安全写入，随时可在上方更换目标位置'), findsOneWidget);
+
+      await tester.tap(find.byKey(exportingCbzFormatCardKey));
+      await tester.pump();
+      for (var i = 0; i < 400; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 5));
+        if (find.text('导出完成').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      expect(pickCalls, 0);
+      expect(find.text('导出完成'), findsOneWidget);
+      expect(find.text('Download / wnacg'), findsOneWidget);
+      expect(find.textContaining('content://'), findsNothing);
+      expect(
+        safTargetDir1.listSync().map((e) => p.basename(e.path)).toList(),
+        equals(<String>['Android SAF Comic.cbz']),
+      );
+
+      // 2. Revoked permission recovery: clears broken status, notifies, and opens SAF picker in one step.
+      accessible = false;
+      activeTargetDir = safTargetDir2;
+      await tester.pumpWidget(
+        MaterialApp(home: ExportingScreen(const <int>[701], key: UniqueKey())),
+      );
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 5));
+        if (find.text('Download / wnacg').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      await tester.tap(find.byKey(exportingZipFormatCardKey));
+      await tester.pump();
+      for (var i = 0; i < 400; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 5));
+        if (find.text('导出完成').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      expect(pickCalls, 1);
+      expect(find.text('导出完成'), findsOneWidget);
+      expect(find.text('Documents / comics'), findsOneWidget);
+      expect(find.textContaining('content://'), findsNothing);
+      expect(
+        safTargetDir2.listSync().map((e) => p.basename(e.path)).toList(),
+        equals(<String>['Android SAF Comic.jpegs.zip']),
+      );
+
+      // Clear toast timers cleanly.
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'ExportingScreen cancelled state offers Material 3 retry, change-folder, and back actions without re-selecting comics',
+    (WidgetTester tester) async {
+      final outDir1 = createTempDirSync('ui_cancel_recover_1_');
+      final outDir2 = createTempDirSync('ui_cancel_recover_2_');
+
+      var pickerCalls = 0;
+      String? nextPickedPath = outDir1.path;
+      FilePicker.platform = _FakeFilePicker(() async {
+        pickerCalls++;
+        return nextPickedPath;
+      });
+
+      final exportedFolders = <String>[];
+      final exportedIds = <List<int>>[];
+      var attempt = 0;
+      final navKey = GlobalKey<NavigatorState>();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => ExportingScreen(
+                        const <int>[701, 702],
+                        isAndroidForTest: false,
+                        isIOSForTest: false,
+                        exportToDirForTest:
+                            (
+                              String folder,
+                              List<int> comicIds,
+                              int exportType, {
+                              ExportCancelToken? cancelToken,
+                              ExportProgressCallback? onProgress,
+                            }) async {
+                              attempt++;
+                              exportedFolders.add(folder);
+                              exportedIds.add(List<int>.of(comicIds));
+                              if (attempt <= 2) {
+                                throw const ExportCancelledException(
+                                  'Export cancelled.',
+                                  1,
+                                  false,
+                                );
+                              }
+                            },
+                      ),
+                    ),
+                  );
+                },
+                child: const Text('open_cancel_recovery'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('open_cancel_recovery'));
+      await tester.pumpAndSettle();
+
+      // 1. First export is cancelled -> Material 3 cancelled screen renders.
+      await tester.tap(find.byKey(exportingCbzFormatCardKey));
+      await tester.pumpAndSettle();
+
+      expect(pickerCalls, 1);
+      expect(find.byIcon(Icons.cancel_outlined), findsOneWidget);
+      expect(find.text('导出已取消'), findsOneWidget);
+      expect(find.text('已取消 · CBZ 漫画包'), findsOneWidget);
+      expect(find.textContaining('已保留 1 部已完成导出的漫画'), findsOneWidget);
+      expect(find.byKey(exportingRetryButtonKey), findsOneWidget);
+      expect(find.byKey(exportingChangeFolderButtonKey), findsOneWidget);
+      expect(find.byKey(exportingCancelledBackButtonKey), findsOneWidget);
+
+      // 2. Retry reuses the same folder without reopening picker and keeps comic IDs.
+      await tester.tap(find.byKey(exportingRetryButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(pickerCalls, 1);
+      expect(exportedFolders, <String>[outDir1.path, outDir1.path]);
+      expect(exportedIds.last, const <int>[701, 702]);
+      expect(find.text('导出已取消'), findsOneWidget);
+
+      // 3. Change folder reopens picker and completes export to the new folder.
+      nextPickedPath = outDir2.path;
+      await tester.tap(find.byKey(exportingChangeFolderButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(pickerCalls, 2);
+      expect(exportedFolders, <String>[
+        outDir1.path,
+        outDir1.path,
+        outDir2.path,
+      ]);
+      expect(find.text('导出完成'), findsOneWidget);
+
+      // 4. Back button on cancelled screen pops cleanly.
+      await tester.tap(find.byKey(exportingDoneButtonKey));
+      await tester.pumpAndSettle();
+      expect(find.byType(ExportingScreen), findsNothing);
+
+      attempt = 0;
+      await tester.tap(find.text('open_cancel_recovery'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(exportingCbzFormatCardKey));
+      await tester.pumpAndSettle();
+      expect(find.text('导出已取消'), findsOneWidget);
+      await tester.tap(find.byKey(exportingCancelledBackButtonKey));
+      await tester.pumpAndSettle();
+      expect(find.byType(ExportingScreen), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'ExportingScreen opens app settings dialog on Android permanent denial and shows toast on normal denial',
+    (WidgetTester tester) async {
+      var openSettingsCalls = 0;
+      var permissionOutcome = AndroidExportPermissionOutcome.permanentlyDenied;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ExportingScreen(
+            const <int>[711],
+            isAndroidForTest: true,
+            isIOSForTest: false,
+            requestAndroidPermissionForTest: () async => permissionOutcome,
+            openAppSettingsForTest: () async {
+              openSettingsCalls++;
+              return true;
+            },
+          ),
+        ),
+      );
+
+      // Permanent denial opens settings guidance dialog and invokes openAppSettings.
+      await tester.tap(find.byKey(exportingZipFormatCardKey));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(exportingPermissionSettingsDialogKey), findsOneWidget);
+      expect(find.text('需要存储权限'), findsOneWidget);
+      expect(find.byKey(exportingOpenSettingsButtonKey), findsOneWidget);
+
+      await tester.tap(find.byKey(exportingOpenSettingsButtonKey));
+      await tester.pumpAndSettle();
+      expect(openSettingsCalls, 1);
+      expect(find.byKey(exportingPermissionSettingsDialogKey), findsNothing);
+
+      // Normal denial shows toast without opening settings dialog.
+      permissionOutcome = AndroidExportPermissionOutcome.denied;
+      await tester.tap(find.byKey(exportingZipFormatCardKey));
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(exportingPermissionSettingsDialogKey), findsNothing);
+      expect(find.text('申请权限被拒绝'), findsOneWidget);
+      expect(openSettingsCalls, 1);
+
+      // Flush toast timer.
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'ExportingScreen hides raw iOS sandbox path and copy button on completion',
+    (WidgetTester tester) async {
+      const fakeSandboxPath =
+          '/var/mobile/Containers/Data/Application/1234-5678/Documents';
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ExportingScreen(
+            const <int>[721],
+            isAndroidForTest: false,
+            isIOSForTest: true,
+            iosGetDocumentDirForTest: () async => fakeSandboxPath,
+            exportToDirForTest:
+                (
+                  String folder,
+                  List<int> comicIds,
+                  int exportType, {
+                  ExportCancelToken? cancelToken,
+                  ExportProgressCallback? onProgress,
+                }) async {},
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(exportingPdfFormatCardKey));
+      await tester.pumpAndSettle();
+
+      // Confirm iOS export dialog.
+      expect(find.text('您确认导出吗'), findsOneWidget);
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('导出完成'), findsOneWidget);
+      expect(find.textContaining('文件'), findsWidgets);
+      expect(find.textContaining(fakeSandboxPath), findsNothing);
+      expect(find.byKey(exportingCopyPathButtonKey), findsNothing);
+      expect(find.byKey(exportingDoneButtonKey), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'ExportingScreen displays preflight validation copy before progress and converts active and failed titles via CcText',
+    (WidgetTester tester) async {
+      final outDir = createTempDirSync('ui_preflight_cc_');
+      FilePicker.platform = _FakeFilePicker(() async => outDir.path);
+
+      resetContentConvertForTest(
+        assetLoader: (String path) async => '漫画\t漫畫\n测试\t測試\n',
+      );
+      await setContentConvertMode(ContentConvertMode.s2t, persist: false);
+      addTearDown(() {
+        resetContentConvertForTest();
+      });
+
+      final preflightGate = Completer<void>();
+      final failGate = Completer<void>();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ExportingScreen(
+            const <int>[801],
+            isAndroidForTest: false,
+            isIOSForTest: false,
+            exportToDirForTest:
+                (
+                  String folder,
+                  List<int> comicIds,
+                  int exportType, {
+                  ExportCancelToken? cancelToken,
+                  ExportProgressCallback? onProgress,
+                }) async {
+                  await preflightGate.future;
+                  onProgress?.call(
+                    const ExportProgress(
+                      completedComics: 0,
+                      totalComics: 1,
+                      currentComicId: 801,
+                      currentComicTitle: '测试漫画标题',
+                      currentPage: 1,
+                      totalPages: 3,
+                    ),
+                  );
+                  await failGate.future;
+                  throw const ExportException(
+                    'Failed to decode image for comic 801 page 0.',
+                  );
+                },
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(exportingCbzFormatCardKey));
+      await tester.pump();
+      await tester.pump();
+
+      // Preflight stage copy is visible while _progress == null.
+      expect(find.text('导出中...'), findsOneWidget);
+      expect(find.byKey(exportingPreflightStatusKey), findsOneWidget);
+      expect(find.textContaining('正在校验'), findsOneWidget);
+
+      // Emit first progress -> preflight copy disappears and active title is converted via CcText.
+      preflightGate.complete();
+      await tester.pump();
+
+      expect(find.byKey(exportingPreflightStatusKey), findsNothing);
+      expect(find.text('測試漫畫标题'), findsOneWidget);
+      expect(find.text('测试漫画标题'), findsNothing);
+
+      // Fail export -> failed comic details also render converted title via CcText.
+      failGate.complete();
+      await tester.pumpAndSettle();
+
+      expect(find.text('导出失败'), findsOneWidget);
+      expect(find.textContaining('《測試漫畫标题》'), findsOneWidget);
+      expect(find.textContaining('《测试漫画标题》'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'ExportsScreen keeps static AppBar title, disables confirm at zero selection, and displays sizeBytes',
+    (WidgetTester tester) async {
+      final exportables = <ComicDownloadDto>[
+        ComicDownloadDto(
+          id: 901,
+          host: 'https://offline.invalid',
+          cover: '',
+          title: 'Sized Comic One',
+          status: 1,
+          coverDownload: true,
+          fetchedInfo: true,
+          fetchPage: true,
+          pageCount: 10,
+          pageDown: 10,
+          deleting: false,
+          coverPath: '',
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ExportsScreen(
+            loadDownloadsForTest: () async =>
+                ComicDownloadsRes(downloads: exportables),
+            loadDownloadSizesForTest: (List<int> ids) async => <int, int>{
+              901: 3 * 1024 * 1024,
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Static AppBar title, single selection count in bar, confirm disabled at 0 selected.
+      expect(find.text('导出'), findsOneWidget);
+      expect(find.text('已选 0 / 1 部可导出漫画'), findsOneWidget);
+      final confirmBefore = tester.widget<IconButton>(
+        find.byKey(exportsConfirmButtonKey),
+      );
+      expect(confirmBefore.onPressed, isNull);
+
+      // Size bytes displayed on DownloadInfoCard.
+      expect(find.byKey(const Key('DOWNLOAD_CARD_SIZE_901')), findsOneWidget);
+      expect(find.text('3.00 MB'), findsOneWidget);
+
+      // Selecting comic enables confirm while AppBar title stays static.
+      await tester.tap(find.text('Sized Comic One'));
+      await tester.pump();
+      expect(find.text('导出'), findsOneWidget);
+      expect(find.textContaining('导出（已选'), findsNothing);
+      expect(find.text('已选 1 / 1 部可导出漫画'), findsOneWidget);
+      final confirmAfter = tester.widget<IconButton>(
+        find.byKey(exportsConfirmButtonKey),
+      );
+      expect(confirmAfter.onPressed, isNotNull);
+    },
+  );
+}
+
+class _FakeWidgetSafBridge implements SafExportBridge {
+  _FakeWidgetSafBridge({
+    required this.onPick,
+    required this.onCheckAccess,
+    required this.resolveTargetDir,
+  });
+
+  final Future<SafPickedTree?> Function() onPick;
+  final Future<SafTreeAccessResult> Function(String treeUri) onCheckAccess;
+  final Directory Function() resolveTargetDir;
+
+  @override
+  Future<SafPickedTree?> pickTree({String? previousTreeUri}) => onPick();
+
+  @override
+  Future<SafTreeAccessResult> checkTreeAccess(String treeUri) =>
+      onCheckAccess(treeUri);
+
+  @override
+  Future<bool> releaseTree(String treeUri) async => true;
+
+  @override
+  Future<SafWriteResult> writeFileToTree({
+    required String treeUri,
+    required String sourcePath,
+    required String baseName,
+    required String extension,
+    required String mimeType,
+    required String transferId,
+  }) async {
+    final dir = resolveTargetDir();
+    final dest = File(p.join(dir.path, '$baseName$extension'));
+    await File(sourcePath).copy(dest.path);
+    return SafWriteResult(
+      documentUri:
+          '$treeUri/document/${Uri.encodeComponent(p.basename(dest.path))}',
+      fileName: p.basename(dest.path),
+    );
+  }
+
+  @override
+  Future<void> cancelTransfer(String transferId) async {}
 }
 
 final class _ControlledExportIOOverrides extends IOOverrides {

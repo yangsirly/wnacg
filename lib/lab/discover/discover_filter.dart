@@ -48,11 +48,14 @@ class DiscoverFilterMetadataIndex {
       LinkedHashMap<String, DiscoverDetailMetadata>();
   final Map<DiscoverSource, bool> _needsMetadata = <DiscoverSource, bool>{};
   bool _bridgedNeedsMetadata = false;
+  bool _discoverBridgeNeedsMetadata = false;
 
   DiscoverFilterMetadataIndex({this.maxEntries = 300}) : assert(maxEntries > 0);
 
   bool get needsMetadata =>
-      _bridgedNeedsMetadata || _needsMetadata.values.any((value) => value);
+      _bridgedNeedsMetadata ||
+      _discoverBridgeNeedsMetadata ||
+      _needsMetadata.values.any((value) => value);
   int get length => _entries.length;
 
   void setRules(DiscoverSource source, DiscoverRuleSet rules) {
@@ -69,6 +72,13 @@ class DiscoverFilterMetadataIndex {
   /// local detail tag indexing.
   void setBridgedNeedsMetadata(bool value) {
     _bridgedNeedsMetadata = value;
+    if (!needsMetadata) _entries.clear();
+  }
+
+  /// Marks whether bridged Discover exclusion or keep-exception rules (loaded
+  /// for Recommend discovery) require local detail metadata indexing.
+  void setDiscoverBridgeNeedsMetadata(bool value) {
+    _discoverBridgeNeedsMetadata = value;
     if (!needsMetadata) _entries.clear();
   }
 
@@ -111,6 +121,7 @@ class DiscoverFilterMetadataIndex {
     _entries.clear();
     _needsMetadata.clear();
     _bridgedNeedsMetadata = false;
+    _discoverBridgeNeedsMetadata = false;
   }
 }
 

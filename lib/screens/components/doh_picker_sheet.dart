@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:wnacg/backend/doh.dart' show DohProvider;
 import 'package:wnacg/configs/doh.dart'
     show applyDohProvider, currentDohProvider;
+import 'package:wnacg/screens/components/picker_option_tile.dart';
 
 const Key dohPickerSheetKey = Key('DOH_PICKER_SHEET');
 const Key dohPickerWebViewNoteKey = Key('DOH_PICKER_WEBVIEW_NOTE');
@@ -94,11 +95,15 @@ class _DohPickerSheetState extends State<_DohPickerSheet> {
               ),
               const SizedBox(height: 12),
               for (final provider in DohProvider.values) ...[
-                _DohProviderRow(
-                  provider: provider,
+                PickerOptionTile(
+                  inkWellKey: dohProviderRowKey(provider),
+                  leadingIcon: provider == active
+                      ? Icons.radio_button_checked_rounded
+                      : Icons.radio_button_off_rounded,
+                  title: provider.label,
+                  subtitle: provider.description,
                   isActive: provider == active,
-                  enabled: !_applying,
-                  onTap: () => _selectProvider(provider),
+                  onTap: _applying ? null : () => _selectProvider(provider),
                 ),
                 const SizedBox(height: 8),
               ],
@@ -124,112 +129,6 @@ class _DohPickerSheetState extends State<_DohPickerSheet> {
                 ],
               ),
             ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _DohProviderRow extends StatelessWidget {
-  const _DohProviderRow({
-    required this.provider,
-    required this.isActive,
-    required this.enabled,
-    required this.onTap,
-  });
-
-  final DohProvider provider;
-  final bool isActive;
-  final bool enabled;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    final tileBackground = isActive
-        ? colorScheme.primaryContainer.withValues(alpha: 0.35)
-        : colorScheme.surfaceContainerLow;
-    final borderColor = isActive
-        ? colorScheme.primary
-        : colorScheme.outlineVariant;
-
-    return Material(
-      color: tileBackground,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: borderColor, width: isActive ? 1.5 : 1),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        key: dohProviderRowKey(provider),
-        onTap: enabled ? onTap : null,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 56),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            child: Row(
-              children: [
-                Icon(
-                  isActive
-                      ? Icons.radio_button_checked_rounded
-                      : Icons.radio_button_off_rounded,
-                  color: isActive
-                      ? colorScheme.primary
-                      : colorScheme.onSurfaceVariant,
-                  size: 22,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Text(
-                            provider.label,
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: isActive
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
-                            ),
-                          ),
-                          if (isActive)
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: colorScheme.primary,
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                '当前',
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: colorScheme.onPrimary,
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        provider.description,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
           ),
         ),
       ),

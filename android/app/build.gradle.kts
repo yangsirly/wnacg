@@ -113,5 +113,5 @@ dependencies {
     // The SDK must not log response metadata or exception messages.
     runtimeOnly("org.slf4j:slf4j-nop:2.0.12")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.4")
-    testImplementation("junit:junit:4.12")
+    testImplementation("junit:junit:4.13.2")
 }

@@ -264,9 +264,12 @@ class TagRecommendController extends ChangeNotifier {
   /// Resets in-memory controller state and invalidates [RecommendStore] memory
   /// caches on logout or account switch so prior account snapshots and
   /// feedback never leak across accounts.
-  Future<void> handleAccountSessionChanged() async {
+  Future<void> handleAccountSessionChanged({
+    String? nextScope,
+    bool useExplicitNextScope = false,
+  }) async {
     _boundAccountScope = recommendAccountScopeId(
-      _currentVerifiedAccountScope(),
+      useExplicitNextScope ? nextScope : _currentVerifiedAccountScope(),
     );
     _store.invalidateMemoryCache();
     _stateEpoch++;
@@ -310,6 +313,17 @@ class TagRecommendController extends ChangeNotifier {
       _tagMatchingLoad = load;
     }
     return load;
+  }
+
+  /// Active tag canonicalizer (T2S-aware once [_ensureTagMatching] completes).
+  TagCanonicalizer get tagCanonicalizer => _engine.canonicalizer;
+
+  /// Ensures local T2S tag matching is loaded (falling back gracefully to
+  /// [defaultCanonicalizeTag] if unavailable) and returns the active
+  /// canonicalizer.
+  Future<TagCanonicalizer> ensureTagCanonicalizer() async {
+    await _ensureTagMatching();
+    return _engine.canonicalizer;
   }
 
   int _claimSnackToken() => ++_feedbackSnackEpoch;
@@ -1020,28 +1034,6 @@ class TagRecommendController extends ChangeNotifier {
       throw const RecommendFolderSessionChangedException();
     }
     return folders;
-  }
-
-  /// Explicitly fetches ONE page of a user-selected & confirmed official folder
-  /// via existing read-only API, intersects against local tagged work IDs ONLY,
-  /// and persists the minimal snapshot (IDs + missing count, zero account data).
-  ///
-  /// Delegates to [captureOfficialFolderBatch] with `maxPages: 1` so
-  /// single-page reads share the same page-metadata validation, cancellation,
-  /// and session guards as batch captures.
-  Future<RecommendFolderSnapshot> captureOfficialFolderPage({
-    required int folderId,
-    required String folderName,
-    required int page,
-    bool appendToExisting = false,
-  }) {
-    return captureOfficialFolderBatch(
-      folderId: folderId,
-      folderName: folderName,
-      startPage: page,
-      appendToExisting: appendToExisting,
-      maxPages: 1,
-    );
   }
 
   Future<
@@ -2702,10 +2694,15 @@ class TagRecommendController extends ChangeNotifier {
     if (!_stored.enabled) {
       throw StateError('请先开启阅读偏好');
     }
+    await _ensureTagMatching();
+    if (styleEpoch != _styleEpoch || _styleTransitionDepth > 0) {
+      throw StateError('偏好风格已切换，已阻止过期导入');
+    }
     try {
       final saved = await _store.saveImportedTags(
         orderedTags: orderedTags,
         excludedTags: excludedTags,
+        canonicalizer: _engine.canonicalizer,
       );
       if (styleEpoch != _styleEpoch || _styleTransitionDepth > 0) {
         throw StateError('偏好风格已切换，已阻止过期导入');
@@ -2857,7 +2854,7 @@ class TagRecommendController extends ChangeNotifier {
               ...localWork.tags,
             ], maxCount: maxRecommendTagsPerWork)
           : entry.tags;
-      if (mergedTags.isEmpty) continue;
+      if (mergedTags.isEmpty && entry.vote != TagFeedbackVote.dislike) continue;
       feedbackRecords.add(entry.toEngineRecord(mergedTags: mergedTags));
     }
 
@@ -3087,29 +3084,23 @@ Future<bool> addExcludedTagsToRecommendWithUndo(
       return false;
     }
     final styleEpoch = target.styleEpoch;
-    final previousOrdered = List<String>.of(
-      target.snapshot.stored.importedTags.orderedTags,
-    );
-    final previousExcluded = List<String>.of(
-      target.snapshot.stored.importedTags.excludedTags,
-    );
-    final existingKeys = <String>{
-      for (final existing in previousExcluded) defaultCanonicalizeTag(existing),
-    };
-    final added = <String>[];
-    final addedKeys = <String>{};
-    for (final raw in tags) {
-      final normalized = normalizeRecommendTag(raw);
-      if (normalized == null) {
-        continue;
-      }
-      final key = defaultCanonicalizeTag(normalized);
-      if (key.isEmpty || existingKeys.contains(key) || !addedKeys.add(key)) {
-        continue;
-      }
-      added.add(normalized);
+    final canonicalizer = await target.ensureTagCanonicalizer();
+    if (!target.isEnabled ||
+        target.storageIssue != null ||
+        target.styleEpoch != styleEpoch) {
+      return false;
     }
-    if (added.isEmpty) {
+    final previousImported = target.snapshot.stored.importedTags;
+    final previousOrdered = List<String>.of(previousImported.orderedTags);
+    final previousExcluded = List<String>.of(previousImported.excludedTags);
+    final plan = previousImported.planExcludeTags(
+      tags: tags,
+      canonicalizer: canonicalizer,
+    );
+    if (!plan.hasValidInput) {
+      return false;
+    }
+    if (plan.allAlreadyExcluded) {
       if (context.mounted &&
           messenger != null &&
           messenger.mounted &&
@@ -3125,13 +3116,27 @@ Future<bool> addExcludedTagsToRecommendWithUndo(
       }
       return false;
     }
-    final nextExcluded = <String>[...previousExcluded, ...added];
-    final nextOrdered = previousOrdered
-        .where((item) => !addedKeys.contains(defaultCanonicalizeTag(item)))
-        .toList(growable: false);
+    if (plan.isBlockedByCap) {
+      if (context.mounted &&
+          messenger != null &&
+          messenger.mounted &&
+          token == target._feedbackSnackEpoch) {
+        _replaceRecommendSnackBar(
+          messenger,
+          const SnackBar(
+            content: Text(
+              '排除标签已达上限（$maxRecommendExcludedTags 个），为避免丢失原有记录，请先恢复部分已排除标签',
+            ),
+            duration: Duration(seconds: 3),
+            persist: false,
+          ),
+        );
+      }
+      return false;
+    }
     await target.applyImportedTags(
-      orderedTags: nextOrdered,
-      excludedTags: nextExcluded,
+      orderedTags: plan.tags.orderedTags,
+      excludedTags: plan.tags.excludedTags,
     );
     if (!context.mounted ||
         messenger == null ||
@@ -3139,7 +3144,11 @@ Future<bool> addExcludedTagsToRecommendWithUndo(
         token != target._feedbackSnackEpoch) {
       return true;
     }
-    final label = added.length == 1
+    final added = plan.admittedTags;
+    final skipped = plan.skippedExcludedCount;
+    final label = skipped > 0
+        ? '已将 ${added.length} 个标签加入阅读偏好排除，因已达上限（$maxRecommendExcludedTags 个）跳过 $skipped 个'
+        : added.length == 1
         ? '已将「${added.first}」加入阅读偏好排除'
         : '已将 ${added.length} 个标签加入阅读偏好排除';
     final accessibleNavigation =

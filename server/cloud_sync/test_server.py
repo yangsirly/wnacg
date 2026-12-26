@@ -891,6 +891,31 @@ class ServerTest(unittest.TestCase):
             0,
         )
 
+    def test_http_worker_closes_thread_reader_after_request(self) -> None:
+        grant = self.login()
+        token = grant["token"]
+        status, saved = self.call(
+            "PUT",
+            "/v1/buckets/settings",
+            bucket_body(b"wal-reader-cleanup"),
+            token=token,
+            if_match=0,
+        )
+        self.assertEqual(status, 200, saved)
+        for _ in range(4):
+            status, loaded = self.call("GET", "/v1/buckets/settings", token=token)
+            self.assertEqual(status, 200, loaded)
+            self.assertEqual(base64.b64decode(loaded["ciphertext"]), b"wal-reader-cleanup")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with self.app.store._reader_lock:
+                remaining = len(self.app.store._reader_conns)
+            if remaining == 0:
+                break
+            time.sleep(0.01)
+        with self.app.store._reader_lock:
+            self.assertEqual(len(self.app.store._reader_conns), 0)
+
     def test_unauthenticated_put_rejected_before_body_read(self) -> None:
         status, payload = self.call(
             "PUT",
@@ -2895,6 +2920,291 @@ def _proxy_server(box: dict, mode: str):
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     return port, thread, server
+
+
+class StoreReaderWalTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = wnacg_sync.Store(self.tmp.name)
+        self.base_ms = 1_700_000_000_000
+        self.user_id = self.store.ensure_user(ORIGIN, "ada", self.base_ms)
+        self.token = "t" * 64
+        self.store.save_token(self.token, self.user_id, self.base_ms)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_reader_connection_is_query_only_and_configured(self) -> None:
+        conn = self.store._reader_conn()
+        self.assertIsNot(conn, self.store._conn)
+        self.assertEqual(conn.execute("PRAGMA query_only").fetchone()[0], 1)
+        self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 3000)
+        self.assertEqual(conn.execute("PRAGMA cache_size").fetchone()[0], -256)
+        self.assertEqual(conn.execute("PRAGMA mmap_size").fetchone()[0], 0)
+        with self.assertRaises(sqlite3.OperationalError):
+            conn.execute(
+                "INSERT INTO users (sync_user_id, origin, nicename, created_at) VALUES (?, ?, ?, ?)",
+                ("u2", ORIGIN, "bob", self.base_ms),
+            )
+
+    def test_reads_do_not_block_behind_store_write_lock(self) -> None:
+        payload = b"hello-wal-reader"
+        digest = hashlib.sha256(payload).hexdigest()
+        outcome, saved = self.store.put_blob(
+            self.user_id, "settings", 0, payload, digest, self.base_ms
+        )
+        self.assertEqual(outcome, "ok", saved)
+
+        results: dict[str, object] = {}
+        errors: list[BaseException] = []
+
+        def read_worker() -> None:
+            try:
+                results["session"] = self.store.authenticate(self.token, self.base_ms + 1000)
+                results["blob"] = self.store.get_blob(self.user_id, "settings")
+                results["missing"] = self.store.get_blob(self.user_id, "themes")
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                self.store.close_thread_reader()
+
+        with self.store._lock:
+            worker = threading.Thread(target=read_worker)
+            worker.start()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive(), "read worker blocked on Store._lock")
+
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(results["session"])
+        self.assertEqual(results["session"]["sync_user_id"], self.user_id)
+        self.assertEqual(results["blob"]["ciphertext"], payload)
+        self.assertEqual(results["blob"]["sha256"], digest)
+        self.assertEqual(results["blob"]["rev"], 1)
+        self.assertIsNone(results["missing"])
+
+    def test_concurrent_reads_during_4mib_put_blob_writes(self) -> None:
+        small = b"settings-payload"
+        small_sha = hashlib.sha256(small).hexdigest()
+        outcome, _ = self.store.put_blob(
+            self.user_id, "settings", 0, small, small_sha, self.base_ms
+        )
+        self.assertEqual(outcome, "ok")
+
+        chunk_a = b"A" * (4 * 1024 * 1024)
+        chunk_b = b"B" * (4 * 1024 * 1024)
+        sha_a = hashlib.sha256(chunk_a).hexdigest()
+        sha_b = hashlib.sha256(chunk_b).hexdigest()
+        outcome, _ = self.store.put_blob(
+            self.user_id, "history", 0, chunk_a, sha_a, self.base_ms
+        )
+        self.assertEqual(outcome, "ok")
+
+        stop = threading.Event()
+        errors: list[BaseException] = []
+        read_counts = [0, 0, 0, 0]
+
+        def reader(idx: int) -> None:
+            try:
+                while not stop.is_set():
+                    session = self.store.authenticate(self.token, self.base_ms + 1000)
+                    self.assertIsNotNone(session)
+                    row = self.store.get_blob(self.user_id, "settings")
+                    self.assertIsNotNone(row)
+                    self.assertEqual(row["sha256"], small_sha)
+                    hist = self.store.get_blob(self.user_id, "history")
+                    self.assertIsNotNone(hist)
+                    self.assertIn(hist["sha256"], (sha_a, sha_b))
+                    self.assertEqual(hashlib.sha256(hist["ciphertext"]).hexdigest(), hist["sha256"])
+                    read_counts[idx] += 1
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                self.store.close_thread_reader()
+
+        readers = [threading.Thread(target=reader, args=(i,)) for i in range(4)]
+        for t in readers:
+            t.start()
+        try:
+            for rev in range(1, 7):
+                data, digest = (chunk_b, sha_b) if rev % 2 == 1 else (chunk_a, sha_a)
+                outcome, saved = self.store.put_blob(
+                    self.user_id, "history", rev, data, digest, self.base_ms + rev * 1000
+                )
+                self.assertEqual(outcome, "ok", saved)
+        finally:
+            stop.set()
+            for t in readers:
+                t.join(timeout=10.0)
+                self.assertFalse(t.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertGreater(sum(read_counts), 0)
+        with self.store._reader_lock:
+            self.assertEqual(len(self.store._reader_conns), 0)
+
+    def test_authenticate_concurrent_delete_refresh_and_rebind_races(self) -> None:
+        refresh_ms = self.base_ms + wnacg_sync.TOKEN_REFRESH_INTERVAL_SECONDS * 1000
+
+        # 1) Token deleted concurrently between fast-path read and acquiring _lock.
+        deleted_token = "d" * 64
+        self.store.save_token(deleted_token, self.user_id, self.base_ms)
+        del_result: dict[str, object] = {}
+
+        def auth_deleted() -> None:
+            try:
+                del_result["value"] = self.store.authenticate(deleted_token, refresh_ms)
+            finally:
+                self.store.close_thread_reader()
+
+        with self.store._lock:
+            t_del = threading.Thread(target=auth_deleted)
+            t_del.start()
+            time.sleep(0.05)
+            self.store._conn.execute("BEGIN IMMEDIATE")
+            self.store._conn.execute(
+                "DELETE FROM tokens WHERE token_hash = ?",
+                (wnacg_sync.token_hash(deleted_token),),
+            )
+            self.store._conn.execute("COMMIT")
+        t_del.join(timeout=3.0)
+        self.assertFalse(t_del.is_alive())
+        self.assertIsNone(del_result["value"])
+
+        # 2) Two threads race to refresh the same token -> single UPDATE / COMMIT.
+        race_token = "r" * 64
+        self.store.save_token(race_token, self.user_id, self.base_ms)
+        race_results: list[object] = [None, None]
+
+        def auth_refresh(slot: int) -> None:
+            try:
+                race_results[slot] = self.store.authenticate(race_token, refresh_ms)
+            finally:
+                self.store.close_thread_reader()
+
+        queries: list[str] = []
+        self.store._conn.set_trace_callback(queries.append)
+        try:
+            with self.store._lock:
+                t1 = threading.Thread(target=auth_refresh, args=(0,))
+                t2 = threading.Thread(target=auth_refresh, args=(1,))
+                t1.start()
+                t2.start()
+                time.sleep(0.05)
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+        finally:
+            self.store._conn.set_trace_callback(None)
+
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        expected_expires = refresh_ms + wnacg_sync.TOKEN_TTL_SECONDS * 1000
+        self.assertEqual(race_results[0]["expires_at"], expected_expires)
+        self.assertEqual(race_results[1]["expires_at"], expected_expires)
+        updates = [q for q in queries if "UPDATE tokens" in q]
+        commits = [q for q in queries if q.strip().upper() == "COMMIT"]
+        self.assertEqual(len(updates), 1, queries)
+        self.assertEqual(len(commits), 1, queries)
+
+        # 3) Token rebound via redeem_pair before refresh -> returns updated sync_user_id.
+        rebound_token = "b" * 64
+        self.store.save_token(rebound_token, self.user_id, self.base_ms)
+        owner_id = self.store.ensure_user(ORIGIN, "owner-bob", self.base_ms)
+        rebind_result: dict[str, object] = {}
+
+        def auth_rebound() -> None:
+            try:
+                rebind_result["value"] = self.store.authenticate(rebound_token, refresh_ms)
+            finally:
+                self.store.close_thread_reader()
+
+        with self.store._lock:
+            t_rebind = threading.Thread(target=auth_rebound)
+            t_rebind.start()
+            time.sleep(0.05)
+            self.store._conn.execute("BEGIN IMMEDIATE")
+            self.store._conn.execute(
+                "UPDATE tokens SET sync_user_id = ? WHERE token_hash = ?",
+                (owner_id, wnacg_sync.token_hash(rebound_token)),
+            )
+            self.store._conn.execute("COMMIT")
+        t_rebind.join(timeout=3.0)
+        self.assertFalse(t_rebind.is_alive())
+        self.assertIsNotNone(rebind_result["value"])
+        self.assertEqual(rebind_result["value"]["sync_user_id"], owner_id)
+        self.assertEqual(rebind_result["value"]["expires_at"], expected_expires)
+
+    def test_reader_lifecycle_close_thread_reader_pruning_and_store_close(self) -> None:
+        # 1) close_thread_reader closes and untracks the current thread's handle.
+        explicit_conn: list[sqlite3.Connection] = []
+
+        def explicit_worker() -> None:
+            conn = self.store._reader_conn()
+            explicit_conn.append(conn)
+            self.assertIsNone(self.store.get_blob(self.user_id, "settings"))
+            self.store.close_thread_reader()
+
+        t_explicit = threading.Thread(target=explicit_worker)
+        t_explicit.start()
+        t_explicit.join(timeout=3.0)
+        self.assertEqual(len(explicit_conn), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            explicit_conn[0].execute("SELECT 1")
+        with self.store._reader_lock:
+            self.assertEqual(len(self.store._reader_conns), 0)
+
+        # 2) Exited thread reader is pruned when another thread opens a reader.
+        leaked_conn: list[sqlite3.Connection] = []
+
+        def exiting_worker() -> None:
+            leaked_conn.append(self.store._reader_conn())
+
+        t_exit = threading.Thread(target=exiting_worker)
+        t_exit.start()
+        t_exit.join(timeout=3.0)
+        self.assertEqual(len(leaked_conn), 1)
+
+        def pruning_worker() -> None:
+            self.store._reader_conn()
+            self.store.close_thread_reader()
+
+        t_prune = threading.Thread(target=pruning_worker)
+        t_prune.start()
+        t_prune.join(timeout=3.0)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            leaked_conn[0].execute("SELECT 1")
+
+        # 3) Store.close closes active reader connections from other threads cleanly.
+        ready = threading.Event()
+        release = threading.Event()
+        live_conn: list[sqlite3.Connection] = []
+        post_close_error: list[BaseException] = []
+
+        def live_worker() -> None:
+            live_conn.append(self.store._reader_conn())
+            ready.set()
+            release.wait(timeout=5.0)
+            try:
+                self.store.get_blob(self.user_id, "settings")
+            except BaseException as exc:
+                post_close_error.append(exc)
+
+        t_live = threading.Thread(target=live_worker)
+        t_live.start()
+        self.assertTrue(ready.wait(timeout=3.0))
+        self.store.close()
+        with self.store._reader_lock:
+            self.assertEqual(len(self.store._reader_conns), 0)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            live_conn[0].execute("SELECT 1")
+        release.set()
+        t_live.join(timeout=3.0)
+        self.assertEqual(len(post_close_error), 1)
+        self.assertIsInstance(post_close_error[0], sqlite3.ProgrammingError)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            self.store.get_blob(self.user_id, "settings")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            self.store.authenticate(self.token, self.base_ms + 1000)
 
 
 if __name__ == "__main__":

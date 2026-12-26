@@ -32,6 +32,30 @@ import 'package:wnacg/lab/shelf/shelf_models.dart';
 
 const String _origin = 'https://creator-watch.example.test';
 
+class _CountingZhConverter implements ZhConverter {
+  final ZhConverter _inner;
+  final Map<String, int> callsByInput = <String, int>{};
+  int totalCalls = 0;
+
+  _CountingZhConverter(this._inner);
+
+  @override
+  int get cacheLimit => _inner.cacheLimit;
+
+  @override
+  int get cacheLength => _inner.cacheLength;
+
+  @override
+  void clearCache() => _inner.clearCache();
+
+  @override
+  String convert(String input) {
+    totalCalls++;
+    callsByInput.update(input, (count) => count + 1, ifAbsent: () => 1);
+    return _inner.convert(input);
+  }
+}
+
 class _RejectNetwork extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) =>
@@ -595,6 +619,166 @@ void main() {
           );
         });
         expect(fetchCount, callsAfterSearch);
+      },
+    );
+  });
+
+  group('PreparedCreatorWatchMatcher equivalence and batch folding', () {
+    test(
+      'matches single-artist matchWatchedCreatorTitle semantics across markers, unstructured text, brackets, mixed parens, aliases, and length limits',
+      () {
+        final zhConverter = ZhConverter.fromDictionaries(
+          phrasesText: '畫師\t画师\n龍王\t龙王\n',
+          charactersText: '畫\t画\n師\t师\n龍\t龙\n',
+        );
+        final artists = <WatchedArtist>[
+          WatchedArtist(name: 'ArtistA', aliases: const <String>['畫師', '画师']),
+          WatchedArtist(name: 'CircleB', aliases: const <String>['龍王']),
+          WatchedArtist(name: 'BareC'),
+          WatchedArtist(name: 'MixedParen'),
+          WatchedArtist(name: 'artistA'), // duplicate case-insensitive name
+        ];
+        final overLimitTitle = '[Circle (ArtistA)] ${'a' * 1005}';
+        final titles = <String>[
+          '',
+          overLimitTitle,
+          '[SomeCircle (ArtistA)] Marker beats title',
+          '[SomeCircle (畫師)] Traditional alias keeps earliest term',
+          'Story by 龍王 vol 2',
+          '[CircleB (Other)] Structured bracket prefix fallback',
+          '[Other (CircleB)] Structured paren fallback',
+          '[BareC] Bare bracket fallback',
+          '[Circle (MixedParen）] Mixed fullwidth/halfwidth paren marker',
+          '[Circle (MixedParen）] Circle fallback check',
+          '[SomeCircle (ArtistA)] with BareC and 龍王 in title',
+          '[漢化組 (ArtistA)] Excluded role marker',
+          '[author: 畫師] Explicit author marker',
+          'Unmatched ordinary title',
+        ];
+
+        for (final converter in <ZhConverter?>[null, zhConverter]) {
+          final prepared = PreparedCreatorWatchMatcher(
+            artists,
+            zhConverter: converter,
+          );
+          for (final title in titles) {
+            // Verify matchFirst equivalence.
+            ({WatchedArtist artist, CreatorArtistMatch match})? expectedFirst;
+            for (final artist in artists) {
+              final match = matchWatchedCreatorTitle(
+                title,
+                artist,
+                zhConverter: converter,
+              );
+              if (match != null) {
+                expectedFirst = (artist: artist, match: match);
+                break;
+              }
+            }
+            final actualFirst = prepared.matchFirst(title);
+            expect(actualFirst?.artist.name, expectedFirst?.artist.name);
+            expect(actualFirst?.match.alias, expectedFirst?.match.alias);
+            expect(actualFirst?.match.evidence, expectedFirst?.match.evidence);
+
+            // Verify scoreBoost equivalence.
+            var expectedBest = 0.0;
+            final expectedMarkers = <String>[];
+            final expectedTitles = <String>[];
+            final seen = <String>{};
+            for (final artist in artists) {
+              final match = matchWatchedCreatorTitle(
+                title,
+                artist,
+                zhConverter: converter,
+              );
+              if (match == null) continue;
+              final isMarker =
+                  match.evidence == CreatorTitleEvidence.artistMarker;
+              final boost = isMarker
+                  ? creatorWatchMarkerBoost
+                  : creatorWatchTitleBoost;
+              if (boost > expectedBest) expectedBest = boost;
+              final name = artist.name.trim();
+              if (name.isNotEmpty && seen.add(name.toLowerCase())) {
+                if (isMarker) {
+                  expectedMarkers.add(name);
+                } else {
+                  expectedTitles.add(name);
+                }
+              }
+            }
+            final expectedCreators = expectedBest <= 0.0
+                ? const <String>[]
+                : <String>[...expectedMarkers, ...expectedTitles];
+
+            final actualBoost = prepared.scoreBoost(title);
+            expect(actualBoost.boost, closeTo(expectedBest, 1e-9));
+            expect(actualBoost.matchedCreators, expectedCreators);
+          }
+        }
+      },
+    );
+
+    test(
+      'converts each watched artist term at most once per batch and parses each title once',
+      () {
+        final counting = _CountingZhConverter(
+          ZhConverter.fromDictionaries(
+            phrasesText: '畫師\t画师\n',
+            charactersText: '畫\t画\n師\t师\n',
+          ),
+        );
+        final artists = <WatchedArtist>[
+          for (var i = 0; i < 15; i++)
+            WatchedArtist(name: '畫師$i', aliases: <String>['別名$i']),
+        ];
+        final titles = <String>[
+          for (var i = 0; i < 20; i++) '[社團$i (未知作者$i)] 作品標題$i',
+        ];
+
+        final matcher = PreparedCreatorWatchMatcher(
+          artists,
+          zhConverter: counting,
+        );
+        // 15 artists * 2 terms = 30 artist term conversions at prepare time.
+        expect(counting.totalCalls, 30);
+        for (var i = 0; i < 15; i++) {
+          expect(counting.callsByInput['畫師$i'], 1);
+          expect(counting.callsByInput['別名$i'], 1);
+        }
+
+        final callsAfterPrepare = counting.totalCalls;
+        for (final title in titles) {
+          final result = matcher.scoreBoost(title);
+          expect(result.boost, 0.0);
+        }
+        // Artist terms were never re-converted during title scoring.
+        for (var i = 0; i < 15; i++) {
+          expect(counting.callsByInput['畫師$i'], 1);
+          expect(counting.callsByInput['別名$i'], 1);
+        }
+        // Each title's parts are normalized once per title, not 15x per artist.
+        final perTitleConversions = counting.totalCalls - callsAfterPrepare;
+        expect(perTitleConversions, lessThanOrEqualTo(titles.length * 4));
+
+        // Verify CreatorWatchState.observe also folds artist terms once per batch.
+        final observeCounting = _CountingZhConverter(
+          ZhConverter.fromDictionaries(
+            phrasesText: '畫師\t画师\n',
+            charactersText: '畫\t画\n師\t师\n',
+          ),
+        );
+        final state = CreatorWatchState(authors: artists);
+        final observed = state.observe(<ComicSimple>[
+          for (var i = 0; i < 10; i++) _comic(500 + i, '[社團$i (畫師$i)] 命中作品$i'),
+        ], zhConverter: observeCounting);
+        expect(observed.hits.length, 10);
+        for (var i = 0; i < 15; i++) {
+          // Each artist term converts once during prepare; matched titles (i < 10)
+          // also normalize the title marker once when scanning that comic.
+          expect(observeCounting.callsByInput['畫師$i'], i < 10 ? 2 : 1);
+          expect(observeCounting.callsByInput['別名$i'], 1);
+        }
       },
     );
   });

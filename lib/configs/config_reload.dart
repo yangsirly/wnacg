@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart' show debugPrint;
 
-import '../lab/discover/discover_access.dart';
+import '../lab/discover/discover_reload.dart'
+    show reloadDiscoverAfterExternalStorageWrite;
 import '../lab/recommend/recommend_controller.dart'
     show labTagRecommendController;
 import 'android_display_mode.dart';
@@ -16,6 +17,7 @@ import 'pager_column_number.dart';
 import 'pager_controller_mode.dart';
 import 'pager_view_mode.dart';
 import 'reader_background.dart';
+import 'reader_chapter_transition.dart';
 import 'reader_color_filter.dart';
 import 'reader_controller_type.dart';
 import 'reader_dim_overlay.dart';
@@ -58,6 +60,8 @@ Future<void> initRestorablePreferenceConfigs() async {
   await initWebToonScrollMode();
   await initWebToonPageGap();
   await initWebToonScrollHideToolbar();
+  await initWebToonAutoScrollSpeed();
+  await initReaderShowChapterTransition();
   await initReaderScrollByScreenPercentage();
   await initReaderZoomScale();
   await initReaderWidePageConfig();
@@ -112,6 +116,8 @@ Future<void> reloadRestoredConfigs({
       initWebToonScrollMode,
       initWebToonPageGap,
       initWebToonScrollHideToolbar,
+      initWebToonAutoScrollSpeed,
+      initReaderShowChapterTransition,
       initReaderScrollByScreenPercentage,
       initReaderZoomScale,
       reloadReaderWidePageConfig,
@@ -154,11 +160,7 @@ Future<void> reloadRestoredConfigs({
     }
   }
   if (reloadDiscover) {
-    try {
-      await reloadDiscoverEnabled();
-    } catch (error) {
-      debugPrint('Live discover reload failed: ${error.runtimeType}');
-    }
+    await reloadDiscoverAfterExternalStorageWrite();
   }
   if (reloadRecommend) {
     try {

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/testing.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/doh.dart';
 import 'package:wnacg/backend/storage.dart';
@@ -11,7 +12,28 @@ import 'package:wnacg/configs/numeric_search_source.dart';
 import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/screens/components/content_error.dart';
 import 'package:wnacg/screens/components/doh_picker_sheet.dart';
+import 'package:wnacg/screens/components/error_types.dart';
 import 'package:wnacg/screens/settings_screen.dart';
+
+class _InMemorySessionStore implements account.SessionStore {
+  final Map<String, String> _entries = <String, String>{};
+
+  @override
+  Future<String?> readCookie(String origin) async {
+    return _entries[account.normalizeHttpsOrigin(origin)];
+  }
+
+  @override
+  Future<void> writeCookie(String origin, String cookieHeader) async {
+    _entries[account.normalizeHttpsOrigin(origin)] = account
+        .sanitizeCookieHeader(cookieHeader);
+  }
+
+  @override
+  Future<void> deleteCookie(String origin) async {
+    _entries.remove(account.normalizeHttpsOrigin(origin));
+  }
+}
 
 void main() {
   late Directory root;
@@ -147,6 +169,233 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(contentErrorDohButtonKey), findsNothing);
+    },
+  );
+
+  test(
+    'errorType and ContentError helpers classify DohException and wrapped DoH errors',
+    () {
+      const typedError = DohException('DoH resolution failed for example.com');
+      const stringifiedError =
+          'DohException: DoH resolution failed for example.com';
+      final wrappedAccountError = account.AccountException.network(
+        'DoH error: DoH returned no valid public IP addresses for example.com',
+      );
+
+      expect(errorType(stringifiedError), ERROR_TYPE_DOH);
+      expect(errorType('$typedError'), ERROR_TYPE_DOH);
+      expect(errorType('$wrappedAccountError'), ERROR_TYPE_DOH);
+
+      for (final Object error in <Object>[
+        typedError,
+        stringifiedError,
+        wrappedAccountError,
+      ]) {
+        expect(isDohError(error), isTrue);
+        expect(isDohRecoverableError(error), isTrue);
+        expect(isMirrorSwitchableError(error), isTrue);
+        final copy = firstLoadFailureCopy(error);
+        expect(copy, isNotNull);
+        expect(copy!.isNetwork, isTrue);
+        expect(copy.message, '加密 DNS 解析失败，请切换或关闭加密 DNS 后重试');
+      }
+
+      // Challenge errors stay classified as challenge even if message mentions DoH.
+      final challengeError = account.AccountException.network(
+        'DoH error: blocked',
+        stage: account.AccountFailureStage.challengeOrBlocked,
+      );
+      expect(isDohError(challengeError), isFalse);
+      expect(isDohRecoverableError(challengeError), isFalse);
+    },
+  );
+
+  testWidgets(
+    'ContentError shows DoH copy, dns icon, no raw English detail, and primary filled DNS button before outlined mirror button',
+    (tester) async {
+      await tester.runAsync(() => applyDohProvider(DohProvider.cloudflare));
+      var refreshCount = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: lightTheme,
+          home: Scaffold(
+            body: ContentError(
+              error: const DohException(
+                'DoH resolution failed for example.com',
+              ),
+              stackTrace: StackTrace.empty,
+              onRefresh: () async {
+                refreshCount++;
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('加密 DNS 解析失败，请切换或关闭加密 DNS 后重试'), findsOneWidget);
+      expect(find.text('(点击刷新)'), findsOneWidget);
+      expect(find.textContaining('DohException'), findsNothing);
+      expect(find.textContaining('DoH resolution failed'), findsNothing);
+      expect(find.textContaining('example.com'), findsNothing);
+
+      // Large header icon + button icon both use Icons.dns_outlined.
+      expect(find.byIcon(Icons.dns_outlined), findsNWidgets(2));
+      expect(find.byIcon(Icons.wifi_off_rounded), findsNothing);
+
+      final dohButtonFinder = find.byKey(contentErrorDohButtonKey);
+      final mirrorButtonFinder = find.byKey(contentErrorSwitchMirrorButtonKey);
+      expect(dohButtonFinder, findsOneWidget);
+      expect(mirrorButtonFinder, findsOneWidget);
+      expect(tester.widget(dohButtonFinder), isA<FilledButton>());
+      expect(tester.widget(mirrorButtonFinder), isA<OutlinedButton>());
+
+      final dohRect = tester.getRect(dohButtonFinder);
+      final mirrorRect = tester.getRect(mirrorButtonFinder);
+      expect(dohRect.left, lessThan(mirrorRect.left));
+      expect(dohRect.width, greaterThanOrEqualTo(48));
+      expect(dohRect.height, greaterThanOrEqualTo(44));
+      expect(mirrorRect.width, greaterThanOrEqualTo(48));
+      expect(mirrorRect.height, greaterThanOrEqualTo(44));
+
+      // Tapping primary 加密 DNS opens sheet and refreshes after switching provider.
+      await tester.tap(dohButtonFinder);
+      await tester.pumpAndSettle();
+      expect(find.byKey(dohPickerSheetKey), findsOneWidget);
+
+      await tester.tap(find.byKey(dohProviderRowKey(DohProvider.quad9)));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(currentDohProvider, DohProvider.quad9);
+      expect(refreshCount, 1);
+    },
+  );
+
+  testWidgets(
+    'ContentError keeps both buttons outlined for general network errors and promotes DNS button for stringified DohException',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: lightTheme,
+          home: Scaffold(
+            body: ContentError(
+              error: const SocketException('Failed host lookup'),
+              stackTrace: StackTrace.empty,
+              onRefresh: () async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final mirrorFinder = find.byKey(contentErrorSwitchMirrorButtonKey);
+      final dohFinder = find.byKey(contentErrorDohButtonKey);
+      expect(tester.widget(mirrorFinder), isA<OutlinedButton>());
+      expect(tester.widget(dohFinder), isA<OutlinedButton>());
+      expect(
+        tester.getRect(mirrorFinder).left,
+        lessThan(tester.getRect(dohFinder).left),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: lightTheme,
+          home: Scaffold(
+            body: ContentError(
+              error: 'DohException: DoH resolution failed for example.com',
+              stackTrace: StackTrace.empty,
+              onRefresh: () async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('加密 DNS 解析失败，请切换或关闭加密 DNS 后重试'), findsOneWidget);
+      expect(find.textContaining('example.com'), findsNothing);
+      expect(tester.widget(dohFinder), isA<FilledButton>());
+      expect(tester.widget(mirrorFinder), isA<OutlinedButton>());
+      expect(
+        tester.getRect(dohFinder).left,
+        lessThan(tester.getRect(mirrorFinder).left),
+      );
+    },
+  );
+
+  testWidgets(
+    'AccountService wraps DohException as AccountErrorKind.network and ContentError surfaces inline DoH recovery',
+    (tester) async {
+      final store = _InMemorySessionStore();
+      await store.writeCookie('https://mirror.example', 'PHPSESSID=test123');
+      final service = account.AccountService(
+        store: store,
+        client: MockClient((request) async {
+          throw const DohException('DoH resolution failed for mirror.example');
+        }),
+      );
+
+      account.AccountException? caught;
+      try {
+        await service.loginUser(host: 'https://mirror.example');
+      } on account.AccountException catch (e) {
+        caught = e;
+      }
+
+      expect(caught, isNotNull);
+      expect(caught!.kind, account.AccountErrorKind.network);
+      expect(isDohError(caught), isTrue);
+      expect(isDohRecoverableError(caught), isTrue);
+      expect(isMirrorSwitchableError(caught), isTrue);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: lightTheme,
+          home: Scaffold(
+            body: ContentError(
+              error: caught,
+              stackTrace: StackTrace.empty,
+              onRefresh: () async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('加密 DNS 解析失败，请切换或关闭加密 DNS 后重试'), findsOneWidget);
+      expect(find.textContaining('mirror.example'), findsNothing);
+      expect(find.textContaining('DohException'), findsNothing);
+      expect(
+        tester.widget(find.byKey(contentErrorDohButtonKey)),
+        isA<FilledButton>(),
+      );
+      expect(
+        tester.widget(find.byKey(contentErrorSwitchMirrorButtonKey)),
+        isA<OutlinedButton>(),
+      );
+    },
+  );
+
+  testWidgets(
+    'SettingsScreen account hub tile subtitle mentions encrypted DNS',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(theme: lightTheme, home: const SettingsScreen()),
+      );
+      await tester.pumpAndSettle();
+
+      final accountTile = find.byKey(settingsCategoryAccountKey);
+      expect(accountTile, findsOneWidget);
+      expect(
+        find.descendant(
+          of: accountTile,
+          matching: find.text('登录状态、分流地址、加密 DNS、云同步与本地备份'),
+        ),
+        findsOneWidget,
+      );
     },
   );
 }

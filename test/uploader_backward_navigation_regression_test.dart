@@ -311,7 +311,7 @@ void main() {
       expect(requests.last, _page1);
 
       host_config.host = _otherHost;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await tester.pump(const Duration(milliseconds: 50));
       expect(find.text('作品列表属于原分流，请返回详情或切回原分流。'), findsOneWidget);
 

@@ -715,11 +715,16 @@ String stitchRecommendProperty({
           currentStyle?['folder'],
         );
         final ftags = _ftagsFor(currentStyle?['folder'], ids);
-        final rawFolder = style['folder'] is Map
+        final candidateFolder = style['folder'] is Map
             ? style['folder'] as Map
             : (currentStyle?['folder'] is Map
                   ? currentStyle!['folder'] as Map
                   : null);
+        final rawFolder =
+            candidateFolder != null &&
+                !_isSyntheticFolderMissingPageBounds(candidateFolder)
+            ? candidateFolder
+            : null;
         Map<String, Object?>? folderMap;
         if (rawFolder != null) {
           folderMap = <String, Object?>{};
@@ -733,20 +738,12 @@ String stitchRecommendProperty({
           if (ids.isNotEmpty) {
             folderMap['ids'] = ids;
           }
+          if (ftags != null) {
+            folderMap['ftags'] = ftags;
+          }
           style['folder'] = folderMap;
-        } else if (ids.isNotEmpty) {
-          folderMap = <String, Object?>{
-            'fid': 0,
-            'name': '',
-            'ids': ids,
-            'miss': 0,
-          };
-          style['folder'] = folderMap;
-        }
-        if (ftags != null) {
-          final stored = folderMap ?? <String, Object?>{};
-          stored['ftags'] = ftags;
-          style['folder'] = stored;
+        } else {
+          style.remove('folder');
         }
         styles.add(style);
       }
@@ -763,7 +760,10 @@ String stitchRecommendProperty({
       if (_asInt(base['seq']) > 0) 'seq': _asInt(base['seq']),
     });
   }
-  final folderMap = _copyMap(base['folder']);
+  var folderMap = _copyMap(base['folder']);
+  if (folderMap != null && _isSyntheticFolderMissingPageBounds(folderMap)) {
+    folderMap = null;
+  }
   final ids = _preferFolderIds(
     folderIds['default'],
     folderMap,
@@ -1808,10 +1808,18 @@ List<int> _preferFolderIds(
   return _idsOf(currentFolder);
 }
 
+bool _isSyntheticFolderMissingPageBounds(Map rawFolder) {
+  return !rawFolder.containsKey('fp') &&
+      !rawFolder.containsKey('mp') &&
+      _asInt(rawFolder['fid']) == 0 &&
+      _string(rawFolder['name']).isEmpty &&
+      rawFolder['whole'] != true;
+}
+
 /// Drops the rebuildable tag cache. Whole-folder work ids are stored in the
 /// other bucket, so they are removed here. Quick snapshots keep their ids.
 Map<String, Object?>? _prepareSyncedFolder(Map<String, Object?>? folder) {
-  if (folder == null) {
+  if (folder == null || _isSyntheticFolderMissingPageBounds(folder)) {
     return null;
   }
   folder.remove('ftags');

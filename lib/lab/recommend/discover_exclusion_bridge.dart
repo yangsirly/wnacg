@@ -15,14 +15,142 @@ class _PreparedBridgedRule {
   final DiscoverRule rule;
   final String raw;
   final String folded;
-  final int? parsedWorkId;
 
   const _PreparedBridgedRule({
     required this.rule,
     required this.raw,
     required this.folded,
-    this.parsedWorkId,
   });
+}
+
+class _PreparedBridgedRuleGroup {
+  static const _PreparedBridgedRuleGroup empty = _PreparedBridgedRuleGroup(
+    workDislikeIds: <int>{},
+    titleRules: <_PreparedBridgedRule>[],
+    tagRules: <_PreparedBridgedRule>[],
+    uploaderRules: <_PreparedBridgedRule>[],
+    matchesCompleted: false,
+  );
+
+  final Set<int> workDislikeIds;
+  final List<_PreparedBridgedRule> titleRules;
+  final List<_PreparedBridgedRule> tagRules;
+  final List<_PreparedBridgedRule> uploaderRules;
+  final bool matchesCompleted;
+
+  const _PreparedBridgedRuleGroup({
+    required this.workDislikeIds,
+    required this.titleRules,
+    required this.tagRules,
+    required this.uploaderRules,
+    required this.matchesCompleted,
+  });
+
+  bool get isEmpty =>
+      workDislikeIds.isEmpty &&
+      titleRules.isEmpty &&
+      tagRules.isEmpty &&
+      uploaderRules.isEmpty &&
+      !matchesCompleted;
+}
+
+class _LazyNormalizedValue {
+  final String raw;
+  String? _folded;
+
+  _LazyNormalizedValue(this.raw);
+
+  String folded(DiscoverTextMatcher matcher) =>
+      _folded ??= matcher.foldRaw(raw);
+}
+
+class _CandidateExclusionFields {
+  final String _title;
+  final Iterable<String> _knownTags;
+  final String _uploaderName;
+  final String _uploaderUid;
+  final DiscoverDetailMetadata? _detailMetadata;
+  final DiscoverTextMatcher _matcher;
+
+  String? _rawTitle;
+  String? _foldedTitle;
+  List<_LazyNormalizedValue>? _tags;
+  List<_LazyNormalizedValue>? _uploaders;
+
+  _CandidateExclusionFields({
+    required String title,
+    required Iterable<String> knownTags,
+    required String uploaderName,
+    required String uploaderUid,
+    required DiscoverDetailMetadata? detailMetadata,
+    required DiscoverTextMatcher matcher,
+  }) : _title = title,
+       _knownTags = knownTags,
+       _uploaderName = uploaderName,
+       _uploaderUid = uploaderUid,
+       _detailMetadata = detailMetadata,
+       _matcher = matcher;
+
+  String get rawTitle => _rawTitle ??= DiscoverTextMatcher.normalizeRaw(_title);
+
+  String get foldedTitle => _foldedTitle ??= _matcher.foldRaw(rawTitle);
+
+  List<_LazyNormalizedValue> get tags {
+    final cached = _tags;
+    if (cached != null) {
+      return cached;
+    }
+    final seenRaw = <String>{};
+    final normalized = <_LazyNormalizedValue>[];
+    for (final tag in _knownTags) {
+      final raw = DiscoverTextMatcher.normalizeRaw(tag);
+      if (raw.isNotEmpty && seenRaw.add(raw)) {
+        normalized.add(_LazyNormalizedValue(raw));
+      }
+    }
+    final details = _detailMetadata;
+    if (details != null) {
+      for (final tag in details.tags) {
+        final raw = DiscoverTextMatcher.normalizeRaw(tag);
+        if (raw.isNotEmpty && seenRaw.add(raw)) {
+          normalized.add(_LazyNormalizedValue(raw));
+        }
+      }
+    }
+    return _tags = normalized.isEmpty
+        ? const <_LazyNormalizedValue>[]
+        : normalized;
+  }
+
+  List<_LazyNormalizedValue> get uploaders {
+    final cached = _uploaders;
+    if (cached != null) {
+      return cached;
+    }
+    final seenRaw = <String>{};
+    final normalized = <_LazyNormalizedValue>[];
+    final effectiveUploaderName = _uploaderName.trim().isNotEmpty
+        ? _uploaderName
+        : (_detailMetadata?.uploaderName ?? '');
+    if (effectiveUploaderName.isNotEmpty) {
+      final raw = DiscoverTextMatcher.normalizeRaw(effectiveUploaderName);
+      if (raw.isNotEmpty && seenRaw.add(raw)) {
+        normalized.add(_LazyNormalizedValue(raw));
+      }
+    }
+    final effectiveUploaderUid = _uploaderUid.trim().isNotEmpty
+        ? _uploaderUid
+        : (_detailMetadata?.uploaderUid ?? '');
+    if (effectiveUploaderUid.isNotEmpty) {
+      final raw = DiscoverTextMatcher.normalizeRaw(effectiveUploaderUid);
+      if (raw.isNotEmpty && seenRaw.add(raw)) {
+        normalized.add(_LazyNormalizedValue(raw));
+      }
+    }
+    return _uploaders = normalized.isEmpty
+        ? const <_LazyNormalizedValue>[]
+        : normalized;
+  }
 }
 
 /// Immutable, read-only snapshot of active Discover exclusion and
@@ -37,8 +165,8 @@ class BridgedDiscoverExclusions {
     origin: '',
     excludeRules: <DiscoverRule>[],
     keepExceptionRules: <DiscoverRule>[],
-    preparedExcludes: <_PreparedBridgedRule>[],
-    preparedExceptions: <_PreparedBridgedRule>[],
+    preparedExcludes: _PreparedBridgedRuleGroup.empty,
+    preparedExceptions: _PreparedBridgedRuleGroup.empty,
     matcher: DiscoverTextMatcher(),
     fingerprint: '',
   );
@@ -48,8 +176,8 @@ class BridgedDiscoverExclusions {
   final String origin;
   final List<DiscoverRule> excludeRules;
   final List<DiscoverRule> keepExceptionRules;
-  final List<_PreparedBridgedRule> _preparedExcludes;
-  final List<_PreparedBridgedRule> _preparedExceptions;
+  final _PreparedBridgedRuleGroup _preparedExcludes;
+  final _PreparedBridgedRuleGroup _preparedExceptions;
   final DiscoverTextMatcher matcher;
   final String fingerprint;
 
@@ -59,8 +187,8 @@ class BridgedDiscoverExclusions {
     required this.origin,
     required this.excludeRules,
     required this.keepExceptionRules,
-    required List<_PreparedBridgedRule> preparedExcludes,
-    required List<_PreparedBridgedRule> preparedExceptions,
+    required _PreparedBridgedRuleGroup preparedExcludes,
+    required _PreparedBridgedRuleGroup preparedExceptions,
     required this.matcher,
     required this.fingerprint,
   }) : _preparedExcludes = preparedExcludes,
@@ -79,6 +207,7 @@ class BridgedDiscoverExclusions {
     final excludes = <DiscoverRule>[];
     final exceptions = <DiscoverRule>[];
     final seen = <String>{};
+    final fpTokens = <String>[accountScope, origin];
     for (final rule in rules) {
       if (rule.kind != DiscoverRuleKind.exclude &&
           rule.kind != DiscoverRuleKind.keepException) {
@@ -94,67 +223,113 @@ class BridgedDiscoverExclusions {
       }
       if (rule.kind == DiscoverRuleKind.exclude) {
         excludes.add(rule);
+        fpTokens.add('e:${rule.target.id}:$raw');
       } else {
         exceptions.add(rule);
+        fpTokens.add('k:${rule.target.id}:$raw');
       }
     }
     if (excludes.isEmpty) {
       return empty;
     }
-    final preparedExcludes = _prepareRules(excludes, matcher);
-    final preparedExceptions = _prepareRules(exceptions, matcher);
-    final fpTokens = <String>[
-      accountScope,
-      origin,
-      for (final p in preparedExcludes) 'e:${p.rule.target.id}:${p.raw}',
-      for (final p in preparedExceptions) 'k:${p.rule.target.id}:${p.raw}',
-    ]..sort();
+    final preparedExcludes = _prepareRuleGroup(excludes, matcher);
+    final preparedExceptions = _prepareRuleGroup(exceptions, matcher);
+    fpTokens.sort();
     return BridgedDiscoverExclusions._(
       active: true,
       accountScope: accountScope,
       origin: origin,
       excludeRules: List<DiscoverRule>.unmodifiable(excludes),
       keepExceptionRules: List<DiscoverRule>.unmodifiable(exceptions),
-      preparedExcludes: List<_PreparedBridgedRule>.unmodifiable(
-        preparedExcludes,
-      ),
-      preparedExceptions: List<_PreparedBridgedRule>.unmodifiable(
-        preparedExceptions,
-      ),
+      preparedExcludes: preparedExcludes,
+      preparedExceptions: preparedExceptions,
       matcher: matcher,
       fingerprint: fpTokens.join('\u0001'),
     );
   }
 
-  static List<_PreparedBridgedRule> _prepareRules(
+  static _PreparedBridgedRuleGroup _prepareRuleGroup(
     List<DiscoverRule> rules,
     DiscoverTextMatcher matcher,
   ) {
-    final result = <_PreparedBridgedRule>[];
+    if (rules.isEmpty) {
+      return _PreparedBridgedRuleGroup.empty;
+    }
+    final workDislikeIds = <int>{};
+    final titleRules = <_PreparedBridgedRule>[];
+    final tagRules = <_PreparedBridgedRule>[];
+    final uploaderRules = <_PreparedBridgedRule>[];
+    var matchesCompleted = false;
+    String? foldedCompleted;
+
     for (final rule in rules) {
       final raw = DiscoverTextMatcher.normalizeRaw(rule.keyword);
       if (raw.isEmpty) {
         continue;
       }
+      if (rule.target == DiscoverRuleTarget.workDislike) {
+        final parsedId = int.tryParse(rule.keyword.trim());
+        if (parsedId != null && parsedId > 0) {
+          workDislikeIds.add(parsedId);
+        }
+        continue;
+      }
       final folded = matcher.supportsZhScriptFolding
-          ? matcher.normalizeFolded(rule.keyword)
+          ? matcher.foldRaw(raw)
           : raw;
-      result.add(
-        _PreparedBridgedRule(
-          rule: rule,
-          raw: raw,
-          folded: folded,
-          parsedWorkId: rule.target == DiscoverRuleTarget.workDislike
-              ? int.tryParse(rule.keyword.trim())
-              : null,
-        ),
+      if (rule.target == DiscoverRuleTarget.completed) {
+        if (!matchesCompleted) {
+          if ('completed'.contains(raw)) {
+            matchesCompleted = true;
+          } else if (matcher.supportsZhScriptFolding && folded.isNotEmpty) {
+            foldedCompleted ??= matcher.foldRaw('completed');
+            if (foldedCompleted.contains(folded)) {
+              matchesCompleted = true;
+            }
+          }
+        }
+        continue;
+      }
+      final prepared = _PreparedBridgedRule(
+        rule: rule,
+        raw: raw,
+        folded: folded,
       );
+      switch (rule.target) {
+        case DiscoverRuleTarget.title:
+        case DiscoverRuleTarget.seriesDislike:
+          titleRules.add(prepared);
+          break;
+        case DiscoverRuleTarget.tag:
+          tagRules.add(prepared);
+          break;
+        case DiscoverRuleTarget.uploader:
+          uploaderRules.add(prepared);
+          break;
+        case DiscoverRuleTarget.workDislike:
+        case DiscoverRuleTarget.completed:
+          break;
+      }
     }
-    return result;
+
+    if (workDislikeIds.isEmpty &&
+        titleRules.isEmpty &&
+        tagRules.isEmpty &&
+        uploaderRules.isEmpty &&
+        !matchesCompleted) {
+      return _PreparedBridgedRuleGroup.empty;
+    }
+    return _PreparedBridgedRuleGroup(
+      workDislikeIds: Set<int>.unmodifiable(workDislikeIds),
+      titleRules: List<_PreparedBridgedRule>.unmodifiable(titleRules),
+      tagRules: List<_PreparedBridgedRule>.unmodifiable(tagRules),
+      uploaderRules: List<_PreparedBridgedRule>.unmodifiable(uploaderRules),
+      matchesCompleted: matchesCompleted,
+    );
   }
 
-  bool get isEmpty => !active || _preparedExcludes.isEmpty;
-  bool get hasExclusions => active && _preparedExcludes.isNotEmpty;
+  bool get isEmpty => !active || excludeRules.isEmpty;
+  bool get hasExclusions => active && excludeRules.isNotEmpty;
 
   /// Evaluates whether a discovery candidate should be hidden by bridged
   /// Discover exclusion rules while honoring [DiscoverRuleTarget] and
@@ -175,37 +350,24 @@ class BridgedDiscoverExclusions {
     bool? completed,
     DiscoverDetailMetadata? detailMetadata,
   }) {
-    if (!hasExclusions) {
+    if (!hasExclusions || _preparedExcludes.isEmpty) {
       return false;
     }
-    final rawTitle = DiscoverTextMatcher.normalizeRaw(title);
-    final foldedTitle = matcher.supportsZhScriptFolding
-        ? matcher.normalizeFolded(title)
-        : rawTitle;
-    final mergedTags = <String>[
-      for (final t in knownTags)
-        if (t.trim().isNotEmpty) t.trim(),
-      if (detailMetadata != null)
-        for (final t in detailMetadata.tags)
-          if (t.trim().isNotEmpty) t.trim(),
-    ];
-    final effectiveUploaderName = uploaderName.trim().isNotEmpty
-        ? uploaderName.trim()
-        : (detailMetadata?.uploaderName.trim() ?? '');
-    final effectiveUploaderUid = uploaderUid.trim().isNotEmpty
-        ? uploaderUid.trim()
-        : (detailMetadata?.uploaderUid.trim() ?? '');
     final effectiveCompleted = completed ?? detailMetadata?.completed;
+    final fields = _CandidateExclusionFields(
+      title: title,
+      knownTags: knownTags,
+      uploaderName: uploaderName,
+      uploaderUid: uploaderUid,
+      detailMetadata: detailMetadata,
+      matcher: matcher,
+    );
 
-    final matchedExclude = _matchesAny(
+    final matchedExclude = _matchesGroup(
       workId: workId,
-      rawTitle: rawTitle,
-      foldedTitle: foldedTitle,
-      tags: mergedTags,
-      uploaderName: effectiveUploaderName,
-      uploaderUid: effectiveUploaderUid,
       completed: effectiveCompleted,
-      rules: _preparedExcludes,
+      fields: fields,
+      group: _preparedExcludes,
     );
     if (!matchedExclude) {
       return false;
@@ -213,15 +375,11 @@ class BridgedDiscoverExclusions {
     if (_preparedExceptions.isEmpty) {
       return true;
     }
-    final rescued = _matchesAny(
+    final rescued = _matchesGroup(
       workId: workId,
-      rawTitle: rawTitle,
-      foldedTitle: foldedTitle,
-      tags: mergedTags,
-      uploaderName: effectiveUploaderName,
-      uploaderUid: effectiveUploaderUid,
       completed: effectiveCompleted,
-      rules: _preparedExceptions,
+      fields: fields,
+      group: _preparedExceptions,
     );
     return !rescued;
   }
@@ -240,88 +398,91 @@ class BridgedDiscoverExclusions {
     );
   }
 
-  bool _matchesAny({
+  bool _matchesGroup({
     required int workId,
-    required String rawTitle,
-    required String foldedTitle,
-    required List<String> tags,
-    required String uploaderName,
-    required String uploaderUid,
     required bool? completed,
-    required List<_PreparedBridgedRule> rules,
+    required _CandidateExclusionFields fields,
+    required _PreparedBridgedRuleGroup group,
   }) {
+    if (workId > 0 && group.workDislikeIds.contains(workId)) {
+      return true;
+    }
+    if (completed == true && group.matchesCompleted) {
+      return true;
+    }
+    if (group.titleRules.isNotEmpty &&
+        _matchesTitleRules(fields, group.titleRules)) {
+      return true;
+    }
+    if (group.tagRules.isNotEmpty &&
+        _matchesValueRules(fields.tags, group.tagRules)) {
+      return true;
+    }
+    if (group.uploaderRules.isNotEmpty &&
+        _matchesValueRules(fields.uploaders, group.uploaderRules)) {
+      return true;
+    }
+    return false;
+  }
+
+  bool _matchesTitleRules(
+    _CandidateExclusionFields fields,
+    List<_PreparedBridgedRule> rules,
+  ) {
+    final rawTitle = fields.rawTitle;
+    if (rawTitle.isEmpty) {
+      return false;
+    }
     for (final candidate in rules) {
-      switch (candidate.rule.target) {
-        case DiscoverRuleTarget.title:
-        case DiscoverRuleTarget.seriesDislike:
-          if (_matchesText(rawTitle, foldedTitle, candidate)) {
-            return true;
-          }
-          break;
-        case DiscoverRuleTarget.workDislike:
-          if (workId > 0 && candidate.parsedWorkId == workId) {
-            return true;
-          }
-          break;
-        case DiscoverRuleTarget.tag:
-          if (tags.isEmpty) {
-            break;
-          }
-          for (final tag in tags) {
-            if (_matchesRawOrFoldedValue(tag, candidate)) {
-              return true;
-            }
-          }
-          break;
-        case DiscoverRuleTarget.uploader:
-          if (uploaderName.isNotEmpty &&
-              _matchesRawOrFoldedValue(uploaderName, candidate)) {
-            return true;
-          }
-          if (uploaderUid.isNotEmpty &&
-              _matchesRawOrFoldedValue(uploaderUid, candidate)) {
-            return true;
-          }
-          break;
-        case DiscoverRuleTarget.completed:
-          if (completed == true &&
-              _matchesRawOrFoldedValue('completed', candidate)) {
-            return true;
-          }
-          break;
+      if (rawTitle.contains(candidate.raw)) {
+        return true;
+      }
+    }
+    if (!matcher.supportsZhScriptFolding) {
+      return false;
+    }
+    final foldedTitle = fields.foldedTitle;
+    if (foldedTitle.isEmpty) {
+      return false;
+    }
+    for (final candidate in rules) {
+      if (candidate.folded.isNotEmpty &&
+          foldedTitle.contains(candidate.folded)) {
+        return true;
       }
     }
     return false;
   }
 
-  bool _matchesText(
-    String rawText,
-    String foldedText,
-    _PreparedBridgedRule candidate,
+  bool _matchesValueRules(
+    List<_LazyNormalizedValue> values,
+    List<_PreparedBridgedRule> rules,
   ) {
-    if (rawText.isEmpty) {
+    if (values.isEmpty || rules.isEmpty) {
       return false;
     }
-    if (rawText.contains(candidate.raw)) {
-      return true;
+    for (final value in values) {
+      for (final candidate in rules) {
+        if (value.raw.contains(candidate.raw)) {
+          return true;
+        }
+      }
     }
-    return matcher.supportsZhScriptFolding &&
-        candidate.folded.isNotEmpty &&
-        foldedText.contains(candidate.folded);
-  }
-
-  bool _matchesRawOrFoldedValue(String value, _PreparedBridgedRule candidate) {
-    final raw = DiscoverTextMatcher.normalizeRaw(value);
-    if (raw.isEmpty) {
+    if (!matcher.supportsZhScriptFolding) {
       return false;
     }
-    if (raw.contains(candidate.raw)) {
-      return true;
+    for (final value in values) {
+      final folded = value.folded(matcher);
+      if (folded.isEmpty) {
+        continue;
+      }
+      for (final candidate in rules) {
+        if (candidate.folded.isNotEmpty && folded.contains(candidate.folded)) {
+          return true;
+        }
+      }
     }
-    if (!matcher.supportsZhScriptFolding || candidate.folded.isEmpty) {
-      return false;
-    }
-    return matcher.normalizeFolded(value).contains(candidate.folded);
+    return false;
   }
 }
 
@@ -341,6 +502,7 @@ class DiscoverExclusionBridge {
   final String Function() _accountScopeReader;
   final String Function() _originReader;
   final DiscoverMatcherProvider _matcherProvider;
+  final DiscoverFilterMetadataIndex _metadataIndex;
 
   DiscoverExclusionBridge({
     DiscoverRuleRepository? ruleRepository,
@@ -350,6 +512,7 @@ class DiscoverExclusionBridge {
     String Function()? accountScopeReader,
     String Function()? originReader,
     DiscoverMatcherProvider? matcherProvider,
+    DiscoverFilterMetadataIndex? metadataIndex,
   }) : _ruleRepositoryReader =
            ruleRepositoryReader ??
            (ruleRepository != null
@@ -363,43 +526,80 @@ class DiscoverExclusionBridge {
            accountScopeReader ??
            (() => recommendAccountScopeId(account.activeAccountScope())),
        _originReader = originReader ?? currentDiscoverOrigin,
-       _matcherProvider = matcherProvider ?? discoverMatcherProvider;
+       _matcherProvider = matcherProvider ?? discoverMatcherProvider,
+       _metadataIndex = metadataIndex ?? discoverFilterMetadata;
+
+  void _clearDiscoverMetadata() {
+    for (final source in DiscoverSource.values) {
+      _metadataIndex.setRules(source, DiscoverRuleSet.empty);
+    }
+    _metadataIndex.setDiscoverBridgeNeedsMetadata(false);
+  }
+
+  void _syncDiscoverMetadata(
+    Map<DiscoverSource, DiscoverRuleSet> perSourceRuleSets,
+    List<DiscoverRule> combinedRules,
+  ) {
+    for (final source in DiscoverSource.values) {
+      _metadataIndex.setRules(
+        source,
+        perSourceRuleSets[source] ?? DiscoverRuleSet.empty,
+      );
+    }
+    final needsMetadata = combinedRules.any(
+      (rule) =>
+          rule.target == DiscoverRuleTarget.tag ||
+          rule.target == DiscoverRuleTarget.uploader ||
+          rule.target == DiscoverRuleTarget.completed,
+    );
+    _metadataIndex.setDiscoverBridgeNeedsMetadata(needsMetadata);
+  }
 
   Future<BridgedDiscoverExclusions> load() async {
     try {
       await _ensureDiscoverEnabledLoaded();
     } catch (_) {
+      _clearDiscoverMetadata();
       return BridgedDiscoverExclusions.empty;
     }
     if (!_discoverEnabledReader()) {
+      _clearDiscoverMetadata();
       return BridgedDiscoverExclusions.empty;
     }
     final scopeBefore = _accountScopeReader();
     final originBefore = _originReader();
     final repo = _ruleRepositoryReader();
     final combined = <DiscoverRule>[];
+    final perSourceRuleSets = <DiscoverSource, DiscoverRuleSet>{};
     for (final source in DiscoverSource.values) {
+      final sourceRules = <DiscoverRule>[];
       try {
         final ruleSet = await repo.load(source);
         for (final rule in ruleSet.rules) {
           if (rule.kind == DiscoverRuleKind.exclude ||
               rule.kind == DiscoverRuleKind.keepException) {
+            sourceRules.add(rule);
             combined.add(rule);
           }
         }
       } catch (_) {
         // Storage corruption or missing KV for one source degrades safely.
       }
+      perSourceRuleSets[source] = DiscoverRuleSet(sourceRules);
     }
     if (!_discoverEnabledReader() ||
         _accountScopeReader() != scopeBefore ||
         _originReader() != originBefore) {
+      if (!_discoverEnabledReader()) {
+        _clearDiscoverMetadata();
+      }
       return BridgedDiscoverExclusions.empty;
     }
     final hasExclude = combined.any(
       (rule) => rule.kind == DiscoverRuleKind.exclude,
     );
     if (!hasExclude) {
+      _clearDiscoverMetadata();
       return BridgedDiscoverExclusions.empty;
     }
     var matcher = _matcherProvider.current;
@@ -411,8 +611,12 @@ class DiscoverExclusionBridge {
     if (!_discoverEnabledReader() ||
         _accountScopeReader() != scopeBefore ||
         _originReader() != originBefore) {
+      if (!_discoverEnabledReader()) {
+        _clearDiscoverMetadata();
+      }
       return BridgedDiscoverExclusions.empty;
     }
+    _syncDiscoverMetadata(perSourceRuleSets, combined);
     return BridgedDiscoverExclusions(
       active: true,
       accountScope: scopeBefore,
@@ -424,12 +628,6 @@ class DiscoverExclusionBridge {
 }
 
 DiscoverExclusionBridge discoverExclusionBridge = DiscoverExclusionBridge();
-
-/// Replaces the global [discoverExclusionBridge] for isolated tests.
-@visibleForTesting
-void configureDiscoverExclusionBridgeForTest(DiscoverExclusionBridge bridge) {
-  discoverExclusionBridge = bridge;
-}
 
 /// Restores the default [discoverExclusionBridge] after tests.
 @visibleForTesting

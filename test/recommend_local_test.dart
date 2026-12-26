@@ -930,10 +930,12 @@ void main() {
           await controller.setEnabled(true);
 
           await expectLater(
-            () => controller.captureOfficialFolderPage(
+            () => controller.captureOfficialFolderBatch(
               folderId: 10,
               folderName: '目录A',
-              page: 1,
+              startPage: 1,
+              appendToExisting: false,
+              maxPages: 1,
             ),
             throwsA(isA<RecommendFolderSessionChangedException>()),
           );
@@ -968,10 +970,12 @@ void main() {
           );
           await controller.setEnabled(true);
 
-          final pending = controller.captureOfficialFolderPage(
+          final pending = controller.captureOfficialFolderBatch(
             folderId: 10,
             folderName: '目录A',
-            page: 1,
+            startPage: 1,
+            appendToExisting: false,
+            maxPages: 1,
           );
           await Future<void>.delayed(Duration.zero);
           await controller.clearAndDisable();

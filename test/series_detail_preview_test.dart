@@ -277,7 +277,7 @@ void main() {
       );
 
       // No-op hostEvent with unchanged host must not trigger extra requests.
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await tester.pumpAndSettle();
       expect(requests, hasLength(1));
 
@@ -727,7 +727,7 @@ void main() {
       expect(pageCalls, 1);
 
       host_config.host = _originB;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await tester.pump();
 
       pageCompleter.complete(

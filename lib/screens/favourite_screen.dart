@@ -164,6 +164,8 @@ String _partitionMutationErrorText(String action, Object error) {
   return '$action失败，请稍后重试';
 }
 
+const Key favouriteBackToTopButtonKey = Key('FAVOURITE_BACK_TO_TOP_BUTTON');
+
 class FavouriteScreen extends StatefulWidget {
   final bool inMainTab;
 
@@ -309,8 +311,8 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     _observedSessionToken = loginSessionToken;
     _observedFavoritesRevision = fm.favorites.revision;
     _pagerSession = _capturePagerSession();
-    loginEvent.subscribe(_onAuthOrHostChanged);
-    hostEvent.subscribe(_onAuthOrHostChanged);
+    loginEvent.addListener(_onAuthOrHostChanged);
+    hostEvent.addListener(_onAuthOrHostChanged);
     fm.favorites.addListener(_onFavoritesMembershipChanged);
     WidgetsBinding.instance.addObserver(this);
     downloads.downloadBusy.addListener(_onDownloadBusyChanged);
@@ -375,8 +377,8 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     downloads.downloadBusy.removeListener(_onDownloadBusyChanged);
     WidgetsBinding.instance.removeObserver(this);
     fm.favorites.removeListener(_onFavoritesMembershipChanged);
-    loginEvent.unsubscribe(_onAuthOrHostChanged);
-    hostEvent.unsubscribe(_onAuthOrHostChanged);
+    loginEvent.removeListener(_onAuthOrHostChanged);
+    hostEvent.removeListener(_onAuthOrHostChanged);
     if (_subscribedRoute != null) {
       routeObserver.unsubscribe(this);
       _subscribedRoute = null;
@@ -579,7 +581,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     }
   }
 
-  void _onAuthOrHostChanged(_) {
+  void _onAuthOrHostChanged() {
     if (!mounted) {
       return;
     }
@@ -1158,6 +1160,13 @@ class _FavouriteScreenState extends State<FavouriteScreen>
           ),
         ],
       ),
+      floatingActionButton: isLoggedIn
+          ? ComicPagerBackToTopButton(
+              controller: _pagerController,
+              buttonKey: favouriteBackToTopButtonKey,
+              tooltip: '回到书架顶部',
+            )
+          : null,
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -2133,8 +2142,8 @@ class _FavoritesPartitionManageSheetState
     _hasLoaded = widget.initialLoaded;
     _loadFailed = widget.initialLoadFailed;
     _loadError = widget.initialLoadError;
-    loginEvent.subscribe(_onSessionChanged);
-    hostEvent.subscribe(_onSessionChanged);
+    loginEvent.addListener(_onSessionChanged);
+    hostEvent.addListener(_onSessionChanged);
     if (!_hasLoaded && !_loadFailed) {
       final inFlight = widget.inFlightRefresh;
       if (inFlight != null) {
@@ -2175,12 +2184,12 @@ class _FavoritesPartitionManageSheetState
   @override
   void dispose() {
     _loadSeq++;
-    loginEvent.unsubscribe(_onSessionChanged);
-    hostEvent.unsubscribe(_onSessionChanged);
+    loginEvent.removeListener(_onSessionChanged);
+    hostEvent.removeListener(_onSessionChanged);
     super.dispose();
   }
 
-  void _onSessionChanged(_) {
+  void _onSessionChanged() {
     if (!mounted || _sessionInvalidated) {
       return;
     }
@@ -2621,18 +2630,18 @@ mixin _SessionGuardedDialogMixin<T extends StatefulWidget> on State<T> {
   @override
   void initState() {
     super.initState();
-    loginEvent.subscribe(_onSessionChanged);
-    hostEvent.subscribe(_onSessionChanged);
+    loginEvent.addListener(_onSessionChanged);
+    hostEvent.addListener(_onSessionChanged);
   }
 
   @override
   void dispose() {
-    loginEvent.unsubscribe(_onSessionChanged);
-    hostEvent.unsubscribe(_onSessionChanged);
+    loginEvent.removeListener(_onSessionChanged);
+    hostEvent.removeListener(_onSessionChanged);
     super.dispose();
   }
 
-  void _onSessionChanged(_) {
+  void _onSessionChanged() {
     if (!mounted) return;
     if (!_isSessionCurrentCallback()) {
       _sessionInvalidated = true;

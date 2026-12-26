@@ -625,6 +625,237 @@ void main() {
       );
       expect((await originBridge.loadForFiltering()).active, isFalse);
     });
+
+    test(
+      'preserves bridged filtering and ranking across same-account mirror switch and reloadLogin after non-latching verification pause',
+      () async {
+        final recKv = _MemoryRecommendKv();
+        final stateKv = _MemoryRecommendKv();
+        final controller = await _buildRecommendController(
+          kv: recKv,
+          orderedTags: const <String>['FullColor', 'Fantasy'],
+          excludedTags: const <String>['Gore'],
+          feedback: <int, ({TagFeedbackVote vote, List<String> tags})>{
+            901: (
+              vote: TagFeedbackVote.like,
+              tags: const <String>['FullColor'],
+            ),
+          },
+        );
+        final discoveryState = DiscoveryStateStore(kv: stateKv);
+        await discoveryState.dismiss(const <int>[501]);
+
+        final recWritesBefore = recKv.writeCount;
+        final stateWritesBefore = stateKv.writeCount;
+        final scopeA = 'a' * 64;
+
+        var session = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: true,
+          loginSessionVersion: 1,
+          accountScope: scopeA,
+        );
+        final bridge = RecommendPreferenceBridge(
+          controller: controller,
+          discoveryStateStore: discoveryState,
+          sessionReader: () => session,
+          subscribeGlobalEvents: false,
+        );
+        addTearDown(bridge.dispose);
+
+        final initial = await bridge.loadForRanking();
+        expect(initial.active, isTrue);
+        expect(initial.excludedTags, contains('Gore'));
+        expect(initial.dismissedWorkIds, contains(501));
+        expect(initial.tagWeights['FullColor'], greaterThan(0.0));
+
+        // 1) Same-mirror reloadLogin: LoginState.logging pauses fail-closed
+        // without latching suspension.
+        session = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: false,
+          loginSessionVersion: 2,
+          accountScope: scopeA,
+          isVerifying: true,
+        );
+        expect(
+          await bridge.loadForFiltering(),
+          BridgedRecommendPreferences.empty,
+        );
+        expect(
+          await bridge.loadForRanking(),
+          BridgedRecommendPreferences.empty,
+        );
+
+        // Verification succeeds on same mirror with bumped loginSessionVersion.
+        session = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: true,
+          loginSessionVersion: 2,
+          accountScope: scopeA,
+        );
+        final afterReload = await bridge.loadForRanking();
+        expect(afterReload.active, isTrue);
+        expect(afterReload.excludedTags, contains('Gore'));
+        expect(afterReload.tagWeights['FullColor'], greaterThan(0.0));
+
+        // 2) Switch to another official wnacg mirror through LoginState.logging.
+        session = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.site',
+          isLoggedIn: false,
+          loginSessionVersion: 3,
+          accountScope: scopeA,
+          isVerifying: true,
+        );
+        expect(
+          await bridge.loadForFiltering(),
+          BridgedRecommendPreferences.empty,
+        );
+
+        session = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.site',
+          isLoggedIn: true,
+          loginSessionVersion: 3,
+          accountScope: scopeA,
+        );
+        final afterMirrorFiltering = await bridge.loadForFiltering();
+        expect(afterMirrorFiltering.active, isTrue);
+        expect(afterMirrorFiltering.excludedTags, contains('Gore'));
+        expect(afterMirrorFiltering.dismissedWorkIds, contains(501));
+
+        final afterMirrorRanking = await bridge.loadForRanking();
+        expect(afterMirrorRanking.active, isTrue);
+        expect(afterMirrorRanking.tagWeights['FullColor'], greaterThan(0.0));
+
+        // Strictly read-only: zero storage writes across all transitions.
+        expect(recKv.writeCount, recWritesBefore);
+        expect(stateKv.writeCount, stateWritesBefore);
+      },
+    );
+
+    test(
+      'latches suspension on accountScope change, explicit logout, customKey change, or custom host switch',
+      () async {
+        final recKv = _MemoryRecommendKv();
+        final stateKv = _MemoryRecommendKv();
+        final controller = await _buildRecommendController(
+          kv: recKv,
+          orderedTags: const <String>['Fantasy'],
+          excludedTags: const <String>['Gore'],
+        );
+        final discoveryState = DiscoveryStateStore(kv: stateKv);
+        final scopeA = 'a' * 64;
+        final scopeB = 'b' * 64;
+
+        // Account A -> verifying -> Account B latches suspension.
+        var accountSession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: true,
+          loginSessionVersion: 1,
+          accountScope: scopeA,
+        );
+        final accountBridge = RecommendPreferenceBridge(
+          controller: controller,
+          discoveryStateStore: discoveryState,
+          sessionReader: () => accountSession,
+          subscribeGlobalEvents: false,
+        );
+        addTearDown(accountBridge.dispose);
+        expect((await accountBridge.loadForFiltering()).active, isTrue);
+
+        accountSession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: false,
+          loginSessionVersion: 2,
+          accountScope: scopeA,
+          isVerifying: true,
+        );
+        expect(
+          await accountBridge.loadForFiltering(),
+          BridgedRecommendPreferences.empty,
+        );
+
+        accountSession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: true,
+          loginSessionVersion: 2,
+          accountScope: scopeB,
+        );
+        expect(
+          await accountBridge.loadForFiltering(),
+          BridgedRecommendPreferences.empty,
+        );
+
+        // Sticky latch: even if scopeA is seen again, bridge stays suspended.
+        accountSession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: true,
+          loginSessionVersion: 3,
+          accountScope: scopeA,
+        );
+        expect(
+          await accountBridge.loadForFiltering(),
+          BridgedRecommendPreferences.empty,
+        );
+
+        // Explicit logout (!isLoggedIn && !isVerifying) latches suspension.
+        var logoutSession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: true,
+          loginSessionVersion: 1,
+          accountScope: scopeA,
+        );
+        final logoutBridge = RecommendPreferenceBridge(
+          controller: controller,
+          discoveryStateStore: discoveryState,
+          sessionReader: () => logoutSession,
+          subscribeGlobalEvents: false,
+        );
+        addTearDown(logoutBridge.dispose);
+        expect((await logoutBridge.loadForFiltering()).active, isTrue);
+
+        logoutSession = const BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: false,
+          loginSessionVersion: 2,
+          accountScope: null,
+          isVerifying: false,
+        );
+        expect(
+          await logoutBridge.loadForFiltering(),
+          BridgedRecommendPreferences.empty,
+        );
+
+        // customKey change latches suspension even on same origin & scope.
+        var customKeySession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: true,
+          loginSessionVersion: 1,
+          customKey: 'k1',
+          accountScope: scopeA,
+        );
+        final customKeyBridge = RecommendPreferenceBridge(
+          controller: controller,
+          discoveryStateStore: discoveryState,
+          sessionReader: () => customKeySession,
+          subscribeGlobalEvents: false,
+        );
+        addTearDown(customKeyBridge.dispose);
+        expect((await customKeyBridge.loadForFiltering()).active, isTrue);
+
+        customKeySession = BridgeSessionSnapshot(
+          origin: 'https://www.wnacg.buzz',
+          isLoggedIn: true,
+          loginSessionVersion: 1,
+          customKey: 'k2',
+          accountScope: scopeA,
+        );
+        expect(
+          await customKeyBridge.loadForFiltering(),
+          BridgedRecommendPreferences.empty,
+        );
+      },
+    );
   });
 
   group('Bridged exclusions in Updates & Rank feed filtering', () {
@@ -1138,7 +1369,7 @@ void main() {
               rawDiscoverRules;
 
         final recStore = RecommendStore(kv: kv);
-        final recState = await recStore.loadState();
+        final recState = (await recStore.inspectState()).state;
         expect(recState.enabled, isTrue);
         expect(recState.importedTags.orderedTags, <String>[
           'FullColor',

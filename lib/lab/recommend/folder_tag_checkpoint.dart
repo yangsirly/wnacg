@@ -6,6 +6,7 @@ import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/serial_async_queue.dart';
 
+import '../discover/creator_watch.dart' show creatorWatchController;
 import '../discover/feed_exclusions.dart' show discoverFeedRuleCache;
 import 'folder_analysis_task.dart' show folderAnalysisTaskStore;
 import 'recommend_controller.dart' show labTagRecommendController;
@@ -411,17 +412,32 @@ void registerFolderTagCheckpointAccountHooks() {
   account.registerSessionCheckpointInvalidator(
     folderTagCheckpointStore.resetSession,
   );
-  account.addSessionCheckpointInvalidator(
-    folderAnalysisTaskStore.clear,
-    key: 'folder_analysis_task',
-  );
-  account.addSessionCheckpointInvalidator(
-    labTagRecommendController.handleAccountSessionChanged,
+  account.addScopedSessionCheckpointInvalidator((
+    previousScope,
+    nextScope,
+  ) async {
+    final outgoingScopeId = recommendAccountScopeId(previousScope);
+    final incomingScopeId = recommendAccountScopeId(nextScope);
+    if (outgoingScopeId != recommendGuestAccountScope &&
+        incomingScopeId == recommendGuestAccountScope) {
+      await folderAnalysisTaskStore.clearScope(previousScope);
+    }
+  }, key: 'folder_analysis_task');
+  account.addScopedSessionCheckpointInvalidator(
+    (previousScope, nextScope) =>
+        labTagRecommendController.handleAccountSessionChanged(
+          nextScope: nextScope,
+          useExplicitNextScope: true,
+        ),
     key: 'recommend_controller',
   );
   account.addSessionCheckpointInvalidator(
     () async => discoverFeedRuleCache.clear(),
     key: 'discover_feed_rule_cache',
+  );
+  account.addSessionCheckpointInvalidator(
+    creatorWatchController.handleAccountSessionChanged,
+    key: 'creator_watch',
   );
 }
 

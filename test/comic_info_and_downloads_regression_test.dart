@@ -104,16 +104,22 @@ String _frontendFavoriteList({
   bool aggregateCurrent = false,
   bool differentSelectedFolder = false,
 }) {
-  final item = comicId == null ? '' : '''
+  final item = comicId == null
+      ? ''
+      : '''
 <li class="gallary_item">
   <a href="/photos-index-aid-$comicId.html" title="合成作品">合成作品</a>
   <a href="/users-fav_del-aid-52.html">删除</a>
 </li>''';
-  final sidebar = sidebarComicId == null ? '' : '''
+  final sidebar = sidebarComicId == null
+      ? ''
+      : '''
 <aside class="recommendation_sidebar">
   <a href="/photos-index-aid-$sidebarComicId.html">你可能喜欢</a>
 </aside>''';
-  final select = !differentSelectedFolder ? '' : '''
+  final select = !differentSelectedFolder
+      ? ''
+      : '''
 <select name="favc_id">
   <option value="21" selected>非数字书架</option>
   <option value="42">1</option>
@@ -146,8 +152,8 @@ class _MemSessionStore implements account.SessionStore {
 
   @override
   Future<void> writeCookie(String origin, String cookieHeader) async {
-    entries[account.normalizeHttpsOrigin(origin)] =
-        account.sanitizeCookieHeader(cookieHeader);
+    entries[account.normalizeHttpsOrigin(origin)] = account
+        .sanitizeCookieHeader(cookieHeader);
   }
 
   @override
@@ -484,10 +490,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('请先登录'), findsOneWidget);
-        expect(
-          accountCalls.where((call) => call.startsWith('POST ')),
-          isEmpty,
-        );
+        expect(accountCalls.where((call) => call.startsWith('POST ')), isEmpty);
         expect(
           accountCalls.where(
             (call) => call.contains('favclass') || call.contains('save_fav'),
@@ -551,10 +554,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('没有可用收藏夹'), findsOneWidget);
-        expect(
-          accountCalls.where((call) => call.startsWith('POST ')),
-          isEmpty,
-        );
+        expect(accountCalls.where((call) => call.startsWith('POST ')), isEmpty);
         expect(
           accountCalls.where(
             (call) => call.contains('favclass') || call.contains('save_fav'),
@@ -629,11 +629,14 @@ void main() {
               // Initial folder discovery is empty. A followed readback redirect
               // would see the same comic in the aggregate, not in folder 42.
               final redirectedReadback =
-                  scenario == _FavoriteReadback.aggregateRedirect && selectedReads > 0;
-              return _utf8Html(_frontendFavoriteList(
-                comicId: redirectedReadback ? aid : null,
-                aggregateCurrent: redirectedReadback,
-              ));
+                  scenario == _FavoriteReadback.aggregateRedirect &&
+                  selectedReads > 0;
+              return _utf8Html(
+                _frontendFavoriteList(
+                  comicId: redirectedReadback ? aid : null,
+                  aggregateCurrent: redirectedReadback,
+                ),
+              );
             }
             if (path == savePath && request.method == 'GET') {
               return _utf8Html('{"ret":false}');
@@ -648,28 +651,36 @@ void main() {
               selectedReads++;
               return readback.future;
             }
-            throw StateError('Unexpected fixture request: ${request.method} $path');
+            throw StateError(
+              'Unexpected fixture request: ${request.method} $path',
+            );
           });
           addTearDown(client.close);
           account.configureAccountServiceForTest(
             account.AccountService(store: store, client: client),
           );
-          site.setSiteHttpClient(MockClient((request) async {
-            expect(request.method, 'GET');
-            expect(request.url.origin, origin);
-            expect(request.url.path, '/photos-index-aid-$aid.html');
-            return _utf8Html(_validDetailHtml);
-          }));
+          site.setSiteHttpClient(
+            MockClient((request) async {
+              expect(request.method, 'GET');
+              expect(request.url.origin, origin);
+              expect(request.url.path, '/photos-index-aid-$aid.html');
+              return _utf8Html(_validDetailHtml);
+            }),
+          );
 
-          await tester.pumpWidget(const MaterialApp(
-            navigatorObservers: [],
-            home: ComicInfoScreen(ComicSimple(
-              id: aid,
-              cover: '',
-              title: '收藏回查夹具',
-              favouriteId: 0,
-            )),
-          ));
+          await tester.pumpWidget(
+            const MaterialApp(
+              navigatorObservers: [],
+              home: ComicInfoScreen(
+                ComicSimple(
+                  id: aid,
+                  cover: '',
+                  title: '收藏回查夹具',
+                  favouriteId: 0,
+                ),
+              ),
+            ),
+          );
           await _settleAsync(tester, rounds: 8);
           final favorite = find.byKey(const Key('FAVOURITE_BUTTON'));
           final success = find.byKey(comicInfoFavoriteSuccessSnackBarKey);
@@ -681,8 +692,17 @@ void main() {
           }
           await tester.pumpAndSettle();
           expect(chooser, findsOneWidget, reason: 'Mock account calls: $calls');
-          expect(find.descendant(of: chooser, matching: find.text('选择收藏夹')), findsOneWidget);
-          expect(find.descendant(of: chooser, matching: find.byType(SimpleDialogOption)), findsNothing);
+          expect(
+            find.descendant(of: chooser, matching: find.text('选择收藏夹')),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(
+              of: chooser,
+              matching: find.byType(SimpleDialogOption),
+            ),
+            findsNothing,
+          );
           final nonNumericFolder = find.descendant(
             of: chooser,
             matching: find.byKey(favoriteFolderOptionKey(21)),
@@ -693,20 +713,36 @@ void main() {
           );
           expect(nonNumericFolder, findsOneWidget);
           expect(numericFolder, findsOneWidget);
-          expect(find.descendant(of: chooser, matching: find.text('非数字书架')), findsOneWidget);
-          expect(find.descendant(of: chooser, matching: find.text('2')), findsNothing);
+          expect(
+            find.descendant(of: chooser, matching: find.text('非数字书架')),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(of: chooser, matching: find.text('2')),
+            findsNothing,
+          );
           final confirmButton = find.byKey(favoriteFolderConfirmButtonKey);
           expect(confirmButton, findsOneWidget);
           expect(tester.widget<FilledButton>(confirmButton).onPressed, isNull);
-          expect(find.descendant(of: confirmButton, matching: find.text('确认收藏')), findsOneWidget);
+          expect(
+            find.descendant(of: confirmButton, matching: find.text('确认收藏')),
+            findsOneWidget,
+          );
           expect(writes, 0);
           expect(selectedReads, 0);
           await tester.tap(numericFolder);
           await _settleAsync(tester, rounds: 2);
-          expect(writes, 0, reason: 'Selecting a folder must not submit the favorite');
+          expect(
+            writes,
+            0,
+            reason: 'Selecting a folder must not submit the favorite',
+          );
           expect(selectedReads, 0);
           expect(chooser, findsOneWidget);
-          expect(tester.widget<FilledButton>(confirmButton).onPressed, isNotNull);
+          expect(
+            tester.widget<FilledButton>(confirmButton).onPressed,
+            isNotNull,
+          );
           expect(
             find.descendant(of: confirmButton, matching: find.text('确认收藏到「1」')),
             findsOneWidget,
@@ -727,10 +763,12 @@ void main() {
           expect(writes, 1);
           expect(selectedReads, 1);
           readback.complete(switch (scenario) {
-            _FavoriteReadback.matchingComic =>
-              _utf8Html(_frontendFavoriteList(comicId: aid)),
-            _FavoriteReadback.differentComic =>
-              _utf8Html(_frontendFavoriteList(comicId: aid + 1)),
+            _FavoriteReadback.matchingComic => _utf8Html(
+              _frontendFavoriteList(comicId: aid),
+            ),
+            _FavoriteReadback.differentComic => _utf8Html(
+              _frontendFavoriteList(comicId: aid + 1),
+            ),
             _FavoriteReadback.aggregateRedirect => _utf8Html(
               '',
               statusCode: 302,
@@ -740,10 +778,14 @@ void main() {
               _frontendFavoriteList(comicId: aid, aggregateCurrent: true),
             ),
             _FavoriteReadback.differentSelectedFolder => _utf8Html(
-              _frontendFavoriteList(comicId: aid, differentSelectedFolder: true),
+              _frontendFavoriteList(
+                comicId: aid,
+                differentSelectedFolder: true,
+              ),
             ),
-            _FavoriteReadback.sidebarOnlyComic =>
-              _utf8Html(_frontendFavoriteList(sidebarComicId: aid)),
+            _FavoriteReadback.sidebarOnlyComic => _utf8Html(
+              _frontendFavoriteList(sidebarComicId: aid),
+            ),
           });
           await tester.pumpAndSettle();
 
@@ -895,7 +937,8 @@ void main() {
 
           final textWidget = tester.widget<Text>(textFinder);
           final textElement = tester.element(textFinder);
-          final effectiveColor = textWidget.style?.color ??
+          final effectiveColor =
+              textWidget.style?.color ??
               DefaultTextStyle.of(textElement).style.color!;
 
           final appBarMaterial = tester.widget<Material>(
@@ -906,14 +949,19 @@ void main() {
                 )
                 .first,
           );
-          final appBarBg = appBarMaterial.color ?? entry.value.colorScheme.surface;
+          final appBarBg =
+              appBarMaterial.color ?? entry.value.colorScheme.surface;
 
-          if (const {'origin_m3_light', 'm3_light', 'app_neutral_light'}
-              .contains(entry.key)) {
+          if (const {
+            'origin_m3_light',
+            'm3_light',
+            'app_neutral_light',
+          }.contains(entry.key)) {
             expect(
               effectiveColor,
               isNot(equals(Colors.white)),
-              reason: '${entry.key} must not hardcode white text on light AppBar',
+              reason:
+                  '${entry.key} must not hardcode white text on light AppBar',
             );
             expect(
               _contrastRatio(effectiveColor, appBarBg),
@@ -921,8 +969,11 @@ void main() {
               reason:
                   '${entry.key} thread button contrast should be >= 4.5 (fg=$effectiveColor, bg=$appBarBg)',
             );
-          } else if (const {'m3_dark', 'app_dark', 'app_neutral_dark'}
-              .contains(entry.key)) {
+          } else if (const {
+            'm3_dark',
+            'app_dark',
+            'app_neutral_dark',
+          }.contains(entry.key)) {
             expect(
               _contrastRatio(effectiveColor, appBarBg),
               greaterThanOrEqualTo(4.5),
@@ -943,24 +994,27 @@ void main() {
   });
 
   group('Comic detail canonical link copy and comic ID chip', () {
-    test('buildCanonicalWnacgComicUrl formats clean mirror URLs and rejects invalid IDs or origins', () {
-      expect(
-        buildCanonicalWnacgComicUrl(
-          318492,
-          preferredHost: 'https://www.wnacg.site',
-        ),
-        'https://www.wnacg.site/photos-index-aid-318492.html',
-      );
-      expect(
-        buildCanonicalWnacgComicUrl(
-          318492,
-          preferredHost: 'https://user:pass@www.wnacg.site/extra?a=1#frag',
-        ),
-        '${host_config.activeHostOrNull() ?? host_config.defaultSiteHost}/photos-index-aid-318492.html',
-      );
-      expect(buildCanonicalWnacgComicUrl(0), isNull);
-      expect(buildCanonicalWnacgComicUrl(-5), isNull);
-    });
+    test(
+      'buildCanonicalWnacgComicUrl formats clean mirror URLs and rejects invalid IDs or origins',
+      () {
+        expect(
+          buildCanonicalWnacgComicUrl(
+            318492,
+            preferredHost: 'https://www.wnacg.site',
+          ),
+          'https://www.wnacg.site/photos-index-aid-318492.html',
+        );
+        expect(
+          buildCanonicalWnacgComicUrl(
+            318492,
+            preferredHost: 'https://user:pass@www.wnacg.site/extra?a=1#frag',
+          ),
+          '${host_config.activeHostOrNull() ?? host_config.defaultSiteHost}/photos-index-aid-318492.html',
+        );
+        expect(buildCanonicalWnacgComicUrl(0), isNull);
+        expect(buildCanonicalWnacgComicUrl(-5), isNull);
+      },
+    );
 
     testWidgets(
       'AppBar copy-link button works, wnacg #<id> is hidden, and start reading triggers non-blocking async JM lookup',
@@ -1025,10 +1079,7 @@ void main() {
         expect(linkBtn, findsOneWidget);
         await tester.tap(linkBtn);
         await tester.pumpAndSettle();
-        expect(
-          copied.last,
-          '${host_config.host}/photos-index-aid-318492.html',
-        );
+        expect(copied.last, '${host_config.host}/photos-index-aid-318492.html');
         expect(find.text('已复制链接'), findsOneWidget);
 
         // Start reading must open reader immediately without waiting for JM lookup.
@@ -1115,6 +1166,349 @@ void main() {
         expect(find.byKey(comicDetailOverviewJmIdChipKey), findsNothing);
         expect(find.textContaining(RegExp(r'^JM\d+$')), findsNothing);
         expect(find.byType(SnackBar), findsNothing);
+      },
+    );
+  });
+
+  group('ComicInfoScreen pull-to-refresh and AppBar refresh', () {
+    String buildSeriesDetailHtml({
+      required int seriesId,
+      required List<String> tags,
+      required String description,
+      required List<({int id, String title})> chapters,
+      String uploader = '測試上傳者',
+    }) {
+      final tagHtml = tags
+          .map(
+            (t) =>
+                '<a class="tagshow" href="/albums-index-tag-${Uri.encodeComponent(t)}.html">$t</a>',
+          )
+          .join();
+      final links = chapters
+          .map(
+            (c) =>
+                '<a class="sr_item" href="/photos-index-aid-${c.id}.html">${c.title}</a>',
+          )
+          .join();
+      return '''
+<!doctype html>
+<html><body>
+  <div class="asTB">
+    <div class="asTBcell uwconn">
+      <label>分類：同人誌</label>
+      <div class="addtags">$tagHtml</div>
+      <p>簡介：$description</p>
+    </div>
+    <div class="asTBcell uwuinfo"><p>$uploader</p></div>
+  </div>
+  <div class="cc filter sr_filter" id="sr_pub" data-order="asc" data-mode="list" data-aid="$seriesId" data-page="1" data-total="${chapters.length}" data-per="12" data-pageurl="/photos-index-aid-$seriesId-page-%5B%23page%23%5D.html"></div>
+  <div class="sr_compact">$links</div>
+</body></html>
+''';
+    }
+
+    testWidgets(
+      'pull-to-refresh updates chapters, tags, and description in place while keeping chapter sheet collapsed',
+      (WidgetTester tester) async {
+        const seriesId = 91001;
+        var detailRequests = 0;
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            if (request.url.path == '/photos-index-aid-$seriesId.html') {
+              detailRequests++;
+              if (detailRequests == 1) {
+                return _utf8Html(
+                  buildSeriesDetailHtml(
+                    seriesId: seriesId,
+                    tags: const ['初始標籤'],
+                    description: '初始作品簡介',
+                    chapters: const [
+                      (id: 91011, title: '第 1 话'),
+                      (id: 91012, title: '第 2 话'),
+                    ],
+                  ),
+                );
+              }
+              return _utf8Html(
+                buildSeriesDetailHtml(
+                  seriesId: seriesId,
+                  tags: const ['更新標籤'],
+                  description: '更新後作品簡介',
+                  chapters: const [
+                    (id: 91011, title: '第 1 话'),
+                    (id: 91012, title: '第 2 话'),
+                    (id: 91013, title: '第 3 话'),
+                  ],
+                ),
+              );
+            }
+            return _utf8Html(_validDetailHtml);
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: [routeObserver],
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: seriesId,
+                cover: '',
+                title: '下拉刷新测试作品',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await _settleAsync(tester);
+
+        expect(detailRequests, 1);
+        expect(find.byType(RefreshIndicator), findsOneWidget);
+        expect(find.text('初始標籤'), findsOneWidget);
+        expect(find.text('初始作品簡介'), findsOneWidget);
+        expect(find.text('2 话'), findsOneWidget);
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+
+        final scrollView = tester.widget<CustomScrollView>(
+          find.byType(CustomScrollView),
+        );
+        expect(scrollView.physics, isA<AlwaysScrollableScrollPhysics>());
+
+        await tester.fling(
+          find.byType(CustomScrollView),
+          const Offset(0, 320),
+          1000,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await _settleAsync(tester);
+        await tester.pumpAndSettle();
+
+        expect(detailRequests, 2);
+        expect(find.text('更新標籤'), findsOneWidget);
+        expect(find.text('更新後作品簡介'), findsOneWidget);
+        expect(find.text('3 话'), findsOneWidget);
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'AppBar refresh shows busy spinner, coalesces overlapping pull-to-refresh, updates in place, and keeps chapter sheet collapsed',
+      (WidgetTester tester) async {
+        const seriesId = 91002;
+        var detailRequests = 0;
+        final refreshCompleter = Completer<http.Response>();
+
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            if (request.url.path == '/photos-index-aid-$seriesId.html') {
+              detailRequests++;
+              if (detailRequests == 1) {
+                return _utf8Html(
+                  buildSeriesDetailHtml(
+                    seriesId: seriesId,
+                    tags: const ['舊標籤'],
+                    description: '舊簡介內容',
+                    chapters: const [(id: 91021, title: '第 1 话')],
+                  ),
+                );
+              }
+              return refreshCompleter.future;
+            }
+            return _utf8Html(_validDetailHtml);
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: [routeObserver],
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: seriesId,
+                cover: '',
+                title: 'AppBar 刷新测试作品',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await _settleAsync(tester);
+
+        expect(detailRequests, 1);
+        final refreshBtnFinder = find.byKey(comicInfoRefreshButtonKey);
+        expect(refreshBtnFinder, findsOneWidget);
+        expect(find.byTooltip('刷新'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: refreshBtnFinder,
+            matching: find.byIcon(Icons.refresh_rounded),
+          ),
+          findsOneWidget,
+        );
+
+        // Tap AppBar refresh button -> enters busy state while preserving loaded content.
+        await tester.tap(refreshBtnFinder);
+        await tester.pump();
+
+        expect(detailRequests, 2);
+        expect(find.byKey(comicInfoRefreshBusyKey), findsOneWidget);
+        expect(tester.widget<IconButton>(refreshBtnFinder).onPressed, isNull);
+        // Loaded metadata stays visible (not replaced with full-screen loading view).
+        expect(find.text('舊標籤'), findsOneWidget);
+        expect(find.text('舊簡介內容'), findsOneWidget);
+
+        // Overlapping pull-to-refresh while busy must coalesce and NOT fire a 3rd request.
+        await tester.fling(
+          find.byType(CustomScrollView),
+          const Offset(0, 320),
+          1000,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(detailRequests, 2);
+
+        // Complete the single in-flight refresh.
+        refreshCompleter.complete(
+          _utf8Html(
+            buildSeriesDetailHtml(
+              seriesId: seriesId,
+              tags: const ['新標籤'],
+              description: '新簡介內容',
+              chapters: const [
+                (id: 91021, title: '第 1 话'),
+                (id: 91022, title: '第 2 话'),
+              ],
+            ),
+          ),
+        );
+        await _settleAsync(tester);
+        await tester.pumpAndSettle();
+
+        expect(detailRequests, 2);
+        expect(find.byKey(comicInfoRefreshBusyKey), findsNothing);
+        expect(
+          tester.widget<IconButton>(refreshBtnFinder).onPressed,
+          isNotNull,
+        );
+        expect(find.text('新標籤'), findsOneWidget);
+        expect(find.text('新簡介內容'), findsOneWidget);
+        expect(find.text('2 话'), findsOneWidget);
+        expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'offline refresh failure preserves loaded metadata and shows error snackbar',
+      (WidgetTester tester) async {
+        const comicId = 91003;
+        var detailRequests = 0;
+
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            if (request.url.path == '/photos-index-aid-$comicId.html') {
+              detailRequests++;
+              if (detailRequests == 1) {
+                return _utf8Html(_validDetailHtml);
+              }
+              throw const SocketException('Offline during refresh');
+            }
+            return _utf8Html(_validDetailHtml);
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: [routeObserver],
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: comicId,
+                cover: '',
+                title: '离线刷新失败测试',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await _settleAsync(tester);
+
+        expect(detailRequests, 1);
+        expect(find.text('測試標籤'), findsOneWidget);
+        expect(find.text('測試漫畫簡介'), findsOneWidget);
+
+        await tester.tap(find.byKey(comicInfoRefreshButtonKey));
+        await _settleAsync(tester);
+
+        expect(detailRequests, 2);
+        // Loaded metadata remains intact.
+        expect(find.text('測試標籤'), findsOneWidget);
+        expect(find.text('測試漫畫簡介'), findsOneWidget);
+        expect(find.text('(点击刷新)'), findsNothing);
+        // Concise error snackbar feedback is shown.
+        expect(find.byKey(comicInfoRefreshErrorSnackBarKey), findsOneWidget);
+        expect(find.text('刷新失败，请检查网络'), findsOneWidget);
+        // Refresh button is re-enabled after failure.
+        expect(find.byKey(comicInfoRefreshBusyKey), findsNothing);
+        expect(
+          tester
+              .widget<IconButton>(find.byKey(comicInfoRefreshButtonKey))
+              .onPressed,
+          isNotNull,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'disposing screen while in-flight refresh completes or fails does not throw uncaught exceptions',
+      (WidgetTester tester) async {
+        const comicId = 91004;
+        var detailRequests = 0;
+        final refreshCompleter = Completer<http.Response>();
+
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            if (request.url.path == '/photos-index-aid-$comicId.html') {
+              detailRequests++;
+              if (detailRequests == 1) {
+                return _utf8Html(_validDetailHtml);
+              }
+              return refreshCompleter.future;
+            }
+            return _utf8Html(_validDetailHtml);
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: [routeObserver],
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: comicId,
+                cover: '',
+                title: '退出安全刷新测试',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await _settleAsync(tester);
+
+        await tester.tap(find.byKey(comicInfoRefreshButtonKey));
+        await tester.pump();
+        expect(detailRequests, 2);
+        expect(find.byKey(comicInfoRefreshBusyKey), findsOneWidget);
+
+        // Unmount screen while refresh is still pending.
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        await tester.pump();
+
+        // Fail the orphaned refresh after dispose.
+        refreshCompleter.completeError(
+          const SocketException('Late failure after dispose'),
+        );
+        await _settleAsync(tester);
+        expect(tester.takeException(), isNull);
       },
     );
   });

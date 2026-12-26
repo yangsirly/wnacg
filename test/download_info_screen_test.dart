@@ -929,8 +929,11 @@ void main() {
       expect(deletedIds, equals(<int>[810120]));
       expect(parentPoppedBack, isTrue);
       expect(find.byType(DownloadInfoScreen), findsNothing);
+      expect(find.text('已删除《已完成离线管理测试漫画》'), findsOneWidget);
       expect(offlineGuard.blockedRequests, 0);
 
+      ToastManager().dismissAll(showAnim: false);
+      await tester.pump(const Duration(seconds: 5));
       await _unmountAndDrain(tester);
     },
   );
@@ -979,6 +982,159 @@ void main() {
       );
       expect(exportItem.enabled, isFalse);
       expect(deleteItem.enabled, isTrue);
+
+      await _unmountAndDrain(tester);
+    },
+  );
+
+  testWidgets(
+    'active download exposes inline pause with busy feedback, menu pause/resume, sim_card_download_outlined export icon, and local error hides mirror switch',
+    (WidgetTester tester) async {
+      final busy = ValueNotifier<bool>(true);
+      addTearDown(busy.dispose);
+      final pauseCompleter = Completer<void>();
+      final pausedIds = <int>[];
+      final resumedIds = <int>[];
+
+      // 1. Active download -> inline pause button + menu pause + sim_card_download_outlined export icon.
+      await tester.pumpWidget(
+        StyledToast(
+          child: MaterialApp(
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            home: DownloadInfoScreen(
+              _makeDownloadDto(
+                id: 810201,
+                title: '测试暂停下载漫画',
+                status: downloads_backend.downloadStatusPending,
+                pageCount: 12,
+                pageDown: 4,
+              ),
+              downloadBusyForTest: busy,
+              loadDownloadInfoForTest: (_) async => _makeDownloadInfo(
+                id: 810201,
+                title: '测试暂停下载漫画',
+                status: downloads_backend.downloadStatusPending,
+                pageCount: 12,
+                pageDown: 4,
+              ),
+              pauseDownloadForTest: (id) {
+                pausedIds.add(id);
+                return pauseCompleter.future;
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(downloadInfoPauseButtonKey), findsOneWidget);
+      expect(find.text('暂停下载'), findsOneWidget);
+
+      // Open overflow menu -> pause menu item shown, resume hidden, export icon is sim_card_download_outlined.
+      await tester.tap(find.byKey(downloadInfoMoreMenuButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byKey(downloadInfoPauseMenuItemKey), findsOneWidget);
+      expect(find.byKey(downloadInfoResumeMenuItemKey), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(downloadInfoExportMenuItemKey),
+          matching: find.byIcon(Icons.sim_card_download_outlined),
+        ),
+        findsOneWidget,
+      );
+      // Dismiss menu by tapping barrier.
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      // Tap inline pause button -> shows busy spinner + 正在暂停….
+      await tester.ensureVisible(find.byKey(downloadInfoPauseButtonKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(downloadInfoPauseButtonKey));
+      await tester.pump();
+      expect(pausedIds, equals(<int>[810201]));
+      expect(find.text('正在暂停…'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(downloadInfoPauseButtonKey),
+          matching: find.byType(CircularProgressIndicator),
+        ),
+        findsOneWidget,
+      );
+      pauseCompleter.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('已暂停下载《测试暂停下载漫画》'), findsOneWidget);
+
+      ToastManager().dismissAll(showAnim: false);
+      await tester.pump(const Duration(seconds: 5));
+
+      // 2. Paused download -> overflow menu shows 继续下载 and invokes resumeDownloadForTest.
+      await tester.pumpWidget(
+        StyledToast(
+          child: MaterialApp(
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            home: DownloadInfoScreen(
+              _makeDownloadDto(
+                id: 810202,
+                title: '测试继续下载漫画',
+                status: downloads_backend.downloadStatusPaused,
+                pageCount: 12,
+                pageDown: 4,
+              ),
+              downloadBusyForTest: busy,
+              loadDownloadInfoForTest: (_) async => _makeDownloadInfo(
+                id: 810202,
+                title: '测试继续下载漫画',
+                status: downloads_backend.downloadStatusPaused,
+                pageCount: 12,
+                pageDown: 4,
+              ),
+              resumeDownloadForTest: (id) async {
+                resumedIds.add(id);
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      await tester.tap(find.byKey(downloadInfoMoreMenuButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byKey(downloadInfoResumeMenuItemKey), findsOneWidget);
+      expect(find.byKey(downloadInfoPauseMenuItemKey), findsNothing);
+      await tester.tap(find.byKey(downloadInfoResumeMenuItemKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(resumedIds, equals(<int>[810202]));
+      expect(find.text('已继续下载《测试继续下载漫画》'), findsOneWidget);
+
+      ToastManager().dismissAll(showAnim: false);
+      await tester.pump(const Duration(seconds: 5));
+
+      // 3. Local load error renders ContentError without mirror switcher (allowSwitchMirror: false).
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: <NavigatorObserver>[routeObserver],
+          home: DownloadInfoScreen(
+            _makeDownloadDto(
+              id: 810203,
+              title: '本地加载失败测试',
+              status: downloads_backend.downloadStatusSuccess,
+            ),
+            downloadBusyForTest: busy,
+            loadDownloadInfoForTest: (_) async =>
+                throw StateError('local db error'),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('切换分流'), findsNothing);
 
       await _unmountAndDrain(tester);
     },

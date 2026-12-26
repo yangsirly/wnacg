@@ -314,9 +314,7 @@ String _formatRelativeDisplayScore(
     return '0';
   }
   final abs = normalized.abs();
-  final formatted = abs < 1.0
-      ? abs.toStringAsFixed(1)
-      : abs.round().toString();
+  final formatted = abs < 1.0 ? abs.toStringAsFixed(1) : abs.round().toString();
   if (formatted == '0.0' || formatted == '0') {
     return '0';
   }
@@ -467,33 +465,24 @@ _TagEditOutcome _planExcludeTag(
   if (normalized == null) {
     return const _TagEditOutcome.blocked('标签内容无效，无法排除');
   }
-  final key = tagKey(normalized);
-  if (key.isEmpty) {
+  final plan = current.planExcludeTags(
+    tags: <String>[normalized],
+    canonicalizer: tagKey,
+  );
+  if (!plan.hasValidInput) {
     return const _TagEditOutcome.blocked('标签内容无效，无法排除');
   }
-  final alreadyExcluded = current.excludedTags.any((tag) => tagKey(tag) == key);
-  if (alreadyExcluded) {
+  if (plan.allAlreadyExcluded) {
     return _TagEditOutcome.blocked('「${ccConvert(normalized)}」已在排除列表中');
   }
-  if (current.excludedTags.length >= maxRecommendExcludedTags) {
+  if (plan.isBlockedByCap) {
     return const _TagEditOutcome.blocked(
       '排除标签已达上限（$maxRecommendExcludedTags 个），为避免丢失原有记录，请先恢复部分已排除标签',
     );
   }
-  final existingIndex = current.orderedTags.indexWhere(
-    (tag) => tagKey(tag) == key,
-  );
-  final nextOrdered = <String>[
-    for (final tag in current.orderedTags)
-      if (tagKey(tag) != key) tag,
-  ];
-  final nextExcluded = <String>[
-    ...current.excludedTags,
-    existingIndex >= 0 ? current.orderedTags[existingIndex] : normalized,
-  ];
   return _TagEditOutcome.ready(
-    nextOrdered: nextOrdered,
-    nextExcluded: nextExcluded,
+    nextOrdered: plan.tags.orderedTags,
+    nextExcluded: plan.tags.excludedTags,
     message: '已排除标签「${ccConvert(normalized)}」',
   );
 }
@@ -581,11 +570,11 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
     _observedStyleId = widget.controller.activeStyleId;
     _wasSwitchingStyle = widget.controller.isSwitchingStyle;
     widget.controller.addListener(_onControllerChanged);
-    contentConvertEvent.subscribe(_onContentConvertChanged);
+    contentConvertEvent.addListener(_onContentConvertChanged);
     unawaited(_ensureLoaded(notifyBeforeAwait: false));
   }
 
-  void _onContentConvertChanged(_) {
+  void _onContentConvertChanged() {
     if (mounted) {
       setState(() {
         _insightsCache = null;
@@ -616,7 +605,7 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
   @override
   void dispose() {
     widget.controller.removeListener(_onControllerChanged);
-    contentConvertEvent.unsubscribe(_onContentConvertChanged);
+    contentConvertEvent.removeListener(_onContentConvertChanged);
     _tabController.removeListener(_onTabChanged);
     _tabController.dispose();
     _searchController.dispose();
@@ -746,38 +735,30 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
     }
   }
 
-  bool _isCurrentStyle(
-    TagRecommendController controller,
-    int styleEpoch,
-  ) =>
+  bool _isCurrentStyle(TagRecommendController controller, int styleEpoch) =>
       mounted &&
       identical(widget.controller, controller) &&
       controller.styleEpoch == styleEpoch;
 
-  Future<void> _applyTagEdit(
-    _TagEditOutcome Function(
-      RecommendImportedTags current,
-      TagCanonicalizer tagKey,
-    )
-    planner,
-  ) async {
+  Future<void> _runEpochGuardedMutation<T>({
+    required Future<T> Function(TagRecommendController controller) mutate,
+    required String Function(T result) successMessage,
+    required String genericErrorMessage,
+    required VoidCallback Function({
+      required TagRecommendController controller,
+      required int styleEpoch,
+      required int token,
+      required T result,
+      required ScaffoldMessengerState? messenger,
+    })
+    buildOnUndo,
+    bool checkSwitchingStyleAfterAwait = false,
+  }) async {
     final controller = widget.controller;
-    if (_mutating ||
-        !controller.isEnabled ||
-        controller.isSwitchingStyle) {
+    if (_mutating || !controller.isEnabled || controller.isSwitchingStyle) {
       return;
     }
     final styleEpoch = controller.styleEpoch;
-    final snap = controller.snapshot;
-    final previous = snap.stored.importedTags;
-    final outcome = planner(
-      previous,
-      snap.ranking?.profile.tagKey ?? defaultCanonicalizeTag,
-    );
-    if (!outcome.canApply) {
-      _showSnack(outcome.message, duration: const Duration(seconds: 3));
-      return;
-    }
     final token = ++_operationEpoch;
     final messenger = ScaffoldMessenger.maybeOf(context);
     final accessibleNavigation =
@@ -786,15 +767,13 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
       _mutating = true;
     });
     try {
-      await controller.applyImportedTags(
-        orderedTags: outcome.nextOrdered,
-        excludedTags: outcome.nextExcluded,
-      );
+      final result = await mutate(controller);
       if (!_isCurrentStyle(controller, styleEpoch)) {
         return;
       }
-      final applied = controller.storedState.importedTags;
-      if (token != _operationEpoch || !controller.isEnabled) {
+      if (token != _operationEpoch ||
+          !controller.isEnabled ||
+          (checkSwitchingStyleAfterAwait && controller.isSwitchingStyle)) {
         return;
       }
       setState(() {
@@ -802,13 +781,13 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
       });
       _showUndoSnack(
         messenger: messenger,
-        message: outcome.message,
+        message: successMessage(result),
         accessibleNavigation: accessibleNavigation,
-        onUndo: () => _undoTagEdit(
-          token: token,
+        onUndo: buildOnUndo(
+          controller: controller,
           styleEpoch: styleEpoch,
-          previous: previous,
-          expectedCurrent: applied,
+          token: token,
+          result: result,
           messenger: messenger,
         ),
       );
@@ -841,18 +820,24 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
       }
       _showSnackWithMessenger(
         messenger,
-        '更新标签偏好失败，请重试',
+        genericErrorMessage,
         duration: const Duration(seconds: 3),
       );
     }
   }
 
-  void _undoTagEdit({
+  void _runEpochGuardedUndo({
     required int token,
     required int styleEpoch,
-    required RecommendImportedTags previous,
-    required RecommendImportedTags expectedCurrent,
     required ScaffoldMessengerState? messenger,
+    required Future<void> Function(TagRecommendController controller) undo,
+    required String successMessage,
+    required String genericErrorMessage,
+    bool Function(
+      TagRecommendController controller,
+      ScaffoldMessengerState? messenger,
+    )?
+    canUndo,
   }) {
     final controller = widget.controller;
     if (!_isCurrentStyle(controller, styleEpoch) ||
@@ -862,15 +847,7 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
         _mutating) {
       return;
     }
-    if (!_sameImportedTagLists(
-      controller.storedState.importedTags,
-      expectedCurrent,
-    )) {
-      _showSnackWithMessenger(
-        messenger,
-        '标签列表已变更，未覆盖当前内容',
-        duration: const Duration(seconds: 3),
-      );
+    if (canUndo != null && !canUndo(controller, messenger)) {
       return;
     }
     final undoToken = ++_operationEpoch;
@@ -878,11 +855,7 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
       _mutating = true;
     });
     unawaited(
-      controller
-          .applyImportedTags(
-            orderedTags: previous.orderedTags,
-            excludedTags: previous.excludedTags,
-          )
+      undo(controller)
           .then((_) {
             if (!_isCurrentStyle(controller, styleEpoch) ||
                 undoToken != _operationEpoch) {
@@ -894,7 +867,7 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
             if (!controller.isEnabled) {
               return;
             }
-            _showSnackWithMessenger(messenger, '已撤销');
+            _showSnackWithMessenger(messenger, successMessage);
           })
           .catchError((Object error) {
             if (!_isCurrentStyle(controller, styleEpoch) ||
@@ -909,7 +882,7 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
             }
             final msg = error is RecommendStorageException
                 ? error.userMessage
-                : '撤销失败，请重试';
+                : genericErrorMessage;
             _showSnackWithMessenger(
               messenger,
               msg,
@@ -919,126 +892,115 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
     );
   }
 
-  Future<void> _retractFeedback(RecommendFeedbackEntry entry) async {
+  Future<void> _applyTagEdit(
+    _TagEditOutcome Function(
+      RecommendImportedTags current,
+      TagCanonicalizer tagKey,
+    )
+    planner,
+  ) async {
     final controller = widget.controller;
-    if (_mutating ||
-        !controller.isEnabled ||
-        controller.isSwitchingStyle) {
+    if (_mutating || !controller.isEnabled || controller.isSwitchingStyle) {
       return;
     }
-    final styleEpoch = controller.styleEpoch;
-    final token = ++_operationEpoch;
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    final accessibleNavigation =
-        MediaQuery.maybeOf(context)?.accessibleNavigation ?? false;
-    setState(() {
-      _mutating = true;
-    });
-    try {
-      final result = await controller.setFeedback(
+    final snap = controller.snapshot;
+    final previous = snap.stored.importedTags;
+    final outcome = planner(
+      previous,
+      snap.ranking?.profile.tagKey ?? defaultCanonicalizeTag,
+    );
+    if (!outcome.canApply) {
+      _showSnack(outcome.message, duration: const Duration(seconds: 3));
+      return;
+    }
+    await _runEpochGuardedMutation<void>(
+      mutate: (ctrl) => ctrl.applyImportedTags(
+        orderedTags: outcome.nextOrdered,
+        excludedTags: outcome.nextExcluded,
+      ),
+      successMessage: (_) => outcome.message,
+      genericErrorMessage: '更新标签偏好失败，请重试',
+      buildOnUndo:
+          ({
+            required controller,
+            required styleEpoch,
+            required token,
+            required result,
+            required messenger,
+          }) {
+            final applied = controller.storedState.importedTags;
+            return () => _undoTagEdit(
+              token: token,
+              styleEpoch: styleEpoch,
+              previous: previous,
+              expectedCurrent: applied,
+              messenger: messenger,
+            );
+          },
+    );
+  }
+
+  void _undoTagEdit({
+    required int token,
+    required int styleEpoch,
+    required RecommendImportedTags previous,
+    required RecommendImportedTags expectedCurrent,
+    required ScaffoldMessengerState? messenger,
+  }) {
+    _runEpochGuardedUndo(
+      token: token,
+      styleEpoch: styleEpoch,
+      messenger: messenger,
+      canUndo: (controller, activeMessenger) {
+        if (!_sameImportedTagLists(
+          controller.storedState.importedTags,
+          expectedCurrent,
+        )) {
+          _showSnackWithMessenger(
+            activeMessenger,
+            '标签列表已变更，未覆盖当前内容',
+            duration: const Duration(seconds: 3),
+          );
+          return false;
+        }
+        return true;
+      },
+      undo: (controller) => controller.applyImportedTags(
+        orderedTags: previous.orderedTags,
+        excludedTags: previous.excludedTags,
+      ),
+      successMessage: '已撤销',
+      genericErrorMessage: '撤销失败，请重试',
+    );
+  }
+
+  Future<void> _retractFeedback(RecommendFeedbackEntry entry) async {
+    await _runEpochGuardedMutation<RecommendFeedbackMutationResult>(
+      mutate: (controller) => controller.setFeedback(
         workId: entry.workId,
         vote: TagFeedbackVote.neutral,
         tags: entry.tags,
-      );
-      if (!_isCurrentStyle(controller, styleEpoch)) {
-        return;
-      }
-      if (token != _operationEpoch ||
-          !controller.isEnabled ||
-          controller.isSwitchingStyle) {
-        return;
-      }
-      setState(() {
-        _mutating = false;
-      });
-      _showUndoSnack(
-        messenger: messenger,
-        message: '已撤回反馈',
-        accessibleNavigation: accessibleNavigation,
-        onUndo: () {
-          if (!_isCurrentStyle(controller, styleEpoch) ||
-              token != _operationEpoch ||
-              !controller.isEnabled ||
-              controller.isSwitchingStyle ||
-              _mutating) {
-            return;
-          }
-          final undoToken = ++_operationEpoch;
-          setState(() {
-            _mutating = true;
-          });
-          unawaited(
-            controller
-                .undoFeedbackMutation(result)
-                .then((_) {
-                  if (!_isCurrentStyle(controller, styleEpoch) ||
-                      undoToken != _operationEpoch) {
-                    return;
-                  }
-                  setState(() {
-                    _mutating = false;
-                  });
-                  if (!controller.isEnabled) {
-                    return;
-                  }
-                  _showSnackWithMessenger(messenger, '已恢复反馈');
-                })
-                .catchError((Object error) {
-                  if (!_isCurrentStyle(controller, styleEpoch) ||
-                      undoToken != _operationEpoch) {
-                    return;
-                  }
-                  setState(() {
-                    _mutating = false;
-                  });
-                  if (!controller.isEnabled) {
-                    return;
-                  }
-                  final msg = error is RecommendStorageException
-                      ? error.userMessage
-                      : '恢复反馈失败，请重试';
-                  _showSnackWithMessenger(
-                    messenger,
-                    msg,
-                    duration: const Duration(seconds: 3),
-                  );
-                }),
-          );
-        },
-      );
-    } on RecommendStorageException catch (error) {
-      if (!_isCurrentStyle(controller, styleEpoch) ||
-          token != _operationEpoch) {
-        return;
-      }
-      setState(() {
-        _mutating = false;
-      });
-      if (!controller.isEnabled) {
-        return;
-      }
-      _showSnackWithMessenger(
-        messenger,
-        error.userMessage,
-        duration: const Duration(seconds: 4),
-      );
-    } catch (_) {
-      if (!_isCurrentStyle(controller, styleEpoch) ||
-          token != _operationEpoch) {
-        return;
-      }
-      setState(() {
-        _mutating = false;
-      });
-      if (!controller.isEnabled) {
-        return;
-      }
-      _showSnackWithMessenger(
-        messenger,
-        '撤回反馈失败，请重试',
-        duration: const Duration(seconds: 3),
-      );
-    }
+      ),
+      checkSwitchingStyleAfterAwait: true,
+      successMessage: (_) => '已撤回反馈',
+      genericErrorMessage: '撤回反馈失败，请重试',
+      buildOnUndo:
+          ({
+            required controller,
+            required styleEpoch,
+            required token,
+            required result,
+            required messenger,
+          }) =>
+              () => _runEpochGuardedUndo(
+                token: token,
+                styleEpoch: styleEpoch,
+                messenger: messenger,
+                undo: (ctrl) => ctrl.undoFeedbackMutation(result),
+                successMessage: '已恢复反馈',
+                genericErrorMessage: '恢复反馈失败，请重试',
+              ),
+    );
   }
 
   void _showSnack(
@@ -1131,9 +1093,9 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
         ? _measureTabHeight(
             context,
             labels: <String>['标签偏好', feedbackTabLabel],
-            labelStyle: DefaultTextStyle.of(context).style
-                .merge(theme.textTheme.titleSmall)
-                .merge(tabLabelStyle),
+            labelStyle: DefaultTextStyle.of(
+              context,
+            ).style.merge(theme.textTheme.titleSmall).merge(tabLabelStyle),
             maxWidth: math.max(
               1.0,
               (screenWidth - MediaQuery.paddingOf(context).horizontal) / 2 -
@@ -1158,11 +1120,7 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
             ? Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
-                children: [
-                  titleText,
-                  const SizedBox(height: 4),
-                  styleBadge,
-                ],
+                children: [titleText, const SizedBox(height: 4), styleBadge],
               )
             : Row(
                 children: [
@@ -2393,9 +2351,7 @@ class _TagAffinityCard extends StatelessWidget {
             ),
             child: Text(
               '优先#$orderedRank',
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: cs.secondary,
-              ),
+              style: theme.textTheme.labelSmall?.copyWith(color: cs.secondary),
             ),
           )
         : null;

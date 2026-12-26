@@ -19,6 +19,7 @@ import 'package:wnacg/configs/gesture_speed.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/no_reader_anime.dart';
 import 'package:wnacg/configs/reader_background.dart';
+import 'package:wnacg/configs/reader_chapter_transition.dart';
 import 'package:wnacg/configs/reader_controller_type.dart';
 import 'package:wnacg/configs/reader_dim_overlay.dart';
 import 'package:wnacg/configs/reader_direction.dart';
@@ -113,6 +114,7 @@ Future<void> _initAllReaderConfigs({
   await initVolumeController();
   await initReaderKeepScreenOn();
   await initReaderBackground();
+  await initReaderShowChapterTransition();
   await initReaderDimOverlay();
   await initAppOrientation();
   await initNoReaderAnime();
@@ -492,26 +494,27 @@ void main() {
     );
   });
 
-  group('Software dim / warm-tint overlay', () {
-    test('persists enabled, opacity, and warm tint across re-init', () async {
-      await setupFreshStorage();
-      try {
-        await setReaderDimOverlayEnabled(true);
-        await commitReaderDimOverlayOpacity(0.55);
-        await setReaderDimOverlayWarm(true);
+  group('Software dim overlay', () {
+    test(
+      'persists enabled and opacity across re-init with neutral tint',
+      () async {
+        await setupFreshStorage();
+        try {
+          await setReaderDimOverlayEnabled(true);
+          await commitReaderDimOverlayOpacity(0.55);
 
-        await initReaderDimOverlay();
-        expect(readerDimOverlayEnabled, isTrue);
-        expect(readerDimOverlayOpacity, closeTo(0.55, 1e-6));
-        expect(readerDimOverlayWarm, isTrue);
-        expect(
-          resolveReaderDimOverlayColor(),
-          readerDimOverlayWarmColor.withValues(alpha: 0.55),
-        );
-      } finally {
-        await teardownStorage();
-      }
-    });
+          await initReaderDimOverlay();
+          expect(readerDimOverlayEnabled, isTrue);
+          expect(readerDimOverlayOpacity, closeTo(0.55, 1e-6));
+          expect(
+            resolveReaderDimOverlayColor(),
+            Colors.black.withValues(alpha: 0.55),
+          );
+        } finally {
+          await teardownStorage();
+        }
+      },
+    );
 
     testWidgets(
       'dim overlay renders below HUD, stays non-blocking, and updates live via _SettingPanel',
@@ -579,19 +582,12 @@ void main() {
           slider.onChangeEnd!(0.60);
           await _flushIo(tester);
 
-          // Enable warm tint and verify color switches to warm base.
-          final warmTile = find.byKey(
-            const ValueKey<String>('reader_setting_dim_warm'),
-          );
-          await _scrollSettingsUntilVisible(tester, warmTile);
-          await tester.tap(
-            find.descendant(of: warmTile, matching: find.byType(Switch)),
-          );
-          await _flushIo(tester);
+          // Duplicate warm toggle under dim overlay is removed.
           expect(
-            tester.widget<ColoredBox>(overlayFinder).color,
-            readerDimOverlayWarmColor.withValues(alpha: 0.60),
+            find.byKey(const ValueKey<String>('reader_setting_dim_warm')),
+            findsNothing,
           );
+          expect(find.text('暖色调护眼'), findsNothing);
 
           // Close sheet and verify HUD controls (AppBar '更多' button) remain tappable.
           await tester.tapAt(const Offset(10, 10));
@@ -1122,15 +1118,17 @@ void main() {
         final errorIcon = tester.widget<Icon>(find.byIcon(Icons.error_outline));
         expect(errorIcon.color, lightPalette.placeholderForeground);
 
-        // Verify WebToon next-ep pill button adapts on white background.
+        // Verify legacy WebToon next-ep pill button adapts on white background
+        // when chapter transitions are disabled.
         await setupFreshStorage(tester);
-        await tester.runAsync(
-          () => _initAllReaderConfigs(
+        await tester.runAsync(() async {
+          await _initAllReaderConfigs(
             readerType: ReaderType.webtoon,
             direction: ReaderDirection.topToBottom,
             background: ReaderBackgroundColor.white,
-          ),
-        );
+          );
+          await setReaderShowChapterTransition(false);
+        });
         try {
           await tester.pumpWidget(
             MaterialApp(

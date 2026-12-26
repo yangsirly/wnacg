@@ -8,6 +8,7 @@ import 'package:wnacg/backend/search_query.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/methods.dart';
+import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/numeric_search_source.dart' as numeric_source;
 import 'package:wnacg/configs/pager_controller_mode.dart'
@@ -17,8 +18,6 @@ import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/lab/discover/discover_matcher.dart';
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
-import 'package:wnacg/lab/recommend/tag_engine.dart'
-    show defaultCanonicalizeTag;
 
 import 'package:wnacg/basic/entities.dart';
 import 'comic_info_screen.dart';
@@ -76,6 +75,7 @@ const Key searchLandingDirectJumpButtonKey = Key(
 const Key searchNumericDirectJumpBannerKey = Key(
   'SEARCH_NUMERIC_DIRECT_JUMP_BANNER',
 );
+const Key searchBackToTopButtonKey = Key('SEARCH_BACK_TO_TOP_BUTTON');
 
 final RegExp _positiveDigitsPattern = RegExp(r'^\d+$');
 
@@ -184,6 +184,8 @@ class _SearchScreenState extends State<SearchScreen> {
   String? _jmLookupError;
   bool _jmLookupRetryable = true;
   final _titleController = TextEditingController();
+  final ComicPagerController _digitsPagerController = ComicPagerController();
+  final ComicPagerController _titlePagerController = ComicPagerController();
   final Map<String, Map<int, String>> _pageCursors = {};
   final Map<String, Future<FetchComicResult>> _pageFlights = {};
   final Map<String, List<ComicSimple>> _loadedComicsBySource = {};
@@ -294,8 +296,8 @@ class _SearchScreenState extends State<SearchScreen> {
     _syncQueryFromWidget();
     _host = _readCurrentHost();
     _numericSearchSource = numeric_source.numericSearchSource;
-    host_config.hostEvent.subscribe(_onHostChanged);
-    numeric_source.numericSearchSourceEvent.subscribe(
+    host_config.hostEvent.addListener(_onHostChanged);
+    numeric_source.numericSearchSourceEvent.addListener(
       _onNumericSearchSourceChanged,
     );
     if (_excludedTags.isNotEmpty) {
@@ -314,14 +316,21 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   void _ensureRecommendOptInLoaded() {
-    if (!_recommendController.isOptInLoaded) {
-      unawaited(_loadRecommendOptInBestEffort());
-    }
+    unawaited(_loadRecommendOptInBestEffort());
   }
 
   Future<void> _loadRecommendOptInBestEffort() async {
     try {
-      await _recommendController.ensureOptInLoaded();
+      if (!_recommendController.isOptInLoaded) {
+        await _recommendController.ensureOptInLoaded();
+      }
+      if (_recommendController.isEnabled) {
+        final before = _recommendController.tagCanonicalizer;
+        final after = await _recommendController.ensureTagCanonicalizer();
+        if (mounted && !identical(before, after)) {
+          setState(() {});
+        }
+      }
     } catch (_) {
       // Best-effort opt-in hydration; never fail search UI.
     }
@@ -345,12 +354,12 @@ class _SearchScreenState extends State<SearchScreen> {
         _excludedTags.isEmpty) {
       return const <String>[];
     }
+    final tagKey = _recommendController.tagCanonicalizer;
     final existing = <String>{
-      for (final tag in _activePreferenceExcludedTags)
-        defaultCanonicalizeTag(tag),
+      for (final tag in _activePreferenceExcludedTags) tagKey(tag),
     };
     return _excludedTags
-        .where((tag) => !existing.contains(defaultCanonicalizeTag(tag)))
+        .where((tag) => !existing.contains(tagKey(tag)))
         .toList(growable: false);
   }
 
@@ -565,7 +574,7 @@ class _SearchScreenState extends State<SearchScreen> {
     }
   }
 
-  void _onHostChanged(Object? _) {
+  void _onHostChanged() {
     final nextHost = _readCurrentHost();
     if (!mounted || nextHost == _host) return;
     setState(() {
@@ -574,7 +583,7 @@ class _SearchScreenState extends State<SearchScreen> {
     });
   }
 
-  void _onNumericSearchSourceChanged(Object? _) {
+  void _onNumericSearchSourceChanged() {
     final nextSource = numeric_source.numericSearchSource;
     if (!mounted || nextSource == _numericSearchSource) return;
     setState(() {
@@ -590,12 +599,29 @@ class _SearchScreenState extends State<SearchScreen> {
   );
   bool _isSearchingResults = false;
 
+  String _activeResultsSearchQuery() {
+    final baseKeyword = _positiveKeyword.isNotEmpty
+        ? _positiveKeyword
+        : (_manualBridge ? (_titleQuery ?? '') : '');
+    return formatSearchQueryWithExclusions(baseKeyword, _excludedTags);
+  }
+
+  void _syncResultsSearchController() {
+    final query = _activeResultsSearchQuery();
+    _textEditController.value = TextEditingValue(
+      text: query,
+      selection: TextSelection.collapsed(offset: query.length),
+    );
+  }
+
   void _beginResultsSearch(BuildContext context) {
     if (_isSearchingResults) return;
+    _syncResultsSearchController();
     ModalRoute.of(context)?.addLocalHistoryEntry(
       LocalHistoryEntry(
         onRemove: () {
           if (!mounted) return;
+          _syncResultsSearchController();
           setState(() {
             _isSearchingResults = false;
           });
@@ -613,7 +639,7 @@ class _SearchScreenState extends State<SearchScreen> {
         ? _positiveKeyword
         : (_titleQuery ?? '禁漫号查找');
     return AppBar(
-      title: Text(
+      title: CcText(
         _sort == site.searchSortCreateTimeDesc
             ? displayTitle
             : '$displayTitle · $sortLabel',
@@ -622,7 +648,8 @@ class _SearchScreenState extends State<SearchScreen> {
       ),
       actions: [
         IconButton(
-          icon: const Icon(Icons.search, semanticLabel: 'Search'),
+          tooltip: '搜索',
+          icon: const Icon(Icons.search),
           onPressed: () => _beginResultsSearch(context),
         ),
         _buildExclusionFilterAction(),
@@ -646,9 +673,9 @@ class _SearchScreenState extends State<SearchScreen> {
         color: buttonColor,
         tooltip: MaterialLocalizations.of(context).backButtonTooltip,
         onPressed: () async {
-          _textEditController.clear();
           final popped = await Navigator.maybePop(context);
           if (!popped && mounted && _isSearchingResults) {
+            _syncResultsSearchController();
             setState(() {
               _isSearchingResults = false;
             });
@@ -664,18 +691,13 @@ class _SearchScreenState extends State<SearchScreen> {
           textInputAction: TextInputAction.search,
           decoration: InputDecoration(
             hintText: '搜索漫画、作者或禁漫号',
-            hintStyle: TextStyle(
-              color:
-                  theme.textTheme.headlineMedium?.color ??
-                  theme.colorScheme.onSurface,
-            ),
+            hintStyle: TextStyle(color: theme.colorScheme.onSurfaceVariant),
             enabledBorder: InputBorder.none,
             focusedBorder: InputBorder.none,
             border: InputBorder.none,
           ),
           onSubmitted: (String value) async {
             await Navigator.maybePop(context);
-            _textEditController.clear();
             if (!mounted) return;
             _submitSearch(value);
           },
@@ -688,7 +710,8 @@ class _SearchScreenState extends State<SearchScreen> {
           valueListenable: _textEditController,
           builder: (context, value, _) {
             return IconButton(
-              icon: const Icon(Icons.clear, semanticLabel: 'Clear'),
+              tooltip: '清空输入',
+              icon: const Icon(Icons.clear),
               color: buttonColor,
               disabledColor: theme.disabledColor,
               onPressed: value.text.isEmpty
@@ -760,13 +783,15 @@ class _SearchScreenState extends State<SearchScreen> {
     _requestGeneration++;
     _lookupGeneration++;
     _recommendController.removeListener(_onRecommendChanged);
-    host_config.hostEvent.unsubscribe(_onHostChanged);
-    numeric_source.numericSearchSourceEvent.unsubscribe(
+    host_config.hostEvent.removeListener(_onHostChanged);
+    numeric_source.numericSearchSourceEvent.removeListener(
       _onNumericSearchSourceChanged,
     );
     _textEditController.dispose();
     _titleController.dispose();
     _landingFocusNode.dispose();
+    _digitsPagerController.dispose();
+    _titlePagerController.dispose();
     super.dispose();
   }
 
@@ -1865,6 +1890,7 @@ class _SearchScreenState extends State<SearchScreen> {
       key: ValueKey<String>(
         'search:$title:$query:$sort:$activeHost:$generation:${title ? revision : 0}',
       ),
+      controller: title ? _titlePagerController : _digitsPagerController,
       emptyTitle: !title
           ? 'WNACG 暂无匹配结果'
           : _jmQueryMode == _JmQueryMode.author
@@ -1883,6 +1909,7 @@ class _SearchScreenState extends State<SearchScreen> {
         activeHost: activeHost,
       ),
       showViewedMark: true,
+      enableDiscoveryQuickActions: true,
       refreshOnHostChange: false,
     );
   }
@@ -2135,10 +2162,18 @@ class _SearchScreenState extends State<SearchScreen> {
     final showStatusStrip =
         (_excludedTags.isNotEmpty && (hiddenCount > 0 || _showAllExcluded)) ||
         _previousExcludedTags != null;
+    final activeController = activeSource == 'title'
+        ? _titlePagerController
+        : _digitsPagerController;
     return Scaffold(
       appBar: _isSearchingResults
           ? _buildResultsSearchAppBar(context)
           : _buildResultsDefaultAppBar(context),
+      floatingActionButton: ComicPagerBackToTopButton(
+        controller: activeController,
+        buttonKey: searchBackToTopButtonKey,
+        tooltip: '回到顶部',
+      ),
       body: Column(
         children: [
           if (_excludedTags.isNotEmpty || _showExclusionBar)

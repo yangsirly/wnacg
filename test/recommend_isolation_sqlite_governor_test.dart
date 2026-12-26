@@ -203,7 +203,7 @@ void main() {
 
         // Switch to account A: must start clean (no legacy auto-migration).
         currentScope = 'nonce_account_alpha_secret';
-        final stateA = await store.loadState();
+        final stateA = (await store.inspectState()).state;
         expect(stateA.enabled, isFalse);
         expect(stateA.feedback, isEmpty);
         expect(
@@ -222,7 +222,7 @@ void main() {
 
         // Switch to account B: must be isolated from both guest and account A.
         currentScope = 'nonce_account_beta_secret';
-        final stateB = await store.loadState();
+        final stateB = (await store.inspectState()).state;
         expect(stateB.enabled, isFalse);
         expect(stateB.feedback, isEmpty);
         expect(store.currentStorageKey.contains('beta'), isFalse);
@@ -236,13 +236,13 @@ void main() {
 
         // Verify returning to account A and guest restores their exact state.
         currentScope = 'nonce_account_alpha_secret';
-        final reloadedA = await store.loadState();
+        final reloadedA = (await store.inspectState()).state;
         expect(reloadedA.feedback.keys, contains(202));
         expect(reloadedA.feedback.keys, isNot(contains(101)));
         expect(reloadedA.feedback.keys, isNot(contains(303)));
 
         currentScope = null;
-        final reloadedGuest = await store.loadState();
+        final reloadedGuest = (await store.inspectState()).state;
         expect(reloadedGuest.feedback.keys, contains(101));
         expect(reloadedGuest.feedback.keys, isNot(contains(202)));
       },
@@ -387,8 +387,11 @@ void main() {
         );
 
         // Future writes must NOT be blocked after recovery.
-        await cache.putBatch(origin, const <int, List<String>>{
-          20: <String>['TagB'],
+        await cache.putMetadataBatch(origin, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          20: (tags: <String>['TagB'], pageCount: null, favoriteCount: null),
         }, nowMs: 2000);
         final cacheReloaded = ComicTagCache(kv: kv);
         await cacheReloaded.load();
@@ -406,8 +409,11 @@ void main() {
         final cacheAfterTopCorrupt = ComicTagCache(kv: kv);
         await cacheAfterTopCorrupt.load();
         expect(cacheAfterTopCorrupt.lookup(origin, 10, nowMs: 3000), isNull);
-        await cacheAfterTopCorrupt.putBatch(origin, const <int, List<String>>{
-          30: <String>['TagC'],
+        await cacheAfterTopCorrupt.putMetadataBatch(origin, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          30: (tags: <String>['TagC'], pageCount: null, favoriteCount: null),
         }, nowMs: 3500);
         expect(
           cacheAfterTopCorrupt.lookup(origin, 30, nowMs: 3600),
@@ -615,7 +621,7 @@ void main() {
 
         // Reloading after memory cache invalidation merges SQLite feedback cleanly.
         store.invalidateMemoryCache();
-        final reloaded = await store.loadState();
+        final reloaded = (await store.inspectState()).state;
         expect(reloaded.feedback[777]?.vote, TagFeedbackVote.like);
 
         // Backup export embeds SQLite feedback into lab_tag_recommend_v1, and
@@ -633,7 +639,7 @@ void main() {
           properties: backupProps,
         );
         final restoredStore = RecommendStore();
-        final restored = await restoredStore.loadState();
+        final restored = (await restoredStore.inspectState()).state;
         expect(restored.feedback[777]?.vote, TagFeedbackVote.like);
       },
     );
@@ -1111,7 +1117,7 @@ void main() {
 
         // Cold load from a fresh RecommendStore instance (triggers SQLite overlay).
         final reloadedStore = RecommendStore();
-        final reloadedNamed = await reloadedStore.loadState();
+        final reloadedNamed = (await reloadedStore.inspectState()).state;
         expect(reloadedNamed.activeStyleId, namedStyleId);
         expect(reloadedNamed.includeImplicitHistory, isTrue);
         expect(
@@ -1123,7 +1129,7 @@ void main() {
 
         // Switch back to default style and reload again.
         await reloadedStore.switchStyle(recommendDefaultStyleId);
-        final reloadedDefault = await RecommendStore().loadState();
+        final reloadedDefault = (await RecommendStore().inspectState()).state;
         expect(reloadedDefault.activeStyleId, recommendDefaultStyleId);
         expect(reloadedDefault.includeImplicitHistory, isFalse);
         expect(
@@ -1236,7 +1242,7 @@ void main() {
         final rows = await db.query(recommendFolderSnapshotsTable);
         expect(rows, isEmpty);
 
-        final reloaded = await RecommendStore().loadState();
+        final reloaded = (await RecommendStore().inspectState()).state;
         expect(reloaded.folderSnapshot?.folderId, 7);
         expect(reloaded.folderSnapshot?.taggedWorkIds, <int>[10, 20]);
         expect(reloaded.folderSnapshot?.untaggedWorkIds, <int>[30]);

@@ -6,22 +6,21 @@ import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/discover_access.dart';
-import 'package:wnacg/lab/discover/discover_filter.dart';
 import 'package:wnacg/lab/discover/discover_models.dart';
-import 'package:wnacg/lab/discover/discover_matcher.dart';
 import 'package:wnacg/lab/discover/discover_store.dart';
-import 'package:wnacg/lab/discover/feed_exclusions.dart';
-import 'package:wnacg/lab/discover/recommend_preference_bridge.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/screens/search_screen.dart';
 
 import '../basic/cates.dart';
 import '../configs/content_convert.dart';
 import 'components/comic_pager.dart';
+import 'components/feed_exclusion_controller.dart';
+import 'components/feed_exclusion_widgets.dart';
 import 'components/feed_prefetch_controller.dart';
 import 'components/main_tab_header.dart';
 
 const Key browserCategoryActionKey = Key('BROWSER_CATEGORY_ACTION');
+const Key browserBackToTopButtonKey = Key('BROWSER_BACK_TO_TOP_BUTTON');
 
 class BrowserScreen extends StatefulWidget {
   final String tag;
@@ -50,6 +49,11 @@ class _BrowserScreenState extends State<BrowserScreen>
   @override
   bool get wantKeepAlive => true;
 
+  static const String _exclusionScopeKey = 'updates';
+
+  final ComicPagerController _pagerController = ComicPagerController();
+  late final FeedExclusionController _exclusionController =
+      FeedExclusionController(source: DiscoverSource.updates);
   late String _uploaderOrigin;
   int _feedGeneration = 0;
   int _uploaderGeneration = 0;
@@ -61,7 +65,7 @@ class _BrowserScreenState extends State<BrowserScreen>
   @override
   void initState() {
     _uploaderOrigin = widget.uploaderOrigin ?? host;
-    hostEvent.subscribe(_onHostChanged);
+    hostEvent.addListener(_onHostChanged);
     super.initState();
   }
 
@@ -73,6 +77,7 @@ class _BrowserScreenState extends State<BrowserScreen>
         oldWidget.uploaderOrigin != widget.uploaderOrigin;
     if (oldWidget.tag != widget.tag || uploaderChanged) {
       _feedGeneration++;
+      _exclusionController.clearAllScopes(resetShowAll: true);
     }
     if (uploaderChanged) {
       _uploaderOrigin = widget.uploaderOrigin ?? host;
@@ -82,7 +87,9 @@ class _BrowserScreenState extends State<BrowserScreen>
 
   @override
   void dispose() {
-    hostEvent.unsubscribe(_onHostChanged);
+    hostEvent.removeListener(_onHostChanged);
+    _pagerController.dispose();
+    _exclusionController.dispose();
     super.dispose();
   }
 
@@ -92,9 +99,10 @@ class _BrowserScreenState extends State<BrowserScreen>
     _uploaderPagePaths.clear();
   }
 
-  void _onHostChanged(_) {
+  void _onHostChanged() {
     _feedGeneration++;
     _resetUploaderPagination();
+    _exclusionController.clearAllScopes(resetShowAll: true);
     if (!mounted) {
       return;
     }
@@ -129,6 +137,8 @@ class _BrowserScreenState extends State<BrowserScreen>
         : null;
     final applyFeedExclusions =
         uploader == null && widget.inMainTab && reqTag.isEmpty;
+    final showUploaderHostMismatch =
+        uploader != null && reqHost != _uploaderOrigin;
     return Scaffold(
       appBar: buildMainTabAppBar(
         context: context,
@@ -142,33 +152,99 @@ class _BrowserScreenState extends State<BrowserScreen>
             : null,
         onSearch: _openSearch,
       ),
-      body: uploader != null && reqHost != _uploaderOrigin
+      floatingActionButton: showUploaderHostMismatch
+          ? null
+          : ComicPagerBackToTopButton(
+              controller: _pagerController,
+              buttonKey: browserBackToTopButtonKey,
+              tooltip: '回到顶部',
+            ),
+      body: showUploaderHostMismatch
           ? const Center(child: Text('作品列表属于原分流，请返回详情或切回原分流。'))
-          : ComicPager(
-              key: Key(
-                updatesScope ??
-                    (uploader == null
-                        ? '$reqHost:$reqTag:$reqCate'
-                        : '$reqHost:uploader:${uploader.listPath}'),
-              ),
-              updatePositionScope: updatesScope,
-              onPage: uploader == null
-                  ? (page) => _fetchFor(
-                      tag: reqTag,
-                      cate: reqCate,
-                      requestOrigin: reqHost,
-                      generation: reqGeneration,
-                      page: page,
-                      updatesFeed: applyFeedExclusions,
-                    )
-                  : (page) => _fetchUploaderPage(uploader, page),
-              showViewedMark: true,
-              emptyTitle: uploader != null
-                  ? '该上传者暂无漫画'
-                  : (reqTag.isNotEmpty ? '该标签暂无漫画' : '暂无漫画'),
-              sequentialOnly: uploader != null,
-              prefetchConfig: FeedPrefetchConfig(enabled: uploader == null),
-              refreshOnHostChange: false,
+          : ListenableBuilder(
+              listenable: _exclusionController,
+              builder: (context, _) {
+                final itemFilter = applyFeedExclusions
+                    ? _exclusionController.itemFilterFor(_exclusionScopeKey)
+                    : null;
+                final hiddenCount = applyFeedExclusions
+                    ? _exclusionController.hiddenCountFor(_exclusionScopeKey)
+                    : 0;
+                final showAllExcluded =
+                    applyFeedExclusions && _exclusionController.showAllExcluded;
+                final channelKey = reqCate.isNotEmpty ? 'cate:$reqCate' : 'all';
+                final channelLabel = reqCate.isNotEmpty
+                    ? (catesVnMap[reqCate] ?? '分类:$reqCate')
+                    : '全部更新';
+                return Column(
+                  children: [
+                    if (applyFeedExclusions)
+                      FeedExclusionStatusStrip(
+                        hiddenCount: hiddenCount,
+                        showAllExcluded: showAllExcluded,
+                        onToggleShowAll:
+                            _exclusionController.toggleShowAllExcluded,
+                        onOpenPreferences: () =>
+                            openReadingPreferencesScreen(context),
+                      ),
+                    Expanded(
+                      child: ComicPager(
+                        key: Key(
+                          updatesScope ??
+                              (uploader == null
+                                  ? '$reqHost:$reqTag:$reqCate'
+                                  : '$reqHost:uploader:${uploader.listPath}'),
+                        ),
+                        controller: _pagerController,
+                        updatePositionScope: updatesScope,
+                        onPage: uploader == null
+                            ? (page) => _fetchFor(
+                                tag: reqTag,
+                                cate: reqCate,
+                                requestOrigin: reqHost,
+                                generation: reqGeneration,
+                                page: page,
+                                updatesFeed: applyFeedExclusions,
+                              )
+                            : (page) => _fetchUploaderPage(uploader, page),
+                        itemFilter: itemFilter,
+                        filterEmptyBuilder: itemFilter != null
+                            ? (context, filterContext) =>
+                                  FeedExclusionEmptyView(
+                                    filterContext: filterContext,
+                                    onShowAll: () => _exclusionController
+                                        .setShowAllExcluded(true),
+                                    onOpenPreferences: () =>
+                                        openReadingPreferencesScreen(context),
+                                  )
+                            : null,
+                        onLoadedItemsChanged: applyFeedExclusions
+                            ? (items) => _exclusionController.syncLoadedItems(
+                                _exclusionScopeKey,
+                                items,
+                                origin: reqHost,
+                                channelKey: channelKey,
+                                channelLabel: channelLabel,
+                              )
+                            : null,
+                        onManualRefresh: applyFeedExclusions
+                            ? _exclusionController.resetShowAllExcluded
+                            : null,
+                        showViewedMark: true,
+                        enableDiscoveryQuickActions: true,
+                        emptyTitle: uploader != null
+                            ? '该上传者暂无漫画'
+                            : (reqTag.isNotEmpty ? '该标签暂无漫画' : '暂无漫画'),
+                        sequentialOnly: uploader != null,
+                        prefetchConfig: FeedPrefetchConfig(
+                          enabled: uploader == null,
+                        ),
+                        refreshOnHostChange: false,
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
     );
   }
@@ -238,68 +314,28 @@ class _BrowserScreenState extends State<BrowserScreen>
       );
     }
     if (!updatesFeed) return result;
-    final rules = discoverFeedExclusionsEnabled
-        ? await discoverFeedRuleCache.load(
-            DiscoverSource.updates,
-            () => discoverRuleRepository.load(DiscoverSource.updates),
-          )
-        : DiscoverRuleSet.empty;
-    if (!mounted ||
-        generation != _feedGeneration ||
-        tag != _tag ||
-        cate != _cate) {
-      return result;
-    }
-    final bridged = await recommendPreferenceBridge.loadForFiltering();
-    if (!mounted ||
-        generation != _feedGeneration ||
-        tag != _tag ||
-        cate != _cate ||
-        normalizeDiscoverOrigin(requestOrigin) !=
-            normalizeDiscoverOrigin(host)) {
-      return result;
-    }
-    final effectiveRules = discoverFeedExclusionsEnabled
-        ? rules
-        : DiscoverRuleSet.empty;
-    discoverFilterMetadata.setRules(DiscoverSource.updates, effectiveRules);
-    discoverFilterMetadata.setBridgedNeedsMetadata(bridged.needsTagMetadata);
-    if (!feedExclusionsActiveFor(
-      discoverRules: effectiveRules,
-      bridgedPreferences: bridged,
-    )) {
-      return result;
-    }
-    final matcher = await discoverMatcherProvider.ensureLoaded();
-    if (!mounted ||
-        generation != _feedGeneration ||
-        tag != _tag ||
-        cate != _cate ||
-        normalizeDiscoverOrigin(requestOrigin) !=
-            normalizeDiscoverOrigin(host)) {
-      return result;
-    }
-    final visible = await filterLoadedFeed(
-      enabled: true,
+    final channelKey = tag.isNotEmpty
+        ? 'tag:$tag'
+        : (cate.isNotEmpty ? 'cate:$cate' : 'all');
+    final channelLabel = tag.isNotEmpty
+        ? '标签:$tag'
+        : (cate.isNotEmpty ? (catesVnMap[cate] ?? '分类:$cate') : '全部更新');
+    await _exclusionController.preparePage(
       origin: requestOrigin,
-      source: DiscoverSource.updates,
+      scopeKey: _exclusionScopeKey,
       comics: result.comics,
-      rules: effectiveRules,
-      matcher: matcher,
-      bridgedPreferences: bridged,
-      channelKey: tag.isNotEmpty
-          ? 'tag:$tag'
-          : (cate.isNotEmpty ? 'cate:$cate' : 'all'),
-      channelLabel: tag.isNotEmpty
-          ? '标签:$tag'
-          : (cate.isNotEmpty ? (catesVnMap[cate] ?? '分类:$cate') : '全部更新'),
+      channelKey: channelKey,
+      channelLabel: channelLabel,
       page: page,
+      isStillCurrent: () =>
+          mounted &&
+          generation == _feedGeneration &&
+          tag == _tag &&
+          cate == _cate &&
+          normalizeDiscoverOrigin(requestOrigin) ==
+              normalizeDiscoverOrigin(host),
     );
-    return FetchComicResult(
-      comics: visible,
-      currentPage: result.currentPage,
-      maxPage: result.maxPage,
-    );
+    return result;
   }
 
   Future<FetchComicResult> _fetchUploaderPage(
@@ -428,6 +464,7 @@ class _BrowserScreenState extends State<BrowserScreen>
       return;
     }
     _feedGeneration++;
+    _exclusionController.clearAllScopes(resetShowAll: true);
     setState(() {
       _cate = nextCate;
     });

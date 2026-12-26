@@ -1067,4 +1067,65 @@ void main() {
       await unmountAndFlush(tester);
     },
   );
+
+  testWidgets(
+    'DOWNLOAD_BUTTON cancels with stale-scope feedback when host switches during confirm dialog and clears busy state',
+    (WidgetTester tester) async {
+      await setupStorage(tester);
+      const comicId = 860006;
+      site.setSiteHttpClient(
+        MockClient((request) async => _utf8Html(_standaloneDetailHtml)),
+      );
+
+      var pushCalls = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: [routeObserver],
+          home: ComicInfoScreen(
+            const ComicSimple(
+              id: comicId,
+              cover: '',
+              title: '下载分流切换取消测试',
+              favouriteId: 0,
+            ),
+            pushToDownloadsForTest: (targets) async {
+              pushCalls++;
+            },
+          ),
+        ),
+      );
+
+      await pumpUntil(
+        tester,
+        () => find.byKey(const Key('DOWNLOAD_BUTTON')).evaluate().isNotEmpty,
+      );
+
+      await tester.tap(find.byKey(const Key('DOWNLOAD_BUTTON')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byType(AlertDialog), findsOneWidget);
+
+      await tester.runAsync(
+        () => host_config.applyHostSelection(
+          'https://mirror2.example.test',
+          isCustom: true,
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.text('确定'));
+      await settleAsync(tester);
+
+      expect(pushCalls, 0);
+      expect(find.text('分流已切换，已取消本次下载'), findsOneWidget);
+      expect(find.byKey(comicInfoDownloadBusyKey), findsNothing);
+      final button = tester.widget<IconButton>(
+        find.byKey(const Key('DOWNLOAD_BUTTON')),
+      );
+      expect(button.onPressed, isNotNull);
+
+      await unmountAndFlush(tester);
+    },
+  );
 }

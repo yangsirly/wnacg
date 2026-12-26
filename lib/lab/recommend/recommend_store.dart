@@ -320,11 +320,6 @@ class RecommendStore {
 
   Future<RecommendStateInspection> inspectState() => _readInspectedPayload();
 
-  Future<RecommendStoredState> loadState() async {
-    final inspection = await inspectState();
-    return inspection.state;
-  }
-
   void _clearCachedSnapshot() {
     _cachedRaw = null;
     _cachedStorageKey = null;
@@ -542,16 +537,10 @@ class RecommendStore {
     );
   }
 
-  Future<void> _ensureFeedbackMigratedUnlocked(
+  Future<void> _syncStateFeedbackToSqliteUnlocked(
     String accountScope,
-    RecommendStoredState current,
+    RecommendStoredState state,
   ) async {
-    final flag = await _kv.read(
-      '${storage.recommendFeedbackMigratedKeyPrefix}$accountScope',
-    );
-    if (flag == '1') {
-      return;
-    }
     final rows = <storage.RecommendFeedbackRow>[];
     void collectStyle(
       String styleId,
@@ -572,11 +561,24 @@ class RecommendStore {
       }
     }
 
-    collectStyle(current.activeStyleId, current.feedback);
-    for (final other in current.otherStyles.values) {
+    collectStyle(state.activeStyleId, state.feedback);
+    for (final other in state.otherStyles.values) {
       collectStyle(other.id, other.feedback);
     }
     await storage.replaceRecommendFeedbackScope(accountScope, rows);
+  }
+
+  Future<void> _ensureFeedbackMigratedUnlocked(
+    String accountScope,
+    RecommendStoredState current,
+  ) async {
+    final flag = await _kv.read(
+      '${storage.recommendFeedbackMigratedKeyPrefix}$accountScope',
+    );
+    if (flag == '1') {
+      return;
+    }
+    await _syncStateFeedbackToSqliteUnlocked(accountScope, current);
   }
 
   /// Idempotent, non-destructive recovery and lossless merge of v1.2.0
@@ -717,31 +719,7 @@ class RecommendStore {
 
     final saved = await _writeStateUnlocked(mergedState);
     if (_useSqliteTables) {
-      final rows = <storage.RecommendFeedbackRow>[];
-      void collectStyle(
-        String styleId,
-        Map<int, RecommendFeedbackEntry> feedback,
-      ) {
-        for (final entry in feedback.values) {
-          if (!entry.isValid) continue;
-          rows.add(
-            storage.RecommendFeedbackRow(
-              accountScope: accountScope,
-              styleId: styleId,
-              workId: entry.workId,
-              vote: entry.vote == TagFeedbackVote.like ? 1 : -1,
-              tagsJson: jsonEncode(entry.tags),
-              updatedAt: entry.updatedAtMs,
-            ),
-          );
-        }
-      }
-
-      collectStyle(saved.activeStyleId, saved.feedback);
-      for (final other in saved.otherStyles.values) {
-        collectStyle(other.id, other.feedback);
-      }
-      await storage.replaceRecommendFeedbackScope(accountScope, rows);
+      await _syncStateFeedbackToSqliteUnlocked(accountScope, saved);
     }
     for (final claimKey in claimedV1Keys) {
       await _kv.write(claimKey, accountScope);
@@ -1392,6 +1370,7 @@ class RecommendStore {
   Future<RecommendStoredState> saveImportedTags({
     required Iterable<String> orderedTags,
     required Iterable<String> excludedTags,
+    TagCanonicalizer canonicalizer = defaultCanonicalizeTag,
   }) {
     return _mutationQueue.run(() async {
       final current = await _loadEnabledForWriteUnlocked();
@@ -1400,6 +1379,7 @@ class RecommendStore {
         orderedTags: orderedTags,
         excludedTags: excludedTags,
         updatedAtMs: now,
+        canonicalizer: canonicalizer,
       );
       return _writeStateUnlocked(
         current.copyWith(importedTags: normalized, updatedAtMs: now),
@@ -1947,6 +1927,11 @@ bool _isCanonicalV2Envelope(RecommendStoredState state) {
   }
   return true;
 }
+
+/// Inspects a raw recommendation JSON payload using [RecommendStore]'s
+/// canonical schema validation rules without modifying storage.
+RecommendStateInspection inspectRecommendPayload(String raw) =>
+    _inspectRawPayload(raw);
 
 RecommendStateInspection _inspectRawPayload(String raw) {
   final trimmed = raw.trim();
@@ -2748,63 +2733,139 @@ String? _validateImportedMap(Map<dynamic, dynamic> value) {
   return null;
 }
 
+RecommendStyleData _styleDataOf(RecommendStoredState state, String id) {
+  if (id == state.activeStyleId) {
+    return RecommendStyleData(
+      id: id,
+      feedback: state.feedback,
+      folderSnapshot: state.folderSnapshot,
+      importedTags: state.importedTags,
+      updatedAtMs: state.updatedAtMs,
+      includeImplicitHistory: state.includeImplicitHistory,
+    );
+  }
+  return state.otherStyles[id] ?? RecommendStyleData(id: id);
+}
+
+int _initLegacyMergeNextSeq(
+  RecommendStoredState current,
+  RecommendStoredState legacy,
+) {
+  var nextSeq = current.styleSequence > legacy.styleSequence
+      ? current.styleSequence
+      : legacy.styleSequence;
+  if (nextSeq < 1) nextSeq = 1;
+  return nextSeq;
+}
+
+String? _findMatchingMergedStyleId(
+  Map<String, String> mergedNames, {
+  required String legacyId,
+  required String legacyName,
+}) {
+  final hasCurrentId = mergedNames.containsKey(legacyId);
+  if (legacyId == recommendDefaultStyleId ||
+      (hasCurrentId &&
+          mergedNames[legacyId]!.toLowerCase() == legacyName.toLowerCase())) {
+    return legacyId;
+  }
+  final lowerLegacyName = legacyName.toLowerCase();
+  for (final existingEntry in mergedNames.entries) {
+    if (existingEntry.value.toLowerCase() == lowerLegacyName) {
+      return existingEntry.key;
+    }
+  }
+  return null;
+}
+
+({String targetId, int nextSeq}) _allocateLegacyStyleId(
+  Map<String, String> mergedNames, {
+  required String legacyId,
+  required int nextSeq,
+}) {
+  var targetId = legacyId;
+  var updatedNextSeq = nextSeq;
+  if (mergedNames.containsKey(legacyId) || targetId.isEmpty) {
+    while (mergedNames.containsKey('s$updatedNextSeq')) {
+      updatedNextSeq++;
+    }
+    targetId = 's$updatedNextSeq';
+    updatedNextSeq++;
+  } else if (targetId.startsWith('s')) {
+    final parsed = int.tryParse(targetId.substring(1));
+    if (parsed != null && parsed >= updatedNextSeq) {
+      updatedNextSeq = parsed + 1;
+    }
+  }
+  return (targetId: targetId, nextSeq: updatedNextSeq);
+}
+
+RecommendStoredState _assembleMergedLegacyState({
+  required RecommendStoredState current,
+  required RecommendStoredState legacy,
+  required Map<String, String> mergedNames,
+  required Map<String, RecommendStyleData> mergedData,
+  required int nextSeq,
+  required int nowMs,
+  required bool enabled,
+  required bool includeLegacyUsesStyleProfiles,
+}) {
+  final activeId = mergedNames.containsKey(current.activeStyleId)
+      ? current.activeStyleId
+      : recommendDefaultStyleId;
+  final activeData =
+      mergedData.remove(activeId) ?? RecommendStyleData(id: activeId);
+  final maxUpdatedAt = current.updatedAtMs >= legacy.updatedAtMs
+      ? current.updatedAtMs
+      : legacy.updatedAtMs;
+  final usesProfiles =
+      current.usesStyleProfiles ||
+      (includeLegacyUsesStyleProfiles && legacy.usesStyleProfiles) ||
+      mergedNames.length > 1 ||
+      activeId != recommendDefaultStyleId ||
+      nextSeq > 1;
+
+  return RecommendStoredState(
+    enabled: enabled,
+    feedback: activeData.feedback,
+    folderSnapshot: activeData.folderSnapshot,
+    importedTags: activeData.importedTags,
+    updatedAtMs: maxUpdatedAt > 0 ? maxUpdatedAt : nowMs,
+    includeImplicitHistory: activeData.includeImplicitHistory,
+    activeStyleId: activeId,
+    styleNames: Map<String, String>.unmodifiable(mergedNames),
+    otherStyles: Map<String, RecommendStyleData>.unmodifiable(mergedData),
+    styleSequence: nextSeq,
+    rev: current.rev,
+    usesStyleProfiles: usesProfiles,
+  );
+}
+
 RecommendStoredState _mergeLegacyRecommendState({
   required RecommendStoredState current,
   required RecommendStoredState legacy,
   required int nowMs,
 }) {
-  RecommendStyleData styleDataOf(RecommendStoredState s, String id) {
-    if (id == s.activeStyleId) {
-      return RecommendStyleData(
-        id: id,
-        feedback: s.feedback,
-        folderSnapshot: s.folderSnapshot,
-        importedTags: s.importedTags,
-        updatedAtMs: s.updatedAtMs,
-        includeImplicitHistory: s.includeImplicitHistory,
-      );
-    }
-    return s.otherStyles[id] ?? RecommendStyleData(id: id);
-  }
-
   final mergedNames = <String, String>{...current.styleNames};
   final mergedData = <String, RecommendStyleData>{
-    for (final id in current.styleNames.keys) id: styleDataOf(current, id),
+    for (final id in current.styleNames.keys) id: _styleDataOf(current, id),
   };
-  var nextSeq = current.styleSequence > legacy.styleSequence
-      ? current.styleSequence
-      : legacy.styleSequence;
-  if (nextSeq < 1) nextSeq = 1;
+  var nextSeq = _initLegacyMergeNextSeq(current, legacy);
 
   for (final entry in legacy.styleNames.entries) {
     final legacyId = entry.key;
     final legacyName = entry.value;
-    final legacyStyle = styleDataOf(legacy, legacyId);
-    final hasCurrentId = mergedNames.containsKey(legacyId);
-    if (legacyId == recommendDefaultStyleId ||
-        (hasCurrentId &&
-            mergedNames[legacyId]!.toLowerCase() == legacyName.toLowerCase())) {
-      final targetId = legacyId;
-      final existing = mergedData[targetId] ?? RecommendStyleData(id: targetId);
-      mergedData[targetId] = _mergeStyleData(
-        id: targetId,
-        current: existing,
-        legacy: legacyStyle,
-      );
-      continue;
-    }
-    String? sameNameId;
-    for (final existingEntry in mergedNames.entries) {
-      if (existingEntry.value.toLowerCase() == legacyName.toLowerCase()) {
-        sameNameId = existingEntry.key;
-        break;
-      }
-    }
-    if (sameNameId != null) {
+    final legacyStyle = _styleDataOf(legacy, legacyId);
+    final matchedId = _findMatchingMergedStyleId(
+      mergedNames,
+      legacyId: legacyId,
+      legacyName: legacyName,
+    );
+    if (matchedId != null) {
       final existing =
-          mergedData[sameNameId] ?? RecommendStyleData(id: sameNameId);
-      mergedData[sameNameId] = _mergeStyleData(
-        id: sameNameId,
+          mergedData[matchedId] ?? RecommendStyleData(id: matchedId);
+      mergedData[matchedId] = _mergeStyleData(
+        id: matchedId,
         current: existing,
         legacy: legacyStyle,
       );
@@ -2824,19 +2885,13 @@ RecommendStoredState _mergeLegacyRecommendState({
       );
       continue;
     }
-    var targetId = legacyId;
-    if (hasCurrentId || targetId.isEmpty) {
-      while (mergedNames.containsKey('s$nextSeq')) {
-        nextSeq++;
-      }
-      targetId = 's$nextSeq';
-      nextSeq++;
-    } else if (targetId.startsWith('s')) {
-      final parsed = int.tryParse(targetId.substring(1));
-      if (parsed != null && parsed >= nextSeq) {
-        nextSeq = parsed + 1;
-      }
-    }
+    final allocated = _allocateLegacyStyleId(
+      mergedNames,
+      legacyId: legacyId,
+      nextSeq: nextSeq,
+    );
+    final targetId = allocated.targetId;
+    nextSeq = allocated.nextSeq;
     mergedNames[targetId] = legacyName;
     mergedData[targetId] = RecommendStyleData(
       id: targetId,
@@ -2848,34 +2903,15 @@ RecommendStoredState _mergeLegacyRecommendState({
     );
   }
 
-  final activeId = mergedNames.containsKey(current.activeStyleId)
-      ? current.activeStyleId
-      : recommendDefaultStyleId;
-  final activeData =
-      mergedData.remove(activeId) ?? RecommendStyleData(id: activeId);
-  final maxUpdatedAt = current.updatedAtMs >= legacy.updatedAtMs
-      ? current.updatedAtMs
-      : legacy.updatedAtMs;
-  final usesProfiles =
-      current.usesStyleProfiles ||
-      legacy.usesStyleProfiles ||
-      mergedNames.length > 1 ||
-      activeId != recommendDefaultStyleId ||
-      nextSeq > 1;
-
-  return RecommendStoredState(
+  return _assembleMergedLegacyState(
+    current: current,
+    legacy: legacy,
+    mergedNames: mergedNames,
+    mergedData: mergedData,
+    nextSeq: nextSeq,
+    nowMs: nowMs,
     enabled: current.enabled || legacy.enabled,
-    feedback: activeData.feedback,
-    folderSnapshot: activeData.folderSnapshot,
-    importedTags: activeData.importedTags,
-    updatedAtMs: maxUpdatedAt > 0 ? maxUpdatedAt : nowMs,
-    includeImplicitHistory: activeData.includeImplicitHistory,
-    activeStyleId: activeId,
-    styleNames: Map<String, String>.unmodifiable(mergedNames),
-    otherStyles: Map<String, RecommendStyleData>.unmodifiable(mergedData),
-    styleSequence: nextSeq,
-    rev: current.rev,
-    usesStyleProfiles: usesProfiles,
+    includeLegacyUsesStyleProfiles: true,
   );
 }
 
@@ -3449,28 +3485,11 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
   required int nowMs,
   _RecommendTombstones tombstones = _RecommendTombstones.empty,
 }) {
-  RecommendStyleData styleDataOf(RecommendStoredState s, String id) {
-    if (id == s.activeStyleId) {
-      return RecommendStyleData(
-        id: id,
-        feedback: s.feedback,
-        folderSnapshot: s.folderSnapshot,
-        importedTags: s.importedTags,
-        updatedAtMs: s.updatedAtMs,
-        includeImplicitHistory: s.includeImplicitHistory,
-      );
-    }
-    return s.otherStyles[id] ?? RecommendStyleData(id: id);
-  }
-
   final mergedNames = <String, String>{...current.styleNames};
   final mergedData = <String, RecommendStyleData>{
-    for (final id in current.styleNames.keys) id: styleDataOf(current, id),
+    for (final id in current.styleNames.keys) id: _styleDataOf(current, id),
   };
-  var nextSeq = current.styleSequence > legacy.styleSequence
-      ? current.styleSequence
-      : legacy.styleSequence;
-  if (nextSeq < 1) nextSeq = 1;
+  var nextSeq = _initLegacyMergeNextSeq(current, legacy);
   var addedAny = false;
 
   void mergeFeedbackInto(
@@ -3518,7 +3537,7 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
   for (final entry in legacy.styleNames.entries) {
     final legacyId = entry.key;
     final legacyName = entry.value;
-    final legacyStyle = styleDataOf(legacy, legacyId);
+    final legacyStyle = _styleDataOf(legacy, legacyId);
     if (legacyStyle.feedback.isEmpty) {
       continue;
     }
@@ -3526,22 +3545,13 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
         tombstones.isStyleDeleted(styleId: legacyId, styleName: legacyName)) {
       continue;
     }
-    final hasCurrentId = mergedNames.containsKey(legacyId);
-    if (legacyId == recommendDefaultStyleId ||
-        (hasCurrentId &&
-            mergedNames[legacyId]!.toLowerCase() == legacyName.toLowerCase())) {
-      mergeFeedbackInto(legacyId, legacyId, legacyStyle.feedback);
-      continue;
-    }
-    String? sameNameId;
-    for (final existingEntry in mergedNames.entries) {
-      if (existingEntry.value.toLowerCase() == legacyName.toLowerCase()) {
-        sameNameId = existingEntry.key;
-        break;
-      }
-    }
-    if (sameNameId != null) {
-      mergeFeedbackInto(sameNameId, legacyId, legacyStyle.feedback);
+    final matchedId = _findMatchingMergedStyleId(
+      mergedNames,
+      legacyId: legacyId,
+      legacyName: legacyName,
+    );
+    if (matchedId != null) {
+      mergeFeedbackInto(matchedId, legacyId, legacyStyle.feedback);
       continue;
     }
     if (mergedNames.length >= maxRecommendStyles) {
@@ -3552,19 +3562,13 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
       );
       continue;
     }
-    var targetId = legacyId;
-    if (hasCurrentId || targetId.isEmpty) {
-      while (mergedNames.containsKey('s$nextSeq')) {
-        nextSeq++;
-      }
-      targetId = 's$nextSeq';
-      nextSeq++;
-    } else if (targetId.startsWith('s')) {
-      final parsed = int.tryParse(targetId.substring(1));
-      if (parsed != null && parsed >= nextSeq) {
-        nextSeq = parsed + 1;
-      }
-    }
+    final allocated = _allocateLegacyStyleId(
+      mergedNames,
+      legacyId: legacyId,
+      nextSeq: nextSeq,
+    );
+    final targetId = allocated.targetId;
+    nextSeq = allocated.nextSeq;
     final filteredFeedback = <int, RecommendFeedbackEntry>{
       for (final fbEntry in legacyStyle.feedback.entries)
         if (fbEntry.value.isValid &&
@@ -3594,32 +3598,14 @@ RecommendStoredState? _mergeLegacyFeedbackOnly({
     return null;
   }
 
-  final activeId = mergedNames.containsKey(current.activeStyleId)
-      ? current.activeStyleId
-      : recommendDefaultStyleId;
-  final activeData =
-      mergedData.remove(activeId) ?? RecommendStyleData(id: activeId);
-  final maxUpdatedAt = current.updatedAtMs >= legacy.updatedAtMs
-      ? current.updatedAtMs
-      : legacy.updatedAtMs;
-  final usesProfiles =
-      current.usesStyleProfiles ||
-      mergedNames.length > 1 ||
-      activeId != recommendDefaultStyleId ||
-      nextSeq > 1;
-
-  return RecommendStoredState(
+  return _assembleMergedLegacyState(
+    current: current,
+    legacy: legacy,
+    mergedNames: mergedNames,
+    mergedData: mergedData,
+    nextSeq: nextSeq,
+    nowMs: nowMs,
     enabled: current.enabled,
-    feedback: activeData.feedback,
-    folderSnapshot: activeData.folderSnapshot,
-    importedTags: activeData.importedTags,
-    updatedAtMs: maxUpdatedAt > 0 ? maxUpdatedAt : nowMs,
-    includeImplicitHistory: activeData.includeImplicitHistory,
-    activeStyleId: activeId,
-    styleNames: Map<String, String>.unmodifiable(mergedNames),
-    otherStyles: Map<String, RecommendStyleData>.unmodifiable(mergedData),
-    styleSequence: nextSeq,
-    rev: current.rev,
-    usesStyleProfiles: usesProfiles,
+    includeLegacyUsesStyleProfiles: false,
   );
 }

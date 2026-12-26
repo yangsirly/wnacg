@@ -265,17 +265,6 @@ class AccountOfficialFolderSource
       rethrow;
     }
   }
-
-  /// Reads public comic tags for [workId] via [Methods.comicInfo] (no images,
-  /// no reading history, no library writes, no title/URL retained).
-  ///
-  /// A definite public-detail 404/410 means the work was deleted and is
-  /// represented as an empty tag list so a whole-folder scan can count it as
-  /// missing. Every other failure remains visible to the caller.
-  Future<List<String>> fetchComicTags(int workId) async {
-    final metadata = await fetchComicMetadata(workId);
-    return metadata.tags;
-  }
 }
 
 /// Result of an explicit single-page folder snapshot intersection.

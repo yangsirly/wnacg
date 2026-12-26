@@ -41,6 +41,7 @@ import 'package:wnacg/backend/convert.dart' show ZhConverter;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart'
     show
+        PreparedCreatorWatchMatcher,
         WatchedArtist,
         creatorWatchMarkerBoost,
         creatorWatchTitleBoost,
@@ -55,6 +56,8 @@ import 'discovery_mixer.dart';
 import 'recommend_helpers.dart';
 import 'tag_engine.dart';
 import 'tag_exposure.dart';
+import 'wide_detail_enrichment.dart'
+    show computeAgeAdjustedFavoriteQualityFactor;
 import 'wide_feed_gate.dart';
 
 /// Bounded additive creator boost for a positive wide candidate matching a
@@ -115,6 +118,8 @@ List<DiscoveryPick> rankWidePicks({
   Set<int> explicitlySelectedIds = const <int>{},
   Set<int> hardExcludedIds = const <int>{},
   Map<int, int> resolvedPageCountById = const <int, int>{},
+  Map<int, int> resolvedFavoriteCountById = const <int, int>{},
+  DateTime? nowUtc,
   int minPageCount = defaultWideMinPageCount,
   int limit = 18,
   int? maxPerTag,
@@ -164,10 +169,29 @@ List<DiscoveryPick> rankWidePicks({
 
   final activeZhConverter =
       zhConverter ?? discoverMatcherProvider.currentConverter;
+  final activeNowUtc = nowUtc ?? DateTime.now().toUtc();
+  final preparedCreatorMatcher = watchedArtists.isEmpty
+      ? null
+      : PreparedCreatorWatchMatcher(
+          watchedArtists,
+          zhConverter: activeZhConverter,
+        );
   final positives = <_WideCandidate>[];
   final seenPositives = <_WideCandidate>[];
   for (var i = 0; i < base.length; i++) {
     final pick = base[i];
+    var adjustedScore = pick.score;
+    if (adjustedScore > 0.0 && resolvedFavoriteCountById.isNotEmpty) {
+      final favCount = resolvedFavoriteCountById[pick.comic.id];
+      if (favCount != null) {
+        final factor = computeAgeAdjustedFavoriteQualityFactor(
+          favoriteCount: favCount,
+          listedDate: pick.comic.listedDate,
+          nowUtc: activeNowUtc,
+        );
+        adjustedScore = quantizeRecommendScore(adjustedScore * factor);
+      }
+    }
     final resolvedPageCount = resolveCandidatePageCount(
       pick.comic.id,
       resolvedPageCountById: resolvedPageCountById,
@@ -175,7 +199,7 @@ List<DiscoveryPick> rankWidePicks({
     );
     if (!passesStrictWideFeedGate(
       workId: pick.comic.id,
-      score: pick.score,
+      score: adjustedScore,
       tags: pick.matchedTags,
       profile: profile,
       excludedIds: effectiveExcluded,
@@ -200,28 +224,27 @@ List<DiscoveryPick> rankWidePicks({
     final isPriorSeen =
         priorSeenIds.contains(pick.comic.id) &&
         !effectiveSelected.contains(pick.comic.id);
-    final creatorResult = watchedArtists.isEmpty
+    final creatorResult = preparedCreatorMatcher == null
         ? (boost: 0.0, matchedCreators: const <String>[])
-        : scoreWatchedCreatorBoost(
-            pick.comic.title,
-            watchedArtists,
-            zhConverter: activeZhConverter,
-          );
-    final enrichedPick = creatorResult.matchedCreators.isEmpty
+        : preparedCreatorMatcher.scoreBoost(pick.comic.title);
+    final enrichedPick =
+        creatorResult.matchedCreators.isEmpty && adjustedScore == pick.score
         ? pick
         : DiscoveryPick(
             comic: pick.comic,
             matchedTags: pick.matchedTags,
-            matchedCreators: creatorResult.matchedCreators,
-            score: pick.score,
+            matchedCreators: creatorResult.matchedCreators.isEmpty
+                ? pick.matchedCreators
+                : creatorResult.matchedCreators,
+            score: adjustedScore,
           );
     final candidate = _WideCandidate(
       pick: enrichedPick,
-      rankingScore: quantizeRecommendScore(pick.score + creatorResult.boost),
+      rankingScore: quantizeRecommendScore(adjustedScore + creatorResult.boost),
       canonicalTags: canonicalTags,
       tagSetKey: canonicalTags.join('\x00'),
       baseOrder: i,
-      isPositiveDeep: pick.score > 0.0 && deeperIds.contains(pick.comic.id),
+      isPositiveDeep: adjustedScore > 0.0 && deeperIds.contains(pick.comic.id),
       listedDate: _utcCalendarDate(pick.comic.listedDate),
       titleKey: _discoveryTitleKey(pick.comic.title),
     );

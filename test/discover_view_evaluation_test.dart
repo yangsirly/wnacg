@@ -1,8 +1,31 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/convert.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/discover_matcher.dart';
 import 'package:wnacg/lab/discover/discover_models.dart';
 import 'package:wnacg/lab/discover/discover_view_evaluation.dart';
+
+class _CountingZhConverter implements ZhConverter {
+  final ZhConverter _inner;
+  int convertCalls = 0;
+
+  _CountingZhConverter(this._inner);
+
+  @override
+  int get cacheLimit => _inner.cacheLimit;
+
+  @override
+  int get cacheLength => _inner.cacheLength;
+
+  @override
+  void clearCache() => _inner.clearCache();
+
+  @override
+  String convert(String input) {
+    convertCalls++;
+    return _inner.convert(input);
+  }
+}
 
 class _CountingMatcher extends DiscoverTextMatcher {
   int calls = 0;
@@ -215,5 +238,174 @@ void main() {
     expect(rankedIds, isNot(contains(1)));
     expect(rankedIds, isNot(contains(999)));
     expect(matcher.calls, 2);
+  });
+
+  group('DiscoverMatcherProvider matcher caching', () {
+    test(
+      'reuses cached DiscoverTextMatcher across presentation updates and hits DiscoverViewEvaluation cache',
+      () {
+        final countingConverter = _CountingZhConverter(
+          ZhConverter.fromDictionaries(
+            phrasesText: '畫師\t画师\n',
+            charactersText: '畫\t画\n師\t师\n',
+          ),
+        );
+        final provider = DiscoverMatcherProvider()
+          ..resetForTest(converter: countingConverter);
+        final cache = DiscoverViewEvaluation();
+        final rules = DiscoverRuleSet(const <DiscoverRule>[
+          DiscoverRule(
+            id: 'sub_artist',
+            kind: DiscoverRuleKind.subscribe,
+            keyword: '画师',
+          ),
+          DiscoverRule(
+            id: 'excl_blocked',
+            kind: DiscoverRuleKind.exclude,
+            keyword: 'blocked',
+          ),
+        ]);
+        final items = <DiscoverLoadedItem>[
+          _item(1, '畫師作品'),
+          _item(2, '畫師 blocked'),
+          _item(3, '普通作品'),
+        ];
+
+        final firstMatcher = provider.current;
+        expect(provider.current, same(firstMatcher));
+
+        final first = cache.evaluate(
+          snapshot: _snapshot(items, loadedPageCount: 1),
+          rules: rules,
+          matcher: provider.current,
+          showAll: false,
+        );
+        expect(first.usedZhConverter, isTrue);
+        expect(first.totalSubscriptionHitCount, 2);
+        final callsAfterFirst = countingConverter.convertCalls;
+        expect(callsAfterFirst, greaterThan(0));
+
+        // Repeated presentation-only rebuilds reuse the same matcher and skip re-evaluation.
+        for (var i = 0; i < 4; i++) {
+          final currentMatcher = provider.current;
+          expect(currentMatcher, same(firstMatcher));
+          final reused = cache.evaluate(
+            snapshot: _snapshot(items, loadedPageCount: i + 2),
+            rules: rules,
+            matcher: currentMatcher,
+            showAll: i.isOdd,
+          );
+          if (!i.isOdd) {
+            expect(reused, same(first));
+          }
+        }
+        expect(countingConverter.convertCalls, callsAfterFirst);
+      },
+    );
+
+    test(
+      'ensureLoaded and resetForTest with new converters replace matcher and invalidate DiscoverViewEvaluation',
+      () async {
+        final provider = DiscoverMatcherProvider()
+          ..resetForTest(
+            assetLoader: (assetPath) async {
+              if (assetPath == t2sPhrasesAsset) {
+                return '畫師\t画师\n';
+              }
+              return '畫\t画\n師\t师\n';
+            },
+          );
+        final cache = DiscoverViewEvaluation();
+        final rules = DiscoverRuleSet(const <DiscoverRule>[
+          DiscoverRule(
+            id: 'sub_artist',
+            kind: DiscoverRuleKind.subscribe,
+            keyword: '画师',
+          ),
+        ]);
+        final items = <DiscoverLoadedItem>[_item(1, '畫師作品')];
+
+        final fallbackMatcher = provider.current;
+        expect(fallbackMatcher.supportsZhScriptFolding, isFalse);
+        final beforeLoad = cache.evaluate(
+          snapshot: _snapshot(items),
+          rules: rules,
+          matcher: provider.current,
+          showAll: false,
+        );
+        expect(beforeLoad.usedZhConverter, isFalse);
+        expect(beforeLoad.totalSubscriptionHitCount, 0);
+
+        // Loading the OpenCC converter emits a new matcher and invalidates cache.
+        final loadedMatcher = await provider.ensureLoaded();
+        expect(loadedMatcher, same(provider.current));
+        expect(loadedMatcher, isNot(same(fallbackMatcher)));
+        expect(loadedMatcher.supportsZhScriptFolding, isTrue);
+
+        final afterLoad = cache.evaluate(
+          snapshot: _snapshot(items),
+          rules: rules,
+          matcher: provider.current,
+          showAll: false,
+        );
+        expect(afterLoad, isNot(same(beforeLoad)));
+        expect(afterLoad.usedZhConverter, isTrue);
+        expect(afterLoad.totalSubscriptionHitCount, 1);
+
+        // resetForTest with a different converter replaces the matcher and invalidates cache.
+        final replacementConverter = _CountingZhConverter(
+          ZhConverter.fromDictionaries(
+            phrasesText: '畫師\t画师\n',
+            charactersText: '畫\t画\n師\t师\n',
+          ),
+        );
+        provider.resetForTest(converter: replacementConverter);
+        final replacedMatcher = provider.current;
+        expect(replacedMatcher, isNot(same(loadedMatcher)));
+
+        final afterReset = cache.evaluate(
+          snapshot: _snapshot(items),
+          rules: rules,
+          matcher: replacedMatcher,
+          showAll: false,
+        );
+        expect(afterReset, isNot(same(afterLoad)));
+        expect(replacementConverter.convertCalls, greaterThan(0));
+      },
+    );
+
+    test(
+      'failed ensureLoaded keeps fallback matcher instance and preserves DiscoverViewEvaluation cache',
+      () async {
+        final provider = DiscoverMatcherProvider()
+          ..resetForTest(
+            assetLoader: (_) async => throw StateError('missing dictionary'),
+          );
+        final cache = DiscoverViewEvaluation();
+        final items = <DiscoverLoadedItem>[_item(1, 'interest title')];
+
+        final beforeMatcher = provider.current;
+        final beforeResult = cache.evaluate(
+          snapshot: _snapshot(items),
+          rules: _rules,
+          matcher: beforeMatcher,
+          showAll: false,
+        );
+
+        final afterMatcher = await provider.ensureLoaded();
+        expect(provider.loadFailed, isTrue);
+        expect(provider.currentConverter, isNull);
+        expect(afterMatcher, same(beforeMatcher));
+        expect(provider.current, same(beforeMatcher));
+
+        final afterResult = cache.evaluate(
+          snapshot: _snapshot(items),
+          rules: _rules,
+          matcher: provider.current,
+          showAll: false,
+        );
+        expect(afterResult, same(beforeResult));
+      },
+    );
   });
 }

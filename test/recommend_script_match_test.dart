@@ -114,12 +114,16 @@ void main() {
       referenceTime: _time,
     );
 
-    expect(profile.tagsEquivalent(' 图鉴 ', '圖鑑'), isTrue);
-    expect(profile.tagsEquivalent('旅行', '圖鑑'), isFalse);
-    expect(profile.tagsEquivalent('', ' '), isFalse);
+    expect(profile.tagKey(' 图鉴 '), profile.tagKey('圖鑑'));
+    expect(profile.tagKey('旅行'), isNot(profile.tagKey('圖鑑')));
+    expect(profile.tagKey(''), isEmpty);
+    expect(profile.tagKey(' '), isEmpty);
     expect(profile.affinityOf('图鉴'), greaterThan(0));
     expect(profile.affinityOf('圖鑑'), profile.affinityOf('图鉴'));
-    expect(profile.affinityFor('图鉴'), same(profile.affinityFor('圖鑑')));
+    expect(
+      profile.tagAffinities[profile.tagKey('图鉴')],
+      same(profile.tagAffinities[profile.tagKey('圖鑑')]),
+    );
     expect(profile.affinityOf('旅行'), 0);
     expect(profile.tagLabel('图鉴'), '圖鑑');
     final repeated = engine.buildProfile(
@@ -279,8 +283,8 @@ void main() {
         final profile = view.ranking!.profile;
         expect(profile.affinityOf('图鉴'), greaterThan(0));
         expect(profile.affinityOf('旅行'), greaterThan(0));
-        expect(profile.tagsEquivalent('图鉴', '圖鑑'), isFalse);
-        expect(profile.tagsEquivalent(' TRAVEL  ', 'travel'), isTrue);
+        expect(profile.tagKey('图鉴'), isNot(profile.tagKey('圖鑑')));
+        expect(profile.tagKey(' TRAVEL  '), profile.tagKey('travel'));
         expect(buildDiscoveryCandidateTags(profile), ['图鉴', '旅行']);
       }
     },

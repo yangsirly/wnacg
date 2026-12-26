@@ -203,11 +203,13 @@ void main() {
     Directory? tempDir;
 
     setUp(() async {
+      resetReaderTrimConfigForTest();
       tempDir = await Directory.systemTemp.createTemp('wnacg_trim_cfg_test_');
       await initStorage(root: tempDir!.path);
     });
 
     tearDown(() async {
+      resetReaderTrimConfigForTest();
       await closeStorage();
       if (tempDir != null && tempDir!.existsSync()) {
         await tempDir!.delete(recursive: true);
@@ -230,10 +232,61 @@ void main() {
       expect(readerTrimEnabled.value, isTrue);
       expect(readerPagedTrimEnabled.value, isFalse);
     });
+
+    test('rolls back notifier and cached load future on save error', () async {
+      await loadAllReaderTrimSettings();
+      await setReaderTrimEnabled(true);
+      expect(readerTrimEnabled.value, isTrue);
+      expect(readerPagedTrimEnabled.value, isFalse);
+
+      await closeStorage();
+
+      await expectLater(setReaderTrimEnabled(false), throwsStateError);
+      expect(readerTrimEnabled.value, isTrue);
+      expect(await loadReaderTrimEnabled(), isTrue);
+
+      await expectLater(setReaderPagedTrimEnabled(true), throwsStateError);
+      expect(readerPagedTrimEnabled.value, isFalse);
+      expect(await loadReaderPagedTrimEnabled(), isFalse);
+    });
   });
 
-  group('ReaderPagedTrimSetting widget', () {
+  group('ReaderTrimSetting and ReaderPagedTrimSetting widgets', () {
+    testWidgets('toggles readerTrimEnabled', (tester) async {
+      resetReaderTrimConfigForTest();
+      final dir = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('wnacg_trim_webtoon_widget_'),
+      );
+      await tester.runAsync(() async {
+        await initStorage(root: dir!.path);
+        await loadAllReaderTrimSettings();
+      });
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: ReaderTrimSetting())),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey<String>('reader_setting_trim_webtoon')),
+        findsOneWidget,
+      );
+      expect(find.text('长图模式自动裁切四边白边/黑边'), findsOneWidget);
+      await tester.tap(find.byType(SwitchListTile));
+      await tester.pump();
+      expect(readerTrimEnabled.value, isTrue);
+      await tester.runAsync(() async {
+        resetReaderTrimConfigForTest();
+        await closeStorage();
+        if (dir != null && dir.existsSync()) {
+          await dir.delete(recursive: true);
+        }
+      });
+    });
+
     testWidgets('toggles readerPagedTrimEnabled', (tester) async {
+      resetReaderTrimConfigForTest();
       final dir = await tester.runAsync(
         () => Directory.systemTemp.createTemp('wnacg_trim_widget_test_'),
       );
@@ -253,6 +306,7 @@ void main() {
       await tester.pump();
       expect(readerPagedTrimEnabled.value, isTrue);
       await tester.runAsync(() async {
+        resetReaderTrimConfigForTest();
         await closeStorage();
         if (dir != null && dir.existsSync()) {
           await dir.delete(recursive: true);

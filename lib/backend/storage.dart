@@ -561,7 +561,10 @@ const int _backupUpsertChunkSize = 200;
 
 /// Applies a validated backup atomically. Existing history wins when it is
 /// newer; properties are deliberately scoped to the caller's explicit list.
-Future<({int imported, int preserved, int replaced})> applyBackup({
+Future<
+  ({int imported, int preserved, int replaced, List<String> skippedProperties})
+>
+applyBackup({
   required List<StorageBackupHistoryEntry> history,
   required Map<String, String> properties,
   Map<String, String? Function(String?, String)> mergeProperties =
@@ -569,9 +572,14 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
   String recommendPropertyKey = _backupRecommendPropertyKey,
   String recommendAccountScope = _guestAccountScope,
 }) {
-  return _runSerializedWrite<({int imported, int preserved, int replaced})>((
-    database,
-  ) async {
+  return _runSerializedWrite<
+    ({
+      int imported,
+      int preserved,
+      int replaced,
+      List<String> skippedProperties,
+    })
+  >((database) async {
     var committedProperties = const <MapEntry<String, String>>[];
     bool? feedbackMigrated;
     var syncedRecommendFeedback = false;
@@ -636,6 +644,7 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
       }
 
       final propertiesToWrite = <MapEntry<String, String>>[];
+      final skippedProperties = <String>[];
       String? recommendBackupPayload;
       if (properties.isNotEmpty) {
         final mergeKeys = <String>[
@@ -688,7 +697,10 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
           final mergeProperty = mergeProperties[entry.key];
           if (mergeProperty != null) {
             final merged = mergeProperty(existingProperties[entry.key], value);
-            if (merged == null) continue;
+            if (merged == null) {
+              skippedProperties.add(entry.key);
+              continue;
+            }
             value = merged;
           }
           propertiesToWrite.add(MapEntry<String, String>(entry.key, value));
@@ -763,7 +775,12 @@ Future<({int imported, int preserved, int replaced})> applyBackup({
       }
 
       committedProperties = propertiesToWrite;
-      return (imported: imported, preserved: preserved, replaced: replaced);
+      return (
+        imported: imported,
+        preserved: preserved,
+        replaced: replaced,
+        skippedProperties: List<String>.unmodifiable(skippedProperties),
+      );
     });
     for (final entry in committedProperties) {
       _cachePut(database, entry.key, entry.value);
@@ -1595,6 +1612,38 @@ Future<void> deleteRecommendTagCacheByWorkId(int workId) async {
       where: 'work_id = ?',
       whereArgs: <Object?>[workId],
     );
+  });
+}
+
+/// Deletes cached tag rows for all positive [workIds] across all origins from
+/// `recommend_tag_cache` in a single serialized, chunked SQLite transaction.
+Future<void> deleteRecommendTagCacheByWorkIds(Iterable<int> workIds) async {
+  final uniqueIds = <int>{
+    for (final workId in workIds)
+      if (workId > 0) workId,
+  }.toList(growable: false);
+  if (uniqueIds.isEmpty) {
+    return;
+  }
+  await _runSerializedWrite<void>((database) async {
+    await database.transaction((txn) async {
+      for (
+        var offset = 0;
+        offset < uniqueIds.length;
+        offset += _recommendTagCacheQueryChunkSize
+      ) {
+        final end = offset + _recommendTagCacheQueryChunkSize < uniqueIds.length
+            ? offset + _recommendTagCacheQueryChunkSize
+            : uniqueIds.length;
+        final chunk = uniqueIds.sublist(offset, end);
+        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+        await txn.delete(
+          recommendTagCacheTable,
+          where: 'work_id IN ($placeholders)',
+          whereArgs: chunk,
+        );
+      }
+    });
   });
 }
 

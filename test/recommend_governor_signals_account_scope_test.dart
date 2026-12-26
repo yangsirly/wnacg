@@ -942,7 +942,7 @@ void main() {
 
         // Switch to Account B: none of Account A's data leaks.
         activeScope = 'b' * 64;
-        expect((await recommendStore.loadState()).enabled, isFalse);
+        expect((await recommendStore.inspectState()).state.enabled, isFalse);
         expect((await discoveryStateStore.load()).dismissedIds, isEmpty);
         expect(await discoveryModeStore.load(forceReload: true), isNull);
         expect(

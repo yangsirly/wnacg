@@ -413,24 +413,6 @@ internal object JmV6PreferenceImporter {
         }
     }
 
-    /**
-     * Convenience entry point combining outer validation, decryption, and
-     * allowlist extraction while wiping all temporary buffers.
-     */
-    fun importV6Bytes(
-        rawBytes: ByteArray,
-        passwordChars: CharArray,
-    ): JmPreferenceTags {
-        var envelope: ValidatedV6Envelope? = null
-        return try {
-            envelope = parseOuterEnvelope(rawBytes)
-            decryptAndExtract(envelope, passwordChars)
-        } finally {
-            passwordChars.fill('\u0000')
-            envelope?.wipe()
-        }
-    }
-
     private fun parseInnerPlaintext(plaintext: ByteArray): JmPreferenceTags {
         if (plaintext.size > MAX_PLAINTEXT_BYTES) {
             throw JmImportException(JmImportErrorCode.TOO_LARGE)

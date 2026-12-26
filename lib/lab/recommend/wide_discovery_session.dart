@@ -172,11 +172,6 @@ class WideDiscoverySession {
     return _plan.canLoadMore || _pool.isNotEmpty;
   }
 
-  /// Number of currently visible picks sourced beyond page 1.
-  int get deeperCount => _picks
-      .where((pick) => _displayedDeeperIds.contains(pick.comic.id))
-      .length;
-
   /// Currently visible pick IDs sourced beyond page 1; page position only.
   Set<int> get deeperIds => Set<int>.unmodifiable(<int>{
     for (final pick in _picks)
@@ -287,6 +282,9 @@ class WideDiscoverySession {
     required Set<int> hardExcludedIds,
     Map<int, List<String>> resolvedTagsById = const <int, List<String>>{},
     Map<int, int> resolvedPageCountById = const <int, int>{},
+    Map<int, int> resolvedFavoriteCountById = const <int, int>{},
+    DateTime? nowUtc,
+    Map<String, int>? initialTagMaxPages,
     int minPageCount = defaultWideMinPageCount,
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
@@ -302,6 +300,7 @@ class WideDiscoverySession {
       watchedArtists: watchedArtists,
       discoverExclusions: discoverExclusions,
       discoverMetadataLookup: discoverMetadataLookup,
+      initialTagMaxPages: initialTagMaxPages,
     );
     session._updatePreferenceSets(
       priorSeenIds: priorSeenIds,
@@ -367,8 +366,14 @@ class WideDiscoverySession {
             ),
             hardExcludedIds: Set<int>.unmodifiable(session._hardExcludedIds),
             resolvedPageCountById: resolvedPageCountById,
+            resolvedFavoriteCountById: resolvedFavoriteCountById,
+            nowUtc: nowUtc,
             minPageCount: minPageCount,
             limit: safePrevious.length,
+            applyTagRarity: true,
+            tagMaxPages: session._observedTagMaxPages.isEmpty
+                ? null
+                : Map<String, int>.unmodifiable(session._observedTagMaxPages),
             watchedArtists: session._watchedArtists,
             discoverExclusions: discoverExclusions,
             discoverMetadataLookup: discoverMetadataLookup,
@@ -658,14 +663,23 @@ class WideDiscoverySession {
     Future<FetchComicResult> budgetedLoader(String tag, int page) async {
       if (!isCurrent()) {
         cancelled = true;
-        throw StateError('Wide discovery scan cancelled');
+        throw const RecommendGovernorCancelledException();
       }
       if (rateLimited || siteBlocked) {
-        throw StateError('Wide discovery scan paused due to rate limit');
+        throw RecommendGovernorCircuitOpenException(
+          origin: siteOrigin,
+          reason: rateLimited
+              ? RecommendCircuitTripReason.rateLimited
+              : RecommendCircuitTripReason.siteBlocked,
+          retryAfter: retryAfterApplied,
+        );
       }
       if (requestsUsed >= effectiveBudget) {
         budgetHit = true;
-        throw StateError('Wide discovery scan request budget exhausted');
+        throw RecommendGovernorBudgetExhaustedException(
+          used: requestsUsed,
+          limit: effectiveBudget,
+        );
       }
       if (tapBudget != null && tapBudget.isExhausted) {
         budgetHit = true;
@@ -678,7 +692,7 @@ class WideDiscoverySession {
         final ok = await cancellableSleep(delay);
         if (!ok) {
           cancelled = true;
-          throw StateError('Wide discovery scan cancelled');
+          throw const RecommendGovernorCancelledException();
         }
       }
       if (governor == null && tapBudget != null && !tapBudget.tryConsume()) {
@@ -702,6 +716,7 @@ class WideDiscoverySession {
         return await loader(tag, page);
       } catch (error) {
         if (error is RecommendGovernorCancelledException) {
+          requestsUsed--;
           cancelled = true;
           rethrow;
         }
@@ -711,6 +726,7 @@ class WideDiscoverySession {
           rethrow;
         }
         if (error is RecommendGovernorCircuitOpenException) {
+          requestsUsed--;
           if (error.isRateLimited) {
             rateLimited = true;
             final clamped = clampRetryAfter(error.retryAfter, safeRetryCap);

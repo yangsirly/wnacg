@@ -224,10 +224,21 @@ void main() {
     () async {
       final kv = _MemoryTagKv();
       final writerCache = ComicTagCache(kv: kv);
-      await writerCache.putBatch('https://filter.test', <int, List<String>>{
-        1: const <String>['spoiler', 'fantasy'],
-        2: const <String>['fullcolor'],
-      });
+      await writerCache.putMetadataBatch(
+        'https://filter.test',
+        <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+          1: (
+            tags: const <String>['spoiler', 'fantasy'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+          2: (
+            tags: const <String>['fullcolor'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+        },
+      );
       // Fresh instance simulates persisted cache before load() has been called.
       final readerCache = ComicTagCache(kv: kv);
       final emptyRamIndex = DiscoverFilterMetadataIndex();
@@ -285,10 +296,21 @@ void main() {
     () async {
       final kv = _MemoryTagKv();
       final cache = ComicTagCache(kv: kv);
-      await cache.putBatch('https://filter.test', <int, List<String>>{
-        1: const <String>['cached-tag'],
-        2: const <String>['cached-fallback'],
-      });
+      await cache.putMetadataBatch(
+        'https://filter.test',
+        <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+          1: (
+            tags: const <String>['cached-tag'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+          2: (
+            tags: const <String>['cached-fallback'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+        },
+      );
 
       final ramIndex = DiscoverFilterMetadataIndex();
       ramIndex.setBridgedNeedsMetadata(true);

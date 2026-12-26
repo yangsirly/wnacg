@@ -5,18 +5,16 @@ import 'package:flutter/rendering.dart'
     show RenderAbstractViewport, RenderProxyBox, RevealedOffset;
 
 import '../basic/entities.dart';
-import '../lab/discover/creator_watch.dart';
 import '../basic/methods.dart';
 import '../configs/appearance.dart' show AppAppearanceTheme, appearance;
 import '../configs/host.dart';
 import '../lab/discover/discover_access.dart';
-import '../lab/discover/discover_filter.dart';
 import '../lab/discover/discover_models.dart';
 import '../lab/discover/discover_store.dart';
-import '../lab/discover/discover_matcher.dart';
-import '../lab/discover/feed_exclusions.dart';
-import '../lab/discover/recommend_preference_bridge.dart';
+import '../lab/discover/creator_watch.dart';
 import 'components/comic_pager.dart';
+import 'components/feed_exclusion_controller.dart';
+import 'components/feed_exclusion_widgets.dart';
 import 'components/feed_prefetch_controller.dart' show FeedVisibilityScope;
 import 'components/main_tab_header.dart';
 import 'rank_category_filter.dart';
@@ -78,6 +76,8 @@ class _RankScreenState extends State<RankScreen>
   final _filterByOrigin = <String, RankCategoryFilter>{};
   final _pendingFilterLoads = <String>{};
   final _partialFailuresByPeriod = <String, ({int failed, int requested})>{};
+  late final FeedExclusionController _exclusionController =
+      FeedExclusionController(source: DiscoverSource.rank);
   late final _store = widget.positionStore ?? const RankPositionStore();
   late final _filterStore =
       widget.filterStore ?? const RankCategoryFilterStore();
@@ -112,6 +112,7 @@ class _RankScreenState extends State<RankScreen>
       title: const Text('排行'),
       automaticallyImplyLeading: !widget.inMainTab,
       showBottomBorder: false,
+      onDiscovery: () => openRecommendDiscoveryScreen(context),
       onSearch: _openSearch,
       extraPrimaryActions: [
         IconButton(
@@ -147,16 +148,17 @@ class _RankScreenState extends State<RankScreen>
     super.initState();
     _origin = host;
     _tabController.addListener(_onTabControllerChanged);
-    hostEvent.subscribe(_onHostChanged);
+    hostEvent.addListener(_onHostChanged);
     unawaited(_loadPosition(_slot));
     unawaited(_loadFilter(_origin));
   }
 
   @override
   void dispose() {
-    hostEvent.unsubscribe(_onHostChanged);
+    hostEvent.removeListener(_onHostChanged);
     _tabController.removeListener(_onTabControllerChanged);
     _tabController.dispose();
+    _exclusionController.dispose();
     for (final pager in _pagers) {
       pager.dispose();
     }
@@ -171,7 +173,7 @@ class _RankScreenState extends State<RankScreen>
     }
   }
 
-  void _onHostChanged(_) {
+  void _onHostChanged() {
     if (!mounted || _origin == host) return;
     _changeSlot(origin: host, index: _index);
   }
@@ -179,6 +181,11 @@ class _RankScreenState extends State<RankScreen>
   void _changeSlot({required String origin, required int index}) {
     if (_origin == origin && _index == index) return;
     final originChanged = _origin != origin;
+    if (originChanged) {
+      _exclusionController.clearAllScopes(resetShowAll: true);
+    } else {
+      _exclusionController.resetShowAllExcluded();
+    }
     _slotGeneration++;
     final contentGeneration = originChanged
         ? ++_contentGeneration
@@ -216,6 +223,7 @@ class _RankScreenState extends State<RankScreen>
         final shouldBump = origin == _origin && loaded.isActive;
         if (shouldBump) {
           _slotGeneration++;
+          _exclusionController.clearAllScopes(resetShowAll: true);
         }
         final contentGeneration = shouldBump
             ? ++_contentGeneration
@@ -270,6 +278,7 @@ class _RankScreenState extends State<RankScreen>
     final changed = origin == _origin && current != next;
     if (changed) {
       _slotGeneration++;
+      _exclusionController.clearAllScopes(resetShowAll: true);
     }
     final contentGeneration = changed
         ? ++_contentGeneration
@@ -569,57 +578,19 @@ class _RankScreenState extends State<RankScreen>
         observeLoadedCreatorPage(result.comics).catchError((Object _) {}),
       );
     }
-    final rules = discoverFeedExclusionsEnabled
-        ? await discoverFeedRuleCache.load(
-            DiscoverSource.rank,
-            () => discoverRuleRepository.load(DiscoverSource.rank),
-          )
-        : DiscoverRuleSet.empty;
-    if (!mounted ||
-        contentGeneration != _contentGeneration ||
-        slot.origin != _origin) {
-      return result;
-    }
-    final bridged = await recommendPreferenceBridge.loadForFiltering();
-    if (!mounted ||
-        contentGeneration != _contentGeneration ||
-        slot.origin != _origin) {
-      return result;
-    }
-    final effectiveRules = discoverFeedExclusionsEnabled
-        ? rules
-        : DiscoverRuleSet.empty;
-    discoverFilterMetadata.setRules(DiscoverSource.rank, effectiveRules);
-    discoverFilterMetadata.setBridgedNeedsMetadata(bridged.needsTagMetadata);
-    if (!feedExclusionsActiveFor(
-      discoverRules: effectiveRules,
-      bridgedPreferences: bridged,
-    )) {
-      return result;
-    }
-    final matcher = await discoverMatcherProvider.ensureLoaded();
-    if (!mounted ||
-        contentGeneration != _contentGeneration ||
-        slot.origin != _origin) {
-      return result;
-    }
-    final visible = await filterLoadedFeed(
-      enabled: true,
+    await _exclusionController.preparePage(
       origin: slot.origin,
-      source: DiscoverSource.rank,
+      scopeKey: slot.period,
       comics: result.comics,
-      rules: effectiveRules,
-      matcher: matcher,
-      bridgedPreferences: bridged,
       channelKey: slot.period,
       channelLabel: label,
       page: page,
+      isStillCurrent: () =>
+          mounted &&
+          contentGeneration == _contentGeneration &&
+          slot.origin == _origin,
     );
-    return FetchComicResult(
-      comics: visible,
-      currentPage: result.currentPage,
-      maxPage: result.maxPage,
-    );
+    return result;
   }
 
   Widget _buildActiveFilterBar(
@@ -692,58 +663,98 @@ class _RankScreenState extends State<RankScreen>
     final theme = Theme.of(context);
     return Scaffold(
       appBar: _buildAppBar(context),
-      floatingActionButton: ValueListenableBuilder<bool>(
-        valueListenable: _currentPager.showBackToTop,
-        builder: (context, show, _) => !show
-            ? const SizedBox.shrink()
-            : FloatingActionButton.small(
-                key: rankBackToTopButtonKey,
-                heroTag: null,
-                tooltip: '回到榜单顶部',
-                onPressed: _activeMove != null
-                    ? null
-                    : () => unawaited(
-                        _moveTo(const ComicPagerRestoreTarget(page: 1)),
-                      ),
-                child: const Icon(Icons.vertical_align_top_rounded),
-              ),
+      floatingActionButton: ComicPagerBackToTopButton(
+        controller: _currentPager,
+        buttonKey: rankBackToTopButtonKey,
+        tooltip: '回到榜单顶部',
+        enabled: _activeMove == null,
+        onPressed: () => _moveTo(const ComicPagerRestoreTarget(page: 1)),
       ),
-      body: Column(
-        children: [
-          TabBar(
-            controller: _tabController,
-            labelColor:
-                theme.textTheme.bodyLarge?.color ?? theme.colorScheme.onSurface,
-            unselectedLabelColor:
-                theme.textTheme.bodyMedium?.color ??
-                theme.colorScheme.onSurface.withValues(alpha: 0.6),
-            tabs: [for (final rank in _ranks) Tab(text: rank.label)],
-            onTap: (index) => _changeSlot(origin: _origin, index: index),
-          ),
-          if (filter.isActive) _buildActiveFilterBar(context, filter),
-          Expanded(
-            child: TabBarView(
-              controller: _tabController,
-              children: [
-                for (var i = 0; i < _ranks.length; i++)
-                  _RankPeriodPane(
-                    key: ValueKey((origin, _ranks[i].type, filter.cacheKey)),
-                    isActive: parentActive && _index == i,
-                    controller: _pagers[i],
-                    onPage: (page) => _fetchRankPage(
-                      slot: (origin: origin, period: _ranks[i].type),
-                      filter: filter,
-                      label: _ranks[i].label,
-                      contentGeneration: contentGeneration,
-                      page: page,
-                    ),
-                    emptyTitle: '暂无排行数据',
-                    refreshOnHostChange: false,
-                  ),
-              ],
-            ),
-          ),
-        ],
+      body: ListenableBuilder(
+        listenable: _exclusionController,
+        builder: (context, _) {
+          final activePeriod = _ranks[_index].type;
+          final activeHiddenCount = _exclusionController.hiddenCountFor(
+            activePeriod,
+          );
+          final showAllExcluded = _exclusionController.showAllExcluded;
+          return Column(
+            children: [
+              TabBar(
+                controller: _tabController,
+                labelColor:
+                    theme.textTheme.bodyLarge?.color ??
+                    theme.colorScheme.onSurface,
+                unselectedLabelColor:
+                    theme.textTheme.bodyMedium?.color ??
+                    theme.colorScheme.onSurface.withValues(alpha: 0.6),
+                tabs: [for (final rank in _ranks) Tab(text: rank.label)],
+                onTap: (index) => _changeSlot(origin: _origin, index: index),
+              ),
+              if (filter.isActive) _buildActiveFilterBar(context, filter),
+              FeedExclusionStatusStrip(
+                hiddenCount: activeHiddenCount,
+                showAllExcluded: showAllExcluded,
+                onToggleShowAll: _exclusionController.toggleShowAllExcluded,
+                onOpenPreferences: () => openReadingPreferencesScreen(context),
+              ),
+              Expanded(
+                child: TabBarView(
+                  controller: _tabController,
+                  children: [
+                    for (var i = 0; i < _ranks.length; i++)
+                      Builder(
+                        builder: (context) {
+                          final period = _ranks[i].type;
+                          final label = _ranks[i].label;
+                          final itemFilter = _exclusionController.itemFilterFor(
+                            period,
+                          );
+                          return _RankPeriodPane(
+                            key: ValueKey((origin, period, filter.cacheKey)),
+                            isActive: parentActive && _index == i,
+                            controller: _pagers[i],
+                            onPage: (page) => _fetchRankPage(
+                              slot: (origin: origin, period: period),
+                              filter: filter,
+                              label: label,
+                              contentGeneration: contentGeneration,
+                              page: page,
+                            ),
+                            itemFilter: itemFilter,
+                            filterEmptyBuilder: itemFilter != null
+                                ? (context, filterContext) =>
+                                      FeedExclusionEmptyView(
+                                        filterContext: filterContext,
+                                        onShowAll: () => _exclusionController
+                                            .setShowAllExcluded(true),
+                                        onOpenPreferences: () =>
+                                            openReadingPreferencesScreen(
+                                              context,
+                                            ),
+                                      )
+                                : null,
+                            onLoadedItemsChanged: (items) =>
+                                _exclusionController.syncLoadedItems(
+                                  period,
+                                  items,
+                                  origin: origin,
+                                  channelKey: period,
+                                  channelLabel: label,
+                                ),
+                            onManualRefresh:
+                                _exclusionController.resetShowAllExcluded,
+                            emptyTitle: '暂无排行数据',
+                            refreshOnHostChange: false,
+                          );
+                        },
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -753,6 +764,14 @@ class _RankPeriodPane extends StatefulWidget {
   final bool isActive;
   final ComicPagerController controller;
   final Future<FetchComicResult> Function(int page) onPage;
+  final bool Function(ComicSimple item)? itemFilter;
+  final Widget Function(
+    BuildContext context,
+    ComicPagerFilterEmptyContext filterContext,
+  )?
+  filterEmptyBuilder;
+  final ValueChanged<List<ComicSimple>>? onLoadedItemsChanged;
+  final VoidCallback? onManualRefresh;
   final String emptyTitle;
   final bool refreshOnHostChange;
 
@@ -760,6 +779,10 @@ class _RankPeriodPane extends StatefulWidget {
     required this.isActive,
     required this.controller,
     required this.onPage,
+    this.itemFilter,
+    this.filterEmptyBuilder,
+    this.onLoadedItemsChanged,
+    this.onManualRefresh,
     this.emptyTitle = '暂无排行数据',
     this.refreshOnHostChange = false,
     super.key,
@@ -785,7 +808,12 @@ class _RankPeriodPaneState extends State<_RankPeriodPane>
         child: ComicPager(
           controller: widget.controller,
           showViewedMark: true,
+          enableDiscoveryQuickActions: true,
           onPage: widget.onPage,
+          itemFilter: widget.itemFilter,
+          filterEmptyBuilder: widget.filterEmptyBuilder,
+          onLoadedItemsChanged: widget.onLoadedItemsChanged,
+          onManualRefresh: widget.onManualRefresh,
           emptyTitle: widget.emptyTitle,
           refreshOnHostChange: widget.refreshOnHostChange,
         ),

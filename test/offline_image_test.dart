@@ -421,7 +421,7 @@ void main() {
 
         // Non-existent page_index must fail explicitly.
         await expectLater(
-          methods.cacheImage(methods.offlineDownloadPageUri(2002, 0)),
+          methods.cacheImage(buildOfflineDownloadPageUri(2002, 0)),
           throwsA(isA<OfflineDownloadImageException>()),
         );
         expect(offlineNetworkAttempts, 0);
@@ -555,12 +555,12 @@ void main() {
         );
         // Uncompleted page must fail even though a file exists on disk.
         await expectLater(
-          methods.cacheImage(methods.offlineDownloadPageUri(3001, 1)),
+          methods.cacheImage(buildOfflineDownloadPageUri(3001, 1)),
           throwsA(isA<OfflineDownloadImageException>()),
         );
         // Completed page row in DB is allowed directly.
         final completedPage = await methods.cacheImage(
-          methods.offlineDownloadPageUri(3001, 0),
+          buildOfflineDownloadPageUri(3001, 0),
         );
         expect(completedPage.width, 16);
         expect(completedPage.height, 16);
@@ -587,7 +587,7 @@ void main() {
           throwsA(isA<OfflineDownloadImageException>()),
         );
         await expectLater(
-          methods.cacheImage(methods.offlineDownloadPageUri(3002, 0)),
+          methods.cacheImage(buildOfflineDownloadPageUri(3002, 0)),
           throwsA(isA<OfflineDownloadImageException>()),
         );
 
@@ -621,7 +621,7 @@ void main() {
           throwsA(isA<OfflineDownloadImageException>()),
         );
         await expectLater(
-          methods.cacheImage(methods.offlineDownloadPageUri(3003, 0)),
+          methods.cacheImage(buildOfflineDownloadPageUri(3003, 0)),
           throwsA(isA<OfflineDownloadImageException>()),
         );
 
@@ -810,7 +810,7 @@ void main() {
 
         // Baseline valid page succeeds.
         final okPage = await methods.cacheImage(
-          methods.offlineDownloadPageUri(4001, 0),
+          buildOfflineDownloadPageUri(4001, 0),
         );
         expect(okPage.width, 12);
         expect(okPage.height, 12);
@@ -825,7 +825,7 @@ void main() {
         final maxBadIndex = symlinkCreated ? 10 : 9;
         for (var idx = 1; idx <= maxBadIndex; idx++) {
           await expectLater(
-            methods.cacheImage(methods.offlineDownloadPageUri(4001, idx)),
+            methods.cacheImage(buildOfflineDownloadPageUri(4001, idx)),
             throwsA(isA<OfflineDownloadImageException>()),
             reason: 'Expected adversarial DB path at page_index=$idx to fail',
           );
@@ -1013,7 +1013,7 @@ void main() {
           MaterialApp(
             home: Scaffold(
               body: ComicImage(
-                url: methods.offlineDownloadPageUri(comicId, 0),
+                url: buildOfflineDownloadPageUri(comicId, 0),
                 width: 100,
                 height: 150,
                 onTrueSize: (Size size) {

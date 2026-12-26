@@ -242,7 +242,7 @@ void main() {
         ),
       );
 
-      final reloaded = await RecommendStore(kv: kv).loadState();
+      final reloaded = (await RecommendStore(kv: kv).inspectState()).state;
       expect(reloaded.feedback[101]?.tags, hasLength(40));
       expect(reloaded.feedback[101]?.tags.last, 'tag_40');
       expect(reloaded.folderSnapshot?.fetchedTags[101], hasLength(40));

@@ -31,6 +31,7 @@ import '../discover/discover_filter.dart'
         DiscoverDetailMetadata,
         DiscoverFilterMetadataIndex,
         discoverFilterMetadata;
+import '../discover/discover_store.dart' show normalizeDiscoverOrigin;
 import '../share/reading_list_codec.dart';
 import '../share/reading_list_store.dart';
 import '../share/reading_lists_screen.dart';
@@ -537,8 +538,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _sessionController.addListener(_onSessionControllerChanged);
     widget.controller.addListener(_onControllerChanged);
     discoverEnabled.addListener(_onDiscoverEnabledChanged);
-    host_config.hostEvent.subscribe(_onHostChanged);
-    login_config.loginEvent.subscribe(_onLoginChanged);
+    host_config.hostEvent.addListener(_onHostChanged);
+    login_config.loginEvent.addListener(_onLoginChanged);
     if (!hasRestoredSession) {
       _syncFromController(initial: true);
       _applyResolvedDiscoveryMode();
@@ -848,7 +849,81 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     if (origin.isEmpty || workId <= 0) {
       return null;
     }
-    return _discoverMetadataIndex.forOriginAndId(origin, workId);
+    final normalizedOrigin = normalizeDiscoverOrigin(origin);
+    final indexed =
+        _discoverMetadataIndex.forOriginAndId(normalizedOrigin, workId) ??
+        (normalizedOrigin != origin
+            ? _discoverMetadataIndex.forOriginAndId(origin, workId)
+            : null);
+    final cached = _tagCache.lookupEntry(origin, workId);
+    final cachedTags = cached?.tags ?? const <String>[];
+    final cachedPageCount = cached?.pageCount;
+    if (indexed == null) {
+      if (cachedTags.isEmpty && cachedPageCount == null) {
+        return null;
+      }
+      return DiscoverDetailMetadata(
+        tags: cachedTags,
+        totalPages: cachedPageCount,
+      );
+    }
+    if (cachedTags.isEmpty &&
+        (cachedPageCount == null || indexed.totalPages != null)) {
+      return indexed;
+    }
+    final mergedTags = <String>[
+      ...indexed.tags,
+      for (final tag in cachedTags)
+        if (!indexed.tags.contains(tag)) tag,
+    ];
+    return DiscoverDetailMetadata(
+      tags: mergedTags,
+      uploaderName: indexed.uploaderName,
+      uploaderUid: indexed.uploaderUid,
+      totalPages: indexed.totalPages ?? cachedPageCount,
+      completed: indexed.completed,
+    );
+  }
+
+  Future<void> _warmDiscoverTagCache(
+    String origin,
+    Iterable<int> workIds, {
+    BridgedDiscoverExclusions? exclusions,
+  }) async {
+    if (!(exclusions ?? _discoverExclusions).hasExclusions) {
+      return;
+    }
+    if (origin.isEmpty) {
+      return;
+    }
+    final uniqueIds = <int>[
+      for (final id in workIds.toSet())
+        if (id > 0) id,
+    ];
+    if (uniqueIds.isEmpty) {
+      return;
+    }
+    try {
+      await _tagCache.lookupEntryBatchAsync(origin, uniqueIds);
+    } catch (_) {
+      // Persisted tag cache warming is best-effort and strictly local-only.
+    }
+  }
+
+  DiscoveryTagPageLoader _wrapLoaderWithDiscoverTagWarming(
+    DiscoveryTagPageLoader loader,
+    String origin,
+  ) {
+    return (String tag, int page) async {
+      final result = await loader(tag, page);
+      if (_discoverExclusions.hasExclusions && result.comics.isNotEmpty) {
+        await _warmDiscoverTagCache(
+          origin,
+          result.comics.map((comic) => comic.id),
+        );
+      }
+      return result;
+    };
   }
 
   bool _isExcludedByDiscover(
@@ -888,6 +963,23 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     if (!mounted || seq != _discoverExclusionsLoadSeq) {
       return _discoverExclusions;
     }
+    if (loaded.hasExclusions) {
+      final origin = _currentSiteOrigin.isNotEmpty
+          ? _currentSiteOrigin
+          : _safeReadSiteOrigin();
+      final existingIds = <int>[
+        for (final pick in _session.picks) pick.comic.id,
+        for (final pick in _session.pendingPicks) pick.comic.id,
+        if (_wideSession != null)
+          for (final pick in _wideSession!.picks) pick.comic.id,
+      ];
+      if (existingIds.isNotEmpty) {
+        await _warmDiscoverTagCache(origin, existingIds, exclusions: loaded);
+        if (!mounted || seq != _discoverExclusionsLoadSeq) {
+          return _discoverExclusions;
+        }
+      }
+    }
     _applyDiscoverExclusions(loaded);
     return loaded;
   }
@@ -898,6 +990,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     }
     if (!discoverEnabled.value) {
       _discoverExclusionsLoadSeq++;
+      _discoverMetadataIndex.setDiscoverBridgeNeedsMetadata(false);
       _applyDiscoverExclusions(BridgedDiscoverExclusions.empty);
       return;
     }
@@ -1498,8 +1591,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     widget.controller.removeListener(_onControllerChanged);
     creatorWatchController.removeListener(_onCreatorWatchChanged);
     discoverEnabled.removeListener(_onDiscoverEnabledChanged);
-    host_config.hostEvent.unsubscribe(_onHostChanged);
-    login_config.loginEvent.unsubscribe(_onLoginChanged);
+    host_config.hostEvent.removeListener(_onHostChanged);
+    login_config.loginEvent.removeListener(_onLoginChanged);
     if (widget._statsForTest == null) {
       _stats.dispose();
     }
@@ -1534,7 +1627,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     }
   }
 
-  void _onLoginChanged(_) {
+  void _onLoginChanged() {
     if (!mounted) {
       return;
     }
@@ -1762,10 +1855,13 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _sessionSelectedIds.removeAll(hard);
     final excludedIds = _effectiveExcludedIds(snap);
     final previousPicks = _currentWidePicks(oldSession, snap);
+    final prevEnrich = _wideEnrichResult;
     final resolvedTags =
-        _wideEnrichResult?.resolvedTagsById ?? const <int, List<String>>{};
+        prevEnrich?.resolvedTagsById ?? const <int, List<String>>{};
     final resolvedPageCounts =
-        _wideEnrichResult?.resolvedPageCountById ?? const <int, int>{};
+        prevEnrich?.resolvedPageCountById ?? const <int, int>{};
+    final resolvedFavoriteCounts =
+        prevEnrich?.resolvedFavoriteCountById ?? const <int, int>{};
     final newSession = WideDiscoverySession.fromRerankedPicks(
       profile: profile,
       seed: 0,
@@ -1774,6 +1870,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       hardExcludedIds: hard,
       resolvedTagsById: resolvedTags,
       resolvedPageCountById: resolvedPageCounts,
+      resolvedFavoriteCountById: resolvedFavoriteCounts,
+      initialTagMaxPages: oldSession.observedTagMaxPages,
       priorSeenIds: Set<int>.of(_discoveryState.seenIds),
       explicitlySelectedIds: Set<int>.of(_sessionSelectedIds),
       displayedDeeperIds: oldSession.deeperIds,
@@ -1781,6 +1879,52 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       discoverExclusions: _discoverExclusions,
       discoverMetadataLookup: _lookupDiscoverMetadata,
     );
+    DetailEnrichProgress? retainedEnrichResult;
+    if (prevEnrich != null && newSession.picks.isNotEmpty) {
+      final survivingIds = <int>{
+        for (final pick in newSession.picks) pick.comic.id,
+      };
+      final retainedTags = <int, List<String>>{
+        for (final entry in prevEnrich.resolvedTagsById.entries)
+          if (survivingIds.contains(entry.key)) entry.key: entry.value,
+      };
+      final retainedPageCounts = <int, int>{
+        for (final entry in prevEnrich.resolvedPageCountById.entries)
+          if (survivingIds.contains(entry.key)) entry.key: entry.value,
+      };
+      final retainedFavoriteCounts = <int, int>{
+        for (final entry in prevEnrich.resolvedFavoriteCountById.entries)
+          if (survivingIds.contains(entry.key)) entry.key: entry.value,
+      };
+      final retainedEnrichedIds = <int>{
+        for (final id in prevEnrich.enrichedIds)
+          if (survivingIds.contains(id)) id,
+      };
+      if (retainedTags.isNotEmpty ||
+          retainedPageCounts.isNotEmpty ||
+          retainedFavoriteCounts.isNotEmpty ||
+          retainedEnrichedIds.isNotEmpty) {
+        retainedEnrichResult = DetailEnrichProgress(
+          cacheHits: retainedEnrichedIds.length,
+          fetchedCount: 0,
+          fetchAttempted: 0,
+          budget: 0,
+          failedCount: 0,
+          excludedCount: 0,
+          rateLimited: false,
+          cancelled: false,
+          stopReason: DetailEnrichStopReason.completed,
+          picks: List<DiscoveryPick>.unmodifiable(newSession.picks),
+          enrichedIds: Set<int>.unmodifiable(retainedEnrichedIds),
+          excludedIds: const <int>{},
+          resolvedTagsById: Map<int, List<String>>.unmodifiable(retainedTags),
+          resolvedPageCountById: Map<int, int>.unmodifiable(retainedPageCounts),
+          resolvedFavoriteCountById: Map<int, int>.unmodifiable(
+            retainedFavoriteCounts,
+          ),
+        );
+      }
+    }
     setState(() {
       _wideEpoch++;
       _wideListGen++;
@@ -1788,9 +1932,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       _wideScanning = false;
       _wideEnriching = false;
       _wideSession = newSession;
-      _wideDisplayedEnrichResult = null;
+      _wideDisplayedEnrichResult = retainedEnrichResult;
       _wideHasDeferredRerank = false;
-      _wideEnrichResult = null;
+      _wideEnrichResult = retainedEnrichResult;
       _wideProfileStale = false;
       _wideCreatorWatchStale = false;
       final stored = _sessionController.existingStateForScope(
@@ -1801,8 +1945,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         stored.wideEnriching = false;
         stored.wideEnrichRetryCountdownSeconds = 0;
         stored.wideSession = newSession;
-        stored.wideEnrichResult = null;
-        stored.wideDisplayedEnrichResult = null;
+        stored.wideEnrichResult = retainedEnrichResult;
+        stored.wideDisplayedEnrichResult = retainedEnrichResult;
         stored.widePendingRerankResult = null;
         stored.wideHasDeferredRerank = false;
       }
@@ -1884,7 +2028,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     }
   }
 
-  void _onHostChanged(_) {
+  void _onHostChanged() {
     if (!mounted) {
       return;
     }
@@ -2360,6 +2504,19 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
           id,
     };
     final baseSession = _session.withoutExcludedIds(excludedIds);
+    if (_discoverExclusions.hasExclusions) {
+      final candidateIds = <int>[
+        for (final outcome in outcomes)
+          if (outcome.result != null)
+            for (final comic in outcome.result!.comics) comic.id,
+      ];
+      if (candidateIds.isNotEmpty) {
+        await _warmDiscoverTagCache(originAfter, candidateIds);
+        if (!mounted || epoch != _requestEpoch) {
+          return;
+        }
+      }
+    }
     final nextSession = applyDiscoveryBatchOutcomes(
       current: baseSession,
       profile: profileAfter,
@@ -2643,9 +2800,13 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         (isProductionTagLoader || widget._requestGovernorForTest != null)
         ? RecommendTapBudget(limit: defaultAutoWideTapRequestBudget)
         : null;
+    final effectiveLoader = _wrapLoaderWithDiscoverTagWarming(
+      loader,
+      ctx.originBefore,
+    );
     try {
       await session.load(
-        loader,
+        effectiveLoader,
         excludedIds: inputs.excludedIds,
         isCurrent: isCurrent,
         retryOnly: retryOnly,
@@ -2745,30 +2906,36 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     final included = <int>{};
     for (final pick in displayed.picks) {
       final id = pick.comic.id;
+      if (included.contains(id) ||
+          excluded.contains(id) ||
+          _detailExcludedIds.contains(id) ||
+          displayed.excludedIds.contains(id) ||
+          immediateExcluded.contains(id) ||
+          displayed.filteredLowScoreIds.contains(id)) {
+        continue;
+      }
       final resolvedTags =
           latestEnriched?.resolvedTagsById[id] ??
           displayed.resolvedTagsById[id];
-      if (!excluded.contains(id) &&
-          !_detailExcludedIds.contains(id) &&
-          !displayed.excludedIds.contains(id) &&
-          !immediateExcluded.contains(id) &&
-          !displayed.filteredLowScoreIds.contains(id) &&
-          !_isExcludedByDiscover(pick, resolvedTags: resolvedTags) &&
+      if (!_isExcludedByDiscover(pick, resolvedTags: resolvedTags) &&
           included.add(id)) {
         result.add(pick);
       }
     }
     for (final pick in session.picks) {
       final id = pick.comic.id;
+      if (included.contains(id) ||
+          excluded.contains(id) ||
+          _detailExcludedIds.contains(id) ||
+          displayed.excludedIds.contains(id) ||
+          immediateExcluded.contains(id) ||
+          displayed.filteredLowScoreIds.contains(id)) {
+        continue;
+      }
       final resolvedTags =
           latestEnriched?.resolvedTagsById[id] ??
           displayed.resolvedTagsById[id];
-      if (!excluded.contains(id) &&
-          !_detailExcludedIds.contains(id) &&
-          !displayed.excludedIds.contains(id) &&
-          !immediateExcluded.contains(id) &&
-          !displayed.filteredLowScoreIds.contains(id) &&
-          !_isExcludedByDiscover(pick, resolvedTags: resolvedTags) &&
+      if (!_isExcludedByDiscover(pick, resolvedTags: resolvedTags) &&
           included.add(id)) {
         result.add(pick);
       }
@@ -2832,27 +2999,35 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       return;
     }
 
+    final manualTargetedBudget =
+        budget ??
+        widget._manualEnrichBudgetForTest ??
+        defaultManualTargetedRerankTapBudget;
     final effectiveTapBudget =
         tapBudget ??
         (enrichAllCandidates
             ? RecommendTapBudget.manual(limit: defaultManualFullRerankTapBudget)
-            : null);
+            : (!automatic
+                  ? RecommendTapBudget.manual(limit: manualTargetedBudget)
+                  : null));
     final effectiveBudget = enrichAllCandidates
         ? math.min(
             coarsePicks.length,
-            effectiveTapBudget?.limit ?? defaultManualFullRerankTapBudget,
+            effectiveTapBudget?.remaining ?? defaultManualFullRerankTapBudget,
           )
-        : (budget ??
-              (automatic
-                  ? defaultAutoFirstStageEnrichBudget
-                  : (widget._manualEnrichBudgetForTest ??
-                        defaultManualHighBudgetEnrichBudget)));
+        : (automatic
+              ? (budget ?? defaultAutoFirstStageEnrichBudget)
+              : math.min(
+                  manualTargetedBudget,
+                  effectiveTapBudget?.remaining ?? manualTargetedBudget,
+                ));
     final effectiveMaxBudget = enrichAllCandidates
         ? (effectiveTapBudget?.limit ?? maxManualFullRerankTapBudget)
         : (maxBudget ??
               (automatic
                   ? maxAutoFirstStageEnrichBudget
-                  : maxManualHighBudgetEnrichBudget));
+                  : (effectiveTapBudget?.limit ??
+                        defaultManualTargetedRerankTapBudget)));
 
     final scopeKey = _lastAccountScope;
     final expectedStyleId = ctx.styleBefore;
@@ -2868,8 +3043,14 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         widget._detailEnrichDelayForTest ??
         (isFakeLoader ? Duration.zero : defaultDetailEnrichDelay);
 
+    final coarseIds = <int>{
+      for (final pick in coarsePicks)
+        if (pick.comic.id > 0) pick.comic.id,
+    };
     final priorPicks =
-        _wideDisplayedEnrichResult?.picks ?? const <DiscoveryPick>[];
+        (_wideDisplayedEnrichResult?.picks ?? const <DiscoveryPick>[])
+            .where((pick) => !coarseIds.contains(pick.comic.id))
+            .toList(growable: false);
     final watchedArtists = _activeWatchedArtists(snapBefore);
     final governor =
         widget._requestGovernorForTest ??
@@ -3005,9 +3186,13 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     }
     WideDiscoveryScanProgress? finalProgress;
     String? scanFailureNotice;
+    final effectiveLoader = _wrapLoaderWithDiscoverTagWarming(
+      loader,
+      ctx.originBefore,
+    );
     try {
       finalProgress = await session.runBudgetedScan(
-        loader,
+        effectiveLoader,
         excludedIds: inputs.excludedIds,
         isCurrent: isCurrent,
         maxRequests: stage1MaxRequests,

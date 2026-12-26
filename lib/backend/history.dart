@@ -5,7 +5,8 @@ import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/backend/offline.dart' show isOfflineDownloadImageUri;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/translation_visibility.dart';
-import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart'
+    show sharedComicTagCache;
 
 const String _viewLogTable = 'view_log';
 
@@ -162,6 +163,121 @@ Future<void> saveChapterProgress(int id, int initRank) async {
           },
           where: 'comic_id = ?',
           whereArgs: <Object?>[id],
+        );
+      }
+    });
+  });
+}
+
+/// Saves reading progress (`last_page`) for multiple chapters in a single
+/// atomic history write transaction and emits one [historyChanges] event.
+///
+/// Preserves the exact per-ID semantics of [saveChapterProgress]: missing IDs
+/// are inserted as metadata-less progress rows, existing progress-only rows
+/// update both `last_page` and `viewed_at`, and existing rows with saved
+/// `title` or `cover` metadata update only `last_page`.
+Future<void> saveChapterProgressBatch(Iterable<int> ids, int initRank) async {
+  if (!db.isOpen) {
+    throw StateError(
+      'Storage is not initialized. Call initStorage() before accessing db.',
+    );
+  }
+  final uniqueIds = ids.toSet().toList(growable: false);
+  if (uniqueIds.isEmpty) {
+    return;
+  }
+  final rank = _normalizeRank(initRank);
+  await _runHistoryWrite((database) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    await database.transaction((txn) async {
+      final existingIds = <int>{};
+      final existingProgressOnlyIds = <int>[];
+      final existingMetadataIds = <int>[];
+
+      for (
+        var start = 0;
+        start < uniqueIds.length;
+        start += historyBatchQueryChunkSize
+      ) {
+        final end = start + historyBatchQueryChunkSize < uniqueIds.length
+            ? start + historyBatchQueryChunkSize
+            : uniqueIds.length;
+        final chunk = uniqueIds.sublist(start, end);
+        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+        final rows = await txn.rawQuery(
+          'SELECT comic_id, title, cover FROM $_viewLogTable '
+          'WHERE comic_id IN ($placeholders)',
+          chunk,
+        );
+        for (final row in rows) {
+          final rawId = row['comic_id'];
+          if (rawId is! num) {
+            continue;
+          }
+          final comicId = rawId.toInt();
+          existingIds.add(comicId);
+          final existingTitle = row['title'] as String? ?? '';
+          final existingCover = row['cover'] as String? ?? '';
+          if (existingTitle.isEmpty && existingCover.isEmpty) {
+            existingProgressOnlyIds.add(comicId);
+          } else {
+            existingMetadataIds.add(comicId);
+          }
+        }
+      }
+
+      final missingIds = <int>[
+        for (final id in uniqueIds)
+          if (!existingIds.contains(id)) id,
+      ];
+      if (missingIds.isNotEmpty) {
+        final batch = txn.batch();
+        for (final id in missingIds) {
+          batch.insert(_viewLogTable, <String, Object?>{
+            'comic_id': id,
+            'title': '',
+            'cover': '',
+            'favourite_id': 0,
+            'last_page': rank,
+            'viewed_at': nowMs,
+          });
+        }
+        await batch.commit(noResult: true);
+      }
+
+      for (
+        var start = 0;
+        start < existingProgressOnlyIds.length;
+        start += historyBatchQueryChunkSize
+      ) {
+        final end =
+            start + historyBatchQueryChunkSize < existingProgressOnlyIds.length
+            ? start + historyBatchQueryChunkSize
+            : existingProgressOnlyIds.length;
+        final chunk = existingProgressOnlyIds.sublist(start, end);
+        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+        await txn.rawUpdate(
+          'UPDATE $_viewLogTable SET last_page = ?, viewed_at = ? '
+          'WHERE comic_id IN ($placeholders)',
+          <Object?>[rank, nowMs, ...chunk],
+        );
+      }
+
+      for (
+        var start = 0;
+        start < existingMetadataIds.length;
+        start += historyBatchQueryChunkSize
+      ) {
+        final end =
+            start + historyBatchQueryChunkSize < existingMetadataIds.length
+            ? start + historyBatchQueryChunkSize
+            : existingMetadataIds.length;
+        final chunk = existingMetadataIds.sublist(start, end);
+        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+        await txn.rawUpdate(
+          'UPDATE $_viewLogTable SET last_page = ? '
+          'WHERE comic_id IN ($placeholders)',
+          <Object?>[rank, ...chunk],
         );
       }
     });
@@ -530,11 +646,6 @@ Future<void> clearHistory() async {
     );
   });
   await clearCachedComicTranslationStatuses();
-  try {
-    await sharedComicTagCache.clear();
-  } catch (_) {
-    // Best-effort local cache cleanup; must not break history clear.
-  }
 }
 
 /// Removes a single comic's view log entry by [id].
@@ -558,10 +669,105 @@ Future<void> clearHistoryById(int id) async {
     );
   });
   await removeCachedComicTranslationStatus(id);
+}
+
+/// Removes multiple comics' view log entries and reader positions in a single
+/// atomic history write transaction, emits one [historyChanges] event, and
+/// cleans up translation-status and tag caches in batched passes.
+Future<void> clearHistoryByIds(Iterable<int> ids) async {
+  if (!db.isOpen) {
+    throw StateError(
+      'Storage is not initialized. Call initStorage() before accessing db.',
+    );
+  }
+  final idSet = ids.toSet();
+  if (idSet.isEmpty) {
+    return;
+  }
+  final uniqueIds = idSet.toList(growable: false);
+  await _runHistoryWrite((database) async {
+    var deletedKeys = const <String>[];
+    await database.transaction((txn) async {
+      final candidateRows = await txn.query(
+        'properties',
+        columns: const <String>['k'],
+        where: 'k >= ? AND k < ?',
+        whereArgs: const <Object?>[
+          _readerPositionPrefix,
+          _readerPositionPrefixUpperBound,
+        ],
+      );
+      if (candidateRows.isNotEmpty) {
+        final keysToDelete = <String>[];
+        for (final row in candidateRows) {
+          final key = row['k'];
+          if (key is! String || !key.startsWith(_readerPositionPrefix)) {
+            continue;
+          }
+          final separatorIndex = key.indexOf(':', _readerPositionPrefix.length);
+          if (separatorIndex <= _readerPositionPrefix.length) {
+            continue;
+          }
+          final rawSegment = key.substring(
+            _readerPositionPrefix.length,
+            separatorIndex,
+          );
+          final parsedId = int.tryParse(rawSegment);
+          if (parsedId == null || parsedId.toString() != rawSegment) {
+            continue;
+          }
+          if (idSet.contains(parsedId)) {
+            keysToDelete.add(key);
+          }
+        }
+        if (keysToDelete.isNotEmpty) {
+          for (
+            var start = 0;
+            start < keysToDelete.length;
+            start += historyBatchQueryChunkSize
+          ) {
+            final end = start + historyBatchQueryChunkSize < keysToDelete.length
+                ? start + historyBatchQueryChunkSize
+                : keysToDelete.length;
+            final chunk = keysToDelete.sublist(start, end);
+            final placeholders = List<String>.filled(
+              chunk.length,
+              '?',
+            ).join(', ');
+            await txn.rawDelete(
+              'DELETE FROM properties WHERE k IN ($placeholders)',
+              chunk,
+            );
+          }
+          deletedKeys = keysToDelete;
+        }
+      }
+
+      for (
+        var start = 0;
+        start < uniqueIds.length;
+        start += historyBatchQueryChunkSize
+      ) {
+        final end = start + historyBatchQueryChunkSize < uniqueIds.length
+            ? start + historyBatchQueryChunkSize
+            : uniqueIds.length;
+        final chunk = uniqueIds.sublist(start, end);
+        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+        await txn.rawDelete(
+          'DELETE FROM $_viewLogTable WHERE comic_id IN ($placeholders)',
+          chunk,
+        );
+      }
+    });
+    if (deletedKeys.isNotEmpty) {
+      syncCachedPropertiesAfterCommit(database, removedKeys: deletedKeys);
+    }
+  });
+  await removeCachedComicTranslationStatuses(uniqueIds);
   try {
-    await sharedComicTagCache.removeWork(id);
+    await sharedComicTagCache.removeWorks(uniqueIds);
   } catch (_) {
-    // Best-effort local cache cleanup; must not break single-item delete.
+    // Best-effort local cache cleanup; must not break batch delete.
   }
 }
 

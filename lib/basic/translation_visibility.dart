@@ -31,9 +31,6 @@ class ComicTranslationDecision {
   bool get translationAvailable =>
       status != ComicTranslationStatus.chineseTranslated;
 
-  bool get isChineseTranslated =>
-      status == ComicTranslationStatus.chineseTranslated;
-
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -161,6 +158,37 @@ Future<void> removeCachedComicTranslationStatus(int comicId) async {
   await _cacheWriteQueue.run(() async {
     await _ensureDiskCacheLoaded();
     final removedAfterLoad = _memoryCache.remove(comicId) != null;
+    if (removedSync || removedAfterLoad) {
+      await _persistCacheBestEffort();
+    }
+  });
+}
+
+/// Removes multiple comic entries from the cache in one queue turn and persists
+/// the cache property at most once.
+Future<void> removeCachedComicTranslationStatuses(
+  Iterable<int> comicIds,
+) async {
+  final uniqueIds = <int>{
+    for (final comicId in comicIds)
+      if (comicId > 0) comicId,
+  };
+  if (uniqueIds.isEmpty) return;
+  _invalidationEpoch++;
+  var removedSync = false;
+  for (final comicId in uniqueIds) {
+    if (_memoryCache.remove(comicId) != null) {
+      removedSync = true;
+    }
+  }
+  await _cacheWriteQueue.run(() async {
+    await _ensureDiskCacheLoaded();
+    var removedAfterLoad = false;
+    for (final comicId in uniqueIds) {
+      if (_memoryCache.remove(comicId) != null) {
+        removedAfterLoad = true;
+      }
+    }
     if (removedSync || removedAfterLoad) {
       await _persistCacheBestEffort();
     }
@@ -312,23 +340,6 @@ ComicTranslationDecision resolveComicTranslationDecision({
     seriesTags: seriesInfo?.tags ?? const <String>[],
     cachedStatus: comicInfo == null ? cachedStatus : null,
   );
-}
-
-/// Convenience boolean wrapper returning whether AI translation remains available.
-bool isAiTranslationAvailableForComic({
-  required ComicSimple comic,
-  ComicInfo? comicInfo,
-  ComicSimple? series,
-  ComicInfo? seriesInfo,
-  ComicTranslationStatus? cachedStatus,
-}) {
-  return resolveComicTranslationDecision(
-    comic: comic,
-    comicInfo: comicInfo,
-    series: series,
-    seriesInfo: seriesInfo,
-    cachedStatus: cachedStatus,
-  ).translationAvailable;
 }
 
 /// Pure-Dart detector for whether a comic is already Chinese-translated.

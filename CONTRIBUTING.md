@@ -78,9 +78,9 @@ Set-Location android
 
 ## 工作流现状与发布限制
 
-- [.github/workflows/CI.yml](.github/workflows/CI.yml) 会在推送至 `main` 或手动触发时**自动运行**：在 `ubuntu-latest` 上并行执行敏感签名文件检查（拦截被跟踪的 `*.jks` / `*.keystore` / `key.properties`）与 `flutter analyze --no-fatal-infos`、分片执行的离线 `flutter test`（排除已知既有失败文件）、Python 单元测试（若存在则运行 `test/github_release_test.py` 与 `server/cloud_sync` 测试）以及 Android 原生单元测试（`./gradlew testStableDebugUnitTest`），并通过 `ci-pass` 汇总状态供分支保护使用。该工作流仅使用离线检查，不需要站点凭据或发布签名密钥。
-- [.github/workflows/Build.yml](.github/workflows/Build.yml) 仅支持手动触发（`workflow_dispatch`），用于多平台开发/测试构建：先运行独立的 `verify` 门禁任务（静态分析、排除已知既有失败后的 Flutter 单测与 Python 单测），再并行构建五平台产物（在 Android 任务构建后运行 `./gradlew testStableDebugUnitTest` 并上传测试签名包 `app-debugsigned-<Flutter版本>-android.apk`，macOS 校验并打包通用双架构镜像 `macos-universal.dmg`）。
-- 私有发布工作流 `Release.yml` 同样仅支持手动触发，先运行前置只读 `verify` 门禁（分析、排除已知既有失败后的 Flutter 单测与 Python 单测），构建阶段在 Android 构建后运行 `./gradlew testStableDebugUnitTest`，上传阶段汇总五平台产物生成统一 `SHA256SUMS.txt`。这些内部发布文件不包含在公开源码包中。
+- [.github/workflows/CI.yml](.github/workflows/CI.yml) 会在推送至 `main` 或手动触发（`workflow_dispatch`）时**自动运行**：在 `ubuntu-latest` 上并行执行 `static-and-hygiene`（敏感签名文件检查，拦截被跟踪的 `*.jks` / `*.keystore` / `key.properties`，以及 `flutter analyze --no-fatal-infos`）、2 分片 `flutter-test` 矩阵（离线 `flutter test`，排除已知既有失败文件）、`python-tests`（若存在则运行 `test/github_release_test.py` 与 `server/cloud_sync` 测试）以及 `android-unit-tests`（Android 原生单元测试 `./gradlew testStableDebugUnitTest`），并通过 `ci-pass` 汇总状态供分支保护使用。该工作流仅使用离线检查，不需要站点凭据或发布签名密钥。
+- [.github/workflows/Build.yml](.github/workflows/Build.yml) 仅支持手动触发（`workflow_dispatch`），用于多平台开发/测试构建：先并行运行前置门禁任务 `static-and-hygiene`（敏感签名文件检查、`flutter analyze --no-fatal-infos` 与 Python 单元测试）和 2 分片 `flutter-test` 矩阵（排除已知既有失败后的离线 Flutter 单测），再并行构建五平台产物（在 Android 任务构建后运行 `./gradlew testStableDebugUnitTest` 并上传测试签名包 `app-debugsigned-<Flutter版本>-android.apk`，macOS 校验并打包通用双架构镜像 `macos-universal.dmg`）。
+- 私有发布工作流 `Release.yml` 同样仅支持手动触发（`workflow_dispatch`），先并行运行前置只读门禁 `static-and-hygiene`（敏感签名文件检查、`flutter analyze --no-fatal-infos` 与 Python 单元测试）和 2 分片 `flutter-test` 矩阵（排除已知既有失败后的离线 Flutter 单测），构建阶段在 Android 构建后运行 `./gradlew testStableDebugUnitTest`，上传阶段汇总五平台产物生成统一 `SHA256SUMS.txt`。这些内部发布文件不包含在公开源码包中。
 - **发布前提与凭据边界**：`Release.yml` 的 Android 正式重签依赖维护者在仓库外部配置的发布签名密钥、口令与别名，Linux 正式 AppImage 打包依赖外部配置的固定版本打包工具地址与 SHA-256 校验值；上述配置仅用于受控发布，**本地开发与 PR 验证不需要这些配置**。
 - 自动 CI 仅覆盖离线分析与单元测试，**不代表已完成真机验证或五平台发布打包**。提交 Pull Request 时仍请如实列出本机已运行的检查命令及未验证范围。
 

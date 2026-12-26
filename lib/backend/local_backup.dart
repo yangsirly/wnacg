@@ -308,11 +308,31 @@ class LocalBackupEngine {
       reloadRecommend: selected.contains(LocalBackupCategory.recommendStyles),
     );
 
+    final warnings = <String>[];
+    var otherSkipped = 0;
+    for (final skippedKey in result.skippedProperties) {
+      if (skippedKey == activeRecommendKey) {
+        warnings.add('推荐风格未能合并（可能存在名称冲突或超出容量限制），已保留当前本地推荐数据。');
+      } else if (skippedKey == activeDiscoveryStateKey) {
+        warnings.add('发现状态未能合并，已保留当前本地发现状态。');
+      } else {
+        otherSkipped++;
+      }
+    }
+    if (otherSkipped > 0) {
+      warnings.add('有 $otherSkipped 项配置未能合并，已保留当前本地数据。');
+    }
+    final refreshNotice = warnings.isEmpty
+        ? '恢复完成，已立即重载本地设置与实验室状态，无需重启应用。'
+        : '恢复完成，已立即重载本地设置与实验室状态，无需重启应用。\n注意：${warnings.join(' ')}';
+
     return LocalBackupRestoreResult(
       historyImported: result.imported,
       historyPreserved: result.preserved,
       propertiesReplaced: result.replaced,
-      refreshNotice: '恢复完成，已立即重载本地设置与实验室状态，无需重启应用。',
+      propertiesSkipped: result.skippedProperties.length,
+      warnings: List<String>.unmodifiable(warnings),
+      refreshNotice: refreshNotice,
     );
   }
 }
@@ -339,12 +359,16 @@ class LocalBackupRestoreResult {
   final int historyImported;
   final int historyPreserved;
   final int propertiesReplaced;
+  final int propertiesSkipped;
+  final List<String> warnings;
   final String refreshNotice;
 
   const LocalBackupRestoreResult({
     required this.historyImported,
     required this.historyPreserved,
     required this.propertiesReplaced,
+    this.propertiesSkipped = 0,
+    this.warnings = const <String>[],
     required this.refreshNotice,
   });
 }
@@ -840,17 +864,25 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
       ..['enabled'] = incoming['enabled'] == true
       ..['activeStyleId'] = active
       ..['styles'] = byId.values.toList(growable: false);
-    final seq = merged['seq'];
-    if (seq is int && seq > 0) {
-      var maxSerial = 0;
-      for (final id in byId.keys) {
-        if (id.startsWith('s')) {
-          final serial = int.tryParse(id.substring(1)) ?? 0;
-          if (serial > maxSerial) maxSerial = serial;
-        }
+    var maxSerial = 0;
+    for (final id in byId.keys) {
+      if (id.startsWith('s')) {
+        final serial = int.tryParse(id.substring(1)) ?? 0;
+        if (serial > maxSerial) maxSerial = serial;
       }
-      if (seq <= maxSerial) return null;
     }
+    final localSeq = current['seq'] is int && (current['seq'] as int) > 0
+        ? current['seq'] as int
+        : 0;
+    final incomingSeq = incoming['seq'] is int && (incoming['seq'] as int) > 0
+        ? incoming['seq'] as int
+        : 0;
+    final minSeq = maxSerial + 1;
+    merged['seq'] = <int>[
+      localSeq,
+      incomingSeq,
+      minSeq,
+    ].reduce((a, b) => a > b ? a : b);
     final encoded = jsonEncode(merged);
     return encoded.length <= _maxPropertyChars ? encoded : null;
   } on FormatException {

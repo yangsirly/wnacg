@@ -10,6 +10,7 @@ import 'package:wnacg/backend/cache.dart' as cache;
 import 'package:wnacg/backend/jm_bridge.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/numeric_search_source.dart';
 import 'package:wnacg/configs/pager_column_number.dart';
@@ -758,13 +759,17 @@ void main() {
         expect(searchFieldFinder, findsNothing);
         expect(find.text('alpha'), findsOneWidget);
 
-        // Reopen search bar: previous text was cleared on back close.
+        // Reopen search bar: active query is restored with cursor at end.
         await tester.tap(find.byIcon(Icons.search));
         await tester.pumpAndSettle();
         expect(searchFieldFinder, findsOneWidget);
+        final reopenedController = tester
+            .widget<TextField>(searchFieldFinder)
+            .controller;
+        expect(reopenedController?.text, 'alpha');
         expect(
-          tester.widget<TextField>(searchFieldFinder).controller?.text,
-          isEmpty,
+          reopenedController?.selection,
+          const TextSelection.collapsed(offset: 5),
         );
 
         // Submit a new query replaces the results screen with the submitted keyword.
@@ -783,5 +788,254 @@ void main() {
         await tester.pump(const Duration(seconds: 11));
       },
     );
+
+    testWidgets(
+      'system back discards abandoned draft and re-syncs query with exclusions',
+      (tester) async {
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            final q = request.url.queryParameters['q'];
+            return _htmlResponse(_fakeSearchHtml(302, 'Result $q'));
+          }),
+        );
+
+        await tester.pumpWidget(
+          const MaterialApp(home: SearchScreen(keyword: 'alpha -ntr')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.search));
+        await tester.pumpAndSettle();
+
+        final searchFieldFinder = find.byKey(const Key('SearchBarTextField'));
+        expect(
+          tester.widget<TextField>(searchFieldFinder).controller?.text,
+          'alpha -ntr',
+        );
+
+        await tester.enterText(searchFieldFinder, 'abandoned draft');
+        await tester.pumpAndSettle();
+
+        // Simulate Android system back popping the LocalHistoryEntry.
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(searchFieldFinder, findsNothing);
+
+        // Reopening restores the formatted active query with cursor at end.
+        await tester.tap(find.byIcon(Icons.search));
+        await tester.pumpAndSettle();
+        final controller = tester
+            .widget<TextField>(searchFieldFinder)
+            .controller;
+        expect(controller?.text, 'alpha -ntr');
+        expect(
+          controller?.selection,
+          const TextSelection.collapsed(offset: 'alpha -ntr'.length),
+        );
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+
+    testWidgets(
+      'preserves query after empty and direct-ID submits and re-syncs exclusion-only submit',
+      (tester) async {
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            final q = request.url.queryParameters['q'];
+            return _htmlResponse(_fakeSearchHtml(303, 'Result $q'));
+          }),
+        );
+
+        await tester.pumpWidget(
+          const MaterialApp(home: SearchScreen(keyword: 'alpha')),
+        );
+        await tester.pumpAndSettle();
+
+        final searchFieldFinder = find.byKey(const Key('SearchBarTextField'));
+
+        // Empty submit closes search bar and preserves active query on reopen.
+        await tester.tap(find.byIcon(Icons.search));
+        await tester.pumpAndSettle();
+        await tester.enterText(searchFieldFinder, '   ');
+        await tester.pumpAndSettle();
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pumpAndSettle();
+        expect(searchFieldFinder, findsNothing);
+
+        await tester.tap(find.byIcon(Icons.search));
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<TextField>(searchFieldFinder).controller?.text,
+          'alpha',
+        );
+
+        // Direct WNACG comic ID submit pushes ComicInfoScreen and preserves query on return.
+        await tester.enterText(
+          searchFieldFinder,
+          'https://www.wnacg.com/photos-index-aid-123456.html',
+        );
+        await tester.pumpAndSettle();
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pumpAndSettle();
+        expect(find.byType(ComicInfoScreen), findsOneWidget);
+
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.byType(SearchScreen), findsOneWidget);
+
+        await tester.tap(find.byIcon(Icons.search));
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<TextField>(searchFieldFinder).controller?.text,
+          'alpha',
+        );
+
+        // Exclusion-only submit updates active exclusions and re-syncs on reopen.
+        await tester.enterText(searchFieldFinder, '-ntr');
+        await tester.pumpAndSettle();
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pumpAndSettle();
+        expect(searchFieldFinder, findsNothing);
+
+        await tester.tap(find.byIcon(Icons.search));
+        await tester.pumpAndSettle();
+        final controller = tester
+            .widget<TextField>(searchFieldFinder)
+            .controller;
+        expect(controller?.text, 'alpha -ntr');
+        expect(
+          controller?.selection,
+          const TextSelection.collapsed(offset: 'alpha -ntr'.length),
+        );
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+
+    testWidgets(
+      'uses CcText, Chinese tooltips, and onSurfaceVariant hint color',
+      (tester) async {
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            final q = request.url.queryParameters['q'];
+            return _htmlResponse(_fakeSearchHtml(304, 'Result $q'));
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.light(useMaterial3: false).copyWith(
+              colorScheme: const ColorScheme.light(
+                onSurfaceVariant: Color(0xFF594045),
+              ),
+            ),
+            home: SearchScreen(
+              keyword: '东方同人',
+              jmMetadataFetcher: (id) async => const JmAlbumMetadata(
+                jmId: '422866',
+                title: '桥接标题',
+                author: '测试作者',
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Default results AppBar uses CcText and Chinese tooltip '搜索'.
+        final appBarFinder = find.byType(AppBar);
+        final ccTextFinder = find.descendant(
+          of: appBarFinder,
+          matching: find.byType(CcText),
+        );
+        expect(ccTextFinder, findsOneWidget);
+        expect(tester.widget<CcText>(ccTextFinder).data, '东方同人');
+
+        final searchButtonFinder = find.ancestor(
+          of: find.byIcon(Icons.search),
+          matching: find.byType(IconButton),
+        );
+        expect(tester.widget<IconButton>(searchButtonFinder).tooltip, '搜索');
+        expect(
+          tester.widget<Icon>(find.byIcon(Icons.search)).semanticLabel,
+          isNull,
+        );
+
+        // Search AppBar uses onSurfaceVariant hint color and Chinese tooltip '清空输入'.
+        await tester.tap(searchButtonFinder);
+        await tester.pumpAndSettle();
+
+        final searchFieldFinder = find.byKey(const Key('SearchBarTextField'));
+        final searchField = tester.widget<TextField>(searchFieldFinder);
+        final theme = Theme.of(tester.element(searchFieldFinder));
+        expect(
+          searchField.decoration?.hintStyle?.color,
+          theme.colorScheme.onSurfaceVariant,
+        );
+
+        final clearButtonFinder = find.ancestor(
+          of: find.byIcon(Icons.clear),
+          matching: find.byType(IconButton),
+        );
+        expect(tester.widget<IconButton>(clearButtonFinder).tooltip, '清空输入');
+        expect(
+          tester.widget<Icon>(find.byIcon(Icons.clear)).semanticLabel,
+          isNull,
+        );
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+
+    testWidgets('syncs manual bridge title query when reopening results search', (
+      tester,
+    ) async {
+      site.setSiteHttpClient(
+        MockClient((request) async {
+          final q = request.url.queryParameters['q'];
+          return _htmlResponse(_fakeSearchHtml(305, 'Result $q'));
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SearchScreen(
+            jmMetadataFetcher: (id) async => const JmAlbumMetadata(
+              jmId: '422866',
+              title: '桥接作品标题',
+              author: '作者',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open JM bridge from landing and confirm bridged title search.
+      await tester.tap(find.byKey(searchJmBridgeActionKey));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(jmBridgeIdInputKey), '422866');
+      await tester.tap(find.byKey(jmBridgeLookupButtonKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(jmBridgeSearchWnacgButtonKey));
+      await tester.pumpAndSettle();
+
+      // Now in manual bridge results mode (_positiveKeyword is empty, _titleQuery is set).
+      await tester.tap(find.byIcon(Icons.search));
+      await tester.pumpAndSettle();
+
+      final searchFieldFinder = find.byKey(const Key('SearchBarTextField'));
+      final controller = tester.widget<TextField>(searchFieldFinder).controller;
+      expect(controller?.text, '桥接作品标题');
+      expect(
+        controller?.selection,
+        const TextSelection.collapsed(offset: '桥接作品标题'.length),
+      );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
+    });
   });
 }

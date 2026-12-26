@@ -1,4 +1,3 @@
-import 'package:event/event.dart';
 import 'package:flutter/material.dart';
 
 import '../basic/methods.dart';
@@ -9,7 +8,7 @@ const Key settingsPagerViewModeKey = ValueKey<String>(
   'settings_pager_view_mode',
 );
 PagerViewMode _value = PagerViewMode.info;
-final Event currentPagerViewModeEvent = Event();
+final ValueNotifier<int> currentPagerViewModeEvent = ValueNotifier<int>(0);
 
 PagerViewMode get currentPagerViewMode => _value;
 
@@ -34,7 +33,7 @@ Future choosePagerViewMode(BuildContext context) async {
     currentValue: _value,
     onlySaveOnChange: true,
     onSelected: (target) => _value = target,
-    event: currentPagerViewModeEvent,
+    notify: () => currentPagerViewModeEvent.value++,
   );
 }
 
@@ -48,7 +47,7 @@ Future initPagerViewMode() async {
 
 Widget pagerViewModeSetting() {
   return EventSettingListTile(
-    events: [currentPagerViewModeEvent],
+    listenables: [currentPagerViewModeEvent],
     tileKey: settingsPagerViewModeKey,
     title: '视图模式',
     subtitleBuilder: () => currentPagerViewModeName,

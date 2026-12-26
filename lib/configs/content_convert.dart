@@ -1,6 +1,5 @@
 // 内容繁简体转换 (仅影响显示)
 
-import 'package:event/event.dart';
 import 'package:flutter/material.dart';
 
 import '../backend/convert.dart';
@@ -13,7 +12,7 @@ const String contentConvertSaveFailedMessage = '繁简转换设置保存失败�
 
 enum ContentConvertMode { off, s2t, t2s }
 
-final contentConvertEvent = Event<EventArgs>();
+final ValueNotifier<int> contentConvertEvent = ValueNotifier<int>(0);
 
 ContentConvertMode _mode = ContentConvertMode.off;
 ZhConverter? _converter;
@@ -111,7 +110,7 @@ Future<({bool ok, String? errorMessage})> _applyContentConvertMode(
     _mode = ContentConvertMode.off;
     _converter = null;
     _loadError = null;
-    contentConvertEvent.broadcast();
+    contentConvertEvent.value++;
     return (ok: true, errorMessage: null);
   }
 
@@ -146,7 +145,7 @@ Future<({bool ok, String? errorMessage})> _applyContentConvertMode(
     _converter = null;
     _loadError = contentConvertLoadFailedMessage;
     _unavailableDirections.add(direction);
-    contentConvertEvent.broadcast();
+    contentConvertEvent.value++;
     return (ok: false, errorMessage: contentConvertLoadFailedMessage);
   }
 
@@ -168,7 +167,7 @@ Future<({bool ok, String? errorMessage})> _applyContentConvertMode(
   _converter = converter;
   _loadError = null;
   _unavailableDirections.remove(direction);
-  contentConvertEvent.broadcast();
+  contentConvertEvent.value++;
   return (ok: true, errorMessage: null);
 }
 
@@ -218,17 +217,17 @@ class CcBuilder extends StatefulWidget {
 class CcBuilderState extends State<CcBuilder> {
   @override
   void initState() {
-    contentConvertEvent.subscribe(_onChanged);
+    contentConvertEvent.addListener(_onChanged);
     super.initState();
   }
 
   @override
   void dispose() {
-    contentConvertEvent.unsubscribe(_onChanged);
+    contentConvertEvent.removeListener(_onChanged);
     super.dispose();
   }
 
-  void _onChanged(_) {
+  void _onChanged() {
     if (mounted) setState(() {});
   }
 

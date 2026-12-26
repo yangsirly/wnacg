@@ -28,6 +28,7 @@ import 'exporting_screen.dart';
 
 const Key downloadInfoStatusBannerKey = Key('DOWNLOAD_INFO_STATUS_BANNER');
 const Key downloadInfoRetryButtonKey = Key('DOWNLOAD_INFO_RETRY_BUTTON');
+const Key downloadInfoPauseButtonKey = Key('DOWNLOAD_INFO_PAUSE_BUTTON');
 const Key downloadInfoSwitchMirrorButtonKey = Key(
   'DOWNLOAD_INFO_SWITCH_MIRROR_BUTTON',
 );
@@ -35,6 +36,8 @@ const Key downloadInfoOnlineDetailButtonKey = Key(
   'DOWNLOAD_INFO_ONLINE_DETAIL_BUTTON',
 );
 const Key downloadInfoMoreMenuButtonKey = Key('DOWNLOAD_INFO_MORE_MENU_BUTTON');
+const Key downloadInfoPauseMenuItemKey = Key('DOWNLOAD_INFO_PAUSE_MENU_ITEM');
+const Key downloadInfoResumeMenuItemKey = Key('DOWNLOAD_INFO_RESUME_MENU_ITEM');
 const Key downloadInfoExportMenuItemKey = Key('DOWNLOAD_INFO_EXPORT_MENU_ITEM');
 const Key downloadInfoDeleteMenuItemKey = Key('DOWNLOAD_INFO_DELETE_MENU_ITEM');
 const Key downloadInfoMetadataChipsKey = Key('DOWNLOAD_INFO_METADATA_CHIPS');
@@ -42,7 +45,12 @@ const Key downloadInfoSizeChipKey = Key('DOWNLOAD_INFO_SIZE_CHIP');
 const Key downloadInfoLabelsKey = Key('DOWNLOAD_INFO_LABELS');
 const Key downloadInfoDescriptionKey = Key('DOWNLOAD_INFO_DESCRIPTION');
 
-enum _DownloadInfoMenuAction { exportComic, deleteDownload }
+enum _DownloadInfoMenuAction {
+  pauseDownload,
+  resumeDownload,
+  exportComic,
+  deleteDownload,
+}
 
 class DownloadInfoScreen extends StatefulWidget {
   final ComicDownloadDto e;
@@ -50,6 +58,8 @@ class DownloadInfoScreen extends StatefulWidget {
   _loadDownloadInfoForTest;
   final Future<void> Function(ComicDownloadInfoDto info)?
   _retryFailedDownloadForTest;
+  final Future<void> Function(int comicId)? _pauseDownloadForTest;
+  final Future<void> Function(int comicId)? _resumeDownloadForTest;
   final Future<ComicPagesResult> Function(int comicId)?
   _loadOfflinePagesForTest;
   final Future<bool> Function(BuildContext context)? _chooseHostForTest;
@@ -66,6 +76,9 @@ class DownloadInfoScreen extends StatefulWidget {
     @visibleForTesting
     Future<void> Function(ComicDownloadInfoDto info)?
     retryFailedDownloadForTest,
+    @visibleForTesting Future<void> Function(int comicId)? pauseDownloadForTest,
+    @visibleForTesting
+    Future<void> Function(int comicId)? resumeDownloadForTest,
     @visibleForTesting
     Future<ComicPagesResult> Function(int comicId)? loadOfflinePagesForTest,
     @visibleForTesting
@@ -78,6 +91,8 @@ class DownloadInfoScreen extends StatefulWidget {
     @visibleForTesting Duration? progressThrottleForTest,
   }) : _loadDownloadInfoForTest = loadDownloadInfoForTest,
        _retryFailedDownloadForTest = retryFailedDownloadForTest,
+       _pauseDownloadForTest = pauseDownloadForTest,
+       _resumeDownloadForTest = resumeDownloadForTest,
        _loadOfflinePagesForTest = loadOfflinePagesForTest,
        _chooseHostForTest = chooseHostForTest,
        _loadDownloadSizeForTest = loadDownloadSizeForTest,
@@ -160,7 +175,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
         listEquals(a.tags, b.tags);
   }
 
-  void _onHostChanged(_) {
+  void _onHostChanged() {
     if (mounted) {
       setState(() {});
     }
@@ -169,7 +184,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
   @override
   void initState() {
     super.initState();
-    host_config.hostEvent.subscribe(_onHostChanged);
+    host_config.hostEvent.addListener(_onHostChanged);
     unawaited(_loadInitial());
     unawaited(_reloadViewPosition());
   }
@@ -304,7 +319,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
 
   @override
   void dispose() {
-    host_config.hostEvent.unsubscribe(_onHostChanged);
+    host_config.hostEvent.removeListener(_onHostChanged);
     _loadSeq++;
     _positionLoadSeq++;
     _sizeLoadSeq++;
@@ -351,11 +366,42 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
         );
       }
       if (!mounted) return;
-      defaultToast(context, '已重试《${info.title}》（保留已下页面）');
+      final displayTitle = info.title.isNotEmpty ? info.title : widget.e.title;
+      defaultToast(context, '已重试《${ccConvert(displayTitle)}》（保留已下页面）');
       await runLiveSync(fullSync: true);
     } catch (_) {
       if (!mounted) return;
       defaultToast(context, '重试失败，请稍后再试');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _retrying = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _pauseActiveDownload(ComicDownloadInfoDto info) async {
+    if (_retrying ||
+        info.deleting ||
+        info.status != downloads_backend.downloadStatusPending) {
+      return;
+    }
+    setState(() {
+      _retrying = true;
+    });
+    try {
+      final pauseFn =
+          widget._pauseDownloadForTest ??
+          (int id) => methods.pauseDownloadById(id);
+      await pauseFn(info.id);
+      if (!mounted) return;
+      final displayTitle = info.title.isNotEmpty ? info.title : widget.e.title;
+      defaultToast(context, '已暂停下载《${ccConvert(displayTitle)}》');
+      await runLiveSync(fullSync: true);
+    } catch (_) {
+      if (!mounted) return;
+      defaultToast(context, '暂停下载失败，请稍后再试');
     } finally {
       if (mounted) {
         setState(() {
@@ -375,9 +421,13 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
       _retrying = true;
     });
     try {
-      await downloads_backend.resumeDownloadById(id: info.id);
+      final resumeFn =
+          widget._resumeDownloadForTest ??
+          (int id) => methods.resumeDownloadById(id);
+      await resumeFn(info.id);
       if (!mounted) return;
-      defaultToast(context, '已继续下载《${info.title}》');
+      final displayTitle = info.title.isNotEmpty ? info.title : widget.e.title;
+      defaultToast(context, '已继续下载《${ccConvert(displayTitle)}》');
       await runLiveSync(fullSync: true);
     } catch (_) {
       if (!mounted) return;
@@ -431,7 +481,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
     final displayTitle = info.title.isNotEmpty ? info.title : widget.e.title;
     final confirmed = await confirmDeleteDownloadDialog(
       context,
-      message: '确定要删除《$displayTitle》的本地下载文件吗？删除后需重新下载才能离线阅读。',
+      message: '确定要删除《${ccConvert(displayTitle)}》的本地下载文件吗？删除后需重新下载才能离线阅读。',
     );
 
     if (!confirmed || !mounted) {
@@ -449,6 +499,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
       await deleteFn(info.id);
       deleted = true;
       if (!mounted) return;
+      defaultToast(context, '已删除《${ccConvert(displayTitle)}》');
       await Navigator.of(context).maybePop();
     } catch (_) {
       if (!mounted) return;
@@ -471,6 +522,14 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
     final colorScheme = Theme.of(context).colorScheme;
     final actionsEnabled = info != null && !info.deleting && !_deleting;
     final canExport = info != null && _canReadOffline(info) && !_deleting;
+    final isPending =
+        info != null &&
+        !info.deleting &&
+        info.status == downloads_backend.downloadStatusPending;
+    final isPaused =
+        info != null &&
+        !info.deleting &&
+        info.status == downloads_backend.downloadStatusPaused;
     return Scaffold(
       appBar: AppBar(
         title: CcText(appBarTitle),
@@ -491,6 +550,12 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
                   enabled: actionsEnabled,
                   onSelected: (action) {
                     switch (action) {
+                      case _DownloadInfoMenuAction.pauseDownload:
+                        unawaited(_pauseActiveDownload(info));
+                        break;
+                      case _DownloadInfoMenuAction.resumeDownload:
+                        unawaited(_resumePausedDownload(info));
+                        break;
                       case _DownloadInfoMenuAction.exportComic:
                         _openExport(info);
                         break;
@@ -501,6 +566,40 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
                   },
                   itemBuilder: (context) {
                     return <PopupMenuEntry<_DownloadInfoMenuAction>>[
+                      if (isPending)
+                        PopupMenuItem<_DownloadInfoMenuAction>(
+                          key: downloadInfoPauseMenuItemKey,
+                          value: _DownloadInfoMenuAction.pauseDownload,
+                          enabled: actionsEnabled && !_retrying,
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.pause_circle_outline,
+                                size: 20,
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 12),
+                              const Text('暂停下载'),
+                            ],
+                          ),
+                        ),
+                      if (isPaused)
+                        PopupMenuItem<_DownloadInfoMenuAction>(
+                          key: downloadInfoResumeMenuItemKey,
+                          value: _DownloadInfoMenuAction.resumeDownload,
+                          enabled: actionsEnabled && !_retrying,
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.play_circle_outline,
+                                size: 20,
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 12),
+                              const Text('继续下载'),
+                            ],
+                          ),
+                        ),
                       PopupMenuItem<_DownloadInfoMenuAction>(
                         key: downloadInfoExportMenuItemKey,
                         value: _DownloadInfoMenuAction.exportComic,
@@ -508,7 +607,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
                         child: Row(
                           children: [
                             Icon(
-                              Icons.upload_file_outlined,
+                              Icons.sim_card_download_outlined,
                               size: 20,
                               color: canExport
                                   ? colorScheme.onSurfaceVariant
@@ -563,6 +662,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
         error: _loadError,
         stackTrace: _loadStackTrace,
         onRefresh: _loadInitial,
+        allowSwitchMirror: false,
       );
     }
     final item = _info!;
@@ -895,7 +995,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
               ),
             ),
           ],
-          if (!isDeleting && (isFailed || isPaused)) ...[
+          if (!isDeleting && (isFailed || isPaused || isPending)) ...[
             const SizedBox(height: 10),
             Wrap(
               spacing: 8,
@@ -937,6 +1037,21 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
                           )
                         : const Icon(Icons.play_arrow, size: 18),
                     label: Text(_retrying ? '正在继续…' : '继续下载'),
+                  ),
+                if (isPending)
+                  OutlinedButton.icon(
+                    key: downloadInfoPauseButtonKey,
+                    onPressed: _retrying
+                        ? null
+                        : () => _pauseActiveDownload(info),
+                    icon: _retrying
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.pause, size: 18),
+                    label: Text(_retrying ? '正在暂停…' : '暂停下载'),
                   ),
               ],
             ),

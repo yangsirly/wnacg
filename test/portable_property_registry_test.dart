@@ -33,7 +33,7 @@ void main() {
     };
 
     test('registry counts and shared key coverage match specification', () {
-      expect(portableSettingsKeys.length, 50);
+      expect(portableSettingsKeys.length, 52);
       expect(portableThemeKeys.length, 4);
       expect(portableThemeKeys, contains(portableThemeModeKey));
       expect(deviceLocalBackupPropertyKeys, expectedDeviceLocalKeys);
@@ -45,18 +45,20 @@ void main() {
           'readerInvertWidePageSplit',
           'readerRotateWidePages',
           'readerScaleType',
+          'readerShowChapterTransition',
           'readerSplitWidePages',
           'readerTapZoneInvert',
           'readerTapZonePreset',
           'readerTapZoneShowOverlayOnStart',
           'readerZoomStart',
+          'webtoonAutoScrollSpeed',
           'webtoonPageGap',
           'webtoonScrollHideToolbar',
         ]),
       );
       expect(cloudSyncSettingsKeys, same(portableSettingsKeys));
-      expect(cloudSyncReadablePropertyKeys.length, 64);
-      expect(localBackupAllowedPropertyKeys.length, 66);
+      expect(cloudSyncReadablePropertyKeys.length, 66);
+      expect(localBackupAllowedPropertyKeys.length, 68);
       expect(
         localBackupAllowedPropertyKeys,
         contains(portableDiscoveryStateKey),

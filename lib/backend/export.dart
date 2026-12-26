@@ -9,9 +9,12 @@ import 'dart:ui' as ui;
 
 import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart' show Database;
 
+import 'export_path_policy.dart' show isAndroidSafTreeUri;
+import 'saf_export.dart' show safExportBridge;
 import 'storage.dart';
 
 /// Export format constants matching `ExportingScreen` and `GOAL.md`.
@@ -23,6 +26,7 @@ const String _downloadsTable = 'downloads';
 const String _downloadPagesTable = 'download_pages';
 const String _exportTempLedgerKey = 'export_active_temp_files_v1';
 const String _exportLockDirName = '.export_locks';
+const String _exportStagingDirName = '.export_staging';
 
 const int _downloadStatusComplete = 1;
 const int _maxBaseNameRunes = 100;
@@ -85,6 +89,7 @@ const Set<String> _windowsReservedNames = <String>{
 
 int _tempFileSequence = 0;
 int _exportRunSequence = 0;
+int _safTransferSequence = 0;
 final Random _nonceRandom = _createNonceRandom();
 final Set<String> _activeRunIds = <String>{};
 final Set<String> _activeTempFilePaths = <String>{};
@@ -274,7 +279,17 @@ Future<void> exportToDir({
   );
 
   await _checkCancelled(cancelToken);
-  final outDir = await _prepareOutputDirectory(trimmedFolder);
+  final isSafDestination = isAndroidSafTreeUri(trimmedFolder);
+  final Directory outDir;
+  if (isSafDestination) {
+    await _verifySafTreeAccess(trimmedFolder);
+    await _checkCancelled(cancelToken);
+    outDir = await _prepareOutputDirectory(
+      p.join(canonicalDataDir, _exportStagingDirName),
+    );
+  } else {
+    outDir = await _prepareOutputDirectory(trimmedFolder);
+  }
 
   // On-demand cleanup of provably app-owned, OS-lock-verified inactive temp
   // files left behind by an earlier force-killed export session.
@@ -303,6 +318,17 @@ Future<void> exportToDir({
       try {
         await _checkCancelled(cancelToken, completedCount: completedCount);
         if (exportType == exportTypeZip || exportType == exportTypeCbz) {
+          final comicInfoXml = exportType == exportTypeCbz
+              ? buildComicInfoXml(
+                  comicId: comic.id,
+                  title: comic.title,
+                  description: comic.description,
+                  labels: comic.labels,
+                  tags: comic.tags,
+                  pageCount: comic.pages.length,
+                  host: comic.host,
+                )
+              : null;
           await _writeZipArchive(
             tempFile: trackedTemp.file,
             outDir: outDir,
@@ -310,6 +336,7 @@ Future<void> exportToDir({
             session: session,
             completedComics: completedCount,
             totalComics: comics.length,
+            comicInfoXml: comicInfoXml,
             cancelToken: cancelToken,
             onProgress: onProgress,
           );
@@ -326,18 +353,32 @@ Future<void> exportToDir({
 
         await _checkCancelled(cancelToken, completedCount: completedCount);
 
-        await _commitTempFileToUniqueTarget(
-          tempFile: trackedTemp.file,
-          outDir: outDir,
-          baseName: baseName,
-          extension: extension,
-        );
+        if (isSafDestination) {
+          await _commitTempFileToSafTree(
+            tempFile: trackedTemp.file,
+            treeUri: trimmedFolder,
+            baseName: baseName,
+            extension: extension,
+            exportType: exportType,
+            completedCount: completedCount,
+            cancelToken: cancelToken,
+          );
+        } else {
+          await _commitTempFileToUniqueTarget(
+            tempFile: trackedTemp.file,
+            outDir: outDir,
+            baseName: baseName,
+            extension: extension,
+          );
+        }
         committed = true;
         completedCount++;
       } finally {
-        var removeLedgerEntry = committed;
-        if (!committed) {
+        final bool removeLedgerEntry;
+        if (isSafDestination || !committed) {
           removeLedgerEntry = await _tryDeleteFile(trackedTemp.file);
+        } else {
+          removeLedgerEntry = true;
         }
         await _releaseTrackedTempFile(
           trackedTemp,
@@ -516,6 +557,119 @@ String _extensionForType(int exportType) {
   }
 }
 
+String _mimeTypeForExportType(int exportType) {
+  switch (exportType) {
+    case exportTypeZip:
+      return 'application/zip';
+    case exportTypeCbz:
+      return 'application/vnd.comicbook+zip';
+    case exportTypePdf:
+      return 'application/pdf';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+Future<void> _verifySafTreeAccess(String treeUri) async {
+  try {
+    final result = await safExportBridge.checkTreeAccess(treeUri);
+    if (!result.accessible) {
+      if (result.reason == 'revoked') {
+        throw const ExportException(
+          'Android SAF export folder access revoked. Please select the folder again.',
+        );
+      }
+      throw const ExportException(
+        'Android SAF export folder is not accessible or writable. Please select a folder again.',
+      );
+    }
+  } on ExportException {
+    rethrow;
+  } on PlatformException catch (error) {
+    if (error.code == 'SAF_PERMISSION_REVOKED') {
+      throw ExportException(
+        'Android SAF export folder access revoked. Please select the folder again.',
+        error,
+      );
+    }
+    throw ExportException(
+      'Android SAF export folder is not accessible or writable.',
+      error,
+    );
+  } catch (error) {
+    throw ExportException(
+      'Android SAF export folder is not accessible or writable.',
+      error,
+    );
+  }
+}
+
+Future<void> _commitTempFileToSafTree({
+  required File tempFile,
+  required String treeUri,
+  required String baseName,
+  required String extension,
+  required int exportType,
+  required int completedCount,
+  ExportCancelToken? cancelToken,
+}) async {
+  await _checkCancelled(cancelToken, completedCount: completedCount);
+  final transferId =
+      'saf_${DateTime.now().microsecondsSinceEpoch}_${++_safTransferSequence}';
+  void onCancel() {
+    safExportBridge.cancelTransfer(transferId);
+  }
+
+  cancelToken?._addCancelListener(onCancel);
+  try {
+    await safExportBridge.writeFileToTree(
+      treeUri: treeUri,
+      sourcePath: tempFile.path,
+      baseName: baseName,
+      extension: extension,
+      mimeType: _mimeTypeForExportType(exportType),
+      transferId: transferId,
+    );
+    await _checkCancelled(cancelToken, completedCount: completedCount);
+  } on ExportCancelledException {
+    rethrow;
+  } on PlatformException catch (error) {
+    if (error.code == 'SAF_CANCELLED' || cancelToken?.isCancelled == true) {
+      throw ExportCancelledException('Export cancelled.', completedCount);
+    }
+    if (error.code == 'SAF_PERMISSION_REVOKED') {
+      throw ExportException(
+        'Android SAF export folder access revoked. Please select the folder again.',
+        error,
+      );
+    }
+    if (error.code == 'SAF_TREE_NOT_FOUND' ||
+        error.code == 'SAF_NOT_WRITABLE') {
+      throw ExportException(
+        'Android SAF export folder is not accessible or writable.',
+        error,
+      );
+    }
+    throw ExportException(
+      'Failed to write export file to Android SAF folder.',
+      error,
+    );
+  } catch (error) {
+    if (cancelToken?.isCancelled == true) {
+      throw ExportCancelledException('Export cancelled.', completedCount);
+    }
+    if (error is ExportException) {
+      rethrow;
+    }
+    throw ExportException(
+      'Failed to write export file to Android SAF folder.',
+      error,
+    );
+  } finally {
+    cancelToken?._removeCancelListener(onCancel);
+  }
+}
+
 Future<Directory> _prepareOutputDirectory(String folderPath) async {
   if (folderPath.startsWith('content://')) {
     throw ExportException(
@@ -623,11 +777,15 @@ Future<List<_ExportComic>> _loadValidatedComics({
       _downloadsTable,
       columns: const <String>[
         'id',
+        'host',
         'title',
         'status',
         'page_count',
         'page_down',
         'deleting',
+        'labels_json',
+        'tags_json',
+        'description',
       ],
       where: 'id IN ($placeholders)',
       whereArgs: chunk,
@@ -641,7 +799,18 @@ Future<List<_ExportComic>> _loadValidatedComics({
   }
 
   // Validate comic metadata in original comicIds order before querying pages.
-  final comicMeta = <({int id, String title, int pageCount})>[];
+  final comicMeta =
+      <
+        ({
+          int id,
+          String host,
+          String title,
+          String description,
+          List<String> labels,
+          List<String> tags,
+          int pageCount,
+        })
+      >[];
   for (final comicId in comicIds) {
     await _checkCancelled(cancelToken);
     final row = downloadsById[comicId];
@@ -649,7 +818,11 @@ Future<List<_ExportComic>> _loadValidatedComics({
       throw ExportException('Comic $comicId was not found in downloads.');
     }
 
+    final host = (row['host'] as String?) ?? '';
     final title = (row['title'] as String?) ?? '';
+    final description = (row['description'] as String?) ?? '';
+    final labels = _decodeStringList((row['labels_json'] as String?) ?? '');
+    final tags = _decodeStringList((row['tags_json'] as String?) ?? '');
     final status = (row['status'] as int?) ?? 0;
     final pageCount = (row['page_count'] as int?) ?? 0;
     final pageDown = (row['page_down'] as int?) ?? 0;
@@ -673,7 +846,15 @@ Future<List<_ExportComic>> _loadValidatedComics({
         'Comic $comicId download is incomplete ($pageDown/$pageCount pages).',
       );
     }
-    comicMeta.add((id: comicId, title: title, pageCount: pageCount));
+    comicMeta.add((
+      id: comicId,
+      host: host,
+      title: title,
+      description: description,
+      labels: labels,
+      tags: tags,
+      pageCount: pageCount,
+    ));
   }
 
   await _checkCancelled(cancelToken);
@@ -819,8 +1000,132 @@ Future<List<_ExportComic>> _loadValidatedComics({
     final pages = comicPages[comicIndex].cast<_ExportPage>().toList(
       growable: false,
     );
-    return _ExportComic(id: meta.id, title: meta.title, pages: pages);
+    return _ExportComic(
+      id: meta.id,
+      title: meta.title,
+      host: meta.host,
+      description: meta.description,
+      labels: meta.labels,
+      tags: meta.tags,
+      pages: pages,
+    );
   }, growable: false);
+}
+
+List<String> _decodeStringList(String rawJson) {
+  if (rawJson.trim().isEmpty) {
+    return const <String>[];
+  }
+  try {
+    final decoded = jsonDecode(rawJson);
+    if (decoded is List) {
+      return decoded.map((e) => '$e').toList(growable: false);
+    }
+  } catch (_) {}
+  return const <String>[];
+}
+
+/// Builds a UTF-8 ComicInfo v2.0 `ComicInfo.xml` document for CBZ archives.
+@visibleForTesting
+String buildComicInfoXml({
+  required int comicId,
+  required String title,
+  String description = '',
+  List<String> labels = const <String>[],
+  List<String> tags = const <String>[],
+  required int pageCount,
+  String host = '',
+}) {
+  final buffer = StringBuffer()
+    ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
+    ..writeln(
+      '<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+      'xmlns:xsd="http://www.w3.org/2001/XMLSchema">',
+    );
+
+  void writeElement(String tag, String value) {
+    final sanitized = _sanitizeXmlText(value).trim();
+    if (sanitized.isEmpty) {
+      return;
+    }
+    buffer.writeln('  <$tag>${_escapeXmlText(sanitized)}</$tag>');
+  }
+
+  writeElement('Title', title);
+  writeElement('Summary', description);
+
+  final genre = labels
+      .map((item) => _sanitizeXmlText(item).trim())
+      .where((item) => item.isNotEmpty)
+      .join(', ');
+  writeElement('Genre', genre);
+
+  final joinedTags = tags
+      .map((item) => _sanitizeXmlText(item).trim())
+      .where((item) => item.isNotEmpty)
+      .join(', ');
+  writeElement('Tags', joinedTags);
+
+  if (pageCount > 0) {
+    buffer.writeln('  <PageCount>$pageCount</PageCount>');
+  }
+
+  final webUrl = _buildComicWebUrl(host: host, comicId: comicId);
+  if (webUrl != null) {
+    writeElement('Web', webUrl);
+  }
+
+  buffer.writeln('</ComicInfo>');
+  return buffer.toString();
+}
+
+String? _buildComicWebUrl({required String host, required int comicId}) {
+  final cleanedHost = _sanitizeXmlText(host).trim();
+  if (cleanedHost.isEmpty || comicId <= 0) {
+    return null;
+  }
+  final parsed = Uri.tryParse(cleanedHost);
+  if (parsed == null) {
+    return null;
+  }
+  final scheme = parsed.scheme.toLowerCase();
+  if ((scheme != 'http' && scheme != 'https') || parsed.host.isEmpty) {
+    return null;
+  }
+  var normalized = cleanedHost;
+  while (normalized.endsWith('/')) {
+    normalized = normalized.substring(0, normalized.length - 1);
+  }
+  return '$normalized/photos-index-aid-$comicId.html';
+}
+
+String _sanitizeXmlText(String input) {
+  if (input.isEmpty) {
+    return '';
+  }
+  final buffer = StringBuffer();
+  for (final rune in input.runes) {
+    final validXml10 =
+        rune == 0x09 ||
+        rune == 0x0A ||
+        rune == 0x0D ||
+        (rune >= 0x20 && rune <= 0xD7FF) ||
+        (rune >= 0xE000 && rune <= 0xFFFD) ||
+        (rune >= 0x10000 && rune <= 0x10FFFF);
+    if (validXml10) {
+      buffer.writeCharCode(rune);
+    }
+  }
+  return buffer.toString();
+}
+
+String _escapeXmlText(String input) {
+  return input
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&apos;');
 }
 
 Future<File> _validatePageFile({
@@ -927,12 +1232,14 @@ class _ZipWorkerInit {
   final String tempFilePath;
   final List<String> pagePaths;
   final int padWidth;
+  final String? comicInfoXml;
 
   const _ZipWorkerInit({
     required this.mainSendPort,
     required this.tempFilePath,
     required this.pagePaths,
     required this.padWidth,
+    this.comicInfoXml,
   });
 }
 
@@ -1092,6 +1399,12 @@ Future<void> _zipArchiveWorkerEntryPoint(_ZipWorkerInit init) async {
       return;
     }
 
+    final comicInfoXml = init.comicInfoXml;
+    if (comicInfoXml != null && comicInfoXml.isNotEmpty) {
+      final xmlBytes = utf8.encode(comicInfoXml);
+      encoder.addArchiveFile(ArchiveFile.bytes('ComicInfo.xml', xmlBytes));
+    }
+
     await encoder.close();
     encoderOpen = false;
     terminalMessage = cancelled
@@ -1127,6 +1440,7 @@ Future<void> _writeZipArchive({
   required _ExportSessionLock session,
   required int completedComics,
   required int totalComics,
+  String? comicInfoXml,
   ExportCancelToken? cancelToken,
   ExportProgressCallback? onProgress,
 }) async {
@@ -1306,6 +1620,7 @@ Future<void> _writeZipArchive({
           tempFilePath: tempFile.path,
           pagePaths: pagePaths,
           padWidth: padWidth,
+          comicInfoXml: comicInfoXml,
         ),
         onError: errorPort.sendPort,
         onExit: exitPort.sendPort,
@@ -2462,11 +2777,19 @@ enum _ImageFormat {
 class _ExportComic {
   final int id;
   final String title;
+  final String host;
+  final String description;
+  final List<String> labels;
+  final List<String> tags;
   final List<_ExportPage> pages;
 
   const _ExportComic({
     required this.id,
     required this.title,
+    this.host = '',
+    this.description = '',
+    this.labels = const <String>[],
+    this.tags = const <String>[],
     required this.pages,
   });
 }

@@ -193,6 +193,7 @@ class ComicList extends StatefulWidget {
   final Future<void> Function(ComicSimple comic)? onComicInfoClosed;
   final Future<void> Function(ComicSimple comic)? onDeleteFavourite;
   final ValueChanged<ComicSimple>? onItemLongPressSelect;
+  final ValueChanged<ComicSimple>? onItemQuickActions;
   final VoidCallback? onSelectionChanged;
   final Future<void> Function(ComicSimple comic)? onRequestRemoveFavourite;
   final bool deleting;
@@ -216,6 +217,7 @@ class ComicList extends StatefulWidget {
     this.onComicInfoClosed,
     this.onDeleteFavourite,
     this.onItemLongPressSelect,
+    this.onItemQuickActions,
     this.onSelectionChanged,
     this.onRequestRemoveFavourite,
     this.deleting = false,
@@ -233,8 +235,8 @@ class _ComicListState extends State<ComicList> {
 
   @override
   void initState() {
-    currentPagerViewModeEvent.subscribe(_setState);
-    pageColumnEvent.subscribe(_setState);
+    currentPagerViewModeEvent.addListener(_setState);
+    pageColumnEvent.addListener(_setState);
     super.initState();
   }
 
@@ -248,12 +250,12 @@ class _ComicListState extends State<ComicList> {
 
   @override
   void dispose() {
-    currentPagerViewModeEvent.unsubscribe(_setState);
-    pageColumnEvent.unsubscribe(_setState);
+    currentPagerViewModeEvent.removeListener(_setState);
+    pageColumnEvent.removeListener(_setState);
     super.dispose();
   }
 
-  _setState(_) {
+  void _setState() {
     if (mounted) {
       setState(() {});
     }
@@ -361,6 +363,9 @@ class _ComicListState extends State<ComicList> {
     final existing = _buildDeleteDialog(comic);
     if (existing != null) {
       return existing;
+    }
+    if (widget.onItemQuickActions != null) {
+      return () => widget.onItemQuickActions!(comic);
     }
     return () {
       unawaited(toggleLaterWithFeedback(context, comic));

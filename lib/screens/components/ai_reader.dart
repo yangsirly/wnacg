@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:event/event.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:wnacg/backend/account.dart' as account;
@@ -3103,17 +3102,16 @@ class _AiReaderScopeState extends State<AiReaderScope> {
           widget.contentConvertMode ?? () => currentContentConvertMode,
       siteHostFn: siteHostFn,
     );
-    loginEvent.subscribe(_onLoginChanged);
-    hostEvent.subscribe(_onHostChanged);
-    contentConvertEvent.subscribe(_onContentConvertChanged);
+    loginEvent.addListener(_onLoginChanged);
+    hostEvent.addListener(_onHostChanged);
+    contentConvertEvent.addListener(_onContentConvertChanged);
   }
 
-  void _onLoginChanged(EventArgs? _) => _controller.syncLoginState();
+  void _onLoginChanged() => _controller.syncLoginState();
 
-  void _onHostChanged(EventArgs? _) => _controller.resetForHostChange();
+  void _onHostChanged() => _controller.resetForHostChange();
 
-  void _onContentConvertChanged(EventArgs? _) =>
-      _controller.syncContentConvertMode();
+  void _onContentConvertChanged() => _controller.syncContentConvertMode();
 
   @override
   void didUpdateWidget(covariant AiReaderScope oldWidget) {
@@ -3133,9 +3131,9 @@ class _AiReaderScopeState extends State<AiReaderScope> {
 
   @override
   void dispose() {
-    loginEvent.unsubscribe(_onLoginChanged);
-    hostEvent.unsubscribe(_onHostChanged);
-    contentConvertEvent.unsubscribe(_onContentConvertChanged);
+    loginEvent.removeListener(_onLoginChanged);
+    hostEvent.removeListener(_onHostChanged);
+    contentConvertEvent.removeListener(_onContentConvertChanged);
     _controller.dispose();
     super.dispose();
   }
@@ -3180,10 +3178,9 @@ class AiReaderButton extends StatelessWidget {
         final controller = _AiReaderInherited.controllerOf(context);
         if (controller == null || controller.isDisposed) return;
         unawaited(controller.inspectColorStatusOnPanelOpen());
-        showModalBottomSheet<void>(
+        showReaderDarkBottomSheet<void>(
           context: context,
           isScrollControlled: true,
-          backgroundColor: Colors.transparent,
           builder: (_) => _AiReaderPanel(controller: controller),
         );
       },

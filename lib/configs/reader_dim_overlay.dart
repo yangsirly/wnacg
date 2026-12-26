@@ -111,7 +111,8 @@ Future<void> setReaderDimOverlayWarm(bool value) async {
   );
 }
 
-/// Returns the active overlay color, or `null` when dimming is disabled or zero.
+/// Returns the active neutral dark overlay color, or `null` when dimming is
+/// disabled or zero.
 Color? resolveReaderDimOverlayColor() {
   if (!readerDimOverlayEnabledNotifier.value) {
     return null;
@@ -120,8 +121,5 @@ Color? resolveReaderDimOverlayColor() {
   if (opacity <= 0) {
     return null;
   }
-  final base = readerDimOverlayWarmNotifier.value
-      ? readerDimOverlayWarmColor
-      : Colors.black;
-  return base.withValues(alpha: opacity);
+  return Colors.black.withValues(alpha: opacity);
 }

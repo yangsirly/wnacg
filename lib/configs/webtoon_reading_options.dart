@@ -6,6 +6,11 @@ import 'enum_config_helper.dart';
 
 const webtoonPageGapProperty = 'webtoonPageGap';
 const webtoonScrollHideToolbarProperty = 'webtoonScrollHideToolbar';
+const webtoonAutoScrollSpeedProperty = 'webtoonAutoScrollSpeed';
+
+const double webtoonAutoScrollSpeedMin = 20.0;
+const double webtoonAutoScrollSpeedMax = 240.0;
+const double webtoonAutoScrollSpeedDefault = 80.0;
 
 enum WebToonPageGap { none, small, medium, large }
 
@@ -17,10 +22,64 @@ final ValueNotifier<WebToonPageGap> webtoonPageGapNotifier =
 final ValueNotifier<WebToonScrollHideToolbar> webtoonScrollHideToolbarNotifier =
     ValueNotifier<WebToonScrollHideToolbar>(WebToonScrollHideToolbar.off);
 
+final ValueNotifier<double> webtoonAutoScrollSpeedNotifier =
+    ValueNotifier<double>(webtoonAutoScrollSpeedDefault);
+
 WebToonPageGap get currentWebToonPageGap => webtoonPageGapNotifier.value;
 
 WebToonScrollHideToolbar get currentWebToonScrollHideToolbar =>
     webtoonScrollHideToolbarNotifier.value;
+
+double get currentWebToonAutoScrollSpeed =>
+    webtoonAutoScrollSpeedNotifier.value;
+
+double clampWebToonAutoScrollSpeed(double value) {
+  if (value.isNaN || value.isInfinite) {
+    return webtoonAutoScrollSpeedDefault;
+  }
+  return value
+      .clamp(webtoonAutoScrollSpeedMin, webtoonAutoScrollSpeedMax)
+      .toDouble();
+}
+
+/// Computes refresh-rate-independent scroll delta in logical pixels (dp) from
+/// an elapsed frame duration and speed in dp/s, clamping stalled frames so
+/// decoding hiccups never jump multiple pages.
+double computeWebToonAutoScrollDelta({
+  required Duration elapsed,
+  required double speedDpPerSecond,
+  Duration maxFrameDelta = const Duration(milliseconds: 100),
+}) {
+  if (elapsed <= Duration.zero) {
+    return 0.0;
+  }
+  final clampedMicros = elapsed.inMicroseconds
+      .clamp(0, maxFrameDelta.inMicroseconds)
+      .toInt();
+  final seconds = clampedMicros / Duration.microsecondsPerSecond;
+  return seconds * clampWebToonAutoScrollSpeed(speedDpPerSecond);
+}
+
+Future<void> initWebToonAutoScrollSpeed() async {
+  final raw = await methods.loadProperty(k: webtoonAutoScrollSpeedProperty);
+  final parsed = double.tryParse(raw.trim());
+  webtoonAutoScrollSpeedNotifier.value = parsed == null
+      ? webtoonAutoScrollSpeedDefault
+      : clampWebToonAutoScrollSpeed(parsed);
+}
+
+void previewWebToonAutoScrollSpeed(double value) {
+  webtoonAutoScrollSpeedNotifier.value = clampWebToonAutoScrollSpeed(value);
+}
+
+Future<void> commitWebToonAutoScrollSpeed(double value) async {
+  final clamped = clampWebToonAutoScrollSpeed(value);
+  webtoonAutoScrollSpeedNotifier.value = clamped;
+  await methods.saveProperty(
+    k: webtoonAutoScrollSpeedProperty,
+    v: clamped.round().toString(),
+  );
+}
 
 double webtoonPageGapExtentFor(WebToonPageGap gap) {
   switch (gap) {
@@ -61,11 +120,11 @@ String webtoonPageGapName(WebToonPageGap gap) {
     case WebToonPageGap.none:
       return '无（无缝）';
     case WebToonPageGap.small:
-      return '小（8 dp）';
+      return '小（窄距）';
     case WebToonPageGap.medium:
-      return '中（16 dp）';
+      return '中（适中）';
     case WebToonPageGap.large:
-      return '大（24 dp）';
+      return '大（宽距）';
   }
 }
 

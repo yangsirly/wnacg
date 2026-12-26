@@ -109,16 +109,120 @@ class DiscoverFeedRuleCache {
     });
   }
 
+  final ValueNotifier<int> version = ValueNotifier<int>(0);
+
   void invalidate(DiscoverSource source) {
     _loads.removeWhere((key, _) => key.source == source);
+    version.value++;
   }
 
   void clear() {
     _loads.clear();
+    version.value++;
   }
 }
 
 final discoverFeedRuleCache = DiscoverFeedRuleCache();
+
+/// Builds the transient exclusion + keep-exception rule set combining Lab
+/// Discover rules and bridged Reading Preferences.
+DiscoverRuleSet buildFeedExclusionRuleSet({
+  required DiscoverRuleSet rules,
+  BridgedRecommendPreferences? bridgedPreferences,
+}) {
+  final bridgedRules =
+      bridgedPreferences?.toExclusionRules() ?? const <DiscoverRule>[];
+  if (!rules.hasExcludes && bridgedRules.isEmpty) {
+    return DiscoverRuleSet.empty;
+  }
+  return DiscoverRuleSet(
+    List<DiscoverRule>.unmodifiable(<DiscoverRule>[
+      ...rules.excludes,
+      ...bridgedRules,
+      ...rules.keepExceptions,
+    ]),
+  );
+}
+
+/// Immutable evaluation snapshot for a loaded feed list.
+class FeedExclusionEvaluation {
+  static const FeedExclusionEvaluation empty = FeedExclusionEvaluation(
+    excludedIds: <int>{},
+    excludedUnknownIdComics: <ComicSimple>{},
+    hiddenCount: 0,
+  );
+
+  final Set<int> excludedIds;
+  final Set<ComicSimple> excludedUnknownIdComics;
+  final int hiddenCount;
+
+  const FeedExclusionEvaluation({
+    required this.excludedIds,
+    required this.excludedUnknownIdComics,
+    required this.hiddenCount,
+  });
+
+  bool isExcluded(ComicSimple comic) => comic.id > 0
+      ? excludedIds.contains(comic.id)
+      : excludedUnknownIdComics.contains(comic);
+}
+
+/// Synchronously evaluates exclusion rules against already-loaded comics using
+/// pre-hydrated local metadata. Performs zero I/O or network requests.
+FeedExclusionEvaluation evaluateLoadedFeedExclusionsSync({
+  required String origin,
+  required DiscoverSource source,
+  required List<ComicSimple> comics,
+  required DiscoverRuleSet exclusions,
+  required DiscoverTextMatcher matcher,
+  required Map<String, DiscoverDetailMetadata> metadata,
+  String channelKey = '',
+  String channelLabel = '',
+  int page = 1,
+}) {
+  if (comics.isEmpty || !exclusions.hasExcludes) {
+    return FeedExclusionEvaluation.empty;
+  }
+  final items = <DiscoverLoadedItem>[
+    for (final comic in comics)
+      DiscoverLoadedItem(
+        origin: origin,
+        source: source,
+        channelKey: channelKey,
+        channelLabel: channelLabel,
+        page: page,
+        comic: comic,
+      ),
+  ];
+  final evaluation = matcher.evaluateWithMetadata(
+    items: items,
+    rules: exclusions,
+    metadata: metadata,
+  );
+  final excludedIds = <int>{
+    for (final entry in evaluation.allItems)
+      if (entry.isExcluded && entry.item.comic.id > 0) entry.item.comic.id,
+  };
+  final excludedUnknownIdComics = <ComicSimple>{
+    for (final entry in evaluation.allItems)
+      if (entry.isExcluded && entry.item.comic.id <= 0) entry.item.comic,
+  };
+  var hiddenCount = 0;
+  for (final comic in comics) {
+    if (comic.id > 0
+        ? excludedIds.contains(comic.id)
+        : excludedUnknownIdComics.contains(comic)) {
+      hiddenCount++;
+    }
+  }
+  return FeedExclusionEvaluation(
+    excludedIds: Set<int>.unmodifiable(excludedIds),
+    excludedUnknownIdComics: Set<ComicSimple>.unmodifiable(
+      excludedUnknownIdComics,
+    ),
+    hiddenCount: hiddenCount,
+  );
+}
 
 /// Applies only exclusion and keep-exception rules (plus optional bridged
 /// Recommend excluded tags and dismissed work IDs) to an already-loaded feed.
@@ -150,19 +254,13 @@ Future<List<ComicSimple>> filterLoadedFeed({
       bridgedPreferences.needsTagMetadata,
     );
   }
-  final bridgedRules =
-      bridgedPreferences?.toExclusionRules() ?? const <DiscoverRule>[];
-  if (comics.isEmpty || (!rules.hasExcludes && bridgedRules.isEmpty)) {
+  final exclusions = buildFeedExclusionRuleSet(
+    rules: rules,
+    bridgedPreferences: bridgedPreferences,
+  );
+  if (comics.isEmpty || !exclusions.hasExcludes) {
     return comics;
   }
-
-  final exclusions = DiscoverRuleSet(
-    List<DiscoverRule>.unmodifiable([
-      ...rules.excludes,
-      ...bridgedRules,
-      ...rules.keepExceptions,
-    ]),
-  );
   final items = <DiscoverLoadedItem>[
     for (final comic in comics)
       DiscoverLoadedItem(
@@ -182,24 +280,19 @@ Future<List<ComicSimple>> filterLoadedFeed({
     index: metadataIndex,
     tagCache: tagCache,
   );
-  final evaluation = matcher.evaluateWithMetadata(
-    items: items,
-    rules: exclusions,
+  final evaluation = evaluateLoadedFeedExclusionsSync(
+    origin: origin,
+    source: source,
+    comics: comics,
+    exclusions: exclusions,
+    matcher: matcher,
     metadata: metadata,
+    channelKey: channelKey,
+    channelLabel: channelLabel,
+    page: page,
   );
-  final excludedIds = <int>{
-    for (final entry in evaluation.allItems)
-      if (entry.isExcluded && entry.item.comic.id > 0) entry.item.comic.id,
-  };
-  final excludedUnknownIdComics = <ComicSimple>{
-    for (final entry in evaluation.allItems)
-      if (entry.isExcluded && entry.item.comic.id <= 0) entry.item.comic,
-  };
   return List<ComicSimple>.unmodifiable([
     for (final comic in comics)
-      if (comic.id > 0
-          ? !excludedIds.contains(comic.id)
-          : !excludedUnknownIdComics.contains(comic))
-        comic,
+      if (!evaluation.isExcluded(comic)) comic,
   ]);
 }

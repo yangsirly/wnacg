@@ -515,14 +515,14 @@ void main() {
 
       // Simulate host switch broadcast to a newly discovered mirror.
       host_config.host = originNew;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await login_state.activeLoginCheckFuture;
       expect(login_state.loginState, login_state.LoginState.noLogin);
       expect(login_state.loginUserInfo, isNull);
 
       // Switching back to the previously logged-in mirror reuses its session.
       host_config.host = originA;
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await login_state.activeLoginCheckFuture;
       expect(login_state.loginState, login_state.LoginState.success);
       expect(login_state.loginUserInfo?.nicename, 'UserA');

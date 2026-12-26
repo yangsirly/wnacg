@@ -428,10 +428,21 @@ void main() {
       () async {
         final kv = _MemoryTagKv();
         final cache = ComicTagCache(kv: kv);
-        await cache.putBatch(_origin, <int, List<String>>{
-          3001: const <String>['FullColor', 'Fantasy'],
-          3003: const <String>['Horror'],
-        });
+        await cache.putMetadataBatch(
+          _origin,
+          <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+            3001: (
+              tags: const <String>['FullColor', 'Fantasy'],
+              pageCount: null,
+              favoriteCount: null,
+            ),
+            3003: (
+              tags: const <String>['Horror'],
+              pageCount: null,
+              favoriteCount: null,
+            ),
+          },
+        );
         final items = <DiscoverLoadedItem>[
           _candidate(id: 3001, title: 'Plain cached work'),
           _candidate(id: 3002, title: 'FullColor title fallback work'),

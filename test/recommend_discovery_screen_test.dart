@@ -727,7 +727,7 @@ void main() {
       expect(calls, 1);
 
       host_config.host = 'https://www.wnacg.site';
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await tester.pump();
 
       pending.complete(
@@ -2241,7 +2241,7 @@ void main() {
       expect(calls.length, 4);
 
       host_config.host = 'https://www.wnacg.site';
-      host_config.hostEvent.broadcast();
+      host_config.hostEvent.value++;
       await tester.pump();
 
       retryCompleter.complete(

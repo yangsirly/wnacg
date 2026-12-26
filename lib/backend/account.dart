@@ -9,7 +9,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
-import 'package:wnacg/backend/doh.dart' show createDohAwareHttpClient;
+import 'package:wnacg/backend/doh.dart'
+    show DohException, createDohAwareHttpClient;
 import 'package:wnacg/backend/favorite_status.dart';
 import 'package:wnacg/backend/html_parse_runner.dart';
 import 'package:wnacg/backend/html_parsing_helpers.dart';
@@ -311,9 +312,15 @@ abstract class AccountScopeSessionStore implements SessionStore {
   Future<void> deleteAccountScope();
 }
 
+/// Session checkpoint invalidator receiving the outgoing [previousScope] and
+/// incoming [nextScope] SHA-256 account scope digests (or `null` for guest).
+typedef ScopedSessionCheckpointInvalidator =
+    Future<void> Function(String? previousScope, String? nextScope);
+
 Future<void> Function()? _sessionCheckpointInvalidator;
-final Map<String, Future<void> Function()> _extraSessionCheckpointInvalidators =
-    <String, Future<void> Function()>{};
+final Map<String, ScopedSessionCheckpointInvalidator>
+_extraSessionCheckpointInvalidators =
+    <String, ScopedSessionCheckpointInvalidator>{};
 int _extraSessionInvalidatorSeq = 0;
 
 /// App startup registers the SAME serialized cache store before any explicit
@@ -332,6 +339,23 @@ void Function() addSessionCheckpointInvalidator(
   Future<void> Function() clear, {
   String? key,
 }) {
+  return addScopedSessionCheckpointInvalidator(
+    (previousScope, nextScope) => clear(),
+    key: key,
+  );
+}
+
+/// Registers an additional session checkpoint invalidator that receives the
+/// explicit outgoing [previousScope] and incoming [nextScope] account scopes
+/// on every login change or logout.
+///
+/// When [key] is supplied, repeated registrations with the same key replace the
+/// previous callback for that key rather than duplicating it. Returns a
+/// callback that unregisters this invalidator.
+void Function() addScopedSessionCheckpointInvalidator(
+  ScopedSessionCheckpointInvalidator clear, {
+  String? key,
+}) {
   final effectiveKey = (key != null && key.isNotEmpty)
       ? key
       : '__anon_${++_extraSessionInvalidatorSeq}';
@@ -348,7 +372,10 @@ void removeSessionCheckpointInvalidator(String key) {
   _extraSessionCheckpointInvalidators.remove(key);
 }
 
-Future<void> _clearSessionCheckpoints() async {
+Future<void> _clearSessionCheckpoints({
+  String? previousScope,
+  String? nextScope,
+}) async {
   final primary = _sessionCheckpointInvalidator;
   if (primary != null) {
     try {
@@ -365,7 +392,7 @@ Future<void> _clearSessionCheckpoints() async {
   );
   for (final invalidator in extras) {
     try {
-      await invalidator();
+      await invalidator(previousScope, nextScope);
     } catch (_) {
       // Disposable cache failure must not block valid login or browsing.
     }
@@ -659,6 +686,7 @@ class AccountService {
   final SessionStore _store;
   final http.Client? _sharedClient;
   final http.Client Function() _clientFactory;
+  http.Client? _ownedClient;
   final Duration _timeout;
   final String _userAgent;
   final Map<String, _DiscoveredOriginRoutes> _routeCache =
@@ -694,6 +722,24 @@ class AccountService {
     try {
       _routeCache.remove(normalizeHttpsOrigin(host));
     } catch (_) {}
+  }
+
+  /// Closes and discards any internally owned [http.Client] so the next
+  /// request lazily creates a fresh client (for example after a DoH change).
+  ///
+  /// Does not close an externally injected [client]. Safe to call repeatedly.
+  void closeHttpClient() {
+    final client = _ownedClient;
+    _ownedClient = null;
+    client?.close();
+  }
+
+  http.Client _resolveClient() {
+    final shared = _sharedClient;
+    if (shared != null) {
+      return shared;
+    }
+    return _ownedClient ??= _clientFactory();
   }
 
   /// Snapshot of the in-memory session epoch for [host]. No storage I/O.
@@ -884,6 +930,7 @@ class AccountService {
   /// Older tokens and in-flight calls for [host] become stale first.
   Future<void> clearSession({required String host}) async {
     final origin = normalizeHttpsOrigin(host);
+    final previousScope = _persistedAccountScopeHash;
     _bumpSession(origin);
     _persistedAccountScopeHash = null;
     try {
@@ -895,7 +942,10 @@ class AccountService {
       throw const AccountStorageException();
     } finally {
       _bumpSession(origin);
-      await _clearSessionCheckpoints();
+      await _clearSessionCheckpoints(
+        previousScope: previousScope,
+        nextScope: null,
+      );
     }
   }
 
@@ -930,10 +980,14 @@ class AccountService {
     } finally {
       _bumpSession(origin);
       if (saved) {
+        final previousScope = _persistedAccountScopeHash;
         final nextScope = _deriveAccountScopeHash(verified);
         _persistedAccountScopeHash = nextScope;
         await _persistAccountScope(nextScope);
-        await _clearSessionCheckpoints();
+        await _clearSessionCheckpoints(
+          previousScope: previousScope,
+          nextScope: nextScope,
+        );
       }
     }
   }
@@ -2997,8 +3051,7 @@ class AccountService {
       throw AccountException.noLogin('NO_LOGIN: NO_COOKIE');
     }
 
-    final client = _sharedClient ?? _clientFactory();
-    final ownsClient = _sharedClient == null;
+    final client = _resolveClient();
     var currentUri = initialUri;
     var currentMethod = method.toUpperCase();
     var currentFormFields = formFields;
@@ -3006,171 +3059,148 @@ class AccountService {
     var currentReferer = referer;
     final effectiveUserAgent = userAgentOverride ?? _userAgent;
 
-    try {
-      for (var hop = 0; hop <= maxRedirects; hop++) {
-        _ensurePinnedSessionCurrent();
-        if (currentUri.userInfo.isNotEmpty ||
-            !_isSameHttpsOrigin(originUri, currentUri)) {
-          throw AccountException.crossOriginBlocked(
-            'Refused to forward session cookie across origins',
-          );
-        }
-
-        final safeRefererUri = Uri.tryParse(currentReferer);
-        final safeReferer =
-            (safeRefererUri != null &&
-                _isSameHttpsOrigin(originUri, safeRefererUri))
-            ? safeRefererUri.toString()
-            : '$originUri/';
-
-        final request = http.Request(currentMethod, currentUri)
-          ..followRedirects = false
-          ..maxRedirects = 0
-          ..headers['Cookie'] = currentCookie
-          ..headers['User-Agent'] = effectiveUserAgent
-          ..headers['Referer'] = safeReferer
-          ..headers['Accept'] =
-              'text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8';
-
-        if (currentMethod == 'POST' && currentFormFields != null) {
-          request.bodyFields = currentFormFields;
-        }
-
-        http.StreamedResponse streamed;
-        try {
-          streamed = await client.send(request).timeout(_timeout);
-        } on TimeoutException {
-          throw AccountException.network('Request timeout');
-        } on SocketException catch (e) {
-          throw AccountException.network('Network error: ${e.message}');
-        } on HandshakeException catch (e) {
-          throw AccountException.network('TLS handshake error: ${e.message}');
-        } on HttpException catch (e) {
-          throw AccountException.network('HTTP error: ${e.message}');
-        } on http.ClientException catch (e) {
-          throw AccountException.network('Client network error: ${e.message}');
-        }
-        _ensurePinnedSessionCurrent();
-
-        final bytes = await streamed.stream.toBytes().timeout(
-          _timeout,
-          onTimeout: () => throw AccountException.network('Response timeout'),
+    for (var hop = 0; hop <= maxRedirects; hop++) {
+      _ensurePinnedSessionCurrent();
+      if (currentUri.userInfo.isNotEmpty ||
+          !_isSameHttpsOrigin(originUri, currentUri)) {
+        throw AccountException.crossOriginBlocked(
+          'Refused to forward session cookie across origins',
         );
-        _ensurePinnedSessionCurrent();
-        final body = utf8.decode(bytes, allowMalformed: true);
-        final statusCode = streamed.statusCode;
+      }
 
-        final setCookieHeader = streamed.headers['set-cookie'];
-        if (setCookieHeader != null && setCookieHeader.isNotEmpty) {
-          currentCookie = _mergeSameOriginSetCookies(
-            currentCookie,
-            setCookieHeader,
-          );
-        }
+      final safeRefererUri = Uri.tryParse(currentReferer);
+      final safeReferer =
+          (safeRefererUri != null &&
+              _isSameHttpsOrigin(originUri, safeRefererUri))
+          ? safeRefererUri.toString()
+          : '$originUri/';
 
-        if (_isRedirectStatus(statusCode)) {
-          final location = streamed.headers['location']?.trim();
-          if (location == null || location.isEmpty) {
-            throw _httpInvalidResponse(
-              'Redirect response missing Location header',
-              _FavoriteListIssue.redirectOrRouteMismatch,
-              tagFavoriteListIssue,
-            );
-          }
-          final nextUri = currentUri.resolve(location);
-          if (nextUri.userInfo.isNotEmpty ||
-              !_isSameHttpsOrigin(originUri, nextUri)) {
-            throw AccountException.crossOriginBlocked(
-              'Blocked redirect to cross-origin or non-HTTPS URL',
-            );
-          }
-          if (allowRedirectToLoginAsNoLogin && _isLoginPath(nextUri.path)) {
-            throw AccountException.noLogin(
-              'NO_LOGIN: redirected to login page',
-            );
-          }
-          if (hop >= maxRedirects) {
-            throw _httpInvalidResponse(
-              'Too many same-origin redirects',
-              _FavoriteListIssue.redirectOrRouteMismatch,
-              tagFavoriteListIssue,
-            );
-          }
-          if (currentMethod == 'POST' &&
-              (statusCode == 307 || statusCode == 308)) {
-            throw AccountException.invalidResponse(
-              'POST redirect HTTP $statusCode rejected to avoid duplicate write',
-            );
-          }
-          if (statusCode == 303 ||
-              ((statusCode == 301 || statusCode == 302) &&
-                  currentMethod == 'POST')) {
-            currentMethod = 'GET';
-            currentFormFields = null;
-          }
-          currentReferer = currentUri.toString();
-          currentUri = nextUri;
-          continue;
-        }
+      final request = http.Request(currentMethod, currentUri)
+        ..followRedirects = false
+        ..maxRedirects = 0
+        ..headers['Cookie'] = currentCookie
+        ..headers['User-Agent'] = effectiveUserAgent
+        ..headers['Referer'] = safeReferer
+        ..headers['Accept'] =
+            'text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8';
 
-        if (statusCode == 429) {
-          throw AccountException.network(
-            'Rate limited HTTP 429',
-            statusCode: 429,
-            retryAfter: _parseRetryAfterHeader(streamed.headers['retry-after']),
-          );
-        }
-        if (statusCode >= 500) {
-          throw AccountException.network(
-            'Server error HTTP $statusCode',
-            statusCode: statusCode,
-            retryAfter: _parseRetryAfterHeader(streamed.headers['retry-after']),
-          );
-        }
-        if (statusCode == 401) {
-          throw AccountException.noLogin('NO_LOGIN: HTTP 401');
-        }
-        if (statusCode == 403) {
-          final doc = html_parser.parse(body);
-          if (_isUnauthenticatedDocument(
-            doc,
-            currentUri,
-            originUri: originUri,
-          )) {
-            throw AccountException.noLogin(
-              'NO_LOGIN: HTTP 403 login required',
-              stage: AccountFailureStage.siteRejectedUnauthenticated,
-            );
-          }
-          throw AccountException.network(
-            'HTTP 403 blocked or verification challenge',
-            stage: AccountFailureStage.challengeOrBlocked,
-          );
-        }
-        if (statusCode == 404) {
-          throw AccountException.unsupportedRoute(
-            'HTTP 404 for ${currentUri.path}',
-          );
-        }
-        if (statusCode == 405 && allowMethodNotAllowed) {
-          return _HttpResult(
-            uri: currentUri,
-            statusCode: statusCode,
-            headers: streamed.headers,
-            body: body,
-            effectiveCookie: currentCookie,
-            userAgent: effectiveUserAgent,
-            redirected: hop > 0,
-          );
-        }
-        if (statusCode < 200 || statusCode >= 300) {
+      if (currentMethod == 'POST' && currentFormFields != null) {
+        request.bodyFields = currentFormFields;
+      }
+
+      http.StreamedResponse streamed;
+      try {
+        streamed = await client.send(request).timeout(_timeout);
+      } on TimeoutException {
+        throw AccountException.network('Request timeout');
+      } on DohException catch (e) {
+        throw AccountException.network('DoH error: ${e.message}');
+      } on SocketException catch (e) {
+        throw AccountException.network('Network error: ${e.message}');
+      } on HandshakeException catch (e) {
+        throw AccountException.network('TLS handshake error: ${e.message}');
+      } on HttpException catch (e) {
+        throw AccountException.network('HTTP error: ${e.message}');
+      } on http.ClientException catch (e) {
+        throw AccountException.network('Client network error: ${e.message}');
+      }
+      _ensurePinnedSessionCurrent();
+
+      final bytes = await streamed.stream.toBytes().timeout(
+        _timeout,
+        onTimeout: () => throw AccountException.network('Response timeout'),
+      );
+      _ensurePinnedSessionCurrent();
+      final body = utf8.decode(bytes, allowMalformed: true);
+      final statusCode = streamed.statusCode;
+
+      final setCookieHeader = streamed.headers['set-cookie'];
+      if (setCookieHeader != null && setCookieHeader.isNotEmpty) {
+        currentCookie = _mergeSameOriginSetCookies(
+          currentCookie,
+          setCookieHeader,
+        );
+      }
+
+      if (_isRedirectStatus(statusCode)) {
+        final location = streamed.headers['location']?.trim();
+        if (location == null || location.isEmpty) {
           throw _httpInvalidResponse(
-            'Unexpected HTTP status $statusCode',
-            _FavoriteListIssue.unexpectedHttpStatus,
+            'Redirect response missing Location header',
+            _FavoriteListIssue.redirectOrRouteMismatch,
             tagFavoriteListIssue,
           );
         }
+        final nextUri = currentUri.resolve(location);
+        if (nextUri.userInfo.isNotEmpty ||
+            !_isSameHttpsOrigin(originUri, nextUri)) {
+          throw AccountException.crossOriginBlocked(
+            'Blocked redirect to cross-origin or non-HTTPS URL',
+          );
+        }
+        if (allowRedirectToLoginAsNoLogin && _isLoginPath(nextUri.path)) {
+          throw AccountException.noLogin('NO_LOGIN: redirected to login page');
+        }
+        if (hop >= maxRedirects) {
+          throw _httpInvalidResponse(
+            'Too many same-origin redirects',
+            _FavoriteListIssue.redirectOrRouteMismatch,
+            tagFavoriteListIssue,
+          );
+        }
+        if (currentMethod == 'POST' &&
+            (statusCode == 307 || statusCode == 308)) {
+          throw AccountException.invalidResponse(
+            'POST redirect HTTP $statusCode rejected to avoid duplicate write',
+          );
+        }
+        if (statusCode == 303 ||
+            ((statusCode == 301 || statusCode == 302) &&
+                currentMethod == 'POST')) {
+          currentMethod = 'GET';
+          currentFormFields = null;
+        }
+        currentReferer = currentUri.toString();
+        currentUri = nextUri;
+        continue;
+      }
 
+      if (statusCode == 429) {
+        throw AccountException.network(
+          'Rate limited HTTP 429',
+          statusCode: 429,
+          retryAfter: _parseRetryAfterHeader(streamed.headers['retry-after']),
+        );
+      }
+      if (statusCode >= 500) {
+        throw AccountException.network(
+          'Server error HTTP $statusCode',
+          statusCode: statusCode,
+          retryAfter: _parseRetryAfterHeader(streamed.headers['retry-after']),
+        );
+      }
+      if (statusCode == 401) {
+        throw AccountException.noLogin('NO_LOGIN: HTTP 401');
+      }
+      if (statusCode == 403) {
+        final doc = html_parser.parse(body);
+        if (_isUnauthenticatedDocument(doc, currentUri, originUri: originUri)) {
+          throw AccountException.noLogin(
+            'NO_LOGIN: HTTP 403 login required',
+            stage: AccountFailureStage.siteRejectedUnauthenticated,
+          );
+        }
+        throw AccountException.network(
+          'HTTP 403 blocked or verification challenge',
+          stage: AccountFailureStage.challengeOrBlocked,
+        );
+      }
+      if (statusCode == 404) {
+        throw AccountException.unsupportedRoute(
+          'HTTP 404 for ${currentUri.path}',
+        );
+      }
+      if (statusCode == 405 && allowMethodNotAllowed) {
         return _HttpResult(
           uri: currentUri,
           statusCode: statusCode,
@@ -3181,16 +3211,29 @@ class AccountService {
           redirected: hop > 0,
         );
       }
-      throw _httpInvalidResponse(
-        'Too many redirects',
-        _FavoriteListIssue.redirectOrRouteMismatch,
-        tagFavoriteListIssue,
-      );
-    } finally {
-      if (ownsClient) {
-        client.close();
+      if (statusCode < 200 || statusCode >= 300) {
+        throw _httpInvalidResponse(
+          'Unexpected HTTP status $statusCode',
+          _FavoriteListIssue.unexpectedHttpStatus,
+          tagFavoriteListIssue,
+        );
       }
+
+      return _HttpResult(
+        uri: currentUri,
+        statusCode: statusCode,
+        headers: streamed.headers,
+        body: body,
+        effectiveCookie: currentCookie,
+        userAgent: effectiveUserAgent,
+        redirected: hop > 0,
+      );
     }
+    throw _httpInvalidResponse(
+      'Too many redirects',
+      _FavoriteListIssue.redirectOrRouteMismatch,
+      tagFavoriteListIssue,
+    );
   }
 
   bool _isPinDisallowedForOrigin(String origin) {
@@ -8489,13 +8532,26 @@ bool _isPaginationOrGenericLabel(String label) {
 
 AccountService _service = AccountService();
 
+/// Closes and discards any internally owned [http.Client] on the default
+/// [AccountService] singleton so subsequent requests lazily create a fresh
+/// client (for example after a DoH provider change).
+///
+/// Does not close an externally injected client.
+void closeAccountHttpClient() {
+  _service.closeHttpClient();
+}
+
 @visibleForTesting
 void configureAccountServiceForTest(AccountService service) {
+  if (!identical(_service, service)) {
+    _service.closeHttpClient();
+  }
   _service = service;
 }
 
 @visibleForTesting
 void resetAccountServiceForTest() {
+  _service.closeHttpClient();
   _service = AccountService();
 }
 

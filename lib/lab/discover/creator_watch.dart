@@ -462,6 +462,268 @@ CreatorArtistMatch? matchWatchedCreatorTitle(
     matchCreatorTitle(title, artist, zhConverter: zhConverter) ??
     _matchStructuredBracketCandidate(title, artist, zhConverter: zhConverter);
 
+class _ParsedCreatorTitle {
+  static final _ParsedCreatorTitle empty = _ParsedCreatorTitle._(
+    rawMarkers: const <String>[],
+    rawUnstructuredParts: const <String>[],
+    rawBracketCandidates: const <String>[],
+    zhConverter: null,
+  );
+
+  final List<String> _rawMarkers;
+  final List<String> _rawUnstructuredParts;
+  final List<String> _rawBracketCandidates;
+  final ZhConverter? _zhConverter;
+
+  List<String>? _normalizedMarkers;
+  List<String>? _normalizedUnstructuredParts;
+  List<String>? _normalizedBracketCandidates;
+  Map<String, String>? _normalizedCache;
+
+  _ParsedCreatorTitle._({
+    required List<String> rawMarkers,
+    required List<String> rawUnstructuredParts,
+    required List<String> rawBracketCandidates,
+    required ZhConverter? zhConverter,
+  }) : _rawMarkers = rawMarkers,
+       _rawUnstructuredParts = rawUnstructuredParts,
+       _rawBracketCandidates = rawBracketCandidates,
+       _zhConverter = zhConverter;
+
+  String _normalizeOnce(String text) {
+    final lower = text.toLowerCase();
+    final converter = _zhConverter;
+    if (converter == null || lower.isEmpty) {
+      return lower;
+    }
+    final cache = _normalizedCache ??= <String, String>{};
+    return cache.putIfAbsent(lower, () => converter.convert(lower));
+  }
+
+  factory _ParsedCreatorTitle.parse(String title, ZhConverter? zhConverter) {
+    if (title.isEmpty || title.length > _maxTitle) {
+      return empty;
+    }
+    final rawMarkers = <String>[];
+    final rawUnstructuredParts = <String>[];
+    final rawBracketCandidates = <String>[];
+    for (final part in _titleParts(title)) {
+      if (_otherRole(part.text)) continue;
+      final explicit = _explicitAuthor(part.text);
+      final marked = part.bracket
+          ? (_parenthesizedArtist(part.text) ?? explicit)
+          : explicit;
+      if (marked != null) {
+        rawMarkers.add(marked);
+      } else if (!part.bracket) {
+        rawUnstructuredParts.add(part.text);
+      }
+      if (explicit != null || !part.bracket) {
+        continue;
+      }
+      final pair = _splitParenthesizedPair(part.text, part.start);
+      if (pair != null) {
+        rawBracketCandidates.add(pair.prefix);
+        rawBracketCandidates.add(pair.inner);
+        continue;
+      }
+      final bare = part.text.trim();
+      if (bare.isNotEmpty && bare.length <= _maxName) {
+        rawBracketCandidates.add(bare);
+      }
+    }
+    if (rawMarkers.isEmpty &&
+        rawUnstructuredParts.isEmpty &&
+        rawBracketCandidates.isEmpty) {
+      return empty;
+    }
+    return _ParsedCreatorTitle._(
+      rawMarkers: rawMarkers,
+      rawUnstructuredParts: rawUnstructuredParts,
+      rawBracketCandidates: rawBracketCandidates,
+      zhConverter: zhConverter,
+    );
+  }
+
+  bool get isEmpty =>
+      _rawMarkers.isEmpty &&
+      _rawUnstructuredParts.isEmpty &&
+      _rawBracketCandidates.isEmpty;
+
+  List<String> get normalizedMarkers =>
+      _normalizedMarkers ??= _rawMarkers.isEmpty
+      ? const <String>[]
+      : <String>[for (final marker in _rawMarkers) _normalizeOnce(marker)];
+
+  List<String> get normalizedUnstructuredParts =>
+      _normalizedUnstructuredParts ??= _rawUnstructuredParts.isEmpty
+      ? const <String>[]
+      : <String>[
+          for (final part in _rawUnstructuredParts) _normalizeOnce(part),
+        ];
+
+  List<String> get normalizedBracketCandidates =>
+      _normalizedBracketCandidates ??= _rawBracketCandidates.isEmpty
+      ? const <String>[]
+      : <String>[
+          for (final candidate in _rawBracketCandidates)
+            _normalizeOnce(candidate),
+        ];
+}
+
+class _PreparedWatchedArtist {
+  final WatchedArtist artist;
+  final String trimmedName;
+  final String lowerName;
+  final Map<String, String> exactTermMap;
+  final List<({String folded, String original})> foldedTerms;
+
+  const _PreparedWatchedArtist._({
+    required this.artist,
+    required this.trimmedName,
+    required this.lowerName,
+    required this.exactTermMap,
+    required this.foldedTerms,
+  });
+
+  factory _PreparedWatchedArtist.prepare(
+    WatchedArtist artist,
+    ZhConverter? zhConverter,
+  ) {
+    final exactTermMap = <String, String>{};
+    final foldedTerms = <({String folded, String original})>[];
+    final terms = artist.terms;
+    for (var i = 0; i < terms.length; i++) {
+      final normalizedTerm = _normalizeLowerTerm(
+        artist._lowerTerms[i],
+        zhConverter,
+      );
+      if (!exactTermMap.containsKey(normalizedTerm)) {
+        exactTermMap[normalizedTerm] = terms[i];
+        foldedTerms.add((folded: normalizedTerm, original: terms[i]));
+      }
+    }
+    final trimmedName = artist.name.trim();
+    return _PreparedWatchedArtist._(
+      artist: artist,
+      trimmedName: trimmedName,
+      lowerName: trimmedName.toLowerCase(),
+      exactTermMap: exactTermMap,
+      foldedTerms: foldedTerms,
+    );
+  }
+
+  CreatorArtistMatch? matchParsed(_ParsedCreatorTitle parsed) {
+    for (final marker in parsed.normalizedMarkers) {
+      final alias = exactTermMap[marker];
+      if (alias != null) {
+        return CreatorArtistMatch(alias, CreatorTitleEvidence.artistMarker);
+      }
+    }
+    for (final part in parsed.normalizedUnstructuredParts) {
+      for (final term in foldedTerms) {
+        if (_literalMatch(part, term.folded)) {
+          return CreatorArtistMatch(
+            term.original,
+            CreatorTitleEvidence.titleOnly,
+          );
+        }
+      }
+    }
+    for (final candidate in parsed.normalizedBracketCandidates) {
+      final alias = exactTermMap[candidate];
+      if (alias != null) {
+        return CreatorArtistMatch(alias, CreatorTitleEvidence.titleOnly);
+      }
+    }
+    return null;
+  }
+}
+
+/// Pre-folded matcher for a `(watchedArtists, zhConverter)` batch that parses
+/// each comic title once and folds each watched artist term once.
+class PreparedCreatorWatchMatcher {
+  final ZhConverter? _zhConverter;
+  final List<_PreparedWatchedArtist> _artists;
+
+  PreparedCreatorWatchMatcher(
+    List<WatchedArtist> watchedArtists, {
+    ZhConverter? zhConverter,
+  }) : _zhConverter = zhConverter,
+       _artists = watchedArtists.isEmpty
+           ? const <_PreparedWatchedArtist>[]
+           : List<_PreparedWatchedArtist>.unmodifiable(<_PreparedWatchedArtist>[
+               for (final artist in watchedArtists)
+                 _PreparedWatchedArtist.prepare(artist, zhConverter),
+             ]);
+
+  bool get isEmpty => _artists.isEmpty;
+
+  /// Matches [title] against the prepared artists in order, returning the first
+  /// artist match or `null` when none match.
+  ({WatchedArtist artist, CreatorArtistMatch match})? matchFirst(String title) {
+    if (title.isEmpty || _artists.isEmpty) {
+      return null;
+    }
+    final parsed = _ParsedCreatorTitle.parse(title, _zhConverter);
+    if (parsed.isEmpty) {
+      return null;
+    }
+    for (final artist in _artists) {
+      final match = artist.matchParsed(parsed);
+      if (match != null) {
+        return (artist: artist.artist, match: match);
+      }
+    }
+    return null;
+  }
+
+  /// Computes the bounded watched-creator boost (`+0.35` artist marker /
+  /// `+0.20` title or bracket candidate) and deduplicated matched creator names
+  /// for [title].
+  ({double boost, List<String> matchedCreators}) scoreBoost(String title) {
+    if (title.isEmpty || _artists.isEmpty) {
+      return (boost: 0.0, matchedCreators: const <String>[]);
+    }
+    final parsed = _ParsedCreatorTitle.parse(title, _zhConverter);
+    if (parsed.isEmpty) {
+      return (boost: 0.0, matchedCreators: const <String>[]);
+    }
+    var best = 0.0;
+    final markerMatched = <String>[];
+    final titleMatched = <String>[];
+    final seen = <String>{};
+    for (final artist in _artists) {
+      final match = artist.matchParsed(parsed);
+      if (match == null) {
+        continue;
+      }
+      final isMarker = match.evidence == CreatorTitleEvidence.artistMarker;
+      final boost = isMarker ? creatorWatchMarkerBoost : creatorWatchTitleBoost;
+      if (boost > best) {
+        best = boost;
+      }
+      if (artist.trimmedName.isNotEmpty && seen.add(artist.lowerName)) {
+        if (isMarker) {
+          markerMatched.add(artist.trimmedName);
+        } else {
+          titleMatched.add(artist.trimmedName);
+        }
+      }
+    }
+    if (best <= 0.0) {
+      return (boost: 0.0, matchedCreators: const <String>[]);
+    }
+    return (
+      boost: best,
+      matchedCreators: List<String>.unmodifiable(<String>[
+        ...markerMatched,
+        ...titleMatched,
+      ]),
+    );
+  }
+}
+
 /// Computes the bounded watched-creator boost (`+0.35` artist marker / `+0.20`
 /// title or bracket candidate) and deduplicated matched creator names for
 /// [title] against [watchedArtists].
@@ -473,43 +735,10 @@ CreatorArtistMatch? matchWatchedCreatorTitle(
   if (title.isEmpty || watchedArtists.isEmpty) {
     return (boost: 0.0, matchedCreators: const <String>[]);
   }
-  var best = 0.0;
-  final markerMatched = <String>[];
-  final titleMatched = <String>[];
-  final seen = <String>{};
-  for (final artist in watchedArtists) {
-    final match = matchWatchedCreatorTitle(
-      title,
-      artist,
-      zhConverter: zhConverter,
-    );
-    if (match == null) {
-      continue;
-    }
-    final isMarker = match.evidence == CreatorTitleEvidence.artistMarker;
-    final boost = isMarker ? creatorWatchMarkerBoost : creatorWatchTitleBoost;
-    if (boost > best) {
-      best = boost;
-    }
-    final name = artist.name.trim();
-    if (name.isNotEmpty && seen.add(name.toLowerCase())) {
-      if (isMarker) {
-        markerMatched.add(name);
-      } else {
-        titleMatched.add(name);
-      }
-    }
-  }
-  if (best <= 0.0) {
-    return (boost: 0.0, matchedCreators: const <String>[]);
-  }
-  return (
-    boost: best,
-    matchedCreators: List<String>.unmodifiable(<String>[
-      ...markerMatched,
-      ...titleMatched,
-    ]),
-  );
+  return PreparedCreatorWatchMatcher(
+    watchedArtists,
+    zhConverter: zhConverter,
+  ).scoreBoost(title);
 }
 
 class CreatorWatchHit {
@@ -600,30 +829,28 @@ class CreatorWatchState {
     if (authors.isEmpty) return this;
     final next = [...hits];
     final known = next.map((e) => e.id).toSet();
+    PreparedCreatorWatchMatcher? preparedMatcher;
     var changed = false;
     for (final comic in comics.take(200)) {
       if (comic.id <= 0 || known.contains(comic.id)) continue;
-      for (final author in authors) {
-        final match = matchWatchedCreatorTitle(
-          comic.title,
-          author,
-          zhConverter: zhConverter,
-        );
-        if (match == null) continue;
-        next.insert(
-          0,
-          CreatorWatchHit(
-            id: comic.id,
-            title: comic.title,
-            artist: author.name,
-            matchedAlias: match.alias,
-            evidence: match.evidence,
-          ),
-        );
-        known.add(comic.id);
-        changed = true;
-        break;
-      }
+      preparedMatcher ??= PreparedCreatorWatchMatcher(
+        authors,
+        zhConverter: zhConverter,
+      );
+      final hit = preparedMatcher.matchFirst(comic.title);
+      if (hit == null) continue;
+      next.insert(
+        0,
+        CreatorWatchHit(
+          id: comic.id,
+          title: comic.title,
+          artist: hit.artist.name,
+          matchedAlias: hit.match.alias,
+          evidence: hit.match.evidence,
+        ),
+      );
+      known.add(comic.id);
+      changed = true;
     }
     return changed ? CreatorWatchState(authors: authors, hits: next) : this;
   }
@@ -754,6 +981,7 @@ class CreatorWatchController extends ChangeNotifier {
   bool _observationWorkerRunning = false;
   Object? _loadFailure;
   StackTrace? _loadFailureStack;
+  int _cacheEpoch = 0;
   bool _disposed = false;
 
   CreatorWatchController({
@@ -762,14 +990,53 @@ class CreatorWatchController extends ChangeNotifier {
   }) : repository = repository ?? CreatorWatchRepository(),
        _zhConverterProvider = zhConverterProvider;
 
-  Future<CreatorWatchState> _read() async {
+  void _clearPendingObservations() {
+    if (_observationQueue.isNotEmpty) {
+      final pending = List<_ObservationRequest>.of(_observationQueue);
+      _observationQueue.clear();
+      for (final request in pending) {
+        request.complete();
+      }
+    }
+    if (_queuedObservations.isNotEmpty) {
+      final queued = _queuedObservations.values.toSet();
+      _queuedObservations.clear();
+      for (final request in queued) {
+        request.complete();
+      }
+    }
+  }
+
+  void _resetMemoryState({String? nextStorageKey}) {
+    _cacheEpoch++;
+    _loadedStorageKey = nextStorageKey;
+    _state = null;
+    _loadFailure = null;
+    _loadFailureStack = null;
+    _observedIds.clear();
+    _clearPendingObservations();
+  }
+
+  /// Resets in-memory state on account switch or logout without disk I/O so
+  /// prior account watches, failures, and observed IDs never leak across
+  /// scopes.
+  Future<void> handleAccountSessionChanged() async {
+    _resetMemoryState();
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<CreatorWatchState> _read({bool forceRetry = false}) async {
     final storageKey = repository.currentStorageKey;
-    if (_loadedStorageKey != storageKey) {
+    if (_loadedStorageKey != null && _loadedStorageKey != storageKey) {
+      _resetMemoryState(nextStorageKey: storageKey);
+    } else if (_loadedStorageKey == null) {
       _loadedStorageKey = storageKey;
-      _state = null;
+    }
+    if (forceRetry && _loadFailure != null) {
       _loadFailure = null;
       _loadFailureStack = null;
-      _observedIds.clear();
     }
     final state = _state;
     if (state != null) return state;
@@ -780,31 +1047,48 @@ class CreatorWatchController extends ChangeNotifier {
         _loadFailureStack ?? StackTrace.current,
       );
     }
+    final epoch = _cacheEpoch;
     try {
       final loaded = await repository.load();
+      if (repository.currentStorageKey != storageKey || _cacheEpoch != epoch) {
+        return loaded;
+      }
       _loadedStorageKey = storageKey;
       return _state = loaded;
     } catch (error, stack) {
-      _loadFailure = error;
-      _loadFailureStack = stack;
+      if (repository.currentStorageKey == storageKey && _cacheEpoch == epoch) {
+        _loadedStorageKey = storageKey;
+        _loadFailure = error;
+        _loadFailureStack = stack;
+      }
       Error.throwWithStackTrace(error, stack);
     }
   }
 
   /// Explicit feature entry loads once per controller; failures stay cached so
-  /// repeated page completions cannot create a retry storm.
-  Future<CreatorWatchState> load() => _queue.run(_read);
+  /// repeated page completions cannot create a retry storm unless [forceRetry]
+  /// is requested by an explicit user action.
+  Future<CreatorWatchState> load({bool forceRetry = false}) =>
+      _queue.run(() => _read(forceRetry: forceRetry));
+
+  /// Invalidates in-memory state after external storage writes (such as local
+  /// backup restore or cloud sync) and reloads the active scope from storage.
+  Future<CreatorWatchState> reloadAfterExternalStorageWrite() =>
+      _queue.run(() async {
+        _resetMemoryState();
+        final loaded = await _read(forceRetry: true);
+        if (!_disposed) {
+          notifyListeners();
+        }
+        return loaded;
+      });
 
   /// Resets cached state if the active account scope changed and reloads the
   /// active scope's watched creators.
   Future<CreatorWatchState> reloadForScopeChange() => _queue.run(() async {
     final storageKey = repository.currentStorageKey;
     if (_loadedStorageKey != storageKey) {
-      _loadedStorageKey = storageKey;
-      _state = null;
-      _loadFailure = null;
-      _loadFailureStack = null;
-      _observedIds.clear();
+      _resetMemoryState(nextStorageKey: storageKey);
     }
     final loaded = await _read();
     if (!_disposed) {
@@ -839,8 +1123,15 @@ class CreatorWatchController extends ChangeNotifier {
   /// returned future completes when this page has been admitted and scanned;
   /// persistence may still be pending. Feed callers can remain unawaited.
   Future<void> observeLoaded(Iterable<ComicSimple> comics) {
+    if (_disposed) {
+      return Future<void>.value();
+    }
+    final storageKey = repository.currentStorageKey;
+    if (_loadedStorageKey != null && _loadedStorageKey != storageKey) {
+      _resetMemoryState();
+    }
     final state = _state;
-    if (_disposed || _loadFailure != null || state?.authors.isEmpty == true) {
+    if (_loadFailure != null || state?.authors.isEmpty == true) {
       return Future<void>.value();
     }
     final page = comics
@@ -904,7 +1195,10 @@ class CreatorWatchController extends ChangeNotifier {
       await _queue.run(() async {
         try {
           if (_disposed) return;
+          final storageKey = repository.currentStorageKey;
           final before = await _read();
+          final epoch = _cacheEpoch;
+          if (repository.currentStorageKey != storageKey) return;
           final fresh = request.page
               .where((comic) => !_observedIds.contains(comic.id))
               .toList(growable: false);
@@ -919,6 +1213,10 @@ class CreatorWatchController extends ChangeNotifier {
           request.complete();
           if (!identical(before, next)) {
             await repository.save(next);
+            if (repository.currentStorageKey != storageKey ||
+                _cacheEpoch != epoch) {
+              return;
+            }
             _state = next;
             successful = true;
             if (!_disposed) notifyListeners();

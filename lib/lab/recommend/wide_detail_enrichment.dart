@@ -16,9 +16,12 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:wnacg/backend/site.dart' as site;
-import 'package:wnacg/lab/discover/creator_watch.dart' show WatchedArtist;
+import 'package:wnacg/lab/discover/creator_watch.dart'
+    show PreparedCreatorWatchMatcher, WatchedArtist;
 import 'package:wnacg/lab/discover/discover_filter.dart'
     show DiscoverDetailMetadata;
+import 'package:wnacg/lab/discover/discover_matcher.dart'
+    show discoverMatcherProvider;
 
 import 'comic_tag_cache.dart';
 import 'discover_exclusion_bridge.dart';
@@ -27,7 +30,6 @@ import 'folder_analysis_task.dart' show folderAnalysisRetryAfter;
 import 'recommend_helpers.dart';
 import 'recommend_request_governor.dart';
 import 'tag_engine.dart';
-import 'wide_discovery_rank.dart' show wideCreatorBoost;
 import 'wide_feed_gate.dart';
 
 /// Default uncached detail-request budget for the automatic quality-first
@@ -475,9 +477,10 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
   }
 
   final olderCandidateCount = coarsePicks.where(isOlderCandidate).length;
-  final effectiveTargetBudget = enrichAllCandidates
-      ? uncachedTargets.length
+  final clampedBudget = tapBudget != null
+      ? math.min(effectiveBudget, tapBudget.remaining)
       : effectiveBudget;
+  final effectiveTargetBudget = clampedBudget < 0 ? 0 : clampedBudget;
   final targetsToFetch = stratifyOlderCandidates
       ? selectEnrichTargets(
           uncachedTargets: uncachedTargets,
@@ -490,7 +493,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
 
   final displayBudget = enrichAllCandidates
       ? targetsToFetch.length
-      : effectiveBudget;
+      : effectiveTargetBudget;
 
   DetailEnrichProgress buildSnapshot(
     DetailEnrichStopReason reason, {
@@ -675,7 +678,9 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     Duration? serverRetryAfter,
     int currentAttempt,
   ) async {
-    if (!retryOnRateLimit || currentAttempt >= safeMaxRateLimitRetries) {
+    if (!retryOnRateLimit ||
+        currentAttempt >= safeMaxRateLimitRetries ||
+        (tapBudget != null && tapBudget.isExhausted)) {
       return false;
     }
     final governorCooldown = governor?.remainingCooldown(siteOrigin);
@@ -832,10 +837,18 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
         tapBudgetExhausted = true;
         break;
       } on RecommendGovernorCircuitOpenException catch (error) {
+        fetchAttempted--;
         if (error.isRateLimited) {
           final clamped = clampRetryAfter(error.retryAfter, safeRetryCap);
           if (clamped != null) {
             retryAfterApplied = clamped;
+          }
+          if (tapBudget != null && tapBudget.isExhausted) {
+            tapBudgetExhausted = true;
+            if (workRetryAttempt > 0) {
+              failedCount++;
+            }
+            break;
           }
           final shouldRetry = await handleRateLimitRetry(
             error.retryAfter,
@@ -845,7 +858,15 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
             break;
           }
           if (shouldRetry) {
+            if (tapBudget != null && tapBudget.isExhausted) {
+              tapBudgetExhausted = true;
+              if (workRetryAttempt > 0) {
+                failedCount++;
+              }
+              break;
+            }
             workRetryAttempt++;
+            fetchAttempted++;
             continue;
           }
           rateLimited = true;
@@ -854,7 +875,9 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           siteBlocked = true;
           lastErrorMessage = '触发站点安全限制，已停止详情补全并保留已有结果';
         }
-        failedCount++;
+        if (workRetryAttempt > 0) {
+          failedCount++;
+        }
         break;
       } catch (error) {
         lastErrorMessage = sanitizeWideSiteError(
@@ -874,6 +897,11 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           if (clamped != null) {
             retryAfterApplied = clamped;
           }
+          if (tapBudget != null && tapBudget.isExhausted) {
+            tapBudgetExhausted = true;
+            failedCount++;
+            break;
+          }
           final shouldRetry = await handleRateLimitRetry(
             serverRetryAfter,
             workRetryAttempt,
@@ -882,7 +910,13 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
             break;
           }
           if (shouldRetry) {
+            if (tapBudget != null && tapBudget.isExhausted) {
+              tapBudgetExhausted = true;
+              failedCount++;
+              break;
+            }
             workRetryAttempt++;
+            fetchAttempted++;
             continue;
           }
           rateLimited = true;
@@ -965,15 +999,19 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     stopReason = DetailEnrichStopReason.rateLimited;
   } else if (siteBlocked) {
     stopReason = DetailEnrichStopReason.siteBlocked;
+  } else if (tapBudgetExhausted) {
+    stopReason = DetailEnrichStopReason.budgetExhausted;
   } else if (fetchAttempted > 0 &&
       fetchedCount == 0 &&
       emptyTagCount == 0 &&
       failedCount == fetchAttempted &&
       cacheHits == 0) {
     stopReason = DetailEnrichStopReason.allFailed;
-  } else if (effectiveBudget == 0 && uncachedTargets.isNotEmpty) {
-    stopReason = DetailEnrichStopReason.budgetZero;
-  } else if (tapBudgetExhausted || uncachedTargets.length > effectiveBudget) {
+  } else if (effectiveTargetBudget == 0 && uncachedTargets.isNotEmpty) {
+    stopReason = (tapBudget != null && tapBudget.isExhausted)
+        ? DetailEnrichStopReason.budgetExhausted
+        : DetailEnrichStopReason.budgetZero;
+  } else if (uncachedTargets.length > effectiveTargetBudget) {
     stopReason = DetailEnrichStopReason.budgetExhausted;
   } else if (cacheHits == 0 && uncachedTargets.isEmpty) {
     stopReason = DetailEnrichStopReason.nothingToEnrich;
@@ -1111,9 +1149,7 @@ List<DiscoveryPick> selectEnrichTargets({
   if (budget <= 0 || uncachedTargets.isEmpty) {
     return const <DiscoveryPick>[];
   }
-  if (uncachedTargets.length <= budget) {
-    return List<DiscoveryPick>.of(uncachedTargets);
-  }
+  final targetLimit = math.min(budget, uncachedTargets.length);
   final older = <DiscoveryPick>[];
   final freshOrUndated = <DiscoveryPick>[];
   for (final pick in uncachedTargets) {
@@ -1125,35 +1161,51 @@ List<DiscoveryPick> selectEnrichTargets({
     }
   }
   if (older.isEmpty) {
-    return uncachedTargets.sublist(0, budget);
+    return uncachedTargets.sublist(0, targetLimit);
   }
   final olderTargetCount = math.min(
     older.length,
-    math.max(1, (budget * olderQuotaRatio).floor()),
+    math.max(1, (targetLimit * olderQuotaRatio).floor()),
   );
+  final freshTargetLimit = targetLimit - olderTargetCount;
   final selected = <DiscoveryPick>[];
   final selectedIds = <int>{};
   var freshIdx = 0;
+  var freshSelected = 0;
   var olderIdx = 0;
   // Interleave fresh high-relevance candidates with older-stratum candidates
-  // so partial/cancelled runs also surface both fresh and older works.
-  while (selected.length < budget &&
-      (olderIdx < olderTargetCount || freshIdx < freshOrUndated.length)) {
-    for (var i = 0; i < 2 && selected.length < budget; i++) {
+  // so partial/cancelled runs also surface both fresh and older works while
+  // strictly guaranteeing the older-stratum quota.
+  while (selected.length < targetLimit &&
+      (olderIdx < olderTargetCount ||
+          (freshIdx < freshOrUndated.length &&
+              freshSelected < freshTargetLimit))) {
+    for (
+      var i = 0;
+      i < 2 &&
+          selected.length < targetLimit &&
+          freshSelected < freshTargetLimit;
+      i++
+    ) {
       if (freshIdx < freshOrUndated.length) {
         final pick = freshOrUndated[freshIdx++];
         if (selectedIds.add(pick.comic.id)) {
           selected.add(pick);
+          freshSelected++;
         }
       }
     }
-    if (selected.length < budget && olderIdx < olderTargetCount) {
+    if (selected.length < targetLimit && olderIdx < olderTargetCount) {
       final pick = older[olderIdx++];
       if (selectedIds.add(pick.comic.id)) {
         selected.add(pick);
       }
     }
-    if (freshIdx >= freshOrUndated.length && olderIdx < older.length) {
+    if (selected.length < targetLimit &&
+        (freshIdx >= freshOrUndated.length ||
+            freshSelected >= freshTargetLimit) &&
+        olderIdx < older.length &&
+        olderIdx >= olderTargetCount) {
       final pick = older[olderIdx++];
       if (selectedIds.add(pick.comic.id)) {
         selected.add(pick);
@@ -1162,7 +1214,7 @@ List<DiscoveryPick> selectEnrichTargets({
   }
   // Fill any remaining budget slots with remaining uncached targets in order.
   for (final pick in uncachedTargets) {
-    if (selected.length >= budget) {
+    if (selected.length >= targetLimit) {
       break;
     }
     if (selectedIds.add(pick.comic.id)) {
@@ -1220,6 +1272,7 @@ _RerankOutput _rerankWithEngine({
   final negatives = <_RerankEntry>[];
   final disliked = <_RerankEntry>[];
   final gatedOutIds = <int>{};
+  PreparedCreatorWatchMatcher? preparedCreatorMatcher;
 
   for (var i = 0; i < ranking.items.length; i++) {
     final ranked = ranking.items[i];
@@ -1253,10 +1306,13 @@ _RerankOutput _rerankWithEngine({
         !ranked.isExplicitlyDisliked &&
         !excludedIds.contains(ranked.workId) &&
         watchedArtists.isNotEmpty) {
-      final creatorBoost = wideCreatorBoost(
-        original.comic.title,
+      preparedCreatorMatcher ??= PreparedCreatorWatchMatcher(
         watchedArtists,
+        zhConverter: discoverMatcherProvider.currentConverter,
       );
+      final creatorBoost = preparedCreatorMatcher
+          .scoreBoost(original.comic.title)
+          .boost;
       if (creatorBoost > 0.0) {
         adjustedScore = quantizeRecommendScore(adjustedScore + creatorBoost);
       }
@@ -1325,9 +1381,13 @@ _RerankOutput _rerankWithEngine({
     }
   }
 
+  final coarseIds = <int>{
+    for (final pick in coarsePicks)
+      if (pick.comic.id > 0) pick.comic.id,
+  };
   final initialTagExposure = <String, int>{};
   for (final prior in priorPicks) {
-    if (prior.score <= 0.0) {
+    if (prior.score <= 0.0 || coarseIds.contains(prior.comic.id)) {
       continue;
     }
     final seenPriorKeys = <String>{};

@@ -1521,11 +1521,12 @@ void main() {
           now: () => DateTime.fromMillisecondsSinceEpoch(1700000800000),
         );
         await controller.setEnabled(true);
-        await controller.captureOfficialFolderPage(
+        await controller.captureOfficialFolderBatch(
           folderId: 42,
           folderName: '窄屏测试目录',
-          page: 1,
+          startPage: 1,
           appendToExisting: false,
+          maxPages: 1,
         );
 
         const importChannel = MethodChannel(
@@ -2103,8 +2104,9 @@ void main() {
         expect(snap.missingTagCount, 1);
         expect(snap.fetchedTags[9301], equals(const <String>['百合', '校园']));
         expect(snap.fetchedTags.containsKey(9302), isFalse);
+        final profile = controller.snapshot.ranking!.profile;
         expect(
-          controller.snapshot.ranking!.profile.affinityFor('百合')?.score ?? 0.0,
+          profile.tagAffinities[profile.tagKey('百合')]?.score ?? 0.0,
           greaterThan(0.0),
         );
         expect(
@@ -2264,11 +2266,12 @@ void main() {
           now: () => DateTime.fromMillisecondsSinceEpoch(1700000980000),
         );
         await controller.setEnabled(true);
-        await controller.captureOfficialFolderPage(
+        await controller.captureOfficialFolderBatch(
           folderId: 42,
           folderName: '取消测试目录',
-          page: 1,
+          startPage: 1,
           appendToExisting: false,
+          maxPages: 1,
         );
         final priorSnapshot = controller.storedState.folderSnapshot!;
         final nonTaskWritesBefore = kv.nonTaskWriteCalls;

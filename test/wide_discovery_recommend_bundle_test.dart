@@ -450,7 +450,7 @@ void main() {
 
         controller.recordWideUnenrichedAppended('scope_a', 5);
         expect(scopeA.wideUnenrichedAppendedCount, 5);
-        controller.notifyStateChanged(scopeKey: 'scope_b');
+        controller.clearAndResetScope('scope_b');
         expect(scopeA.wideUnenrichedAppendedCount, 5);
       },
     );
@@ -611,8 +611,9 @@ void main() {
         expect(find.byKey(wideDiscoveryApplyRerankBannerKey), findsNothing);
 
         // Controller notification must not restore the dismissed banner.
-        sessionController.notifyStateChanged(
-          scopeKey: recommendAccountScopeId(activeScope),
+        sessionController.recordWideUnenrichedAppended(
+          recommendAccountScopeId(activeScope),
+          1,
         );
         await tester.pumpAndSettle();
         expect(find.byKey(wideDiscoveryApplyRerankBannerKey), findsNothing);

@@ -130,10 +130,18 @@ void main() {
       );
       const t0 = 1700000000000;
 
-      await cache.putBatch('https://www.WNACG.com/path', <int, List<String>>{
-        1: <String>['alpha', 'beta'],
-        2: <String>['gamma'],
-      }, nowMs: t0);
+      await cache.putMetadataBatch(
+        'https://www.WNACG.com/path',
+        <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+          1: (
+            tags: <String>['alpha', 'beta'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+          2: (tags: <String>['gamma'], pageCount: null, favoriteCount: null),
+        },
+        nowMs: t0,
+      );
 
       // Origin normalization hit vs cross-origin miss.
       expect(
@@ -146,9 +154,13 @@ void main() {
       );
 
       // Work 1 was just touched, so adding work 3 evicts work 2 (LRU).
-      await cache.putBatch('https://www.wnacg.com', <int, List<String>>{
-        3: <String>['delta'],
-      }, nowMs: t0 + 2000);
+      await cache.putMetadataBatch(
+        'https://www.wnacg.com',
+        <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+          3: (tags: <String>['delta'], pageCount: null, favoriteCount: null),
+        },
+        nowMs: t0 + 2000,
+      );
       expect(
         cache.lookup('https://www.wnacg.com', 1, nowMs: t0 + 3000),
         isNotNull,
@@ -194,9 +206,13 @@ void main() {
         expect(cache.hasCorruption, isFalse);
         expect(kv.values[labComicTagsCachePropertyKey], isEmpty);
 
-        await cache.putBatch('https://www.wnacg.com', <int, List<String>>{
-          10: <String>['alpha'],
-        }, nowMs: 1700000000000);
+        await cache.putMetadataBatch(
+          'https://www.wnacg.com',
+          <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+            10: (tags: <String>['alpha'], pageCount: null, favoriteCount: null),
+          },
+          nowMs: 1700000000000,
+        );
         expect(kv.values[labComicTagsCachePropertyKey], isNot(equals(corrupt)));
         expect(kv.writeCount, greaterThan(0));
         final reloaded = ComicTagCache(kv: kv);
@@ -218,10 +234,14 @@ void main() {
           ttl: const Duration(days: 14),
           emptyTtl: const Duration(hours: 24),
         );
-        await cache.putBatch('https://www.wnacg.com', <int, List<String>>{
-          1: <String>['alpha'],
-          2: const <String>[],
-        }, nowMs: t0);
+        await cache.putMetadataBatch(
+          'https://www.wnacg.com',
+          <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+            1: (tags: <String>['alpha'], pageCount: null, favoriteCount: null),
+            2: (tags: const <String>[], pageCount: null, favoriteCount: null),
+          },
+          nowMs: t0,
+        );
 
         final reloaded = ComicTagCache(
           kv: kv,
@@ -251,7 +271,7 @@ void main() {
     );
 
     test(
-      'expired cleanup avoids writes on lookup and persists safely on pruneExpired or putBatch',
+      'expired cleanup avoids writes on lookup and persists safely on putMetadataBatch',
       () async {
         final kv = _MemoryKv();
         const t0 = 1700000000000;
@@ -260,10 +280,14 @@ void main() {
           ttl: const Duration(days: 7),
           emptyTtl: const Duration(hours: 12),
         );
-        await cache.putBatch('https://www.wnacg.com', <int, List<String>>{
-          1: <String>['alpha'],
-          2: const <String>[],
-        }, nowMs: t0);
+        await cache.putMetadataBatch(
+          'https://www.wnacg.com',
+          <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+            1: (tags: <String>['alpha'], pageCount: null, favoriteCount: null),
+            2: (tags: const <String>[], pageCount: null, favoriteCount: null),
+          },
+          nowMs: t0,
+        );
         final writesAfterSeed = kv.writeCount;
 
         final after13h = t0 + const Duration(hours: 13).inMilliseconds;
@@ -274,8 +298,14 @@ void main() {
         );
         expect(kv.writeCount, equals(writesAfterSeed));
 
-        // pruneExpired persists the dirty removal cleanly.
-        await cache.pruneExpired(nowMs: after13h);
+        // Opportunistic prune inside putMetadataBatch persists the dirty removal cleanly.
+        await cache.putMetadataBatch(
+          'https://www.wnacg.com',
+          <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+            4: (tags: <String>['gamma'], pageCount: null, favoriteCount: null),
+          },
+          nowMs: after13h,
+        );
         expect(kv.writeCount, equals(writesAfterSeed + 1));
         final reloaded = ComicTagCache(
           kv: kv,
@@ -283,18 +313,30 @@ void main() {
           emptyTtl: const Duration(hours: 12),
         );
         await reloaded.load();
-        expect(reloaded.length, equals(1));
+        expect(reloaded.length, equals(2));
+        expect(
+          reloaded.lookup('https://www.wnacg.com', 2, nowMs: after13h),
+          isNull,
+        );
         expect(
           reloaded.lookup('https://www.wnacg.com', 1, nowMs: after13h),
           equals(<String>['alpha']),
         );
+        expect(
+          reloaded.lookup('https://www.wnacg.com', 4, nowMs: after13h),
+          equals(<String>['gamma']),
+        );
 
-        // Opportunistic prune inside putBatch drops expired work 1 in the same single write.
+        // Opportunistic prune inside putMetadataBatch drops expired works 1 & 4 in the same single write.
         final writesBeforeBatch = kv.writeCount;
         final after8d = t0 + const Duration(days: 8).inMilliseconds;
-        await reloaded.putBatch('https://www.wnacg.com', <int, List<String>>{
-          3: <String>['beta'],
-        }, nowMs: after8d);
+        await reloaded.putMetadataBatch(
+          'https://www.wnacg.com',
+          <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+            3: (tags: <String>['beta'], pageCount: null, favoriteCount: null),
+          },
+          nowMs: after8d,
+        );
         expect(kv.writeCount, equals(writesBeforeBatch + 1));
         expect(reloaded.length, equals(1));
         expect(
@@ -327,10 +369,18 @@ void main() {
       () async {
         final kv = _MemoryKv();
         final cache = ComicTagCache(kv: kv);
-        await cache.putBatch('https://www.wnacg.com', <int, List<String>>{
-          1: <String>['alpha', 'beta'],
-          3: <String>['alpha'],
-        }, nowMs: 1700000000000);
+        await cache.putMetadataBatch(
+          'https://www.wnacg.com',
+          <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+            1: (
+              tags: <String>['alpha', 'beta'],
+              pageCount: null,
+              favoriteCount: null,
+            ),
+            3: (tags: <String>['alpha'], pageCount: null, favoriteCount: null),
+          },
+          nowMs: 1700000000000,
+        );
 
         final coarse = <DiscoveryPick>[
           for (var id = 1; id <= 14; id++)
@@ -749,7 +799,7 @@ void main() {
     );
 
     test(
-      'reports cache putBatch failure even when all detail requests succeed',
+      'reports cache putMetadataBatch failure even when all detail requests succeed',
       () async {
         final profile = _profile(
           scores: <String, double>{'alpha': 1.0, 'beta': 2.0},
@@ -1041,9 +1091,17 @@ void main() {
         );
 
         final cache = ComicTagCache(kv: _MemoryKv());
-        await cache.putBatch('https://www.wnacg.com', <int, List<String>>{
-          2: <String>['alpha', 'beta'],
-        }, nowMs: 1700000000000);
+        await cache.putMetadataBatch(
+          'https://www.wnacg.com',
+          <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+            2: (
+              tags: <String>['alpha', 'beta'],
+              pageCount: null,
+              favoriteCount: null,
+            ),
+          },
+          nowMs: 1700000000000,
+        );
         final withCache = await enrichAndRerankDiscoveryPicks(
           profile: profile,
           coarsePicks: coarse,

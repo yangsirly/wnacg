@@ -92,7 +92,7 @@ void main() {
           legacyOriginScopesProvider: () => <String>[legacyScope],
         );
 
-        final restored = await store.loadState();
+        final restored = (await store.inspectState()).state;
         expect(restored.enabled, isTrue);
         expect(restored.feedback[101]?.vote, TagFeedbackVote.like);
         expect(restored.feedback[202]?.vote, TagFeedbackVote.dislike);
@@ -134,7 +134,7 @@ void main() {
           legacyOriginScopesProvider: () => <String>[legacyScope],
         );
 
-        final restored = await store.loadState();
+        final restored = (await store.inspectState()).state;
         expect(restored.enabled, isTrue);
         expect(restored.feedback[101]?.vote, TagFeedbackVote.like);
         expect(restored.feedback[202]?.vote, TagFeedbackVote.dislike);
@@ -157,19 +157,22 @@ void main() {
           legacyOriginScopesProvider: () => <String>[legacyScope],
         );
 
-        expect((await store.loadState()).feedback.containsKey(101), isTrue);
+        expect(
+          (await store.inspectState()).state.feedback.containsKey(101),
+          isTrue,
+        );
 
         // Account A clears all data; reloading must NOT re-import legacy data.
         await store.clearAndDisable();
         store.invalidateMemoryCache();
-        final afterClear = await store.loadState();
+        final afterClear = (await store.inspectState()).state;
         expect(afterClear.enabled, isFalse);
         expect(afterClear.feedback, isEmpty);
 
         // Account B must stay clean and cannot claim Account A's legacy bucket.
         activeScope = accountScopeB;
         store.invalidateMemoryCache();
-        final stateB = await store.loadState();
+        final stateB = (await store.inspectState()).state;
         expect(stateB.enabled, isFalse);
         expect(stateB.feedback, isEmpty);
       },
@@ -208,7 +211,7 @@ void main() {
           legacyOriginScopesProvider: () => <String>[legacyScope],
         );
 
-        final loaded = await store.loadState();
+        final loaded = (await store.inspectState()).state;
         // Existing new entry 999 is preserved; newer conflict on 101 wins.
         expect(loaded.feedback[999]?.vote, TagFeedbackVote.like);
         expect(loaded.feedback[101]?.vote, TagFeedbackVote.dislike);
@@ -225,7 +228,7 @@ void main() {
 
         // Reloading stays idempotent and does not duplicate or overwrite data.
         store.invalidateMemoryCache();
-        final reloaded = await store.loadState();
+        final reloaded = (await store.inspectState()).state;
         expect(reloaded.feedback.keys.toSet(), <int>{101, 202, 999});
         expect(reloaded.styleNames['s2'], '深夜');
       },
@@ -242,7 +245,7 @@ void main() {
         legacyOriginScopesProvider: () => <String>[legacyScope],
       );
 
-      final loaded = await store.loadState();
+      final loaded = (await store.inspectState()).state;
       expect(loaded.enabled, isFalse);
       expect(loaded.feedback, isEmpty);
     });
@@ -318,7 +321,7 @@ void main() {
         );
 
         final store = RecommendStore(scopeProvider: () => accountScopeA);
-        final restored = await store.loadState();
+        final restored = (await store.inspectState()).state;
         expect(restored.enabled, isTrue);
         expect(restored.feedback[101]?.vote, TagFeedbackVote.like);
         expect(restored.feedback[505]?.vote, TagFeedbackVote.dislike);
@@ -478,7 +481,7 @@ void main() {
           legacyOriginScopesProvider: () => <String>[legacyScope],
         );
 
-        final merged = await store.loadState();
+        final merged = (await store.inspectState()).state;
         expect(merged.enabled, isTrue);
         // Feedback merged with newer timestamp winning on conflict (101).
         expect(merged.feedback[101]?.vote, TagFeedbackVote.dislike);
@@ -557,7 +560,7 @@ void main() {
           ],
         );
 
-        final restored = await store.loadState();
+        final restored = (await store.inspectState()).state;
         expect(restored.feedback.keys.toSet(), <int>{111, 222});
         expect(
           kv.values['$recommendLegacyOriginClaimedKeyPrefix$legacyScope1'],
@@ -648,7 +651,7 @@ void main() {
         );
 
         final store = RecommendStore(scopeProvider: () => accountScopeA);
-        final restored = await store.loadState();
+        final restored = (await store.inspectState()).state;
         expect(restored.enabled, isTrue);
         expect(restored.feedback[101]?.vote, TagFeedbackVote.dislike);
         expect(restored.feedback[101]?.tags, <String>['新踩101']);
@@ -670,11 +673,11 @@ void main() {
 
         // Reload stays idempotent; clearing stays cleared.
         store.invalidateMemoryCache();
-        final reloaded = await store.loadState();
+        final reloaded = (await store.inspectState()).state;
         expect(reloaded.feedback.keys.toSet(), <int>{101, 202, 505, 777});
         await store.clearAndDisable();
         store.invalidateMemoryCache();
-        final afterClear = await store.loadState();
+        final afterClear = (await store.inspectState()).state;
         expect(afterClear.enabled, isFalse);
         expect(afterClear.feedback, isEmpty);
       },
@@ -727,7 +730,7 @@ void main() {
         );
 
         final store = RecommendStore(scopeProvider: () => accountScopeA);
-        final restored = await store.loadState();
+        final restored = (await store.inspectState()).state;
         expect(restored.feedback.keys.toSet(), <int>{606, 707});
         expect(restored.feedback[606]?.tags, <String>['仅SQLite']);
       },
@@ -847,7 +850,7 @@ void main() {
         );
 
         final store = RecommendStore(scopeProvider: () => accountScopeA);
-        final recovered = await store.loadState();
+        final recovered = (await store.inspectState()).state;
 
         // v1.3.2 folder snapshot and newer feedback entries remain untouched.
         expect(recovered.folderSnapshot?.folderId, 12);
@@ -895,12 +898,12 @@ void main() {
           tags: const <String>[],
         );
         store.invalidateMemoryCache();
-        final afterDelete = await store.loadState();
+        final afterDelete = (await store.inspectState()).state;
         expect(afterDelete.feedback.containsKey(505), isFalse);
 
         // Second account must never steal the legacy bucket.
         final storeB = RecommendStore(scopeProvider: () => accountScopeB);
-        final stateB = await storeB.loadState();
+        final stateB = (await storeB.inspectState()).state;
         expect(stateB.enabled, isFalse);
         expect(stateB.feedback, isEmpty);
       },
@@ -939,7 +942,7 @@ void main() {
         );
 
         final store = RecommendStore(scopeProvider: () => accountScopeA);
-        final restored = await store.loadState();
+        final restored = (await store.inspectState()).state;
         expect(restored.feedback.keys.toSet(), <int>{101, 202, 505});
         expect(restored.styleNames['s2'], '深夜');
         expect(
@@ -966,7 +969,7 @@ void main() {
           legacyOriginScopesProvider: () => <String>[legacyScope],
         );
 
-        final loaded = await store.loadState();
+        final loaded = (await store.inspectState()).state;
         expect(loaded.enabled, isFalse);
         expect(loaded.feedback, isEmpty);
         expect(
@@ -1090,7 +1093,7 @@ void main() {
         );
         store.invalidateMemoryCache();
 
-        final recovered = await store.loadState();
+        final recovered = (await store.inspectState()).state;
         // Retracted vote 202 and deleted style '深夜' must NOT be resurrected.
         expect(recovered.feedback.containsKey(202), isFalse);
         expect(
@@ -1105,13 +1108,13 @@ void main() {
         expect(recovered.feedback[808]?.tags, hasLength(40));
         expect(recovered.feedback[808]?.tags.last, 'sqlite_tag_40');
 
-        // Corrupt tombstone JSON must not block loadState.
+        // Corrupt tombstone JSON must not block inspectState.
         await storage.writeProperty(
           '$recommendTombstonesKeyPrefix$newScopeId',
           '{corrupt-json',
         );
         store.invalidateMemoryCache();
-        final afterCorrupt = await store.loadState();
+        final afterCorrupt = (await store.inspectState()).state;
         expect(afterCorrupt.enabled, isTrue);
 
         // clearAndDisable removes the tombstone key.

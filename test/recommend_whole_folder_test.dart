@@ -251,10 +251,10 @@ void main() {
         expect(raw.contains('99001'), isFalse);
         expect(raw.contains('无关作品标签'), isFalse);
 
-        final reloaded = await RecommendStore(
+        final reloaded = (await RecommendStore(
           kv: kv,
           nowMs: () => 1700001000000,
-        ).loadState();
+        ).inspectState()).state;
         expect(reloaded.folderSnapshot?.wholeFolder, isTrue);
         expect(reloaded.folderSnapshot?.taggedWorkIds, ids);
         expect(reloaded.folderSnapshot?.missingTagCount, 3);
@@ -887,9 +887,10 @@ void main() {
         expect(rawKv.contains('SYNTH_TITLE_'), isFalse);
         expect(rawKv.contains('example.invalid'), isFalse);
 
-        final lateAffinity = controller.snapshot.ranking?.profile.affinityFor(
-          '后段标签',
-        );
+        final snapshotProfile = controller.snapshot.ranking?.profile;
+        final lateAffinity = snapshotProfile == null
+            ? null
+            : snapshotProfile.tagAffinities[snapshotProfile.tagKey('后段标签')];
         expect(lateAffinity, isNotNull);
         expect(lateAffinity!.folderContribution, greaterThan(0));
         final rankedIds = controller.snapshot.rankedItems
@@ -907,7 +908,10 @@ void main() {
           ),
         );
         final cappedView = await cappedController.loadView();
-        final cappedLate = cappedView.ranking?.profile.affinityFor('后段标签');
+        final cappedProfile = cappedView.ranking?.profile;
+        final cappedLate = cappedProfile == null
+            ? null
+            : cappedProfile.tagAffinities[cappedProfile.tagKey('后段标签')];
         expect(cappedLate?.folderContribution ?? 0.0, 0.0);
 
         // Fresh default controller reload preserves >500 snapshot and affinity.
@@ -921,18 +925,26 @@ void main() {
         expect(reloadedView.stored.folderSnapshot?.taggedWorkIds.length, 620);
         expect(reloadedView.activeFolderMatchedCount, 620);
         expect(reloadedView.totalFolderMissingTagCount, 2);
+        final reloadedProfile = reloadedView.ranking?.profile;
         expect(
-          reloadedView.ranking?.profile.affinityFor('后段标签')?.folderContribution,
+          reloadedProfile == null
+              ? null
+              : reloadedProfile
+                    .tagAffinities[reloadedProfile.tagKey('后段标签')]
+                    ?.folderContribution,
           greaterThan(0),
         );
 
         // Style isolation: new style has no snapshot or folder contribution.
         await reloaded.createStyle('分支风格');
         expect(reloaded.snapshot.stored.folderSnapshot, isNull);
+        final branchProfile = reloaded.snapshot.ranking?.profile;
         expect(
-          reloaded.snapshot.ranking?.profile
-                  .affinityFor('后段标签')
-                  ?.folderContribution ??
+          (branchProfile == null
+                  ? null
+                  : branchProfile
+                        .tagAffinities[branchProfile.tagKey('后段标签')]
+                        ?.folderContribution) ??
               0.0,
           0.0,
         );
@@ -941,10 +953,13 @@ void main() {
           reloaded.snapshot.stored.folderSnapshot?.taggedWorkIds.length,
           620,
         );
+        final switchedBackProfile = reloaded.snapshot.ranking?.profile;
         expect(
-          reloaded.snapshot.ranking?.profile
-              .affinityFor('后段标签')
-              ?.folderContribution,
+          switchedBackProfile == null
+              ? null
+              : switchedBackProfile
+                    .tagAffinities[switchedBackProfile.tagKey('后段标签')]
+                    ?.folderContribution,
           greaterThan(0),
         );
       },
@@ -1002,10 +1017,13 @@ void main() {
         expect(optOutSnap.fetchedTags.containsKey(902), isFalse);
         expect(optOutSnap.fetchedTags.containsKey(903), isFalse);
         expect(optOutSnap.missingTagCount, 3);
+        final optOutProfile = controller.snapshot.ranking?.profile;
         expect(
-          controller.snapshot.ranking?.profile
-              .affinityFor('反馈已知')
-              ?.explicitContribution,
+          optOutProfile == null
+              ? null
+              : optOutProfile
+                    .tagAffinities[optOutProfile.tagKey('反馈已知')]
+                    ?.explicitContribution,
           greaterThan(0),
         );
 
@@ -1025,16 +1043,21 @@ void main() {
         expect(fetchedSnap.fetchedTags.containsKey(902), isFalse);
         expect(fetchedSnap.fetchedTags[901], const <String>['远端独有']);
         expect(fetchedSnap.fetchedTags[903], const <String>['远端次要']);
+        final fetchedProfile = controller.snapshot.ranking?.profile;
         expect(
-          controller.snapshot.ranking?.profile
-              .affinityFor('反馈已知')
-              ?.explicitContribution,
+          fetchedProfile == null
+              ? null
+              : fetchedProfile
+                    .tagAffinities[fetchedProfile.tagKey('反馈已知')]
+                    ?.explicitContribution,
           greaterThan(0),
         );
         expect(
-          controller.snapshot.ranking?.profile
-              .affinityFor('远端独有')
-              ?.folderContribution,
+          fetchedProfile == null
+              ? null
+              : fetchedProfile
+                    .tagAffinities[fetchedProfile.tagKey('远端独有')]
+                    ?.folderContribution,
           greaterThan(0),
         );
         expect(controller.snapshot.totalFolderMissingTagCount, 1);
@@ -1083,10 +1106,13 @@ void main() {
           reloaded.snapshot.stored.folderSnapshot?.fetchedTags[901],
           const <String>['远端独有'],
         );
+        final reloadedProfile = reloaded.snapshot.ranking?.profile;
         expect(
-          reloaded.snapshot.ranking?.profile
-              .affinityFor('远端独有')
-              ?.folderContribution,
+          reloadedProfile == null
+              ? null
+              : reloadedProfile
+                    .tagAffinities[reloadedProfile.tagKey('远端独有')]
+                    ?.folderContribution,
           greaterThan(0),
         );
       },
@@ -1298,10 +1324,13 @@ void main() {
           kv.values[labTagRecommendPropertyKey]!.contains('ftags'),
           isFalse,
         );
+        final beforeRetractProfile = controller.snapshot.ranking?.profile;
         expect(
-          controller.snapshot.ranking?.profile
-              .affinityFor('反馈已知')
-              ?.explicitContribution,
+          beforeRetractProfile == null
+              ? null
+              : beforeRetractProfile
+                    .tagAffinities[beforeRetractProfile.tagKey('反馈已知')]
+                    ?.explicitContribution,
           greaterThan(0),
         );
 
@@ -1327,10 +1356,13 @@ void main() {
           ),
           isFalse,
         );
+        final afterRetractProfile = controller.snapshot.ranking?.profile;
         expect(
-          controller.snapshot.ranking?.profile
-                  .affinityFor('反馈已知')
-                  ?.folderContribution ??
+          (afterRetractProfile == null
+                  ? null
+                  : afterRetractProfile
+                        .tagAffinities[afterRetractProfile.tagKey('反馈已知')]
+                        ?.folderContribution) ??
               0.0,
           0.0,
         );
@@ -1541,5 +1573,13 @@ class _CircuitTestAccountFolderSource extends AccountOfficialFolderSource {
       (int page) => onFetchPage(folderId, page);
 
   @override
-  Future<List<String>> fetchComicTags(int id) => onFetchComicTags(id);
+  Future<OfficialFolderComicMetadata> fetchComicMetadata(int id) async {
+    final tags = await onFetchComicTags(id);
+    return (
+      tags: tags,
+      pageCount: null,
+      favoriteCount: null,
+      confirmedEmpty: tags.isEmpty,
+    );
+  }
 }

@@ -173,10 +173,21 @@ void main() {
     () async {
       final kv = _MemoryTagKv();
       final writerCache = ComicTagCache(kv: kv);
-      await writerCache.putBatch(origin, <int, List<String>>{
-        10: const <String>['spoiler', 'drama'],
-        11: const <String>['comedy'],
-      });
+      await writerCache.putMetadataBatch(
+        origin,
+        <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+          10: (
+            tags: const <String>['spoiler', 'drama'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+          11: (
+            tags: const <String>['comedy'],
+            pageCount: null,
+            favoriteCount: null,
+          ),
+        },
+      );
       final bridged = BridgedRecommendPreferences(
         excludedTags: const <String>['spoiler'],
       );

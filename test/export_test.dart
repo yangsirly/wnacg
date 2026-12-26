@@ -4,9 +4,11 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/export.dart';
+import 'package:wnacg/backend/saf_export.dart';
 import 'package:wnacg/backend/storage.dart';
 
 import '../tool/synthetic_png.dart';
@@ -54,6 +56,10 @@ void main() {
   Future<void> seedComic({
     required int id,
     required String title,
+    String host = 'https://example.invalid',
+    String description = '',
+    String labelsJson = '[]',
+    String tagsJson = '[]',
     int status = 1,
     int? pageCount,
     int? pageDown,
@@ -65,7 +71,7 @@ void main() {
 
     await db.insert('downloads', <String, Object?>{
       'id': id,
-      'host': 'https://example.invalid',
+      'host': host,
       'cover': '',
       'title': title,
       'status': status,
@@ -76,9 +82,9 @@ void main() {
       'page_down': resolvedPageDown,
       'deleting': deleting,
       'cover_path': '',
-      'labels_json': '[]',
-      'tags_json': '[]',
-      'description': '',
+      'labels_json': labelsJson,
+      'tags_json': tagsJson,
+      'description': description,
       'created_at': 1000,
       'updated_at': 1000,
     });
@@ -99,6 +105,7 @@ void main() {
   }
 
   tearDown(() async {
+    debugSafExportBridgeOverride = null;
     await closeStorage();
     for (final dir in tempDirs) {
       if (await dir.exists()) {
@@ -234,11 +241,20 @@ void main() {
       final files = archive.files.where((f) => f.isFile).toList();
       expect(
         files.map((f) => f.name).toList(),
-        equals(<String>['0001.png', '0002.webp', '0003.jpg']),
+        equals(<String>['0001.png', '0002.webp', '0003.jpg', 'ComicInfo.xml']),
       );
       expect(files[0].readBytes(), equals(pngGreen));
       expect(files[1].readBytes(), equals(_sampleWebpLossyBytes));
       expect(files[2].readBytes(), equals(_sampleJpegBytes));
+      final comicInfo = utf8.decode(files[3].readBytes()!);
+      expect(comicInfo, contains('<Title>Comic CBZ Test</Title>'));
+      expect(comicInfo, contains('<PageCount>3</PageCount>'));
+      expect(
+        comicInfo,
+        contains(
+          '<Web>https://example.invalid/photos-index-aid-202.html</Web>',
+        ),
+      );
     });
 
     test('exports streaming .pdf (type 3) with valid structure, page order, '
@@ -929,7 +945,11 @@ void main() {
             );
             expect(
               archive.files.where((f) => f.isFile).map((f) => f.name).toList(),
-              equals(<String>['0001.jpg', '0002.png']),
+              equals(
+                entry.key == exportTypeCbz
+                    ? <String>['0001.jpg', '0002.png', 'ComicInfo.xml']
+                    : <String>['0001.jpg', '0002.png'],
+              ),
             );
           }
         }
@@ -1266,7 +1286,7 @@ void main() {
     );
 
     test(
-      'rejects Android SAF content:// URI destination cleanly without writing',
+      'rejects non-tree Android SAF content:// URI destination cleanly without writing',
       () async {
         final storageRoot = await createTempDir('saf_storage_');
         await initStorage(root: storageRoot.path);
@@ -1281,7 +1301,7 @@ void main() {
         await expectLater(
           exportToDir(
             folder:
-                'content://com.android.externalstorage.documents/tree/primary%3ADownload',
+                'content://com.android.externalstorage.documents/document/primary%3ADownload',
             comicIds: const <int>[905],
             exportType: exportTypeCbz,
           ),
@@ -1606,6 +1626,373 @@ void main() {
       },
     );
   });
+
+  group('CBZ ComicInfo.xml metadata embedding', () {
+    test(
+      'embeds ComicInfo v2.0 fields with XML escaping and control-char stripping',
+      () async {
+        final storageRoot = await createTempDir('comicinfo_storage_');
+        final outDir = await createTempDir('comicinfo_out_');
+        await initStorage(root: storageRoot.path);
+
+        final p0 = await writePageFile('downloads/701/0.jpg', _sampleJpegBytes);
+        final p1 = await writePageFile('downloads/701/1.jpg', _sampleJpegBytes);
+
+        await seedComic(
+          id: 701,
+          title: 'Tom & Jerry <Special> "1"\u0000\u0007',
+          host: 'https://mirror.example.invalid///',
+          description: "Line 1 & <tag> 'quote'\nLine 2\u000B\u001F",
+          labelsJson: jsonEncode(<String>['同人志', '汉化 & 精选']),
+          tagsJson: jsonEncode(<String>['tag<1>', 'tag"2"', '']),
+          pages: <_SeedPage>[
+            _SeedPage(pageIndex: 0, path: p0.path),
+            _SeedPage(pageIndex: 1, path: p1.path),
+          ],
+        );
+
+        await exportToDir(
+          folder: outDir.path,
+          comicIds: const <int>[701],
+          exportType: exportTypeCbz,
+        );
+
+        final outFiles = outDir.listSync().whereType<File>().toList();
+        expect(outFiles, hasLength(1));
+        final archive = ZipDecoder().decodeBytes(
+          await outFiles.single.readAsBytes(),
+          verify: true,
+        );
+        final comicInfoEntry = archive.files.firstWhere(
+          (f) => f.name == 'ComicInfo.xml',
+        );
+        final xml = utf8.decode(comicInfoEntry.readBytes()!);
+
+        expect(xml, startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+        expect(
+          xml,
+          contains(
+            '<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+            'xmlns:xsd="http://www.w3.org/2001/XMLSchema">',
+          ),
+        );
+        expect(
+          xml,
+          contains(
+            '<Title>Tom &amp; Jerry &lt;Special&gt; &quot;1&quot;</Title>',
+          ),
+        );
+        expect(
+          xml,
+          contains(
+            '<Summary>Line 1 &amp; &lt;tag&gt; &apos;quote&apos;\nLine 2</Summary>',
+          ),
+        );
+        expect(xml, contains('<Genre>同人志, 汉化 &amp; 精选</Genre>'));
+        expect(xml, contains('<Tags>tag&lt;1&gt;, tag&quot;2&quot;</Tags>'));
+        expect(xml, contains('<PageCount>2</PageCount>'));
+        expect(
+          xml,
+          contains(
+            '<Web>https://mirror.example.invalid/photos-index-aid-701.html</Web>',
+          ),
+        );
+        expect(
+          xml.codeUnits.any(
+            (c) => c < 0x20 && c != 0x09 && c != 0x0A && c != 0x0D,
+          ),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'omits empty optional elements, tolerates malformed JSON, and omits ComicInfo.xml in ZIP',
+      () async {
+        final storageRoot = await createTempDir('comicinfo_empty_storage_');
+        final outDir = await createTempDir('comicinfo_empty_out_');
+        await initStorage(root: storageRoot.path);
+
+        final p0 = await writePageFile('downloads/702/0.jpg', _sampleJpegBytes);
+        await seedComic(
+          id: 702,
+          title: 'Minimal Comic',
+          host: 'ftp://unsupported.invalid',
+          description: '   ',
+          labelsJson: '{bad json',
+          tagsJson: 'not-a-list',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: p0.path)],
+        );
+
+        await exportToDir(
+          folder: outDir.path,
+          comicIds: const <int>[702],
+          exportType: exportTypeCbz,
+        );
+        await exportToDir(
+          folder: outDir.path,
+          comicIds: const <int>[702],
+          exportType: exportTypeZip,
+        );
+
+        final cbzArchive = ZipDecoder().decodeBytes(
+          await File(p.join(outDir.path, 'Minimal Comic.cbz')).readAsBytes(),
+          verify: true,
+        );
+        final xml = utf8.decode(
+          cbzArchive.files
+              .firstWhere((f) => f.name == 'ComicInfo.xml')
+              .readBytes()!,
+        );
+        expect(xml, contains('<Title>Minimal Comic</Title>'));
+        expect(xml, contains('<PageCount>1</PageCount>'));
+        expect(xml, isNot(contains('<Summary>')));
+        expect(xml, isNot(contains('<Genre>')));
+        expect(xml, isNot(contains('<Tags>')));
+        expect(xml, isNot(contains('<Web>')));
+
+        final zipArchive = ZipDecoder().decodeBytes(
+          await File(
+            p.join(outDir.path, 'Minimal Comic.jpegs.zip'),
+          ).readAsBytes(),
+          verify: true,
+        );
+        expect(
+          zipArchive.files.any((f) => f.name == 'ComicInfo.xml'),
+          isFalse,
+          reason: '.jpegs.zip must not contain ComicInfo.xml',
+        );
+      },
+    );
+  });
+
+  group('Android SAF export staging and streaming', () {
+    const safTreeUri =
+        'content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fwnacg';
+
+    test(
+      'stages in app-private storage, streams to SAF with conflict numbering, and deletes temp files',
+      () async {
+        final storageRoot = await createTempDir('saf_storage_');
+        final safTargetDir = await createTempDir('saf_target_');
+        await initStorage(root: storageRoot.path);
+
+        final p1 = await writePageFile('downloads/801/0.jpg', _sampleJpegBytes);
+        final p2 = await writePageFile('downloads/802/0.jpg', _sampleJpegBytes);
+        await seedComic(
+          id: 801,
+          title: 'Same SAF Title',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: p1.path)],
+        );
+        await seedComic(
+          id: 802,
+          title: 'Same SAF Title',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: p2.path)],
+        );
+
+        final bridge = _FakeSafExportBridge(targetDir: safTargetDir);
+        debugSafExportBridgeOverride = bridge;
+
+        await exportToDir(
+          folder: safTreeUri,
+          comicIds: const <int>[801, 802],
+          exportType: exportTypeCbz,
+        );
+
+        final writtenNames =
+            safTargetDir.listSync().map((e) => p.basename(e.path)).toList()
+              ..sort();
+        expect(
+          writtenNames,
+          equals(<String>['Same SAF Title (1).cbz', 'Same SAF Title.cbz']),
+        );
+
+        // Staged temp directory must have zero leftover temp files.
+        final stagingDir = Directory(p.join(dataDir.path, '.export_staging'));
+        expect(
+          stagingDir.existsSync()
+              ? stagingDir.listSync()
+              : const <FileSystemEntity>[],
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'cancelling mid-SAF-export deletes partial SAF file and staged temp while preserving completed comic',
+      () async {
+        final storageRoot = await createTempDir('saf_cancel_storage_');
+        final safTargetDir = await createTempDir('saf_cancel_target_');
+        await initStorage(root: storageRoot.path);
+
+        final p1 = await writePageFile('downloads/811/0.jpg', _sampleJpegBytes);
+        final p2 = await writePageFile('downloads/812/0.jpg', _sampleJpegBytes);
+        await seedComic(
+          id: 811,
+          title: 'First SAF Comic',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: p1.path)],
+        );
+        await seedComic(
+          id: 812,
+          title: 'Second SAF Comic',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: p2.path)],
+        );
+
+        final token = ExportCancelToken();
+        final bridge = _FakeSafExportBridge(
+          targetDir: safTargetDir,
+          onWriteStart: (int callIndex, String transferId) {
+            if (callIndex == 2) {
+              token.cancel();
+            }
+          },
+        );
+        debugSafExportBridgeOverride = bridge;
+
+        await expectLater(
+          () => exportToDir(
+            folder: safTreeUri,
+            comicIds: const <int>[811, 812],
+            exportType: exportTypeCbz,
+            cancelToken: token,
+          ),
+          throwsA(
+            isA<ExportCancelledException>().having(
+              (e) => e.completedCount,
+              'completedCount',
+              1,
+            ),
+          ),
+        );
+
+        final writtenNames =
+            safTargetDir.listSync().map((e) => p.basename(e.path)).toList()
+              ..sort();
+        expect(writtenNames, equals(<String>['First SAF Comic.cbz']));
+        final stagingDir = Directory(p.join(dataDir.path, '.export_staging'));
+        expect(
+          stagingDir.existsSync()
+              ? stagingDir.listSync()
+              : const <FileSystemEntity>[],
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'fails cleanly before staging when SAF permission is revoked',
+      () async {
+        final storageRoot = await createTempDir('saf_revoked_storage_');
+        final safTargetDir = await createTempDir('saf_revoked_target_');
+        await initStorage(root: storageRoot.path);
+
+        final p1 = await writePageFile('downloads/821/0.jpg', _sampleJpegBytes);
+        await seedComic(
+          id: 821,
+          title: 'Revoked SAF Comic',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: p1.path)],
+        );
+
+        debugSafExportBridgeOverride = _FakeSafExportBridge(
+          targetDir: safTargetDir,
+          accessible: false,
+          inaccessibleReason: 'revoked',
+        );
+
+        await expectLater(
+          () => exportToDir(
+            folder: safTreeUri,
+            comicIds: const <int>[821],
+            exportType: exportTypeCbz,
+          ),
+          throwsA(
+            isA<ExportException>().having(
+              (e) => e.message,
+              'message',
+              contains('Android SAF export folder access revoked'),
+            ),
+          ),
+        );
+        expect(safTargetDir.listSync(), isEmpty);
+      },
+    );
+  });
+}
+
+class _FakeSafExportBridge implements SafExportBridge {
+  _FakeSafExportBridge({
+    required this.targetDir,
+    this.accessible = true,
+    this.inaccessibleReason,
+    this.onWriteStart,
+  });
+
+  final Directory targetDir;
+  bool accessible;
+  String? inaccessibleReason;
+  final void Function(int callIndex, String transferId)? onWriteStart;
+  final Set<String> cancelledTransfers = <String>{};
+  int writeCalls = 0;
+
+  @override
+  Future<SafPickedTree?> pickTree({String? previousTreeUri}) async => null;
+
+  @override
+  Future<SafTreeAccessResult> checkTreeAccess(String treeUri) async {
+    return SafTreeAccessResult(
+      accessible: accessible,
+      displayLabel: 'Download / wnacg',
+      reason: accessible ? null : (inaccessibleReason ?? 'revoked'),
+    );
+  }
+
+  @override
+  Future<bool> releaseTree(String treeUri) async => true;
+
+  @override
+  Future<SafWriteResult> writeFileToTree({
+    required String treeUri,
+    required String sourcePath,
+    required String baseName,
+    required String extension,
+    required String mimeType,
+    required String transferId,
+  }) async {
+    writeCalls++;
+    onWriteStart?.call(writeCalls, transferId);
+    if (cancelledTransfers.contains(transferId)) {
+      throw PlatformException(code: 'SAF_CANCELLED', message: 'Cancelled');
+    }
+    var suffix = 0;
+    late File dest;
+    while (true) {
+      final candidate = suffix == 0
+          ? '$baseName$extension'
+          : '$baseName ($suffix)$extension';
+      dest = File(p.join(targetDir.path, candidate));
+      if (!dest.existsSync()) {
+        break;
+      }
+      suffix++;
+    }
+    await File(sourcePath).copy(dest.path);
+    if (cancelledTransfers.contains(transferId)) {
+      if (dest.existsSync()) {
+        await dest.delete();
+      }
+      throw PlatformException(code: 'SAF_CANCELLED', message: 'Cancelled');
+    }
+    return SafWriteResult(
+      documentUri:
+          '$treeUri/document/${Uri.encodeComponent(p.basename(dest.path))}',
+      fileName: p.basename(dest.path),
+    );
+  }
+
+  @override
+  Future<void> cancelTransfer(String transferId) async {
+    cancelledTransfers.add(transferId);
+  }
 }
 
 class _SeedPage {
