@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io' show HandshakeException, HttpException, SocketException;
 
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' show ClientException;
 import 'package:sqflite/sqflite.dart' show Database, DatabaseException;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart' as storage;
@@ -19,22 +20,10 @@ import 'recommend_store.dart';
 import 'tag_engine.dart';
 import 'whole_folder_scan.dart';
 
-/// Raised when the user tries to read official folders without an active login.
-class RecommendFolderNotLoggedInException implements Exception {
-  const RecommendFolderNotLoggedInException();
-
-  @override
-  String toString() => '请先登录官网账号后再选择收藏夹生成本地快照';
-}
-
-/// Raised when login state, account, or host changed while an explicit folder
-/// request was in flight, preventing cross-account data leakage.
-class RecommendFolderSessionChangedException implements Exception {
-  const RecommendFolderSessionChangedException();
-
-  @override
-  String toString() => '登录状态或分流已变更，已中止本次收藏夹读取';
-}
+export 'folder_analysis_task.dart'
+    show
+        RecommendFolderNotLoggedInException,
+        RecommendFolderSessionChangedException;
 
 /// Immutable view snapshot rendered by [RecommendScreen].
 class RecommendViewSnapshot {
@@ -2043,7 +2032,7 @@ class TagRecommendController extends ChangeNotifier {
     if (error is site.SiteHttpException) {
       return error.statusCode != 404 && error.statusCode != 410;
     }
-    if (error.runtimeType.toString() == 'ClientException') {
+    if (error is ClientException) {
       return true;
     }
     if (error is StateError) {

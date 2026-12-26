@@ -18,7 +18,12 @@ import 'package:crypto/crypto.dart';
 const int cloudSyncDataKeyLength = 32;
 
 const String _wrapAadText = 'wnacg.cloud_sync.wrap.v1';
+const String _wrapPassphraseAadText = 'wnacg.cloud_sync.wrap.passphrase.v3';
 const String _pairAadText = 'wnacg.cloud_sync.pair.v1';
+
+const int cloudSyncPassphraseMinLength = 8;
+const int cloudSyncPassphrasePbkdf2Iterations = 100000;
+const int cloudSyncPassphraseSaltLength = 16;
 
 /// Crockford Base32 without I, L, O, U. Thirty-two symbols, five bits each.
 const String cloudSyncRecoveryAlphabet = '0123456789ABCDEFGHJKMNPQRSTUVWXYZ';
@@ -88,25 +93,75 @@ Uint8List decodeRecoveryCode(String raw) {
   return bytes;
 }
 
+/// Returns true when [raw] matches the canonical generated `WNCG-XXXX-...`
+/// Base32 recovery code format (case-, space-, and dash-insensitive).
+bool isFormattedRecoveryCode(String raw) {
+  try {
+    decodeRecoveryCode(raw);
+    return true;
+  } on CloudSyncCryptoException {
+    return false;
+  }
+}
+
 Uint8List wrapDataKey({
   required Uint8List dataKey,
   required String recoveryCode,
   Random? random,
 }) {
   _requireDataKey(dataKey);
-  final wrappingKey = _recoveryWrappingKey(recoveryCode);
-  // includeNonce stores the 24-byte nonce after the version byte.
-  // XChaCha cannot unwrap a data key unless that nonce travels with it.
+  final trimmed = recoveryCode.trim();
+  if (isFormattedRecoveryCode(trimmed)) {
+    final wrappingKey = _recoveryWrappingKey(trimmed);
+    // includeNonce stores the 24-byte nonce after the version byte.
+    // XChaCha cannot unwrap a data key unless that nonce travels with it.
+    final sealed = aeadXChaCha20Poly1305Encrypt(
+      key: wrappingKey,
+      nonce: cloudSyncRandomBytes(24, random: random),
+      plaintext: dataKey,
+      aad: Uint8List.fromList(utf8.encode(_wrapAadText)),
+      includeNonce: true,
+    );
+    final out = Uint8List(1 + sealed.length);
+    out[0] = 1;
+    out.setRange(1, out.length, sealed);
+    return out;
+  }
+  return wrapDataKeyForPassphrase(
+    dataKey: dataKey,
+    passphrase: trimmed,
+    random: random,
+  );
+}
+
+/// Wraps [dataKey] using a user-chosen custom passphrase hardened with a
+/// per-wrap random 16-byte salt and PBKDF2-HMAC-SHA256.
+/// Layout: `version(3) | salt(16) | nonce(24) | ciphertext | tag(16)`.
+Uint8List wrapDataKeyForPassphrase({
+  required Uint8List dataKey,
+  required String passphrase,
+  Random? random,
+}) {
+  _requireDataKey(dataKey);
+  final normalized = passphrase.trim();
+  if (normalized.runes.length < cloudSyncPassphraseMinLength) {
+    throw const CloudSyncCryptoException('自定义口令至少需要 $cloudSyncPassphraseMinLength 位');
+  }
+  final salt = cloudSyncRandomBytes(
+    cloudSyncPassphraseSaltLength,
+    random: random,
+  );
   final sealed = aeadXChaCha20Poly1305Encrypt(
-    key: wrappingKey,
+    key: _passphraseWrappingKey(normalized, salt),
     nonce: cloudSyncRandomBytes(24, random: random),
     plaintext: dataKey,
-    aad: Uint8List.fromList(utf8.encode(_wrapAadText)),
+    aad: Uint8List.fromList(utf8.encode(_wrapPassphraseAadText)),
     includeNonce: true,
   );
-  final out = Uint8List(1 + sealed.length);
-  out[0] = 1;
-  out.setRange(1, out.length, sealed);
+  final out = Uint8List(1 + salt.length + sealed.length);
+  out[0] = 3;
+  out.setRange(1, 1 + salt.length, salt);
+  out.setRange(1 + salt.length, out.length, sealed);
   return out;
 }
 
@@ -114,12 +169,39 @@ Uint8List unwrapDataKey({
   required Uint8List wrapped,
   required String recoveryCode,
 }) {
+  if (wrapped.isEmpty) {
+    throw CloudSyncCryptoException('数据密钥包裹已损坏');
+  }
+  final trimmed = recoveryCode.trim();
+  if (wrapped[0] == 3) {
+    final saltEnd = 1 + cloudSyncPassphraseSaltLength;
+    final nonceEnd = saltEnd + 24;
+    if (wrapped.length < nonceEnd + 16) {
+      throw CloudSyncCryptoException('数据密钥包裹已损坏');
+    }
+    if (trimmed.isEmpty) {
+      throw CloudSyncCryptoException('请输入恢复码或自定义口令');
+    }
+    final salt = wrapped.sublist(1, saltEnd);
+    try {
+      final key = aeadXChaCha20Poly1305Decrypt(
+        key: _passphraseWrappingKey(trimmed, salt),
+        nonce: wrapped.sublist(saltEnd, nonceEnd),
+        sealed: wrapped.sublist(nonceEnd),
+        aad: Uint8List.fromList(utf8.encode(_wrapPassphraseAadText)),
+      );
+      _requireDataKey(key);
+      return key;
+    } on CloudSyncCryptoException {
+      throw CloudSyncCryptoException('口令不正确或数据密钥包裹已损坏');
+    }
+  }
   if (wrapped.length < 1 + 24 + 16 || wrapped[0] != 1) {
     throw CloudSyncCryptoException('数据密钥包裹已损坏');
   }
   try {
     final key = aeadXChaCha20Poly1305Decrypt(
-      key: _recoveryWrappingKey(recoveryCode),
+      key: _recoveryWrappingKey(trimmed),
       nonce: wrapped.sublist(1, 25),
       sealed: wrapped.sublist(25),
       aad: Uint8List.fromList(utf8.encode(_wrapAadText)),
@@ -198,6 +280,18 @@ Uint8List _recoveryWrappingKey(String recoveryCode) {
     ikm: decodeRecoveryCode(recoveryCode),
     salt: utf8.encode('wnacg-cloud-sync-recovery-v1'),
     info: utf8.encode('data-key-wrap'),
+  );
+}
+
+Uint8List _passphraseWrappingKey(String passphrase, Uint8List salt) {
+  final domainSalt = BytesBuilder(copy: false)
+    ..add(utf8.encode('wnacg-cloud-sync-passphrase-v3:'))
+    ..add(salt);
+  return pbkdf2HmacSha256(
+    password: utf8.encode(passphrase),
+    salt: domainSalt.toBytes(),
+    iterations: cloudSyncPassphrasePbkdf2Iterations,
+    length: cloudSyncDataKeyLength,
   );
 }
 

@@ -13,6 +13,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show HandshakeException, HttpException, SocketException;
 
+import 'package:http/http.dart' show ClientException;
 import 'package:sqflite/sqflite.dart' show DatabaseException;
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/site.dart' as site;
@@ -27,8 +28,26 @@ import 'recommend_request_governor.dart'
         RecommendGovernorCircuitOpenException;
 import 'recommend_retry_after.dart' show folderAnalysisRetryAfter;
 import 'recommend_store.dart';
+import 'whole_folder_scan.dart' show WholeFolderTagLookupCancelledException;
 
 export 'recommend_retry_after.dart' show folderAnalysisRetryAfter;
+
+/// Raised when the user tries to read official folders without an active login.
+class RecommendFolderNotLoggedInException implements Exception {
+  const RecommendFolderNotLoggedInException();
+
+  @override
+  String toString() => '请先登录官网账号后再选择收藏夹生成本地快照';
+}
+
+/// Raised when login state, account, or host changed while an explicit folder
+/// request was in flight, preventing cross-account data leakage.
+class RecommendFolderSessionChangedException implements Exception {
+  const RecommendFolderSessionChangedException();
+
+  @override
+  String toString() => '登录状态或分流已变更，已中止本次收藏夹读取';
+}
 
 /// Independent SQLite `properties` key for recoverable folder analysis task
 /// state. Isolated from `lab_tag_recommend_v1` and `lab_folder_tags_v52`.
@@ -439,11 +458,10 @@ const Duration _backoffPollStep = Duration(milliseconds: 100);
 /// redirects, parse/format errors, 4xx, storage errors, cancellation, or state
 /// errors.
 bool isRetryableFolderAnalysisError(Object error) {
-  final typeName = error.runtimeType.toString();
-  if (typeName == 'RecommendFolderNotLoggedInException' ||
-      typeName == 'RecommendFolderSessionChangedException' ||
-      typeName == 'WholeFolderTagLookupCancelledException' ||
-      typeName == 'RecommendStorageException' ||
+  if (error is RecommendFolderNotLoggedInException ||
+      error is RecommendFolderSessionChangedException ||
+      error is WholeFolderTagLookupCancelledException ||
+      error is RecommendStorageException ||
       error is RecommendGovernorCircuitOpenException ||
       error is RecommendGovernorCancelledException ||
       error is RecommendGovernorBudgetExhaustedException ||
@@ -481,7 +499,7 @@ bool isRetryableFolderAnalysisError(Object error) {
       error is HttpException ||
       error is HandshakeException ||
       error is TimeoutException ||
-      typeName == 'ClientException') {
+      error is ClientException) {
     return true;
   }
   return false;
@@ -714,32 +732,29 @@ Future<T> runWithFolderAnalysisRetry<T>(
       error is HttpException ||
       error is HandshakeException ||
       error is TimeoutException ||
-      error.runtimeType.toString() == 'ClientException') {
+      error is ClientException) {
     return (
       kind: FolderAnalysisFailureKind.network,
       reason: '网络连接异常或超时，已保留进度，可稍后继续',
     );
   }
 
-  // Match known recommend auth/session exceptions by runtime type name so this
-  // module stays free of circular imports with recommend_controller.dart.
-  final typeName = error.runtimeType.toString();
-  if (typeName == 'RecommendFolderNotLoggedInException') {
+  if (error is RecommendFolderNotLoggedInException) {
     return (
       kind: FolderAnalysisFailureKind.loginExpired,
       reason: '请先登录官网账号后再分析收藏夹',
     );
   }
-  if (typeName == 'RecommendFolderSessionChangedException') {
+  if (error is RecommendFolderSessionChangedException) {
     return (
       kind: FolderAnalysisFailureKind.loginExpired,
       reason: '登录状态或分流已变更，已中止本次分析',
     );
   }
-  if (typeName == 'WholeFolderTagLookupCancelledException') {
+  if (error is WholeFolderTagLookupCancelledException) {
     return (kind: FolderAnalysisFailureKind.cancelled, reason: '已取消分析');
   }
-  if (typeName == 'RecommendStorageException' || error is DatabaseException) {
+  if (error is RecommendStorageException || error is DatabaseException) {
     return (
       kind: FolderAnalysisFailureKind.unrecoverable,
       reason: '本地存储数据异常，已保护原数据并中止分析',
@@ -801,7 +816,7 @@ Future<T> runWithFolderAnalysisRetry<T>(
       );
     }
   }
-  if (lower.contains('socketexception') ||
+  if (lower.contains('socket') ||
       lower.contains('timeout') ||
       lower.contains('connection') ||
       lower.contains('network') ||

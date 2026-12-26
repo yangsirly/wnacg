@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' show ClientException;
 import 'package:sqflite/sqflite.dart' show DatabaseException;
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/site.dart' as site;
@@ -11,9 +12,41 @@ import 'package:wnacg/lab/recommend/folder_analysis_task.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/lab/recommend/recommend_models.dart';
 import 'package:wnacg/lab/recommend/recommend_repository.dart';
+import 'package:wnacg/lab/recommend/recommend_request_governor.dart';
 import 'package:wnacg/lab/recommend/recommend_screen.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
+import 'package:wnacg/lab/recommend/whole_folder_scan.dart'
+    show WholeFolderTagLookupCancelledException;
 import 'package:wnacg/lab/shelf/shelf_models.dart';
+
+class _ObfNotLoggedIn extends RecommendFolderNotLoggedInException {
+  const _ObfNotLoggedIn();
+}
+
+class _ObfSessionChanged extends RecommendFolderSessionChangedException {
+  const _ObfSessionChanged();
+}
+
+class _ObfTagCancelled extends WholeFolderTagLookupCancelledException {
+  const _ObfTagCancelled();
+}
+
+class _ObfStorage extends RecommendStorageException {
+  const _ObfStorage()
+    : super(kind: RecommendStorageErrorKind.corruptJson, detail: 'corrupt');
+}
+
+class _ObfClient extends ClientException {
+  _ObfClient(super.message);
+}
+
+class _SpoofedSocketText implements Exception {
+  final String message;
+  const _SpoofedSocketText(this.message);
+
+  @override
+  String toString() => message;
+}
 
 class _FakeDatabaseException extends DatabaseException {
   _FakeDatabaseException(super.message);
@@ -1066,5 +1099,75 @@ void main() {
       expect(attempts, 1);
       expect(onCancelledCalled, isTrue);
     });
+  });
+
+  group('obfuscation-safe strong-type error classification', () {
+    test(
+      'matches typed exceptions even when runtimeType is renamed/subclassed',
+      () {
+        expect(
+          classifyFolderAnalysisFailure(const _ObfNotLoggedIn()).kind,
+          FolderAnalysisFailureKind.loginExpired,
+        );
+        expect(
+          classifyFolderAnalysisFailure(const _ObfSessionChanged()).kind,
+          FolderAnalysisFailureKind.loginExpired,
+        );
+        expect(
+          classifyFolderAnalysisFailure(const _ObfTagCancelled()).kind,
+          FolderAnalysisFailureKind.cancelled,
+        );
+        expect(
+          classifyFolderAnalysisFailure(
+            const _ObfStorage(),
+            stage: FolderAnalysisStage.fetchingTags,
+          ).kind,
+          FolderAnalysisFailureKind.unrecoverable,
+        );
+        expect(
+          classifyFolderAnalysisFailure(_ObfClient('reset by peer')).kind,
+          FolderAnalysisFailureKind.network,
+        );
+
+        expect(isRetryableFolderAnalysisError(const _ObfNotLoggedIn()), isFalse);
+        expect(
+          isRetryableFolderAnalysisError(const _ObfSessionChanged()),
+          isFalse,
+        );
+        expect(
+          isRetryableFolderAnalysisError(const _ObfTagCancelled()),
+          isFalse,
+        );
+        expect(isRetryableFolderAnalysisError(const _ObfStorage()), isFalse);
+        expect(
+          isRetryableFolderAnalysisError(_ObfClient('reset by peer')),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'still maps generic socket semantics without depending on class name',
+      () {
+        expect(
+          classifyFolderAnalysisFailure(
+            const _SpoofedSocketText('low-level socket reset'),
+          ).kind,
+          FolderAnalysisFailureKind.network,
+        );
+        expect(
+          sanitizeWideSiteError(
+            TimeoutException('timed out'),
+            retryAfterCap: const Duration(seconds: 30),
+            challengeMessage: 'challenge',
+            crossOriginMessage: 'cross',
+            parseMessage: 'parse',
+            timeoutMessage: 'timeout',
+            fallbackMessage: 'fallback',
+          ),
+          'timeout',
+        );
+      },
+    );
   });
 }

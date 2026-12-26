@@ -256,6 +256,34 @@ class CloudSyncCryptoWorker {
     );
     return result.materialize().asUint8List();
   }
+
+  Future<Uint8List> wrapDataKeyWithSecret({
+    required Uint8List dataKey,
+    required String secret,
+  }) async {
+    final result = await _runner(
+      _wrapDataKeyTask,
+      _PairCodeRequest(
+        bytes: TransferableTypedData.fromList(<TypedData>[dataKey]),
+        code: secret,
+      ),
+    );
+    return result.materialize().asUint8List();
+  }
+
+  Future<Uint8List> unwrapDataKeyWithSecret({
+    required Uint8List wrapped,
+    required String secret,
+  }) async {
+    final result = await _runner(
+      _unwrapDataKeyTask,
+      _PairCodeRequest(
+        bytes: TransferableTypedData.fromList(<TypedData>[wrapped]),
+        code: secret,
+      ),
+    );
+    return result.materialize().asUint8List();
+  }
 }
 
 class _OpenEnvelopeRequest {
@@ -451,6 +479,22 @@ TransferableTypedData _unwrapPairCodeTask(_PairCodeRequest request) {
   final key = unwrapDataKeyForPairCode(
     wrapped: request.bytes.materialize().asUint8List(),
     code: request.code,
+  );
+  return TransferableTypedData.fromList(<TypedData>[key]);
+}
+
+TransferableTypedData _wrapDataKeyTask(_PairCodeRequest request) {
+  final wrapped = wrapDataKey(
+    dataKey: request.bytes.materialize().asUint8List(),
+    recoveryCode: request.code,
+  );
+  return TransferableTypedData.fromList(<TypedData>[wrapped]);
+}
+
+TransferableTypedData _unwrapDataKeyTask(_PairCodeRequest request) {
+  final key = unwrapDataKey(
+    wrapped: request.bytes.materialize().asUint8List(),
+    recoveryCode: request.code,
   );
   return TransferableTypedData.fromList(<TypedData>[key]);
 }

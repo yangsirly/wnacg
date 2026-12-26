@@ -13,8 +13,10 @@ import 'package:wnacg/backend/cloud_sync/cloud_sync_crypto.dart';
 /// the recovery code can unwrap the data key without a fifth API.
 const int cloudSyncPlainLimitBytes = 2 * 1024 * 1024;
 const int cloudSyncHistoryPlainLimitBytes = 4 * 1024 * 1024;
+const int cloudSyncEnvelopeFlagPlaintextGzip = 1;
 const int _maxUncompressedBytes = 8 * 1024 * 1024;
 final ZLibEncoder _envelopeGzipEncoder = ZLibEncoder(gzip: true, level: 0);
+final ZLibEncoder _plaintextGzipEncoder = ZLibEncoder(gzip: true, level: 6);
 
 class OpenedCloudSyncEnvelope {
   final Uint8List plaintext;
@@ -39,11 +41,17 @@ Uint8List sealCloudSyncEnvelope({
   if (plaintext.length > limit) {
     throw CloudSyncCryptoException('同步内容超过单桶大小上限');
   }
+  final compressed = _plaintextGzipEncoder.convert(plaintext);
+  final usePlaintextGzip = compressed.length < plaintext.length;
+  final bodyToEncrypt = usePlaintextGzip
+      ? Uint8List.fromList(compressed)
+      : Uint8List.fromList(plaintext);
+  final flags = usePlaintextGzip ? cloudSyncEnvelopeFlagPlaintextGzip : 0;
   final nonce = cloudSyncRandomBytes(24, random: random);
   final sealed = aeadXChaCha20Poly1305Encrypt(
     key: dataKey,
     nonce: nonce,
-    plaintext: Uint8List.fromList(plaintext),
+    plaintext: bodyToEncrypt,
     aad: bucketAad(bucket),
   );
   final tag = sealed.sublist(sealed.length - 16);
@@ -55,7 +63,7 @@ Uint8List sealCloudSyncEnvelope({
   final env = BytesBuilder(copy: false)
     ..add(utf8.encode('WNCS'))
     ..addByte(1)
-    ..addByte(0)
+    ..addByte(flags)
     ..addByte((wrap.length >> 8) & 0xff)
     ..addByte(wrap.length & 0xff)
     ..add(wrap)
@@ -76,6 +84,10 @@ OpenedCloudSyncEnvelope openCloudSyncEnvelope({
       raw[4] != 1) {
     throw CloudSyncCryptoException('密文已被篡改或密钥不正确');
   }
+  final flags = raw[5];
+  if ((flags & ~cloudSyncEnvelopeFlagPlaintextGzip) != 0) {
+    throw CloudSyncCryptoException('密文已被篡改或密钥不正确');
+  }
   final wrapLen = (raw[6] << 8) | raw[7];
   final wrapStart = 8;
   final wrapEnd = wrapStart + wrapLen;
@@ -90,12 +102,15 @@ OpenedCloudSyncEnvelope openCloudSyncEnvelope({
   final sealed = Uint8List(ciphertext.length + 16)
     ..setRange(0, ciphertext.length, ciphertext)
     ..setRange(ciphertext.length, ciphertext.length + 16, tag);
-  final plaintext = aeadXChaCha20Poly1305Decrypt(
+  final decrypted = aeadXChaCha20Poly1305Decrypt(
     key: dataKey,
     nonce: nonce,
     sealed: sealed,
     aad: bucketAad(bucket),
   );
+  final plaintext = (flags & cloudSyncEnvelopeFlagPlaintextGzip) != 0
+      ? _gunzip(decrypted)
+      : decrypted;
   return OpenedCloudSyncEnvelope(plaintext: plaintext, wrappedKey: wrappedKey);
 }
 

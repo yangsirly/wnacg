@@ -2013,7 +2013,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(wnacg_sync.HISTORY_DOWNLOAD_CONCURRENCY, 2)
         self.assertEqual(wnacg_sync.BUCKET_DOWNLOAD_CONCURRENCY, 4)
         self.assertEqual(wnacg_sync.DOWNLOAD_GATE_TIMEOUT_SECONDS, 5.0)
-        self.assertEqual(wnacg_sync.DOWNLOAD_BODY_DEADLINE_SECONDS, 30.0)
+        self.assertEqual(wnacg_sync.DOWNLOAD_BODY_DEADLINE_SECONDS, 45.0)
 
         grant = self.login(origin="https://gate.example", name="gate")
         token = grant["token"]

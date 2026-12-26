@@ -93,7 +93,7 @@ class CloudSyncClient {
     http.Client? httpClient,
     Future<String?> Function()? tokenReader,
     CloudSyncCryptoTaskRunner cryptoRunner = cloudSyncIsolateCryptoRunner,
-    this.timeout = const Duration(seconds: 20),
+    this.timeout = const Duration(seconds: 45),
   }) : _base = Uri.parse(validateAndReturn(baseUrl)),
        _http = httpClient ?? http.Client(),
        _ownsClient = httpClient == null,
@@ -596,6 +596,21 @@ String _describeTransportError(Object error) {
     return '无法连接同步服务（网络异常）';
   }
   if (error is http.ClientException) {
+    final msg = error.message.toLowerCase();
+    if (msg.contains('connection closed') ||
+        msg.contains('closed before full header') ||
+        msg.contains('closed while receiving')) {
+      return '无法连接同步服务（连接意外关闭）';
+    }
+    if (msg.contains('reset') || msg.contains('broken pipe')) {
+      return '无法连接同步服务（连接被重置）';
+    }
+    if (msg.contains('write failed')) {
+      return '无法连接同步服务（上传写入中断）';
+    }
+    if (msg.contains('abort') || msg.contains('cancel')) {
+      return '无法连接同步服务（请求已中止）';
+    }
     return '无法连接同步服务（网络请求异常）';
   }
   return '无法连接同步服务（${error.runtimeType}）';

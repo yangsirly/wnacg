@@ -15,6 +15,11 @@ const int cloudSyncBucketUploadConcurrency = 2;
 const int cloudSyncHistoryUploadConcurrency = 1;
 const int cloudSyncBucketDownloadConcurrency = 4;
 
+const String _cloudKeyMismatchPassphraseMessage =
+    '云端已存在其他密钥加密的数据（口令或恢复码不正确），已阻止上传以避免数据分裂。请重新输入原口令/恢复码，或确认用当前新口令覆盖云端全部旧数据。';
+const String _cloudKeyMismatchRandomMessage =
+    '云端已存在其他密钥加密的数据，已阻止生成新密钥上传以避免数据分裂。请输入原口令/恢复码恢复，或确认用当前新密钥覆盖云端全部旧数据。';
+
 class CloudSyncController extends CloudSyncScreenModel {
   CloudSyncController({
     required this.secrets,
@@ -47,6 +52,8 @@ class CloudSyncController extends CloudSyncScreenModel {
   Future<void> _applyLock = Future<void>.value();
   Uint8List? _dataKey;
   Uint8List _wrappedKey = Uint8List(0);
+  Uint8List? _pendingDataKey;
+  Uint8List _pendingWrappedKey = Uint8List(0);
   final Map<String, int> _revs = <String, int>{};
   final Map<String, int> _syncedAt = <String, int>{};
   final Map<String, String> _errors = <String, String>{};
@@ -97,6 +104,10 @@ class CloudSyncController extends CloudSyncScreenModel {
     final login = await loginReader();
     loggedIn = login.loggedIn;
     nicename = login.nicename;
+    if (busy || _flushing) {
+      notifyListeners();
+      return;
+    }
     final snapshot = await local.read();
     _readMeta(snapshot.properties[cloudSyncDeviceMetaKey]);
     await _readSecrets();
@@ -155,15 +166,48 @@ class CloudSyncController extends CloudSyncScreenModel {
     }
     await _readSecrets();
     if (_dataKey == null) {
-      final randomKey = generateDataKey();
-      final code = generateRecoveryCode();
-      final wrapped = wrapDataKey(dataKey: randomKey, recoveryCode: code);
-      _dataKey = randomKey;
-      _wrappedKey = wrapped;
-      recoveryCode = code;
-      needsRecoveryConfirm = true;
-      await secrets.write(cloudSyncDataKeyName, base64Encode(randomKey));
-      await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
+      if (busy) {
+        return;
+      }
+      busy = true;
+      message = null;
+      notifyListeners();
+      try {
+        final randomKey = generateDataKey();
+        final code = generateRecoveryCode();
+        final wrapped = await _cryptoWorker.wrapDataKeyWithSecret(
+          dataKey: randomKey,
+          secret: code,
+        );
+        final remoteBuckets = await _withClient((client) async {
+          await _ensureSession(client: client);
+          return _probeCloudBuckets(client);
+        });
+        if (remoteBuckets.isNotEmpty) {
+          _pendingDataKey = randomKey;
+          _pendingWrappedKey = wrapped;
+          error = _cloudKeyMismatchRandomMessage;
+          message = null;
+          return;
+        }
+        await secrets.write(cloudSyncDataKeyName, base64Encode(randomKey));
+        await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
+        _dataKey = randomKey;
+        _wrappedKey = wrapped;
+        _clearPendingKey();
+        recoveryCode = code;
+        needsRecoveryConfirm = true;
+        enabled = true;
+        await _persistMeta();
+      } catch (error) {
+        message = null;
+        this.error = await _handleError(error);
+      } finally {
+        busy = false;
+        _publishBuckets();
+        notifyListeners();
+      }
+      return;
     }
     enabled = true;
     await _persistMeta();
@@ -172,6 +216,95 @@ class CloudSyncController extends CloudSyncScreenModel {
       _ensureTimer();
     }
     notifyListeners();
+  }
+
+  @override
+  Future<void> enableWithRecoveryCode(String recoveryCode) async {
+    await _guard(() async {
+      if (!loggedIn) {
+        throw const CloudSyncProtocolException('请先登录 wnacg 官网，再开启云同步');
+      }
+      validateCloudSyncBaseUrl(serverUrl);
+      final trimmed = recoveryCode.trim();
+      if (!isFormattedRecoveryCode(trimmed) &&
+          trimmed.runes.length < cloudSyncPassphraseMinLength) {
+        throw const CloudSyncCryptoException(
+          '自定义口令至少需要 $cloudSyncPassphraseMinLength 位',
+        );
+      }
+      await _readSecrets();
+      if (_dataKey == null) {
+        var reusedRemote = false;
+        await _withClient((client) async {
+          await _ensureSession(client: client);
+          final remoteBuckets = await _probeCloudBuckets(client);
+          if (remoteBuckets.isEmpty) {
+            return;
+          }
+          final wrapped = await _peekWrappedKeyFromBuckets(remoteBuckets);
+          Uint8List? unwrapped;
+          if (wrapped.isNotEmpty) {
+            try {
+              unwrapped = await _cryptoWorker.unwrapDataKeyWithSecret(
+                wrapped: wrapped,
+                secret: trimmed,
+              );
+            } on CloudSyncCryptoException {
+              unwrapped = null;
+            }
+          }
+          if (unwrapped == null) {
+            final candidateKey = generateDataKey();
+            final candidateWrapped = await _cryptoWorker.wrapDataKeyWithSecret(
+              dataKey: candidateKey,
+              secret: trimmed,
+            );
+            _pendingDataKey = candidateKey;
+            _pendingWrappedKey = candidateWrapped;
+            throw const CloudSyncCryptoException(
+              _cloudKeyMismatchPassphraseMessage,
+            );
+          }
+          await secrets.write(cloudSyncDataKeyName, base64Encode(unwrapped));
+          await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
+          _dataKey = unwrapped;
+          _wrappedKey = wrapped;
+          _clearPendingKey();
+          this.recoveryCode = null;
+          needsRecoveryConfirm = false;
+          enabled = true;
+          await _pullAll(uploadMerged: true, client: client);
+          reusedRemote = true;
+        });
+        if (reusedRemote) {
+          _armWrites();
+          _ensureTimer();
+          message = isFormattedRecoveryCode(trimmed)
+              ? '已自动复用云端密钥并合并同步'
+              : '已用自定义口令解开云端数据并合并同步';
+          return;
+        }
+      }
+      final key = _dataKey ?? generateDataKey();
+      final wrapped = await _cryptoWorker.wrapDataKeyWithSecret(
+        dataKey: key,
+        secret: trimmed,
+      );
+      await secrets.write(cloudSyncDataKeyName, base64Encode(key));
+      await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
+      _dataKey = key;
+      _wrappedKey = wrapped;
+      _clearPendingKey();
+      this.recoveryCode = null;
+      needsRecoveryConfirm = false;
+      enabled = true;
+      await _persistMeta();
+      _armWrites();
+      _ensureTimer();
+      message = isFormattedRecoveryCode(trimmed)
+          ? '已使用恢复码开启云同步'
+          : '已使用自定义口令开启云同步';
+    });
   }
 
   @override
@@ -197,24 +330,145 @@ class CloudSyncController extends CloudSyncScreenModel {
     await _guard(() async {
       await _withClient((client) async {
         await _ensureSession(client: client);
+        final trimmed = code.trim();
         var wrapped = _wrappedKey;
-        if (wrapped.isEmpty) {
-          wrapped = await _wrappedKeyFromCloud(client: client);
+        Uint8List? key;
+        if (wrapped.isNotEmpty) {
+          try {
+            key = await _cryptoWorker.unwrapDataKeyWithSecret(
+              wrapped: wrapped,
+              secret: trimmed,
+            );
+          } on CloudSyncCryptoException {
+            key = null;
+          }
         }
-        if (wrapped.isEmpty) {
-          throw const CloudSyncCryptoException('云端还没有可恢复的数据密钥');
+        if (key == null) {
+          final cloudWrapped = await _wrappedKeyFromCloud(client: client);
+          if (cloudWrapped.isNotEmpty) {
+            wrapped = cloudWrapped;
+          }
+          if (wrapped.isEmpty) {
+            throw const CloudSyncCryptoException('云端还没有可恢复的数据密钥');
+          }
+          key = await _cryptoWorker.unwrapDataKeyWithSecret(
+            wrapped: wrapped,
+            secret: trimmed,
+          );
         }
-        final key = unwrapDataKey(wrapped: wrapped, recoveryCode: code.trim());
-        _dataKey = key;
-        _wrappedKey = wrapped;
         await secrets.write(cloudSyncDataKeyName, base64Encode(key));
         await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
+        _dataKey = key;
+        _wrappedKey = wrapped;
+        _clearPendingKey();
         needsRecoveryConfirm = false;
         recoveryCode = null;
         enabled = true;
         await _pullAll(uploadMerged: true, client: client);
       });
-      message = '已用恢复码解开云端数据';
+      message = isFormattedRecoveryCode(code.trim())
+          ? '已用恢复码解开云端数据'
+          : '已用自定义口令解开云端数据';
+    });
+  }
+
+  @override
+  Future<void> overwriteCloudWithCurrentKey() async {
+    await _guard(() async {
+      if (!loggedIn) {
+        throw const CloudSyncProtocolException('请先登录 wnacg 官网');
+      }
+      validateCloudSyncBaseUrl(serverUrl);
+      await _readSecrets();
+      if (_dataKey == null && _pendingDataKey != null) {
+        final key = _pendingDataKey!;
+        final wrapped = _pendingWrappedKey;
+        await secrets.write(cloudSyncDataKeyName, base64Encode(key));
+        if (wrapped.isNotEmpty) {
+          await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
+        }
+        _dataKey = key;
+        _wrappedKey = wrapped;
+        _clearPendingKey();
+        recoveryCode = null;
+        needsRecoveryConfirm = false;
+        enabled = true;
+      }
+      await _requireReadyConfig();
+      await _withClient((client) async {
+        await _ensureSession(client: client);
+        final remoteBuckets = await _probeCloudBuckets(client);
+        final snapshot = await local.read();
+        final exported = exportCloudSyncBuckets(
+          properties: snapshot.properties,
+          history: snapshot.history,
+          stamps: _stamps,
+          nowMs: _clock.now().millisecondsSinceEpoch,
+        );
+        _stamps = exported.stamps;
+        final toSeal = <CloudSyncSealDocumentInput>[];
+        for (final name in cloudSyncBucketNames) {
+          final localDoc = exported.buckets[name];
+          final hasLocal =
+              exported.bucketErrors[name] == null &&
+              !cloudSyncBucketIsEmpty(name, localDoc);
+          final hasRemote = (remoteBuckets[name]?.rev ?? 0) > 0;
+          if (hasLocal) {
+            toSeal.add(
+              CloudSyncSealDocumentInput(bucket: name, document: localDoc!),
+            );
+          } else if (hasRemote) {
+            final emptyDoc = (localDoc != null && localDoc.isNotEmpty)
+                ? localDoc
+                : _emptyBucketDocument(name);
+            toSeal.add(
+              CloudSyncSealDocumentInput(bucket: name, document: emptyDoc),
+            );
+          }
+        }
+        final sealedMap = await _cryptoWorker.sealDocuments(
+          documents: toSeal,
+          dataKey: _dataKey!,
+          wrappedKey: _wrappedKey,
+        );
+        try {
+          for (final input in toSeal) {
+            final name = input.bucket;
+            final prepared = sealedMap[name]!;
+            var rev = remoteBuckets[name]?.rev ?? 0;
+            var retries = 0;
+            while (true) {
+              try {
+                final saved = await client.putBucket(
+                  name: name,
+                  ciphertext: prepared.ciphertext!,
+                  ifMatch: rev,
+                  ciphertextSha256: prepared.ciphertextSha256,
+                  wireBodyBytes: prepared.wireBodyBytes,
+                );
+                _revs[name] = saved.rev;
+                _syncedAt[name] = saved.updatedAt > 0
+                    ? saved.updatedAt
+                    : _clock.now().millisecondsSinceEpoch;
+                _digests[name] = prepared.digest;
+                _errors.remove(name);
+                break;
+              } on CloudSyncConflict catch (conflict) {
+                if (retries >= cloudSyncConflictRetries) {
+                  _errors[name] = '连续冲突已停止，本地修改还在';
+                  throw const CloudSyncConflictExhausted('连续冲突已停止，本地修改还在');
+                }
+                retries++;
+                rev = conflict.remote.rev;
+              }
+            }
+          }
+        } finally {
+          await _persistMeta();
+        }
+      });
+      _clearPendingKey();
+      message = '已用当前口令/密钥覆盖云端数据';
     });
   }
 
@@ -247,6 +501,7 @@ class CloudSyncController extends CloudSyncScreenModel {
           code: code.trim(),
         );
         _dataKey = key;
+        _clearPendingKey();
         await secrets.write(cloudSyncDataKeyName, base64Encode(key));
         needsRecoveryConfirm = false;
         enabled = true;
@@ -318,6 +573,7 @@ class CloudSyncController extends CloudSyncScreenModel {
     await secrets.delete(cloudSyncWrappedKeyName);
     _dataKey = null;
     _wrappedKey = Uint8List(0);
+    _clearPendingKey();
     _revs.clear();
     _digests.clear();
     _errors.clear();
@@ -591,6 +847,8 @@ class CloudSyncController extends CloudSyncScreenModel {
           scheduler.noteSuccess(name);
         }
       } catch (error) {
+        final described = _describeError(error);
+        _errors[name] = described;
         if (isolateNonAuthErrors) {
           if (reportScheduler) {
             scheduler.noteFailure(name);
@@ -602,7 +860,6 @@ class CloudSyncController extends CloudSyncScreenModel {
               await secrets.delete(cloudSyncTokenName);
             }
           }
-          _errors[name] = _describeError(error);
         } else {
           firstError ??= error;
           stopRequested = true;
@@ -803,6 +1060,59 @@ class CloudSyncController extends CloudSyncScreenModel {
     }
   }
 
+  void _clearPendingKey() {
+    _pendingDataKey = null;
+    _pendingWrappedKey = Uint8List(0);
+  }
+
+  Future<Map<String, CloudSyncRemoteBucket>> _probeCloudBuckets(
+    CloudSyncClient client,
+  ) async {
+    final fetched = <String, CloudSyncRemoteBucket>{};
+    Object? firstError;
+    var stop = false;
+    await _runBoundedPool(
+      cloudSyncBucketNames,
+      concurrency: cloudSyncBucketDownloadConcurrency,
+      shouldStop: () => stop,
+      task: (name) async {
+        try {
+          final remote = await client.getBucket(name);
+          if (remote != null && remote.rev > 0) {
+            fetched[name] = remote;
+          }
+        } catch (error) {
+          firstError ??= error;
+          stop = true;
+        }
+      },
+    );
+    if (firstError != null) {
+      throw firstError!;
+    }
+    return fetched;
+  }
+
+  Future<Uint8List> _peekWrappedKeyFromBuckets(
+    Map<String, CloudSyncRemoteBucket> remoteBuckets,
+  ) async {
+    for (final name in cloudSyncBucketNames) {
+      final remote = remoteBuckets[name];
+      if (remote == null) {
+        continue;
+      }
+      try {
+        final raw = await _cryptoWorker.peekWrappedKey(remote.ciphertext);
+        if (raw.isNotEmpty) {
+          return raw;
+        }
+      } on CloudSyncCryptoException {
+        continue;
+      }
+    }
+    return Uint8List(0);
+  }
+
   Future<Uint8List> _wrappedKeyFromCloud({CloudSyncClient? client}) async {
     Future<Uint8List> run(CloudSyncClient activeClient) async {
       for (final name in cloudSyncBucketNames) {
@@ -993,6 +1303,38 @@ class CloudSyncConflictExhausted implements Exception {
 
   @override
   String toString() => message;
+}
+
+Map<String, Object?> _emptyBucketDocument(String name) {
+  switch (name) {
+    case 'settings':
+      return const <String, Object?>{'v': 1, 'keys': <String, Object?>{}};
+    case 'themes':
+      return const <String, Object?>{
+        'v': 1,
+        'light': '',
+        'dark': '',
+        'customs': '',
+      };
+    case 'recommend':
+      return const <String, Object?>{
+        'v': 1,
+        'enabled': false,
+        'styles': <String, Object?>{},
+      };
+    case 'recommend_folder':
+      return const <String, Object?>{'v': 1, 'styles': <String, Object?>{}};
+    case 'lists':
+      return const <String, Object?>{'v': 1, 'lists': <Object?>[]};
+    case 'shelf':
+      return const <String, Object?>{'v': 1, 'items': <String, Object?>{}};
+    case 'history':
+      return const <String, Object?>{'v': 1, 'items': <Object?>[]};
+    case 'discover':
+      return const <String, Object?>{'v': 1};
+    default:
+      return const <String, Object?>{'v': 1};
+  }
 }
 
 List<CloudSyncBucketStatus> _emptyBuckets() {

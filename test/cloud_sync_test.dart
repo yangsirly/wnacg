@@ -3903,7 +3903,7 @@ void main() {
           find.byKey(const Key('cloud_sync_recovery_input')),
           'WNCG-TEST',
         );
-        await tester.tap(find.text('用恢复码恢复'));
+        await tester.tap(find.text('用口令/恢复码恢复'));
         await tester.pumpAndSettle();
         expect(model.calls, contains('restoreCode:https://sync-five.example'));
 

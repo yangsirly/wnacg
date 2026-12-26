@@ -30,9 +30,16 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   );
   final FocusNode _urlFocusNode = FocusNode();
   final TextEditingController _recoveryInput = TextEditingController();
+  final FocusNode _recoveryInputFocus = FocusNode();
+  final TextEditingController _customPassphrase = TextEditingController();
+  final TextEditingController _customPassphraseConfirm =
+      TextEditingController();
   final TextEditingController _pairInput = TextEditingController();
   bool _urlTouched = false;
   String? _urlValidationError;
+  String? _customPassphraseError;
+  bool _obscureCustomPassphrase = true;
+  bool _pairingExpanded = false;
   bool _setupHelpExpanded = false;
   String? _copiedRecoveryCode;
   bool _loggingIn = false;
@@ -59,6 +66,9 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     _model.removeListener(_onModel);
     _url.dispose();
     _recoveryInput.dispose();
+    _recoveryInputFocus.dispose();
+    _customPassphrase.dispose();
+    _customPassphraseConfirm.dispose();
     _pairInput.dispose();
     super.dispose();
   }
@@ -268,6 +278,248 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
       return;
     }
     await _run(_model.restoreFromCloud, commitUrl: true);
+  }
+
+  Future<void> _enableWithCustomPassphrase() async {
+    final first = _customPassphrase.text.trim();
+    final second = _customPassphraseConfirm.text.trim();
+    if (first.isEmpty) {
+      setState(() {
+        _customPassphraseError = '请输入自定义口令或恢复码';
+      });
+      return;
+    }
+    if (first.runes.length < 8) {
+      setState(() {
+        _customPassphraseError = '口令至少需要 8 位字符';
+      });
+      return;
+    }
+    if (first != second) {
+      setState(() {
+        _customPassphraseError = '两次输入的口令不一致';
+      });
+      return;
+    }
+    setState(() {
+      _customPassphraseError = null;
+    });
+    await _run(() => _model.enableWithRecoveryCode(first), commitUrl: true);
+    if (!mounted || _model.error != null) {
+      return;
+    }
+    _customPassphrase.clear();
+    _customPassphraseConfirm.clear();
+  }
+
+  Future<void> _confirmOverwriteCloud() async {
+    if (_model.busy || !_model.enabled || _model.needsRecoveryConfirm) {
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        final colorScheme = Theme.of(dialogContext).colorScheme;
+        return AlertDialog(
+          title: const Text('确认用当前口令覆盖云端数据？'),
+          content: const Text(
+            '这将使用本机当前的口令/密钥和本地数据，直接覆盖云端全部同步桶。云端此前用旧口令加密且本机没有的数据将无法再通过旧口令恢复。请确认你要继续。',
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const Key('cloud_sync_overwrite_cancel'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('cloud_sync_overwrite_confirm'),
+              style: FilledButton.styleFrom(
+                backgroundColor: colorScheme.error,
+                foregroundColor: colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('确认覆盖云端'),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted || confirmed != true) {
+      return;
+    }
+    await _run(_model.overwriteCloudWithCurrentKey, commitUrl: true);
+  }
+
+  Widget _buildCustomPassphraseCard(
+    BuildContext context, {
+    required bool busy,
+  }) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      child: Container(
+        key: const Key('cloud_sync_custom_passphrase_card'),
+        decoration: BoxDecoration(
+          color: colorScheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: colorScheme.outlineVariant),
+        ),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text('设置同步口令（推荐）', style: theme.textTheme.titleSmall),
+            const SizedBox(height: 4),
+            Text(
+              '输入一个便于记忆的自定义口令（建议至少 8 位），在新设备上输入同一口令即可解密同步。',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('cloud_sync_custom_passphrase_input'),
+              controller: _customPassphrase,
+              enabled: !busy,
+              obscureText: _obscureCustomPassphrase,
+              decoration: InputDecoration(
+                labelText: '自定义口令 / 恢复码',
+                hintText: '至少 8 位字符',
+                errorText: _customPassphraseError,
+                suffixIcon: IconButton(
+                  tooltip: _obscureCustomPassphrase ? '显示口令' : '隐藏口令',
+                  onPressed: () {
+                    setState(() {
+                      _obscureCustomPassphrase = !_obscureCustomPassphrase;
+                    });
+                  },
+                  icon: Icon(
+                    _obscureCustomPassphrase
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                  ),
+                ),
+              ),
+              onChanged: (_) {
+                if (_customPassphraseError != null) {
+                  setState(() {
+                    _customPassphraseError = null;
+                  });
+                }
+              },
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('cloud_sync_custom_passphrase_confirm'),
+              controller: _customPassphraseConfirm,
+              enabled: !busy,
+              obscureText: _obscureCustomPassphrase,
+              decoration: const InputDecoration(labelText: '再次输入口令确认'),
+              onChanged: (_) {
+                if (_customPassphraseError != null) {
+                  setState(() {
+                    _customPassphraseError = null;
+                  });
+                }
+              },
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: FilledButton(
+                    key: const Key('cloud_sync_enable_with_passphrase'),
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(_enableWithCustomPassphrase()),
+                    child: const Text('使用此口令开启'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                OutlinedButton(
+                  key: const Key('cloud_sync_random_recovery_shortcut'),
+                  onPressed: busy ? null : () => unawaited(_toggle(true)),
+                  child: const Text('随机生成'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDecryptErrorRecoveryCard(
+    BuildContext context, {
+    required bool busy,
+  }) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Container(
+        key: const Key('cloud_sync_decrypt_error_card'),
+        decoration: BoxDecoration(
+          color: colorScheme.errorContainer.withValues(alpha: 0.35),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: colorScheme.error.withValues(alpha: 0.35)),
+        ),
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              '云端数据与本机口令不匹配',
+              style: theme.textTheme.titleSmall?.copyWith(
+                color: colorScheme.error,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '你可以重新输入正确的旧口令/恢复码来解密云端数据，或确认用当前本机口令和数据覆盖云端全部同步桶。',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurface,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                OutlinedButton(
+                  key: const Key('cloud_sync_retry_recovery_action'),
+                  onPressed: busy
+                      ? null
+                      : () {
+                          setState(() {
+                            _pairingExpanded = true;
+                          });
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted) {
+                              _recoveryInputFocus.requestFocus();
+                            }
+                          });
+                        },
+                  child: const Text('重新输入口令/恢复码'),
+                ),
+                FilledButton(
+                  key: const Key('cloud_sync_overwrite_cloud_action'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: colorScheme.error,
+                    foregroundColor: colorScheme.onError,
+                  ),
+                  onPressed: busy
+                      ? null
+                      : () => unawaited(_confirmOverwriteCloud()),
+                  child: const Text('用当前口令覆盖云端'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _confirmSignOut() async {
@@ -549,7 +801,11 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                           ? null
                           : (bool value) => unawaited(_toggle(value)),
                     ),
+                    if (!_model.enabled && _model.recoveryCode == null)
+                      _buildCustomPassphraseCard(context, busy: busy),
                     if (_model.recoveryCode != null) _recoveryPanel(busy: busy),
+                    if (_model.hasDecryptError)
+                      _buildDecryptErrorRecoveryCard(context, busy: busy),
                     if (_model.needsRecoveryConfirm &&
                         _model.recoveryCode == null)
                       const Padding(
@@ -564,9 +820,13 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                     const Divider(),
                     ExpansionTile(
                       key: const Key('cloud_sync_pairing_section'),
-                      initiallyExpanded: _model.pairCode != null,
+                      initiallyExpanded:
+                          _pairingExpanded || _model.pairCode != null,
+                      onExpansionChanged: (bool expanded) {
+                        _pairingExpanded = expanded;
+                      },
                       title: const Text('其他设备配对与恢复'),
-                      subtitle: const Text('生成 6 位配对码，或使用配对码/恢复码接入云端数据'),
+                      subtitle: const Text('生成 6 位配对码，或使用配对码/口令/恢复码接入云端数据'),
                       childrenPadding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
                       expandedCrossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
@@ -821,8 +1081,12 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         TextField(
           key: const Key('cloud_sync_recovery_input'),
           controller: _recoveryInput,
+          focusNode: _recoveryInputFocus,
           enabled: !busy,
-          decoration: const InputDecoration(labelText: '恢复码'),
+          decoration: const InputDecoration(
+            labelText: '恢复码或自定义口令',
+            hintText: '输入自定义口令或 WNCG-... 恢复码',
+          ),
         ),
         const SizedBox(height: 8),
         Align(
@@ -836,7 +1100,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                       commitUrl: true,
                     ),
                   ),
-            child: const Text('用恢复码恢复'),
+            child: const Text('用口令/恢复码恢复'),
           ),
         ),
       ],

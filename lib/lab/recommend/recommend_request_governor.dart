@@ -344,8 +344,7 @@ String sanitizeWideSiteError(
   if (error is site.SiteParseException || error is FormatException) {
     return parseMessage;
   }
-  if (error is TimeoutException ||
-      error.runtimeType.toString() == 'TimeoutException') {
+  if (error is TimeoutException) {
     return timeoutMessage;
   }
   return fallbackMessage;

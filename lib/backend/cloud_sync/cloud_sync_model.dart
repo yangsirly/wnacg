@@ -47,6 +47,9 @@ abstract class CloudSyncScreenModel extends ChangeNotifier {
   bool get busy;
   String? get recoveryCode;
   bool get needsRecoveryConfirm;
+  bool get hasDecryptError =>
+      error == '密文已被篡改或密钥不正确' ||
+      (error?.contains('云端已存在其他密钥加密的数据') ?? false);
   String? get message;
   String? get error;
   String? get viewLogCleanNotice;
@@ -56,8 +59,11 @@ abstract class CloudSyncScreenModel extends ChangeNotifier {
   Future<void> load();
   Future<void> setServerUrl(String url);
   Future<void> setEnabled(bool enabled);
+  Future<void> enableWithRecoveryCode(String recoveryCode) =>
+      setEnabled(true);
   Future<void> confirmRecoverySaved();
   Future<void> restoreWithRecoveryCode(String code);
+  Future<void> overwriteCloudWithCurrentKey() => syncNow();
   Future<void> showPairCode();
   Future<void> joinWithPairCode(String code);
   Future<void> syncNow();
