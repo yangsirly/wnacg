@@ -16,7 +16,10 @@ import 'discover_exclusion_bridge.dart';
 import 'discovery_mixer.dart';
 import 'recommend_controller.dart';
 import 'recommend_request_governor.dart'
-    show RecommendGovernorCancelledException, RecommendRequestGovernor;
+    show
+        RecommendGovernorCancelledException,
+        RecommendGovernorCircuitOpenException,
+        RecommendRequestGovernor;
 import 'tag_engine.dart';
 
 /// Maximum number of positive profile tags selected for one discovery batch.
@@ -495,6 +498,11 @@ Future<List<DiscoveryTagFetchOutcome>> fetchDiscoveryTagBatch(
           ),
         );
       } on RecommendGovernorCancelledException {
+        break;
+      } on RecommendGovernorCircuitOpenException catch (error) {
+        outcomes.add(
+          DiscoveryTagFetchOutcome(tag: req.tag, page: req.page, error: error),
+        );
         break;
       } catch (error) {
         outcomes.add(

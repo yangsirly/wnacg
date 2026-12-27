@@ -8,7 +8,7 @@ enum TwoPageDirection { leftToRight, rightToLeft }
 const _propertyName = "twoPageDirection";
 late TwoPageDirection _twoPageDirection;
 
-Future initTwoPageDirection() async {
+Future<void> initTwoPageDirection() async {
   _twoPageDirection = parseEnumValue(
     await methods.loadProperty(k: _propertyName),
     TwoPageDirection.values,
@@ -27,7 +27,12 @@ String twoPageDirectionName(TwoPageDirection direction) {
   }
 }
 
-Future chooseTwoPageDirection(BuildContext context) async {
+Future<void> setTwoPageDirection(TwoPageDirection value) async {
+  _twoPageDirection = value;
+  await methods.saveProperty(k: _propertyName, v: '$value');
+}
+
+Future<void> chooseTwoPageDirection(BuildContext context) async {
   await chooseAndSaveEnumConfig<TwoPageDirection>(
     context,
     title: "请选择双页方向",

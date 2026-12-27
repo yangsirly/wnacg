@@ -9,11 +9,11 @@ late int _downloadThreadCount;
 int get downloadThreadCount => _downloadThreadCount;
 const _values = [1, 2, 3, 4, 5];
 
-Future initDownloadThreadCount() async {
+Future<void> initDownloadThreadCount() async {
   _downloadThreadCount = await methods.getDownloadThread();
 }
 
-Future chooseDownloadThread(BuildContext context) async {
+Future<void> chooseDownloadThread(BuildContext context) async {
   int? value = await chooseListDialog(
     context,
     title: "选择下载线程数",

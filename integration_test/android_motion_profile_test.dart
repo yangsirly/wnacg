@@ -152,7 +152,9 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
     cache.configureImageCacheForTest(
       httpClientFactory: () {
         unexpectedImageNetworkAttempts++;
-        throw const SocketException('Offline motion profile: image HTTP disabled');
+        throw const SocketException(
+          'Offline motion profile: image HTTP disabled',
+        );
       },
     );
   });
@@ -318,8 +320,10 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
           expect(deepOffset, greaterThan(startOffset));
           return <String, Object?>{
             'tab': 'updates',
-            'decodedCovers':
-                _countDecodedRawImages(tester, of: find.byType(BrowserScreen)),
+            'decodedCovers': _countDecodedRawImages(
+              tester,
+              of: find.byType(BrowserScreen),
+            ),
             'startOffset': startOffset.round(),
             'midOffset': midOffset.round(),
             'deepOffset': deepOffset.round(),
@@ -329,6 +333,11 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
     );
 
     // 3. Reader Gallery page turns (real 400ms animateToPage with 720x1024 PNGs).
+    await _pumpUntil(
+      tester,
+      () => !hasPendingStorageWriteForTest,
+      label: 'storage_idle_before_gallery',
+    );
     await tester.runAsync(() async {
       await setNoReaderAnime(false);
       await setFullScreenShowPageNumber(true);
@@ -442,27 +451,30 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
           final viewportBox = tester.renderObject<RenderBox>(pressZoomFinder);
           final viewportSize = viewportBox.size;
 
-          const cycleConfigs = <({
-            Offset focalFraction,
-            List<({Offset fractionDelta, int steps})> dragSegments,
-          })>[
-            (
-              focalFraction: Offset(0.35, 0.45),
-              dragSegments: <({Offset fractionDelta, int steps})>[
-                (fractionDelta: Offset(0.14, 0.10), steps: 12),
-                (fractionDelta: Offset(-0.24, -0.14), steps: 16),
-                (fractionDelta: Offset(0.12, 0.08), steps: 10),
-              ],
-            ),
-            (
-              focalFraction: Offset(0.65, 0.52),
-              dragSegments: <({Offset fractionDelta, int steps})>[
-                (fractionDelta: Offset(-0.14, 0.10), steps: 12),
-                (fractionDelta: Offset(0.24, -0.14), steps: 16),
-                (fractionDelta: Offset(-0.12, 0.08), steps: 10),
-              ],
-            ),
-          ];
+          const cycleConfigs =
+              <
+                ({
+                  Offset focalFraction,
+                  List<({Offset fractionDelta, int steps})> dragSegments,
+                })
+              >[
+                (
+                  focalFraction: Offset(0.35, 0.45),
+                  dragSegments: <({Offset fractionDelta, int steps})>[
+                    (fractionDelta: Offset(0.14, 0.10), steps: 12),
+                    (fractionDelta: Offset(-0.24, -0.14), steps: 16),
+                    (fractionDelta: Offset(0.12, 0.08), steps: 10),
+                  ],
+                ),
+                (
+                  focalFraction: Offset(0.65, 0.52),
+                  dragSegments: <({Offset fractionDelta, int steps})>[
+                    (fractionDelta: Offset(-0.14, 0.10), steps: 12),
+                    (fractionDelta: Offset(0.24, -0.14), steps: 16),
+                    (fractionDelta: Offset(-0.12, 0.08), steps: 10),
+                  ],
+                ),
+              ];
 
           var peakScale = 1.0;
           var maxDragDistancePx = 0.0;
@@ -484,12 +496,12 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
               // Hold past the 300ms threshold so press-zoom arms and starts its 160ms zoom-in.
               await _advanceHoldTime(
                 tester,
-                kReaderPressZoomHoldDuration +
-                    const Duration(milliseconds: 30),
+                kReaderPressZoomHoldDuration + const Duration(milliseconds: 30),
               );
               await _settleMotion(
                 tester,
-                minWait: kReaderPressZoomInDuration +
+                minWait:
+                    kReaderPressZoomInDuration +
                     const Duration(milliseconds: 60),
               );
 
@@ -522,8 +534,10 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
                   curMatrix.getTranslation().x - initialTx,
                   curMatrix.getTranslation().y - initialTy,
                 );
-                maxDragDistancePx =
-                    math.max(maxDragDistancePx, dragOffset.distance);
+                maxDragDistancePx = math.max(
+                  maxDragDistancePx,
+                  dragOffset.distance,
+                );
               }
 
               // Release pointer and measure real 180ms restore animation back to identity.
@@ -531,7 +545,8 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
               released = true;
               await _settleMotion(
                 tester,
-                minWait: kReaderPressZoomOutDuration +
+                minWait:
+                    kReaderPressZoomOutDuration +
                     const Duration(milliseconds: 80),
               );
             } finally {
@@ -566,6 +581,11 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
     expect(find.byType(ComicReaderScreen), findsNothing);
 
     // 6. Reader WebToon free-zoom (double-tap zoom animation + vertical scroll).
+    await _pumpUntil(
+      tester,
+      () => !hasPendingStorageWriteForTest,
+      label: 'storage_idle_before_webtoon',
+    );
     await tester.runAsync(() async {
       await setReaderDirection(ReaderDirection.topToBottom);
       await setReaderTypeForDirection(
@@ -638,9 +658,7 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
               ? Duration(milliseconds: 1500)
               : Duration(milliseconds: 200);
           await tester.runAsync(() => Future<void>.delayed(idleWindow));
-          return <String, Object?>{
-            'idleWindowMs': idleWindow.inMilliseconds,
-          };
+          return <String, Object?>{'idleWindowMs': idleWindow.inMilliseconds};
         },
       ),
     );
@@ -660,10 +678,12 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
     final framePolicyName = bindingObj is _RealVsyncIntegrationBinding
         ? 'demandDrivenHardwareVsync'
         : bindingObj is LiveTestWidgetsFlutterBinding
-            ? bindingObj.framePolicy.toString()
-            : 'non-live';
-    final totalEngineFrames =
-        scenarios.fold<int>(0, (sum, s) => sum + s.frameCount);
+        ? bindingObj.framePolicy.toString()
+        : 'non-live';
+    final totalEngineFrames = scenarios.fold<int>(
+      0,
+      (sum, s) => sum + s.frameCount,
+    );
     return <String, Object?>{
       'schemaVersion': 2,
       'timestampUtc': DateTime.now().toUtc().toIso8601String(),
@@ -671,8 +691,8 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
       'buildMode': kReleaseMode
           ? 'release'
           : kProfileMode
-              ? 'profile'
-              : 'debug',
+          ? 'profile'
+          : 'debug',
       'framePolicy': framePolicyName,
       'isAndroidProfile': Platform.isAndroid && kProfileMode,
       'frameTimingsCaptured': totalEngineFrames > 0,
@@ -687,7 +707,8 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
         'androidDisplayStateBefore': displayStateBefore,
       if (displayStateAfter.isNotEmpty)
         'androidDisplayStateAfter': displayStateAfter,
-      'offlineVerified': rawHttpRequests.isEmpty &&
+      'offlineVerified':
+          rawHttpRequests.isEmpty &&
           unexpectedSiteRequests.isEmpty &&
           unexpectedImageNetworkAttempts == 0,
       'scenarios': scenarios.map((s) => s.toJson()).toList(),
@@ -696,6 +717,14 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
     try {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
+    } catch (_) {}
+    try {
+      await _pumpUntil(
+        tester,
+        () => !hasPendingStorageWriteForTest,
+        label: 'storage_idle_before_cleanup',
+        maxAttempts: 120,
+      );
     } catch (_) {}
     await tester.runAsync(() async {
       final pendingLogin = login_state.activeLoginCheckFuture;
@@ -724,10 +753,11 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
         await closeStorage().timeout(const Duration(seconds: 5));
       } catch (_) {}
       HttpOverrides.global = previousHttpOverrides;
-      if (root != null) {
+      final tempRoot = root;
+      if (tempRoot != null) {
         try {
-          if (await root.exists()) {
-            await root.delete(recursive: true);
+          if (await tempRoot.exists()) {
+            await tempRoot.delete(recursive: true);
           }
         } catch (_) {}
       }
@@ -749,9 +779,7 @@ Future<ScenarioMotionSummary> _measureScenario(
   required Future<Map<String, Object?>> Function() action,
 }) async {
   await tester.runAsync(
-    () => Future<void>.delayed(
-      Duration(milliseconds: kProfileMode ? 250 : 15),
-    ),
+    () => Future<void>.delayed(Duration(milliseconds: kProfileMode ? 250 : 15)),
   );
   final samples = <FrameSample>[];
   void onTimings(List<FrameTiming> timings) {
@@ -766,9 +794,8 @@ Future<ScenarioMotionSummary> _measureScenario(
   try {
     details = await action();
     await tester.runAsync(
-      () => Future<void>.delayed(
-        Duration(milliseconds: kProfileMode ? 300 : 15),
-      ),
+      () =>
+          Future<void>.delayed(Duration(milliseconds: kProfileMode ? 300 : 15)),
     );
   } finally {
     SchedulerBinding.instance.removeTimingsCallback(onTimings);
@@ -873,7 +900,8 @@ Future<void> _settleMotion(
     var quietChecks = 0;
     while (DateTime.now().isBefore(deadline)) {
       final scheduler = SchedulerBinding.instance;
-      if (scheduler.transientCallbackCount == 0 && !scheduler.hasScheduledFrame) {
+      if (scheduler.transientCallbackCount == 0 &&
+          !scheduler.hasScheduledFrame) {
         quietChecks++;
         if (quietChecks >= 2) {
           break;
@@ -977,49 +1005,52 @@ Future<void> _pumpUntil(
 }
 
 String _buildSyntheticHomeHtml(List<String> coverUrls) {
-  const sections = <({
-    String mainTitle,
-    String emTitle,
-    String moreHref,
-    int startAid,
-    bool includeBadges,
-  })>[
-    (
-      mainTitle: '最新更新',
-      emTitle: '',
-      moreHref: '/albums.html',
-      startAid: 990201,
-      includeBadges: false,
-    ),
-    (
-      mainTitle: '同人誌',
-      emTitle: 'CG畫集',
-      moreHref: '/albums-index-cate-5.html',
-      startAid: 990221,
-      includeBadges: false,
-    ),
-    (
-      mainTitle: '單行漫畫',
-      emTitle: '',
-      moreHref: '/albums-index-cate-6.html',
-      startAid: 990241,
-      includeBadges: false,
-    ),
-    (
-      mainTitle: '雜誌短篇',
-      emTitle: '',
-      moreHref: '/albums-index-cate-7.html',
-      startAid: 990261,
-      includeBadges: true,
-    ),
-    (
-      mainTitle: 'Cosplay',
-      emTitle: '寫真',
-      moreHref: '/albums-index-cate-3.html',
-      startAid: 990281,
-      includeBadges: false,
-    ),
-  ];
+  const sections =
+      <
+        ({
+          String mainTitle,
+          String emTitle,
+          String moreHref,
+          int startAid,
+          bool includeBadges,
+        })
+      >[
+        (
+          mainTitle: '最新更新',
+          emTitle: '',
+          moreHref: '/albums.html',
+          startAid: 990201,
+          includeBadges: false,
+        ),
+        (
+          mainTitle: '同人誌',
+          emTitle: 'CG畫集',
+          moreHref: '/albums-index-cate-5.html',
+          startAid: 990221,
+          includeBadges: false,
+        ),
+        (
+          mainTitle: '單行漫畫',
+          emTitle: '',
+          moreHref: '/albums-index-cate-6.html',
+          startAid: 990241,
+          includeBadges: false,
+        ),
+        (
+          mainTitle: '雜誌短篇',
+          emTitle: '',
+          moreHref: '/albums-index-cate-7.html',
+          startAid: 990261,
+          includeBadges: true,
+        ),
+        (
+          mainTitle: 'Cosplay',
+          emTitle: '寫真',
+          moreHref: '/albums-index-cate-3.html',
+          startAid: 990281,
+          includeBadges: false,
+        ),
+      ];
 
   final buf = StringBuffer('<!doctype html><html><body>');
   for (var s = 0; s < sections.length; s++) {
@@ -1038,7 +1069,7 @@ String _buildSyntheticHomeHtml(List<String> coverUrls) {
       final cover = coverUrls[(s * 4 + i) % coverUrls.length];
       final badges = sec.includeBadges && i == 0
           ? '<span class="sr_tags"><span class="sr_ctag">合集</span>'
-              '<span class="sr_stag end">完結</span></span>'
+                '<span class="sr_stag end">完結</span></span>'
           : '';
       buf.write(
         '<li class="li gallary_item">'
@@ -1086,9 +1117,9 @@ String _buildSyntheticAlbumsHtml(List<String> coverUrls) {
 }
 
 SocketException _offlineException(Uri uri) => SocketException(
-      "Offline motion test blocked: '${uri.host}'",
-      osError: const OSError('No such host is known.', 11001),
-    );
+  "Offline motion test blocked: '${uri.host}'",
+  osError: const OSError('No such host is known.', 11001),
+);
 
 class _InMemorySessionStore implements account.SessionStore {
   final Map<String, String> _entries = <String, String>{};
@@ -1099,8 +1130,8 @@ class _InMemorySessionStore implements account.SessionStore {
 
   @override
   Future<void> writeCookie(String origin, String cookieHeader) async {
-    _entries[account.normalizeHttpsOrigin(origin)] =
-        account.sanitizeCookieHeader(cookieHeader);
+    _entries[account.normalizeHttpsOrigin(origin)] = account
+        .sanitizeCookieHeader(cookieHeader);
   }
 
   @override
@@ -1147,8 +1178,7 @@ class _RejectHttpClient implements HttpClient {
     String host,
     int port,
     String path,
-  ) =>
-      openUrl(method, Uri(scheme: 'http', host: host, port: port, path: path));
+  ) => openUrl(method, Uri(scheme: 'http', host: host, port: port, path: path));
 
   @override
   Future<HttpClientRequest> getUrl(Uri url) => openUrl('GET', url);
@@ -1184,8 +1214,8 @@ class _RejectHttpClient implements HttpClient {
   void close({bool force = false}) {}
   @override
   dynamic noSuchMethod(Invocation invocation) => throw UnsupportedError(
-        'Offline HttpClient does not support ${invocation.memberName}',
-      );
+    'Offline HttpClient does not support ${invocation.memberName}',
+  );
 }
 
 /// Pure state machine governing demand-driven hardware vsync frame policy
@@ -1230,7 +1260,8 @@ class DemandDrivenVsyncGate {
 /// hardware Choreographer vsync drive every framework-scheduled animation frame
 /// while suppressing LiveTestWidgetsFlutterBinding's unconditional idle spin
 /// loop so idle checks and percentiles remain undiluted.
-class _RealVsyncIntegrationBinding extends IntegrationTestWidgetsFlutterBinding {
+class _RealVsyncIntegrationBinding
+    extends IntegrationTestWidgetsFlutterBinding {
   final DemandDrivenVsyncGate _gate = DemandDrivenVsyncGate();
 
   static IntegrationTestWidgetsFlutterBinding ensureRealVsyncInitialized() {

@@ -8,7 +8,7 @@ enum ReaderTwoPageDirection { closeTo, pullAway, eachCentered }
 const _propertyName = "readerTwoPageDirection";
 late ReaderTwoPageDirection _readerTwoPageDirection;
 
-Future initReaderTwoPageDirection() async {
+Future<void> initReaderTwoPageDirection() async {
   _readerTwoPageDirection = parseEnumValue(
     await methods.loadProperty(k: _propertyName),
     ReaderTwoPageDirection.values,
@@ -30,7 +30,12 @@ String readerTwoPageDirectionName(ReaderTwoPageDirection direction) {
   }
 }
 
-Future chooseReaderTwoPageDirection(BuildContext context) async {
+Future<void> setReaderTwoPageDirection(ReaderTwoPageDirection value) async {
+  _readerTwoPageDirection = value;
+  await methods.saveProperty(k: _propertyName, v: '$value');
+}
+
+Future<void> chooseReaderTwoPageDirection(BuildContext context) async {
   await chooseAndSaveEnumConfig<ReaderTwoPageDirection>(
     context,
     title: "请选择双页排列",

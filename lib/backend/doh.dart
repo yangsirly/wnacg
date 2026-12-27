@@ -18,6 +18,9 @@ const int dohMaxCacheEntries = 256;
 /// Default timeout for a single DoH wire query.
 const Duration defaultDohQueryTimeout = Duration(seconds: 5);
 
+/// Bounded idle timeout for pooled DoH bootstrap HTTP connections.
+const Duration defaultDohIdleTimeout = Duration(seconds: 15);
+
 /// Maximum response payload size accepted from a DoH endpoint (64 KiB).
 const int maxDohResponseBytes = 64 * 1024;
 
@@ -450,26 +453,48 @@ class DohResolver {
     DateTime Function()? clock,
     this.maxCacheEntries = dohMaxCacheEntries,
     this.queryTimeout = defaultDohQueryTimeout,
-  }) : _queryTransport = queryTransport ?? _defaultBootstrapDohTransport,
-       _clock = clock ?? DateTime.now;
+    @visibleForTesting DohSocketConnector? bootstrapSocketConnector,
+    @visibleForTesting DohSecureSocketUpgrader? bootstrapSecureSocketUpgrader,
+  }) : _customQueryTransport = queryTransport,
+       _clock = clock ?? DateTime.now,
+       _bootstrapSocketConnector = bootstrapSocketConnector,
+       _bootstrapSecureSocketUpgrader = bootstrapSecureSocketUpgrader;
 
-  final DohQueryTransport _queryTransport;
+  final DohQueryTransport? _customQueryTransport;
   final DateTime Function() _clock;
   final int maxCacheEntries;
   final Duration queryTimeout;
+  final DohSocketConnector? _bootstrapSocketConnector;
+  final DohSecureSocketUpgrader? _bootstrapSecureSocketUpgrader;
 
   final LinkedHashMap<String, _DohCacheEntry> _cache =
       LinkedHashMap<String, _DohCacheEntry>();
   final Map<String, Future<List<InternetAddress>>> _inFlight =
       <String, Future<List<InternetAddress>>>{};
+  final Map<String, HttpClient> _pooledClients = <String, HttpClient>{};
 
   @visibleForTesting
   int get cacheLength => _cache.length;
+
+  @visibleForTesting
+  int get pooledClientCount => _pooledClients.length;
 
   /// Clears all cached DNS entries and detaches any tracked in-flight lookups.
   void clearCache() {
     _cache.clear();
     _inFlight.clear();
+  }
+
+  /// Closes and clears all pooled bootstrap [HttpClient] instances.
+  void close({bool force = false}) {
+    if (_pooledClients.isEmpty) {
+      return;
+    }
+    final clients = _pooledClients.values.toList(growable: false);
+    _pooledClients.clear();
+    for (final client in clients) {
+      client.close(force: force);
+    }
   }
 
   /// Resolves [host] via [provider], returning cached or freshly queried
@@ -594,7 +619,8 @@ class DohResolver {
   }) async {
     try {
       final wireQuery = encodeDnsQuery(host, recordType: recordType);
-      final responseBytes = await _queryTransport(
+      final transport = _customQueryTransport ?? _bootstrapDohTransport;
+      final responseBytes = await transport(
         endpoint: endpoint,
         wireQuery: wireQuery,
         bootstrapIps: bootstrapIps,
@@ -616,52 +642,71 @@ class DohResolver {
     }
     _cache[key] = entry;
   }
-}
 
-/// Default cookieless RFC 8484 transport that connects directly to the
-/// provider's bundled [bootstrapIps] over TLS while verifying the provider's
-/// real HTTPS hostname via SNI and X.509 certificate validation.
-Future<Uint8List> _defaultBootstrapDohTransport({
-  required Uri endpoint,
-  required Uint8List wireQuery,
-  required List<String> bootstrapIps,
-  required Duration timeout,
-}) async {
-  if (endpoint.scheme.toLowerCase() != 'https') {
-    throw const DohException('Refusing non-HTTPS DoH request');
+  HttpClient _getOrCreateBootstrapClient({
+    required Uri endpoint,
+    required List<InternetAddress> parsedIps,
+    required Duration timeout,
+  }) {
+    final poolKey =
+        '${endpoint.origin}|${parsedIps.map((ip) => ip.address).join(',')}|${timeout.inMicroseconds}';
+    return _pooledClients.putIfAbsent(poolKey, () {
+      final client = HttpClient()
+        ..connectionTimeout = timeout
+        ..idleTimeout = defaultDohIdleTimeout
+        ..autoUncompress = false;
+      client.connectionFactory =
+          (Uri uri, String? proxyHost, int? proxyPort) async {
+            if (proxyHost != null && proxyPort != null) {
+              return Socket.startConnect(proxyHost, proxyPort);
+            }
+            if (uri.scheme.toLowerCase() != 'https') {
+              throw const DohException('Refusing non-HTTPS DoH connection');
+            }
+            final port = uri.hasPort ? uri.port : 443;
+            return _startSecureConnectionWithFallback(
+              addresses: parsedIps,
+              port: port,
+              sniHost: uri.host,
+              timeout: timeout,
+              socketConnector: _bootstrapSocketConnector,
+              secureSocketUpgrader: _bootstrapSecureSocketUpgrader,
+            );
+          };
+      return client;
+    });
   }
-  final parsedIps = <InternetAddress>[];
-  for (final rawIp in bootstrapIps) {
-    final parsed = InternetAddress.tryParse(rawIp);
-    if (parsed != null && isPublicRoutableAddress(parsed)) {
-      parsedIps.add(parsed);
+
+  /// Default cookieless RFC 8484 transport that connects directly to the
+  /// provider's bundled [bootstrapIps] over TLS while verifying the provider's
+  /// real HTTPS hostname via SNI and X.509 certificate validation, reusing a
+  /// pooled [HttpClient] per normalized `(endpoint.origin, bootstrapIps, timeout)`.
+  Future<Uint8List> _bootstrapDohTransport({
+    required Uri endpoint,
+    required Uint8List wireQuery,
+    required List<String> bootstrapIps,
+    required Duration timeout,
+  }) async {
+    if (endpoint.scheme.toLowerCase() != 'https') {
+      throw const DohException('Refusing non-HTTPS DoH request');
     }
-  }
-  if (parsedIps.isEmpty) {
-    throw const DohException('No valid bootstrap IPs configured for DoH');
-  }
+    final parsedIps = <InternetAddress>[];
+    for (final rawIp in bootstrapIps) {
+      final parsed = InternetAddress.tryParse(rawIp);
+      if (parsed != null && isPublicRoutableAddress(parsed)) {
+        parsedIps.add(parsed);
+      }
+    }
+    if (parsedIps.isEmpty) {
+      throw const DohException('No valid bootstrap IPs configured for DoH');
+    }
 
-  final client = HttpClient()
-    ..connectionTimeout = timeout
-    ..autoUncompress = false;
-  client.connectionFactory =
-      (Uri uri, String? proxyHost, int? proxyPort) async {
-        if (proxyHost != null && proxyPort != null) {
-          return Socket.startConnect(proxyHost, proxyPort);
-        }
-        if (uri.scheme.toLowerCase() != 'https') {
-          throw const DohException('Refusing non-HTTPS DoH connection');
-        }
-        final port = uri.hasPort ? uri.port : 443;
-        return _startSecureConnectionWithFallback(
-          addresses: parsedIps,
-          port: port,
-          sniHost: uri.host,
-          timeout: timeout,
-        );
-      };
+    final client = _getOrCreateBootstrapClient(
+      endpoint: endpoint,
+      parsedIps: parsedIps,
+      timeout: timeout,
+    );
 
-  try {
     final request = await client.postUrl(endpoint).timeout(timeout);
     request.followRedirects = false;
     request.headers.set(
@@ -677,7 +722,7 @@ Future<Uint8List> _defaultBootstrapDohTransport({
 
     final response = await request.close().timeout(timeout);
     if (response.statusCode != HttpStatus.ok) {
-      await response.drain<void>().catchError((Object _) {});
+      await response.drain<void>().timeout(timeout).catchError((Object _) {});
       throw DohException('DoH HTTP status ${response.statusCode}');
     }
     final builder = BytesBuilder(copy: false);
@@ -688,8 +733,6 @@ Future<Uint8List> _defaultBootstrapDohTransport({
       builder.add(chunk);
     }
     return builder.takeBytes();
-  } finally {
-    client.close(force: true);
   }
 }
 

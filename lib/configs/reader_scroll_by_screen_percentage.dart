@@ -4,7 +4,7 @@ const _propertyName = "readerScrollByScreenPercentage";
 
 late int _readerScrollByScreenPercentage;
 
-Future initReaderScrollByScreenPercentage() async {
+Future<void> initReaderScrollByScreenPercentage() async {
   final value = await methods.loadProperty(k: _propertyName);
   _readerScrollByScreenPercentage = int.tryParse(value) ?? 80;
 }

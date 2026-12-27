@@ -19,6 +19,7 @@ import 'package:wnacg/configs/content_convert.dart';
 
 import 'recommend_controller.dart';
 import 'recommend_models.dart';
+import 'recommend_screen.dart' show RecommendScreen;
 import 'recommend_store.dart';
 import 'tag_engine.dart';
 
@@ -31,6 +32,9 @@ const Key preferenceInsightsSearchFieldKey = Key('PREF_INSIGHT_SEARCH_FIELD');
 const Key preferenceInsightsSearchClearKey = Key('PREF_INSIGHT_SEARCH_CLEAR');
 const Key preferenceInsightsTagsListKey = Key('PREF_INSIGHT_TAGS_LIST');
 const Key preferenceInsightsEmptyTagsKey = Key('PREF_INSIGHT_EMPTY_TAGS');
+const Key preferenceInsightsOpenPreferencesButtonKey = Key(
+  'PREF_INSIGHT_OPEN_PREFERENCES',
+);
 const Key preferenceInsightsSearchEmptyKey = Key('PREF_INSIGHT_SEARCH_EMPTY');
 const Key preferenceInsightsExcludedSectionKey = Key(
   'PREF_INSIGHT_EXCLUDED_SECTION',
@@ -1637,12 +1641,34 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
           margin: const EdgeInsets.only(bottom: 10),
           child: Padding(
             padding: const EdgeInsets.all(14),
-            child: Text(
-              reason,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: muted,
-                height: 1.45,
-              ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  reason,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: muted,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  key: preferenceInsightsOpenPreferencesButtonKey,
+                  style: _actionOutlinedStyle(),
+                  onPressed: () {
+                    unawaited(
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) =>
+                              RecommendScreen(controller: widget.controller),
+                        ),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.tune, size: 18),
+                  label: const Text('前往阅读偏好'),
+                ),
+              ],
             ),
           ),
         );

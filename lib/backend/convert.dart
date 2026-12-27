@@ -1,6 +1,10 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:isolate';
 
+import 'package:flutter/foundation.dart'
+    show kDebugMode, kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart' show rootBundle;
 
 /// Supported Chinese script conversion directions.
@@ -15,6 +19,21 @@ enum ConvertDirection {
 /// Asset loader abstraction; defaults to Flutter [rootBundle.loadString].
 typedef DictAssetLoader = Future<String> Function(String assetPath);
 
+/// Executes a pure-Dart OpenCC trie parse task, offloading to a background
+/// isolate when [offload] is true.
+typedef ZhTrieParseRunner =
+    Future<R> Function<Q, R>(
+      R Function(Q request) task,
+      Q request, {
+      required bool offload,
+    });
+
+/// Minimum combined dictionary UTF-16 code-unit length at or above which
+/// [loadZhConverter] offloads trie parsing to a background isolate via
+/// [Isolate.run]. Real OpenCC dictionaries (`t2s` ~14k, `s2t` ~350k code units)
+/// always exceed this threshold, while tiny synthetic test fixtures stay inline.
+const int defaultZhTrieIsolateOffloadChars = 4096;
+
 const String s2tPhrasesAsset = 'lib/assets/STPhrases.txt';
 const String s2tCharactersAsset = 'lib/assets/STCharacters.txt';
 const String t2sPhrasesAsset = 'lib/assets/TSPhrases.txt';
@@ -25,18 +44,133 @@ class _TrieNode {
   Map<int, _TrieNode>? children;
 }
 
+/// Immutable parsed OpenCC trie shared safely across [ZhConverter] instances.
+class _ZhTrie {
+  final _TrieNode root;
+
+  const _ZhTrie(this.root);
+}
+
+typedef _DictParseRequest = ({String phrasesText, String charactersText});
+
+_ZhTrie _parseZhTrie(_DictParseRequest request) {
+  final root = _TrieNode();
+  final phraseCount = ZhConverter._parseEntries(request.phrasesText, root);
+  final charCount = ZhConverter._parseEntries(request.charactersText, root);
+  if (phraseCount + charCount == 0) {
+    throw const FormatException('OpenCC dictionary contains no valid entries');
+  }
+  return _ZhTrie(root);
+}
+
+ZhTrieParseRunner? _zhTrieParseRunner;
+DictAssetLoader? _defaultZhAssetLoaderOverride;
+final Map<ConvertDirection, _ZhTrie> _sharedTrieCache =
+    <ConvertDirection, _ZhTrie>{};
+final Map<ConvertDirection, Future<_ZhTrie>> _inFlightTrieLoads =
+    <ConvertDirection, Future<_ZhTrie>>{};
+int _trieCacheGeneration = 0;
+
+/// Sets a test override for how OpenCC trie parse tasks are dispatched (inline
+/// vs background isolate). Passing `null` restores the default [Isolate.run]
+/// runner.
+@visibleForTesting
+void setZhTrieParseRunnerForTest(ZhTrieParseRunner? runner) {
+  _zhTrieParseRunner = runner;
+}
+
+/// Sets a test override for the default OpenCC dictionary asset loader used
+/// when [loadZhConverter] is called without an explicit `assetLoader`.
+/// Passing `null` restores [rootBundle.loadString].
+@visibleForTesting
+void setDefaultZhAssetLoaderForTest(DictAssetLoader? loader) {
+  _defaultZhAssetLoaderOverride = loader;
+}
+
+/// Clears the process-wide shared OpenCC trie cache and detaches any in-flight
+/// loads for deterministic tests.
+@visibleForTesting
+void resetZhConverterCacheForTest() {
+  _trieCacheGeneration++;
+  _sharedTrieCache.clear();
+  _inFlightTrieLoads.clear();
+}
+
+/// Returns whether two [ZhConverter] instances share the same underlying
+/// immutable OpenCC trie while maintaining independent LRU caches.
+@visibleForTesting
+bool sharesZhTrieForTest(ZhConverter a, ZhConverter b) =>
+    identical(a._trie, b._trie);
+
+bool _isRunningInFakeAsyncZone() {
+  final probe = Timer(Duration.zero, () {});
+  final isFake = probe.runtimeType.toString().contains('Fake');
+  probe.cancel();
+  return isFake;
+}
+
+Future<R> _defaultZhTrieParseRunner<Q, R>(
+  R Function(Q request) task,
+  Q request, {
+  required bool offload,
+}) async {
+  if (offload && !kIsWeb && !(kDebugMode && _isRunningInFakeAsyncZone())) {
+    try {
+      return await Isolate.run(() => task(request));
+    } on UnsupportedError {
+      return task(request);
+    }
+  }
+  return task(request);
+}
+
+/// Returns `true` when [phrasesText] and [charactersText] meet the offload
+/// threshold for background isolate trie parsing.
+bool shouldOffloadZhTrieParse(
+  String phrasesText,
+  String charactersText, [
+  int thresholdChars = defaultZhTrieIsolateOffloadChars,
+]) {
+  if (thresholdChars <= 0) {
+    return true;
+  }
+  return phrasesText.length + charactersText.length >= thresholdChars;
+}
+
+Future<String> _defaultZhAssetLoader(String path) =>
+    rootBundle.loadString(path, cache: false);
+
+Future<_ZhTrie> _loadAndParseZhTrie(
+  ConvertDirection direction,
+  DictAssetLoader loader,
+) async {
+  final (phrasesAsset, charactersAsset) = dictAssetsForDirection(direction);
+  final texts = await Future.wait<String>([
+    loader(phrasesAsset),
+    loader(charactersAsset),
+  ]);
+  final phrasesText = texts[0];
+  final charactersText = texts[1];
+  final offload = shouldOffloadZhTrieParse(phrasesText, charactersText);
+  final runner = _zhTrieParseRunner ?? _defaultZhTrieParseRunner;
+  return runner(_parseZhTrie, (
+    phrasesText: phrasesText,
+    charactersText: charactersText,
+  ), offload: offload);
+}
+
 /// Pure-Dart OpenCC dictionary converter using forward longest-match over
 /// Unicode code points (safe for non-BMP CJK characters and emoji).
 class ZhConverter {
   /// Maximum number of converted strings retained in the in-memory LRU cache.
   static const int defaultCacheLimit = 4000;
 
-  final _TrieNode _root;
+  final _ZhTrie _trie;
   final int cacheLimit;
   final LinkedHashMap<String, String> _cache = LinkedHashMap<String, String>();
 
-  ZhConverter._({required _TrieNode root, required this.cacheLimit})
-    : _root = root;
+  ZhConverter._({required _ZhTrie trie, required this.cacheLimit})
+    : _trie = trie;
 
   /// Builds a converter from raw OpenCC TSV dictionary texts.
   ///
@@ -51,18 +185,11 @@ class ZhConverter {
     if (cacheLimit < 0) {
       throw RangeError.value(cacheLimit, 'cacheLimit', 'Must be non-negative');
     }
-    final root = _TrieNode();
-
-    final phraseCount = _parseEntries(phrasesText, root);
-    final charCount = _parseEntries(charactersText, root);
-
-    if (phraseCount + charCount == 0) {
-      throw const FormatException(
-        'OpenCC dictionary contains no valid entries',
-      );
-    }
-
-    return ZhConverter._(root: root, cacheLimit: cacheLimit);
+    final trie = _parseZhTrie((
+      phrasesText: phrasesText,
+      charactersText: charactersText,
+    ));
+    return ZhConverter._(trie: trie, cacheLimit: cacheLimit);
   }
 
   /// Number of entries currently stored in the conversion cache.
@@ -96,7 +223,7 @@ class ZhConverter {
   }
 
   String _convertUncached(String input) {
-    final rootChildren = _root.children;
+    final rootChildren = _trie.root.children;
     if (rootChildren == null) {
       return input;
     }
@@ -248,22 +375,50 @@ class ZhConverter {
 }
 
 /// Loads only the OpenCC dictionaries required for [direction] on demand.
+///
+/// When using the default asset loader (`assetLoader == null`), parsed tries
+/// are cached and concurrent in-flight loads for the same [direction] are
+/// deduplicated process-wide while each returned [ZhConverter] retains its own
+/// independent LRU cache. Passing a custom [assetLoader] bypasses the shared
+/// trie cache so tests remain isolated.
 Future<ZhConverter> loadZhConverter(
   ConvertDirection direction, {
   DictAssetLoader? assetLoader,
   int cacheLimit = ZhConverter.defaultCacheLimit,
 }) async {
-  final load =
-      assetLoader ??
-      ((String path) => rootBundle.loadString(path, cache: false));
-  final (phrasesAsset, charactersAsset) = dictAssetsForDirection(direction);
-  final texts = await Future.wait<String>([
-    load(phrasesAsset),
-    load(charactersAsset),
-  ]);
-  return ZhConverter.fromDictionaries(
-    phrasesText: texts[0],
-    charactersText: texts[1],
-    cacheLimit: cacheLimit,
-  );
+  if (cacheLimit < 0) {
+    throw RangeError.value(cacheLimit, 'cacheLimit', 'Must be non-negative');
+  }
+
+  if (assetLoader != null) {
+    final trie = await _loadAndParseZhTrie(direction, assetLoader);
+    return ZhConverter._(trie: trie, cacheLimit: cacheLimit);
+  }
+
+  final cached = _sharedTrieCache[direction];
+  if (cached != null) {
+    return ZhConverter._(trie: cached, cacheLimit: cacheLimit);
+  }
+
+  final inFlight = _inFlightTrieLoads[direction];
+  if (inFlight != null) {
+    final trie = await inFlight;
+    return ZhConverter._(trie: trie, cacheLimit: cacheLimit);
+  }
+
+  final generation = _trieCacheGeneration;
+  final loader = _defaultZhAssetLoaderOverride ?? _defaultZhAssetLoader;
+  final future = _loadAndParseZhTrie(direction, loader);
+  _inFlightTrieLoads[direction] = future;
+  try {
+    final trie = await future;
+    if (generation == _trieCacheGeneration) {
+      _sharedTrieCache[direction] = trie;
+    }
+    return ZhConverter._(trie: trie, cacheLimit: cacheLimit);
+  } finally {
+    if (identical(_inFlightTrieLoads[direction], future)) {
+      _inFlightTrieLoads.remove(direction);
+    }
+  }
 }

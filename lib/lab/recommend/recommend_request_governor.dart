@@ -13,7 +13,9 @@
 //   tag pages, older-stratum probes, and automatic detail enrichment).
 
 import 'dart:async';
+import 'dart:io';
 
+import 'package:http/http.dart' show ClientException;
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/site.dart' as site;
 
@@ -30,6 +32,18 @@ const Duration defaultRecommendGovernorMinInterval = Duration(
 /// Default cooldown window when an origin trips the circuit breaker without an
 /// explicit `Retry-After` header.
 const Duration defaultRecommendGovernorCircuitCooldown = Duration(seconds: 60);
+
+/// Default consecutive transient failure threshold (HTTP 5xx without
+/// `Retry-After`, timeout, or network socket/HTTP/TLS/client errors) before
+/// opening an origin's transient-failure circuit breaker.
+const int defaultRecommendGovernorTransientFailureThreshold = 3;
+
+/// Default bounded cooldown window when an origin trips the circuit breaker due
+/// to consecutive transient upstream failures (shorter than the 60s rate-limit
+/// cooldown for faster recovery after brief blips).
+const Duration defaultRecommendGovernorTransientCooldown = Duration(
+  seconds: 20,
+);
 
 /// Maximum `Retry-After` cooldown accepted from upstream headers.
 const Duration maxRecommendGovernorCircuitCooldown = Duration(minutes: 5);
@@ -54,7 +68,7 @@ const int defaultManualFullRerankTapBudget = 24;
 const int maxManualFullRerankTapBudget = 36;
 
 /// Reason an origin-scoped circuit breaker tripped.
-enum RecommendCircuitTripReason { rateLimited, siteBlocked }
+enum RecommendCircuitTripReason { rateLimited, siteBlocked, transientFailure }
 
 /// Raised immediately when an origin's circuit breaker is open.
 class RecommendGovernorCircuitOpenException implements Exception {
@@ -70,6 +84,8 @@ class RecommendGovernorCircuitOpenException implements Exception {
 
   bool get isRateLimited => reason == RecommendCircuitTripReason.rateLimited;
   bool get isSiteBlocked => reason == RecommendCircuitTripReason.siteBlocked;
+  bool get isTransientFailure =>
+      reason == RecommendCircuitTripReason.transientFailure;
 
   @override
   String toString() =>
@@ -150,6 +166,8 @@ class _OriginCircuitState {
 class RecommendRequestGovernor {
   final Duration minInterval;
   final Duration defaultCooldown;
+  final int transientFailureThreshold;
+  final Duration transientCooldown;
   final DateTime Function() _now;
   final Future<void> Function(Duration delay) _sleep;
 
@@ -157,13 +175,23 @@ class RecommendRequestGovernor {
   DateTime? _lastRequestFinishedAt;
   final Map<String, _OriginCircuitState> _circuits =
       <String, _OriginCircuitState>{};
+  final Map<String, int> _transientFailureStreaks = <String, int>{};
 
   RecommendRequestGovernor({
     this.minInterval = defaultRecommendGovernorMinInterval,
     this.defaultCooldown = defaultRecommendGovernorCircuitCooldown,
+    int transientFailureThreshold =
+        defaultRecommendGovernorTransientFailureThreshold,
+    Duration transientCooldown = defaultRecommendGovernorTransientCooldown,
     DateTime Function()? now,
     Future<void> Function(Duration delay)? sleep,
-  }) : _now = now ?? DateTime.now,
+  }) : transientFailureThreshold = transientFailureThreshold < 1
+           ? 1
+           : transientFailureThreshold,
+       transientCooldown = transientCooldown.isNegative
+           ? Duration.zero
+           : transientCooldown,
+       _now = now ?? DateTime.now,
        _sleep = sleep ?? Future<void>.delayed;
 
   String _normalizeOriginKey(String origin) {
@@ -188,9 +216,13 @@ class RecommendRequestGovernor {
   }
 
   /// True while [origin] is paused due to a recent HTTP 429, `Retry-After`,
-  /// or site challenge/cross-origin block.
+  /// site challenge/cross-origin block, or consecutive transient failures.
   bool isCircuitOpen(String origin) =>
       _activeCircuit(_normalizeOriginKey(origin)) != null;
+
+  /// Active circuit trip reason for [origin], or `null` if closed.
+  RecommendCircuitTripReason? circuitTripReason(String origin) =>
+      _activeCircuit(_normalizeOriginKey(origin))?.reason;
 
   /// Remaining cooldown duration for [origin], or `null` if closed.
   Duration? remainingCooldown(String origin) {
@@ -202,8 +234,30 @@ class RecommendRequestGovernor {
     return diff.isNegative ? Duration.zero : diff;
   }
 
+  /// Resets the consecutive transient failure counter for [origin] after a
+  /// successful upstream call.
+  void recordSuccess(String origin) {
+    _transientFailureStreaks.remove(_normalizeOriginKey(origin));
+  }
+
+  bool _isTransientUpstreamFailure(Object error) {
+    if (error is site.SiteHttpException) {
+      return error.statusCode >= 500 && error.statusCode < 600;
+    }
+    if (error is account.AccountException) {
+      final status = error.statusCode;
+      return status != null && status >= 500 && status < 600;
+    }
+    return error is TimeoutException ||
+        error is SocketException ||
+        error is HttpException ||
+        error is HandshakeException ||
+        error is ClientException;
+  }
+
   /// Records an upstream error against [origin] and trips the circuit breaker
-  /// if it represents HTTP 429, `Retry-After`, or a site challenge/block.
+  /// immediately on HTTP 429, `Retry-After`, or a site challenge/block, or
+  /// after [transientFailureThreshold] consecutive transient upstream failures.
   void recordError(String origin, Object error) {
     final originKey = _normalizeOriginKey(origin);
     final retryAfter = folderAnalysisRetryAfter(error);
@@ -211,6 +265,7 @@ class RecommendRequestGovernor {
         (error is site.SiteHttpException && error.statusCode == 429) ||
         (error is account.AccountException && error.statusCode == 429);
     if (isHttp429 || retryAfter != null) {
+      _transientFailureStreaks.remove(originKey);
       var cooldown = defaultCooldown;
       if (retryAfter != null && retryAfter > cooldown) {
         cooldown = retryAfter > maxRecommendGovernorCircuitCooldown
@@ -229,10 +284,24 @@ class RecommendRequestGovernor {
         (error is account.AccountException &&
             (error.stage == account.AccountFailureStage.challengeOrBlocked ||
                 error.kind == account.AccountErrorKind.crossOriginBlocked))) {
+      _transientFailureStreaks.remove(originKey);
       _circuits[originKey] = _OriginCircuitState(
         reason: RecommendCircuitTripReason.siteBlocked,
         opensUntil: _now().add(defaultCooldown),
       );
+      return;
+    }
+    if (_isTransientUpstreamFailure(error)) {
+      final streak = (_transientFailureStreaks[originKey] ?? 0) + 1;
+      if (streak >= transientFailureThreshold) {
+        _transientFailureStreaks.remove(originKey);
+        _circuits[originKey] = _OriginCircuitState(
+          reason: RecommendCircuitTripReason.transientFailure,
+          opensUntil: _now().add(transientCooldown),
+        );
+      } else {
+        _transientFailureStreaks[originKey] = streak;
+      }
     }
   }
 
@@ -290,7 +359,9 @@ class RecommendRequestGovernor {
         );
       }
       try {
-        return await action();
+        final value = await action();
+        recordSuccess(originKey);
+        return value;
       } catch (error) {
         recordError(originKey, error);
         rethrow;

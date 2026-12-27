@@ -42,7 +42,18 @@ int _clampEvents(int value) => value.clamp(1, 4).toInt();
 
 int _clampStep(int value) => value.clamp(10, 100).toInt();
 
-String readerWheelModeName() => _mode == ReaderWheelMode.distance ? "按距离" : "按页";
+String readerWheelModeLabel(ReaderWheelMode mode) =>
+    mode == ReaderWheelMode.distance ? "按距离" : "按页";
+
+String readerWheelModeName() => readerWheelModeLabel(_mode);
+
+Future<void> setReaderWheelMode(ReaderWheelMode value) async {
+  _mode = value;
+  await methods.saveProperty(
+    k: _modeProperty,
+    v: value == ReaderWheelMode.distance ? "distance" : "page",
+  );
+}
 
 Future<void> chooseReaderWheelMode(BuildContext context) async {
   final result = await showDialog<ReaderWheelMode>(

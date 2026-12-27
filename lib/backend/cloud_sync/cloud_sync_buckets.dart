@@ -39,6 +39,8 @@ const String cloudSyncListsKey = portableListsKey;
 const String cloudSyncListsMetaKey = 'lab_shared_reading_lists_meta_v1';
 const String cloudSyncShelfKey = portableShelfKey;
 const String cloudSyncDiscoverEnabledKey = portableDiscoverEnabledKey;
+const String cloudSyncDiscoverFeedExclusionsEnabledKey =
+    portableDiscoverFeedExclusionsEnabledKey;
 const String cloudSyncDiscoverUpdatesKey = portableDiscoverUpdatesKey;
 const String cloudSyncDiscoverRankKey = portableDiscoverRankKey;
 const String cloudSyncCreatorWatchKey = portableCreatorWatchKey;
@@ -47,7 +49,7 @@ const String cloudSyncThemeModeKey = portableThemeModeKey;
 const String cloudSyncThemeLightKey = portableThemeLightKey;
 const String cloudSyncThemeDarkKey = portableThemeDarkKey;
 const String cloudSyncThemeCustomsKey = portableThemeCustomsKey;
-const String cloudSyncDeviceMetaKey = 'cloud_sync_device_meta_v1';
+const String cloudSyncDeviceMetaKey = portableCloudSyncDeviceMetaKey;
 
 const String cloudSyncViewLogCleanNotice =
     '已同步阅读记录保存时长。新设备会按这个周期清理本地阅读历史，请确认这是你想要的。';
@@ -55,10 +57,6 @@ const String cloudSyncViewLogCleanNotice =
 /// Quick folder snapshots stay inside the recommend document and are capped
 /// here. Whole-folder ids move to the recommend_folder bucket instead.
 const int cloudSyncQuickFolderIdCap = 500;
-
-const Set<String> cloudSyncRecommendV1RootKeys = recommendSchemaV1RootKeys;
-const Set<String> cloudSyncRecommendV2RootKeys = recommendSchemaV2RootKeys;
-const Set<String> cloudSyncRecommendV2StyleKeys = recommendSchemaV2StyleKeys;
 
 /// Maps each cloud sync bucket name to the exact logical property keys
 /// required to export it. `history` is backed by `view_log` instead of
@@ -79,12 +77,46 @@ const Map<String, Set<String>> cloudSyncBucketPropertyKeys =
       'history': <String>{},
       'discover': <String>{
         cloudSyncDiscoverEnabledKey,
+        cloudSyncDiscoverFeedExclusionsEnabledKey,
         cloudSyncDiscoverUpdatesKey,
         cloudSyncDiscoverRankKey,
         cloudSyncCreatorWatchKey,
         cloudSyncDiscoveryStateKey,
       },
     };
+
+const Set<String> _cloudSyncAccountScopedLogicalKeys = <String>{
+  cloudSyncRecommendKey,
+  cloudSyncDiscoverUpdatesKey,
+  cloudSyncDiscoverRankKey,
+  cloudSyncCreatorWatchKey,
+  cloudSyncDiscoveryStateKey,
+};
+
+/// Maps a committed SQLite physical `properties` key (scoped or unscoped) to
+/// the Cloud Sync bucket(s) that depend on it. Device metadata and non-portable
+/// keys return an empty set.
+Set<String> cloudSyncBucketsForPhysicalPropertyKey(String physicalKey) {
+  if (physicalKey.isEmpty ||
+      physicalKey == cloudSyncDeviceMetaKey ||
+      physicalKey.startsWith('${cloudSyncDeviceMetaKey}_')) {
+    return const <String>{};
+  }
+  var logicalKey = physicalKey;
+  for (final candidate in _cloudSyncAccountScopedLogicalKeys) {
+    if (physicalKey == candidate || physicalKey.startsWith('${candidate}_')) {
+      logicalKey = candidate;
+      break;
+    }
+  }
+  final matched = <String>{};
+  for (final entry in cloudSyncBucketPropertyKeys.entries) {
+    if (entry.value.contains(logicalKey)) {
+      matched.add(entry.key);
+    }
+  }
+  return matched;
+}
 
 /// Returns the logical property keys needed to read [buckets], or all
 /// readable cloud sync property keys when [buckets] is omitted.
@@ -121,6 +153,7 @@ const Set<String> cloudSyncReadablePropertyKeys = <String>{
   cloudSyncListsMetaKey,
   cloudSyncShelfKey,
   cloudSyncDiscoverEnabledKey,
+  cloudSyncDiscoverFeedExclusionsEnabledKey,
   cloudSyncDiscoverUpdatesKey,
   cloudSyncDiscoverRankKey,
   cloudSyncCreatorWatchKey,
@@ -216,6 +249,8 @@ class CloudSyncStampBook {
     this.themeValues = const <String, String>{},
     this.discoverEnabledAt = 0,
     this.discoverEnabledValue = '',
+    this.discoverFeedExclusionsEnabledAt = 0,
+    this.discoverFeedExclusionsEnabledValue = '',
   });
 
   final Map<String, int> settingsAt;
@@ -224,6 +259,8 @@ class CloudSyncStampBook {
   final Map<String, String> themeValues;
   final int discoverEnabledAt;
   final String discoverEnabledValue;
+  final int discoverFeedExclusionsEnabledAt;
+  final String discoverFeedExclusionsEnabledValue;
 
   static CloudSyncStampBook fromMeta(Map<String, Object?> meta) {
     return CloudSyncStampBook(
@@ -233,6 +270,12 @@ class CloudSyncStampBook {
       themeValues: _stringMap(meta['themeValues']),
       discoverEnabledAt: _asInt(meta['discoverEnabledAt']),
       discoverEnabledValue: _string(meta['discoverEnabledValue']),
+      discoverFeedExclusionsEnabledAt: _asInt(
+        meta['discoverFeedExclusionsEnabledAt'],
+      ),
+      discoverFeedExclusionsEnabledValue: _string(
+        meta['discoverFeedExclusionsEnabledValue'],
+      ),
     );
   }
 
@@ -243,6 +286,8 @@ class CloudSyncStampBook {
     'themeValues': themeValues,
     'discoverEnabledAt': discoverEnabledAt,
     'discoverEnabledValue': discoverEnabledValue,
+    'discoverFeedExclusionsEnabledAt': discoverFeedExclusionsEnabledAt,
+    'discoverFeedExclusionsEnabledValue': discoverFeedExclusionsEnabledValue,
   };
 }
 
@@ -388,6 +433,9 @@ CloudSyncExported exportCloudSyncBuckets({
 
   int discoverEnabledAt = stamps.discoverEnabledAt;
   String discoverEnabledValue = stamps.discoverEnabledValue;
+  int discoverFeedExclusionsEnabledAt = stamps.discoverFeedExclusionsEnabledAt;
+  String discoverFeedExclusionsEnabledValue =
+      stamps.discoverFeedExclusionsEnabledValue;
   if (wants('discover')) {
     buckets['discover'] = _exportDiscover(properties, stamps, nowMs);
     final currentDiscoverEnabled =
@@ -398,6 +446,14 @@ CloudSyncExported exportCloudSyncBuckets({
         ? stamps.discoverEnabledAt
         : nowMs;
     discoverEnabledValue = currentDiscoverEnabled;
+    final currentFeedExclusions =
+        properties[cloudSyncDiscoverFeedExclusionsEnabledKey] ?? '';
+    discoverFeedExclusionsEnabledAt =
+        currentFeedExclusions == stamps.discoverFeedExclusionsEnabledValue &&
+            stamps.discoverFeedExclusionsEnabledAt > 0
+        ? stamps.discoverFeedExclusionsEnabledAt
+        : nowMs;
+    discoverFeedExclusionsEnabledValue = currentFeedExclusions;
   }
 
   return CloudSyncExported(
@@ -409,6 +465,8 @@ CloudSyncExported exportCloudSyncBuckets({
       themeValues: themeValues,
       discoverEnabledAt: discoverEnabledAt,
       discoverEnabledValue: discoverEnabledValue,
+      discoverFeedExclusionsEnabledAt: discoverFeedExclusionsEnabledAt,
+      discoverFeedExclusionsEnabledValue: discoverFeedExclusionsEnabledValue,
     ),
     bucketErrors: bucketErrors,
   );
@@ -647,6 +705,12 @@ CloudSyncMaterialized materializeCloudSyncBuckets({
     final enabled = discover['enabled'];
     if (enabled is Map && _string(enabled['value']).isNotEmpty) {
       properties[cloudSyncDiscoverEnabledKey] = _string(enabled['value']);
+    }
+    final feedExclusions = discover['feedExclusionsEnabled'];
+    if (feedExclusions is Map && _string(feedExclusions['value']).isNotEmpty) {
+      properties[cloudSyncDiscoverFeedExclusionsEnabledKey] = _string(
+        feedExclusions['value'],
+      );
     }
     final rules = discover['rules'];
     if (rules is Map) {
@@ -1051,12 +1115,16 @@ Map<String, Object?> _mergeFeedback(
     if (vote != 1 && vote != -1) {
       continue;
     }
-    if (tags is! List || tags.whereType<String>().isEmpty) {
+    if (tags is! List) {
+      continue;
+    }
+    final normalizedTags = tags.whereType<String>().toList(growable: false);
+    if (vote != -1 && normalizedTags.isEmpty) {
       continue;
     }
     merged[id] = <String, Object?>{
       'v': vote,
-      'tags': tags.whereType<String>().toList(growable: false),
+      'tags': normalizedTags,
       if (_asInt(winner['at']) > 0) 'at': _asInt(winner['at']),
     };
   }
@@ -1501,6 +1569,12 @@ CloudSyncMergeResult _mergeDiscover(
   final localEnabled = _copyMap(local['enabled']);
   final remoteEnabled = _copyMap(remote['enabled']);
   final enabled = _newerSetting(localEnabled, remoteEnabled);
+  final localFeedExclusions = _copyMap(local['feedExclusionsEnabled']);
+  final remoteFeedExclusions = _copyMap(remote['feedExclusionsEnabled']);
+  final feedExclusions = _newerSetting(
+    localFeedExclusions,
+    remoteFeedExclusions,
+  );
   final rules = <String, Object?>{};
   final localRules = local['rules'] is Map ? local['rules'] as Map : null;
   final remoteRules = remote['rules'] is Map ? remote['rules'] as Map : null;
@@ -1521,6 +1595,11 @@ CloudSyncMergeResult _mergeDiscover(
         'enabled': <String, Object?>{
           'value': _settingValue(enabled) ?? '',
           'at': _asInt((enabled as Map)['at']),
+        },
+      if (feedExclusions != null)
+        'feedExclusionsEnabled': <String, Object?>{
+          'value': _settingValue(feedExclusions) ?? '',
+          'at': _asInt((feedExclusions as Map)['at']),
         },
       if (rules.isNotEmpty) 'rules': rules,
       if (hasCreators)
@@ -1771,6 +1850,13 @@ Map<String, Object?> _exportDiscover(
       enabled == stamps.discoverEnabledValue && stamps.discoverEnabledAt > 0
       ? stamps.discoverEnabledAt
       : nowMs;
+  final feedExclusions =
+      properties[cloudSyncDiscoverFeedExclusionsEnabledKey] ?? '';
+  final feedExclusionsAt =
+      feedExclusions == stamps.discoverFeedExclusionsEnabledValue &&
+          stamps.discoverFeedExclusionsEnabledAt > 0
+      ? stamps.discoverFeedExclusionsEnabledAt
+      : nowMs;
   final updates = _tryDecodeMap(properties[cloudSyncDiscoverUpdatesKey]);
   final rank = _tryDecodeMap(properties[cloudSyncDiscoverRankKey]);
   final creators = _tryDecodeMap(properties[cloudSyncCreatorWatchKey]);
@@ -1779,6 +1865,11 @@ Map<String, Object?> _exportDiscover(
     'v': 1,
     if (enabled.isNotEmpty)
       'enabled': <String, Object?>{'value': enabled, 'at': enabledAt},
+    if (feedExclusions.isNotEmpty)
+      'feedExclusionsEnabled': <String, Object?>{
+        'value': feedExclusions,
+        'at': feedExclusionsAt,
+      },
     if (updates != null || rank != null)
       'rules': <String, Object?>{'updates': ?updates, 'rank': ?rank},
     'creators': ?creators,
@@ -1957,6 +2048,10 @@ bool _recommendHasPayload(Map<String, Object?> document) {
 bool _discoverHasPayload(Map<String, Object?> document) {
   final enabled = document['enabled'];
   if (enabled is Map && _string(enabled['value']).isNotEmpty) {
+    return true;
+  }
+  final feedExclusions = document['feedExclusionsEnabled'];
+  if (feedExclusions is Map && _string(feedExclusions['value']).isNotEmpty) {
     return true;
   }
   final rules = document['rules'];

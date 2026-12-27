@@ -1410,43 +1410,16 @@ class TagRecommendController extends ChangeNotifier {
     final activeDataset = ctx.activeDataset;
     final knownWorkIds = _buildKnownFolderWorkIds(activeDataset);
     final source = ctx.expectedFolderSource;
-    final FolderTagCheckpointScopeSource? scopeSource = switch (source) {
-      FolderTagCheckpointScopeSource value => value,
-      _ => null,
-    };
-    final verifiedScope = scopeSource?.verifiedFolderTagCheckpointScope;
-    final checkpointScope = ctx.scopeBefore.isEmpty
-        ? null
-        : folderTagCheckpointScopeKey(
-            verifiedAccountSiteScope: verifiedScope,
-            styleId: ctx.activeStyleId,
-            folderId: folderId,
-            maxBooks: maxBooks,
-          );
-    void checkCheckpointScope() {
-      ctx.ensureCheckpointContextValid();
-      if (scopeSource != null &&
-          scopeSource.verifiedFolderTagCheckpointScope != verifiedScope) {
-        throw const RecommendFolderSessionChangedException();
-      }
-    }
-
-    void checkCheckpointOpenScope() {
-      checkCheckpointScope();
-      if (cancelled?.call() == true) {
-        throw const RecommendFolderSessionChangedException();
-      }
-    }
-
-    final checkpointStore = _folderCheckpointStore;
-    final checkpoint =
-        fetchMissingTags && checkpointScope != null && checkpointStore != null
-        ? await checkpointStore.open(
-            scopeKey: checkpointScope,
-            checkScope: checkCheckpointOpenScope,
-            nowMs: () => _now().millisecondsSinceEpoch,
-          )
-        : null;
+    final (:checkpoint, :checkCheckpointScope) = await _openFolderTagCheckpoint(
+      source: source,
+      scopeBefore: ctx.scopeBefore,
+      activeStyleId: ctx.activeStyleId,
+      folderId: folderId,
+      maxBooks: maxBooks,
+      ensureCheckpointContextValid: ctx.ensureCheckpointContextValid,
+      cancelled: cancelled,
+      openStore: fetchMissingTags,
+    );
     ensureContextValid();
     final sharedCache = fetchMissingTags ? _tagCache : null;
     final siteOrigin = _currentNormalizedSiteOrigin();
@@ -1570,8 +1543,11 @@ class TagRecommendController extends ChangeNotifier {
           )
         : null;
 
-    final pendingSharedCacheMetadata =
-        <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{};
+    final sharedCacheBatcher = _SharedTagCacheBatcher(
+      sharedCache: sharedCache,
+      siteOrigin: siteOrigin,
+      nowMs: () => _now().millisecondsSinceEpoch,
+    );
     List<String>? resolveCachedTags(ComicSimple comic) {
       final fromCheckpoint = checkpoint?.lookup(comic);
       if (fromCheckpoint != null) {
@@ -1590,47 +1566,18 @@ class TagRecommendController extends ChangeNotifier {
       return null;
     }
 
-    Future<void> flushSharedCache() async {
-      if (sharedCache == null ||
-          siteOrigin.isEmpty ||
-          pendingSharedCacheMetadata.isEmpty) {
-        return;
-      }
-      final batch =
-          Map<
-            int,
-            ({List<String> tags, int? pageCount, int? favoriteCount})
-          >.of(pendingSharedCacheMetadata);
-      pendingSharedCacheMetadata.clear();
-      try {
-        await sharedCache.putMetadataBatch(
-          siteOrigin,
-          batch,
-          nowMs: _now().millisecondsSinceEpoch,
-        );
-      } catch (_) {
-        // Disposable shared tag cache write failure must not abort folder scan.
-      }
-    }
-
     final Future<List<String>> Function(int id)? readTags = readMetadata != null
         ? (int id) async {
             final meta = await readMetadata(id);
             final normalized = normalizeRecommendTagList(meta.tags);
-            if (sharedCache != null &&
-                siteOrigin.isNotEmpty &&
-                !meta.transientError &&
-                (normalized.isNotEmpty || meta.confirmedEmpty)) {
-              pendingSharedCacheMetadata[id] = (
-                tags: normalized,
-                pageCount: meta.pageCount,
-                favoriteCount: meta.favoriteCount,
-              );
-              if (pendingSharedCacheMetadata.length >=
-                  folderTagCheckpointBatchSize) {
-                await flushSharedCache();
-              }
-            }
+            await sharedCacheBatcher.record(
+              id: id,
+              normalizedTags: normalized,
+              pageCount: meta.pageCount,
+              favoriteCount: meta.favoriteCount,
+              confirmedEmpty: meta.confirmedEmpty,
+              transientError: meta.transientError,
+            );
             return normalized;
           }
         : null;
@@ -1664,17 +1611,17 @@ class TagRecommendController extends ChangeNotifier {
               }
             : null,
         flushCheckpoint: () async {
-          await flushSharedCache();
+          await sharedCacheBatcher.flush();
           if (checkpoint != null) {
             await checkpoint.flush(checkScope: checkCheckpointScope);
           }
         },
       );
     } on WholeFolderTagLookupCancelledException {
-      await flushSharedCache();
+      await sharedCacheBatcher.flush();
       throw const RecommendFolderSessionChangedException();
     }
-    await flushSharedCache();
+    await sharedCacheBatcher.flush();
 
     ensureContextValid();
     await _ensureTagMatching();
@@ -1717,6 +1664,59 @@ class TagRecommendController extends ChangeNotifier {
     return committed;
   }
 
+  Future<
+    ({FolderTagCheckpoint? checkpoint, void Function() checkCheckpointScope})
+  >
+  _openFolderTagCheckpoint({
+    required OfficialFolderSource source,
+    required String scopeBefore,
+    required String activeStyleId,
+    required int folderId,
+    int? maxBooks,
+    required void Function() ensureCheckpointContextValid,
+    bool Function()? cancelled,
+    bool openStore = true,
+  }) async {
+    final FolderTagCheckpointScopeSource? scopeSource = switch (source) {
+      FolderTagCheckpointScopeSource value => value,
+      _ => null,
+    };
+    final verifiedScope = scopeSource?.verifiedFolderTagCheckpointScope;
+    final checkpointScope = scopeBefore.isEmpty
+        ? null
+        : folderTagCheckpointScopeKey(
+            verifiedAccountSiteScope: verifiedScope,
+            styleId: activeStyleId,
+            folderId: folderId,
+            maxBooks: maxBooks,
+          );
+    void checkCheckpointScope() {
+      ensureCheckpointContextValid();
+      if (scopeSource != null &&
+          scopeSource.verifiedFolderTagCheckpointScope != verifiedScope) {
+        throw const RecommendFolderSessionChangedException();
+      }
+    }
+
+    void checkCheckpointOpenScope() {
+      checkCheckpointScope();
+      if (cancelled?.call() == true) {
+        throw const RecommendFolderSessionChangedException();
+      }
+    }
+
+    final checkpointStore = _folderCheckpointStore;
+    final checkpoint =
+        openStore && checkpointScope != null && checkpointStore != null
+        ? await checkpointStore.open(
+            scopeKey: checkpointScope,
+            checkScope: checkCheckpointOpenScope,
+            nowMs: () => _now().millisecondsSinceEpoch,
+          )
+        : null;
+    return (checkpoint: checkpoint, checkCheckpointScope: checkCheckpointScope);
+  }
+
   Future<({RecommendFolderSnapshot snapshot, Set<int> remainingUntagged})>
   _enrichBatchMissingTags({
     required RecommendFolderSnapshot baseSnapshot,
@@ -1745,42 +1745,14 @@ class TagRecommendController extends ChangeNotifier {
       );
     }
 
-    final FolderTagCheckpointScopeSource? scopeSource = switch (source) {
-      FolderTagCheckpointScopeSource value => value,
-      _ => null,
-    };
-    final verifiedScope = scopeSource?.verifiedFolderTagCheckpointScope;
-    final checkpointScope = scopeBefore.isEmpty
-        ? null
-        : folderTagCheckpointScopeKey(
-            verifiedAccountSiteScope: verifiedScope,
-            styleId: activeStyleId,
-            folderId: baseSnapshot.folderId,
-            maxBooks: null,
-          );
-    void checkCheckpointScope() {
-      ensureCheckpointContextValid();
-      if (scopeSource != null &&
-          scopeSource.verifiedFolderTagCheckpointScope != verifiedScope) {
-        throw const RecommendFolderSessionChangedException();
-      }
-    }
-
-    void checkCheckpointOpenScope() {
-      checkCheckpointScope();
-      if (cancelled?.call() == true) {
-        throw const RecommendFolderSessionChangedException();
-      }
-    }
-
-    final checkpointStore = _folderCheckpointStore;
-    final checkpoint = checkpointScope != null && checkpointStore != null
-        ? await checkpointStore.open(
-            scopeKey: checkpointScope,
-            checkScope: checkCheckpointOpenScope,
-            nowMs: () => _now().millisecondsSinceEpoch,
-          )
-        : null;
+    final (:checkpoint, :checkCheckpointScope) = await _openFolderTagCheckpoint(
+      source: source,
+      scopeBefore: scopeBefore,
+      activeStyleId: activeStyleId,
+      folderId: baseSnapshot.folderId,
+      ensureCheckpointContextValid: ensureCheckpointContextValid,
+      cancelled: cancelled,
+    );
     ensureContextValid();
 
     final sharedCache = _tagCache;
@@ -1845,30 +1817,11 @@ class TagRecommendController extends ChangeNotifier {
       }
     }
 
-    final pendingSharedCacheMetadata =
-        <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{};
-    Future<void> flushSharedCache() async {
-      if (sharedCache == null ||
-          siteOrigin.isEmpty ||
-          pendingSharedCacheMetadata.isEmpty) {
-        return;
-      }
-      final batch =
-          Map<
-            int,
-            ({List<String> tags, int? pageCount, int? favoriteCount})
-          >.of(pendingSharedCacheMetadata);
-      pendingSharedCacheMetadata.clear();
-      try {
-        await sharedCache.putMetadataBatch(
-          siteOrigin,
-          batch,
-          nowMs: _now().millisecondsSinceEpoch,
-        );
-      } catch (_) {
-        // Disposable shared tag cache write failure must not abort batch scan.
-      }
-    }
+    final sharedCacheBatcher = _SharedTagCacheBatcher(
+      sharedCache: sharedCache,
+      siteOrigin: siteOrigin,
+      nowMs: () => _now().millisecondsSinceEpoch,
+    );
 
     Future<void> fetchPending(List<int> pendingIds) async {
       final total = pendingIds.length;
@@ -1878,20 +1831,14 @@ class TagRecommendController extends ChangeNotifier {
           final id = pendingIds[i];
           final meta = await readMetadata(id);
           final normalized = normalizeRecommendTagList(meta.tags);
-          if (sharedCache != null &&
-              siteOrigin.isNotEmpty &&
-              !meta.transientError &&
-              (normalized.isNotEmpty || meta.confirmedEmpty)) {
-            pendingSharedCacheMetadata[id] = (
-              tags: normalized,
-              pageCount: meta.pageCount,
-              favoriteCount: meta.favoriteCount,
-            );
-            if (pendingSharedCacheMetadata.length >=
-                folderTagCheckpointBatchSize) {
-              await flushSharedCache();
-            }
-          }
+          await sharedCacheBatcher.record(
+            id: id,
+            normalizedTags: normalized,
+            pageCount: meta.pageCount,
+            favoriteCount: meta.favoriteCount,
+            confirmedEmpty: meta.confirmedEmpty,
+            transientError: meta.transientError,
+          );
           if (normalized.isNotEmpty) {
             fetchedTags[id] = normalized;
             unmatchedIds.remove(id);
@@ -1910,7 +1857,7 @@ class TagRecommendController extends ChangeNotifier {
         }
       } catch (_) {
         try {
-          await flushSharedCache();
+          await sharedCacheBatcher.flush();
         } catch (_) {}
         try {
           await checkpoint?.flush(checkScope: checkCheckpointScope);
@@ -1929,7 +1876,7 @@ class TagRecommendController extends ChangeNotifier {
         final shouldRead = await confirmLargeTagLookup(total);
         ensureContextValid();
         if (shouldRead == null) {
-          await flushSharedCache();
+          await sharedCacheBatcher.flush();
           await checkpoint?.flush(checkScope: checkCheckpointScope);
           throw const RecommendFolderSessionChangedException();
         }
@@ -1941,7 +1888,7 @@ class TagRecommendController extends ChangeNotifier {
       }
     }
 
-    await flushSharedCache();
+    await sharedCacheBatcher.flush();
     await checkpoint?.flush(checkScope: checkCheckpointScope);
     ensureContextValid();
 
@@ -3357,6 +3304,64 @@ Future<void> toggleRecommendFeedbackWithUndo(
 }
 
 const Duration _folderPageResumeCacheTtl = Duration(minutes: 30);
+
+class _SharedTagCacheBatcher {
+  final ComicTagCache? sharedCache;
+  final String siteOrigin;
+  final int Function() nowMs;
+  final Map<int, ({List<String> tags, int? pageCount, int? favoriteCount})>
+  _pendingSharedCacheMetadata =
+      <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{};
+
+  _SharedTagCacheBatcher({
+    required this.sharedCache,
+    required this.siteOrigin,
+    required this.nowMs,
+  });
+
+  Future<void> record({
+    required int id,
+    required List<String> normalizedTags,
+    required int? pageCount,
+    required int? favoriteCount,
+    required bool confirmedEmpty,
+    required bool transientError,
+  }) async {
+    if (sharedCache == null ||
+        siteOrigin.isEmpty ||
+        transientError ||
+        (normalizedTags.isEmpty && !confirmedEmpty)) {
+      return;
+    }
+    _pendingSharedCacheMetadata[id] = (
+      tags: normalizedTags,
+      pageCount: pageCount,
+      favoriteCount: favoriteCount,
+    );
+    if (_pendingSharedCacheMetadata.length >= folderTagCheckpointBatchSize) {
+      await flush();
+    }
+  }
+
+  Future<void> flush() async {
+    final cache = sharedCache;
+    if (cache == null ||
+        siteOrigin.isEmpty ||
+        _pendingSharedCacheMetadata.isEmpty) {
+      return;
+    }
+    final batch =
+        Map<int, ({List<String> tags, int? pageCount, int? favoriteCount})>.of(
+          _pendingSharedCacheMetadata,
+        );
+    _pendingSharedCacheMetadata.clear();
+    try {
+      await cache.putMetadataBatch(siteOrigin, batch, nowMs: nowMs());
+    } catch (_) {
+      // Disposable shared tag cache write failure must not abort folder scan.
+    }
+  }
+}
 
 class _FolderPageResumeCache {
   final String scopeKey;

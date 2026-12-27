@@ -462,6 +462,10 @@ void main() {
         expect(tester.widget<ListTile>(invertTileFinder).enabled, isFalse);
 
         // 3. Tap-zone mode gating + one-tap enable + inline preview + fullscreen preview.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_setting_tab_controls')),
+        );
+        await tester.pumpAndSettle();
         final bannerFinder = find.byKey(
           const ValueKey<String>('reader_setting_tap_zone_mode_banner'),
         );

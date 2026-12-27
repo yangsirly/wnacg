@@ -192,6 +192,35 @@ class _FakeShelfRepo implements ShelfRepository {
   Future<Map<int, ShelfMarker>> undoLaterMutation(
     ShelfLaterMutationResult mutation,
   ) async => const {};
+
+  @override
+  Future<ShelfBatchLaterMutationResult> setReadLaterBatch(
+    Iterable<int> comicIds,
+    bool readLater, {
+    Map<int, String> titleSnapshots = const <int, String>{},
+  }) async => const ShelfBatchLaterMutationResult(
+    readLater: false,
+    previousMarkers: <int, ShelfMarker>{},
+    markers: <int, ShelfMarker>{},
+    affectedCount: 0,
+  );
+
+  @override
+  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
+    ShelfBatchLaterMutationResult mutation,
+  ) async => const {};
+
+  @override
+  Future<Map<int, ShelfMarker>> updateTagsBatch(
+    Iterable<int> comicIds, {
+    Iterable<String> addTags = const <String>[],
+    Iterable<String> removeTags = const <String>[],
+  }) async => const {};
+
+  @override
+  Future<Map<int, ShelfMarker>> removeMarkersBatch(
+    Iterable<int> comicIds,
+  ) async => const {};
 }
 
 ShelfItem _makeShelfItem({

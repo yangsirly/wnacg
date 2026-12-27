@@ -10,9 +10,12 @@
 
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
-import 'package:wnacg/lab/discover/creator_watch.dart' show WatchedArtist;
+import 'package:wnacg/lab/discover/creator_watch.dart'
+    show PreparedCreatorWatchMatcher, WatchedArtist;
 import 'package:wnacg/lab/discover/discover_filter.dart'
     show DiscoverDetailMetadata;
+import 'package:wnacg/lab/discover/discover_matcher.dart'
+    show discoverMatcherProvider;
 
 import 'discover_exclusion_bridge.dart';
 import 'discovery_mixer.dart';
@@ -59,6 +62,7 @@ enum WideDiscoveryScanStopReason {
   cancelled,
   rateLimited,
   siteBlocked,
+  transientFailure,
   allFailed,
   noMoreProgress,
 }
@@ -126,6 +130,7 @@ class WideDiscoverySession {
   final Map<int, _WidePoolEntry> _pool = <int, _WidePoolEntry>{};
   bool _loading = false;
   int _sequence = 0;
+  RecommendGovernorCircuitOpenException? _lastCircuitOpenError;
 
   WideDiscoverySession({
     required TagPreferenceProfile profile,
@@ -163,6 +168,10 @@ class WideDiscoverySession {
 
   /// Current retryable planner failure count.
   int get failedCount => _plan.failedCount;
+
+  /// Circuit-open exception encountered during the most recent [load], if any.
+  RecommendGovernorCircuitOpenException? get lastCircuitOpenError =>
+      _lastCircuitOpenError;
 
   /// True while another explicit load can reveal picks or attempt more pages.
   bool get hasMore {
@@ -436,6 +445,7 @@ class WideDiscoverySession {
       return;
     }
     _loading = true;
+    _lastCircuitOpenError = null;
     try {
       _updateSavedListIds(savedListIds);
       _updatePreferenceSets(
@@ -465,6 +475,8 @@ class WideDiscoverySession {
       if (!isCurrent()) {
         return;
       }
+
+      _lastCircuitOpenError = _firstCircuitOpenError(outcomes);
 
       final excludedNow = _effectiveExcluded(excludedIds);
       _pruneExcluded(excludedNow);
@@ -519,6 +531,9 @@ class WideDiscoverySession {
         } else if (_hasRateLimitOrSiteBlock(<DiscoveryTagFetchOutcome>[
           olderOutcome,
         ])) {
+          _lastCircuitOpenError ??= _firstCircuitOpenError(
+            <DiscoveryTagFetchOutcome>[olderOutcome],
+          );
           batchBlocked = true;
           break;
         }
@@ -528,6 +543,18 @@ class WideDiscoverySession {
     } finally {
       _loading = false;
     }
+  }
+
+  RecommendGovernorCircuitOpenException? _firstCircuitOpenError(
+    List<DiscoveryTagFetchOutcome> outcomes,
+  ) {
+    for (final outcome in outcomes) {
+      final error = outcome.error;
+      if (error is RecommendGovernorCircuitOpenException) {
+        return error;
+      }
+    }
+    return null;
   }
 
   bool _hasRateLimitOrSiteBlock(List<DiscoveryTagFetchOutcome> outcomes) {
@@ -637,6 +664,7 @@ class WideDiscoverySession {
     var budgetHit = false;
     var rateLimited = false;
     var siteBlocked = false;
+    var transientFailure = false;
     Duration? retryAfterApplied;
     String? lastErrorMessage;
     var stopReason = WideDiscoveryScanStopReason.completed;
@@ -665,12 +693,14 @@ class WideDiscoverySession {
         cancelled = true;
         throw const RecommendGovernorCancelledException();
       }
-      if (rateLimited || siteBlocked) {
+      if (rateLimited || siteBlocked || transientFailure) {
         throw RecommendGovernorCircuitOpenException(
           origin: siteOrigin,
           reason: rateLimited
               ? RecommendCircuitTripReason.rateLimited
-              : RecommendCircuitTripReason.siteBlocked,
+              : (transientFailure
+                    ? RecommendCircuitTripReason.transientFailure
+                    : RecommendCircuitTripReason.siteBlocked),
           retryAfter: retryAfterApplied,
         );
       }
@@ -733,12 +763,14 @@ class WideDiscoverySession {
             if (clamped != null) {
               retryAfterApplied = clamped;
             }
+            lastErrorMessage = '触发上游限流（HTTP 429），已暂停请求并保留已有结果';
+          } else if (error.isTransientFailure) {
+            transientFailure = true;
+            lastErrorMessage = '当前分流连续异常，已暂停深度查找并保留已有结果';
           } else {
             siteBlocked = true;
+            lastErrorMessage = '触发站点安全限制，已停止扫描并保留已有结果';
           }
-          lastErrorMessage = error.isRateLimited
-              ? '触发上游限流（HTTP 429），已暂停请求并保留已有结果'
-              : '触发站点安全限制，已停止扫描并保留已有结果';
           rethrow;
         }
         lastErrorMessage = sanitizeWideSiteError(
@@ -774,13 +806,26 @@ class WideDiscoverySession {
           if (!isCurrent()) {
             cancelled = true;
           }
+        } else if (governor != null &&
+            governor.circuitTripReason(siteOrigin) ==
+                RecommendCircuitTripReason.transientFailure) {
+          transientFailure = true;
+          lastErrorMessage = '当前分流连续异常，已暂停深度查找并保留已有结果';
+          if (!isCurrent()) {
+            cancelled = true;
+          }
         }
         rethrow;
       }
     }
 
     bool canContinue() =>
-        !cancelled && !budgetHit && !rateLimited && !siteBlocked && isCurrent();
+        !cancelled &&
+        !budgetHit &&
+        !rateLimited &&
+        !siteBlocked &&
+        !transientFailure &&
+        isCurrent();
 
     try {
       _updatePreferenceSets(
@@ -796,6 +841,7 @@ class WideDiscoverySession {
           !budgetHit &&
           !rateLimited &&
           !siteBlocked &&
+          !transientFailure &&
           (tapBudget == null || !tapBudget.isExhausted)) {
         if (!isCurrent()) {
           cancelled = true;
@@ -861,7 +907,11 @@ class WideDiscoverySession {
               _ingestOutcomes(<DiscoveryTagFetchOutcome>[
                 olderOutcome,
               ], excludedNow);
-            } else if (rateLimited || siteBlocked || cancelled || budgetHit) {
+            } else if (rateLimited ||
+                siteBlocked ||
+                transientFailure ||
+                cancelled ||
+                budgetHit) {
               break;
             }
           }
@@ -881,24 +931,28 @@ class WideDiscoverySession {
             ? WideDiscoveryScanStopReason.rateLimited
             : (siteBlocked
                   ? WideDiscoveryScanStopReason.siteBlocked
-                  : (cancelled
-                        ? WideDiscoveryScanStopReason.cancelled
-                        : (budgetHit
-                              ? WideDiscoveryScanStopReason.budgetExhausted
-                              : (outcomes.isNotEmpty &&
-                                        !anySucceeded &&
-                                        !olderIngested
-                                    ? WideDiscoveryScanStopReason.allFailed
-                                    : (outcomes.isEmpty &&
-                                              !olderIngested &&
-                                              addedNow <= 0
+                  : (transientFailure
+                        ? WideDiscoveryScanStopReason.transientFailure
+                        : (cancelled
+                              ? WideDiscoveryScanStopReason.cancelled
+                              : (budgetHit
+                                    ? WideDiscoveryScanStopReason
+                                          .budgetExhausted
+                                    : (outcomes.isNotEmpty &&
+                                              !anySucceeded &&
+                                              !olderIngested
                                           ? WideDiscoveryScanStopReason
-                                                .noMoreProgress
-                                          : (!hasMore
+                                                .allFailed
+                                          : (outcomes.isEmpty &&
+                                                    !olderIngested &&
+                                                    addedNow <= 0
                                                 ? WideDiscoveryScanStopReason
-                                                      .completed
-                                                : WideDiscoveryScanStopReason
-                                                      .budgetExhausted))))));
+                                                      .noMoreProgress
+                                                : (!hasMore
+                                                      ? WideDiscoveryScanStopReason
+                                                            .completed
+                                                      : WideDiscoveryScanStopReason
+                                                            .budgetExhausted)))))));
 
         final progress = WideDiscoveryScanProgress(
           requestsUsed: requestsUsed,
@@ -920,7 +974,11 @@ class WideDiscoverySession {
         onProgress?.call(progress);
         stopReason = batchReason;
 
-        if (rateLimited || siteBlocked || cancelled || budgetHit) {
+        if (rateLimited ||
+            siteBlocked ||
+            transientFailure ||
+            cancelled ||
+            budgetHit) {
           break;
         }
         // Stop if a batch made no progress and no more pages remain, or if all
@@ -943,6 +1001,8 @@ class WideDiscoverySession {
       stopReason = WideDiscoveryScanStopReason.rateLimited;
     } else if (siteBlocked) {
       stopReason = WideDiscoveryScanStopReason.siteBlocked;
+    } else if (transientFailure) {
+      stopReason = WideDiscoveryScanStopReason.transientFailure;
     } else if (stopReason == WideDiscoveryScanStopReason.allFailed ||
         stopReason == WideDiscoveryScanStopReason.noMoreProgress) {
       // Preserve explicit terminal batch failure / no-progress reason even
@@ -1207,12 +1267,22 @@ class WideDiscoverySession {
       }
     }
 
+    final preparedCreatorMatcher = _watchedArtists.isEmpty
+        ? null
+        : PreparedCreatorWatchMatcher(
+            _watchedArtists,
+            zhConverter: discoverMatcherProvider.currentConverter,
+          );
     final qualified =
         <
-          ({_WidePoolEntry entry, double score, int tagCount, DateTime? date})
+          ({
+            _WidePoolEntry entry,
+            double score,
+            double rankingScore,
+            int tagCount,
+            DateTime? date,
+          })
         >[];
-    var strongestPositiveScore = 0.0;
-    var strongestSingleTagScore = 0.0;
     for (final ranked in ranking.items) {
       final entry = entryById[ranked.workId];
       if (entry == null) {
@@ -1257,27 +1327,24 @@ class WideDiscoverySession {
       final tagCount = ranked.positiveMatchCount > 0
           ? ranked.positiveMatchCount
           : 1;
-      if (ranked.score > strongestPositiveScore) {
-        strongestPositiveScore = ranked.score;
-      }
-      final singleEquiv = tagCount > 1 ? ranked.score / tagCount : ranked.score;
-      if (singleEquiv > strongestSingleTagScore) {
-        strongestSingleTagScore = singleEquiv;
-      }
+      final creatorBoost = preparedCreatorMatcher == null || ranked.score <= 0.0
+          ? 0.0
+          : preparedCreatorMatcher.scoreBoost(title).boost;
+      final rankingScore = creatorBoost > 0.0
+          ? quantizeRecommendScore(ranked.score + creatorBoost)
+          : ranked.score;
       qualified.add((
         entry: entry,
         score: ranked.score,
+        rankingScore: rankingScore,
         tagCount: tagCount,
         date: oldestDate,
       ));
     }
 
-    final multiTagFloor = strongestPositiveScore > 0.0
-        ? strongestPositiveScore * olderDeepRelevanceFloorRatio
-        : 0.0;
-    final singleTagFloor = strongestSingleTagScore > 0.0
-        ? strongestSingleTagScore * olderDeepRelevanceFloorRatio
-        : 0.0;
+    final olderRelevanceFloor = computeOlderStratumRelevanceFloor(
+      qualified.map((item) => (score: item.score, tagCount: item.tagCount)),
+    );
 
     var unseenOlderCount = 0;
     for (final item in qualified) {
@@ -1285,10 +1352,10 @@ class WideDiscoverySession {
       if (d == null || newest.difference(d).inDays < minDays) {
         continue;
       }
-      final relevanceFloor = item.tagCount <= 1
-          ? singleTagFloor
-          : multiTagFloor;
-      if (item.score < relevanceFloor) {
+      if (!meetsOlderStratumRelevanceFloor(
+        score: item.rankingScore,
+        relevanceFloor: olderRelevanceFloor,
+      )) {
         continue;
       }
       unseenOlderCount++;

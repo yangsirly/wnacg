@@ -29,7 +29,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import site_verify
 
-
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DEFAULT_TRUSTED_PROXIES = "127.0.0.1,::1"
@@ -292,7 +291,7 @@ class Store:
 
     def ensure_user(self, origin: str, nicename: str, moment_ms: int) -> str:
         if not isinstance(nicename, str):
-            raise ValueError("invalid nicename")
+            raise ValueError("invalid nicename")  # noqa: TRY004
         cleaned = nicename.strip()
         if not cleaned or cleaned == _RETIRED_FALLBACK_NICENAME:
             raise ValueError("invalid nicename")
@@ -919,12 +918,12 @@ class Handler(BaseHTTPRequestHandler):
             super().handle_one_request()
         except (ConnectionError, TimeoutError):
             self.close_connection = True
-        except Exception:
+        except Exception:  # noqa: BLE001
             self.close_connection = True
             if not self._sent:
                 try:
                     self._json(500, {"error": "internal"})
-                except Exception:
+                except Exception:  # noqa: BLE001
                     self.close_connection = True
 
     def send_error(self, code, message=None, explain=None):
@@ -961,7 +960,7 @@ class Handler(BaseHTTPRequestHandler):
             raise
         except site_verify.VerifyError as exc:
             self._json(VERIFY_STATUS.get(exc.code, 502), {"error": exc.code})
-        except Exception:
+        except Exception:  # noqa: BLE001
             if not self._sent:
                 self._json(500, {"error": "internal"})
 
@@ -1374,7 +1373,7 @@ class Handler(BaseHTTPRequestHandler):
         suffix = (
             f'","sha256":{json.dumps(row["sha256"], ensure_ascii=False)},'
             f'"updated_at":{int(row["updated_at"])}}}'
-        ).encode("utf-8")
+        ).encode()
         content_length = len(prefix) + b64_len + len(suffix)
         deadline = time.monotonic() + float(self.download_timeout)
         self.close_connection = True
@@ -1455,7 +1454,7 @@ def _parse_if_match(raw):
     if raw is None:
         return None
     value = raw.strip()
-    if value.startswith("W/") or value.startswith("w/"):
+    if value.startswith(("W/", "w/")):
         return None
     if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
         value = value[1:-1]
@@ -1514,7 +1513,7 @@ def parse_trusted_proxies(
     if raw is None:
         return ()
     if not isinstance(raw, str):
-        raise ValueError("bad_trusted_proxies")
+        raise ValueError("bad_trusted_proxies")  # noqa: TRY004
     stripped = raw.strip()
     if stripped == "":
         return ()

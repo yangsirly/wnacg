@@ -6,7 +6,10 @@ import 'package:wnacg/lab/discover/discover_store.dart'
 import 'package:wnacg/lab/recommend/discovery_state_store.dart'
     show discoveryStateStorageKeyForScope;
 import 'package:wnacg/lab/recommend/recommend_store.dart'
-    show recommendStorageKeyForScope;
+    show
+        recommendAccountScopeId,
+        recommendGuestAccountScope,
+        recommendStorageKeyForScope;
 
 export 'package:wnacg/lab/recommend/recommend_store.dart'
     show
@@ -23,10 +26,13 @@ const String portableRecommendKey = 'lab_tag_recommend_v1';
 const String portableListsKey = 'lab_shared_reading_lists_v1';
 const String portableShelfKey = 'lab_shelf_markers_v1';
 const String portableDiscoverEnabledKey = 'lab_discover_enabled_v1';
+const String portableDiscoverFeedExclusionsEnabledKey =
+    'lab_discover_feed_exclusions_enabled_v1';
 const String portableDiscoverUpdatesKey = 'lab_discover_rules_v1:updates';
 const String portableDiscoverRankKey = 'lab_discover_rules_v1:rank';
 const String portableCreatorWatchKey = 'lab_creator_watch_v1';
 const String portableDiscoveryStateKey = 'lab_discovery_state_v1';
+const String portableCloudSyncDeviceMetaKey = 'cloud_sync_device_meta_v1';
 const String portableThemeModeKey = 'theme.mode';
 const String portableThemeLightKey = 'theme.light';
 const String portableThemeDarkKey = 'theme.dark';
@@ -43,7 +49,10 @@ const Set<String> portableSettingsKeys = <String>{
   'appearance.simple_mode',
   'appearance.reduce_animations',
   'appearance.accent_color',
+  'appearance.pure_black_dark_mode',
   'contentConvertMode',
+  'full_screen_show_battery',
+  'full_screen_show_clock',
   'full_screen_show_page_number',
   'full_screen_page_number_position',
   'gestureSpeed',
@@ -56,6 +65,7 @@ const Set<String> portableSettingsKeys = <String>{
   'readerAutoMarginTrimPaged',
   'readerDirection',
   'readerInvertWidePageSplit',
+  'readerNavigatePan',
   'readerRotateWidePages',
   'readerScaleType',
   'readerScrollByScreenPercentage',
@@ -126,6 +136,12 @@ String physicalPropertyKeyForLogical(
       return creatorWatchStorageKeyForScope(accountScope);
     case portableDiscoveryStateKey:
       return discoveryStateStorageKeyForScope(accountScope);
+    case portableCloudSyncDeviceMetaKey:
+      final scopeId = recommendAccountScopeId(accountScope);
+      if (scopeId == recommendGuestAccountScope) {
+        return portableCloudSyncDeviceMetaKey;
+      }
+      return '${portableCloudSyncDeviceMetaKey}_$scopeId';
     default:
       return logicalKey;
   }

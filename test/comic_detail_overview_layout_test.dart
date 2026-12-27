@@ -388,7 +388,8 @@ void main() {
       final baseUri = Uri.parse('https://metadata.example.test');
       for (final sample in [
         (
-          category: '分類：<a href="/albums-index-cate-1.html">同人誌</a>'
+          category:
+              '分類：<a href="/albums-index-cate-1.html">同人誌</a>'
               ' &amp; <a href="/albums-index-cate-2.html">漢化</a>',
           categoryLabel: '分類：同人誌 & 漢化',
           categoryValue: '同人誌 & 漢化',
@@ -481,7 +482,8 @@ void main() {
     (tester) async {
       final baseUri = Uri.parse('https://metadata.example.test');
       for (final isSeries in [true, false]) {
-        final html = '''
+        final html =
+            '''
 <div class="uwconn"><label>分類：單行本</label><label>頁數：24P</label>
   <button>收藏 (128)</button>
 </div>
@@ -493,9 +495,9 @@ ${isSeries ? '''
 </div>''' : ''}
 ''';
         final info = site.parseComicInfoHtml(html, baseUri: baseUri);
-        final chapters = site.parseComicChaptersHtml(
-          html, comicId: 700000, baseUri: baseUri,
-        ).comics;
+        final chapters = site
+            .parseComicChaptersHtml(html, comicId: 700000, baseUri: baseUri)
+            .comics;
         expect(info.comicInfo.labels, ['分類：單行本', '頁數：24P']);
         expect(chapters.length, isSeries ? 2 : 0);
         await _mount(
@@ -506,8 +508,10 @@ ${isSeries ? '''
           uploaderName: info.uploader.name,
         );
         expect(find.byKey(comicDetailOverviewCategoryRowKey), findsOneWidget);
-        expect(find.byKey(comicDetailOverviewChapterRowKey),
-            isSeries ? findsOneWidget : findsNothing);
+        expect(
+          find.byKey(comicDetailOverviewChapterRowKey),
+          isSeries ? findsOneWidget : findsNothing,
+        );
         expect(find.text('2 话'), isSeries ? findsOneWidget : findsNothing);
         expect(find.byKey(comicDetailOverviewFavoriteRowKey), findsNothing);
         expect(find.text('24P'), findsOneWidget);
@@ -583,11 +587,7 @@ ${isSeries ? '''
         (const Size(360, 640), 1.3),
         (const Size(360, 640), 1.5),
       ];
-      const titles = <String>[
-        '短标题',
-        '中等长度标题在右侧栏自动排布',
-        _veryLongTitle,
-      ];
+      const titles = <String>['短标题', '中等长度标题在右侧栏自动排布', _veryLongTitle];
       for (final (size, scale) in cases) {
         for (final title in titles) {
           await _mount(
@@ -609,14 +609,23 @@ ${isSeries ? '''
 
           expect(titleRect.left, greaterThan(cover.right));
           expect(titleRect.top, closeTo(cover.top, 0.5));
-          expect(metadata.top, greaterThanOrEqualTo(titleRect.bottom + 8 - 0.5));
+          expect(
+            metadata.top,
+            greaterThanOrEqualTo(titleRect.bottom + 8 - 0.5),
+          );
           expect(uploader.top, greaterThan(metadata.bottom));
           expect(cover.bottom, closeTo(uploader.bottom, 0.5));
           expect(cover.height / cover.width, inInclusiveRange(1.10, 1.62));
           expect(find.text('展开'), findsNothing);
           if (title == _veryLongTitle) {
-            expect(find.byKey(comicDetailTitleTruncationFadeKey), findsOneWidget);
-            expect(overviewSize.height, lessThanOrEqualTo(cover.width * 1.62 + 16.5));
+            expect(
+              find.byKey(comicDetailTitleTruncationFadeKey),
+              findsOneWidget,
+            );
+            expect(
+              overviewSize.height,
+              lessThanOrEqualTo(cover.width * 1.62 + 16.5),
+            );
           }
           expect(tester.takeException(), isNull);
         }
@@ -735,9 +744,7 @@ ${isSeries ? '''
         await tester.tap(find.byKey(_title));
         await tester.pumpAndSettle();
         expect(find.byKey(comicDetailTitleFloatingLayerKey), findsOneWidget);
-        await Navigator.of(
-          tester.element(find.byKey(_title)),
-        ).maybePop();
+        await Navigator.of(tester.element(find.byKey(_title))).maybePop();
         await tester.pumpAndSettle();
         expect(find.byKey(comicDetailTitleFloatingLayerKey), findsNothing);
         expect(find.byType(ComicDetailOverview), findsOneWidget);
@@ -810,18 +817,35 @@ ${isSeries ? '''
         expect(find.textContaining('#'), findsNothing);
         expect(tester.takeException(), isNull);
 
+        final chipSize = tester.getSize(chipFinder);
+        expect(
+          chipSize.width,
+          greaterThanOrEqualTo(48.0),
+          reason: 'JM chip width must meet 48dp touch target at scale $scale',
+        );
+        expect(
+          chipSize.height,
+          greaterThanOrEqualTo(48.0),
+          reason: 'JM chip height must meet 48dp touch target at scale $scale',
+        );
+
+        final coverRect = tester.getRect(find.byKey(coverKey));
+        final chipRect = tester.getRect(chipFinder);
+        expect(
+          chipRect.top,
+          greaterThanOrEqualTo(coverRect.bottom - 0.5),
+          reason: 'JM chip must sit in dedicated strip below overview header',
+        );
+
         if (scale == 1.0) {
-          final coverBottom = tester.getBottomRight(find.byKey(coverKey)).dy;
-          final uploaderBottom =
-              tester.getBottomRight(find.byKey(uploaderKey)).dy;
-          final chipBottom = tester.getBottomRight(chipFinder).dy;
-          final rightBottom = uploaderBottom > chipBottom
-              ? uploaderBottom
-              : chipBottom;
+          final uploaderBottom = tester
+              .getBottomRight(find.byKey(uploaderKey))
+              .dy;
           expect(
-            (coverBottom - rightBottom).abs(),
+            (coverRect.bottom - uploaderBottom).abs(),
             lessThanOrEqualTo(0.5),
-            reason: 'Cover bottom and right info bottom must align with JM chip',
+            reason:
+                'Cover bottom and uploader bottom must align with JM chip below header',
           );
         }
 
@@ -853,16 +877,17 @@ ${isSeries ? '''
       );
       await tester.pumpAndSettle();
       expect(find.byKey(comicDetailOverviewJmIdChipKey), findsNothing);
-      final coverBottomNoJm = tester.getBottomRight(find.byKey(coverKey)).dy;
-      final uploaderBottomNoJm =
-          tester.getBottomRight(find.byKey(uploaderKey)).dy;
+      final coverRectNoJm = tester.getRect(find.byKey(coverKey));
+      final uploaderBottomNoJm = tester
+          .getBottomRight(find.byKey(uploaderKey))
+          .dy;
       expect(
-        (coverBottomNoJm - uploaderBottomNoJm).abs(),
+        (coverRectNoJm.bottom - uploaderBottomNoJm).abs(),
         lessThanOrEqualTo(0.5),
         reason: 'Cover bottom and uploader bottom must align without JM chip',
       );
 
-      // Verify strict bottom alignment when JM chip is shown WITHOUT uploader.
+      // Verify JM chip sits below header with 48dp hit target when uploader is absent.
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -880,30 +905,136 @@ ${isSeries ? '''
       await tester.pumpAndSettle();
       final soloChip = find.byKey(comicDetailOverviewJmIdChipKey);
       expect(soloChip, findsOneWidget);
-      final coverBottomSoloJm = tester.getBottomRight(find.byKey(coverKey)).dy;
-      final chipBottomSoloJm = tester.getBottomRight(soloChip).dy;
+      final coverRectSoloJm = tester.getRect(find.byKey(coverKey));
+      final soloChipRect = tester.getRect(soloChip);
+      expect(soloChipRect.width, greaterThanOrEqualTo(48.0));
+      expect(soloChipRect.height, greaterThanOrEqualTo(48.0));
       expect(
-        (coverBottomSoloJm - chipBottomSoloJm).abs(),
-        lessThanOrEqualTo(0.5),
+        soloChipRect.top,
+        greaterThanOrEqualTo(coverRectSoloJm.bottom - 0.5),
         reason:
-            'Cover bottom and JM chip bottom must align when uploader is absent',
+            'JM chip must sit in dedicated strip below cover when uploader is absent',
       );
 
-      // Invalid jmId hides the chip.
+      // Invalid jmId hides the chip and does not reserve empty space.
       await tester.pumpWidget(
         const MaterialApp(
           home: Scaffold(
             body: ComicDetailOverview(
               coverWidth: 140,
-              cover: ColoredBox(color: Colors.blue),
+              cover: ColoredBox(key: coverKey, color: Colors.blue),
               title: Text('无效编号'),
               jmId: '0',
+              reserveJmIdSlot: true,
             ),
           ),
         ),
       );
       await tester.pumpAndSettle();
       expect(find.byKey(comicDetailOverviewJmIdChipKey), findsNothing);
+      final invalidOverviewHeight = tester
+          .getSize(find.byType(ComicDetailOverview))
+          .height;
+      final invalidCoverBottom = tester.getRect(find.byKey(coverKey)).bottom;
+      expect(
+        (invalidOverviewHeight - invalidCoverBottom).abs(),
+        lessThanOrEqualTo(0.5),
+        reason: 'Invalid jmId must not reserve an empty 48dp strip',
+      );
+    },
+  );
+
+  testWidgets(
+    'reserving JM-ID slot prevents layout shift and preserves side-by-side header when jmId arrives asynchronously',
+    (tester) async {
+      const coverKey = Key('RESERVED_JM_COVER');
+      const titleKey = Key('RESERVED_JM_TITLE');
+      const uploaderKey = Key('RESERVED_JM_UPLOADER');
+      const belowSiblingKey = Key('RESERVED_JM_BELOW_SIBLING');
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 640);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      Widget buildSubject({String? jmId, required bool reserveJmIdSlot}) {
+        return MaterialApp(
+          home: Scaffold(
+            body: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ComicDetailOverview(
+                  coverWidth: detailCoverWidth(const Size(360, 640)),
+                  cover: const ColoredBox(key: coverKey, color: Colors.blue),
+                  title: const Text(
+                    '夏日祭典同人合集 第一卷 很长的标题测试换行稳定',
+                    key: titleKey,
+                    style: TextStyle(fontSize: 16),
+                  ),
+                  labels: const ['分类：同人志', '章节：3 话', '收藏：1280'],
+                  chapterCount: 3,
+                  jmId: jmId,
+                  reserveJmIdSlot: reserveJmIdSlot,
+                  uploader: const Text('上传者：星海汉化组', key: uploaderKey),
+                ),
+                const SizedBox(key: belowSiblingKey, height: 48),
+              ],
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildSubject(jmId: null, reserveJmIdSlot: true));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(comicDetailOverviewJmIdChipKey), findsNothing);
+      final coverRectBefore = tester.getRect(find.byKey(coverKey));
+      final titleRectBefore = tester.getRect(find.byKey(titleKey));
+      final uploaderRectBefore = tester.getRect(find.byKey(uploaderKey));
+      final overviewHeightBefore = tester
+          .getSize(find.byType(ComicDetailOverview))
+          .height;
+      final belowTopBefore = tester.getTopLeft(find.byKey(belowSiblingKey)).dy;
+
+      // Verify side-by-side header layout and bottom alignment before arrival.
+      expect(titleRectBefore.left, greaterThan(coverRectBefore.right));
+      expect(
+        (coverRectBefore.bottom - uploaderRectBefore.bottom).abs(),
+        lessThanOrEqualTo(0.5),
+      );
+
+      // Transition to resolved JM-ID (simulating async lookup completion).
+      await tester.pumpWidget(
+        buildSubject(jmId: '412345', reserveJmIdSlot: false),
+      );
+      await tester.pump();
+
+      expect(
+        tester.getTopLeft(find.byKey(belowSiblingKey)).dy,
+        closeTo(belowTopBefore, 0.01),
+        reason: 'Zero vertical shift on first frame of JM-ID arrival',
+      );
+
+      await tester.pumpAndSettle();
+
+      final coverRectAfter = tester.getRect(find.byKey(coverKey));
+      final titleRectAfter = tester.getRect(find.byKey(titleKey));
+      final uploaderRectAfter = tester.getRect(find.byKey(uploaderKey));
+      final overviewHeightAfter = tester
+          .getSize(find.byType(ComicDetailOverview))
+          .height;
+      final belowTopAfter = tester.getTopLeft(find.byKey(belowSiblingKey)).dy;
+      final chipFinder = find.byKey(comicDetailOverviewJmIdChipKey);
+
+      expect(chipFinder, findsOneWidget);
+      expect(tester.getSize(chipFinder).width, greaterThanOrEqualTo(48.0));
+      expect(tester.getSize(chipFinder).height, greaterThanOrEqualTo(48.0));
+      expect(titleRectAfter.left, greaterThan(coverRectAfter.right));
+      expect(coverRectAfter, equals(coverRectBefore));
+      expect(uploaderRectAfter, equals(uploaderRectBefore));
+      expect(overviewHeightAfter, closeTo(overviewHeightBefore, 0.01));
+      expect(belowTopAfter, closeTo(belowTopBefore, 0.01));
+      expect(tester.takeException(), isNull);
     },
   );
 }

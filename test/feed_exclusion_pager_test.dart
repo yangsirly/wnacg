@@ -25,6 +25,7 @@ import 'package:wnacg/lab/recommend/recommend_screen.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/screens/browser_screen.dart';
 import 'package:wnacg/screens/components/feed_exclusion_widgets.dart';
+import 'package:wnacg/screens/home_screen.dart';
 import 'package:wnacg/screens/rank_category_filter.dart';
 import 'package:wnacg/screens/rank_position_store.dart';
 import 'package:wnacg/screens/rank_screen.dart';
@@ -84,6 +85,35 @@ String _feedPageHtml(
       '<div class="gallary_wrap"><ul class="cc">$items</ul></div>'
       '$paginator'
       '</body></html>';
+}
+
+String _homePageHtml(
+  List<({String title, String? morePath, List<({int id, String title})> items})>
+  sections,
+) {
+  final buf = StringBuffer('<!doctype html><html><body>');
+  for (final sec in sections) {
+    buf.write('<div class="title_sort">');
+    buf.write('<div class="title_h2">${sec.title}</div>');
+    if (sec.morePath != null) {
+      buf.write('<div class="r"><a href="${sec.morePath}">更多</a></div>');
+    }
+    buf.write('</div><div class="bodywrap"><ul class="cc">');
+    for (final item in sec.items) {
+      buf.write(
+        '<li class="gallary_item">'
+        '<div class="pic_box"><a href="/photos-index-aid-${item.id}.html" title="${item.title}">'
+        '<img src="/cover/${item.id}.webp" /></a></div>'
+        '<div class="info"><div class="title">'
+        '<a href="/photos-index-aid-${item.id}.html">${item.title}</a>'
+        '</div><div class="info_col">24張照片</div></div>'
+        '</li>',
+      );
+    }
+    buf.write('</ul></div>');
+  }
+  buf.write('</body></html>');
+  return buf.toString();
 }
 
 int _pageFromUrl(Uri uri) {
@@ -189,11 +219,14 @@ void main() {
 
         await tester.runAsync(() async {
           await setupRecommendController(excludedTags: const <String>['猎奇']);
-          await sharedComicTagCache.putMetadataBatch(_testOrigin, <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
-            101: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
-            102: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
-            103: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
-          });
+          await sharedComicTagCache.putMetadataBatch(
+            _testOrigin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              101: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              102: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              103: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
+            },
+          );
         });
 
         var networkCalls = 0;
@@ -298,11 +331,14 @@ void main() {
         );
         await tester.runAsync(() async {
           await setupRecommendController(excludedTags: const <String>['猎奇']);
-          await sharedComicTagCache.putMetadataBatch(_testOrigin, <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
-            201: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
-            202: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
-            203: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
-          });
+          await sharedComicTagCache.putMetadataBatch(
+            _testOrigin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              201: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              202: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              203: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
+            },
+          );
         });
 
         site.setSiteHttpClient(
@@ -368,10 +404,13 @@ void main() {
         );
         await tester.runAsync(() async {
           await setupRecommendController(excludedTags: const <String>['猎奇']);
-          await sharedComicTagCache.putMetadataBatch(_testOrigin, <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
-            211: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
-            212: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
-          });
+          await sharedComicTagCache.putMetadataBatch(
+            _testOrigin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              211: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              212: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
+            },
+          );
         });
 
         site.setSiteHttpClient(
@@ -428,10 +467,13 @@ void main() {
           recommend = await setupRecommendController(
             excludedTags: const <String>[],
           );
-          await sharedComicTagCache.putMetadataBatch(_testOrigin, <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
-            301: (tags: <String>['机翻'], pageCount: null, favoriteCount: null),
-            302: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
-          });
+          await sharedComicTagCache.putMetadataBatch(
+            _testOrigin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              301: (tags: <String>['机翻'], pageCount: null, favoriteCount: null),
+              302: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
+            },
+          );
         });
 
         configureDiscoverAccessForTest(initialEnabled: true, markLoaded: true);
@@ -622,12 +664,15 @@ void main() {
 
         await tester.runAsync(() async {
           await setupRecommendController(excludedTags: const <String>['猎奇']);
-          await sharedComicTagCache.putMetadataBatch(_testOrigin, <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
-            501: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
-            502: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
-            503: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
-            504: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
-          });
+          await sharedComicTagCache.putMetadataBatch(
+            _testOrigin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              501: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              502: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
+              503: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              504: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
+            },
+          );
         });
 
         var networkCalls = 0;
@@ -728,10 +773,13 @@ void main() {
           recommend = await setupRecommendController(
             excludedTags: const <String>['猎奇'],
           );
-          await sharedComicTagCache.putMetadataBatch(_testOrigin, <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
-            601: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
-            602: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
-          });
+          await sharedComicTagCache.putMetadataBatch(
+            _testOrigin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              601: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              602: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
+            },
+          );
         });
 
         var networkCalls = 0;
@@ -806,10 +854,13 @@ void main() {
         );
         await tester.runAsync(() async {
           await setupRecommendController(excludedTags: const <String>['猎奇']);
-          await sharedComicTagCache.putMetadataBatch(_testOrigin, <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
-            611: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
-            612: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
-          });
+          await sharedComicTagCache.putMetadataBatch(
+            _testOrigin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              611: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              612: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
+            },
+          );
         });
 
         site.setSiteHttpClient(
@@ -860,6 +911,325 @@ void main() {
         expect(find.byKey(feedExclusionEmptyViewKey), findsNothing);
         expect(find.text('排行分页第二页可见'), findsOneWidget);
         expect(find.byKey(feedExclusionStatusStripKey), findsNothing);
+      },
+    );
+  });
+
+  group('Home (HomeScreen) feed exclusions', () {
+    testWidgets(
+      'combines multi-source rules, shows status strip, toggles 查看全部/恢复过滤 with zero refetch, and opens RecommendScreen',
+      (tester) async {
+        await initEnv(tester, 'wnacg_home_excl_partial_');
+        await tester.runAsync(() async {
+          await setupRecommendController(excludedTags: const <String>['猎奇']);
+          configureDiscoverAccessForTest(
+            initialEnabled: true,
+            markLoaded: true,
+          );
+          configureDiscoverFeedExclusionsForTest(
+            initialOptIn: true,
+            markLoaded: true,
+          );
+          await discoverRuleRepository.save(
+            DiscoverSource.updates,
+            DiscoverRuleSet(const <DiscoverRule>[
+              DiscoverRule(
+                id: 'u_mt',
+                kind: DiscoverRuleKind.exclude,
+                keyword: '机翻',
+                target: DiscoverRuleTarget.title,
+              ),
+            ]),
+          );
+          await discoverRuleRepository.save(
+            DiscoverSource.rank,
+            DiscoverRuleSet(const <DiscoverRule>[
+              DiscoverRule(
+                id: 'r_ad',
+                kind: DiscoverRuleKind.exclude,
+                keyword: '广告',
+                target: DiscoverRuleTarget.title,
+              ),
+            ]),
+          );
+          discoverFeedRuleCache.clear();
+          await sharedComicTagCache.putMetadataBatch(
+            _testOrigin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              701: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              702: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
+            },
+          );
+        });
+
+        var networkCalls = 0;
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            networkCalls++;
+            return _htmlResponse(
+              _homePageHtml([
+                (
+                  title: '最新上传',
+                  morePath: '/albums.html',
+                  items: [
+                    (id: 701, title: '首页标签隐藏作品'),
+                    (id: 702, title: '首页正常可见作品'),
+                    (id: 703, title: '[机翻] 首页更新规则隐藏'),
+                  ],
+                ),
+                (
+                  title: '单行本',
+                  morePath: '/albums-index-cate-6.html',
+                  items: [(id: 704, title: '[广告] 首页排行规则隐藏')],
+                ),
+              ]),
+            );
+          }),
+        );
+
+        await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 160));
+        });
+        await tester.pumpAndSettle();
+
+        expect(networkCalls, 1);
+        expect(find.byKey(feedExclusionStatusStripKey), findsOneWidget);
+        expect(find.text('已隐藏 3 项'), findsOneWidget);
+        expect(find.text('首页正常可见作品'), findsOneWidget);
+        expect(find.text('首页标签隐藏作品'), findsNothing);
+        expect(find.text('[机翻] 首页更新规则隐藏'), findsNothing);
+        expect(find.text('单行本'), findsNothing);
+
+        // Tap 查看全部 -> reveals all hidden comics and emptied section in memory.
+        await tester.tap(find.byKey(feedExclusionShowAllButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(networkCalls, 1);
+        expect(find.text('已临时显示全部（原隐藏 3 项）'), findsOneWidget);
+        expect(find.text('恢复过滤'), findsOneWidget);
+        expect(find.text('首页标签隐藏作品'), findsOneWidget);
+        expect(find.text('[机翻] 首页更新规则隐藏'), findsOneWidget);
+        expect(find.text('单行本'), findsOneWidget);
+        expect(find.text('[广告] 首页排行规则隐藏'), findsOneWidget);
+
+        // Tap 恢复过滤 -> reapplies exclusions in memory.
+        await tester.tap(find.byKey(feedExclusionShowAllButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(networkCalls, 1);
+        expect(find.text('已隐藏 3 项'), findsOneWidget);
+        expect(find.text('首页标签隐藏作品'), findsNothing);
+        expect(find.text('单行本'), findsNothing);
+
+        // Tap 调整偏好 -> opens RecommendScreen.
+        await tester.tap(find.byKey(feedExclusionPreferencesButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byType(RecommendScreen), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'renders non-paginated empty recovery view when all Home sections are excluded, and resets show-all on pull-to-refresh',
+      (tester) async {
+        await initEnv(tester, 'wnacg_home_excl_empty_');
+        await tester.runAsync(() async {
+          await setupRecommendController(excludedTags: const <String>['猎奇']);
+          await sharedComicTagCache.putMetadataBatch(
+            _testOrigin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              711: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              712: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+            },
+          );
+        });
+
+        var networkCalls = 0;
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            networkCalls++;
+            return _htmlResponse(
+              _homePageHtml([
+                (
+                  title: '最新上传',
+                  morePath: '/albums.html',
+                  items: [
+                    (id: 711, title: '首页全隐藏作品A'),
+                    (id: 712, title: '首页全隐藏作品B'),
+                  ],
+                ),
+              ]),
+            );
+          }),
+        );
+
+        await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 160));
+        });
+        await tester.pumpAndSettle();
+
+        expect(networkCalls, 1);
+        expect(find.byKey(feedExclusionStatusStripKey), findsOneWidget);
+        expect(find.byKey(feedExclusionEmptyViewKey), findsOneWidget);
+        expect(find.byKey(feedExclusionEmptyLoadNextKey), findsNothing);
+        expect(find.text('首页已隐藏 2 项'), findsOneWidget);
+        expect(find.byKey(feedExclusionEmptyShowAllKey), findsOneWidget);
+        expect(find.byKey(feedExclusionEmptyPreferencesKey), findsOneWidget);
+
+        // Tap 查看全部 inside empty recovery view -> reveals items with zero refetch.
+        await tester.tap(find.byKey(feedExclusionEmptyShowAllKey));
+        await tester.pumpAndSettle();
+
+        expect(networkCalls, 1);
+        expect(find.byKey(feedExclusionEmptyViewKey), findsNothing);
+        expect(find.text('首页全隐藏作品A'), findsOneWidget);
+        expect(find.text('恢复过滤'), findsOneWidget);
+
+        // Manual pull-to-refresh resets temporary show-all state.
+        await tester.drag(
+          find.byKey(const PageStorageKey<String>('home_sections_list')),
+          const Offset(0, 300),
+        );
+        await tester.pump();
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+        });
+        await tester.pumpAndSettle();
+
+        expect(networkCalls, greaterThanOrEqualTo(2));
+        expect(find.byKey(feedExclusionEmptyViewKey), findsOneWidget);
+        expect(find.text('查看全部'), findsWidgets);
+      },
+    );
+
+    testWidgets(
+      'live-updates mounted HomeScreen on preference changes with zero refetch and resets show-all on host switch',
+      (tester) async {
+        await initEnv(tester, 'wnacg_home_excl_live_');
+        late TagRecommendController recommend;
+        await tester.runAsync(() async {
+          recommend = await setupRecommendController(
+            excludedTags: const <String>[],
+          );
+          configureDiscoverAccessForTest(
+            initialEnabled: true,
+            markLoaded: true,
+          );
+          configureDiscoverFeedExclusionsForTest(
+            initialOptIn: false,
+            markLoaded: true,
+          );
+          await discoverRuleRepository.save(
+            DiscoverSource.rank,
+            DiscoverRuleSet(const <DiscoverRule>[
+              DiscoverRule(
+                id: 'r_ad',
+                kind: DiscoverRuleKind.exclude,
+                keyword: '广告',
+                target: DiscoverRuleTarget.title,
+              ),
+            ]),
+          );
+          discoverFeedRuleCache.clear();
+          await sharedComicTagCache.putMetadataBatch(
+            _testOrigin,
+            <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+              721: (tags: <String>['猎奇'], pageCount: null, favoriteCount: null),
+              722: (tags: <String>['纯爱'], pageCount: null, favoriteCount: null),
+            },
+          );
+        });
+
+        var networkCalls = 0;
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            networkCalls++;
+            if (request.url.host == Uri.parse(_testOriginAlt).host) {
+              return _htmlResponse(
+                _homePageHtml([
+                  (
+                    title: '备用镜像最新',
+                    morePath: '/albums.html',
+                    items: [(id: 731, title: '备用镜像可见作品')],
+                  ),
+                ]),
+              );
+            }
+            return _htmlResponse(
+              _homePageHtml([
+                (
+                  title: '最新上传',
+                  morePath: '/albums.html',
+                  items: [
+                    (id: 721, title: '实时更新标签隐藏'),
+                    (id: 722, title: '实时更新保留作品'),
+                    (id: 723, title: '广告测试作品'),
+                  ],
+                ),
+              ]),
+            );
+          }),
+        );
+
+        await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 160));
+        });
+        await tester.pumpAndSettle();
+
+        expect(networkCalls, 1);
+        expect(find.byKey(feedExclusionStatusStripKey), findsNothing);
+        expect(find.text('实时更新标签隐藏'), findsOneWidget);
+        expect(find.text('广告测试作品'), findsOneWidget);
+
+        // 1. Add excluded tag in Reading Preferences -> Home hides 721 with zero refetch.
+        await tester.runAsync(() async {
+          await recommend.applyImportedTags(
+            orderedTags: const <String>['纯爱'],
+            excludedTags: const <String>['猎奇'],
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+        });
+        await tester.pumpAndSettle();
+
+        expect(networkCalls, 1);
+        expect(find.text('已隐藏 1 项'), findsOneWidget);
+        expect(find.text('实时更新标签隐藏'), findsNothing);
+        expect(find.text('广告测试作品'), findsOneWidget);
+
+        // 2. Enable Discover feed exclusions -> rank rule also hides 723 with zero refetch.
+        await tester.runAsync(() async {
+          discoverFeedExclusionsOptIn.value = true;
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+        });
+        await tester.pumpAndSettle();
+
+        expect(networkCalls, 1);
+        expect(find.text('已隐藏 2 项'), findsOneWidget);
+        expect(find.text('广告测试作品'), findsNothing);
+
+        // 3. Toggle temporary show-all on, then switch host -> show-all resets cleanly.
+        await tester.tap(find.byKey(feedExclusionShowAllButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.text('恢复过滤'), findsOneWidget);
+
+        host_config.host = _testOriginAlt;
+        host_config.hostEvent.value++;
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while (DateTime.now().isBefore(deadline) &&
+            find.text('备用镜像可见作品').evaluate().isEmpty) {
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+
+        expect(networkCalls, 2);
+        expect(find.text('备用镜像可见作品'), findsOneWidget);
+        expect(find.byKey(feedExclusionStatusStripKey), findsNothing);
+        expect(find.text('恢复过滤'), findsNothing);
       },
     );
   });

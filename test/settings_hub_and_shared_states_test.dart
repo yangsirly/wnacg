@@ -11,6 +11,7 @@ import 'package:wnacg/configs/app_orientation.dart';
 import 'package:wnacg/configs/appearance.dart';
 import 'package:wnacg/configs/auto_clean.dart';
 import 'package:wnacg/configs/content_convert.dart';
+import 'package:wnacg/configs/doh.dart';
 import 'package:wnacg/configs/download_read_auto_clean.dart';
 import 'package:wnacg/configs/download_thread_count.dart';
 import 'package:wnacg/configs/full_screen_page_number.dart';
@@ -31,9 +32,11 @@ import 'package:wnacg/configs/two_page_single_cover.dart';
 import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/configs/view_log_clean.dart';
 import 'package:wnacg/lab/lab_screen.dart';
+import 'package:wnacg/screens/cloud_sync_screen.dart';
 import 'package:wnacg/screens/components/content_error.dart';
 import 'package:wnacg/screens/components/content_loading.dart';
 import 'package:wnacg/screens/home_screen.dart';
+import 'package:wnacg/screens/local_backup_screen.dart';
 import 'package:wnacg/screens/settings_screen.dart';
 
 double _contrastRatio(Color a, Color b) {
@@ -105,22 +108,105 @@ void main() {
   });
 
   testWidgets(
-    'SettingsScreen renders 6-category hub with no flat switches and routes into subpages',
+    'SettingsScreen renders 7-category hub with dedicated Network & Search and routes into subpages',
     (tester) async {
       await tester.pumpWidget(
         MaterialApp(theme: lightTheme, home: const SettingsScreen()),
       );
       await tester.pumpAndSettle();
 
-      // Root hub shows 6 categories with chevrons and no flat switches.
+      // Root hub shows 7 categories with chevrons and no flat switches.
       expect(find.byKey(settingsCategoryAccountKey), findsOneWidget);
+      expect(find.byKey(settingsCategoryNetworkKey), findsOneWidget);
       expect(find.byKey(settingsCategoryAppearanceKey), findsOneWidget);
       expect(find.byKey(settingsCategoryReadingKey), findsOneWidget);
       expect(find.byKey(settingsCategoryStorageKey), findsOneWidget);
       expect(find.byKey(settingsLabEntryKey), findsOneWidget);
       expect(find.byKey(settingsCategoryAboutKey), findsOneWidget);
       expect(find.byType(SwitchListTile), findsNothing);
-      expect(find.byIcon(Icons.chevron_right), findsNWidgets(6));
+      expect(find.byIcon(Icons.chevron_right), findsNWidgets(7));
+
+      // Hub subtitles accurately reflect their child controls.
+      expect(
+        find.descendant(
+          of: find.byKey(settingsCategoryAccountKey),
+          matching: find.text('登录状态、云同步与本地备份'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(settingsCategoryNetworkKey),
+          matching: find.text('分流地址、加密 DNS、搜索来源、网络策略与验证重置'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(settingsCategoryStorageKey),
+          matching: find.text('离线下载、缓存与自动清理'),
+        ),
+        findsOneWidget,
+      );
+
+      // 账号与同步 renders only login state, cloud sync, and local backup.
+      await tester.tap(find.byKey(settingsCategoryAccountKey));
+      await tester.pumpAndSettle();
+      expect(find.byType(login_state.LoginStateSetting), findsOneWidget);
+      expect(find.byKey(cloudSyncEntryKey), findsOneWidget);
+      expect(find.byKey(localBackupEntryKey), findsOneWidget);
+      expect(find.byKey(settingsDohTileKey), findsNothing);
+      expect(find.byKey(settingsNumericSearchSourceKey), findsNothing);
+      expect(find.byKey(settingsResetWebViewKey), findsNothing);
+
+      Navigator.of(tester.element(find.byType(SettingsCategoryScreen))).pop();
+      await tester.pumpAndSettle();
+
+      // 网络与搜索 renders host, DoH, numeric search source, mobile policies, and WebView reset under section headers.
+      await tester.tap(find.byKey(settingsCategoryNetworkKey));
+      await tester.pumpAndSettle();
+      expect(find.text('连接与分流'), findsOneWidget);
+      expect(find.widgetWithText(ListTile, '分流'), findsOneWidget);
+      expect(find.byKey(settingsDohTileKey), findsOneWidget);
+      expect(find.text('搜索路由'), findsOneWidget);
+      expect(find.byKey(settingsNumericSearchSourceKey), findsOneWidget);
+      expect(find.text('流量与网络策略'), findsOneWidget);
+      final networkScrollable = find
+          .descendant(
+            of: find.byType(SettingsCategoryScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(settingsResetWebViewKey),
+        200,
+        scrollable: networkScrollable,
+      );
+      expect(
+        find.byKey(const Key('download_only_wifi_setting')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('allow_mobile_preload_setting')),
+        findsOneWidget,
+      );
+      expect(find.text('连接排查'), findsOneWidget);
+      expect(find.byKey(settingsResetWebViewKey), findsOneWidget);
+
+      Navigator.of(tester.element(find.byType(SettingsCategoryScreen))).pop();
+      await tester.pumpAndSettle();
+
+      // 下载与存储 omits mobile network switches while keeping storage and cache settings.
+      await tester.tap(find.byKey(settingsCategoryStorageKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('download_only_wifi_setting')), findsNothing);
+      expect(
+        find.byKey(const Key('allow_mobile_preload_setting')),
+        findsNothing,
+      );
+
+      Navigator.of(tester.element(find.byType(SettingsCategoryScreen))).pop();
+      await tester.pumpAndSettle();
 
       // 外观与显示 exposes theme mode, light/dark themes, accent swatch, and 屏幕方向 (not APP方向).
       await tester.tap(find.byKey(settingsCategoryAppearanceKey));
@@ -303,7 +389,7 @@ void main() {
     },
   );
 
-  group('Account & Sync per-origin WebView and cookie reset', () {
+  group('Network & Search per-origin WebView and cookie reset', () {
     testWidgets(
       'cancel keeps state intact; confirm clears only active origin and preserves other origins and saved login session',
       (tester) async {
@@ -360,9 +446,16 @@ void main() {
           MaterialApp(
             theme: lightTheme,
             home: const SettingsCategoryScreen(
-              category: SettingsCategory.account,
+              category: SettingsCategory.network,
             ),
           ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(
+          find.byKey(settingsResetWebViewKey),
+          200,
+          scrollable: find.byType(Scrollable).first,
         );
         await tester.pumpAndSettle();
 
@@ -439,9 +532,16 @@ void main() {
           MaterialApp(
             theme: lightTheme,
             home: const SettingsCategoryScreen(
-              category: SettingsCategory.account,
+              category: SettingsCategory.network,
             ),
           ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(
+          find.byKey(settingsResetWebViewKey),
+          200,
+          scrollable: find.byType(Scrollable).first,
         );
         await tester.pumpAndSettle();
 
@@ -490,9 +590,16 @@ void main() {
           MaterialApp(
             theme: lightTheme,
             home: const SettingsCategoryScreen(
-              category: SettingsCategory.account,
+              category: SettingsCategory.network,
             ),
           ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(
+          find.byKey(settingsResetWebViewKey),
+          200,
+          scrollable: find.byType(Scrollable).first,
         );
         await tester.pumpAndSettle();
 
@@ -523,6 +630,11 @@ void main() {
             throw StateError('storage failure secret_should_not_leak');
           },
         );
+
+        ScaffoldMessenger.of(
+          tester.element(find.byType(Scaffold)),
+        ).clearSnackBars();
+        await tester.pumpAndSettle();
 
         await tester.tap(find.byKey(settingsResetWebViewKey));
         await tester.pumpAndSettle();

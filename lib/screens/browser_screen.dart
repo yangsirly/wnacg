@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/host.dart';
+import 'package:wnacg/configs/themes.dart' show appShouldReduceMotion;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/discover_access.dart';
 import 'package:wnacg/lab/discover/discover_models.dart';
@@ -29,6 +31,7 @@ class BrowserScreen extends StatefulWidget {
   final String? uploaderOrigin;
   final bool inMainTab;
   final VoidCallback? onOpenUpdates;
+  final ValueListenable<int>? reselectListenable;
 
   const BrowserScreen({
     this.tag = "",
@@ -37,6 +40,7 @@ class BrowserScreen extends StatefulWidget {
     this.uploaderOrigin,
     this.inMainTab = false,
     this.onOpenUpdates,
+    this.reselectListenable,
     super.key,
   });
 
@@ -66,12 +70,17 @@ class _BrowserScreenState extends State<BrowserScreen>
   void initState() {
     _uploaderOrigin = widget.uploaderOrigin ?? host;
     hostEvent.addListener(_onHostChanged);
+    widget.reselectListenable?.addListener(_onTabReselected);
     super.initState();
   }
 
   @override
   void didUpdateWidget(covariant BrowserScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.reselectListenable != widget.reselectListenable) {
+      oldWidget.reselectListenable?.removeListener(_onTabReselected);
+      widget.reselectListenable?.addListener(_onTabReselected);
+    }
     final uploaderChanged =
         oldWidget.uploader != widget.uploader ||
         oldWidget.uploaderOrigin != widget.uploaderOrigin;
@@ -87,10 +96,23 @@ class _BrowserScreenState extends State<BrowserScreen>
 
   @override
   void dispose() {
+    widget.reselectListenable?.removeListener(_onTabReselected);
     hostEvent.removeListener(_onHostChanged);
     _pagerController.dispose();
     _exclusionController.dispose();
     super.dispose();
+  }
+
+  void _onTabReselected() {
+    if (!mounted) {
+      return;
+    }
+    unawaited(
+      _pagerController.restorePosition(
+        const ComicPagerRestoreTarget(page: 1),
+        reduceMotion: appShouldReduceMotion(context),
+      ),
+    );
   }
 
   void _resetUploaderPagination() {
@@ -135,8 +157,7 @@ class _BrowserScreenState extends State<BrowserScreen>
             reqCate.isEmpty
         ? '$reqHost:updates:$reqTag:$reqCate'
         : null;
-    final applyFeedExclusions =
-        uploader == null && widget.inMainTab && reqTag.isEmpty;
+    final applyFeedExclusions = uploader == null && reqTag.isEmpty;
     final showUploaderHostMismatch =
         uploader != null && reqHost != _uploaderOrigin;
     return Scaffold(

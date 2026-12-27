@@ -376,6 +376,9 @@ void main() {
           }),
         );
 
+        await tester.binding.setSurfaceSize(const Size(420, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
         await tester.pumpWidget(
           MaterialApp(
             navigatorObservers: [routeObserver],
@@ -636,6 +639,9 @@ void main() {
             throw const SocketException("Failed host lookup: 'www.wnacg.buzz'");
           }),
         );
+
+        await tester.binding.setSurfaceSize(const Size(420, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
 
         await tester.pumpWidget(
           MaterialApp(

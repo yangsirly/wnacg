@@ -38,9 +38,6 @@ String _normalizeLowerTerm(String lowerTerm, ZhConverter? zhConverter) =>
     ? lowerTerm
     : zhConverter.convert(lowerTerm);
 
-String _normalizeCreatorText(String text, ZhConverter? zhConverter) =>
-    _normalizeLowerTerm(text.toLowerCase(), zhConverter);
-
 /// Names are explicitly confirmed by the user, never inferred from an uploader.
 class WatchedArtist {
   final String name;
@@ -349,34 +346,6 @@ List<CreatorTitleCandidate> parseCreatorTitleCandidates(String title) {
   return List.unmodifiable(result);
 }
 
-CreatorArtistMatch? _matchStructuredBracketCandidate(
-  String title,
-  WatchedArtist artist, {
-  ZhConverter? zhConverter,
-}) {
-  final candidates = parseCreatorTitleCandidates(title);
-  if (candidates.isEmpty) return null;
-  final terms = artist.terms;
-  for (final candidate in candidates) {
-    if (candidate.kind != CreatorCandidateKind.bracketPrefix &&
-        candidate.kind != CreatorCandidateKind.parenAliasCandidate &&
-        candidate.kind != CreatorCandidateKind.bareBracket) {
-      continue;
-    }
-    final normalizedValue = _normalizeCreatorText(candidate.value, zhConverter);
-    for (var i = 0; i < terms.length; i++) {
-      final normalizedTerm = _normalizeLowerTerm(
-        artist._lowerTerms[i],
-        zhConverter,
-      );
-      if (normalizedValue == normalizedTerm) {
-        return CreatorArtistMatch(terms[i], CreatorTitleEvidence.titleOnly);
-      }
-    }
-  }
-  return null;
-}
-
 bool _boundary(String text, int at) =>
     at < 0 ||
     at >= text.length ||
@@ -406,61 +375,6 @@ class CreatorArtistMatch {
   final CreatorTitleEvidence evidence;
   const CreatorArtistMatch(this.alias, this.evidence);
 }
-
-/// Title evidence only; never uses tags, uploader identity, or series metadata.
-/// `[Circle (Artist)]` matches Artist, NOT Circle. Unstructured text is weaker
-/// evidence. Both kinds remain unverified candidates, not confirmed attribution.
-CreatorArtistMatch? matchCreatorTitle(
-  String title,
-  WatchedArtist artist, {
-  ZhConverter? zhConverter,
-}) {
-  if (title.length > _maxTitle) return null;
-  CreatorArtistMatch? weak;
-  final terms = artist.terms;
-  for (final part in _titleParts(title)) {
-    if (_otherRole(part.text)) continue;
-    final marked = part.bracket
-        ? (_parenthesizedArtist(part.text) ?? _explicitAuthor(part.text))
-        : _explicitAuthor(part.text);
-    // Bracket-only labels have no reliable creator role; avoid guessing at a
-    // circle, translator, uploader or arbitrary category tag.
-    if (part.bracket && marked == null) continue;
-    final normalizedMarked = marked != null
-        ? _normalizeCreatorText(marked, zhConverter)
-        : null;
-    final normalizedPart = marked == null
-        ? _normalizeCreatorText(part.text, zhConverter)
-        : '';
-    for (var i = 0; i < terms.length; i++) {
-      final term = terms[i];
-      final normalizedTerm = _normalizeLowerTerm(
-        artist._lowerTerms[i],
-        zhConverter,
-      );
-      if (normalizedMarked != null) {
-        if (normalizedMarked == normalizedTerm) {
-          return CreatorArtistMatch(term, CreatorTitleEvidence.artistMarker);
-        }
-      } else if (_literalMatch(normalizedPart, normalizedTerm)) {
-        weak ??= CreatorArtistMatch(term, CreatorTitleEvidence.titleOnly);
-      }
-    }
-  }
-  return weak;
-}
-
-/// Matches [title] against [artist] using [matchCreatorTitle], falling back to
-/// structured and bare bracket candidates (`bracketPrefix`,
-/// `parenAliasCandidate`, `bareBracket`) so Creator Watch, Discover, and Wide
-/// Discovery match the same watched artists consistently.
-CreatorArtistMatch? matchWatchedCreatorTitle(
-  String title,
-  WatchedArtist artist, {
-  ZhConverter? zhConverter,
-}) =>
-    matchCreatorTitle(title, artist, zhConverter: zhConverter) ??
-    _matchStructuredBracketCandidate(title, artist, zhConverter: zhConverter);
 
 class _ParsedCreatorTitle {
   static final _ParsedCreatorTitle empty = _ParsedCreatorTitle._(

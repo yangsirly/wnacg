@@ -50,6 +50,35 @@ Future<void> _scrollSettingsUntilVisible(
   WidgetTester tester,
   Finder target,
 ) async {
+  const tabKeys = <String>[
+    'reader_setting_tab_layout',
+    'reader_setting_tab_display',
+    'reader_setting_tab_controls',
+  ];
+  for (var i = 0; i < tabKeys.length; i++) {
+    final listView = find.descendant(
+      of: find.byType(ListView),
+      matching: find.byType(Scrollable),
+    );
+    try {
+      await tester.scrollUntilVisible(
+        target,
+        180,
+        scrollable: listView.last,
+        maxScrolls: 20,
+      );
+      await tester.pumpAndSettle();
+      return;
+    } catch (_) {
+      if (i + 1 < tabKeys.length) {
+        final nextTab = find.byKey(ValueKey<String>(tabKeys[i + 1]));
+        if (nextTab.evaluate().isNotEmpty) {
+          await tester.tap(nextTab);
+          await tester.pumpAndSettle();
+        }
+      }
+    }
+  }
   final listView = find.descendant(
     of: find.byType(ListView),
     matching: find.byType(Scrollable),

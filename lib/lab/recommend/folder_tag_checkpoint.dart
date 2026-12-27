@@ -3,6 +3,8 @@ import 'dart:math' show Random;
 
 import 'package:crypto/crypto.dart';
 import 'package:wnacg/backend/account.dart' as account;
+import 'package:wnacg/backend/cloud_sync/cloud_sync_binding.dart'
+    show handleCloudSyncAccountSessionChanged;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/serial_async_queue.dart';
 
@@ -438,6 +440,10 @@ void registerFolderTagCheckpointAccountHooks() {
   account.addSessionCheckpointInvalidator(
     creatorWatchController.handleAccountSessionChanged,
     key: 'creator_watch',
+  );
+  account.addScopedSessionCheckpointInvalidator(
+    handleCloudSyncAccountSessionChanged,
+    key: 'cloud_sync',
   );
 }
 

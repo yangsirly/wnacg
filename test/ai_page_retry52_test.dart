@@ -336,7 +336,7 @@ void main() {
             contains(AiPageFailure.colorBlocked));
         expect(colorAttempts, 1);
         expect(find.text('上色图加载失败，已显示原图'), findsOneWidget);
-        expect(find.text('上色图地址不符合安全策略，已显示原图'), findsOneWidget);
+        expect(find.text('上色图暂时无法显示，已显示原图'), findsOneWidget);
         expect(
           find.descendant(
             of: find.byKey(const ValueKey<String>('notice_retry')),

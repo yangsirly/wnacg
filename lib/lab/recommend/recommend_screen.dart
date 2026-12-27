@@ -384,7 +384,10 @@ class _RecommendScreenState extends State<RecommendScreen>
     }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => RecommendDiscoveryScreen(controller: _controller),
+        builder: (_) => RecommendDiscoveryScreen(
+          controller: _controller,
+          openedFromRecommendScreen: true,
+        ),
       ),
     );
   }

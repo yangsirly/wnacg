@@ -4,7 +4,7 @@ const _propertyName = "dragRegionLock";
 
 late bool _dragRegionLock;
 
-Future initDragRegionLock() async {
+Future<void> initDragRegionLock() async {
   final value = await methods.loadProperty(k: _propertyName);
   _dragRegionLock = value == "" ? true : value == "true";
 }

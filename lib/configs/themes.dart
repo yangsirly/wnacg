@@ -331,7 +331,7 @@ String themeDisplayName(String code) {
   }
 }
 
-Future initTheme() async {
+Future<void> initTheme() async {
   _themeMode = parseThemeModeCode(
     await methods.loadProperty(k: _propertyNameMode),
   );
@@ -366,31 +366,107 @@ ThemeData? _applyAppearance(ThemeData? base) {
   if (base == null) return null;
   final settings = appearance;
   final accent = settings.accentColor;
-  if (accent == null && !settings.reduceAnimations && !settings.simpleMode) {
+  final applyPureBlack =
+      settings.pureBlackDarkMode && base.brightness == Brightness.dark;
+  if (accent == null &&
+      !settings.reduceAnimations &&
+      !settings.simpleMode &&
+      !settings.pureBlackDarkMode) {
     return base;
   }
   final extensions = base.extensions.values.followedBy(<AppAppearanceTheme>[
     settings,
   ]);
-  if (accent == null) return base.copyWith(extensions: extensions);
-  final seeded = ColorScheme.fromSeed(
-    seedColor: accent,
-    brightness: base.brightness,
-  );
-  return base.copyWith(
-    colorScheme: base.colorScheme.copyWith(
-      primary: seeded.primary,
-      onPrimary: seeded.onPrimary,
-      secondary: seeded.secondary,
-      onSecondary: seeded.onSecondary,
-    ),
-    textSelectionTheme: base.textSelectionTheme.copyWith(
-      cursorColor: seeded.primary,
-      selectionColor: seeded.primary.withValues(alpha: 0.24),
-      selectionHandleColor: seeded.primary,
-    ),
-    extensions: extensions,
-  );
+  var resolved = base.copyWith(extensions: extensions);
+  if (accent != null) {
+    final seeded = ColorScheme.fromSeed(
+      seedColor: accent,
+      brightness: base.brightness,
+    );
+    final isChromaticPreset = identical(base, _origin) || identical(base, _pink);
+    final onPrimaryIsLight =
+        ThemeData.estimateBrightnessForColor(seeded.onPrimary) ==
+        Brightness.light;
+    final updatedAppBarTheme = isChromaticPreset
+        ? base.appBarTheme.copyWith(
+            backgroundColor: seeded.primary,
+            foregroundColor: seeded.onPrimary,
+            iconTheme: IconThemeData(color: seeded.onPrimary),
+            actionsIconTheme: IconThemeData(color: seeded.onPrimary),
+            systemOverlayStyle: onPrimaryIsLight
+                ? SystemUiOverlayStyle.light
+                : SystemUiOverlayStyle.dark,
+          )
+        : base.appBarTheme;
+    final snackActionColor = base.brightness == Brightness.dark
+        ? seeded.primary
+        : seeded.inversePrimary;
+    resolved = resolved.copyWith(
+      colorScheme: resolved.colorScheme.copyWith(
+        primary: seeded.primary,
+        onPrimary: seeded.onPrimary,
+        primaryContainer: seeded.primaryContainer,
+        onPrimaryContainer: seeded.onPrimaryContainer,
+        secondary: seeded.secondary,
+        onSecondary: seeded.onSecondary,
+        secondaryContainer: seeded.secondaryContainer,
+        onSecondaryContainer: seeded.onSecondaryContainer,
+      ),
+      primaryColor: seeded.primary,
+      appBarTheme: updatedAppBarTheme,
+      bottomNavigationBarTheme: resolved.bottomNavigationBarTheme.copyWith(
+        selectedItemColor: seeded.primary,
+      ),
+      inputDecorationTheme: resolved.inputDecorationTheme.copyWith(
+        focusedBorder: UnderlineInputBorder(
+          borderSide: BorderSide(color: seeded.primary),
+        ),
+      ),
+      snackBarTheme: resolved.snackBarTheme.copyWith(
+        actionTextColor: snackActionColor,
+      ),
+      textSelectionTheme: resolved.textSelectionTheme.copyWith(
+        cursorColor: seeded.primary,
+        selectionColor: seeded.primary.withValues(alpha: 0.24),
+        selectionHandleColor: seeded.primary,
+      ),
+    );
+  }
+  if (applyPureBlack) {
+    final cardShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(4),
+      side: const BorderSide(color: Color(0x26FFFFFF), width: 0.75),
+    );
+    final dialogShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(4),
+      side: const BorderSide(color: Color(0x2EFFFFFF), width: 0.75),
+    );
+    resolved = resolved.copyWith(
+      scaffoldBackgroundColor: Colors.black,
+      canvasColor: Colors.black,
+      cardColor: Colors.black,
+      // ignore: deprecated_member_use
+      dialogBackgroundColor: Colors.black,
+      colorScheme: resolved.colorScheme.copyWith(surface: Colors.black),
+      appBarTheme: resolved.appBarTheme.copyWith(backgroundColor: Colors.black),
+      bottomNavigationBarTheme: resolved.bottomNavigationBarTheme.copyWith(
+        backgroundColor: Colors.black,
+      ),
+      bottomSheetTheme: resolved.bottomSheetTheme.copyWith(
+        backgroundColor: Colors.black,
+        modalBackgroundColor: Colors.black,
+      ),
+      cardTheme: resolved.cardTheme.copyWith(
+        color: Colors.black,
+        shape: cardShape,
+      ),
+      dialogTheme: resolved.dialogTheme.copyWith(
+        backgroundColor: Colors.black,
+        shape: dialogShape,
+      ),
+    );
+  }
+  return resolved;
 }
 
 ThemeData? _themeByCode(String code, {required bool darkSlot}) {
@@ -495,10 +571,21 @@ Widget _themeSetting({required bool darkSlot}) {
   );
 }
 
+const Key settingsPureBlackDarkModeKey = Key(
+  'SETTINGS_PURE_BLACK_DARK_MODE_SWITCH',
+);
 const Key settingsAccentColorKey = Key('SETTINGS_ACCENT_COLOR_ENTRY');
 const Key settingsSimpleModeKey = Key('SETTINGS_SIMPLE_MODE_SWITCH');
 const Key settingsReduceAnimationsKey = Key(
   'SETTINGS_REDUCE_ANIMATIONS_SWITCH',
+);
+
+Widget pureBlackDarkModeSetting() => _AppearanceSwitch(
+  tileKey: settingsPureBlackDarkModeKey,
+  title: '纯黑深色模式',
+  subtitle: '深色模式下使用纯黑背景，适配 OLED 屏幕',
+  currentValue: () => appearance.pureBlackDarkMode,
+  save: savePureBlackDarkMode,
 );
 
 Widget simpleModeSetting() => _AppearanceSwitch(

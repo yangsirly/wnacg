@@ -30,6 +30,8 @@ import 'folder_analysis_task.dart' show folderAnalysisRetryAfter;
 import 'recommend_helpers.dart';
 import 'recommend_request_governor.dart';
 import 'tag_engine.dart';
+import 'wide_discovery_rank.dart'
+    show computeOlderStratumRelevanceFloor, meetsOlderStratumRelevanceFloor;
 import 'wide_feed_gate.dart';
 
 /// Default uncached detail-request budget for the automatic quality-first
@@ -138,6 +140,7 @@ enum DetailEnrichStopReason {
   budgetExhausted,
   rateLimited,
   siteBlocked,
+  transientFailure,
   cancelled,
   allFailed,
   nothingToEnrich,
@@ -243,6 +246,7 @@ class DetailEnrichProgress {
       DetailEnrichStopReason.cancelled => '已停止',
       DetailEnrichStopReason.rateLimited => '已暂停（站点较忙）',
       DetailEnrichStopReason.siteBlocked => '已停止（站点限制）',
+      DetailEnrichStopReason.transientFailure => '已暂停（分流异常）',
       DetailEnrichStopReason.allFailed => '未能获取标签',
       _ => '已完成',
     },
@@ -271,6 +275,8 @@ class DetailEnrichProgress {
       DetailEnrichStopReason.rateLimited => '站点请求较忙，已暂停整理并保留已有结果',
       DetailEnrichStopReason.siteBlocked =>
         lastErrorMessage ?? '触发站点安全限制，已停止详情补全并保留已有结果',
+      DetailEnrichStopReason.transientFailure =>
+        lastErrorMessage ?? '当前分流响应异常，已暂停详情补全并保留已有结果',
       DetailEnrichStopReason.cancelled => '已停止精准整理，已保留已有结果',
       DetailEnrichStopReason.allFailed => '未能获取作品标签，已保留现有结果',
       DetailEnrichStopReason.nothingToEnrich => '暂无需要补充标签的作品',
@@ -459,6 +465,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
   var failedCount = 0;
   var rateLimited = false;
   var siteBlocked = false;
+  var transientFailure = false;
   var cancelled = !isCurrent();
   String? cacheErrorMessage;
   Duration? retryAfterApplied;
@@ -744,7 +751,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       cancelled = true;
       break;
     }
-    if (rateLimited || siteBlocked || tapBudgetExhausted) {
+    if (rateLimited || siteBlocked || transientFailure || tapBudgetExhausted) {
       break;
     }
     if (tapBudget != null && tapBudget.isExhausted) {
@@ -871,6 +878,9 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           }
           rateLimited = true;
           lastErrorMessage ??= '站点请求较忙，已暂停整理并保留已有结果';
+        } else if (error.isTransientFailure) {
+          transientFailure = true;
+          lastErrorMessage = '当前分流响应异常，已暂停详情补全并保留已有结果';
         } else {
           siteBlocked = true;
           lastErrorMessage = '触发站点安全限制，已停止详情补全并保留已有结果';
@@ -932,11 +942,21 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           break;
         }
         failedCount++;
+        if (governor != null &&
+            governor.circuitTripReason(siteOrigin) ==
+                RecommendCircuitTripReason.transientFailure) {
+          transientFailure = true;
+          lastErrorMessage = '当前分流响应异常，已暂停详情补全并保留已有结果';
+        }
         break;
       }
     }
 
-    if (cancelled || rateLimited || siteBlocked || tapBudgetExhausted) {
+    if (cancelled ||
+        rateLimited ||
+        siteBlocked ||
+        transientFailure ||
+        tapBudgetExhausted) {
       break;
     }
 
@@ -999,6 +1019,8 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     stopReason = DetailEnrichStopReason.rateLimited;
   } else if (siteBlocked) {
     stopReason = DetailEnrichStopReason.siteBlocked;
+  } else if (transientFailure) {
+    stopReason = DetailEnrichStopReason.transientFailure;
   } else if (tapBudgetExhausted) {
     stopReason = DetailEnrichStopReason.budgetExhausted;
   } else if (fetchAttempted > 0 &&
@@ -1302,6 +1324,8 @@ _RerankOutput _rerankWithEngine({
         adjustedScore = quantizeRecommendScore(adjustedScore * factor);
       }
     }
+    var creatorBoost = 0.0;
+    var matchedCreators = const <String>[];
     if (adjustedScore > 0.0 &&
         !ranked.isExplicitlyDisliked &&
         !excludedIds.contains(ranked.workId) &&
@@ -1310,12 +1334,11 @@ _RerankOutput _rerankWithEngine({
         watchedArtists,
         zhConverter: discoverMatcherProvider.currentConverter,
       );
-      final creatorBoost = preparedCreatorMatcher
-          .scoreBoost(original.comic.title)
-          .boost;
-      if (creatorBoost > 0.0) {
-        adjustedScore = quantizeRecommendScore(adjustedScore + creatorBoost);
-      }
+      final creatorResult = preparedCreatorMatcher.scoreBoost(
+        original.comic.title,
+      );
+      creatorBoost = creatorResult.boost;
+      matchedCreators = creatorResult.matchedCreators;
     }
     final effectiveTags = resolvedTagsById[ranked.workId] ?? matchedTags;
     final resolvedPageCount = resolveCandidatePageCount(
@@ -1344,7 +1367,7 @@ _RerankOutput _rerankWithEngine({
     final updatedPick = DiscoveryPick(
       comic: original.comic,
       matchedTags: matchedTags,
-      matchedCreators: original.matchedCreators,
+      matchedCreators: matchedCreators,
       score: adjustedScore,
     );
     final listedUtc = original.comic.listedDate?.toUtc();
@@ -1365,6 +1388,7 @@ _RerankOutput _rerankWithEngine({
       coarseIndex: ranked.inputIndex,
       isEnriched: isEnriched,
       isOlderTier: isOlderTier,
+      creatorBoost: creatorBoost,
     );
     if (ranked.isExplicitlyDisliked) {
       disliked.add(entry);
@@ -1451,10 +1475,6 @@ List<String> _buildMatchedTags({
   return result;
 }
 
-/// Maximum anchored comparison score an unenriched pick can receive when both
-/// enriched and unenriched positive cohorts coexist in [_diversifyTier].
-const double _unenrichedCohortAnchorCap = 0.85;
-
 /// Diversifies same-tier entries so tied scores never collapse into a pure
 /// newest-first listing run of one dominant tag or one age stratum.
 ///
@@ -1510,74 +1530,22 @@ List<DiscoveryPick> _diversifyTier(
   final activeFeedSize = math.min(n, 150);
   final routeExposureLimit = math.max(1, (activeFeedSize / 3).ceil());
 
-  var maxEnrichedPositive = 0.0;
-  var maxEnrichedSingleTag = 0.0;
-  var maxUnenrichedPositive = 0.0;
-  for (var i = 0; i < n; i++) {
-    final entry = entries[i];
-    final score = entry.pick.score;
-    if (score <= 0.0) {
-      continue;
-    }
-    if (entry.isEnriched) {
-      if (score > maxEnrichedPositive) {
-        maxEnrichedPositive = score;
-      }
-      final tagCount = entry.positiveMatchCount > 1
-          ? entry.positiveMatchCount
-          : 1;
-      final singleTagEquiv = score / tagCount;
-      if (singleTagEquiv > maxEnrichedSingleTag) {
-        maxEnrichedSingleTag = singleTagEquiv;
-      }
-    } else {
-      if (score > maxUnenrichedPositive) {
-        maxUnenrichedPositive = score;
-      }
-    }
-  }
-  final normalizeCohorts =
-      maxEnrichedPositive > 0.0 && maxUnenrichedPositive > 0.0;
-  final cohortAnchor = math.max(maxEnrichedSingleTag, maxUnenrichedPositive);
-
   final comparisonScores = Float64List(n);
   final entryRoutes = List<List<String>>.filled(n, const <String>[]);
   final exposureSum = Int32List(n);
   final saturatedCount = Int32List(n);
   final routeToCandidates = <String, List<int>>{};
 
-  var strongestPositiveScore = 0.0;
-  var strongestSingleTagScore = 0.0;
   for (var i = 0; i < n; i++) {
     final entry = entries[i];
     final rawScore = entry.pick.score;
     final double compScore;
-    if (!normalizeCohorts || rawScore <= 0.0) {
-      compScore = rawScore;
-    } else if (entry.isEnriched) {
-      compScore = maxEnrichedPositive > 0.0
-          ? rawScore / maxEnrichedPositive
-          : rawScore;
+    if (rawScore > 0.0 && entry.creatorBoost > 0.0) {
+      compScore = quantizeRecommendScore(rawScore + entry.creatorBoost);
     } else {
-      final anchored = cohortAnchor > 0.0 ? rawScore / cohortAnchor : rawScore;
-      compScore = anchored > _unenrichedCohortAnchorCap
-          ? _unenrichedCohortAnchorCap
-          : anchored;
+      compScore = rawScore;
     }
     comparisonScores[i] = compScore;
-
-    if (compScore > 0.0) {
-      if (compScore > strongestPositiveScore) {
-        strongestPositiveScore = compScore;
-      }
-      final tagCount = entry.positiveMatchCount > 1
-          ? entry.positiveMatchCount
-          : 1;
-      final singleEquiv = normalizeCohorts ? compScore : (compScore / tagCount);
-      if (singleEquiv > strongestSingleTagScore) {
-        strongestSingleTagScore = singleEquiv;
-      }
-    }
 
     if (rawScore > 0.0) {
       final positive = entry.positiveKeys.toList()..sort();
@@ -1606,18 +1574,21 @@ List<DiscoveryPick> _diversifyTier(
     }
   }
 
-  final multiTagOlderFloor = strongestPositiveScore * 0.5;
-  final singleTagOlderFloor = strongestSingleTagScore * 0.5;
+  final olderFloor = computeOlderStratumRelevanceFloor(
+    entries.map(
+      (entry) => (score: entry.pick.score, tagCount: entry.positiveMatchCount),
+    ),
+  );
   final qualifiesForOlder = List<bool>.filled(n, false);
   for (var i = 0; i < n; i++) {
     final entry = entries[i];
     if (!entry.isOlderTier || entry.pick.score <= 0.0) {
       continue;
     }
-    final floor = entry.positiveMatchCount <= 1
-        ? singleTagOlderFloor
-        : multiTagOlderFloor;
-    qualifiesForOlder[i] = comparisonScores[i] >= floor;
+    qualifiesForOlder[i] = meetsOlderStratumRelevanceFloor(
+      score: comparisonScores[i],
+      relevanceFloor: olderFloor,
+    );
   }
 
   double currentEff(int i) {
@@ -1634,17 +1605,14 @@ List<DiscoveryPick> _diversifyTier(
   final mainHeap = _TierMaxHeap(
     entries: entries,
     comparisonScores: comparisonScores,
-    normalizeCohorts: normalizeCohorts,
   );
   final olderHeap = _TierMaxHeap(
     entries: entries,
     comparisonScores: comparisonScores,
-    normalizeCohorts: normalizeCohorts,
   );
   final unsaturatedHeap = _TierMaxHeap(
     entries: entries,
     comparisonScores: comparisonScores,
-    normalizeCohorts: normalizeCohorts,
   );
 
   for (var i = 0; i < n; i++) {
@@ -1751,7 +1719,6 @@ List<DiscoveryPick> _diversifyTier(
         topEff,
         lastPrimaryKey,
         lastWasOlderTier,
-        normalizeCohorts: normalizeCohorts,
         candComparisonScore: comparisonScores[candIdx],
         bestComparisonScore: comparisonScores[bestIdx],
       )) {
@@ -1923,15 +1890,10 @@ List<DiscoveryPick> _diversifyNonPositiveTier(List<_RerankEntry> entries) {
 class _TierMaxHeap {
   final List<_RerankEntry> entries;
   final Float64List comparisonScores;
-  final bool normalizeCohorts;
   final List<int> _indices = <int>[];
   final List<double> _effs = <double>[];
 
-  _TierMaxHeap({
-    required this.entries,
-    required this.comparisonScores,
-    required this.normalizeCohorts,
-  });
+  _TierMaxHeap({required this.entries, required this.comparisonScores});
 
   bool get isNotEmpty => _indices.isNotEmpty;
   int get peekIndex => _indices[0];
@@ -1945,22 +1907,12 @@ class _TierMaxHeap {
     if (byEff != 0) {
       return byEff;
     }
+    final byScore = comparisonScores[idxA].compareTo(comparisonScores[idxB]);
+    if (byScore != 0) {
+      return byScore;
+    }
     final a = entries[idxA];
     final b = entries[idxB];
-    if (normalizeCohorts) {
-      final byNorm = comparisonScores[idxA].compareTo(comparisonScores[idxB]);
-      if (byNorm != 0) {
-        return byNorm;
-      }
-      if (a.isEnriched != b.isEnriched) {
-        return a.isEnriched ? 1 : -1;
-      }
-    } else {
-      final byRaw = a.pick.score.compareTo(b.pick.score);
-      if (byRaw != 0) {
-        return byRaw;
-      }
-    }
     final byPos = a.positiveMatchCount.compareTo(b.positiveMatchCount);
     if (byPos != 0) {
       return byPos;
@@ -2107,6 +2059,7 @@ List<DiscoveryPick> diversifyTierForTest(
   >
   entries, {
   Map<String, int> initialTagExposure = const <String, int>{},
+  Map<int, double> creatorBoostById = const <int, double>{},
 }) {
   return _diversifyTier(<_RerankEntry>[
     for (final e in entries)
@@ -2119,6 +2072,7 @@ List<DiscoveryPick> diversifyTierForTest(
         coarseIndex: e.coarseIndex,
         isEnriched: e.isEnriched,
         isOlderTier: e.isOlderTier,
+        creatorBoost: creatorBoostById[e.pick.comic.id] ?? 0.0,
       ),
   ], initialTagExposure: initialTagExposure);
 }
@@ -2155,7 +2109,6 @@ bool _isBetterCandidate(
   double bestEff,
   String lastPrimaryKey,
   bool? lastWasOlderTier, {
-  bool normalizeCohorts = false,
   double? candComparisonScore,
   double? bestComparisonScore,
 }) {
@@ -2163,20 +2116,11 @@ bool _isBetterCandidate(
   if (byEff != 0) {
     return byEff > 0;
   }
-  if (normalizeCohorts) {
-    final byNormalized = (candComparisonScore ?? candidate.pick.score)
-        .compareTo(bestComparisonScore ?? best.pick.score);
-    if (byNormalized != 0) {
-      return byNormalized > 0;
-    }
-    if (candidate.isEnriched != best.isEnriched) {
-      return candidate.isEnriched;
-    }
-  } else {
-    final byRawScore = candidate.pick.score.compareTo(best.pick.score);
-    if (byRawScore != 0) {
-      return byRawScore > 0;
-    }
+  final byScore = (candComparisonScore ?? candidate.pick.score).compareTo(
+    bestComparisonScore ?? best.pick.score,
+  );
+  if (byScore != 0) {
+    return byScore > 0;
   }
   final byPosCount = candidate.positiveMatchCount.compareTo(
     best.positiveMatchCount,
@@ -2220,6 +2164,7 @@ class _RerankEntry {
   final int coarseIndex;
   final bool isEnriched;
   final bool isOlderTier;
+  final double creatorBoost;
 
   const _RerankEntry({
     required this.pick,
@@ -2230,6 +2175,7 @@ class _RerankEntry {
     required this.coarseIndex,
     required this.isEnriched,
     this.isOlderTier = false,
+    this.creatorBoost = 0.0,
   });
 }
 

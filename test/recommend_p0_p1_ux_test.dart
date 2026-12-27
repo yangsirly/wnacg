@@ -9,9 +9,11 @@ import 'package:wnacg/lab/recommend/discovery_mixer.dart';
 import 'package:wnacg/lab/recommend/discovery_screen.dart';
 import 'package:wnacg/lab/recommend/discovery_session.dart';
 import 'package:wnacg/lab/recommend/discovery_state_store.dart';
+import 'package:wnacg/lab/recommend/preference_insights.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/lab/recommend/recommend_models.dart';
 import 'package:wnacg/lab/recommend/recommend_repository.dart';
+import 'package:wnacg/lab/recommend/recommend_screen.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/recommend/wide_detail_enrichment.dart';
@@ -409,73 +411,72 @@ void main() {
     );
   });
 
-  group(
-    'P1 wide list retention, empty profile actions, and expandable reason',
-    () {
-      testWidgets(
-        'wide list is retained on non-exclusion feedback update with rerank button',
-        (tester) async {
-          tester.view.physicalSize = const Size(1080, 1920);
-          tester.view.devicePixelRatio = 1.0;
-          addTearDown(tester.view.reset);
+  group('P1 wide list retention, empty profile actions, and expandable reason', () {
+    testWidgets(
+      'wide list is retained on non-exclusion feedback update with rerank button',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 1920);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
 
-          final controller = await _buildController(
-            importedOrdered: const <String>['alpha', 'beta'],
-          );
+        final controller = await _buildController(
+          importedOrdered: const <String>['alpha', 'beta'],
+        );
 
-          await tester.pumpWidget(
-            MaterialApp(
-              home: RecommendDiscoveryScreen(
-                controller: controller,
-                stateStoreForTest: DiscoveryStateStore(
-                  kv: _MemoryRecommendKv(),
-                ),
-                currentSiteOriginForTest: () => 'https://example.test',
-                autoFirstStageEnrichForTest: false,
-                tagPageLoaderForTest: (tag, page) async => _page(
-                  page,
-                  tag == 'alpha'
-                      ? <ComicSimple>[_comic(11), _comic(12)]
-                      : <ComicSimple>[_comic(21), _comic(22)],
-                ),
-                onOpenComicForTest: (_, _) {},
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RecommendDiscoveryScreen(
+              controller: controller,
+              stateStoreForTest: DiscoveryStateStore(kv: _MemoryRecommendKv()),
+              currentSiteOriginForTest: () => 'https://example.test',
+              autoFirstStageEnrichForTest: false,
+              tagPageLoaderForTest: (tag, page) async => _page(
+                page,
+                tag == 'alpha'
+                    ? <ComicSimple>[_comic(11), _comic(12)]
+                    : <ComicSimple>[_comic(21), _comic(22)],
               ),
+              onOpenComicForTest: (_, _) {},
             ),
-          );
-          await tester.pumpAndSettle();
+          ),
+        );
+        await tester.pumpAndSettle();
 
-          await tester.tap(find.byKey(discoveryModeWideChipKey));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byKey(wideDiscoverySearchButtonKey));
-          await tester.pumpAndSettle();
-          expect(find.byKey(discoveryItemKey(11)), findsOneWidget);
+        await tester.tap(find.byKey(discoveryModeWideChipKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(wideDiscoverySearchButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(discoveryItemKey(11)), findsOneWidget);
 
-          await controller.setFeedback(
-            workId: 11,
-            vote: TagFeedbackVote.dislike,
-            tags: const <String>['alpha'],
-          );
-          await tester.pumpAndSettle();
-          expect(find.byKey(discoveryItemKey(11)), findsNothing);
-          expect(find.byKey(discoveryItemKey(12)), findsOneWidget);
-          expect(find.byKey(wideDiscoveryStaleBannerKey), findsOneWidget);
-          expect(find.byKey(wideDiscoveryRerankStaleButtonKey), findsOneWidget);
+        await controller.setFeedback(
+          workId: 11,
+          vote: TagFeedbackVote.dislike,
+          tags: const <String>['alpha'],
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(discoveryItemKey(11)), findsNothing);
+        expect(find.byKey(discoveryItemKey(12)), findsOneWidget);
+        expect(find.byKey(wideDiscoveryStaleBannerKey), findsOneWidget);
+        expect(find.byKey(wideDiscoveryRerankStaleButtonKey), findsOneWidget);
 
-          await tester.tap(find.byKey(wideDiscoveryRerankStaleButtonKey));
-          await tester.pumpAndSettle();
-          expect(find.byKey(wideDiscoveryStaleBannerKey), findsNothing);
-          expect(find.byKey(discoveryItemKey(12)), findsNothing);
-          expect(find.byKey(discoveryItemKey(21)), findsOneWidget);
-        },
-      );
+        await tester.tap(find.byKey(wideDiscoveryRerankStaleButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(wideDiscoveryStaleBannerKey), findsNothing);
+        expect(find.byKey(discoveryItemKey(12)), findsNothing);
+        expect(find.byKey(discoveryItemKey(21)), findsOneWidget);
+      },
+    );
 
-      testWidgets('empty profile shows actionable buttons', (tester) async {
+    testWidgets(
+      'empty profile routes direct-entry CTA and AppBar shortcut to RecommendScreen',
+      (tester) async {
         tester.view.physicalSize = const Size(1080, 1920);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
         final emptyController = await _buildController();
 
+        // Direct entry from a non-RecommendScreen route (e.g. Home/Updates/Ranking).
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
@@ -507,49 +508,191 @@ void main() {
           findsOneWidget,
         );
         expect(find.byKey(discoveryEmptyViewInsightsButtonKey), findsOneWidget);
-      });
+        expect(
+          find.byKey(discoveryAppBarOpenPreferencesButtonKey),
+          findsOneWidget,
+        );
 
-      testWidgets(
-        'recommendation reason expands inline without opening comic',
-        (tester) async {
-          tester.view.physicalSize = const Size(1080, 1920);
-          tester.view.devicePixelRatio = 1.0;
-          addTearDown(tester.view.reset);
+        // Tapping empty-profile CTA pushes RecommendScreen instead of popping back to 'open'.
+        await tester.tap(find.byKey(discoveryEmptyOpenPreferencesButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byType(RecommendScreen), findsOneWidget);
+        expect(find.text('open'), findsNothing);
 
-          final controller = await _buildController(
-            importedOrdered: const <String>['alpha'],
-          );
-          var opened = 0;
+        // Navigating back returns to RecommendDiscoveryScreen.
+        Navigator.of(tester.element(find.byType(RecommendScreen))).pop();
+        await tester.pumpAndSettle();
+        expect(find.byType(RecommendDiscoveryScreen), findsOneWidget);
 
-          await tester.pumpWidget(
-            MaterialApp(
-              home: RecommendDiscoveryScreen(
-                controller: controller,
-                stateStoreForTest: DiscoveryStateStore(
-                  kv: _MemoryRecommendKv(),
+        // Tapping AppBar '阅读偏好' shortcut also pushes RecommendScreen.
+        await tester.tap(find.byKey(discoveryAppBarOpenPreferencesButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byType(RecommendScreen), findsOneWidget);
+
+        Navigator.of(tester.element(find.byType(RecommendScreen))).pop();
+        await tester.pumpAndSettle();
+
+        // Tapping secondary '查看阅读偏好' opens PreferenceInsightsScreen with working '前往阅读偏好' CTA.
+        await tester.tap(find.byKey(discoveryEmptyViewInsightsButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(preferenceInsightsEmptyTagsKey), findsOneWidget);
+        expect(
+          find.byKey(preferenceInsightsOpenPreferencesButtonKey),
+          findsOneWidget,
+        );
+        expect(find.text('前往阅读偏好'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(preferenceInsightsOpenPreferencesButtonKey),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(RecommendScreen), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'empty profile renders CTA even as root route (canPop == false) and pops back when openedFromRecommendScreen is true',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 1920);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final emptyController = await _buildController();
+
+        // 1) Root route (Navigator.canPop == false): button still renders and pushes RecommendScreen.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RecommendDiscoveryScreen(
+              controller: emptyController,
+              stateStoreForTest: DiscoveryStateStore(kv: _MemoryRecommendKv()),
+              currentSiteOriginForTest: () => 'https://example.test',
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(discoveryEmptyOpenPreferencesButtonKey),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(discoveryEmptyOpenPreferencesButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byType(RecommendScreen), findsOneWidget);
+
+        // 2) Opened from RecommendScreen (openedFromRecommendScreen: true):
+        // both empty-profile CTA and AppBar shortcut pop back without stacking a duplicate RecommendScreen.
+        await tester.pumpWidget(
+          MaterialApp(
+            key: const ValueKey('parent_recommend_app'),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => RecommendDiscoveryScreen(
+                        controller: emptyController,
+                        openedFromRecommendScreen: true,
+                        stateStoreForTest: DiscoveryStateStore(
+                          kv: _MemoryRecommendKv(),
+                        ),
+                        currentSiteOriginForTest: () => 'https://example.test',
+                      ),
+                    ),
+                  ),
+                  child: const Text('parent_recommend_marker'),
                 ),
-                currentSiteOriginForTest: () => 'https://example.test',
-                tagPageLoaderForTest: (tag, page) async =>
-                    _page(page, <ComicSimple>[_comic(42)]),
-                onOpenComicForTest: (_, _) => opened++,
               ),
             ),
-          );
-          await tester.pumpAndSettle();
-          await tester.tap(find.byKey(discoveryModeManualChipKey));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byKey(discoverySearchButtonKey));
-          await tester.pumpAndSettle();
+          ),
+        );
+        await tester.tap(find.text('parent_recommend_marker'));
+        await tester.pumpAndSettle();
+        expect(find.byType(RecommendDiscoveryScreen), findsOneWidget);
 
-          expect(find.byKey(discoveryReasonDetailKey(42)), findsNothing);
-          await tester.tap(find.byKey(discoveryReasonKey(42)));
-          await tester.pumpAndSettle();
-          expect(find.byKey(discoveryReasonDetailKey(42)), findsOneWidget);
-          expect(opened, 0);
-        },
+        await tester.tap(find.byKey(discoveryEmptyOpenPreferencesButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.text('parent_recommend_marker'), findsOneWidget);
+        expect(find.byType(RecommendScreen), findsNothing);
+
+        // Re-open and test AppBar shortcut pops back too.
+        await tester.tap(find.text('parent_recommend_marker'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(discoveryAppBarOpenPreferencesButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.text('parent_recommend_marker'), findsOneWidget);
+        expect(find.byType(RecommendScreen), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'active discovery session exposes AppBar preferences shortcut to RecommendScreen',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 1920);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final controller = await _buildController(
+          importedOrdered: const <String>['alpha'],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RecommendDiscoveryScreen(
+              controller: controller,
+              stateStoreForTest: DiscoveryStateStore(kv: _MemoryRecommendKv()),
+              currentSiteOriginForTest: () => 'https://example.test',
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(discoveryAppBarOpenPreferencesButtonKey),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(discoveryAppBarOpenPreferencesButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byType(RecommendScreen), findsOneWidget);
+      },
+    );
+
+    testWidgets('recommendation reason expands inline without opening comic', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1080, 1920);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final controller = await _buildController(
+        importedOrdered: const <String>['alpha'],
       );
-    },
-  );
+      var opened = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RecommendDiscoveryScreen(
+            controller: controller,
+            stateStoreForTest: DiscoveryStateStore(kv: _MemoryRecommendKv()),
+            currentSiteOriginForTest: () => 'https://example.test',
+            tagPageLoaderForTest: (tag, page) async =>
+                _page(page, <ComicSimple>[_comic(42)]),
+            onOpenComicForTest: (_, _) => opened++,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(discoveryModeManualChipKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(discoverySearchButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(discoveryReasonDetailKey(42)), findsNothing);
+      await tester.tap(find.byKey(discoveryReasonKey(42)));
+      await tester.pumpAndSettle();
+      expect(find.byKey(discoveryReasonDetailKey(42)), findsOneWidget);
+      expect(opened, 0);
+    });
+  });
 
   group('Codex blind-review regressions', () {
     testWidgets(

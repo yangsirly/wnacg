@@ -10,8 +10,8 @@ from functools import cache
 from math import ceil, cos, pi, sin
 from pathlib import Path
 from struct import pack, unpack
-from zlib import compress, crc32, decompress, error as zlib_error
-
+from zlib import compress, crc32, decompress
+from zlib import error as zlib_error
 
 # Original open-book geometry on a 1024-unit square. The short center gutter,
 # offset cover, and notched bookmark keep the shape legible at 16 px.

@@ -23,7 +23,7 @@ Map<PagerViewMode, String> _nameMap = {
 
 String get currentPagerViewModeName => _nameMap[_value]!;
 
-Future choosePagerViewMode(BuildContext context) async {
+Future<void> choosePagerViewMode(BuildContext context) async {
   await chooseAndSaveEnumConfig<PagerViewMode>(
     context,
     title: "请选择展现形式",
@@ -37,7 +37,7 @@ Future choosePagerViewMode(BuildContext context) async {
   );
 }
 
-Future initPagerViewMode() async {
+Future<void> initPagerViewMode() async {
   _value = parseEnumValue(
     await methods.loadProperty(k: _propertyKey),
     PagerViewMode.values,

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -7,6 +8,8 @@ import 'package:wnacg/backend/downloads.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 
 final List<int> _jpegBytes = <int>[
   0xFF,
@@ -543,6 +546,216 @@ void main() {
 
       holdGate.complete();
       await waitForDownloadsIdle();
+    },
+  );
+
+  test(
+    'deleteDownloadsByIds preserves tagged and page-count-only comics across multiple origins in batched queries and tag-cache transactions',
+    () async {
+      const originA = 'https://mirror-a.test';
+      const originB = 'https://mirror-b.test';
+      host_config.host = originA;
+
+      final now = DateTime.now().millisecondsSinceEpoch;
+      // Pre-seed favoriteCount on 3001 to confirm bulk delete preserves it.
+      await sharedComicTagCache.putMetadataBatch(
+        originA,
+        const <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
+          3001: (tags: <String>['OldTag'], pageCount: null, favoriteCount: 99),
+        },
+        nowMs: now,
+      );
+
+      final ids = <int>[];
+      await db.transaction((txn) async {
+        final batch = txn.batch();
+        for (var i = 0; i < 24; i++) {
+          final id = 3001 + i;
+          ids.add(id);
+          final isTagged = i.isEven;
+          // Spread across originA, originB, and empty host (fallback to originA).
+          final rowHost = i % 3 == 0
+              ? '$originA/'
+              : (i % 3 == 1 ? '$originB/sub' : '');
+          batch.insert('downloads', <String, Object?>{
+            'id': id,
+            'host': rowHost,
+            'cover': '',
+            'title': 'Bulk Meta $id',
+            'tags_json': isTagged
+                ? jsonEncode(<String>['Tag_$id', 'Common'])
+                : '[]',
+            'fetched_info': isTagged ? 1 : 0,
+            'fetch_page': 0,
+            'cover_download': 0,
+            'cover_path': '',
+            'page_count': 20 + i,
+            'page_down': 0,
+            'status': downloadStatusSuccess,
+            'deleting': 0,
+            'queue_order': i + 1,
+            'created_at': now,
+            'updated_at': now,
+          });
+        }
+        await batch.commit(noResult: true);
+      });
+
+      resetDebugDownloadsSelectCountForTest();
+      final upsertsBefore = debugRecommendTagCacheUpsertCount;
+
+      await methods.deleteDownloadsByIds(ids);
+
+      // Single chunked downloads SELECT (not 24 per-comic SELECTs).
+      expect(debugDownloadsSelectCountForTest, 1);
+      // At most 2 origins * (1 putMetadataBatch + 1 backfillPageCountBatch) = 4.
+      expect(debugRecommendTagCacheUpsertCount - upsertsBefore, 4);
+      expect((await downloads()).downloads, isEmpty);
+
+      final verifier = ComicTagCache(
+        maxEntries: maxUnifiedComicTagCacheEntries,
+      );
+      final hitsA = await verifier.lookupEntryBatchAsync(originA, const <int>[
+        3001,
+        3003,
+        3004,
+        3006,
+      ], nowMs: now + 1000);
+      // 3001 (originA, tagged) preserves tags, pageCount, and pre-existing favoriteCount=99.
+      expect(hitsA[3001]?.tags, equals(const <String>['Tag_3001', 'Common']));
+      expect(hitsA[3001]?.pageCount, 20);
+      expect(hitsA[3001]?.favoriteCount, 99);
+      expect(hitsA[3001]?.tagsFetched, isTrue);
+
+      // 3003 (empty host -> fallback originA, tagged).
+      expect(hitsA[3003]?.tags, equals(const <String>['Tag_3003', 'Common']));
+      expect(hitsA[3003]?.pageCount, 22);
+      expect(hitsA[3003]?.tagsFetched, isTrue);
+
+      // 3004 (originA, page-count-only).
+      expect(hitsA[3004]?.tags, isEmpty);
+      expect(hitsA[3004]?.pageCount, 23);
+      expect(hitsA[3004]?.tagsFetched, isFalse);
+
+      // 3006 (empty host -> fallback originA, page-count-only).
+      expect(hitsA[3006]?.tags, isEmpty);
+      expect(hitsA[3006]?.pageCount, 25);
+      expect(hitsA[3006]?.tagsFetched, isFalse);
+
+      final hitsB = await verifier.lookupEntryBatchAsync(originB, const <int>[
+        3002,
+        3005,
+      ], nowMs: now + 1000);
+      // 3002 (originB, page-count-only).
+      expect(hitsB[3002]?.tags, isEmpty);
+      expect(hitsB[3002]?.pageCount, 21);
+      expect(hitsB[3002]?.tagsFetched, isFalse);
+
+      // 3005 (originB, tagged).
+      expect(hitsB[3005]?.tags, equals(const <String>['Tag_3005', 'Common']));
+      expect(hitsB[3005]?.pageCount, 24);
+      expect(hitsB[3005]?.tagsFetched, isTrue);
+    },
+  );
+
+  test(
+    'resumeDownloadsByIds and resumePausedDownloads enqueue in queue_order with cover and page reconciliation and batched SELECTs',
+    () async {
+      final comics = <int, _FakeComic>{
+        for (final id in const <int>[501, 502, 503, 504, 505, 506])
+          id: _FakeComic(id: id, title: 'Queue $id', pageCount: 2),
+      };
+      source.comics.addAll(comics);
+
+      // Pause 503 after cover + page 0 finish so we can delete those files on disk
+      // and verify reconciliation during bulk resume.
+      final p503Page1Started = Completer<void>();
+      final p503Page1Gate = Completer<void>();
+      source.onImageRequest = (String url) async {
+        if (url == comics[503]!.pageUrl(1)) {
+          if (!p503Page1Started.isCompleted) {
+            p503Page1Started.complete();
+          }
+          await p503Page1Gate.future;
+        }
+      };
+
+      // Enqueue in custom queue_order: 503, 501, 505, 502, 504, 506.
+      await pushToDownloads(
+        host: 'https://example.test',
+        comics: <ComicSimple>[
+          comics[503]!.toSimple(),
+          comics[501]!.toSimple(),
+          comics[505]!.toSimple(),
+          comics[502]!.toSimple(),
+          comics[504]!.toSimple(),
+          comics[506]!.toSimple(),
+        ],
+      );
+      await p503Page1Started.future;
+      await methods.pauseDownloadById(503);
+      await methods.pauseAllDownloads();
+      await waitForDownloadsIdle();
+      p503Page1Gate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // Delete comic 503's cover and page 0 files from disk to verify
+      // cover/page reconciliation still runs in batched hydration.
+      final dto503 = (await downloads()).downloads.firstWhere(
+        (d) => d.id == 503,
+      );
+      expect(dto503.coverDownload, isTrue);
+      expect(dto503.pageDown, 1);
+      final coverFile503 = File(dto503.coverPath);
+      expect(coverFile503.existsSync(), isTrue);
+      coverFile503.deleteSync();
+      final page0Path503 = (await downloadPages(id: 503)).pages[0].path;
+      expect(File(page0Path503).existsSync(), isTrue);
+      File(page0Path503).deleteSync();
+
+      final coverCallsBefore503 = source.imageCalls[comics[503]!.coverUrl] ?? 0;
+      final page0CallsBefore503 =
+          source.imageCalls[comics[503]!.pageUrl(0)] ?? 0;
+
+      // Track first image URL requested per comic during resume (thread=1).
+      final firstRequestedComicOrder = <int>[];
+      source.onImageRequest = (String url) async {
+        for (final id in comics.keys) {
+          if (url.contains('/comic_$id/')) {
+            if (!firstRequestedComicOrder.contains(id)) {
+              firstRequestedComicOrder.add(id);
+            }
+            break;
+          }
+        }
+      };
+
+      // 1. Resume subset [505, 501, 503] in scrambled input order -> must run in
+      // queue_order [503, 501, 505] with 1 batched downloads SELECT.
+      resetDebugDownloadsSelectCountForTest();
+      await methods.resumeDownloadsByIds(const <int>[505, 501, 503]);
+      expect(debugDownloadsSelectCountForTest, 1);
+      await waitForDownloadsIdle();
+
+      expect(firstRequestedComicOrder, equals(const <int>[503, 501, 505]));
+      // Verify 503's deleted cover and page 0 were reconciled and re-downloaded.
+      expect(source.imageCalls[comics[503]!.coverUrl], coverCallsBefore503 + 1);
+      expect(
+        source.imageCalls[comics[503]!.pageUrl(0)],
+        page0CallsBefore503 + 1,
+      );
+
+      // 2. Resume remaining paused [502, 504, 506] via resumePausedDownloads ->
+      // must run in queue_order [502, 504, 506] with 1 batched downloads SELECT.
+      firstRequestedComicOrder.clear();
+      resetDebugDownloadsSelectCountForTest();
+      await methods.resumePausedDownloads();
+      expect(debugDownloadsSelectCountForTest, 1);
+      await waitForDownloadsIdle();
+
+      expect(firstRequestedComicOrder, equals(const <int>[502, 504, 506]));
+      final allDone = (await downloads()).downloads;
+      expect(allDone.every((d) => d.status == downloadStatusSuccess), isTrue);
     },
   );
 }

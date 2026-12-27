@@ -12,6 +12,7 @@ import 'package:wnacg/backend/favorite_import/import_checkpoint.dart';
 import 'package:wnacg/backend/favorite_import/pica_client.dart';
 import 'package:wnacg/backend/site.dart';
 import 'package:wnacg/lab/share/reading_list_store.dart';
+import 'package:wnacg/screens/components/streaming_progress_card.dart';
 import 'package:wnacg/screens/eh_cookie_login_screen.dart';
 import 'package:wnacg/screens/favorite_import_screen.dart';
 
@@ -128,8 +129,16 @@ void main() {
       await tester.tap(find.text('E-Hentai'));
       await tester.pumpAndSettle();
       expect(find.text('哔咔作品A'), findsNothing);
+      expect(find.text('忘记当前来源登录信息'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(favoriteImportSavedSessionCardKey),
+          matching: find.text('清除凭据'),
+        ),
+        findsOneWidget,
+      );
 
-      await tester.tap(find.text('忘记当前来源登录信息'));
+      await tester.tap(find.text('清除凭据'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('仅忘记凭据'));
       await tester.pumpAndSettle();
@@ -382,7 +391,8 @@ void main() {
       expect(saved?.igneous, 'ig_999');
 
       // Forgetting current source clears igneous too.
-      await tester.tap(find.text('忘记当前来源登录信息'));
+      expect(find.text('忘记当前来源登录信息'), findsNothing);
+      await tester.tap(find.text('清除凭据'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('仅忘记凭据'));
       await tester.pumpAndSettle();
@@ -909,7 +919,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('夜行巡礼：外传合集'), findsOneWidget);
-      expect(find.text('高置信，保存时自动收入'), findsOneWidget);
+      expect(find.text('已自动匹配，保存时自动收入'), findsOneWidget);
+      expect(find.textContaining('高置信'), findsNothing);
       expect(find.textContaining('已匹配「夜行巡礼：外传合集」'), findsOneWidget);
 
       // Retry second item and trigger a challenge -> pauses and shows 待匹配 1 chip.
@@ -1222,7 +1233,10 @@ void main() {
       expect(raw, isEmpty);
       expect(find.text('正在匹配的漫画'), findsNothing);
       expect(find.byKey(favoriteImportClearRecordsKey), findsNothing);
-      expect(storage.data[ExternalCredentialStore.picaKey], '{"token":"keep-me"}');
+      expect(
+        storage.data[ExternalCredentialStore.picaKey],
+        '{"token":"keep-me"}',
+      );
 
       // Completing the old in-flight search must NOT resurrect the checkpoint.
       searchCompleter.complete(const <({int id, String title})>[
@@ -1231,6 +1245,166 @@ void main() {
       await tester.pumpAndSettle();
       expect(raw, isEmpty);
       expect(find.text('正在匹配的漫画'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'signed-out state hides credential clear button, uses plain Chinese copy, and forget dialog shows 忘记并清空进度',
+    (tester) async {
+      final storage = _MemorySecureStorage();
+      final store = _memoryCheckpointStore();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: store,
+            credentials: ExternalCredentialStore(storage: storage),
+            wait: (_) async {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Signed-out state shows zero credential-clear buttons.
+      expect(find.byKey(favoriteImportSavedSessionCardKey), findsNothing);
+      expect(find.text('清除凭据'), findsNothing);
+      expect(find.text('忘记当前来源登录信息'), findsNothing);
+
+      // E-Hentai signed-out controls use plain Chinese instead of WebView jargon.
+      await tester.tap(find.text('E-Hentai'));
+      await tester.pumpAndSettle();
+      expect(find.text('网页登录'), findsOneWidget);
+      expect(find.textContaining('内置网页'), findsOneWidget);
+      expect(find.textContaining('WebView'), findsNothing);
+      expect(find.text('清除凭据'), findsNothing);
+      expect(find.text('忘记当前来源登录信息'), findsNothing);
+
+      // Signed-in state with same-source progress shows single clear button & updated dialog copy.
+      storage.data[ExternalCredentialStore.ehKey] =
+          '{"cookie":"ipb_member_id=1; ipb_pass_hash=x"}';
+      final ehProgress = ImportCheckpoint(
+        source: 'eh',
+        listName: '外部收藏',
+        items: const <ImportItem>[
+          ImportItem(
+            externalId: 'e1',
+            title: '已匹配作品',
+            phase: ImportItemPhase.high,
+            wnacgId: 10,
+          ),
+        ],
+      ).encode();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            key: const ValueKey('signed_in_eh'),
+            store: _memoryCheckpointStore(initial: ehProgress),
+            credentials: ExternalCredentialStore(storage: storage),
+            wait: (_) async {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(favoriteImportSavedSessionCardKey), findsOneWidget);
+      expect(find.text('清除凭据'), findsOneWidget);
+      expect(find.text('忘记当前来源登录信息'), findsNothing);
+      expect(find.text('已自动匹配，保存时自动收入'), findsOneWidget);
+      expect(find.textContaining('高置信'), findsNothing);
+
+      await tester.tap(find.text('清除凭据'));
+      await tester.pumpAndSettle();
+      expect(find.text('取消'), findsOneWidget);
+      expect(find.text('忘记并清空进度'), findsOneWidget);
+      expect(find.text('仅忘记凭据'), findsOneWidget);
+      expect(find.text('仅忘记并重新开始'), findsNothing);
+      expect(find.textContaining('内置浏览器登录状态'), findsOneWidget);
+      expect(find.textContaining('WebView'), findsNothing);
+
+      await tester.tap(find.text('忘记并清空进度'));
+      await tester.pumpAndSettle();
+      expect(storage.data.containsKey(ExternalCredentialStore.ehKey), isFalse);
+      expect(find.text('已匹配作品'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'pull renders inline StreamingProgressCard with indeterminate bar and inline pause (no AppBar pause)',
+    (tester) async {
+      final storage = _MemorySecureStorage();
+      storage.data[ExternalCredentialStore.picaKey] = '{"token":"p-tok"}';
+      final page1Completer = Completer<http.Response>();
+      final mockClient = MockClient((_) => page1Completer.future);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FavoriteImportScreen(
+            store: _memoryCheckpointStore(),
+            credentials: ExternalCredentialStore(storage: storage),
+            picaClient: PicaClient(client: mockClient),
+            wait: (_) async {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('拉取收藏'));
+      await tester.pump();
+
+      expect(find.byType(StreamingProgressCard), findsOneWidget);
+      final indicator = tester.widget<LinearProgressIndicator>(
+        find.byType(LinearProgressIndicator),
+      );
+      expect(indicator.value, isNull);
+      expect(find.text('正在拉取收藏 · 已获取 0 条'), findsOneWidget);
+      expect(find.textContaining('已自动保存进度'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(StreamingProgressCard),
+          matching: find.text('暂停'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: find.byType(AppBar), matching: find.text('暂停')),
+        findsNothing,
+      );
+
+      // Pause inline while pull is in flight.
+      await tester.tap(
+        find.descendant(
+          of: find.byType(StreamingProgressCard),
+          matching: find.text('暂停'),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在暂停…'), findsOneWidget);
+
+      page1Completer.complete(
+        http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'code': 200,
+              'data': {
+                'comics': {
+                  'page': 1,
+                  'pages': 2,
+                  'docs': [
+                    {'_id': 'a', 'title': '第一页'},
+                  ],
+                },
+              },
+            }),
+          ),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(StreamingProgressCard), findsNothing);
+      expect(find.text('已暂停'), findsOneWidget);
     },
   );
 }

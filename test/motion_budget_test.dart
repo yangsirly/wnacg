@@ -39,8 +39,12 @@ void main() {
       final samples = <FrameSample>[
         for (var i = 1; i <= 100; i++)
           FrameSample(
-            buildUs: i * 100, // 0.1 ms .. 10.0 ms (>8.333ms for i=84..100 -> 17 frames)
-            rasterUs: i <= 95 ? 4000 : 9000, // >8.333ms for i=96..100 -> 5 frames
+            buildUs:
+                i *
+                100, // 0.1 ms .. 10.0 ms (>8.333ms for i=84..100 -> 17 frames)
+            rasterUs: i <= 95
+                ? 4000
+                : 9000, // >8.333ms for i=96..100 -> 5 frames
             totalSpanUs: i * 150,
             vsyncOverheadUs: 200,
             refreshRateHz: 120,
@@ -115,163 +119,190 @@ void main() {
       expect(summary.measuredVsyncHz, 0);
     });
 
-    test('measures real vsync cadence and exposes 60 Hz throttling illusion on 120 Hz display', () {
-      // True 120 Hz cadence (8333 us spacing) with one >100 ms pause between gestures.
-      final real120Samples = <FrameSample>[
-        for (var i = 0; i < 10; i++)
-          FrameSample(
-            buildUs: 800,
-            rasterUs: 2000,
-            totalSpanUs: 4000,
-            vsyncOverheadUs: 900,
-            vsyncStartUs: 1000000 + i * 8333,
-            refreshRateHz: 120,
-          ),
-        // 300 ms idle pause (> 100 ms threshold, excluded from active cadence deltas)
-        for (var i = 0; i < 10; i++)
-          FrameSample(
-            buildUs: 900,
-            rasterUs: 2100,
-            totalSpanUs: 4200,
-            vsyncOverheadUs: 1100,
-            vsyncStartUs: 1400000 + i * 8333,
-            refreshRateHz: 120,
-          ),
-      ];
-      final real120 = summarizeMotionScenario(
-        name: 'real_120hz',
-        samples: real120Samples,
-        fallbackRefreshRateHz: 120,
-      );
-      expect(real120.activeVsyncDeltaCount, 18); // 9 + 9 active deltas; 1 pause excluded
-      expect(real120.vsyncIntervalP50Ms, closeTo(8.333, 0.01));
-      expect(real120.measuredVsyncHz, closeTo(120.0, 0.2));
-      expect(real120.vsyncOverheadP50Ms, closeTo(0.9, 0.2));
-      final vsyncJson = real120.toJson()['vsync'] as Map<String, Object>;
-      expect(vsyncJson['activeDeltaCount'], 18);
-      expect(vsyncJson['measuredHz'], closeTo(120.0, 0.2));
+    test(
+      'measures real vsync cadence and exposes 60 Hz throttling illusion on 120 Hz display',
+      () {
+        // True 120 Hz cadence (8333 us spacing) with one >100 ms pause between gestures.
+        final real120Samples = <FrameSample>[
+          for (var i = 0; i < 10; i++)
+            FrameSample(
+              buildUs: 800,
+              rasterUs: 2000,
+              totalSpanUs: 4000,
+              vsyncOverheadUs: 900,
+              vsyncStartUs: 1000000 + i * 8333,
+              refreshRateHz: 120,
+            ),
+          // 300 ms idle pause (> 100 ms threshold, excluded from active cadence deltas)
+          for (var i = 0; i < 10; i++)
+            FrameSample(
+              buildUs: 900,
+              rasterUs: 2100,
+              totalSpanUs: 4200,
+              vsyncOverheadUs: 1100,
+              vsyncStartUs: 1400000 + i * 8333,
+              refreshRateHz: 120,
+            ),
+        ];
+        final real120 = summarizeMotionScenario(
+          name: 'real_120hz',
+          samples: real120Samples,
+          fallbackRefreshRateHz: 120,
+        );
+        expect(
+          real120.activeVsyncDeltaCount,
+          18,
+        ); // 9 + 9 active deltas; 1 pause excluded
+        expect(real120.vsyncIntervalP50Ms, closeTo(8.333, 0.01));
+        expect(real120.measuredVsyncHz, closeTo(120.0, 0.2));
+        expect(real120.vsyncOverheadP50Ms, closeTo(0.9, 0.2));
+        final vsyncJson = real120.toJson()['vsync'] as Map<String, Object>;
+        expect(vsyncJson['activeDeltaCount'], 18);
+        expect(vsyncJson['measuredHz'], closeTo(120.0, 0.2));
 
-      // Display reports 120 Hz, but frames actually arrive at 16.67 ms (60 Hz illusion).
-      final throttledSamples = <FrameSample>[
-        for (var i = 0; i < 10; i++)
-          FrameSample(
-            buildUs: 800,
-            rasterUs: 2000,
-            totalSpanUs: 4000,
+        // Display reports 120 Hz, but frames actually arrive at 16.67 ms (60 Hz illusion).
+        final throttledSamples = <FrameSample>[
+          for (var i = 0; i < 10; i++)
+            FrameSample(
+              buildUs: 800,
+              rasterUs: 2000,
+              totalSpanUs: 4000,
+              vsyncOverheadUs: 500,
+              vsyncStartUs: 2000000 + i * 16667,
+              refreshRateHz: 120,
+            ),
+        ];
+        final throttled = summarizeMotionScenario(
+          name: 'throttled_60hz_on_120hz',
+          samples: throttledSamples,
+          fallbackRefreshRateHz: 120,
+        );
+        expect(throttled.refreshRateHz, 120.0);
+        expect(throttled.measuredVsyncHz, closeTo(60.0, 0.2));
+      },
+    );
+
+    test(
+      'DemandDrivenVsyncGate passes active frames and suppresses idle spin frames',
+      () {
+        final gate = DemandDrivenVsyncGate();
+
+        // Active animation frame requested by Flutter scheduler -> stays fullyLive.
+        expect(
+          gate.onScheduleFrame(),
+          LiveTestWidgetsFlutterBindingFramePolicy.fullyLive,
+        );
+        expect(
+          gate.onBeginFrame(hasScheduledFrame: true),
+          LiveTestWidgetsFlutterBindingFramePolicy.fullyLive,
+        );
+        expect(gate.onDrawFrame(), isNull);
+
+        // Next vsync arrives with no framework request -> skip and halt idle spin via benchmark.
+        expect(
+          gate.onBeginFrame(hasScheduledFrame: false),
+          LiveTestWidgetsFlutterBindingFramePolicy.onlyPumps,
+        );
+        expect(
+          gate.onDrawFrame(),
+          LiveTestWidgetsFlutterBindingFramePolicy.benchmark,
+        );
+
+        // Subsequent gesture schedules a real frame -> immediately resumes fullyLive.
+        expect(
+          gate.onScheduleFrame(),
+          LiveTestWidgetsFlutterBindingFramePolicy.fullyLive,
+        );
+        expect(
+          gate.onBeginFrame(hasScheduledFrame: false),
+          LiveTestWidgetsFlutterBindingFramePolicy.fullyLive,
+        );
+        expect(gate.onDrawFrame(), isNull);
+      },
+    );
+
+    test(
+      'tracks canonical 7 Android motion scenarios including reader_press_zoom',
+      () {
+        expect(
+          kAndroidMotionScenarioNames,
+          equals(const <String>[
+            'route_transition',
+            'list_scroll',
+            'reader_page_turn_gallery',
+            'reader_toolbar_toggle',
+            'reader_press_zoom',
+            'reader_zoom_webtoon',
+            'idle_stability',
+          ]),
+        );
+        expect(
+          missingAndroidMotionScenarios(kAndroidMotionScenarioNames),
+          isEmpty,
+        );
+        expect(
+          missingAndroidMotionScenarios(const <String>[
+            'route_transition',
+            'list_scroll',
+          ]),
+          equals(const <String>[
+            'reader_page_turn_gallery',
+            'reader_toolbar_toggle',
+            'reader_press_zoom',
+            'reader_zoom_webtoon',
+            'idle_stability',
+          ]),
+        );
+      },
+    );
+
+    test(
+      'measures press-zoom hold/drag/restore 120 Hz cadence while excluding 300 ms hold gap',
+      () {
+        // Touch-down frame, then 300 ms hold gap (>100 ms, excluded), then 120 Hz zoom-in + drag + restore.
+        final pressZoomSamples = <FrameSample>[
+          const FrameSample(
+            buildUs: 700,
+            rasterUs: 1800,
+            totalSpanUs: 3200,
             vsyncOverheadUs: 500,
-            vsyncStartUs: 2000000 + i * 16667,
+            vsyncStartUs: 1000000,
             refreshRateHz: 120,
           ),
-      ];
-      final throttled = summarizeMotionScenario(
-        name: 'throttled_60hz_on_120hz',
-        samples: throttledSamples,
-        fallbackRefreshRateHz: 120,
-      );
-      expect(throttled.refreshRateHz, 120.0);
-      expect(throttled.measuredVsyncHz, closeTo(60.0, 0.2));
-    });
+          for (var i = 0; i < 40; i++)
+            FrameSample(
+              buildUs: 900,
+              rasterUs: 2200,
+              totalSpanUs: 4100,
+              vsyncOverheadUs: 800,
+              vsyncStartUs: 1310000 + i * 8333,
+              refreshRateHz: 120,
+            ),
+        ];
+        final summary = summarizeMotionScenario(
+          name: 'reader_press_zoom',
+          samples: pressZoomSamples,
+          fallbackRefreshRateHz: 120,
+        );
+        expect(summary.frameCount, 41);
+        expect(summary.activeVsyncDeltaCount, 39);
+        expect(summary.measuredVsyncHz, closeTo(120.0, 0.2));
+        expect(summary.eitherOverBudgetCount, 0);
+      },
+    );
 
-    test('DemandDrivenVsyncGate passes active frames and suppresses idle spin frames', () {
-      final gate = DemandDrivenVsyncGate();
-
-      // Active animation frame requested by Flutter scheduler -> stays fullyLive.
-      expect(
-        gate.onScheduleFrame(),
-        LiveTestWidgetsFlutterBindingFramePolicy.fullyLive,
-      );
-      expect(
-        gate.onBeginFrame(hasScheduledFrame: true),
-        LiveTestWidgetsFlutterBindingFramePolicy.fullyLive,
-      );
-      expect(gate.onDrawFrame(), isNull);
-
-      // Next vsync arrives with no framework request -> skip and halt idle spin via benchmark.
-      expect(
-        gate.onBeginFrame(hasScheduledFrame: false),
-        LiveTestWidgetsFlutterBindingFramePolicy.onlyPumps,
-      );
-      expect(
-        gate.onDrawFrame(),
-        LiveTestWidgetsFlutterBindingFramePolicy.benchmark,
-      );
-
-      // Subsequent gesture schedules a real frame -> immediately resumes fullyLive.
-      expect(
-        gate.onScheduleFrame(),
-        LiveTestWidgetsFlutterBindingFramePolicy.fullyLive,
-      );
-      expect(
-        gate.onBeginFrame(hasScheduledFrame: false),
-        LiveTestWidgetsFlutterBindingFramePolicy.fullyLive,
-      );
-      expect(gate.onDrawFrame(), isNull);
-    });
-
-    test('tracks canonical 7 Android motion scenarios including reader_press_zoom', () {
-      expect(
-        kAndroidMotionScenarioNames,
-        equals(const <String>[
-          'route_transition',
-          'list_scroll',
-          'reader_page_turn_gallery',
-          'reader_toolbar_toggle',
-          'reader_press_zoom',
-          'reader_zoom_webtoon',
-          'idle_stability',
-        ]),
-      );
-      expect(missingAndroidMotionScenarios(kAndroidMotionScenarioNames), isEmpty);
-      expect(
-        missingAndroidMotionScenarios(const <String>['route_transition', 'list_scroll']),
-        equals(const <String>[
-          'reader_page_turn_gallery',
-          'reader_toolbar_toggle',
-          'reader_press_zoom',
-          'reader_zoom_webtoon',
-          'idle_stability',
-        ]),
-      );
-    });
-
-    test('measures press-zoom hold/drag/restore 120 Hz cadence while excluding 300 ms hold gap', () {
-      // Touch-down frame, then 300 ms hold gap (>100 ms, excluded), then 120 Hz zoom-in + drag + restore.
-      final pressZoomSamples = <FrameSample>[
-        const FrameSample(
-          buildUs: 700,
-          rasterUs: 1800,
-          totalSpanUs: 3200,
-          vsyncOverheadUs: 500,
-          vsyncStartUs: 1000000,
-          refreshRateHz: 120,
-        ),
-        for (var i = 0; i < 40; i++)
-          FrameSample(
-            buildUs: 900,
-            rasterUs: 2200,
-            totalSpanUs: 4100,
-            vsyncOverheadUs: 800,
-            vsyncStartUs: 1310000 + i * 8333,
-            refreshRateHz: 120,
-          ),
-      ];
-      final summary = summarizeMotionScenario(
-        name: 'reader_press_zoom',
-        samples: pressZoomSamples,
-        fallbackRefreshRateHz: 120,
-      );
-      expect(summary.frameCount, 41);
-      expect(summary.activeVsyncDeltaCount, 39);
-      expect(summary.measuredVsyncHz, closeTo(120.0, 0.2));
-      expect(summary.eitherOverBudgetCount, 0);
-    });
-
-    test('generateSyntheticPng is deterministic and starts with PNG signature', () {
-      final a = generateSyntheticPng(7, 32, 48);
-      final b = generateSyntheticPng(7, 32, 48);
-      expect(a, equals(b));
-      expect(a.sublist(0, 8), equals(const [137, 80, 78, 71, 13, 10, 26, 10]));
-    });
+    test(
+      'generateSyntheticPng is deterministic and starts with PNG signature',
+      () {
+        final a = generateSyntheticPng(7, 32, 48);
+        final b = generateSyntheticPng(7, 32, 48);
+        expect(a, equals(b));
+        expect(
+          a.sublist(0, 8),
+          equals(const [137, 80, 78, 71, 13, 10, 26, 10]),
+        );
+      },
+    );
   });
 
   group('MotionAwarePageTransitionsBuilder & theme transitions', () {
@@ -384,43 +415,62 @@ void main() {
       },
     );
 
-    test('pink, dark, origin, and neutral themes all share appPageTransitionsTheme', () async {
-      final tempDir = await Directory.systemTemp.createTemp('wnacg_theme_motion_');
-      try {
-        await initStorage(root: tempDir.path);
-        await methods.saveProperty(k: 'theme.light', v: 'origin');
-        await methods.saveProperty(k: 'theme.dark', v: 'dark');
-        await initTheme();
+    test(
+      'pink, dark, origin, and neutral themes all share appPageTransitionsTheme',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'wnacg_theme_motion_',
+        );
+        try {
+          await initStorage(root: tempDir.path);
+          await methods.saveProperty(k: 'theme.light', v: 'origin');
+          await methods.saveProperty(k: 'theme.dark', v: 'dark');
+          await initTheme();
 
-        expect(lightTheme, isNotNull);
-        expect(lightTheme!.pageTransitionsTheme, equals(appPageTransitionsTheme));
-        expect(darkTheme, isNotNull);
-        expect(darkTheme!.pageTransitionsTheme, equals(appPageTransitionsTheme));
+          expect(lightTheme, isNotNull);
+          expect(
+            lightTheme!.pageTransitionsTheme,
+            equals(appPageTransitionsTheme),
+          );
+          expect(darkTheme, isNotNull);
+          expect(
+            darkTheme!.pageTransitionsTheme,
+            equals(appPageTransitionsTheme),
+          );
 
-        await methods.saveProperty(k: 'theme.light', v: '');
-        await methods.saveProperty(k: 'theme.dark', v: '');
-        await initTheme();
-        expect(lightTheme!.pageTransitionsTheme, equals(appPageTransitionsTheme));
-        expect(darkTheme!.pageTransitionsTheme, equals(appPageTransitionsTheme));
+          await methods.saveProperty(k: 'theme.light', v: '');
+          await methods.saveProperty(k: 'theme.dark', v: '');
+          await initTheme();
+          expect(
+            lightTheme!.pageTransitionsTheme,
+            equals(appPageTransitionsTheme),
+          );
+          expect(
+            darkTheme!.pageTransitionsTheme,
+            equals(appPageTransitionsTheme),
+          );
 
-        // Restore defaults for any subsequent tests in the same process.
-        await methods.saveProperty(k: 'theme.light', v: 'pink');
-        await methods.saveProperty(k: 'theme.dark', v: 'dark');
-        await initTheme();
-      } finally {
-        await closeStorage();
-        if (await tempDir.exists()) {
-          await tempDir.delete(recursive: true);
+          // Restore defaults for any subsequent tests in the same process.
+          await methods.saveProperty(k: 'theme.light', v: 'pink');
+          await methods.saveProperty(k: 'theme.dark', v: 'dark');
+          await initTheme();
+        } finally {
+          await closeStorage();
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
         }
-      }
-    });
+      },
+    );
   });
 
   group('SettingsScreen route transition pacing & accessibility', () {
     Directory? tempRoot;
 
     setUpAll(() async {
-      tempRoot = await Directory.systemTemp.createTemp('wnacg_settings_motion_');
+      tempRoot = await Directory.systemTemp.createTemp(
+        'wnacg_settings_motion_',
+      );
       await initStorage(root: tempRoot!.path);
       resetLoginStateForTest();
       await initVersion();
@@ -503,48 +553,44 @@ void main() {
 
         // Push SettingsScreen normally (animations enabled).
         await tester.tap(find.text('OpenSettings'));
-        // Frame 0 (offstage Hero measurement frame): SettingsScreen mounts shell without inflating all ListTiles at once.
         await tester.pump();
-        expect(find.byType(SettingsScreen, skipOffstage: false), findsOneWidget);
-        expect(find.byType(ListTile, skipOffstage: false), findsNothing);
-
-        final listView = tester.widget<ListView>(
-          find.byType(ListView, skipOffstage: false),
+        expect(
+          find.byType(SettingsScreen, skipOffstage: false),
+          findsOneWidget,
         );
-        expect(listView.cacheExtent, 0);
-        final delegate = listView.childrenDelegate as SliverChildBuilderDelegate;
-        expect(delegate.addAutomaticKeepAlives, isFalse);
-        expect(delegate.addRepaintBoundaries, isFalse);
-
-        // Opening frames progressively inflate the visible items well before 300 ms transition ends.
-        for (var i = 0; i < 6; i++) {
-          await tester.pump(const Duration(milliseconds: 8));
-        }
-        expect(find.text('软件版本'), findsOneWidget);
-        expect(find.text('分流'), findsOneWidget);
-        expect(find.text('主题'), findsOneWidget);
-        expect(find.byType(PopScope), findsNothing);
+        expect(find.byType(PopScope, skipOffstage: false), findsNothing);
+        // The categorized hub keeps initial inflation bounded to 6 top-level tiles.
+        expect(
+          find.byType(ListTile, skipOffstage: false).evaluate().length,
+          lessThanOrEqualTo(6),
+        );
 
         await tester.pumpAndSettle();
+        expect(find.byKey(settingsCategoryAccountKey), findsOneWidget);
+        expect(find.byKey(settingsCategoryAppearanceKey), findsOneWidget);
+        expect(find.byKey(settingsCategoryAboutKey), findsOneWidget);
 
-        // Appearance controls now precede display mode, placing it below this
-        // phone viewport. Navigate to it without extending the opening budget.
-        final displayModeTile =
-            find.widgetWithText(ListTile, '屏幕刷新率(安卓)');
-        final settingsScrollable = find.descendant(
-          of: find.byType(SettingsScreen),
+        // Display mode lives under 外观与显示; verify the entry remains reachable and tappable.
+        await tester.tap(find.byKey(settingsCategoryAppearanceKey));
+        await tester.pumpAndSettle();
+        final displayModeTile = find.widgetWithText(ListTile, '屏幕刷新率(安卓)');
+        final categoryScrollable = find.descendant(
+          of: find.byType(SettingsCategoryScreen),
           matching: find.byType(Scrollable),
         );
         await tester.scrollUntilVisible(
           displayModeTile,
           200,
-          scrollable: settingsScrollable,
+          scrollable: categoryScrollable,
         );
         await tester.ensureVisible(displayModeTile);
         await tester.pumpAndSettle();
         expect(displayModeTile, findsOneWidget);
         expect(displayModeTile.hitTestable(), findsOneWidget);
         expect(tester.widget<ListTile>(displayModeTile).onTap, isNotNull);
+
+        Navigator.of(tester.element(find.byType(SettingsCategoryScreen))).pop();
+        await tester.pumpAndSettle();
 
         // Popping SettingsScreen must not rebuild SettingsScreen itself (no ModalRoute.of dependency).
         var settingsRebuildsDuringPop = 0;
@@ -570,13 +616,10 @@ void main() {
       (tester) async {
         // 1. Direct mount as first route (e.g., widget tests) -> immediate inflation.
         await tester.pumpWidget(
-          MaterialApp(
-            theme: lightTheme,
-            home: const SettingsScreen(),
-          ),
+          MaterialApp(theme: lightTheme, home: const SettingsScreen()),
         );
-        expect(find.text('软件版本'), findsOneWidget);
-        expect(find.text('分流'), findsOneWidget);
+        expect(find.text('账号与同步'), findsOneWidget);
+        expect(find.text('关于与许可'), findsOneWidget);
 
         // 2. Pushed route with MediaQuery.disableAnimations == true -> immediate inflation.
         await tester.pumpWidget(
@@ -605,8 +648,8 @@ void main() {
 
         await tester.tap(find.text('OpenReduced'));
         await tester.pump();
-        expect(find.text('软件版本', skipOffstage: false), findsOneWidget);
-        expect(find.text('分流', skipOffstage: false), findsOneWidget);
+        expect(find.text('账号与同步', skipOffstage: false), findsOneWidget);
+        expect(find.text('关于与许可', skipOffstage: false), findsOneWidget);
       },
     );
   });
@@ -624,14 +667,11 @@ void main() {
         expect(report['frameTimingsCaptured'], isA<bool>());
         expect(report['framePolicy'], isA<String>());
 
-        final scenarios =
-            (report['scenarios'] as List<Object?>).cast<Map<String, Object?>>();
+        final scenarios = (report['scenarios'] as List<Object?>)
+            .cast<Map<String, Object?>>();
         final names = scenarios.map((s) => s['name']).toList();
         expect(names, equals(kAndroidMotionScenarioNames));
-        expect(
-          missingAndroidMotionScenarios(names.cast<String>()),
-          isEmpty,
-        );
+        expect(missingAndroidMotionScenarios(names.cast<String>()), isEmpty);
 
         final byName = <String, Map<String, Object?>>{
           for (final item in scenarios) item['name'] as String: item,
@@ -673,7 +713,11 @@ void main() {
           expect(vsync, isNotNull);
           expect(
             vsync!.keys,
-            containsAll(const ['activeDeltaCount', 'intervalP50Ms', 'measuredHz']),
+            containsAll(const [
+              'activeDeltaCount',
+              'intervalP50Ms',
+              'measuredHz',
+            ]),
           );
         }
       },
@@ -694,15 +738,17 @@ void main() {
         expect(report['measuredOnRealEngine'], isFalse);
         expect(report['validForAndroidAcceptance'], isFalse);
 
-        final scenarios =
-            (report['scenarios'] as List<Object?>).cast<Map<String, Object?>>();
+        final scenarios = (report['scenarios'] as List<Object?>)
+            .cast<Map<String, Object?>>();
         expect(
           scenarios.map((s) => s['name']).toList(),
           equals(kAndroidMotionScenarioNames),
         );
-        final pressZoom = scenarios.firstWhere(
-          (s) => s['name'] == 'reader_press_zoom',
-        )['details'] as Map<String, Object?>;
+        final pressZoom =
+            scenarios.firstWhere(
+                  (s) => s['name'] == 'reader_press_zoom',
+                )['details']
+                as Map<String, Object?>;
         expect(pressZoom['peakScale'] as num, closeTo(2.0, 0.05));
         expect(pressZoom['maxDragDistancePx'] as num, greaterThan(20));
         expect(pressZoom['restoredToIdentity'], isTrue);

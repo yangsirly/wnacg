@@ -111,14 +111,9 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(settingsCategoryAccountKey));
+    await tester.tap(find.byKey(settingsCategoryNetworkKey));
     await tester.pumpAndSettle();
     expect(find.textContaining('feed-settings.invalid'), findsOneWidget);
-    await tester.pageBack();
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.byKey(settingsCategoryStorageKey));
-    await tester.pumpAndSettle();
 
     final setting = find.byKey(const Key('allow_mobile_preload_setting'));
     await tester.scrollUntilVisible(

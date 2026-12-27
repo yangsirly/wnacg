@@ -23,9 +23,12 @@ double get readerSideInsetLandscape => _landscape;
 
 Future<void> initReaderSideInset() async {
   final mode = await methods.loadProperty(k: _modeProperty);
-  _mode = mode == "size" ? ReaderSideInsetMode.size : ReaderSideInsetMode.percent;
-  _portrait =
-      _stored(double.tryParse(await methods.loadProperty(k: _portraitProperty)) ?? 0);
+  _mode = mode == "size"
+      ? ReaderSideInsetMode.size
+      : ReaderSideInsetMode.percent;
+  _portrait = _stored(
+    double.tryParse(await methods.loadProperty(k: _portraitProperty)) ?? 0,
+  );
   _landscape = _stored(
     double.tryParse(await methods.loadProperty(k: _landscapeProperty)) ?? 0,
   );
@@ -149,8 +152,8 @@ Future<void> setReaderSideInsetLandscape(double value) async {
   _notify();
 }
 
-String readerSideInsetModeName() {
-  return _mode == ReaderSideInsetMode.size ? "固定尺寸" : "百分比";
+String readerSideInsetModeName([ReaderSideInsetMode? mode]) {
+  return (mode ?? _mode) == ReaderSideInsetMode.size ? "固定尺寸" : "百分比";
 }
 
 String readerSideInsetValueLabel(double value) {
@@ -244,7 +247,8 @@ Future<void> chooseReaderSideInsetMode(BuildContext context) async {
           ),
           SimpleDialogOption(
             child: const Text("固定尺寸"),
-            onPressed: () => Navigator.of(context).pop(ReaderSideInsetMode.size),
+            onPressed: () =>
+                Navigator.of(context).pop(ReaderSideInsetMode.size),
           ),
         ],
       );

@@ -19,6 +19,30 @@ const String _browsingHistoryWhereClause =
     "viewed_at > 0 AND (title != '' OR cover != '')";
 const int _inQueryChunkSize = 500;
 
+/// Immutable keyset pagination cursor pointing to the last browsing-history
+/// row fetched from `view_log` (ordered by `viewed_at DESC, comic_id DESC`).
+class ShelfHistoryCursor {
+  final int viewedAt;
+  final int comicId;
+
+  const ShelfHistoryCursor({required this.viewedAt, required this.comicId});
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ShelfHistoryCursor &&
+        other.viewedAt == viewedAt &&
+        other.comicId == comicId;
+  }
+
+  @override
+  int get hashCode => Object.hash(viewedAt, comicId);
+
+  @override
+  String toString() =>
+      'ShelfHistoryCursor(viewedAt: $viewedAt, comicId: $comicId)';
+}
+
 /// Immutable snapshot of local shelf data loaded on demand.
 class ShelfSnapshot {
   final List<ShelfHistoryRecord> histories;
@@ -27,6 +51,7 @@ class ShelfSnapshot {
   final List<ShelfItem> items;
   final bool hasMoreHistory;
   final int loadedHistoryLimit;
+  final ShelfHistoryCursor? historyCursor;
   final ShelfMarkerStorageException? storageIssue;
 
   const ShelfSnapshot({
@@ -36,6 +61,7 @@ class ShelfSnapshot {
     required this.items,
     required this.hasMoreHistory,
     required this.loadedHistoryLimit,
+    this.historyCursor,
     this.storageIssue,
   });
 
@@ -55,6 +81,7 @@ class ShelfSnapshot {
       ),
       hasMoreHistory: hasMoreHistory,
       loadedHistoryLimit: loadedHistoryLimit,
+      historyCursor: historyCursor,
       storageIssue: storageIssue,
     );
   }
@@ -67,6 +94,7 @@ class ShelfSnapshot {
       items: items,
       hasMoreHistory: hasMoreHistory,
       loadedHistoryLimit: loadedHistoryLimit,
+      historyCursor: historyCursor,
       storageIssue: issue,
     );
   }
@@ -93,12 +121,60 @@ abstract class ShelfRepository {
   Future<Map<int, ShelfMarker>> clearAllReadLater();
 
   Future<Map<int, ShelfMarker>> clearAllMarkers();
+
+  Future<ShelfBatchLaterMutationResult> setReadLaterBatch(
+    Iterable<int> comicIds,
+    bool readLater, {
+    Map<int, String> titleSnapshots = const <int, String>{},
+  });
+
+  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
+    ShelfBatchLaterMutationResult mutation,
+  );
+
+  Future<Map<int, ShelfMarker>> updateTagsBatch(
+    Iterable<int> comicIds, {
+    Iterable<String> addTags = const <String>[],
+    Iterable<String> removeTags = const <String>[],
+  });
+
+  Future<Map<int, ShelfMarker>> removeMarkersBatch(Iterable<int> comicIds);
+}
+
+/// Optional capability interface for [ShelfRepository] implementations that
+/// support incremental keyset pagination of browsing history.
+abstract class IncrementalShelfHistoryRepository implements ShelfRepository {
+  Future<ShelfSnapshot> loadMoreHistory(
+    ShelfSnapshot current, {
+    int pageSize = shelfHistoryPageIncrement,
+  });
+}
+
+/// Backward-compatible incremental pagination entry point for any
+/// [ShelfRepository]. Repositories implementing
+/// [IncrementalShelfHistoryRepository] run keyset pagination; legacy
+/// implementations and test fakes fall back to [ShelfRepository.load].
+extension ShelfRepositoryHistoryPagination on ShelfRepository {
+  Future<ShelfSnapshot> loadMoreHistory(
+    ShelfSnapshot current, {
+    int pageSize = shelfHistoryPageIncrement,
+  }) {
+    final self = this;
+    if (self is IncrementalShelfHistoryRepository) {
+      return self.loadMoreHistory(current, pageSize: pageSize);
+    }
+    final safePageSize = pageSize < 1 ? shelfHistoryPageIncrement : pageSize;
+    final baseLimit = current.loadedHistoryLimit < 1
+        ? defaultShelfHistoryLimit
+        : current.loadedHistoryLimit;
+    return load(historyLimit: baseLimit + safePageSize);
+  }
 }
 
 /// Default repository reading existing SQLite `view_log` and `downloads` tables
 /// on demand (read-only) and persisting minimal shelf markers in the existing
 /// `properties` KV table.
-class SqliteShelfRepository implements ShelfRepository {
+class SqliteShelfRepository implements IncrementalShelfHistoryRepository {
   final ShelfLaterController _controller;
   final Database Function() _databaseProvider;
 
@@ -156,6 +232,13 @@ class SqliteShelfRepository implements ShelfRepository {
       markers: markers,
     );
 
+    final historyCursor = historyPage.records.isNotEmpty
+        ? ShelfHistoryCursor(
+            viewedAt: historyPage.records.last.viewedAt,
+            comicId: historyPage.records.last.comicId,
+          )
+        : null;
+
     return ShelfSnapshot(
       histories: histories,
       downloads: downloads,
@@ -163,7 +246,65 @@ class SqliteShelfRepository implements ShelfRepository {
       items: items,
       hasMoreHistory: historyPage.hasMore,
       loadedHistoryLimit: safeLimit,
+      historyCursor: historyCursor,
       storageIssue: _controller.storageIssue,
+    );
+  }
+
+  @override
+  Future<ShelfSnapshot> loadMoreHistory(
+    ShelfSnapshot current, {
+    int pageSize = shelfHistoryPageIncrement,
+  }) async {
+    if (!current.hasMoreHistory) {
+      return current;
+    }
+    final safePageSize = pageSize < 1 ? shelfHistoryPageIncrement : pageSize;
+    final baseLimit = current.loadedHistoryLimit < 1
+        ? defaultShelfHistoryLimit
+        : current.loadedHistoryLimit;
+    final nextLoadedLimit = baseLimit + safePageSize;
+    final cursor = current.historyCursor;
+    if (cursor == null) {
+      return load(historyLimit: nextLoadedLimit);
+    }
+
+    final database = _databaseProvider();
+    final historyPage = await _queryRecentHistoriesAfterCursor(
+      database,
+      cursor,
+      safePageSize,
+    );
+
+    final historyById = <int, ShelfHistoryRecord>{
+      for (final record in current.histories) record.comicId: record,
+    };
+    for (final record in historyPage.records) {
+      historyById[record.comicId] = record;
+    }
+
+    final mergedHistories = historyById.values.toList(growable: false);
+    final items = mergeShelfItems(
+      histories: mergedHistories,
+      downloads: current.downloads,
+      markers: current.markers,
+    );
+    final nextCursor = historyPage.records.isNotEmpty
+        ? ShelfHistoryCursor(
+            viewedAt: historyPage.records.last.viewedAt,
+            comicId: historyPage.records.last.comicId,
+          )
+        : cursor;
+
+    return ShelfSnapshot(
+      histories: mergedHistories,
+      downloads: current.downloads,
+      markers: current.markers,
+      items: items,
+      hasMoreHistory: historyPage.hasMore,
+      loadedHistoryLimit: nextLoadedLimit,
+      historyCursor: nextCursor,
+      storageIssue: current.storageIssue,
     );
   }
 
@@ -225,6 +366,44 @@ class SqliteShelfRepository implements ShelfRepository {
     return _controller.clearAllMarkers();
   }
 
+  @override
+  Future<ShelfBatchLaterMutationResult> setReadLaterBatch(
+    Iterable<int> comicIds,
+    bool readLater, {
+    Map<int, String> titleSnapshots = const <int, String>{},
+  }) {
+    return _controller.setLaterBatch(
+      comicIds,
+      readLater,
+      titleSnapshots: titleSnapshots,
+    );
+  }
+
+  @override
+  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
+    ShelfBatchLaterMutationResult mutation,
+  ) {
+    return _controller.undoBatchLaterMutation(mutation);
+  }
+
+  @override
+  Future<Map<int, ShelfMarker>> updateTagsBatch(
+    Iterable<int> comicIds, {
+    Iterable<String> addTags = const <String>[],
+    Iterable<String> removeTags = const <String>[],
+  }) {
+    return _controller.updateTagsBatch(
+      comicIds,
+      addTags: addTags,
+      removeTags: removeTags,
+    );
+  }
+
+  @override
+  Future<Map<int, ShelfMarker>> removeMarkersBatch(Iterable<int> comicIds) {
+    return _controller.removeMarkersBatch(comicIds);
+  }
+
   Future<List<ShelfDownloadRecord>> _queryActiveDownloads(
     Database database,
   ) async {
@@ -266,6 +445,36 @@ class SqliteShelfRepository implements ShelfRepository {
         'viewed_at',
       ],
       where: _browsingHistoryWhereClause,
+      orderBy: 'viewed_at DESC, comic_id DESC',
+      limit: limit + 1,
+    );
+    final hasMore = rows.length > limit;
+    final trimmed = hasMore ? rows.sublist(0, limit) : rows;
+    return (
+      records: trimmed.map(_mapHistoryRow).toList(growable: false),
+      hasMore: hasMore,
+    );
+  }
+
+  Future<({List<ShelfHistoryRecord> records, bool hasMore})>
+  _queryRecentHistoriesAfterCursor(
+    Database database,
+    ShelfHistoryCursor cursor,
+    int limit,
+  ) async {
+    final rows = await database.query(
+      _viewLogTable,
+      columns: const <String>[
+        'comic_id',
+        'title',
+        'cover',
+        'last_page',
+        'viewed_at',
+      ],
+      where:
+          '$_browsingHistoryWhereClause AND '
+          '(viewed_at < ? OR (viewed_at = ? AND comic_id < ?))',
+      whereArgs: <Object>[cursor.viewedAt, cursor.viewedAt, cursor.comicId],
       orderBy: 'viewed_at DESC, comic_id DESC',
       limit: limit + 1,
     );

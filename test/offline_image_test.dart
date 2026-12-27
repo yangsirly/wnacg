@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:sqflite/sqflite.dart' show Database;
 import 'package:wnacg/backend/ai.dart';
 import 'package:wnacg/backend/cache.dart';
 import 'package:wnacg/backend/downloads.dart';
@@ -1263,6 +1264,400 @@ void main() {
       },
     );
   });
+
+  group('Offline resolver query, root cache, and header probe optimizations', () {
+    test(
+      'resolves offline page in 1 SQLite query and preserves exact error precedence',
+      () async {
+        final root = await createTempDir('single_query_');
+        await initStorage(root: root.path);
+        final comicDir = Directory(
+          p.join(dataDir.path, downloadsDirName, '7001'),
+        );
+        await comicDir.create(recursive: true);
+        final pageFile = File(p.join(comicDir.path, '0.png'));
+        await pageFile.writeAsBytes(
+          encodeSeededRgbPng(width: 120, height: 180),
+          flush: true,
+        );
+
+        await db.insert('downloads', <String, Object?>{
+          'id': 7001,
+          'title': 'Single Query Comic',
+          'cover': 'https://img.example/7001.png',
+          'cover_path': '',
+          'cover_download': 0,
+          'status': downloadStatusSuccess,
+          'fetch_page': 1,
+          'page_count': 2,
+          'page_down': 1,
+          'deleting': 0,
+          'created_at': 1,
+        });
+        await db.insert('download_pages', <String, Object?>{
+          'comic_id': 7001,
+          'page_index': 0,
+          'caption': 'p0',
+          'url': 'https://img.example/p0.png',
+          'width': 120,
+          'height': 180,
+          'path': pageFile.path,
+          'status': downloadStatusSuccess,
+        });
+        await db.insert('download_pages', <String, Object?>{
+          'comic_id': 7001,
+          'page_index': 1,
+          'caption': 'p1',
+          'url': 'https://img.example/p1.png',
+          'width': 0,
+          'height': 0,
+          'path': pageFile.path,
+          'status': 0,
+        });
+        await db.insert('downloads', <String, Object?>{
+          'id': 7002,
+          'title': 'Deleting Comic',
+          'cover': 'https://img.example/7002.png',
+          'cover_path': '',
+          'cover_download': 0,
+          'status': downloadStatusSuccess,
+          'fetch_page': 1,
+          'page_count': 1,
+          'page_down': 0,
+          'deleting': 1,
+          'created_at': 1,
+        });
+
+        final countingDb = _CountingDatabase(db);
+
+        // 1. Valid page: exactly 1 SQLite query.
+        final valid = await resolveOfflineDownloadImage(
+          buildOfflineDownloadPageUri(7001, 0),
+          databaseOverride: countingDb,
+        );
+        expect(countingDb.queryCount, 1);
+        expect(valid.width, 120);
+        expect(valid.height, 180);
+
+        // 2. Missing comic: 1 query, exact message.
+        countingDb.reset();
+        await expectLater(
+          resolveOfflineDownloadImage(
+            buildOfflineDownloadPageUri(9999, 0),
+            databaseOverride: countingDb,
+          ),
+          throwsA(
+            isA<OfflineDownloadImageException>().having(
+              (e) => e.message,
+              'message',
+              'Download comic 9999 was not found.',
+            ),
+          ),
+        );
+        expect(countingDb.queryCount, 1);
+
+        // 3. Deleting comic (even with no page row): 1 query, deleting takes precedence.
+        countingDb.reset();
+        await expectLater(
+          resolveOfflineDownloadImage(
+            buildOfflineDownloadPageUri(7002, 0),
+            databaseOverride: countingDb,
+          ),
+          throwsA(
+            isA<OfflineDownloadImageException>().having(
+              (e) => e.message,
+              'message',
+              'Download comic 7002 is being deleted.',
+            ),
+          ),
+        );
+        expect(countingDb.queryCount, 1);
+
+        // 4. Missing page: 1 query, exact message.
+        countingDb.reset();
+        await expectLater(
+          resolveOfflineDownloadImage(
+            buildOfflineDownloadPageUri(7001, 5),
+            databaseOverride: countingDb,
+          ),
+          throwsA(
+            isA<OfflineDownloadImageException>().having(
+              (e) => e.message,
+              'message',
+              'Download page 7001#5 was not found.',
+            ),
+          ),
+        );
+        expect(countingDb.queryCount, 1);
+
+        // 5. Incomplete page status: 1 query, exact message.
+        countingDb.reset();
+        await expectLater(
+          resolveOfflineDownloadImage(
+            buildOfflineDownloadPageUri(7001, 1),
+            databaseOverride: countingDb,
+          ),
+          throwsA(
+            isA<OfflineDownloadImageException>().having(
+              (e) => e.message,
+              'message',
+              'Download page 7001#1 is not completed (status=0).',
+            ),
+          ),
+        );
+        expect(countingDb.queryCount, 1);
+      },
+    );
+
+    test(
+      'caches validated downloads root across images and invalidates on closeStorage / storage switch',
+      () async {
+        final rootA = await createTempDir('root_cache_a_');
+        final rootB = await createTempDir('root_cache_b_');
+        final png = encodeSeededRgbPng(width: 30, height: 40);
+
+        Future<void> seedComic(int comicId) async {
+          final comicDir = Directory(
+            p.join(dataDir.path, downloadsDirName, '$comicId'),
+          );
+          await comicDir.create(recursive: true);
+          final file = File(p.join(comicDir.path, 'cover.png'));
+          await file.writeAsBytes(png, flush: true);
+          await db.insert('downloads', <String, Object?>{
+            'id': comicId,
+            'title': 'Root Cache Comic $comicId',
+            'cover': 'https://img.example/$comicId.png',
+            'cover_path': file.path,
+            'cover_download': 1,
+            'status': downloadStatusSuccess,
+            'fetch_page': 1,
+            'page_count': 1,
+            'page_down': 1,
+            'deleting': 0,
+            'created_at': 1,
+          });
+        }
+
+        await initStorage(root: rootA.path);
+        await seedComic(7101);
+        resetOfflineResolverDebugStats();
+
+        // Resolving multiple times against rootA validates the root only once.
+        for (var i = 0; i < 6; i++) {
+          final res = await methods.cacheImage(
+            methods.offlineDownloadCoverUri(7101),
+            decodeDimensions: false,
+          );
+          expect(File(res.localPath).existsSync(), isTrue);
+        }
+        expect(debugOfflineRootValidationCount, 1);
+
+        // closeStorage invalidates the cached root immediately.
+        await closeStorage();
+        await initStorage(root: rootA.path);
+        await methods.cacheImage(
+          methods.offlineDownloadCoverUri(7101),
+          decodeDimensions: false,
+        );
+        expect(debugOfflineRootValidationCount, 2);
+
+        // Switching to rootB via initStorage also invalidates the cached root.
+        await initStorage(root: rootB.path);
+        await seedComic(7102);
+        final resB = await methods.cacheImage(
+          methods.offlineDownloadCoverUri(7102),
+          decodeDimensions: false,
+        );
+        expect(debugOfflineRootValidationCount, 3);
+        expect(
+          p.isWithin(
+            p.normalize(await Directory(rootB.path).resolveSymbolicLinks()),
+            resB.localPath,
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'probes PNG, JPEG, GIF, and WebP dimensions from bounded headers with 0 full-file decodes',
+      () async {
+        final root = await createTempDir('header_probe_');
+        await initStorage(root: root.path);
+
+        final cases = <({int id, String ext, Uint8List bytes, int w, int h})>[
+          (
+            id: 7201,
+            ext: 'png',
+            bytes: encodeSeededRgbPng(width: 64, height: 96),
+            w: 64,
+            h: 96,
+          ),
+          (id: 7202, ext: 'jpg', bytes: _sampleJpegBytes, w: 1, h: 1),
+          (
+            id: 7203,
+            ext: 'gif',
+            bytes: _createAnimatedGif4x3TwoFrames(),
+            w: 4,
+            h: 3,
+          ),
+          (
+            id: 7204,
+            ext: 'webp',
+            bytes: _createSyntheticWebpVp8Header(width: 320, height: 240),
+            w: 320,
+            h: 240,
+          ),
+          (
+            id: 7205,
+            ext: 'webp',
+            bytes: _createSyntheticWebpVp8LHeader(width: 512, height: 384),
+            w: 512,
+            h: 384,
+          ),
+          (
+            id: 7206,
+            ext: 'webp',
+            bytes: _createSyntheticWebpVp8XHeader(width: 1024, height: 768),
+            w: 1024,
+            h: 768,
+          ),
+        ];
+
+        for (final c in cases) {
+          final comicDir = Directory(
+            p.join(dataDir.path, downloadsDirName, '${c.id}'),
+          );
+          await comicDir.create(recursive: true);
+          final file = File(p.join(comicDir.path, 'cover.${c.ext}'));
+          await file.writeAsBytes(c.bytes, flush: true);
+          await db.insert('downloads', <String, Object?>{
+            'id': c.id,
+            'title': 'Header Probe ${c.ext}',
+            'cover': 'https://img.example/${c.id}.${c.ext}',
+            'cover_path': file.path,
+            'cover_download': 1,
+            'status': downloadStatusSuccess,
+            'fetch_page': 1,
+            'page_count': 1,
+            'page_down': 1,
+            'deleting': 0,
+            'created_at': 1,
+          });
+        }
+
+        resetOfflineResolverDebugStats();
+        for (final c in cases) {
+          final res = await methods.cacheImage(
+            methods.offlineDownloadCoverUri(c.id),
+          );
+          expect(res.width, c.w, reason: 'width mismatch for ${c.ext}/${c.id}');
+          expect(
+            res.height,
+            c.h,
+            reason: 'height mismatch for ${c.ext}/${c.id}',
+          );
+        }
+        expect(debugOfflineHeaderProbeHitCount, cases.length);
+        expect(debugOfflineFullDecodeCount, 0);
+
+        // Corrupt bytes must still fall back to full decode and throw when ignoreFormat is false.
+        final corruptDir = Directory(
+          p.join(dataDir.path, downloadsDirName, '7299'),
+        );
+        await corruptDir.create(recursive: true);
+        final corruptFile = File(p.join(corruptDir.path, 'cover.bin'));
+        await corruptFile.writeAsBytes(
+          ascii.encode('not-an-image'),
+          flush: true,
+        );
+        await db.insert('downloads', <String, Object?>{
+          'id': 7299,
+          'title': 'Corrupt Cover',
+          'cover': 'https://img.example/7299.bin',
+          'cover_path': corruptFile.path,
+          'cover_download': 1,
+          'status': downloadStatusSuccess,
+          'fetch_page': 1,
+          'page_count': 1,
+          'page_down': 1,
+          'deleting': 0,
+          'created_at': 1,
+        });
+        await expectLater(
+          methods.cacheImage(methods.offlineDownloadCoverUri(7299)),
+          throwsA(isA<OfflineDownloadImageException>()),
+        );
+        expect(debugOfflineFullDecodeCount, 1);
+      },
+    );
+
+    testWidgets(
+      'fixed-size offline cover ComicImage renders with 0 full-file reads in offline.dart',
+      (tester) async {
+        final root = await tester.runAsync(
+          () => createTempDir('cover_widget_'),
+        );
+        await tester.runAsync(() async {
+          await initStorage(root: root!.path);
+          final comicDir = Directory(
+            p.join(dataDir.path, downloadsDirName, '7301'),
+          );
+          await comicDir.create(recursive: true);
+          final file = File(p.join(comicDir.path, 'cover.png'));
+          await file.writeAsBytes(
+            encodeSeededRgbPng(width: 90, height: 120),
+            flush: true,
+          );
+          await db.insert('downloads', <String, Object?>{
+            'id': 7301,
+            'title': 'Fixed Cover Widget',
+            'cover': 'https://img.example/7301.png',
+            'cover_path': file.path,
+            'cover_download': 1,
+            'status': downloadStatusSuccess,
+            'fetch_page': 1,
+            'page_count': 1,
+            'page_down': 1,
+            'deleting': 0,
+            'created_at': 1,
+          });
+        });
+
+        clearResolvedImageMemoryCache();
+        resetOfflineResolverDebugStats();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ComicImage(
+                url: methods.offlineDownloadCoverUri(7301),
+                width: 90,
+                height: 120,
+              ),
+            ),
+          ),
+        );
+
+        for (var i = 0; i < 40; i++) {
+          if (find.byType(RawImage).evaluate().isNotEmpty) {
+            break;
+          }
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump();
+        }
+
+        expect(find.byType(RawImage), findsOneWidget);
+        expect(debugOfflineFullDecodeCount, 0);
+        expect(debugOfflineHeaderProbeHitCount, 0);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      },
+    );
+  });
 }
 
 HttpClient _throwSensitiveOfflineSocketException() {
@@ -1589,4 +1984,109 @@ Uint8List _packGif3BitCodes(List<int> codes) {
     out.add(bitBuffer & 0xFF);
   }
   return Uint8List.fromList(out);
+}
+
+class _CountingDatabase implements Database {
+  final Database _inner;
+  int queryCount = 0;
+
+  _CountingDatabase(this._inner);
+
+  void reset() {
+    queryCount = 0;
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> query(
+    String table, {
+    bool? distinct,
+    List<String>? columns,
+    String? where,
+    List<Object?>? whereArgs,
+    String? groupBy,
+    String? having,
+    String? orderBy,
+    int? limit,
+    int? offset,
+  }) {
+    queryCount += 1;
+    return _inner.query(
+      table,
+      distinct: distinct,
+      columns: columns,
+      where: where,
+      whereArgs: whereArgs,
+      groupBy: groupBy,
+      having: having,
+      orderBy: orderBy,
+      limit: limit,
+      offset: offset,
+    );
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> rawQuery(
+    String sql, [
+    List<Object?>? arguments,
+  ]) {
+    queryCount += 1;
+    return _inner.rawQuery(sql, arguments);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+Uint8List _createSyntheticWebpVp8Header({
+  required int width,
+  required int height,
+}) {
+  final bytes = Uint8List(30);
+  bytes.setRange(0, 4, ascii.encode('RIFF'));
+  bytes.setRange(8, 12, ascii.encode('WEBP'));
+  bytes.setRange(12, 16, ascii.encode('VP8 '));
+  bytes[23] = 0x9D;
+  bytes[24] = 0x01;
+  bytes[25] = 0x2A;
+  bytes[26] = width & 0xFF;
+  bytes[27] = (width >> 8) & 0x3F;
+  bytes[28] = height & 0xFF;
+  bytes[29] = (height >> 8) & 0x3F;
+  return bytes;
+}
+
+Uint8List _createSyntheticWebpVp8LHeader({
+  required int width,
+  required int height,
+}) {
+  final bytes = Uint8List(25);
+  bytes.setRange(0, 4, ascii.encode('RIFF'));
+  bytes.setRange(8, 12, ascii.encode('WEBP'));
+  bytes.setRange(12, 16, ascii.encode('VP8L'));
+  bytes[20] = 0x2F;
+  final bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14);
+  bytes[21] = bits & 0xFF;
+  bytes[22] = (bits >> 8) & 0xFF;
+  bytes[23] = (bits >> 16) & 0xFF;
+  bytes[24] = (bits >> 24) & 0xFF;
+  return bytes;
+}
+
+Uint8List _createSyntheticWebpVp8XHeader({
+  required int width,
+  required int height,
+}) {
+  final bytes = Uint8List(30);
+  bytes.setRange(0, 4, ascii.encode('RIFF'));
+  bytes.setRange(8, 12, ascii.encode('WEBP'));
+  bytes.setRange(12, 16, ascii.encode('VP8X'));
+  final w = width - 1;
+  final h = height - 1;
+  bytes[24] = w & 0xFF;
+  bytes[25] = (w >> 8) & 0xFF;
+  bytes[26] = (w >> 16) & 0xFF;
+  bytes[27] = h & 0xFF;
+  bytes[28] = (h >> 8) & 0xFF;
+  bytes[29] = (h >> 16) & 0xFF;
+  return bytes;
 }

@@ -1239,7 +1239,11 @@ void main() {
         controller.jumpTo(0);
         await tester.pump();
         expect(
-          tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+          tester
+              .widget<SwitchListTile>(
+                find.widgetWithText(SwitchListTile, '全屏时仍然显示页数'),
+              )
+              .value,
           isTrue,
         );
         expect(find.text('全屏时显示页数位置'), findsOneWidget);

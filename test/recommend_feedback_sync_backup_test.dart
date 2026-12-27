@@ -822,5 +822,137 @@ void main() {
         );
       },
     );
+
+    test(
+      'preserves empty-tag dislikes while rejecting empty-tag likes in Cloud Sync writeProperties and Local Backup restore',
+      () async {
+        const accountScope = 'https://example.invalid::uid=untagged_dislike';
+        final scopeId = recommendAccountScopeId(accountScope);
+        final recommendKey = recommendStorageKeyForScope(accountScope);
+        final cloudStore = StorageCloudSyncLocalStore(
+          scopeProvider: () => accountScope,
+        );
+
+        // Cloud Sync writeProperties accepts valid untagged dislikes alongside
+        // tagged likes and syncs them into SQLite recommend_feedback.
+        await cloudStore.writeProperties(<String, String>{
+          portableRecommendKey: jsonEncode(<String, Object?>{
+            'v': 2,
+            'enabled': true,
+            'activeStyleId': 'default',
+            'styles': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'default',
+                'name': '综合',
+                'feedback': <String, Object?>{
+                  '501': <String, Object?>{
+                    'v': -1,
+                    'tags': const <Object?>[],
+                    'at': 1700000000501,
+                  },
+                  '503': <String, Object?>{
+                    'v': 1,
+                    'tags': const <String>['纯爱'],
+                    'at': 1700000000503,
+                  },
+                },
+              },
+            ],
+            'seq': 1,
+          }),
+        });
+
+        final cloudSyncedRows = await storage.readRecommendFeedbackRows(
+          scopeId,
+        );
+        final cloudById = <int, storage.RecommendFeedbackRow>{
+          for (final row in cloudSyncedRows) row.workId: row,
+        };
+        expect(cloudById.keys, unorderedEquals(<int>[501, 503]));
+        expect(cloudById[501]!.vote, -1);
+        expect(cloudById[501]!.tagsJson, '[]');
+        expect(cloudById[503]!.vote, 1);
+
+        // Direct SQLite feedback sync also filters out untagged likes and
+        // coerces non-string tag elements on dislikes to '[]'.
+        await storage.writeRecommendPropertyAndSyncFeedback(
+          propertyKey: recommendKey,
+          accountScope: scopeId,
+          value: jsonEncode(<String, Object?>{
+            'v': 2,
+            'enabled': true,
+            'activeStyleId': 'default',
+            'styles': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'default',
+                'name': '综合',
+                'feedback': <String, Object?>{
+                  '501': <String, Object?>{
+                    'v': -1,
+                    'tags': const <Object?>[],
+                    'at': 1700000000501,
+                  },
+                  '502': <String, Object?>{
+                    'v': 1,
+                    'tags': const <Object?>[],
+                    'at': 1700000000502,
+                  },
+                  '503': <String, Object?>{
+                    'v': 1,
+                    'tags': const <String>['纯爱'],
+                    'at': 1700000000503,
+                  },
+                  '504': <String, Object?>{
+                    'v': -1,
+                    'tags': const <Object?>[123, null],
+                    'at': 1700000000504,
+                  },
+                },
+              },
+            ],
+            'seq': 2,
+          }),
+        );
+
+        final syncedRows = await storage.readRecommendFeedbackRows(scopeId);
+        final byId = <int, storage.RecommendFeedbackRow>{
+          for (final row in syncedRows) row.workId: row,
+        };
+        expect(byId.keys, containsAll(<int>[501, 503, 504]));
+        expect(byId.containsKey(502), isFalse);
+        expect(byId[501]!.vote, -1);
+        expect(byId[501]!.tagsJson, '[]');
+        expect(byId[504]!.vote, -1);
+        expect(byId[504]!.tagsJson, '[]');
+        expect(byId[503]!.vote, 1);
+
+        // Local Backup restore (same-device sanitized restore) preserves the
+        // untagged dislikes in SQLite recommend_feedback.
+        final engine = LocalBackupEngine(scopeProvider: () => accountScope);
+        final backupBytes = await engine.exportBackup(
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.recommendStyles,
+          },
+        );
+        final preview = await engine.previewBackup(backupBytes);
+        await engine.restoreBackup(
+          preview,
+          confirmed: true,
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.recommendStyles,
+          },
+        );
+
+        final restoredRows = await storage.readRecommendFeedbackRows(scopeId);
+        final restoredById = <int, storage.RecommendFeedbackRow>{
+          for (final row in restoredRows) row.workId: row,
+        };
+        expect(restoredById.keys, containsAll(<int>[501, 503, 504]));
+        expect(restoredById.containsKey(502), isFalse);
+        expect(restoredById[501]!.vote, -1);
+        expect(restoredById[501]!.tagsJson, '[]');
+        expect(await storage.readProperty(recommendKey), isNotEmpty);
+      },
+    );
   });
 }

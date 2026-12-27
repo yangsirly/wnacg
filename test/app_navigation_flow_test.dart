@@ -242,11 +242,11 @@ void main() {
   }
 
   Future<void> tapMainTab(WidgetTester tester, String label) async {
+    final navContainer = find.byKey(mainBottomNavKey).evaluate().isNotEmpty
+        ? find.byKey(mainBottomNavKey)
+        : find.byKey(mainNavRailKey);
     await tester.tap(
-      find.descendant(
-        of: find.byKey(mainBottomNavKey),
-        matching: find.text(label),
-      ),
+      find.descendant(of: navContainer, matching: find.text(label)),
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 120));
@@ -384,6 +384,9 @@ void main() {
             );
           }),
         );
+
+        await tester.binding.setSurfaceSize(const Size(420, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
 
         await tester.pumpWidget(
           MaterialApp(

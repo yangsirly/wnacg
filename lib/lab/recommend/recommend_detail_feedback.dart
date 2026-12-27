@@ -9,6 +9,10 @@ import 'tag_engine.dart';
 const Key comicInfoRecommendLikeKey = Key('COMIC_INFO_RECOMMEND_LIKE');
 const Key comicInfoRecommendDislikeKey = Key('COMIC_INFO_RECOMMEND_DISLIKE');
 const Key comicInfoRecommendStyleKey = Key('COMIC_INFO_RECOMMEND_STYLE');
+const Key comicInfoRecommendOptInKey = Key('COMIC_INFO_RECOMMEND_OPT_IN');
+const Key comicInfoRecommendOptInConfirmKey = Key(
+  'COMIC_INFO_RECOMMEND_OPT_IN_CONFIRM',
+);
 
 /// Compact opt-in feedback buttons for [ComicInfoScreen].
 ///
@@ -37,6 +41,7 @@ class RecommendDetailFeedbackButtons extends StatefulWidget {
 class _RecommendDetailFeedbackButtonsState
     extends State<RecommendDetailFeedbackButtons> {
   late TagRecommendController _controller;
+  bool _enabling = false;
 
   @override
   void initState() {
@@ -70,10 +75,91 @@ class _RecommendDetailFeedbackButtonsState
     }
   }
 
+  Future<void> _promptAndEnable() async {
+    if (_enabling || !mounted) {
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return AlertDialog(
+          title: const Text('开启本地阅读偏好？'),
+          content: const Text(
+            '阅读偏好仅在本地计算与保存，不会上传任何数据，也不读取未授权记录，可随时在设置中关闭或清空。开启后即可在详情页标记喜欢/不喜欢。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('暂不'),
+            ),
+            FilledButton(
+              key: comicInfoRecommendOptInConfirmKey,
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('开启'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    setState(() {
+      _enabling = true;
+    });
+    try {
+      await _controller.setEnabled(true);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(SnackBar(content: Text('开启阅读偏好失败：$error')));
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _enabling = false;
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    if (!_controller.isEnabled || widget.comicId <= 0) {
+    if (widget.comicId <= 0) {
       return const SizedBox.shrink();
+    }
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    if (!_controller.isEnabled) {
+      return TextButton.icon(
+        key: comicInfoRecommendOptInKey,
+        style: TextButton.styleFrom(
+          visualDensity: VisualDensity.compact,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          minimumSize: const Size(0, 34),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          foregroundColor: colorScheme.primary,
+          side: BorderSide(color: colorScheme.primary.withValues(alpha: 0.45)),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+          ),
+          textStyle: theme.textTheme.bodySmall?.copyWith(
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        onPressed: _enabling ? null : () => unawaited(_promptAndEnable()),
+        icon: _enabling
+            ? const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.auto_awesome_outlined, size: 15),
+        label: Text(_enabling ? '正在开启…' : '开启阅读偏好反馈'),
+      );
     }
     final normalizedTags = normalizeRecommendTagList(widget.tags);
     final hasTags = normalizedTags.isNotEmpty;
@@ -83,9 +169,6 @@ class _RecommendDetailFeedbackButtonsState
     final disliked = activeVote == TagFeedbackVote.dislike;
     final switchingStyle = _controller.isSwitchingStyle;
     final activeStyleName = _controller.activeStyleName;
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
 
     ButtonStyle buildStyle({required bool active, required bool isDislike}) {
       final accent = isDislike ? colorScheme.error : colorScheme.primary;

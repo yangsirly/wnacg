@@ -108,7 +108,7 @@ String? normalizeValidHttpsHost(String raw) {
   return Uri(scheme: 'https', host: normalizedHost).origin;
 }
 
-Future initHost() async {
+Future<void> initHost() async {
   final fcHost = await methods.loadProperty(k: "fc_host");
   final savedHost = await methods.loadProperty(k: "host");
   final savedSource = await methods.loadProperty(k: _hostSourcePropertyKey);

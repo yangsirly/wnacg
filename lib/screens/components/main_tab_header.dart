@@ -40,11 +40,16 @@ void openSettingsScreen(BuildContext context) {
   ).push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()));
 }
 
-void openRecommendDiscoveryScreen(BuildContext context) {
+void openRecommendDiscoveryScreen(
+  BuildContext context, {
+  List<String> initialSeedTags = const <String>[],
+}) {
   Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (_) =>
-          RecommendDiscoveryScreen(controller: labTagRecommendController),
+      builder: (_) => RecommendDiscoveryScreen(
+        controller: labTagRecommendController,
+        initialSeedTags: initialSeedTags,
+      ),
     ),
   );
 }

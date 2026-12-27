@@ -36,41 +36,42 @@ void main() {
       'literal patterns, aliases, and separate evidence; no regex execution',
       () {
         final artist = WatchedArtist(name: 'A.*', aliases: const ['Other']);
+        final matcher = PreparedCreatorWatchMatcher([artist]);
         expect(
-          matchCreatorTitle('[Circle (A.*)] work', artist)?.evidence,
+          matcher.matchFirst('[Circle (A.*)] work')?.match.evidence,
           CreatorTitleEvidence.artistMarker,
         );
         expect(
-          matchCreatorTitle('A.* — work', artist)?.evidence,
+          matcher.matchFirst('A.* — work')?.match.evidence,
           CreatorTitleEvidence.titleOnly,
         );
-        expect(matchCreatorTitle('Axxxx — work', artist), isNull);
-        expect(matchCreatorTitle('PrefixA.*Suffix', artist), isNull);
+        expect(matcher.matchFirst('Axxxx — work'), isNull);
+        expect(matcher.matchFirst('PrefixA.*Suffix'), isNull);
         expect(
-          matchCreatorTitle('[Circle (Other)] another work', artist)?.alias,
+          matcher.matchFirst('[Circle (Other)] another work')?.match.alias,
           'Other',
         );
-        expect(matchCreatorTitle('[Circle (Different)] work', artist), isNull);
-        expect(matchCreatorTitle('[Uploader (A.*)] work', artist), isNull);
-        expect(matchCreatorTitle('uploader: A.*', artist), isNull);
-        expect(matchCreatorTitle('[translator: Other] work', artist), isNull);
+        expect(matcher.matchFirst('[Circle (Different)] work'), isNull);
+        expect(matcher.matchFirst('[Uploader (A.*)] work'), isNull);
+        expect(matcher.matchFirst('uploader: A.*'), isNull);
+        expect(matcher.matchFirst('[translator: Other] work'), isNull);
         expect(
-          matchCreatorTitle(
-            '[Circle (Other)] work',
+          PreparedCreatorWatchMatcher([
             WatchedArtist(name: 'Circle'),
-          ),
-          isNull,
+          ]).matchFirst('[Circle (Other)] work')?.match.evidence,
+          CreatorTitleEvidence.titleOnly,
         );
         expect(
-          matchCreatorTitle('[AUTHOR: Other] work', artist)?.evidence,
+          matcher.matchFirst('[AUTHOR: Other] work')?.match.evidence,
           CreatorTitleEvidence.artistMarker,
         );
-        expect(matchCreatorTitle('author: A.*', artist)?.alias, 'A.*');
+        expect(matcher.matchFirst('author: A.*')?.match.alias, 'A.*');
       },
     );
 
     test('strict CJK, ASCII and alias boundaries, not substrings', () {
       final artist = WatchedArtist(name: 'Art', aliases: const ['山田']);
+      final matcher = PreparedCreatorWatchMatcher([artist]);
       for (final title in [
         'Artful',
         'Art2',
@@ -79,23 +80,22 @@ void main() {
         '前山田',
         '[山田太郎]',
       ]) {
-        expect(matchCreatorTitle(title, artist), isNull, reason: title);
+        expect(matcher.matchFirst(title), isNull, reason: title);
       }
       expect(
-        matchCreatorTitle('[山田] title', artist),
-        isNull,
-        reason: 'a bare bracket label has no reliable role',
+        matcher.matchFirst('[山田] title')?.match.evidence,
+        CreatorTitleEvidence.titleOnly,
       );
       expect(
-        matchCreatorTitle('[Circle (山田)] title', artist)?.evidence,
+        matcher.matchFirst('[Circle (山田)] title')?.match.evidence,
         CreatorTitleEvidence.artistMarker,
       );
-      expect(matchCreatorTitle('art: unrelated title', artist), isNotNull);
+      expect(matcher.matchFirst('art: unrelated title'), isNotNull);
       expect(
-        matchCreatorTitle('[AUTHOR: Art] work', artist)?.evidence,
+        matcher.matchFirst('[AUTHOR: Art] work')?.match.evidence,
         CreatorTitleEvidence.artistMarker,
       );
-      expect(matchCreatorTitle('【作者：山田】作品', artist)?.alias, '山田');
+      expect(matcher.matchFirst('【作者：山田】作品')?.match.alias, '山田');
       for (final title in [
         '[AUTHOR: Artful] work',
         '[AUTHOR: 山田太郎] work',
@@ -104,9 +104,9 @@ void main() {
         '[AUTHOR: Art_2] work',
         '[AUTHOR: Art2] work',
       ]) {
-        expect(matchCreatorTitle(title, artist), isNull, reason: title);
+        expect(matcher.matchFirst(title), isNull, reason: title);
       }
-      expect(matchCreatorTitle(List.filled(1001, 'a').join(), artist), isNull);
+      expect(matcher.matchFirst(List.filled(1001, 'a').join()), isNull);
     });
 
     test(
@@ -663,17 +663,16 @@ void main() {
     );
 
     test(
-      'bare bracket matching and role exclusions in matchWatchedCreatorTitle vs strict matchCreatorTitle',
+      'bare bracket matching and role exclusions in PreparedCreatorWatchMatcher',
       () {
         final artist = WatchedArtist(name: '山田');
-        expect(matchCreatorTitle('[山田] title', artist), isNull);
-        expect(matchCreatorTitle('【山田】 title', artist), isNull);
+        final matcher = PreparedCreatorWatchMatcher([artist]);
 
-        final half = matchWatchedCreatorTitle('[山田] title', artist);
+        final half = matcher.matchFirst('[山田] title')?.match;
         expect(half?.alias, '山田');
         expect(half?.evidence, CreatorTitleEvidence.titleOnly);
 
-        final full = matchWatchedCreatorTitle('【山田】 title', artist);
+        final full = matcher.matchFirst('【山田】 title')?.match;
         expect(full?.alias, '山田');
         expect(full?.evidence, CreatorTitleEvidence.titleOnly);
 
@@ -685,11 +684,7 @@ void main() {
           '[上传者] title',
           '[山田太郎] title',
         ]) {
-          expect(
-            matchWatchedCreatorTitle(excluded, artist),
-            isNull,
-            reason: excluded,
-          );
+          expect(matcher.matchFirst(excluded), isNull, reason: excluded);
         }
       },
     );
@@ -703,98 +698,57 @@ void main() {
         );
         final simplifiedArtist = WatchedArtist(name: '画师');
         final traditionalArtist = WatchedArtist(name: '畫師');
+        final simplifiedPlain = PreparedCreatorWatchMatcher([simplifiedArtist]);
+        final simplifiedFolded = PreparedCreatorWatchMatcher([
+          simplifiedArtist,
+        ], zhConverter: zhConverter);
+        final traditionalFolded = PreparedCreatorWatchMatcher([
+          traditionalArtist,
+        ], zhConverter: zhConverter);
 
         // Without converter, cross-script does not match.
-        expect(
-          matchWatchedCreatorTitle('[Circle (畫師)] title', simplifiedArtist),
-          isNull,
-        );
-        expect(
-          matchWatchedCreatorTitle('[畫師] title', simplifiedArtist),
-          isNull,
-        );
+        expect(simplifiedPlain.matchFirst('[Circle (畫師)] title'), isNull);
+        expect(simplifiedPlain.matchFirst('[畫師] title'), isNull);
 
         // Artist marker (Traditional title, Simplified artist & reverse).
         expect(
-          matchWatchedCreatorTitle(
-            '[Circle (畫師)] title',
-            simplifiedArtist,
-            zhConverter: zhConverter,
-          )?.evidence,
+          simplifiedFolded.matchFirst('[Circle (畫師)] title')?.match.evidence,
           CreatorTitleEvidence.artistMarker,
         );
         expect(
-          matchWatchedCreatorTitle(
-            '[AUTHOR: 畫師] title',
-            simplifiedArtist,
-            zhConverter: zhConverter,
-          )?.evidence,
+          simplifiedFolded.matchFirst('[AUTHOR: 畫師] title')?.match.evidence,
           CreatorTitleEvidence.artistMarker,
         );
         expect(
-          matchWatchedCreatorTitle(
-            '[Circle (画师)] title',
-            traditionalArtist,
-            zhConverter: zhConverter,
-          )?.evidence,
+          traditionalFolded.matchFirst('[Circle (画师)] title')?.match.evidence,
           CreatorTitleEvidence.artistMarker,
         );
 
         // Structured bracket prefix.
         expect(
-          matchWatchedCreatorTitle(
-            '[畫師 (其他)] title',
-            simplifiedArtist,
-            zhConverter: zhConverter,
-          )?.evidence,
+          simplifiedFolded.matchFirst('[畫師 (其他)] title')?.match.evidence,
           CreatorTitleEvidence.titleOnly,
         );
 
         // Bare bracket (halfwidth and fullwidth).
         expect(
-          matchWatchedCreatorTitle(
-            '[畫師] title',
-            simplifiedArtist,
-            zhConverter: zhConverter,
-          )?.evidence,
+          simplifiedFolded.matchFirst('[畫師] title')?.match.evidence,
           CreatorTitleEvidence.titleOnly,
         );
         expect(
-          matchWatchedCreatorTitle(
-            '【画师】 title',
-            traditionalArtist,
-            zhConverter: zhConverter,
-          )?.evidence,
+          traditionalFolded.matchFirst('【画师】 title')?.match.evidence,
           CreatorTitleEvidence.titleOnly,
         );
 
         // Plain title text with word boundaries.
         expect(
-          matchWatchedCreatorTitle(
-            '畫師 — 作品',
-            simplifiedArtist,
-            zhConverter: zhConverter,
-          )?.evidence,
+          simplifiedFolded.matchFirst('畫師 — 作品')?.match.evidence,
           CreatorTitleEvidence.titleOnly,
         );
-        expect(
-          matchWatchedCreatorTitle(
-            '畫師太郎 — 作品',
-            simplifiedArtist,
-            zhConverter: zhConverter,
-          ),
-          isNull,
-        );
+        expect(simplifiedFolded.matchFirst('畫師太郎 — 作品'), isNull);
 
         // Role-excluded brackets still rejected even with converter.
-        expect(
-          matchWatchedCreatorTitle(
-            '[漢化組 (畫師)] title',
-            simplifiedArtist,
-            zhConverter: zhConverter,
-          ),
-          isNull,
-        );
+        expect(simplifiedFolded.matchFirst('[漢化組 (畫師)] title'), isNull);
 
         // CreatorWatchState.observe with explicit zhConverter.
         final observed = CreatorWatchState(authors: [simplifiedArtist])

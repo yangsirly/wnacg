@@ -352,6 +352,50 @@ class _FakeShelfRepository implements ShelfRepository {
     await _ensureSeeded();
     return _store.clearAllMarkers();
   }
+
+  @override
+  Future<ShelfBatchLaterMutationResult> setReadLaterBatch(
+    Iterable<int> comicIds,
+    bool readLater, {
+    Map<int, String> titleSnapshots = const <int, String>{},
+  }) async {
+    await _ensureSeeded();
+    return _store.setReadLaterBatch(
+      comicIds,
+      readLater,
+      titleSnapshots: titleSnapshots,
+    );
+  }
+
+  @override
+  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
+    ShelfBatchLaterMutationResult mutation,
+  ) async {
+    await _ensureSeeded();
+    return _store.undoBatchLaterMutation(mutation);
+  }
+
+  @override
+  Future<Map<int, ShelfMarker>> updateTagsBatch(
+    Iterable<int> comicIds, {
+    Iterable<String> addTags = const <String>[],
+    Iterable<String> removeTags = const <String>[],
+  }) async {
+    await _ensureSeeded();
+    return _store.updateTagsBatch(
+      comicIds,
+      addTags: addTags,
+      removeTags: removeTags,
+    );
+  }
+
+  @override
+  Future<Map<int, ShelfMarker>> removeMarkersBatch(
+    Iterable<int> comicIds,
+  ) async {
+    await _ensureSeeded();
+    return _store.removeMarkersBatch(comicIds);
+  }
 }
 
 ShelfDownloadRecord _downloadWithCover({

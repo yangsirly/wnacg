@@ -53,7 +53,7 @@ bool _isRateLimitError(Object? error) {
   if (error is site.SiteHttpException) {
     return error.statusCode == 429;
   }
-  return errorType('$error') == ERROR_TYPE_RATE_LIMIT;
+  return errorType('$error') == errorTypeRateLimit;
 }
 
 bool _isServerError(Object? error) {
@@ -63,7 +63,7 @@ bool _isServerError(Object? error) {
         error.statusCode == 502 ||
         error.statusCode == 504;
   }
-  return errorType('$error') == ERROR_TYPE_SERVER;
+  return errorType('$error') == errorTypeServer;
 }
 
 /// Returns true when [error] represents a Cloudflare/WAF challenge, HTTP
@@ -82,8 +82,7 @@ bool isChallengeOrBlockError(Object? error) {
     return true;
   }
   final classified = errorType('$error');
-  return classified == ERROR_TYPE_CHALLENGE ||
-      classified == ERROR_TYPE_RATE_LIMIT;
+  return classified == errorTypeChallenge || classified == errorTypeRateLimit;
 }
 
 /// Returns true when [error] indicates an expired or changed login session
@@ -114,9 +113,9 @@ bool isDohError(Object? error) {
   }
   if (error is account.AccountException) {
     return error.kind == account.AccountErrorKind.network &&
-        errorType('$error') == ERROR_TYPE_DOH;
+        errorType('$error') == errorTypeDoh;
   }
-  return errorType('$error') == ERROR_TYPE_DOH;
+  return errorType('$error') == errorTypeDoh;
 }
 
 /// Fixed, data-safe first-load failure copy. Never derives text from the raw
@@ -179,16 +178,16 @@ bool isDohError(Object? error) {
     };
   }
   final classified = errorType('${error ?? ''}');
-  if (classified == ERROR_TYPE_CHALLENGE) {
+  if (classified == errorTypeChallenge) {
     return (isNetwork: false, message: '站点触发安全验证，请先完成验证或切换分流后重试');
   }
-  if (classified == ERROR_TYPE_RATE_LIMIT) {
+  if (classified == errorTypeRateLimit) {
     return (isNetwork: false, message: '请求过于频繁，请稍后重试、完成验证或切换分流');
   }
-  if (classified == ERROR_TYPE_SERVER) {
+  if (classified == errorTypeServer) {
     return (isNetwork: false, message: '当前分流服务器异常，请稍后重试或切换分流');
   }
-  if (classified == ERROR_TYPE_NETWORK) {
+  if (classified == errorTypeNetwork) {
     return (isNetwork: true, message: '连接不上啦, 请检查网络');
   }
   return null;
@@ -266,7 +265,7 @@ bool isMirrorSwitchableError(Object? error) {
         error.kind == account.AccountErrorKind.crossOriginBlocked ||
         error.kind == account.AccountErrorKind.invalidHost;
   }
-  return errorType('$error') == ERROR_TYPE_NETWORK;
+  return errorType('$error') == errorTypeNetwork;
 }
 
 /// Returns true when [error] represents a network connectivity or DNS failure
@@ -285,7 +284,7 @@ bool isDohRecoverableError(Object? error) {
   if (error is account.AccountException) {
     return error.kind == account.AccountErrorKind.network;
   }
-  return errorType('$error') == ERROR_TYPE_NETWORK;
+  return errorType('$error') == errorTypeNetwork;
 }
 
 class ContentError extends StatelessWidget {
@@ -424,23 +423,23 @@ class ContentError extends StatelessWidget {
             mapped.message,
           )
         : switch (type) {
-            ERROR_TYPE_DOH => (
+            errorTypeDoh => (
               Icons.dns_outlined,
               '加密 DNS 解析失败，请切换或关闭加密 DNS 后重试',
             ),
-            ERROR_TYPE_NETWORK => (Icons.wifi_off_rounded, '连接不上啦, 请检查网络'),
-            ERROR_TYPE_PERMISSION => (Icons.highlight_off, '没有权限或路径不可用'),
-            ERROR_TYPE_TIME => (Icons.timer_off, '请检查设备时间'),
-            ERROR_TYPE_UNDER_REVIEW => (Icons.highlight_off, '资源未审核或不可用'),
-            ERROR_TYPE_CHALLENGE => (
+            errorTypeNetwork => (Icons.wifi_off_rounded, '连接不上啦, 请检查网络'),
+            errorTypePermission => (Icons.highlight_off, '没有权限或路径不可用'),
+            errorTypeTime => (Icons.timer_off, '请检查设备时间'),
+            errorTypeUnderReview => (Icons.highlight_off, '资源未审核或不可用'),
+            errorTypeChallenge => (
               Icons.verified_user_outlined,
               '站点触发安全验证，请先完成验证或切换分流后重试',
             ),
-            ERROR_TYPE_RATE_LIMIT => (
+            errorTypeRateLimit => (
               Icons.gpp_maybe_outlined,
               '请求过于频繁，请稍后重试、完成验证或切换分流',
             ),
-            ERROR_TYPE_SERVER => (
+            errorTypeServer => (
               Icons.cloud_off_rounded,
               '当前分流服务器异常，请稍后重试或切换分流',
             ),

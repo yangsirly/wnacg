@@ -835,18 +835,15 @@ Future<void> _switchReaderModeInPanel(
   await tester.tap(find.byIcon(Icons.more_horiz));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 400));
-  await tester.tap(find.text('阅读模式'));
-  await tester.pump();
-  await tester.pump(const Duration(milliseconds: 400));
   await tester.tap(
     find.descendant(
-      of: find.byType(SimpleDialog),
+      of: find.byType(ChoiceChip),
       matching: find.text(optionLabel),
     ),
   );
   await _pumpUntil(tester, () => currentReaderType == expectedType);
   await tester.pump(const Duration(milliseconds: 300));
-  Navigator.of(tester.element(find.text('阅读模式'))).pop();
+  Navigator.of(tester.element(find.text('阅读设置'))).pop();
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 400));
   await _pumpUntil(

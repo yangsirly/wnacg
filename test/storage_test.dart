@@ -707,12 +707,12 @@ void main() {
     test(
       'migrates schema v3 downloads table to v4 non-destructively with size_bytes default -1, deterministic queue_order backfill, and index',
       () async {
-        // 1. Fresh database starts at schema version 4 with both columns.
+        // 1. Fresh database starts at current schema version with both columns.
         final freshRoot = await createTempRoot('fresh_v4_');
         await initStorage(root: freshRoot.path);
         final freshVersion = await db.rawQuery('PRAGMA user_version');
-        expect(storageSchemaVersion, 4);
-        expect(freshVersion.first.values.first, 4);
+        expect(storageSchemaVersion, 5);
+        expect(freshVersion.first.values.first, storageSchemaVersion);
         final freshCols = (await db.rawQuery(
           'PRAGMA table_info(downloads)',
         )).map((row) => row['name'] as String).toSet();
@@ -797,7 +797,7 @@ void main() {
         await initStorage(root: root.path);
 
         final versionRows = await db.rawQuery('PRAGMA user_version');
-        expect(versionRows.first.values.first, 4);
+        expect(versionRows.first.values.first, storageSchemaVersion);
 
         final indexes = await db.rawQuery(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'downloads'",
@@ -814,7 +814,10 @@ void main() {
           rows.map((r) => r['queue_order']).toList(),
           equals(<int>[1, 2, 3]),
         );
-        expect(rows.map((r) => r['size_bytes']).toList(), equals(<int>[-1, -1, -1]));
+        expect(
+          rows.map((r) => r['size_bytes']).toList(),
+          equals(<int>[-1, -1, -1]),
+        );
         expect(rows[0]['page_down'], 2);
         expect(rows[1]['page_down'], 6);
         expect(rows[2]['page_down'], 5);
@@ -1099,6 +1102,110 @@ void main() {
           '',
         );
         expect(await readProperty('unrelated_pref'), 'keep');
+      },
+    );
+
+    test(
+      'migrates schema v4 database to v5 non-destructively and idempotently creating reader_bookmarks',
+      () async {
+        final root = await createTempRoot('v4_to_v5_');
+        final dataDirPath = p.join(root.path, 'dart_v1');
+        await Directory(dataDirPath).create(recursive: true);
+        final dbPath = p.join(dataDirPath, 'wnacg.db');
+
+        sqfliteFfiInit();
+        final legacyDb = await databaseFactoryFfi.openDatabase(
+          dbPath,
+          options: OpenDatabaseOptions(
+            version: 4,
+            onCreate: (database, version) async {
+              await database.execute('''
+                CREATE TABLE properties (
+                  k TEXT PRIMARY KEY NOT NULL,
+                  v TEXT NOT NULL
+                )
+              ''');
+              await database.execute('''
+                CREATE TABLE view_log (
+                  comic_id INTEGER PRIMARY KEY,
+                  title TEXT NOT NULL DEFAULT '',
+                  cover TEXT NOT NULL DEFAULT '',
+                  favourite_id INTEGER NOT NULL DEFAULT 0,
+                  last_page INTEGER NOT NULL DEFAULT 0,
+                  viewed_at INTEGER NOT NULL DEFAULT 0
+                )
+              ''');
+              await database.execute('''
+                CREATE TABLE downloads (
+                  id INTEGER PRIMARY KEY NOT NULL,
+                  host TEXT NOT NULL DEFAULT '',
+                  cover TEXT NOT NULL DEFAULT '',
+                  title TEXT NOT NULL DEFAULT '',
+                  status INTEGER NOT NULL DEFAULT 0,
+                  cover_download INTEGER NOT NULL DEFAULT 0,
+                  fetched_info INTEGER NOT NULL DEFAULT 0,
+                  fetch_page INTEGER NOT NULL DEFAULT 0,
+                  page_count INTEGER NOT NULL DEFAULT 0,
+                  page_down INTEGER NOT NULL DEFAULT 0,
+                  deleting INTEGER NOT NULL DEFAULT 0,
+                  cover_path TEXT NOT NULL DEFAULT '',
+                  labels_json TEXT NOT NULL DEFAULT '[]',
+                  tags_json TEXT NOT NULL DEFAULT '[]',
+                  description TEXT NOT NULL DEFAULT '',
+                  created_at INTEGER NOT NULL DEFAULT 0,
+                  updated_at INTEGER NOT NULL DEFAULT 0,
+                  last_error_code TEXT NOT NULL DEFAULT '',
+                  last_error_message TEXT NOT NULL DEFAULT '',
+                  last_error_host TEXT NOT NULL DEFAULT '',
+                  size_bytes INTEGER NOT NULL DEFAULT -1,
+                  queue_order INTEGER NOT NULL DEFAULT 0
+                )
+              ''');
+              await database.insert('properties', <String, Object?>{
+                'k': 'keep_v4_key',
+                'v': 'keep_v4_value',
+              });
+              await database.insert('view_log', <String, Object?>{
+                'comic_id': 42,
+                'title': 'V4 Comic',
+                'cover': '',
+                'favourite_id': 0,
+                'last_page': 9,
+                'viewed_at': 123456,
+              });
+            },
+          ),
+        );
+        await legacyDb.close();
+
+        await initStorage(root: root.path);
+        final versionRows = await db.rawQuery('PRAGMA user_version');
+        expect(versionRows.first.values.first, 5);
+
+        final tables = (await db.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'table'",
+        )).map((row) => row['name']).whereType<String>().toSet();
+        expect(tables, contains(readerBookmarksTable));
+
+        final indexes = (await db.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'index'",
+        )).map((row) => row['name']).whereType<String>().toSet();
+        expect(indexes, contains('idx_reader_bookmarks_comic_page'));
+
+        expect(await readProperty('keep_v4_key'), 'keep_v4_value');
+        expect(await loadViewLog(42), 9);
+
+        await toggleReaderBookmark(42, 3, note: 'Scene A');
+        await closeStorage();
+
+        // Re-opening at v5 is idempotent and preserves existing data.
+        await initStorage(root: root.path);
+        expect(await readProperty('keep_v4_key'), 'keep_v4_value');
+        expect(await loadViewLog(42), 9);
+        final bookmarks = await loadReaderBookmarks(42);
+        expect(bookmarks, hasLength(1));
+        expect(bookmarks.single.pageIndex, 3);
+        expect(bookmarks.single.note, 'Scene A');
       },
     );
   });

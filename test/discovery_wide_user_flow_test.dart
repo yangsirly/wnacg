@@ -5,12 +5,14 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/lab/recommend/discovery_screen.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/lab/recommend/recommend_models.dart';
 import 'package:wnacg/lab/recommend/recommend_repository.dart';
+import 'package:wnacg/lab/recommend/recommend_request_governor.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
@@ -54,9 +56,7 @@ class _PlatformClipboard {
         case 'Clipboard.getData':
           reads++;
           final current = text;
-          return current == null
-              ? null
-              : <String, dynamic>{'text': current};
+          return current == null ? null : <String, dynamic>{'text': current};
         case 'Clipboard.hasStrings':
           return <String, dynamic>{'value': text != null};
         default:
@@ -213,10 +213,7 @@ void _useCompactPhoneSurface(WidgetTester tester) {
   addTearDown(tester.view.resetDevicePixelRatio);
 }
 
-void _useTallSurface(
-  WidgetTester tester, {
-  Size size = const Size(420, 3000),
-}) {
+void _useTallSurface(WidgetTester tester, {Size size = const Size(420, 3000)}) {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
@@ -282,10 +279,9 @@ void _expectReadingListPayload(
   ]);
   final works = decodeReadingList(payload);
   expect(works.map((work) => work.id).toList(), orderedIds);
-  expect(
-    works.map((work) => work.title).toList(),
-    <String>[for (final id in orderedIds) titlesById[id]!],
-  );
+  expect(works.map((work) => work.title).toList(), <String>[
+    for (final id in orderedIds) titlesById[id]!,
+  ]);
 }
 
 List<ComicSimple> _syntheticComics(
@@ -448,9 +444,7 @@ void main() {
       expect(calls.every((call) => _wideTags.contains(call.$1)), isTrue);
       final loadedTags = calls.map((call) => call.$1).toSet();
       expect(loadedTags.length, greaterThan(3));
-      final requestKeys = calls
-          .map((call) => '${call.$1}:${call.$2}')
-          .toList();
+      final requestKeys = calls.map((call) => '${call.$1}:${call.$2}').toList();
       expect(requestKeys.toSet().length, requestKeys.length);
       expect(find.byKey(wideDiscoveryResultsHeaderKey), findsOneWidget);
       expect(find.byKey(wideDiscoveryDeeperNoticeKey), findsOneWidget);
@@ -647,12 +641,7 @@ void main() {
               titlesById[id] = title;
               return FetchComicResult(
                 comics: <ComicSimple>[
-                  ComicSimple(
-                    id: id,
-                    cover: '',
-                    title: title,
-                    favouriteId: 0,
-                  ),
+                  ComicSimple(id: id, cover: '', title: title, favouriteId: 0),
                 ],
                 currentPage: page,
                 maxPage: 1,
@@ -990,6 +979,87 @@ void main() {
       expect(_discoveryItems, findsNothing);
       expect(clipboard.writes, isEmpty);
       expect(clipboard.reads, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'wide discovery shows circuit-open cooldown notice instead of clearing it and retries tag index 0 after cooldown',
+    (tester) async {
+      _useTallSurface(tester);
+      final controller = await _buildController(
+        importedOrdered: _wideTags,
+        importedExcluded: const <String>['Banned'],
+      );
+      var fakeNow = DateTime.utc(2026, 12, 26, 8, 0, 0);
+      final governor = RecommendRequestGovernor(
+        minInterval: Duration.zero,
+        defaultCooldown: const Duration(seconds: 30),
+        now: () => fakeNow,
+        sleep: (_) async {},
+      );
+      final activeOrigin = host_config.host;
+      governor.recordError(
+        activeOrigin,
+        const site.SiteHttpException(
+          'Too Many Requests',
+          statusCode: 429,
+          retryAfter: Duration(seconds: 25),
+        ),
+      );
+      final calls = <(String, int)>[];
+
+      await tester.pumpWidget(
+        _wrapScreen(
+          RecommendDiscoveryScreen(
+            controller: controller,
+            requestGovernorForTest: governor,
+            autoFirstStageEnrichForTest: false,
+            tagPageLoaderForTest: (tag, page) async {
+              calls.add((tag, page));
+              return FetchComicResult(
+                comics: <ComicSimple>[
+                  ComicSimple(
+                    id: 6000 + calls.length,
+                    cover: 'https://example.invalid/c/6000.jpg',
+                    title: 'Recovered $tag',
+                    favouriteId: 0,
+                  ),
+                ],
+                currentPage: page,
+                maxPage: 1,
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(discoveryModeWideChipKey));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.byKey(wideDiscoverySearchButtonKey));
+      await tester.tap(find.byKey(wideDiscoverySearchButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(calls, isEmpty);
+      expect(find.textContaining('官网限流冷却中'), findsOneWidget);
+      expect(find.textContaining('25 秒'), findsOneWidget);
+
+      // Advance past cooldown and tap again: tag index 0 ('WideA') must be
+      // retried and notice cleared on successful load.
+      fakeNow = fakeNow.add(const Duration(seconds: 35));
+      await tester.ensureVisible(find.byKey(wideDiscoveryNextButtonKey));
+      await tester.tap(find.byKey(wideDiscoveryNextButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(calls.map((c) => c.$1).toList(), <String>[
+        'WideA',
+        'WideB',
+        'WideC',
+      ]);
+      expect(find.textContaining('官网限流冷却中'), findsNothing);
+      expect(find.textContaining('Recovered WideA'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

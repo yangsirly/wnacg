@@ -78,6 +78,29 @@ class _RetryShelfRepository implements ShelfRepository {
   @override
   Future<Map<int, ShelfMarker>> clearAllMarkers() =>
       throw UnimplementedError();
+
+  @override
+  Future<ShelfBatchLaterMutationResult> setReadLaterBatch(
+    Iterable<int> comicIds,
+    bool readLater, {
+    Map<int, String> titleSnapshots = const <int, String>{},
+  }) => throw UnimplementedError();
+
+  @override
+  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
+    ShelfBatchLaterMutationResult mutation,
+  ) => throw UnimplementedError();
+
+  @override
+  Future<Map<int, ShelfMarker>> updateTagsBatch(
+    Iterable<int> comicIds, {
+    Iterable<String> addTags = const <String>[],
+    Iterable<String> removeTags = const <String>[],
+  }) => throw UnimplementedError();
+
+  @override
+  Future<Map<int, ShelfMarker>> removeMarkersBatch(Iterable<int> comicIds) =>
+      throw UnimplementedError();
 }
 
 void main() {

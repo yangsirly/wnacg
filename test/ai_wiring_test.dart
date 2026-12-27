@@ -454,12 +454,9 @@ void main() {
             await tester.tap(find.byIcon(Icons.more_horiz));
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 500));
-            await tester.tap(find.text('阅读模式'));
-            await tester.pump();
-            await tester.pump(const Duration(milliseconds: 500));
             await tester.tap(
               find.descendant(
-                of: find.byType(SimpleDialog),
+                of: find.byType(ChoiceChip),
                 matching: find.text(optionLabel),
               ),
             );
@@ -469,7 +466,7 @@ void main() {
               description: 'readerType persistence for $expectedType',
             );
             await tester.pump(const Duration(milliseconds: 500));
-            Navigator.of(tester.element(find.text('阅读模式'))).pop();
+            Navigator.of(tester.element(find.text('阅读设置'))).pop();
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 500));
             await _drainPendingStorageAndIo(tester);

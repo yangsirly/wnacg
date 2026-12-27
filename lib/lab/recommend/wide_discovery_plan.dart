@@ -170,6 +170,9 @@ class WideDiscoveryPlan {
     };
   }
 
+  bool _isCircuitOpenOutcome(DiscoveryTagFetchOutcome outcome) =>
+      outcome.error is RecommendGovernorCircuitOpenException;
+
   Future<void> _runColdBatch(
     DiscoveryTagPageLoader loader,
     bool Function() isCurrent,
@@ -185,8 +188,6 @@ class WideDiscoveryPlan {
       if (!isCurrent()) {
         return;
       }
-      _coldStarted = true;
-      _newTagCursor = (i + 1) % _tags.length;
       final outcome = await _performRequest(
         loader: loader,
         isCurrent: isCurrent,
@@ -196,6 +197,11 @@ class WideDiscoveryPlan {
         return;
       }
       outcomes.add(outcome);
+      if (_isCircuitOpenOutcome(outcome)) {
+        return;
+      }
+      _coldStarted = true;
+      _newTagCursor = (i + 1) % _tags.length;
       loadedIndexes.add(i);
     }
 
@@ -211,7 +217,6 @@ class WideDiscoveryPlan {
       if (page == null) {
         continue;
       }
-      _deepTagCursor = (index + 1) % _tags.length;
       final outcome = await _performRequest(
         loader: loader,
         isCurrent: isCurrent,
@@ -219,6 +224,9 @@ class WideDiscoveryPlan {
       );
       if (outcome != null) {
         outcomes.add(outcome);
+        if (!_isCircuitOpenOutcome(outcome)) {
+          _deepTagCursor = (index + 1) % _tags.length;
+        }
       }
       return;
     }
@@ -230,7 +238,6 @@ class WideDiscoveryPlan {
     if (nextIndex == null || !isCurrent()) {
       return;
     }
-    _newTagCursor = (nextIndex + 1) % _tags.length;
     final outcome = await _performRequest(
       loader: loader,
       isCurrent: isCurrent,
@@ -238,6 +245,9 @@ class WideDiscoveryPlan {
     );
     if (outcome != null) {
       outcomes.add(outcome);
+      if (!_isCircuitOpenOutcome(outcome)) {
+        _newTagCursor = (nextIndex + 1) % _tags.length;
+      }
     }
   }
 
@@ -274,6 +284,9 @@ class WideDiscoveryPlan {
         return;
       }
       outcomes.add(outcome);
+      if (_isCircuitOpenOutcome(outcome)) {
+        return;
+      }
     }
   }
 
@@ -313,6 +326,9 @@ class WideDiscoveryPlan {
         return;
       }
       outcomes.add(outcome);
+      if (_isCircuitOpenOutcome(outcome)) {
+        return;
+      }
     }
   }
 
@@ -582,9 +598,13 @@ class WideDiscoveryPlan {
     } on RecommendGovernorBudgetExhaustedException {
       rollbackAttempt();
       return null;
-    } on RecommendGovernorCircuitOpenException {
+    } on RecommendGovernorCircuitOpenException catch (caught) {
       rollbackAttempt();
-      return null;
+      return DiscoveryTagFetchOutcome(
+        tag: request.tag,
+        page: page,
+        error: caught,
+      );
     } catch (caught) {
       error = caught;
     }

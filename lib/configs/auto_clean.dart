@@ -167,7 +167,7 @@ Future<void> applyAutoCleanSetting(
   }
 }
 
-Future chooseAutoClean(BuildContext context) async {
+Future<void> chooseAutoClean(BuildContext context) async {
   String? choose = await chooseMapDialog(
     context,
     title: "图片缓存自动清理",

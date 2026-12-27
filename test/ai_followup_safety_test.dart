@@ -772,9 +772,10 @@ void main() {
               find.descendant(of: noticeFinder, matching: find.byType(Text)),
             )
             .data!;
-        expect(noticeText, contains('公开 HTTPS'));
+        expect(noticeText, contains('上色图暂时无法显示'));
         expect(noticeText, contains('1/2 页'));
-        expect(noticeText, contains('安全回退原图'));
+        expect(noticeText, contains('已显示原图'));
+        expect(noticeText, isNot(contains('公开 HTTPS')));
         expect(noticeText, isNot(contains('SECRET_COLOR_TOKEN')));
         expect(tester.takeException(), isNull);
 
@@ -785,7 +786,7 @@ void main() {
             matching: find.byType(IconButton),
           ),
         );
-        expect(aiButton.tooltip, contains('回退原图'));
+        expect(aiButton.tooltip, contains('已显示原图'));
 
         // Resolve page 1 (unsafe HTTP + translation): the color URL must not reach
         // cacheImageFn; fall back to original (24x16) and still overlay translation.
@@ -1005,8 +1006,9 @@ void main() {
               find.descendant(of: noticeFinder, matching: find.byType(Text)),
             )
             .data!;
-        expect(noticeText, contains('公开 HTTPS'));
-        expect(noticeText, contains('安全回退原图'));
+        expect(noticeText, contains('上色图暂时无法显示'));
+        expect(noticeText, contains('已自动显示原图'));
+        expect(noticeText, isNot(contains('公开 HTTPS')));
         expect(noticeText, isNot(contains('REDIRECT_SECRET_777')));
         expect(client.requestCalls, 0);
       },

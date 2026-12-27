@@ -9,6 +9,6 @@ int? debugAndroidVersionOverride;
 
 int get androidVersion => debugAndroidVersionOverride ?? _androidVersion;
 
-Future initAndroidVersion() async {
+Future<void> initAndroidVersion() async {
   _androidVersion = await methods.androidGetVersion();
 }

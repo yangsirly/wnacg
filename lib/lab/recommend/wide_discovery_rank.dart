@@ -40,12 +40,7 @@ import 'dart:math' as math;
 import 'package:wnacg/backend/convert.dart' show ZhConverter;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart'
-    show
-        PreparedCreatorWatchMatcher,
-        WatchedArtist,
-        creatorWatchMarkerBoost,
-        creatorWatchTitleBoost,
-        scoreWatchedCreatorBoost;
+    show PreparedCreatorWatchMatcher, WatchedArtist;
 import 'package:wnacg/lab/discover/discover_filter.dart'
     show DiscoverDetailMetadata;
 import 'package:wnacg/lab/discover/discover_matcher.dart'
@@ -59,14 +54,6 @@ import 'tag_exposure.dart';
 import 'wide_detail_enrichment.dart'
     show computeAgeAdjustedFavoriteQualityFactor;
 import 'wide_feed_gate.dart';
-
-/// Bounded additive creator boost for a positive wide candidate matching a
-/// user-confirmed [WatchedArtist] via explicit artist marker.
-const double wideCreatorWatchMarkerBoost = creatorWatchMarkerBoost;
-
-/// Bounded additive creator boost for a positive wide candidate matching a
-/// user-confirmed [WatchedArtist] via unstructured title text.
-const double wideCreatorWatchTitleBoost = creatorWatchTitleBoost;
 
 /// Hard upper bound on distinct unseen candidates passed to [mixDiscovery].
 const int _maxWideCandidates = 360;
@@ -84,6 +71,43 @@ const int _olderDeepClassicTierMonths = 24;
 /// older-stratum deep promotion and session older-stratum candidate checks.
 const double olderDeepRelevanceFloorRatio = 0.5;
 const double _unrepresentedRelevanceFloorRatio = 0.5;
+
+/// Computes a single batch-level monotonic relevance floor for older-stratum
+/// promotion, session probing, and Stage-2 diversification.
+///
+/// Anchors the floor to `strongestSingleTagScore * floorRatio` (where each
+/// positive candidate's single-tag equivalent is `score / max(1, tagCount)`) so
+/// that adding positive tags never raises a candidate's required score above a
+/// lower-scoring single-tag work.
+double computeOlderStratumRelevanceFloor(
+  Iterable<({double score, int tagCount})> candidates, {
+  double floorRatio = olderDeepRelevanceFloorRatio,
+}) {
+  var strongestSingleTagScore = 0.0;
+  for (final candidate in candidates) {
+    final score = candidate.score;
+    if (score <= 0.0) {
+      continue;
+    }
+    final normalizedTagCount = candidate.tagCount > 1 ? candidate.tagCount : 1;
+    final singleTagEquiv = score / normalizedTagCount;
+    if (singleTagEquiv > strongestSingleTagScore) {
+      strongestSingleTagScore = singleTagEquiv;
+    }
+  }
+  return strongestSingleTagScore > 0.0
+      ? strongestSingleTagScore * floorRatio
+      : 0.0;
+}
+
+/// Returns whether an older-stratum candidate's effective [score] meets the
+/// monotonic batch [relevanceFloor]. Non-positive scores never qualify.
+bool meetsOlderStratumRelevanceFloor({
+  required double score,
+  required double relevanceFloor,
+}) {
+  return score > 0.0 && score >= relevanceFloor;
+}
 
 /// Computes the default adaptive per-tag exposure ceiling for [limit] picks.
 int defaultWideMaxPerTag(int limit) {
@@ -322,6 +346,13 @@ void _selectDiversifiedPositives({
   required _DiversityState state,
 }) {
   final reserveUnrepresented = maxTake >= 6;
+  final deepCountByTag = <String, int>{};
+  for (final candidate in pool) {
+    if (candidate.isPositiveDeep && candidate.primaryTag.isNotEmpty) {
+      deepCountByTag[candidate.primaryTag] =
+          (deepCountByTag[candidate.primaryTag] ?? 0) + 1;
+    }
+  }
   for (var step = 0; step < maxTake; step++) {
     var hasUncapped = false;
     var bestExposureRound = 0x3fffffff;
@@ -406,7 +437,12 @@ void _selectDiversifiedPositives({
       if (best == null ||
           effective > bestEffective ||
           (effective == bestEffective &&
-              _compareWideCandidates(candidate, best) < 0)) {
+              _isPreferredSameScoreCandidate(
+                candidate,
+                best,
+                state,
+                deepCountByTag,
+              ))) {
         best = candidate;
         bestEffective = effective;
       }
@@ -552,31 +588,22 @@ _WideCandidate? _selectDeepToPromote(
   Set<_WideCandidate> exclude = const <_WideCandidate>{},
   bool requireOlderTier = false,
 }) {
-  var strongestPositiveScore = double.negativeInfinity;
-  var strongestSingleTagScore = double.negativeInfinity;
   DateTime? newestPositiveDate;
   for (final candidate in positives) {
-    final score = candidate.pick.score;
-    if (score > strongestPositiveScore) {
-      strongestPositiveScore = score;
-    }
-    final tagCount = candidate.canonicalTags.length;
-    final singleTagEquiv = tagCount > 1 ? score / tagCount : score;
-    if (singleTagEquiv > strongestSingleTagScore) {
-      strongestSingleTagScore = singleTagEquiv;
-    }
     final date = candidate.listedDate;
     if (date != null &&
         (newestPositiveDate == null || date.isAfter(newestPositiveDate))) {
       newestPositiveDate = date;
     }
   }
-  final multiTagFloor = strongestPositiveScore > 0.0
-      ? strongestPositiveScore * olderDeepRelevanceFloorRatio
-      : 0.0;
-  final singleTagFloor = strongestSingleTagScore > 0.0
-      ? strongestSingleTagScore * olderDeepRelevanceFloorRatio
-      : 0.0;
+  final olderRelevanceFloor = computeOlderStratumRelevanceFloor(
+    positives.map(
+      (candidate) => (
+        score: candidate.pick.score,
+        tagCount: candidate.canonicalTags.length,
+      ),
+    ),
+  );
 
   _WideCandidate? bestDeep;
   _WideCandidate? bestOlderDeep;
@@ -585,10 +612,10 @@ _WideCandidate? _selectDeepToPromote(
     if (!candidate.isPositiveDeep || exclude.contains(candidate)) {
       continue;
     }
-    final relevanceFloor = candidate.canonicalTags.length <= 1
-        ? singleTagFloor
-        : multiTagFloor;
-    if (candidate.pick.score < relevanceFloor) {
+    if (!meetsOlderStratumRelevanceFloor(
+      score: candidate.rankingScore,
+      relevanceFloor: olderRelevanceFloor,
+    )) {
       continue;
     }
     if (!requireOlderTier &&
@@ -654,18 +681,6 @@ DateTime? _utcCalendarDate(DateTime? value) {
   return DateTime.utc(utc.year, utc.month, utc.day);
 }
 
-/// Computes the bounded additive creator boost (`+0.35` marker / `+0.20` title)
-/// for a positive work matching a user-confirmed [WatchedArtist].
-double wideCreatorBoost(
-  String title,
-  List<WatchedArtist> watchedArtists, {
-  ZhConverter? zhConverter,
-}) => scoreWatchedCreatorBoost(
-  title,
-  watchedArtists,
-  zhConverter: zhConverter ?? discoverMatcherProvider.currentConverter,
-).boost;
-
 int _compareWideCandidates(_WideCandidate a, _WideCandidate b) {
   final byScore = b.rankingScore.compareTo(a.rankingScore);
   if (byScore != 0) {
@@ -719,12 +734,39 @@ class _WideCandidate {
     required this.listedDate,
     required this.titleKey,
   });
+
+  String get primaryTag => canonicalTags.isEmpty ? '' : canonicalTags.first;
+}
+
+bool _isPreferredSameScoreCandidate(
+  _WideCandidate candidate,
+  _WideCandidate best,
+  _DiversityState state,
+  Map<String, int> deepCountByTag,
+) {
+  if (candidate.primaryTag.isNotEmpty &&
+      candidate.primaryTag == best.primaryTag &&
+      candidate.isPositiveDeep != best.isPositiveDeep &&
+      (deepCountByTag[candidate.primaryTag] ?? 0) >= 2) {
+    final lastWasDeep = state.lastWasDeepByTag[candidate.primaryTag];
+    if (lastWasDeep != null) {
+      final wantDeep = !lastWasDeep;
+      if (candidate.isPositiveDeep == wantDeep) {
+        return true;
+      }
+      if (best.isPositiveDeep == wantDeep) {
+        return false;
+      }
+    }
+  }
+  return _compareWideCandidates(candidate, best) < 0;
 }
 
 class _DiversityState {
   final Map<String, int> tagExposure = <String, int>{};
   final Map<String, int> setExposure = <String, int>{};
   final Map<String, int> titleExposure = <String, int>{};
+  final Map<String, bool> lastWasDeepByTag = <String, bool>{};
 
   _DiversityState({
     Map<String, int> initialTagExposure = const <String, int>{},
@@ -734,6 +776,9 @@ class _DiversityState {
 
   void record(_WideCandidate candidate) {
     recordTagExposure(candidate.diversityTags, tagExposure);
+    if (candidate.primaryTag.isNotEmpty) {
+      lastWasDeepByTag[candidate.primaryTag] = candidate.isPositiveDeep;
+    }
     if (candidate.tagSetKey.isNotEmpty) {
       setExposure[candidate.tagSetKey] =
           (setExposure[candidate.tagSetKey] ?? 0) + 1;

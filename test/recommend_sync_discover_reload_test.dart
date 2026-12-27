@@ -5,16 +5,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_buckets.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_store.dart';
+import 'package:wnacg/backend/history.dart' show historyChanges;
 import 'package:wnacg/backend/local_backup.dart';
 import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/config_reload.dart';
+import 'package:wnacg/configs/show_viewed_mark.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/lab/discover/discover_access.dart';
 import 'package:wnacg/lab/discover/discover_models.dart';
 import 'package:wnacg/lab/discover/discover_reload.dart';
 import 'package:wnacg/lab/discover/feed_exclusions.dart';
+import 'package:wnacg/lab/discover/recommend_preference_bridge.dart';
+import 'package:wnacg/lab/recommend/discovery_state_store.dart';
+import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 
 ComicSimple _comic(int id, String title) => ComicSimple(
@@ -595,6 +600,123 @@ void main() {
           persistedNames,
           containsAll(<String>['SyncedArtist', 'AddedArtist']),
         );
+      },
+    );
+
+    test(
+      'StorageCloudSyncLocalStore.writeProperties reloads feed exclusion opt-in, discovery state, and settings immediately',
+      () async {
+        await initTempStorage('cloud_sync_live_reload_');
+        final discoveryStore = DiscoveryStateStore(scopeProvider: () => null);
+        configureRecommendPreferenceBridgeForTest(
+          RecommendPreferenceBridge(
+            discoveryStateStore: discoveryStore,
+            subscribeGlobalEvents: false,
+          ),
+        );
+        addTearDown(() async {
+          resetRecommendPreferenceBridgeForTest();
+          resetDiscoverFeedExclusionsForTest();
+        });
+
+        await storage.writeProperties(<String, String>{
+          portableDiscoverFeedExclusionsEnabledKey: 'false',
+          'showViewedMark': 'false',
+          portableDiscoveryStateKey: jsonEncode(<String, Object?>{
+            'v': 1,
+            'seen': <int>[1],
+            'dismissed': <int>[10],
+          }),
+        });
+        await reloadDiscoverFeedExclusionsEnabled();
+        await initShowViewedMark();
+        await discoveryStore.load();
+        expect(discoverFeedExclusionsOptIn.value, isFalse);
+        expect(showViewedMark, isFalse);
+        expect(discoveryStore.current.dismissedIds, <int>{10});
+
+        final localStore = StorageCloudSyncLocalStore(
+          scopeProvider: () => null,
+        );
+        await localStore.writeProperties(<String, String>{
+          portableDiscoverFeedExclusionsEnabledKey: 'true',
+          'showViewedMark': 'true',
+          portableDiscoveryStateKey: jsonEncode(<String, Object?>{
+            'v': 1,
+            'seen': <int>[1, 2],
+            'dismissed': <int>[10, 99],
+          }),
+        });
+
+        expect(discoverFeedExclusionsOptIn.value, isTrue);
+        expect(showViewedMark, isTrue);
+        expect(discoveryStore.current.dismissedIds, <int>{10, 99});
+      },
+    );
+
+    test(
+      'StorageCloudSyncLocalStore.writeHistory emits historyChanges and invalidates labTagRecommendController caches',
+      () async {
+        await initTempStorage('cloud_sync_history_reload_');
+        var historyEvents = 0;
+        final sub = historyChanges.listen((_) => historyEvents++);
+        addTearDown(sub.cancel);
+
+        await labTagRecommendController.setEnabled(true);
+        await labTagRecommendController.loadView();
+        expect(labTagRecommendController.snapshot.dataset, isNotNull);
+
+        final localStore = StorageCloudSyncLocalStore(
+          scopeProvider: () => null,
+        );
+        await localStore.writeHistory(const <CloudSyncHistoryRow>[
+          CloudSyncHistoryRow(
+            id: 777,
+            title: 'Synced Comic',
+            page: 5,
+            at: 1700000000777,
+          ),
+        ]);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(historyEvents, 1);
+        expect(labTagRecommendController.snapshot.dataset, isNull);
+        expect(labTagRecommendController.snapshot.ranking, isNull);
+        expect(labTagRecommendController.snapshot.rankedItems, isEmpty);
+
+        // Re-importing the exact same older/equal timestamp emits no redundant event.
+        await localStore.writeHistory(const <CloudSyncHistoryRow>[
+          CloudSyncHistoryRow(
+            id: 777,
+            title: 'Synced Comic',
+            page: 5,
+            at: 1700000000777,
+          ),
+        ]);
+        await Future<void>.delayed(Duration.zero);
+        expect(historyEvents, 1);
+      },
+    );
+
+    test(
+      'reloadDiscoverAfterExternalStorageWrite isolates failures in feed exclusions and discovery state reloads',
+      () async {
+        var discoveryStateReloaded = false;
+        var feedExclusionsReloaded = false;
+        await reloadDiscoverAfterExternalStorageWrite(
+          reloadEnabledFn: () async => throw StateError('enabled failed'),
+          reloadFeedExclusionsFn: () async {
+            feedExclusionsReloaded = true;
+            throw StateError('feed exclusions failed');
+          },
+          clearFeedRules: false,
+          reloadCreatorWatch: false,
+          reloadDiscoveryStateFn: () async {
+            discoveryStateReloaded = true;
+          },
+        );
+        expect(feedExclusionsReloaded, isTrue);
+        expect(discoveryStateReloaded, isTrue);
       },
     );
   });

@@ -1018,10 +1018,10 @@ void main() {
         );
         const http404 = site.SiteHttpException('Not Found', statusCode: 404);
 
-        expect(errorType('$http429'), ERROR_TYPE_RATE_LIMIT);
-        expect(errorType('$http500'), ERROR_TYPE_SERVER);
-        expect(errorType('$http502'), ERROR_TYPE_SERVER);
-        expect(errorType('$http504'), ERROR_TYPE_SERVER);
+        expect(errorType('$http429'), errorTypeRateLimit);
+        expect(errorType('$http500'), errorTypeServer);
+        expect(errorType('$http502'), errorTypeServer);
+        expect(errorType('$http504'), errorTypeServer);
         expect(errorType('$http404'), isEmpty);
 
         // Typed and stringified HTTP 429.

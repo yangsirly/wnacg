@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 import 'package:wnacg/lab/recommend/discover_exclusion_bridge.dart';
 import 'package:wnacg/lab/recommend/discovery_mixer.dart';
@@ -511,10 +512,16 @@ void main() {
         );
 
         // 'alpha' dispatched and tripped circuit (1 failure), 'beta' hit open
-        // circuit and rolled back immediately (batch aborted before 'gamma').
+        // circuit, rolled back its attempt, and propagated the circuit-open
+        // outcome (batch aborted before 'gamma').
         expect(loaderCalls, 1);
-        expect(outcomes1.length, 1);
+        expect(outcomes1.length, 2);
         expect(outcomes1.first.tag, 'alpha');
+        expect(outcomes1[1].tag, 'beta');
+        expect(
+          outcomes1[1].error,
+          isA<RecommendGovernorCircuitOpenException>(),
+        );
         expect(plan.failedCount, 1);
 
         // Advance past cooldown and fetch again: 'beta' and 'gamma' must still be
@@ -1167,6 +1174,88 @@ void main() {
 
         expect(fullFetched.length, defaultManualFullRerankTapBudget);
         expect(targetedFetched.length, lessThan(fullFetched.length));
+      },
+    );
+
+    test(
+      'Stage-2 _diversifyTier keeps identical ordering for non-creator works whether or not a watched artist is boosted, and rerank refreshes matchedCreators',
+      () async {
+        final entries =
+            <
+              ({
+                DiscoveryPick pick,
+                String primaryKey,
+                Set<String> positiveKeys,
+                int positiveMatchCount,
+                int negativeMatchCount,
+                int coarseIndex,
+                bool isEnriched,
+                bool isOlderTier,
+              })
+            >[
+              (
+                pick: DiscoveryPick(
+                  comic: _comic(1, title: '[Studio (StarAuthor)] Watched Pick'),
+                  matchedTags: const <String>['alpha'],
+                  score: 0.40,
+                ),
+                primaryKey: 'alpha',
+                positiveKeys: const <String>{'alpha'},
+                positiveMatchCount: 1,
+                negativeMatchCount: 0,
+                coarseIndex: 2,
+                isEnriched: true,
+                isOlderTier: false,
+              ),
+              (
+                pick: DiscoveryPick(
+                  comic: _comic(2, title: 'Unrelated Strong'),
+                  matchedTags: const <String>['beta', 'gamma'],
+                  score: 0.60,
+                ),
+                primaryKey: 'beta',
+                positiveKeys: const <String>{'beta', 'gamma'},
+                positiveMatchCount: 2,
+                negativeMatchCount: 0,
+                coarseIndex: 0,
+                isEnriched: true,
+                isOlderTier: false,
+              ),
+              (
+                pick: DiscoveryPick(
+                  comic: _comic(3, title: 'Unrelated Unenriched'),
+                  matchedTags: const <String>['delta'],
+                  score: 0.30,
+                ),
+                primaryKey: 'delta',
+                positiveKeys: const <String>{'delta'},
+                positiveMatchCount: 1,
+                negativeMatchCount: 0,
+                coarseIndex: 1,
+                isEnriched: false,
+                isOlderTier: false,
+              ),
+            ];
+
+        final unboosted = diversifyTierForTest(entries);
+        final boosted = diversifyTierForTest(
+          entries,
+          creatorBoostById: const <int, double>{1: creatorWatchMarkerBoost},
+        );
+
+        // With +0.35 boost, work 1 (0.40 + 0.35 = 0.75) leads, while relative
+        // order of non-creator works 2 (0.60) and 3 (0.30) is untouched.
+        expect(unboosted.map((p) => p.comic.id), equals(<int>[2, 1, 3]));
+        expect(boosted.map((p) => p.comic.id), equals(<int>[1, 2, 3]));
+        expect(
+          boosted.where((p) => p.comic.id != 1).map((p) => p.comic.id).toList(),
+          equals(
+            unboosted
+                .where((p) => p.comic.id != 1)
+                .map((p) => p.comic.id)
+                .toList(),
+          ),
+        );
       },
     );
   });

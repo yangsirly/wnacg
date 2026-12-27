@@ -525,7 +525,7 @@ void main() {
               withoutWatch
                   .firstWhere((p) => p.item.comic.id == 2)
                   .preferenceScore,
-          closeTo(discoverCreatorWatchMarkerBoost, 1e-6),
+          closeTo(creatorWatchMarkerBoost, 1e-6),
         );
       },
     );

@@ -332,10 +332,14 @@ void main() {
           );
           await _scrollSettingsUntilVisible(tester, gapTile);
           expect(gapTile, findsOneWidget);
+          await tester.tap(
+            find.byKey(const ValueKey<String>('reader_setting_tab_controls')),
+          );
+          await tester.pumpAndSettle();
           await _scrollSettingsUntilVisible(tester, scrollHideTile);
           expect(scrollHideTile, findsOneWidget);
 
-          Navigator.of(tester.element(gapTile)).pop();
+          Navigator.of(tester.element(scrollHideTile)).pop();
           await tester.pumpAndSettle();
 
           // Switch to paged gallery mode and confirm continuous-scroll tiles are hidden.

@@ -58,8 +58,9 @@ class ShelfMarkerStorageException implements Exception {
         final ver = foundVersion == null ? '' : '（v=$foundVersion）';
         return '本地标记版本不受支持$ver，已保护原数据并阻止覆盖写入';
       case ShelfMarkerStorageErrorKind.partialCorruption:
-        final suffix =
-            corruptedEntryCount > 0 ? '（$corruptedEntryCount 条异常）' : '';
+        final suffix = corruptedEntryCount > 0
+            ? '（$corruptedEntryCount 条异常）'
+            : '';
         return '本地标记存在部分损坏$suffix，已保护原数据并阻止覆盖写入';
     }
   }
@@ -79,8 +80,7 @@ class ShelfMarkerStorageException implements Exception {
   }
 
   @override
-  String toString() =>
-      'ShelfMarkerStorageException(${kind.name}): $detail';
+  String toString() => 'ShelfMarkerStorageException(${kind.name}): $detail';
 }
 
 /// Result of inspecting the raw KV marker payload without modifying it.
@@ -92,10 +92,7 @@ class ShelfMarkerInspection {
   /// that must block subsequent writes.
   final ShelfMarkerStorageException? issue;
 
-  const ShelfMarkerInspection({
-    required this.markers,
-    required this.issue,
-  });
+  const ShelfMarkerInspection({required this.markers, required this.issue});
 
   bool get isHealthy => issue == null;
 }
@@ -136,6 +133,23 @@ class ShelfLaterMutationResult {
   });
 }
 
+/// Result of a serialized batch "稍后再看" mutation, retaining each touched
+/// comic's previous marker snapshot so UI can offer deterministic, race-safe
+/// batch undo without overwriting concurrent tag edits.
+class ShelfBatchLaterMutationResult {
+  final bool readLater;
+  final Map<int, ShelfMarker> previousMarkers;
+  final Map<int, ShelfMarker> markers;
+  final int affectedCount;
+
+  const ShelfBatchLaterMutationResult({
+    required this.readLater,
+    required this.previousMarkers,
+    required this.markers,
+    required this.affectedCount,
+  });
+}
+
 /// Manages local bookshelf markers inside the app's existing KV store.
 ///
 /// All read-modify-write mutations are serialized through a FIFO queue to
@@ -156,11 +170,9 @@ class ShelfMarkerStore {
   final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
   int _lastLaterTimestamp = 0;
 
-  ShelfMarkerStore({
-    ShelfKvStore? kv,
-    int Function()? nowMs,
-  })  : _kv = kv ?? const StorageShelfKvStore(),
-        _nowMs = nowMs ?? _defaultNowMs;
+  ShelfMarkerStore({ShelfKvStore? kv, int Function()? nowMs})
+    : _kv = kv ?? const StorageShelfKvStore(),
+      _nowMs = nowMs ?? _defaultNowMs;
 
   static int _defaultNowMs() => DateTime.now().millisecondsSinceEpoch;
 
@@ -398,10 +410,7 @@ class ShelfMarkerStore {
     return result.markers;
   }
 
-  Future<Map<int, ShelfMarker>> setTags(
-    int comicId,
-    Iterable<String> tags,
-  ) {
+  Future<Map<int, ShelfMarker>> setTags(int comicId, Iterable<String> tags) {
     return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       final existing = current[comicId] ?? ShelfMarker.empty;
@@ -457,6 +466,182 @@ class ShelfMarkerStore {
       return <int, ShelfMarker>{};
     });
   }
+
+  /// Sets the "稍后再看" flag for multiple comics in a single serialized
+  /// read-validate-write transaction. Preserves existing custom tags on each
+  /// comic and refuses to overwrite corrupted or unsupported-version KV data.
+  Future<ShelfBatchLaterMutationResult> setReadLaterBatch(
+    Iterable<int> comicIds,
+    bool readLater, {
+    Map<int, String> titleSnapshots = const <int, String>{},
+  }) {
+    return _mutationQueue.run(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      final uniqueIds = <int>[];
+      final seen = <int>{};
+      for (final id in comicIds) {
+        if (id >= 0 && seen.add(id)) {
+          uniqueIds.add(id);
+        }
+      }
+      if (uniqueIds.isEmpty) {
+        return ShelfBatchLaterMutationResult(
+          readLater: readLater,
+          previousMarkers: const <int, ShelfMarker>{},
+          markers: Map<int, ShelfMarker>.unmodifiable(current),
+          affectedCount: 0,
+        );
+      }
+
+      final now = _nowMs();
+      final previousMarkers = <int, ShelfMarker>{};
+      var affectedCount = 0;
+
+      for (final comicId in uniqueIds) {
+        final existing = current[comicId] ?? ShelfMarker.empty;
+        previousMarkers[comicId] = existing;
+        if (existing.readLater != readLater) {
+          affectedCount++;
+        }
+
+        final ShelfMarker next;
+        if (readLater) {
+          final addedAt =
+              existing.readLater && existing.effectiveLaterAddedAt > 0
+              ? existing.effectiveLaterAddedAt
+              : _nextMonotonicLaterTimestamp(current);
+          final candidateTitle = normalizeShelfTitleSnapshot(
+            titleSnapshots[comicId],
+          );
+          final resolvedTitle = candidateTitle.isNotEmpty
+              ? candidateTitle
+              : existing.titleSnapshot;
+          next = existing.copyWith(
+            readLater: true,
+            laterAddedAt: addedAt,
+            titleSnapshot: resolvedTitle,
+            updatedAt: now,
+          );
+        } else {
+          next = existing.copyWith(
+            readLater: false,
+            laterAddedAt: 0,
+            titleSnapshot: '',
+            updatedAt: now,
+          );
+        }
+
+        if (next.isEmpty) {
+          current.remove(comicId);
+        } else {
+          current[comicId] = next;
+        }
+      }
+
+      final saved = await _saveMarkersUnlocked(current);
+      return ShelfBatchLaterMutationResult(
+        readLater: readLater,
+        previousMarkers: Map<int, ShelfMarker>.unmodifiable(previousMarkers),
+        markers: saved,
+        affectedCount: affectedCount,
+      );
+    });
+  }
+
+  /// Reverts a previous batch "稍后再看" mutation in a single serialized write
+  /// without overwriting any concurrent custom-tag edits made in the meantime.
+  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
+    ShelfBatchLaterMutationResult mutation,
+  ) {
+    return _mutationQueue.run(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      if (mutation.previousMarkers.isEmpty) {
+        return current;
+      }
+      final now = _nowMs();
+      for (final entry in mutation.previousMarkers.entries) {
+        final comicId = entry.key;
+        if (comicId < 0) continue;
+        final latest = current[comicId] ?? ShelfMarker.empty;
+        final prev = entry.value;
+        final restored = latest.copyWith(
+          readLater: prev.readLater,
+          laterAddedAt: prev.readLater ? prev.effectiveLaterAddedAt : 0,
+          titleSnapshot: prev.readLater ? prev.titleSnapshot : '',
+          updatedAt: now,
+        );
+        if (restored.isEmpty) {
+          current.remove(comicId);
+        } else {
+          current[comicId] = restored;
+        }
+      }
+      return _saveMarkersUnlocked(current);
+    });
+  }
+
+  /// Adds and/or removes custom tags across multiple comics in a single
+  /// serialized read-validate-write transaction while preserving untouched
+  /// existing tags and read-later state on every comic.
+  Future<Map<int, ShelfMarker>> updateTagsBatch(
+    Iterable<int> comicIds, {
+    Iterable<String> addTags = const <String>[],
+    Iterable<String> removeTags = const <String>[],
+  }) {
+    return _mutationQueue.run(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      final uniqueIds = <int>[];
+      final seen = <int>{};
+      for (final id in comicIds) {
+        if (id >= 0 && seen.add(id)) {
+          uniqueIds.add(id);
+        }
+      }
+      final normalizedAdd = normalizeShelfTags(addTags);
+      final normalizedRemoveKeys = normalizeShelfTags(
+        removeTags,
+      ).map((tag) => tag.toLowerCase()).toSet();
+      if (uniqueIds.isEmpty ||
+          (normalizedAdd.isEmpty && normalizedRemoveKeys.isEmpty)) {
+        return current;
+      }
+
+      final now = _nowMs();
+      for (final comicId in uniqueIds) {
+        final existing = current[comicId] ?? ShelfMarker.empty;
+        final keptTags = existing.tags
+            .where((tag) => !normalizedRemoveKeys.contains(tag.toLowerCase()))
+            .toList(growable: true);
+        keptTags.addAll(normalizedAdd);
+        final mergedTags = normalizeShelfTags(keptTags);
+        final next = existing.copyWith(tags: mergedTags, updatedAt: now);
+        if (next.isEmpty) {
+          current.remove(comicId);
+        } else {
+          current[comicId] = next;
+        }
+      }
+      return _saveMarkersUnlocked(current);
+    });
+  }
+
+  /// Removes local markers for multiple comics in a single serialized
+  /// read-validate-write transaction.
+  Future<Map<int, ShelfMarker>> removeMarkersBatch(Iterable<int> comicIds) {
+    return _mutationQueue.run(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      var removedAny = false;
+      for (final id in comicIds) {
+        if (id >= 0 && current.remove(id) != null) {
+          removedAny = true;
+        }
+      }
+      if (!removedAny) {
+        return current;
+      }
+      return _saveMarkersUnlocked(current);
+    });
+  }
 }
 
 ShelfMarkerInspection _inspectRawPayload(String raw) {
@@ -486,7 +671,8 @@ ShelfMarkerInspection _inspectRawPayload(String raw) {
       markers: const <int, ShelfMarker>{},
       issue: ShelfMarkerStorageException(
         kind: ShelfMarkerStorageErrorKind.invalidStructure,
-        detail: 'Root JSON value must be an object, got ${decoded.runtimeType}.',
+        detail:
+            'Root JSON value must be an object, got ${decoded.runtimeType}.',
       ),
     );
   }

@@ -302,7 +302,8 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('自动滚动'), findsOneWidget);
-        expect(find.text('80 dp/s'), findsOneWidget);
+        expect(find.text('1.0x 标准'), findsOneWidget);
+        expect(find.textContaining('dp/s'), findsNothing);
         expect(find.text('轻触画面或切到后台时立即暂停'), findsOneWidget);
 
         // Turn ON auto-scroll switch.
@@ -397,6 +398,10 @@ void main() {
 
         await tester.tap(find.byIcon(Icons.more_horiz));
         await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_setting_tab_controls')),
+        );
+        await tester.pumpAndSettle();
         final speedSettingFinder = find.byKey(
           const ValueKey<String>('reader_setting_webtoon_auto_scroll_speed'),
         );
@@ -404,9 +409,12 @@ void main() {
           speedSettingFinder,
           200,
           scrollable: find.descendant(
-            of: find.byKey(const ValueKey<String>('reader_setting_sheet')),
+            of: find.descendant(
+              of: find.byKey(const ValueKey<String>('reader_setting_sheet')),
+              matching: find.byType(ListView),
+            ),
             matching: find.byType(Scrollable),
-          ),
+          ).first,
         );
         expect(speedSettingFinder, findsOneWidget);
         await tester.tapAt(const Offset(20, 20));

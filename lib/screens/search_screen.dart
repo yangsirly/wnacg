@@ -22,6 +22,7 @@ import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'comic_info_screen.dart';
 import 'components/comic_pager.dart';
+import 'components/feed_exclusion_widgets.dart';
 import 'components/jm_bridge_dialog.dart';
 import 'components/jm_search_metadata.dart';
 
@@ -190,7 +191,7 @@ class _SearchScreenState extends State<SearchScreen> {
   final Map<String, Future<FetchComicResult>> _pageFlights = {};
   final Map<String, List<ComicSimple>> _loadedComicsBySource = {};
   final Map<int, List<String>> _cachedTagsByComicId = {};
-  late final ComicTagCache _tagCache = widget.tagCache ?? ComicTagCache();
+  late final ComicTagCache _tagCache = widget.tagCache ?? sharedComicTagCache;
   late TagRecommendController _recommendController;
   late String _positiveKeyword;
   late List<String> _excludedTags;
@@ -1644,189 +1645,6 @@ class _SearchScreenState extends State<SearchScreen> {
     );
   }
 
-  Widget _buildFilteredEmptyView(
-    BuildContext context,
-    ComicPagerFilterEmptyContext filterContext,
-  ) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final iconColor = colors.onSurface.withValues(alpha: 0.55);
-    final totalLoadedCount = filterContext.totalLoadedCount;
-    final loadedPages = filterContext.loadedPages;
-    final maxPage = filterContext.maxPage;
-    final hasMorePages = filterContext.hasMorePages;
-    final isLoadingNextPage = filterContext.isLoadingNextPage;
-    final hasError = filterContext.loadNextPageError != null;
-    final titleText = maxPage > 1
-        ? '已加载 $loadedPages / $maxPage 页，共隐藏 $totalLoadedCount 项结果'
-        : '当前页已隐藏 $totalLoadedCount 项结果';
-    final subtitleText = hasMorePages
-        ? '当前页内容均被排除标签隐藏，可继续加载下一页或调整过滤条件。'
-        : '已加载全部 $loadedPages / $maxPage 页，所有结果均被排除标签隐藏，可临时查看全部或清除当前排除标签。';
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        return SingleChildScrollView(
-          key: searchExclusionEmptyViewKey,
-          physics: const AlwaysScrollableScrollPhysics(),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: constraints.maxHeight),
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 24,
-                  vertical: 28,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 64,
-                      height: 64,
-                      decoration: BoxDecoration(
-                        color: colors.surfaceContainerLow,
-                        shape: BoxShape.circle,
-                      ),
-                      alignment: Alignment.center,
-                      child: Icon(
-                        Icons.filter_alt_off_outlined,
-                        size: 32,
-                        color: iconColor,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      titleText,
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 6),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 280),
-                      child: Text(
-                        subtitleText,
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                    if (hasError) ...[
-                      const SizedBox(height: 10),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 280),
-                        child: Text(
-                          '加载下一页失败，请检查网络后重试。',
-                          key: searchExclusionEmptyErrorKey,
-                          textAlign: TextAlign.center,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: colors.error,
-                          ),
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 20),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 260),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (hasMorePages) ...[
-                            SizedBox(
-                              width: double.infinity,
-                              child: FilledButton(
-                                key: searchExclusionEmptyLoadNextKey,
-                                style: FilledButton.styleFrom(
-                                  minimumSize: const Size(double.infinity, 44),
-                                ),
-                                onPressed: isLoadingNextPage
-                                    ? null
-                                    : filterContext.onLoadNextPage,
-                                child: isLoadingNextPage
-                                    ? const Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          SizedBox(
-                                            width: 16,
-                                            height: 16,
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                            ),
-                                          ),
-                                          SizedBox(width: 8),
-                                          Flexible(
-                                            child: Text(
-                                              '正在加载下一页…',
-                                              textAlign: TextAlign.center,
-                                            ),
-                                          ),
-                                        ],
-                                      )
-                                    : Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          Flexible(
-                                            child: Text(
-                                              hasError ? '重试加载下一页' : '加载下一页',
-                                              textAlign: TextAlign.center,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 6),
-                                          Icon(
-                                            hasError
-                                                ? Icons.refresh_rounded
-                                                : Icons.arrow_downward_rounded,
-                                            size: 18,
-                                          ),
-                                        ],
-                                      ),
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                          ],
-                          Wrap(
-                            spacing: 12,
-                            runSpacing: 8,
-                            alignment: WrapAlignment.center,
-                            children: [
-                              FilledButton.tonal(
-                                key: searchExclusionEmptyShowAllKey,
-                                style: FilledButton.styleFrom(
-                                  minimumSize: const Size(88, 44),
-                                ),
-                                onPressed: () {
-                                  setState(() {
-                                    _showAllExcluded = true;
-                                  });
-                                },
-                                child: const Text('查看全部'),
-                              ),
-                              OutlinedButton(
-                                key: searchExclusionEmptyClearKey,
-                                style: OutlinedButton.styleFrom(
-                                  minimumSize: const Size(88, 44),
-                                ),
-                                onPressed: _clearExcludedTags,
-                                child: const Text('清除排除'),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
   Widget _buildDirectJumpBanner(BuildContext context, int aid) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
@@ -1898,7 +1716,35 @@ class _SearchScreenState extends State<SearchScreen> {
           : 'WNACG 暂无匹配「$query」的结果',
       itemFilter: hasActiveFilter ? _itemFilterForSource(sourceKey) : null,
       onClearFilter: hasActiveFilter ? _clearExcludedTags : null,
-      filterEmptyBuilder: hasActiveFilter ? _buildFilteredEmptyView : null,
+      filterEmptyBuilder: hasActiveFilter
+          ? (BuildContext context, ComicPagerFilterEmptyContext filterContext) {
+              final totalLoadedCount = filterContext.totalLoadedCount;
+              final loadedPages = filterContext.loadedPages;
+              final maxPage = filterContext.maxPage;
+              final hasMorePages = filterContext.hasMorePages;
+              return ComicFilterEmptyView(
+                filterContext: filterContext,
+                titleText: maxPage > 1
+                    ? '已加载 $loadedPages / $maxPage 页，共隐藏 $totalLoadedCount 项结果'
+                    : '当前页已隐藏 $totalLoadedCount 项结果',
+                subtitleText: hasMorePages
+                    ? '当前页内容均被排除标签隐藏，可继续加载下一页或调整过滤条件。'
+                    : '已加载全部 $loadedPages / $maxPage 页，所有结果均被排除标签隐藏，可临时查看全部或清除当前排除标签。',
+                onShowAll: () {
+                  setState(() {
+                    _showAllExcluded = true;
+                  });
+                },
+                secondaryActionLabel: '清除排除',
+                onSecondaryAction: _clearExcludedTags,
+                scrollViewKey: searchExclusionEmptyViewKey,
+                errorKey: searchExclusionEmptyErrorKey,
+                loadNextButtonKey: searchExclusionEmptyLoadNextKey,
+                showAllButtonKey: searchExclusionEmptyShowAllKey,
+                secondaryActionButtonKey: searchExclusionEmptyClearKey,
+              );
+            }
+          : null,
       onPage: (page) => _fetch(
         page,
         query: query,

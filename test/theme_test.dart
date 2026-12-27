@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/configs/appearance.dart';
@@ -433,8 +434,224 @@ void main() {
       await tester.enterText(find.byType(TextField), '#FFFFFF');
       await tester.pump();
       expect(find.textContaining('对比度较低'), findsOneWidget);
+      final confirmOnLowContrast = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, '确定'),
+      );
+      expect(confirmOnLowContrast.onPressed, isNotNull);
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'pureBlackDarkMode persists, turns dark surfaces pure black with hairline borders, leaves lightTheme unchanged, and survives accentColor changes',
+    (tester) async {
+      expect(portableSettingsKeys, contains('appearance.pure_black_dark_mode'));
+
+      for (final darkCode in const <String>['', 'dark']) {
+        await tester.runAsync(() async {
+          await writeProperty('theme.light', 'pink');
+          await writeProperty('theme.dark', darkCode);
+          await savePureBlackDarkMode(false);
+          await saveAccentColor(null);
+          await initTheme();
+        });
+
+        final lightBefore = lightTheme!;
+        expect(appearance.pureBlackDarkMode, isFalse);
+
+        await tester.runAsync(() async {
+          await savePureBlackDarkMode(true);
+        });
+
+        expect(
+          await tester.runAsync(
+            () => readProperty('appearance.pure_black_dark_mode'),
+          ),
+          'true',
+        );
+
+        final dark = darkTheme!;
+        expect(dark.brightness, Brightness.dark);
+        expect(dark.scaffoldBackgroundColor, Colors.black);
+        expect(dark.canvasColor, Colors.black);
+        expect(dark.cardColor, Colors.black);
+        // ignore: deprecated_member_use
+        expect(dark.dialogBackgroundColor, Colors.black);
+        expect(dark.appBarTheme.backgroundColor, Colors.black);
+        expect(dark.bottomNavigationBarTheme.backgroundColor, Colors.black);
+        expect(dark.bottomSheetTheme.backgroundColor, Colors.black);
+        expect(dark.bottomSheetTheme.modalBackgroundColor, Colors.black);
+        expect(dark.colorScheme.surface, Colors.black);
+        expect(dark.cardTheme.color, Colors.black);
+        expect(dark.cardTheme.shape, isA<RoundedRectangleBorder>());
+        expect(
+          (dark.cardTheme.shape! as RoundedRectangleBorder).side.width,
+          greaterThan(0),
+        );
+        expect(dark.dialogTheme.backgroundColor, Colors.black);
+        expect(dark.dialogTheme.shape, isA<RoundedRectangleBorder>());
+        expect(
+          (dark.dialogTheme.shape! as RoundedRectangleBorder).side.width,
+          greaterThan(0),
+        );
+        expect(dark.snackBarTheme.backgroundColor, const Color(0xFF2B2B2B));
+
+        // Light theme surfaces remain unchanged.
+        final lightAfter = lightTheme!;
+        expect(
+          lightAfter.scaffoldBackgroundColor,
+          lightBefore.scaffoldBackgroundColor,
+        );
+        expect(lightAfter.canvasColor, lightBefore.canvasColor);
+        expect(lightAfter.cardColor, lightBefore.cardColor);
+        expect(
+          lightAfter.appBarTheme.backgroundColor,
+          lightBefore.appBarTheme.backgroundColor,
+        );
+
+        // Changing and resetting accentColor preserves pureBlackDarkMode.
+        await tester.runAsync(() => saveAccentColor(const Color(0xFF1976D2)));
+        expect(appearance.pureBlackDarkMode, isTrue);
+        expect(darkTheme!.scaffoldBackgroundColor, Colors.black);
+        expect(darkTheme!.canvasColor, Colors.black);
+
+        await tester.runAsync(() => saveAccentColor(null));
+        expect(appearance.pureBlackDarkMode, isTrue);
+        expect(darkTheme!.scaffoldBackgroundColor, Colors.black);
+
+        // Reloading from storage restores pureBlackDarkMode.
+        await tester.runAsync(() => initTheme());
+        expect(appearance.pureBlackDarkMode, isTrue);
+      }
+    },
+  );
+
+  testWidgets(
+    'custom accent propagates Material 2 chrome and container tokens across all four presets',
+    (tester) async {
+      const tealSeed = Color(0xFF009688);
+      final seededLight = ColorScheme.fromSeed(
+        seedColor: tealSeed,
+        brightness: Brightness.light,
+      );
+      final seededDark = ColorScheme.fromSeed(
+        seedColor: tealSeed,
+        brightness: Brightness.dark,
+      );
+
+      for (final preset
+          in const <({String light, String dark, bool chromaticLight})>[
+            (light: 'pink', dark: 'dark', chromaticLight: true),
+            (light: 'origin', dark: 'dark', chromaticLight: true),
+            (light: '', dark: '', chromaticLight: false),
+          ]) {
+        await tester.runAsync(() async {
+          await writeProperty('theme.light', preset.light);
+          await writeProperty('theme.dark', preset.dark);
+          await saveAccentColor(tealSeed);
+          await initTheme();
+        });
+
+        final lt = lightTheme!;
+        final dt = darkTheme!;
+
+        // Light preset token propagation.
+        expect(lt.useMaterial3, isFalse);
+        expect(lt.primaryColor, seededLight.primary);
+        expect(lt.colorScheme.primary, seededLight.primary);
+        expect(lt.colorScheme.onPrimary, seededLight.onPrimary);
+        expect(lt.colorScheme.primaryContainer, seededLight.primaryContainer);
+        expect(
+          lt.colorScheme.onPrimaryContainer,
+          seededLight.onPrimaryContainer,
+        );
+        expect(lt.colorScheme.secondary, seededLight.secondary);
+        expect(lt.colorScheme.onSecondary, seededLight.onSecondary);
+        expect(
+          lt.colorScheme.secondaryContainer,
+          seededLight.secondaryContainer,
+        );
+        expect(
+          lt.colorScheme.onSecondaryContainer,
+          seededLight.onSecondaryContainer,
+        );
+        expect(
+          lt.bottomNavigationBarTheme.selectedItemColor,
+          seededLight.primary,
+        );
+        expect(
+          (lt.inputDecorationTheme.focusedBorder as UnderlineInputBorder)
+              .borderSide
+              .color,
+          seededLight.primary,
+        );
+        expect(lt.snackBarTheme.actionTextColor, seededLight.inversePrimary);
+        expect(
+          contrastRatio(
+            lt.snackBarTheme.backgroundColor!,
+            lt.snackBarTheme.actionTextColor!,
+          ),
+          greaterThanOrEqualTo(4.5),
+        );
+
+        if (preset.chromaticLight) {
+          expect(lt.appBarTheme.backgroundColor, seededLight.primary);
+          expect(lt.appBarTheme.foregroundColor, seededLight.onPrimary);
+          expect(lt.appBarTheme.backgroundColor, isNot(Colors.pink.shade700));
+        } else {
+          // Neutral light keeps surface-colored app bar intact.
+          expect(lt.appBarTheme.backgroundColor, Colors.white);
+          expect(lt.appBarTheme.foregroundColor, Colors.black);
+        }
+
+        // Dark preset token propagation (both _dark and _neutralDark preserve surface app bar).
+        expect(dt.useMaterial3, isFalse);
+        expect(dt.primaryColor, seededDark.primary);
+        expect(dt.colorScheme.primary, seededDark.primary);
+        expect(dt.colorScheme.onPrimary, seededDark.onPrimary);
+        expect(dt.colorScheme.primaryContainer, seededDark.primaryContainer);
+        expect(
+          dt.colorScheme.onPrimaryContainer,
+          seededDark.onPrimaryContainer,
+        );
+        expect(
+          dt.colorScheme.secondaryContainer,
+          seededDark.secondaryContainer,
+        );
+        expect(
+          dt.colorScheme.onSecondaryContainer,
+          seededDark.onSecondaryContainer,
+        );
+        expect(
+          dt.bottomNavigationBarTheme.selectedItemColor,
+          seededDark.primary,
+        );
+        expect(
+          (dt.inputDecorationTheme.focusedBorder as UnderlineInputBorder)
+              .borderSide
+              .color,
+          seededDark.primary,
+        );
+        expect(dt.snackBarTheme.actionTextColor, seededDark.primary);
+        expect(
+          contrastRatio(
+            dt.snackBarTheme.backgroundColor!,
+            dt.snackBarTheme.actionTextColor!,
+          ),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          dt.appBarTheme.backgroundColor,
+          preset.dark == 'dark' ? const Color(0xFF1E1E1E) : Colors.black,
+        );
+      }
+
+      // Reset accent color so subsequent tests start clean.
+      await tester.runAsync(() async {
+        await saveAccentColor(null);
+        await initTheme();
+      });
     },
   );
 }

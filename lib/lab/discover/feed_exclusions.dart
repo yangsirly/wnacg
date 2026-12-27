@@ -52,6 +52,11 @@ final DiscoverKvToggle _feedExclusionsToggle = DiscoverKvToggle(
 Future<void> loadDiscoverFeedExclusionsEnabled() =>
     _feedExclusionsToggle.load();
 
+/// Forces a fresh read of the feed exclusion opt-in from storage after
+/// external writes (such as local backup restore or cloud sync).
+Future<void> reloadDiscoverFeedExclusionsEnabled() =>
+    _feedExclusionsToggle.reload();
+
 /// Persists the feed exclusion opt-in toggle and updates
 /// [discoverFeedExclusionsOptIn]. Returns `true` on success, `false` on
 /// storage failure.

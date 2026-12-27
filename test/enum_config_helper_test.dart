@@ -468,7 +468,7 @@ void main() {
               .enabled,
           isFalse,
         );
-        expect(find.text('详情模式固定单列（网格模式可选 1-3 列）'), findsOneWidget);
+        expect(find.text('详情模式固定单列（网格模式支持自动或 1-6 列）'), findsOneWidget);
 
         // Switch view mode to cover and broadcast.
         await tester.runAsync(() async {

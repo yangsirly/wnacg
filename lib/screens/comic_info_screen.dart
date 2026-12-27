@@ -24,7 +24,6 @@ import 'package:wnacg/lab/comments/comments_sheet.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart'
     show parseCreatorTitleCandidates;
 import 'package:wnacg/lab/discover/creator_watch_screen.dart';
-import 'package:wnacg/lab/discover/discover_access.dart' as discover_access;
 import 'package:wnacg/lab/discover/discover_filter.dart';
 import 'package:wnacg/lab/discover/discover_store.dart'
     show normalizeDiscoverOrigin;
@@ -32,9 +31,13 @@ import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/lab/recommend/recommend_detail_feedback.dart';
 import 'package:wnacg/lab/recommend/recommend_stats.dart';
+import 'package:wnacg/lab/recommend/recommend_models.dart'
+    show normalizeRecommendTagList;
 import 'package:wnacg/lab/shelf/later_button.dart';
 import 'package:wnacg/lab/shelf/later_controller.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
+import 'package:wnacg/screens/components/main_tab_header.dart'
+    show openRecommendDiscoveryScreen;
 
 import '../basic/commons.dart';
 import '../configs/content_convert.dart';
@@ -145,6 +148,7 @@ const Key comicInfoFloatingActionsKey = Key('COMIC_INFO_FLOATING_ACTIONS');
 const Key comicInfoQuickActionsKey = Key('COMIC_INFO_QUICK_ACTIONS');
 const Key comicInfoLaterButtonKey = Key('COMIC_INFO_LATER_BUTTON');
 const Key comicInfoCommentsButtonKey = Key('COMIC_INFO_COMMENTS_BUTTON');
+const Key comicInfoFindSimilarButtonKey = Key('COMIC_INFO_FIND_SIMILAR_BUTTON');
 const Key comicInfoDownloadBusyKey = Key('COMIC_INFO_DOWNLOAD_BUSY');
 const Key comicInfoCopyLinkButtonKey = Key('COMIC_INFO_COPY_LINK_BUTTON');
 const Key comicInfoRefreshButtonKey = Key('COMIC_INFO_REFRESH_BUTTON');
@@ -183,7 +187,10 @@ class ComicInfoScreen extends StatefulWidget {
   _pushToDownloadsForTest;
   final Future<void> Function(int id, int initRank)?
   _saveChapterProgressForTest;
+  final Future<void> Function(Iterable<int> ids, int initRank)?
+  _saveChapterProgressBatchForTest;
   final Future<void> Function(int id)? _clearHistoryByIdForTest;
+  final Future<void> Function(Iterable<int> ids)? _clearHistoryByIdsForTest;
 
   const ComicInfoScreen(
     this.comicSimple, {
@@ -196,12 +203,19 @@ class ComicInfoScreen extends StatefulWidget {
     Future<void> Function(List<ComicSimple> targets)? pushToDownloadsForTest,
     @visibleForTesting
     Future<void> Function(int id, int initRank)? saveChapterProgressForTest,
+    @visibleForTesting
+    Future<void> Function(Iterable<int> ids, int initRank)?
+    saveChapterProgressBatchForTest,
     @visibleForTesting Future<void> Function(int id)? clearHistoryByIdForTest,
+    @visibleForTesting
+    Future<void> Function(Iterable<int> ids)? clearHistoryByIdsForTest,
   }) : _openLoginForTest = openLoginForTest,
        _laterControllerForTest = laterControllerForTest,
        _pushToDownloadsForTest = pushToDownloadsForTest,
        _saveChapterProgressForTest = saveChapterProgressForTest,
-       _clearHistoryByIdForTest = clearHistoryByIdForTest;
+       _saveChapterProgressBatchForTest = saveChapterProgressBatchForTest,
+       _clearHistoryByIdForTest = clearHistoryByIdForTest,
+       _clearHistoryByIdsForTest = clearHistoryByIdsForTest;
 
   @override
   State<StatefulWidget> createState() => _ComicInfoScreenState();
@@ -330,6 +344,13 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
   int _favoriteGeneration = 0;
   String? _jmId;
   int _jmIdGeneration = 0;
+  bool _jmIdCacheLookupPending = false;
+  bool _jmIdBackgroundLookupPending = false;
+
+  bool get _jmIdLookupPending =>
+      widget.comicSimple.id > 0 &&
+      _jmId == null &&
+      (_jmIdCacheLookupPending || _jmIdBackgroundLookupPending);
 
   @override
   void didChangeDependencies() {
@@ -532,7 +553,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
           return;
         }
         if (_detailLoaded) {
-          final isNetwork = errorType('$error') == ERROR_TYPE_NETWORK;
+          final isNetwork = errorType('$error') == errorTypeNetwork;
           _showDetailFeedback(
             isNetwork ? '刷新失败，请检查网络' : '刷新失败，请稍后重试',
             key: comicInfoRefreshErrorSnackBarKey,
@@ -670,10 +691,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
   }) async {
     try {
       if (!discoverFilterMetadata.needsMetadata) return;
-      await discover_access.loadDiscoverEnabled();
-      final enabled = discover_access.discoverEnabled.value;
-      if (!enabled ||
-          !_isCurrentDetailScope(
+      if (!_isCurrentDetailScope(
             detailGeneration: generation,
             hostGeneration: hostGeneration,
             expectedHost: origin,
@@ -683,7 +701,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
       }
       final info = detail.info;
       discoverFilterMetadata.recordFetchedDetail(
-        enabled: enabled,
+        enabled: true,
         origin: normalizeDiscoverOrigin(origin),
         comicId: comicId,
         metadata: DiscoverDetailMetadata(
@@ -1031,6 +1049,8 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
       widget.comicSimple.id,
     );
     _jmId = peekCachedJmId(widget.comicSimple.id);
+    _jmIdCacheLookupPending = widget.comicSimple.id > 0 && _jmId == null;
+    _jmIdBackgroundLookupPending = false;
     _detailFuture = _startDetailLoad();
     unawaited(_refreshStandalonePosition());
     unawaited(_refreshDownloadStatus(_detailFuture));
@@ -1057,6 +1077,8 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
       _favoriteGeneration++;
       _jmIdGeneration++;
       _jmId = peekCachedJmId(widget.comicSimple.id);
+      _jmIdCacheLookupPending = widget.comicSimple.id > 0 && _jmId == null;
+      _jmIdBackgroundLookupPending = false;
       _resetFavoriteTransientState();
       _resetChapterSheetState();
       _loadedChapters = const <ComicSimple>[];
@@ -1472,6 +1494,18 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
     await methods.saveChapterProgress(id, initRank);
   }
 
+  Future<void> _saveChapterProgressBatch(
+    Iterable<int> ids,
+    int initRank,
+  ) async {
+    final override = widget._saveChapterProgressBatchForTest;
+    if (override != null) {
+      await override(ids, initRank);
+      return;
+    }
+    await methods.saveChapterProgressBatch(ids, initRank);
+  }
+
   Future<void> _clearChapterHistoryById(int id) async {
     final override = widget._clearHistoryByIdForTest;
     if (override != null) {
@@ -1479,6 +1513,158 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
       return;
     }
     await methods.clearHistoryById(id);
+  }
+
+  Future<void> _clearChapterHistoryByIds(Iterable<int> ids) async {
+    final override = widget._clearHistoryByIdsForTest;
+    if (override != null) {
+      await override(ids);
+      return;
+    }
+    await methods.clearHistoryByIds(ids);
+  }
+
+  Future<void> _runChapterBulkProgressAction(
+    BuildContext context, {
+    required List<int> targetIds,
+    required List<ComicSimple> chapters,
+    required String busyLabel,
+    required Future<void> Function(int chapterId) onChapter,
+    Future<void> Function(List<int> chapterIds)? onBatch,
+    required String successMessage,
+    String? confirmTitle,
+    String? confirmMessage,
+    bool confirmDestructive = false,
+    bool checkExpectedHost = true,
+  }) async {
+    assert(
+      (confirmTitle == null) == (confirmMessage == null),
+      'confirmTitle and confirmMessage must both be provided or both omitted',
+    );
+    final detailGeneration = _detailGeneration;
+    final hostGeneration = _hostGeneration;
+    final expectedHost = checkExpectedHost ? _detailHost : null;
+
+    if (confirmTitle != null && confirmMessage != null) {
+      if (!context.mounted) return;
+      _chapterBulkActionConfirming = true;
+      final bool confirm;
+      try {
+        confirm = await confirmDialog(
+          context,
+          confirmTitle,
+          confirmMessage,
+          isDestructive: confirmDestructive,
+        );
+      } finally {
+        if (detailGeneration == _detailGeneration &&
+            hostGeneration == _hostGeneration) {
+          _chapterBulkActionConfirming = false;
+        }
+      }
+      if (!confirm ||
+          !mounted ||
+          !_isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+            expectedHost: expectedHost,
+          )) {
+        return;
+      }
+    }
+
+    setState(() {
+      _chapterBulkActionBusy = true;
+      _chapterBulkActionLabel = busyLabel;
+      _chapterBulkActionCompleted = 0;
+      _chapterBulkActionTotal = targetIds.length;
+    });
+    try {
+      if (onBatch != null) {
+        if (!_isCurrentDetailScope(
+          detailGeneration: detailGeneration,
+          hostGeneration: hostGeneration,
+          expectedHost: expectedHost,
+        )) {
+          return;
+        }
+        await onBatch(targetIds);
+        if (mounted &&
+            _isCurrentDetailScope(
+              detailGeneration: detailGeneration,
+              hostGeneration: hostGeneration,
+              expectedHost: expectedHost,
+            )) {
+          setState(() {
+            _chapterBulkActionCompleted = targetIds.length;
+          });
+        }
+      } else {
+        var completed = 0;
+        for (final id in targetIds) {
+          if (!_isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+            expectedHost: expectedHost,
+          )) {
+            return;
+          }
+          await onChapter(id);
+          completed++;
+          if (mounted &&
+              _isCurrentDetailScope(
+                detailGeneration: detailGeneration,
+                hostGeneration: hostGeneration,
+                expectedHost: expectedHost,
+              )) {
+            setState(() {
+              _chapterBulkActionCompleted = completed;
+            });
+          }
+        }
+      }
+      if (!mounted ||
+          !_isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+            expectedHost: expectedHost,
+          )) {
+        return;
+      }
+      await _refreshSeriesProgress(chapters);
+      if (!mounted ||
+          !_isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+            expectedHost: expectedHost,
+          )) {
+        return;
+      }
+      setState(() {
+        _clearChapterMultiSelectState();
+      });
+      if (context.mounted) {
+        defaultToast(context, successMessage);
+      }
+    } catch (_) {
+      if (mounted &&
+          _isCurrentDetailScope(
+            detailGeneration: detailGeneration,
+            hostGeneration: hostGeneration,
+            expectedHost: expectedHost,
+          )) {
+        _showDetailFeedback('更新阅读状态失败，请稍后重试');
+      }
+    } finally {
+      if (detailGeneration == _detailGeneration &&
+          hostGeneration == _hostGeneration) {
+        if (mounted) {
+          setState(_resetChapterBulkActionState);
+        } else {
+          _resetChapterBulkActionState();
+        }
+      }
+    }
   }
 
   Future<void> _handleMarkSelectedRead(
@@ -1503,74 +1689,18 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
       }
       return;
     }
-    final detailGeneration = _detailGeneration;
-    final hostGeneration = _hostGeneration;
-    setState(() {
-      _chapterBulkActionBusy = true;
-      _chapterBulkActionLabel = '标记已读';
-      _chapterBulkActionCompleted = 0;
-      _chapterBulkActionTotal = targetIds.length;
-    });
-    try {
-      var completed = 0;
-      for (final id in targetIds) {
-        if (!_isCurrentDetailScope(
-          detailGeneration: detailGeneration,
-          hostGeneration: hostGeneration,
-        )) {
-          return;
-        }
-        await _saveChapterProgress(id, 0);
-        completed++;
-        if (mounted &&
-            _isCurrentDetailScope(
-              detailGeneration: detailGeneration,
-              hostGeneration: hostGeneration,
-            )) {
-          setState(() {
-            _chapterBulkActionCompleted = completed;
-          });
-        }
-      }
-      if (!mounted ||
-          !_isCurrentDetailScope(
-            detailGeneration: detailGeneration,
-            hostGeneration: hostGeneration,
-          )) {
-        return;
-      }
-      await _refreshSeriesProgress(chapters);
-      if (!mounted ||
-          !_isCurrentDetailScope(
-            detailGeneration: detailGeneration,
-            hostGeneration: hostGeneration,
-          )) {
-        return;
-      }
-      setState(() {
-        _clearChapterMultiSelectState();
-      });
-      if (context.mounted) {
-        defaultToast(context, '已标记 ${targetIds.length} 话为已读');
-      }
-    } catch (_) {
-      if (mounted &&
-          _isCurrentDetailScope(
-            detailGeneration: detailGeneration,
-            hostGeneration: hostGeneration,
-          )) {
-        _showDetailFeedback('更新阅读状态失败，请稍后重试');
-      }
-    } finally {
-      if (detailGeneration == _detailGeneration &&
-          hostGeneration == _hostGeneration) {
-        if (mounted) {
-          setState(_resetChapterBulkActionState);
-        } else {
-          _resetChapterBulkActionState();
-        }
-      }
-    }
+    await _runChapterBulkProgressAction(
+      context,
+      targetIds: targetIds,
+      chapters: chapters,
+      busyLabel: '标记已读',
+      onChapter: (id) => _saveChapterProgress(id, 0),
+      onBatch: widget._saveChapterProgressForTest == null
+          ? (ids) => _saveChapterProgressBatch(ids, 0)
+          : null,
+      successMessage: '已标记 ${targetIds.length} 话为已读',
+      checkExpectedHost: false,
+    );
   }
 
   Future<void> _handleMarkSelectedUnread(
@@ -1595,105 +1725,21 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
       }
       return;
     }
-    if (!context.mounted) return;
-    final detailGeneration = _detailGeneration;
-    final hostGeneration = _hostGeneration;
-    final detailOrigin = _detailHost;
-    _chapterBulkActionConfirming = true;
-    final bool confirm;
-    try {
-      confirm = await confirmDialog(
-        context,
-        '标记 ${targetIds.length} 话为未读',
-        '确定清除已选中的 ${targetIds.length} 话本地阅读历史与阅读进度吗？仅清除阅读记录，不会删除本地下载或收藏。',
-        isDestructive: true,
-      );
-    } finally {
-      if (detailGeneration == _detailGeneration &&
-          hostGeneration == _hostGeneration) {
-        _chapterBulkActionConfirming = false;
-      }
-    }
-    if (!confirm ||
-        !mounted ||
-        !_isCurrentDetailScope(
-          detailGeneration: detailGeneration,
-          hostGeneration: hostGeneration,
-          expectedHost: detailOrigin,
-        )) {
-      return;
-    }
-    setState(() {
-      _chapterBulkActionBusy = true;
-      _chapterBulkActionLabel = '标记未读';
-      _chapterBulkActionCompleted = 0;
-      _chapterBulkActionTotal = targetIds.length;
-    });
-    try {
-      var completed = 0;
-      for (final id in targetIds) {
-        if (!_isCurrentDetailScope(
-          detailGeneration: detailGeneration,
-          hostGeneration: hostGeneration,
-          expectedHost: detailOrigin,
-        )) {
-          return;
-        }
-        await _clearChapterHistoryById(id);
-        completed++;
-        if (mounted &&
-            _isCurrentDetailScope(
-              detailGeneration: detailGeneration,
-              hostGeneration: hostGeneration,
-              expectedHost: detailOrigin,
-            )) {
-          setState(() {
-            _chapterBulkActionCompleted = completed;
-          });
-        }
-      }
-      if (!mounted ||
-          !_isCurrentDetailScope(
-            detailGeneration: detailGeneration,
-            hostGeneration: hostGeneration,
-            expectedHost: detailOrigin,
-          )) {
-        return;
-      }
-      await _refreshSeriesProgress(chapters);
-      if (!mounted ||
-          !_isCurrentDetailScope(
-            detailGeneration: detailGeneration,
-            hostGeneration: hostGeneration,
-            expectedHost: detailOrigin,
-          )) {
-        return;
-      }
-      setState(() {
-        _clearChapterMultiSelectState();
-      });
-      if (context.mounted) {
-        defaultToast(context, '已标记 ${targetIds.length} 话为未读');
-      }
-    } catch (_) {
-      if (mounted &&
-          _isCurrentDetailScope(
-            detailGeneration: detailGeneration,
-            hostGeneration: hostGeneration,
-            expectedHost: detailOrigin,
-          )) {
-        _showDetailFeedback('更新阅读状态失败，请稍后重试');
-      }
-    } finally {
-      if (detailGeneration == _detailGeneration &&
-          hostGeneration == _hostGeneration) {
-        if (mounted) {
-          setState(_resetChapterBulkActionState);
-        } else {
-          _resetChapterBulkActionState();
-        }
-      }
-    }
+    await _runChapterBulkProgressAction(
+      context,
+      targetIds: targetIds,
+      chapters: chapters,
+      busyLabel: '标记未读',
+      onChapter: _clearChapterHistoryById,
+      onBatch: widget._clearHistoryByIdForTest == null
+          ? _clearChapterHistoryByIds
+          : null,
+      successMessage: '已标记 ${targetIds.length} 话为未读',
+      confirmTitle: '标记 ${targetIds.length} 话为未读',
+      confirmMessage:
+          '确定清除已选中的 ${targetIds.length} 话本地阅读历史与阅读进度吗？仅清除阅读记录，不会删除本地下载或收藏。',
+      confirmDestructive: true,
+    );
   }
 
   int? _minSelectedSourceIndex(List<ComicSimple> chapters) {
@@ -1741,104 +1787,19 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
       }
       return;
     }
-    if (!context.mounted) return;
-    final detailGeneration = _detailGeneration;
-    final hostGeneration = _hostGeneration;
-    final detailOrigin = _detailHost;
-    _chapterBulkActionConfirming = true;
-    final bool confirm;
-    try {
-      confirm = await confirmDialog(
-        context,
-        '标记此前 ${targetIds.length} 话为已读',
-        '确定将此前的 ${targetIds.length} 话未读章节标记为已读吗？',
-      );
-    } finally {
-      if (detailGeneration == _detailGeneration &&
-          hostGeneration == _hostGeneration) {
-        _chapterBulkActionConfirming = false;
-      }
-    }
-    if (!confirm ||
-        !mounted ||
-        !_isCurrentDetailScope(
-          detailGeneration: detailGeneration,
-          hostGeneration: hostGeneration,
-          expectedHost: detailOrigin,
-        )) {
-      return;
-    }
-    setState(() {
-      _chapterBulkActionBusy = true;
-      _chapterBulkActionLabel = '标记此前已读';
-      _chapterBulkActionCompleted = 0;
-      _chapterBulkActionTotal = targetIds.length;
-    });
-    try {
-      var completed = 0;
-      for (final id in targetIds) {
-        if (!_isCurrentDetailScope(
-          detailGeneration: detailGeneration,
-          hostGeneration: hostGeneration,
-          expectedHost: detailOrigin,
-        )) {
-          return;
-        }
-        await _saveChapterProgress(id, 0);
-        completed++;
-        if (mounted &&
-            _isCurrentDetailScope(
-              detailGeneration: detailGeneration,
-              hostGeneration: hostGeneration,
-              expectedHost: detailOrigin,
-            )) {
-          setState(() {
-            _chapterBulkActionCompleted = completed;
-          });
-        }
-      }
-      if (!mounted ||
-          !_isCurrentDetailScope(
-            detailGeneration: detailGeneration,
-            hostGeneration: hostGeneration,
-            expectedHost: detailOrigin,
-          )) {
-        return;
-      }
-      await _refreshSeriesProgress(chapters);
-      if (!mounted ||
-          !_isCurrentDetailScope(
-            detailGeneration: detailGeneration,
-            hostGeneration: hostGeneration,
-            expectedHost: detailOrigin,
-          )) {
-        return;
-      }
-      setState(() {
-        _clearChapterMultiSelectState();
-      });
-      if (context.mounted) {
-        defaultToast(context, '已标记此前 ${targetIds.length} 话为已读');
-      }
-    } catch (_) {
-      if (mounted &&
-          _isCurrentDetailScope(
-            detailGeneration: detailGeneration,
-            hostGeneration: hostGeneration,
-            expectedHost: detailOrigin,
-          )) {
-        _showDetailFeedback('更新阅读状态失败，请稍后重试');
-      }
-    } finally {
-      if (detailGeneration == _detailGeneration &&
-          hostGeneration == _hostGeneration) {
-        if (mounted) {
-          setState(_resetChapterBulkActionState);
-        } else {
-          _resetChapterBulkActionState();
-        }
-      }
-    }
+    await _runChapterBulkProgressAction(
+      context,
+      targetIds: targetIds,
+      chapters: chapters,
+      busyLabel: '标记此前已读',
+      onChapter: (id) => _saveChapterProgress(id, 0),
+      onBatch: widget._saveChapterProgressForTest == null
+          ? (ids) => _saveChapterProgressBatch(ids, 0)
+          : null,
+      successMessage: '已标记此前 ${targetIds.length} 话为已读',
+      confirmTitle: '标记此前 ${targetIds.length} 话为已读',
+      confirmMessage: '确定将此前的 ${targetIds.length} 话未读章节标记为已读吗？',
+    );
   }
 
   List<int> _selectedDeletableDownloadIds(
@@ -2149,6 +2110,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
                       labels: labels,
                       chapterCount: chapters.length,
                       jmId: _jmId,
+                      reserveJmIdSlot: _jmIdLookupPending,
                       onCopyJmId: _jmId != null
                           ? () => unawaited(_copyJmId(_jmId!))
                           : null,
@@ -2746,23 +2708,42 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
     final comicId = widget.comicSimple.id;
     final generation = _jmIdGeneration;
     if (comicId <= 0) {
-      if (_jmId != null && mounted) {
+      if ((_jmId != null || _jmIdCacheLookupPending) && mounted) {
         setState(() {
           _jmId = null;
+          _jmIdCacheLookupPending = false;
         });
+      } else {
+        _jmId = null;
+        _jmIdCacheLookupPending = false;
       }
       return;
     }
-    final cached = await loadCachedJmId(comicId);
-    if (!mounted ||
-        generation != _jmIdGeneration ||
-        widget.comicSimple.id != comicId) {
-      return;
-    }
-    if (cached != _jmId) {
-      setState(() {
-        _jmId = cached;
-      });
+    try {
+      final cached = await loadCachedJmId(comicId);
+      if (!mounted ||
+          generation != _jmIdGeneration ||
+          widget.comicSimple.id != comicId) {
+        return;
+      }
+      if (cached != _jmId || _jmIdCacheLookupPending) {
+        setState(() {
+          _jmId = cached;
+          _jmIdCacheLookupPending = false;
+        });
+      }
+    } finally {
+      if (generation == _jmIdGeneration &&
+          widget.comicSimple.id == comicId &&
+          _jmIdCacheLookupPending) {
+        if (mounted) {
+          setState(() {
+            _jmIdCacheLookupPending = false;
+          });
+        } else {
+          _jmIdCacheLookupPending = false;
+        }
+      }
     }
   }
 
@@ -2771,20 +2752,47 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
     final title = widget.comicSimple.title;
     final generation = _jmIdGeneration;
     if (comicId <= 0 || title.trim().isEmpty) return;
-    final resolved = await resolveJmIdForComicInBackground(
-      comicId: comicId,
-      title: title,
-    );
-    if (!mounted ||
-        generation != _jmIdGeneration ||
-        widget.comicSimple.id != comicId ||
-        resolved == null ||
-        resolved == _jmId) {
-      return;
+    if (_jmId == null && !_jmIdBackgroundLookupPending) {
+      if (mounted) {
+        setState(() {
+          _jmIdBackgroundLookupPending = true;
+        });
+      } else {
+        _jmIdBackgroundLookupPending = true;
+      }
     }
-    setState(() {
-      _jmId = resolved;
-    });
+    try {
+      final resolved = await resolveJmIdForComicInBackground(
+        comicId: comicId,
+        title: title,
+      );
+      if (!mounted ||
+          generation != _jmIdGeneration ||
+          widget.comicSimple.id != comicId) {
+        return;
+      }
+      final shouldUpdateJmId = resolved != null && resolved != _jmId;
+      if (shouldUpdateJmId || _jmIdBackgroundLookupPending) {
+        setState(() {
+          if (shouldUpdateJmId) {
+            _jmId = resolved;
+          }
+          _jmIdBackgroundLookupPending = false;
+        });
+      }
+    } finally {
+      if (generation == _jmIdGeneration &&
+          widget.comicSimple.id == comicId &&
+          _jmIdBackgroundLookupPending) {
+        if (mounted) {
+          setState(() {
+            _jmIdBackgroundLookupPending = false;
+          });
+        } else {
+          _jmIdBackgroundLookupPending = false;
+        }
+      }
+    }
   }
 
   void _showDetailFeedback(String message, {Key? key, SnackBarAction? action}) {
@@ -5400,11 +5408,11 @@ class _ComicInfoSecondaryActionsState
       _optInRequested = true;
       unawaited(labTagRecommendController.ensureOptInLoaded());
     }
-    _showRecommendFeedback = eligible && labTagRecommendController.isEnabled;
+    _showRecommendFeedback = eligible;
   }
 
   void _onRecommendChanged() {
-    final next = _hasEligibleFeedback && labTagRecommendController.isEnabled;
+    final next = _hasEligibleFeedback;
     if (next != _showRecommendFeedback && mounted) {
       setState(() {
         _showRecommendFeedback = next;
@@ -5558,6 +5566,25 @@ class _ComicInfoSecondaryActionsState
               ),
             ),
           ),
+          if (normalizeRecommendTagList(widget.tags).isNotEmpty)
+            TextButton.icon(
+              key: comicInfoFindSimilarButtonKey,
+              style: commentsStyle,
+              onPressed: () {
+                final seedTags = normalizeRecommendTagList(widget.tags);
+                openRecommendDiscoveryScreen(
+                  context,
+                  initialSeedTags: seedTags,
+                );
+              },
+              icon: const Icon(Icons.explore_outlined, size: 16),
+              label: const Text(
+                '找相似作品',
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
           if (_showRecommendFeedback)
             RecommendDetailFeedbackButtons(
               comicId: comic.id,

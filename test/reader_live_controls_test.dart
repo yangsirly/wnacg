@@ -157,6 +157,35 @@ Future<void> _scrollSettingsUntilVisible(
   WidgetTester tester,
   Finder target,
 ) async {
+  const tabKeys = <String>[
+    'reader_setting_tab_layout',
+    'reader_setting_tab_display',
+    'reader_setting_tab_controls',
+  ];
+  for (var i = 0; i < tabKeys.length; i++) {
+    final listView = find.descendant(
+      of: find.byType(ListView),
+      matching: find.byType(Scrollable),
+    );
+    try {
+      await tester.scrollUntilVisible(
+        target,
+        180,
+        scrollable: listView.last,
+        maxScrolls: 20,
+      );
+      await tester.pumpAndSettle();
+      return;
+    } catch (_) {
+      if (i + 1 < tabKeys.length) {
+        final nextTab = find.byKey(ValueKey<String>(tabKeys[i + 1]));
+        if (nextTab.evaluate().isNotEmpty) {
+          await tester.tap(nextTab);
+          await tester.pumpAndSettle();
+        }
+      }
+    }
+  }
   final listView = find.descendant(
     of: find.byType(ListView),
     matching: find.byType(Scrollable),
@@ -834,11 +863,10 @@ void main() {
             const ValueKey<String>('reader_setting_orientation'),
           );
           await _scrollSettingsUntilVisible(tester, orientationTile);
-          await tester.tap(orientationTile);
-          await tester.pumpAndSettle();
-          expect(find.text('请选择阅读器方向'), findsOneWidget);
-          expect(find.text('仅在阅读器内生效，退出后恢复APP方向'), findsOneWidget);
-          await tester.tap(find.text('锁定横屏'));
+          expect(find.byType(SimpleDialog), findsNothing);
+          await tester.tap(
+            find.descendant(of: orientationTile, matching: find.text('锁定横屏')),
+          );
           await _flushIo(tester);
           await tester.pumpAndSettle();
 

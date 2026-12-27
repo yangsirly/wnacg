@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart' show Database;
 
@@ -23,6 +24,52 @@ final RegExp _pageUriPattern = RegExp(
 );
 final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1F\x7F]');
 final RegExp _pathSplitPattern = RegExp(r'[/\\]');
+
+const int _headerProbeInitialBytes = 4096;
+const int _headerProbeMaxBytes = 64 * 1024;
+
+class _ValidatedDownloadsRoot {
+  final String activeDataDirPath;
+  final String canonicalDataDir;
+  final String rawDownloadsDir;
+  final String resolvedDownloadsDir;
+
+  const _ValidatedDownloadsRoot({
+    required this.activeDataDirPath,
+    required this.canonicalDataDir,
+    required this.rawDownloadsDir,
+    required this.resolvedDownloadsDir,
+  });
+}
+
+_ValidatedDownloadsRoot? _cachedDownloadsRoot;
+
+/// Clears the cached validated downloads root directory.
+///
+/// Called when storage is closed or switched to a different root directory.
+void clearOfflineDownloadsRootCache() {
+  _cachedDownloadsRoot = null;
+}
+
+int _debugOfflineRootValidationCount = 0;
+int _debugOfflineFullDecodeCount = 0;
+int _debugOfflineHeaderProbeHitCount = 0;
+
+@visibleForTesting
+int get debugOfflineRootValidationCount => _debugOfflineRootValidationCount;
+
+@visibleForTesting
+int get debugOfflineFullDecodeCount => _debugOfflineFullDecodeCount;
+
+@visibleForTesting
+int get debugOfflineHeaderProbeHitCount => _debugOfflineHeaderProbeHitCount;
+
+@visibleForTesting
+void resetOfflineResolverDebugStats() {
+  _debugOfflineRootValidationCount = 0;
+  _debugOfflineFullDecodeCount = 0;
+  _debugOfflineHeaderProbeHitCount = 0;
+}
 
 /// Exception thrown when resolving or validating an offline downloaded image.
 class OfflineDownloadImageException implements Exception {
@@ -195,9 +242,11 @@ Future<ComicPagesResult> loadOfflineDownloadPages(int comicId) async {
 Future<CacheImageResult> resolveOfflineDownloadImage(
   String rawUrl, {
   bool ignoreFormat = false,
+  bool decodeDimensions = true,
+  @visibleForTesting Database? databaseOverride,
 }) async {
   final target = _parseOfflineUri(rawUrl);
-  final database = db;
+  final database = databaseOverride ?? db;
 
   if (target.isCover) {
     return _resolveCoverImage(
@@ -205,6 +254,7 @@ Future<CacheImageResult> resolveOfflineDownloadImage(
       comicId: target.comicId,
       rawUrl: rawUrl,
       ignoreFormat: ignoreFormat,
+      decodeDimensions: decodeDimensions,
     );
   }
 
@@ -214,6 +264,7 @@ Future<CacheImageResult> resolveOfflineDownloadImage(
     pageIndex: target.pageIndex!,
     rawUrl: rawUrl,
     ignoreFormat: ignoreFormat,
+    decodeDimensions: decodeDimensions,
   );
 }
 
@@ -222,6 +273,7 @@ Future<CacheImageResult> _resolveCoverImage({
   required int comicId,
   required String rawUrl,
   required bool ignoreFormat,
+  required bool decodeDimensions,
 }) async {
   final rows = await database.query(
     _downloadsTable,
@@ -261,7 +313,11 @@ Future<CacheImageResult> _resolveCoverImage({
     label: 'cover for comic $comicId',
   );
 
-  final dims = await _decodeDimensionsFromFile(
+  if (!decodeDimensions) {
+    return CacheImageResult(localPath: validatedFile.path, width: 0, height: 0);
+  }
+
+  final dims = await _resolveDimensionsFromFile(
     validatedFile,
     ignoreFormat: ignoreFormat,
     rawUrl: rawUrl,
@@ -280,43 +336,48 @@ Future<CacheImageResult> _resolvePageImage({
   required int pageIndex,
   required String rawUrl,
   required bool ignoreFormat,
+  required bool decodeDimensions,
 }) async {
-  final downloadRows = await database.query(
-    _downloadsTable,
-    columns: const <String>['id', 'deleting'],
-    where: 'id = ?',
-    whereArgs: <Object?>[comicId],
-    limit: 1,
+  final rows = await database.rawQuery(
+    '''
+    SELECT
+      d.id AS comic_id,
+      d.deleting AS deleting,
+      p.page_index AS page_index,
+      p.width AS width,
+      p.height AS height,
+      p.path AS path,
+      p.status AS status
+    FROM $_downloadsTable d
+    LEFT JOIN $_downloadPagesTable p
+      ON p.comic_id = d.id AND p.page_index = ?
+    WHERE d.id = ?
+    LIMIT 1
+    ''',
+    <Object?>[pageIndex, comicId],
   );
-  if (downloadRows.isEmpty) {
+  if (rows.isEmpty) {
     throw OfflineDownloadImageException(
       'Download comic $comicId was not found.',
       uri: rawUrl,
     );
   }
-  if (_asInt(downloadRows.first['deleting']) != 0) {
+
+  final row = rows.first;
+  if (_asInt(row['deleting']) != 0) {
     throw OfflineDownloadImageException(
       'Download comic $comicId is being deleted.',
       uri: rawUrl,
     );
   }
-
-  final pageRows = await database.query(
-    _downloadPagesTable,
-    columns: const <String>['width', 'height', 'path', 'status'],
-    where: 'comic_id = ? AND page_index = ?',
-    whereArgs: <Object?>[comicId, pageIndex],
-    limit: 1,
-  );
-  if (pageRows.isEmpty) {
+  if (row['page_index'] == null) {
     throw OfflineDownloadImageException(
       'Download page $comicId#$pageIndex was not found.',
       uri: rawUrl,
     );
   }
 
-  final pageRow = pageRows.first;
-  final pageStatus = _asInt(pageRow['status']);
+  final pageStatus = _asInt(row['status']);
   if (pageStatus != downloadStatusSuccess) {
     throw OfflineDownloadImageException(
       'Download page $comicId#$pageIndex is not completed (status=$pageStatus).',
@@ -325,15 +386,15 @@ Future<CacheImageResult> _resolvePageImage({
   }
 
   final validatedFile = await _validateDownloadFile(
-    rawPath: _asString(pageRow['path']),
+    rawPath: _asString(row['path']),
     rawUrl: rawUrl,
     label: 'page $comicId#$pageIndex',
   );
 
-  var width = _asInt(pageRow['width']);
-  var height = _asInt(pageRow['height']);
-  if (width <= 0 || height <= 0) {
-    final dims = await _decodeDimensionsFromFile(
+  var width = _asInt(row['width']);
+  var height = _asInt(row['height']);
+  if (decodeDimensions && (width <= 0 || height <= 0)) {
+    final dims = await _resolveDimensionsFromFile(
       validatedFile,
       ignoreFormat: ignoreFormat,
       rawUrl: rawUrl,
@@ -349,27 +410,18 @@ Future<CacheImageResult> _resolvePageImage({
   );
 }
 
-Future<File> _validateDownloadFile({
-  required String rawPath,
+Future<_ValidatedDownloadsRoot> _getValidatedDownloadsRoot({
   required String rawUrl,
-  required String label,
 }) async {
-  final trimmed = rawPath.trim();
-  if (trimmed.isEmpty || _controlCharsPattern.hasMatch(trimmed)) {
-    throw OfflineDownloadImageException(
-      'Offline $label has an empty or invalid path.',
-      uri: rawUrl,
-    );
-  }
-
-  if (trimmed.split(_pathSplitPattern).any((segment) => segment == '..')) {
-    throw OfflineDownloadImageException(
-      'Offline $label path contains disallowed traversal segments.',
-      uri: rawUrl,
-    );
-  }
-
   final rootDir = dataDir;
+  final activeDataDirPath = rootDir.path;
+  final cached = _cachedDownloadsRoot;
+  if (cached != null && cached.activeDataDirPath == activeDataDirPath) {
+    return cached;
+  }
+
+  _debugOfflineRootValidationCount += 1;
+
   final rawDataDir = p.normalize(rootDir.absolute.path);
   final canonicalDataDir = p.normalize(await rootDir.resolveSymbolicLinks());
   final rawDownloadsDir = p.normalize(p.join(rawDataDir, downloadsDirName));
@@ -397,6 +449,47 @@ Future<File> _validateDownloadFile({
       uri: rawUrl,
     );
   }
+
+  final validated = _ValidatedDownloadsRoot(
+    activeDataDirPath: activeDataDirPath,
+    canonicalDataDir: canonicalDataDir,
+    rawDownloadsDir: rawDownloadsDir,
+    resolvedDownloadsDir: resolvedDownloadsDir,
+  );
+  try {
+    if (dataDir.path == activeDataDirPath) {
+      _cachedDownloadsRoot = validated;
+    }
+  } catch (_) {
+    // Storage may have been closed while validating; do not cache stale root.
+  }
+  return validated;
+}
+
+Future<File> _validateDownloadFile({
+  required String rawPath,
+  required String rawUrl,
+  required String label,
+}) async {
+  final trimmed = rawPath.trim();
+  if (trimmed.isEmpty || _controlCharsPattern.hasMatch(trimmed)) {
+    throw OfflineDownloadImageException(
+      'Offline $label has an empty or invalid path.',
+      uri: rawUrl,
+    );
+  }
+
+  if (trimmed.split(_pathSplitPattern).any((segment) => segment == '..')) {
+    throw OfflineDownloadImageException(
+      'Offline $label path contains disallowed traversal segments.',
+      uri: rawUrl,
+    );
+  }
+
+  final root = await _getValidatedDownloadsRoot(rawUrl: rawUrl);
+  final canonicalDataDir = root.canonicalDataDir;
+  final rawDownloadsDir = root.rawDownloadsDir;
+  final resolvedDownloadsDir = root.resolvedDownloadsDir;
 
   final isAbsolute = p.isAbsolute(trimmed);
   final candidatePath = isAbsolute
@@ -463,11 +556,248 @@ Future<File> _validateDownloadFile({
   return file;
 }
 
+Future<({int width, int height})> _resolveDimensionsFromFile(
+  File file, {
+  required bool ignoreFormat,
+  required String rawUrl,
+}) async {
+  final probed = await _probeDimensionsFromFileHeader(file);
+  if (probed != null) {
+    _debugOfflineHeaderProbeHitCount += 1;
+    return probed;
+  }
+  return _decodeDimensionsFromFile(
+    file,
+    ignoreFormat: ignoreFormat,
+    rawUrl: rawUrl,
+  );
+}
+
+Future<({int width, int height})?> _probeDimensionsFromFileHeader(
+  File file,
+) async {
+  RandomAccessFile? raf;
+  try {
+    raf = await file.open();
+    final initial = await raf.read(_headerProbeInitialBytes);
+    if (initial.isEmpty) {
+      return null;
+    }
+    final quick = _parseImageHeaderDimensions(initial);
+    if (quick != null) {
+      return quick;
+    }
+    // Only JPEG files with large APP/EXIF/ICC segments may need more than 4 KiB
+    // to reach the SOF frame header.
+    if (initial.length == _headerProbeInitialBytes &&
+        initial.length >= 2 &&
+        initial[0] == 0xFF &&
+        initial[1] == 0xD8) {
+      final remaining = _headerProbeMaxBytes - initial.length;
+      final extra = await raf.read(remaining);
+      if (extra.isNotEmpty) {
+        final combined = Uint8List(initial.length + extra.length);
+        combined.setRange(0, initial.length, initial);
+        combined.setRange(initial.length, combined.length, extra);
+        return _parseImageHeaderDimensions(combined);
+      }
+    }
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    try {
+      await raf?.close();
+    } catch (_) {
+      // Ignore close failures on probe handle.
+    }
+  }
+}
+
+({int width, int height})? _parseImageHeaderDimensions(Uint8List bytes) {
+  return _parsePngDimensions(bytes) ??
+      _parseGifDimensions(bytes) ??
+      _parseWebpDimensions(bytes) ??
+      _parseJpegDimensions(bytes);
+}
+
+({int width, int height})? _parsePngDimensions(Uint8List bytes) {
+  if (bytes.length < 24) {
+    return null;
+  }
+  if (bytes[0] != 0x89 ||
+      bytes[1] != 0x50 ||
+      bytes[2] != 0x4E ||
+      bytes[3] != 0x47 ||
+      bytes[4] != 0x0D ||
+      bytes[5] != 0x0A ||
+      bytes[6] != 0x1A ||
+      bytes[7] != 0x0A) {
+    return null;
+  }
+  if (bytes[12] != 0x49 ||
+      bytes[13] != 0x48 ||
+      bytes[14] != 0x44 ||
+      bytes[15] != 0x52) {
+    return null;
+  }
+  final width =
+      (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+  final height =
+      (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+  if (width <= 0 || height <= 0) {
+    return null;
+  }
+  return (width: width, height: height);
+}
+
+({int width, int height})? _parseGifDimensions(Uint8List bytes) {
+  if (bytes.length < 10) {
+    return null;
+  }
+  if (bytes[0] != 0x47 ||
+      bytes[1] != 0x49 ||
+      bytes[2] != 0x46 ||
+      bytes[3] != 0x38 ||
+      (bytes[4] != 0x37 && bytes[4] != 0x39) ||
+      bytes[5] != 0x61) {
+    return null;
+  }
+  final width = bytes[6] | (bytes[7] << 8);
+  final height = bytes[8] | (bytes[9] << 8);
+  if (width <= 0 || height <= 0) {
+    return null;
+  }
+  return (width: width, height: height);
+}
+
+({int width, int height})? _parseWebpDimensions(Uint8List bytes) {
+  if (bytes.length < 25) {
+    return null;
+  }
+  if (bytes[0] != 0x52 ||
+      bytes[1] != 0x49 ||
+      bytes[2] != 0x46 ||
+      bytes[3] != 0x46 ||
+      bytes[8] != 0x57 ||
+      bytes[9] != 0x45 ||
+      bytes[10] != 0x42 ||
+      bytes[11] != 0x50) {
+    return null;
+  }
+  // VP8  (lossy)
+  if (bytes[12] == 0x56 &&
+      bytes[13] == 0x50 &&
+      bytes[14] == 0x38 &&
+      bytes[15] == 0x20) {
+    if (bytes.length < 30 ||
+        bytes[23] != 0x9D ||
+        bytes[24] != 0x01 ||
+        bytes[25] != 0x2A) {
+      return null;
+    }
+    final width = (bytes[26] | (bytes[27] << 8)) & 0x3FFF;
+    final height = (bytes[28] | (bytes[29] << 8)) & 0x3FFF;
+    if (width <= 0 || height <= 0) {
+      return null;
+    }
+    return (width: width, height: height);
+  }
+  // VP8L (lossless)
+  if (bytes[12] == 0x56 &&
+      bytes[13] == 0x50 &&
+      bytes[14] == 0x38 &&
+      bytes[15] == 0x4C) {
+    if (bytes[20] != 0x2F) {
+      return null;
+    }
+    final bits =
+        bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24);
+    final width = (bits & 0x3FFF) + 1;
+    final height = ((bits >> 14) & 0x3FFF) + 1;
+    if (width <= 0 || height <= 0) {
+      return null;
+    }
+    return (width: width, height: height);
+  }
+  // VP8X (extended)
+  if (bytes[12] == 0x56 &&
+      bytes[13] == 0x50 &&
+      bytes[14] == 0x38 &&
+      bytes[15] == 0x58) {
+    if (bytes.length < 30) {
+      return null;
+    }
+    final width = (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)) + 1;
+    final height = (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16)) + 1;
+    if (width <= 0 || height <= 0) {
+      return null;
+    }
+    return (width: width, height: height);
+  }
+  return null;
+}
+
+({int width, int height})? _parseJpegDimensions(Uint8List bytes) {
+  if (bytes.length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+    return null;
+  }
+  var offset = 2;
+  while (offset < bytes.length) {
+    if (bytes[offset] != 0xFF) {
+      return null;
+    }
+    while (offset < bytes.length && bytes[offset] == 0xFF) {
+      offset += 1;
+    }
+    if (offset >= bytes.length) {
+      return null;
+    }
+    final marker = bytes[offset];
+    offset += 1;
+    // EOI or SOS (entropy-coded image data follows).
+    if (marker == 0xD9 || marker == 0xDA) {
+      return null;
+    }
+    // Standalone markers without a length payload.
+    if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {
+      continue;
+    }
+    if (offset + 2 > bytes.length) {
+      return null;
+    }
+    final segmentLength = (bytes[offset] << 8) | bytes[offset + 1];
+    if (segmentLength < 2) {
+      return null;
+    }
+    final isSof =
+        marker >= 0xC0 &&
+        marker <= 0xCF &&
+        marker != 0xC4 &&
+        marker != 0xC8 &&
+        marker != 0xCC;
+    if (isSof) {
+      if (offset + 7 > bytes.length) {
+        return null;
+      }
+      final height = (bytes[offset + 3] << 8) | bytes[offset + 4];
+      final width = (bytes[offset + 5] << 8) | bytes[offset + 6];
+      if (width <= 0 || height <= 0) {
+        return null;
+      }
+      return (width: width, height: height);
+    }
+    offset += segmentLength;
+  }
+  return null;
+}
+
 Future<({int width, int height})> _decodeDimensionsFromFile(
   File file, {
   required bool ignoreFormat,
   required String rawUrl,
 }) async {
+  _debugOfflineFullDecodeCount += 1;
   final Uint8List bytes;
   try {
     bytes = await file.readAsBytes();

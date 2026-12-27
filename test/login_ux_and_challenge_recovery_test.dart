@@ -401,9 +401,9 @@ void main() {
         );
         const sessionChanged = account.AccountSessionChangedException();
 
-        expect(errorType('$challenge'), ERROR_TYPE_CHALLENGE);
-        expect(errorType('$http403'), ERROR_TYPE_CHALLENGE);
-        expect(errorType('$http503'), ERROR_TYPE_CHALLENGE);
+        expect(errorType('$challenge'), errorTypeChallenge);
+        expect(errorType('$http403'), errorTypeChallenge);
+        expect(errorType('$http503'), errorTypeChallenge);
         expect(errorType('$http404'), isEmpty);
 
         for (final err in <Object>[

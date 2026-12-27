@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:wnacg/backend/cache.dart' as cache;
 import 'package:wnacg/backend/downloads.dart' as downloads;
+import 'package:wnacg/backend/history.dart' as history;
 import 'package:wnacg/backend/jm_id_lookup.dart'
     show configureJmIdLookupForTest, resetJmIdLookupForTest;
 import 'package:wnacg/backend/site.dart' as site;
@@ -2540,6 +2541,248 @@ void main() {
               .onPressed,
           isNotNull,
         );
+
+        await tester.pump(const Duration(seconds: 5));
+        await unmountAndDrain(tester);
+        drained = true;
+        expect(tester.takeException(), isNull);
+        expect(offlineGuard.blockedRequests, 0);
+      } finally {
+        if (!drained) {
+          await drainDbBarrier(tester, rounds: 2);
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'L06: bulk mark-read, mark-unread, and mark-previous-read route through batched history APIs with single historyChanges broadcast per action',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      site.setSiteHttpClient(
+        buildLongSeriesClient(totalChapters: 300, pageRequests: <String>[]),
+      );
+
+      var historyChangeEvents = 0;
+      final sub = history.historyChanges.listen((_) {
+        historyChangeEvents++;
+      });
+      addTearDown(sub.cancel);
+
+      var drained = false;
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            home: const ComicInfoScreen(
+              ComicSimple(
+                id: 880000,
+                cover: '',
+                title: '批量章节历史合批测试',
+                favouriteId: 0,
+              ),
+            ),
+          ),
+        );
+        await pumpUntil(
+          tester,
+          () => find.byKey(comicInfoDirectoryButtonKey).evaluate().isNotEmpty,
+        );
+
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
+        await tester.pumpAndSettle();
+
+        // 1. Bulk mark-read on 3 chapters (880001, 880002, 880003) without per-item hooks.
+        await tester.longPress(
+          find.byKey(const ValueKey('CHAPTER_ROW_880001')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880002')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880003')));
+        await tester.pump();
+
+        historyChangeEvents = 0;
+        await tester.tap(find.byKey(comicInfoChapterSheetMarkReadKey));
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(comicInfoChapterSheetSelectionBarKey)
+              .evaluate()
+              .isEmpty,
+        );
+
+        expect(historyChangeEvents, 1);
+        final afterMarkRead = await awaitFutureInZone<Map<String, bool>>(
+          tester,
+          () => methods.hasViewLogs(const <int>[880001, 880002, 880003]),
+        );
+        expect(afterMarkRead['880001'], isTrue);
+        expect(afterMarkRead['880002'], isTrue);
+        expect(afterMarkRead['880003'], isTrue);
+
+        // 2. Bulk mark-unread on 3 chapters (880001, 880002, 880003).
+        await tester.longPress(
+          find.byKey(const ValueKey('CHAPTER_ROW_880001')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880002')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880003')));
+        await tester.pump();
+
+        historyChangeEvents = 0;
+        await tester.tap(find.byKey(comicInfoChapterSheetMarkUnreadKey));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsOneWidget);
+        await tester.tap(find.text('确定'));
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(comicInfoChapterSheetSelectionBarKey)
+              .evaluate()
+              .isEmpty,
+        );
+
+        expect(historyChangeEvents, 1);
+        final afterMarkUnread = await awaitFutureInZone<Map<String, bool>>(
+          tester,
+          () => methods.hasViewLogs(const <int>[880001, 880002, 880003]),
+        );
+        expect(afterMarkUnread['880001'], isFalse);
+        expect(afterMarkUnread['880002'], isFalse);
+        expect(afterMarkUnread['880003'], isFalse);
+
+        // 3. Bulk mark-previous-read from chapter 4 (marks 880001, 880002, 880003 as read).
+        await tester.longPress(
+          find.byKey(const ValueKey('CHAPTER_ROW_880004')),
+        );
+        await tester.pumpAndSettle();
+
+        historyChangeEvents = 0;
+        await tester.tap(find.byKey(comicInfoChapterSheetMarkPreviousReadKey));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsOneWidget);
+        await tester.tap(find.text('确定'));
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(comicInfoChapterSheetSelectionBarKey)
+              .evaluate()
+              .isEmpty,
+        );
+
+        expect(historyChangeEvents, 1);
+        final afterMarkPrevious = await awaitFutureInZone<Map<String, bool>>(
+          tester,
+          () =>
+              methods.hasViewLogs(const <int>[880001, 880002, 880003, 880004]),
+        );
+        expect(afterMarkPrevious['880001'], isTrue);
+        expect(afterMarkPrevious['880002'], isTrue);
+        expect(afterMarkPrevious['880003'], isTrue);
+        expect(afterMarkPrevious['880004'], isFalse);
+
+        await tester.pump(const Duration(seconds: 5));
+        await unmountAndDrain(tester);
+        drained = true;
+        expect(tester.takeException(), isNull);
+        expect(offlineGuard.blockedRequests, 0);
+      } finally {
+        if (!drained) {
+          await drainDbBarrier(tester, rounds: 2);
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'L07: saveChapterProgressBatchForTest and clearHistoryByIdsForTest hooks are invoked once per bulk action',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      site.setSiteHttpClient(
+        buildLongSeriesClient(totalChapters: 300, pageRequests: <String>[]),
+      );
+
+      final savedBatches = <List<int>>[];
+      final clearedBatches = <List<int>>[];
+
+      var drained = false;
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            home: ComicInfoScreen(
+              const ComicSimple(
+                id: 880000,
+                cover: '',
+                title: '批量钩子测试',
+                favouriteId: 0,
+              ),
+              saveChapterProgressBatchForTest: (ids, initRank) async {
+                savedBatches.add(ids.toList(growable: false));
+                await methods.saveChapterProgressBatch(ids, initRank);
+              },
+              clearHistoryByIdsForTest: (ids) async {
+                clearedBatches.add(ids.toList(growable: false));
+                await methods.clearHistoryByIds(ids);
+              },
+            ),
+          ),
+        );
+        await pumpUntil(
+          tester,
+          () => find.byKey(comicInfoDirectoryButtonKey).evaluate().isNotEmpty,
+        );
+
+        await tester.tap(find.byKey(comicInfoDirectoryButtonKey));
+        await tester.pumpAndSettle();
+
+        await tester.longPress(
+          find.byKey(const ValueKey('CHAPTER_ROW_880001')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880002')));
+        await tester.pump();
+
+        await tester.tap(find.byKey(comicInfoChapterSheetMarkReadKey));
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(comicInfoChapterSheetSelectionBarKey)
+              .evaluate()
+              .isEmpty,
+        );
+        expect(savedBatches, <List<int>>[
+          <int>[880001, 880002],
+        ]);
+
+        await tester.longPress(
+          find.byKey(const ValueKey('CHAPTER_ROW_880001')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('CHAPTER_ROW_880002')));
+        await tester.pump();
+
+        await tester.tap(find.byKey(comicInfoChapterSheetMarkUnreadKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确定'));
+        await pumpUntil(
+          tester,
+          () => find
+              .byKey(comicInfoChapterSheetSelectionBarKey)
+              .evaluate()
+              .isEmpty,
+        );
+        expect(clearedBatches, <List<int>>[
+          <int>[880001, 880002],
+        ]);
 
         await tester.pump(const Duration(seconds: 5));
         await unmountAndDrain(tester);

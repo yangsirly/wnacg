@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wnacg/backend/account.dart' as account;
@@ -10,6 +11,7 @@ import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/login_state.dart';
+import 'package:wnacg/configs/themes.dart' show appShouldReduceMotion;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/recommend/recommend_screen.dart';
 import 'package:wnacg/lab/share/reading_list_codec.dart';
@@ -168,8 +170,13 @@ const Key favouriteBackToTopButtonKey = Key('FAVOURITE_BACK_TO_TOP_BUTTON');
 
 class FavouriteScreen extends StatefulWidget {
   final bool inMainTab;
+  final ValueListenable<int>? reselectListenable;
 
-  const FavouriteScreen({this.inMainTab = false, super.key});
+  const FavouriteScreen({
+    this.inMainTab = false,
+    this.reselectListenable,
+    super.key,
+  });
 
   @override
   State<StatefulWidget> createState() => _FavouriteScreenState();
@@ -313,12 +320,22 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     _pagerSession = _capturePagerSession();
     loginEvent.addListener(_onAuthOrHostChanged);
     hostEvent.addListener(_onAuthOrHostChanged);
+    widget.reselectListenable?.addListener(_onTabReselected);
     fm.favorites.addListener(_onFavoritesMembershipChanged);
     WidgetsBinding.instance.addObserver(this);
     downloads.downloadBusy.addListener(_onDownloadBusyChanged);
     unawaited(_refreshLocalStatuses());
     if (_observedLoginState == LoginState.success) {
       unawaited(_refreshPartitions());
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant FavouriteScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.reselectListenable != widget.reselectListenable) {
+      oldWidget.reselectListenable?.removeListener(_onTabReselected);
+      widget.reselectListenable?.addListener(_onTabReselected);
     }
   }
 
@@ -374,6 +391,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     _pageReader = null;
     _partitionLoadSeq++;
     _localStatusLoadSeq++;
+    widget.reselectListenable?.removeListener(_onTabReselected);
     downloads.downloadBusy.removeListener(_onDownloadBusyChanged);
     WidgetsBinding.instance.removeObserver(this);
     fm.favorites.removeListener(_onFavoritesMembershipChanged);
@@ -386,6 +404,18 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     _filterController.dispose();
     _pagerController.dispose();
     super.dispose();
+  }
+
+  void _onTabReselected() {
+    if (!mounted || loginState != LoginState.success) {
+      return;
+    }
+    unawaited(
+      _pagerController.restorePosition(
+        const ComicPagerRestoreTarget(page: 1),
+        reduceMotion: appShouldReduceMotion(context),
+      ),
+    );
   }
 
   void _onDownloadBusyChanged() {

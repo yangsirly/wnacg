@@ -30,7 +30,13 @@ import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/screens/components/comic_list.dart'
     show comicListShelfRemoveButtonKey;
 import 'package:wnacg/screens/components/comic_pager.dart'
-    show ComicPager, comicPagerClearFilterButtonKey, comicPagerMoveActionKey;
+    show
+        ComicPager,
+        comicPagerClearFilterButtonKey,
+        comicPagerFilterEmptyErrorKey,
+        comicPagerFilterEmptyLoadNextButtonKey,
+        comicPagerFilterEmptyViewKey,
+        comicPagerMoveActionKey;
 import 'package:wnacg/screens/components/favorite_folder_picker.dart'
     show
         favoriteFolderCancelButtonKey,
@@ -1661,5 +1667,196 @@ void main() {
         await unmountAndDrain(tester);
       },
     );
+
+    for (final mode in PagerControllerMode.values) {
+      testWidgets(
+        '${mode.name}: multi-page filter-empty view shows page progress, loading state, error retry, match discovery, and final-page exhaustion',
+        (tester) async {
+          await initTestEnv(
+            tester,
+            'fav_filter_recovery_${mode.name}_',
+            controllerMode: mode,
+          );
+          final store = _MemorySessionStore();
+          await store.writeCookie(
+            _originA,
+            'MPIC_AUTH=tok_recovery_${mode.name}',
+          );
+          final page2Attempt1 = Completer<http.Response>();
+          var page2Calls = 0;
+          var page3Calls = 0;
+
+          final service = account.AccountService(
+            store: store,
+            client: MockClient((request) async {
+              if (request.url.path == '/users-login.html' ||
+                  request.url.path == '/users.html') {
+                return _utf8Html(_userCenterHtml('Tester'));
+              }
+              if (request.url.path.startsWith('/users-users_fav')) {
+                final pageMatch = RegExp(
+                  r'-page-(\d+)',
+                ).firstMatch(request.url.path);
+                final page = int.tryParse(pageMatch?.group(1) ?? '') ?? 1;
+                if (page == 1) {
+                  return _utf8Html(
+                    _favoritesHtml(
+                      username: 'Tester',
+                      folders: const <({int id, String name})>[],
+                      currentPage: 1,
+                      maxPage: 3,
+                      items: const [
+                        (comicId: 901, favId: 1901, title: '普通作品一'),
+                        (comicId: 902, favId: 1902, title: '普通作品二'),
+                      ],
+                    ),
+                  );
+                }
+                if (page == 2) {
+                  page2Calls++;
+                  if (page2Calls == 1) {
+                    return page2Attempt1.future;
+                  }
+                  return _utf8Html(
+                    _favoritesHtml(
+                      username: 'Tester',
+                      folders: const <({int id, String name})>[],
+                      currentPage: 2,
+                      maxPage: 3,
+                      items: const [
+                        (comicId: 903, favId: 1903, title: '异世界冒险录'),
+                      ],
+                    ),
+                  );
+                }
+                if (page == 3) {
+                  page3Calls++;
+                  return _utf8Html(
+                    _favoritesHtml(
+                      username: 'Tester',
+                      folders: const <({int id, String name})>[],
+                      currentPage: 3,
+                      maxPage: 3,
+                      items: const [
+                        (comicId: 904, favId: 1904, title: '尾页普通作品'),
+                      ],
+                    ),
+                  );
+                }
+              }
+              return _utf8Html('not found', statusCode: 404);
+            }),
+          );
+          account.configureAccountServiceForTest(service);
+          await runRealAsync<void>(tester, () => login_state.initLogin());
+
+          await tester.pumpWidget(
+            const MaterialApp(home: FavouriteScreen(inMainTab: true)),
+          );
+          await pumpUntil(
+            tester,
+            () => find.text('普通作品一').evaluate().isNotEmpty,
+          );
+
+          // Filter to a title only on page 2 -> page 1 shows loaded progress + 加载下一页 + 清除筛选.
+          await tester.enterText(find.byKey(favouriteFilterInputKey), '异世界');
+          await tester.pump();
+          expect(find.byKey(comicPagerFilterEmptyViewKey), findsOneWidget);
+          expect(
+            find.descendant(
+              of: find.byKey(comicPagerFilterEmptyViewKey),
+              matching: find.textContaining('已加载 1 / 3 页'),
+            ),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(comicPagerFilterEmptyLoadNextButtonKey),
+            findsOneWidget,
+          );
+          expect(find.text('加载下一页'), findsOneWidget);
+          expect(find.byKey(comicPagerClearFilterButtonKey), findsOneWidget);
+
+          // Tapping 加载下一页 disables button and shows 正在加载下一页… while in flight.
+          await tester.tap(find.byKey(comicPagerFilterEmptyLoadNextButtonKey));
+          await tester.pump();
+          expect(find.text('正在加载下一页…'), findsOneWidget);
+          expect(
+            tester
+                .widget<FilledButton>(
+                  find.byKey(comicPagerFilterEmptyLoadNextButtonKey),
+                )
+                .onPressed,
+            isNull,
+          );
+
+          // Fail page 2 -> shows inline error text and 重试加载下一页 without clearing filter.
+          page2Attempt1.completeError(const SocketException('page 2 failed'));
+          await pumpUntil(
+            tester,
+            () =>
+                find.byKey(comicPagerFilterEmptyErrorKey).evaluate().isNotEmpty,
+          );
+          expect(find.text('重试加载下一页'), findsOneWidget);
+          expect(
+            tester
+                .widget<FilledButton>(
+                  find.byKey(comicPagerFilterEmptyLoadNextButtonKey),
+                )
+                .onPressed,
+            isNotNull,
+          );
+
+          // Retry page 2 -> succeeds and immediately shows matching comic without clearing query.
+          await tester.tap(find.byKey(comicPagerFilterEmptyLoadNextButtonKey));
+          await pumpUntil(
+            tester,
+            () => find.text('异世界冒险录').evaluate().isNotEmpty,
+          );
+          expect(page2Calls, 2);
+          expect(find.byKey(favouriteFilterClearButtonKey), findsOneWidget);
+
+          // Enter a non-matching query on page 2 -> still has page 3 available.
+          await tester.enterText(
+            find.byKey(favouriteFilterInputKey),
+            '绝不存在的标题',
+          );
+          await tester.pump();
+          expect(
+            find.descendant(
+              of: find.byKey(comicPagerFilterEmptyViewKey),
+              matching: find.textContaining('已加载 2 / 3 页'),
+            ),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(comicPagerFilterEmptyLoadNextButtonKey),
+            findsOneWidget,
+          );
+
+          // Load final page 3 -> hides 加载下一页 and allows 清除筛选.
+          await tester.tap(find.byKey(comicPagerFilterEmptyLoadNextButtonKey));
+          await pumpUntil(
+            tester,
+            () => find.textContaining('已加载全部 3 / 3 页').evaluate().isNotEmpty,
+          );
+          expect(page3Calls, 1);
+          expect(
+            find.byKey(comicPagerFilterEmptyLoadNextButtonKey),
+            findsNothing,
+          );
+          expect(find.byKey(comicPagerClearFilterButtonKey), findsOneWidget);
+
+          await tester.tap(find.byKey(comicPagerClearFilterButtonKey));
+          await tester.pump();
+          expect(
+            find.text(mode == PagerControllerMode.stream ? '普通作品一' : '尾页普通作品'),
+            findsOneWidget,
+          );
+
+          expect(tester.takeException(), isNull);
+          await unmountAndDrain(tester);
+        },
+      );
+    }
   });
 }

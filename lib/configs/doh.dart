@@ -23,6 +23,7 @@ Future<void> initDoh() async {
   final saved = await methods.loadProperty(k: dohProviderPropertyKey);
   activeDohProvider = parseDohProvider(saved);
   defaultDohResolver.clearCache();
+  defaultDohResolver.close();
 }
 
 /// Persists [provider] to SQLite `properties`, clears the in-memory DNS cache,
@@ -38,6 +39,7 @@ Future<bool> applyDohProvider(DohProvider provider) async {
   );
   activeDohProvider = provider;
   defaultDohResolver.clearCache();
+  defaultDohResolver.close();
   closeSiteHttpClient();
   closeAccountHttpClient();
   closeImageCacheHttpClients();

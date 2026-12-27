@@ -1139,4 +1139,167 @@ void main() {
       await _unmountAndDrain(tester);
     },
   );
+
+  testWidgets(
+    'completed download supports on-demand integrity check, inline repair banner, mirror switch, healthy confirmation, and offline error handoff',
+    (WidgetTester tester) async {
+      final busy = ValueNotifier<bool>(false);
+      addTearDown(busy.dispose);
+
+      var currentInfo = _makeDownloadInfo(
+        id: 810301,
+        title: '星辰之海：失落的古代遗迹',
+        status: downloads_backend.downloadStatusSuccess,
+        pageCount: 42,
+        pageDown: 42,
+        tags: const <String>['汉化', '全彩'],
+        description: '测试简介内容',
+      );
+      var checkCalls = 0;
+      var repairCalls = 0;
+      var mirrorSwitchCalls = 0;
+      String? lastRepairHost;
+
+      var nextReport = const downloads_backend.DownloadIntegrityReport(
+        comicId: 810301,
+        totalPages: 42,
+        intactPages: 39,
+        missingOrCorruptPageIndices: <int>[6, 17, 30],
+        coverExpected: true,
+        coverIntact: true,
+      );
+
+      await tester.pumpWidget(
+        StyledToast(
+          child: MaterialApp(
+            navigatorObservers: <NavigatorObserver>[routeObserver],
+            home: DownloadInfoScreen(
+              _makeDownloadDto(
+                id: 810301,
+                title: '星辰之海：失落的古代遗迹',
+                status: downloads_backend.downloadStatusSuccess,
+                pageCount: 42,
+                pageDown: 42,
+              ),
+              downloadBusyForTest: busy,
+              loadDownloadInfoForTest: (_) async => currentInfo,
+              loadDownloadSizeForTest: (_) async => 40265318,
+              checkIntegrityForTest: (_) async {
+                checkCalls++;
+                return nextReport;
+              },
+              repairIntegrityForTest: (id, {String? host}) async {
+                repairCalls++;
+                lastRepairHost = host;
+                currentInfo = _makeDownloadInfo(
+                  id: id,
+                  title: '星辰之海：失落的古代遗迹',
+                  status: downloads_backend.downloadStatusPending,
+                  pageCount: 42,
+                  pageDown: 39,
+                );
+                return nextReport;
+              },
+              chooseHostForTest: (_) async {
+                mirrorSwitchCalls++;
+                return true;
+              },
+              loadOfflinePagesForTest: (_) async =>
+                  throw const OfflineDownloadImageException(
+                    'Download comic 810301 page 6 has an empty local path.',
+                  ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      // 1. Trigger offline read error -> inline recovery card offers direct jump to integrity check.
+      await tester.tap(find.text('开始阅读'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(
+        find.byKey(downloadInfoOfflineErrorCheckButtonKey),
+        findsOneWidget,
+      );
+
+      // Tap direct jump button -> runs integrity check and shows amber alert banner.
+      await tester.ensureVisible(
+        find.byKey(downloadInfoOfflineErrorCheckButtonKey),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(downloadInfoOfflineErrorCheckButtonKey));
+      await tester.pump();
+      await tester.pump();
+      expect(checkCalls, 1);
+      expect(find.byKey(downloadInfoIntegrityBannerKey), findsOneWidget);
+      expect(find.text('检测到 3 页缺失或损坏'), findsOneWidget);
+      expect(find.text('39 / 42 页完好'), findsOneWidget);
+      expect(find.textContaining('第 7、18、31 页'), findsOneWidget);
+      expect(find.byKey(downloadInfoRepairIntegrityButtonKey), findsOneWidget);
+      expect(
+        find.byKey(downloadInfoIntegritySwitchMirrorButtonKey),
+        findsOneWidget,
+      );
+
+      // 2. Tap secondary switch-mirror button inside integrity card.
+      await tester.ensureVisible(
+        find.byKey(downloadInfoIntegritySwitchMirrorButtonKey),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(downloadInfoIntegritySwitchMirrorButtonKey));
+      await tester.pump();
+      expect(mirrorSwitchCalls, 1);
+
+      // 3. Tap primary repair button -> invokes selective repair and transitions to live download banner.
+      await tester.ensureVisible(
+        find.byKey(downloadInfoRepairIntegrityButtonKey),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(downloadInfoRepairIntegrityButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(repairCalls, 1);
+      expect(lastRepairHost, isNotNull);
+      expect(find.byKey(downloadInfoStatusBannerKey), findsOneWidget);
+      expect(find.text('39 / 42'), findsOneWidget);
+
+      // 4. After completion, trigger overflow menu check on a healthy comic.
+      currentInfo = _makeDownloadInfo(
+        id: 810301,
+        title: '星辰之海：失落的古代遗迹',
+        status: downloads_backend.downloadStatusSuccess,
+        pageCount: 42,
+        pageDown: 42,
+      );
+      nextReport = const downloads_backend.DownloadIntegrityReport(
+        comicId: 810301,
+        totalPages: 42,
+        intactPages: 42,
+        missingOrCorruptPageIndices: <int>[],
+        coverExpected: true,
+        coverIntact: true,
+      );
+      busy.value = true;
+      busy.value = false;
+      await tester.pump();
+      await tester.pump();
+
+      await tester.tap(find.byKey(downloadInfoMoreMenuButtonKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byKey(downloadInfoCheckIntegrityMenuItemKey), findsOneWidget);
+      await tester.tap(find.byKey(downloadInfoCheckIntegrityMenuItemKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(checkCalls, 2);
+      expect(find.text('本地页面校验通过'), findsOneWidget);
+      expect(find.text('42 / 42 页完好'), findsOneWidget);
+
+      ToastManager().dismissAll(showAnim: false);
+      await tester.pump(const Duration(seconds: 5));
+      await _unmountAndDrain(tester);
+    },
+  );
 }

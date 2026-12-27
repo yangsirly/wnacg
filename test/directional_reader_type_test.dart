@@ -643,19 +643,16 @@ void main() {
           expect(find.text('连续滚动'), findsOneWidget);
           expect(find.text('连续滚动，无页间隙'), findsOneWidget);
 
-          // Open direction dialog and verify typo "从又到左" is fixed to "从右到左".
-          await tester.tap(find.text('阅读方向'));
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 400));
+          // Verify inline direction options (typo "从又到左" is fixed to "从右到左").
           expect(find.text('从又到左'), findsNothing);
-          expect(find.text('从上到下'), findsWidgets);
+          expect(find.text('从上到下'), findsOneWidget);
           expect(find.text('从左到右'), findsOneWidget);
           expect(find.text('从右到左'), findsOneWidget);
 
           // Pick "从左到右": panel must immediately show Gallery & its description!
           await tester.tap(
             find.descendant(
-              of: find.byType(AlertDialog),
+              of: find.byType(SegmentedButton<ReaderDirection>),
               matching: find.text('从左到右'),
             ),
           );
@@ -668,22 +665,15 @@ void main() {
           expect(find.text('逐页翻页'), findsOneWidget);
           expect(find.text('相册逐页翻页，允许黑边'), findsOneWidget);
 
-          // Open mode dialog to verify concise Chinese descriptions for all modes.
-          await tester.tap(find.text('阅读模式'));
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 400));
-          expect(find.text('连续滚动，无页间隙'), findsOneWidget);
-          expect(find.text('相册逐页翻页，允许黑边'), findsWidgets);
-          expect(find.text('连续滚动，支持自由缩放'), findsOneWidget);
-          expect(find.text('双页逐页翻页'), findsOneWidget);
-
-          // Cancel mode dialog without changing -> leftToRight stays gallery.
-          Navigator.of(tester.element(find.byType(SimpleDialog))).pop();
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 300));
+          // Inline mode chips are visible directly without opening a modal dialog.
+          expect(find.byType(SimpleDialog), findsNothing);
+          expect(find.byType(AlertDialog), findsNothing);
+          expect(find.text('连续滚动'), findsOneWidget);
+          expect(find.text('连续滚动（自由缩放）'), findsOneWidget);
+          expect(find.text('双页翻页'), findsOneWidget);
 
           // Close More panel -> reader reloads into horizontal Gallery preserving page 2 & chapter!
-          Navigator.of(tester.element(find.text('阅读方向'))).pop();
+          Navigator.of(tester.element(find.text('阅读设置'))).pop();
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
           await _pumpUntil(
@@ -784,12 +774,9 @@ void main() {
           await tester.tap(find.byIcon(Icons.more_horiz));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
-          await tester.tap(find.text('阅读方向'));
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 400));
           await tester.tap(
             find.descendant(
-              of: find.byType(AlertDialog),
+              of: find.byType(SegmentedButton<ReaderDirection>),
               matching: find.text('从上到下'),
             ),
           );
@@ -1166,12 +1153,9 @@ Future<void> _switchDirectionInMorePanel(
   await tester.tap(find.byIcon(Icons.more_horiz));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 400));
-  await tester.tap(find.text('阅读方向'));
-  await tester.pump();
-  await tester.pump(const Duration(milliseconds: 400));
   await tester.tap(
     find.descendant(
-      of: find.byType(AlertDialog),
+      of: find.byType(SegmentedButton<ReaderDirection>),
       matching: find.text(directionLabel),
     ),
   );
@@ -1182,7 +1166,7 @@ Future<void> _switchDirectionInMorePanel(
         currentReaderType == expectedRestoredType,
   );
   await tester.pump(const Duration(milliseconds: 300));
-  Navigator.of(tester.element(find.text('阅读方向'))).pop();
+  Navigator.of(tester.element(find.text('阅读设置'))).pop();
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 400));
   await _pumpUntil(
@@ -1201,18 +1185,15 @@ Future<void> _switchModeInMorePanel(
   await tester.tap(find.byIcon(Icons.more_horiz));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 400));
-  await tester.tap(find.text('阅读模式'));
-  await tester.pump();
-  await tester.pump(const Duration(milliseconds: 400));
   await tester.tap(
     find.descendant(
-      of: find.byType(SimpleDialog),
+      of: find.byType(ChoiceChip),
       matching: find.text(optionLabel),
     ),
   );
   await _pumpUntil(tester, () => currentReaderType == expectedType);
   await tester.pump(const Duration(milliseconds: 300));
-  Navigator.of(tester.element(find.text('阅读模式'))).pop();
+  Navigator.of(tester.element(find.text('阅读设置'))).pop();
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 400));
   await _pumpUntil(

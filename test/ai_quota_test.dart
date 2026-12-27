@@ -568,20 +568,22 @@ void main() {
         expect(client.statusCalls, 0);
         await tester.tap(find.byType(AiReaderButton));
         await tester.pumpAndSettle();
-        // Opening the panel performs one read-only color status query, zero results/requests.
+        // Opening the panel performs one read-only status query per available feature, zero results/requests.
         expect(client.colorStatusCalls, 1);
-        expect(client.translationStatusCalls, 0);
+        expect(client.translationStatusCalls, 1);
         expect(client.resultCalls, 0);
         expect(client.requestCalls, 0);
 
         await tester.tap(find.byKey(const ValueKey<String>('ai_switch_color')));
         await tester.pumpAndSettle();
 
-        expect(client.statusCalls, 2);
+        expect(client.statusCalls, 3);
         expect(client.requestCalls, 0);
         expect(find.textContaining('剩余额度 80'), findsOneWidget);
-        expect(find.textContaining('进度 14/24 页'), findsOneWidget);
-        expect(find.textContaining('需要消耗 10'), findsOneWidget);
+        expect(
+          find.textContaining('剩余额度 80 · 进度 14/24 页 · 需要消耗 10'),
+          findsOneWidget,
+        );
         expect(find.textContaining('/80'), findsNothing);
 
         // Open confirmation dialog and cancel -> still zero request calls.
@@ -683,7 +685,7 @@ void main() {
               };
             }
             trStatusStep++;
-            if (trStatusStep == 1) {
+            if (trStatusStep <= 2) {
               return const <String, dynamic>{'ok': 0, 'login': 1};
             }
             return const <String, dynamic>{

@@ -50,6 +50,7 @@ void main() {
   tearDown(() async {
     activeDohProvider = DohProvider.off;
     defaultDohResolver.clearCache();
+    defaultDohResolver.close(force: true);
     await closeStorage();
     if (await root.exists()) {
       await root.delete(recursive: true);
@@ -57,13 +58,13 @@ void main() {
   });
 
   testWidgets(
-    'Settings account category shows DoH tile, opens preset picker sheet with WebView note, and persists selection',
+    'Settings network category shows DoH tile, opens preset picker sheet with WebView note, and persists selection',
     (tester) async {
       await tester.pumpWidget(
         MaterialApp(
           theme: lightTheme,
           home: const SettingsCategoryScreen(
-            category: SettingsCategory.account,
+            category: SettingsCategory.network,
           ),
         ),
       );
@@ -182,9 +183,9 @@ void main() {
         'DoH error: DoH returned no valid public IP addresses for example.com',
       );
 
-      expect(errorType(stringifiedError), ERROR_TYPE_DOH);
-      expect(errorType('$typedError'), ERROR_TYPE_DOH);
-      expect(errorType('$wrappedAccountError'), ERROR_TYPE_DOH);
+      expect(errorType(stringifiedError), errorTypeDoh);
+      expect(errorType('$typedError'), errorTypeDoh);
+      expect(errorType('$wrappedAccountError'), errorTypeDoh);
 
       for (final Object error in <Object>[
         typedError,
@@ -380,20 +381,27 @@ void main() {
   );
 
   testWidgets(
-    'SettingsScreen account hub tile subtitle mentions encrypted DNS',
+    'SettingsScreen network hub tile subtitle mentions encrypted DNS and account subtitle omits it',
     (tester) async {
       await tester.pumpWidget(
         MaterialApp(theme: lightTheme, home: const SettingsScreen()),
       );
       await tester.pumpAndSettle();
 
+      final networkTile = find.byKey(settingsCategoryNetworkKey);
+      expect(networkTile, findsOneWidget);
+      expect(
+        find.descendant(
+          of: networkTile,
+          matching: find.text('分流地址、加密 DNS、搜索来源、网络策略与验证重置'),
+        ),
+        findsOneWidget,
+      );
+
       final accountTile = find.byKey(settingsCategoryAccountKey);
       expect(accountTile, findsOneWidget);
       expect(
-        find.descendant(
-          of: accountTile,
-          matching: find.text('登录状态、分流地址、加密 DNS、云同步与本地备份'),
-        ),
+        find.descendant(of: accountTile, matching: find.text('登录状态、云同步与本地备份')),
         findsOneWidget,
       );
     },

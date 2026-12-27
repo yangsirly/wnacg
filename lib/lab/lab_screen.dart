@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/lab/discover/creator_watch_screen.dart';
 import 'package:wnacg/lab/discover/discover_access.dart';
 import 'package:wnacg/lab/discover/discover_screen.dart';
+import 'package:wnacg/screens/settings_search.dart';
 
 // Kept for test symbol compatibility; 阅读偏好 moved out of Lab to FavouriteScreen AppBar.
 const Key labRecommendEntryKey = Key('LAB_RECOMMEND_ENTRY');
@@ -13,11 +15,13 @@ const Key labDiscoverSwitchKey = Key('LAB_DISCOVER_SWITCH');
 const Key labDiscoverErrorKey = Key('LAB_DISCOVER_ERROR');
 
 class LabScreen extends StatefulWidget {
+  final String? highlightSettingId;
   final WidgetBuilder? _discoverBuilderForTest;
   final WidgetBuilder? _creatorWatchBuilderForTest;
 
   const LabScreen({
     super.key,
+    this.highlightSettingId,
     @visibleForTesting WidgetBuilder? discoverBuilderForTest,
     @visibleForTesting WidgetBuilder? creatorWatchBuilderForTest,
   }) : _discoverBuilderForTest = discoverBuilderForTest,
@@ -31,13 +35,50 @@ class _LabScreenState extends State<LabScreen> {
   bool _discoverLoading = true;
   bool _discoverSaving = false;
   String? _discoverError;
+  String? _activeHighlightId;
+  Timer? _highlightTimer;
+  final GlobalKey _discoverSlotKey = GlobalKey();
+  final GlobalKey _creatorWatchSlotKey = GlobalKey();
 
   bool get _discoverBusy => _discoverLoading || _discoverSaving;
 
   @override
   void initState() {
     super.initState();
+    _activeHighlightId = widget.highlightSettingId;
+    if (_activeHighlightId != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final targetKey = _activeHighlightId == 'lab_discover'
+            ? _discoverSlotKey
+            : _activeHighlightId == 'lab_creator_watch'
+            ? _creatorWatchSlotKey
+            : null;
+        final targetContext = targetKey?.currentContext;
+        if (targetContext != null) {
+          final reduceMotion = appShouldReduceMotion(context);
+          Scrollable.ensureVisible(
+            targetContext,
+            alignment: 0.2,
+            duration: reduceMotion
+                ? Duration.zero
+                : const Duration(milliseconds: 260),
+          );
+        }
+        _highlightTimer = Timer(const Duration(milliseconds: 1400), () {
+          if (mounted) {
+            setState(() => _activeHighlightId = null);
+          }
+        });
+      });
+    }
     unawaited(_loadDiscoverState());
+  }
+
+  @override
+  void dispose() {
+    _highlightTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> _loadDiscoverState() async {
@@ -136,60 +177,65 @@ class _LabScreenState extends State<LabScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                  ValueListenableBuilder<bool>(
-                    valueListenable: discoverEnabled,
-                    builder: (BuildContext context, bool enabled, Widget? _) {
-                      if (!enabled) {
-                        return SwitchListTile.adaptive(
-                          key: labDiscoverSwitchKey,
-                          secondary: const Icon(Icons.tune_rounded),
-                          title: const Text('发现筛选'),
-                          subtitle: Text(
-                            _discoverSaving
-                                ? '正在保存...'
-                                : '默认关闭，开启后可筛选已加载的更新与排行',
-                          ),
-                          value: false,
-                          onChanged: _discoverBusy
-                              ? null
-                              : (bool value) => _toggleDiscover(value),
-                        );
-                      }
-                      return Semantics(
-                        container: true,
-                        child: ListTile(
-                          key: labDiscoverEntryKey,
-                          leading: const Icon(Icons.tune_rounded),
-                          title: const Text('发现筛选'),
-                          subtitle: Text(
-                            _discoverSaving ? '正在保存...' : '已开启，点按进入关键词订阅与筛选',
-                          ),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Tooltip(
-                                message: '关闭发现筛选',
-                                child: Semantics(
-                                  label: '关闭发现筛选',
-                                  child: Switch.adaptive(
-                                    key: labDiscoverSwitchKey,
-                                    value: true,
-                                    onChanged: _discoverBusy
-                                        ? null
-                                        : (bool value) =>
-                                              _toggleDiscover(value),
+                  SettingsHighlightContainer(
+                    key: _discoverSlotKey,
+                    settingId: 'lab_discover',
+                    highlighted: _activeHighlightId == 'lab_discover',
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: discoverEnabled,
+                      builder: (BuildContext context, bool enabled, Widget? _) {
+                        if (!enabled) {
+                          return SwitchListTile.adaptive(
+                            key: labDiscoverSwitchKey,
+                            secondary: const Icon(Icons.tune_rounded),
+                            title: const Text('发现筛选'),
+                            subtitle: Text(
+                              _discoverSaving
+                                  ? '正在保存...'
+                                  : '默认关闭，开启后可筛选已加载的更新与排行',
+                            ),
+                            value: false,
+                            onChanged: _discoverBusy
+                                ? null
+                                : (bool value) => _toggleDiscover(value),
+                          );
+                        }
+                        return Semantics(
+                          container: true,
+                          child: ListTile(
+                            key: labDiscoverEntryKey,
+                            leading: const Icon(Icons.tune_rounded),
+                            title: const Text('发现筛选'),
+                            subtitle: Text(
+                              _discoverSaving ? '正在保存...' : '已开启，点按进入关键词订阅与筛选',
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Tooltip(
+                                  message: '关闭发现筛选',
+                                  child: Semantics(
+                                    label: '关闭发现筛选',
+                                    child: Switch.adaptive(
+                                      key: labDiscoverSwitchKey,
+                                      value: true,
+                                      onChanged: _discoverBusy
+                                          ? null
+                                          : (bool value) =>
+                                                _toggleDiscover(value),
+                                    ),
                                   ),
                                 ),
-                              ),
-                              const Icon(Icons.chevron_right),
-                            ],
+                                const Icon(Icons.chevron_right),
+                              ],
+                            ),
+                            onTap: _discoverBusy
+                                ? null
+                                : () => _openDiscover(context),
                           ),
-                          onTap: _discoverBusy
-                              ? null
-                              : () => _openDiscover(context),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
                   if (_discoverError != null)
                     Padding(
@@ -203,15 +249,20 @@ class _LabScreenState extends State<LabScreen> {
                       ),
                     ),
                   const Divider(height: 1),
-                  Semantics(
-                    container: true,
-                    child: ListTile(
-                      key: labCreatorWatchEntryKey,
-                      leading: const Icon(Icons.people_outline),
-                      title: const Text('画师关注'),
-                      subtitle: const Text('关注画师名称与别名，查看标题匹配候选'),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => _openCreatorWatch(context),
+                  SettingsHighlightContainer(
+                    key: _creatorWatchSlotKey,
+                    settingId: 'lab_creator_watch',
+                    highlighted: _activeHighlightId == 'lab_creator_watch',
+                    child: Semantics(
+                      container: true,
+                      child: ListTile(
+                        key: labCreatorWatchEntryKey,
+                        leading: const Icon(Icons.people_outline),
+                        title: const Text('画师关注'),
+                        subtitle: const Text('关注画师名称与别名，查看标题匹配候选'),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => _openCreatorWatch(context),
+                      ),
                     ),
                   ),
                 ],

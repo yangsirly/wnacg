@@ -509,7 +509,7 @@ void main() {
         findsOneWidget,
       );
 
-      // Column dialog exposes strictly 1..3 columns and persists selection.
+      // Column dialog exposes 自动 and 1..6 columns and persists selection.
       await tester.tap(columnTile);
       await tester.pumpAndSettle();
       final colDialog = find.byType(AlertDialog);
@@ -519,10 +519,10 @@ void main() {
       );
       expect(
         colOptions.map((option) => (option.title as Text).data),
-        equals(<String>['1', '2', '3']),
+        equals(<String>['自动', '1 列', '2 列', '3 列', '4 列', '5 列', '6 列']),
       );
       await tester.tap(
-        find.descendant(of: colDialog, matching: find.text('3')),
+        find.descendant(of: colDialog, matching: find.text('3 列')),
       );
       await pumpUntil(tester, () => pagerColumnNumber == 3);
       await tester.pumpAndSettle();
@@ -637,7 +637,7 @@ void main() {
 
       await tester.tap(find.byKey(settingsPagerColumnNumberKey));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('3'));
+      await tester.tap(find.text('3 列'));
       await pumpUntil(tester, () => pagerColumnNumber == 3);
       await tester.pumpAndSettle();
       expect(gridColumns(), 3);

@@ -27,6 +27,7 @@ class CloudSyncController extends CloudSyncScreenModel {
     required CloudSyncClock clock,
     required CloudSyncConnectivity connectivity,
     required this.loginReader,
+    this.accountScopeProvider,
     http.Client? httpClient,
     http.Client Function()? httpClientFactory,
     CloudSyncCryptoWorker? cryptoWorker,
@@ -40,6 +41,7 @@ class CloudSyncController extends CloudSyncScreenModel {
   final CloudSyncSecretStore secrets;
   final CloudSyncLocalStore local;
   final Future<CloudSyncLogin> Function() loginReader;
+  final String? Function()? accountScopeProvider;
   final CloudSyncScheduler scheduler;
   final bool automatic;
   final CloudSyncClock _clock;
@@ -49,11 +51,14 @@ class CloudSyncController extends CloudSyncScreenModel {
 
   Timer? _timer;
   bool _flushing = false;
+  int _sessionEpoch = 0;
+  String? _activeScope;
   Future<void> _applyLock = Future<void>.value();
   Uint8List? _dataKey;
   Uint8List _wrappedKey = Uint8List(0);
   Uint8List? _pendingDataKey;
   Uint8List _pendingWrappedKey = Uint8List(0);
+  String? _pendingRecoveryCode;
   final Map<String, int> _revs = <String, int>{};
   final Map<String, int> _syncedAt = <String, int>{};
   final Map<String, String> _errors = <String, String>{};
@@ -85,6 +90,10 @@ class CloudSyncController extends CloudSyncScreenModel {
   bool needsRecoveryConfirm = false;
 
   @override
+  bool get canOverwriteCloud =>
+      !needsRecoveryConfirm && (enabled || _pendingDataKey != null);
+
+  @override
   String? message;
 
   @override
@@ -101,17 +110,109 @@ class CloudSyncController extends CloudSyncScreenModel {
 
   @override
   Future<void> load() async {
+    final capturedEpoch = _sessionEpoch;
     final login = await loginReader();
+    if (_sessionEpoch != capturedEpoch) {
+      return;
+    }
+    final nextScope = _resolveScopeForLogin(login);
+    if (_activeScope != nextScope) {
+      _resetInMemoryState(nextScope: nextScope);
+    }
     loggedIn = login.loggedIn;
     nicename = login.nicename;
     if (busy || _flushing) {
       notifyListeners();
       return;
     }
-    final snapshot = await local.read();
-    _readMeta(snapshot.properties[cloudSyncDeviceMetaKey]);
-    await _readSecrets();
-    if (automatic && enabled && !needsRecoveryConfirm) {
+    if (accountScopeProvider != null && (!loggedIn || _activeScope == null)) {
+      _timer?.cancel();
+      _timer = null;
+      scheduler.reset();
+      enabled = false;
+      ready = true;
+      _publishBuckets();
+      notifyListeners();
+      return;
+    }
+    final deviceMeta = await local.readDeviceMeta();
+    if (_sessionEpoch != capturedEpoch) {
+      return;
+    }
+    _readMeta(deviceMeta);
+    await _readSecrets(scope: _activeScope);
+    if (_sessionEpoch != capturedEpoch) {
+      return;
+    }
+    if (automatic && enabled && !needsRecoveryConfirm && loggedIn) {
+      _armWrites();
+      _ensureTimer();
+    }
+    ready = true;
+    _publishBuckets();
+    notifyListeners();
+  }
+
+  /// Marks [buckets] dirty after a local storage commit so background sync
+  /// uploads only the affected buckets after the scheduler debounce window.
+  void noteLocalWrite(Iterable<String> buckets) {
+    if (!enabled || needsRecoveryConfirm || !loggedIn) {
+      return;
+    }
+    if (accountScopeProvider != null &&
+        _normalizeScope(accountScopeProvider!()) == null) {
+      return;
+    }
+    final now = _clock.now();
+    var noted = false;
+    for (final bucket in buckets) {
+      if (cloudSyncBucketNames.contains(bucket)) {
+        scheduler.noteWrite(bucket, at: now);
+        noted = true;
+      }
+    }
+    if (noted) {
+      _ensureTimer();
+    }
+  }
+
+  /// Cancels pending timers, stops in-flight uploads for the outgoing account,
+  /// clears in-memory sync state, and reloads sync state for the incoming
+  /// account scope (if signed in).
+  Future<void> handleAccountSessionChanged({
+    String? previousScope,
+    String? nextScope,
+  }) async {
+    _sessionEpoch++;
+    final normalizedNext = _normalizeScope(nextScope);
+    _resetInMemoryState(nextScope: normalizedNext);
+    if (normalizedNext == null) {
+      loggedIn = false;
+      nicename = null;
+      ready = true;
+      _publishBuckets();
+      notifyListeners();
+      return;
+    }
+    final capturedEpoch = _sessionEpoch;
+    final login = await loginReader();
+    if (_sessionEpoch != capturedEpoch) {
+      return;
+    }
+    loggedIn = login.loggedIn;
+    nicename = login.nicename;
+    final resolvedScope = _resolveScopeForLogin(login) ?? normalizedNext;
+    _activeScope = resolvedScope;
+    final deviceMeta = await local.readDeviceMeta();
+    if (_sessionEpoch != capturedEpoch) {
+      return;
+    }
+    _readMeta(deviceMeta);
+    await _readSecrets(scope: _activeScope);
+    if (_sessionEpoch != capturedEpoch) {
+      return;
+    }
+    if (automatic && enabled && !needsRecoveryConfirm && loggedIn) {
       _armWrites();
       _ensureTimer();
     }
@@ -186,18 +287,17 @@ class CloudSyncController extends CloudSyncScreenModel {
         if (remoteBuckets.isNotEmpty) {
           _pendingDataKey = randomKey;
           _pendingWrappedKey = wrapped;
+          _pendingRecoveryCode = code;
           error = _cloudKeyMismatchRandomMessage;
           message = null;
           return;
         }
-        await secrets.write(cloudSyncDataKeyName, base64Encode(randomKey));
-        await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
-        _dataKey = randomKey;
-        _wrappedKey = wrapped;
-        _clearPendingKey();
-        recoveryCode = code;
-        needsRecoveryConfirm = true;
-        enabled = true;
+        await _commitActiveKey(
+          dataKey: randomKey,
+          wrappedKey: wrapped,
+          recoveryCode: code,
+          needsRecoveryConfirm: true,
+        );
         await _persistMeta();
       } catch (error) {
         message = null;
@@ -261,19 +361,17 @@ class CloudSyncController extends CloudSyncScreenModel {
             );
             _pendingDataKey = candidateKey;
             _pendingWrappedKey = candidateWrapped;
+            _pendingRecoveryCode = null;
             throw const CloudSyncCryptoException(
               _cloudKeyMismatchPassphraseMessage,
             );
           }
-          await secrets.write(cloudSyncDataKeyName, base64Encode(unwrapped));
-          await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
-          _dataKey = unwrapped;
-          _wrappedKey = wrapped;
-          _clearPendingKey();
-          this.recoveryCode = null;
-          needsRecoveryConfirm = false;
-          enabled = true;
-          await _pullAll(uploadMerged: true, client: client);
+          await _commitActiveKey(dataKey: unwrapped, wrappedKey: wrapped);
+          await _pullAll(
+            uploadMerged: true,
+            client: client,
+            prefetchedRemoteBuckets: remoteBuckets,
+          );
           reusedRemote = true;
         });
         if (reusedRemote) {
@@ -290,14 +388,7 @@ class CloudSyncController extends CloudSyncScreenModel {
         dataKey: key,
         secret: trimmed,
       );
-      await secrets.write(cloudSyncDataKeyName, base64Encode(key));
-      await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
-      _dataKey = key;
-      _wrappedKey = wrapped;
-      _clearPendingKey();
-      this.recoveryCode = null;
-      needsRecoveryConfirm = false;
-      enabled = true;
+      await _commitActiveKey(dataKey: key, wrappedKey: wrapped);
       await _persistMeta();
       _armWrites();
       _ensureTimer();
@@ -356,14 +447,7 @@ class CloudSyncController extends CloudSyncScreenModel {
             secret: trimmed,
           );
         }
-        await secrets.write(cloudSyncDataKeyName, base64Encode(key));
-        await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
-        _dataKey = key;
-        _wrappedKey = wrapped;
-        _clearPendingKey();
-        needsRecoveryConfirm = false;
-        recoveryCode = null;
-        enabled = true;
+        await _commitActiveKey(dataKey: key, wrappedKey: wrapped);
         await _pullAll(uploadMerged: true, client: client);
       });
       message = isFormattedRecoveryCode(code.trim())
@@ -380,21 +464,23 @@ class CloudSyncController extends CloudSyncScreenModel {
       }
       validateCloudSyncBaseUrl(serverUrl);
       await _readSecrets();
+      String? pendingRandomRecoveryCode;
       if (_dataKey == null && _pendingDataKey != null) {
         final key = _pendingDataKey!;
         final wrapped = _pendingWrappedKey;
-        await secrets.write(cloudSyncDataKeyName, base64Encode(key));
-        if (wrapped.isNotEmpty) {
-          await secrets.write(cloudSyncWrappedKeyName, base64Encode(wrapped));
-        }
-        _dataKey = key;
-        _wrappedKey = wrapped;
-        _clearPendingKey();
-        recoveryCode = null;
-        needsRecoveryConfirm = false;
-        enabled = true;
+        pendingRandomRecoveryCode = _pendingRecoveryCode;
+        await _commitActiveKey(
+          dataKey: key,
+          wrappedKey: wrapped,
+          recoveryCode: pendingRandomRecoveryCode,
+          needsRecoveryConfirm: pendingRandomRecoveryCode != null,
+        );
       }
-      await _requireReadyConfig();
+      if (pendingRandomRecoveryCode == null) {
+        await _requireReadyConfig();
+      } else {
+        await _requireKey();
+      }
       await _withClient((client) async {
         await _ensureSession(client: client);
         final remoteBuckets = await _probeCloudBuckets(client);
@@ -431,12 +517,24 @@ class CloudSyncController extends CloudSyncScreenModel {
           dataKey: _dataKey!,
           wrappedKey: _wrappedKey,
         );
-        try {
-          for (final input in toSeal) {
-            final name = input.bucket;
-            final prepared = sealedMap[name]!;
-            var rev = remoteBuckets[name]?.rev ?? 0;
-            var retries = 0;
+        final historyUploads = <String>[];
+        final otherUploads = <String>[];
+        for (final input in toSeal) {
+          if (input.bucket == 'history') {
+            historyUploads.add(input.bucket);
+          } else {
+            otherUploads.add(input.bucket);
+          }
+        }
+
+        Object? firstError;
+        var stopRequested = false;
+
+        Future<void> uploadBucket(String name) async {
+          final prepared = sealedMap[name]!;
+          var rev = remoteBuckets[name]?.rev ?? 0;
+          var retries = 0;
+          try {
             while (true) {
               try {
                 final saved = await client.putBucket(
@@ -452,7 +550,7 @@ class CloudSyncController extends CloudSyncScreenModel {
                     : _clock.now().millisecondsSinceEpoch;
                 _digests[name] = prepared.digest;
                 _errors.remove(name);
-                break;
+                return;
               } on CloudSyncConflict catch (conflict) {
                 if (retries >= cloudSyncConflictRetries) {
                   _errors[name] = '连续冲突已停止，本地修改还在';
@@ -462,6 +560,30 @@ class CloudSyncController extends CloudSyncScreenModel {
                 rev = conflict.remote.rev;
               }
             }
+          } catch (error) {
+            _errors[name] = _describeError(error);
+            firstError ??= error;
+            stopRequested = true;
+          }
+        }
+
+        try {
+          await Future.wait(<Future<void>>[
+            _runBoundedPool(
+              otherUploads,
+              concurrency: cloudSyncBucketUploadConcurrency,
+              shouldStop: () => stopRequested,
+              task: uploadBucket,
+            ),
+            _runBoundedPool(
+              historyUploads,
+              concurrency: cloudSyncHistoryUploadConcurrency,
+              shouldStop: () => stopRequested,
+              task: uploadBucket,
+            ),
+          ]);
+          if (firstError != null) {
+            throw firstError!;
           }
         } finally {
           await _persistMeta();
@@ -502,7 +624,10 @@ class CloudSyncController extends CloudSyncScreenModel {
         );
         _dataKey = key;
         _clearPendingKey();
-        await secrets.write(cloudSyncDataKeyName, base64Encode(key));
+        await secrets.write(
+          _secretKey(cloudSyncDataKeyName),
+          base64Encode(key),
+        );
         needsRecoveryConfirm = false;
         enabled = true;
         await _pullAll(uploadMerged: true, client: client);
@@ -562,15 +687,15 @@ class CloudSyncController extends CloudSyncScreenModel {
     message = null;
     try {
       if (serverUrl.isNotEmpty &&
-          await secrets.read(cloudSyncTokenName) != null) {
+          await secrets.read(_secretKey(cloudSyncTokenName)) != null) {
         await _withClient((client) => client.deleteSession());
       }
     } catch (_) {
       message = '云端会话没有删掉，本机同步凭证已清除';
     }
-    await secrets.delete(cloudSyncTokenName);
-    await secrets.delete(cloudSyncDataKeyName);
-    await secrets.delete(cloudSyncWrappedKeyName);
+    await secrets.delete(_secretKey(cloudSyncTokenName));
+    await secrets.delete(_secretKey(cloudSyncDataKeyName));
+    await secrets.delete(_secretKey(cloudSyncWrappedKeyName));
     _dataKey = null;
     _wrappedKey = Uint8List(0);
     _clearPendingKey();
@@ -605,14 +730,24 @@ class CloudSyncController extends CloudSyncScreenModel {
     if (due.isEmpty) {
       return;
     }
+    final capturedEpoch = _sessionEpoch;
     _flushing = true;
     var metaDirty = false;
     try {
       await _requireReadyConfig();
+      if (_sessionEpoch != capturedEpoch) {
+        return;
+      }
       await _withClient((client) async {
         await _ensureSession(client: client);
+        if (_sessionEpoch != capturedEpoch) {
+          return;
+        }
         final dueSet = due.toSet();
         final snapshot = await local.read(buckets: dueSet);
+        if (_sessionEpoch != capturedEpoch) {
+          return;
+        }
         final exported = exportCloudSyncBuckets(
           properties: snapshot.properties,
           history: snapshot.history,
@@ -620,6 +755,9 @@ class CloudSyncController extends CloudSyncScreenModel {
           nowMs: _clock.now().millisecondsSinceEpoch,
           bucketNames: dueSet,
         );
+        if (_sessionEpoch != capturedEpoch) {
+          return;
+        }
         _stamps = exported.stamps;
         metaDirty = true;
         await _pushBucketsBatch(
@@ -631,9 +769,13 @@ class CloudSyncController extends CloudSyncScreenModel {
           clearDigestsBeforeSeal: false,
           isolateNonAuthErrors: true,
           reportScheduler: true,
+          expectedEpoch: capturedEpoch,
         );
       });
     } catch (error) {
+      if (_sessionEpoch != capturedEpoch) {
+        return;
+      }
       final message = await _handleError(error);
       for (final name in due) {
         scheduler.noteFailure(name);
@@ -642,12 +784,15 @@ class CloudSyncController extends CloudSyncScreenModel {
       metaDirty = true;
     } finally {
       try {
-        if (metaDirty) {
-          await _persistMeta();
+        if (metaDirty && _sessionEpoch == capturedEpoch) {
+          await _persistMeta(expectedEpoch: capturedEpoch);
         }
       } finally {
         _flushing = false;
       }
+    }
+    if (_sessionEpoch != capturedEpoch) {
+      return;
     }
     _publishBuckets();
     notifyListeners();
@@ -678,7 +823,7 @@ class CloudSyncController extends CloudSyncScreenModel {
 
   Future<String> _handleError(Object error) async {
     if (_isAuthError(error)) {
-      await secrets.delete(cloudSyncTokenName);
+      await secrets.delete(_secretKey(cloudSyncTokenName));
     }
     return _describeError(error);
   }
@@ -726,17 +871,38 @@ class CloudSyncController extends CloudSyncScreenModel {
   }
 
   Future<void> _ensureSession({CloudSyncClient? client}) async {
-    final existing = await secrets.read(cloudSyncTokenName);
-    if (existing != null && existing.isNotEmpty) {
-      client?.cacheToken(existing);
-      return;
+    final currentScope = _normalizeScope(accountScopeProvider?.call());
+    if (accountScopeProvider != null && currentScope == null) {
+      throw const CloudSyncProtocolException('请先登录 wnacg 官网');
+    }
+    final effectiveScope = currentScope ?? _activeScope;
+    final scopeChanged =
+        currentScope != null &&
+        _activeScope != null &&
+        currentScope != _activeScope;
+    if (scopeChanged) {
+      _activeScope = currentScope;
+    }
+    if (!scopeChanged) {
+      final existing = await secrets.read(
+        _secretKey(cloudSyncTokenName, scope: effectiveScope),
+      );
+      if (existing != null && existing.isNotEmpty) {
+        client?.cacheToken(existing);
+        return;
+      }
     }
     final login = await loginReader();
     loggedIn = login.loggedIn;
     nicename = login.nicename;
-    if (!login.loggedIn || login.origin == null || login.cookie == null) {
+    final loginScope = _resolveScopeForLogin(login);
+    if (!login.loggedIn ||
+        login.origin == null ||
+        login.cookie == null ||
+        (accountScopeProvider != null && loginScope == null)) {
       throw const CloudSyncProtocolException('请先登录 wnacg 官网');
     }
+    _activeScope = loginScope;
     Future<CloudSyncSessionGrant> open(CloudSyncClient activeClient) {
       return activeClient.openSession(
         origin: login.origin!,
@@ -746,7 +912,10 @@ class CloudSyncController extends CloudSyncScreenModel {
 
     final grant = client != null ? await open(client) : await _withClient(open);
     client?.cacheToken(grant.token);
-    await secrets.write(cloudSyncTokenName, grant.token);
+    await secrets.write(
+      _secretKey(cloudSyncTokenName, scope: loginScope),
+      grant.token,
+    );
   }
 
   Future<void> _pushBucketsBatch({
@@ -758,6 +927,7 @@ class CloudSyncController extends CloudSyncScreenModel {
     required bool clearDigestsBeforeSeal,
     required bool isolateNonAuthErrors,
     required bool reportScheduler,
+    int? expectedEpoch,
   }) async {
     final toSeal = <CloudSyncSealDocumentInput>[];
     final docsByBucket = <String, Map<String, Object?>>{};
@@ -857,7 +1027,7 @@ class CloudSyncController extends CloudSyncScreenModel {
             stopRequested = true;
             if (!tokenDeleted) {
               tokenDeleted = true;
-              await secrets.delete(cloudSyncTokenName);
+              await secrets.delete(_secretKey(cloudSyncTokenName));
             }
           }
         } else {
@@ -871,13 +1041,17 @@ class CloudSyncController extends CloudSyncScreenModel {
       _runBoundedPool(
         otherUploads,
         concurrency: cloudSyncBucketUploadConcurrency,
-        shouldStop: () => stopRequested,
+        shouldStop: () =>
+            stopRequested ||
+            (expectedEpoch != null && _sessionEpoch != expectedEpoch),
         task: runBucket,
       ),
       _runBoundedPool(
         historyUploads,
         concurrency: cloudSyncHistoryUploadConcurrency,
-        shouldStop: () => stopRequested,
+        shouldStop: () =>
+            stopRequested ||
+            (expectedEpoch != null && _sessionEpoch != expectedEpoch),
         task: runBucket,
       ),
     ]);
@@ -943,6 +1117,7 @@ class CloudSyncController extends CloudSyncScreenModel {
   Future<void> _pullAll({
     required bool uploadMerged,
     CloudSyncClient? client,
+    Map<String, CloudSyncRemoteBucket>? prefetchedRemoteBuckets,
   }) async {
     Future<void> run(CloudSyncClient activeClient) async {
       final snapshot = await local.read();
@@ -967,26 +1142,20 @@ class CloudSyncController extends CloudSyncScreenModel {
         }
 
         final fetched = <String, CloudSyncRemoteBucket>{};
-        Object? firstFetchError;
-        var stopFetch = false;
-        await _runBoundedPool(
-          fetchBuckets,
-          concurrency: cloudSyncBucketDownloadConcurrency,
-          shouldStop: () => stopFetch,
-          task: (name) async {
-            try {
-              final remoteBucket = await activeClient.getBucket(name);
-              if (remoteBucket != null) {
-                fetched[name] = remoteBucket;
-              }
-            } catch (error) {
-              firstFetchError ??= error;
-              stopFetch = true;
+        if (prefetchedRemoteBuckets != null) {
+          for (final name in fetchBuckets) {
+            final remoteBucket = prefetchedRemoteBuckets[name];
+            if (remoteBucket != null) {
+              fetched[name] = remoteBucket;
             }
-          },
-        );
-        if (firstFetchError != null) {
-          throw firstFetchError!;
+          }
+        } else {
+          fetched.addAll(
+            await _fetchRemoteBuckets(
+              activeClient,
+              bucketNames: fetchBuckets,
+            ),
+          );
         }
 
         final openInputs = <CloudSyncOpenDocumentInput>[
@@ -1009,7 +1178,7 @@ class CloudSyncController extends CloudSyncScreenModel {
             _wrappedKey = opened.wrappedKey;
             unawaited(
               secrets.write(
-                cloudSyncWrappedKeyName,
+                _secretKey(cloudSyncWrappedKeyName),
                 base64Encode(opened.wrappedKey),
               ),
             );
@@ -1060,25 +1229,52 @@ class CloudSyncController extends CloudSyncScreenModel {
     }
   }
 
+  Future<void> _commitActiveKey({
+    required Uint8List dataKey,
+    required Uint8List wrappedKey,
+    String? recoveryCode,
+    bool needsRecoveryConfirm = false,
+  }) async {
+    await secrets.write(
+      _secretKey(cloudSyncDataKeyName),
+      base64Encode(dataKey),
+    );
+    if (wrappedKey.isNotEmpty) {
+      await secrets.write(
+        _secretKey(cloudSyncWrappedKeyName),
+        base64Encode(wrappedKey),
+      );
+    }
+    _dataKey = dataKey;
+    _wrappedKey = wrappedKey;
+    _clearPendingKey();
+    this.recoveryCode = recoveryCode;
+    this.needsRecoveryConfirm = needsRecoveryConfirm;
+    enabled = true;
+  }
+
   void _clearPendingKey() {
     _pendingDataKey = null;
     _pendingWrappedKey = Uint8List(0);
+    _pendingRecoveryCode = null;
   }
 
-  Future<Map<String, CloudSyncRemoteBucket>> _probeCloudBuckets(
-    CloudSyncClient client,
-  ) async {
+  Future<Map<String, CloudSyncRemoteBucket>> _fetchRemoteBuckets(
+    CloudSyncClient client, {
+    List<String> bucketNames = cloudSyncBucketNames,
+    bool requirePositiveRev = false,
+  }) async {
     final fetched = <String, CloudSyncRemoteBucket>{};
     Object? firstError;
     var stop = false;
     await _runBoundedPool(
-      cloudSyncBucketNames,
+      bucketNames,
       concurrency: cloudSyncBucketDownloadConcurrency,
       shouldStop: () => stop,
       task: (name) async {
         try {
           final remote = await client.getBucket(name);
-          if (remote != null && remote.rev > 0) {
+          if (remote != null && (!requirePositiveRev || remote.rev > 0)) {
             fetched[name] = remote;
           }
         } catch (error) {
@@ -1093,11 +1289,17 @@ class CloudSyncController extends CloudSyncScreenModel {
     return fetched;
   }
 
-  Future<Uint8List> _peekWrappedKeyFromBuckets(
-    Map<String, CloudSyncRemoteBucket> remoteBuckets,
+  Future<Map<String, CloudSyncRemoteBucket>> _probeCloudBuckets(
+    CloudSyncClient client,
+  ) {
+    return _fetchRemoteBuckets(client, requirePositiveRev: true);
+  }
+
+  Future<Uint8List> _peekFirstWrappedKey(
+    FutureOr<CloudSyncRemoteBucket?> Function(String name) loadBucket,
   ) async {
     for (final name in cloudSyncBucketNames) {
-      final remote = remoteBuckets[name];
+      final remote = await loadBucket(name);
       if (remote == null) {
         continue;
       }
@@ -1113,23 +1315,15 @@ class CloudSyncController extends CloudSyncScreenModel {
     return Uint8List(0);
   }
 
+  Future<Uint8List> _peekWrappedKeyFromBuckets(
+    Map<String, CloudSyncRemoteBucket> remoteBuckets,
+  ) {
+    return _peekFirstWrappedKey((name) => remoteBuckets[name]);
+  }
+
   Future<Uint8List> _wrappedKeyFromCloud({CloudSyncClient? client}) async {
-    Future<Uint8List> run(CloudSyncClient activeClient) async {
-      for (final name in cloudSyncBucketNames) {
-        final remote = await activeClient.getBucket(name);
-        if (remote == null) {
-          continue;
-        }
-        try {
-          final raw = await _cryptoWorker.peekWrappedKey(remote.ciphertext);
-          if (raw.isNotEmpty) {
-            return raw;
-          }
-        } on CloudSyncCryptoException {
-          continue;
-        }
-      }
-      return Uint8List(0);
+    Future<Uint8List> run(CloudSyncClient activeClient) {
+      return _peekFirstWrappedKey(activeClient.getBucket);
     }
 
     if (client != null) {
@@ -1150,7 +1344,10 @@ class CloudSyncController extends CloudSyncScreenModel {
     if (_wrappedKey.isEmpty && opened.wrappedKey.isNotEmpty) {
       _wrappedKey = opened.wrappedKey;
       unawaited(
-        secrets.write(cloudSyncWrappedKeyName, base64Encode(opened.wrappedKey)),
+        secrets.write(
+          _secretKey(cloudSyncWrappedKeyName),
+          base64Encode(opened.wrappedKey),
+        ),
       );
     }
     return opened.document;
@@ -1194,13 +1391,16 @@ class CloudSyncController extends CloudSyncScreenModel {
   Future<T> _withClient<T>(
     Future<T> Function(CloudSyncClient client) action,
   ) async {
+    final capturedScope =
+        _normalizeScope(accountScopeProvider?.call()) ?? _activeScope;
     final createdHttpClient = _httpClient == null
         ? _httpClientFactory?.call()
         : null;
     final client = CloudSyncClient(
       baseUrl: serverUrl,
       httpClient: _httpClient ?? createdHttpClient,
-      tokenReader: () => secrets.read(cloudSyncTokenName),
+      tokenReader: () =>
+          secrets.read(_secretKey(cloudSyncTokenName, scope: capturedScope)),
       cryptoRunner: _cryptoWorker.runner,
     );
     try {
@@ -1211,14 +1411,120 @@ class CloudSyncController extends CloudSyncScreenModel {
     }
   }
 
-  Future<void> _readSecrets() async {
-    final key = await secrets.read(cloudSyncDataKeyName);
-    final wrapped = await secrets.read(cloudSyncWrappedKeyName);
+  String? _normalizeScope(String? scope) {
+    final trimmed = scope?.trim();
+    if (trimmed == null || trimmed.isEmpty) {
+      return null;
+    }
+    return trimmed;
+  }
+
+  String? _resolveScopeForLogin(CloudSyncLogin login) {
+    if (!login.loggedIn) {
+      return null;
+    }
+    return _normalizeScope(login.accountScope) ??
+        _normalizeScope(accountScopeProvider?.call());
+  }
+
+  String _secretKey(String name, {String? scope}) {
+    return cloudSyncScopedSecretSuffix(
+      name,
+      accountScope: scope ?? _activeScope,
+    );
+  }
+
+  void _resetInMemoryState({required String? nextScope}) {
+    _timer?.cancel();
+    _timer = null;
+    scheduler.reset();
+    _activeScope = nextScope;
+    _dataKey = null;
+    _wrappedKey = Uint8List(0);
+    _clearPendingKey();
+    _revs.clear();
+    _syncedAt.clear();
+    _errors.clear();
+    _digests.clear();
+    _stamps = const CloudSyncStampBook();
+    serverUrl = '';
+    enabled = false;
+    needsRecoveryConfirm = false;
+    recoveryCode = null;
+    pairCode = null;
+    viewLogCleanNotice = null;
+    message = null;
+    error = null;
+  }
+
+  Future<void> _migrateLegacySecretsIfNeeded(String scope) async {
+    final scopedDataKey = await secrets.read(
+      _secretKey(cloudSyncDataKeyName, scope: scope),
+    );
+    final scopedWrappedKey = await secrets.read(
+      _secretKey(cloudSyncWrappedKeyName, scope: scope),
+    );
+    final scopedToken = await secrets.read(
+      _secretKey(cloudSyncTokenName, scope: scope),
+    );
+    if ((scopedDataKey != null && scopedDataKey.isNotEmpty) ||
+        (scopedWrappedKey != null && scopedWrappedKey.isNotEmpty) ||
+        (scopedToken != null && scopedToken.isNotEmpty)) {
+      return;
+    }
+    final legacyDataKey = await secrets.read(cloudSyncDataKeyName);
+    final legacyWrappedKey = await secrets.read(cloudSyncWrappedKeyName);
+    final legacyToken = await secrets.read(cloudSyncTokenName);
+    final hasAnyLegacy =
+        (legacyDataKey != null && legacyDataKey.isNotEmpty) ||
+        (legacyWrappedKey != null && legacyWrappedKey.isNotEmpty) ||
+        (legacyToken != null && legacyToken.isNotEmpty);
+    if (!hasAnyLegacy) {
+      return;
+    }
+    if (legacyDataKey != null && legacyDataKey.isNotEmpty) {
+      await secrets.write(
+        _secretKey(cloudSyncDataKeyName, scope: scope),
+        legacyDataKey,
+      );
+      await secrets.delete(cloudSyncDataKeyName);
+    }
+    if (legacyWrappedKey != null && legacyWrappedKey.isNotEmpty) {
+      await secrets.write(
+        _secretKey(cloudSyncWrappedKeyName, scope: scope),
+        legacyWrappedKey,
+      );
+      await secrets.delete(cloudSyncWrappedKeyName);
+    }
+    if (legacyToken != null && legacyToken.isNotEmpty) {
+      await secrets.write(
+        _secretKey(cloudSyncTokenName, scope: scope),
+        legacyToken,
+      );
+      await secrets.delete(cloudSyncTokenName);
+    }
+  }
+
+  Future<void> _readSecrets({String? scope}) async {
+    final effectiveScope = _normalizeScope(scope ?? _activeScope);
+    if (effectiveScope != null) {
+      await _migrateLegacySecretsIfNeeded(effectiveScope);
+    }
+    final key = await secrets.read(
+      _secretKey(cloudSyncDataKeyName, scope: effectiveScope),
+    );
+    final wrapped = await secrets.read(
+      _secretKey(cloudSyncWrappedKeyName, scope: effectiveScope),
+    );
     if (key != null && key.isNotEmpty) {
       _dataKey = Uint8List.fromList(base64Decode(key));
+    } else {
+      _dataKey = null;
     }
     if (wrapped != null && wrapped.isNotEmpty) {
       _wrappedKey = Uint8List.fromList(base64Decode(wrapped));
+    } else {
+      _wrappedKey = Uint8List(0);
     }
   }
 
@@ -1248,7 +1554,10 @@ class CloudSyncController extends CloudSyncScreenModel {
       ..addAll(_stringMap(meta['digests']));
   }
 
-  Future<void> _persistMeta() async {
+  Future<void> _persistMeta({int? expectedEpoch}) async {
+    if (expectedEpoch != null && _sessionEpoch != expectedEpoch) {
+      return;
+    }
     final meta = <String, Object?>{
       'v': 1,
       'serverUrl': serverUrl,

@@ -33,16 +33,20 @@ void main() {
     };
 
     test('registry counts and shared key coverage match specification', () {
-      expect(portableSettingsKeys.length, 52);
+      expect(portableSettingsKeys.length, 56);
       expect(portableThemeKeys.length, 4);
       expect(portableThemeKeys, contains(portableThemeModeKey));
       expect(deviceLocalBackupPropertyKeys, expectedDeviceLocalKeys);
       expect(portableSettingsKeys, contains(numericSearchSourcePropertyKey));
+      expect(portableSettingsKeys, contains('appearance.pure_black_dark_mode'));
       expect(
         portableSettingsKeys,
         containsAll(<String>[
+          'full_screen_show_battery',
+          'full_screen_show_clock',
           'readerAutoMarginTrimPaged',
           'readerInvertWidePageSplit',
+          'readerNavigatePan',
           'readerRotateWidePages',
           'readerScaleType',
           'readerShowChapterTransition',
@@ -57,8 +61,8 @@ void main() {
         ]),
       );
       expect(cloudSyncSettingsKeys, same(portableSettingsKeys));
-      expect(cloudSyncReadablePropertyKeys.length, 66);
-      expect(localBackupAllowedPropertyKeys.length, 68);
+      expect(cloudSyncReadablePropertyKeys.length, 71);
+      expect(localBackupAllowedPropertyKeys.length, 73);
       expect(
         localBackupAllowedPropertyKeys,
         contains(portableDiscoveryStateKey),
@@ -66,17 +70,14 @@ void main() {
     });
 
     test(
-      'recommend schema key sets stay identical across RecommendStore, portable registry, local backup, and cloud sync',
+      'recommend schema key sets stay identical across RecommendStore, portable registry, and local backup',
       () {
         expect(localBackupRecommendV1RootKeys, same(recommendSchemaV1RootKeys));
-        expect(cloudSyncRecommendV1RootKeys, same(recommendSchemaV1RootKeys));
         expect(localBackupRecommendV2RootKeys, same(recommendSchemaV2RootKeys));
-        expect(cloudSyncRecommendV2RootKeys, same(recommendSchemaV2RootKeys));
         expect(
           localBackupRecommendV2StyleKeys,
           same(recommendSchemaV2StyleKeys),
         );
-        expect(cloudSyncRecommendV2StyleKeys, same(recommendSchemaV2StyleKeys));
         expect(recommendSchemaV1RootKeys, contains('imp'));
         expect(recommendSchemaV2StyleKeys, contains('imp'));
       },

@@ -294,7 +294,7 @@ DownloadFailureDiagnostic classifyDownloadFailure(
     }
   }
 
-  if (error is SocketException || errorType(raw) == ERROR_TYPE_NETWORK) {
+  if (error is SocketException || errorType(raw) == errorTypeNetwork) {
     return DownloadFailureDiagnostic(
       code: 'NETWORK_ERROR',
       message: '网络连接异常，请检查网络或切换分流',
@@ -500,6 +500,58 @@ Future<void> pauseDownloadById({required int id}) {
   return _manager.pauseDownloadById(id: id);
 }
 
+/// Structured read-only integrity report for a single downloaded comic.
+class DownloadIntegrityReport {
+  final int comicId;
+  final int totalPages;
+  final int intactPages;
+  final List<int> missingOrCorruptPageIndices;
+  final bool coverExpected;
+  final bool coverIntact;
+
+  const DownloadIntegrityReport({
+    required this.comicId,
+    required this.totalPages,
+    required this.intactPages,
+    required this.missingOrCorruptPageIndices,
+    required this.coverExpected,
+    required this.coverIntact,
+  });
+
+  /// Number of missing or corrupt pages detected.
+  int get damagedPageCount => missingOrCorruptPageIndices.length;
+
+  /// Whether an expected cover file is missing or corrupt.
+  bool get coverDamaged => coverExpected && !coverIntact;
+
+  /// Whether all expected pages and the cover (when applicable) are intact.
+  bool get isHealthy =>
+      totalPages > 0 &&
+      missingOrCorruptPageIndices.isEmpty &&
+      intactPages == totalPages &&
+      !coverDamaged;
+}
+
+/// Checks local file integrity for comic [id] without mutating files or SQLite
+/// rows. Validates cover and all `download_pages` entries under the per-comic
+/// I/O lock using bounded concurrency.
+Future<DownloadIntegrityReport> checkDownloadIntegrity({required int id}) {
+  return _manager.checkDownloadIntegrity(id: id);
+}
+
+/// Selectively repairs missing or corrupt pages (and cover if needed) for comic
+/// [id] without deleting or overwriting intact page files.
+///
+/// Returns the integrity report inspected prior to scheduling repair. When the
+/// comic is already healthy, this is a no-op and makes zero SQLite or network
+/// changes.
+Future<DownloadIntegrityReport> repairDownloadIntegrity({
+  required int id,
+  String? host,
+}) {
+  return _manager.repairDownloadIntegrity(id: id, host: host);
+}
+
 /// Resumes a paused download (`status == 3`) back to pending (`status == 0`),
 /// refreshing its mirror host to [host] (or the active mirror), cleaning up
 /// partial temp files, and downloading only incomplete pages.
@@ -564,6 +616,18 @@ int get debugDbWriteCountForTest => _manager._dbWriteCount;
 @visibleForTesting
 void resetDebugDbWriteCountForTest() {
   _manager._dbWriteCount = 0;
+}
+
+/// Number of `downloads` table SELECT queries executed by preservation and
+/// resume/enqueue hydration paths since the last reset. Exposed for regression
+/// tests.
+@visibleForTesting
+int get debugDownloadsSelectCountForTest => _manager._downloadsSelectCount;
+
+/// Resets [debugDownloadsSelectCountForTest] to zero for regression tests.
+@visibleForTesting
+void resetDebugDownloadsSelectCountForTest() {
+  _manager._downloadsSelectCount = 0;
 }
 
 /// Computes and caches the on-disk byte size of `dataDir/downloads/<id>`
@@ -781,6 +845,7 @@ class _DownloadManager {
   Future<void>? _dbWriteLock;
   int _stopGeneration = 0;
   int _dbWriteCount = 0;
+  int _downloadsSelectCount = 0;
 
   static const int _sqlInChunkSize = 500;
   static const int _bulkIoConcurrency = 8;
@@ -2025,6 +2090,7 @@ class _DownloadManager {
       if (!_isStorageActive(database)) {
         return;
       }
+      _downloadsSelectCount++;
       final rows = await database.query(
         _downloadsTable,
         columns: const <String>[
@@ -2061,6 +2127,135 @@ class _DownloadManager {
         tagsFetched: fetchedInfo && tags.isNotEmpty,
         pageCount: pageCount > 0 ? pageCount : null,
       );
+    } catch (_) {
+      // Passive preservation must never block download deletion.
+    }
+  }
+
+  Future<void> _preserveDownloadMetadataBatchInTagCache(
+    Database database,
+    List<int> ids,
+  ) async {
+    try {
+      if (ids.isEmpty || !_isStorageActive(database)) {
+        return;
+      }
+      String? cachedFallbackOrigin;
+      String resolveFallbackOrigin() {
+        if (cachedFallbackOrigin != null) {
+          return cachedFallbackOrigin!;
+        }
+        try {
+          final fallbackHost =
+              host_config.activeHostOrNull() ?? host_config.host;
+          cachedFallbackOrigin = normalizeComicTagCacheOrigin(fallbackHost);
+        } catch (_) {
+          cachedFallbackOrigin = '';
+        }
+        return cachedFallbackOrigin!;
+      }
+
+      final taggedByOrigin =
+          <
+            String,
+            Map<int, ({List<String> tags, int? pageCount, int? favoriteCount})>
+          >{};
+      final pageCountOnlyByOrigin = <String, Map<int, int>>{};
+
+      for (var start = 0; start < ids.length; start += _sqlInChunkSize) {
+        if (!_isStorageActive(database)) {
+          return;
+        }
+        final end = start + _sqlInChunkSize < ids.length
+            ? start + _sqlInChunkSize
+            : ids.length;
+        final chunk = ids.sublist(start, end);
+        final placeholders = List<String>.filled(chunk.length, '?').join(',');
+        _downloadsSelectCount++;
+        final rows = await database.query(
+          _downloadsTable,
+          columns: const <String>[
+            'id',
+            'host',
+            'fetched_info',
+            'tags_json',
+            'page_count',
+          ],
+          where: 'id IN ($placeholders)',
+          whereArgs: chunk,
+        );
+        for (final row in rows) {
+          final comicId = _asInt(row['id']);
+          if (comicId <= 0) {
+            continue;
+          }
+          final rowHost = (row['host'] as String?) ?? '';
+          var origin = normalizeComicTagCacheOrigin(rowHost);
+          if (origin.isEmpty) {
+            origin = resolveFallbackOrigin();
+          }
+          if (origin.isEmpty) {
+            continue;
+          }
+          final fetchedInfo = _asInt(row['fetched_info']) != 0;
+          final pageCount = _asInt(row['page_count']);
+          final validPageCount = pageCount > 0 ? pageCount : null;
+          final tagsJson = (row['tags_json'] as String?) ?? '[]';
+          var tags = const <String>[];
+          try {
+            final decoded = jsonDecode(tagsJson);
+            if (decoded is List) {
+              tags = decoded.whereType<String>().toList(growable: false);
+            }
+          } catch (_) {
+            tags = const <String>[];
+          }
+          final tagsFetched = fetchedInfo && tags.isNotEmpty;
+          if (tagsFetched || tags.isNotEmpty) {
+            taggedByOrigin.putIfAbsent(
+              origin,
+              () =>
+                  <
+                    int,
+                    ({List<String> tags, int? pageCount, int? favoriteCount})
+                  >{},
+            )[comicId] = (
+              tags: tags,
+              pageCount: validPageCount,
+              favoriteCount: null,
+            );
+          } else if (validPageCount != null) {
+            pageCountOnlyByOrigin.putIfAbsent(
+              origin,
+              () => <int, int>{},
+            )[comicId] = validPageCount;
+          }
+        }
+      }
+
+      for (final entry in taggedByOrigin.entries) {
+        if (!_isStorageActive(database)) {
+          return;
+        }
+        try {
+          await sharedComicTagCache.putMetadataBatch(entry.key, entry.value);
+        } catch (_) {
+          // Passive tag cache seeding must never block download cleanup.
+        }
+      }
+      for (final entry in pageCountOnlyByOrigin.entries) {
+        if (!_isStorageActive(database)) {
+          return;
+        }
+        try {
+          await sharedComicTagCache.backfillPageCountBatch(
+            entry.key,
+            entry.value,
+          );
+        } catch (_) {
+          // Passive tag cache seeding must never block download cleanup.
+        }
+      }
     } catch (_) {
       // Passive preservation must never block download deletion.
     }
@@ -2218,6 +2413,254 @@ class _DownloadManager {
 
     _syncBusyState();
     _pump();
+  }
+
+  Future<
+    ({
+      String canonicalDataDir,
+      String rawDownloadsDir,
+      String resolvedDownloadsDir,
+    })?
+  >
+  _resolveDownloadsStorageBounds() async {
+    try {
+      final basePath = _boundDataDirPath ?? dataDir.path;
+      final rootDir = Directory(basePath);
+      final rawDataDir = p.normalize(rootDir.absolute.path);
+      final canonicalDataDir = p.normalize(
+        await rootDir.resolveSymbolicLinks(),
+      );
+      final rawDownloadsDir = p.normalize(p.join(rawDataDir, downloadsDirName));
+      final canonicalDownloadsDir = p.normalize(
+        p.join(canonicalDataDir, downloadsDirName),
+      );
+      final downloadsDirType = await FileSystemEntity.type(
+        canonicalDownloadsDir,
+        followLinks: false,
+      );
+      if (downloadsDirType != FileSystemEntityType.directory) {
+        return null;
+      }
+      final resolvedDownloadsDir = p.normalize(
+        await Directory(canonicalDownloadsDir).resolveSymbolicLinks(),
+      );
+      if (!p.isWithin(canonicalDataDir, resolvedDownloadsDir)) {
+        return null;
+      }
+      return (
+        canonicalDataDir: canonicalDataDir,
+        rawDownloadsDir: rawDownloadsDir,
+        resolvedDownloadsDir: resolvedDownloadsDir,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<DownloadIntegrityReport> _inspectComicIntegrityLocked(
+    Database database,
+    int comicId,
+  ) async {
+    final rows = await database.query(
+      _downloadsTable,
+      columns: const <String>[
+        'id',
+        'cover',
+        'cover_download',
+        'cover_path',
+        'fetch_page',
+        'page_count',
+        'deleting',
+      ],
+      where: 'id = ?',
+      whereArgs: <Object?>[comicId],
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      throw StateError('Download comic $comicId was not found.');
+    }
+    final row = rows.first;
+    if (_asBool(row['deleting'])) {
+      throw StateError('Download comic $comicId is being deleted.');
+    }
+
+    final coverUrl = _asString(row['cover']).trim();
+    final coverDownload = _asBool(row['cover_download']);
+    final coverPath = _asString(row['cover_path']);
+    final coverExpected = coverDownload || coverUrl.isNotEmpty;
+    final storedPageCount = _asInt(row['page_count']);
+
+    final pageRows = await database.query(
+      _downloadPagesTable,
+      columns: const <String>['page_index', 'path', 'status'],
+      where: 'comic_id = ?',
+      whereArgs: <Object?>[comicId],
+      orderBy: 'page_index ASC',
+    );
+
+    final bounds = await _resolveDownloadsStorageBounds();
+    Future<bool> validatePath(String rawPath) {
+      if (bounds == null) {
+        return Future<bool>.value(false);
+      }
+      return _validateIntegrityFile(
+        rawPath,
+        canonicalDataDir: bounds.canonicalDataDir,
+        rawDownloadsDir: bounds.rawDownloadsDir,
+        resolvedDownloadsDir: bounds.resolvedDownloadsDir,
+      );
+    }
+
+    final pathsToCheck = <String>[];
+    int? coverCheckIdx;
+    if (coverExpected && coverDownload) {
+      coverCheckIdx = pathsToCheck.length;
+      pathsToCheck.add(coverPath);
+    }
+
+    final pageCheckSlotByRow = List<int?>.filled(pageRows.length, null);
+    for (var i = 0; i < pageRows.length; i++) {
+      final pageStatus = _asInt(pageRows[i]['status']);
+      if (pageStatus == downloadStatusSuccess) {
+        pageCheckSlotByRow[i] = pathsToCheck.length;
+        pathsToCheck.add(_asString(pageRows[i]['path']));
+      }
+    }
+
+    final validFlags = await _validateFilesBounded(
+      pathsToCheck,
+      maxConcurrency: _reconcileStatConcurrency,
+      validator: validatePath,
+    );
+
+    final coverIntact = !coverExpected
+        ? true
+        : (coverDownload && coverCheckIdx != null && validFlags[coverCheckIdx]);
+
+    final damagedIndices = <int>[];
+    var intactPages = 0;
+    for (var i = 0; i < pageRows.length; i++) {
+      final pageIndex = _asInt(pageRows[i]['page_index']);
+      final slot = pageCheckSlotByRow[i];
+      if (slot != null && validFlags[slot]) {
+        intactPages++;
+      } else {
+        damagedIndices.add(pageIndex);
+      }
+    }
+    damagedIndices.sort();
+
+    final totalPages = pageRows.length > storedPageCount
+        ? pageRows.length
+        : storedPageCount;
+
+    return DownloadIntegrityReport(
+      comicId: comicId,
+      totalPages: totalPages,
+      intactPages: intactPages,
+      missingOrCorruptPageIndices: List<int>.unmodifiable(damagedIndices),
+      coverExpected: coverExpected,
+      coverIntact: coverIntact,
+    );
+  }
+
+  Future<DownloadIntegrityReport> checkDownloadIntegrity({
+    required int id,
+  }) async {
+    final database = _ensureBoundToCurrentStorage();
+    return _runComicIoLock(id, () async {
+      if (!_isStorageActive(database)) {
+        throw StateError('Download storage is no longer active.');
+      }
+      return _inspectComicIntegrityLocked(database, id);
+    });
+  }
+
+  Future<DownloadIntegrityReport> repairDownloadIntegrity({
+    required int id,
+    String? host,
+  }) async {
+    final database = _ensureBoundToCurrentStorage();
+    final resolvedHost = _resolveActiveMirrorHost(host);
+    var shouldEnqueue = false;
+
+    final report = await _runComicIoLock(id, () async {
+      if (!_isStorageActive(database)) {
+        throw StateError('Download storage is no longer active.');
+      }
+      final inspected = await _inspectComicIntegrityLocked(database, id);
+      if (inspected.isHealthy) {
+        return inspected;
+      }
+      final current = _activeComics[id];
+      if (current != null && !current.isCancelled) {
+        return inspected;
+      }
+
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await _runDbWrite(database, (d) async {
+        await d.transaction((txn) async {
+          if (inspected.missingOrCorruptPageIndices.isNotEmpty) {
+            final batch = txn.batch();
+            for (final idx in inspected.missingOrCorruptPageIndices) {
+              batch.update(
+                _downloadPagesTable,
+                <String, Object?>{
+                  'width': 0,
+                  'height': 0,
+                  'format': '',
+                  'path': '',
+                  'status': downloadStatusPending,
+                },
+                where: 'comic_id = ? AND page_index = ?',
+                whereArgs: <Object?>[id, idx],
+              );
+            }
+            await batch.commit(noResult: true);
+          }
+
+          final updates = <String, Object?>{
+            'status': downloadStatusPending,
+            'page_down': inspected.intactPages,
+            'size_bytes': _uncachedDownloadSizeBytes,
+            'last_error_code': '',
+            'last_error_message': '',
+            'last_error_host': '',
+          };
+          if (inspected.coverDamaged) {
+            updates['cover_download'] = 0;
+            updates['cover_path'] = '';
+          }
+          if (resolvedHost != null && resolvedHost.isNotEmpty) {
+            updates['host'] = resolvedHost;
+          }
+
+          final setClauses = <String>[
+            for (final key in updates.keys) '$key = ?',
+            'updated_at = MAX(updated_at, ?)',
+          ];
+          await txn.rawUpdate(
+            'UPDATE $_downloadsTable '
+            'SET ${setClauses.join(', ')} '
+            'WHERE id = ? AND deleting = 0',
+            <Object?>[...updates.values, now, id],
+          );
+        });
+      });
+
+      _comicSizeBytesCache.remove(id);
+      shouldEnqueue = true;
+      return inspected;
+    });
+
+    if (shouldEnqueue && _isStorageActive(database)) {
+      await _ensureConcurrencyLoaded();
+      await _enqueueComicFromDb(database, id);
+      _syncBusyState();
+      _pump();
+    }
+
+    return report;
   }
 
   Future<void> _pauseDownloadsByIdsInternal(
@@ -2404,12 +2847,7 @@ class _DownloadManager {
       });
     });
 
-    for (final id in orderedTargetIds) {
-      if (!_isStorageActive(database)) {
-        break;
-      }
-      await _enqueueComicFromDb(database, id);
-    }
+    await _enqueueComicsFromDbBatch(database, orderedTargetIds);
 
     _syncBusyState();
     _pump();
@@ -2523,9 +2961,7 @@ class _DownloadManager {
         }
       }
 
-      for (final id in sortedIds) {
-        await _preserveDownloadMetadataInTagCache(database, id);
-      }
+      await _preserveDownloadMetadataBatchInTagCache(database, sortedIds);
 
       final now = DateTime.now().millisecondsSinceEpoch;
       await _runDbWrite(database, (d) async {
@@ -2770,9 +3206,150 @@ class _DownloadManager {
       whereArgs: <Object?>[downloadStatusPending],
       orderBy: 'queue_order ASC, id ASC',
     );
-    for (final row in pendingRows) {
-      final comicId = _asInt(row['id']);
-      await _enqueueComicFromDb(database, comicId);
+    if (pendingRows.isEmpty || !_isStorageActive(database)) {
+      return;
+    }
+    final pendingIds = pendingRows
+        .map((row) => _asInt(row['id']))
+        .toList(growable: false);
+    await _enqueueComicsFromDbBatch(database, pendingIds);
+  }
+
+  Future<void> _enqueueComicsFromDbBatch(
+    Database database,
+    List<int> orderedIds,
+  ) async {
+    if (orderedIds.isEmpty || !_isStorageActive(database)) {
+      return;
+    }
+
+    final startStopGeneration = _stopGeneration;
+    final candidateIds = <int>[];
+    final seen = <int>{};
+    for (final comicId in orderedIds) {
+      if (!seen.add(comicId)) {
+        continue;
+      }
+      final existing = _activeComics[comicId];
+      if (existing != null && !existing.isCancelled) {
+        continue;
+      }
+      candidateIds.add(comicId);
+    }
+    if (candidateIds.isEmpty) {
+      return;
+    }
+
+    final sortedCandidateIds = List<int>.of(candidateIds)..sort();
+    var createdAny = false;
+
+    await _runComicIoLocks(sortedCandidateIds, () async {
+      if (!_isStorageActive(database) ||
+          _stopGeneration != startStopGeneration) {
+        return;
+      }
+
+      final toFetchIds = <int>[];
+      for (final comicId in candidateIds) {
+        final current = _activeComics[comicId];
+        if (current != null && !current.isCancelled) {
+          continue;
+        }
+        toFetchIds.add(comicId);
+      }
+      if (toFetchIds.isEmpty) {
+        return;
+      }
+
+      final rowsById = <int, Map<String, Object?>>{};
+      for (var start = 0; start < toFetchIds.length; start += _sqlInChunkSize) {
+        if (!_isStorageActive(database) ||
+            _stopGeneration != startStopGeneration) {
+          return;
+        }
+        final end = start + _sqlInChunkSize < toFetchIds.length
+            ? start + _sqlInChunkSize
+            : toFetchIds.length;
+        final chunk = toFetchIds.sublist(start, end);
+        final placeholders = List<String>.filled(chunk.length, '?').join(',');
+        _downloadsSelectCount++;
+        final rows = await database.query(
+          _downloadsTable,
+          where: 'id IN ($placeholders) AND deleting = 0 AND status = ?',
+          whereArgs: <Object?>[...chunk, downloadStatusPending],
+        );
+        for (final row in rows) {
+          rowsById[_asInt(row['id'])] = row;
+        }
+      }
+
+      if (rowsById.isEmpty ||
+          !_isStorageActive(database) ||
+          _stopGeneration != startStopGeneration) {
+        return;
+      }
+
+      final fetchPageIds = <int>[
+        for (final comicId in toFetchIds)
+          if (rowsById[comicId] != null &&
+              _asBool(rowsById[comicId]!['fetch_page']))
+            comicId,
+      ];
+      final pageRowsByComicId = <int, List<Map<String, Object?>>>{};
+      for (
+        var start = 0;
+        start < fetchPageIds.length;
+        start += _sqlInChunkSize
+      ) {
+        if (!_isStorageActive(database) ||
+            _stopGeneration != startStopGeneration) {
+          return;
+        }
+        final end = start + _sqlInChunkSize < fetchPageIds.length
+            ? start + _sqlInChunkSize
+            : fetchPageIds.length;
+        final chunk = fetchPageIds.sublist(start, end);
+        final placeholders = List<String>.filled(chunk.length, '?').join(',');
+        final pageRows = await database.query(
+          _downloadPagesTable,
+          where: 'comic_id IN ($placeholders)',
+          whereArgs: chunk,
+          orderBy: 'comic_id ASC, page_index ASC',
+        );
+        for (final pRow in pageRows) {
+          final comicId = _asInt(pRow['comic_id']);
+          pageRowsByComicId
+              .putIfAbsent(comicId, () => <Map<String, Object?>>[])
+              .add(pRow);
+        }
+      }
+
+      for (final comicId in toFetchIds) {
+        if (!_isStorageActive(database) ||
+            _stopGeneration != startStopGeneration) {
+          return;
+        }
+        final row = rowsById[comicId];
+        if (row == null) {
+          continue;
+        }
+        final created = await _hydrateAndEnqueueComicRowLocked(
+          database,
+          comicId,
+          row,
+          preloadedPageRows: _asBool(row['fetch_page'])
+              ? (pageRowsByComicId[comicId] ?? const <Map<String, Object?>>[])
+              : null,
+          startStopGeneration: startStopGeneration,
+        );
+        if (created != null) {
+          createdAny = true;
+        }
+      }
+    });
+
+    if (createdAny) {
+      _syncBusyState();
     }
   }
 
@@ -2795,6 +3372,7 @@ class _DownloadManager {
         return;
       }
 
+      _downloadsSelectCount++;
       final rows = await database.query(
         _downloadsTable,
         where: 'id = ? AND deleting = 0 AND status = ?',
@@ -2808,189 +3386,203 @@ class _DownloadManager {
       }
 
       final row = rows.first;
-      final comicDir = _comicDirectory(comicId);
-      final removedParts = await _cleanPartFiles(comicDir);
-      if (removedParts) {
-        await _invalidatePersistedSize(database, comicId);
-      }
-      if (!_isStorageActive(database) ||
-          _stopGeneration != startStopGeneration) {
-        return;
-      }
-
-      final host = _asString(row['host']);
-      final cover = _asString(row['cover']);
-      var coverDownload = _asBool(row['cover_download']);
-      final coverPath = _asString(row['cover_path']);
-      final fetchedInfo = _asBool(row['fetched_info']);
-      final fetchPage = _asBool(row['fetch_page']);
-
-      // Reconcile cover file on disk asynchronously.
-      if (coverDownload && !await _isValidFile(coverPath)) {
-        if (!_isStorageActive(database) ||
-            _stopGeneration != startStopGeneration) {
-          return;
-        }
-        coverDownload = false;
-        final now = DateTime.now().millisecondsSinceEpoch;
-        await _runDbWrite(database, (d) async {
-          await d.rawUpdate(
-            "UPDATE $_downloadsTable "
-            "SET cover_download = 0, cover_path = '', size_bytes = ?, "
-            'updated_at = MAX(updated_at, ?) '
-            'WHERE id = ?',
-            <Object?>[_uncachedDownloadSizeBytes, now, comicId],
-          );
-        });
-        _comicSizeBytesCache.remove(comicId);
-      }
-
-      final state = _ComicWorkState(
-        id: comicId,
-        host: host,
-        cover: cover,
-        runId: _nextRunId++,
-        fetchedInfo: fetchedInfo,
-        fetchPage: fetchPage,
-        coverDownload: coverDownload,
+      createdState = await _hydrateAndEnqueueComicRowLocked(
+        database,
+        comicId,
+        row,
+        startStopGeneration: startStopGeneration,
       );
-
-      // Reconcile per-page state on disk with bounded async stat when page
-      // list has already been fetched.
-      if (fetchPage) {
-        final pageRows = await database.query(
-          _downloadPagesTable,
-          where: 'comic_id = ?',
-          whereArgs: <Object?>[comicId],
-          orderBy: 'page_index ASC',
-        );
-        if (!_isStorageActive(database) ||
-            _stopGeneration != startStopGeneration) {
-          return;
-        }
-
-        final successPaths = <String>[];
-        for (final pRow in pageRows) {
-          final pageIndex = _asInt(pRow['page_index']);
-          final pageStatus = _asInt(pRow['status']);
-          state.pageMeta[pageIndex] = ComicPage(
-            caption: _asString(pRow['caption']),
-            url: _asString(pRow['url']),
-          );
-          if (pageStatus == downloadStatusSuccess) {
-            successPaths.add(_asString(pRow['path']));
-          }
-        }
-
-        final validFlags = await _validateFilesBounded(successPaths);
-        if (!_isStorageActive(database) ||
-            _stopGeneration != startStopGeneration) {
-          return;
-        }
-
-        final missingDonePages = <int>[];
-        final failedPagesToReset = <int>[];
-        var validDoneCount = 0;
-        var successIdx = 0;
-
-        for (final pRow in pageRows) {
-          final pageIndex = _asInt(pRow['page_index']);
-          final pageStatus = _asInt(pRow['status']);
-
-          if (pageStatus == downloadStatusSuccess) {
-            if (validFlags[successIdx++]) {
-              validDoneCount++;
-            } else {
-              missingDonePages.add(pageIndex);
-              state.pendingPages.add(pageIndex);
-            }
-          } else {
-            if (pageStatus == downloadStatusFailed) {
-              failedPagesToReset.add(pageIndex);
-            }
-            state.pendingPages.add(pageIndex);
-          }
-        }
-
-        final storedPageCount = _asInt(row['page_count']);
-        final storedPageDown = _asInt(row['page_down']);
-        final actualPageCount = pageRows.length;
-
-        if (missingDonePages.isNotEmpty ||
-            failedPagesToReset.isNotEmpty ||
-            storedPageCount != actualPageCount ||
-            storedPageDown != validDoneCount) {
-          final now = DateTime.now().millisecondsSinceEpoch;
-          await _runDbWrite(database, (d) async {
-            await d.transaction((txn) async {
-              if (missingDonePages.isNotEmpty ||
-                  failedPagesToReset.isNotEmpty) {
-                final batch = txn.batch();
-                for (final idx in missingDonePages) {
-                  batch.update(
-                    _downloadPagesTable,
-                    <String, Object?>{
-                      'width': 0,
-                      'height': 0,
-                      'format': '',
-                      'path': '',
-                      'status': downloadStatusPending,
-                    },
-                    where: 'comic_id = ? AND page_index = ?',
-                    whereArgs: <Object?>[comicId, idx],
-                  );
-                }
-                for (final idx in failedPagesToReset) {
-                  batch.update(
-                    _downloadPagesTable,
-                    <String, Object?>{'status': downloadStatusPending},
-                    where: 'comic_id = ? AND page_index = ?',
-                    whereArgs: <Object?>[comicId, idx],
-                  );
-                }
-                await batch.commit(noResult: true);
-              }
-              await txn.rawUpdate(
-                'UPDATE $_downloadsTable '
-                'SET page_count = ?, page_down = ?, '
-                'updated_at = MAX(updated_at, ?) '
-                'WHERE id = ?',
-                <Object?>[actualPageCount, validDoneCount, now, comicId],
-              );
-            });
-          });
-        }
-      }
-
-      if (!_isStorageActive(database) ||
-          _stopGeneration != startStopGeneration) {
-        return;
-      }
-
-      if (state.isCompletelyDone) {
-        final now = DateTime.now().millisecondsSinceEpoch;
-        await _runDbWrite(database, (d) async {
-          await d.rawUpdate(
-            'UPDATE $_downloadsTable '
-            "SET status = ?, last_error_code = '', last_error_message = '', "
-            "last_error_host = '', updated_at = MAX(updated_at, ?) "
-            'WHERE id = ? AND deleting = 0',
-            <Object?>[downloadStatusSuccess, now, comicId],
-          );
-        });
-        return;
-      }
-
-      _activeComics[comicId] = state;
-      if (!_scheduleOrder.contains(comicId)) {
-        _scheduleOrder.add(comicId);
-      }
-      createdState = state;
     });
 
     if (createdState != null) {
       _syncBusyState();
     }
+  }
+
+  Future<_ComicWorkState?> _hydrateAndEnqueueComicRowLocked(
+    Database database,
+    int comicId,
+    Map<String, Object?> row, {
+    List<Map<String, Object?>>? preloadedPageRows,
+    required int startStopGeneration,
+  }) async {
+    final comicDir = _comicDirectory(comicId);
+    final removedParts = await _cleanPartFiles(comicDir);
+    if (removedParts) {
+      await _invalidatePersistedSize(database, comicId);
+    }
+    if (!_isStorageActive(database) || _stopGeneration != startStopGeneration) {
+      return null;
+    }
+
+    final host = _asString(row['host']);
+    final cover = _asString(row['cover']);
+    var coverDownload = _asBool(row['cover_download']);
+    final coverPath = _asString(row['cover_path']);
+    final fetchedInfo = _asBool(row['fetched_info']);
+    final fetchPage = _asBool(row['fetch_page']);
+
+    // Reconcile cover file on disk asynchronously.
+    if (coverDownload && !await _isValidFile(coverPath)) {
+      if (!_isStorageActive(database) ||
+          _stopGeneration != startStopGeneration) {
+        return null;
+      }
+      coverDownload = false;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await _runDbWrite(database, (d) async {
+        await d.rawUpdate(
+          "UPDATE $_downloadsTable "
+          "SET cover_download = 0, cover_path = '', size_bytes = ?, "
+          'updated_at = MAX(updated_at, ?) '
+          'WHERE id = ?',
+          <Object?>[_uncachedDownloadSizeBytes, now, comicId],
+        );
+      });
+      _comicSizeBytesCache.remove(comicId);
+    }
+
+    final state = _ComicWorkState(
+      id: comicId,
+      host: host,
+      cover: cover,
+      runId: _nextRunId++,
+      fetchedInfo: fetchedInfo,
+      fetchPage: fetchPage,
+      coverDownload: coverDownload,
+    );
+
+    // Reconcile per-page state on disk with bounded async stat when page
+    // list has already been fetched.
+    if (fetchPage) {
+      final pageRows =
+          preloadedPageRows ??
+          await database.query(
+            _downloadPagesTable,
+            where: 'comic_id = ?',
+            whereArgs: <Object?>[comicId],
+            orderBy: 'page_index ASC',
+          );
+      if (!_isStorageActive(database) ||
+          _stopGeneration != startStopGeneration) {
+        return null;
+      }
+
+      final successPaths = <String>[];
+      for (final pRow in pageRows) {
+        final pageIndex = _asInt(pRow['page_index']);
+        final pageStatus = _asInt(pRow['status']);
+        state.pageMeta[pageIndex] = ComicPage(
+          caption: _asString(pRow['caption']),
+          url: _asString(pRow['url']),
+        );
+        if (pageStatus == downloadStatusSuccess) {
+          successPaths.add(_asString(pRow['path']));
+        }
+      }
+
+      final validFlags = await _validateFilesBounded(successPaths);
+      if (!_isStorageActive(database) ||
+          _stopGeneration != startStopGeneration) {
+        return null;
+      }
+
+      final missingDonePages = <int>[];
+      final failedPagesToReset = <int>[];
+      var validDoneCount = 0;
+      var successIdx = 0;
+
+      for (final pRow in pageRows) {
+        final pageIndex = _asInt(pRow['page_index']);
+        final pageStatus = _asInt(pRow['status']);
+
+        if (pageStatus == downloadStatusSuccess) {
+          if (validFlags[successIdx++]) {
+            validDoneCount++;
+          } else {
+            missingDonePages.add(pageIndex);
+            state.pendingPages.add(pageIndex);
+          }
+        } else {
+          if (pageStatus == downloadStatusFailed) {
+            failedPagesToReset.add(pageIndex);
+          }
+          state.pendingPages.add(pageIndex);
+        }
+      }
+
+      final storedPageCount = _asInt(row['page_count']);
+      final storedPageDown = _asInt(row['page_down']);
+      final actualPageCount = pageRows.length;
+
+      if (missingDonePages.isNotEmpty ||
+          failedPagesToReset.isNotEmpty ||
+          storedPageCount != actualPageCount ||
+          storedPageDown != validDoneCount) {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await _runDbWrite(database, (d) async {
+          await d.transaction((txn) async {
+            if (missingDonePages.isNotEmpty || failedPagesToReset.isNotEmpty) {
+              final batch = txn.batch();
+              for (final idx in missingDonePages) {
+                batch.update(
+                  _downloadPagesTable,
+                  <String, Object?>{
+                    'width': 0,
+                    'height': 0,
+                    'format': '',
+                    'path': '',
+                    'status': downloadStatusPending,
+                  },
+                  where: 'comic_id = ? AND page_index = ?',
+                  whereArgs: <Object?>[comicId, idx],
+                );
+              }
+              for (final idx in failedPagesToReset) {
+                batch.update(
+                  _downloadPagesTable,
+                  <String, Object?>{'status': downloadStatusPending},
+                  where: 'comic_id = ? AND page_index = ?',
+                  whereArgs: <Object?>[comicId, idx],
+                );
+              }
+              await batch.commit(noResult: true);
+            }
+            await txn.rawUpdate(
+              'UPDATE $_downloadsTable '
+              'SET page_count = ?, page_down = ?, '
+              'updated_at = MAX(updated_at, ?) '
+              'WHERE id = ?',
+              <Object?>[actualPageCount, validDoneCount, now, comicId],
+            );
+          });
+        });
+      }
+    }
+
+    if (!_isStorageActive(database) || _stopGeneration != startStopGeneration) {
+      return null;
+    }
+
+    if (state.isCompletelyDone) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await _runDbWrite(database, (d) async {
+        await d.rawUpdate(
+          'UPDATE $_downloadsTable '
+          "SET status = ?, last_error_code = '', last_error_message = '', "
+          "last_error_host = '', updated_at = MAX(updated_at, ?) "
+          'WHERE id = ? AND deleting = 0',
+          <Object?>[downloadStatusSuccess, now, comicId],
+        );
+      });
+      return null;
+    }
+
+    _activeComics[comicId] = state;
+    if (!_scheduleOrder.contains(comicId)) {
+      _scheduleOrder.add(comicId);
+    }
+    return state;
   }
 
   void _pump() {
@@ -4068,14 +4660,74 @@ Future<bool> _isValidFile(String path) async {
   }
 }
 
+final RegExp _integrityControlCharsPattern = RegExp(r'[\x00-\x1F\x7F]');
+final RegExp _integrityPathSplitPattern = RegExp(r'[/\\]');
+
+Future<bool> _validateIntegrityFile(
+  String rawPath, {
+  required String canonicalDataDir,
+  required String rawDownloadsDir,
+  required String resolvedDownloadsDir,
+}) async {
+  final trimmed = rawPath.trim();
+  if (trimmed.isEmpty || _integrityControlCharsPattern.hasMatch(trimmed)) {
+    return false;
+  }
+  if (trimmed
+      .split(_integrityPathSplitPattern)
+      .any((segment) => segment == '..')) {
+    return false;
+  }
+
+  final isAbsolute = p.isAbsolute(trimmed);
+  final candidatePath = isAbsolute
+      ? p.normalize(trimmed)
+      : p.normalize(p.join(canonicalDataDir, trimmed));
+  final passesPreCheck = isAbsolute
+      ? (p.isWithin(resolvedDownloadsDir, candidatePath) ||
+            p.isWithin(rawDownloadsDir, candidatePath))
+      : p.isWithin(resolvedDownloadsDir, candidatePath);
+  if (!passesPreCheck) {
+    return false;
+  }
+
+  try {
+    final entityType = await FileSystemEntity.type(
+      candidatePath,
+      followLinks: false,
+    );
+    if (entityType != FileSystemEntityType.file) {
+      return false;
+    }
+
+    final canonicalFilePath = p.normalize(
+      await File(candidatePath).resolveSymbolicLinks(),
+    );
+    if (!p.isWithin(resolvedDownloadsDir, canonicalFilePath)) {
+      return false;
+    }
+
+    if (!await _isValidFile(canonicalFilePath)) {
+      return false;
+    }
+
+    final magicFormat = await _readImageMagicFormat(File(canonicalFilePath));
+    return magicFormat != null;
+  } catch (_) {
+    return false;
+  }
+}
+
 Future<List<bool>> _validateFilesBounded(
   List<String> paths, {
   int maxConcurrency = _reconcileStatConcurrency,
+  Future<bool> Function(String path)? validator,
 }) async {
   final count = paths.length;
   if (count == 0) {
     return const <bool>[];
   }
+  final check = validator ?? _isValidFile;
   final results = List<bool>.filled(count, false);
   final workerCount = count < maxConcurrency ? count : maxConcurrency;
   var nextIndex = 0;
@@ -4086,7 +4738,7 @@ Future<List<bool>> _validateFilesBounded(
       if (idx >= count) {
         return;
       }
-      results[idx] = await _isValidFile(paths[idx]);
+      results[idx] = await check(paths[idx]);
     }
   }
 
@@ -4096,23 +4748,29 @@ Future<List<bool>> _validateFilesBounded(
   return results;
 }
 
+Future<String?> _readImageMagicFormat(File sourceFile) async {
+  try {
+    final raf = await sourceFile.open(mode: FileMode.read);
+    try {
+      final header = await raf.read(16);
+      return _formatFromMagicBytes(header);
+    } finally {
+      await raf.close();
+    }
+  } catch (_) {
+    return null;
+  }
+}
+
 Future<String> _detectImageFormat(
   File sourceFile,
   String sourcePath,
   String url,
 ) async {
-  try {
-    final raf = await sourceFile.open(mode: FileMode.read);
-    try {
-      final header = await raf.read(16);
-      final fromMagic = _formatFromMagicBytes(header);
-      if (fromMagic != null) {
-        return fromMagic;
-      }
-    } finally {
-      await raf.close();
-    }
-  } catch (_) {}
+  final fromMagic = await _readImageMagicFormat(sourceFile);
+  if (fromMagic != null) {
+    return fromMagic;
+  }
 
   final fromPath = _normalizeExtension(p.extension(sourcePath));
   if (fromPath != null) {

@@ -16,12 +16,19 @@ import '../backend/offline.dart' as offline;
 
 final methods = Methods._();
 
+class AndroidBatteryStatus {
+  final int level;
+  final bool isCharging;
+
+  const AndroidBatteryStatus({required this.level, required this.isCharging});
+}
+
 class Methods {
   Methods._();
 
   static const MethodChannel _channel = MethodChannel("methods");
 
-  Future saveProperty({required String k, required String v}) {
+  Future<void> saveProperty({required String k, required String v}) {
     return writeProperty(k, v);
   }
 
@@ -110,6 +117,34 @@ class Methods {
     return raw.map((key, value) => MapEntry("$key", value));
   }
 
+  Future<AndroidBatteryStatus?> androidGetBatteryStatus() async {
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      return null;
+    }
+    try {
+      final raw = await _channel.invokeMethod<dynamic>(
+        "androidGetBatteryStatus",
+      );
+      if (raw is! Map) {
+        return null;
+      }
+      final rawLevel = raw["level"];
+      if (rawLevel is! num) {
+        return null;
+      }
+      final level = rawLevel.toInt();
+      if (level < 0 || level > 100) {
+        return null;
+      }
+      final isCharging = raw["isCharging"] == true;
+      return AndroidBatteryStatus(level: level, isCharging: isCharging);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
   Future<Map<String, dynamic>> setAndroidMode(String androidDisplayMode) async {
     final raw = await _channel.invokeMethod<dynamic>("androidSetMode", {
       "mode": androidDisplayMode,
@@ -165,6 +200,7 @@ class Methods {
   Future<CacheImageResult> cacheImage(
     String url, {
     bool ignoreFormat = false,
+    bool decodeDimensions = true,
     cache.ImageLoadPriority priority = cache.ImageLoadPriority.visible,
     cache.ImageRequestCancelToken? cancelToken,
     int? maxPrefetchConcurrency,
@@ -174,6 +210,7 @@ class Methods {
       return offline.resolveOfflineDownloadImage(
         url,
         ignoreFormat: ignoreFormat,
+        decodeDimensions: decodeDimensions,
       );
     }
     return cache.cacheImage(
@@ -222,7 +259,7 @@ class Methods {
     return site.comicPages(host: host, id: id);
   }
 
-  Future setCookies(String cookieString) {
+  Future<void> setCookies(String cookieString) {
     return account.setCookies(host: host, cookie: cookieString);
   }
 
@@ -242,11 +279,11 @@ class Methods {
     return queue.downloadStatusesByIds(ids);
   }
 
-  Future updateViewLog(int id, int initRank) {
+  Future<void> updateViewLog(int id, int initRank) {
     return history.updateViewLog(id, initRank);
   }
 
-  Future saveChapterProgress(int id, int initRank) {
+  Future<void> saveChapterProgress(int id, int initRank) {
     return history.saveChapterProgress(id, initRank);
   }
 
@@ -266,11 +303,11 @@ class Methods {
     return history.hasViewLogs(ids);
   }
 
-  Future autoClearViewLog({required int time}) {
+  Future<void> autoClearViewLog({required int time}) {
     return history.autoClearViewLog(time: time);
   }
 
-  Future pushToDownloads(List<ComicSimple> list) {
+  Future<void> pushToDownloads(List<ComicSimple> list) {
     return queue.pushToDownloads(host: host, comics: list);
   }
 
@@ -284,15 +321,15 @@ class Methods {
     return queue.downloadPages(id: id);
   }
 
-  Future resetDownload() => queue.resetDownload();
+  Future<void> resetDownload() => queue.resetDownload();
 
-  Future setDownloadThread(int count) {
+  Future<void> setDownloadThread(int count) {
     return queue.setDownloadThread(count: count);
   }
 
   Future<int> getDownloadThread() => queue.getDownloadThread();
 
-  Future deleteDownloadById(int comicId) {
+  Future<void> deleteDownloadById(int comicId) {
     return queue.deleteDownloadById(id: comicId);
   }
 
@@ -302,6 +339,17 @@ class Methods {
 
   Future<void> resumeDownloadById(int comicId) {
     return queue.resumeDownloadById(id: comicId);
+  }
+
+  Future<queue.DownloadIntegrityReport> checkDownloadIntegrity(int comicId) {
+    return queue.checkDownloadIntegrity(id: comicId);
+  }
+
+  Future<queue.DownloadIntegrityReport> repairDownloadIntegrity(
+    int comicId, {
+    String? host,
+  }) {
+    return queue.repairDownloadIntegrity(id: comicId, host: host);
   }
 
   Future<void> pauseAllDownloads() => queue.pauseAllDownloads();
@@ -362,11 +410,11 @@ class Methods {
     );
   }
 
-  Future androidDownloadNotice(bool on) {
+  Future<void> androidDownloadNotice(bool on) {
     if (!Platform.isAndroid) {
-      return Future.value();
+      return Future<void>.value();
     }
-    return _channel.invokeMethod("androidDownloadNotice", {"flag": on});
+    return _channel.invokeMethod<void>("androidDownloadNotice", {"flag": on});
   }
 
   Future<void> setKeepScreenOn(bool on) async {
@@ -454,7 +502,7 @@ class Methods {
     );
   }
 
-  Future deleteFavourite(int favouriteId) {
+  Future<void> deleteFavourite(int favouriteId) {
     return account.deleteFavourite(host: host, favouriteId: favouriteId);
   }
 
@@ -462,19 +510,19 @@ class Methods {
     return account.favoritesPartitions(host: host);
   }
 
-  Future createFavoritesPartition(String name) {
+  Future<void> createFavoritesPartition(String name) {
     return account.createFavoritesPartition(host: host, name: name);
   }
 
-  Future renameFavoritesPartition(int id, String name) {
+  Future<void> renameFavoritesPartition(int id, String name) {
     return account.renameFavoritesPartition(host: host, id: id, name: name);
   }
 
-  Future deleteFavoritesPartition(int id) {
+  Future<void> deleteFavoritesPartition(int id) {
     return account.deleteFavoritesPartition(host: host, id: id);
   }
 
-  Future favoriteComic(int comicId, int partitionId) {
+  Future<void> favoriteComic(int comicId, int partitionId) {
     return account.favoriteComic(
       host: host,
       comicId: comicId,
@@ -502,14 +550,40 @@ class Methods {
     return history.fetchHistory(id);
   }
 
-  Future clearHistory() => history.clearHistory();
+  Future<void> clearHistory() => history.clearHistory();
 
-  Future clearHistoryById(int id) {
+  Future<void> clearHistoryById(int id) {
     return history.clearHistoryById(id);
   }
 
   Future<void> clearHistoryByIds(Iterable<int> ids) {
     return history.clearHistoryByIds(ids);
+  }
+
+  Stream<int> get readerBookmarkChanges => history.readerBookmarkChanges;
+
+  Future<List<history.ReaderBookmark>> loadReaderBookmarks(int comicId) {
+    return history.loadReaderBookmarks(comicId);
+  }
+
+  Future<bool> isPageBookmarked(int comicId, int pageIndex) {
+    return history.isPageBookmarked(comicId, pageIndex);
+  }
+
+  Future<bool> toggleReaderBookmark(
+    int comicId,
+    int pageIndex, {
+    String note = '',
+  }) {
+    return history.toggleReaderBookmark(comicId, pageIndex, note: note);
+  }
+
+  Future<void> saveReaderBookmarkNote(int comicId, int pageIndex, String note) {
+    return history.saveReaderBookmarkNote(comicId, pageIndex, note);
+  }
+
+  Future<void> deleteReaderBookmark(int comicId, int pageIndex) {
+    return history.deleteReaderBookmark(comicId, pageIndex);
   }
 
   Future<String> iosGetDocumentDir() async {

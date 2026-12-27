@@ -249,7 +249,12 @@ void main() {
         await tester.pump();
         expect(find.byKey(ehCookieLoginErrorPanelKey), findsNothing);
 
-        // Main-frame HTTP 403 shows dismissible inline banner while keeping WebView visible.
+        // Header card manual cookie button is visible before HTTP error.
+        expect(find.byKey(ehCookieLoginSwitchManualKey), findsOneWidget);
+        expect(find.text('改用手动导入 Cookie'), findsOneWidget);
+
+        // Main-frame HTTP 403 shows dismissible inline banner while keeping WebView visible
+        // and hiding the duplicate header card manual cookie button.
         expect(
           bridge!.handleReceivedHttpError(
             isForMainFrame: true,
@@ -260,12 +265,20 @@ void main() {
         );
         await tester.pump();
         expect(find.byKey(ehCookieLoginHttpErrorBannerKey), findsOneWidget);
+        expect(
+          find.byKey(ehCookieLoginHttpErrorManualButtonKey),
+          findsOneWidget,
+        );
+        expect(find.byKey(ehCookieLoginSwitchManualKey), findsNothing);
+        expect(find.text('改用手动导入 Cookie'), findsOneWidget);
         expect(find.byKey(ehCookieLoginErrorPanelKey), findsNothing);
         expect(find.byKey(const ValueKey('eh_fake_webview')), findsOneWidget);
 
         await tester.tap(find.byKey(ehCookieLoginHttpErrorDismissButtonKey));
         await tester.pump();
         expect(find.byKey(ehCookieLoginHttpErrorBannerKey), findsNothing);
+        expect(find.byKey(ehCookieLoginSwitchManualKey), findsOneWidget);
+        expect(find.text('改用手动导入 Cookie'), findsOneWidget);
 
         // Main-frame timeout shows centered recovery panel.
         expect(

@@ -1,10 +1,14 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/cloud_sync/cloud_sync_buckets.dart';
+import 'package:wnacg/backend/history.dart'
+    show notifyHistoryChangedAfterExternalWrite;
 import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
+import 'package:wnacg/configs/config_reload.dart' show reloadRestoredConfigs;
 import 'package:wnacg/lab/discover/discover_reload.dart'
     show reloadDiscoverAfterExternalStorageWrite;
 import 'package:wnacg/lab/recommend/recommend_controller.dart'
@@ -20,28 +24,19 @@ const String cloudSyncTokenName = 'token';
 
 String cloudSyncStorageKey(String suffix) => '$cloudSyncSecretPrefix$suffix';
 
+/// Namespaces a Cloud Sync secret suffix under [accountScope] when present.
+String cloudSyncScopedSecretSuffix(String suffix, {String? accountScope}) {
+  final trimmed = accountScope?.trim();
+  if (trimmed == null || trimmed.isEmpty) {
+    return suffix;
+  }
+  return '$trimmed.$suffix';
+}
+
 abstract class CloudSyncSecretStore {
   Future<String?> read(String suffix);
   Future<void> write(String suffix, String value);
   Future<void> delete(String suffix);
-}
-
-class MemoryCloudSyncSecretStore implements CloudSyncSecretStore {
-  final Map<String, String> values = <String, String>{};
-
-  @override
-  Future<String?> read(String suffix) async =>
-      values[cloudSyncStorageKey(suffix)];
-
-  @override
-  Future<void> write(String suffix, String value) async {
-    values[cloudSyncStorageKey(suffix)] = value;
-  }
-
-  @override
-  Future<void> delete(String suffix) async {
-    values.remove(cloudSyncStorageKey(suffix));
-  }
 }
 
 class FlutterCloudSyncSecretStore implements CloudSyncSecretStore {
@@ -77,57 +72,10 @@ class CloudSyncLocalSnapshot {
 }
 
 abstract class CloudSyncLocalStore {
+  Future<String?> readDeviceMeta();
   Future<CloudSyncLocalSnapshot> read({Set<String>? buckets});
   Future<void> writeProperties(Map<String, String> properties);
   Future<void> writeHistory(List<CloudSyncHistoryRow> history);
-}
-
-class MemoryCloudSyncLocalStore implements CloudSyncLocalStore {
-  final Map<String, String> properties = <String, String>{};
-  final List<CloudSyncHistoryRow> history = <CloudSyncHistoryRow>[];
-
-  @override
-  Future<CloudSyncLocalSnapshot> read({Set<String>? buckets}) async {
-    if (buckets == null) {
-      return CloudSyncLocalSnapshot(
-        properties: Map<String, String>.from(properties),
-        history: List<CloudSyncHistoryRow>.from(history),
-      );
-    }
-    final allowedKeys = cloudSyncPropertyKeysForBuckets(buckets);
-    final filteredProperties = <String, String>{
-      for (final entry in properties.entries)
-        if (allowedKeys.contains(entry.key)) entry.key: entry.value,
-    };
-    final filteredHistory = cloudSyncBucketsNeedHistory(buckets)
-        ? List<CloudSyncHistoryRow>.from(history)
-        : const <CloudSyncHistoryRow>[];
-    return CloudSyncLocalSnapshot(
-      properties: filteredProperties,
-      history: filteredHistory,
-    );
-  }
-
-  @override
-  Future<void> writeProperties(Map<String, String> values) async {
-    properties.addAll(values);
-  }
-
-  @override
-  Future<void> writeHistory(List<CloudSyncHistoryRow> rows) async {
-    final byId = <int, CloudSyncHistoryRow>{
-      for (final row in history) row.id: row,
-    };
-    for (final row in rows) {
-      final current = byId[row.id];
-      if (current == null || row.at > current.at) {
-        byId[row.id] = row;
-      }
-    }
-    history
-      ..clear()
-      ..addAll(byId.values);
-  }
 }
 
 class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
@@ -135,6 +83,35 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
 
   StorageCloudSyncLocalStore({String? Function()? scopeProvider})
     : _scopeProvider = scopeProvider ?? account.activeAccountScope;
+
+  @override
+  Future<String?> readDeviceMeta() async {
+    final activeScope = _scopeProvider();
+    final physicalKey = cloudSyncPhysicalPropertyKeyForLogical(
+      cloudSyncDeviceMetaKey,
+      accountScope: activeScope,
+    );
+    final value = await storage.readProperty(physicalKey);
+    if (value.trim().isNotEmpty) {
+      return value;
+    }
+    final trimmedScope = activeScope?.trim();
+    if (trimmedScope != null &&
+        trimmedScope.isNotEmpty &&
+        physicalKey != cloudSyncDeviceMetaKey) {
+      final legacyMeta = await storage.readProperty(cloudSyncDeviceMetaKey);
+      if (legacyMeta.trim().isNotEmpty) {
+        await storage.runWithSuppressedCloudSyncWriteNotifications(() async {
+          await storage.writeProperties(<String, String>{
+            physicalKey: legacyMeta,
+            cloudSyncDeviceMetaKey: '',
+          });
+        });
+        return legacyMeta;
+      }
+    }
+    return value.isEmpty ? null : value;
+  }
 
   @override
   Future<CloudSyncLocalSnapshot> read({Set<String>? buckets}) async {
@@ -151,6 +128,30 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
       );
       for (final entry in rawProperties.entries) {
         properties[physicalToLogical[entry.key] ?? entry.key] = entry.value;
+      }
+      final trimmedScope = activeScope?.trim();
+      if (trimmedScope != null &&
+          trimmedScope.isNotEmpty &&
+          logicalKeys.contains(cloudSyncDeviceMetaKey) &&
+          (properties[cloudSyncDeviceMetaKey] ?? '').trim().isEmpty) {
+        final legacyMeta = await storage.readProperty(cloudSyncDeviceMetaKey);
+        if (legacyMeta.trim().isNotEmpty) {
+          final scopedMetaKey = cloudSyncPhysicalPropertyKeyForLogical(
+            cloudSyncDeviceMetaKey,
+            accountScope: trimmedScope,
+          );
+          if (scopedMetaKey != cloudSyncDeviceMetaKey) {
+            await storage.runWithSuppressedCloudSyncWriteNotifications(
+              () async {
+                await storage.writeProperties(<String, String>{
+                  scopedMetaKey: legacyMeta,
+                  cloudSyncDeviceMetaKey: '',
+                });
+              },
+            );
+          }
+          properties[cloudSyncDeviceMetaKey] = legacyMeta;
+        }
       }
     }
     final historyRows = cloudSyncBucketsNeedHistory(buckets)
@@ -190,22 +191,45 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
     final reloadDiscoverEnabledFlag = properties.containsKey(
       portableDiscoverEnabledKey,
     );
+    final reloadDiscoverFeedExclusionsFlag = properties.containsKey(
+      portableDiscoverFeedExclusionsEnabledKey,
+    );
     final clearDiscoverFeedRulesFlag =
         properties.containsKey(portableDiscoverUpdatesKey) ||
         properties.containsKey(portableDiscoverRankKey);
     final reloadCreatorWatchFlag = properties.containsKey(
       portableCreatorWatchKey,
     );
+    final reloadDiscoveryStateFlag = properties.containsKey(
+      portableDiscoveryStateKey,
+    );
+    final reloadPreferencesFlag = properties.keys.any(
+      (key) =>
+          portableSettingsKeys.contains(key) || portableThemeKeys.contains(key),
+    );
     if (physicalProperties.isNotEmpty) {
-      await storage.writeProperties(physicalProperties);
+      await storage.runWithSuppressedCloudSyncWriteNotifications(
+        () => storage.writeProperties(physicalProperties),
+      );
     }
     if (reloadDiscoverEnabledFlag ||
+        reloadDiscoverFeedExclusionsFlag ||
         clearDiscoverFeedRulesFlag ||
-        reloadCreatorWatchFlag) {
+        reloadCreatorWatchFlag ||
+        reloadDiscoveryStateFlag) {
       await reloadDiscoverAfterExternalStorageWrite(
         reloadEnabled: reloadDiscoverEnabledFlag,
+        reloadFeedExclusions: reloadDiscoverFeedExclusionsFlag,
         clearFeedRules: clearDiscoverFeedRulesFlag,
         reloadCreatorWatch: reloadCreatorWatchFlag,
+        reloadDiscoveryState: reloadDiscoveryStateFlag,
+      );
+    }
+    if (reloadPreferencesFlag) {
+      await reloadRestoredConfigs(
+        reloadPreferences: true,
+        reloadDiscover: false,
+        reloadRecommend: false,
       );
     }
     if (recommendEntry != null) {
@@ -213,10 +237,12 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
       if (inspection.issue != null) {
         throw inspection.issue!;
       }
-      await storage.writeRecommendPropertyAndSyncFeedback(
-        propertyKey: recommendEntry.physicalKey,
-        value: recommendEntry.value,
-        accountScope: activeScopeId,
+      await storage.runWithSuppressedCloudSyncWriteNotifications(
+        () => storage.writeRecommendPropertyAndSyncFeedback(
+          propertyKey: recommendEntry!.physicalKey,
+          value: recommendEntry.value,
+          accountScope: activeScopeId,
+        ),
       );
       await labTagRecommendController.reloadAfterExternalStorageWrite();
     }
@@ -227,18 +253,31 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
     if (history.isEmpty) {
       return;
     }
-    await storage.applyBackup(
-      history: <storage.StorageBackupHistoryEntry>[
-        for (final row in history)
-          storage.StorageBackupHistoryEntry(
-            comicId: row.id,
-            title: row.title,
-            lastPage: row.page,
-            viewedAt: row.at,
-          ),
-      ],
-      properties: const <String, String>{},
+    final result = await storage.runWithSuppressedCloudSyncWriteNotifications(
+      () => storage.applyBackup(
+        history: <storage.StorageBackupHistoryEntry>[
+          for (final row in history)
+            storage.StorageBackupHistoryEntry(
+              comicId: row.id,
+              title: row.title,
+              lastPage: row.page,
+              viewedAt: row.at,
+            ),
+        ],
+        properties: const <String, String>{},
+      ),
     );
+    if (result.imported > 0) {
+      notifyHistoryChangedAfterExternalWrite();
+      try {
+        await labTagRecommendController.reloadAfterExternalStorageWrite();
+      } catch (error) {
+        debugPrint(
+          'Live recommend reload after history sync failed: '
+          '${error.runtimeType}',
+        );
+      }
+    }
   }
 }
 

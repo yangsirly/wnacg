@@ -10,7 +10,7 @@
 
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
 import 'package:wnacg/basic/serial_async_queue.dart';
 import 'package:wnacg/backend/account.dart' as account;
 
@@ -60,10 +60,17 @@ class DiscoveryPersistentState {
   DiscoveryPersistentState({
     List<int> seenOrder = const <int>[],
     List<int> dismissedOrder = const <int>[],
-  }) : seenOrder = List<int>.unmodifiable(_sanitizeBounded(seenOrder, maxDiscoverySeenIds)),
+  }) : seenOrder = List<int>.unmodifiable(
+         _sanitizeBounded(seenOrder, maxDiscoverySeenIds),
+       ),
        dismissedOrder = List<int>.unmodifiable(
          _sanitizeBounded(dismissedOrder, maxDiscoveryDismissedIds),
        );
+
+  DiscoveryPersistentState._sanitized({
+    required this.seenOrder,
+    required this.dismissedOrder,
+  });
 
   static final DiscoveryPersistentState empty = DiscoveryPersistentState();
 
@@ -81,8 +88,8 @@ class DiscoveryPersistentState {
     if (_sameList(next, seenOrder)) {
       return this;
     }
-    return DiscoveryPersistentState(
-      seenOrder: next,
+    return DiscoveryPersistentState._sanitized(
+      seenOrder: List<int>.unmodifiable(next),
       dismissedOrder: dismissedOrder,
     );
   }
@@ -93,15 +100,18 @@ class DiscoveryPersistentState {
     if (_sameList(next, dismissedOrder)) {
       return this;
     }
-    return DiscoveryPersistentState(
+    return DiscoveryPersistentState._sanitized(
       seenOrder: seenOrder,
-      dismissedOrder: next,
+      dismissedOrder: List<int>.unmodifiable(next),
     );
   }
 
   /// Returns a new snapshot with [ids] removed from the dismissed list.
   DiscoveryPersistentState withoutDismissed(Iterable<int> ids) {
-    final remove = <int>{for (final id in ids) if (id > 0) id};
+    final remove = <int>{
+      for (final id in ids)
+        if (id > 0) id,
+    };
     if (remove.isEmpty) {
       return this;
     }
@@ -112,27 +122,30 @@ class DiscoveryPersistentState {
     if (next.length == dismissedOrder.length) {
       return this;
     }
-    return DiscoveryPersistentState(
+    return DiscoveryPersistentState._sanitized(
       seenOrder: seenOrder,
-      dismissedOrder: next,
+      dismissedOrder: List<int>.unmodifiable(next),
     );
   }
 }
 
 /// Serialized KV store for [DiscoveryPersistentState].
 class DiscoveryStateStore {
+  /// Monotonically increasing change counter incremented whenever a work ID is
+  /// dismissed or undismissed so mounted browse surfaces can re-filter locally.
+  static final ValueNotifier<int> changes = ValueNotifier<int>(0);
+
   final RecommendKvStore _kv;
   final String? Function() _scopeProvider;
   final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
   String? _cachedStorageKey;
+  String? _cachedRaw;
   DiscoveryPersistentState _cached = DiscoveryPersistentState.empty;
   bool _corruptDetected = false;
 
-  DiscoveryStateStore({
-    RecommendKvStore? kv,
-    String? Function()? scopeProvider,
-  }) : _kv = kv ?? const StorageRecommendKvStore(),
-       _scopeProvider = scopeProvider ?? account.activeAccountScope;
+  DiscoveryStateStore({RecommendKvStore? kv, String? Function()? scopeProvider})
+    : _kv = kv ?? const StorageRecommendKvStore(),
+      _scopeProvider = scopeProvider ?? account.activeAccountScope;
 
   /// Active account-scoped `properties` KV key.
   String get currentStorageKey =>
@@ -145,6 +158,18 @@ class DiscoveryStateStore {
   DiscoveryPersistentState get current => _cached;
 
   Future<DiscoveryPersistentState> load() => _mutationQueue.run(_loadUnlocked);
+
+  /// Clears in-memory cached state and reloads the latest persisted snapshot
+  /// from storage after external writes (such as cloud sync or local backup
+  /// restore). Never triggers network requests.
+  Future<DiscoveryPersistentState> reloadAfterExternalStorageWrite() {
+    return _mutationQueue.run(() async {
+      _cachedStorageKey = null;
+      _cached = DiscoveryPersistentState.empty;
+      _corruptDetected = false;
+      return _loadUnlocked();
+    });
+  }
 
   Future<DiscoveryPersistentState> recordSeen(Iterable<int> ids) {
     return _mutationQueue.run(() async {
@@ -172,6 +197,7 @@ class DiscoveryStateStore {
         return current;
       }
       await _saveUnlocked(next);
+      changes.value++;
       return next;
     });
   }
@@ -187,6 +213,7 @@ class DiscoveryStateStore {
         return current;
       }
       await _saveUnlocked(next);
+      changes.value++;
       return next;
     });
   }
@@ -195,12 +222,17 @@ class DiscoveryStateStore {
     final storageKey = currentStorageKey;
     if (_cachedStorageKey != storageKey) {
       _cachedStorageKey = storageKey;
+      _cachedRaw = null;
       _cached = DiscoveryPersistentState.empty;
       _corruptDetected = false;
     }
     final raw = await _kv.read(storageKey);
+    if (_cachedRaw != null && _cachedRaw == raw) {
+      return _cached;
+    }
     if (raw.trim().isEmpty) {
       _corruptDetected = false;
+      _cachedRaw = raw;
       _cached = DiscoveryPersistentState.empty;
       return _cached;
     }
@@ -208,18 +240,21 @@ class DiscoveryStateStore {
       final decoded = jsonDecode(raw);
       if (decoded is! Map || decoded['v'] != _discoveryStateSchemaVersion) {
         _corruptDetected = true;
+        _cachedRaw = raw;
         return _cached;
       }
       final seenRaw = decoded['seen'];
       final dismissedRaw = decoded['dismissed'];
       if (seenRaw is! List || dismissedRaw is! List) {
         _corruptDetected = true;
+        _cachedRaw = raw;
         return _cached;
       }
       final seen = <int>[];
       for (final item in seenRaw) {
         if (item is! int || item <= 0) {
           _corruptDetected = true;
+          _cachedRaw = raw;
           return _cached;
         }
         seen.add(item);
@@ -228,11 +263,13 @@ class DiscoveryStateStore {
       for (final item in dismissedRaw) {
         if (item is! int || item <= 0) {
           _corruptDetected = true;
+          _cachedRaw = raw;
           return _cached;
         }
         dismissed.add(item);
       }
       _corruptDetected = false;
+      _cachedRaw = raw;
       _cached = DiscoveryPersistentState(
         seenOrder: seen,
         dismissedOrder: dismissed,
@@ -240,6 +277,7 @@ class DiscoveryStateStore {
       return _cached;
     } catch (_) {
       _corruptDetected = true;
+      _cachedRaw = raw;
       return _cached;
     }
   }
@@ -249,32 +287,32 @@ class DiscoveryStateStore {
     final encoded = jsonEncode(next.toJson());
     await _kv.write(storageKey, encoded);
     _cachedStorageKey = storageKey;
+    _cachedRaw = encoded;
     _cached = next;
+    _corruptDetected = false;
   }
 }
 
 List<int> _sanitizeBounded(Iterable<int> ids, int cap) {
-  final deduped = <int>[];
-  final seen = <int>{};
+  if (cap <= 0) {
+    return <int>[];
+  }
+  final ordered = <int>{};
   for (final id in ids) {
     if (id <= 0) {
       continue;
     }
-    if (seen.remove(id)) {
-      deduped.remove(id);
-    }
-    seen.add(id);
-    deduped.add(id);
+    ordered.remove(id);
+    ordered.add(id);
   }
-  if (deduped.length <= cap) {
-    return deduped;
+  if (ordered.length <= cap) {
+    return ordered.toList(growable: false);
   }
-  return deduped.sublist(deduped.length - cap);
+  return ordered.skip(ordered.length - cap).toList(growable: false);
 }
 
 List<int> _appendBounded(List<int> existing, Iterable<int> incoming, int cap) {
-  final merged = <int>[...existing, ...incoming];
-  return _sanitizeBounded(merged, cap);
+  return _sanitizeBounded(existing.followedBy(incoming), cap);
 }
 
 bool _sameList(List<int> a, List<int> b) {

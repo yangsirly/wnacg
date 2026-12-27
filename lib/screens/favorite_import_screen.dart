@@ -102,6 +102,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
   int _matchCompleted = 0;
   int _matchTotal = 0;
   String _matchCurrentTitle = '';
+  int? _pullCurrentPage;
   int? _retryingIndex;
   String _retryingQuery = '';
   int? _lastRetriedIndex;
@@ -349,6 +350,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         _matchCompleted = 0;
         _matchTotal = 0;
         _matchCurrentTitle = '';
+        _pullCurrentPage = null;
         _retryingIndex = null;
         _retryingQuery = '';
         _lastRetriedIndex = null;
@@ -377,7 +379,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       builder: (context) => AlertDialog(
         title: Text('忘记 $label 登录信息'),
         content: const Text(
-          '这只会删除本应用保存的当前来源凭据，不会清除 WNACG、其他来源或全局 WebView Cookie，也不等同于网站注销。'
+          '这只会删除本应用保存的当前来源凭据，不会清除 WNACG、其他来源或全局内置浏览器登录状态，也不等同于网站注销。'
           '如果准备切换外部账号，建议同时重新开始以避免混入旧条目。',
         ),
         actions: [
@@ -388,7 +390,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
           if (hasSameSourceProgress)
             TextButton(
               onPressed: () => Navigator.pop(context, 'clear_all'),
-              child: const Text('仅忘记并重新开始'),
+              child: const Text('忘记并清空进度'),
             ),
           TextButton(
             onPressed: () => Navigator.pop(context, 'forget_only'),
@@ -474,7 +476,10 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       }
     } finally {
       if (mounted) {
-        setState(() => _activeAction = _ImportAction.none);
+        setState(() {
+          _activeAction = _ImportAction.none;
+          _pullCurrentPage = null;
+        });
       }
     }
   }
@@ -550,6 +555,12 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         return;
       }
       final requestedPage = checkpoint.nextPage;
+      final displayPage = checkpoint.source == 'eh'
+          ? requestedPage + 1
+          : requestedPage;
+      if (mounted && _pullCurrentPage != displayPage) {
+        setState(() => _pullCurrentPage = displayPage);
+      }
       final page = await fetchPage(requestedPage);
       if (_cancel || !mounted || epoch != _clearEpoch) {
         if (epoch == _clearEpoch) {
@@ -1105,7 +1116,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     }
     final title = result.item.title;
     return switch (result.item.phase) {
-      ImportItemPhase.high => '已匹配「$title」：高置信，保存时自动收入',
+      ImportItemPhase.high => '已匹配「$title」：已自动匹配，保存时自动收入',
       ImportItemPhase.review =>
         '已匹配「$title」：待确认（${result.item.candidates.length} 个候选）',
       ImportItemPhase.miss => '「$title」仍未命中，可再次改词重试',
@@ -1448,7 +1459,10 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
     );
   }
 
-  Widget _buildReviewBatchActions(List<ImportItem> items, {required bool disabled}) {
+  Widget _buildReviewBatchActions(
+    List<ImportItem> items, {
+    required bool disabled,
+  }) {
     var reviewWithCandidates = 0;
     var selectedReview = 0;
     for (final item in items) {
@@ -1531,11 +1545,6 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       appBar: AppBar(
         title: const Text('导入外部收藏'),
         actions: [
-          if (_activeAction == _ImportAction.pull)
-            TextButton(
-              onPressed: _cancel ? null : () => setState(() => _cancel = true),
-              child: const Text('暂停'),
-            ),
           if (!_restoring && _checkpoint != null)
             TextButton(
               key: favoriteImportClearRecordsKey,
@@ -1609,7 +1618,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                       (!_hasEhSession || _showEhLoginActions)) ...[
                     const SizedBox(height: 8),
                     const Text(
-                      '可直接在手机 WebView 登录，若遇到 Cloudflare 验证卡住，可改用粘贴 / 手动填写 Cookie。',
+                      '可直接在手机内置网页登录，若遇到 Cloudflare 验证卡住，可改用粘贴 / 手动填写 Cookie。',
                     ),
                     const SizedBox(height: 8),
                     Wrap(
@@ -1620,7 +1629,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                           key: ehOpenWebViewLoginKey,
                           onPressed: disabled ? null : _openEhWebViewLogin,
                           icon: const Icon(Icons.login, size: 18),
-                          label: const Text('WebView 登录'),
+                          label: const Text('网页登录'),
                         ),
                         OutlinedButton.icon(
                           key: ehOpenManualCookieKey,
@@ -1676,22 +1685,18 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
                       disabled: disabled,
                     ),
                   ],
-                  const SizedBox(height: 4),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: TextButton(
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      onPressed: disabled ? null : _forgetCurrentCredentials,
-                      child: const Text('忘记当前来源登录信息'),
+                  if (_activeAction == _ImportAction.pull) ...[
+                    const SizedBox(height: 8),
+                    StreamingProgressCard(
+                      title: '正在拉取收藏 · 已获取 ${items.length} 条',
+                      progress: null,
+                      pausing: _cancel,
+                      onPause: () => setState(() => _cancel = true),
+                      statusLine: _pullCurrentPage != null
+                          ? '正在获取第 $_pullCurrentPage 页 · 已自动保存进度'
+                          : '已自动保存进度',
                     ),
-                  ),
-                  Text(
-                    '仅删除本应用保存的当前来源凭据，不等同于网站注销。',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
+                  ],
                   if (_activeAction == _ImportAction.match) ...[
                     const SizedBox(height: 8),
                     StreamingProgressCard(
@@ -1855,7 +1860,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
         : '';
     return switch (item.phase) {
       ImportItemPhase.pending => '待匹配',
-      ImportItemPhase.high => '高置信，保存时自动收入',
+      ImportItemPhase.high => '已自动匹配，保存时自动收入',
       ImportItemPhase.review => _reviewPhaseLabel(item),
       ImportItemPhase.miss => '未命中$queryHint',
       ImportItemPhase.saved => '已在清单',

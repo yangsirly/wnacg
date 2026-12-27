@@ -23,8 +23,7 @@ typedef FeedRuleLoader =
 
 /// Coordinates passive Creator Watch observation, Discover + bridged Reading
 /// Preferences exclusion loading, `discoverFilterMetadata` synchronization, and
-/// `filterLoadedFeed()` application across primary browse surfaces (Home,
-/// Updates, Rank).
+/// `filterLoadedFeed()` application for Home feed personalization.
 ///
 /// Local-only: performs zero network requests and enforces origin, account
 /// scope, and caller freshness boundaries across every async step.
@@ -72,6 +71,21 @@ class FeedPersonalizationCoordinator {
            accountScopeReader ??
            (() => recommendAccountScopeId(account.activeAccountScope()));
 
+  bool get discoverFeedExclusionsActive =>
+      _discoverFeedExclusionsEnabledReader();
+
+  Future<DiscoverRuleSet> loadSourceRules(DiscoverSource source) =>
+      _loadSourceRules(source);
+
+  Future<BridgedRecommendPreferences> loadBridgedPreferences() =>
+      _loadBridgedPreferences();
+
+  Future<DiscoverTextMatcher> ensureMatcherLoaded() => _ensureMatcherLoaded();
+
+  DiscoverFilterMetadataIndex get metadataIndex => _metadataIndex;
+
+  ComicTagCache? get tagCache => _tagCache;
+
   bool _isScopeCurrent({
     required String expectedOrigin,
     required String expectedAccountScope,
@@ -89,28 +103,29 @@ class FeedPersonalizationCoordinator {
     return true;
   }
 
-  /// Runs passive Creator Watch observation and optional exclusion filtering
-  /// for a single-source feed page (Updates or Rank).
-  Future<List<ComicSimple>> personalizeFeedPage({
+  /// Runs passive Creator Watch observation for fetched Home comics without
+  /// mutating or discarding excluded items.
+  void observeHomeComics({
     required String origin,
-    required DiscoverSource source,
     required List<ComicSimple> comics,
     required bool Function() isStillCurrent,
-    bool applyExclusions = true,
-    String channelKey = '',
-    String channelLabel = '',
-    int page = 1,
   }) {
-    return _personalizeComics(
-      origin: origin,
-      sources: <DiscoverSource>[source],
-      filterSource: source,
-      comics: comics,
+    if (comics.isEmpty) {
+      return;
+    }
+    final normalizedOrigin = normalizeDiscoverOrigin(origin);
+    final scopeBefore = _accountScopeReader();
+    if (!_isScopeCurrent(
+      expectedOrigin: normalizedOrigin,
+      expectedAccountScope: scopeBefore,
       isStillCurrent: isStillCurrent,
-      applyExclusions: applyExclusions,
-      channelKey: channelKey,
-      channelLabel: channelLabel,
-      page: page,
+    )) {
+      return;
+    }
+    unawaited(
+      Future<void>.sync(
+        () => _observeCreators(comics),
+      ).catchError((Object _) {}),
     );
   }
 
@@ -133,14 +148,8 @@ class FeedPersonalizationCoordinator {
 
     final visibleComics = await _personalizeComics(
       origin: origin,
-      sources: DiscoverSource.values,
-      filterSource: DiscoverSource.updates,
       comics: allComics,
       isStillCurrent: isStillCurrent,
-      applyExclusions: true,
-      channelKey: 'home',
-      channelLabel: '首页',
-      page: 1,
     );
 
     if (identical(visibleComics, allComics)) {
@@ -187,14 +196,8 @@ class FeedPersonalizationCoordinator {
 
   Future<List<ComicSimple>> _personalizeComics({
     required String origin,
-    required List<DiscoverSource> sources,
-    required DiscoverSource filterSource,
     required List<ComicSimple> comics,
     required bool Function() isStillCurrent,
-    required bool applyExclusions,
-    required String channelKey,
-    required String channelLabel,
-    required int page,
   }) async {
     final normalizedOrigin = normalizeDiscoverOrigin(origin);
     final scopeBefore = _accountScopeReader();
@@ -203,20 +206,20 @@ class FeedPersonalizationCoordinator {
       expectedAccountScope: scopeBefore,
       isStillCurrent: isStillCurrent,
     );
-    if (fresh && comics.isNotEmpty) {
+    if (!fresh) {
+      return comics;
+    }
+    if (comics.isNotEmpty) {
       unawaited(
         Future<void>.sync(
           () => _observeCreators(comics),
         ).catchError((Object _) {}),
       );
     }
-    if (!applyExclusions || !fresh) {
-      return comics;
-    }
 
     final perSourceRules = <DiscoverSource, DiscoverRuleSet>{};
     if (_discoverFeedExclusionsEnabledReader()) {
-      for (final source in sources) {
+      for (final source in DiscoverSource.values) {
         try {
           perSourceRules[source] = await _loadSourceRules(source);
         } catch (_) {
@@ -231,7 +234,7 @@ class FeedPersonalizationCoordinator {
         }
       }
     } else {
-      for (final source in sources) {
+      for (final source in DiscoverSource.values) {
         perSourceRules[source] = DiscoverRuleSet.empty;
       }
     }
@@ -247,7 +250,7 @@ class FeedPersonalizationCoordinator {
 
     final discoverActive = _discoverFeedExclusionsEnabledReader();
     final effectivePerSource = <DiscoverSource, DiscoverRuleSet>{};
-    for (final source in sources) {
+    for (final source in DiscoverSource.values) {
       final effective = discoverActive
           ? (perSourceRules[source] ?? DiscoverRuleSet.empty)
           : DiscoverRuleSet.empty;
@@ -256,7 +259,7 @@ class FeedPersonalizationCoordinator {
     }
     _metadataIndex.setBridgedNeedsMetadata(bridged.needsTagMetadata);
 
-    final combinedRules = _combineRules(sources, effectivePerSource);
+    final combinedRules = _combineRules(effectivePerSource);
     final exclusionsActive =
         (discoverActive && combinedRules.hasExcludes) || bridged.hasExclusions;
     if (!exclusionsActive) {
@@ -275,27 +278,26 @@ class FeedPersonalizationCoordinator {
     final visible = await filterLoadedFeed(
       enabled: true,
       origin: origin,
-      source: filterSource,
+      source: DiscoverSource.updates,
       comics: comics,
       rules: combinedRules,
       matcher: matcher,
       bridgedPreferences: bridged,
       metadataIndex: _metadataIndex,
       tagCache: _tagCache,
-      channelKey: channelKey,
-      channelLabel: channelLabel,
-      page: page,
+      channelKey: 'home',
+      channelLabel: '首页',
+      page: 1,
     );
 
-    if (sources.length > 1 &&
-        _isScopeCurrent(
-          expectedOrigin: normalizedOrigin,
-          expectedAccountScope: scopeBefore,
-          isStillCurrent: isStillCurrent,
-        )) {
+    if (_isScopeCurrent(
+      expectedOrigin: normalizedOrigin,
+      expectedAccountScope: scopeBefore,
+      isStillCurrent: isStillCurrent,
+    )) {
       // Restore accurate per-source metadata flags after passing combined rules
-      // through filterLoadedFeed under filterSource.
-      for (final source in sources) {
+      // through filterLoadedFeed under DiscoverSource.updates.
+      for (final source in DiscoverSource.values) {
         _metadataIndex.setRules(
           source,
           effectivePerSource[source] ?? DiscoverRuleSet.empty,
@@ -308,14 +310,10 @@ class FeedPersonalizationCoordinator {
   }
 
   DiscoverRuleSet _combineRules(
-    List<DiscoverSource> sources,
     Map<DiscoverSource, DiscoverRuleSet> perSource,
   ) {
-    if (sources.length == 1) {
-      return perSource[sources.first] ?? DiscoverRuleSet.empty;
-    }
     final merged = <DiscoverRule>[];
-    for (final source in sources) {
+    for (final source in DiscoverSource.values) {
       final ruleSet = perSource[source] ?? DiscoverRuleSet.empty;
       for (final rule in ruleSet.rules) {
         if (rule.kind != DiscoverRuleKind.exclude &&

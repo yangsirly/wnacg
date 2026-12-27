@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/convert.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/configs/content_convert.dart';
+import 'package:wnacg/lab/discover/discover_matcher.dart';
 
 bool _hasLoneSurrogate(String value) {
   for (var i = 0; i < value.length; i++) {
@@ -166,6 +168,10 @@ void main() {
 
   tearDown(() async {
     resetContentConvertForTest();
+    setZhTrieParseRunnerForTest(null);
+    setDefaultZhAssetLoaderForTest(null);
+    resetZhConverterCacheForTest();
+    discoverMatcherProvider.resetForTest();
     await closeStorage();
     for (final dir in tempDirs) {
       if (await dir.exists()) {
@@ -651,5 +657,239 @@ void main() {
       expect(find.text('发现头发 / 乾燥的乾隆'), findsOneWidget);
       expect(find.text('😀简体中文🔥'), findsOneWidget);
     });
+  });
+
+  group('OpenCC isolate offload and shared trie cache', () {
+    test(
+      'concurrent loadZhConverter calls for same direction share one asset load and one trie build with independent LRU caches',
+      () async {
+        resetZhConverterCacheForTest();
+        var assetLoads = 0;
+        var parseCalls = 0;
+        final gate = Completer<void>();
+
+        setDefaultZhAssetLoaderForTest((String assetPath) async {
+          assetLoads++;
+          await gate.future;
+          if (assetPath == s2tPhrasesAsset) {
+            return '发现\t發現\n头发\t頭髮\n';
+          }
+          if (assetPath == s2tCharactersAsset) {
+            return '体\t體\n简\t簡\n';
+          }
+          throw StateError('Unexpected asset: $assetPath');
+        });
+
+        setZhTrieParseRunnerForTest(<Q, R>(
+          R Function(Q request) task,
+          Q request, {
+          required bool offload,
+        }) async {
+          parseCalls++;
+          return task(request);
+        });
+
+        final futureA = loadZhConverter(ConvertDirection.s2t, cacheLimit: 10);
+        final futureB = loadZhConverter(ConvertDirection.s2t, cacheLimit: 20);
+        gate.complete();
+
+        final results = await Future.wait<ZhConverter>([futureA, futureB]);
+        final convA = results[0];
+        final convB = results[1];
+
+        expect(assetLoads, 2); // phrases + characters loaded once total
+        expect(parseCalls, 1); // single trie build shared by both callers
+        expect(sharesZhTrieForTest(convA, convB), isTrue);
+        expect(convA.cacheLimit, 10);
+        expect(convB.cacheLimit, 20);
+
+        expect(convA.convert('发现头发'), '發現頭髮');
+        expect(convA.cacheLength, 1);
+        expect(convB.cacheLength, 0);
+
+        expect(convB.convert('简体'), '簡體');
+        expect(convB.cacheLength, 1);
+        convA.clearCache();
+        expect(convA.cacheLength, 0);
+        expect(convB.cacheLength, 1);
+      },
+    );
+
+    test(
+      'switching s2t -> off -> s2t reuses cached trie without reloading assets or reparsing',
+      () async {
+        resetZhConverterCacheForTest();
+        var assetLoads = 0;
+        var parseCalls = 0;
+
+        setDefaultZhAssetLoaderForTest((String assetPath) async {
+          assetLoads++;
+          if (assetPath == s2tPhrasesAsset) {
+            return '发现\t發現\n头发\t頭髮\n';
+          }
+          if (assetPath == s2tCharactersAsset) {
+            return '简\t簡\n体\t體\n';
+          }
+          throw StateError('Unexpected asset: $assetPath');
+        });
+
+        setZhTrieParseRunnerForTest(<Q, R>(
+          R Function(Q request) task,
+          Q request, {
+          required bool offload,
+        }) async {
+          parseCalls++;
+          return task(request);
+        });
+
+        resetContentConvertForTest();
+
+        expect(
+          await setContentConvertMode(ContentConvertMode.s2t, persist: false),
+          isTrue,
+        );
+        expect(ccConvert('发现头发'), '發現頭髮');
+        expect(assetLoads, 2);
+        expect(parseCalls, 1);
+
+        expect(
+          await setContentConvertMode(ContentConvertMode.off, persist: false),
+          isTrue,
+        );
+        expect(ccConvert('发现头发'), '发现头发');
+
+        expect(
+          await setContentConvertMode(ContentConvertMode.s2t, persist: false),
+          isTrue,
+        );
+        expect(ccConvert('发现头发'), '發現頭髮');
+        expect(assetLoads, 2);
+        expect(parseCalls, 1);
+      },
+    );
+
+    test(
+      'DiscoverMatcherProvider and FavoriteImportScreen t2s loader share one t2s trie with independent LRU caches',
+      () async {
+        resetZhConverterCacheForTest();
+        discoverMatcherProvider.resetForTest();
+        var assetLoads = 0;
+        var parseCalls = 0;
+
+        setDefaultZhAssetLoaderForTest((String assetPath) async {
+          assetLoads++;
+          if (assetPath == t2sPhrasesAsset) {
+            return '乾燥\t干燥\n乾隆\t乾隆\n';
+          }
+          if (assetPath == t2sCharactersAsset) {
+            return '體\t体\n簡\t简\n';
+          }
+          throw StateError('Unexpected asset: $assetPath');
+        });
+
+        setZhTrieParseRunnerForTest(<Q, R>(
+          R Function(Q request) task,
+          Q request, {
+          required bool offload,
+        }) async {
+          parseCalls++;
+          return task(request);
+        });
+
+        final matcher = await discoverMatcherProvider.ensureLoaded();
+        final discoverConverter = matcher.t2sConverter;
+        expect(discoverConverter, isNotNull);
+        expect(discoverConverter!.cacheLimit, 2000);
+
+        // Matches FavoriteImportScreen._ensureFold() call to loadZhConverter(ConvertDirection.t2s).
+        final favoriteImportConverter = await loadZhConverter(
+          ConvertDirection.t2s,
+        );
+        expect(
+          favoriteImportConverter.cacheLimit,
+          ZhConverter.defaultCacheLimit,
+        );
+
+        expect(assetLoads, 2);
+        expect(parseCalls, 1);
+        expect(
+          sharesZhTrieForTest(discoverConverter, favoriteImportConverter),
+          isTrue,
+        );
+
+        expect(discoverConverter.convert('乾燥的乾隆'), '干燥的乾隆');
+        expect(discoverConverter.cacheLength, 1);
+        expect(favoriteImportConverter.cacheLength, 0);
+
+        expect(favoriteImportConverter.convert('簡體'), '简体');
+        expect(favoriteImportConverter.cacheLength, 1);
+        discoverConverter.clearCache();
+        expect(discoverConverter.cacheLength, 0);
+        expect(favoriteImportConverter.cacheLength, 1);
+      },
+    );
+
+    test(
+      'custom assetLoader bypasses global trie cache and failed default load stays retryable',
+      () async {
+        resetZhConverterCacheForTest();
+        var shouldFail = true;
+        var defaultLoads = 0;
+
+        setDefaultZhAssetLoaderForTest((String assetPath) async {
+          defaultLoads++;
+          if (shouldFail) {
+            throw StateError('Transient asset error');
+          }
+          return '简体\t簡體\n';
+        });
+
+        await expectLater(
+          loadZhConverter(ConvertDirection.s2t),
+          throwsStateError,
+        );
+        expect(defaultLoads, 2);
+
+        shouldFail = false;
+        final cachedConv = await loadZhConverter(ConvertDirection.s2t);
+        expect(cachedConv.convert('简体'), '簡體');
+        expect(defaultLoads, 4);
+
+        final customConv = await loadZhConverter(
+          ConvertDirection.s2t,
+          assetLoader: (path) async => '简体\t自定義\n',
+        );
+        expect(customConv.convert('简体'), '自定義');
+        expect(sharesZhTrieForTest(cachedConv, customConv), isFalse);
+      },
+    );
+
+    test(
+      'real OpenCC s2t and t2s dictionaries offload parsing and match synchronous fromDictionaries',
+      () async {
+        resetZhConverterCacheForTest();
+        final offloadFlags = <bool>[];
+        setZhTrieParseRunnerForTest(<Q, R>(
+          R Function(Q request) task,
+          Q request, {
+          required bool offload,
+        }) async {
+          offloadFlags.add(offload);
+          return task(request);
+        });
+
+        await loadZhConverter(ConvertDirection.s2t);
+        await loadZhConverter(ConvertDirection.t2s);
+        expect(offloadFlags, <bool>[true, true]);
+
+        // Now verify real Isolate.run path (default runner, no override).
+        setZhTrieParseRunnerForTest(null);
+        resetZhConverterCacheForTest();
+        final s2t = await loadZhConverter(ConvertDirection.s2t);
+        final t2s = await loadZhConverter(ConvertDirection.t2s);
+        expect(s2t.convert('发现头发 皇后以后'), '發現頭髮 皇后以後');
+        expect(t2s.convert('乾燥的乾隆 發現頭髮'), '干燥的乾隆 发现头发');
+      },
+    );
   });
 }

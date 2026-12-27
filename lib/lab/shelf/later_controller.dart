@@ -32,10 +32,9 @@ class ShelfLaterController {
   Future<Map<int, ShelfMarker>>? _inflightLoad;
   int _feedbackEpoch = 0;
 
-  ShelfLaterController({
-    ShelfMarkerStore? store,
-  })  : _store = store ?? ShelfMarkerStore(),
-        _tracksDefaultStorage = store == null;
+  ShelfLaterController({ShelfMarkerStore? store})
+    : _store = store ?? ShelfMarkerStore(),
+      _tracksDefaultStorage = store == null;
 
   int _claimFeedbackToken() => ++_feedbackEpoch;
 
@@ -166,10 +165,7 @@ class ShelfLaterController {
     });
   }
 
-  Future<Map<int, ShelfMarker>> setTags(
-    int comicId,
-    Iterable<String> tags,
-  ) {
+  Future<Map<int, ShelfMarker>> setTags(int comicId, Iterable<String> tags) {
     return _guardedWrite(() async {
       final saved = await _store.setTags(comicId, tags);
       _publish(saved);
@@ -204,6 +200,60 @@ class ShelfLaterController {
     });
   }
 
+  Future<ShelfBatchLaterMutationResult> setLaterBatch(
+    Iterable<int> comicIds,
+    bool readLater, {
+    Map<int, String> titleSnapshots = const <int, String>{},
+  }) {
+    _claimFeedbackToken();
+    return _guardedWrite(() async {
+      final result = await _store.setReadLaterBatch(
+        comicIds,
+        readLater,
+        titleSnapshots: titleSnapshots,
+      );
+      _publish(result.markers);
+      return result;
+    });
+  }
+
+  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
+    ShelfBatchLaterMutationResult mutation,
+  ) {
+    _claimFeedbackToken();
+    return _guardedWrite(() async {
+      final saved = await _store.undoBatchLaterMutation(mutation);
+      _publish(saved);
+      return _markersNotifier.value;
+    });
+  }
+
+  Future<Map<int, ShelfMarker>> updateTagsBatch(
+    Iterable<int> comicIds, {
+    Iterable<String> addTags = const <String>[],
+    Iterable<String> removeTags = const <String>[],
+  }) {
+    _claimFeedbackToken();
+    return _guardedWrite(() async {
+      final saved = await _store.updateTagsBatch(
+        comicIds,
+        addTags: addTags,
+        removeTags: removeTags,
+      );
+      _publish(saved);
+      return _markersNotifier.value;
+    });
+  }
+
+  Future<Map<int, ShelfMarker>> removeMarkersBatch(Iterable<int> comicIds) {
+    _claimFeedbackToken();
+    return _guardedWrite(() async {
+      final saved = await _store.removeMarkersBatch(comicIds);
+      _publish(saved);
+      return _markersNotifier.value;
+    });
+  }
+
   /// Resets in-memory state (and optionally replaces backing store) for tests.
   @visibleForTesting
   void resetForTest({ShelfMarkerStore? store}) {
@@ -221,10 +271,7 @@ class ShelfLaterController {
   }
 }
 
-void _replaceSnackBar(
-  ScaffoldMessengerState messenger,
-  SnackBar snackBar,
-) {
+void _replaceSnackBar(ScaffoldMessengerState messenger, SnackBar snackBar) {
   messenger
     ..clearSnackBars()
     ..removeCurrentSnackBar()
@@ -252,8 +299,11 @@ Future<void> toggleLaterWithFeedback(
     if (!context.mounted || messenger == null || !messenger.mounted) return;
     if (feedbackToken != targetController._feedbackEpoch) return;
     final accessibleNavigation =
-        context.getInheritedWidgetOfExactType<MediaQuery>()?.data.accessibleNavigation ??
-            false;
+        context
+            .getInheritedWidgetOfExactType<MediaQuery>()
+            ?.data
+            .accessibleNavigation ??
+        false;
     _replaceSnackBar(
       messenger,
       SnackBar(
@@ -267,36 +317,39 @@ Future<void> toggleLaterWithFeedback(
             if (feedbackToken != targetController._feedbackEpoch) return;
             final undoToken = targetController._claimFeedbackToken();
             unawaited(
-              targetController.undoLaterMutation(result).then((_) {
-                if (!messenger.mounted ||
-                    undoToken != targetController._feedbackEpoch) {
-                  return;
-                }
-                _replaceSnackBar(
-                  messenger,
-                  const SnackBar(
-                    content: Text('已撤销'),
-                    duration: Duration(seconds: 2),
-                    persist: false,
-                  ),
-                );
-              }).catchError((Object error) {
-                if (!messenger.mounted ||
-                    undoToken != targetController._feedbackEpoch) {
-                  return;
-                }
-                final message = error is ShelfMarkerStorageException
-                    ? error.userMessage
-                    : '撤销失败，请重试';
-                _replaceSnackBar(
-                  messenger,
-                  SnackBar(
-                    content: Text(message),
-                    duration: const Duration(seconds: 3),
-                    persist: false,
-                  ),
-                );
-              }),
+              targetController
+                  .undoLaterMutation(result)
+                  .then((_) {
+                    if (!messenger.mounted ||
+                        undoToken != targetController._feedbackEpoch) {
+                      return;
+                    }
+                    _replaceSnackBar(
+                      messenger,
+                      const SnackBar(
+                        content: Text('已撤销'),
+                        duration: Duration(seconds: 2),
+                        persist: false,
+                      ),
+                    );
+                  })
+                  .catchError((Object error) {
+                    if (!messenger.mounted ||
+                        undoToken != targetController._feedbackEpoch) {
+                      return;
+                    }
+                    final message = error is ShelfMarkerStorageException
+                        ? error.userMessage
+                        : '撤销失败，请重试';
+                    _replaceSnackBar(
+                      messenger,
+                      SnackBar(
+                        content: Text(message),
+                        duration: const Duration(seconds: 3),
+                        persist: false,
+                      ),
+                    );
+                  }),
             );
           },
         ),

@@ -39,13 +39,21 @@ void main() {
           ),
         );
 
-        final filtered = filterSearchComics(
-          comics: comics,
-          excludedTags: excludedTags,
+        final prepared = prepareExcludedTagsForMatching(
+          excludedTags,
           matcher: matcher,
         );
+        final visible = <ComicSimple>[
+          for (final comic in comics)
+            if (!comicMatchesPreNormalizedExcludedTags(
+              comic: comic,
+              normalizedExcludedTags: prepared,
+              matcher: matcher,
+            ))
+              comic,
+        ];
 
-        expect(filtered.visible.length, 190);
+        expect(visible.length, 190);
         // 10 excluded tags normalized ONCE + 200 comic titles normalized once each = 210.
         // Without pre-normalization, this would be 200 * (1 + 10) = 2200 calls.
         expect(matcher.normalizeCalls, 210);

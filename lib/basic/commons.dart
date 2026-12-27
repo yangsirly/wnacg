@@ -244,12 +244,26 @@ Future<String?> displayTextInputDialog(
 }
 
 String colorToHex(Color color) {
-  final value = color
-      .toARGB32()
+  final value = (color.toARGB32() & 0xFFFFFF)
       .toRadixString(16)
-      .padLeft(8, '0')
+      .padLeft(6, '0')
       .toUpperCase();
   return '#$value';
+}
+
+final RegExp _sixDigitHexPattern = RegExp(r'^#?[0-9a-fA-F]{6}$');
+
+Color? _parseOpaqueColorHex(String raw) {
+  final trimmed = raw.trim();
+  if (!_sixDigitHexPattern.hasMatch(trimmed)) {
+    return null;
+  }
+  final hex = trimmed.startsWith('#') ? trimmed.substring(1) : trimmed;
+  final rgb = int.tryParse(hex, radix: 16);
+  if (rgb == null) {
+    return null;
+  }
+  return Color(0xFF000000 | rgb);
 }
 
 Color? parseColorHex(String raw) {
@@ -318,20 +332,29 @@ double _colorContrastRatio(Color a, Color b) {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-bool _isLowContrastAccent(Color color) {
-  return _colorContrastRatio(color, Colors.white) < 3.0 ||
-      _colorContrastRatio(color, Colors.black) < 3.0;
+bool _isLowContrastAccent(
+  Color seed, {
+  required ColorScheme seeded,
+  required Color surface,
+}) {
+  return _colorContrastRatio(seeded.primary, surface) < 3.0 ||
+      _colorContrastRatio(seeded.primary, seeded.onPrimary) < 4.5 ||
+      _colorContrastRatio(seeded.primaryContainer, seeded.onPrimaryContainer) <
+          4.5 ||
+      _colorContrastRatio(seed, surface) < 3.0;
 }
 
 class _ColorPickerDialogState extends State<_ColorPickerDialog> {
   late Color _current;
+  Color? _parsedInput;
   late final TextEditingController _controller;
 
   @override
   void initState() {
     super.initState();
-    _current = widget.initial;
-    _controller = TextEditingController(text: colorToHex(widget.initial));
+    _current = widget.initial.withAlpha(0xFF);
+    _parsedInput = _current;
+    _controller = TextEditingController(text: colorToHex(_current));
   }
 
   @override
@@ -343,22 +366,132 @@ class _ColorPickerDialogState extends State<_ColorPickerDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final lowContrast = _isLowContrastAccent(_current);
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final seeded = ColorScheme.fromSeed(
+      seedColor: _current,
+      brightness: theme.brightness,
+    );
+    final isValid = _parsedInput != null;
+    final lowContrast = _isLowContrastAccent(
+      _current,
+      seeded: seeded,
+      surface: colorScheme.surface,
+    );
     return AlertDialog(
       title: Text(widget.title),
       content: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
-              width: double.infinity,
-              height: 48,
-              decoration: BoxDecoration(
-                color: _current,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: colorScheme.onSurface.withValues(alpha: 0.45),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colorScheme.surface,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: colorScheme.onSurface.withValues(alpha: 0.24),
+                  ),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Container(
+                      key: const ValueKey<String>(
+                        'color_picker_preview_appbar',
+                      ),
+                      color: seeded.primary,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      child: Text(
+                        '书架',
+                        style: TextStyle(
+                          color: seeded.onPrimary,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Container(
+                            key: const ValueKey<String>(
+                              'color_picker_preview_button',
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: seeded.primary,
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                            child: Text(
+                              '阅读',
+                              style: TextStyle(
+                                color: seeded.onPrimary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          Container(
+                            key: const ValueKey<String>(
+                              'color_picker_preview_chip_primary',
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: seeded.primaryContainer,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              '全彩',
+                              style: TextStyle(
+                                color: seeded.onPrimaryContainer,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                          Container(
+                            key: const ValueKey<String>(
+                              'color_picker_preview_chip_secondary',
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: seeded.secondaryContainer,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              '汉化',
+                              style: TextStyle(
+                                color: seeded.onSecondaryContainer,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -367,17 +500,22 @@ class _ColorPickerDialogState extends State<_ColorPickerDialog> {
               controller: _controller,
               decoration: InputDecoration(
                 labelText: '颜色值',
-                hintText: '#AARRGGBB',
-                helperText: lowContrast ? '该颜色在浅色或深色背景上对比度较低，建议选择中等亮度颜色' : null,
+                hintText: '#RRGGBB',
+                errorText: isValid ? null : '请输入 6 位十六进制颜色值，如 #1976D2',
+                errorMaxLines: 2,
+                helperText: isValid && lowContrast
+                    ? '该颜色在当前主题背景上对比度较低，建议选择中等亮度颜色'
+                    : null,
                 helperMaxLines: 2,
               ),
               onChanged: (value) {
-                final parsed = parseColorHex(value);
-                if (parsed != null) {
-                  setState(() {
+                final parsed = _parseOpaqueColorHex(value);
+                setState(() {
+                  _parsedInput = parsed;
+                  if (parsed != null) {
                     _current = parsed;
-                  });
-                }
+                  }
+                });
               },
             ),
             const SizedBox(height: 12),
@@ -385,19 +523,21 @@ class _ColorPickerDialogState extends State<_ColorPickerDialog> {
               spacing: 8,
               runSpacing: 8,
               children: accentColorPickerPresets.map((color) {
-                final selected = color.toARGB32() == _current.toARGB32();
+                final opaque = color.withAlpha(0xFF);
+                final selected = opaque.toARGB32() == _current.toARGB32();
                 return InkWell(
                   onTap: () {
                     setState(() {
-                      _current = color;
-                      _controller.text = colorToHex(color);
+                      _current = opaque;
+                      _parsedInput = opaque;
+                      _controller.text = colorToHex(opaque);
                     });
                   },
                   child: Container(
                     width: 32,
                     height: 32,
                     decoration: BoxDecoration(
-                      color: color,
+                      color: opaque,
                       shape: BoxShape.circle,
                       border: Border.all(
                         color: selected
@@ -419,10 +559,9 @@ class _ColorPickerDialogState extends State<_ColorPickerDialog> {
           child: const Text('取消'),
         ),
         FilledButton(
-          onPressed: () {
-            final parsed = parseColorHex(_controller.text) ?? _current;
-            Navigator.of(context).pop(parsed);
-          },
+          onPressed: isValid
+              ? () => Navigator.of(context).pop(_parsedInput)
+              : null,
           child: const Text('确定'),
         ),
       ],

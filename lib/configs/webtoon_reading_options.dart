@@ -42,6 +42,29 @@ double clampWebToonAutoScrollSpeed(double value) {
       .toDouble();
 }
 
+/// Formats an internal auto-scroll speed (`dp/s`) as a relative multiplier and
+/// plain-language Chinese speed tier (for example `0.5x 慢`, `1.0x 标准`,
+/// `2.0x 快`) without exposing layout pixel units.
+String formatWebToonAutoScrollSpeed(double speedDpPerSecond) {
+  final clamped = clampWebToonAutoScrollSpeed(speedDpPerSecond);
+  final multiplier = clamped / webtoonAutoScrollSpeedDefault;
+  final String tier;
+  if (multiplier < 0.5) {
+    tier = '很慢';
+  } else if (multiplier < 0.85) {
+    tier = '慢';
+  } else if (multiplier <= 1.25) {
+    tier = '标准';
+  } else if (multiplier <= 1.85) {
+    tier = '较快';
+  } else if (multiplier <= 2.45) {
+    tier = '快';
+  } else {
+    tier = '极快';
+  }
+  return '${multiplier.toStringAsFixed(1)}x $tier';
+}
+
 /// Computes refresh-rate-independent scroll delta in logical pixels (dp) from
 /// an elapsed frame duration and speed in dp/s, clamping stalled frames so
 /// decoding hiccups never jump multiple pages.
@@ -114,6 +137,32 @@ double? get webtoonScrollHideToolbarThreshold =>
     webtoonScrollHideToolbarThresholdFor(
       webtoonScrollHideToolbarNotifier.value,
     );
+
+String webtoonPageGapShortName(WebToonPageGap gap) {
+  switch (gap) {
+    case WebToonPageGap.none:
+      return '无';
+    case WebToonPageGap.small:
+      return '小';
+    case WebToonPageGap.medium:
+      return '中';
+    case WebToonPageGap.large:
+      return '大';
+  }
+}
+
+String webtoonScrollHideToolbarShortName(WebToonScrollHideToolbar mode) {
+  switch (mode) {
+    case WebToonScrollHideToolbar.off:
+      return '关闭';
+    case WebToonScrollHideToolbar.low:
+      return '低';
+    case WebToonScrollHideToolbar.medium:
+      return '中';
+    case WebToonScrollHideToolbar.high:
+      return '高';
+  }
+}
 
 String webtoonPageGapName(WebToonPageGap gap) {
   switch (gap) {

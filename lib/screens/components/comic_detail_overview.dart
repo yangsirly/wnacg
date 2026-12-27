@@ -272,6 +272,7 @@ class ComicDetailOverview extends StatelessWidget {
     this.chapterCount = 0,
     this.jmId,
     this.onCopyJmId,
+    this.reserveJmIdSlot = false,
   });
 
   final double coverWidth;
@@ -282,6 +283,7 @@ class ComicDetailOverview extends StatelessWidget {
   final int chapterCount;
   final String? jmId;
   final VoidCallback? onCopyJmId;
+  final bool reserveJmIdSlot;
 
   String? get _normalizedJmId {
     final trimmed = jmId?.trim();
@@ -317,6 +319,8 @@ class ComicDetailOverview extends StatelessWidget {
     final textDirection = Directionality.of(context);
     final items = _resolveMetadataItems(labels, chapterCount);
     final validJmId = _normalizedJmId;
+    final showJmIdStrip =
+        validJmId != null || (reserveJmIdSlot && jmId == null);
     final minTitleLineHeight =
         scaler.scale(_minTitleFontSize) * _titleLineHeightFactor;
     return LayoutBuilder(
@@ -349,48 +353,69 @@ class ComicDetailOverview extends StatelessWidget {
                     : innerWidth,
               )
             : null;
-        final Widget? jmChip = validJmId != null
-            ? _JmIdCopyChip(
-                jmId: validJmId,
-                onCopy:
-                    onCopyJmId ??
-                    () => _defaultCopyJmId(context, validJmId),
-              )
-            : null;
-        final Widget? footerWidget;
-        if (uploader != null && jmChip != null) {
-          footerWidget = Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [uploader, jmChip],
+        final header = _OverviewHeaderLayout(
+          coverWidth: effectiveCoverWidth,
+          gap: gap,
+          minimumMetadataWidth: minimumMetadataWidth,
+          minTitleLineHeight: minTitleLineHeight,
+          textDirection: textDirection,
+          children: [
+            _OverviewSlotWidget(slot: _OverviewSlot.cover, child: cover),
+            _OverviewSlotWidget(slot: _OverviewSlot.title, child: title),
+            if (metadataWidget != null)
+              _OverviewSlotWidget(
+                slot: _OverviewSlot.metadata,
+                child: metadataWidget,
+              ),
+            if (uploader != null)
+              _OverviewSlotWidget(
+                slot: _OverviewSlot.uploader,
+                child: uploader,
+              ),
+          ],
+        );
+        final Widget content;
+        if (showJmIdStrip) {
+          content = Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              header,
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 180),
+                    switchInCurve: Curves.easeOut,
+                    switchOutCurve: Curves.easeIn,
+                    layoutBuilder: (currentChild, previousChildren) => Stack(
+                      alignment: AlignmentDirectional.centerStart,
+                      children: <Widget>[...previousChildren, ?currentChild],
+                    ),
+                    child: validJmId != null
+                        ? _JmIdCopyChip(
+                            key: ValueKey<String>('jm-chip-$validJmId'),
+                            jmId: validJmId,
+                            onCopy:
+                                onCopyJmId ??
+                                () => _defaultCopyJmId(context, validJmId),
+                          )
+                        : const SizedBox(
+                            key: ValueKey<String>('jm-chip-placeholder'),
+                            height: 48,
+                          ),
+                  ),
+                ),
+              ),
+            ],
           );
         } else {
-          footerWidget = uploader ?? jmChip;
+          content = header;
         }
         return Padding(
           padding: EdgeInsets.fromLTRB(inset, 16, inset, 0),
-          child: _OverviewHeaderLayout(
-            coverWidth: effectiveCoverWidth,
-            gap: gap,
-            minimumMetadataWidth: minimumMetadataWidth,
-            minTitleLineHeight: minTitleLineHeight,
-            textDirection: textDirection,
-            children: [
-              _OverviewSlotWidget(slot: _OverviewSlot.cover, child: cover),
-              _OverviewSlotWidget(slot: _OverviewSlot.title, child: title),
-              if (metadataWidget != null)
-                _OverviewSlotWidget(
-                  slot: _OverviewSlot.metadata,
-                  child: metadataWidget,
-                ),
-              if (footerWidget != null)
-                _OverviewSlotWidget(
-                  slot: _OverviewSlot.uploader,
-                  child: footerWidget,
-                ),
-            ],
-          ),
+          child: content,
         );
       },
     );
@@ -398,7 +423,7 @@ class ComicDetailOverview extends StatelessWidget {
 }
 
 class _JmIdCopyChip extends StatelessWidget {
-  const _JmIdCopyChip({required this.jmId, required this.onCopy});
+  const _JmIdCopyChip({super.key, required this.jmId, required this.onCopy});
 
   final String jmId;
   final VoidCallback onCopy;
@@ -421,36 +446,49 @@ class _JmIdCopyChip extends StatelessWidget {
         message: '复制 JM 号',
         child: Material(
           key: comicDetailOverviewJmIdChipKey,
-          color: fillColor,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-            side: BorderSide(color: borderColor),
-          ),
-          clipBehavior: Clip.antiAlias,
+          type: MaterialType.transparency,
           child: InkWell(
             onTap: onCopy,
             onLongPress: onCopy,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Flexible(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        height: 1.25,
-                        fontWeight: FontWeight.w500,
-                        color: textColor,
-                      ),
+            borderRadius: BorderRadius.circular(18),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              child: Center(
+                widthFactor: 1.0,
+                heightFactor: 1.0,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: fillColor,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.25,
+                              fontWeight: FontWeight.w500,
+                              color: textColor,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(Icons.copy_rounded, size: 14, color: textColor),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 3),
-                  Icon(Icons.copy_rounded, size: 12, color: textColor),
-                ],
+                ),
               ),
             ),
           ),
@@ -908,7 +946,9 @@ class _RenderOverviewHeader extends RenderBox
     }
     if (uploaderBox != null) {
       y += hasMetadata ? metadataToUploaderGap : titleToUploaderGap;
-      final double uploaderX = isRtl ? innerWidth - uploaderBox.size.width : 0.0;
+      final double uploaderX = isRtl
+          ? innerWidth - uploaderBox.size.width
+          : 0.0;
       _setOffset(uploaderBox, Offset(uploaderX, y));
       y += uploaderBox.size.height;
     }

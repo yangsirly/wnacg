@@ -7,7 +7,11 @@ import 'package:another_xlider/models/slider_step.dart';
 import 'package:another_xlider/models/tooltip/tooltip.dart';
 import 'package:another_xlider/models/trackbar.dart';
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, ValueListenable, defaultTargetPlatform, visibleForTesting;
+    show
+        TargetPlatform,
+        ValueListenable,
+        defaultTargetPlatform,
+        visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
@@ -972,9 +976,14 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
   DateTime? _lastPageChangeAt;
   ModalRoute<void>? _prefetchRoute;
   StreamSubscription<String>? _readerControllerSubscription;
+  List<reader_history.ReaderBookmark> _bookmarks =
+      const <reader_history.ReaderBookmark>[];
+  Set<int> _bookmarkedPageIndices = const <int>{};
+  StreamSubscription<int>? _bookmarkChangesSubscription;
+  int? _bookmarkReturnPageIndex;
   Widget _buildViewer();
 
-  _needJumpTo(int pageIndex, bool animation);
+  void _needJumpTo(int pageIndex, bool animation);
 
   bool _noAnimation() => noAnimation(mounted ? context : null);
 
@@ -1618,7 +1627,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     }
   }
 
-  Future _onFullScreenChange(bool fullScreen) async {
+  Future<void> _onFullScreenChange(bool fullScreen) async {
     if (!mounted) return;
     _pressZoomController.cancel(immediate: true);
     setState(() {
@@ -1690,7 +1699,6 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
       _onReaderChapterTransitionChanged,
     );
     readerFullscreenNotifier.addListener(_onReaderFullscreenChanged);
-    readerColorFilterListenable.addListener(_onReaderColorFilterChanged);
     if (widget.onNextChapter != null && _nextChapter != null) {
       unawaited(_loadNextChapterDownloadStatus());
     }
@@ -1709,7 +1717,108 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
         }
       });
     }
+    _bookmarkChangesSubscription = methods.readerBookmarkChanges.listen((
+      int comicId,
+    ) {
+      if (comicId == widget.comic.id) {
+        unawaited(_refreshBookmarks());
+      }
+    });
+    unawaited(_refreshBookmarks());
     super.initState();
+  }
+
+  Future<void> _refreshBookmarks() async {
+    try {
+      final loaded = await methods.loadReaderBookmarks(widget.comic.id);
+      if (!mounted) return;
+      setState(() {
+        _bookmarks = loaded;
+        _bookmarkedPageIndices = loaded.map((b) => b.pageIndex).toSet();
+      });
+    } catch (_) {
+      // Storage may not be initialized in isolated widget tests.
+    }
+  }
+
+  Future<void> _onToggleCurrentBookmark() async {
+    if (!mounted || widget.pagesResult.pages.isEmpty) return;
+    final pageIndex = _currentNotifier.value.clamp(
+      0,
+      widget.pagesResult.pages.length - 1,
+    );
+    try {
+      final added = await methods.toggleReaderBookmark(
+        widget.comic.id,
+        pageIndex,
+      );
+      if (!mounted) return;
+      await _refreshBookmarks();
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      messenger?.hideCurrentSnackBar();
+      messenger?.showSnackBar(
+        SnackBar(
+          content: Text(
+            added ? '已添加第 ${pageIndex + 1} 页书签' : '已取消第 ${pageIndex + 1} 页书签',
+          ),
+          duration: const Duration(milliseconds: 1400),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } catch (_) {
+      // Ignore if local storage is unavailable.
+    }
+  }
+
+  Future<void> _onOpenBookmarksSheet() async {
+    if (_settingsOpen || !mounted) return;
+    _pauseWebToonAutoScroll();
+    _pressZoomController.cancel(immediate: true);
+    _settingsOpen = true;
+    await _refreshBookmarks();
+    if (!mounted) {
+      _settingsOpen = false;
+      return;
+    }
+    try {
+      await showReaderDarkBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        builder: (BuildContext sheetContext) {
+          return _ReaderBookmarksSheet(
+            comicId: widget.comic.id,
+            pageCount: widget.pagesResult.pages.length,
+            currentPageIndex: _currentNotifier.value,
+            returnPageIndex: _bookmarkReturnPageIndex,
+            initialBookmarks: _bookmarks,
+            onJumpToBookmark: (int targetPage) {
+              final current = _currentNotifier.value;
+              if (targetPage != current) {
+                _bookmarkReturnPageIndex ??= current;
+                _needJumpTo(targetPage, !_noAnimation());
+              }
+              Navigator.of(sheetContext).pop();
+            },
+            onReturnToProgress: () {
+              final returnPage = _bookmarkReturnPageIndex;
+              if (returnPage != null) {
+                setState(() {
+                  _bookmarkReturnPageIndex = null;
+                });
+                _needJumpTo(returnPage, !_noAnimation());
+              }
+              Navigator.of(sheetContext).pop();
+            },
+          );
+        },
+      );
+    } finally {
+      _settingsOpen = false;
+      if (mounted) {
+        unawaited(_refreshBookmarks());
+      }
+    }
   }
 
   @override
@@ -1746,10 +1855,6 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     if (!mounted) return;
     _syncSystemUiOverlays();
     setState(() {});
-  }
-
-  void _onReaderColorFilterChanged() {
-    if (mounted) setState(() {});
   }
 
   Color get _readerBackgroundColor => resolveReaderBackgroundColor(context);
@@ -1789,13 +1894,14 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
       _onReaderChapterTransitionChanged,
     );
     readerFullscreenNotifier.removeListener(_onReaderFullscreenChanged);
-    readerColorFilterListenable.removeListener(_onReaderColorFilterChanged);
     if (_readerTrimEligible) {
       readerTrimEnabled.removeListener(_onReaderTrimChanged);
       readerPagedTrimEnabled.removeListener(_onReaderTrimChanged);
     }
     _readerControllerSubscription?.cancel();
     _readerControllerSubscription = null;
+    _bookmarkChangesSubscription?.cancel();
+    _bookmarkChangesSubscription = null;
     volumeControllerNotifier.removeListener(_syncVolumeListen);
     if (_volumeListening) {
       _volumeListening = false;
@@ -1983,61 +2089,61 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
   }
 
   Widget _buildFullScreenPageFloating() {
-    if (!_fullScreen ||
-        !fullScreenShowPageNumber ||
-        widget.pagesResult.pages.isEmpty) {
-      return Container();
+    if (!_fullScreen) {
+      return const SizedBox.shrink();
     }
+    return ValueListenableBuilder<int>(
+      valueListenable: fullScreenStatusConfigVersion,
+      builder: (BuildContext context, int _, Widget? _) {
+        if (!fullScreenHasAnyStatusIndicator) {
+          return const SizedBox.shrink();
+        }
+        final showPage =
+            fullScreenShowPageNumber && widget.pagesResult.pages.isNotEmpty;
+        final showClock = fullScreenShowClock;
+        final showBattery = fullScreenShowBattery;
+        if (!showPage && !showClock && !showBattery) {
+          return const SizedBox.shrink();
+        }
 
-    Alignment alignment;
-    EdgeInsets margin;
-    switch (fullScreenPageNumberPosition) {
-      case FullScreenPageNumberPosition.topLeft:
-        alignment = Alignment.topLeft;
-        margin = const EdgeInsets.only(top: 14, left: 10);
-        break;
-      case FullScreenPageNumberPosition.bottomLeft:
-        alignment = Alignment.bottomLeft;
-        margin = const EdgeInsets.only(bottom: 14, left: 10);
-        break;
-      case FullScreenPageNumberPosition.topRight:
-        alignment = Alignment.topRight;
-        margin = const EdgeInsets.only(top: 14, right: 10);
-        break;
-      case FullScreenPageNumberPosition.bottomRight:
-        alignment = Alignment.bottomRight;
-        margin = const EdgeInsets.only(bottom: 14, right: 10);
-        break;
-    }
+        Alignment alignment;
+        EdgeInsets margin;
+        switch (fullScreenPageNumberPosition) {
+          case FullScreenPageNumberPosition.topLeft:
+            alignment = Alignment.topLeft;
+            margin = const EdgeInsets.only(top: 14, left: 10);
+            break;
+          case FullScreenPageNumberPosition.bottomLeft:
+            alignment = Alignment.bottomLeft;
+            margin = const EdgeInsets.only(bottom: 14, left: 10);
+            break;
+          case FullScreenPageNumberPosition.topRight:
+            alignment = Alignment.topRight;
+            margin = const EdgeInsets.only(top: 14, right: 10);
+            break;
+          case FullScreenPageNumberPosition.bottomRight:
+            alignment = Alignment.bottomRight;
+            margin = const EdgeInsets.only(bottom: 14, right: 10);
+            break;
+        }
 
-    return SafeArea(
-      child: Align(
-        alignment: alignment,
-        child: Container(
-          margin: margin,
-          padding: const EdgeInsets.only(left: 6, right: 6, top: 2, bottom: 2),
-          decoration: BoxDecoration(
-            color: const Color(0x66000000),
-            borderRadius: BorderRadius.circular(8),
+        return SafeArea(
+          child: Align(
+            alignment: alignment,
+            child: Padding(
+              padding: margin,
+              child: _FullScreenStatusPill(
+                currentNotifier: _currentNotifier,
+                pageCount: widget.pagesResult.pages.length,
+                halfBadgeProvider: () => _currentSplitHalfBadge,
+                showPageNumber: showPage,
+                showClock: showClock,
+                showBattery: showBattery,
+              ),
+            ),
           ),
-          child: ValueListenableBuilder<int>(
-            valueListenable: _currentNotifier,
-            builder: (BuildContext context, int current, Widget? _) {
-              final halfBadge = _currentSplitHalfBadge;
-              final baseText =
-                  "${current + 1} / ${widget.pagesResult.pages.length}";
-              return Text(
-                halfBadge == null ? baseText : "$baseText · $halfBadge",
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 10,
-                  height: 1.1,
-                ),
-              );
-            },
-          ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -2182,19 +2288,67 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     );
   }
 
+  Widget _buildAiFailureDock() {
+    final aiState = AiReaderScope.of(context);
+    if (aiState == null || aiState.pageFailures.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return ValueListenableBuilder<int>(
+      valueListenable: _currentNotifier,
+      builder: (BuildContext context, int current, Widget? _) {
+        final pages = widget.pagesResult.pages;
+        if (pages.isEmpty) return const SizedBox.shrink();
+        final options = _currentPageOptions();
+        String? failingUrl;
+        for (final option in options) {
+          if (aiState.failuresFor(option.url).isNotEmpty) {
+            failingUrl = option.url;
+            break;
+          }
+        }
+        if (failingUrl == null) {
+          final idx = current.clamp(0, pages.length - 1).toInt();
+          final url = pages[idx].url;
+          if (aiState.failuresFor(url).isNotEmpty) {
+            failingUrl = url;
+          }
+        }
+        if (failingUrl == null) return const SizedBox.shrink();
+        return SafeArea(
+          top: _fullScreen,
+          bottom: false,
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: Padding(
+              key: const ValueKey<String>('reader_ai_failure_dock'),
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: ReaderPressZoomExclude(
+                  controller: _pressZoomController,
+                  child: AiPageFailureNotice(url: failingUrl),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildBar(Widget child) {
     final isBottom = currentReaderSliderPosition == ReaderSliderPosition.bottom;
-    final body = isBottom
-        ? child
-        : Stack(
-            children: [
-              child,
-              if (currentReaderSliderPosition == ReaderSliderPosition.left)
-                _buildSliderLeft()
-              else
-                _buildSliderRight(),
-            ],
-          );
+    final body = Stack(
+      children: [
+        child,
+        if (!isBottom)
+          if (currentReaderSliderPosition == ReaderSliderPosition.left)
+            _buildSliderLeft()
+          else
+            _buildSliderRight(),
+        _buildAiFailureDock(),
+      ],
+    );
     return Column(
       children: [
         _buildAppBar(),
@@ -2270,7 +2424,10 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     return hasChapterButtons && availableWidth < 360;
   }
 
-  Widget _buildAutoScrollControlButton({double minWidth = 40}) {
+  Widget _buildAutoScrollControlButton({
+    double minWidth = 40,
+    bool inAppBar = false,
+  }) {
     final autoScrollListenable = _autoScrollActiveListenable;
     if (!_supportsWebToonAutoScroll || autoScrollListenable == null) {
       return const SizedBox.shrink();
@@ -2278,7 +2435,12 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     return ValueListenableBuilder<bool>(
       valueListenable: autoScrollListenable,
       builder: (BuildContext context, bool active, Widget? _) {
-        final accent = Theme.of(context).colorScheme.secondary;
+        final theme = Theme.of(context);
+        final foreground = inAppBar
+            ? (IconTheme.of(context).color ??
+                  theme.appBarTheme.foregroundColor ??
+                  theme.colorScheme.onSurface)
+            : Colors.white;
         return Tooltip(
           message: active ? '暂停自动滚动' : '自动滚动',
           excludeFromSemantics: true,
@@ -2308,14 +2470,19 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
                   ),
                   child: Center(
                     child: Container(
-                      width: 32,
-                      height: 32,
+                      key: active
+                          ? const ValueKey<String>(
+                              'reader_autoscroll_active_pill',
+                            )
+                          : null,
+                      width: 34,
+                      height: 34,
                       decoration: active
                           ? BoxDecoration(
-                              color: accent.withValues(alpha: 0.24),
+                              color: foreground.withValues(alpha: 0.18),
                               shape: BoxShape.circle,
                               border: Border.all(
-                                color: accent.withValues(alpha: 0.72),
+                                color: foreground.withValues(alpha: 0.48),
                               ),
                             )
                           : null,
@@ -2324,7 +2491,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
                             ? Icons.pause_circle_filled
                             : Icons.play_circle_outline,
                         size: 21,
-                        color: active ? accent : Colors.white,
+                        color: foreground,
                       ),
                     ),
                   ),
@@ -2543,8 +2710,59 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
               title: CcText(widget.comic.title),
               actions: [
                 if (placeAutoScrollInAppBar)
-                  _buildAutoScrollControlButton(minWidth: 44),
+                  _buildAutoScrollControlButton(minWidth: 44, inAppBar: true),
                 if (widget.showAiButton) const AiReaderButton(),
+                if (widget.pagesResult.pages.isNotEmpty)
+                  ValueListenableBuilder<int>(
+                    valueListenable: _currentNotifier,
+                    builder: (BuildContext context, int current, Widget? _) {
+                      final isBookmarked = _bookmarkedPageIndices.contains(
+                        current,
+                      );
+                      final label = isBookmarked ? '取消书签' : '添加书签';
+                      return Tooltip(
+                        message: '$label（长按查看列表）',
+                        excludeFromSemantics: true,
+                        child: Semantics(
+                          container: true,
+                          button: true,
+                          label: label,
+                          child: InkWell(
+                            key: const ValueKey<String>(
+                              'reader_appbar_bookmark_toggle',
+                            ),
+                            borderRadius: BorderRadius.circular(22),
+                            onTap: _onToggleCurrentBookmark,
+                            onLongPress: _onOpenBookmarksSheet,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
+                              ),
+                              child: Icon(
+                                isBookmarked
+                                    ? Icons.bookmark
+                                    : Icons.bookmark_border,
+                                color: isBookmarked ? Colors.amberAccent : null,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                if (widget.pagesResult.pages.isNotEmpty)
+                  IconButton(
+                    key: const ValueKey<String>('reader_appbar_bookmark_list'),
+                    tooltip: '书签列表',
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
+                    ),
+                    padding: EdgeInsets.zero,
+                    onPressed: _onOpenBookmarksSheet,
+                    icon: const Icon(Icons.bookmarks_outlined),
+                  ),
                 if (widget.chapters.length > 1 &&
                     widget.onSelectChapter != null)
                   IconButton(
@@ -2651,7 +2869,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
       valueListenable: _sliderNotifier,
       builder: (BuildContext context, int slider, Widget? _) {
         final sliderValue = slider.clamp(0, maxIndex).toDouble();
-        return FlutterSlider(
+        final sliderWidget = FlutterSlider(
           axis: axis,
           rtl: isHorizontalRtl,
           values: [sliderValue],
@@ -2697,6 +2915,27 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
               );
             },
           ),
+        );
+        if (axis != Axis.horizontal || _bookmarkedPageIndices.isEmpty) {
+          return sliderWidget;
+        }
+        return Stack(
+          alignment: Alignment.center,
+          children: [
+            sliderWidget,
+            Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  key: const ValueKey<String>('reader_slider_bookmark_ticks'),
+                  painter: _ReaderSliderBookmarkTicksPainter(
+                    bookmarkedIndices: _bookmarkedPageIndices,
+                    maxIndex: maxIndex,
+                    rtl: isHorizontalRtl,
+                  ),
+                ),
+              ),
+            ),
+          ],
         );
       },
     );
@@ -3125,44 +3364,6 @@ class _ReaderPageOption {
   });
 }
 
-/// The image alone determines page extent. Only the compact notice is hit-testable;
-/// the bounded, clipped overlay cannot consume unrelated page gestures.
-class _ReaderAiPageOverlay extends StatelessWidget {
-  final String url;
-  final Widget child;
-  final ReaderPressZoomController? pressZoomController;
-
-  const _ReaderAiPageOverlay({
-    required this.url,
-    required this.child,
-    this.pressZoomController,
-  });
-
-  @override
-  Widget build(BuildContext context) => Stack(
-    alignment: Alignment.center,
-    clipBehavior: Clip.hardEdge,
-    children: [
-      child,
-      Positioned(
-        top: 4,
-        right: 4,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 360, maxHeight: 64),
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: Alignment.topRight,
-            child: ReaderPressZoomExclude(
-              controller: pressZoomController,
-              child: AiPageFailureNotice(url: url),
-            ),
-          ),
-        ),
-      ),
-    ],
-  );
-}
-
 class _ChapterDrawerSheet extends StatefulWidget {
   final List<ComicSimple> chapters;
   final int currentChapterIndex;
@@ -3507,8 +3708,11 @@ class _SettingPanel extends StatefulWidget {
   State<StatefulWidget> createState() => _SettingPanelState();
 }
 
-class _SettingPanelState extends State<_SettingPanel> {
+class _SettingPanelState extends State<_SettingPanel>
+    with SingleTickerProviderStateMixin {
   late _ReaderSettingScope _scope;
+  late final TabController _tabController;
+  int _activeTabIndex = 0;
   bool _previewingCurrentImage = false;
   int? _draftScrollByScreenPercentage;
   int? _draftWheelEventsPerPage;
@@ -3517,6 +3721,11 @@ class _SettingPanelState extends State<_SettingPanel> {
   double? _draftZoomMaxScale;
   double? _draftZoomDoubleTapScale;
   double? _draftGestureSpeed;
+  bool _dirtySideInsetPortrait = false;
+  bool _dirtySideInsetLandscape = false;
+  bool _dirtyDimOpacity = false;
+  bool _dirtyCustomBrightness = false;
+  bool _dirtyWarmStrength = false;
 
   @override
   void initState() {
@@ -3524,6 +3733,15 @@ class _SettingPanelState extends State<_SettingPanel> {
     _scope = widget.hasOverride
         ? _ReaderSettingScope.thisComic
         : _ReaderSettingScope.globalDefault;
+    _tabController = TabController(length: 3, vsync: this)
+      ..addListener(_onTabChanged);
+  }
+
+  void _onTabChanged() {
+    if (!mounted || _activeTabIndex == _tabController.index) return;
+    setState(() {
+      _activeTabIndex = _tabController.index;
+    });
   }
 
   void _flushPendingSliders() {
@@ -3571,12 +3789,25 @@ class _SettingPanelState extends State<_SettingPanel> {
 
   @override
   void dispose() {
+    _tabController
+      ..removeListener(_onTabChanged)
+      ..dispose();
     _flushPendingSliders();
-    unawaited(commitReaderSideInsetPortrait().catchError((_) {}));
-    unawaited(commitReaderSideInsetLandscape().catchError((_) {}));
-    unawaited(commitReaderDimOverlayOpacity().catchError((_) {}));
-    unawaited(commitReaderCustomBrightness().catchError((_) {}));
-    unawaited(commitReaderFilterWarmStrength().catchError((_) {}));
+    if (_dirtySideInsetPortrait) {
+      unawaited(commitReaderSideInsetPortrait().catchError((_) {}));
+    }
+    if (_dirtySideInsetLandscape) {
+      unawaited(commitReaderSideInsetLandscape().catchError((_) {}));
+    }
+    if (_dirtyDimOpacity) {
+      unawaited(commitReaderDimOverlayOpacity().catchError((_) {}));
+    }
+    if (_dirtyCustomBrightness) {
+      unawaited(commitReaderCustomBrightness().catchError((_) {}));
+    }
+    if (_dirtyWarmStrength) {
+      unawaited(commitReaderFilterWarmStrength().catchError((_) {}));
+    }
     super.dispose();
   }
 
@@ -3641,31 +3872,92 @@ class _SettingPanelState extends State<_SettingPanel> {
     final zoomDoubleTapScale =
         _draftZoomDoubleTapScale ?? readerZoomDoubleTapScale;
     final gestureSpeed = _draftGestureSpeed ?? currentGestureSpeed;
+    final List<Widget> activeTabChildren;
+    switch (_tabController.index) {
+      case 0:
+        activeTabChildren = _buildLayoutTabChildren(
+          context: context,
+          isComicScope: isComicScope,
+          hasActiveOverride: hasActiveOverride,
+          activeDirection: activeDirection,
+          activeType: activeType,
+          activeSingleCover: activeSingleCover,
+          activeWideMode: activeWideMode,
+          activeInvertSplit: activeInvertSplit,
+          isTwoPageMode: isTwoPageMode,
+          capabilities: capabilities,
+          segmentedStyle: segmentedStyle,
+          insetMax: insetMax,
+          insetDivisions: insetDivisions,
+        );
+        break;
+      case 1:
+        activeTabChildren = _buildDisplayTabChildren(
+          isMobilePlatform: isMobilePlatform,
+          isAndroidPlatform: isAndroidPlatform,
+          capabilities: capabilities,
+        );
+        break;
+      case 2:
+      default:
+        activeTabChildren = _buildControlsTabChildren(
+          context: context,
+          activeDirection: activeDirection,
+          isThreeAreaController: isThreeAreaController,
+          isMobilePlatform: isMobilePlatform,
+          isAndroidPlatform: isAndroidPlatform,
+          capabilities: capabilities,
+          segmentedStyle: segmentedStyle,
+          zoomStartEnabled: zoomStartEnabled,
+          scrollByScreenPercentage: scrollByScreenPercentage,
+          wheelEventsPerPage: wheelEventsPerPage,
+          wheelStepPercent: wheelStepPercent,
+          zoomMinScale: zoomMinScale,
+          zoomMaxScale: zoomMaxScale,
+          zoomDoubleTapScale: zoomDoubleTapScale,
+          gestureSpeed: gestureSpeed,
+        );
+        break;
+    }
+
     return ReaderDarkSheetChrome(
       dragHandleKey: const ValueKey<String>('reader_setting_drag_handle'),
       expandChild: true,
-      child: ListView(
-        controller: widget.scrollController,
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (widget.onPreviewCurrentImage != null) ...[
-            ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 48),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      widget.currentPageSummary != null
-                          ? '当前图片（${widget.currentPageSummary}）'
-                          : '当前图片',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 12,
+          Padding(
+            key: const ValueKey<String>('reader_setting_pinned_header'),
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text(
+                        '阅读设置',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
-                    ),
+                      if (widget.currentPageSummary != null)
+                        Text(
+                          '当前图片（${widget.currentPageSummary}）',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white60,
+                            fontSize: 11,
+                          ),
+                        ),
+                    ],
                   ),
+                ),
+                if (widget.onPreviewCurrentImage != null) ...[
                   const SizedBox(width: 8),
                   OutlinedButton.icon(
                     key: const ValueKey<String>('reader_more_preview_image'),
@@ -3689,1319 +3981,1626 @@ class _SettingPanelState extends State<_SettingPanel> {
                       foregroundColor: Colors.white,
                       disabledForegroundColor: Colors.white70,
                       side: const BorderSide(color: Colors.white30),
-                      minimumSize: const Size(0, 40),
+                      minimumSize: const Size(0, 36),
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 8,
+                        horizontal: 12,
+                        vertical: 6,
                       ),
                       shape: const StadiumBorder(),
                     ),
                     icon: Icon(
                       _previewingCurrentImage
                           ? Icons.hourglass_top
-                          : Icons.photo_outlined,
+                          : Icons.visibility_outlined,
                       size: 16,
                     ),
                     label: Text(_previewingCurrentImage ? '正在准备预览…' : '预览当前图片'),
                   ),
                 ],
+              ],
+            ),
+          ),
+          DecoratedBox(
+            decoration: const BoxDecoration(
+              border: Border(bottom: BorderSide(color: Colors.white12)),
+            ),
+            child: TabBar(
+              key: const ValueKey<String>('reader_setting_tab_bar'),
+              controller: _tabController,
+              labelColor: Colors.white,
+              unselectedLabelColor: Colors.white60,
+              indicatorColor: panelTheme.colorScheme.primary,
+              indicatorWeight: 2.5,
+              dividerColor: Colors.transparent,
+              labelStyle: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
               ),
+              unselectedLabelStyle: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w500,
+              ),
+              tabs: const [
+                Tab(
+                  key: ValueKey<String>('reader_setting_tab_layout'),
+                  text: '排版',
+                ),
+                Tab(
+                  key: ValueKey<String>('reader_setting_tab_display'),
+                  text: '显示',
+                ),
+                Tab(
+                  key: ValueKey<String>('reader_setting_tab_controls'),
+                  text: '交互',
+                ),
+              ],
             ),
-            const Divider(color: Colors.white24, height: 16),
-          ],
-          Material(
-            key: const ValueKey<String>('reader_setting_scoped_card'),
-            color: const Color(0xFF2A2A2C),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: BorderSide(color: Colors.white.withValues(alpha: 0.16)),
+          ),
+          Expanded(
+            child: ListView(
+              controller: widget.scrollController,
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+              children: activeTabChildren,
             ),
-            clipBehavior: Clip.antiAlias,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 14, 14, 6),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _buildLayoutTabChildren({
+    required BuildContext context,
+    required bool isComicScope,
+    required bool hasActiveOverride,
+    required ReaderDirection activeDirection,
+    required ReaderType activeType,
+    required bool activeSingleCover,
+    required ReaderWidePageMode activeWideMode,
+    required bool activeInvertSplit,
+    required bool isTwoPageMode,
+    required ReaderSettingCapabilities capabilities,
+    required ButtonStyle segmentedStyle,
+    required double insetMax,
+    required int insetDivisions,
+  }) {
+    return [
+      Material(
+        key: const ValueKey<String>('reader_setting_scoped_card'),
+        color: const Color(0xFF262629),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.14)),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Row(
                 children: [
-                  const Text(
-                    '排版设置（支持单本覆盖）',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
+                  Expanded(
+                    child: Text(
+                      '排版设置',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
-                  const SizedBox(height: 4),
                   Text(
-                    isTwoPageMode
-                        ? '仅以下三项可单独为本漫画保存，其余设置均全局生效'
-                        : capabilities.isSinglePageGallery
-                        ? '以下排版与宽图跨页设置可单独为本漫画保存，其余设置均全局生效'
-                        : '仅以下两项可单独为本漫画保存，其余设置均全局生效',
-                    style: const TextStyle(color: Colors.white70, fontSize: 12),
+                    '支持单本覆盖',
+                    style: TextStyle(color: Colors.white60, fontSize: 11),
                   ),
-                  const SizedBox(height: 12),
-                  SegmentedButton<_ReaderSettingScope>(
-                    key: const ValueKey<String>('reader_setting_scope_toggle'),
-                    showSelectedIcon: false,
-                    style: ButtonStyle(
-                      foregroundColor: WidgetStateProperty.resolveWith<Color>((
-                        states,
-                      ) {
-                        if (states.contains(WidgetState.selected)) {
-                          return Colors.black;
-                        }
-                        return Colors.white;
-                      }),
-                      backgroundColor: WidgetStateProperty.resolveWith<Color>((
-                        states,
-                      ) {
-                        if (states.contains(WidgetState.selected)) {
-                          return Colors.white;
-                        }
-                        return Colors.white12;
-                      }),
-                      side: const WidgetStatePropertyAll<BorderSide>(
-                        BorderSide(color: Colors.white30),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                isTwoPageMode
+                    ? '仅以下三项可单独为本漫画保存，其余设置均全局生效'
+                    : capabilities.isSinglePageGallery
+                    ? '以下排版与宽图跨页设置可单独为本漫画保存，其余设置均全局生效'
+                    : '仅以下两项可单独为本漫画保存，其余设置均全局生效',
+                style: const TextStyle(color: Colors.white60, fontSize: 12),
+              ),
+              const SizedBox(height: 10),
+              SegmentedButton<_ReaderSettingScope>(
+                key: const ValueKey<String>('reader_setting_scope_toggle'),
+                showSelectedIcon: false,
+                style: segmentedStyle,
+                segments: const <ButtonSegment<_ReaderSettingScope>>[
+                  ButtonSegment<_ReaderSettingScope>(
+                    value: _ReaderSettingScope.thisComic,
+                    label: Text(
+                      '仅本漫画',
+                      key: ValueKey<String>('reader_setting_scope_this_comic'),
+                    ),
+                  ),
+                  ButtonSegment<_ReaderSettingScope>(
+                    value: _ReaderSettingScope.globalDefault,
+                    label: Text(
+                      '全局默认',
+                      key: ValueKey<String>(
+                        'reader_setting_scope_global_default',
                       ),
                     ),
-                    segments: const <ButtonSegment<_ReaderSettingScope>>[
-                      ButtonSegment<_ReaderSettingScope>(
-                        value: _ReaderSettingScope.thisComic,
-                        label: Text(
-                          '仅本漫画',
-                          key: ValueKey<String>(
-                            'reader_setting_scope_this_comic',
-                          ),
-                        ),
-                      ),
-                      ButtonSegment<_ReaderSettingScope>(
-                        value: _ReaderSettingScope.globalDefault,
-                        label: Text(
-                          '全局默认',
-                          key: ValueKey<String>(
-                            'reader_setting_scope_global_default',
-                          ),
-                        ),
-                      ),
-                    ],
-                    selected: <_ReaderSettingScope>{_scope},
-                    onSelectionChanged: (selection) {
-                      if (selection.isEmpty) return;
-                      setState(() {
-                        _scope = selection.first;
-                      });
-                    },
                   ),
-                  if (hasActiveOverride) ...[
-                    const SizedBox(height: 8),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: OutlinedButton.icon(
-                        key: const ValueKey<String>(
-                          'reader_setting_reset_override',
-                        ),
-                        onPressed: () async {
-                          await clearComicReaderOverride(widget.comicId);
-                          if (!context.mounted) return;
-                          Navigator.of(context).pop();
-                        },
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.white,
-                          side: const BorderSide(color: Colors.white30),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 8,
-                          ),
-                          shape: const StadiumBorder(),
-                        ),
-                        icon: const Icon(Icons.restore, size: 16),
-                        label: const Text('恢复为全局默认'),
+                ],
+                selected: <_ReaderSettingScope>{_scope},
+                onSelectionChanged: (selection) {
+                  if (selection.isEmpty) return;
+                  setState(() {
+                    _scope = selection.first;
+                  });
+                },
+              ),
+              if (hasActiveOverride) ...[
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: OutlinedButton.icon(
+                    key: const ValueKey<String>(
+                      'reader_setting_reset_override',
+                    ),
+                    onPressed: () async {
+                      await clearComicReaderOverride(widget.comicId);
+                      if (!context.mounted) return;
+                      Navigator.of(context).pop();
+                    },
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white30),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                      shape: const StadiumBorder(),
+                    ),
+                    icon: const Icon(Icons.restore, size: 16),
+                    label: const Text('恢复为全局默认'),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              const Divider(color: Colors.white12, height: 1),
+              const SizedBox(height: 12),
+              _inlineLabel('阅读方向'),
+              SegmentedButton<ReaderDirection>(
+                key: const ValueKey<String>('reader_setting_direction'),
+                showSelectedIcon: false,
+                style: segmentedStyle,
+                segments: [
+                  for (final direction in ReaderDirection.values)
+                    ButtonSegment<ReaderDirection>(
+                      value: direction,
+                      label: Text(
+                        readerDirectionName(direction, context),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12),
                       ),
                     ),
-                  ],
-                  const SizedBox(height: 6),
-                  const Divider(color: Colors.white12, height: 1),
-                  _chooseTile(
-                    icon: Icons.crop_sharp,
-                    title: "阅读方向",
-                    value: readerDirectionName(activeDirection, context),
-                    onTap: () async {
-                      if (isComicScope) {
-                        final picked = await pickReaderDirection(
-                          context,
-                          currentValue: activeDirection,
-                        );
-                        if (picked != null) {
-                          await setComicReaderDirectionOverride(
-                            widget.comicId,
-                            picked,
-                          );
-                        }
-                      } else {
-                        await chooseReaderDirection(context);
-                      }
-                      if (mounted) setState(() {});
-                    },
-                  ),
-                  const Divider(color: Colors.white12, height: 1),
-                  _chooseTile(
-                    icon: Icons.view_day_outlined,
-                    title: "阅读模式",
-                    subtitle: readerTypeDescription(activeType, context),
-                    value: readerTypeName(activeType, context),
-                    onTap: () async {
-                      if (isComicScope) {
-                        final picked = await pickReaderType(
-                          context,
-                          direction: activeDirection,
-                        );
-                        if (picked != null) {
+                ],
+                selected: <ReaderDirection>{activeDirection},
+                onSelectionChanged: (selection) async {
+                  if (selection.isEmpty) return;
+                  final picked = selection.first;
+                  if (isComicScope) {
+                    await setComicReaderDirectionOverride(
+                      widget.comicId,
+                      picked,
+                    );
+                  } else {
+                    await setReaderDirection(picked);
+                  }
+                  if (mounted) setState(() {});
+                },
+              ),
+              const SizedBox(height: 14),
+              _inlineLabel('阅读模式'),
+              Wrap(
+                key: const ValueKey<String>('reader_setting_mode'),
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final type in ReaderType.values)
+                    ChoiceChip(
+                      key: ValueKey<String>('reader_setting_mode_${type.name}'),
+                      label: Text(readerTypeName(type, context)),
+                      selected: activeType == type,
+                      onSelected: (selected) async {
+                        if (!selected) return;
+                        if (isComicScope) {
                           await setComicReaderTypeOverride(
                             widget.comicId,
-                            picked,
+                            type,
                             fallbackDirection: activeDirection,
                           );
-                        }
-                      } else {
-                        await chooseReaderType(context);
-                      }
-                      if (mounted) setState(() {});
-                    },
-                  ),
-                  if (isTwoPageMode) ...[
-                    const Divider(color: Colors.white12, height: 1),
-                    _switchTile(
-                      key: const ValueKey<String>(
-                        'reader_setting_two_page_single_cover',
-                      ),
-                      icon: Icons.book_outlined,
-                      title: "封面单页",
-                      value: activeSingleCover,
-                      onChanged: (v) async {
-                        if (isComicScope) {
-                          await setComicReaderTwoPageSingleCoverOverride(
-                            widget.comicId,
-                            v,
-                          );
                         } else {
-                          await setTwoPageSingleCover(v);
+                          await setReaderTypeForDirection(
+                            activeDirection,
+                            type,
+                          );
                         }
                         if (mounted) setState(() {});
                       },
                     ),
-                  ],
-                  if (capabilities.isSinglePageGallery) ...[
-                    const Divider(color: Colors.white12, height: 1),
-                    Padding(
-                      padding: const EdgeInsets.only(top: 10, bottom: 6),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                readerTypeDescription(activeType, context),
+                key: const ValueKey<String>('reader_setting_mode_desc'),
+                style: const TextStyle(color: Colors.white60, fontSize: 12),
+              ),
+              if (isTwoPageMode) ...[
+                const SizedBox(height: 8),
+                const Divider(color: Colors.white12, height: 1),
+                _switchTile(
+                  key: const ValueKey<String>(
+                    'reader_setting_two_page_single_cover',
+                  ),
+                  icon: Icons.book_outlined,
+                  title: "封面单页",
+                  value: activeSingleCover,
+                  onChanged: (v) async {
+                    if (isComicScope) {
+                      await setComicReaderTwoPageSingleCoverOverride(
+                        widget.comicId,
+                        v,
+                      );
+                    } else {
+                      await setTwoPageSingleCover(v);
+                    }
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
+              if (capabilities.isSinglePageGallery) ...[
+                const SizedBox(height: 8),
+                const Divider(color: Colors.white12, height: 1),
+                Padding(
+                  padding: const EdgeInsets.only(top: 10, bottom: 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _inlineLabel('宽图处理方式'),
+                      SegmentedButton<ReaderWidePageMode>(
+                        key: const ValueKey<String>(
+                          'reader_setting_wide_page_mode',
+                        ),
+                        showSelectedIcon: false,
+                        style: segmentedStyle,
+                        segments: [
+                          for (final mode in ReaderWidePageMode.values)
+                            ButtonSegment<ReaderWidePageMode>(
+                              value: mode,
+                              label: Text(
+                                readerWidePageModeName(mode),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                        ],
+                        selected: <ReaderWidePageMode>{activeWideMode},
+                        onSelectionChanged: (selection) async {
+                          if (selection.isEmpty) return;
+                          final mode = selection.first;
+                          final nextSplit = mode == ReaderWidePageMode.split;
+                          final nextRotate = mode == ReaderWidePageMode.rotate;
+                          if (isComicScope) {
+                            await setComicReaderSplitWidePagesOverride(
+                              widget.comicId,
+                              nextSplit,
+                            );
+                            await setComicReaderRotateWidePagesOverride(
+                              widget.comicId,
+                              nextRotate,
+                            );
+                          } else {
+                            await setReaderSplitWidePages(nextSplit);
+                            await setReaderRotateWidePages(nextRotate);
+                          }
+                          if (mounted) setState(() {});
+                        },
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        readerWidePageModeDescription(activeWideMode),
+                        key: const ValueKey<String>(
+                          'reader_setting_wide_page_mode_desc',
+                        ),
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(color: Colors.white12, height: 1),
+                _switchTile(
+                  key: const ValueKey<String>(
+                    'reader_setting_invert_wide_split',
+                  ),
+                  icon: Icons.swap_horiz_outlined,
+                  title: "反转跨页切分顺序",
+                  subtitle: activeWideMode == ReaderWidePageMode.split
+                      ? null
+                      : '开启“切分跨页”后可用',
+                  enabled: activeWideMode == ReaderWidePageMode.split,
+                  value: activeInvertSplit,
+                  onChanged: (v) async {
+                    if (isComicScope) {
+                      await setComicReaderInvertWidePageSplitOverride(
+                        widget.comicId,
+                        v,
+                      );
+                    } else {
+                      await setReaderInvertWidePageSplit(v);
+                    }
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      if (isTwoPageMode) ...[
+        const SizedBox(height: 12),
+        _sectionSubHeader('双页设置'),
+        _inlineLabel('双页方向'),
+        SegmentedButton<TwoPageDirection>(
+          key: const ValueKey<String>('reader_setting_two_page_direction'),
+          showSelectedIcon: false,
+          style: segmentedStyle,
+          segments: [
+            for (final dir in TwoPageDirection.values)
+              ButtonSegment<TwoPageDirection>(
+                value: dir,
+                label: Text(
+                  twoPageDirectionName(dir),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+          ],
+          selected: <TwoPageDirection>{currentTwoPageDirection},
+          onSelectionChanged: (selection) async {
+            if (selection.isEmpty) return;
+            await setTwoPageDirection(selection.first);
+            if (mounted) setState(() {});
+          },
+        ),
+        const SizedBox(height: 12),
+        _inlineLabel('双页排列'),
+        SegmentedButton<ReaderTwoPageDirection>(
+          key: const ValueKey<String>('reader_setting_two_page_arrangement'),
+          showSelectedIcon: false,
+          style: segmentedStyle,
+          segments: [
+            for (final dir in ReaderTwoPageDirection.values)
+              ButtonSegment<ReaderTwoPageDirection>(
+                value: dir,
+                label: Text(
+                  readerTwoPageDirectionName(dir),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+          ],
+          selected: <ReaderTwoPageDirection>{currentReaderTwoPageDirection},
+          onSelectionChanged: (selection) async {
+            if (selection.isEmpty) return;
+            await setReaderTwoPageDirection(selection.first);
+            if (mounted) setState(() {});
+          },
+        ),
+      ],
+      if (capabilities.showContinuousScrollSection) ...[
+        const SizedBox(height: 12),
+        _inlineLabel('页间留白'),
+        SegmentedButton<WebToonPageGap>(
+          key: const ValueKey<String>('reader_setting_webtoon_page_gap'),
+          showSelectedIcon: false,
+          style: segmentedStyle,
+          segments: [
+            for (final gap in WebToonPageGap.values)
+              ButtonSegment<WebToonPageGap>(
+                value: gap,
+                label: Text(
+                  webtoonPageGapShortName(gap),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+          ],
+          selected: <WebToonPageGap>{currentWebToonPageGap},
+          onSelectionChanged: (selection) async {
+            if (selection.isEmpty) return;
+            await setWebToonPageGap(selection.first);
+            if (mounted) setState(() {});
+          },
+        ),
+      ],
+      if (capabilities.showSideInsetSection) ...[
+        const SizedBox(height: 12),
+        _sectionSubHeader('画面留白'),
+        _inlineLabel('两侧留白方式'),
+        SegmentedButton<ReaderSideInsetMode>(
+          key: const ValueKey<String>('reader_setting_side_inset_mode'),
+          showSelectedIcon: false,
+          style: segmentedStyle,
+          segments: [
+            for (final mode in ReaderSideInsetMode.values)
+              ButtonSegment<ReaderSideInsetMode>(
+                value: mode,
+                label: Text(
+                  readerSideInsetModeName(mode),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+          ],
+          selected: <ReaderSideInsetMode>{readerSideInsetMode},
+          onSelectionChanged: (selection) async {
+            if (selection.isEmpty) return;
+            await setReaderSideInsetMode(selection.first);
+            if (mounted) setState(() {});
+          },
+        ),
+        const SizedBox(height: 4),
+        _sliderTile(
+          icon: Icons.stay_current_portrait,
+          title: "竖屏留白",
+          valueLabel: readerSideInsetValueLabel(readerSideInsetPortrait),
+          min: 0,
+          max: insetMax,
+          divisions: insetDivisions,
+          value: readerSideInsetPortrait.clamp(0, insetMax).toDouble(),
+          onChanged: (value) {
+            _dirtySideInsetPortrait = true;
+            previewReaderSideInsetPortrait(value.roundToDouble());
+            if (mounted) setState(() {});
+          },
+          onChangeEnd: (value) async {
+            _dirtySideInsetPortrait = false;
+            await commitReaderSideInsetPortrait(value.roundToDouble());
+            if (mounted) setState(() {});
+          },
+        ),
+        _sliderTile(
+          icon: Icons.stay_current_landscape,
+          title: "横屏留白",
+          valueLabel: readerSideInsetValueLabel(readerSideInsetLandscape),
+          min: 0,
+          max: insetMax,
+          divisions: insetDivisions,
+          value: readerSideInsetLandscape.clamp(0, insetMax).toDouble(),
+          onChanged: (value) {
+            _dirtySideInsetLandscape = true;
+            previewReaderSideInsetLandscape(value.roundToDouble());
+            if (mounted) setState(() {});
+          },
+          onChangeEnd: (value) async {
+            _dirtySideInsetLandscape = false;
+            await commitReaderSideInsetLandscape(value.roundToDouble());
+            if (mounted) setState(() {});
+          },
+        ),
+      ],
+    ];
+  }
+
+  List<Widget> _buildDisplayTabChildren({
+    required bool isMobilePlatform,
+    required bool isAndroidPlatform,
+    required ReaderSettingCapabilities capabilities,
+  }) {
+    Color backgroundSwatchFor(ReaderBackgroundColor mode) {
+      switch (mode) {
+        case ReaderBackgroundColor.black:
+          return Colors.black;
+        case ReaderBackgroundColor.gray:
+          return readerBackgroundGrayColor;
+        case ReaderBackgroundColor.white:
+          return Colors.white;
+        case ReaderBackgroundColor.automatic:
+          return Colors.blueGrey.shade400;
+      }
+    }
+
+    return [
+      _sectionSubHeader('显示与护眼'),
+      if (isMobilePlatform)
+        _switchTile(
+          key: const ValueKey<String>('reader_setting_fullscreen'),
+          icon: Icons.fullscreen_outlined,
+          title: "全屏阅读",
+          value: readerFullscreen,
+          onChanged: (v) async {
+            final future = setReaderFullscreen(v);
+            if (mounted) setState(() {});
+            await future;
+            if (mounted) setState(() {});
+          },
+        ),
+      if (supportsReaderDisplayCutoutSetting)
+        _switchTile(
+          key: const ValueKey<String>('reader_setting_display_cutout'),
+          icon: Icons.smartphone_outlined,
+          title: "在挖孔区域显示内容",
+          value: readerShowInCutout,
+          onChanged: (v) async {
+            final future = setReaderShowInCutout(v);
+            if (mounted) setState(() {});
+            await future;
+            if (mounted) setState(() {});
+          },
+        ),
+      if (isAndroidPlatform) ...[
+        _switchTile(
+          key: const ValueKey<String>(
+            'reader_setting_custom_brightness_enabled',
+          ),
+          icon: Icons.brightness_6_outlined,
+          title: "自定义亮度",
+          value: readerCustomBrightnessEnabled,
+          onChanged: (v) async {
+            final future = setReaderCustomBrightnessEnabled(v);
+            if (mounted) setState(() {});
+            await future;
+            if (mounted) setState(() {});
+          },
+        ),
+        if (readerCustomBrightnessEnabled)
+          _sliderTile(
+            key: const ValueKey<String>(
+              'reader_setting_custom_brightness_slider',
+            ),
+            icon: Icons.brightness_medium_outlined,
+            title: "屏幕亮度",
+            valueLabel: "${(readerCustomBrightness * 100).round()}%",
+            min: readerCustomBrightnessMin,
+            max: readerCustomBrightnessMax,
+            divisions: 99,
+            value: readerCustomBrightness
+                .clamp(readerCustomBrightnessMin, readerCustomBrightnessMax)
+                .toDouble(),
+            onChanged: (value) {
+              _dirtyCustomBrightness = true;
+              previewReaderCustomBrightness(value);
+              if (mounted) setState(() {});
+            },
+            onChangeEnd: (value) async {
+              _dirtyCustomBrightness = false;
+              await commitReaderCustomBrightness(value);
+              if (mounted) setState(() {});
+            },
+          ),
+      ],
+      Padding(
+        key: const ValueKey<String>('reader_setting_color_filter_section'),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _inlineLabel('页面滤镜（仅作用于漫画页面）'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilterChip(
+                  key: const ValueKey<String>('reader_color_filter_none'),
+                  label: const Text('原色'),
+                  selected: !hasActiveReaderColorFilter,
+                  onSelected: (selected) async {
+                    if (!selected) return;
+                    await resetReaderColorFilters();
+                    if (mounted) setState(() {});
+                  },
+                ),
+                FilterChip(
+                  key: const ValueKey<String>('reader_color_filter_grayscale'),
+                  label: const Text('灰度'),
+                  selected: readerFilterGrayscale,
+                  onSelected: (selected) async {
+                    await setReaderFilterGrayscale(selected);
+                    if (mounted) setState(() {});
+                  },
+                ),
+                FilterChip(
+                  key: const ValueKey<String>('reader_color_filter_invert'),
+                  label: const Text('反色'),
+                  selected: readerFilterInvert,
+                  onSelected: (selected) async {
+                    await setReaderFilterInvert(selected);
+                    if (mounted) setState(() {});
+                  },
+                ),
+                FilterChip(
+                  key: const ValueKey<String>('reader_color_filter_warm'),
+                  label: const Text('暖色'),
+                  selected: readerFilterWarm,
+                  onSelected: (selected) async {
+                    await setReaderFilterWarm(selected);
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      if (readerFilterWarm)
+        _sliderTile(
+          key: const ValueKey<String>('reader_setting_warm_strength_slider'),
+          icon: Icons.wb_sunny_outlined,
+          title: "暖色强度",
+          valueLabel: "${(readerFilterWarmStrength * 100).round()}%",
+          min: readerFilterWarmMinStrength,
+          max: readerFilterWarmMaxStrength,
+          divisions: 20,
+          value: readerFilterWarmStrength
+              .clamp(readerFilterWarmMinStrength, readerFilterWarmMaxStrength)
+              .toDouble(),
+          onChanged: (value) {
+            _dirtyWarmStrength = true;
+            previewReaderFilterWarmStrength(value);
+            if (mounted) setState(() {});
+          },
+          onChangeEnd: (value) async {
+            _dirtyWarmStrength = false;
+            await commitReaderFilterWarmStrength(value);
+            if (mounted) setState(() {});
+          },
+        ),
+      if (capabilities.showReaderTrim) ...[
+        if (capabilities.showContinuousScrollSection)
+          const ReaderTrimSetting()
+        else
+          const ReaderPagedTrimSetting(),
+      ],
+      _switchTile(
+        key: const ValueKey<String>('reader_setting_dim_enabled'),
+        icon: Icons.brightness_4_outlined,
+        title: "夜间调暗遮罩",
+        value: readerDimOverlayEnabled,
+        onChanged: (v) async {
+          final future = setReaderDimOverlayEnabled(v);
+          if (mounted) setState(() {});
+          await future;
+          if (mounted) setState(() {});
+        },
+      ),
+      if (readerDimOverlayEnabled)
+        _sliderTile(
+          key: const ValueKey<String>('reader_setting_dim_opacity'),
+          icon: Icons.tune,
+          title: "调暗强度",
+          valueLabel: "${(readerDimOverlayOpacity * 100).round()}%",
+          min: readerDimOverlayMinOpacity,
+          max: readerDimOverlayMaxOpacity,
+          divisions: 15,
+          value: readerDimOverlayOpacity
+              .clamp(readerDimOverlayMinOpacity, readerDimOverlayMaxOpacity)
+              .toDouble(),
+          onChanged: (value) {
+            _dirtyDimOpacity = true;
+            previewReaderDimOverlayOpacity(value);
+            if (mounted) setState(() {});
+          },
+          onChangeEnd: (value) async {
+            _dirtyDimOpacity = false;
+            await commitReaderDimOverlayOpacity(value);
+            if (mounted) setState(() {});
+          },
+        ),
+      Padding(
+        key: const ValueKey<String>('reader_setting_background'),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _inlineLabel('阅读背景'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final bg in ReaderBackgroundColor.values)
+                  ChoiceChip(
+                    key: ValueKey<String>('reader_setting_bg_${bg.name}'),
+                    avatar: Container(
+                      width: 14,
+                      height: 14,
+                      decoration: BoxDecoration(
+                        color: backgroundSwatchFor(bg),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white54),
+                      ),
+                    ),
+                    label: Text(readerBackgroundName(bg)),
+                    selected: currentReaderBackground == bg,
+                    onSelected: (selected) async {
+                      if (!selected) return;
+                      await setReaderBackground(bg);
+                      if (mounted) setState(() {});
+                    },
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _buildControlsTabChildren({
+    required BuildContext context,
+    required ReaderDirection activeDirection,
+    required bool isThreeAreaController,
+    required bool isMobilePlatform,
+    required bool isAndroidPlatform,
+    required ReaderSettingCapabilities capabilities,
+    required ButtonStyle segmentedStyle,
+    required bool zoomStartEnabled,
+    required int scrollByScreenPercentage,
+    required int wheelEventsPerPage,
+    required int wheelStepPercent,
+    required double zoomMinScale,
+    required double zoomMaxScale,
+    required double zoomDoubleTapScale,
+    required double gestureSpeed,
+  }) {
+    return [
+      _sectionSubHeader('交互与控制'),
+      Padding(
+        key: const ValueKey<String>('reader_setting_controller_type'),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _inlineLabel('控制器'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final type in ReaderControllerType.values)
+                  ChoiceChip(
+                    key: ValueKey<String>(
+                      'reader_setting_controller_${type.name}',
+                    ),
+                    label: Text(readerControllerTypeName(type)),
+                    selected: currentReaderControllerType == type,
+                    onSelected: (selected) async {
+                      if (!selected) return;
+                      await setReaderControllerType(type);
+                      if (mounted) setState(() {});
+                    },
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      if (!isThreeAreaController)
+        Padding(
+          key: const ValueKey<String>('reader_setting_tap_zone_mode_banner'),
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Material(
+            color: Colors.white.withValues(alpha: 0.08),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: const BorderSide(color: Colors.white24),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.info_outline,
+                    size: 18,
+                    color: Colors.white70,
+                  ),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      '触控分区仅在“三区域”控制器模式下生效',
+                      style: TextStyle(color: Colors.white70, fontSize: 12),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    key: const ValueKey<String>(
+                      'reader_setting_enable_three_area',
+                    ),
+                    onPressed: () async {
+                      await setReaderControllerType(
+                        ReaderControllerType.threeArea,
+                      );
+                      if (mounted) setState(() {});
+                    },
+                    child: const Text('一键开启'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      Padding(
+        key: const ValueKey<String>('reader_setting_tap_zone_section'),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                '触控分区方案',
+                style: TextStyle(
+                  color: isThreeAreaController ? Colors.white : Colors.white54,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            Material(
+              color: const Color(0xFF262629),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: const BorderSide(color: Colors.white12),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    ReaderTapZoneMiniPreview(
+                      key: const ValueKey<String>(
+                        'reader_setting_tap_zone_mini_preview',
+                      ),
+                      preset: currentReaderTapZonePreset,
+                      invert: currentReaderTapZoneInvert,
+                      direction: activeDirection,
+                      enabled: isThreeAreaController,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text(
-                            '宽图处理方式',
+                          Text(
+                            readerTapZonePresetName(currentReaderTapZonePreset),
                             style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 14,
-                              fontWeight: FontWeight.w500,
+                              color: isThreeAreaController
+                                  ? Colors.white
+                                  : Colors.white54,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            readerTapZonePresetDescription(
+                              currentReaderTapZonePreset,
+                            ),
+                            key: const ValueKey<String>(
+                              'reader_setting_tap_zone_description',
+                            ),
+                            style: TextStyle(
+                              color: isThreeAreaController
+                                  ? Colors.white70
+                                  : Colors.white38,
+                              fontSize: 12,
                             ),
                           ),
                           const SizedBox(height: 8),
-                          SegmentedButton<ReaderWidePageMode>(
+                          OutlinedButton.icon(
                             key: const ValueKey<String>(
-                              'reader_setting_wide_page_mode',
+                              'reader_setting_tap_zone_fullscreen_preview',
                             ),
-                            showSelectedIcon: false,
-                            style: segmentedStyle,
-                            segments: [
-                              for (final mode in ReaderWidePageMode.values)
-                                ButtonSegment<ReaderWidePageMode>(
-                                  value: mode,
-                                  label: Text(
-                                    readerWidePageModeName(mode),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 12),
-                                  ),
-                                ),
-                            ],
-                            selected: <ReaderWidePageMode>{activeWideMode},
-                            onSelectionChanged: (selection) async {
-                              if (selection.isEmpty) return;
-                              final mode = selection.first;
-                              final nextSplit =
-                                  mode == ReaderWidePageMode.split;
-                              final nextRotate =
-                                  mode == ReaderWidePageMode.rotate;
-                              if (isComicScope) {
-                                await setComicReaderSplitWidePagesOverride(
-                                  widget.comicId,
-                                  nextSplit,
-                                );
-                                await setComicReaderRotateWidePagesOverride(
-                                  widget.comicId,
-                                  nextRotate,
-                                );
-                              } else {
-                                await setReaderSplitWidePages(nextSplit);
-                                await setReaderRotateWidePages(nextRotate);
-                              }
-                              if (mounted) setState(() {});
-                            },
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            readerWidePageModeDescription(activeWideMode),
-                            key: const ValueKey<String>(
-                              'reader_setting_wide_page_mode_desc',
+                            onPressed:
+                                isThreeAreaController &&
+                                    widget.onPreviewTapZoneOverlay != null
+                                ? () => widget.onPreviewTapZoneOverlay!()
+                                : null,
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.white,
+                              disabledForegroundColor: Colors.white38,
+                              side: BorderSide(
+                                color: isThreeAreaController
+                                    ? Colors.white30
+                                    : Colors.white12,
+                              ),
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
                             ),
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 12,
+                            icon: const Icon(Icons.fullscreen, size: 16),
+                            label: const Text(
+                              '全屏预览分区',
+                              style: TextStyle(fontSize: 12),
                             ),
                           ),
                         ],
                       ),
                     ),
-                    const Divider(color: Colors.white12, height: 1),
-                    _switchTile(
-                      key: const ValueKey<String>(
-                        'reader_setting_invert_wide_split',
-                      ),
-                      icon: Icons.swap_horiz_outlined,
-                      title: "反转跨页切分顺序",
-                      subtitle: activeWideMode == ReaderWidePageMode.split
-                          ? null
-                          : '开启“切分跨页”后可用',
-                      enabled: activeWideMode == ReaderWidePageMode.split,
-                      value: activeInvertSplit,
-                      onChanged: (v) async {
-                        if (isComicScope) {
-                          await setComicReaderInvertWidePageSplitOverride(
-                            widget.comicId,
-                            v,
-                          );
-                        } else {
-                          await setReaderInvertWidePageSplit(v);
-                        }
-                        if (mounted) setState(() {});
-                      },
-                    ),
                   ],
-                ],
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 18),
-          Padding(
-            key: const ValueKey<String>('reader_setting_global_header'),
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: Row(
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
               children: [
-                const Icon(Icons.public, size: 18, color: Colors.white70),
-                const SizedBox(width: 8),
-                const Text(
-                  '全局阅读设置',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
+                for (final preset in ReaderTapZonePreset.values)
+                  ChoiceChip(
+                    key: ValueKey<String>(
+                      'reader_tap_zone_preset_${preset.name}',
+                    ),
+                    label: Text(readerTapZonePresetName(preset)),
+                    selected: currentReaderTapZonePreset == preset,
+                    onSelected: isThreeAreaController
+                        ? (selected) async {
+                            if (!selected) return;
+                            await setReaderTapZonePreset(preset);
+                            if (mounted) setState(() {});
+                          }
+                        : null,
                   ),
-                ),
-                const Spacer(),
-                const Text(
-                  '修改后将应用于所有漫画',
-                  style: TextStyle(color: Colors.white60, fontSize: 12),
-                ),
               ],
             ),
-          ),
-          _sectionSubHeader('显示与护眼'),
-          if (isMobilePlatform)
-            _switchTile(
-              key: const ValueKey<String>('reader_setting_fullscreen'),
-              icon: Icons.fullscreen_outlined,
-              title: "全屏阅读",
-              value: readerFullscreen,
-              onChanged: (v) async {
-                final future = setReaderFullscreen(v);
-                if (mounted) setState(() {});
-                await future;
-                if (mounted) setState(() {});
-              },
-            ),
-          if (supportsReaderDisplayCutoutSetting)
-            _switchTile(
-              key: const ValueKey<String>('reader_setting_display_cutout'),
-              icon: Icons.smartphone_outlined,
-              title: "在挖孔区域显示内容",
-              value: readerShowInCutout,
-              onChanged: (v) async {
-                final future = setReaderShowInCutout(v);
-                if (mounted) setState(() {});
-                await future;
-                if (mounted) setState(() {});
-              },
-            ),
-          if (isAndroidPlatform) ...[
-            _switchTile(
-              key: const ValueKey<String>(
-                'reader_setting_custom_brightness_enabled',
-              ),
-              icon: Icons.brightness_6_outlined,
-              title: "自定义亮度",
-              value: readerCustomBrightnessEnabled,
-              onChanged: (v) async {
-                final future = setReaderCustomBrightnessEnabled(v);
-                if (mounted) setState(() {});
-                await future;
-                if (mounted) setState(() {});
-              },
-            ),
-            if (readerCustomBrightnessEnabled)
-              _sliderTile(
-                key: const ValueKey<String>(
-                  'reader_setting_custom_brightness_slider',
+            const SizedBox(height: 10),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                '反转触控分区',
+                style: TextStyle(
+                  color: isThreeAreaController ? Colors.white : Colors.white54,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
                 ),
-                icon: Icons.brightness_medium_outlined,
-                title: "屏幕亮度",
-                valueLabel: "${(readerCustomBrightness * 100).round()}%",
-                min: readerCustomBrightnessMin,
-                max: readerCustomBrightnessMax,
-                divisions: 99,
-                value: readerCustomBrightness
-                    .clamp(readerCustomBrightnessMin, readerCustomBrightnessMax)
-                    .toDouble(),
-                onChanged: (value) {
-                  previewReaderCustomBrightness(value);
-                  if (mounted) setState(() {});
-                },
-                onChangeEnd: (value) async {
-                  await commitReaderCustomBrightness(value);
-                  if (mounted) setState(() {});
-                },
               ),
-          ],
-          Padding(
-            key: const ValueKey<String>('reader_setting_color_filter_section'),
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Padding(
-                  padding: EdgeInsets.only(bottom: 8),
-                  child: Text(
-                    '页面滤镜（仅作用于漫画页面）',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
+            ),
+            SegmentedButton<ReaderTapZoneInvert>(
+              key: const ValueKey<String>('reader_setting_tap_zone_invert'),
+              showSelectedIcon: false,
+              style: segmentedStyle,
+              segments: [
+                for (final invert in ReaderTapZoneInvert.values)
+                  ButtonSegment<ReaderTapZoneInvert>(
+                    value: invert,
+                    label: Text(
+                      readerTapZoneInvertName(invert),
+                      style: const TextStyle(fontSize: 12),
                     ),
                   ),
-                ),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    FilterChip(
-                      key: const ValueKey<String>('reader_color_filter_none'),
-                      label: const Text('原色'),
-                      selected: !hasActiveReaderColorFilter,
+              ],
+              selected: <ReaderTapZoneInvert>{currentReaderTapZoneInvert},
+              onSelectionChanged: isThreeAreaController
+                  ? (selection) async {
+                      if (selection.isEmpty) return;
+                      await setReaderTapZoneInvert(selection.first);
+                      if (mounted) setState(() {});
+                    }
+                  : null,
+            ),
+          ],
+        ),
+      ),
+      _switchTile(
+        key: const ValueKey<String>('reader_setting_tap_zone_overlay'),
+        icon: Icons.grid_view_outlined,
+        title: "打开章节时显示触控分区提示",
+        subtitle: isThreeAreaController ? null : '切换为“三区域”控制器后可用',
+        enabled: isThreeAreaController,
+        value: readerTapZoneShowOverlayOnStart,
+        onChanged: (v) async {
+          await setReaderTapZoneShowOverlayOnStart(v);
+          if (mounted) setState(() {});
+        },
+      ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _inlineLabel('进度条位置'),
+            SegmentedButton<ReaderSliderPosition>(
+              key: const ValueKey<String>('reader_setting_slider_position'),
+              showSelectedIcon: false,
+              style: segmentedStyle,
+              segments: [
+                for (final pos in ReaderSliderPosition.values)
+                  ButtonSegment<ReaderSliderPosition>(
+                    value: pos,
+                    label: Text(
+                      readerSliderPositionName(pos),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+              ],
+              selected: <ReaderSliderPosition>{currentReaderSliderPosition},
+              onSelectionChanged: (selection) async {
+                if (selection.isEmpty) return;
+                await setReaderSliderPosition(selection.first);
+                if (mounted) setState(() {});
+              },
+            ),
+          ],
+        ),
+      ),
+      _switchTile(
+        icon: Icons.access_time_filled_outlined,
+        title: "阅读器无翻页动画",
+        value: noReaderAnime,
+        onChanged: (v) async {
+          await setNoReaderAnime(v);
+          if (mounted) setState(() {});
+        },
+      ),
+      _switchTile(
+        key: const ValueKey<String>('reader_setting_show_chapter_transition'),
+        icon: Icons.auto_stories_outlined,
+        title: "显示章节过渡页",
+        value: currentReaderShowChapterTransition,
+        onChanged: (v) async {
+          await setReaderShowChapterTransition(v);
+          if (mounted) setState(() {});
+        },
+      ),
+      if (isMobilePlatform) ...[
+        _switchTile(
+          key: const ValueKey<String>('reader_setting_keep_screen_on'),
+          icon: Icons.screen_lock_portrait_outlined,
+          title: "屏幕常亮",
+          value: readerKeepScreenOn,
+          onChanged: (v) async {
+            final future = setReaderKeepScreenOn(v);
+            if (mounted) setState(() {});
+            await future;
+            if (mounted) setState(() {});
+          },
+        ),
+        Padding(
+          key: const ValueKey<String>('reader_setting_orientation'),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _inlineLabel('阅读器方向'),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final orientation in ReaderOrientation.values)
+                    ChoiceChip(
+                      key: ValueKey<String>(
+                        'reader_setting_orientation_${orientation.name}',
+                      ),
+                      label: Text(readerOrientationName(orientation)),
+                      selected: currentReaderOrientation == orientation,
                       onSelected: (selected) async {
                         if (!selected) return;
-                        await resetReaderColorFilters();
+                        await setReaderOrientation(orientation);
                         if (mounted) setState(() {});
                       },
                     ),
-                    FilterChip(
-                      key: const ValueKey<String>(
-                        'reader_color_filter_grayscale',
-                      ),
-                      label: const Text('灰度'),
-                      selected: readerFilterGrayscale,
-                      onSelected: (selected) async {
-                        await setReaderFilterGrayscale(selected);
-                        if (mounted) setState(() {});
-                      },
-                    ),
-                    FilterChip(
-                      key: const ValueKey<String>('reader_color_filter_invert'),
-                      label: const Text('反色'),
-                      selected: readerFilterInvert,
-                      onSelected: (selected) async {
-                        await setReaderFilterInvert(selected);
-                        if (mounted) setState(() {});
-                      },
-                    ),
-                    FilterChip(
-                      key: const ValueKey<String>('reader_color_filter_warm'),
-                      label: const Text('暖色'),
-                      selected: readerFilterWarm,
-                      onSelected: (selected) async {
-                        await setReaderFilterWarm(selected);
-                        if (mounted) setState(() {});
-                      },
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          if (readerFilterWarm)
-            _sliderTile(
-              key: const ValueKey<String>(
-                'reader_setting_warm_strength_slider',
+                ],
               ),
-              icon: Icons.wb_sunny_outlined,
-              title: "暖色强度",
-              valueLabel: "${(readerFilterWarmStrength * 100).round()}%",
-              min: readerFilterWarmMinStrength,
-              max: readerFilterWarmMaxStrength,
-              divisions: 20,
-              value: readerFilterWarmStrength
-                  .clamp(
-                    readerFilterWarmMinStrength,
-                    readerFilterWarmMaxStrength,
-                  )
-                  .toDouble(),
-              onChanged: (value) {
-                previewReaderFilterWarmStrength(value);
-                if (mounted) setState(() {});
-              },
-              onChangeEnd: (value) async {
-                await commitReaderFilterWarmStrength(value);
-                if (mounted) setState(() {});
-              },
-            ),
-          if (capabilities.showReaderTrim) ...[
-            if (capabilities.showContinuousScrollSection)
-              const ReaderTrimSetting()
-            else
-              const ReaderPagedTrimSetting(),
-          ],
+            ],
+          ),
+        ),
+      ],
+      if (isAndroidPlatform) ...[
+        _switchTile(
+          key: const ValueKey<String>('reader_setting_volume_controller'),
+          icon: Icons.volume_up_outlined,
+          title: "音量键翻页",
+          value: volumeController,
+          onChanged: (v) async {
+            final future = setVolumeController(v);
+            if (mounted) setState(() {});
+            await future;
+            if (mounted) setState(() {});
+          },
+        ),
+        if (volumeController)
           _switchTile(
-            key: const ValueKey<String>('reader_setting_dim_enabled'),
-            icon: Icons.brightness_4_outlined,
-            title: "夜间调暗遮罩",
-            value: readerDimOverlayEnabled,
+            key: const ValueKey<String>('reader_setting_volume_invert'),
+            icon: Icons.swap_vert_outlined,
+            title: "反转音量键方向",
+            value: volumeControllerInvert,
             onChanged: (v) async {
-              final future = setReaderDimOverlayEnabled(v);
+              final future = setVolumeControllerInvert(v);
               if (mounted) setState(() {});
               await future;
               if (mounted) setState(() {});
             },
           ),
-          if (readerDimOverlayEnabled)
-            _sliderTile(
-              key: const ValueKey<String>('reader_setting_dim_opacity'),
-              icon: Icons.tune,
-              title: "调暗强度",
-              valueLabel: "${(readerDimOverlayOpacity * 100).round()}%",
-              min: readerDimOverlayMinOpacity,
-              max: readerDimOverlayMaxOpacity,
-              divisions: 15,
-              value: readerDimOverlayOpacity
-                  .clamp(readerDimOverlayMinOpacity, readerDimOverlayMaxOpacity)
-                  .toDouble(),
-              onChanged: (value) {
-                previewReaderDimOverlayOpacity(value);
-                if (mounted) setState(() {});
-              },
-              onChangeEnd: (value) async {
-                await commitReaderDimOverlayOpacity(value);
-                if (mounted) setState(() {});
-              },
-            ),
-          _chooseTile(
-            key: const ValueKey<String>('reader_setting_background'),
-            icon: Icons.format_color_fill_outlined,
-            title: "阅读背景",
-            value: readerBackgroundName(currentReaderBackground),
-            onTap: () async {
-              await chooseReaderBackground(context);
-              if (mounted) setState(() {});
-            },
-          ),
-          const Divider(color: Colors.white24),
-          _sectionSubHeader('交互与控制'),
-          _chooseTile(
-            icon: Icons.control_camera_outlined,
-            title: "控制器",
-            value: currentReaderControllerTypeName(),
-            onTap: () async {
-              await chooseReaderControllerType(context);
-              if (mounted) setState(() {});
-            },
-          ),
-          if (!isThreeAreaController)
-            Padding(
-              key: const ValueKey<String>(
-                'reader_setting_tap_zone_mode_banner',
-              ),
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Material(
-                color: Colors.white.withValues(alpha: 0.08),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  side: const BorderSide(color: Colors.white24),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
-                  child: Row(
-                    children: [
-                      const Icon(
-                        Icons.info_outline,
-                        size: 18,
-                        color: Colors.white70,
-                      ),
-                      const SizedBox(width: 8),
-                      const Expanded(
-                        child: Text(
-                          '触控分区仅在“三区域”控制器模式下生效',
-                          style: TextStyle(color: Colors.white70, fontSize: 12),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      TextButton(
-                        key: const ValueKey<String>(
-                          'reader_setting_enable_three_area',
-                        ),
-                        onPressed: () async {
-                          await setReaderControllerType(
-                            ReaderControllerType.threeArea,
-                          );
-                          if (mounted) setState(() {});
-                        },
-                        child: const Text('一键开启'),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          Padding(
-            key: const ValueKey<String>('reader_setting_tap_zone_section'),
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Text(
-                    '触控分区方案',
-                    style: TextStyle(
-                      color: isThreeAreaController
-                          ? Colors.white
-                          : Colors.white54,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ),
-                Material(
-                  color: const Color(0xFF262629),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    side: const BorderSide(color: Colors.white12),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: Padding(
-                    padding: const EdgeInsets.all(10),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        ReaderTapZoneMiniPreview(
-                          key: const ValueKey<String>(
-                            'reader_setting_tap_zone_mini_preview',
-                          ),
-                          preset: currentReaderTapZonePreset,
-                          invert: currentReaderTapZoneInvert,
-                          direction: activeDirection,
-                          enabled: isThreeAreaController,
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                readerTapZonePresetName(
-                                  currentReaderTapZonePreset,
-                                ),
-                                style: TextStyle(
-                                  color: isThreeAreaController
-                                      ? Colors.white
-                                      : Colors.white54,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                readerTapZonePresetDescription(
-                                  currentReaderTapZonePreset,
-                                ),
-                                key: const ValueKey<String>(
-                                  'reader_setting_tap_zone_description',
-                                ),
-                                style: TextStyle(
-                                  color: isThreeAreaController
-                                      ? Colors.white70
-                                      : Colors.white38,
-                                  fontSize: 12,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              OutlinedButton.icon(
-                                key: const ValueKey<String>(
-                                  'reader_setting_tap_zone_fullscreen_preview',
-                                ),
-                                onPressed:
-                                    isThreeAreaController &&
-                                        widget.onPreviewTapZoneOverlay != null
-                                    ? () => widget.onPreviewTapZoneOverlay!()
-                                    : null,
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                  disabledForegroundColor: Colors.white38,
-                                  side: BorderSide(
-                                    color: isThreeAreaController
-                                        ? Colors.white30
-                                        : Colors.white12,
-                                  ),
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 6,
-                                  ),
-                                ),
-                                icon: const Icon(Icons.fullscreen, size: 16),
-                                label: const Text(
-                                  '全屏预览分区',
-                                  style: TextStyle(fontSize: 12),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final preset in ReaderTapZonePreset.values)
-                      ChoiceChip(
-                        key: ValueKey<String>(
-                          'reader_tap_zone_preset_${preset.name}',
-                        ),
-                        label: Text(readerTapZonePresetName(preset)),
-                        selected: currentReaderTapZonePreset == preset,
-                        onSelected: isThreeAreaController
-                            ? (selected) async {
-                                if (!selected) return;
-                                await setReaderTapZonePreset(preset);
-                                if (mounted) setState(() {});
-                              }
-                            : null,
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Text(
-                    '反转触控分区',
-                    style: TextStyle(
-                      color: isThreeAreaController
-                          ? Colors.white
-                          : Colors.white54,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ),
-                SegmentedButton<ReaderTapZoneInvert>(
-                  key: const ValueKey<String>('reader_setting_tap_zone_invert'),
-                  showSelectedIcon: false,
-                  style: segmentedStyle,
-                  segments: [
-                    for (final invert in ReaderTapZoneInvert.values)
-                      ButtonSegment<ReaderTapZoneInvert>(
-                        value: invert,
-                        label: Text(
-                          readerTapZoneInvertName(invert),
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                  ],
-                  selected: <ReaderTapZoneInvert>{currentReaderTapZoneInvert},
-                  onSelectionChanged: isThreeAreaController
-                      ? (selection) async {
-                          if (selection.isEmpty) return;
-                          await setReaderTapZoneInvert(selection.first);
-                          if (mounted) setState(() {});
-                        }
-                      : null,
-                ),
-              ],
-            ),
-          ),
-          _switchTile(
-            key: const ValueKey<String>('reader_setting_tap_zone_overlay'),
-            icon: Icons.grid_view_outlined,
-            title: "打开章节时显示触控分区提示",
-            subtitle: isThreeAreaController ? null : '切换为“三区域”控制器后可用',
-            enabled: isThreeAreaController,
-            value: readerTapZoneShowOverlayOnStart,
-            onChanged: (v) async {
-              await setReaderTapZoneShowOverlayOnStart(v);
-              if (mounted) setState(() {});
-            },
-          ),
-          _chooseTile(
-            icon: Icons.straighten_sharp,
-            title: "进度条位置",
-            value: currentReaderSliderPositionName,
-            onTap: () async {
-              await chooseReaderSliderPosition(context);
-              if (mounted) setState(() {});
-            },
-          ),
-          _switchTile(
-            icon: Icons.access_time_filled_outlined,
-            title: "阅读器无翻页动画",
-            value: noReaderAnime,
-            onChanged: (v) async {
-              await setNoReaderAnime(v);
-              if (mounted) setState(() {});
-            },
-          ),
-          _switchTile(
-            key: const ValueKey<String>(
-              'reader_setting_show_chapter_transition',
-            ),
-            icon: Icons.auto_stories_outlined,
-            title: "显示章节过渡页",
-            value: currentReaderShowChapterTransition,
-            onChanged: (v) async {
-              await setReaderShowChapterTransition(v);
-              if (mounted) setState(() {});
-            },
-          ),
-          if (isMobilePlatform) ...[
-            _switchTile(
-              key: const ValueKey<String>('reader_setting_keep_screen_on'),
-              icon: Icons.screen_lock_portrait_outlined,
-              title: "屏幕常亮",
-              value: readerKeepScreenOn,
-              onChanged: (v) async {
-                final future = setReaderKeepScreenOn(v);
-                if (mounted) setState(() {});
-                await future;
-                if (mounted) setState(() {});
-              },
-            ),
-            _chooseTile(
-              key: const ValueKey<String>('reader_setting_orientation'),
-              icon: Icons.screen_rotation_outlined,
-              title: "阅读器方向",
-              value: readerOrientationName(currentReaderOrientation),
-              onTap: () async {
-                await chooseReaderOrientation(context);
-                if (mounted) setState(() {});
-              },
-            ),
-          ],
-          if (isAndroidPlatform) ...[
-            _switchTile(
-              key: const ValueKey<String>('reader_setting_volume_controller'),
-              icon: Icons.volume_up_outlined,
-              title: "音量键翻页",
-              value: volumeController,
-              onChanged: (v) async {
-                final future = setVolumeController(v);
-                if (mounted) setState(() {});
-                await future;
-                if (mounted) setState(() {});
-              },
-            ),
-            if (volumeController)
-              _switchTile(
-                key: const ValueKey<String>('reader_setting_volume_invert'),
-                icon: Icons.swap_vert_outlined,
-                title: "反转音量键方向",
-                value: volumeControllerInvert,
-                onChanged: (v) async {
-                  final future = setVolumeControllerInvert(v);
-                  if (mounted) setState(() {});
-                  await future;
-                  if (mounted) setState(() {});
-                },
-              ),
-          ],
-          if (isTwoPageMode) ...[
-            const Divider(color: Colors.white24),
-            _sectionSubHeader('双页设置'),
-            _chooseTile(
-              icon: Icons.chrome_reader_mode,
-              title: "双页方向",
-              value: twoPageDirectionName(currentTwoPageDirection),
-              onTap: () async {
-                await chooseTwoPageDirection(context);
-                if (mounted) setState(() {});
-              },
-            ),
-            _chooseTile(
-              icon: Icons.view_column_outlined,
-              title: "双页排列",
-              value: readerTwoPageDirectionName(currentReaderTwoPageDirection),
-              onTap: () async {
-                await chooseReaderTwoPageDirection(context);
-                if (mounted) setState(() {});
-              },
-            ),
-          ],
-          if (capabilities.showSideInsetSection) ...[
-            const Divider(color: Colors.white24),
-            _sectionSubHeader('画面留白'),
-            _chooseTile(
-              icon: Icons.space_bar,
-              title: "两侧留白方式",
-              value: readerSideInsetModeName(),
-              onTap: () async {
-                await chooseReaderSideInsetMode(context);
-                if (mounted) setState(() {});
-              },
-            ),
-            _sliderTile(
-              icon: Icons.stay_current_portrait,
-              title: "竖屏留白",
-              valueLabel: readerSideInsetValueLabel(readerSideInsetPortrait),
-              min: 0,
-              max: insetMax,
-              divisions: insetDivisions,
-              value: readerSideInsetPortrait.clamp(0, insetMax).toDouble(),
-              onChanged: (value) {
-                previewReaderSideInsetPortrait(value.roundToDouble());
-                if (mounted) setState(() {});
-              },
-              onChangeEnd: (value) async {
-                await commitReaderSideInsetPortrait(value.roundToDouble());
-                if (mounted) setState(() {});
-              },
-            ),
-            _sliderTile(
-              icon: Icons.stay_current_landscape,
-              title: "横屏留白",
-              valueLabel: readerSideInsetValueLabel(readerSideInsetLandscape),
-              min: 0,
-              max: insetMax,
-              divisions: insetDivisions,
-              value: readerSideInsetLandscape.clamp(0, insetMax).toDouble(),
-              onChanged: (value) {
-                previewReaderSideInsetLandscape(value.roundToDouble());
-                if (mounted) setState(() {});
-              },
-              onChangeEnd: (value) async {
-                await commitReaderSideInsetLandscape(value.roundToDouble());
-                if (mounted) setState(() {});
-              },
-            ),
-          ],
-          if (capabilities.showContinuousScrollSection) ...[
-            const Divider(color: Colors.white24),
-            _sectionSubHeader('连续滚动'),
-            _chooseTile(
-              key: const ValueKey<String>('reader_setting_webtoon_page_gap'),
-              icon: Icons.format_line_spacing_outlined,
-              title: "页间留白",
-              value: webtoonPageGapName(currentWebToonPageGap),
-              onTap: () async {
-                await chooseWebToonPageGap(context);
-                if (mounted) setState(() {});
-              },
-            ),
-            _chooseTile(
-              key: const ValueKey<String>(
-                'reader_setting_webtoon_scroll_hide_toolbar',
-              ),
-              icon: Icons.swipe_vertical_outlined,
-              title: "滚动自动隐藏工具栏",
-              value: webtoonScrollHideToolbarName(
-                currentWebToonScrollHideToolbar,
-              ),
-              onTap: () async {
-                await chooseWebToonScrollHideToolbar(context);
-                if (mounted) setState(() {});
-              },
-            ),
-            _chooseTile(
-              icon: Icons.swap_vert,
-              title: "连续滚动方式",
-              value: webToonScrollModeName(currentWebToonScrollMode),
-              onTap: () async {
-                await chooseWebToonScrollMode(context);
-                if (mounted) setState(() {});
-              },
-            ),
-            _sliderTile(
-              key: const ValueKey<String>(
-                'reader_setting_webtoon_auto_scroll_speed',
-              ),
-              icon: Icons.play_circle_outline,
-              title: "自动滚动速度",
-              valueLabel: "${currentWebToonAutoScrollSpeed.round()} dp/s",
-              min: webtoonAutoScrollSpeedMin,
-              max: webtoonAutoScrollSpeedMax,
-              divisions: 44,
-              value: currentWebToonAutoScrollSpeed
-                  .clamp(webtoonAutoScrollSpeedMin, webtoonAutoScrollSpeedMax)
-                  .toDouble(),
-              onChanged: (value) {
-                previewWebToonAutoScrollSpeed(value);
-                if (mounted) setState(() {});
-              },
-              onChangeEnd: (value) async {
-                await commitWebToonAutoScrollSpeed(value);
-                if (mounted) setState(() {});
-              },
-            ),
-            if (capabilities.showScrollByScreenPercentage)
-              _sliderTile(
-                icon: Icons.straighten,
-                title: "按距离翻页长度",
-                valueLabel: "$scrollByScreenPercentage%屏幕",
-                min: 5,
-                max: 110,
-                divisions: 105,
-                value: scrollByScreenPercentage.clamp(5, 110).toDouble(),
-                onChanged: (value) {
-                  final next = value.toInt();
-                  if (next != scrollByScreenPercentage && mounted) {
-                    setState(() {
-                      _draftScrollByScreenPercentage = next;
-                    });
-                  }
-                },
-                onChangeEnd: (value) async {
-                  final next = value.toInt();
-                  _draftScrollByScreenPercentage = null;
-                  if (next != currentReaderScrollByScreenPercentage) {
-                    await setReaderScrollByScreenPercentage(next);
-                  }
-                  if (mounted) setState(() {});
-                },
-              ),
-          ],
-          if (capabilities.showZoomGestureSection) ...[
-            const Divider(color: Colors.white24),
-            _sectionSubHeader('缩放与手势'),
-            if (capabilities.showPagedScaleControls)
-              Padding(
+      ],
+      if (capabilities.showContinuousScrollSection) ...[
+        const Divider(color: Colors.white24),
+        _sectionSubHeader('连续滚动'),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _inlineLabel('滚动自动隐藏工具栏'),
+              SegmentedButton<WebToonScrollHideToolbar>(
                 key: const ValueKey<String>(
-                  'reader_setting_paged_scale_section',
+                  'reader_setting_webtoon_scroll_hide_toolbar',
                 ),
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const Padding(
-                      padding: EdgeInsets.only(bottom: 8),
-                      child: Text(
-                        '翻页缩放方式',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w500,
-                        ),
+                showSelectedIcon: false,
+                style: segmentedStyle,
+                segments: [
+                  for (final mode in WebToonScrollHideToolbar.values)
+                    ButtonSegment<WebToonScrollHideToolbar>(
+                      value: mode,
+                      label: Text(
+                        webtoonScrollHideToolbarShortName(mode),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12),
                       ),
                     ),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final scaleType in ReaderScaleType.values)
-                          ChoiceChip(
-                            key: ValueKey<String>(
-                              'reader_scale_type_${scaleType.name}',
-                            ),
-                            label: Text(
-                              readerScaleTypeName(scaleType),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            selected: currentReaderScaleType == scaleType,
-                            onSelected: (selected) async {
-                              if (!selected) return;
-                              await setReaderScaleType(scaleType);
-                              if (mounted) setState(() {});
-                            },
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: Text(
-                        '缩放起始位置',
-                        style: TextStyle(
-                          color: zoomStartEnabled
-                              ? Colors.white
-                              : Colors.white54,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                    SegmentedButton<ReaderZoomStart>(
-                      key: const ValueKey<String>('reader_setting_zoom_start'),
-                      showSelectedIcon: false,
-                      style: segmentedStyle,
-                      segments: [
-                        for (final start in ReaderZoomStart.values)
-                          ButtonSegment<ReaderZoomStart>(
-                            value: start,
-                            label: Text(
-                              readerZoomStartName(start),
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                          ),
-                      ],
-                      selected: <ReaderZoomStart>{currentReaderZoomStart},
-                      onSelectionChanged: zoomStartEnabled
-                          ? (selection) async {
-                              if (selection.isEmpty) return;
-                              await setReaderZoomStart(selection.first);
-                              if (mounted) setState(() {});
-                            }
-                          : null,
-                    ),
-                    if (!zoomStartEnabled)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Text(
-                          readerZoomStartInactiveReason(currentReaderScaleType),
-                          key: const ValueKey<String>(
-                            'reader_setting_zoom_start_hint',
-                          ),
-                          style: const TextStyle(
-                            color: Colors.white54,
-                            fontSize: 12,
-                          ),
-                        ),
-                      )
-                    else if (currentReaderZoomStart ==
-                        ReaderZoomStart.automatic)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Text(
-                          '当前阅读方向（${readerDirectionName(activeDirection, context)}）将自动从${readerZoomStartName(resolveEffectiveZoomStart(ReaderZoomStart.automatic, activeDirection))}开始',
-                          key: const ValueKey<String>(
-                            'reader_setting_zoom_start_hint',
-                          ),
-                          style: const TextStyle(
-                            color: Colors.white60,
-                            fontSize: 12,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            if (capabilities.showFreeZoomControls)
-              _sliderTile(
-                icon: Icons.zoom_out_map,
-                title: "缩小倍数",
-                valueLabel: "${zoomMinScale.toStringAsFixed(1)}x",
-                min: 0.1,
-                max: 1.0,
-                divisions: 9,
-                value: zoomMinScale.clamp(0.1, 1.0).toDouble(),
-                onChanged: (value) {
-                  final next = (value * 10).roundToDouble() / 10;
-                  if ((next - zoomMinScale).abs() > 1e-6 && mounted) {
-                    setState(() {
-                      _draftZoomMinScale = next;
-                    });
-                  }
+                ],
+                selected: <WebToonScrollHideToolbar>{
+                  currentWebToonScrollHideToolbar,
                 },
-                onChangeEnd: (value) async {
-                  final next = (value * 10).roundToDouble() / 10;
-                  _draftZoomMinScale = null;
-                  if ((next - readerZoomMinScale).abs() > 1e-6) {
-                    await setReaderZoomMinScale(next);
-                  }
-                  if (mounted) setState(() {});
-                },
-              ),
-            if (capabilities.showZoomMaxScale)
-              _sliderTile(
-                icon: Icons.zoom_in,
-                title: "放大倍数",
-                valueLabel: "${zoomMaxScale.toStringAsFixed(1)}x",
-                min: 1.0,
-                max: 30.0,
-                divisions: 29,
-                value: zoomMaxScale.clamp(1.0, 30.0).toDouble(),
-                onChanged: (value) {
-                  final next = value.roundToDouble();
-                  if ((next - zoomMaxScale).abs() > 1e-6 && mounted) {
-                    setState(() {
-                      _draftZoomMaxScale = next;
-                    });
-                  }
-                },
-                onChangeEnd: (value) async {
-                  final next = value.roundToDouble();
-                  _draftZoomMaxScale = null;
-                  if ((next - readerZoomMaxScale).abs() > 1e-6) {
-                    await setReaderZoomMaxScale(next);
-                  }
-                  if (mounted) setState(() {});
-                },
-              ),
-            if (capabilities.showFreeZoomControls) ...[
-              _sliderTile(
-                icon: Icons.touch_app,
-                title: "双击缩放倍数",
-                valueLabel: "${zoomDoubleTapScale.toStringAsFixed(1)}x",
-                min: 1.5,
-                max: 5.0,
-                divisions: 7,
-                value: zoomDoubleTapScale.clamp(1.5, 5.0).toDouble(),
-                onChanged: (value) {
-                  final next = (value * 2).roundToDouble() / 2;
-                  if ((next - zoomDoubleTapScale).abs() > 1e-6 && mounted) {
-                    setState(() {
-                      _draftZoomDoubleTapScale = next;
-                    });
-                  }
-                },
-                onChangeEnd: (value) async {
-                  final next = (value * 2).roundToDouble() / 2;
-                  _draftZoomDoubleTapScale = null;
-                  if ((next - readerZoomDoubleTapScale).abs() > 1e-6) {
-                    await setReaderZoomDoubleTapScale(next);
-                  }
-                  if (mounted) setState(() {});
-                },
-              ),
-              _switchTile(
-                icon: Icons.border_inner,
-                title: "锁定拖动边界",
-                value: dragRegionLock,
-                onChanged: (target) async {
-                  await setDragRegionLock(target);
-                  if (mounted) setState(() {});
-                },
-              ),
-              _sliderTile(
-                icon: Icons.speed,
-                title: "手势速度倍率",
-                valueLabel: "${gestureSpeed.toStringAsFixed(1)}x",
-                min: 0.1,
-                max: 5.0,
-                divisions: 49,
-                value: gestureSpeed.clamp(0.1, 5.0).toDouble(),
-                onChanged: (value) {
-                  final next = (value * 10).roundToDouble() / 10;
-                  if ((next - gestureSpeed).abs() > 1e-6 && mounted) {
-                    setState(() {
-                      _draftGestureSpeed = next;
-                    });
-                  }
-                },
-                onChangeEnd: (value) async {
-                  final next = (value * 10).roundToDouble() / 10;
-                  _draftGestureSpeed = null;
-                  if ((next - currentGestureSpeed).abs() > 1e-6) {
-                    await setGestureSpeed(next);
-                  }
+                onSelectionChanged: (selection) async {
+                  if (selection.isEmpty) return;
+                  await setWebToonScrollHideToolbar(selection.first);
                   if (mounted) setState(() {});
                 },
               ),
             ],
-          ],
-          if (capabilities.showDesktopWheelSection) ...[
-            const Divider(color: Colors.white24),
-            _sectionSubHeader('桌面滚轮'),
-            if (capabilities.showDesktopWheelModeAndStep)
-              _chooseTile(
-                icon: Icons.mouse,
-                title: "滚轮翻页方式",
-                value: readerWheelModeName(),
-                onTap: () async {
-                  await chooseReaderWheelMode(context);
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _inlineLabel('连续滚动方式'),
+              SegmentedButton<WebToonScrollMode>(
+                key: const ValueKey<String>(
+                  'reader_setting_webtoon_scroll_mode',
+                ),
+                showSelectedIcon: false,
+                style: segmentedStyle,
+                segments: [
+                  for (final mode in WebToonScrollMode.values)
+                    ButtonSegment<WebToonScrollMode>(
+                      value: mode,
+                      label: Text(
+                        webToonScrollModeName(mode),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                ],
+                selected: <WebToonScrollMode>{currentWebToonScrollMode},
+                onSelectionChanged: (selection) async {
+                  if (selection.isEmpty) return;
+                  await setWebToonScrollMode(selection.first);
                   if (mounted) setState(() {});
                 },
               ),
-            if (capabilities.showDesktopWheelPageControls)
-              _sliderTile(
-                icon: Icons.unfold_more,
-                title: "滚轮翻一页所需次数",
-                valueLabel: "$wheelEventsPerPage",
-                min: 1,
-                max: 4,
-                divisions: 3,
-                value: wheelEventsPerPage.clamp(1, 4).toDouble(),
-                onChanged: (value) {
-                  final next = value.round();
-                  if (next != wheelEventsPerPage && mounted) {
-                    setState(() {
-                      _draftWheelEventsPerPage = next;
-                    });
-                  }
-                },
-                onChangeEnd: (value) async {
-                  final next = value.round();
-                  _draftWheelEventsPerPage = null;
-                  if (next != readerWheelEventsPerPage) {
-                    await setReaderWheelEventsPerPage(next);
-                  }
-                  if (mounted) setState(() {});
-                },
-              ),
-            if (capabilities.showDesktopWheelModeAndStep)
-              _sliderTile(
-                icon: Icons.swap_vert,
-                title: "滚轮每次滚动距离",
-                valueLabel: "$wheelStepPercent%",
-                min: 10,
-                max: 100,
-                divisions: 90,
-                value: wheelStepPercent.clamp(10, 100).toDouble(),
-                onChanged: (value) {
-                  final next = value.round();
-                  if (next != wheelStepPercent && mounted) {
-                    setState(() {
-                      _draftWheelStepPercent = next;
-                    });
-                  }
-                },
-                onChangeEnd: (value) async {
-                  final next = value.round();
-                  _draftWheelStepPercent = null;
-                  if (next != readerWheelStepPercent) {
-                    await setReaderWheelStepPercent(next);
-                  }
-                  if (mounted) setState(() {});
-                },
-              ),
-            if (capabilities.showDesktopWheelPageControls)
-              _switchTile(
-                icon: Icons.animation,
-                title: "取消滚轮翻页动画",
-                value: readerWheelNoAnimation(),
-                onChanged: (value) async {
-                  await setReaderWheelNoAnimation(value);
-                  if (mounted) setState(() {});
-                },
-              ),
-          ],
+            ],
+          ),
+        ),
+        _sliderTile(
+          key: const ValueKey<String>(
+            'reader_setting_webtoon_auto_scroll_speed',
+          ),
+          icon: Icons.play_circle_outline,
+          title: "自动滚动速度",
+          valueLabel: formatWebToonAutoScrollSpeed(
+            currentWebToonAutoScrollSpeed,
+          ),
+          min: webtoonAutoScrollSpeedMin,
+          max: webtoonAutoScrollSpeedMax,
+          divisions: 44,
+          value: currentWebToonAutoScrollSpeed
+              .clamp(webtoonAutoScrollSpeedMin, webtoonAutoScrollSpeedMax)
+              .toDouble(),
+          onChanged: (value) {
+            previewWebToonAutoScrollSpeed(value);
+            if (mounted) setState(() {});
+          },
+          onChangeEnd: (value) async {
+            await commitWebToonAutoScrollSpeed(value);
+            if (mounted) setState(() {});
+          },
+        ),
+        if (capabilities.showScrollByScreenPercentage)
+          _sliderTile(
+            icon: Icons.straighten,
+            title: "按距离翻页长度",
+            valueLabel: "$scrollByScreenPercentage%屏幕",
+            min: 5,
+            max: 110,
+            divisions: 105,
+            value: scrollByScreenPercentage.clamp(5, 110).toDouble(),
+            onChanged: (value) {
+              final next = value.toInt();
+              if (next != scrollByScreenPercentage && mounted) {
+                setState(() {
+                  _draftScrollByScreenPercentage = next;
+                });
+              }
+            },
+            onChangeEnd: (value) async {
+              final next = value.toInt();
+              _draftScrollByScreenPercentage = null;
+              if (next != currentReaderScrollByScreenPercentage) {
+                await setReaderScrollByScreenPercentage(next);
+              }
+              if (mounted) setState(() {});
+            },
+          ),
+      ],
+      if (capabilities.showZoomGestureSection) ...[
+        const Divider(color: Colors.white24),
+        _sectionSubHeader('缩放与手势'),
+        if (capabilities.showPagedScaleControls)
+          Padding(
+            key: const ValueKey<String>('reader_setting_paged_scale_section'),
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _inlineLabel('翻页缩放方式'),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final scaleType in ReaderScaleType.values)
+                      ChoiceChip(
+                        key: ValueKey<String>(
+                          'reader_scale_type_${scaleType.name}',
+                        ),
+                        label: Text(
+                          readerScaleTypeName(scaleType),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        selected: currentReaderScaleType == scaleType,
+                        onSelected: (selected) async {
+                          if (!selected) return;
+                          await setReaderScaleType(scaleType);
+                          if (mounted) setState(() {});
+                        },
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(
+                    '缩放起始位置',
+                    style: TextStyle(
+                      color: zoomStartEnabled ? Colors.white : Colors.white54,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                SegmentedButton<ReaderZoomStart>(
+                  key: const ValueKey<String>('reader_setting_zoom_start'),
+                  showSelectedIcon: false,
+                  style: segmentedStyle,
+                  segments: [
+                    for (final start in ReaderZoomStart.values)
+                      ButtonSegment<ReaderZoomStart>(
+                        value: start,
+                        label: Text(
+                          readerZoomStartName(start),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                  ],
+                  selected: <ReaderZoomStart>{currentReaderZoomStart},
+                  onSelectionChanged: zoomStartEnabled
+                      ? (selection) async {
+                          if (selection.isEmpty) return;
+                          await setReaderZoomStart(selection.first);
+                          if (mounted) setState(() {});
+                        }
+                      : null,
+                ),
+                if (!zoomStartEnabled)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      readerZoomStartInactiveReason(currentReaderScaleType),
+                      key: const ValueKey<String>(
+                        'reader_setting_zoom_start_hint',
+                      ),
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 12,
+                      ),
+                    ),
+                  )
+                else if (currentReaderZoomStart == ReaderZoomStart.automatic)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      '当前阅读方向（${readerDirectionName(activeDirection, context)}）将自动从${readerZoomStartName(resolveEffectiveZoomStart(ReaderZoomStart.automatic, activeDirection))}开始',
+                      key: const ValueKey<String>(
+                        'reader_setting_zoom_start_hint',
+                      ),
+                      style: const TextStyle(
+                        color: Colors.white60,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 8),
+                SwitchListTile.adaptive(
+                  key: const ValueKey<String>('reader_setting_navigate_pan'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: const Text(
+                    '缩放时先平移再翻页',
+                    style: TextStyle(color: Colors.white, fontSize: 14),
+                  ),
+                  subtitle: const Text(
+                    '点击翻页区或按音量键时，先平移当前缩放页，到达边缘后再翻页',
+                    style: TextStyle(color: Colors.white60, fontSize: 12),
+                  ),
+                  value: currentReaderNavigatePan,
+                  onChanged: (value) async {
+                    await setReaderNavigatePan(value);
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
+            ),
+          ),
+        if (capabilities.showFreeZoomControls)
+          _sliderTile(
+            icon: Icons.zoom_out_map,
+            title: "缩小倍数",
+            valueLabel: "${zoomMinScale.toStringAsFixed(1)}x",
+            min: 0.1,
+            max: 1.0,
+            divisions: 9,
+            value: zoomMinScale.clamp(0.1, 1.0).toDouble(),
+            onChanged: (value) {
+              final next = (value * 10).roundToDouble() / 10;
+              if ((next - zoomMinScale).abs() > 1e-6 && mounted) {
+                setState(() {
+                  _draftZoomMinScale = next;
+                });
+              }
+            },
+            onChangeEnd: (value) async {
+              final next = (value * 10).roundToDouble() / 10;
+              _draftZoomMinScale = null;
+              if ((next - readerZoomMinScale).abs() > 1e-6) {
+                await setReaderZoomMinScale(next);
+              }
+              if (mounted) setState(() {});
+            },
+          ),
+        if (capabilities.showZoomMaxScale)
+          _sliderTile(
+            icon: Icons.zoom_in,
+            title: "放大倍数",
+            valueLabel: "${zoomMaxScale.toStringAsFixed(1)}x",
+            min: 1.0,
+            max: 30.0,
+            divisions: 29,
+            value: zoomMaxScale.clamp(1.0, 30.0).toDouble(),
+            onChanged: (value) {
+              final next = value.roundToDouble();
+              if ((next - zoomMaxScale).abs() > 1e-6 && mounted) {
+                setState(() {
+                  _draftZoomMaxScale = next;
+                });
+              }
+            },
+            onChangeEnd: (value) async {
+              final next = value.roundToDouble();
+              _draftZoomMaxScale = null;
+              if ((next - readerZoomMaxScale).abs() > 1e-6) {
+                await setReaderZoomMaxScale(next);
+              }
+              if (mounted) setState(() {});
+            },
+          ),
+        if (capabilities.showFreeZoomControls) ...[
+          _sliderTile(
+            icon: Icons.touch_app,
+            title: "双击缩放倍数",
+            valueLabel: "${zoomDoubleTapScale.toStringAsFixed(1)}x",
+            min: 1.5,
+            max: 5.0,
+            divisions: 7,
+            value: zoomDoubleTapScale.clamp(1.5, 5.0).toDouble(),
+            onChanged: (value) {
+              final next = (value * 2).roundToDouble() / 2;
+              if ((next - zoomDoubleTapScale).abs() > 1e-6 && mounted) {
+                setState(() {
+                  _draftZoomDoubleTapScale = next;
+                });
+              }
+            },
+            onChangeEnd: (value) async {
+              final next = (value * 2).roundToDouble() / 2;
+              _draftZoomDoubleTapScale = null;
+              if ((next - readerZoomDoubleTapScale).abs() > 1e-6) {
+                await setReaderZoomDoubleTapScale(next);
+              }
+              if (mounted) setState(() {});
+            },
+          ),
+          _switchTile(
+            icon: Icons.border_inner,
+            title: "锁定拖动边界",
+            value: dragRegionLock,
+            onChanged: (target) async {
+              await setDragRegionLock(target);
+              if (mounted) setState(() {});
+            },
+          ),
+          _sliderTile(
+            icon: Icons.speed,
+            title: "手势速度倍率",
+            valueLabel: "${gestureSpeed.toStringAsFixed(1)}x",
+            min: 0.1,
+            max: 5.0,
+            divisions: 49,
+            value: gestureSpeed.clamp(0.1, 5.0).toDouble(),
+            onChanged: (value) {
+              final next = (value * 10).roundToDouble() / 10;
+              if ((next - gestureSpeed).abs() > 1e-6 && mounted) {
+                setState(() {
+                  _draftGestureSpeed = next;
+                });
+              }
+            },
+            onChangeEnd: (value) async {
+              final next = (value * 10).roundToDouble() / 10;
+              _draftGestureSpeed = null;
+              if ((next - currentGestureSpeed).abs() > 1e-6) {
+                await setGestureSpeed(next);
+              }
+              if (mounted) setState(() {});
+            },
+          ),
         ],
+      ],
+      if (capabilities.showDesktopWheelSection) ...[
+        const Divider(color: Colors.white24),
+        _sectionSubHeader('桌面滚轮'),
+        if (capabilities.showDesktopWheelModeAndStep)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _inlineLabel('滚轮翻页方式'),
+                SegmentedButton<ReaderWheelMode>(
+                  key: const ValueKey<String>('reader_setting_wheel_mode'),
+                  showSelectedIcon: false,
+                  style: segmentedStyle,
+                  segments: [
+                    for (final mode in ReaderWheelMode.values)
+                      ButtonSegment<ReaderWheelMode>(
+                        value: mode,
+                        label: Text(
+                          readerWheelModeLabel(mode),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                  ],
+                  selected: <ReaderWheelMode>{readerWheelMode},
+                  onSelectionChanged: (selection) async {
+                    if (selection.isEmpty) return;
+                    await setReaderWheelMode(selection.first);
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
+            ),
+          ),
+        if (capabilities.showDesktopWheelPageControls)
+          _sliderTile(
+            icon: Icons.unfold_more,
+            title: "滚轮翻一页所需次数",
+            valueLabel: "$wheelEventsPerPage",
+            min: 1,
+            max: 4,
+            divisions: 3,
+            value: wheelEventsPerPage.clamp(1, 4).toDouble(),
+            onChanged: (value) {
+              final next = value.round();
+              if (next != wheelEventsPerPage && mounted) {
+                setState(() {
+                  _draftWheelEventsPerPage = next;
+                });
+              }
+            },
+            onChangeEnd: (value) async {
+              final next = value.round();
+              _draftWheelEventsPerPage = null;
+              if (next != readerWheelEventsPerPage) {
+                await setReaderWheelEventsPerPage(next);
+              }
+              if (mounted) setState(() {});
+            },
+          ),
+        if (capabilities.showDesktopWheelModeAndStep)
+          _sliderTile(
+            icon: Icons.swap_vert,
+            title: "滚轮每次滚动距离",
+            valueLabel: "$wheelStepPercent%",
+            min: 10,
+            max: 100,
+            divisions: 90,
+            value: wheelStepPercent.clamp(10, 100).toDouble(),
+            onChanged: (value) {
+              final next = value.round();
+              if (next != wheelStepPercent && mounted) {
+                setState(() {
+                  _draftWheelStepPercent = next;
+                });
+              }
+            },
+            onChangeEnd: (value) async {
+              final next = value.round();
+              _draftWheelStepPercent = null;
+              if (next != readerWheelStepPercent) {
+                await setReaderWheelStepPercent(next);
+              }
+              if (mounted) setState(() {});
+            },
+          ),
+        if (capabilities.showDesktopWheelPageControls)
+          _switchTile(
+            icon: Icons.animation,
+            title: "取消滚轮翻页动画",
+            value: readerWheelNoAnimation(),
+            onChanged: (value) async {
+              await setReaderWheelNoAnimation(value);
+              if (mounted) setState(() {});
+            },
+          ),
+      ],
+    ];
+  }
+
+  Widget _inlineLabel(String title) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Text(
+        title,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 14,
+          fontWeight: FontWeight.w500,
+        ),
       ),
     );
   }
@@ -5018,45 +5617,6 @@ class _SettingPanelState extends State<_SettingPanel> {
           letterSpacing: 0.4,
         ),
       ),
-    );
-  }
-
-  Widget _chooseTile({
-    Key? key,
-    required IconData icon,
-    required String title,
-    String? subtitle,
-    required String value,
-    required FutureOr<void> Function() onTap,
-  }) {
-    return ListTile(
-      key: key,
-      leading: Icon(icon, color: Colors.white),
-      title: Text(title, style: const TextStyle(color: Colors.white)),
-      subtitle: subtitle == null
-          ? null
-          : Text(
-              subtitle,
-              style: const TextStyle(color: Colors.white60, fontSize: 12),
-            ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 150),
-            child: Text(
-              value,
-              textAlign: TextAlign.right,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: Colors.white70),
-            ),
-          ),
-          const SizedBox(width: 4),
-          const Icon(Icons.chevron_right, color: Colors.white70),
-        ],
-      ),
-      onTap: () async => await onTap(),
     );
   }
 
@@ -5215,7 +5775,8 @@ class _ComicReaderWebToonState extends _ComicReaderState
       itemScrollController: _itemScrollController,
       scrollOffsetController: _scrollOffsetController,
       lastIndex:
-          _webToonHeaderCount + math.max(0, widget.pagesResult.pages.length - 1),
+          _webToonHeaderCount +
+          math.max(0, widget.pagesResult.pages.length - 1),
     );
     super.initState();
   }
@@ -5330,7 +5891,9 @@ class _ComicReaderWebToonState extends _ComicReaderState
       );
       _reduceMotionStepAccumulator = Duration.zero;
       if (stepDelta <= 0) return;
-      final target = (pixels + stepDelta).clamp(minExtent, maxExtent).toDouble();
+      final target = (pixels + stepDelta)
+          .clamp(minExtent, maxExtent)
+          .toDouble();
       _autoScrollTickApplying = true;
       try {
         _scrollOffsetController.jumpTo(target);
@@ -5429,7 +5992,7 @@ class _ComicReaderWebToonState extends _ComicReaderState
                                 ),
                                 const Spacer(),
                                 Text(
-                                  '${speed.round()} dp/s',
+                                  formatWebToonAutoScrollSpeed(speed),
                                   key: const ValueKey<String>(
                                     'reader_quick_autoscroll_speed_label',
                                   ),
@@ -5630,7 +6193,6 @@ class _ComicReaderWebToonState extends _ComicReaderState
             constraints.maxHeight - topInset - horizontalBottomInset;
         final reverse = widget.readerDirection == ReaderDirection.rightToLeft;
         final pageGap = webtoonPageGapExtent;
-        final pageColorFilter = resolveReaderPageColorFilter();
         return _positionNotifications(
           zoomable.ZoomablePositionedList.builder(
             enableZoom: enableZoom,
@@ -5691,30 +6253,26 @@ class _ComicReaderWebToonState extends _ComicReaderState
                       frame: frame,
                       horizontalMaxHeight: horizontalMaxHeight,
                     );
-                    return _ReaderAiPageOverlay(
+                    return ComicImage(
                       url: pageUrl,
-                      pressZoomController: _pressZoomController,
-                      child: ComicImage(
-                        url: pageUrl,
-                        colorFilter: pageColorFilter,
-                        trimReaderMargins:
-                            _readerTrimEnabled &&
-                            !shouldUseAiPageImageProvider(
-                              AiReaderScope.of(context),
-                              pageUrl,
-                            ),
-                        width: renderSize.width,
-                        height: renderSize.height,
-                        onTrueSize: (Size size) {
-                          if (!mounted || sizeNotifier.value == size) return;
-                          sizeNotifier.value = size;
-                          _schedulePositionRestore();
-                        },
-                        upscale: true,
-                        enableLongPressMenu: false,
-                        allowErrorRetry: true,
-                        readerPageNumber: index + 1,
-                      ),
+                      useReaderColorFilter: true,
+                      trimReaderMargins:
+                          _readerTrimEnabled &&
+                          !shouldUseAiPageImageProvider(
+                            AiReaderScope.of(context),
+                            pageUrl,
+                          ),
+                      width: renderSize.width,
+                      height: renderSize.height,
+                      onTrueSize: (Size size) {
+                        if (!mounted || sizeNotifier.value == size) return;
+                        sizeNotifier.value = size;
+                        _schedulePositionRestore();
+                      },
+                      upscale: true,
+                      enableLongPressMenu: false,
+                      allowErrorRetry: true,
+                      readerPageNumber: index + 1,
                     );
                   },
                 ),
@@ -5794,6 +6352,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
   Size _lastGalleryViewport = Size.zero;
   final Map<int, PhotoViewController> _photoControllers =
       <int, PhotoViewController>{};
+  Ticker? _panTicker;
   bool _onTransitionSlot = false;
   bool _transitionAdvanceTriggered = false;
   double _transitionOverscrollAccum = 0.0;
@@ -5809,8 +6368,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
   int get _contentItemCount;
   bool get _hasTransitionSlot =>
       currentReaderShowChapterTransition && _contentItemCount > 0;
-  int get _galleryItemCount =>
-      _contentItemCount + (_hasTransitionSlot ? 1 : 0);
+  int get _galleryItemCount => _contentItemCount + (_hasTransitionSlot ? 1 : 0);
   bool _isTransitionSlotIndex(int galleryIndex) =>
       _hasTransitionSlot && galleryIndex == _contentItemCount;
   int get _initialGalleryIndex;
@@ -6017,6 +6575,44 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
     );
   }
 
+  void _cancelPanAnimation() {
+    _panTicker?.stop();
+    _panTicker?.dispose();
+    _panTicker = null;
+  }
+
+  void _panControllerTo(
+    PhotoViewController controller,
+    Offset target, {
+    required bool animate,
+  }) {
+    _cancelPanAnimation();
+    if (!animate) {
+      controller.position = target;
+      return;
+    }
+    final start = controller.position;
+    const duration = Duration(milliseconds: 220);
+    late final Ticker ticker;
+    ticker = Ticker((Duration elapsed) {
+      if (!mounted) {
+        _cancelPanAnimation();
+        return;
+      }
+      final t = (elapsed.inMicroseconds / duration.inMicroseconds).clamp(
+        0.0,
+        1.0,
+      );
+      final curved = Curves.easeOutCubic.transform(t);
+      controller.position = Offset.lerp(start, target, curved) ?? target;
+      if (t >= 1.0) {
+        _cancelPanAnimation();
+      }
+    });
+    _panTicker = ticker;
+    ticker.start();
+  }
+
   @override
   bool _stepGalleryPage(int delta) {
     if (!_pageController.hasClients) return false;
@@ -6033,6 +6629,21 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
       }
       return true;
     }
+    if (currentReaderNavigatePan && !_isTransitionSlotIndex(current)) {
+      final controller = _photoControllers[current];
+      final nextOffset = computeReaderNextPanOffset(
+        scale: controller?.scale,
+        currentPosition: controller?.position ?? Offset.zero,
+        viewport: _lastGalleryViewport,
+        imageSize: _naturalSizeForGalleryIndex(current),
+        direction: widget.readerDirection,
+        delta: delta,
+      );
+      if (controller != null && nextOffset != null) {
+        _panControllerTo(controller, nextOffset, animate: !_noAnimation());
+        return true;
+      }
+    }
     final target = (current + delta).clamp(0, last);
     if (target != current) {
       _goToGalleryIndex(target, animate: !_noAnimation());
@@ -6041,6 +6652,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
   }
 
   Future<void> _goToGalleryIndex(int target, {required bool animate}) {
+    _cancelPanAnimation();
     if (animate) {
       return _pageController.animateToPage(
         target,
@@ -6066,6 +6678,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
 
   @override
   void dispose() {
+    _cancelPanAnimation();
     _disposePhotoControllers();
     _wheel.dispose();
     _pageController.dispose();
@@ -6129,7 +6742,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
   }
 
   @override
-  _needJumpTo(int pageIndex, bool animation) {
+  void _needJumpTo(int pageIndex, bool animation) {
     if (!_pageController.hasClients || _galleryItemCount <= 0) {
       return;
     }
@@ -6678,7 +7291,7 @@ class _ComicReaderTwoPageGalleryState extends _BaseComicReaderGalleryState {
   }
 
   @override
-  _needJumpTo(int pageIndex, bool animation) {
+  void _needJumpTo(int pageIndex, bool animation) {
     if (!_pageController.hasClients || _spreadCount <= 0) {
       return;
     }
@@ -6740,6 +7353,7 @@ class _ReaderGalleryPageImage extends StatefulWidget {
 class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
   final ImageAutoRetryScheduler _autoRetry = ImageAutoRetryScheduler();
   int _reloadToken = 0;
+  ImageProvider<Object>? _dimensionProvider;
   ImageStream? _dimensionStream;
   ImageStreamListener? _dimensionListener;
   Size? _reportedNaturalSize;
@@ -6749,15 +7363,25 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
   @override
   void initState() {
     super.initState();
-    readerColorFilterListenable.addListener(_onColorFilterChanged);
     _reportedNaturalSize = _lookupCachedGalleryNaturalSize(widget.url);
     if (widget.trimReaderMargins) {
       _loadTrimEdges();
     }
   }
 
-  void _onColorFilterChanged() {
-    if (mounted) setState(() {});
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncDimensionStream();
+  }
+
+  ImageProvider<Object> _currentImageProvider(BuildContext context) {
+    return comicPageImageProvider(context, url: widget.url, upscale: true);
+  }
+
+  void _syncDimensionStream({bool force = false}) {
+    final provider = _currentImageProvider(context);
+    _attachDimensionStream(provider, force: force);
   }
 
   @override
@@ -6773,6 +7397,7 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
       if (widget.trimReaderMargins) {
         _loadTrimEdges();
       }
+      _syncDimensionStream();
     } else if (oldWidget.trimReaderMargins != widget.trimReaderMargins) {
       _trimGeneration++;
       if (widget.trimReaderMargins) {
@@ -6798,10 +7423,18 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
     );
   }
 
-  void _attachDimensionStream(ImageProvider<Object> provider) {
-    final stream = provider.resolve(ImageConfiguration.empty);
-    if (identical(stream, _dimensionStream)) return;
+  void _attachDimensionStream(
+    ImageProvider<Object> provider, {
+    bool force = false,
+  }) {
+    if (!force &&
+        _dimensionStream != null &&
+        _dimensionProvider == provider) {
+      return;
+    }
     _detachDimensionStream();
+    _dimensionProvider = provider;
+    final stream = provider.resolve(ImageConfiguration.empty);
     _dimensionStream = stream;
     _dimensionListener = ImageStreamListener((
       ImageInfo info,
@@ -6829,13 +7462,13 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
     if (_dimensionStream != null && _dimensionListener != null) {
       _dimensionStream!.removeListener(_dimensionListener!);
     }
+    _dimensionProvider = null;
     _dimensionStream = null;
     _dimensionListener = null;
   }
 
   @override
   void dispose() {
-    readerColorFilterListenable.removeListener(_onColorFilterChanged);
     _detachDimensionStream();
     _autoRetry.dispose();
     super.dispose();
@@ -6858,6 +7491,7 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
     setState(() {
       _reloadToken++;
     });
+    _syncDimensionStream(force: true);
   }
 
   Widget _applyFourEdgeTrim(Widget child) {
@@ -6900,12 +7534,7 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
 
   @override
   Widget build(BuildContext context) {
-    final provider = comicPageImageProvider(
-      context,
-      url: widget.url,
-      upscale: true,
-    );
-    _attachDimensionStream(provider);
+    final provider = _dimensionProvider ?? _currentImageProvider(context);
     final attemptToken = _reloadToken;
     Widget content = Image(
       image: provider,
@@ -6915,10 +7544,10 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
       frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
         if (wasSynchronouslyLoaded || frame != null) {
           _autoRetry.reset();
-          final filter = resolveReaderPageColorFilter();
-          return filter != null
-              ? ColorFiltered(colorFilter: filter, child: child)
-              : child;
+          return buildReaderPageColorFiltered(
+            child: child,
+            useReaderColorFilter: true,
+          );
         }
         return buildReaderPageLoading(pageNumber: widget.pageNumber);
       },
@@ -6962,11 +7591,7 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
       content = RotatedBox(quarterTurns: 1, child: content);
     }
 
-    return _ReaderAiPageOverlay(
-      url: widget.url,
-      pressZoomController: widget.pressZoomController,
-      child: KeyedSubtree(key: ValueKey<int>(_reloadToken), child: content),
-    );
+    return KeyedSubtree(key: ValueKey<int>(_reloadToken), child: content);
   }
 }
 
@@ -7088,6 +7713,701 @@ class _ReaderPageJumpDialogState extends State<_ReaderPageJumpDialog> {
             key: const ValueKey<String>('reader_page_jump_confirm'),
             onPressed: _submit,
             child: const Text('跳转'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FullScreenStatusPill extends StatefulWidget {
+  final ValueListenable<int> currentNotifier;
+  final int pageCount;
+  final String? Function() halfBadgeProvider;
+  final bool showPageNumber;
+  final bool showClock;
+  final bool showBattery;
+
+  const _FullScreenStatusPill({
+    required this.currentNotifier,
+    required this.pageCount,
+    required this.halfBadgeProvider,
+    required this.showPageNumber,
+    required this.showClock,
+    required this.showBattery,
+  });
+
+  @override
+  State<_FullScreenStatusPill> createState() => _FullScreenStatusPillState();
+}
+
+class _FullScreenStatusPillState extends State<_FullScreenStatusPill>
+    with WidgetsBindingObserver {
+  Timer? _minuteTimer;
+  DateTime _now = DateTime.now();
+  AndroidBatteryStatus? _batteryStatus;
+  bool _resumed = true;
+
+  bool get _needsMinuteTick => widget.showClock || widget.showBattery;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _resumed = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    if (_resumed && _needsMinuteTick) {
+      _refreshNowAndBattery();
+      _scheduleNextMinuteTick();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _FullScreenStatusPill oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_needsMinuteTick) {
+      _cancelMinuteTimer();
+      _batteryStatus = null;
+      return;
+    }
+    if (!widget.showBattery) {
+      _batteryStatus = null;
+    }
+    if (_resumed) {
+      if (widget.showBattery && !oldWidget.showBattery) {
+        unawaited(_refreshBattery());
+      }
+      if (_minuteTimer == null) {
+        _now = DateTime.now();
+        _scheduleNextMinuteTick();
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final nextResumed = state == AppLifecycleState.resumed;
+    if (nextResumed == _resumed) return;
+    _resumed = nextResumed;
+    if (_resumed && _needsMinuteTick) {
+      _refreshNowAndBattery();
+      _scheduleNextMinuteTick();
+    } else {
+      _cancelMinuteTimer();
+    }
+  }
+
+  void _cancelMinuteTimer() {
+    _minuteTimer?.cancel();
+    _minuteTimer = null;
+  }
+
+  void _refreshNowAndBattery() {
+    _now = DateTime.now();
+    if (widget.showBattery) {
+      unawaited(_refreshBattery());
+    }
+  }
+
+  Future<void> _refreshBattery() async {
+    final status = await methods.androidGetBatteryStatus();
+    if (!mounted || !widget.showBattery) return;
+    setState(() {
+      _batteryStatus = status;
+    });
+  }
+
+  void _scheduleNextMinuteTick() {
+    _cancelMinuteTimer();
+    if (!mounted || !_resumed || !_needsMinuteTick) return;
+    final now = DateTime.now();
+    final remainingMs = 60000 - (now.second * 1000 + now.millisecond);
+    final delay = Duration(milliseconds: remainingMs < 50 ? 50 : remainingMs);
+    _minuteTimer = Timer(delay, () {
+      if (!mounted || !_resumed || !_needsMinuteTick) return;
+      setState(() {
+        _now = DateTime.now();
+      });
+      if (widget.showBattery) {
+        unawaited(_refreshBattery());
+      }
+      _scheduleNextMinuteTick();
+    });
+  }
+
+  @override
+  void dispose() {
+    _cancelMinuteTimer();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  String _formatClock(DateTime time) {
+    final hh = time.hour.toString().padLeft(2, '0');
+    final mm = time.minute.toString().padLeft(2, '0');
+    return '$hh:$mm';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: widget.currentNotifier,
+      builder: (BuildContext context, int current, Widget? _) {
+        final segments = <String>[];
+        if (widget.showPageNumber && widget.pageCount > 0) {
+          final halfBadge = widget.halfBadgeProvider();
+          final baseText = '${current + 1} / ${widget.pageCount}';
+          segments.add(halfBadge == null ? baseText : '$baseText · $halfBadge');
+        }
+        if (widget.showClock) {
+          segments.add(_formatClock(_now));
+        }
+        final battery = widget.showBattery ? _batteryStatus : null;
+        if (battery != null) {
+          segments.add('${battery.level}%');
+        }
+        if (segments.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        return Container(
+          key: const ValueKey<String>('reader_fullscreen_status_pill'),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: const Color(0xBF000000),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: 0.12),
+              width: 1,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Text(
+                segments.join(' · '),
+                style: const TextStyle(
+                  color: Color(0xE6FFFFFF),
+                  fontSize: 11,
+                  height: 1.1,
+                  fontWeight: FontWeight.w500,
+                  fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+                ),
+              ),
+              if (battery != null) ...[
+                const SizedBox(width: 5),
+                if (battery.isCharging)
+                  const Icon(
+                    Icons.bolt,
+                    key: ValueKey<String>('reader_fullscreen_battery_charging'),
+                    size: 13,
+                    color: Color(0xE6FFFFFF),
+                  )
+                else
+                  CustomPaint(
+                    key: const ValueKey<String>(
+                      'reader_fullscreen_battery_icon',
+                    ),
+                    size: const Size(15, 9),
+                    painter: _BatteryGlyphPainter(level: battery.level),
+                  ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _BatteryGlyphPainter extends CustomPainter {
+  final int level;
+
+  const _BatteryGlyphPainter({required this.level});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const color = Color(0xE6FFFFFF);
+    final strokePaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2;
+    final fillPaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.fill;
+
+    final bodyRect = RRect.fromRectAndRadius(
+      Rect.fromLTWH(0.6, 0.6, size.width - 3.2, size.height - 1.2),
+      const Radius.circular(1.8),
+    );
+    canvas.drawRRect(bodyRect, strokePaint);
+
+    final capRect = Rect.fromLTWH(
+      size.width - 1.8,
+      size.height * 0.28,
+      1.6,
+      size.height * 0.44,
+    );
+    canvas.drawRect(capRect, fillPaint);
+
+    final fillFraction = (level.clamp(0, 100)) / 100.0;
+    final innerMaxWidth = size.width - 6.0;
+    final innerWidth = innerMaxWidth * fillFraction;
+    if (innerWidth > 0.5) {
+      final fillRect = RRect.fromRectAndRadius(
+        Rect.fromLTWH(2.0, 2.0, innerWidth, size.height - 4.0),
+        const Radius.circular(0.8),
+      );
+      canvas.drawRRect(fillRect, fillPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _BatteryGlyphPainter oldDelegate) =>
+      oldDelegate.level != level;
+}
+
+class _ReaderSliderBookmarkTicksPainter extends CustomPainter {
+  final Set<int> bookmarkedIndices;
+  final int maxIndex;
+  final bool rtl;
+
+  const _ReaderSliderBookmarkTicksPainter({
+    required this.bookmarkedIndices,
+    required this.maxIndex,
+    required this.rtl,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (maxIndex <= 0 || bookmarkedIndices.isEmpty || size.width <= 28) {
+      return;
+    }
+    const horizontalInset = 14.0;
+    final usableWidth = size.width - horizontalInset * 2;
+    if (usableWidth <= 0) return;
+
+    final paint = Paint()
+      ..color = Colors.amberAccent.withValues(alpha: 0.85)
+      ..style = PaintingStyle.fill;
+    final centerY = size.height / 2;
+
+    for (final index in bookmarkedIndices) {
+      if (index < 0 || index > maxIndex) continue;
+      final ratio = index / maxIndex;
+      final effectiveRatio = rtl ? (1.0 - ratio) : ratio;
+      final x = horizontalInset + usableWidth * effectiveRatio;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(center: Offset(x, centerY), width: 2.5, height: 8.0),
+          const Radius.circular(1.2),
+        ),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ReaderSliderBookmarkTicksPainter oldDelegate) {
+    return oldDelegate.maxIndex != maxIndex ||
+        oldDelegate.rtl != rtl ||
+        oldDelegate.bookmarkedIndices.length != bookmarkedIndices.length ||
+        !oldDelegate.bookmarkedIndices.containsAll(bookmarkedIndices);
+  }
+}
+
+class _ReaderBookmarksSheet extends StatefulWidget {
+  final int comicId;
+  final int pageCount;
+  final int currentPageIndex;
+  final int? returnPageIndex;
+  final List<reader_history.ReaderBookmark> initialBookmarks;
+  final ValueChanged<int> onJumpToBookmark;
+  final VoidCallback onReturnToProgress;
+
+  const _ReaderBookmarksSheet({
+    required this.comicId,
+    required this.pageCount,
+    required this.currentPageIndex,
+    required this.returnPageIndex,
+    required this.initialBookmarks,
+    required this.onJumpToBookmark,
+    required this.onReturnToProgress,
+  });
+
+  @override
+  State<_ReaderBookmarksSheet> createState() => _ReaderBookmarksSheetState();
+}
+
+class _ReaderBookmarksSheetState extends State<_ReaderBookmarksSheet> {
+  late List<reader_history.ReaderBookmark> _bookmarks;
+
+  @override
+  void initState() {
+    super.initState();
+    _bookmarks = List<reader_history.ReaderBookmark>.of(
+      widget.initialBookmarks,
+    );
+  }
+
+  Future<void> _reload() async {
+    final loaded = await methods.loadReaderBookmarks(widget.comicId);
+    if (!mounted) return;
+    setState(() {
+      _bookmarks = loaded;
+    });
+  }
+
+  Future<void> _toggleCurrentPage() async {
+    if (widget.pageCount <= 0) return;
+    final clamped = widget.currentPageIndex.clamp(0, widget.pageCount - 1);
+    await methods.toggleReaderBookmark(widget.comicId, clamped);
+    await _reload();
+  }
+
+  Future<void> _deleteBookmark(reader_history.ReaderBookmark bookmark) async {
+    await methods.deleteReaderBookmark(widget.comicId, bookmark.pageIndex);
+    await _reload();
+  }
+
+  Future<void> _editNote(reader_history.ReaderBookmark bookmark) async {
+    final saved = await showDialog<String>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return _BookmarkNoteEditDialog(
+          pageNumber: bookmark.pageIndex + 1,
+          initialNote: bookmark.note,
+        );
+      },
+    );
+    if (saved == null) return;
+    await methods.saveReaderBookmarkNote(
+      widget.comicId,
+      bookmark.pageIndex,
+      saved,
+    );
+    await _reload();
+  }
+
+  String _formatTimestamp(int epochMs) {
+    if (epochMs <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    return '$m-$d $hh:$mm';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final currentBookmarked = _bookmarks.any(
+      (b) => b.pageIndex == widget.currentPageIndex,
+    );
+    final showReturnChip =
+        widget.returnPageIndex != null &&
+        widget.returnPageIndex != widget.currentPageIndex &&
+        widget.returnPageIndex! >= 0 &&
+        widget.returnPageIndex! < widget.pageCount;
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.72;
+
+    return ReaderDarkSheetChrome(
+      dragHandleKey: const ValueKey<String>('reader_bookmarks_drag_handle'),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 12, 8),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.bookmarks_outlined,
+                    color: Colors.white,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '页码书签（${_bookmarks.length}）',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const Spacer(),
+                  if (widget.pageCount > 0)
+                    TextButton.icon(
+                      key: const ValueKey<String>(
+                        'reader_bookmark_sheet_toggle_current',
+                      ),
+                      onPressed: _toggleCurrentPage,
+                      icon: Icon(
+                        currentBookmarked
+                            ? Icons.bookmark_remove_outlined
+                            : Icons.bookmark_add_outlined,
+                        size: 18,
+                      ),
+                      label: Text(
+                        currentBookmarked
+                            ? '取消第 ${widget.currentPageIndex + 1} 页'
+                            : '收藏第 ${widget.currentPageIndex + 1} 页',
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (showReturnChip)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: ActionChip(
+                    key: const ValueKey<String>('reader_bookmark_return_chip'),
+                    avatar: const Icon(
+                      Icons.undo,
+                      size: 16,
+                      color: Colors.amberAccent,
+                    ),
+                    label: Text(
+                      '返回原进度 · 第 ${widget.returnPageIndex! + 1} 页',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontFeatures: <FontFeature>[
+                          FontFeature.tabularFigures(),
+                        ],
+                      ),
+                    ),
+                    onPressed: widget.onReturnToProgress,
+                  ),
+                ),
+              ),
+            const Divider(height: 1, color: Colors.white12),
+            if (_bookmarks.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 32,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: const [
+                    Icon(
+                      Icons.bookmark_border,
+                      size: 36,
+                      color: Colors.white38,
+                    ),
+                    SizedBox(height: 8),
+                    Text(
+                      '还没有页码书签',
+                      style: TextStyle(color: Colors.white70, fontSize: 14),
+                    ),
+                    SizedBox(height: 4),
+                    Text(
+                      '点击顶部书签图标即可一键记录当前页',
+                      style: TextStyle(color: Colors.white54, fontSize: 12),
+                    ),
+                  ],
+                ),
+              )
+            else
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  itemCount: _bookmarks.length,
+                  separatorBuilder: (_, _) =>
+                      const Divider(height: 1, color: Colors.white12),
+                  itemBuilder: (BuildContext context, int index) {
+                    final bookmark = _bookmarks[index];
+                    final isCurrent =
+                        bookmark.pageIndex == widget.currentPageIndex;
+                    final timeText = _formatTimestamp(bookmark.createdAt);
+                    return InkWell(
+                      key: ValueKey<String>(
+                        'reader_bookmark_row_${bookmark.pageIndex}',
+                      ),
+                      onTap: () => widget.onJumpToBookmark(bookmark.pageIndex),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 8,
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isCurrent
+                                    ? Colors.amberAccent.withValues(alpha: 0.2)
+                                    : Colors.white10,
+                                borderRadius: BorderRadius.circular(8),
+                                border: isCurrent
+                                    ? Border.all(
+                                        color: Colors.amberAccent.withValues(
+                                          alpha: 0.7,
+                                        ),
+                                      )
+                                    : null,
+                              ),
+                              child: Text(
+                                '第 ${bookmark.pageIndex + 1} 页',
+                                style: TextStyle(
+                                  color: isCurrent
+                                      ? Colors.amberAccent
+                                      : Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  fontFeatures: const <FontFeature>[
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (bookmark.note.isNotEmpty)
+                                    Text(
+                                      bookmark.note,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  if (timeText.isNotEmpty)
+                                    Text(
+                                      timeText,
+                                      style: const TextStyle(
+                                        color: Colors.white54,
+                                        fontSize: 11,
+                                        fontFeatures: <FontFeature>[
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              key: ValueKey<String>(
+                                'reader_bookmark_edit_${bookmark.pageIndex}',
+                              ),
+                              tooltip: '编辑备注',
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
+                              ),
+                              padding: EdgeInsets.zero,
+                              onPressed: () => _editNote(bookmark),
+                              icon: const Icon(
+                                Icons.edit_outlined,
+                                size: 19,
+                                color: Colors.white70,
+                              ),
+                            ),
+                            IconButton(
+                              key: ValueKey<String>(
+                                'reader_bookmark_delete_${bookmark.pageIndex}',
+                              ),
+                              tooltip: '删除书签',
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
+                              ),
+                              padding: EdgeInsets.zero,
+                              onPressed: () => _deleteBookmark(bookmark),
+                              icon: const Icon(
+                                Icons.delete_outline,
+                                size: 19,
+                                color: Colors.white70,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _BookmarkNoteEditDialog extends StatefulWidget {
+  final int pageNumber;
+  final String initialNote;
+
+  const _BookmarkNoteEditDialog({
+    required this.pageNumber,
+    required this.initialNote,
+  });
+
+  @override
+  State<_BookmarkNoteEditDialog> createState() =>
+      _BookmarkNoteEditDialogState();
+}
+
+class _BookmarkNoteEditDialogState extends State<_BookmarkNoteEditDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialNote);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sheetTheme = buildReaderDarkSheetTheme(Theme.of(context));
+    return Theme(
+      data: sheetTheme,
+      child: AlertDialog(
+        backgroundColor: const Color(0xFF222224),
+        title: Text('第 ${widget.pageNumber} 页备注'),
+        content: TextField(
+          key: const ValueKey<String>('reader_bookmark_note_input'),
+          controller: _controller,
+          autofocus: true,
+          maxLength: 80,
+          style: const TextStyle(color: Colors.white),
+          decoration: InputDecoration(
+            hintText: '输入简短备注（可选）',
+            hintStyle: const TextStyle(color: Colors.white38),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+          onSubmitted: (value) => Navigator.of(context).pop(value),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            key: const ValueKey<String>('reader_bookmark_note_save'),
+            onPressed: () => Navigator.of(context).pop(_controller.text),
+            child: const Text('保存'),
           ),
         ],
       ),

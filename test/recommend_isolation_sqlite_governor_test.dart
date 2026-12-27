@@ -751,7 +751,7 @@ void main() {
               lastAccessAt: nowMs - 1000 + i,
               byteSize: 120,
             ),
-          for (var i = 1; i <= 100; i++)
+          for (var i = 3901; i <= 4000; i++)
             RecommendTagCacheRow(
               origin: originB,
               workId: i,

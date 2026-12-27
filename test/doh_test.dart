@@ -447,6 +447,7 @@ void main() {
     tearDown(() async {
       activeDohProvider = DohProvider.off;
       defaultDohResolver.clearCache();
+      defaultDohResolver.close(force: true);
       await closeStorage();
       if (await root.exists()) {
         await root.delete(recursive: true);
@@ -531,6 +532,255 @@ void main() {
 
         await applyDohProvider(DohProvider.off);
         expect(createdClients[1].closeCount, 1);
+      },
+    );
+  });
+
+  group('DohResolver pooled HttpClient transport', () {
+    test(
+      'reuses keep-alive sockets across multiple uncached host queries and disposes cleanly on close',
+      () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+
+        var wireRequests = 0;
+        final receivedContentTypes = <String?>[];
+        final receivedCookies = <String?>[];
+        server.listen((HttpRequest req) async {
+          wireRequests++;
+          receivedContentTypes.add(
+            req.headers.value(HttpHeaders.contentTypeHeader),
+          );
+          receivedCookies.add(req.headers.value(HttpHeaders.cookieHeader));
+          final bodyBytes = await req.fold<BytesBuilder>(
+            BytesBuilder(copy: false),
+            (b, chunk) => b..add(chunk),
+          );
+          final query = bodyBytes.takeBytes();
+          final qType = _extractQueryType(query);
+          final responsePacket = qType == dnsRecordTypeA
+              ? _buildDnsResponse(
+                  host: 'pool.example',
+                  queryType: dnsRecordTypeA,
+                  answers: <({int type, int ttl, Uint8List rdata})>[
+                    (
+                      type: dnsRecordTypeA,
+                      ttl: 300,
+                      rdata: Uint8List.fromList(const <int>[93, 184, 216, 34]),
+                    ),
+                  ],
+                )
+              : _buildDnsResponse(
+                  host: 'pool.example',
+                  queryType: dnsRecordTypeAaaa,
+                  answers: const [],
+                );
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.set(
+            HttpHeaders.contentTypeHeader,
+            'application/dns-message',
+          );
+          req.response.contentLength = responsePacket.length;
+          req.response.add(responsePacket);
+          await req.response.close();
+        });
+
+        var tcpConnects = 0;
+        var tlsUpgrades = 0;
+        final sniHosts = <String>[];
+        final resolver = DohResolver(
+          bootstrapSocketConnector: (InternetAddress address, int port) async {
+            tcpConnects++;
+            return Socket.connect(InternetAddress.loopbackIPv4, server.port);
+          },
+          bootstrapSecureSocketUpgrader:
+              (Socket raw, {required String host}) async {
+                tlsUpgrades++;
+                sniHosts.add(host);
+                return raw;
+              },
+        );
+        addTearDown(() => resolver.close(force: true));
+
+        // Resolve 10 distinct uncached hosts (20 A/AAAA wire queries).
+        for (var i = 0; i < 10; i++) {
+          final addrs = await resolver.resolve(
+            'host$i.pool.example',
+            provider: DohProvider.cloudflare,
+          );
+          expect(addrs.map((a) => a.address), <String>['93.184.216.34']);
+        }
+
+        expect(wireRequests, 20);
+        // Only 1 pooled HttpClient for Cloudflare, and at most 2 keep-alive
+        // connections (for parallel A + AAAA), never 20 per-query handshakes.
+        expect(resolver.pooledClientCount, 1);
+        expect(tcpConnects, lessThanOrEqualTo(2));
+        expect(tlsUpgrades, lessThanOrEqualTo(2));
+        expect(sniHosts.every((h) => h == 'cloudflare-dns.com'), isTrue);
+        expect(
+          receivedContentTypes.every((ct) => ct == 'application/dns-message'),
+          isTrue,
+        );
+        expect(receivedCookies.every((c) => c == null), isTrue);
+
+        // Switching to Google creates a separate pooled client keyed by origin/IPs.
+        final googleAddrs = await resolver.resolve(
+          'other.pool.example',
+          provider: DohProvider.google,
+        );
+        expect(googleAddrs.map((a) => a.address), <String>['93.184.216.34']);
+        expect(resolver.pooledClientCount, 2);
+
+        // Closing the resolver disposes and clears all pooled clients.
+        final connectsBeforeClose = tcpConnects;
+        resolver.close(force: true);
+        expect(resolver.pooledClientCount, 0);
+
+        // Subsequent query opens a fresh connection on a new pooled client.
+        resolver.clearCache();
+        await resolver.resolve(
+          'after-close.pool.example',
+          provider: DohProvider.cloudflare,
+        );
+        expect(resolver.pooledClientCount, 1);
+        expect(tcpConnects, greaterThan(connectsBeforeClose));
+      },
+    );
+
+    test(
+      'preserves bootstrap IP fallback, non-200 draining, maxDohResponseBytes rejection, and timeout behavior',
+      () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+
+        var mode = 'ok';
+        server.listen((HttpRequest req) async {
+          final bodyBytes = await req.fold<BytesBuilder>(
+            BytesBuilder(copy: false),
+            (b, chunk) => b..add(chunk),
+          );
+          final query = bodyBytes.takeBytes();
+          final qType = _extractQueryType(query);
+
+          if (mode == 'status500') {
+            req.response.statusCode = HttpStatus.internalServerError;
+            req.response.write('temporary error body to drain');
+            await req.response.close();
+            return;
+          }
+          if (mode == 'oversized') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.add(Uint8List(maxDohResponseBytes + 1024));
+            await req.response.close();
+            return;
+          }
+          if (mode == 'timeout') {
+            await Future<void>.delayed(const Duration(milliseconds: 300));
+            try {
+              req.response.statusCode = HttpStatus.ok;
+              await req.response.close();
+            } catch (_) {}
+            return;
+          }
+
+          final packet = qType == dnsRecordTypeA
+              ? _buildDnsResponse(
+                  host: 'fallback.example',
+                  queryType: dnsRecordTypeA,
+                  answers: <({int type, int ttl, Uint8List rdata})>[
+                    (
+                      type: dnsRecordTypeA,
+                      ttl: 300,
+                      rdata: Uint8List.fromList(const <int>[104, 21, 10, 20]),
+                    ),
+                  ],
+                )
+              : _buildDnsResponse(
+                  host: 'fallback.example',
+                  queryType: dnsRecordTypeAaaa,
+                  answers: const [],
+                );
+          req.response.statusCode = HttpStatus.ok;
+          req.response.contentLength = packet.length;
+          req.response.add(packet);
+          await req.response.close();
+        });
+
+        final attemptedIps = <String>[];
+        var successfulConnects = 0;
+        final resolver = DohResolver(
+          queryTimeout: const Duration(milliseconds: 120),
+          bootstrapSocketConnector: (InternetAddress address, int port) async {
+            attemptedIps.add(address.address);
+            // Force fallback from first Cloudflare IP (1.1.1.1) to second (1.0.0.1).
+            if (address.address == '1.1.1.1') {
+              throw const SocketException(
+                'Simulated primary bootstrap failure',
+              );
+            }
+            successfulConnects++;
+            return Socket.connect(InternetAddress.loopbackIPv4, server.port);
+          },
+          bootstrapSecureSocketUpgrader:
+              (Socket raw, {required String host}) async => raw,
+        );
+        addTearDown(() => resolver.close(force: true));
+
+        // 1. Bootstrap IP fallback succeeds via 1.0.0.1.
+        final first = await resolver.resolve(
+          'fallback1.example',
+          provider: DohProvider.cloudflare,
+        );
+        expect(first.map((a) => a.address), <String>['104.21.10.20']);
+        expect(attemptedIps, contains('1.1.1.1'));
+        expect(attemptedIps, contains('1.0.0.1'));
+        final connectsAfterFirst = successfulConnects;
+
+        // 2. Non-200 response fails and drains cleanly so healthy socket returns to pool.
+        mode = 'status500';
+        await expectLater(
+          () => resolver.resolve(
+            'non200.example',
+            provider: DohProvider.cloudflare,
+          ),
+          throwsA(isA<DohException>()),
+        );
+        mode = 'ok';
+        final afterNon200 = await resolver.resolve(
+          'after-non200.example',
+          provider: DohProvider.cloudflare,
+        );
+        expect(afterNon200.map((a) => a.address), <String>['104.21.10.20']);
+        expect(successfulConnects, lessThanOrEqualTo(connectsAfterFirst + 1));
+
+        // 3. Oversized response exceeding maxDohResponseBytes is rejected.
+        mode = 'oversized';
+        await expectLater(
+          () => resolver.resolve(
+            'oversized.example',
+            provider: DohProvider.cloudflare,
+          ),
+          throwsA(isA<DohException>()),
+        );
+
+        // 4. Slow server exceeding queryTimeout is rejected.
+        mode = 'timeout';
+        await expectLater(
+          () => resolver.resolve(
+            'slow.example',
+            provider: DohProvider.cloudflare,
+          ),
+          throwsA(isA<DohException>()),
+        );
+
+        // 5. Resolver recovers cleanly on next healthy query.
+        mode = 'ok';
+        final recovered = await resolver.resolve(
+          'recovered.example',
+          provider: DohProvider.cloudflare,
+        );
+        expect(recovered.map((a) => a.address), <String>['104.21.10.20']);
       },
     );
   });

@@ -43,6 +43,7 @@ import 'discovery_session_controller.dart';
 import 'discovery_state_store.dart';
 import 'preference_insights.dart';
 import 'recommend_controller.dart';
+import 'recommend_models.dart' show normalizeRecommendTagList;
 import 'recommend_request_governor.dart';
 import 'recommend_screen.dart' show RecommendScreen;
 import 'recommend_store.dart'
@@ -60,6 +61,9 @@ const Key discoveryEnableRecommendButtonKey = Key(
 );
 const Key discoveryOpenRecommendButtonKey = Key(
   'RECOMMEND_DISCOVERY_OPEN_RECOMMEND',
+);
+const Key discoveryAppBarOpenPreferencesButtonKey = Key(
+  'RECOMMEND_DISCOVERY_APPBAR_OPEN_PREFERENCES',
 );
 
 enum _RecommendStatsMenuAction { enable, view, reset, disable }
@@ -265,6 +269,8 @@ Future<ComicDetailMetadata> _defaultComicDetailMetadataLoader(
 /// user-edited subset (up to 3) of positive local preference tags.
 class RecommendDiscoveryScreen extends StatefulWidget {
   final TagRecommendController controller;
+  final bool openedFromRecommendScreen;
+  final List<String> initialSeedTags;
   final DiscoveryTagPageLoader? _tagPageLoaderForTest;
   final void Function(BuildContext context, ComicSimple comic)?
   _onOpenComicForTest;
@@ -288,6 +294,8 @@ class RecommendDiscoveryScreen extends StatefulWidget {
   const RecommendDiscoveryScreen({
     super.key,
     required this.controller,
+    this.openedFromRecommendScreen = false,
+    this.initialSeedTags = const <String>[],
     @visibleForTesting DiscoveryTagPageLoader? tagPageLoaderForTest,
     @visibleForTesting
     void Function(BuildContext context, ComicSimple comic)? onOpenComicForTest,
@@ -444,6 +452,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   String _lastAccountScope = '';
   List<String> _candidateTags = const <String>[];
   List<String> _selectedTags = const <String>[];
+  bool _initialSeedApplied = false;
   String _selectionStyleId = '';
   bool _selectionManuallyEdited = false;
   final Map<String, List<String>> _manualSelectionsByStyle =
@@ -534,7 +543,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     _lastAccountScope = _safeAccountScopeKey();
     _activeStyleId = widget.controller.activeStyleId;
     _activeStyleEpoch = widget.controller.styleEpoch;
-    final hasRestoredSession = _restoreFromSessionState();
+    final hasRestoredSession =
+        _initialSeedTagsNormalized.isEmpty && _restoreFromSessionState();
     _sessionController.addListener(_onSessionControllerChanged);
     widget.controller.addListener(_onControllerChanged);
     discoverEnabled.addListener(_onDiscoverEnabledChanged);
@@ -2072,6 +2082,43 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     }
   }
 
+  List<String> get _initialSeedTagsNormalized {
+    final normalized = normalizeRecommendTagList(widget.initialSeedTags);
+    if (normalized.isEmpty) {
+      return const <String>[];
+    }
+    return List<String>.unmodifiable(normalized.take(maxDiscoverySelectedTags));
+  }
+
+  bool _applyInitialSeedTagsIfNeeded(List<String> baseCandidates) {
+    if (_initialSeedApplied) {
+      return false;
+    }
+    final seed = _initialSeedTagsNormalized;
+    if (seed.isEmpty) {
+      return false;
+    }
+    _initialSeedApplied = true;
+    final seen = <String>{};
+    final merged = <String>[];
+    for (final tag in seed) {
+      if (seen.add(_tagKey(tag))) {
+        merged.add(tag);
+      }
+    }
+    for (final tag in baseCandidates) {
+      if (seen.add(_tagKey(tag))) {
+        merged.add(tag);
+      }
+    }
+    _candidateTags = List<String>.unmodifiable(merged);
+    _selectedTags = seed;
+    _selectionManuallyEdited = true;
+    _wideMode = false;
+    _userToggledModeInSession = true;
+    return true;
+  }
+
   void _syncFromController({required bool initial}) {
     final snap = widget.controller.snapshot;
     final nextFp = buildDiscoveryProfileFingerprint(snap);
@@ -2129,6 +2176,10 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       _profileExcludedKey = nextExcludedKey;
       _profileInitialized = true;
       final candidates = buildDiscoveryCandidateTags(profile);
+      if (_applyInitialSeedTagsIfNeeded(candidates)) {
+        _selectionStyleId = nextStyleId;
+        return;
+      }
       final savedManual = _manualSelectionsByStyle[nextStyleId];
       if (savedManual != null) {
         final reconciled = reconcileDiscoverySelection(
@@ -2547,16 +2598,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         break;
       }
     }
-    String? circuitPauseNotice;
-    if (circuitOpenError != null) {
-      final retryAfter = circuitOpenError.retryAfter;
-      final waitHint = retryAfter != null && retryAfter.inSeconds > 0
-          ? '（约 ${retryAfter.inSeconds} 秒后可重试）'
-          : '';
-      circuitPauseNotice = circuitOpenError.isSiteBlocked
-          ? '官网触发验证或暂时限制访问，已暂停请求$waitHint，请稍后重试'
-          : '官网限流冷却中，已暂停请求$waitHint，请稍后重试';
-    }
+    final circuitPauseNotice = circuitOpenError != null
+        ? _formatCircuitOpenNotice(circuitOpenError)
+        : null;
 
     setState(() {
       _loadingBatch = false;
@@ -2847,11 +2891,15 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         newlyAddedPicks.length,
       );
     }
+    final circuitOpenError = session.lastCircuitOpenError;
+    final circuitPauseNotice = circuitOpenError != null
+        ? _formatCircuitOpenNotice(circuitOpenError)
+        : null;
     setState(() {
       _wideLoading = false;
       _wideScanning = false;
       _wideAttempted = true;
-      _wideResetNotice = null;
+      _wideResetNotice = circuitPauseNotice;
       _wideUnenrichedAppendedCount =
           _sessionController
               .existingStateForScope(_lastAccountScope)
@@ -2974,7 +3022,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     return prevEnrich != null &&
         (prevEnrich.rateLimited ||
             prevEnrich.stopReason == DetailEnrichStopReason.rateLimited ||
-            prevEnrich.stopReason == DetailEnrichStopReason.siteBlocked);
+            prevEnrich.stopReason == DetailEnrichStopReason.siteBlocked ||
+            prevEnrich.stopReason == DetailEnrichStopReason.transientFailure);
   }
 
   Future<void> _runWideDetailEnrichment({
@@ -3277,6 +3326,8 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         finalProgress.rateLimited ||
         finalProgress.stopReason == WideDiscoveryScanStopReason.rateLimited ||
         finalProgress.stopReason == WideDiscoveryScanStopReason.siteBlocked ||
+        finalProgress.stopReason ==
+            WideDiscoveryScanStopReason.transientFailure ||
         finalProgress.stopReason == WideDiscoveryScanStopReason.allFailed ||
         finalProgress.stopReason == WideDiscoveryScanStopReason.cancelled;
     final hasWorkToEnrich =
@@ -3303,6 +3354,20 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     }
   }
 
+  String _formatCircuitOpenNotice(RecommendGovernorCircuitOpenException error) {
+    final retryAfter = error.retryAfter;
+    final waitHint = retryAfter != null && retryAfter.inSeconds > 0
+        ? '（约 ${retryAfter.inSeconds} 秒后可重试）'
+        : '';
+    if (error.isSiteBlocked) {
+      return '官网触发验证或暂时限制访问，已暂停请求$waitHint，请稍后重试';
+    }
+    if (error.isTransientFailure) {
+      return '当前分流响应异常，已暂停请求$waitHint，请稍后重试';
+    }
+    return '官网限流冷却中，已暂停请求$waitHint，请稍后重试';
+  }
+
   String? _formatScanStopNotice(WideDiscoveryScanProgress? progress) {
     if (progress == null) {
       return null;
@@ -3312,6 +3377,9 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     }
     if (progress.stopReason == WideDiscoveryScanStopReason.siteBlocked) {
       return progress.lastErrorMessage ?? '触发站点安全限制，已停止深度查找并保留已获取结果';
+    }
+    if (progress.stopReason == WideDiscoveryScanStopReason.transientFailure) {
+      return progress.lastErrorMessage ?? '当前分流连续异常，已暂停深度查找并保留已获取结果';
     }
     if (progress.stopReason == WideDiscoveryScanStopReason.allFailed) {
       return progress.lastErrorMessage ?? '本次深度查找请求全部失败，已保留已获取结果';
@@ -3545,6 +3613,20 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     );
   }
 
+  void _openPreferencesScreen(BuildContext context) {
+    if (widget.openedFromRecommendScreen && Navigator.canPop(context)) {
+      Navigator.of(context).pop();
+      return;
+    }
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => RecommendScreen(controller: widget.controller),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final snap = widget.controller.snapshot;
@@ -3559,6 +3641,12 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
               icon: const Icon(Icons.delete_sweep_outlined),
               onPressed: () => unawaited(_confirmAndClearSession(context)),
             ),
+          IconButton(
+            key: discoveryAppBarOpenPreferencesButtonKey,
+            tooltip: '阅读偏好',
+            icon: const Icon(Icons.tune),
+            onPressed: () => _openPreferencesScreen(context),
+          ),
           _buildStatsMenu(context),
         ],
       ),
@@ -3792,14 +3880,12 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                   spacing: 8,
                   runSpacing: 8,
                   children: [
-                    if (Navigator.canPop(context))
-                      FilledButton.icon(
-                        key: discoveryEmptyOpenPreferencesButtonKey,
-                        onPressed: () =>
-                            unawaited(Navigator.of(context).maybePop()),
-                        icon: const Icon(Icons.playlist_add_check, size: 18),
-                        label: const Text('去导入或分析收藏夹'),
-                      ),
+                    FilledButton.icon(
+                      key: discoveryEmptyOpenPreferencesButtonKey,
+                      onPressed: () => _openPreferencesScreen(context),
+                      icon: const Icon(Icons.playlist_add_check, size: 18),
+                      label: const Text('去导入或分析收藏夹'),
+                    ),
                     OutlinedButton.icon(
                       key: discoveryEmptyViewInsightsButtonKey,
                       onPressed: () {

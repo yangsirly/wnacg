@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/local_backup.dart';
+import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
 
 const _key = 'lab_tag_recommend_v1';
@@ -231,7 +232,9 @@ void main() {
       _style(
         'default',
         '综合',
-        feedback: <String, Object?>{'local-payload': 'x' * (512 * 1024)},
+        feedback: <String, Object?>{
+          'local-payload': 'x' * LocalBackupEngine.maxBackupBytes,
+        },
       ),
     ], seq: 44);
     await _writeRecommend(live);
@@ -252,6 +255,157 @@ void main() {
 
     expect(await _stored(), live);
   });
+
+  test(
+    'export sanitizes recommend profile over 512 KiB with folder snapshots and hydrated SQLite feedback',
+    () async {
+      final largeFolder = <String, Object?>{
+        'fid': 'huge-folder',
+        'name': '大收藏夹',
+        'ids': List<int>.generate(100000, (i) => i + 100000),
+        'at': 1700000000100,
+      };
+      final live = _recommend(
+        <Object?>[
+          _style('default', '综合', folder: largeFolder, at: 1700000000101),
+          _style('s1', '夜间风格'),
+        ],
+        enabled: true,
+        active: 's1',
+        seq: 12,
+      );
+      final encodedLive = jsonEncode(live);
+      expect(encodedLive.length, greaterThan(512 * 1024));
+      await _writeRecommend(live);
+      await storage.upsertRecommendFeedbackRow(
+        const storage.RecommendFeedbackRow(
+          accountScope: 'guest',
+          styleId: 'default',
+          workId: 5001,
+          vote: 1,
+          tagsJson: '["纯爱"]',
+          updatedAt: 1700000000200,
+        ),
+      );
+
+      final bytes = await engine.exportBackup(
+        categories: const <LocalBackupCategory>{
+          LocalBackupCategory.recommendStyles,
+        },
+      );
+      final decoded = jsonDecode(utf8.decode(bytes)) as Map<String, Object?>;
+      final props = (decoded['properties'] as Map).cast<String, String>();
+      expect(props.containsKey(_key), isTrue);
+      final exportedRecommend =
+          jsonDecode(props[_key]!) as Map<String, dynamic>;
+      expect(exportedRecommend['v'], 2);
+      expect(exportedRecommend['enabled'], isTrue);
+      expect(exportedRecommend['activeStyleId'], 's1');
+      final styles = (exportedRecommend['styles'] as List).cast<Map>();
+      expect(styles.map((s) => s['id']).toList(), <String>['default', 's1']);
+      expect(styles.first.containsKey('folder'), isFalse);
+      expect(styles.first.containsKey('feedback'), isFalse);
+    },
+  );
+
+  test(
+    'restore merges small backup onto local recommend profile over 512 KiB while preserving local folder snapshots',
+    () async {
+      final largeFolder = <String, Object?>{
+        'fid': 'huge-local-folder',
+        'name': '本地大收藏夹',
+        'ids': List<int>.generate(100000, (i) => i + 200000),
+        'at': 1700000000300,
+      };
+      final live = _recommend(
+        <Object?>[
+          _style('default', '综合', folder: largeFolder, at: 1700000000301),
+        ],
+        enabled: true,
+        active: 'default',
+        seq: 5,
+      );
+      expect(jsonEncode(live).length, greaterThan(512 * 1024));
+      await _writeRecommend(live);
+
+      final preview = await engine.previewBackup(
+        _backupBytes(
+          _backupV2(
+            enabled: false,
+            active: 'backup-style',
+            styles: <Object?>[
+              _style('default', '综合'),
+              _style('backup-style', '恢复风格'),
+            ],
+          ),
+        ),
+      );
+
+      final result = await engine.restoreBackup(
+        preview,
+        confirmed: true,
+        categories: const <LocalBackupCategory>{
+          LocalBackupCategory.recommendStyles,
+        },
+      );
+      expect(result.propertiesReplaced, 1);
+
+      final after = await _stored();
+      expect(after['enabled'], isFalse);
+      expect(after['activeStyleId'], 'backup-style');
+      expect(_styleIn(after, 'default')['folder'], largeFolder);
+      expect(_styleIn(after, 'backup-style')['name'], '恢复风格');
+    },
+  );
+
+  test(
+    'discoverRules exports and restores lab_discover_feed_exclusions_enabled_v1 and parses older backups without it',
+    () async {
+      await storage.writeProperties(<String, String>{
+        portableDiscoverEnabledKey: 'true',
+        portableDiscoverFeedExclusionsEnabledKey: 'true',
+      });
+
+      final bytes = await engine.exportBackup(
+        categories: const <LocalBackupCategory>{
+          LocalBackupCategory.discoverRules,
+        },
+      );
+      final decoded = jsonDecode(utf8.decode(bytes)) as Map<String, Object?>;
+      final props = (decoded['properties'] as Map).cast<String, String>();
+      expect(props[portableDiscoverFeedExclusionsEnabledKey], 'true');
+
+      await storage.writeProperty(
+        portableDiscoverFeedExclusionsEnabledKey,
+        'false',
+      );
+      final preview = await engine.previewBackup(bytes);
+      await engine.restoreBackup(
+        preview,
+        confirmed: true,
+        categories: const <LocalBackupCategory>{
+          LocalBackupCategory.discoverRules,
+        },
+      );
+      expect(
+        await storage.readProperty(portableDiscoverFeedExclusionsEnabledKey),
+        'true',
+      );
+
+      // Older backup omitting lab_discover_feed_exclusions_enabled_v1 parses cleanly.
+      final legacyBytes = utf8.encode(
+        jsonEncode(<String, Object?>{
+          'format': 'wnacg-local-backup',
+          'v': localBackupFormatVersion,
+          'createdAt': 1700000000000,
+          'history': const <Object?>[],
+          'properties': <String, String>{portableDiscoverEnabledKey: 'true'},
+        }),
+      );
+      final legacyPreview = await engine.previewBackup(legacyBytes);
+      expect(legacyPreview.counts['discoverRules'], isNotNull);
+    },
+  );
 
   test('v1 live feedback survives a v1 enabled-state restore', () async {
     const live = <String, Object?>{

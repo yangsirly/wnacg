@@ -20,6 +20,8 @@ import '../../basic/entities.dart';
 import '../../basic/methods.dart';
 import '../../configs/host.dart' as host_config;
 import '../../configs/reader_background.dart' show ReaderCanvasScope;
+import '../../configs/reader_color_filter.dart'
+    show readerColorFilterListenable, resolveReaderPageColorFilter;
 import '../file_photo_view_screen.dart';
 import 'ai_reader.dart';
 import 'feed_prefetch_controller.dart' show FeedVisibilityScope;
@@ -182,7 +184,7 @@ Future<ReaderTrimEdges?> detectReaderTrimForUrl(String url) async {
       localPath = cached.localPath;
     } else {
       final epoch = methods.imageCacheEpoch;
-      final resolved = await methods.cacheImage(url);
+      final resolved = await methods.cacheImage(url, decodeDimensions: false);
       _rememberResolvedImage(url, resolved, expectedEpoch: epoch);
       localPath = resolved.localPath;
     }
@@ -501,10 +503,18 @@ void _rememberResolvedImage(
   if (key == null) {
     return;
   }
-  _resolvedImageMemoryCache.remove(key);
+  final existing = _resolvedImageMemoryCache.remove(key);
+  final effectiveResult =
+      existing != null &&
+          existing.result.localPath == result.localPath &&
+          existing.result.width > 0 &&
+          existing.result.height > 0 &&
+          (result.width <= 0 || result.height <= 0)
+      ? existing.result
+      : result;
   _resolvedImageMemoryCache[key] = _ResolvedImageMemoryEntry(
     url: url,
-    result: result,
+    result: effectiveResult,
   );
   while (_resolvedImageMemoryCache.length > _maxResolvedImageMemoryEntries) {
     _resolvedImageMemoryCache.remove(_resolvedImageMemoryCache.keys.first);
@@ -859,6 +869,17 @@ class _EvictingImageStreamCompleter extends MultiFrameImageStreamCompleter {
   }
 }
 
+int _debugComicImageProviderResolveCount = 0;
+
+@visibleForTesting
+int get debugComicImageProviderResolveCount =>
+    _debugComicImageProviderResolveCount;
+
+@visibleForTesting
+void resetComicImageProviderResolveCount() {
+  _debugComicImageProviderResolveCount = 0;
+}
+
 class ComicImageProvider extends ImageProvider<ComicImageProvider> {
   final String url;
   final double scale;
@@ -906,6 +927,7 @@ class ComicImageProvider extends ImageProvider<ComicImageProvider> {
 
   @override
   Future<ComicImageProvider> obtainKey(ImageConfiguration configuration) {
+    _debugComicImageProviderResolveCount += 1;
     return SynchronousFuture<ComicImageProvider>(this);
   }
 
@@ -931,7 +953,7 @@ class ComicImageProvider extends ImageProvider<ComicImageProvider> {
         }
       }
       if (lc == null) {
-        final resolved = await methods.cacheImage(url);
+        final resolved = await methods.cacheImage(url, decodeDimensions: false);
         _rememberResolvedImage(url, resolved, expectedEpoch: epoch);
         lc = resolved.localPath;
       }
@@ -1001,6 +1023,7 @@ class ComicImage extends StatefulWidget {
   final void Function(ImageDownloadMetric metric)? onNetworkMetric;
   final VoidCallback? onNetworkError;
   final ColorFilter? colorFilter;
+  final bool useReaderColorFilter;
 
   const ComicImage({
     required this.url,
@@ -1021,6 +1044,7 @@ class ComicImage extends StatefulWidget {
     this.onNetworkMetric,
     this.onNetworkError,
     this.colorFilter,
+    this.useReaderColorFilter = false,
     super.key,
   });
 
@@ -1056,6 +1080,11 @@ class _ComicImageState extends State<ComicImage> {
       (widget.useReaderPageLoading ||
           widget.readerPageNumber != null ||
           widget.upscale);
+
+  bool get _needsResolvedDimensions =>
+      widget.onTrueSize != null ||
+      widget.trimReaderMargins ||
+      _useWebtoonDecodeGuard;
 
   int? _cacheWidthFor(CacheImageResult image) {
     final display = _displayCacheWidth;
@@ -1286,7 +1315,7 @@ class _ComicImageState extends State<ComicImage> {
     if (_future == null) {
       final cached = _lookupResolvedImage(
         widget.url,
-        ignoreFormat: widget.ignoreFormat,
+        ignoreFormat: widget.ignoreFormat || !_needsResolvedDimensions,
       );
       if (cached != null) {
         _original = cached;
@@ -1469,6 +1498,7 @@ class _ComicImageState extends State<ComicImage> {
       final cache = await methods.cacheImage(
         url,
         ignoreFormat: widget.ignoreFormat,
+        decodeDimensions: _needsResolvedDimensions,
         priority: ImageLoadPriority.visible,
         cancelToken: token,
         onMetric: widget.onNetworkMetric,
@@ -1623,10 +1653,11 @@ class _ComicImageState extends State<ComicImage> {
           frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
             if (wasSynchronouslyLoaded || frame != null) {
               _autoRetry.reset();
-              final filter = widget.colorFilter;
-              return filter != null
-                  ? ColorFiltered(colorFilter: filter, child: child)
-                  : child;
+              return buildReaderPageColorFiltered(
+                child: child,
+                staticColorFilter: widget.colorFilter,
+                useReaderColorFilter: widget.useReaderColorFilter,
+              );
             }
             return useReaderLoading
                 ? buildReaderPageLoading(
@@ -1682,6 +1713,7 @@ class _ComicImageState extends State<ComicImage> {
         readerPageNumber: widget.readerPageNumber,
         enableLongPressMenu: widget.enableLongPressMenu,
         colorFilter: widget.colorFilter,
+        useReaderColorFilter: widget.useReaderColorFilter,
         loadingBuilder: useReaderLoading
             ? (double? w, double? h) => buildReaderPageLoading(
                 width: w,
@@ -1718,6 +1750,7 @@ Widget _fileFutureImage<T extends Object>(
   Widget Function(double? width, double? height)? loadingBuilder,
   ReaderTrimEdges? cropEdges,
   ColorFilter? colorFilter,
+  bool useReaderColorFilter = false,
 }) {
   Widget buildPlaceholder() => loadingBuilder != null
       ? loadingBuilder(width, height)
@@ -1759,6 +1792,7 @@ Widget _fileFutureImage<T extends Object>(
           readerPageNumber: readerPageNumber,
           loadingBuilder: loadingBuilder,
           colorFilter: colorFilter,
+          useReaderColorFilter: useReaderColorFilter,
         );
       }
       return buildPlaceholder();
@@ -1976,6 +2010,33 @@ Widget buildLoading(double? width, double? height) {
   );
 }
 
+/// Wraps a decoded comic page [child] with a scoped [AnimatedBuilder] listening
+/// to [readerColorFilterListenable] when [useReaderColorFilter] is enabled.
+///
+/// Omits [ColorFiltered] completely when no filter is active so normal color
+/// mode incurs zero save-layer overhead.
+Widget buildReaderPageColorFiltered({
+  required Widget child,
+  ColorFilter? staticColorFilter,
+  bool useReaderColorFilter = false,
+}) {
+  if (useReaderColorFilter) {
+    return AnimatedBuilder(
+      animation: readerColorFilterListenable,
+      child: child,
+      builder: (BuildContext context, Widget? animatedChild) {
+        final filter = staticColorFilter ?? resolveReaderPageColorFilter();
+        return filter != null
+            ? ColorFiltered(colorFilter: filter, child: animatedChild)
+            : animatedChild!;
+      },
+    );
+  }
+  return staticColorFilter != null
+      ? ColorFiltered(colorFilter: staticColorFilter, child: child)
+      : child;
+}
+
 Widget buildFile(
   String file,
   double? width,
@@ -1991,6 +2052,7 @@ Widget buildFile(
   int? readerPageNumber,
   Widget Function(double? width, double? height)? loadingBuilder,
   ColorFilter? colorFilter,
+  bool useReaderColorFilter = false,
 }) {
   final ImageProvider<Object> baseProvider = FileImage(File(file));
   final ImageProvider<Object> imageProvider = cacheWidth != null
@@ -2014,14 +2076,19 @@ Widget buildFile(
     height: expandedHeight,
     gaplessPlayback: true,
     frameBuilder:
-        loadingBuilder == null && onImageLoaded == null && colorFilter == null
+        loadingBuilder == null &&
+            onImageLoaded == null &&
+            colorFilter == null &&
+            !useReaderColorFilter
         ? null
         : (context, child, frame, wasSynchronouslyLoaded) {
             if (wasSynchronouslyLoaded || frame != null) {
               onImageLoaded?.call();
-              return colorFilter != null
-                  ? ColorFiltered(colorFilter: colorFilter, child: child)
-                  : child;
+              return buildReaderPageColorFiltered(
+                child: child,
+                staticColorFilter: colorFilter,
+                useReaderColorFilter: useReaderColorFilter,
+              );
             }
             return loadingBuilder == null
                 ? child

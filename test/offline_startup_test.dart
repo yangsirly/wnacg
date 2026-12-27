@@ -269,42 +269,42 @@ void main() {
       final dnsError = _offlineDnsException(
         Uri.parse('https://www.wnacg.buzz/albums.html'),
       );
-      expect(errorType('$dnsError'), ERROR_TYPE_NETWORK);
+      expect(errorType('$dnsError'), errorTypeNetwork);
       expect(
         errorType(
           '${const SocketException('Network is unreachable', osError: OSError('Network is unreachable', 101))}',
         ),
-        ERROR_TYPE_NETWORK,
+        errorTypeNetwork,
       );
       expect(
         errorType('${const SocketException('Connection refused')}'),
-        ERROR_TYPE_NETWORK,
+        errorTypeNetwork,
       );
       expect(
         errorType('${const SocketException('Connection reset by peer')}'),
-        ERROR_TYPE_NETWORK,
+        errorTypeNetwork,
       );
       expect(
         errorType(
           '${http.ClientException("Failed host lookup: 'www.wnacg.buzz'", Uri.parse('https://www.wnacg.buzz/albums.html'))}',
         ),
-        ERROR_TYPE_NETWORK,
+        errorTypeNetwork,
       );
       expect(
         errorType(
           '${const HandshakeException('Connection terminated during handshake')}',
         ),
-        ERROR_TYPE_NETWORK,
+        errorTypeNetwork,
       );
       expect(
         errorType(
           '${site.SiteTimeoutException('Site request timed out after 15000ms.', duration: const Duration(seconds: 15), uri: Uri.parse('https://www.wnacg.buzz/albums.html'))}',
         ),
-        ERROR_TYPE_NETWORK,
+        errorTypeNetwork,
       );
       expect(
         errorType('${account.AccountException.network('Network unreachable')}'),
-        ERROR_TYPE_NETWORK,
+        errorTypeNetwork,
       );
 
       expect(
@@ -323,9 +323,9 @@ void main() {
         errorType('${account.AccountException.noLogin('NO_LOGIN: empty')}'),
         isEmpty,
       );
-      expect(errorType('OS Error: Permission denied'), ERROR_TYPE_PERMISSION);
-      expect(errorType('time is not synchronize'), ERROR_TYPE_TIME);
-      expect(errorType('album is under review'), ERROR_TYPE_UNDER_REVIEW);
+      expect(errorType('OS Error: Permission denied'), errorTypePermission);
+      expect(errorType('time is not synchronize'), errorTypeTime);
+      expect(errorType('album is under review'), errorTypeUnderReview);
     });
   });
 
@@ -538,7 +538,7 @@ void main() {
           ).pop();
           await tester.pumpAndSettle();
 
-          // Verify guest state and mirror switch in 账号与同步.
+          // Verify guest state in 账号与同步, then switch mirror in 网络与搜索.
           await _tapWhenReady(tester, find.byKey(settingsCategoryAccountKey));
           await _pumpUntilHitTestableAndSettled(
             tester,
@@ -547,15 +547,26 @@ void main() {
           );
           expect(find.text('未登录'), findsOneWidget);
           expect(find.text('点击打开登录页'), findsOneWidget);
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
 
-          final accountScrollable = find.descendant(
+          await _tapWhenReady(tester, find.byKey(settingsCategoryNetworkKey));
+          await _pumpUntilHitTestableAndSettled(
+            tester,
+            find.widgetWithText(ListTile, '分流'),
+            stage: 'cold_start_1:network_open',
+          );
+
+          final networkScrollable = find.descendant(
             of: find.byType(SettingsCategoryScreen),
             matching: find.byType(Scrollable),
           );
 
           // Switch mirror host: ACGBUZZ -> ACGSITE (current publish-page preset).
           final hostTile = find.widgetWithText(ListTile, '分流');
-          await _scrollToVisible(tester, hostTile, accountScrollable, 200);
+          await _scrollToVisible(tester, hostTile, networkScrollable, 200);
           expect(
             find.descendant(
               of: hostTile,
@@ -859,6 +870,17 @@ void main() {
             stage: 'restart_2:account_open',
           );
           expect(find.text('未登录'), findsOneWidget);
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
+
+          await _tapWhenReady(tester, find.byKey(settingsCategoryNetworkKey));
+          await _pumpUntilHitTestableAndSettled(
+            tester,
+            find.widgetWithText(ListTile, '分流'),
+            stage: 'restart_2:network_open',
+          );
           expect(
             find.descendant(
               of: find.widgetWithText(ListTile, '分流'),
@@ -1390,11 +1412,11 @@ void main() {
             find.text('设置'),
             stage: 'migration_start_1:settings_open',
           );
-          await _tapWhenReady(tester, find.byKey(settingsCategoryAccountKey));
+          await _tapWhenReady(tester, find.byKey(settingsCategoryNetworkKey));
           await _pumpUntilHitTestableAndSettled(
             tester,
             find.widgetWithText(ListTile, '分流'),
-            stage: 'migration_start_1:account_open',
+            stage: 'migration_start_1:network_open',
           );
           final hostTile = find.widgetWithText(ListTile, '分流');
           expect(
@@ -1665,9 +1687,20 @@ void main() {
             stage: 'isolation_start_1:account_open',
           );
           expect(find.text('登录失败'), findsOneWidget);
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
 
           accountRequests.clear();
           siteRequests.clear();
+
+          await _tapWhenReady(tester, find.byKey(settingsCategoryNetworkKey));
+          await _pumpUntilHitTestableAndSettled(
+            tester,
+            find.widgetWithText(ListTile, '分流'),
+            stage: 'isolation_start_1:network_open',
+          );
 
           final hostTile = find.widgetWithText(ListTile, '分流');
           await _tapWhenReady(tester, hostTile);
@@ -1694,6 +1727,11 @@ void main() {
             tester,
             stage: 'isolation_start_1:awaitLogin_after_switch',
           );
+          Navigator.of(
+            tester.element(find.byType(SettingsCategoryScreen)),
+          ).pop();
+          await tester.pumpAndSettle();
+          await _tapWhenReady(tester, find.byKey(settingsCategoryAccountKey));
           await _pumpUntil(
             tester,
             () => find.text('未登录').evaluate().isNotEmpty,
@@ -1984,15 +2022,21 @@ Future<void> _tapWhenReady(WidgetTester tester, Finder target) async {
   await tester.pump();
 }
 
+Finder _activeMainNav() {
+  final bottomNav = find.byKey(mainBottomNavKey);
+  if (bottomNav.evaluate().isNotEmpty) {
+    return bottomNav;
+  }
+  return find.byKey(mainNavRailKey);
+}
+
 void _expectFourTabNav() {
   expect(find.byType(AppScreen), findsOneWidget);
-  expect(find.byKey(mainBottomNavKey), findsOneWidget);
+  final nav = _activeMainNav();
+  expect(nav, findsOneWidget);
   for (final label in const <String>['首页', '更新', '排行', '我的书架']) {
     expect(
-      find.descendant(
-        of: find.byKey(mainBottomNavKey),
-        matching: find.text(label),
-      ),
+      find.descendant(of: nav, matching: find.text(label)),
       findsOneWidget,
     );
   }
@@ -2001,10 +2045,7 @@ void _expectFourTabNav() {
 Future<void> _tapMainTab(WidgetTester tester, String label) async {
   await _tapWhenReady(
     tester,
-    find.descendant(
-      of: find.byKey(mainBottomNavKey),
-      matching: find.text(label),
-    ),
+    find.descendant(of: _activeMainNav(), matching: find.text(label)),
   );
 }
 

@@ -18,7 +18,7 @@ Future<void> reloadViewLogCleanConfig() async {
   }
 }
 
-Future initViewLogClean() async {
+Future<void> initViewLogClean() async {
   await reloadViewLogCleanConfig();
   await methods.autoClearViewLog(time: int.parse(viewLogClean));
 }
@@ -27,7 +27,7 @@ String viewLogCleanName(BuildContext context) {
   return _nameMap(context)[viewLogClean] ?? "-";
 }
 
-Future chooseViewLogClean(BuildContext context) async {
+Future<void> chooseViewLogClean(BuildContext context) async {
   String? choose = await chooseMapDialog(
     context,
     title: "阅读记录保存时长",

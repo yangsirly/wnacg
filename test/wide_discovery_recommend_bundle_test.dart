@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/lab/discover/discover_models.dart';
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 import 'package:wnacg/lab/recommend/discover_exclusion_bridge.dart';
@@ -21,6 +22,7 @@ import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/recommend/wide_detail_enrichment.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_plan.dart';
+import 'package:wnacg/lab/recommend/wide_discovery_rank.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_session.dart';
 
 class _MemKv implements RecommendKvStore {
@@ -203,62 +205,20 @@ List<DiscoveryPick> _referenceQuadraticDiversifyTier(
   final activeFeedSize = math.min(entries.length, 150);
   final routeExposureLimit = math.max(1, (activeFeedSize / 3).ceil());
 
-  var maxEnrichedPositive = 0.0;
-  var maxEnrichedSingleTag = 0.0;
-  var maxUnenrichedPositive = 0.0;
-  for (final entry in entries) {
-    final score = entry.pick.score;
-    if (score <= 0.0) continue;
-    if (entry.isEnriched) {
-      if (score > maxEnrichedPositive) maxEnrichedPositive = score;
-      final tagCount = entry.positiveMatchCount > 1
-          ? entry.positiveMatchCount
-          : 1;
-      final singleTagEquiv = score / tagCount;
-      if (singleTagEquiv > maxEnrichedSingleTag) {
-        maxEnrichedSingleTag = singleTagEquiv;
-      }
-    } else {
-      if (score > maxUnenrichedPositive) maxUnenrichedPositive = score;
-    }
-  }
-  final normalizeCohorts =
-      maxEnrichedPositive > 0.0 && maxUnenrichedPositive > 0.0;
-  final cohortAnchor = math.max(maxEnrichedSingleTag, maxUnenrichedPositive);
+  double comparisonScore(_TestTierEntry entry) => entry.pick.score;
 
-  double comparisonScore(_TestTierEntry entry) {
-    final score = entry.pick.score;
-    if (!normalizeCohorts || score <= 0.0) return score;
-    if (entry.isEnriched) {
-      return maxEnrichedPositive > 0.0 ? score / maxEnrichedPositive : score;
-    }
-    final anchored = cohortAnchor > 0.0 ? score / cohortAnchor : score;
-    return anchored > 0.85 ? 0.85 : anchored;
-  }
-
-  var strongestPositiveScore = 0.0;
-  var strongestSingleTagScore = 0.0;
-  for (final entry in entries) {
-    final score = comparisonScore(entry);
-    if (score <= 0.0) continue;
-    if (score > strongestPositiveScore) strongestPositiveScore = score;
-    final tagCount = entry.positiveMatchCount > 1
-        ? entry.positiveMatchCount
-        : 1;
-    final singleEquiv = normalizeCohorts ? score : (score / tagCount);
-    if (singleEquiv > strongestSingleTagScore) {
-      strongestSingleTagScore = singleEquiv;
-    }
-  }
-  final multiTagOlderFloor = strongestPositiveScore * 0.5;
-  final singleTagOlderFloor = strongestSingleTagScore * 0.5;
+  final olderFloor = computeOlderStratumRelevanceFloor(
+    entries.map(
+      (entry) => (score: entry.pick.score, tagCount: entry.positiveMatchCount),
+    ),
+  );
 
   bool qualifiesForOlderSlot(_TestTierEntry entry) {
     if (!entry.isOlderTier || entry.pick.score <= 0.0) return false;
-    final floor = entry.positiveMatchCount <= 1
-        ? singleTagOlderFloor
-        : multiTagOlderFloor;
-    return comparisonScore(entry) >= floor;
+    return meetsOlderStratumRelevanceFloor(
+      score: comparisonScore(entry),
+      relevanceFloor: olderFloor,
+    );
   }
 
   bool hasSaturated(List<String> routes) {
@@ -288,14 +248,8 @@ List<DiscoveryPick> _referenceQuadraticDiversifyTier(
   ) {
     final byEff = candEff.compareTo(bestEff);
     if (byEff != 0) return byEff > 0;
-    if (normalizeCohorts) {
-      final byNorm = comparisonScore(cand).compareTo(comparisonScore(best));
-      if (byNorm != 0) return byNorm > 0;
-      if (cand.isEnriched != best.isEnriched) return cand.isEnriched;
-    } else {
-      final byRaw = cand.pick.score.compareTo(best.pick.score);
-      if (byRaw != 0) return byRaw > 0;
-    }
+    final byScore = comparisonScore(cand).compareTo(comparisonScore(best));
+    if (byScore != 0) return byScore > 0;
     final byPos = cand.positiveMatchCount.compareTo(best.positiveMatchCount);
     if (byPos != 0) return byPos > 0;
     final byNeg = cand.negativeMatchCount.compareTo(best.negativeMatchCount);
@@ -994,6 +948,361 @@ void main() {
         expect(ordered.first.comic.id, 1);
         expect(ordered[1].comic.id, 2);
         expect(ordered.last.comic.id, 3);
+      },
+    );
+
+    test(
+      'unified raw scores keep 5-tag, 3-tag, and 2-tag enriched works ahead of 1-tag unenriched pick and qualify 2-tag older classic alongside 1-tag older pick',
+      () {
+        final fiveTagEnriched = (
+          pick: DiscoveryPick(
+            comic: _comic(10),
+            matchedTags: const <String>['t1', 't2', 't3', 't4', 't5'],
+            score: 1.00,
+          ),
+          primaryKey: 't1',
+          positiveKeys: const <String>{'t1', 't2', 't3', 't4', 't5'},
+          positiveMatchCount: 5,
+          negativeMatchCount: 0,
+          coarseIndex: 4,
+          isEnriched: true,
+          isOlderTier: false,
+        );
+        final threeTagEnriched = (
+          pick: DiscoveryPick(
+            comic: _comic(20),
+            matchedTags: const <String>['t6', 't7', 't8'],
+            score: 0.60,
+          ),
+          primaryKey: 't6',
+          positiveKeys: const <String>{'t6', 't7', 't8'},
+          positiveMatchCount: 3,
+          negativeMatchCount: 0,
+          coarseIndex: 3,
+          isEnriched: true,
+          isOlderTier: false,
+        );
+        final twoTagEnriched = (
+          pick: DiscoveryPick(
+            comic: _comic(30),
+            matchedTags: const <String>['t9', 't10'],
+            score: 0.40,
+          ),
+          primaryKey: 't9',
+          positiveKeys: const <String>{'t9', 't10'},
+          positiveMatchCount: 2,
+          negativeMatchCount: 0,
+          coarseIndex: 2,
+          isEnriched: true,
+          isOlderTier: false,
+        );
+        final oneTagUnenriched = (
+          pick: DiscoveryPick(
+            comic: _comic(40),
+            matchedTags: const <String>['t11'],
+            score: 0.20,
+          ),
+          primaryKey: 't11',
+          positiveKeys: const <String>{'t11'},
+          positiveMatchCount: 1,
+          negativeMatchCount: 0,
+          coarseIndex: 0,
+          isEnriched: false,
+          isOlderTier: false,
+        );
+
+        final ordered = diversifyTierForTest(<_TestTierEntry>[
+          oneTagUnenriched,
+          twoTagEnriched,
+          threeTagEnriched,
+          fiveTagEnriched,
+        ]);
+        expect(ordered.map((p) => p.comic.id), equals(<int>[10, 20, 30, 40]));
+
+        // In a mixed batch with 6+ items, a verified 2-tag older classic (0.38)
+        // must qualify for the periodic older slot (slot 5) ahead of a weaker
+        // 1-tag unenriched older pick (0.12).
+        final mixedWithOlder = <_TestTierEntry>[
+          for (var i = 0; i < 6; i++)
+            (
+              pick: DiscoveryPick(
+                comic: _comic(100 + i),
+                matchedTags: <String>[
+                  'f_${i}_a',
+                  'f_${i}_b',
+                  'f_${i}_c',
+                  'f_${i}_d',
+                ],
+                score: 0.80,
+              ),
+              primaryKey: 'f_${i}_a',
+              positiveKeys: <String>{
+                'f_${i}_a',
+                'f_${i}_b',
+                'f_${i}_c',
+                'f_${i}_d',
+              },
+              positiveMatchCount: 4,
+              negativeMatchCount: 0,
+              coarseIndex: i,
+              isEnriched: true,
+              isOlderTier: false,
+            ),
+          (
+            pick: DiscoveryPick(
+              comic: _comic(201),
+              matchedTags: const <String>['old_a', 'old_b'],
+              score: 0.38,
+            ),
+            primaryKey: 'old_a',
+            positiveKeys: const <String>{'old_a', 'old_b'},
+            positiveMatchCount: 2,
+            negativeMatchCount: 0,
+            coarseIndex: 10,
+            isEnriched: true,
+            isOlderTier: true,
+          ),
+          (
+            pick: DiscoveryPick(
+              comic: _comic(202),
+              matchedTags: const <String>['old_single'],
+              score: 0.12,
+            ),
+            primaryKey: 'old_single',
+            positiveKeys: const <String>{'old_single'},
+            positiveMatchCount: 1,
+            negativeMatchCount: 0,
+            coarseIndex: 11,
+            isEnriched: false,
+            isOlderTier: true,
+          ),
+        ];
+        final olderOrdered = diversifyTierForTest(mixedWithOlder);
+        // Slot 5 (0-indexed) is the first periodic older-tier slot; the stronger
+        // verified 2-tag older classic (201) must qualify and win it over 202.
+        expect(olderOrdered[5].comic.id, equals(201));
+      },
+    );
+
+    test(
+      'monotonic older-stratum floor admits 2-tag older classic (0.38) alongside 1-tag (0.12) under 4-tag top work (0.80) across helper, rankWidePicks, and WideDiscoverySession, and includes creator boost in _selectDeepToPromote',
+      () async {
+        // 1. Direct shared helper monotonicity check.
+        final floor = computeOlderStratumRelevanceFloor(
+          const <({double score, int tagCount})>[
+            (score: 0.80, tagCount: 4),
+            (score: 0.38, tagCount: 2),
+            (score: 0.12, tagCount: 1),
+            (score: 0.08, tagCount: 1),
+          ],
+        );
+        expect(floor, closeTo(0.10, 1e-9));
+        expect(
+          meetsOlderStratumRelevanceFloor(score: 0.38, relevanceFloor: floor),
+          isTrue,
+        );
+        expect(
+          meetsOlderStratumRelevanceFloor(score: 0.12, relevanceFloor: floor),
+          isTrue,
+        );
+        expect(
+          meetsOlderStratumRelevanceFloor(score: 0.08, relevanceFloor: floor),
+          isFalse,
+        );
+        expect(
+          meetsOlderStratumRelevanceFloor(score: 0.0, relevanceFloor: 0.0),
+          isFalse,
+        );
+
+        // 2. Stage-1 rankWidePicks (_selectDeepToPromote): 4-tag fresh works
+        // (each tag 0.20, varied across 6 tags so none are >=80% ubiquitous) +
+        // 2-tag older classic (each tag 0.16, sum ~0.37) + 1-tag older work
+        // (0.12). Both qualify; stronger 2-tag classic wins.
+        final affinities = <String, TagAffinity>{
+          for (final entry in const <String, double>{
+            't0': 0.20,
+            't1': 0.20,
+            't2': 0.20,
+            't3': 0.20,
+            't4': 0.20,
+            't5': 0.20,
+            'old1': 0.16,
+            'old2': 0.16,
+            'old_single': 0.12,
+            'old_weak_watched': 0.05,
+          }.entries)
+            entry.key: TagAffinity(
+              canonicalTag: entry.key,
+              displayTag: entry.key,
+              score: entry.value,
+              explicitContribution: entry.value,
+              folderContribution: 0.0,
+              importedContribution: 0.0,
+              implicitContribution: 0.0,
+            ),
+        };
+        final profile = TagPreferenceProfile(
+          tagAffinities: affinities,
+          orderedTags: affinities.keys.toList(),
+          excludedTags: const <String>{},
+          resolvedWorkSources: const <int, TagSignalSource>{},
+          channelStats: const TagChannelStats(
+            explicitWorkCount: 1,
+            folderWorkCount: 0,
+            implicitWorkCount: 0,
+            importedTagCount: 0,
+            ignoredUntaggedWorkCount: 0,
+            ignoredInvalidWorkCount: 0,
+            ignoredFutureEventCount: 0,
+            supersededFolderWorkCount: 0,
+            supersededImplicitWorkCount: 0,
+            explicitReliability: 1.0,
+            folderReliability: 0.0,
+            implicitReliability: 0.0,
+          ),
+          referenceTime: baseTime,
+        );
+        final freshDate = DateTime.utc(2026, 12, 20);
+        final olderDate = DateTime.utc(2024, 6, 1);
+        final freshWorks = <ComicSimple>[
+          for (var i = 1; i <= 6; i++)
+            _comic(i, title: 'Fresh $i', listedDate: freshDate, pageCount: 24),
+        ];
+        final freshByTag = <String, List<ComicSimple>>{
+          for (var t = 0; t < 6; t++) 't$t': <ComicSimple>[],
+        };
+        for (var i = 0; i < freshWorks.length; i++) {
+          for (var k = 0; k < 4; k++) {
+            freshByTag['t${(i + k) % 6}']!.add(freshWorks[i]);
+          }
+        }
+        final twoTagOlder = _comic(
+          501,
+          title: 'Two-Tag Classic',
+          listedDate: olderDate,
+          pageCount: 24,
+        );
+        final oneTagOlder = _comic(
+          502,
+          title: 'One-Tag Older',
+          listedDate: olderDate,
+          pageCount: 24,
+        );
+        final ranked = rankWidePicks(
+          profile: profile,
+          byTag: <String, List<ComicSimple>>{
+            ...freshByTag,
+            'old1': <ComicSimple>[twoTagOlder],
+            'old2': <ComicSimple>[twoTagOlder],
+            'old_single': <ComicSimple>[oneTagOlder],
+          },
+          excludedIds: const <int>{},
+          seenIds: const <int>{},
+          deeperIds: const <int>{501, 502},
+          limit: 8,
+        );
+        expect(ranked.take(6).map((p) => p.comic.id), contains(501));
+
+        // 3. Stage-1 _selectDeepToPromote includes creator-boosted rankingScore:
+        // unboosted score 0.05 is below floor (~0.115), but +0.35 marker boost
+        // brings rankingScore to 0.40 >= floor so it qualifies for promotion.
+        final watchedClassic = _comic(
+          601,
+          title: '[Circle (ClassicArtist)] Watched Classic',
+          listedDate: olderDate,
+          pageCount: 24,
+        );
+        final withoutWatch = rankWidePicks(
+          profile: profile,
+          byTag: <String, List<ComicSimple>>{
+            ...freshByTag,
+            'old_weak_watched': <ComicSimple>[watchedClassic],
+          },
+          excludedIds: const <int>{},
+          seenIds: const <int>{},
+          deeperIds: const <int>{601},
+          limit: 6,
+          maxPerTag: 10,
+        );
+        expect(withoutWatch.map((p) => p.comic.id), isNot(contains(601)));
+
+        final withWatch = rankWidePicks(
+          profile: profile,
+          byTag: <String, List<ComicSimple>>{
+            ...freshByTag,
+            'old_weak_watched': <ComicSimple>[watchedClassic],
+          },
+          excludedIds: const <int>{},
+          seenIds: const <int>{},
+          deeperIds: const <int>{601},
+          watchedArtists: <WatchedArtist>[WatchedArtist(name: 'ClassicArtist')],
+          limit: 6,
+          maxPerTag: 10,
+        );
+        expect(withWatch.take(6).map((p) => p.comic.id), contains(601));
+
+        // 4. WideDiscoverySession._hasOlderStratumCandidate recognizes 2-tag
+        // older classics (score 0.276 < old multiTagFloor 0.3105, >= monotonic
+        // floor 0.1035) under a 3-tag top work (score 0.621) without triggering
+        // unnecessary deeper older-stratum probes (> page 1).
+        final sessionAffinities = <String, TagAffinity>{
+          for (final entry in const <String, double>{
+            'a': 0.30,
+            'b': 0.12,
+            'c': 0.12,
+          }.entries)
+            entry.key: TagAffinity(
+              canonicalTag: entry.key,
+              displayTag: entry.key,
+              score: entry.value,
+              explicitContribution: entry.value,
+              folderContribution: 0.0,
+              importedContribution: 0.0,
+              implicitContribution: 0.0,
+            ),
+        };
+        final sessionProfile = TagPreferenceProfile(
+          tagAffinities: sessionAffinities,
+          orderedTags: sessionAffinities.keys.toList(),
+          excludedTags: const <String>{},
+          resolvedWorkSources: const <int, TagSignalSource>{},
+          channelStats: profile.channelStats,
+          referenceTime: baseTime,
+        );
+        final session = WideDiscoverySession(profile: sessionProfile, seed: 1);
+        final requestedPages = <int>[];
+        await session.load(
+          (tag, page) async {
+            requestedPages.add(page);
+            if (tag == 'a') {
+              return FetchComicResult(
+                currentPage: page,
+                maxPage: 20,
+                comics: <ComicSimple>[
+                  _comic(701, listedDate: freshDate, pageCount: 24),
+                ],
+              );
+            }
+            return FetchComicResult(
+              currentPage: page,
+              maxPage: 20,
+              comics: <ComicSimple>[
+                _comic(701, listedDate: freshDate, pageCount: 24),
+                _comic(801, listedDate: olderDate, pageCount: 24),
+                _comic(802, listedDate: olderDate, pageCount: 24),
+              ],
+            );
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          ensureOlderStratum: true,
+          olderStratumDelay: Duration.zero,
+        );
+        expect(requestedPages.every((p) => p == 1), isTrue);
+        expect(
+          session.picks.map((p) => p.comic.id),
+          containsAll(<int>[801, 802]),
+        );
       },
     );
 

@@ -184,11 +184,11 @@ void main() {
         expect(latest!.colorPages, hasLength(1));
         expect(latest!.colorStatus.quota?.remaining, 60);
 
-        // Trigger timer so color status call #4 is in-flight (panel open + tr + color enable + poll).
+        // Trigger timer so color status call #5 is in-flight (panel open tr+color + tr enable + color enable + poll).
         await tester.pump(const Duration(milliseconds: 60));
         final firstClient = createdClients.single;
         final callsBeforeLogout = firstClient.statusCalls;
-        expect(callsBeforeLogout, 4);
+        expect(callsBeforeLogout, 5);
 
         // Logout: must reset, close old client, cancel timers, and clear state.
         loggedIn = false;
@@ -232,7 +232,10 @@ void main() {
           final index = createdClients.length;
           if (index == 0) {
             client.onStatus = (AiKind kind, int call) async {
-              if (call <= 2) {
+              if (kind == AiKind.translation) {
+                return const <String, dynamic>{'ok': 1, 'state': 'none'};
+              }
+              if (call <= 3) {
                 return const <String, dynamic>{
                   'ok': 1,
                   'state': 'running',
@@ -301,11 +304,11 @@ void main() {
         expect(latest!.colorPages, hasLength(1));
         expect(latest!.colorStatus.quota?.remaining, 45);
 
-        // Start poll in-flight (panel open + color enable + scheduled poll = 3), then switch mirror.
+        // Start poll in-flight (panel open tr+color + color enable + scheduled poll = 4), then switch mirror.
         await tester.pump(const Duration(milliseconds: 60));
         final oldClient = createdClients.single;
         final oldCalls = oldClient.statusCalls;
-        expect(oldCalls, 3);
+        expect(oldCalls, 4);
 
         hostEvent.value++;
         await tester.pump();
@@ -472,12 +475,12 @@ void main() {
         await tester.pump();
         await tester.tap(colorSwitch);
 
-        // Panel open read-only check (1) + enable check (2) + 2 automatic polls (3, 4), then must stop.
+        // Panel open read-only checks (2) + enable check (3) + 2 automatic polls (4, 5), then must stop.
         for (var i = 0; i < 6; i++) {
           await tester.pump(const Duration(milliseconds: 40));
         }
 
-        expect(client.statusCalls, 4);
+        expect(client.statusCalls, 5);
         expect(client.requestCalls, 0);
         expect(find.textContaining('已暂停自动轮询'), findsOneWidget);
         expect(find.text('刷新状态'), findsOneWidget);
@@ -495,7 +498,7 @@ void main() {
         await tester.tap(refreshBtn);
         await tester.pumpAndSettle();
 
-        expect(client.statusCalls, 5);
+        expect(client.statusCalls, 6);
         expect(client.requestCalls, 0);
         expect(latest!.colorStatus.state, AiTaskState.done);
         expect(latest!.colorPages, hasLength(1));

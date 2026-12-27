@@ -945,30 +945,12 @@ class AiColorCdnFallback {
       totalColorPages > 0 && blockedPages >= totalColorPages;
 
   String displayMessage() {
-    final String hostLabel;
-    if (untrustedHosts.isEmpty) {
-      hostLabel = '';
-    } else if (untrustedHosts.length <= 2) {
-      hostLabel = '（${untrustedHosts.join('、')}）';
-    } else {
-      hostLabel =
-          '（${untrustedHosts[0]}、${untrustedHosts[1]} 等 ${untrustedHosts.length} 个域名）';
-    }
-
-    if (untrustedHosts.isNotEmpty) {
-      if (totalColorPages > 0 &&
-          blockedPages > 0 &&
-          blockedPages < totalColorPages) {
-        return '部分上色图来源域名$hostLabel不符合安全策略（$blockedPages/$totalColorPages 页），对应页面已安全回退原图。';
-      }
-      return '上色图来源域名$hostLabel不符合安全策略，已安全回退原图。';
-    }
     if (totalColorPages > 0 &&
         blockedPages > 0 &&
         blockedPages < totalColorPages) {
-      return '部分上色图地址不符合安全策略（需为公开 HTTPS 地址，$blockedPages/$totalColorPages 页），对应页面已安全回退原图。';
+      return '部分上色图暂时无法显示（$blockedPages/$totalColorPages 页），对应页面已显示原图。';
     }
-    return '上色图地址不符合安全策略（需为公开 HTTPS 地址），已安全回退原图。';
+    return '上色图暂时无法显示，已自动显示原图。';
   }
 
   AiColorCdnFallback mergeRuntimeBlock(AiColorImageUrlCheck check) {
@@ -1777,9 +1759,33 @@ class _AiReaderController extends ChangeNotifier {
     }
   }
 
-  /// Queries read-only AI color status ONCE when the user actively opens the
-  /// AI panel while the AI color display switch is OFF. Never fetches result,
-  /// never loads images, never starts polling, and never touches translation.
+  /// Queries read-only AI status ONCE for disabled features (both AI
+  /// translation when available and AI coloring) when the user actively opens
+  /// the AI panel. Never fetches result payloads, never loads images, and
+  /// never starts periodic polling timers.
+  Future<void> inspectStatusOnPanelOpen() async {
+    if (_disposed) return;
+    final tasks = <Future<void>>[];
+    if (_state.translationAvailable &&
+        !_state.translationEnabled &&
+        !isWriteInFlightFor(AiKind.translation) &&
+        !_state.translationStatus.loading &&
+        !_state.translationStatus.requesting) {
+      tasks.add(refreshFeatureStatus(AiKind.translation));
+    }
+    if (!_state.colorEnabled &&
+        !isWriteInFlightFor(AiKind.color) &&
+        !_state.colorStatus.loading &&
+        !_state.colorStatus.requesting) {
+      tasks.add(refreshFeatureStatus(AiKind.color));
+    }
+    if (tasks.isNotEmpty) {
+      await Future.wait<void>(tasks);
+    }
+  }
+
+  /// Queries read-only AI color status ONCE when the user opens the AI panel
+  /// while the AI color display switch is OFF.
   Future<void> inspectColorStatusOnPanelOpen() async {
     if (_disposed || _state.colorEnabled) return;
     if (isWriteInFlightFor(AiKind.color) ||
@@ -1787,30 +1793,41 @@ class _AiReaderController extends ChangeNotifier {
         _state.colorStatus.requesting) {
       return;
     }
-    await refreshColorStatus();
+    await refreshFeatureStatus(AiKind.color);
+  }
+
+  /// Refreshes status for [kind]. When the feature display switch is OFF,
+  /// performs a single read-only status query with zero result fetches and
+  /// zero periodic polling.
+  Future<void> refreshFeatureStatus(AiKind kind) async {
+    if (_disposed) return;
+    if (kind == AiKind.translation && !_state.translationAvailable) return;
+    if (_state.isEnabled(kind)) {
+      await refresh(kind);
+      return;
+    }
+    if (isWriteInFlightFor(kind)) return;
+    _cancelTimer(kind);
+    final epoch = _bumpEpoch(kind);
+    _pollCounts[kind] = 0;
+    if (kind == AiKind.color) {
+      _invalidateColorPoolSnapshot();
+    }
+    final next = _withFeature(
+      kind,
+      status: _state.statusFor(kind).copyWith(loading: true, clearError: true),
+    );
+    _emit(
+      kind == AiKind.color
+          ? next.copyWith(clearColorStatusFetchedAt: true)
+          : next,
+    );
+    await _pollOnce(kind, epoch, allowDisabledReadOnly: true);
   }
 
   /// Refreshes AI color status. When color display is OFF, performs a single
   /// read-only `mcolor_status` query with zero result fetches and zero polling.
-  Future<void> refreshColorStatus() async {
-    if (_disposed) return;
-    if (_state.colorEnabled) {
-      await refresh(AiKind.color);
-      return;
-    }
-    if (isWriteInFlightFor(AiKind.color)) return;
-    _cancelTimer(AiKind.color);
-    final epoch = _bumpEpoch(AiKind.color);
-    _pollCounts[AiKind.color] = 0;
-    _invalidateColorPoolSnapshot();
-    _emit(
-      _withFeature(
-        AiKind.color,
-        status: _state.colorStatus.copyWith(loading: true, clearError: true),
-      ).copyWith(clearColorStatusFetchedAt: true),
-    );
-    await _pollOnce(AiKind.color, epoch, allowDisabledColor: true);
-  }
+  Future<void> refreshColorStatus() => refreshFeatureStatus(AiKind.color);
 
   Future<void> setFeatureEnabled(AiKind kind, bool enabled) async {
     if (_disposed) return;
@@ -1898,14 +1915,19 @@ class _AiReaderController extends ChangeNotifier {
 
   Future<void> refreshPanel() async {
     if (_disposed || hasWriteInFlight) return;
-    if (_state.translationAvailable && _state.translationEnabled) {
-      await refresh(AiKind.translation);
+    if (_state.translationAvailable) {
+      if (_state.translationEnabled) {
+        await refresh(AiKind.translation);
+      } else if (_state.translationStatus.state != AiTaskState.idle ||
+          _state.translationStatus.error != null) {
+        await refreshFeatureStatus(AiKind.translation);
+      }
     }
     if (_state.colorEnabled) {
       await refresh(AiKind.color);
     } else if (_state.colorStatus.state != AiTaskState.idle ||
         _state.colorStatus.error != null) {
-      await refreshColorStatus();
+      await refreshFeatureStatus(AiKind.color);
     }
   }
 
@@ -2045,7 +2067,7 @@ class _AiReaderController extends ChangeNotifier {
           kind,
           response,
           epoch,
-          allowDisabledColor: allowDisabledColor,
+          allowDisabledReadOnly: allowDisabledColor,
         );
       } else if (!parsedResponse.ok || parsedResponse.error != null) {
         if (explicitState != AiTaskState.idle || parsedResponse.isMaintenance) {
@@ -2053,7 +2075,7 @@ class _AiReaderController extends ChangeNotifier {
             kind,
             response,
             epoch,
-            allowDisabledColor: allowDisabledColor,
+            allowDisabledReadOnly: allowDisabledColor,
           );
         } else {
           _cancelTimer(kind);
@@ -2081,7 +2103,7 @@ class _AiReaderController extends ChangeNotifier {
           kind,
           response,
           epoch,
-          allowDisabledColor: allowDisabledColor,
+          allowDisabledReadOnly: allowDisabledColor,
           feedbackMessage: feedback,
         );
       } else {
@@ -2099,7 +2121,7 @@ class _AiReaderController extends ChangeNotifier {
                 ),
           ).copyWith(clearColorStatusFetchedAt: clearColorSnapshotCache),
         );
-        await _pollOnce(kind, epoch, allowDisabledColor: allowDisabledColor);
+        await _pollOnce(kind, epoch, allowDisabledReadOnly: allowDisabledColor);
       }
     } catch (_) {
       if (!_writeSessionStillValid(
@@ -2325,7 +2347,7 @@ class _AiReaderController extends ChangeNotifier {
           AiKind.color,
           verifiedJson,
           epoch,
-          allowDisabledColor: true,
+          allowDisabledReadOnly: true,
         );
         if (_abortWriteBeforePost(
           AiKind.color,
@@ -2491,29 +2513,24 @@ class _AiReaderController extends ChangeNotifier {
   Future<void> _pollOnce(
     AiKind kind,
     int epoch, {
-    bool allowDisabledColor = false,
+    bool allowDisabledReadOnly = false,
   }) async {
-    final canRun =
-        _state.isEnabled(kind) || (allowDisabledColor && kind == AiKind.color);
+    final canRun = _state.isEnabled(kind) || allowDisabledReadOnly;
     if (_isStale(kind, epoch) || !canRun) return;
     if (kind == AiKind.translation && !_state.translationAvailable) return;
     try {
       final json = await _ensureClient().status(kind);
-      final stillCanRun =
-          _state.isEnabled(kind) ||
-          (allowDisabledColor && kind == AiKind.color);
+      final stillCanRun = _state.isEnabled(kind) || allowDisabledReadOnly;
       if (_isStale(kind, epoch) || !stillCanRun) return;
       if (kind == AiKind.translation && !_state.translationAvailable) return;
       await _applyStatusJson(
         kind,
         json,
         epoch,
-        allowDisabledColor: allowDisabledColor,
+        allowDisabledReadOnly: allowDisabledReadOnly,
       );
     } catch (_) {
-      final stillCanRun =
-          _state.isEnabled(kind) ||
-          (allowDisabledColor && kind == AiKind.color);
+      final stillCanRun = _state.isEnabled(kind) || allowDisabledReadOnly;
       if (_isStale(kind, epoch) || !stillCanRun) return;
       _cancelTimer(kind);
       if (kind == AiKind.color) {
@@ -2539,11 +2556,11 @@ class _AiReaderController extends ChangeNotifier {
     AiKind kind,
     Map<String, dynamic> json,
     int epoch, {
-    bool allowDisabledColor = false,
+    bool allowDisabledReadOnly = false,
     String? feedbackMessage,
   }) async {
     final enabledNow = _state.isEnabled(kind);
-    final canApply = enabledNow || (allowDisabledColor && kind == AiKind.color);
+    final canApply = enabledNow || allowDisabledReadOnly;
     if (_isStale(kind, epoch) || !canApply) return;
     if (kind == AiKind.translation && !_state.translationAvailable) return;
 
@@ -2555,8 +2572,8 @@ class _AiReaderController extends ChangeNotifier {
       parsed = parsed.copyWith(message: feedbackMessage);
     }
 
-    // Never merge/load color page URLs while the display switch is OFF.
-    var next = (kind == AiKind.color && !enabledNow)
+    // Never merge/load embedded result payloads while the display switch is OFF.
+    var next = !enabledNow
         ? _withFeature(kind, status: parsed)
         : _mergeEmbeddedPages(kind, json, _withFeature(kind, status: parsed));
 
@@ -3156,6 +3173,16 @@ class _AiReaderScopeState extends State<AiReaderScope> {
 class AiReaderButton extends StatelessWidget {
   const AiReaderButton({super.key});
 
+  static bool _isFeatureActiveJob(AiFeatureStatus status) {
+    return status.loading ||
+        status.requesting ||
+        (status.isActiveTask && status.error == null);
+  }
+
+  static bool _isFeatureError(AiFeatureStatus status) {
+    return status.error != null || status.state == AiTaskState.failed;
+  }
+
   @override
   Widget build(BuildContext context) {
     final aiState = AiReaderScope.of(context);
@@ -3163,21 +3190,128 @@ class AiReaderButton extends StatelessWidget {
     final translationAvailable = aiState?.translationAvailable ?? true;
     final hasColorCdnFallback =
         (aiState?.colorEnabled ?? false) && aiState?.colorCdnFallback != null;
+    final translationStatus = aiState?.translationStatus;
+    final colorStatus = aiState?.colorStatus;
+    final hasActiveJob =
+        (translationAvailable &&
+            translationStatus != null &&
+            _isFeatureActiveJob(translationStatus)) ||
+        (colorStatus != null && _isFeatureActiveJob(colorStatus));
+    final hasError =
+        (translationAvailable &&
+            translationStatus != null &&
+            _isFeatureError(translationStatus)) ||
+        (colorStatus != null && _isFeatureError(colorStatus));
+
+    final theme = Theme.of(context);
+    final foreground =
+        IconTheme.of(context).color ??
+        theme.appBarTheme.foregroundColor ??
+        theme.colorScheme.onSurface;
+    final isLightForeground = foreground.computeLuminance() > 0.5;
+    final amberColor = isLightForeground
+        ? Colors.amberAccent
+        : Colors.amber.shade800;
+    final errorColor = isLightForeground
+        ? Colors.redAccent
+        : Colors.red.shade700;
+    final progressColor = isLightForeground
+        ? Colors.cyanAccent
+        : theme.colorScheme.primary;
+
     final baseTooltip = translationAvailable ? 'AI 翻译与上色' : 'AI 上色';
+    final String tooltip;
+    if (hasColorCdnFallback) {
+      tooltip = '$baseTooltip（部分上色图无法显示，已显示原图）';
+    } else if (hasActiveJob) {
+      tooltip = '$baseTooltip（任务处理中）';
+    } else if (hasError) {
+      tooltip = '$baseTooltip（状态异常，点击查看）';
+    } else {
+      tooltip = baseTooltip;
+    }
+
+    final iconColor = hasColorCdnFallback ? amberColor : foreground;
+    final showPill = enabled || hasColorCdnFallback;
+    final pillColor = hasColorCdnFallback ? amberColor : foreground;
+
+    Widget? badge;
+    if (hasActiveJob) {
+      badge = Container(
+        key: const ValueKey<String>('ai_reader_button_progress_badge'),
+        width: 8,
+        height: 8,
+        decoration: BoxDecoration(
+          color: progressColor,
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: isLightForeground ? Colors.black54 : Colors.white,
+            width: 1,
+          ),
+        ),
+      );
+    } else if (hasColorCdnFallback) {
+      badge = Container(
+        key: const ValueKey<String>('ai_reader_button_fallback_badge'),
+        width: 8,
+        height: 8,
+        decoration: BoxDecoration(
+          color: amberColor,
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: isLightForeground ? Colors.black54 : Colors.white,
+            width: 1,
+          ),
+        ),
+      );
+    } else if (hasError) {
+      badge = Container(
+        key: const ValueKey<String>('ai_reader_button_error_badge'),
+        width: 8,
+        height: 8,
+        decoration: BoxDecoration(
+          color: errorColor,
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: isLightForeground ? Colors.black54 : Colors.white,
+            width: 1,
+          ),
+        ),
+      );
+    }
+
     return IconButton(
-      tooltip: hasColorCdnFallback
-          ? '$baseTooltip（上色图地址不符合安全策略，已安全回退原图）'
-          : baseTooltip,
-      icon: Icon(
-        Icons.auto_awesome,
-        color: hasColorCdnFallback
-            ? Colors.amberAccent
-            : (enabled ? Theme.of(context).colorScheme.secondary : null),
+      tooltip: tooltip,
+      constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+      icon: Stack(
+        clipBehavior: Clip.none,
+        alignment: Alignment.center,
+        children: [
+          Container(
+            key: showPill
+                ? const ValueKey<String>('ai_reader_button_active_pill')
+                : null,
+            width: 34,
+            height: 34,
+            decoration: showPill
+                ? BoxDecoration(
+                    color: pillColor.withValues(alpha: 0.18),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: pillColor.withValues(alpha: 0.48),
+                    ),
+                  )
+                : null,
+            alignment: Alignment.center,
+            child: Icon(Icons.auto_awesome, color: iconColor, size: 22),
+          ),
+          if (badge != null) Positioned(right: -1, top: -1, child: badge),
+        ],
       ),
       onPressed: () {
         final controller = _AiReaderInherited.controllerOf(context);
         if (controller == null || controller.isDisposed) return;
-        unawaited(controller.inspectColorStatusOnPanelOpen());
+        unawaited(controller.inspectStatusOnPanelOpen());
         showReaderDarkBottomSheet<void>(
           context: context,
           isScrollControlled: true,
@@ -3201,6 +3335,9 @@ class _AiReaderPanel extends StatelessWidget {
         final state = controller.state;
         final showHeaderRefresh =
             state.enabled ||
+            (state.translationAvailable &&
+                (state.translationStatus.state != AiTaskState.idle ||
+                    state.translationStatus.error != null)) ||
             state.colorStatus.state != AiTaskState.idle ||
             state.colorStatus.error != null;
         return ReaderDarkSheetChrome(
@@ -3492,9 +3629,7 @@ class _AiReaderPanel extends StatelessWidget {
                         ? null
                         : enabled
                         ? () => controller.refresh(kind)
-                        : (kind == AiKind.color
-                              ? controller.refreshColorStatus
-                              : null),
+                        : () => controller.refreshFeatureStatus(kind),
                     child: Text(
                       status.isActiveTask || status.state == AiTaskState.unknown
                           ? '刷新状态'
@@ -3504,8 +3639,7 @@ class _AiReaderPanel extends StatelessWidget {
                 ],
               ),
             ],
-            if (enabled ||
-                (kind == AiKind.color && status.state != AiTaskState.idle))
+            if (enabled || status.state != AiTaskState.idle)
               _buildFeatureAction(
                 context,
                 kind,
@@ -3661,6 +3795,16 @@ class _AiReaderPanel extends StatelessWidget {
       );
     }
     if (!status.ok || status.isMaintenance) return const SizedBox.shrink();
+
+    if (!enabled && status.state == AiTaskState.done && status.error == null) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 6),
+        child: Text(
+          '已有$title结果，开启上方开关即可查看。',
+          style: const TextStyle(color: Colors.white60, fontSize: 12),
+        ),
+      );
+    }
 
     if (kind == AiKind.color && status.state == AiTaskState.pool) {
       if (controller.isColorStatusExpired) {
@@ -3833,11 +3977,11 @@ class _AiReaderPanel extends StatelessWidget {
         );
       }
       if (!enabled) {
-        return const Padding(
-          padding: EdgeInsets.only(top: 6),
+        return Padding(
+          padding: const EdgeInsets.only(top: 6),
           child: Text(
-            '当前额度充足，开启「AI 上色」开关后可发起生成。',
-            style: TextStyle(color: Colors.white60, fontSize: 12),
+            '当前额度充足，开启「$title」开关后可发起生成。',
+            style: const TextStyle(color: Colors.white60, fontSize: 12),
           ),
         );
       }
@@ -3966,7 +4110,9 @@ class _AiReaderPanel extends StatelessWidget {
                   ],
                   const SizedBox(height: 8),
                   Text(
-                    '提交前会重新核对最新状态；实际扣款由服务端实时结算（不承诺精确扣款），凑满自动排队，不支持兑换，逾期免费不退。',
+                    '• 提交前会自动核对最新进度，实际扣除额度以提交时为准\n'
+                    '• 凑满目标后自动进入上色排队\n'
+                    '• 投入后不支持兑换或退回，免费额度过期后不补发',
                     style: theme.textTheme.bodySmall,
                   ),
                 ],
@@ -4260,12 +4406,15 @@ String _buildMetricsText(
 }
 
 /// Compact per-page notice for failed existing AI results. Readers may place
-/// this beside the page image; missing/unavailable results intentionally have
-/// no notice. It never offers task generation or contribution actions.
+/// this in a chrome-aware top dock; missing/unavailable results intentionally
+/// have no notice. It never offers task generation or contribution actions.
 class AiPageFailureNotice extends StatelessWidget {
   final String url;
 
   const AiPageFailureNotice({super.key, required this.url});
+
+  static const Color surfaceColor = Color(0xE61C1D22);
+  static const Color retryForegroundColor = Color(0xFFFFD54F);
 
   @override
   Widget build(BuildContext context) {
@@ -4277,7 +4426,7 @@ class AiPageFailureNotice extends StatelessWidget {
         failures.contains(AiPageFailure.translationPaint);
     final retrying = state?.retryingPages.contains(url) ?? false;
     final message = failures.contains(AiPageFailure.colorBlocked)
-        ? '上色图地址不符合安全策略，已显示原图'
+        ? '上色图暂时无法显示，已显示原图'
         : failures.contains(AiPageFailure.colorLoad)
         ? '上色图加载失败，已显示原图'
         : '译文绘制失败，已显示可读页面';
@@ -4285,22 +4434,54 @@ class AiPageFailureNotice extends StatelessWidget {
     return Semantics(
       liveRegion: true,
       child: Material(
-        color: Colors.black54,
-        borderRadius: BorderRadius.circular(8),
+        color: surfaceColor,
+        elevation: 4,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: Colors.white24),
+        ),
+        clipBehavior: Clip.antiAlias,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          padding: EdgeInsets.only(
+            left: 12,
+            right: retryable ? 4 : 12,
+            top: 4,
+            bottom: 4,
+          ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
+              const Icon(
+                Icons.warning_amber_rounded,
+                color: retryForegroundColor,
+                size: 16,
+              ),
+              const SizedBox(width: 6),
               Flexible(
                 child: Text(
                   message,
-                  style: const TextStyle(color: Colors.white, fontSize: 12),
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
               ),
               if (retryable) ...<Widget>[
                 const SizedBox(width: 4),
                 TextButton(
+                  key: const ValueKey<String>('ai_page_failure_retry_button'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: retryForegroundColor,
+                    disabledForegroundColor: Colors.white54,
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                    textStyle: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                   onPressed: retrying || controller == null
                       ? null
                       : () => controller.retryPage(url),

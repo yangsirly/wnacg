@@ -635,6 +635,9 @@ void main() {
           }),
         );
 
+        await tester.binding.setSurfaceSize(const Size(420, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
         // Exercise the real entry widget and InitScreen, not manual hydration.
         expect(discoverEnabled.value, isFalse);
         await tester.pumpWidget(
@@ -748,6 +751,9 @@ void main() {
 
       await runRealAsync<void>(tester, () => login_state.initLogin());
       expect(login_state.loginState, login_state.LoginState.success);
+
+      await tester.binding.setSurfaceSize(const Size(412, 892));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
 
       await tester.pumpWidget(
         MediaQuery(

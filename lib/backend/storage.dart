@@ -10,8 +10,10 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show databaseFactoryFfi, sqfliteFfiInit;
 import 'package:wnacg/basic/serial_async_queue.dart';
 
+import 'offline.dart' show clearOfflineDownloadsRootCache;
+
 /// Current SQLite schema version for the pure-Dart storage layer.
-const int storageSchemaVersion = 4;
+const int storageSchemaVersion = 5;
 
 /// Isolated versioned directory name created inside the root storage directory
 /// so unknown legacy files from earlier app versions are never modified,
@@ -25,6 +27,7 @@ const String _propertiesTable = 'properties';
 const String _viewLogTable = 'view_log';
 const String _downloadsTable = 'downloads';
 const String _downloadPagesTable = 'download_pages';
+const String readerBookmarksTable = 'reader_bookmarks';
 const String recommendTagCacheTable = 'recommend_tag_cache';
 const String recommendFeedbackTable = 'recommend_feedback';
 const String recommendFolderSnapshotsTable = 'recommend_folder_snapshots';
@@ -40,6 +43,92 @@ int _recommendFeedbackSyncEpoch = 0;
 /// Cloud Sync writes or local backup restores) synchronize `recommend_feedback`
 /// in SQLite, allowing in-memory caches to observe updates immediately.
 int get recommendFeedbackSyncEpoch => _recommendFeedbackSyncEpoch;
+
+const Object _suppressCloudSyncStorageNotifyZoneKey = Object();
+
+/// Callback invoked after local SQLite writes commit outside Cloud Sync
+/// inbound write suppression.
+typedef CloudSyncStorageCommitObserver =
+    void Function({
+      Iterable<String> propertyKeys,
+      bool recommendFeedbackChanged,
+      bool historyChanged,
+    });
+
+CloudSyncStorageCommitObserver? _cloudSyncStorageCommitObserver;
+
+/// Registers (or clears) the global observer notified when local SQLite
+/// commits affect syncable properties, recommendation feedback, or view
+/// history.
+void setCloudSyncStorageCommitObserver(
+  CloudSyncStorageCommitObserver? observer,
+) {
+  _cloudSyncStorageCommitObserver = observer;
+}
+
+/// Returns `true` when the current async zone is executing an inbound Cloud
+/// Sync write whose commits must not re-dirty sync buckets.
+bool get isCloudSyncWriteNotificationSuppressed =>
+    Zone.current[_suppressCloudSyncStorageNotifyZoneKey] == true;
+
+/// Runs [action] inside a zone where local storage commit notifications for
+/// Cloud Sync are suppressed, preventing inbound sync updates from triggering
+/// redundant upload loops.
+Future<T> runWithSuppressedCloudSyncWriteNotifications<T>(
+  Future<T> Function() action,
+) {
+  return runZoned<Future<T>>(
+    action,
+    zoneValues: <Object, Object>{_suppressCloudSyncStorageNotifyZoneKey: true},
+  );
+}
+
+void _notifyCloudSyncPropertiesCommitted(Iterable<String> keys) {
+  if (isCloudSyncWriteNotificationSuppressed) {
+    return;
+  }
+  final observer = _cloudSyncStorageCommitObserver;
+  if (observer == null) {
+    return;
+  }
+  try {
+    observer(propertyKeys: keys);
+  } catch (_) {
+    // Storage commits must never fail due to background sync observers.
+  }
+}
+
+void _notifyCloudSyncRecommendFeedbackCommitted() {
+  if (isCloudSyncWriteNotificationSuppressed) {
+    return;
+  }
+  final observer = _cloudSyncStorageCommitObserver;
+  if (observer == null) {
+    return;
+  }
+  try {
+    observer(recommendFeedbackChanged: true);
+  } catch (_) {
+    // Storage commits must never fail due to background sync observers.
+  }
+}
+
+/// Notifies the Cloud Sync storage commit observer that local `view_log`
+/// history rows were mutated outside inbound Cloud Sync suppression.
+void notifyCloudSyncHistoryCommitted() {
+  if (isCloudSyncWriteNotificationSuppressed) {
+    return;
+  }
+  final observer = _cloudSyncStorageCommitObserver;
+  if (observer == null) {
+    return;
+  }
+  try {
+    observer(historyChanged: true);
+  } catch (_) {
+    // History commits must never fail due to background sync observers.
+  }
+}
 
 String? _recommendAccountScopeForPropertyKey(String key) {
   if (key == _backupRecommendPropertyKey) {
@@ -120,6 +209,7 @@ Directory? _dataDir;
 String? _activeDataDirPath;
 bool _ffiInitialized = false;
 int _debugPropertiesSelectCount = 0;
+int _debugRecommendTagCacheQueryCount = 0;
 
 /// Number of SQLite `SELECT` queries executed against `properties` by storage
 /// property readers/preloads since the last [resetDebugPropertiesSelectCount].
@@ -130,6 +220,19 @@ int get debugPropertiesSelectCount => _debugPropertiesSelectCount;
 @visibleForTesting
 void resetDebugPropertiesSelectCount() {
   _debugPropertiesSelectCount = 0;
+}
+
+/// Number of SQLite `SELECT` query chunks executed against
+/// `recommend_tag_cache` by [readRecommendTagCacheRowsByOriginAndWorkIds] and
+/// [readRecommendTagCacheRowsByWorkIds] since the last
+/// [resetDebugRecommendTagCacheQueryCount].
+@visibleForTesting
+int get debugRecommendTagCacheQueryCount => _debugRecommendTagCacheQueryCount;
+
+/// Resets [debugRecommendTagCacheQueryCount] for query-count regression tests.
+@visibleForTesting
+void resetDebugRecommendTagCacheQueryCount() {
+  _debugRecommendTagCacheQueryCount = 0;
 }
 
 Map<String, String>? _activePropertiesCacheFor(Database database) {
@@ -222,6 +325,7 @@ class _RecommendTagCachePruneTracker {
   int lastMaxEntries = 0;
   int lastMaxBytes = 0;
   int pruneRunCount = 0;
+  int upsertRunCount = 0;
 }
 
 /// Number of accumulated `recommend_tag_cache` row writes before running a
@@ -240,6 +344,16 @@ int get debugRecommendTagCachePruneCount {
     return 0;
   }
   return _recommendTagCachePruneTrackers[database]?.pruneRunCount ?? 0;
+}
+
+/// Number of times `upsertRecommendTagCacheRows` has executed a transaction on
+/// the active database connection (exposed for unit tests verifying batching).
+int get debugRecommendTagCacheUpsertCount {
+  final database = _db;
+  if (database == null) {
+    return 0;
+  }
+  return _recommendTagCachePruneTrackers[database]?.upsertRunCount ?? 0;
 }
 
 /// Synchronously registers an accepted write against [database] before it
@@ -295,6 +409,10 @@ Future<T> _runSerializedWrite<T>(
 
 /// True when local SQLite storage is initialized and open.
 bool get isStorageReady => _db != null && _db!.isOpen;
+
+/// True when a serialized SQLite write is currently queued or in flight.
+@visibleForTesting
+bool get hasPendingStorageWriteForTest => _writeQueue.pending != null;
 
 /// Active SQLite database handle.
 ///
@@ -437,14 +555,15 @@ Future<Map<String, String>> readProperties(Iterable<String> keys) async {
 /// Persists [value] under [key] in the local `properties` table.
 ///
 /// Concurrent calls are serialized to avoid SQLite write-lock contention.
-Future<void> writeProperty(String key, String value) {
-  return _runSerializedWrite<void>((database) async {
+Future<void> writeProperty(String key, String value) async {
+  await _runSerializedWrite<void>((database) async {
     await database.insert(_propertiesTable, <String, Object?>{
       'k': key,
       'v': value,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
     _cachePut(database, key, value);
   });
+  _notifyCloudSyncPropertiesCommitted(<String>[key]);
 }
 
 /// Persists all [entries] in the local `properties` table within a single
@@ -473,6 +592,7 @@ Future<void> writeProperties(Map<String, String> entries) async {
     });
     _cachePutAll(database, snapshot);
   });
+  _notifyCloudSyncPropertiesCommitted(snapshot.keys);
 }
 
 /// Persists [value] under [propertyKey] in `properties` and synchronizes
@@ -482,8 +602,8 @@ Future<void> writeRecommendPropertyAndSyncFeedback({
   required String propertyKey,
   required String value,
   required String accountScope,
-}) {
-  return _runSerializedWrite<void>((database) async {
+}) async {
+  await _runSerializedWrite<void>((database) async {
     bool? feedbackMigrated;
     await database.transaction((txn) async {
       await txn.insert(_propertiesTable, <String, Object?>{
@@ -507,6 +627,7 @@ Future<void> writeRecommendPropertyAndSyncFeedback({
     }
     _recommendFeedbackSyncEpoch++;
   });
+  _notifyCloudSyncPropertiesCommitted(<String>[propertyKey]);
 }
 
 /// Reads only the requested properties for the local backup allowlist.
@@ -820,6 +941,7 @@ Future<void> _closeUnlocked() async {
   _propertiesCache = null;
   _dataDir = null;
   _activeDataDirPath = null;
+  clearOfflineDownloadsRootCache();
 
   if (closingDb != null) {
     final tracker = _pendingDbWrites[closingDb];
@@ -926,10 +1048,10 @@ Future<void> _onConfigure(Database database) async {
 }
 
 Future<void> _onOpen(Database database) async {
-  await _ensureRecommendTagCacheWorkIdIndex(database);
+  await _ensureRecommendTagCacheIndexes(database);
 }
 
-Future<void> _ensureRecommendTagCacheWorkIdIndex(Database database) async {
+Future<void> _ensureRecommendTagCacheIndexes(Database database) async {
   final tables = await database.rawQuery(
     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
     <Object?>[recommendTagCacheTable],
@@ -940,6 +1062,10 @@ Future<void> _ensureRecommendTagCacheWorkIdIndex(Database database) async {
   await database.execute('''
     CREATE INDEX IF NOT EXISTS idx_recommend_tag_cache_work_id
     ON $recommendTagCacheTable (work_id)
+  ''');
+  await database.execute('''
+    CREATE INDEX IF NOT EXISTS idx_recommend_tag_cache_fetched_at
+    ON $recommendTagCacheTable (fetched_at)
   ''');
 }
 
@@ -953,6 +1079,9 @@ Future<void> _onCreate(Database database, int version) async {
   }
   if (version >= 4) {
     await _createSchemaV4(database);
+  }
+  if (version >= 5) {
+    await _createSchemaV5(database);
   }
 }
 
@@ -972,6 +1101,9 @@ Future<void> _onUpgrade(
   }
   if (oldVersion < 4) {
     await _createSchemaV4(database);
+  }
+  if (oldVersion < 5) {
+    await _createSchemaV5(database);
   }
   // Future milestones should increment [storageSchemaVersion] and append
   // incremental migration steps here without mutating legacy data outside
@@ -1072,7 +1204,7 @@ Future<void> _createSchemaV2(Database database) async {
     CREATE INDEX IF NOT EXISTS idx_recommend_tag_cache_origin_fetched
     ON $recommendTagCacheTable (origin, fetched_at DESC)
   ''');
-  await _ensureRecommendTagCacheWorkIdIndex(database);
+  await _ensureRecommendTagCacheIndexes(database);
 
   await database.execute('''
     CREATE TABLE IF NOT EXISTS $recommendFeedbackTable (
@@ -1177,6 +1309,7 @@ Future<List<RecommendTagCacheRow>> readRecommendTagCacheRowsByOriginAndWorkIds(
       end < uniqueIds.length ? end : uniqueIds.length,
     );
     final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+    _debugRecommendTagCacheQueryCount += 1;
     final rows = await database.query(
       recommendTagCacheTable,
       where: 'origin = ? AND work_id IN ($placeholders)',
@@ -1218,6 +1351,7 @@ Future<List<RecommendTagCacheRow>> readRecommendTagCacheRowsByWorkIds(
       end < uniqueIds.length ? end : uniqueIds.length,
     );
     final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+    _debugRecommendTagCacheQueryCount += 1;
     final rows = await database.query(
       recommendTagCacheTable,
       where: 'work_id IN ($placeholders)',
@@ -1343,6 +1477,24 @@ Future<void> _createSchemaV4(Database database) async {
   ''');
 }
 
+/// Non-destructive, idempotent schema v5 migration adding the `reader_bookmarks`
+/// table keyed by `(comic_id, page_index)` independent of `view_log.last_page`.
+Future<void> _createSchemaV5(Database database) async {
+  await database.execute('''
+    CREATE TABLE IF NOT EXISTS $readerBookmarksTable (
+      comic_id INTEGER NOT NULL,
+      page_index INTEGER NOT NULL,
+      created_at INTEGER NOT NULL DEFAULT 0,
+      note TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY (comic_id, page_index)
+    )
+  ''');
+  await database.execute('''
+    CREATE INDEX IF NOT EXISTS idx_reader_bookmarks_comic_page
+    ON $readerBookmarksTable (comic_id, page_index ASC)
+  ''');
+}
+
 /// Reads all rows from `recommend_tag_cache` ordered from oldest to newest LRU.
 Future<List<RecommendTagCacheRow>> readAllRecommendTagCacheRows() async {
   final rows = await db.query(
@@ -1408,6 +1560,20 @@ Future<void> upsertRecommendTagCacheRows(
     await database.transaction((txn) async {
       final batch = txn.batch();
       for (final row in rows) {
+        final isTagged = row.tagsJson.trim() != 'null';
+        if (isTagged) {
+          batch.rawDelete(
+            'DELETE FROM $recommendTagCacheTable '
+            "WHERE work_id = ? AND origin != ? AND (tags_json = 'null' OR fetched_at <= ?)",
+            <Object?>[row.workId, row.origin, row.fetchedAt],
+          );
+        } else {
+          batch.rawDelete(
+            'DELETE FROM $recommendTagCacheTable '
+            "WHERE work_id = ? AND origin != ? AND tags_json = 'null' AND fetched_at <= ?",
+            <Object?>[row.workId, row.origin, row.fetchedAt],
+          );
+        }
         batch.insert(recommendTagCacheTable, <String, Object?>{
           'origin': row.origin,
           'work_id': row.workId,
@@ -1428,6 +1594,7 @@ Future<void> upsertRecommendTagCacheRows(
         );
       }
     });
+    tracker.upsertRunCount += 1;
     if (shouldPrune) {
       tracker.pendingWrites = 0;
       tracker.pendingBytes = 0;
@@ -1441,6 +1608,97 @@ Future<void> upsertRecommendTagCacheRows(
   });
 }
 
+Future<void> _deduplicateRecommendTagCacheInTxn(Transaction txn) async {
+  final dupWorkIdRows = await txn.rawQuery(
+    'SELECT work_id FROM $recommendTagCacheTable '
+    'GROUP BY work_id HAVING COUNT(*) > 1',
+  );
+  if (dupWorkIdRows.isEmpty) {
+    return;
+  }
+  final dupWorkIds = <int>[
+    for (final row in dupWorkIdRows)
+      if (row['work_id'] is int) row['work_id']! as int,
+  ];
+  if (dupWorkIds.isEmpty) {
+    return;
+  }
+
+  final victimRowIds = <int>[];
+  for (
+    var offset = 0;
+    offset < dupWorkIds.length;
+    offset += _recommendTagCacheQueryChunkSize
+  ) {
+    final end = offset + _recommendTagCacheQueryChunkSize;
+    final chunk = dupWorkIds.sublist(
+      offset,
+      end < dupWorkIds.length ? end : dupWorkIds.length,
+    );
+    final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+    final rows = await txn.rawQuery(
+      'SELECT rowid, work_id, tags_json, fetched_at, last_access_at '
+      'FROM $recommendTagCacheTable '
+      'WHERE work_id IN ($placeholders)',
+      chunk,
+    );
+    final bestByWorkId =
+        <int, ({int rowId, bool tagged, int fetchedAt, int lastAccessAt})>{};
+    for (final row in rows) {
+      final rowId = row['rowid'] as int?;
+      final workId = row['work_id'] as int?;
+      final tagsJson = row['tags_json'] as String?;
+      final fetchedAt = (row['fetched_at'] as int?) ?? 0;
+      final lastAccessAt = (row['last_access_at'] as int?) ?? 0;
+      if (rowId == null || workId == null || tagsJson == null) {
+        continue;
+      }
+      final candidate = (
+        rowId: rowId,
+        tagged: tagsJson.trim() != 'null',
+        fetchedAt: fetchedAt,
+        lastAccessAt: lastAccessAt,
+      );
+      final current = bestByWorkId[workId];
+      if (current == null) {
+        bestByWorkId[workId] = candidate;
+      } else {
+        final candidateWins =
+            (candidate.tagged != current.tagged && candidate.tagged) ||
+            (candidate.tagged == current.tagged &&
+                (candidate.fetchedAt > current.fetchedAt ||
+                    (candidate.fetchedAt == current.fetchedAt &&
+                        (candidate.lastAccessAt > current.lastAccessAt ||
+                            (candidate.lastAccessAt == current.lastAccessAt &&
+                                candidate.rowId > current.rowId)))));
+        if (candidateWins) {
+          victimRowIds.add(current.rowId);
+          bestByWorkId[workId] = candidate;
+        } else {
+          victimRowIds.add(candidate.rowId);
+        }
+      }
+    }
+  }
+
+  for (
+    var offset = 0;
+    offset < victimRowIds.length;
+    offset += _recommendTagCacheQueryChunkSize
+  ) {
+    final end = offset + _recommendTagCacheQueryChunkSize;
+    final chunk = victimRowIds.sublist(
+      offset,
+      end < victimRowIds.length ? end : victimRowIds.length,
+    );
+    final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+    await txn.rawDelete(
+      'DELETE FROM $recommendTagCacheTable WHERE rowid IN ($placeholders)',
+      chunk,
+    );
+  }
+}
+
 Future<void> _pruneRecommendTagCacheInTxn(
   Transaction txn, {
   required int maxEntries,
@@ -1450,6 +1708,10 @@ Future<void> _pruneRecommendTagCacheInTxn(
     await txn.delete(recommendTagCacheTable);
     return;
   }
+
+  // Collapse any pre-existing duplicate (origin, work_id) mirror copies before
+  // evaluating normal and pinned view_log storage caps.
+  await _deduplicateRecommendTagCacheInTxn(txn);
 
   Future<({int count, int bytes})?> readSummary() async {
     final summary = await txn.rawQuery(
@@ -1574,14 +1836,18 @@ Future<int> deleteExpiredRecommendTagCacheRows({
   required int nonEmptyCutoffMs,
   required int emptyCutoffMs,
 }) {
+  final maxCutoffMs = emptyCutoffMs > nonEmptyCutoffMs
+      ? emptyCutoffMs
+      : nonEmptyCutoffMs;
   return _runSerializedWrite<int>((database) {
     return database.delete(
       recommendTagCacheTable,
       where:
+          "fetched_at <= ? AND ("
           "(tags_json IN ('[]', 'null') AND (page_count IS NULL OR page_count <= 0) AND fetched_at <= ?) OR "
           "((tags_json NOT IN ('[]', 'null') OR (page_count IS NOT NULL AND page_count > 0)) AND fetched_at <= ? "
-          "AND NOT EXISTS (SELECT 1 FROM $_viewLogTable WHERE $_viewLogTable.comic_id = $recommendTagCacheTable.work_id))",
-      whereArgs: <Object?>[emptyCutoffMs, nonEmptyCutoffMs],
+          "AND NOT EXISTS (SELECT 1 FROM $_viewLogTable WHERE $_viewLogTable.comic_id = $recommendTagCacheTable.work_id)))",
+      whereArgs: <Object?>[maxCutoffMs, emptyCutoffMs, nonEmptyCutoffMs],
     );
   });
 }
@@ -1677,8 +1943,8 @@ Future<List<RecommendFeedbackRow>> readRecommendFeedbackRows(
 }
 
 /// Single-row upsert into `recommend_feedback`.
-Future<void> upsertRecommendFeedbackRow(RecommendFeedbackRow row) {
-  return _runSerializedWrite<void>((database) async {
+Future<void> upsertRecommendFeedbackRow(RecommendFeedbackRow row) async {
+  await _runSerializedWrite<void>((database) async {
     await database.insert(recommendFeedbackTable, <String, Object?>{
       'account_scope': row.accountScope,
       'style_id': row.styleId,
@@ -1688,6 +1954,7 @@ Future<void> upsertRecommendFeedbackRow(RecommendFeedbackRow row) {
       'updated_at': row.updatedAt,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   });
+  _notifyCloudSyncRecommendFeedbackCommitted();
 }
 
 /// Single-row delete from `recommend_feedback`.
@@ -1695,14 +1962,15 @@ Future<void> deleteRecommendFeedbackRow({
   required String accountScope,
   required String styleId,
   required int workId,
-}) {
-  return _runSerializedWrite<void>((database) async {
+}) async {
+  await _runSerializedWrite<void>((database) async {
     await database.delete(
       recommendFeedbackTable,
       where: 'account_scope = ? AND style_id = ? AND work_id = ?',
       whereArgs: <Object?>[accountScope, styleId, workId],
     );
   });
+  _notifyCloudSyncRecommendFeedbackCommitted();
 }
 
 /// Atomically replaces all `recommend_feedback` rows for [accountScope] and
@@ -1710,8 +1978,8 @@ Future<void> deleteRecommendFeedbackRow({
 Future<void> replaceRecommendFeedbackScope(
   String accountScope,
   List<RecommendFeedbackRow> rows,
-) {
-  return _runSerializedWrite<void>((database) async {
+) async {
+  await _runSerializedWrite<void>((database) async {
     await database.transaction((txn) async {
       await txn.delete(
         recommendFeedbackTable,
@@ -1739,25 +2007,27 @@ Future<void> replaceRecommendFeedbackScope(
       '1',
     );
   });
+  _notifyCloudSyncRecommendFeedbackCommitted();
 }
 
 /// Deletes all `recommend_feedback` rows for one style within [accountScope].
 Future<void> deleteRecommendFeedbackForStyle({
   required String accountScope,
   required String styleId,
-}) {
-  return _runSerializedWrite<void>((database) async {
+}) async {
+  await _runSerializedWrite<void>((database) async {
     await database.delete(
       recommendFeedbackTable,
       where: 'account_scope = ? AND style_id = ?',
       whereArgs: <Object?>[accountScope, styleId],
     );
   });
+  _notifyCloudSyncRecommendFeedbackCommitted();
 }
 
 /// Deletes all `recommend_feedback` rows and migration flag for [accountScope].
-Future<void> deleteRecommendFeedbackForScope(String accountScope) {
-  return _runSerializedWrite<void>((database) async {
+Future<void> deleteRecommendFeedbackForScope(String accountScope) async {
+  await _runSerializedWrite<void>((database) async {
     await database.transaction((txn) async {
       await txn.delete(
         recommendFeedbackTable,
@@ -1774,6 +2044,7 @@ Future<void> deleteRecommendFeedbackForScope(String accountScope) {
     });
     _cacheRemove(database, '$recommendFeedbackMigratedKeyPrefix$accountScope');
   });
+  _notifyCloudSyncRecommendFeedbackCommitted();
 }
 
 /// Deletes one style's folder snapshot row from `recommend_folder_snapshots`.
@@ -1958,7 +2229,11 @@ Future<bool?> _syncBackupRecommendFeedbackToSqlite(
           : (voteRaw == -1 || voteRaw == 'dislike' ? -1 : 0);
       final tags = payload['tags'];
       final at = payload['at'];
-      if (vote == 0 || tags is! List || tags.isEmpty) {
+      if (vote == 0 || tags is! List) {
+        continue;
+      }
+      final normalizedTags = tags.whereType<String>().toList(growable: false);
+      if (vote != -1 && normalizedTags.isEmpty) {
         continue;
       }
       rowsToInsert.add(<String, Object?>{
@@ -1966,7 +2241,7 @@ Future<bool?> _syncBackupRecommendFeedbackToSqlite(
         'style_id': styleEntry.key,
         'work_id': workId,
         'vote': vote,
-        'tags_json': jsonEncode(tags),
+        'tags_json': jsonEncode(normalizedTags),
         'updated_at': at is int && at >= 0 ? at : 0,
       });
     }

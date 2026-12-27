@@ -3,8 +3,15 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/appearance.dart';
+import 'package:wnacg/configs/config_reload.dart';
+import 'package:wnacg/configs/host.dart';
+import 'package:wnacg/configs/no_reader_anime.dart';
 import 'package:wnacg/configs/reader_direction.dart';
+import 'package:wnacg/configs/reader_type.dart';
 import 'package:wnacg/configs/reader_zoom_scale.dart';
+import 'package:wnacg/screens/comic_reader_screen.dart';
 import 'package:wnacg/screens/components/reader_scale_helper.dart';
 
 void main() {
@@ -158,6 +165,228 @@ void main() {
         expect(original.position.dx, closeTo(0.0, 1e-6));
       },
     );
+
+    test(
+      'computeReaderNextPanOffset returns null when unzoomed or invalid',
+      () {
+        const viewport = Size(400, 800);
+        const wideImage = Size(1600, 800);
+
+        expect(
+          computeReaderNextPanOffset(
+            scale: null,
+            currentPosition: Offset.zero,
+            viewport: viewport,
+            imageSize: wideImage,
+            direction: ReaderDirection.leftToRight,
+            delta: 1,
+          ),
+          isNull,
+        );
+        expect(
+          computeReaderNextPanOffset(
+            scale: 1.0,
+            currentPosition: Offset.zero,
+            viewport: viewport,
+            imageSize: wideImage,
+            direction: ReaderDirection.leftToRight,
+            delta: 1,
+          ),
+          isNull,
+        );
+        expect(
+          computeReaderNextPanOffset(
+            scale: 2.0,
+            currentPosition: Offset.zero,
+            viewport: viewport,
+            imageSize: null,
+            direction: ReaderDirection.leftToRight,
+            delta: 1,
+          ),
+          isNull,
+        );
+        expect(
+          computeReaderNextPanOffset(
+            scale: 2.0,
+            currentPosition: Offset.zero,
+            viewport: viewport,
+            imageSize: wideImage,
+            direction: ReaderDirection.leftToRight,
+            delta: 0,
+          ),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'computeReaderNextPanOffset pans horizontal LTR and RTL overflow before turning',
+      () {
+        const viewport = Size(400, 800);
+        // Contained is 400x200; at scale 4.0 -> 1600x800 -> overflowX = 600, overflowY = 0.
+        const wideImage = Size(1600, 800);
+
+        // LTR starts at left edge (+600), steps by -300 (75% of 400) until -600.
+        var pos = const Offset(600, 0);
+        final ltrSteps = <Offset>[];
+        while (true) {
+          final next = computeReaderNextPanOffset(
+            scale: 4.0,
+            currentPosition: pos,
+            viewport: viewport,
+            imageSize: wideImage,
+            direction: ReaderDirection.leftToRight,
+            delta: 1,
+          );
+          if (next == null) break;
+          ltrSteps.add(next);
+          pos = next;
+        }
+        expect(ltrSteps, const <Offset>[
+          Offset(300, 0),
+          Offset(0, 0),
+          Offset(-300, 0),
+          Offset(-600, 0),
+        ]);
+
+        // Near edge within epsilon returns null immediately.
+        expect(
+          computeReaderNextPanOffset(
+            scale: 4.0,
+            currentPosition: const Offset(-599.0, 0),
+            viewport: viewport,
+            imageSize: wideImage,
+            direction: ReaderDirection.leftToRight,
+            delta: 1,
+          ),
+          isNull,
+        );
+
+        // Backward LTR steps back toward +600.
+        final backLtr = computeReaderNextPanOffset(
+          scale: 4.0,
+          currentPosition: const Offset(-600, 0),
+          viewport: viewport,
+          imageSize: wideImage,
+          direction: ReaderDirection.leftToRight,
+          delta: -1,
+        );
+        expect(backLtr, const Offset(-300, 0));
+
+        // RTL starts at right edge (-600), steps by +300 until +600.
+        var rtlPos = const Offset(-600, 0);
+        final rtlSteps = <Offset>[];
+        while (true) {
+          final next = computeReaderNextPanOffset(
+            scale: 4.0,
+            currentPosition: rtlPos,
+            viewport: viewport,
+            imageSize: wideImage,
+            direction: ReaderDirection.rightToLeft,
+            delta: 1,
+          );
+          if (next == null) break;
+          rtlSteps.add(next);
+          rtlPos = next;
+        }
+        expect(rtlSteps, const <Offset>[
+          Offset(-300, 0),
+          Offset(0, 0),
+          Offset(300, 0),
+          Offset(600, 0),
+        ]);
+
+        // Backward RTL steps back toward -600.
+        expect(
+          computeReaderNextPanOffset(
+            scale: 4.0,
+            currentPosition: const Offset(600, 0),
+            viewport: viewport,
+            imageSize: wideImage,
+            direction: ReaderDirection.rightToLeft,
+            delta: -1,
+          ),
+          const Offset(300, 0),
+        );
+      },
+    );
+
+    test(
+      'computeReaderNextPanOffset pans vertical overflow and 2D overflow across rows',
+      () {
+        const viewport = Size(400, 800);
+        // Contained is 400x800; at scale 2.0 -> 800x1600 -> overflowX = 200, overflowY = 400.
+        const matchingImage = Size(800, 1600);
+
+        // LTR 2D: start at top-left (+200, +400), pan X to -200, then step Y down (-600 clamped to -200) and reset X to +200.
+        final step1 = computeReaderNextPanOffset(
+          scale: 2.0,
+          currentPosition: const Offset(200, 400),
+          viewport: viewport,
+          imageSize: matchingImage,
+          direction: ReaderDirection.leftToRight,
+          delta: 1,
+        );
+        expect(step1, const Offset(-100, 400));
+
+        final step2 = computeReaderNextPanOffset(
+          scale: 2.0,
+          currentPosition: step1!,
+          viewport: viewport,
+          imageSize: matchingImage,
+          direction: ReaderDirection.leftToRight,
+          delta: 1,
+        );
+        expect(step2, const Offset(-200, 400));
+
+        final step3 = computeReaderNextPanOffset(
+          scale: 2.0,
+          currentPosition: step2!,
+          viewport: viewport,
+          imageSize: matchingImage,
+          direction: ReaderDirection.leftToRight,
+          delta: 1,
+        );
+        expect(step3, const Offset(200, -200));
+
+        // Backward from start of row 2 returns to end of row 1.
+        final backRow = computeReaderNextPanOffset(
+          scale: 2.0,
+          currentPosition: step3!,
+          viewport: viewport,
+          imageSize: matchingImage,
+          direction: ReaderDirection.leftToRight,
+          delta: -1,
+        );
+        expect(backRow, const Offset(-200, 400));
+
+        // Top-to-bottom vertical overflow only.
+        const tallImage = Size(
+          600,
+          1800,
+        ); // contained 266.67x800, scale 1.5 -> 400x1200 -> overflowX=0, overflowY=200
+        final ttbForward = computeReaderNextPanOffset(
+          scale: 1.5,
+          currentPosition: const Offset(0, 200),
+          viewport: viewport,
+          imageSize: tallImage,
+          direction: ReaderDirection.topToBottom,
+          delta: 1,
+        );
+        expect(ttbForward, const Offset(0, -200));
+        expect(
+          computeReaderNextPanOffset(
+            scale: 1.5,
+            currentPosition: ttbForward!,
+            viewport: viewport,
+            imageSize: tallImage,
+            direction: ReaderDirection.topToBottom,
+            delta: 1,
+          ),
+          isNull,
+        );
+      },
+    );
   });
 
   group('ReaderScaleType and ReaderZoomStart persistence', () {
@@ -175,18 +404,27 @@ void main() {
       }
     });
 
-    test('persists and reloads scale type and zoom start', () async {
-      await initReaderZoomScale();
-      expect(currentReaderScaleType, ReaderScaleType.fitScreen);
-      expect(currentReaderZoomStart, ReaderZoomStart.automatic);
+    test(
+      'persists and reloads scale type, zoom start, and navigate pan',
+      () async {
+        await initReaderZoomScale();
+        expect(currentReaderScaleType, ReaderScaleType.fitScreen);
+        expect(currentReaderZoomStart, ReaderZoomStart.automatic);
+        expect(currentReaderNavigatePan, isTrue);
 
-      await setReaderScaleType(ReaderScaleType.smartFit);
-      await setReaderZoomStart(ReaderZoomStart.right);
+        await setReaderScaleType(ReaderScaleType.smartFit);
+        await setReaderZoomStart(ReaderZoomStart.right);
+        await setReaderNavigatePan(false);
 
-      await initReaderZoomScale();
-      expect(currentReaderScaleType, ReaderScaleType.smartFit);
-      expect(currentReaderZoomStart, ReaderZoomStart.right);
-    });
+        await initReaderZoomScale();
+        expect(currentReaderScaleType, ReaderScaleType.smartFit);
+        expect(currentReaderZoomStart, ReaderZoomStart.right);
+        expect(currentReaderNavigatePan, isFalse);
+
+        resetReaderScaleConfigForTest();
+        expect(currentReaderNavigatePan, isTrue);
+      },
+    );
   });
 
   group('ReaderScaleType and ReaderZoomStart widgets', () {
@@ -279,6 +517,127 @@ void main() {
             find.text(readerZoomStartInactiveReason(activeType)),
             findsNothing,
           );
+        }
+      },
+    );
+
+    testWidgets(
+      'renders readerNavigatePanSetting and _SettingPanel navigate pan switch',
+      (tester) async {
+        late Directory dir;
+        await tester.runAsync(() async {
+          dir = await Directory.systemTemp.createTemp('wnacg_nav_pan_');
+          await initStorage(root: dir.path);
+          await initHost();
+          await initRestorablePreferenceConfigs();
+          await setNoReaderAnime(true);
+          await setReaderType(ReaderType.gallery);
+          await loadAppearance();
+          await saveReduceAnimations(true);
+        });
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: ListView(children: <Widget>[readerNavigatePanSetting()]),
+              ),
+            ),
+          );
+          expect(find.text('缩放时先平移再翻页'), findsOneWidget);
+          expect(currentReaderNavigatePan, isTrue);
+
+          await tester.tap(
+            find.byKey(const ValueKey<String>('settings_reader_navigate_pan')),
+          );
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pumpAndSettle();
+          expect(currentReaderNavigatePan, isFalse);
+
+          // Open ComicReaderScreen _SettingPanel and toggle back on.
+          await tester.pumpWidget(
+            MaterialApp(
+              home: ComicReaderScreen(
+                comic: const ComicSimple(
+                  id: 951,
+                  title: '缩放平移测试',
+                  cover: 'wnacg-download://cover-951',
+                  favouriteId: 0,
+                ),
+                fullScreenOnInit: false,
+                loadResult: () async => ComicPagesResult(
+                  pages: const <ComicPage>[
+                    ComicPage(caption: 'P1', url: 'wnacg-download://p1'),
+                    ComicPage(caption: 'P2', url: 'wnacg-download://p2'),
+                  ],
+                ),
+              ),
+            ),
+          );
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 60)),
+          );
+          await tester.pumpAndSettle();
+
+          await tester.tap(find.byTooltip('更多'));
+          await tester.pumpAndSettle();
+
+          final panTile = find.byKey(
+            const ValueKey<String>('reader_setting_navigate_pan'),
+          );
+          const tabKeys = <String>[
+            'reader_setting_tab_layout',
+            'reader_setting_tab_display',
+            'reader_setting_tab_controls',
+          ];
+          var foundPanTile = false;
+          for (var i = 0; i < tabKeys.length; i++) {
+            final scrollable = find.descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            );
+            try {
+              await tester.scrollUntilVisible(
+                panTile,
+                180,
+                scrollable: scrollable.last,
+                maxScrolls: 20,
+              );
+              await tester.pumpAndSettle();
+              foundPanTile = true;
+              break;
+            } catch (_) {
+              if (i + 1 < tabKeys.length) {
+                final nextTab = find.byKey(ValueKey<String>(tabKeys[i + 1]));
+                if (nextTab.evaluate().isNotEmpty) {
+                  await tester.tap(nextTab);
+                  await tester.pumpAndSettle();
+                }
+              }
+            }
+          }
+          expect(foundPanTile, isTrue);
+          expect(panTile, findsOneWidget);
+
+          await tester.tap(
+            find.descendant(of: panTile, matching: find.byType(Switch)),
+          );
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pumpAndSettle();
+          expect(currentReaderNavigatePan, isTrue);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            resetReaderScaleConfigForTest();
+            await closeStorage();
+            if (dir.existsSync()) {
+              await dir.delete(recursive: true);
+            }
+          });
         }
       },
     );

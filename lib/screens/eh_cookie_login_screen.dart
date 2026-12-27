@@ -615,16 +615,18 @@ class _EhCookieLoginScreenState extends State<EhCookieLoginScreen> {
                       const Text(
                         '在页面里登录论坛账号，完成后点右上角『完成』。若卡在 Cloudflare 验证，可一键改用手动导入 Cookie。',
                       ),
-                      const SizedBox(height: 6),
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: OutlinedButton.icon(
-                          key: ehCookieLoginSwitchManualKey,
-                          onPressed: _saving ? null : _switchToManualImport,
-                          icon: const Icon(Icons.paste, size: 18),
-                          label: const Text('改用手动导入 Cookie'),
+                      if (_recovery.httpError == null) ...[
+                        const SizedBox(height: 6),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: OutlinedButton.icon(
+                            key: ehCookieLoginSwitchManualKey,
+                            onPressed: _saving ? null : _switchToManualImport,
+                            icon: const Icon(Icons.paste, size: 18),
+                            label: const Text('改用手动导入 Cookie'),
+                          ),
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),

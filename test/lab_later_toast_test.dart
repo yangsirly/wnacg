@@ -100,6 +100,37 @@ class _LocalShelfRepository implements ShelfRepository {
   @override
   Future<Map<int, ShelfMarker>> clearAllMarkers() =>
       controller.clearAllMarkers();
+
+  @override
+  Future<ShelfBatchLaterMutationResult> setReadLaterBatch(
+    Iterable<int> comicIds,
+    bool readLater, {
+    Map<int, String> titleSnapshots = const <int, String>{},
+  }) => controller.setLaterBatch(
+        comicIds,
+        readLater,
+        titleSnapshots: titleSnapshots,
+      );
+
+  @override
+  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
+    ShelfBatchLaterMutationResult mutation,
+  ) => controller.undoBatchLaterMutation(mutation);
+
+  @override
+  Future<Map<int, ShelfMarker>> updateTagsBatch(
+    Iterable<int> comicIds, {
+    Iterable<String> addTags = const <String>[],
+    Iterable<String> removeTags = const <String>[],
+  }) => controller.updateTagsBatch(
+        comicIds,
+        addTags: addTags,
+        removeTags: removeTags,
+      );
+
+  @override
+  Future<Map<int, ShelfMarker>> removeMarkersBatch(Iterable<int> comicIds) =>
+      controller.removeMarkersBatch(comicIds);
 }
 
 Widget _buildHostApp({

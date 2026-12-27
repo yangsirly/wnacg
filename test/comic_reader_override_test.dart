@@ -425,13 +425,10 @@ void main() {
         );
         await tester.pump();
 
-        // Pick "从右到左" direction for Comic A.
-        await tester.tap(find.text('阅读方向'));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 400));
+        // Pick "从右到左" direction for Comic A via inline SegmentedButton.
         await tester.tap(
           find.descendant(
-            of: find.byType(AlertDialog),
+            of: find.byType(SegmentedButton<ReaderDirection>),
             matching: find.text('从右到左'),
           ),
         );
@@ -538,19 +535,16 @@ void main() {
           findsOneWidget,
         );
 
-        // Switch to "全局默认", change global direction to "从左到右".
+        // Switch to "全局默认", change global direction to "从左到右" via inline SegmentedButton.
         await tester.tap(
           find.byKey(
             const ValueKey<String>('reader_setting_scope_global_default'),
           ),
         );
         await tester.pump();
-        await tester.tap(find.text('阅读方向'));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 400));
         await tester.tap(
           find.descendant(
-            of: find.byType(AlertDialog),
+            of: find.byType(SegmentedButton<ReaderDirection>),
             matching: find.text('从左到右'),
           ),
         );
@@ -696,17 +690,17 @@ void main() {
         final cardFinder = find.byKey(
           const ValueKey<String>('reader_setting_scoped_card'),
         );
-        final globalHeaderFinder = find.byKey(
-          const ValueKey<String>('reader_setting_global_header'),
+        final tabBarFinder = find.byKey(
+          const ValueKey<String>('reader_setting_tab_bar'),
         );
         final dragHandleFinder = find.byKey(
           const ValueKey<String>('reader_setting_drag_handle'),
         );
         expect(cardFinder, findsOneWidget);
-        expect(globalHeaderFinder, findsOneWidget);
+        expect(tabBarFinder, findsOneWidget);
         expect(dragHandleFinder, findsOneWidget);
 
-        // Direction & mode are inside the scoped card; global trim & others are outside.
+        // Direction & mode are inside the scoped card; global trim & preview are outside.
         expect(
           find.descendant(of: cardFinder, matching: find.text('阅读方向')),
           findsOneWidget,
@@ -723,11 +717,15 @@ void main() {
           findsNothing,
         );
         expect(
-          find.descendant(of: cardFinder, matching: find.text('预览当前页图片')),
+          find.descendant(of: cardFinder, matching: find.text('预览当前图片')),
           findsNothing,
         );
 
-        // Scroll down to verify ReaderTrimSetting is below the global header.
+        // Switch to 显示 tab and verify ReaderTrimSetting is in the Display tab.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_setting_tab_display')),
+        );
+        await tester.pumpAndSettle();
         final listView = find.descendant(
           of: find.byKey(const ValueKey<String>('reader_setting_sheet')),
           matching: find.byType(ListView),

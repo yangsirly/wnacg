@@ -1,4 +1,6 @@
 import 'dart:async';
+import '../backend/cloud_sync/cloud_sync_binding.dart'
+    show reloadCloudSyncAfterLoginCheck;
 import '../backend/downloads.dart' show resumeDownloads;
 import 'package:flutter/material.dart';
 import 'package:wnacg/configs/doh.dart';
@@ -55,6 +57,7 @@ class _InitScreenState extends State<InitScreen> {
     unawaited(
       Future<void>.sync(() async {
         await initLogin();
+        await reloadCloudSyncAfterLoginCheck();
       }).catchError((Object error) {
         debugPrint('Login check failed: ${error.runtimeType}');
       }),

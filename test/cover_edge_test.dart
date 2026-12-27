@@ -2,7 +2,8 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:wnacg/backend/storage.dart' show closeStorage, initStorage;
+import 'package:wnacg/backend/storage.dart'
+    show closeStorage, initStorage, writeProperty;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/pager_column_number.dart';
 import 'package:wnacg/configs/pager_view_mode.dart';
@@ -14,6 +15,7 @@ void main() {
   setUpAll(() async {
     storageRoot = await Directory.systemTemp.createTemp('cover-edge-test-');
     await initStorage(root: storageRoot.path);
+    await writeProperty('pager_view_mode', PagerViewMode.cover.toString());
     await initPagerColumnCount();
     await initPagerViewMode();
   });
@@ -32,10 +34,7 @@ void main() {
     favouriteId: 0,
   );
 
-  Widget buildList({
-    List<ComicSimple>? selected,
-    bool showViewedMark = false,
-  }) {
+  Widget buildList({List<ComicSimple>? selected, bool showViewedMark = false}) {
     return MaterialApp(
       home: Scaffold(
         body: SizedBox(
@@ -52,13 +51,15 @@ void main() {
     );
   }
 
-  testWidgets('compact cover clips to Card shape and retains viewed badge',
-      (tester) async {
+  testWidgets('compact cover clips to Card shape and retains viewed badge', (
+    tester,
+  ) async {
     await tester.pumpWidget(buildList(showViewedMark: true));
 
     final card = tester.widget<Card>(find.byType(Card));
     final grid = tester.widget<GridView>(find.byType(GridView));
-    final delegate = grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+    final delegate =
+        grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
     expect(card.clipBehavior, Clip.antiAlias);
     // The supported compact grid default is three columns; legacy 4+ values
     // are normalized rather than reintroduced by the cover view.
@@ -66,8 +67,9 @@ void main() {
     expect(find.byIcon(Icons.visibility), findsOneWidget);
   });
 
-  testWidgets('compact cover selection indicator remains visible',
-      (tester) async {
+  testWidgets('compact cover selection indicator remains visible', (
+    tester,
+  ) async {
     final selected = <ComicSimple>[];
     await tester.pumpWidget(buildList(selected: selected));
 

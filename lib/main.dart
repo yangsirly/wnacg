@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_binding.dart'
+    show initCloudSyncAtStartup, registerCloudSyncWriteHooks;
+import 'package:wnacg/backend/diagnostic_log.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/screens/components/mouse_and_touch_scroll_behavior.dart';
@@ -23,12 +26,15 @@ Future<void> bootstrapApp({
   Key? appKey,
 }) async {
   WidgetsFlutterBinding.ensureInitialized();
+  installDiagnosticErrorHandlers();
   registerFolderTagCheckpointAccountHooks();
+  registerCloudSyncWriteHooks();
   Future<void> ensureStorage() => _initAppStorage(storageRoot: storageRoot);
   var storageReady = false;
   try {
     await ensureStorage();
     storageReady = true;
+    await diagnosticLog.attachStorage();
   } catch (error, stack) {
     FlutterError.reportError(
       FlutterErrorDetails(
@@ -38,6 +44,9 @@ Future<void> bootstrapApp({
         context: ErrorDescription('while initializing local storage'),
       ),
     );
+  }
+  if (storageReady) {
+    unawaited(initCloudSyncAtStartup());
   }
   if (manageDesktopWindow && _isDesktopPlatform) {
     await _restoreDesktopWindow(loadSavedBounds: storageReady);

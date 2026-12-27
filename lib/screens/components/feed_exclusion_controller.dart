@@ -11,6 +11,7 @@ import 'package:wnacg/lab/discover/discover_store.dart';
 import 'package:wnacg/lab/discover/feed_exclusions.dart';
 import 'package:wnacg/lab/discover/recommend_preference_bridge.dart';
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
+import 'package:wnacg/lab/recommend/discovery_state_store.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 
 class _LoadedScopeData {
@@ -27,64 +28,146 @@ class _LoadedScopeData {
   });
 }
 
-/// Shared feed-exclusion state controller for Updates ([BrowserScreen]) and
-/// Ranking ([RankScreen]).
+class _ScopeEvaluationState {
+  final Set<int> seenIds;
+  final Set<int> excludedIds;
+  final Set<ComicSimple> excludedUnknownIdComics;
+  int hiddenCount;
+  bool metadataStale = false;
+
+  _ScopeEvaluationState({
+    required this.seenIds,
+    required this.excludedIds,
+    required this.excludedUnknownIdComics,
+    required this.hiddenCount,
+  });
+
+  factory _ScopeEvaluationState.empty() => _ScopeEvaluationState(
+    seenIds: <int>{},
+    excludedIds: <int>{},
+    excludedUnknownIdComics: <ComicSimple>{},
+    hiddenCount: 0,
+  );
+
+  bool isExcluded(ComicSimple comic) => comic.id > 0
+      ? excludedIds.contains(comic.id)
+      : excludedUnknownIdComics.contains(comic);
+}
+
+/// Shared feed-exclusion state controller for Home ([HomeScreen]), Updates
+/// ([BrowserScreen]), and Ranking ([RankScreen]).
 ///
-/// Evaluates exclusion rules locally and read-only over loaded [ComicPager]
-/// items, tracks hidden counts per scope (e.g., Updates feed or each Ranking
+/// Evaluates exclusion rules locally and read-only over loaded feed items,
+/// tracks hidden counts per scope (e.g., Home, Updates feed, or each Ranking
 /// period tab), manages the per-tab temporary show-all toggle, and listens to
 /// [labTagRecommendController], [discoverFeedExclusionsOptIn],
 /// [discoverEnabled], and [discoverFeedRuleCache.version] so mounted feeds
 /// re-filter immediately in memory with zero extra network requests.
 class FeedExclusionController extends ChangeNotifier {
   final DiscoverSource source;
+  final List<DiscoverSource> sources;
   final TagRecommendController _recommendController;
   final DiscoverFilterMetadataIndex? _metadataIndex;
+  final DiscoverFilterMetadataIndex Function()? _metadataIndexProvider;
   final ComicTagCache? _tagCache;
+  final ComicTagCache? Function()? _tagCacheProvider;
+  final bool Function() _discoverFeedExclusionsEnabledReader;
+  final Future<DiscoverRuleSet> Function(DiscoverSource source)
+  _loadSourceRules;
+  final Future<BridgedRecommendPreferences> Function() _loadBridgedPreferences;
+  final Future<DiscoverTextMatcher> Function() _ensureMatcherLoaded;
   final int _maxMetadataCacheEntries;
 
   DiscoverRuleSet _activeExclusions = DiscoverRuleSet.empty;
   DiscoverTextMatcher _matcher = discoverMatcherProvider.current;
+  late PreparedDiscoverExclusionRules _preparedRules = _matcher
+      .prepareExclusionRules(_activeExclusions);
   bool _hasActiveExclusions = false;
   bool _showAllExcluded = false;
   int _filterRevision = 0;
   int _refreshGeneration = 0;
   bool _disposed = false;
 
+  int _debugEvaluatedComicCount = 0;
+  int _debugScopeEvaluationCount = 0;
+
   final LinkedHashMap<String, DiscoverDetailMetadata> _metadataCache =
       LinkedHashMap<String, DiscoverDetailMetadata>();
   final Map<String, _LoadedScopeData> _loadedByScope =
       <String, _LoadedScopeData>{};
-  final Map<String, FeedExclusionEvaluation> _evaluationsByScope =
-      <String, FeedExclusionEvaluation>{};
+  final Map<String, _ScopeEvaluationState> _evaluationsByScope =
+      <String, _ScopeEvaluationState>{};
   final Map<String, ({int revision, bool Function(ComicSimple) filter})>
   _itemFilterCache =
       <String, ({int revision, bool Function(ComicSimple) filter})>{};
 
   FeedExclusionController({
     required this.source,
+    List<DiscoverSource>? sources,
     TagRecommendController? recommendController,
     DiscoverFilterMetadataIndex? metadataIndex,
+    DiscoverFilterMetadataIndex Function()? metadataIndexProvider,
     ComicTagCache? tagCache,
+    ComicTagCache? Function()? tagCacheProvider,
+    bool Function()? discoverFeedExclusionsEnabledReader,
+    Future<DiscoverRuleSet> Function(DiscoverSource source)? loadSourceRules,
+    Future<BridgedRecommendPreferences> Function()? loadBridgedPreferences,
+    Future<DiscoverTextMatcher> Function()? ensureMatcherLoaded,
     int maxMetadataCacheEntries = 600,
-  }) : _recommendController = recommendController ?? labTagRecommendController,
+  }) : sources = List<DiscoverSource>.unmodifiable(
+         sources == null || sources.isEmpty
+             ? <DiscoverSource>[source]
+             : sources,
+       ),
+       _recommendController = recommendController ?? labTagRecommendController,
        _metadataIndex = metadataIndex,
+       _metadataIndexProvider = metadataIndexProvider,
        _tagCache = tagCache,
+       _tagCacheProvider = tagCacheProvider,
+       _discoverFeedExclusionsEnabledReader =
+           discoverFeedExclusionsEnabledReader ??
+           (() => discoverFeedExclusionsEnabled),
+       _loadSourceRules =
+           loadSourceRules ??
+           ((s) => discoverFeedRuleCache.load(
+             s,
+             () => discoverRuleRepository.load(s),
+           )),
+       _loadBridgedPreferences =
+           loadBridgedPreferences ??
+           (() => recommendPreferenceBridge.loadForFiltering()),
+       _ensureMatcherLoaded =
+           ensureMatcherLoaded ??
+           (() => discoverMatcherProvider.ensureLoaded()),
        _maxMetadataCacheEntries = maxMetadataCacheEntries {
     _recommendController.addListener(_onPreferencesChanged);
     discoverFeedExclusionsOptIn.addListener(_onPreferencesChanged);
     discoverEnabled.addListener(_onPreferencesChanged);
     discoverFeedRuleCache.version.addListener(_onPreferencesChanged);
+    DiscoveryStateStore.changes.addListener(_onPreferencesChanged);
+  }
+
+  /// Total number of comic rule evaluations performed since construction or
+  /// [debugResetEvaluationCountersForTest].
+  @visibleForTesting
+  int get debugEvaluatedComicCount => _debugEvaluatedComicCount;
+
+  /// Total number of full scope evaluations performed since construction or
+  /// [debugResetEvaluationCountersForTest].
+  @visibleForTesting
+  int get debugScopeEvaluationCount => _debugScopeEvaluationCount;
+
+  /// Resets test instrumentation counters.
+  @visibleForTesting
+  void debugResetEvaluationCountersForTest() {
+    _debugEvaluatedComicCount = 0;
+    _debugScopeEvaluationCount = 0;
   }
 
   bool get showAllExcluded => _showAllExcluded;
-  bool get hasActiveExclusions => _hasActiveExclusions;
 
   int hiddenCountFor(String scopeKey) =>
       _evaluationsByScope[scopeKey]?.hiddenCount ?? 0;
-
-  bool shouldShowStatusStripFor(String scopeKey) =>
-      hiddenCountFor(scopeKey) > 0 || _showAllExcluded;
 
   /// Returns the [ComicPager.itemFilter] closure for [scopeKey], or `null`
   /// when exclusions are inactive or temporary show-all is enabled.
@@ -108,17 +191,19 @@ class FeedExclusionController extends ChangeNotifier {
         return !eval.isExcluded(comic);
       }
       final scope = _loadedByScope[scopeKey];
-      final single = evaluateLoadedFeedExclusionsSync(
+      final item = DiscoverLoadedItem(
         origin: scope?.origin ?? '',
         source: source,
-        comics: <ComicSimple>[comic],
-        exclusions: _activeExclusions,
-        matcher: _matcher,
-        metadata: _metadataCache,
         channelKey: scope?.channelKey ?? '',
         channelLabel: scope?.channelLabel ?? '',
+        page: 1,
+        comic: comic,
       );
-      return !single.isExcluded(comic);
+      return !_matcher.isItemExcludedPrepared(
+        item: item,
+        prepared: _preparedRules,
+        metadata: _metadataCache,
+      );
     }
 
     _itemFilterCache[scopeKey] = (revision: revision, filter: filter);
@@ -211,14 +296,17 @@ class FeedExclusionController extends ChangeNotifier {
     if (!loaded.active) {
       return;
     }
-    final matcher = await discoverMatcherProvider.ensureLoaded();
+    final matcher = await _ensureMatcherLoaded();
     if (_disposed ||
         generation != _refreshGeneration ||
         (isStillCurrent != null && !isStillCurrent())) {
       return;
     }
     final matcherChanged = !identical(_matcher, matcher);
-    _matcher = matcher;
+    if (matcherChanged) {
+      _matcher = matcher;
+      _rebuildPreparedRules();
+    }
     if (comics.isNotEmpty) {
       final items = <DiscoverLoadedItem>[
         for (final comic in comics)
@@ -236,8 +324,8 @@ class FeedExclusionController extends ChangeNotifier {
         origin: origin,
         items: items,
         rules: loaded.exclusions,
-        index: _metadataIndex,
-        tagCache: _tagCache,
+        index: _resolveMetadataIndex(),
+        tagCache: _resolveTagCache(),
       );
       if (_disposed ||
           generation != _refreshGeneration ||
@@ -265,23 +353,42 @@ class FeedExclusionController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
-    final previousHidden = hiddenCountFor(scopeKey);
-    final previousEval = _evaluationsByScope[scopeKey];
-    _loadedByScope[scopeKey] = _LoadedScopeData(
+    final previousScope = _loadedByScope[scopeKey];
+    final previousState = _evaluationsByScope[scopeKey];
+    final nextScope = _LoadedScopeData(
       origin: origin,
       channelKey: channelKey,
       channelLabel: channelLabel,
       comics: comics,
     );
-    final nextEval = _evaluateScope(_loadedByScope[scopeKey]!);
-    _evaluationsByScope[scopeKey] = nextEval;
+    _loadedByScope[scopeKey] = nextScope;
+
+    if (previousScope != null &&
+        previousState != null &&
+        !previousState.metadataStale &&
+        _isAppendOnlyUpdate(previousScope, nextScope)) {
+      final addedHidden = _evaluateIncremental(
+        scope: nextScope,
+        state: previousState,
+        startIndex: previousScope.comics.length,
+      );
+      if (addedHidden > 0) {
+        _bumpFilterRevision();
+        notifyListeners();
+      }
+      return;
+    }
+
+    final previousHidden = previousState?.hiddenCount ?? 0;
+    final nextState = _evaluateScopeFull(nextScope);
+    _evaluationsByScope[scopeKey] = nextState;
     final evalChanged =
-        previousHidden != nextEval.hiddenCount ||
-        previousEval == null ||
-        !setEquals(previousEval.excludedIds, nextEval.excludedIds) ||
+        previousHidden != nextState.hiddenCount ||
+        previousState == null ||
+        !setEquals(previousState.excludedIds, nextState.excludedIds) ||
         !setEquals(
-          previousEval.excludedUnknownIdComics,
-          nextEval.excludedUnknownIdComics,
+          previousState.excludedUnknownIdComics,
+          nextState.excludedUnknownIdComics,
         );
     if (evalChanged) {
       _bumpFilterRevision();
@@ -307,7 +414,7 @@ class FeedExclusionController extends ChangeNotifier {
     if (_disposed || generation != _refreshGeneration) {
       return;
     }
-    _applyRuleState(loaded);
+    _applyRuleState(loaded, reevaluate: false);
     if (!loaded.active) {
       if (_showAllExcluded) {
         _showAllExcluded = false;
@@ -317,68 +424,108 @@ class FeedExclusionController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    final matcher = await discoverMatcherProvider.ensureLoaded();
+    final matcher = await _ensureMatcherLoaded();
     if (_disposed || generation != _refreshGeneration) {
       return;
     }
-    _matcher = matcher;
-    final scopesSnapshot = Map<String, _LoadedScopeData>.of(_loadedByScope);
-    for (final scope in scopesSnapshot.values) {
-      if (scope.comics.isEmpty) {
-        continue;
-      }
-      final items = <DiscoverLoadedItem>[
-        for (final comic in scope.comics)
-          DiscoverLoadedItem(
-            origin: scope.origin,
-            source: source,
-            channelKey: scope.channelKey,
-            channelLabel: scope.channelLabel,
-            page: 1,
-            comic: comic,
-          ),
-      ];
-      final hydrated = await loadDiscoverFilterMetadata(
-        enabled: true,
-        origin: scope.origin,
-        items: items,
-        rules: loaded.exclusions,
-        index: _metadataIndex,
-        tagCache: _tagCache,
-      );
+    if (!identical(_matcher, matcher)) {
+      _matcher = matcher;
+      _rebuildPreparedRules();
+    }
+    final scopesToHydrate = _loadedByScope.values
+        .where((scope) => scope.comics.isNotEmpty)
+        .toList(growable: false);
+    if (scopesToHydrate.isNotEmpty) {
+      final hydratedMaps =
+          await Future.wait<Map<String, DiscoverDetailMetadata>>([
+            for (final scope in scopesToHydrate)
+              loadDiscoverFilterMetadata(
+                enabled: true,
+                origin: scope.origin,
+                items: <DiscoverLoadedItem>[
+                  for (final comic in scope.comics)
+                    DiscoverLoadedItem(
+                      origin: scope.origin,
+                      source: source,
+                      channelKey: scope.channelKey,
+                      channelLabel: scope.channelLabel,
+                      page: 1,
+                      comic: comic,
+                    ),
+                ],
+                rules: loaded.exclusions,
+                index: _resolveMetadataIndex(),
+                tagCache: _resolveTagCache(),
+              ),
+          ]);
       if (_disposed || generation != _refreshGeneration) {
         return;
       }
-      _mergeMetadata(hydrated);
+      for (final hydrated in hydratedMaps) {
+        _mergeMetadata(hydrated);
+      }
     }
     _reevaluateAllScopes();
     _bumpFilterRevision();
     notifyListeners();
   }
 
-  Future<({bool active, DiscoverRuleSet exclusions})> _loadRuleState() async {
-    DiscoverRuleSet rules = DiscoverRuleSet.empty;
-    if (discoverFeedExclusionsEnabled) {
-      try {
-        rules = await discoverFeedRuleCache.load(
-          source,
-          () => discoverRuleRepository.load(source),
-        );
-      } catch (_) {
-        rules = DiscoverRuleSet.empty;
+  DiscoverFilterMetadataIndex? _resolveMetadataIndex() =>
+      _metadataIndex ?? _metadataIndexProvider?.call();
+
+  ComicTagCache? _resolveTagCache() => _tagCache ?? _tagCacheProvider?.call();
+
+  DiscoverRuleSet _combineSourceRules(
+    Map<DiscoverSource, DiscoverRuleSet> perSource,
+  ) {
+    if (sources.length == 1) {
+      return perSource[sources.first] ?? DiscoverRuleSet.empty;
+    }
+    final merged = <DiscoverRule>[];
+    for (final s in sources) {
+      final ruleSet = perSource[s] ?? DiscoverRuleSet.empty;
+      for (final rule in ruleSet.rules) {
+        if (rule.kind != DiscoverRuleKind.exclude &&
+            rule.kind != DiscoverRuleKind.keepException) {
+          continue;
+        }
+        merged.add(rule.copyWith(id: '${s.id}:${rule.id}'));
       }
     }
-    final bridged = await recommendPreferenceBridge.loadForFiltering();
-    final effectiveRules = discoverFeedExclusionsEnabled
-        ? rules
-        : DiscoverRuleSet.empty;
-    final effectiveMetadataIndex = _metadataIndex ?? discoverFilterMetadata;
-    effectiveMetadataIndex.setRules(source, effectiveRules);
+    return DiscoverRuleSet(merged);
+  }
+
+  Future<({bool active, DiscoverRuleSet exclusions})> _loadRuleState() async {
+    final perSourceRules = <DiscoverSource, DiscoverRuleSet>{};
+    if (_discoverFeedExclusionsEnabledReader()) {
+      for (final s in sources) {
+        try {
+          perSourceRules[s] = await _loadSourceRules(s);
+        } catch (_) {
+          perSourceRules[s] = DiscoverRuleSet.empty;
+        }
+      }
+    } else {
+      for (final s in sources) {
+        perSourceRules[s] = DiscoverRuleSet.empty;
+      }
+    }
+    final bridged = await _loadBridgedPreferences();
+    final discoverActive = _discoverFeedExclusionsEnabledReader();
+    final effectiveMetadataIndex =
+        _resolveMetadataIndex() ?? discoverFilterMetadata;
+    final effectivePerSource = <DiscoverSource, DiscoverRuleSet>{};
+    for (final s in sources) {
+      final effective = discoverActive
+          ? (perSourceRules[s] ?? DiscoverRuleSet.empty)
+          : DiscoverRuleSet.empty;
+      effectivePerSource[s] = effective;
+      effectiveMetadataIndex.setRules(s, effective);
+    }
     effectiveMetadataIndex.setBridgedNeedsMetadata(bridged.needsTagMetadata);
-    final active = feedExclusionsActiveFor(
-      discoverRules: effectiveRules,
-      bridgedPreferences: bridged,
-    );
+    final effectiveRules = _combineSourceRules(effectivePerSource);
+    final active =
+        (discoverActive && effectiveRules.hasExcludes) || bridged.hasExclusions;
     final exclusions = active
         ? buildFeedExclusionRuleSet(
             rules: effectiveRules,
@@ -388,7 +535,10 @@ class FeedExclusionController extends ChangeNotifier {
     return (active: active, exclusions: exclusions);
   }
 
-  void _applyRuleState(({bool active, DiscoverRuleSet exclusions}) loaded) {
+  void _applyRuleState(
+    ({bool active, DiscoverRuleSet exclusions}) loaded, {
+    bool reevaluate = true,
+  }) {
     final changed =
         _hasActiveExclusions != loaded.active ||
         !listEquals(_activeExclusions.rules, loaded.exclusions.rules);
@@ -398,41 +548,156 @@ class FeedExclusionController extends ChangeNotifier {
       _showAllExcluded = false;
     }
     if (changed) {
-      _reevaluateAllScopes();
-      _bumpFilterRevision();
-      notifyListeners();
+      _rebuildPreparedRules();
+      if (reevaluate) {
+        _reevaluateAllScopes();
+        _bumpFilterRevision();
+        notifyListeners();
+      }
     }
   }
 
-  FeedExclusionEvaluation _evaluateScope(_LoadedScopeData scope) {
-    if (!_hasActiveExclusions || scope.comics.isEmpty) {
-      return FeedExclusionEvaluation.empty;
+  void _rebuildPreparedRules() {
+    _preparedRules = _hasActiveExclusions
+        ? _matcher.prepareExclusionRules(_activeExclusions)
+        : _matcher.prepareExclusionRules(DiscoverRuleSet.empty);
+  }
+
+  bool _isAppendOnlyUpdate(_LoadedScopeData previous, _LoadedScopeData next) {
+    if (previous.origin != next.origin ||
+        previous.channelKey != next.channelKey ||
+        previous.channelLabel != next.channelLabel) {
+      return false;
     }
-    return evaluateLoadedFeedExclusionsSync(
-      origin: scope.origin,
-      source: source,
-      comics: scope.comics,
-      exclusions: _activeExclusions,
-      matcher: _matcher,
-      metadata: _metadataCache,
-      channelKey: scope.channelKey,
-      channelLabel: scope.channelLabel,
-    );
+    final prevComics = previous.comics;
+    final nextComics = next.comics;
+    if (prevComics.isEmpty || nextComics.length <= prevComics.length) {
+      return false;
+    }
+    for (var i = 0; i < prevComics.length; i++) {
+      final prevComic = prevComics[i];
+      final nextComic = nextComics[i];
+      if (!identical(prevComic, nextComic) && prevComic != nextComic) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  int _evaluateIncremental({
+    required _LoadedScopeData scope,
+    required _ScopeEvaluationState state,
+    required int startIndex,
+  }) {
+    if (!_hasActiveExclusions ||
+        _preparedRules.isEmpty ||
+        startIndex >= scope.comics.length) {
+      return 0;
+    }
+    var addedHidden = 0;
+    for (var i = startIndex; i < scope.comics.length; i++) {
+      final comic = scope.comics[i];
+      if (comic.id > 0) {
+        if (!state.seenIds.add(comic.id)) {
+          if (state.excludedIds.contains(comic.id)) {
+            state.hiddenCount++;
+            addedHidden++;
+          }
+          continue;
+        }
+        _debugEvaluatedComicCount++;
+        final item = DiscoverLoadedItem(
+          origin: scope.origin,
+          source: source,
+          channelKey: scope.channelKey,
+          channelLabel: scope.channelLabel,
+          page: 1,
+          comic: comic,
+        );
+        if (_matcher.isItemExcludedPrepared(
+          item: item,
+          prepared: _preparedRules,
+          metadata: _metadataCache,
+        )) {
+          state.excludedIds.add(comic.id);
+          state.hiddenCount++;
+          addedHidden++;
+        }
+      } else {
+        _debugEvaluatedComicCount++;
+        final item = DiscoverLoadedItem(
+          origin: scope.origin,
+          source: source,
+          channelKey: scope.channelKey,
+          channelLabel: scope.channelLabel,
+          page: 1,
+          comic: comic,
+        );
+        if (_matcher.isItemExcludedPrepared(
+          item: item,
+          prepared: _preparedRules,
+          metadata: _metadataCache,
+        )) {
+          state.excludedUnknownIdComics.add(comic);
+          state.hiddenCount++;
+          addedHidden++;
+        }
+      }
+    }
+    return addedHidden;
+  }
+
+  _ScopeEvaluationState _evaluateScopeFull(_LoadedScopeData scope) {
+    _debugScopeEvaluationCount++;
+    final state = _ScopeEvaluationState.empty();
+    if (!_hasActiveExclusions ||
+        _preparedRules.isEmpty ||
+        scope.comics.isEmpty) {
+      return state;
+    }
+    _evaluateIncremental(scope: scope, state: state, startIndex: 0);
+    return state;
   }
 
   void _reevaluateAllScopes() {
     for (final entry in _loadedByScope.entries) {
-      _evaluationsByScope[entry.key] = _evaluateScope(entry.value);
+      _evaluationsByScope[entry.key] = _evaluateScopeFull(entry.value);
     }
   }
 
   void _mergeMetadata(Map<String, DiscoverDetailMetadata> hydrated) {
+    if (hydrated.isEmpty) {
+      return;
+    }
+    final updatedIdsByOrigin = <String, Set<int>>{};
     for (final entry in hydrated.entries) {
       _metadataCache.remove(entry.key);
       _metadataCache[entry.key] = entry.value;
+      final hashIndex = entry.key.lastIndexOf('#');
+      if (hashIndex > 0 && hashIndex + 1 < entry.key.length) {
+        final comicId = int.tryParse(entry.key.substring(hashIndex + 1));
+        if (comicId != null && comicId > 0) {
+          final origin = entry.key.substring(0, hashIndex);
+          (updatedIdsByOrigin[origin] ??= <int>{}).add(comicId);
+        }
+      }
     }
     while (_metadataCache.length > _maxMetadataCacheEntries) {
       _metadataCache.remove(_metadataCache.keys.first);
+    }
+    if (updatedIdsByOrigin.isNotEmpty) {
+      for (final entry in _loadedByScope.entries) {
+        final updatedIds = updatedIdsByOrigin[entry.value.origin];
+        if (updatedIds == null) continue;
+        final state = _evaluationsByScope[entry.key];
+        if (state == null || state.metadataStale) continue;
+        for (final id in updatedIds) {
+          if (state.seenIds.contains(id)) {
+            state.metadataStale = true;
+            break;
+          }
+        }
+      }
     }
   }
 
@@ -451,6 +716,7 @@ class FeedExclusionController extends ChangeNotifier {
     discoverFeedExclusionsOptIn.removeListener(_onPreferencesChanged);
     discoverEnabled.removeListener(_onPreferencesChanged);
     discoverFeedRuleCache.version.removeListener(_onPreferencesChanged);
+    DiscoveryStateStore.changes.removeListener(_onPreferencesChanged);
     super.dispose();
   }
 }

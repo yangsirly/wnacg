@@ -11,7 +11,6 @@ import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/recommend/wide_detail_enrichment.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_plan.dart';
-import 'package:wnacg/lab/recommend/wide_discovery_rank.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_session.dart';
 
 class _MemoryKv implements RecommendKvStore {
@@ -663,19 +662,25 @@ void main() {
         };
         expect(res.excludedIds, contains(5));
         expect(byId.containsKey(5), isFalse);
+        // DiscoveryPick.score stays unboosted in Stage-2 (matching Stage-1);
+        // creator boosts apply only to ordering priority and matchedCreators.
         expect(byId[1]!.score, closeTo(1.0, 1e-6));
-        expect(
-          byId[2]!.score,
-          closeTo(1.0 + wideCreatorWatchMarkerBoost, 1e-6),
-        );
-        expect(byId[3]!.score, closeTo(1.0 + wideCreatorWatchTitleBoost, 1e-6));
+        expect(byId[2]!.score, closeTo(1.0, 1e-6));
+        expect(byId[3]!.score, closeTo(1.0, 1e-6));
         expect(byId[4]!.score, lessThan(0.0));
-        expect(res.picks.first.comic.id, 2);
+        expect(byId[1]!.matchedCreators, isEmpty);
+        expect(byId[2]!.matchedCreators, equals(const <String>['Kuro']));
+        expect(byId[3]!.matchedCreators, equals(const <String>['Kuro']));
+        expect(byId[4]!.matchedCreators, isEmpty);
+        expect(
+          res.picks.map((p) => p.comic.id).toList(),
+          equals(const <int>[2, 3, 1, 4]),
+        );
       },
     );
 
     test(
-      'Stage-2 mixed batch keeps strong unenriched single-tag picks interleaved instead of deferring all behind enriched floor',
+      'Stage-2 mixed batch ranks stronger verified multi-tag works ahead of weaker unenriched picks while keeping unenriched picks and interleaving via route-exposure decay',
       () async {
         final profile = _profile(
           scores: const <String, double>{
@@ -724,11 +729,34 @@ void main() {
 
         expect(res.enrichedIds.length, 8);
         expect(res.picks.length, 18);
-        // Strong unenriched picks (9..18) must appear within the top 8 slots
-        // instead of all sinking behind the 8 enriched multi-tag picks.
-        final top8Unenriched = res.picks
+        // Under unified raw scoring, all 8 verified 3-tag high-favorite works
+        // (~5.5) stay ahead of weaker 1-tag unenriched picks (0.85), while
+        // valid unenriched picks remain preserved in the batch.
+        expect(
+          res.picks.take(8).every((p) => res.enrichedIds.contains(p.comic.id)),
+          isTrue,
+        );
+
+        // When enriched works share a single route and accumulate exposure,
+        // route-exposure decay still surfaces distinct-route unenriched picks
+        // within the top 8 slots.
+        final decayRes = await enrichAndRerankDiscoveryPicks(
+          profile: profile,
+          coarsePicks: coarse,
+          siteOrigin: 'https://www.wnacg.buzz',
+          tagLoader: (_) async => const <String>['t1'],
+          isCurrent: () => true,
+          maxUncachedRequests: 8,
+          requestDelay: Duration.zero,
+          allowShortDelayForTest: true,
+          applyFavoriteQuality: false,
+          applyTagRarity: false,
+          filterLowScore: true,
+          nowMs: now.millisecondsSinceEpoch,
+        );
+        final top8Unenriched = decayRes.picks
             .take(8)
-            .where((p) => !res.enrichedIds.contains(p.comic.id))
+            .where((p) => !decayRes.enrichedIds.contains(p.comic.id))
             .toList();
         expect(top8Unenriched, isNotEmpty);
       },

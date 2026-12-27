@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:wnacg/backend/cloud_sync/cloud_sync_activity.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_binding.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_buckets.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_client.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_controller.dart';
@@ -18,8 +19,14 @@ import 'package:wnacg/backend/cloud_sync/cloud_sync_envelope.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_model.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_scheduler.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_store.dart';
+import 'package:wnacg/backend/history.dart' as history_store;
+import 'package:wnacg/backend/portable_property_registry.dart';
+import 'package:wnacg/backend/storage.dart' as storage;
+import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/share/reading_list_codec.dart';
 import 'package:wnacg/screens/cloud_sync_screen.dart';
+
+import 'support/cloud_sync_fakes.dart';
 
 const String _cookie = 'SECRET-COOKIE-DO-NOT-STORE';
 const String _sunscreen =
@@ -4314,6 +4321,399 @@ void main() {
           ),
           findsOneWidget,
         );
+      },
+    );
+  });
+
+  group('account scoping, migration, write hooks, and bucket fixes', () {
+    test(
+      'account switch isolates secrets, tokens, and metadata, and switching back resumes without recovery code',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('wnacg_cs_scope_');
+        addTearDown(() async {
+          await storage.closeStorage();
+          if (await dir.exists()) {
+            await dir.delete(recursive: true);
+          }
+        });
+        await storage.initStorage(root: dir.path);
+
+        String? activeScope = 'scope_account_a';
+        var activeName = 'userA';
+        var loggedIn = true;
+        final server = _FakeSyncServer();
+        final secrets = MemoryCloudSyncSecretStore();
+        final local = StorageCloudSyncLocalStore(
+          scopeProvider: () => activeScope,
+        );
+        final clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1));
+        final controller = CloudSyncController(
+          secrets: secrets,
+          local: local,
+          clock: clock,
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          accountScopeProvider: () => activeScope,
+          loginReader: () async => loggedIn
+              ? CloudSyncLogin(
+                  loggedIn: true,
+                  nicename: activeName,
+                  origin: 'https://www.wnacg.buzz',
+                  cookie: _cookie,
+                  accountScope: activeScope,
+                )
+              : const CloudSyncLogin.signedOut(),
+          httpClient: _RecordingClient(server),
+        );
+
+        await controller.load();
+        await controller.setServerUrl('https://sync-a.example');
+        await controller.setEnabled(true);
+        await controller.confirmRecoverySaved();
+        expect(controller.enabled, isTrue);
+        expect(
+          secrets.values.containsKey(
+            cloudSyncStorageKey('scope_account_a.$cloudSyncDataKeyName'),
+          ),
+          isTrue,
+        );
+        expect(
+          secrets.values.containsKey(
+            cloudSyncStorageKey('scope_account_a.$cloudSyncTokenName'),
+          ),
+          isTrue,
+        );
+
+        // Logout to guest scope: guest must not reuse account A's token or stay enabled.
+        activeScope = null;
+        loggedIn = false;
+        await controller.handleAccountSessionChanged(
+          previousScope: 'scope_account_a',
+          nextScope: null,
+        );
+        expect(controller.enabled, isFalse);
+        expect(controller.loggedIn, isFalse);
+        expect(controller.serverUrl, isEmpty);
+
+        // Switch to account B: completely isolated from account A.
+        activeScope = 'scope_account_b';
+        activeName = 'userB';
+        loggedIn = true;
+        await controller.handleAccountSessionChanged(
+          previousScope: null,
+          nextScope: 'scope_account_b',
+        );
+        expect(controller.enabled, isFalse);
+        expect(controller.serverUrl, isEmpty);
+        expect(
+          secrets.values.containsKey(
+            cloudSyncStorageKey('scope_account_b.$cloudSyncDataKeyName'),
+          ),
+          isFalse,
+        );
+
+        // Switch back to account A: resumes automatically without recovery code.
+        activeScope = 'scope_account_a';
+        activeName = 'userA';
+        await controller.handleAccountSessionChanged(
+          previousScope: 'scope_account_b',
+          nextScope: 'scope_account_a',
+        );
+        expect(controller.enabled, isTrue);
+        expect(controller.needsRecoveryConfirm, isFalse);
+        expect(controller.serverUrl, 'https://sync-a.example');
+      },
+    );
+
+    test(
+      'first launch after upgrade migrates legacy unscoped secrets and device metadata once into active account scope',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('wnacg_cs_migrate_');
+        addTearDown(() async {
+          await storage.closeStorage();
+          if (await dir.exists()) {
+            await dir.delete(recursive: true);
+          }
+        });
+        await storage.initStorage(root: dir.path);
+
+        final legacyKey = generateDataKey();
+        final secrets = MemoryCloudSyncSecretStore();
+        await secrets.write(cloudSyncDataKeyName, base64Encode(legacyKey));
+        await secrets.write(cloudSyncTokenName, 'legacy-token');
+        await storage.writeProperty(
+          cloudSyncDeviceMetaKey,
+          jsonEncode(<String, Object?>{
+            'v': 1,
+            'serverUrl': 'https://legacy.example',
+            'enabled': true,
+            'recoveryConfirmed': true,
+          }),
+        );
+
+        String? activeScope = 'migrated_scope_a';
+        final local = StorageCloudSyncLocalStore(
+          scopeProvider: () => activeScope,
+        );
+        final controller = CloudSyncController(
+          secrets: secrets,
+          local: local,
+          clock: ManualCloudSyncClock(DateTime.utc(2026, 1, 1)),
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          accountScopeProvider: () => activeScope,
+          loginReader: () async => CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'legacyUser',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+            accountScope: activeScope,
+          ),
+          httpClient: _RecordingClient(_FakeSyncServer()),
+        );
+
+        await controller.load();
+        expect(controller.enabled, isTrue);
+        expect(controller.serverUrl, 'https://legacy.example');
+        expect(await secrets.read(cloudSyncDataKeyName), isNull);
+        expect(await secrets.read(cloudSyncTokenName), isNull);
+        expect(
+          await secrets.read('migrated_scope_a.$cloudSyncDataKeyName'),
+          base64Encode(legacyKey),
+        );
+        expect(
+          await secrets.read('migrated_scope_a.$cloudSyncTokenName'),
+          'legacy-token',
+        );
+        expect(await storage.readProperty(cloudSyncDeviceMetaKey), isEmpty);
+
+        // Account B must not inherit migrated legacy secrets or metadata.
+        activeScope = 'other_scope_b';
+        await controller.handleAccountSessionChanged(
+          previousScope: 'migrated_scope_a',
+          nextScope: 'other_scope_b',
+        );
+        expect(controller.enabled, isFalse);
+        expect(controller.serverUrl, isEmpty);
+      },
+    );
+
+    test(
+      'local storage commits mark only affected buckets dirty while inbound Cloud Sync writes suppress notifications',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('wnacg_cs_hooks_');
+        addTearDown(() async {
+          configureSharedCloudSyncControllerForTest(null);
+          await storage.closeStorage();
+          if (await dir.exists()) {
+            await dir.delete(recursive: true);
+          }
+        });
+        await storage.initStorage(root: dir.path);
+
+        const scope = 'hooks_scope_a';
+        final server = _FakeSyncServer();
+        final secrets = MemoryCloudSyncSecretStore();
+        final local = StorageCloudSyncLocalStore(scopeProvider: () => scope);
+        final clock = ManualCloudSyncClock(DateTime.utc(2026, 1, 1));
+        final controller = CloudSyncController(
+          secrets: secrets,
+          local: local,
+          clock: clock,
+          connectivity: const CloudSyncConnectivitySnapshot(onWifi: true),
+          accountScopeProvider: () => scope,
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'hookUser',
+            origin: 'https://www.wnacg.buzz',
+            cookie: _cookie,
+            accountScope: scope,
+          ),
+          httpClient: _RecordingClient(server),
+          automatic: false,
+        );
+        configureSharedCloudSyncControllerForTest(controller);
+        registerCloudSyncWriteHooks();
+
+        await controller.load();
+        await controller.setServerUrl('https://sync-hooks.example');
+        await controller.setEnabled(true);
+        await controller.confirmRecoverySaved();
+        controller.scheduler.reset();
+
+        // Local setting write marks only 'settings' dirty.
+        await storage.writeProperty('showViewedMark', 'true');
+        clock.advance(const Duration(seconds: 46));
+        expect(controller.scheduler.dueBuckets(), <String>['settings']);
+        await controller.flushAutomatic();
+        expect(controller.scheduler.dueBuckets(), isEmpty);
+
+        // Local recommend feedback write marks only 'recommend' dirty.
+        await storage.upsertRecommendFeedbackRow(
+          const storage.RecommendFeedbackRow(
+            accountScope: scope,
+            styleId: 'default',
+            workId: 88,
+            vote: -1,
+            tagsJson: '[]',
+            updatedAt: 1700000000088,
+          ),
+        );
+        clock.advance(const Duration(seconds: 46));
+        expect(controller.scheduler.dueBuckets(), <String>['recommend']);
+        controller.scheduler.reset();
+
+        // Local history write marks only 'history' dirty.
+        await history_store.saveViewInfo(
+          const ComicSimple(
+            id: 99,
+            cover: 'https://example.test/99.jpg',
+            title: 'History Comic',
+            favouriteId: 0,
+          ),
+          initialRank: 2,
+        );
+        clock.advance(const Duration(seconds: 46));
+        expect(controller.scheduler.dueBuckets(), <String>['history']);
+        controller.scheduler.reset();
+
+        // Inbound Cloud Sync writes must NOT re-dirty any buckets.
+        await local.writeProperties(<String, String>{
+          'showViewedMark': 'false',
+          portableDiscoverEnabledKey: 'true',
+        });
+        await local.writeHistory(const <CloudSyncHistoryRow>[
+          CloudSyncHistoryRow(
+            id: 100,
+            title: 'Remote Comic',
+            page: 4,
+            at: 1700000000100,
+          ),
+        ]);
+        clock.advance(const Duration(seconds: 46));
+        expect(controller.scheduler.dueBuckets(), isEmpty);
+      },
+    );
+
+    test(
+      'discover bucket exports, merges, and materializes feedExclusionsEnabled and parses legacy payloads without it',
+      () {
+        final exported = exportCloudSyncBuckets(
+          properties: const <String, String>{
+            cloudSyncDiscoverEnabledKey: 'true',
+            cloudSyncDiscoverFeedExclusionsEnabledKey: 'true',
+          },
+          history: const <CloudSyncHistoryRow>[],
+          stamps: const CloudSyncStampBook(),
+          nowMs: 1000,
+          bucketNames: const <String>{'discover'},
+        );
+        final discoverDoc = exported.buckets['discover']!;
+        expect(cloudSyncBucketIsEmpty('discover', discoverDoc), isFalse);
+        expect((discoverDoc['feedExclusionsEnabled'] as Map)['value'], 'true');
+
+        final merged = mergeCloudSyncBucket(
+          'discover',
+          discoverDoc,
+          <String, Object?>{
+            'v': 1,
+            'feedExclusionsEnabled': <String, Object?>{
+              'value': 'false',
+              'at': 2000,
+            },
+          },
+        );
+        final materialized = materializeCloudSyncBuckets(
+          currentProperties: const <String, String>{},
+          buckets: <String, Map<String, Object?>>{'discover': merged.document},
+        );
+        expect(
+          materialized.properties[cloudSyncDiscoverFeedExclusionsEnabledKey],
+          'false',
+        );
+
+        // Older cloud snapshot without feedExclusionsEnabled parses cleanly.
+        final legacyMaterialized = materializeCloudSyncBuckets(
+          currentProperties: const <String, String>{},
+          buckets: <String, Map<String, Object?>>{
+            'discover': <String, Object?>{
+              'v': 1,
+              'enabled': <String, Object?>{'value': 'true', 'at': 500},
+            },
+          },
+        );
+        expect(
+          legacyMaterialized.properties.containsKey(
+            cloudSyncDiscoverFeedExclusionsEnabledKey,
+          ),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'recommend bucket merge preserves empty-tag dislikes and drops empty-tag likes or non-list tags',
+      () {
+        final localDoc = <String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'default',
+              'name': '综合',
+              'feedback': <String, Object?>{
+                '101': <String, Object?>{
+                  'v': -1,
+                  'tags': const <String>[],
+                  'at': 100,
+                },
+                '102': <String, Object?>{
+                  'v': 1,
+                  'tags': const <String>[],
+                  'at': 100,
+                },
+                '103': <String, Object?>{
+                  'v': -1,
+                  'tags': 'not-a-list',
+                  'at': 100,
+                },
+              },
+            },
+          ],
+        };
+        final remoteDoc = <String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'default',
+              'name': '综合',
+              'feedback': <String, Object?>{
+                '104': <String, Object?>{
+                  'v': -1,
+                  'tags': const <Object?>[42, null],
+                  'at': 200,
+                },
+                '105': <String, Object?>{
+                  'v': 1,
+                  'tags': const <String>['日常'],
+                  'at': 200,
+                },
+              },
+            },
+          ],
+        };
+
+        final merged = mergeCloudSyncBucket('recommend', localDoc, remoteDoc);
+        final fb = _defaultFeedback(merged.document);
+        expect(fb.containsKey('101'), isTrue);
+        expect((fb['101'] as Map)['v'], -1);
+        expect((fb['101'] as Map)['tags'], const <String>[]);
+        expect(fb.containsKey('102'), isFalse);
+        expect(fb.containsKey('103'), isFalse);
+        expect(fb.containsKey('104'), isTrue);
+        expect((fb['104'] as Map)['tags'], const <String>[]);
+        expect(fb.containsKey('105'), isTrue);
       },
     );
   });

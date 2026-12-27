@@ -37,6 +37,11 @@ const Key comicPagerBatchLaterActionKey = Key('COMIC_PAGER_BATCH_LATER_ACTION');
 const Key comicPagerClearFilterButtonKey = Key(
   'COMIC_PAGER_CLEAR_FILTER_BUTTON',
 );
+const Key comicPagerFilterEmptyViewKey = Key('COMIC_PAGER_FILTER_EMPTY_VIEW');
+const Key comicPagerFilterEmptyLoadNextButtonKey = Key(
+  'COMIC_PAGER_FILTER_EMPTY_LOAD_NEXT_BUTTON',
+);
+const Key comicPagerFilterEmptyErrorKey = Key('COMIC_PAGER_FILTER_EMPTY_ERROR');
 const double comicPagerBackToTopScrollThresholdPx = 160;
 
 // An actual offline -> known-online edge permits one foreground attempt. A
@@ -88,7 +93,7 @@ class PagerNetworkRecovery {
 }
 
 Widget _incrementalRetry(Object error, VoidCallback retry) {
-  final network = errorType('$error') == ERROR_TYPE_NETWORK;
+  final network = errorType('$error') == errorTypeNetwork;
   return Padding(
     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
     child: TextButton.icon(
@@ -656,14 +661,27 @@ class _PageJumpDialogState extends State<_PageJumpDialog> {
 Widget _buildFilterEmptyView(
   BuildContext context, {
   required String title,
+  required ComicPagerFilterEmptyContext filterContext,
   VoidCallback? onClearFilter,
 }) {
-  final iconColor = Theme.of(
-    context,
-  ).colorScheme.onSurface.withValues(alpha: 0.45);
+  final theme = Theme.of(context);
+  final colors = theme.colorScheme;
+  final iconColor = colors.onSurface.withValues(alpha: 0.55);
+  final totalLoadedCount = filterContext.totalLoadedCount;
+  final loadedPages = filterContext.loadedPages;
+  final maxPage = filterContext.maxPage;
+  final hasMorePages = filterContext.hasMorePages;
+  final isLoadingNextPage = filterContext.isLoadingNextPage;
+  final hasError = filterContext.loadNextPageError != null;
+  final subtitleText = maxPage > 1
+      ? (hasMorePages
+            ? '已加载 $loadedPages / $maxPage 页（共 $totalLoadedCount 项），可继续加载下一页或清除筛选条件。'
+            : '已加载全部 $loadedPages / $maxPage 页（共 $totalLoadedCount 项），当前筛选条件下暂无匹配内容，可清除筛选查看全部。')
+      : '当前已加载 $totalLoadedCount 项，暂无匹配内容，可清除筛选查看全部。';
   return LayoutBuilder(
     builder: (BuildContext context, BoxConstraints constraints) {
       return SingleChildScrollView(
+        key: comicPagerFilterEmptyViewKey,
         physics: const AlwaysScrollableScrollPhysics(),
         child: ConstrainedBox(
           constraints: BoxConstraints(minHeight: constraints.maxHeight),
@@ -673,24 +691,131 @@ Widget _buildFilterEmptyView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(
-                    Icons.filter_alt_off_outlined,
-                    size: 52,
-                    color: iconColor,
+                  Container(
+                    width: 64,
+                    height: 64,
+                    decoration: BoxDecoration(
+                      color: colors.surfaceContainerLow,
+                      shape: BoxShape.circle,
+                    ),
+                    alignment: Alignment.center,
+                    child: Icon(
+                      Icons.filter_alt_off_outlined,
+                      size: 32,
+                      color: iconColor,
+                    ),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 16),
                   Text(
                     title,
                     textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.titleMedium,
+                    style: theme.textTheme.titleMedium,
                   ),
-                  if (onClearFilter != null) ...[
-                    const SizedBox(height: 12),
-                    OutlinedButton.icon(
-                      key: comicPagerClearFilterButtonKey,
-                      onPressed: onClearFilter,
-                      icon: const Icon(Icons.clear, size: 18),
-                      label: const Text('清除筛选'),
+                  const SizedBox(height: 6),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 280),
+                    child: Text(
+                      subtitleText,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  if (hasError) ...[
+                    const SizedBox(height: 10),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 280),
+                      child: Text(
+                        '加载下一页失败，请检查网络后重试。',
+                        key: comicPagerFilterEmptyErrorKey,
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.error,
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (hasMorePages || onClearFilter != null) ...[
+                    const SizedBox(height: 20),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 260),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (hasMorePages) ...[
+                            SizedBox(
+                              width: double.infinity,
+                              child: FilledButton(
+                                key: comicPagerFilterEmptyLoadNextButtonKey,
+                                style: FilledButton.styleFrom(
+                                  minimumSize: const Size(double.infinity, 44),
+                                ),
+                                onPressed: isLoadingNextPage
+                                    ? null
+                                    : filterContext.onLoadNextPage,
+                                child: isLoadingNextPage
+                                    ? const Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          SizedBox(
+                                            width: 16,
+                                            height: 16,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                            ),
+                                          ),
+                                          SizedBox(width: 8),
+                                          Flexible(
+                                            child: Text(
+                                              '正在加载下一页…',
+                                              textAlign: TextAlign.center,
+                                            ),
+                                          ),
+                                        ],
+                                      )
+                                    : Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              hasError ? '重试加载下一页' : '加载下一页',
+                                              textAlign: TextAlign.center,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Icon(
+                                            hasError
+                                                ? Icons.refresh_rounded
+                                                : Icons.arrow_downward_rounded,
+                                            size: 18,
+                                          ),
+                                        ],
+                                      ),
+                              ),
+                            ),
+                            if (onClearFilter != null)
+                              const SizedBox(height: 10),
+                          ],
+                          if (onClearFilter != null)
+                            SizedBox(
+                              width: double.infinity,
+                              child: OutlinedButton.icon(
+                                key: comicPagerClearFilterButtonKey,
+                                style: OutlinedButton.styleFrom(
+                                  minimumSize: const Size(double.infinity, 44),
+                                ),
+                                onPressed: onClearFilter,
+                                icon: const Icon(Icons.clear, size: 18),
+                                label: const Text('清除筛选'),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
                   ],
                 ],
@@ -1728,9 +1853,21 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
 
   final List<ComicSimple> _data = [];
   int _dataVersion = 0;
+  int _visibleDataVersion = 0;
   int _cachedVisibleDataVersion = -1;
   bool Function(ComicSimple item)? _cachedItemFilter;
   List<ComicSimple>? _cachedVisibleData;
+  final Set<int> _selectedIds = <int>{};
+  final Map<int, int> _selectedIdCounts = <int, int>{};
+  final Map<(int, String), int> _selectedIdentityCounts =
+      <(int, String), int>{};
+  List<ComicSimple>? _syncedSelectedList;
+  int _syncedSelectedLength = -1;
+  final Map<(int, String), int> _visibleIdentityCounts = <(int, String), int>{};
+  int _cachedVisibleSelectedCount = 0;
+  int _cachedVisibleSelectedCountVersion = -1;
+  List<ComicSimple>? _cachedVisibleIdentityList;
+  int _cachedVisibleIdentityLength = -1;
   final Set<String> _removedDuringLoad = <String>{};
   final Map<String, bool> _viewedMap = {};
 
@@ -1793,6 +1930,7 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
     _cachedVisibleData = computed;
     _cachedVisibleDataVersion = _dataVersion;
     _cachedItemFilter = filter;
+    _visibleDataVersion++;
     return computed;
   }
 
@@ -1903,10 +2041,112 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
     _startPendingSilentRefresh();
   }
 
+  void _syncSelectedIndexFromList(List<ComicSimple>? selected) {
+    _selectedIds.clear();
+    _selectedIdCounts.clear();
+    _selectedIdentityCounts.clear();
+    _cachedVisibleSelectedCount = 0;
+    _cachedVisibleSelectedCountVersion = -1;
+    if (selected == null) {
+      _syncedSelectedList = null;
+      _syncedSelectedLength = -1;
+      _visibleIdentityCounts.clear();
+      _cachedVisibleIdentityList = null;
+      _cachedVisibleIdentityLength = -1;
+      return;
+    }
+    for (final item in selected) {
+      _selectedIds.add(item.id);
+      _selectedIdCounts[item.id] = (_selectedIdCounts[item.id] ?? 0) + 1;
+      final identity = (item.id, item.shelfTargetKey);
+      _selectedIdentityCounts[identity] =
+          (_selectedIdentityCounts[identity] ?? 0) + 1;
+    }
+    _syncedSelectedList = selected;
+    _syncedSelectedLength = selected.length;
+  }
+
+  void _onSelectionItemToggled(ComicSimple comic, bool selected) {
+    final current = _selected;
+    if (current == null) {
+      return;
+    }
+    final expectedPrevLength = current.length + (selected ? -1 : 1);
+    if (!identical(_syncedSelectedList, current) ||
+        _syncedSelectedLength != expectedPrevLength) {
+      _syncedSelectedList = null;
+      _cachedVisibleSelectedCountVersion = -1;
+      return;
+    }
+    _syncedSelectedLength = current.length;
+    final identity = (comic.id, comic.shelfTargetKey);
+    if (selected) {
+      _selectedIds.add(comic.id);
+      _selectedIdCounts[comic.id] = (_selectedIdCounts[comic.id] ?? 0) + 1;
+      final prevCount = _selectedIdentityCounts[identity] ?? 0;
+      _selectedIdentityCounts[identity] = prevCount + 1;
+      if (prevCount == 0 &&
+          _cachedVisibleSelectedCountVersion == _visibleDataVersion) {
+        _cachedVisibleSelectedCount += _visibleIdentityCounts[identity] ?? 0;
+      }
+    } else {
+      final prevIdCount = _selectedIdCounts[comic.id] ?? 0;
+      if (prevIdCount <= 1) {
+        _selectedIdCounts.remove(comic.id);
+        _selectedIds.remove(comic.id);
+      } else {
+        _selectedIdCounts[comic.id] = prevIdCount - 1;
+      }
+      final prevCount = _selectedIdentityCounts[identity] ?? 0;
+      if (prevCount <= 1) {
+        _selectedIdentityCounts.remove(identity);
+        if (prevCount == 1 &&
+            _cachedVisibleSelectedCountVersion == _visibleDataVersion) {
+          _cachedVisibleSelectedCount -= _visibleIdentityCounts[identity] ?? 0;
+        }
+      } else {
+        _selectedIdentityCounts[identity] = prevCount - 1;
+      }
+    }
+  }
+
+  int _visibleSelectedCountFor(List<ComicSimple> visibleData) {
+    final selected = _selected;
+    if (selected == null || selected.isEmpty || visibleData.isEmpty) {
+      return 0;
+    }
+    if (!identical(_syncedSelectedList, selected) ||
+        _syncedSelectedLength != selected.length) {
+      _syncSelectedIndexFromList(selected);
+    }
+    if (_cachedVisibleSelectedCountVersion == _visibleDataVersion &&
+        identical(_cachedVisibleIdentityList, visibleData) &&
+        _cachedVisibleIdentityLength == visibleData.length) {
+      return _cachedVisibleSelectedCount;
+    }
+    _visibleIdentityCounts.clear();
+    var selectedCount = 0;
+    for (final item in visibleData) {
+      final identity = (item.id, item.shelfTargetKey);
+      _visibleIdentityCounts[identity] =
+          (_visibleIdentityCounts[identity] ?? 0) + 1;
+      if (_selectedIds.contains(item.id) &&
+          _selectedIdentityCounts.containsKey(identity)) {
+        selectedCount++;
+      }
+    }
+    _cachedVisibleSelectedCount = selectedCount;
+    _cachedVisibleSelectedCountVersion = _visibleDataVersion;
+    _cachedVisibleIdentityList = visibleData;
+    _cachedVisibleIdentityLength = visibleData.length;
+    return selectedCount;
+  }
+
   @override
   void _updateSelected(List<ComicSimple>? next) {
     final wasSelecting = _selected != null;
     _selected = next;
+    _syncSelectedIndexFromList(next);
     final nowSelecting = _selected != null;
     if (wasSelecting != nowSelecting) {
       widget.onSelectionModeChanged?.call(nowSelecting);
@@ -2184,10 +2424,9 @@ abstract class _ComicPagerBaseState<T extends _ComicPagerModeWidget>
     BuildContext context, {
     required List<ComicSimple> visibleData,
   }) {
-    final selectedKeys = _selected!.map(_comicItemKey).toSet();
     final allSelected =
         visibleData.isNotEmpty &&
-        visibleData.every((item) => selectedKeys.contains(_comicItemKey(item)));
+        _visibleSelectedCountFor(visibleData) == visibleData.length;
     final errorColor = Theme.of(context).colorScheme.error;
     final showDiscoveryBatchActions =
         widget.enableDiscoveryQuickActions &&
@@ -3057,7 +3296,7 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
       _retryOnNetworkReturn = false;
       _recovery.failed(
         network:
-            errorType('$e') == ERROR_TYPE_NETWORK &&
+            errorType('$e') == errorTypeNetwork &&
             _networkPolicy.kind == FeedNetworkKind.offline,
         automatic: wasAutomaticRecovery,
       );
@@ -3189,7 +3428,7 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
       }
       _removedDuringLoad.clear();
       _networkEstimator.recordPageFailure();
-      final isNetwork = errorType('$e') == ERROR_TYPE_NETWORK;
+      final isNetwork = errorType('$e') == errorTypeNetwork;
       if (_data.isNotEmpty) {
         setState(() {
           _refreshing = false;
@@ -3768,6 +4007,7 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
             _buildFilterEmptyView(
               context,
               title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
+              filterContext: filterContext,
               onClearFilter: widget.onClearFilter,
             ),
       );
@@ -3784,6 +4024,7 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
           onCoverNetworkMetric: _networkEstimator.recordCoverMetric,
           onCoverNetworkError: _networkEstimator.recordCoverFailure,
           data: visibleData,
+          dataVersion: _visibleDataVersion,
           selected: _selected,
           showViewedMark: _enableViewedMark,
           viewedMap: _viewedMap,
@@ -3801,6 +4042,7 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
               widget.enableDiscoveryQuickActions && !widget.longPressToSelect
               ? _onItemQuickActions
               : null,
+          onSelectionItemToggled: _onSelectionItemToggled,
           onSelectionChanged: () {
             if (mounted) {
               setState(() {});
@@ -3927,6 +4169,8 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
   int? _appliedPage;
   int _currentPage = 1;
   bool _loading = true;
+  bool _loadingNextPageInline = false;
+  Object? _inlineNextPageError;
   Object? _error;
   StackTrace? _stackTrace;
 
@@ -3935,7 +4179,8 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
   int? _loadingPage;
 
   @override
-  bool get _isPageLoadOrRefreshInFlight => _loading || _refreshing;
+  bool get _isPageLoadOrRefreshInFlight =>
+      _loading || _loadingNextPageInline || _refreshing;
 
   @override
   void _onPagerInit() {
@@ -4231,6 +4476,8 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
           : null;
       _appliedPage = _currentPage;
       _loading = false;
+      _loadingNextPageInline = false;
+      _inlineNextPageError = null;
       _error = null;
       _stackTrace = null;
     });
@@ -4287,6 +4534,8 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
       _updateSelected(null);
       _refreshing = false;
       _loading = true;
+      _loadingNextPageInline = false;
+      _inlineNextPageError = null;
       _error = null;
       _stackTrace = null;
     }, useSetState: !fromInitState);
@@ -4611,7 +4860,7 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
       }
       _syncPrefetchActivity();
       if (!silent) {
-        final isNetwork = errorType('$e') == ERROR_TYPE_NETWORK;
+        final isNetwork = errorType('$e') == errorTypeNetwork;
         defaultToast(context, isNetwork ? '连接不上啦, 请检查网络' : '刷新失败，请稍后重试');
       }
     } finally {
@@ -4648,28 +4897,33 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
                   onRefresh: _onPullRefresh,
                 )
               : (visibleData.isEmpty && widget.itemFilter != null)
-              ? (widget.filterEmptyBuilder?.call(
-                      context,
-                      ComicPagerFilterEmptyContext(
-                        totalLoadedCount: _data.length,
-                        loadedPages: _currentPage,
-                        maxPage: _maxPage,
-                        hasMorePages: _currentPage < _maxPage,
-                        isLoadingNextPage: _loading,
-                        loadNextPageError: _error,
-                        onLoadNextPage: _currentPage < _maxPage
-                            ? _loadNextPageManually
-                            : null,
-                      ),
-                    ) ??
-                    _buildFilterEmptyView(
-                      context,
-                      title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
-                      onClearFilter: widget.onClearFilter,
-                    ))
+              ? (() {
+                  final filterContext = ComicPagerFilterEmptyContext(
+                    totalLoadedCount: _data.length,
+                    loadedPages: _currentPage,
+                    maxPage: _maxPage,
+                    hasMorePages: _currentPage < _maxPage,
+                    isLoadingNextPage: _loading || _loadingNextPageInline,
+                    loadNextPageError: _inlineNextPageError ?? _error,
+                    onLoadNextPage: _currentPage < _maxPage
+                        ? _loadNextPageManually
+                        : null,
+                  );
+                  return widget.filterEmptyBuilder?.call(
+                        context,
+                        filterContext,
+                      ) ??
+                      _buildFilterEmptyView(
+                        context,
+                        title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
+                        filterContext: filterContext,
+                        onClearFilter: widget.onClearFilter,
+                      );
+                })()
               : ComicList(
                   controller: _viewport.scroll,
                   data: visibleData,
+                  dataVersion: _visibleDataVersion,
                   selected: _selected,
                   showViewedMark: _enableViewedMark,
                   viewedMap: _viewedMap,
@@ -4690,6 +4944,7 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
                           !widget.longPressToSelect
                       ? _onItemQuickActions
                       : null,
+                  onSelectionItemToggled: _onSelectionItemToggled,
                   onSelectionChanged: () {
                     if (mounted) {
                       setState(() {});
@@ -4706,11 +4961,110 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
   }
 
   void _loadNextPageManually() {
-    if (_loading || _refreshing || _currentPage >= _maxPage) {
+    if (_loading ||
+        _loadingNextPageInline ||
+        _refreshing ||
+        _currentPage >= _maxPage) {
       return;
     }
-    _currentPage = _currentPage + 1;
-    unawaited(_load(allowPrefetchReuse: true));
+    unawaited(_loadNextPageInline());
+  }
+
+  Future<void> _loadNextPageInline() async {
+    final targetPage = _currentPage + 1;
+    if (targetPage > _maxPage) {
+      return;
+    }
+    final cached = _prefetchedNextPage;
+    if (cached != null &&
+        cached.pageNumber == targetPage &&
+        cached.loadVersion == _loadVersion &&
+        cached.prefetchEpoch == _prefetchEpoch) {
+      _loadVersion++;
+      _removedDuringLoad.clear();
+      _clearActiveLoad();
+      _cancelPendingPrefetch(resetFailures: false);
+      _refreshing = false;
+      _currentPage = targetPage;
+      _updateSelected(null);
+      _applyLoadedPage(cached.response, cached.viewedMarks);
+      _syncPrefetchActivity();
+      return;
+    }
+
+    final reusableFlight =
+        _inFlightPagePrefetch != null &&
+            _inFlightPagePrefetch!.pageNumber == targetPage &&
+            _inFlightPagePrefetch!.loadVersion == _loadVersion &&
+            _inFlightPagePrefetch!.prefetchEpoch == _prefetchEpoch
+        ? _inFlightPagePrefetch
+        : null;
+
+    final loadVersion = ++_loadVersion;
+    _removedDuringLoad.clear();
+    if (reusableFlight != null) {
+      reusableFlight.adoptedLoadVersion = loadVersion;
+    }
+    _clearActiveLoad();
+    _cancelPendingPrefetch(resetFailures: false);
+    final completer = Completer<void>();
+    _activeLoadCompleter = completer;
+    _loadingPage = targetPage;
+    setState(() {
+      _updateSelected(null);
+      _loadingNextPageInline = true;
+      _inlineNextPageError = null;
+    });
+    _syncPrefetchActivity();
+    final sw = Stopwatch()..start();
+    try {
+      final FetchComicResult response;
+      final Map<String, bool>? viewedMarks;
+      if (reusableFlight != null) {
+        final entry = await reusableFlight.future;
+        sw.stop();
+        if (!mounted || loadVersion != _loadVersion) {
+          return;
+        }
+        response = entry.response;
+        viewedMarks = entry.viewedMarks;
+      } else {
+        response = await widget.onPage(targetPage);
+        sw.stop();
+        if (!mounted || loadVersion != _loadVersion) {
+          return;
+        }
+        _networkEstimator.recordPageSuccess(sw.elapsed);
+        viewedMarks = await _fetchViewedMarksFor(response.comics);
+        if (!mounted || loadVersion != _loadVersion) {
+          return;
+        }
+      }
+      _autoPrefetchAttempts.remove(targetPage);
+      _currentPage = targetPage;
+      _applyLoadedPage(response, viewedMarks);
+      _syncPrefetchActivity();
+    } catch (e) {
+      sw.stop();
+      if (!mounted || loadVersion != _loadVersion) {
+        return;
+      }
+      _removedDuringLoad.clear();
+      _networkEstimator.recordPageFailure();
+      setState(() {
+        _loadingNextPageInline = false;
+        _inlineNextPageError = e;
+      });
+      _syncPrefetchActivity();
+    } finally {
+      if (identical(_activeLoadCompleter, completer)) {
+        _activeLoadCompleter = null;
+        _loadingPage = null;
+      }
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
   }
 
   Future<void> _onJump() async {

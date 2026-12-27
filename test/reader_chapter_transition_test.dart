@@ -637,17 +637,32 @@ void main() {
         // Toggle 显示章节过渡页 OFF in reader settings panel -> legacy footer returns.
         await tester.tap(find.byIcon(Icons.more_horiz));
         await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_setting_tab_controls')),
+        );
+        await tester.pumpAndSettle();
         final toggleFinder = find.byKey(
           const ValueKey<String>('reader_setting_show_chapter_transition'),
         );
+        await tester.drag(
+          find.byKey(const ValueKey<String>('reader_setting_sheet')),
+          const Offset(0, -250),
+        );
+        await tester.pumpAndSettle();
+        final sheetListScrollable = find.descendant(
+          of: find.descendant(
+            of: find.byKey(const ValueKey<String>('reader_setting_sheet')),
+            matching: find.byType(ListView),
+          ),
+          matching: find.byType(Scrollable),
+        ).first;
         await tester.scrollUntilVisible(
           toggleFinder,
-          200,
-          scrollable: find.descendant(
-            of: find.byKey(const ValueKey<String>('reader_setting_sheet')),
-            matching: find.byType(Scrollable),
-          ),
+          150,
+          scrollable: sheetListScrollable,
+          maxScrolls: 15,
         );
+        await tester.pumpAndSettle();
         await tester.tap(
           find.descendant(of: toggleFinder, matching: find.byType(Switch)),
         );

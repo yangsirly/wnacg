@@ -8,7 +8,7 @@ enum WebToonScrollMode { image, screen }
 const _propertyName = "webtoonScrollMode";
 late WebToonScrollMode _webToonScrollMode;
 
-Future initWebToonScrollMode() async {
+Future<void> initWebToonScrollMode() async {
   _webToonScrollMode = parseEnumValue(
     await methods.loadProperty(k: _propertyName),
     WebToonScrollMode.values,
@@ -27,7 +27,12 @@ String webToonScrollModeName(WebToonScrollMode mode) {
   }
 }
 
-Future chooseWebToonScrollMode(BuildContext context) async {
+Future<void> setWebToonScrollMode(WebToonScrollMode value) async {
+  _webToonScrollMode = value;
+  await methods.saveProperty(k: _propertyName, v: '$value');
+}
+
+Future<void> chooseWebToonScrollMode(BuildContext context) async {
   await chooseAndSaveEnumConfig<WebToonScrollMode>(
     context,
     title: "请选择连续滚动方式",

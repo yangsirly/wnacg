@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:sqflite/sqflite.dart' show Database;
+import 'package:sqflite/sqflite.dart' show Database, DatabaseExecutor;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/backend/offline.dart' show isOfflineDownloadImageUri;
 import 'package:wnacg/basic/entities.dart';
@@ -31,6 +31,12 @@ final StreamController<void> _historyChangedController =
 
 /// Broadcast stream that emits after any local mutation to `view_log` commits.
 Stream<void> get historyChanges => _historyChangedController.stream;
+
+/// Emits a [historyChanges] event after an external storage write (such as
+/// Cloud Sync history import) commits rows directly into `view_log`.
+void notifyHistoryChangedAfterExternalWrite() {
+  _historyChangedController.add(null);
+}
 
 /// Saves or refreshes comic/series metadata in the local `view_log` table
 /// without discarding any previously recorded reading progress (`last_page`).
@@ -194,16 +200,7 @@ Future<void> saveChapterProgressBatch(Iterable<int> ids, int initRank) async {
       final existingProgressOnlyIds = <int>[];
       final existingMetadataIds = <int>[];
 
-      for (
-        var start = 0;
-        start < uniqueIds.length;
-        start += historyBatchQueryChunkSize
-      ) {
-        final end = start + historyBatchQueryChunkSize < uniqueIds.length
-            ? start + historyBatchQueryChunkSize
-            : uniqueIds.length;
-        final chunk = uniqueIds.sublist(start, end);
-        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+      await _forEachQueryChunk(uniqueIds, (chunk, placeholders) async {
         final rows = await txn.rawQuery(
           'SELECT comic_id, title, cover FROM $_viewLogTable '
           'WHERE comic_id IN ($placeholders)',
@@ -224,7 +221,7 @@ Future<void> saveChapterProgressBatch(Iterable<int> ids, int initRank) async {
             existingMetadataIds.add(comicId);
           }
         }
-      }
+      });
 
       final missingIds = <int>[
         for (final id in uniqueIds)
@@ -245,41 +242,27 @@ Future<void> saveChapterProgressBatch(Iterable<int> ids, int initRank) async {
         await batch.commit(noResult: true);
       }
 
-      for (
-        var start = 0;
-        start < existingProgressOnlyIds.length;
-        start += historyBatchQueryChunkSize
-      ) {
-        final end =
-            start + historyBatchQueryChunkSize < existingProgressOnlyIds.length
-            ? start + historyBatchQueryChunkSize
-            : existingProgressOnlyIds.length;
-        final chunk = existingProgressOnlyIds.sublist(start, end);
-        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+      await _forEachQueryChunk(existingProgressOnlyIds, (
+        chunk,
+        placeholders,
+      ) async {
         await txn.rawUpdate(
           'UPDATE $_viewLogTable SET last_page = ?, viewed_at = ? '
           'WHERE comic_id IN ($placeholders)',
           <Object?>[rank, nowMs, ...chunk],
         );
-      }
+      });
 
-      for (
-        var start = 0;
-        start < existingMetadataIds.length;
-        start += historyBatchQueryChunkSize
-      ) {
-        final end =
-            start + historyBatchQueryChunkSize < existingMetadataIds.length
-            ? start + historyBatchQueryChunkSize
-            : existingMetadataIds.length;
-        final chunk = existingMetadataIds.sublist(start, end);
-        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+      await _forEachQueryChunk(existingMetadataIds, (
+        chunk,
+        placeholders,
+      ) async {
         await txn.rawUpdate(
           'UPDATE $_viewLogTable SET last_page = ? '
           'WHERE comic_id IN ($placeholders)',
           <Object?>[rank, ...chunk],
         );
-      }
+      });
     });
   });
 }
@@ -372,24 +355,7 @@ Future<void> saveReaderPosition(
           for (final row in prunedRows)
             if (row['k'] is String) row['k'] as String,
         ];
-        for (
-          var start = 0;
-          start < keysToPrune.length;
-          start += historyBatchQueryChunkSize
-        ) {
-          final end = start + historyBatchQueryChunkSize < keysToPrune.length
-              ? start + historyBatchQueryChunkSize
-              : keysToPrune.length;
-          final chunk = keysToPrune.sublist(start, end);
-          final placeholders = List<String>.filled(
-            chunk.length,
-            '?',
-          ).join(', ');
-          await txn.rawDelete(
-            'DELETE FROM properties WHERE k IN ($placeholders)',
-            chunk,
-          );
-        }
+        await _deletePropertyKeys(txn, keysToPrune);
         prunedKeys = keysToPrune;
       }
       didWrite = true;
@@ -430,16 +396,7 @@ Future<Map<String, bool>> hasViewLogs(List<int> ids) async {
   final uniqueIds = ids.toSet().toList(growable: false);
   final viewedIds = <int>{};
 
-  for (
-    var start = 0;
-    start < uniqueIds.length;
-    start += historyBatchQueryChunkSize
-  ) {
-    final end = start + historyBatchQueryChunkSize < uniqueIds.length
-        ? start + historyBatchQueryChunkSize
-        : uniqueIds.length;
-    final chunk = uniqueIds.sublist(start, end);
-    final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+  await _forEachQueryChunk(uniqueIds, (chunk, placeholders) async {
     final rows = await database.rawQuery(
       'SELECT comic_id FROM $_viewLogTable WHERE comic_id IN ($placeholders)',
       chunk,
@@ -450,7 +407,7 @@ Future<Map<String, bool>> hasViewLogs(List<int> ids) async {
         viewedIds.add(rawId.toInt());
       }
     }
-  }
+  });
 
   return <String, bool>{
     for (final id in uniqueIds) id.toString(): viewedIds.contains(id),
@@ -474,91 +431,30 @@ Future<void> autoClearViewLog({required int time}) async {
     final cutoffMs = DateTime.now().millisecondsSinceEpoch - time;
     var deletedKeys = const <String>[];
     await database.transaction((txn) async {
-      final candidateRows = await txn.query(
-        'properties',
-        columns: const <String>['k'],
-        where: 'k >= ? AND k < ?',
-        whereArgs: const <Object?>[
-          _readerPositionPrefix,
-          _readerPositionPrefixUpperBound,
-        ],
-      );
-      if (candidateRows.isNotEmpty) {
-        final keysByComicId = <int, List<String>>{};
-        for (final row in candidateRows) {
-          final key = row['k'];
-          if (key is! String || !key.startsWith(_readerPositionPrefix)) {
-            continue;
-          }
-          final separatorIndex = key.indexOf(':', _readerPositionPrefix.length);
-          if (separatorIndex <= _readerPositionPrefix.length) {
-            continue;
-          }
-          final rawSegment = key.substring(
-            _readerPositionPrefix.length,
-            separatorIndex,
+      final keysByComicId = await _loadReaderPositionKeysByComicId(txn);
+      if (keysByComicId.isNotEmpty) {
+        final candidateIds = keysByComicId.keys.toList(growable: false);
+        final expiredIds = <int>{};
+        await _forEachQueryChunk(candidateIds, (chunk, placeholders) async {
+          final expiredRows = await txn.rawQuery(
+            'SELECT comic_id FROM $_viewLogTable '
+            'WHERE viewed_at < ? AND comic_id IN ($placeholders)',
+            <Object?>[cutoffMs, ...chunk],
           );
-          final parsedId = int.tryParse(rawSegment);
-          if (parsedId == null || parsedId.toString() != rawSegment) {
-            continue;
-          }
-          keysByComicId.putIfAbsent(parsedId, () => <String>[]).add(key);
-        }
-
-        if (keysByComicId.isNotEmpty) {
-          final candidateIds = keysByComicId.keys.toList(growable: false);
-          final expiredIds = <int>{};
-          for (
-            var start = 0;
-            start < candidateIds.length;
-            start += historyBatchQueryChunkSize
-          ) {
-            final end = start + historyBatchQueryChunkSize < candidateIds.length
-                ? start + historyBatchQueryChunkSize
-                : candidateIds.length;
-            final chunk = candidateIds.sublist(start, end);
-            final placeholders = List<String>.filled(
-              chunk.length,
-              '?',
-            ).join(', ');
-            final expiredRows = await txn.rawQuery(
-              'SELECT comic_id FROM $_viewLogTable '
-              'WHERE viewed_at < ? AND comic_id IN ($placeholders)',
-              <Object?>[cutoffMs, ...chunk],
-            );
-            for (final row in expiredRows) {
-              final rawId = row['comic_id'];
-              if (rawId is num) {
-                expiredIds.add(rawId.toInt());
-              }
+          for (final row in expiredRows) {
+            final rawId = row['comic_id'];
+            if (rawId is num) {
+              expiredIds.add(rawId.toInt());
             }
           }
+        });
 
-          if (expiredIds.isNotEmpty) {
-            final keysToDelete = <String>[
-              for (final comicId in expiredIds) ...?keysByComicId[comicId],
-            ];
-            for (
-              var start = 0;
-              start < keysToDelete.length;
-              start += historyBatchQueryChunkSize
-            ) {
-              final end =
-                  start + historyBatchQueryChunkSize < keysToDelete.length
-                  ? start + historyBatchQueryChunkSize
-                  : keysToDelete.length;
-              final chunk = keysToDelete.sublist(start, end);
-              final placeholders = List<String>.filled(
-                chunk.length,
-                '?',
-              ).join(', ');
-              await txn.rawDelete(
-                'DELETE FROM properties WHERE k IN ($placeholders)',
-                chunk,
-              );
-            }
-            deletedKeys = keysToDelete;
-          }
+        if (expiredIds.isNotEmpty) {
+          final keysToDelete = <String>[
+            for (final comicId in expiredIds) ...?keysByComicId[comicId],
+          ];
+          await _deletePropertyKeys(txn, keysToDelete);
+          deletedKeys = keysToDelete;
         }
       }
       await txn.delete(
@@ -688,76 +584,24 @@ Future<void> clearHistoryByIds(Iterable<int> ids) async {
   await _runHistoryWrite((database) async {
     var deletedKeys = const <String>[];
     await database.transaction((txn) async {
-      final candidateRows = await txn.query(
-        'properties',
-        columns: const <String>['k'],
-        where: 'k >= ? AND k < ?',
-        whereArgs: const <Object?>[
-          _readerPositionPrefix,
-          _readerPositionPrefixUpperBound,
-        ],
-      );
-      if (candidateRows.isNotEmpty) {
-        final keysToDelete = <String>[];
-        for (final row in candidateRows) {
-          final key = row['k'];
-          if (key is! String || !key.startsWith(_readerPositionPrefix)) {
-            continue;
-          }
-          final separatorIndex = key.indexOf(':', _readerPositionPrefix.length);
-          if (separatorIndex <= _readerPositionPrefix.length) {
-            continue;
-          }
-          final rawSegment = key.substring(
-            _readerPositionPrefix.length,
-            separatorIndex,
-          );
-          final parsedId = int.tryParse(rawSegment);
-          if (parsedId == null || parsedId.toString() != rawSegment) {
-            continue;
-          }
-          if (idSet.contains(parsedId)) {
-            keysToDelete.add(key);
-          }
-        }
+      final keysByComicId = await _loadReaderPositionKeysByComicId(txn);
+      if (keysByComicId.isNotEmpty) {
+        final keysToDelete = <String>[
+          for (final entry in keysByComicId.entries)
+            if (idSet.contains(entry.key)) ...entry.value,
+        ];
         if (keysToDelete.isNotEmpty) {
-          for (
-            var start = 0;
-            start < keysToDelete.length;
-            start += historyBatchQueryChunkSize
-          ) {
-            final end = start + historyBatchQueryChunkSize < keysToDelete.length
-                ? start + historyBatchQueryChunkSize
-                : keysToDelete.length;
-            final chunk = keysToDelete.sublist(start, end);
-            final placeholders = List<String>.filled(
-              chunk.length,
-              '?',
-            ).join(', ');
-            await txn.rawDelete(
-              'DELETE FROM properties WHERE k IN ($placeholders)',
-              chunk,
-            );
-          }
+          await _deletePropertyKeys(txn, keysToDelete);
           deletedKeys = keysToDelete;
         }
       }
 
-      for (
-        var start = 0;
-        start < uniqueIds.length;
-        start += historyBatchQueryChunkSize
-      ) {
-        final end = start + historyBatchQueryChunkSize < uniqueIds.length
-            ? start + historyBatchQueryChunkSize
-            : uniqueIds.length;
-        final chunk = uniqueIds.sublist(start, end);
-        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+      await _forEachQueryChunk(uniqueIds, (chunk, placeholders) async {
         await txn.rawDelete(
           'DELETE FROM $_viewLogTable WHERE comic_id IN ($placeholders)',
           chunk,
         );
-      }
+      });
     });
     if (deletedKeys.isNotEmpty) {
       syncCachedPropertiesAfterCommit(database, removedKeys: deletedKeys);
@@ -769,6 +613,74 @@ Future<void> clearHistoryByIds(Iterable<int> ids) async {
   } catch (_) {
     // Best-effort local cache cleanup; must not break batch delete.
   }
+}
+
+Future<void> _forEachQueryChunk<T>(
+  List<T> items,
+  Future<void> Function(List<T> chunk, String placeholders) action,
+) async {
+  for (
+    var start = 0;
+    start < items.length;
+    start += historyBatchQueryChunkSize
+  ) {
+    final end = start + historyBatchQueryChunkSize < items.length
+        ? start + historyBatchQueryChunkSize
+        : items.length;
+    final chunk = items.sublist(start, end);
+    final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+    await action(chunk, placeholders);
+  }
+}
+
+Future<void> _deletePropertyKeys(
+  DatabaseExecutor executor,
+  List<String> keys,
+) async {
+  await _forEachQueryChunk(keys, (chunk, placeholders) async {
+    await executor.rawDelete(
+      'DELETE FROM properties WHERE k IN ($placeholders)',
+      chunk,
+    );
+  });
+}
+
+Future<Map<int, List<String>>> _loadReaderPositionKeysByComicId(
+  DatabaseExecutor executor,
+) async {
+  final candidateRows = await executor.query(
+    'properties',
+    columns: const <String>['k'],
+    where: 'k >= ? AND k < ?',
+    whereArgs: const <Object?>[
+      _readerPositionPrefix,
+      _readerPositionPrefixUpperBound,
+    ],
+  );
+  if (candidateRows.isEmpty) {
+    return const <int, List<String>>{};
+  }
+  final keysByComicId = <int, List<String>>{};
+  for (final row in candidateRows) {
+    final key = row['k'];
+    if (key is! String || !key.startsWith(_readerPositionPrefix)) {
+      continue;
+    }
+    final separatorIndex = key.indexOf(':', _readerPositionPrefix.length);
+    if (separatorIndex <= _readerPositionPrefix.length) {
+      continue;
+    }
+    final rawSegment = key.substring(
+      _readerPositionPrefix.length,
+      separatorIndex,
+    );
+    final parsedId = int.tryParse(rawSegment);
+    if (parsedId == null || parsedId.toString() != rawSegment) {
+      continue;
+    }
+    keysByComicId.putIfAbsent(parsedId, () => <String>[]).add(key);
+  }
+  return keysByComicId;
 }
 
 int _normalizeRank(int rank) => rank < 0 ? 0 : rank;
@@ -809,6 +721,7 @@ Future<T> _runHistoryWrite<T>(
     }
     if (notify) {
       _historyChangedController.add(null);
+      notifyCloudSyncHistoryCommitted();
     }
     return result;
   } finally {
@@ -820,4 +733,176 @@ Future<T> _runHistoryWrite<T>(
       current.complete();
     }
   }
+}
+
+/// Immutable local page bookmark stored in `reader_bookmarks`, independent of
+/// `view_log.last_page`.
+class ReaderBookmark {
+  final int comicId;
+  final int pageIndex;
+  final int createdAt;
+  final String note;
+
+  const ReaderBookmark({
+    required this.comicId,
+    required this.pageIndex,
+    required this.createdAt,
+    this.note = '',
+  });
+}
+
+Future<void>? _bookmarkWriteLock;
+final StreamController<int> _readerBookmarksChangedController =
+    StreamController<int>.broadcast();
+
+/// Broadcast stream emitting the affected `comicId` after any local mutation
+/// to `reader_bookmarks` commits.
+Stream<int> get readerBookmarkChanges =>
+    _readerBookmarksChangedController.stream;
+
+Future<T> _runBookmarkWrite<T>(
+  int comicId,
+  Future<T> Function(Database database) action,
+) async {
+  final database = registerStorageWrite(db);
+  final previous = _bookmarkWriteLock;
+  final current = Completer<void>();
+  final currentFuture = current.future;
+  _bookmarkWriteLock = currentFuture;
+
+  try {
+    if (previous != null) {
+      await previous;
+    }
+    if (!database.isOpen) {
+      throw StateError('Storage database was closed before write completed.');
+    }
+    final result = await action(database);
+    if (identical(_bookmarkWriteLock, currentFuture)) {
+      _bookmarkWriteLock = null;
+    }
+    if (!current.isCompleted) {
+      current.complete();
+    }
+    _readerBookmarksChangedController.add(comicId);
+    return result;
+  } finally {
+    finishStorageWrite(database);
+    if (identical(_bookmarkWriteLock, currentFuture)) {
+      _bookmarkWriteLock = null;
+    }
+    if (!current.isCompleted) {
+      current.complete();
+    }
+  }
+}
+
+/// Loads all saved page bookmarks for [comicId] ordered by `page_index ASC`.
+Future<List<ReaderBookmark>> loadReaderBookmarks(int comicId) async {
+  final database = db;
+  final rows = await database.query(
+    readerBookmarksTable,
+    columns: const <String>['comic_id', 'page_index', 'created_at', 'note'],
+    where: 'comic_id = ?',
+    whereArgs: <Object?>[comicId],
+    orderBy: 'page_index ASC',
+  );
+  return rows
+      .map(
+        (row) => ReaderBookmark(
+          comicId: _toInt(row['comic_id']),
+          pageIndex: _normalizeRank(_toInt(row['page_index'])),
+          createdAt: _toInt(row['created_at']),
+          note: row['note'] as String? ?? '',
+        ),
+      )
+      .toList(growable: false);
+}
+
+/// Returns whether `(comicId, pageIndex)` is currently bookmarked.
+Future<bool> isPageBookmarked(int comicId, int pageIndex) async {
+  final database = db;
+  final normalizedPage = _normalizeRank(pageIndex);
+  final rows = await database.query(
+    readerBookmarksTable,
+    columns: const <String>['page_index'],
+    where: 'comic_id = ? AND page_index = ?',
+    whereArgs: <Object?>[comicId, normalizedPage],
+    limit: 1,
+  );
+  return rows.isNotEmpty;
+}
+
+/// Toggles the page bookmark at `(comicId, pageIndex)` without touching
+/// `view_log.last_page`. Returns `true` if added, `false` if removed.
+Future<bool> toggleReaderBookmark(
+  int comicId,
+  int pageIndex, {
+  String note = '',
+}) async {
+  final normalizedPage = _normalizeRank(pageIndex);
+  final trimmedNote = note.trim();
+  return _runBookmarkWrite<bool>(comicId, (database) async {
+    return database.transaction<bool>((txn) async {
+      final deleted = await txn.delete(
+        readerBookmarksTable,
+        where: 'comic_id = ? AND page_index = ?',
+        whereArgs: <Object?>[comicId, normalizedPage],
+      );
+      if (deleted > 0) {
+        return false;
+      }
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      await txn.insert(readerBookmarksTable, <String, Object?>{
+        'comic_id': comicId,
+        'page_index': normalizedPage,
+        'created_at': nowMs,
+        'note': trimmedNote,
+      });
+      return true;
+    });
+  });
+}
+
+/// Saves or updates the optional note for `(comicId, pageIndex)` without
+/// touching `view_log.last_page`.
+Future<void> saveReaderBookmarkNote(
+  int comicId,
+  int pageIndex,
+  String note,
+) async {
+  final normalizedPage = _normalizeRank(pageIndex);
+  final trimmedNote = note.trim();
+  await _runBookmarkWrite<void>(comicId, (database) async {
+    await database.transaction((txn) async {
+      final updated = await txn.update(
+        readerBookmarksTable,
+        <String, Object?>{'note': trimmedNote},
+        where: 'comic_id = ? AND page_index = ?',
+        whereArgs: <Object?>[comicId, normalizedPage],
+      );
+      if (updated == 0) {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        await txn.insert(readerBookmarksTable, <String, Object?>{
+          'comic_id': comicId,
+          'page_index': normalizedPage,
+          'created_at': nowMs,
+          'note': trimmedNote,
+        });
+      }
+    });
+  });
+}
+
+/// Deletes the bookmark at `(comicId, pageIndex)` without touching
+/// `view_log.last_page`.
+Future<void> deleteReaderBookmark(int comicId, int pageIndex) async {
+  final normalizedPage = _normalizeRank(pageIndex);
+  await _runBookmarkWrite<void>(comicId, (database) async {
+    await database.delete(
+      readerBookmarksTable,
+      where: 'comic_id = ? AND page_index = ?',
+      whereArgs: <Object?>[comicId, normalizedPage],
+    );
+  });
 }

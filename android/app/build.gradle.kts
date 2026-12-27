@@ -68,6 +68,10 @@ android {
         unitTests.isReturnDefaultValues = true
     }
 
+    lint {
+        abortOnError = true
+    }
+
     buildTypes {
         release {
             proguardFile("jm-metadata-rules.pro")

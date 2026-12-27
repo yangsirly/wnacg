@@ -39,7 +39,22 @@ const Key downloadInfoMoreMenuButtonKey = Key('DOWNLOAD_INFO_MORE_MENU_BUTTON');
 const Key downloadInfoPauseMenuItemKey = Key('DOWNLOAD_INFO_PAUSE_MENU_ITEM');
 const Key downloadInfoResumeMenuItemKey = Key('DOWNLOAD_INFO_RESUME_MENU_ITEM');
 const Key downloadInfoExportMenuItemKey = Key('DOWNLOAD_INFO_EXPORT_MENU_ITEM');
+const Key downloadInfoCheckIntegrityMenuItemKey = Key(
+  'DOWNLOAD_INFO_CHECK_INTEGRITY_MENU_ITEM',
+);
 const Key downloadInfoDeleteMenuItemKey = Key('DOWNLOAD_INFO_DELETE_MENU_ITEM');
+const Key downloadInfoIntegrityBannerKey = Key(
+  'DOWNLOAD_INFO_INTEGRITY_BANNER',
+);
+const Key downloadInfoRepairIntegrityButtonKey = Key(
+  'DOWNLOAD_INFO_REPAIR_INTEGRITY_BUTTON',
+);
+const Key downloadInfoIntegritySwitchMirrorButtonKey = Key(
+  'DOWNLOAD_INFO_INTEGRITY_SWITCH_MIRROR_BUTTON',
+);
+const Key downloadInfoOfflineErrorCheckButtonKey = Key(
+  'DOWNLOAD_INFO_OFFLINE_ERROR_CHECK_BUTTON',
+);
 const Key downloadInfoMetadataChipsKey = Key('DOWNLOAD_INFO_METADATA_CHIPS');
 const Key downloadInfoSizeChipKey = Key('DOWNLOAD_INFO_SIZE_CHIP');
 const Key downloadInfoLabelsKey = Key('DOWNLOAD_INFO_LABELS');
@@ -48,18 +63,27 @@ const Key downloadInfoDescriptionKey = Key('DOWNLOAD_INFO_DESCRIPTION');
 enum _DownloadInfoMenuAction {
   pauseDownload,
   resumeDownload,
+  checkIntegrity,
   exportComic,
   deleteDownload,
 }
 
 class DownloadInfoScreen extends StatefulWidget {
   final ComicDownloadDto e;
+  final bool autoCheckIntegrity;
   final Future<ComicDownloadInfoDto> Function(int comicId)?
   _loadDownloadInfoForTest;
   final Future<void> Function(ComicDownloadInfoDto info)?
   _retryFailedDownloadForTest;
   final Future<void> Function(int comicId)? _pauseDownloadForTest;
   final Future<void> Function(int comicId)? _resumeDownloadForTest;
+  final Future<downloads_backend.DownloadIntegrityReport> Function(int comicId)?
+  _checkIntegrityForTest;
+  final Future<downloads_backend.DownloadIntegrityReport> Function(
+    int comicId, {
+    String? host,
+  })?
+  _repairIntegrityForTest;
   final Future<ComicPagesResult> Function(int comicId)?
   _loadOfflinePagesForTest;
   final Future<bool> Function(BuildContext context)? _chooseHostForTest;
@@ -71,6 +95,7 @@ class DownloadInfoScreen extends StatefulWidget {
   const DownloadInfoScreen(
     this.e, {
     super.key,
+    this.autoCheckIntegrity = false,
     @visibleForTesting
     Future<ComicDownloadInfoDto> Function(int comicId)? loadDownloadInfoForTest,
     @visibleForTesting
@@ -79,6 +104,15 @@ class DownloadInfoScreen extends StatefulWidget {
     @visibleForTesting Future<void> Function(int comicId)? pauseDownloadForTest,
     @visibleForTesting
     Future<void> Function(int comicId)? resumeDownloadForTest,
+    @visibleForTesting
+    Future<downloads_backend.DownloadIntegrityReport> Function(int comicId)?
+    checkIntegrityForTest,
+    @visibleForTesting
+    Future<downloads_backend.DownloadIntegrityReport> Function(
+      int comicId, {
+      String? host,
+    })?
+    repairIntegrityForTest,
     @visibleForTesting
     Future<ComicPagesResult> Function(int comicId)? loadOfflinePagesForTest,
     @visibleForTesting
@@ -93,6 +127,8 @@ class DownloadInfoScreen extends StatefulWidget {
        _retryFailedDownloadForTest = retryFailedDownloadForTest,
        _pauseDownloadForTest = pauseDownloadForTest,
        _resumeDownloadForTest = resumeDownloadForTest,
+       _checkIntegrityForTest = checkIntegrityForTest,
+       _repairIntegrityForTest = repairIntegrityForTest,
        _loadOfflinePagesForTest = loadOfflinePagesForTest,
        _chooseHostForTest = chooseHostForTest,
        _loadDownloadSizeForTest = loadDownloadSizeForTest,
@@ -125,6 +161,12 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
   int _openReaderSeq = 0;
   bool _retrying = false;
   bool _deleting = false;
+  int _integrityCheckSeq = 0;
+  bool _checkingIntegrity = false;
+  bool _repairingIntegrity = false;
+  bool _autoCheckTriggered = false;
+  bool _offlineReadFailed = false;
+  downloads_backend.DownloadIntegrityReport? _integrityReport;
 
   @override
   ValueListenable<bool> get liveSyncBusyListenable =>
@@ -200,6 +242,12 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
       _openingReader = false;
       _retrying = false;
       _deleting = false;
+      _integrityCheckSeq++;
+      _checkingIntegrity = false;
+      _repairingIntegrity = false;
+      _autoCheckTriggered = false;
+      _offlineReadFailed = false;
+      _integrityReport = null;
       _info = null;
       _hasLoaded = false;
       _positionNotifier.value = 0;
@@ -241,6 +289,10 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
       });
       if (_canReadOffline(info)) {
         unawaited(_loadDownloadSize(info.id));
+        if (widget.autoCheckIntegrity && !_autoCheckTriggered) {
+          _autoCheckTriggered = true;
+          unawaited(_runIntegrityCheck(info));
+        }
       }
       completeLiveSyncLoad();
     } catch (e, s) {
@@ -266,6 +318,8 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
         _info = nextInfo;
         if (!isCompleted) {
           _sizeBytes = null;
+          _integrityReport = null;
+          _offlineReadFailed = false;
         }
       });
       if (isCompleted && (!wasCompleted || _sizeBytes == null)) {
@@ -324,6 +378,7 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
     _positionLoadSeq++;
     _sizeLoadSeq++;
     _openReaderSeq++;
+    _integrityCheckSeq++;
     _openingReader = false;
     _positionNotifier.dispose();
     super.dispose();
@@ -474,6 +529,93 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
     );
   }
 
+  Future<void> _runIntegrityCheck(ComicDownloadInfoDto info) async {
+    if (_checkingIntegrity ||
+        _repairingIntegrity ||
+        _deleting ||
+        !_canReadOffline(info)) {
+      return;
+    }
+    final seq = ++_integrityCheckSeq;
+    final comicId = info.id;
+    setState(() {
+      _checkingIntegrity = true;
+      _offlineReadFailed = false;
+    });
+    try {
+      final checkFn =
+          widget._checkIntegrityForTest ?? methods.checkDownloadIntegrity;
+      final report = await checkFn(comicId);
+      if (!mounted || seq != _integrityCheckSeq || comicId != widget.e.id) {
+        return;
+      }
+      setState(() {
+        _checkingIntegrity = false;
+        _integrityReport = report;
+      });
+      if (report.isHealthy) {
+        defaultToast(context, '本地页面校验通过：全部 ${report.totalPages} 页完好');
+      }
+    } catch (_) {
+      if (!mounted || seq != _integrityCheckSeq || comicId != widget.e.id) {
+        return;
+      }
+      setState(() {
+        _checkingIntegrity = false;
+      });
+      defaultToast(context, '校验本地文件失败，请稍后再试');
+    }
+  }
+
+  Future<void> _repairIntegrity(ComicDownloadInfoDto info) async {
+    if (_repairingIntegrity ||
+        _checkingIntegrity ||
+        _deleting ||
+        !_canReadOffline(info)) {
+      return;
+    }
+    final comicId = info.id;
+    setState(() {
+      _repairingIntegrity = true;
+    });
+    try {
+      final targetHost = host_config.activeHostOrNull() ?? info.host;
+      final repairFn =
+          widget._repairIntegrityForTest ?? methods.repairDownloadIntegrity;
+      final report = await repairFn(comicId, host: targetHost);
+      if (!mounted || comicId != widget.e.id) {
+        return;
+      }
+      if (report.isHealthy) {
+        setState(() {
+          _repairingIntegrity = false;
+          _integrityReport = report;
+        });
+        defaultToast(context, '本地页面校验通过：全部 ${report.totalPages} 页完好');
+        return;
+      }
+      setState(() {
+        _repairingIntegrity = false;
+        _integrityReport = null;
+        _offlineReadFailed = false;
+      });
+      final repairCount = report.damagedPageCount;
+      final toastText = repairCount > 0
+          ? '已开始仅修复 $repairCount 个受损页面（保留完好文件）'
+          : '已开始修复受损封面（保留完好页面）';
+      defaultToast(context, toastText);
+      await runLiveSync(fullSync: true);
+    } catch (_) {
+      if (!mounted || comicId != widget.e.id) {
+        return;
+      }
+      setState(() {
+        _repairingIntegrity = false;
+      });
+      defaultToast(context, '启动缺页修复失败，请稍后再试');
+    }
+  }
+
   Future<void> _confirmAndDelete(ComicDownloadInfoDto info) async {
     if (info.deleting || _deleting) {
       return;
@@ -556,6 +698,9 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
                       case _DownloadInfoMenuAction.resumeDownload:
                         unawaited(_resumePausedDownload(info));
                         break;
+                      case _DownloadInfoMenuAction.checkIntegrity:
+                        unawaited(_runIntegrityCheck(info));
+                        break;
                       case _DownloadInfoMenuAction.exportComic:
                         _openExport(info);
                         break;
@@ -597,6 +742,26 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
                               ),
                               const SizedBox(width: 12),
                               const Text('继续下载'),
+                            ],
+                          ),
+                        ),
+                      if (canExport)
+                        PopupMenuItem<_DownloadInfoMenuAction>(
+                          key: downloadInfoCheckIntegrityMenuItemKey,
+                          value: _DownloadInfoMenuAction.checkIntegrity,
+                          enabled:
+                              actionsEnabled &&
+                              !_checkingIntegrity &&
+                              !_repairingIntegrity,
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.verified_outlined,
+                                size: 20,
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 12),
+                              const Text('校验本地文件'),
                             ],
                           ),
                         ),
@@ -720,6 +885,15 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
             margin: const EdgeInsets.symmetric(horizontal: 20),
             child: _buildMetadataChips(context, item),
           ),
+          if (_checkingIntegrity ||
+              _integrityReport != null ||
+              _offlineReadFailed) ...[
+            const SizedBox(height: 12),
+            Container(
+              margin: const EdgeInsets.symmetric(horizontal: 20),
+              child: _buildIntegritySection(context, item),
+            ),
+          ],
         ],
         if (showStatusSection) ...[
           const SizedBox(height: 12),
@@ -848,6 +1022,293 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
       key: downloadInfoDescriptionKey,
       description: description,
       margin: const EdgeInsets.symmetric(horizontal: 20),
+    );
+  }
+
+  String _formatIntegrityDamageSummary(
+    downloads_backend.DownloadIntegrityReport report,
+  ) {
+    final damaged = report.missingOrCorruptPageIndices;
+    if (damaged.isEmpty && report.coverDamaged) {
+      return '封面文件缺失或损坏。修复将仅重新下载封面，保留完好页面文件。';
+    }
+    if (damaged.isEmpty) {
+      return '本地下载记录不完整。修复将仅重新下载受损部分，保留完好文件。';
+    }
+    const maxListed = 8;
+    final displayed = damaged
+        .take(maxListed)
+        .map((index) => '${index + 1}')
+        .join('、');
+    final pagesPart = damaged.length > maxListed
+        ? '缺失页码：第 $displayed 页等共 ${damaged.length} 页。'
+        : '缺失页码：第 $displayed 页。';
+    final coverSuffix = report.coverDamaged ? '封面文件亦需重新下载。' : '';
+    return '$pagesPart$coverSuffix修复将仅重新下载受损页面，保留完好文件。';
+  }
+
+  Widget _buildIntegritySection(
+    BuildContext context,
+    ComicDownloadInfoDto info,
+  ) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
+    if (_checkingIntegrity) {
+      return Container(
+        key: downloadInfoIntegrityBannerKey,
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: colorScheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: colorScheme.outlineVariant),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: colorScheme.primary,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '正在校验本地页面…',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: const LinearProgressIndicator(minHeight: 5),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final report = _integrityReport;
+    if (report != null) {
+      if (report.isHealthy) {
+        final okBg = isDark
+            ? Colors.green.shade900.withValues(alpha: 0.28)
+            : Colors.green.shade50;
+        final okBorder = isDark
+            ? Colors.green.shade700.withValues(alpha: 0.6)
+            : Colors.green.shade300;
+        final okAccent = isDark ? Colors.green.shade300 : Colors.green.shade800;
+        return Container(
+          key: downloadInfoIntegrityBannerKey,
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: okBg,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: okBorder),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.verified_outlined, size: 18, color: okAccent),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '本地页面校验通过',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: okAccent,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    '${report.intactPages} / ${report.totalPages} 页完好',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: okAccent,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '所有本地文件均已通过完整性校验。',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: isDark ? colorScheme.onSurface : Colors.green.shade900,
+                ),
+              ),
+            ],
+          ),
+        );
+      }
+
+      final amberBg = isDark
+          ? Colors.amber.shade900.withValues(alpha: 0.25)
+          : const Color(0xFFFFF4E3);
+      final amberBorder = isDark
+          ? Colors.amber.shade700.withValues(alpha: 0.65)
+          : const Color(0xFFFFB95F);
+      final amberAccent = isDark
+          ? Colors.amber.shade200
+          : const Color(0xFF653E00);
+      final amberBody = isDark
+          ? colorScheme.onSurface
+          : const Color(0xFF2A1700);
+      final amberProgressColor = isDark
+          ? Colors.amber.shade400
+          : const Color(0xFF805000);
+      final progressValue = report.totalPages > 0
+          ? (report.intactPages / report.totalPages).clamp(0.0, 1.0)
+          : 0.0;
+      final title = report.damagedPageCount > 0
+          ? (report.coverDamaged
+                ? '检测到 ${report.damagedPageCount} 页及封面缺失或损坏'
+                : '检测到 ${report.damagedPageCount} 页缺失或损坏')
+          : (report.coverDamaged ? '检测到封面文件缺失或损坏' : '检测到本地文件不完整');
+      final repairLabel = _repairingIntegrity
+          ? '正在修复…'
+          : (report.damagedPageCount > 0 ? '仅修复缺失页' : '仅修复封面');
+
+      return Container(
+        key: downloadInfoIntegrityBannerKey,
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: amberBg,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: amberBorder),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, size: 20, color: amberAccent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: amberAccent,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '${report.intactPages} / ${report.totalPages} 页完好',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: amberAccent,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              _formatIntegrityDamageSummary(report),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: amberBody,
+                height: 1.45,
+              ),
+            ),
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: progressValue,
+                minHeight: 6,
+                color: amberProgressColor,
+                backgroundColor: isDark
+                    ? colorScheme.surfaceContainerHighest
+                    : Colors.white.withValues(alpha: 0.8),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    key: downloadInfoRepairIntegrityButtonKey,
+                    onPressed: _repairingIntegrity
+                        ? null
+                        : () => _repairIntegrity(info),
+                    icon: _repairingIntegrity
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.build_outlined, size: 18),
+                    label: Text(repairLabel),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton(
+                  key: downloadInfoIntegritySwitchMirrorButtonKey,
+                  onPressed: _repairingIntegrity ? null : _switchMirror,
+                  child: const Text('切换分流'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    // Inline recovery prompt after an offline read failure.
+    return Container(
+      key: downloadInfoIntegrityBannerKey,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: colorScheme.errorContainer.withValues(alpha: 0.4),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colorScheme.error.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.error_outline, size: 18, color: colorScheme.error),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '离线阅读打开失败',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: colorScheme.error,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '本地页面文件可能缺失或损坏，可检查完整性并仅修复受损页面。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 10),
+          FilledButton.icon(
+            key: downloadInfoOfflineErrorCheckButtonKey,
+            onPressed: () => _runIntegrityCheck(info),
+            icon: const Icon(Icons.verified_outlined, size: 18),
+            label: const Text('检查完整性'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1179,6 +1640,11 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
         return;
       }
       defaultToast(context, _formatOfflineReadError(e));
+      if (_canReadOffline(_info) && !_offlineReadFailed) {
+        setState(() {
+          _offlineReadFailed = true;
+        });
+      }
     } finally {
       if (openSeq == _openReaderSeq) {
         if (mounted) {

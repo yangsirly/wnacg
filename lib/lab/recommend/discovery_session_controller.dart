@@ -601,6 +601,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
         completedResult.stopReason != DetailEnrichStopReason.allFailed &&
         completedResult.stopReason != DetailEnrichStopReason.rateLimited &&
         completedResult.stopReason != DetailEnrichStopReason.siteBlocked &&
+        completedResult.stopReason != DetailEnrichStopReason.transientFailure &&
         (completedNewWork || allCachedWithoutFailure)) {
       state.wideUnenrichedAppendedCount = 0;
     }

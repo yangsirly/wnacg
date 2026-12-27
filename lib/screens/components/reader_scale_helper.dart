@@ -128,3 +128,123 @@ ReaderInitialTransform computeReaderInitialTransform({
     position: Offset(dx, dy),
   );
 }
+
+/// Computes the next clamped pan [Offset] when stepping through a zoomed paged
+/// image along [direction] (`delta > 0` for forward, `delta < 0` for backward).
+///
+/// Advances along the primary reading axis first (left-to-right, right-to-left,
+/// or top-to-bottom), then steps across the secondary axis when both axes
+/// overflow, using [stepFraction] (default 75%) of the viewport dimension per
+/// step. Returns `null` when the page is unzoomed, inputs are incomplete, or
+/// the viewport is already within [edgeEpsilon] of the reading edge.
+Offset? computeReaderNextPanOffset({
+  required double? scale,
+  required Offset currentPosition,
+  required Size viewport,
+  required Size? imageSize,
+  required ReaderDirection direction,
+  required int delta,
+  double stepFraction = 0.75,
+  double edgeEpsilon = 2.0,
+}) {
+  if (delta == 0) {
+    return null;
+  }
+  if (scale == null || !scale.isFinite || scale <= 1.0 + 1e-4) {
+    return null;
+  }
+  if (viewport.width <= 0 || viewport.height <= 0) {
+    return null;
+  }
+  if (imageSize == null || imageSize.width <= 0 || imageSize.height <= 0) {
+    return null;
+  }
+
+  final fitted = applyBoxFit(BoxFit.contain, imageSize, viewport).destination;
+  if (fitted.width <= 0 || fitted.height <= 0) {
+    return null;
+  }
+
+  final scaledW = fitted.width * scale;
+  final scaledH = fitted.height * scale;
+  final overflowX = math.max(0.0, (scaledW - viewport.width) / 2.0);
+  final overflowY = math.max(0.0, (scaledH - viewport.height) / 2.0);
+  if (overflowX <= edgeEpsilon && overflowY <= edgeEpsilon) {
+    return null;
+  }
+
+  final curX = currentPosition.dx.clamp(-overflowX, overflowX).toDouble();
+  final curY = currentPosition.dy.clamp(-overflowY, overflowY).toDouble();
+  final stepX = viewport.width * stepFraction;
+  final stepY = viewport.height * stepFraction;
+  final forward = delta > 0;
+
+  switch (direction) {
+    case ReaderDirection.leftToRight:
+      if (forward) {
+        if (curX > -overflowX + edgeEpsilon) {
+          return Offset(math.max(-overflowX, curX - stepX), curY);
+        }
+        if (curY > -overflowY + edgeEpsilon) {
+          final nextY = math.max(-overflowY, curY - stepY);
+          final resetX = overflowX > edgeEpsilon ? overflowX : curX;
+          return Offset(resetX, nextY);
+        }
+        return null;
+      } else {
+        if (curX < overflowX - edgeEpsilon) {
+          return Offset(math.min(overflowX, curX + stepX), curY);
+        }
+        if (curY < overflowY - edgeEpsilon) {
+          final nextY = math.min(overflowY, curY + stepY);
+          final resetX = overflowX > edgeEpsilon ? -overflowX : curX;
+          return Offset(resetX, nextY);
+        }
+        return null;
+      }
+    case ReaderDirection.rightToLeft:
+      if (forward) {
+        if (curX < overflowX - edgeEpsilon) {
+          return Offset(math.min(overflowX, curX + stepX), curY);
+        }
+        if (curY > -overflowY + edgeEpsilon) {
+          final nextY = math.max(-overflowY, curY - stepY);
+          final resetX = overflowX > edgeEpsilon ? -overflowX : curX;
+          return Offset(resetX, nextY);
+        }
+        return null;
+      } else {
+        if (curX > -overflowX + edgeEpsilon) {
+          return Offset(math.max(-overflowX, curX - stepX), curY);
+        }
+        if (curY < overflowY - edgeEpsilon) {
+          final nextY = math.min(overflowY, curY + stepY);
+          final resetX = overflowX > edgeEpsilon ? overflowX : curX;
+          return Offset(resetX, nextY);
+        }
+        return null;
+      }
+    case ReaderDirection.topToBottom:
+      if (forward) {
+        if (curY > -overflowY + edgeEpsilon) {
+          return Offset(curX, math.max(-overflowY, curY - stepY));
+        }
+        if (curX > -overflowX + edgeEpsilon) {
+          final nextX = math.max(-overflowX, curX - stepX);
+          final resetY = overflowY > edgeEpsilon ? overflowY : curY;
+          return Offset(nextX, resetY);
+        }
+        return null;
+      } else {
+        if (curY < overflowY - edgeEpsilon) {
+          return Offset(curX, math.min(overflowY, curY + stepY));
+        }
+        if (curX < overflowX - edgeEpsilon) {
+          final nextX = math.min(overflowX, curX + stepX);
+          final resetY = overflowY > edgeEpsilon ? -overflowY : curY;
+          return Offset(nextX, resetY);
+        }
+        return null;
+      }
+  }
+}

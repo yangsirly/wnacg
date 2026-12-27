@@ -26,6 +26,7 @@ import 'package:wnacg/lab/recommend/recommend_models.dart';
 import 'package:wnacg/lab/recommend/recommend_repository.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
+import 'package:wnacg/lab/recommend/wide_detail_enrichment.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_rank.dart';
 import 'package:wnacg/lab/share/reading_list_store.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
@@ -242,7 +243,7 @@ void main() {
     );
 
     test(
-      'bareBracket and cross-script Chinese artist names receive titleOnly/marker boosts in Discover, rankWidePicks, and wideCreatorBoost',
+      'bareBracket and cross-script Chinese artist names receive titleOnly/marker boosts in Discover, rankWidePicks, and scoreWatchedCreatorBoost',
       () {
         final zhConverter = ZhConverter.fromDictionaries(
           phrasesText: '畫師\t画师\n漢化組\t汉化组\n',
@@ -274,46 +275,50 @@ void main() {
         };
         expect(
           byId[102]!.preferenceScore,
-          closeTo(discoverCreatorWatchTitleBoost, 1e-6),
+          closeTo(creatorWatchTitleBoost, 1e-6),
         );
         expect(byId[102]!.matchedCreators, ['山田']);
         expect(
           byId[103]!.preferenceScore,
-          closeTo(discoverCreatorWatchTitleBoost, 1e-6),
+          closeTo(creatorWatchTitleBoost, 1e-6),
         );
         expect(byId[103]!.matchedCreators, ['画师']);
         expect(
           byId[104]!.preferenceScore,
-          closeTo(discoverCreatorWatchMarkerBoost, 1e-6),
+          closeTo(creatorWatchMarkerBoost, 1e-6),
         );
         expect(byId[104]!.matchedCreators, ['画师']);
         expect(byId[105]!.preferenceScore, 0.0);
         expect(byId[105]!.matchedCreators, isEmpty);
         expect(recs.first.item.comic.id, 104);
 
-        // wideCreatorBoost and rankWidePicks with explicit zhConverter.
+        // scoreWatchedCreatorBoost and rankWidePicks with explicit zhConverter.
         expect(
-          wideCreatorBoost('[山田] 裸括号作品', watched),
-          closeTo(wideCreatorWatchTitleBoost, 1e-6),
+          scoreWatchedCreatorBoost('[山田] 裸括号作品', watched).boost,
+          closeTo(creatorWatchTitleBoost, 1e-6),
         );
         expect(
-          wideCreatorBoost('[畫師] 繁体裸括号作品', watched, zhConverter: zhConverter),
-          closeTo(wideCreatorWatchTitleBoost, 1e-6),
+          scoreWatchedCreatorBoost(
+            '[畫師] 繁体裸括号作品',
+            watched,
+            zhConverter: zhConverter,
+          ).boost,
+          closeTo(creatorWatchTitleBoost, 1e-6),
         );
         expect(
-          wideCreatorBoost(
+          scoreWatchedCreatorBoost(
             '[Circle (畫師)] 繁体标记作品',
             watched,
             zhConverter: zhConverter,
-          ),
-          closeTo(wideCreatorWatchMarkerBoost, 1e-6),
+          ).boost,
+          closeTo(creatorWatchMarkerBoost, 1e-6),
         );
         expect(
-          wideCreatorBoost(
+          scoreWatchedCreatorBoost(
             '[漢化組 (畫師)] 排除角色作品',
             watched,
             zhConverter: zhConverter,
-          ),
+          ).boost,
           0.0,
         );
 
@@ -344,10 +349,22 @@ void main() {
         // Also verifies fallback to shared discoverMatcherProvider when zhConverter is omitted.
         discoverMatcherProvider.resetForTest(converter: zhConverter);
         addTearDown(() => discoverMatcherProvider.resetForTest());
-        expect(
-          wideCreatorBoost('[畫師] 繁体裸括号作品', watched),
-          closeTo(wideCreatorWatchTitleBoost, 1e-6),
+        final rankedWithProviderFallback = rankWidePicks(
+          profile: profile,
+          byTag: <String, List<ComicSimple>>{
+            '纯爱': <ComicSimple>[
+              _comic(301, '普通纯爱作品'),
+              _comic(302, '[畫師] 繁体裸括号作品'),
+            ],
+          },
+          excludedIds: const <int>{},
+          seenIds: const <int>{},
+          deeperIds: const <int>{},
+          watchedArtists: watched,
+          limit: 10,
         );
+        expect(rankedWithProviderFallback.map((p) => p.comic.id), [302, 301]);
+        expect(rankedWithProviderFallback.first.matchedCreators, ['画师']);
       },
     );
   });
@@ -625,7 +642,7 @@ void main() {
 
   group('PreparedCreatorWatchMatcher equivalence and batch folding', () {
     test(
-      'matches single-artist matchWatchedCreatorTitle semantics across markers, unstructured text, brackets, mixed parens, aliases, and length limits',
+      'matches expected outcomes across markers, unstructured text, brackets, mixed parens, aliases, script folding, and length limits',
       () {
         final zhConverter = ZhConverter.fromDictionaries(
           phrasesText: '畫師\t画师\n龍王\t龙王\n',
@@ -639,83 +656,186 @@ void main() {
           WatchedArtist(name: 'artistA'), // duplicate case-insensitive name
         ];
         final overLimitTitle = '[Circle (ArtistA)] ${'a' * 1005}';
-        final titles = <String>[
-          '',
-          overLimitTitle,
-          '[SomeCircle (ArtistA)] Marker beats title',
-          '[SomeCircle (畫師)] Traditional alias keeps earliest term',
-          'Story by 龍王 vol 2',
-          '[CircleB (Other)] Structured bracket prefix fallback',
-          '[Other (CircleB)] Structured paren fallback',
-          '[BareC] Bare bracket fallback',
-          '[Circle (MixedParen）] Mixed fullwidth/halfwidth paren marker',
-          '[Circle (MixedParen）] Circle fallback check',
-          '[SomeCircle (ArtistA)] with BareC and 龍王 in title',
-          '[漢化組 (ArtistA)] Excluded role marker',
-          '[author: 畫師] Explicit author marker',
-          'Unmatched ordinary title',
-        ];
+        final commonCases =
+            <
+              ({
+                String title,
+                String? artistName,
+                String? alias,
+                CreatorTitleEvidence? evidence,
+                double boost,
+                List<String> matchedCreators,
+              })
+            >[
+              (
+                title: '',
+                artistName: null,
+                alias: null,
+                evidence: null,
+                boost: 0.0,
+                matchedCreators: const <String>[],
+              ),
+              (
+                title: overLimitTitle,
+                artistName: null,
+                alias: null,
+                evidence: null,
+                boost: 0.0,
+                matchedCreators: const <String>[],
+              ),
+              (
+                title: '[SomeCircle (ArtistA)] Marker beats title',
+                artistName: 'ArtistA',
+                alias: 'ArtistA',
+                evidence: CreatorTitleEvidence.artistMarker,
+                boost: creatorWatchMarkerBoost,
+                matchedCreators: const <String>['ArtistA'],
+              ),
+              (
+                title:
+                    '[SomeCircle (畫師)] Traditional alias keeps earliest term',
+                artistName: 'ArtistA',
+                alias: '畫師',
+                evidence: CreatorTitleEvidence.artistMarker,
+                boost: creatorWatchMarkerBoost,
+                matchedCreators: const <String>['ArtistA'],
+              ),
+              (
+                title: 'Story by 龍王 vol 2',
+                artistName: 'CircleB',
+                alias: '龍王',
+                evidence: CreatorTitleEvidence.titleOnly,
+                boost: creatorWatchTitleBoost,
+                matchedCreators: const <String>['CircleB'],
+              ),
+              (
+                title: '[CircleB (Other)] Structured bracket prefix fallback',
+                artistName: 'CircleB',
+                alias: 'CircleB',
+                evidence: CreatorTitleEvidence.titleOnly,
+                boost: creatorWatchTitleBoost,
+                matchedCreators: const <String>['CircleB'],
+              ),
+              (
+                title: '[Other (CircleB)] Structured paren fallback',
+                artistName: 'CircleB',
+                alias: 'CircleB',
+                evidence: CreatorTitleEvidence.artistMarker,
+                boost: creatorWatchMarkerBoost,
+                matchedCreators: const <String>['CircleB'],
+              ),
+              (
+                title: '[BareC] Bare bracket fallback',
+                artistName: 'BareC',
+                alias: 'BareC',
+                evidence: CreatorTitleEvidence.titleOnly,
+                boost: creatorWatchTitleBoost,
+                matchedCreators: const <String>['BareC'],
+              ),
+              (
+                title:
+                    '[Circle (MixedParen）] Mixed fullwidth/halfwidth paren marker',
+                artistName: 'MixedParen',
+                alias: 'MixedParen',
+                evidence: CreatorTitleEvidence.artistMarker,
+                boost: creatorWatchMarkerBoost,
+                matchedCreators: const <String>['MixedParen'],
+              ),
+              (
+                title: '[Circle (MixedParen）] Circle fallback check',
+                artistName: 'MixedParen',
+                alias: 'MixedParen',
+                evidence: CreatorTitleEvidence.artistMarker,
+                boost: creatorWatchMarkerBoost,
+                matchedCreators: const <String>['MixedParen'],
+              ),
+              (
+                title: '[SomeCircle (ArtistA)] with BareC and 龍王 in title',
+                artistName: 'ArtistA',
+                alias: 'ArtistA',
+                evidence: CreatorTitleEvidence.artistMarker,
+                boost: creatorWatchMarkerBoost,
+                matchedCreators: const <String>['ArtistA', 'CircleB', 'BareC'],
+              ),
+              (
+                title: '[漢化組 (ArtistA)] Excluded role marker',
+                artistName: null,
+                alias: null,
+                evidence: null,
+                boost: 0.0,
+                matchedCreators: const <String>[],
+              ),
+              (
+                title: '[author: 畫師] Explicit author marker',
+                artistName: 'ArtistA',
+                alias: '畫師',
+                evidence: CreatorTitleEvidence.artistMarker,
+                boost: creatorWatchMarkerBoost,
+                matchedCreators: const <String>['ArtistA'],
+              ),
+              (
+                title: 'Unmatched ordinary title',
+                artistName: null,
+                alias: null,
+                evidence: null,
+                boost: 0.0,
+                matchedCreators: const <String>[],
+              ),
+            ];
 
         for (final converter in <ZhConverter?>[null, zhConverter]) {
           final prepared = PreparedCreatorWatchMatcher(
             artists,
             zhConverter: converter,
           );
-          for (final title in titles) {
-            // Verify matchFirst equivalence.
-            ({WatchedArtist artist, CreatorArtistMatch match})? expectedFirst;
-            for (final artist in artists) {
-              final match = matchWatchedCreatorTitle(
-                title,
-                artist,
-                zhConverter: converter,
-              );
-              if (match != null) {
-                expectedFirst = (artist: artist, match: match);
-                break;
-              }
-            }
-            final actualFirst = prepared.matchFirst(title);
-            expect(actualFirst?.artist.name, expectedFirst?.artist.name);
-            expect(actualFirst?.match.alias, expectedFirst?.match.alias);
-            expect(actualFirst?.match.evidence, expectedFirst?.match.evidence);
+          for (final testCase in commonCases) {
+            final actualFirst = prepared.matchFirst(testCase.title);
+            expect(
+              actualFirst?.artist.name,
+              testCase.artistName,
+              reason: testCase.title,
+            );
+            expect(
+              actualFirst?.match.alias,
+              testCase.alias,
+              reason: testCase.title,
+            );
+            expect(
+              actualFirst?.match.evidence,
+              testCase.evidence,
+              reason: testCase.title,
+            );
 
-            // Verify scoreBoost equivalence.
-            var expectedBest = 0.0;
-            final expectedMarkers = <String>[];
-            final expectedTitles = <String>[];
-            final seen = <String>{};
-            for (final artist in artists) {
-              final match = matchWatchedCreatorTitle(
-                title,
-                artist,
-                zhConverter: converter,
-              );
-              if (match == null) continue;
-              final isMarker =
-                  match.evidence == CreatorTitleEvidence.artistMarker;
-              final boost = isMarker
-                  ? creatorWatchMarkerBoost
-                  : creatorWatchTitleBoost;
-              if (boost > expectedBest) expectedBest = boost;
-              final name = artist.name.trim();
-              if (name.isNotEmpty && seen.add(name.toLowerCase())) {
-                if (isMarker) {
-                  expectedMarkers.add(name);
-                } else {
-                  expectedTitles.add(name);
-                }
-              }
-            }
-            final expectedCreators = expectedBest <= 0.0
-                ? const <String>[]
-                : <String>[...expectedMarkers, ...expectedTitles];
-
-            final actualBoost = prepared.scoreBoost(title);
-            expect(actualBoost.boost, closeTo(expectedBest, 1e-9));
-            expect(actualBoost.matchedCreators, expectedCreators);
+            final actualBoost = prepared.scoreBoost(testCase.title);
+            expect(
+              actualBoost.boost,
+              closeTo(testCase.boost, 1e-9),
+              reason: testCase.title,
+            );
+            expect(
+              actualBoost.matchedCreators,
+              testCase.matchedCreators,
+              reason: testCase.title,
+            );
           }
         }
+
+        // Cross-script folding only matches when zhConverter is supplied.
+        final plain = PreparedCreatorWatchMatcher(artists);
+        final folded = PreparedCreatorWatchMatcher(
+          artists,
+          zhConverter: zhConverter,
+        );
+        expect(plain.matchFirst('Story by 龙王 vol 2'), isNull);
+        expect(plain.scoreBoost('Story by 龙王 vol 2').boost, 0.0);
+
+        final foldedFirst = folded.matchFirst('Story by 龙王 vol 2');
+        expect(foldedFirst?.artist.name, 'CircleB');
+        expect(foldedFirst?.match.alias, '龍王');
+        expect(foldedFirst?.match.evidence, CreatorTitleEvidence.titleOnly);
+        final foldedBoost = folded.scoreBoost('Story by 龙王 vol 2');
+        expect(foldedBoost.boost, closeTo(creatorWatchTitleBoost, 1e-9));
+        expect(foldedBoost.matchedCreators, const <String>['CircleB']);
       },
     );
 
@@ -779,6 +899,158 @@ void main() {
           expect(observeCounting.callsByInput['畫師$i'], i < 10 ? 2 : 1);
           expect(observeCounting.callsByInput['別名$i'], 1);
         }
+      },
+    );
+  });
+
+  group('Stage-2 separated creator boost and matchedCreators refresh', () {
+    test(
+      'keeps DiscoveryPick.score unboosted, preserves filterLowWeightDiscoveryPicks cutoff, outranks tied non-creator works, and refreshes matchedCreators on watch-list edits',
+      () async {
+        final affinities = <String, TagAffinity>{
+          for (final entry in const <String, double>{
+            'core_a': 0.40,
+            'core_b': 0.36,
+            'core_c': 0.32,
+            'mid_d': 0.14,
+          }.entries)
+            entry.key: TagAffinity(
+              canonicalTag: entry.key,
+              displayTag: entry.key,
+              score: entry.value,
+              explicitContribution: entry.value,
+              folderContribution: 0.0,
+              importedContribution: 0.0,
+              implicitContribution: 0.0,
+            ),
+        };
+        final profile = TagPreferenceProfile(
+          tagAffinities: affinities,
+          orderedTags: affinities.keys.toList(),
+          excludedTags: const <String>{},
+          resolvedWorkSources: const <int, TagSignalSource>{},
+          channelStats: const TagChannelStats(
+            explicitWorkCount: 1,
+            folderWorkCount: 0,
+            implicitWorkCount: 0,
+            importedTagCount: 0,
+            ignoredUntaggedWorkCount: 0,
+            ignoredInvalidWorkCount: 0,
+            ignoredFutureEventCount: 0,
+            supersededFolderWorkCount: 0,
+            supersededImplicitWorkCount: 0,
+            explicitReliability: 1.0,
+            folderReliability: 0.0,
+            implicitReliability: 0.0,
+          ),
+          referenceTime: DateTime.utc(2026, 12, 25),
+        );
+
+        final coarsePicks = <DiscoveryPick>[
+          DiscoveryPick(
+            comic: _comic(1, 'Unrelated Core A'),
+            matchedTags: const <String>['core_a'],
+            score: 0.40,
+          ),
+          DiscoveryPick(
+            comic: _comic(2, '[Circle (WatchedCreator)] Watched Core A'),
+            matchedTags: const <String>['core_a'],
+            score: 0.40,
+          ),
+          DiscoveryPick(
+            comic: _comic(3, 'Unrelated Core B'),
+            matchedTags: const <String>['core_b'],
+            score: 0.36,
+          ),
+          DiscoveryPick(
+            comic: _comic(4, 'Unrelated Core C'),
+            matchedTags: const <String>['core_c'],
+            score: 0.32,
+          ),
+          // 0.14 >= 0.40 * 0.25 (0.10), whereas if +0.35 creator boost were
+          // folded into score, maxScore would be 0.75 -> ratioFloor 0.1875
+          // which would wrongly evict work 5!
+          DiscoveryPick(
+            comic: _comic(5, 'Unrelated Mid D'),
+            matchedTags: const <String>['mid_d'],
+            score: 0.14,
+          ),
+        ];
+
+        final tagsById = const <int, List<String>>{
+          1: <String>['core_a'],
+          2: <String>['core_a'],
+          3: <String>['core_b'],
+          4: <String>['core_c'],
+          5: <String>['mid_d'],
+        };
+
+        final withoutWatched = await enrichAndRerankDiscoveryPicks(
+          profile: profile,
+          coarsePicks: coarsePicks,
+          siteOrigin: _origin,
+          tagLoader: (id) async => tagsById[id] ?? const <String>[],
+          isCurrent: () => true,
+          maxUncachedRequests: 10,
+          requestDelay: Duration.zero,
+          allowShortDelayForTest: true,
+          applyFavoriteQuality: false,
+          applyTagRarity: false,
+          filterLowScore: true,
+          watchedArtists: const <WatchedArtist>[],
+        );
+
+        final withWatched = await enrichAndRerankDiscoveryPicks(
+          profile: profile,
+          coarsePicks: coarsePicks,
+          siteOrigin: _origin,
+          tagLoader: (id) async => tagsById[id] ?? const <String>[],
+          isCurrent: () => true,
+          maxUncachedRequests: 10,
+          requestDelay: Duration.zero,
+          allowShortDelayForTest: true,
+          applyFavoriteQuality: false,
+          applyTagRarity: false,
+          filterLowScore: true,
+          watchedArtists: <WatchedArtist>[
+            WatchedArtist(name: 'WatchedCreator'),
+          ],
+        );
+
+        // 1. Cutoff stability: work 5 is kept in both batches.
+        expect(withoutWatched.picks.map((p) => p.comic.id), contains(5));
+        expect(withWatched.picks.map((p) => p.comic.id), contains(5));
+        expect(
+          withWatched.filteredLowScoreCount,
+          withoutWatched.filteredLowScoreCount,
+        );
+
+        // 2. Watched work 2 outranks tied non-creator work 1, while keeping its
+        //    DiscoveryPick.score equal to the unboosted base score (0.40).
+        expect(withWatched.picks.first.comic.id, 2);
+        expect(withWatched.picks.first.score, closeTo(0.40, 1e-9));
+        expect(withWatched.picks.first.matchedCreators, ['WatchedCreator']);
+
+        // 3. Removing the artist and reranking clears matchedCreators.
+        final afterRemoval = await enrichAndRerankDiscoveryPicks(
+          profile: profile,
+          coarsePicks: withWatched.picks,
+          siteOrigin: _origin,
+          tagLoader: (id) async => tagsById[id] ?? const <String>[],
+          isCurrent: () => true,
+          maxUncachedRequests: 10,
+          requestDelay: Duration.zero,
+          allowShortDelayForTest: true,
+          applyFavoriteQuality: false,
+          applyTagRarity: false,
+          filterLowScore: true,
+          watchedArtists: const <WatchedArtist>[],
+        );
+        final work2AfterRemoval = afterRemoval.picks.firstWhere(
+          (p) => p.comic.id == 2,
+        );
+        expect(work2AfterRemoval.matchedCreators, isEmpty);
+        expect(work2AfterRemoval.score, closeTo(0.40, 1e-9));
       },
     );
   });

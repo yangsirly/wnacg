@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:wnacg/basic/commons.dart';
+import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/themes.dart' show appShouldReduceMotion;
@@ -25,8 +26,9 @@ const Key shelfSearchButtonKey = Key('LAB_SHELF_SEARCH_BUTTON');
 const Key shelfSearchFieldKey = Key('LAB_SHELF_SEARCH_FIELD');
 const Key shelfRefreshButtonKey = Key('LAB_SHELF_REFRESH_BUTTON');
 const Key shelfClearHistoryButtonKey = Key('LAB_SHELF_CLEAR_HISTORY_BUTTON');
-const Key shelfLoadMoreHistoryButtonKey =
-    Key('LAB_SHELF_LOAD_MORE_HISTORY_BUTTON');
+const Key shelfLoadMoreHistoryButtonKey = Key(
+  'LAB_SHELF_LOAD_MORE_HISTORY_BUTTON',
+);
 const Key shelfRetryHistoryButtonKey = Key('LAB_SHELF_RETRY_HISTORY_BUTTON');
 const Key shelfRecommendEntryKey = Key('LAB_SHELF_RECOMMEND_ENTRY');
 const Key shelfMoreMenuButtonKey = Key('LAB_SHELF_MORE_MENU_BUTTON');
@@ -36,13 +38,24 @@ const Key shelfResetFiltersButtonKey = Key('LAB_SHELF_RESET_FILTERS');
 const Key shelfStorageIssueBannerKey = Key('LAB_SHELF_STORAGE_ISSUE_BANNER');
 const Key shelfCopyShareMenuKey = Key('LAB_SHELF_COPY_SHARE_MENU');
 const Key shelfReadingListsMenuKey = Key('LAB_SHELF_READING_LISTS_MENU');
+const Key shelfMultiSelectMenuKey = Key('LAB_SHELF_MULTI_SELECT_MENU');
+const Key shelfSelectionCloseButtonKey = Key('LAB_SHELF_SELECTION_CLOSE');
+const Key shelfSelectionSelectAllButtonKey = Key(
+  'LAB_SHELF_SELECTION_SELECT_ALL',
+);
+const Key shelfSelectionInvertButtonKey = Key('LAB_SHELF_SELECTION_INVERT');
+const Key shelfSelectionBottomBarKey = Key('LAB_SHELF_SELECTION_BOTTOM_BAR');
+const Key shelfBatchReadLaterButtonKey = Key('LAB_SHELF_BATCH_READ_LATER');
+const Key shelfBatchEditTagsButtonKey = Key('LAB_SHELF_BATCH_EDIT_TAGS');
+const Key shelfBatchDownloadButtonKey = Key('LAB_SHELF_BATCH_DOWNLOAD');
+const Key shelfBatchRemoveMarkersButtonKey = Key(
+  'LAB_SHELF_BATCH_REMOVE_MARKERS',
+);
+const Key shelfBatchDeleteHistoryButtonKey = Key(
+  'LAB_SHELF_BATCH_DELETE_HISTORY',
+);
 
-enum _ShelfViewMode {
-  all,
-  laterOnly,
-  historyOnly,
-  collectionOnly,
-}
+enum _ShelfViewMode { all, laterOnly, historyOnly, collectionOnly }
 
 const List<ShelfFilter> _historyModeFilters = <ShelfFilter>[
   ShelfFilter.all,
@@ -64,6 +77,7 @@ const List<ShelfFilter> _collectionModeFilters = <ShelfFilter>[
 ];
 
 enum _ShelfAppBarAction {
+  multiSelect,
   refresh,
   clearHistory,
   copyShare,
@@ -97,16 +111,17 @@ class ShelfScreen extends StatefulWidget {
   /// 可选的 AppBar 额外操作入口；默认不显示，仅在完整模式且未搜索时由宿主提供。
   final WidgetBuilder? extraAppBarActionBuilder;
   final ShelfRepository? _repositoryForTest;
-  final void Function(
-    BuildContext context,
-    ShelfItem item, {
-    bool forceOnline,
-  })? _onOpenItemForTest;
+  final void Function(BuildContext context, ShelfItem item, {bool forceOnline})?
+  _onOpenItemForTest;
   final Future<void> Function(int comicId)? _onDeleteHistoryByIdForTest;
+  final Future<void> Function(Iterable<int> comicIds)?
+  _onDeleteHistoryByIdsForTest;
   final Future<void> Function()? _onClearAllHistoryForTest;
+  final Future<void> Function(List<ComicSimple> comics)?
+  _onPushToDownloadsForTest;
   final DateTime Function()? _nowForTest;
   final Future<QuickResumeResolvedTarget> Function(ShelfItem item)?
-      _resolveResumeForTest;
+  _resolveResumeForTest;
 
   const ShelfScreen({
     super.key,
@@ -116,31 +131,34 @@ class ShelfScreen extends StatefulWidget {
     this.extraAppBarActionBuilder,
     @visibleForTesting ShelfRepository? repositoryForTest,
     @visibleForTesting
-    void Function(
-      BuildContext context,
-      ShelfItem item, {
-      bool forceOnline,
-    })? onOpenItemForTest,
+    void Function(BuildContext context, ShelfItem item, {bool forceOnline})?
+    onOpenItemForTest,
     @visibleForTesting
     Future<void> Function(int comicId)? onDeleteHistoryByIdForTest,
+    @visibleForTesting
+    Future<void> Function(Iterable<int> comicIds)? onDeleteHistoryByIdsForTest,
     @visibleForTesting Future<void> Function()? onClearAllHistoryForTest,
+    @visibleForTesting
+    Future<void> Function(List<ComicSimple> comics)? onPushToDownloadsForTest,
     @visibleForTesting DateTime Function()? nowForTest,
     @visibleForTesting
     Future<QuickResumeResolvedTarget> Function(ShelfItem item)?
-        resolveResumeForTest,
-  })  : assert(
-          (laterOnly ? 1 : 0) +
-                  (historyOnly ? 1 : 0) +
-                  (collectionOnly ? 1 : 0) <=
-              1,
-          'At most one of laterOnly, historyOnly, or collectionOnly may be true.',
-        ),
-        _repositoryForTest = repositoryForTest,
-        _onOpenItemForTest = onOpenItemForTest,
-        _onDeleteHistoryByIdForTest = onDeleteHistoryByIdForTest,
-        _onClearAllHistoryForTest = onClearAllHistoryForTest,
-        _nowForTest = nowForTest,
-        _resolveResumeForTest = resolveResumeForTest;
+    resolveResumeForTest,
+  }) : assert(
+         (laterOnly ? 1 : 0) +
+                 (historyOnly ? 1 : 0) +
+                 (collectionOnly ? 1 : 0) <=
+             1,
+         'At most one of laterOnly, historyOnly, or collectionOnly may be true.',
+       ),
+       _repositoryForTest = repositoryForTest,
+       _onOpenItemForTest = onOpenItemForTest,
+       _onDeleteHistoryByIdForTest = onDeleteHistoryByIdForTest,
+       _onDeleteHistoryByIdsForTest = onDeleteHistoryByIdsForTest,
+       _onClearAllHistoryForTest = onClearAllHistoryForTest,
+       _onPushToDownloadsForTest = onPushToDownloadsForTest,
+       _nowForTest = nowForTest,
+       _resolveResumeForTest = resolveResumeForTest;
 
   @override
   State<ShelfScreen> createState() => _ShelfScreenState();
@@ -156,7 +174,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
   bool _loading = true;
   bool _loadingMore = false;
   bool _loadMoreFailed = false;
-  int? _failedHistoryLimit;
+  int? _failedHistoryPageSize;
   Object? _loadError;
   ShelfSnapshot? _snapshot;
 
@@ -185,6 +203,10 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
   List<ShelfHistoryListEntry> _historyEntries = const <ShelfHistoryListEntry>[];
   int? _resumingComicId;
 
+  bool _selectionMode = false;
+  final Set<int> _selectedIds = <int>{};
+  bool _batchMutating = false;
+
   _ShelfViewMode get _mode {
     if (widget.laterOnly) return _ShelfViewMode.laterOnly;
     if (widget.historyOnly) return _ShelfViewMode.historyOnly;
@@ -205,7 +227,10 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     }
   }
 
-  List<ShelfItem> _selectBaseItems(ShelfSnapshot snapshot, _ShelfViewMode mode) {
+  List<ShelfItem> _selectBaseItems(
+    ShelfSnapshot snapshot,
+    _ShelfViewMode mode,
+  ) {
     switch (mode) {
       case _ShelfViewMode.laterOnly:
         return snapshot.items
@@ -255,8 +280,9 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       switch (mode) {
         case _ShelfViewMode.laterOnly:
           _availableFilters = const <ShelfFilter>[];
-          _clearableMarkerCount =
-              snapshot.markers.values.where((m) => m.readLater).length;
+          _clearableMarkerCount = snapshot.markers.values
+              .where((m) => m.readLater)
+              .length;
         case _ShelfViewMode.historyOnly:
           _availableFilters = _historyModeFilters;
           _clearableMarkerCount = snapshot.markers.length;
@@ -275,12 +301,14 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       _cachedFilter = null;
     }
 
-    final activeFilter =
-        mode == _ShelfViewMode.laterOnly ? ShelfFilter.readLater : _selectedFilter;
+    final activeFilter = mode == _ShelfViewMode.laterOnly
+        ? ShelfFilter.readLater
+        : _selectedFilter;
     final now = (widget._nowForTest ?? DateTime.now)().toLocal();
     final localDay = DateTime(now.year, now.month, now.day);
     final historyDayChanged =
-        mode == _ShelfViewMode.historyOnly && _cachedHistoryLocalDay != localDay;
+        mode == _ShelfViewMode.historyOnly &&
+        _cachedHistoryLocalDay != localDay;
     if (_cachedFilter != activeFilter ||
         _cachedTag != _selectedTag ||
         _cachedQuery != _searchQuery ||
@@ -289,16 +317,18 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       _cachedTag = _selectedTag;
       _cachedQuery = _searchQuery;
       if (mode == _ShelfViewMode.historyOnly) {
-        final filtered = _baseItems.where((item) {
-          if (!item.matchesFilter(activeFilter)) return false;
-          if (_selectedTag != null &&
-              _selectedTag!.trim().isNotEmpty &&
-              !item.hasTagIgnoreCase(_selectedTag!)) {
-            return false;
-          }
-          if (!item.matchesQuery(_searchQuery)) return false;
-          return true;
-        }).toList(growable: false);
+        final filtered = _baseItems
+            .where((item) {
+              if (!item.matchesFilter(activeFilter)) return false;
+              if (_selectedTag != null &&
+                  _selectedTag!.trim().isNotEmpty &&
+                  !item.hasTagIgnoreCase(_selectedTag!)) {
+                return false;
+              }
+              if (!item.matchesQuery(_searchQuery)) return false;
+              return true;
+            })
+            .toList(growable: false);
         filtered.sort((a, b) {
           final cmp = (b.viewedAtMs ?? 0).compareTo(a.viewedAtMs ?? 0);
           if (cmp != 0) return cmp;
@@ -317,14 +347,19 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         _cachedHistoryLocalDay = null;
         _historyEntries = const <ShelfHistoryListEntry>[];
       }
+      if (_selectionMode && _selectedIds.isNotEmpty) {
+        final visibleIdSet = _visibleItems.map((e) => e.comicId).toSet();
+        _selectedIds.retainAll(visibleIdSet);
+      }
     }
   }
 
   @override
   void initState() {
     super.initState();
-    _selectedFilter =
-        widget.laterOnly ? ShelfFilter.readLater : ShelfFilter.all;
+    _selectedFilter = widget.laterOnly
+        ? ShelfFilter.readLater
+        : ShelfFilter.all;
     _repository = widget._repositoryForTest ?? SqliteShelfRepository();
     unawaited(_load());
   }
@@ -345,13 +380,17 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
   @override
   void didUpdateWidget(covariant ShelfScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final modeChanged = widget.laterOnly != oldWidget.laterOnly ||
+    final modeChanged =
+        widget.laterOnly != oldWidget.laterOnly ||
         widget.historyOnly != oldWidget.historyOnly ||
         widget.collectionOnly != oldWidget.collectionOnly;
     if (modeChanged) {
-      _selectedFilter =
-          widget.laterOnly ? ShelfFilter.readLater : ShelfFilter.all;
+      _selectedFilter = widget.laterOnly
+          ? ShelfFilter.readLater
+          : ShelfFilter.all;
       _selectedTag = null;
+      _selectionMode = false;
+      _selectedIds.clear();
     }
     if (!identical(widget._repositoryForTest, oldWidget._repositoryForTest)) {
       _repository = widget._repositoryForTest ?? SqliteShelfRepository();
@@ -375,7 +414,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     super.dispose();
   }
 
-  Future<void> _load({bool silent = false, bool historyPage = false}) async {
+  Future<void> _load({bool silent = false}) async {
     final seq = ++_loadSeq;
     if (!silent && mounted) {
       setState(() {
@@ -392,20 +431,12 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         _loading = false;
         _loadingMore = false;
         _loadMoreFailed = false;
-        _failedHistoryLimit = null;
+        _failedHistoryPageSize = null;
         _loadError = null;
       });
     } catch (error) {
       if (!mounted || seq != _loadSeq) return;
-      if (historyPage) {
-        setState(() {
-          _loadingMore = false;
-          _loadMoreFailed = true;
-          _failedHistoryLimit = _historyLimit;
-          _historyLimit = _snapshot?.loadedHistoryLimit ??
-              (_historyLimit - shelfHistoryPageIncrement);
-        });
-      } else if (silent && _snapshot != null) {
+      if (silent && _snapshot != null) {
         setState(() {
           _loadingMore = false;
         });
@@ -420,26 +451,59 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     }
   }
 
+  Future<void> _loadNextHistoryPage({
+    int pageSize = shelfHistoryPageIncrement,
+  }) async {
+    final currentSnapshot = _snapshot;
+    if (currentSnapshot == null) {
+      await _load(silent: true);
+      return;
+    }
+    final seq = ++_loadSeq;
+    try {
+      final snapshot = await _repository.loadMoreHistory(
+        currentSnapshot,
+        pageSize: pageSize,
+      );
+      if (!mounted || seq != _loadSeq) return;
+      _syncSelectedTag(_selectBaseItems(snapshot, _mode));
+      setState(() {
+        _snapshot = snapshot;
+        _historyLimit = snapshot.loadedHistoryLimit;
+        _loading = false;
+        _loadingMore = false;
+        _loadMoreFailed = false;
+        _failedHistoryPageSize = null;
+        _loadError = null;
+      });
+    } catch (_) {
+      if (!mounted || seq != _loadSeq) return;
+      setState(() {
+        _loadingMore = false;
+        _loadMoreFailed = true;
+        _failedHistoryPageSize = pageSize;
+      });
+    }
+  }
+
   Future<void> _loadMoreHistory() async {
     if (_loadingMore) return;
     setState(() {
       _loadingMore = true;
       _loadMoreFailed = false;
-      _failedHistoryLimit = null;
-      _historyLimit += shelfHistoryPageIncrement;
+      _failedHistoryPageSize = null;
     });
-    await _load(silent: true, historyPage: true);
+    await _loadNextHistoryPage(pageSize: shelfHistoryPageIncrement);
   }
 
   Future<void> _retryHistoryPage() async {
     if (_loadingMore) return;
-    final failedLimit = _failedHistoryLimit;
-    if (failedLimit == null) return;
+    final pageSize = _failedHistoryPageSize;
+    if (pageSize == null) return;
     setState(() {
       _loadingMore = true;
-      _historyLimit = failedLimit;
     });
-    await _load(silent: true, historyPage: true);
+    await _loadNextHistoryPage(pageSize: pageSize);
   }
 
   void _syncSelectedTag(List<ShelfItem> items) {
@@ -451,15 +515,15 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     }
   }
 
-  void _showMessage(String message, {Duration duration = const Duration(seconds: 2)}) {
+  void _showMessage(
+    String message, {
+    Duration duration = const Duration(seconds: 2),
+  }) {
     final messenger = ScaffoldMessenger.maybeOf(context);
     if (messenger == null) return;
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
-      SnackBar(
-        content: Text(message),
-        duration: duration,
-      ),
+      SnackBar(content: Text(message), duration: duration),
     );
   }
 
@@ -564,8 +628,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     if (updatedTags == null || !mounted) return;
 
     try {
-      final nextMarkers =
-          await _repository.setTags(item.comicId, updatedTags);
+      final nextMarkers = await _repository.setTags(item.comicId, updatedTags);
       if (!mounted) return;
       _applyMarkers(nextMarkers);
       _showMessage(
@@ -803,9 +866,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       return;
     }
     Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => ComicInfoScreen(item.toComicSimple()),
-      ),
+      MaterialPageRoute(builder: (_) => ComicInfoScreen(item.toComicSimple())),
     );
   }
 
@@ -884,7 +945,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         : '未知（无本地浏览记录）';
     final downloadText = item.hasDownload
         ? '${item.downloadState.label}'
-            '${item.totalPages != null ? '（共 ${item.totalPages} 页，已下 ${item.download!.pageDown} 页）' : '（总页数未知）'}'
+              '${item.totalPages != null ? '（共 ${item.totalPages} 页，已下 ${item.download!.pageDown} 页）' : '（总页数未知）'}'
         : '未下载';
     final pageText = item.lastPage != null
         ? '第 ${item.lastPage! + 1} 页'
@@ -913,8 +974,8 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                 label: '稍后再看',
                 value: item.isReadLater
                     ? (item.laterAddedAtMs != null
-                        ? '已加入（${_formatTimestamp(item.laterAddedAtMs!)}）'
-                        : '已加入（本地）')
+                          ? '已加入（${_formatTimestamp(item.laterAddedAtMs!)}）'
+                          : '已加入（本地）')
                     : '未加入',
               ),
               _BasisRow(
@@ -999,12 +1060,507 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
 
   void _resetFilters() {
     setState(() {
-      _selectedFilter =
-          widget.laterOnly ? ShelfFilter.readLater : ShelfFilter.all;
+      _selectedFilter = widget.laterOnly
+          ? ShelfFilter.readLater
+          : ShelfFilter.all;
       _selectedTag = null;
       _searchQuery = '';
       _searchController.clear();
     });
+  }
+
+  void _enterSelectionMode({int? initialComicId}) {
+    setState(() {
+      _selectionMode = true;
+      _selectedIds.clear();
+      if (initialComicId != null) {
+        _selectedIds.add(initialComicId);
+      }
+    });
+  }
+
+  void _exitSelectionMode() {
+    if (!_selectionMode && _selectedIds.isEmpty) return;
+    setState(() {
+      _selectionMode = false;
+      _selectedIds.clear();
+    });
+  }
+
+  void _toggleItemSelection(int comicId) {
+    setState(() {
+      if (!_selectedIds.remove(comicId)) {
+        _selectedIds.add(comicId);
+      }
+    });
+  }
+
+  void _toggleSelectAllVisible() {
+    _ensureDerivedView();
+    final visibleIds = _visibleItems.map((item) => item.comicId).toSet();
+    if (visibleIds.isEmpty) return;
+    final allSelected = visibleIds.every((id) => _selectedIds.contains(id));
+    setState(() {
+      if (allSelected) {
+        _selectedIds.clear();
+      } else {
+        _selectedIds
+          ..clear()
+          ..addAll(visibleIds);
+      }
+    });
+  }
+
+  void _invertVisibleSelection() {
+    _ensureDerivedView();
+    final visibleIds = _visibleItems.map((item) => item.comicId).toSet();
+    if (visibleIds.isEmpty) return;
+    setState(() {
+      final next = <int>{};
+      for (final id in visibleIds) {
+        if (!_selectedIds.contains(id)) {
+          next.add(id);
+        }
+      }
+      _selectedIds
+        ..clear()
+        ..addAll(next);
+    });
+  }
+
+  List<ShelfItem> _selectedVisibleItems() {
+    if (_selectedIds.isEmpty) return const <ShelfItem>[];
+    return _visibleItems
+        .where((item) => _selectedIds.contains(item.comicId))
+        .toList(growable: false);
+  }
+
+  bool _isDownloadEligible(ShelfItem item) {
+    return !item.isDownloadCompleted &&
+        item.downloadState != ShelfDownloadState.downloading;
+  }
+
+  Future<void> _batchSetReadLater(List<ShelfItem> selectedItems) async {
+    if (_batchMutating || selectedItems.isEmpty) return;
+    final targetReadLater = !selectedItems.every((item) => item.isReadLater);
+    final ids = selectedItems
+        .map((item) => item.comicId)
+        .toList(growable: false);
+    final titleSnapshots = <int, String>{
+      if (targetReadLater)
+        for (final item in selectedItems) item.comicId: item.title,
+    };
+
+    setState(() {
+      _batchMutating = true;
+    });
+    try {
+      final result = await _repository.setReadLaterBatch(
+        ids,
+        targetReadLater,
+        titleSnapshots: titleSnapshots,
+      );
+      if (!mounted) return;
+      _applyMarkers(result.markers);
+      final count = result.affectedCount > 0
+          ? result.affectedCount
+          : ids.length;
+      _showUndoMessage(
+        targetReadLater ? '已将 $count 项加入稍后再看' : '已将 $count 项移出稍后再看',
+        onUndo: () => _undoBatchLaterMutation(result),
+      );
+    } on ShelfMarkerStorageException catch (error) {
+      if (!mounted) return;
+      _handleStorageIssue(error);
+    } catch (_) {
+      if (!mounted) return;
+      _showMessage('批量保存稍后再看失败，请重试');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _batchMutating = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _undoBatchLaterMutation(
+    ShelfBatchLaterMutationResult mutation,
+  ) async {
+    try {
+      final restored = await _repository.undoBatchLaterMutation(mutation);
+      if (!mounted) return;
+      _applyMarkers(restored);
+      _showMessage('已撤销');
+    } on ShelfMarkerStorageException catch (error) {
+      if (!mounted) return;
+      _handleStorageIssue(error);
+    } catch (_) {
+      if (!mounted) return;
+      _showMessage('撤销失败，请重试');
+    }
+  }
+
+  Future<void> _batchEditTags(List<ShelfItem> selectedItems) async {
+    if (_batchMutating || selectedItems.isEmpty) return;
+    final allCustomTags = (_snapshot?.items ?? const <ShelfItem>[])
+        .expand((entry) => entry.customTags)
+        .toList(growable: false);
+    final suggestedTags = normalizeShelfTags(allCustomTags);
+
+    final tagCounts = <String, ({String display, int count})>{};
+    for (final item in selectedItems) {
+      final seenInItem = <String>{};
+      for (final tag in item.customTags) {
+        final key = tag.toLowerCase();
+        if (!seenInItem.add(key)) continue;
+        final existing = tagCounts[key];
+        tagCounts[key] = existing == null
+            ? (display: tag, count: 1)
+            : (display: existing.display, count: existing.count + 1);
+      }
+    }
+    final existingOnSelected = tagCounts.values.toList()
+      ..sort((a, b) {
+        final cmp = b.count.compareTo(a.count);
+        if (cmp != 0) return cmp;
+        return a.display.toLowerCase().compareTo(b.display.toLowerCase());
+      });
+
+    final result =
+        await showDialog<({List<String> addTags, List<String> removeTags})>(
+          context: context,
+          builder: (dialogContext) => _BatchEditTagsDialog(
+            selectedCount: selectedItems.length,
+            existingTags: existingOnSelected,
+            suggestedTags: suggestedTags,
+          ),
+        );
+    if (result == null || !mounted) return;
+    if (result.addTags.isEmpty && result.removeTags.isEmpty) return;
+
+    final ids = selectedItems
+        .map((item) => item.comicId)
+        .toList(growable: false);
+    setState(() {
+      _batchMutating = true;
+    });
+    try {
+      final nextMarkers = await _repository.updateTagsBatch(
+        ids,
+        addTags: result.addTags,
+        removeTags: result.removeTags,
+      );
+      if (!mounted) return;
+      _applyMarkers(nextMarkers);
+      _showMessage('已更新 ${ids.length} 项自定义标签');
+    } on ShelfMarkerStorageException catch (error) {
+      if (!mounted) return;
+      _handleStorageIssue(error);
+    } catch (_) {
+      if (!mounted) return;
+      _showMessage('批量保存标签失败，请重试');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _batchMutating = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _batchDownload(List<ShelfItem> selectedItems) async {
+    if (_batchMutating || selectedItems.isEmpty) return;
+    final eligible = selectedItems
+        .where(_isDownloadEligible)
+        .toList(growable: false);
+    if (eligible.isEmpty) {
+      _showMessage('所选作品均已下载或在下载队列中');
+      return;
+    }
+    final skipped = selectedItems.length - eligible.length;
+    final batch = eligible
+        .map((item) => item.toComicSimple())
+        .toList(growable: false);
+
+    setState(() {
+      _batchMutating = true;
+    });
+    try {
+      final pusher =
+          widget._onPushToDownloadsForTest ?? methods.pushToDownloads;
+      await pusher(batch);
+      if (!mounted) return;
+      final summary = skipped > 0
+          ? '已将 ${batch.length} 项加入下载队列（已跳过 $skipped 项已下载）'
+          : '已将 ${batch.length} 项加入下载队列';
+      _showMessage(summary);
+      unawaited(_load(silent: true));
+    } catch (_) {
+      if (!mounted) return;
+      _showMessage('加入下载队列失败，请重试');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _batchMutating = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _batchRemoveMarkers(List<ShelfItem> selectedItems) async {
+    if (_batchMutating || selectedItems.isEmpty) return;
+    final markedItems = selectedItems
+        .where((item) => item.hasLocalMarker)
+        .toList(growable: false);
+    if (markedItems.isEmpty) return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('移除本地标记'),
+        content: Text(
+          '确定移除所选 ${markedItems.length} 项的本地标记（稍后再看与自定义标签）吗？\n\n仅清除本地标记，不会删除本地阅读历史、下载文件或官网收藏。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(dialogContext).colorScheme.error,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('移除标记'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final ids = markedItems.map((item) => item.comicId).toList(growable: false);
+    setState(() {
+      _batchMutating = true;
+    });
+    try {
+      final nextMarkers = await _repository.removeMarkersBatch(ids);
+      if (!mounted) return;
+      _applyMarkers(nextMarkers);
+      _exitSelectionMode();
+      _showMessage('已移除 ${ids.length} 项本地标记');
+    } on ShelfMarkerStorageException catch (error) {
+      if (!mounted) return;
+      _handleStorageIssue(error);
+    } catch (_) {
+      if (!mounted) return;
+      _showMessage('批量移除标记失败，请重试');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _batchMutating = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _batchDeleteHistory(List<ShelfItem> selectedItems) async {
+    if (_batchMutating || selectedItems.isEmpty) return;
+    final historyItems = selectedItems
+        .where((item) => item.hasViewRecord)
+        .toList(growable: false);
+    if (historyItems.isEmpty) return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('删除阅读历史'),
+        content: Text(
+          '确定删除所选 ${historyItems.length} 项的本地阅读历史与阅读进度吗？\n\n仅清除本地阅读历史记录，不会删除本地下载、稍后再看、自定义标签或官网收藏。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(dialogContext).colorScheme.error,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('删除历史'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final ids = historyItems
+        .map((item) => item.comicId)
+        .toList(growable: false);
+    setState(() {
+      _batchMutating = true;
+    });
+    try {
+      final remover =
+          widget._onDeleteHistoryByIdsForTest ?? methods.clearHistoryByIds;
+      await remover(ids);
+      if (!mounted) return;
+      _exitSelectionMode();
+      await _load(silent: true);
+      if (!mounted) return;
+      _showMessage('已删除 ${ids.length} 项阅读历史');
+    } catch (_) {
+      if (!mounted) return;
+      _showMessage('批量删除阅读历史失败，请重试');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _batchMutating = false;
+        });
+      }
+    }
+  }
+
+  PreferredSizeWidget _buildSelectionAppBar(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final visibleCount = _visibleItems.length;
+    final selectedCount = _selectedIds.length;
+    final allVisibleSelected =
+        visibleCount > 0 &&
+        _visibleItems.every((item) => _selectedIds.contains(item.comicId));
+
+    return AppBar(
+      key: const ValueKey<String>('shelf_selection_appbar'),
+      backgroundColor: colorScheme.surfaceContainerLow,
+      surfaceTintColor: Colors.transparent,
+      leadingWidth: 56,
+      leading: IconButton(
+        key: shelfSelectionCloseButtonKey,
+        tooltip: '退出多选',
+        icon: const Icon(Icons.close),
+        constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+        style: IconButton.styleFrom(minimumSize: const Size(48, 48)),
+        onPressed: _exitSelectionMode,
+      ),
+      titleSpacing: 4,
+      title: Text(
+        '已选 $selectedCount 项',
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.titleMedium?.copyWith(
+          fontWeight: FontWeight.w700,
+          color: colorScheme.onSurface,
+        ),
+      ),
+      actions: [
+        TextButton.icon(
+          key: shelfSelectionSelectAllButtonKey,
+          onPressed: visibleCount == 0 ? null : _toggleSelectAllVisible,
+          style: TextButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+          icon: Icon(
+            allVisibleSelected ? Icons.deselect : Icons.select_all,
+            size: 20,
+          ),
+          label: Text(allVisibleSelected ? '取消全选' : '全选'),
+        ),
+        TextButton(
+          key: shelfSelectionInvertButtonKey,
+          onPressed: visibleCount == 0 ? null : _invertVisibleSelection,
+          style: TextButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+          child: const Text('反选'),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSelectionBottomBar(
+    BuildContext context,
+    List<ShelfItem> selectedItems,
+  ) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final hasSelection = selectedItems.isNotEmpty && !_batchMutating;
+    final allReadLater =
+        selectedItems.isNotEmpty && selectedItems.every((i) => i.isReadLater);
+    final hasEligibleDownload = selectedItems.any(_isDownloadEligible);
+    final hasMarked = selectedItems.any((i) => i.hasLocalMarker);
+    final hasHistory = selectedItems.any((i) => i.hasViewRecord);
+
+    final actions = <Widget>[
+      _BottomActionButton(
+        key: shelfBatchReadLaterButtonKey,
+        icon: allReadLater
+            ? Icons.bookmark_remove_outlined
+            : Icons.bookmark_add_outlined,
+        label: allReadLater ? '移出稍后' : '稍后再看',
+        enabled: hasSelection,
+        onPressed: () => unawaited(_batchSetReadLater(selectedItems)),
+      ),
+      _BottomActionButton(
+        key: shelfBatchEditTagsButtonKey,
+        icon: Icons.label_outline,
+        label: '编辑标签',
+        enabled: hasSelection,
+        onPressed: () => unawaited(_batchEditTags(selectedItems)),
+      ),
+      if (hasEligibleDownload)
+        _BottomActionButton(
+          key: shelfBatchDownloadButtonKey,
+          icon: Icons.download_outlined,
+          label: '下载',
+          enabled: hasSelection,
+          onPressed: () => unawaited(_batchDownload(selectedItems)),
+        ),
+      if (hasMarked)
+        _BottomActionButton(
+          key: shelfBatchRemoveMarkersButtonKey,
+          icon: Icons.layers_clear_outlined,
+          label: '移除标记',
+          destructive: true,
+          enabled: hasSelection,
+          onPressed: () => unawaited(_batchRemoveMarkers(selectedItems)),
+        ),
+      if (hasHistory)
+        _BottomActionButton(
+          key: shelfBatchDeleteHistoryButtonKey,
+          icon: Icons.delete_outline,
+          label: '删除历史',
+          destructive: true,
+          enabled: hasSelection,
+          onPressed: () => unawaited(_batchDeleteHistory(selectedItems)),
+        ),
+    ];
+
+    return Material(
+      key: shelfSelectionBottomBarKey,
+      color: colorScheme.surfaceContainerLow,
+      elevation: 4,
+      shadowColor: Colors.black26,
+      child: SafeArea(
+        top: false,
+        child: Container(
+          decoration: BoxDecoration(
+            border: Border(
+              top: BorderSide(color: colorScheme.outlineVariant.withAlpha(120)),
+            ),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+          child: Row(
+            children: [for (final action in actions) Expanded(child: action)],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -1014,7 +1570,8 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     final clearCount = _clearableMarkerCount;
     final hasClearableMarkers = clearCount > 0;
     final shareCount = _visibleItems.length;
-    final titleStyle = Theme.of(context).appBarTheme.titleTextStyle ??
+    final titleStyle =
+        Theme.of(context).appBarTheme.titleTextStyle ??
         Theme.of(context).textTheme.titleLarge!;
     // Reserve a back target and two full-size actions. Large text gets its own
     // row instead of squeezing the history title down to a character/ellipsis.
@@ -1023,179 +1580,249 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       textDirection: Directionality.of(context),
       textScaler: MediaQuery.textScalerOf(context),
     )..layout();
-    final historyTitleBelow = widget.historyOnly &&
+    final historyTitleBelow =
+        widget.historyOnly &&
         !_searchOpen &&
         titlePainter.width > MediaQuery.sizeOf(context).width - 56 - 96 - 32;
     titlePainter.layout(maxWidth: MediaQuery.sizeOf(context).width - 32);
     final historyTitleHeight = titlePainter.height + 16;
     titlePainter.dispose();
 
-    return Scaffold(
-      appBar: AppBar(
-        bottom: historyTitleBelow
-            ? PreferredSize(
-                preferredSize: Size.fromHeight(historyTitleHeight),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                  child: Align(
-                    alignment: AlignmentDirectional.centerStart,
-                    child: Semantics(
-                      header: true,
-                      child: Text(_screenTitle, style: titleStyle),
-                    ),
+    final selectedItems = _selectionMode
+        ? _selectedVisibleItems()
+        : const <ShelfItem>[];
+    final appBarHeight = _selectionMode
+        ? kToolbarHeight
+        : (historyTitleBelow
+              ? kToolbarHeight + historyTitleHeight
+              : kToolbarHeight);
+
+    return PopScope(
+      canPop: !_selectionMode,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _selectionMode) {
+          _exitSelectionMode();
+        }
+      },
+      child: Scaffold(
+        appBar: PreferredSize(
+          preferredSize: Size.fromHeight(appBarHeight),
+          child: AnimatedSwitcher(
+            duration: reduceMotion
+                ? Duration.zero
+                : const Duration(milliseconds: 160),
+            child: _selectionMode
+                ? _buildSelectionAppBar(context)
+                : AppBar(
+                    key: const ValueKey<String>('shelf_normal_appbar'),
+                    bottom: historyTitleBelow
+                        ? PreferredSize(
+                            preferredSize: Size.fromHeight(historyTitleHeight),
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                              child: Align(
+                                alignment: AlignmentDirectional.centerStart,
+                                child: Semantics(
+                                  header: true,
+                                  child: Text(_screenTitle, style: titleStyle),
+                                ),
+                              ),
+                            ),
+                          )
+                        : null,
+                    title: historyTitleBelow
+                        ? null
+                        : AnimatedSwitcher(
+                            duration: reduceMotion
+                                ? Duration.zero
+                                : const Duration(milliseconds: 160),
+                            child: _searchOpen
+                                ? TextField(
+                                    key: shelfSearchFieldKey,
+                                    controller: _searchController,
+                                    autofocus: true,
+                                    textInputAction: TextInputAction.search,
+                                    decoration: const InputDecoration(
+                                      hintText: '筛选标题、标签或编号（仅本地）',
+                                      border: InputBorder.none,
+                                      isDense: true,
+                                    ),
+                                    onChanged: (value) {
+                                      setState(() {
+                                        _searchQuery = value;
+                                      });
+                                    },
+                                  )
+                                : Align(
+                                    key: ValueKey<String>(
+                                      'shelf_title_$_screenTitle',
+                                    ),
+                                    alignment: Alignment.centerLeft,
+                                    child: Text(
+                                      _screenTitle,
+                                      maxLines: 1,
+                                      softWrap: false,
+                                    ),
+                                  ),
+                          ),
+                    actions: [
+                      if (_searchOpen)
+                        IconButton(
+                          tooltip: '关闭筛选',
+                          icon: const Icon(Icons.close),
+                          onPressed: () {
+                            setState(() {
+                              _searchOpen = false;
+                              _searchQuery = '';
+                              _searchController.clear();
+                            });
+                          },
+                        )
+                      else
+                        IconButton(
+                          key: shelfSearchButtonKey,
+                          tooltip: '本地搜索',
+                          icon: const Icon(Icons.search),
+                          onPressed: () {
+                            setState(() {
+                              _searchOpen = true;
+                            });
+                          },
+                        ),
+                      if (_mode == _ShelfViewMode.all &&
+                          !_searchOpen &&
+                          widget.extraAppBarActionBuilder != null)
+                        widget.extraAppBarActionBuilder!(context),
+                      if (!widget.historyOnly)
+                        IconButton(
+                          key: shelfRefreshButtonKey,
+                          tooltip: '刷新本地数据',
+                          icon: const Icon(Icons.refresh),
+                          onPressed: () => _load(silent: _snapshot != null),
+                        ),
+                      PopupMenuButton<_ShelfAppBarAction>(
+                        key: shelfMoreMenuButtonKey,
+                        tooltip: '更多选项',
+                        onSelected: (action) {
+                          switch (action) {
+                            case _ShelfAppBarAction.multiSelect:
+                              _enterSelectionMode();
+                            case _ShelfAppBarAction.refresh:
+                              unawaited(_load(silent: _snapshot != null));
+                            case _ShelfAppBarAction.clearHistory:
+                              unawaited(_confirmClearAllHistory());
+                            case _ShelfAppBarAction.copyShare:
+                              unawaited(_copyVisibleShare());
+                            case _ShelfAppBarAction.openReadingLists:
+                              unawaited(_openReadingLists());
+                            case _ShelfAppBarAction.clearAllMarkers:
+                              unawaited(_confirmClearAllMarkers());
+                            case _ShelfAppBarAction.aboutRules:
+                              _showAboutDialog();
+                          }
+                        },
+                        itemBuilder: (menuContext) =>
+                            <PopupMenuEntry<_ShelfAppBarAction>>[
+                              PopupMenuItem<_ShelfAppBarAction>(
+                                key: shelfMultiSelectMenuKey,
+                                value: _ShelfAppBarAction.multiSelect,
+                                enabled: shareCount > 0,
+                                child: const Text('多选管理'),
+                              ),
+                              const PopupMenuDivider(),
+                              if (widget.historyOnly) ...[
+                                const PopupMenuItem<_ShelfAppBarAction>(
+                                  key: shelfRefreshButtonKey,
+                                  value: _ShelfAppBarAction.refresh,
+                                  child: Text('刷新本地数据'),
+                                ),
+                                PopupMenuItem<_ShelfAppBarAction>(
+                                  key: shelfClearHistoryButtonKey,
+                                  value: _ShelfAppBarAction.clearHistory,
+                                  child: Text(
+                                    '清空阅读历史',
+                                    style: TextStyle(
+                                      color: Theme.of(
+                                        menuContext,
+                                      ).colorScheme.error,
+                                    ),
+                                  ),
+                                ),
+                                const PopupMenuDivider(),
+                              ],
+                              PopupMenuItem<_ShelfAppBarAction>(
+                                key: shelfCopyShareMenuKey,
+                                value: _ShelfAppBarAction.copyShare,
+                                enabled: shareCount > 0,
+                                height: 64,
+                                child: _ShelfMenuLabel(
+                                  title: shareCount > 0
+                                      ? '复制分享（当前列表 $shareCount 项）'
+                                      : '复制分享（当前列表为空）',
+                                  subtitle: '仅复制编号和标题，不联网、不预取、不批量添加',
+                                ),
+                              ),
+                              if (_mode == _ShelfViewMode.all)
+                                const PopupMenuItem<_ShelfAppBarAction>(
+                                  key: shelfReadingListsMenuKey,
+                                  value: _ShelfAppBarAction.openReadingLists,
+                                  height: 64,
+                                  child: _ShelfMenuLabel(
+                                    title: '导入分享 / 收到的清单',
+                                    subtitle: '仅本机解析与保存，不自动加入书架或收藏',
+                                  ),
+                                ),
+                              const PopupMenuDivider(),
+                              PopupMenuItem<_ShelfAppBarAction>(
+                                key: shelfClearAllMarkersMenuKey,
+                                value: _ShelfAppBarAction.clearAllMarkers,
+                                enabled: hasClearableMarkers,
+                                child: Text(
+                                  widget.laterOnly
+                                      ? (hasClearableMarkers
+                                            ? '清空稍后再看（$clearCount）'
+                                            : '清空稍后再看')
+                                      : (hasClearableMarkers
+                                            ? '清空全部本地标记（$clearCount）'
+                                            : '清空全部本地标记'),
+                                ),
+                              ),
+                              PopupMenuItem<_ShelfAppBarAction>(
+                                value: _ShelfAppBarAction.aboutRules,
+                                child: Text(_aboutTitle),
+                              ),
+                            ],
+                      ),
+                    ],
                   ),
-                ),
-              )
-            : null,
-        title: historyTitleBelow ? null : AnimatedSwitcher(
-          duration:
-              reduceMotion ? Duration.zero : const Duration(milliseconds: 160),
-          child: _searchOpen
-              ? TextField(
-                  key: shelfSearchFieldKey,
-                  controller: _searchController,
-                  autofocus: true,
-                  textInputAction: TextInputAction.search,
-                  decoration: const InputDecoration(
-                    hintText: '筛选标题、标签或编号（仅本地）',
-                    border: InputBorder.none,
-                    isDense: true,
-                  ),
-                  onChanged: (value) {
-                    setState(() {
-                      _searchQuery = value;
-                    });
-                  },
-                )
-              : Align(
-                  key: ValueKey<String>('shelf_title_$_screenTitle'),
-                  alignment: Alignment.centerLeft,
-                  child: Text(_screenTitle, maxLines: 1, softWrap: false),
+          ),
+        ),
+        body: _buildBody(context, reduceMotion: reduceMotion),
+        bottomNavigationBar: AnimatedSwitcher(
+          duration: reduceMotion
+              ? Duration.zero
+              : const Duration(milliseconds: 160),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          transitionBuilder: (child, animation) {
+            if (reduceMotion) return child;
+            return SizeTransition(
+              sizeFactor: animation,
+              axisAlignment: -1.0,
+              child: FadeTransition(opacity: animation, child: child),
+            );
+          },
+          child: _selectionMode
+              ? _buildSelectionBottomBar(context, selectedItems)
+              : const SizedBox.shrink(
+                  key: ValueKey<String>('shelf_no_bottom_bar'),
                 ),
         ),
-        actions: [
-          if (_searchOpen)
-            IconButton(
-              tooltip: '关闭筛选',
-              icon: const Icon(Icons.close),
-              onPressed: () {
-                setState(() {
-                  _searchOpen = false;
-                  _searchQuery = '';
-                  _searchController.clear();
-                });
-              },
-            )
-          else
-            IconButton(
-              key: shelfSearchButtonKey,
-              tooltip: '本地搜索',
-              icon: const Icon(Icons.search),
-              onPressed: () {
-                setState(() {
-                  _searchOpen = true;
-                });
-              },
-            ),
-          if (_mode == _ShelfViewMode.all &&
-              !_searchOpen &&
-              widget.extraAppBarActionBuilder != null)
-            widget.extraAppBarActionBuilder!(context),
-          if (!widget.historyOnly)
-            IconButton(
-              key: shelfRefreshButtonKey,
-              tooltip: '刷新本地数据',
-              icon: const Icon(Icons.refresh),
-              onPressed: () => _load(silent: _snapshot != null),
-            ),
-          PopupMenuButton<_ShelfAppBarAction>(
-            key: shelfMoreMenuButtonKey,
-            tooltip: '更多选项',
-            onSelected: (action) {
-              switch (action) {
-                case _ShelfAppBarAction.refresh:
-                  unawaited(_load(silent: _snapshot != null));
-                case _ShelfAppBarAction.clearHistory:
-                  unawaited(_confirmClearAllHistory());
-                case _ShelfAppBarAction.copyShare:
-                  unawaited(_copyVisibleShare());
-                case _ShelfAppBarAction.openReadingLists:
-                  unawaited(_openReadingLists());
-                case _ShelfAppBarAction.clearAllMarkers:
-                  unawaited(_confirmClearAllMarkers());
-                case _ShelfAppBarAction.aboutRules:
-                  _showAboutDialog();
-              }
-            },
-            itemBuilder: (menuContext) => <PopupMenuEntry<_ShelfAppBarAction>>[
-              if (widget.historyOnly) ...[
-                const PopupMenuItem<_ShelfAppBarAction>(
-                  key: shelfRefreshButtonKey,
-                  value: _ShelfAppBarAction.refresh,
-                  child: Text('刷新本地数据'),
-                ),
-                PopupMenuItem<_ShelfAppBarAction>(
-                  key: shelfClearHistoryButtonKey,
-                  value: _ShelfAppBarAction.clearHistory,
-                  child: Text(
-                    '清空阅读历史',
-                    style: TextStyle(
-                      color: Theme.of(menuContext).colorScheme.error,
-                    ),
-                  ),
-                ),
-                const PopupMenuDivider(),
-              ],
-              PopupMenuItem<_ShelfAppBarAction>(
-                key: shelfCopyShareMenuKey,
-                value: _ShelfAppBarAction.copyShare,
-                enabled: shareCount > 0,
-                height: 64,
-                child: _ShelfMenuLabel(
-                  title: shareCount > 0
-                      ? '复制分享（当前列表 $shareCount 项）'
-                      : '复制分享（当前列表为空）',
-                  subtitle: '仅复制编号和标题，不联网、不预取、不批量添加',
-                ),
-              ),
-              if (_mode == _ShelfViewMode.all)
-                const PopupMenuItem<_ShelfAppBarAction>(
-                  key: shelfReadingListsMenuKey,
-                  value: _ShelfAppBarAction.openReadingLists,
-                  height: 64,
-                  child: _ShelfMenuLabel(
-                    title: '导入分享 / 收到的清单',
-                    subtitle: '仅本机解析与保存，不自动加入书架或收藏',
-                  ),
-                ),
-              const PopupMenuDivider(),
-              PopupMenuItem<_ShelfAppBarAction>(
-                key: shelfClearAllMarkersMenuKey,
-                value: _ShelfAppBarAction.clearAllMarkers,
-                enabled: hasClearableMarkers,
-                child: Text(
-                  widget.laterOnly
-                      ? (hasClearableMarkers
-                          ? '清空稍后再看（$clearCount）'
-                          : '清空稍后再看')
-                      : (hasClearableMarkers
-                          ? '清空全部本地标记（$clearCount）'
-                          : '清空全部本地标记'),
-                ),
-              ),
-              PopupMenuItem<_ShelfAppBarAction>(
-                value: _ShelfAppBarAction.aboutRules,
-                child: Text(_aboutTitle),
-              ),
-            ],
-          ),
-        ],
       ),
-      body: _buildBody(context),
     );
   }
 
-  Widget _buildBody(BuildContext context) {
+  Widget _buildBody(BuildContext context, {required bool reduceMotion}) {
     if (_loading && _snapshot == null) {
       return Center(
         child: Padding(
@@ -1226,10 +1853,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                 color: theme.colorScheme.error,
               ),
               const SizedBox(height: 12),
-              Text(
-                '$_screenTitle加载失败',
-                style: theme.textTheme.titleMedium,
-              ),
+              Text('$_screenTitle加载失败', style: theme.textTheme.titleMedium),
               const SizedBox(height: 6),
               Text(
                 '本地存储尚未就绪或读取异常，请稍后重试。',
@@ -1258,11 +1882,12 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     final visibleItems = _visibleItems;
     final useGroupedHistory = mode == _ShelfViewMode.historyOnly;
     final historyEntries = _historyEntries;
-    final listItemCount =
-        useGroupedHistory ? historyEntries.length : visibleItems.length;
+    final listItemCount = useGroupedHistory
+        ? historyEntries.length
+        : visibleItems.length;
     final showLoadMore =
         (mode == _ShelfViewMode.all || mode == _ShelfViewMode.historyOnly) &&
-            snapshot.hasMoreHistory;
+        snapshot.hasMoreHistory;
 
     return Column(
       children: [
@@ -1270,6 +1895,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
           mode: mode,
           totalCount: baseItems.length,
           markerCount: snapshot.markers.length,
+          selectionMode: _selectionMode,
           onTapInfo: _showAboutDialog,
         ),
         if (snapshot.storageIssue != null)
@@ -1329,9 +1955,9 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                                     children: [
                                       Text(
                                         '加载失败，已有历史仍保留',
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodySmall,
+                                        style: Theme.of(
+                                          context,
+                                        ).textTheme.bodySmall,
                                       ),
                                       OutlinedButton(
                                         key: shelfRetryHistoryButtonKey,
@@ -1350,9 +1976,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                                         ? null
                                         : _loadMoreHistory,
                                     child: Text(
-                                      _loadingMore
-                                          ? '正在加载更多历史…'
-                                          : '加载更多本地历史',
+                                      _loadingMore ? '正在加载更多历史…' : '加载更多本地历史',
                                     ),
                                   ),
                           ),
@@ -1376,17 +2000,30 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                       } else {
                         item = visibleItems[index];
                       }
+                      final isSelected =
+                          _selectionMode && _selectedIds.contains(item.comicId);
                       return RepaintBoundary(
                         child: _ShelfItemCard(
                           key: ValueKey<int>(item.comicId),
                           item: item,
-                          onTap: () => _openItem(item),
+                          selectionMode: _selectionMode,
+                          selected: isSelected,
+                          reduceMotion: reduceMotion,
+                          onTap: _selectionMode
+                              ? () => _toggleItemSelection(item.comicId)
+                              : () => _openItem(item),
+                          onLongPress: _selectionMode
+                              ? () => _toggleItemSelection(item.comicId)
+                              : () => _enterSelectionMode(
+                                  initialComicId: item.comicId,
+                                ),
                           onToggleReadLater: () => _toggleReadLater(item),
                           onEditTags: () => _editTags(item),
                           onResume: useGroupedHistory
                               ? () => unawaited(_resumeItem(item))
                               : null,
-                          resuming: useGroupedHistory &&
+                          resuming:
+                              useGroupedHistory &&
                               _resumingComicId == item.comicId,
                           onActionSelected: (action) {
                             switch (action) {
@@ -1424,9 +2061,10 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     final colorScheme = theme.colorScheme;
     final mode = _mode;
     final hasActiveFilters =
-        (mode != _ShelfViewMode.laterOnly && _selectedFilter != ShelfFilter.all) ||
-            _selectedTag != null ||
-            _searchQuery.trim().isNotEmpty;
+        (mode != _ShelfViewMode.laterOnly &&
+            _selectedFilter != ShelfFilter.all) ||
+        _selectedTag != null ||
+        _searchQuery.trim().isNotEmpty;
 
     final String title;
     final String description;
@@ -1632,12 +2270,14 @@ class _LocalNoticeBanner extends StatelessWidget {
   final _ShelfViewMode mode;
   final int totalCount;
   final int markerCount;
+  final bool selectionMode;
   final VoidCallback onTapInfo;
 
   const _LocalNoticeBanner({
     required this.mode,
     required this.totalCount,
     required this.markerCount,
+    this.selectionMode = false,
     required this.onTapInfo,
   });
 
@@ -1646,16 +2286,20 @@ class _LocalNoticeBanner extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final String bannerText;
-    switch (mode) {
-      case _ShelfViewMode.laterOnly:
-        bannerText = '仅管理本机稍后再看（$totalCount 条），按加入时间倒序，独立于官网收藏';
-      case _ShelfViewMode.historyOnly:
-        bannerText = '本机阅读历史（$totalCount 条），支持进度筛选与标签整理，独立于官网收藏';
-      case _ShelfViewMode.collectionOnly:
-        bannerText = '本机标签整理（$totalCount 条 / $markerCount 处标记），独立于官网收藏';
-      case _ShelfViewMode.all:
-        bannerText =
-            '仅管理本机历史、下载与标记（$totalCount 条 / $markerCount 处标记），独立于官网收藏';
+    if (selectionMode) {
+      bannerText = '仅操作本地记录，不影响官网收藏';
+    } else {
+      switch (mode) {
+        case _ShelfViewMode.laterOnly:
+          bannerText = '仅管理本机稍后再看（$totalCount 条），按加入时间倒序，独立于官网收藏';
+        case _ShelfViewMode.historyOnly:
+          bannerText = '本机阅读历史（$totalCount 条），支持进度筛选与标签整理，独立于官网收藏';
+        case _ShelfViewMode.collectionOnly:
+          bannerText = '本机标签整理（$totalCount 条 / $markerCount 处标记），独立于官网收藏';
+        case _ShelfViewMode.all:
+          bannerText =
+              '仅管理本机历史、下载与标记（$totalCount 条 / $markerCount 处标记），独立于官网收藏';
+      }
     }
     return Material(
       color: colorScheme.surfaceContainerLow,
@@ -1721,9 +2365,7 @@ class _FilterChipBar extends StatelessWidget {
               if (i > 0) const SizedBox(width: 8),
               ChoiceChip(
                 key: ValueKey<String>('shelf_filter_${filters[i].name}'),
-                label: Text(
-                  '${filters[i].label} (${counts[filters[i]] ?? 0})',
-                ),
+                label: Text('${filters[i].label} (${counts[filters[i]] ?? 0})'),
                 selected: filters[i] == selectedFilter,
                 visualDensity: VisualDensity.compact,
                 onSelected: (_) => onSelected(filters[i]),
@@ -1763,7 +2405,8 @@ class _TagChipBar extends StatelessWidget {
               Builder(
                 builder: (context) {
                   final entry = tags[i];
-                  final selected = selectedTag != null &&
+                  final selected =
+                      selectedTag != null &&
                       selectedTag!.toLowerCase() == entry.tag.toLowerCase();
                   return FilterChip(
                     key: ValueKey<String>('shelf_tag_${entry.tag}'),
@@ -1775,8 +2418,8 @@ class _TagChipBar extends StatelessWidget {
                         color: selected
                             ? colorScheme.onSecondaryContainer
                             : (entry.isCustom
-                                ? colorScheme.primary
-                                : colorScheme.onSurfaceVariant),
+                                  ? colorScheme.primary
+                                  : colorScheme.onSurfaceVariant),
                       ),
                     ),
                     selected: selected,
@@ -1851,20 +2494,28 @@ class _HistoryDateSectionHeader extends StatelessWidget {
 class _ShelfItemCard extends StatelessWidget {
   final ShelfItem item;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final VoidCallback onToggleReadLater;
   final VoidCallback onEditTags;
   final VoidCallback? onResume;
   final bool resuming;
+  final bool selectionMode;
+  final bool selected;
+  final bool reduceMotion;
   final ValueChanged<_ShelfCardAction> onActionSelected;
 
   const _ShelfItemCard({
     super.key,
     required this.item,
     required this.onTap,
+    this.onLongPress,
     required this.onToggleReadLater,
     required this.onEditTags,
     this.onResume,
     this.resuming = false,
+    this.selectionMode = false,
+    this.selected = false,
+    this.reduceMotion = false,
     required this.onActionSelected,
   });
 
@@ -1881,22 +2532,43 @@ class _ShelfItemCard extends StatelessWidget {
     final timeSuffix = item.viewedAtMs != null
         ? ' · ${_formatTimestamp(item.viewedAtMs!)}'
         : '';
+    final selectionTint = selected
+        ? colorScheme.primaryContainer.withValues(alpha: 0.35)
+        : Colors.transparent;
 
     return InkWell(
       onTap: onTap,
-      child: Container(
+      onLongPress: onLongPress,
+      child: AnimatedContainer(
+        duration: reduceMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 140),
         padding: EdgeInsets.symmetric(
-          horizontal: isNarrow ? 10 : 12,
+          horizontal: selectionMode ? 4 : (isNarrow ? 10 : 12),
           vertical: 10,
         ),
         decoration: BoxDecoration(
+          color: selectionTint,
           border: Border(
             bottom: BorderSide(color: theme.dividerColor.withAlpha(140)),
           ),
         ),
         child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: selectionMode
+              ? CrossAxisAlignment.center
+              : CrossAxisAlignment.start,
           children: [
+            if (selectionMode)
+              SizedBox(
+                key: ValueKey<String>('shelf_select_checkbox_${item.comicId}'),
+                width: 48,
+                height: 48,
+                child: Checkbox(
+                  value: selected,
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                  onChanged: (_) => onTap(),
+                ),
+              ),
             _OfflineCoverThumbnail(
               item: item,
               width: thumbWidth,
@@ -1904,173 +2576,267 @@ class _ShelfItemCard extends StatelessWidget {
             ),
             const SizedBox(width: 10),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        child: CcText(
-                          item.displayTitle,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w600,
+              child: Padding(
+                padding: EdgeInsets.only(right: selectionMode ? 8 : 0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: CcText(
+                            item.displayTitle,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
+                        if (!selectionMode) ...[
+                          const SizedBox(width: 2),
+                          _CompactIconButton(
+                            key: ValueKey<String>(
+                              'shelf_read_later_${item.comicId}',
+                            ),
+                            tooltip: item.isReadLater ? '移出稍后再看' : '加入稍后再看',
+                            icon: item.isReadLater
+                                ? Icons.bookmark
+                                : Icons.bookmark_border,
+                            color: item.isReadLater
+                                ? colorScheme.primary
+                                : colorScheme.onSurfaceVariant,
+                            onPressed: onToggleReadLater,
+                          ),
+                          PopupMenuButton<_ShelfCardAction>(
+                            key: ValueKey<String>('shelf_menu_${item.comicId}'),
+                            tooltip: '条目操作',
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 44,
+                              minHeight: 44,
+                            ),
+                            style: IconButton.styleFrom(
+                              minimumSize: const Size(44, 44),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            iconSize: 20,
+                            onSelected: onActionSelected,
+                            itemBuilder: (menuContext) =>
+                                <PopupMenuEntry<_ShelfCardAction>>[
+                                  PopupMenuItem<_ShelfCardAction>(
+                                    value: _ShelfCardAction.toggleReadLater,
+                                    child: Text(
+                                      item.isReadLater ? '移出稍后再看' : '加入稍后再看',
+                                    ),
+                                  ),
+                                  const PopupMenuItem<_ShelfCardAction>(
+                                    value: _ShelfCardAction.editTags,
+                                    child: Text('编辑自定义标签'),
+                                  ),
+                                  const PopupMenuItem<_ShelfCardAction>(
+                                    value: _ShelfCardAction.inspectBasis,
+                                    child: Text('查看分类依据'),
+                                  ),
+                                  if (item.canOpenOfflineDetail)
+                                    const PopupMenuItem<_ShelfCardAction>(
+                                      value: _ShelfCardAction.openOfflineDetail,
+                                      child: Text('打开离线详情'),
+                                    ),
+                                  const PopupMenuItem<_ShelfCardAction>(
+                                    value: _ShelfCardAction.openOnlineDetail,
+                                    child: Text('打开在线详情'),
+                                  ),
+                                  if (item.hasViewRecord || item.hasLocalMarker)
+                                    const PopupMenuDivider(),
+                                  if (item.hasViewRecord)
+                                    PopupMenuItem<_ShelfCardAction>(
+                                      value: _ShelfCardAction.deleteHistory,
+                                      child: Text(
+                                        '删除此条历史记录',
+                                        style: TextStyle(
+                                          color: Theme.of(
+                                            menuContext,
+                                          ).colorScheme.error,
+                                        ),
+                                      ),
+                                    ),
+                                  if (item.hasLocalMarker)
+                                    PopupMenuItem<_ShelfCardAction>(
+                                      value: _ShelfCardAction.deleteMarker,
+                                      child: Text(
+                                        '删除本地标记',
+                                        style: TextStyle(
+                                          color: Theme.of(
+                                            menuContext,
+                                          ).colorScheme.error,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        _StatusBadge(
+                          label: item.readingState.label,
+                          background: readingColors.background,
+                          foreground: readingColors.foreground,
+                        ),
+                        _StatusBadge(
+                          label: sourceLabel,
+                          background: colorScheme.surfaceContainerHighest,
+                          foreground: colorScheme.onSurfaceVariant,
+                        ),
+                        if (item.isReadLater)
+                          _StatusBadge(
+                            label: '稍后再看',
+                            background: colorScheme.tertiaryContainer,
+                            foreground: colorScheme.onTertiaryContainer,
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      '${item.classificationBasis}$timeSuffix',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
                       ),
-                      const SizedBox(width: 2),
-                      _CompactIconButton(
-                        key: ValueKey<String>(
-                          'shelf_read_later_${item.comicId}',
-                        ),
-                        tooltip: item.isReadLater ? '移出稍后再看' : '加入稍后再看',
-                        icon: item.isReadLater
-                            ? Icons.bookmark
-                            : Icons.bookmark_border,
-                        color: item.isReadLater
-                            ? colorScheme.primary
-                            : colorScheme.onSurfaceVariant,
-                        onPressed: onToggleReadLater,
-                      ),
-                      PopupMenuButton<_ShelfCardAction>(
-                        key: ValueKey<String>('shelf_menu_${item.comicId}'),
-                        tooltip: '条目操作',
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(
-                          minWidth: 44,
-                          minHeight: 44,
-                        ),
-                        style: IconButton.styleFrom(
-                          minimumSize: const Size(44, 44),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        iconSize: 20,
-                        onSelected: onActionSelected,
-                        itemBuilder: (menuContext) =>
-                            <PopupMenuEntry<_ShelfCardAction>>[
-                          PopupMenuItem<_ShelfCardAction>(
-                            value: _ShelfCardAction.toggleReadLater,
-                            child: Text(
-                              item.isReadLater ? '移出稍后再看' : '加入稍后再看',
-                            ),
-                          ),
-                          const PopupMenuItem<_ShelfCardAction>(
-                            value: _ShelfCardAction.editTags,
-                            child: Text('编辑自定义标签'),
-                          ),
-                          const PopupMenuItem<_ShelfCardAction>(
-                            value: _ShelfCardAction.inspectBasis,
-                            child: Text('查看分类依据'),
-                          ),
-                          if (item.canOpenOfflineDetail)
-                            const PopupMenuItem<_ShelfCardAction>(
-                              value: _ShelfCardAction.openOfflineDetail,
-                              child: Text('打开离线详情'),
-                            ),
-                          const PopupMenuItem<_ShelfCardAction>(
-                            value: _ShelfCardAction.openOnlineDetail,
-                            child: Text('打开在线详情'),
-                          ),
-                          if (item.hasViewRecord || item.hasLocalMarker)
-                            const PopupMenuDivider(),
-                          if (item.hasViewRecord)
-                            PopupMenuItem<_ShelfCardAction>(
-                              value: _ShelfCardAction.deleteHistory,
-                              child: Text(
-                                '删除此条历史记录',
-                                style: TextStyle(
-                                  color: Theme.of(menuContext).colorScheme.error,
-                                ),
-                              ),
-                            ),
-                          if (item.hasLocalMarker)
-                            PopupMenuItem<_ShelfCardAction>(
-                              value: _ShelfCardAction.deleteMarker,
-                              child: Text(
-                                '删除本地标记',
-                                style: TextStyle(
-                                  color: Theme.of(menuContext).colorScheme.error,
-                                ),
+                    ),
+                    if (item.customTags.isNotEmpty ||
+                        item.downloadTags.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          for (final tag in item.customTags)
+                            _TagPill(label: '#$tag', isCustom: true),
+                          for (final tag in item.downloadTags.take(3))
+                            _TagPill(label: tag, isCustom: false),
+                          if (item.downloadTags.length > 3)
+                            Text(
+                              '+${item.downloadTags.length - 3}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
                               ),
                             ),
                         ],
                       ),
                     ],
-                  ),
-                  const SizedBox(height: 4),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: [
-                      _StatusBadge(
-                        label: item.readingState.label,
-                        background: readingColors.background,
-                        foreground: readingColors.foreground,
-                      ),
-                      _StatusBadge(
-                        label: sourceLabel,
-                        background: colorScheme.surfaceContainerHighest,
-                        foreground: colorScheme.onSurfaceVariant,
-                      ),
-                      if (item.isReadLater)
-                        _StatusBadge(
-                          label: '稍后再看',
-                          background: colorScheme.tertiaryContainer,
-                          foreground: colorScheme.onTertiaryContainer,
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 5),
-                  Text(
-                    '${item.classificationBasis}$timeSuffix',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  if (item.customTags.isNotEmpty ||
-                      item.downloadTags.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        for (final tag in item.customTags)
-                          _TagPill(
-                            label: '#$tag',
-                            isCustom: true,
+                    if (!selectionMode) ...[
+                      const SizedBox(height: 4),
+                      if (onResume != null)
+                        SizedBox(
+                          width: double.infinity,
+                          child: Wrap(
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 8,
+                            runSpacing: 4,
+                            children: [
+                              InkWell(
+                                key: ValueKey<String>(
+                                  'shelf_edit_tags_${item.comicId}',
+                                ),
+                                borderRadius: BorderRadius.circular(4),
+                                onTap: onEditTags,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 2,
+                                    vertical: 4,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.label_outline,
+                                        size: 14,
+                                        color: colorScheme.primary,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        item.customTags.isEmpty
+                                            ? '添加标签'
+                                            : '编辑标签',
+                                        style: theme.textTheme.labelSmall
+                                            ?.copyWith(
+                                              color: colorScheme.primary,
+                                            ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: resuming ? () {} : null,
+                                child: FilledButton.tonal(
+                                  key: ValueKey<String>(
+                                    'shelf_history_resume_${item.comicId}',
+                                  ),
+                                  onPressed: resuming ? null : onResume,
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor:
+                                        colorScheme.primaryContainer,
+                                    foregroundColor:
+                                        colorScheme.onPrimaryContainer,
+                                    disabledBackgroundColor: colorScheme
+                                        .primaryContainer
+                                        .withAlpha(180),
+                                    disabledForegroundColor:
+                                        colorScheme.onPrimaryContainer,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 6,
+                                    ),
+                                    minimumSize: const Size(0, 34),
+                                    tapTargetSize: MaterialTapTargetSize.padded,
+                                    shape: const StadiumBorder(),
+                                    textStyle: theme.textTheme.labelMedium
+                                        ?.copyWith(fontWeight: FontWeight.w600),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (resuming)
+                                        SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color:
+                                                colorScheme.onPrimaryContainer,
+                                          ),
+                                        )
+                                      else
+                                        const Icon(
+                                          Icons.play_arrow_rounded,
+                                          size: 16,
+                                        ),
+                                      const SizedBox(width: 4),
+                                      const Text('续读'),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        for (final tag in item.downloadTags.take(3))
-                          _TagPill(
-                            label: tag,
-                            isCustom: false,
-                          ),
-                        if (item.downloadTags.length > 3)
-                          Text(
-                            '+${item.downloadTags.length - 3}',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ],
-                  const SizedBox(height: 4),
-                  if (onResume != null)
-                    SizedBox(
-                      width: double.infinity,
-                      child: Wrap(
-                        alignment: WrapAlignment.spaceBetween,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: 8,
-                        runSpacing: 4,
-                        children: [
-                          InkWell(
+                        )
+                      else
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: InkWell(
                             key: ValueKey<String>(
                               'shelf_edit_tags_${item.comicId}',
                             ),
@@ -2079,7 +2845,7 @@ class _ShelfItemCard extends StatelessWidget {
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 2,
-                                vertical: 4,
+                                vertical: 2,
                               ),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
@@ -2092,8 +2858,7 @@ class _ShelfItemCard extends StatelessWidget {
                                   const SizedBox(width: 4),
                                   Text(
                                     item.customTags.isEmpty ? '添加标签' : '编辑标签',
-                                    style:
-                                        theme.textTheme.labelSmall?.copyWith(
+                                    style: theme.textTheme.labelSmall?.copyWith(
                                       color: colorScheme.primary,
                                     ),
                                   ),
@@ -2101,92 +2866,10 @@ class _ShelfItemCard extends StatelessWidget {
                               ),
                             ),
                           ),
-                          GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: resuming ? () {} : null,
-                            child: FilledButton.tonal(
-                              key: ValueKey<String>(
-                                'shelf_history_resume_${item.comicId}',
-                              ),
-                              onPressed: resuming ? null : onResume,
-                              style: FilledButton.styleFrom(
-                                backgroundColor: colorScheme.primaryContainer,
-                                foregroundColor: colorScheme.onPrimaryContainer,
-                                disabledBackgroundColor:
-                                    colorScheme.primaryContainer.withAlpha(180),
-                                disabledForegroundColor:
-                                    colorScheme.onPrimaryContainer,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 6,
-                                ),
-                                minimumSize: const Size(0, 34),
-                                tapTargetSize: MaterialTapTargetSize.padded,
-                                shape: const StadiumBorder(),
-                                textStyle:
-                                    theme.textTheme.labelMedium?.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (resuming)
-                                    SizedBox(
-                                      width: 14,
-                                      height: 14,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: colorScheme.onPrimaryContainer,
-                                      ),
-                                    )
-                                  else
-                                    const Icon(
-                                      Icons.play_arrow_rounded,
-                                      size: 16,
-                                    ),
-                                  const SizedBox(width: 4),
-                                  const Text('续读'),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  else
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: InkWell(
-                        key: ValueKey<String>('shelf_edit_tags_${item.comicId}'),
-                        borderRadius: BorderRadius.circular(4),
-                        onTap: onEditTags,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 2,
-                            vertical: 2,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.label_outline,
-                                size: 14,
-                                color: colorScheme.primary,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                item.customTags.isEmpty ? '添加标签' : '编辑标签',
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: colorScheme.primary,
-                                ),
-                              ),
-                            ],
-                          ),
                         ),
-                      ),
-                    ),
-                ],
+                    ],
+                  ],
+                ),
               ),
             ),
           ],
@@ -2283,11 +2966,7 @@ class _OfflineCoverThumbnail extends StatelessWidget {
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(6),
-      child: SizedBox(
-        width: width,
-        height: height,
-        child: child,
-      ),
+      child: SizedBox(width: width, height: height, child: child),
     );
   }
 
@@ -2301,15 +2980,9 @@ class _OfflineCoverThumbnail extends StatelessWidget {
       icon = Icons.bookmark_border;
     }
     return DecoratedBox(
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainerHighest,
-      ),
+      decoration: BoxDecoration(color: colorScheme.surfaceContainerHighest),
       child: Center(
-        child: Icon(
-          icon,
-          size: 24,
-          color: colorScheme.onSurfaceVariant,
-        ),
+        child: Icon(icon, size: 24, color: colorScheme.onSurfaceVariant),
       ),
     );
   }
@@ -2367,9 +3040,9 @@ class _StatusBadge extends StatelessWidget {
       child: Text(
         label,
         style: Theme.of(context).textTheme.labelSmall?.copyWith(
-              color: foreground,
-              fontWeight: FontWeight.w600,
-            ),
+          color: foreground,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     );
   }
@@ -2379,10 +3052,7 @@ class _TagPill extends StatelessWidget {
   final String label;
   final bool isCustom;
 
-  const _TagPill({
-    required this.label,
-    required this.isCustom,
-  });
+  const _TagPill({required this.label, required this.isCustom});
 
   @override
   Widget build(BuildContext context) {
@@ -2415,10 +3085,7 @@ class _BasisRow extends StatelessWidget {
   final String label;
   final String value;
 
-  const _BasisRow({
-    required this.label,
-    required this.value,
-  });
+  const _BasisRow({required this.label, required this.value});
 
   @override
   Widget build(BuildContext context) {
@@ -2437,12 +3104,7 @@ class _BasisRow extends StatelessWidget {
               ),
             ),
           ),
-          Expanded(
-            child: Text(
-              value,
-              style: theme.textTheme.bodySmall,
-            ),
-          ),
+          Expanded(child: Text(value, style: theme.textTheme.bodySmall)),
         ],
       ),
     );
@@ -2484,7 +3146,9 @@ class _EditTagsDialogState extends State<_EditTagsDialog> {
     final parsed = parseShelfTagInput(_inputController.text);
     if (parsed.isEmpty) return;
     setState(() {
-      _tags = List<String>.of(normalizeShelfTags(<String>[..._tags, ...parsed]));
+      _tags = List<String>.of(
+        normalizeShelfTags(<String>[..._tags, ...parsed]),
+      );
       _inputController.clear();
     });
   }
@@ -2512,9 +3176,7 @@ class _EditTagsDialogState extends State<_EditTagsDialog> {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final availableSuggestions = widget.suggestedTags
-        .where(
-          (s) => !_tags.any((t) => t.toLowerCase() == s.toLowerCase()),
-        )
+        .where((s) => !_tags.any((t) => t.toLowerCase() == s.toLowerCase()))
         .take(12)
         .toList(growable: false);
 
@@ -2626,6 +3288,300 @@ class _EditTagsDialogState extends State<_EditTagsDialog> {
         ),
         FilledButton(
           key: const Key('LAB_SHELF_TAG_SAVE_BUTTON'),
+          onPressed: _save,
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+class _BottomActionButton extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool enabled;
+  final bool destructive;
+  final VoidCallback onPressed;
+
+  const _BottomActionButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.enabled,
+    this.destructive = false,
+    required this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final foreground = !enabled
+        ? colorScheme.onSurface.withValues(alpha: 0.38)
+        : (destructive ? colorScheme.error : colorScheme.onSurfaceVariant);
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: enabled ? onPressed : null,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minWidth: 48, minHeight: 52),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 22, color: foreground),
+              const SizedBox(height: 2),
+              Text(
+                label,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: foreground,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BatchEditTagsDialog extends StatefulWidget {
+  final int selectedCount;
+  final List<({String display, int count})> existingTags;
+  final List<String> suggestedTags;
+
+  const _BatchEditTagsDialog({
+    required this.selectedCount,
+    required this.existingTags,
+    required this.suggestedTags,
+  });
+
+  @override
+  State<_BatchEditTagsDialog> createState() => _BatchEditTagsDialogState();
+}
+
+class _BatchEditTagsDialogState extends State<_BatchEditTagsDialog> {
+  final TextEditingController _inputController = TextEditingController();
+  final List<String> _tagsToAdd = <String>[];
+  final Set<String> _removeKeys = <String>{};
+
+  @override
+  void dispose() {
+    _inputController.dispose();
+    super.dispose();
+  }
+
+  void _addFromInput() {
+    final parsed = parseShelfTagInput(_inputController.text);
+    if (parsed.isEmpty) return;
+    setState(() {
+      for (final tag in parsed) {
+        final key = tag.toLowerCase();
+        _removeKeys.remove(key);
+        if (!_tagsToAdd.any((t) => t.toLowerCase() == key)) {
+          _tagsToAdd.add(tag);
+        }
+      }
+      _inputController.clear();
+    });
+  }
+
+  void _addSuggested(String tag) {
+    final key = tag.toLowerCase();
+    setState(() {
+      _removeKeys.remove(key);
+      if (!_tagsToAdd.any((t) => t.toLowerCase() == key)) {
+        _tagsToAdd.add(tag);
+      }
+    });
+  }
+
+  void _toggleRemoveExisting(String tag) {
+    final key = tag.toLowerCase();
+    setState(() {
+      if (!_removeKeys.remove(key)) {
+        _removeKeys.add(key);
+        _tagsToAdd.removeWhere((t) => t.toLowerCase() == key);
+      }
+    });
+  }
+
+  void _save() {
+    final pending = parseShelfTagInput(_inputController.text);
+    final addTags = normalizeShelfTags(<String>[..._tagsToAdd, ...pending]);
+    final addKeys = addTags.map((t) => t.toLowerCase()).toSet();
+    final removeTags = widget.existingTags
+        .where(
+          (entry) =>
+              _removeKeys.contains(entry.display.toLowerCase()) &&
+              !addKeys.contains(entry.display.toLowerCase()),
+        )
+        .map((entry) => entry.display)
+        .toList(growable: false);
+    Navigator.of(context).pop((addTags: addTags, removeTags: removeTags));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final availableSuggestions = widget.suggestedTags
+        .where(
+          (s) => !_tagsToAdd.any((t) => t.toLowerCase() == s.toLowerCase()),
+        )
+        .take(12)
+        .toList(growable: false);
+
+    return AlertDialog(
+      title: const Text('批量编辑自定义标签'),
+      content: SizedBox(
+        width: 360,
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                '已选 ${widget.selectedCount} 项（仅增删所选标签，保留各作品其余标签）',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: const Key('LAB_SHELF_BATCH_TAG_INPUT'),
+                      controller: _inputController,
+                      decoration: const InputDecoration(
+                        hintText: '输入要添加的标签（可用逗号分隔）',
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) => _addFromInput(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.tonal(
+                    key: const Key('LAB_SHELF_BATCH_TAG_ADD_BUTTON'),
+                    onPressed: _addFromInput,
+                    child: const Text('添加'),
+                  ),
+                ],
+              ),
+              if (_tagsToAdd.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  '将添加到全部所选作品',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: colorScheme.primary,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final tag in _tagsToAdd)
+                      InputChip(
+                        label: Text('+#$tag'),
+                        visualDensity: VisualDensity.compact,
+                        onDeleted: () {
+                          setState(() {
+                            _tagsToAdd.remove(tag);
+                          });
+                        },
+                      ),
+                  ],
+                ),
+              ],
+              if (widget.existingTags.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  '所选作品已有标签（点击标记移除）',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final entry in widget.existingTags)
+                      Builder(
+                        builder: (context) {
+                          final markedForRemoval = _removeKeys.contains(
+                            entry.display.toLowerCase(),
+                          );
+                          return FilterChip(
+                            key: ValueKey<String>(
+                              'batch_remove_tag_${entry.display}',
+                            ),
+                            label: Text(
+                              '#${entry.display} (${entry.count}/${widget.selectedCount})',
+                              style: markedForRemoval
+                                  ? TextStyle(
+                                      decoration: TextDecoration.lineThrough,
+                                      color: colorScheme.error,
+                                    )
+                                  : null,
+                            ),
+                            selected: markedForRemoval,
+                            selectedColor: colorScheme.errorContainer.withAlpha(
+                              160,
+                            ),
+                            checkmarkColor: colorScheme.error,
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (_) =>
+                                _toggleRemoveExisting(entry.display),
+                          );
+                        },
+                      ),
+                  ],
+                ),
+              ],
+              if (availableSuggestions.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  '已有本地标签（点击添加）',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final suggestion in availableSuggestions)
+                      ActionChip(
+                        label: Text('+$suggestion'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => _addSuggested(suggestion),
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('LAB_SHELF_BATCH_TAG_SAVE_BUTTON'),
           onPressed: _save,
           child: const Text('保存'),
         ),

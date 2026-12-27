@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -105,6 +106,7 @@ class MainActivity : FlutterActivity() {
                     }
                     "androidGetModes" -> result.success(modes())
                     "androidGetDisplayState" -> result.success(displayState())
+                    "androidGetBatteryStatus" -> result.success(batteryStatus())
                     "androidSetMode" -> {
                         val state = setMode(call.argument<String>("mode") ?: "")
                         result.success(state)
@@ -388,6 +390,41 @@ class MainActivity : FlutterActivity() {
         return runCatching {
             getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
         }.getOrDefault(false)
+    }
+
+    private fun batteryStatus(): Map<String, Any>? {
+        return runCatching {
+            val batteryManager = getSystemService(BatteryManager::class.java)
+            val batteryIntent = registerReceiver(
+                null,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+            )
+            val capacity = batteryManager?.getIntProperty(
+                BatteryManager.BATTERY_PROPERTY_CAPACITY,
+            ) ?: Int.MIN_VALUE
+            val level = if (capacity in 0..100) {
+                capacity
+            } else {
+                val rawLevel = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                val rawScale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+                if (rawLevel >= 0 && rawScale > 0) {
+                    ((rawLevel * 100) / rawScale).coerceIn(0, 100)
+                } else {
+                    -1
+                }
+            }
+            if (level !in 0..100) {
+                return@runCatching null
+            }
+            val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL ||
+                batteryManager?.isCharging == true
+            mapOf<String, Any>(
+                "level" to level,
+                "isCharging" to isCharging,
+            )
+        }.getOrNull()
     }
 
     private fun readReducedMotion(): Boolean {

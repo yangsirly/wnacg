@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/lab/recommend/recommend_request_governor.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_plan.dart';
 
 FetchComicResult _result({
@@ -81,73 +83,78 @@ void main() {
       },
     );
 
-    test('cold first click uses one fresh tag when no deeper page exists',
-        () async {
-      final plan = WideDiscoveryPlan(const <String>['a', 'b', 'c', 'd']);
-      final calls = <({String tag, int page})>[];
+    test(
+      'cold first click uses one fresh tag when no deeper page exists',
+      () async {
+        final plan = WideDiscoveryPlan(const <String>['a', 'b', 'c', 'd']);
+        final calls = <({String tag, int page})>[];
 
-      await plan.next((tag, page) async {
-        calls.add((tag: tag, page: page));
-        return _result(page: page, maxPage: 1);
-      }, isCurrent: () => true);
-
-      final firstTwoTags = plan.tags.take(2).toSet();
-      expect(calls.length, 3);
-      expect(calls.take(2).map((c) => c.tag).toSet(), firstTwoTags);
-      expect(calls.take(2).every((c) => c.page == 1), isTrue);
-      final third = calls[2];
-      expect(third.page, 1);
-      expect(firstTwoTags.contains(third.tag), isFalse);
-      expect(plan.tags.contains(third.tag), isTrue);
-      expect(calls.every((c) => c.page == 1), isTrue);
-    });
-
-    test('later batches mix fresh labels with deeper pages beyond three labels',
-        () async {
-      final plan = WideDiscoveryPlan(const <String>[
-        't1',
-        't2',
-        't3',
-        't4',
-        't5',
-        't6',
-      ]);
-      final calls = <({String tag, int page})>[];
-      final seenBeforeRound = <String>{};
-      var mixedRound = false;
-      var queried = 0;
-
-      for (var round = 0; round < 8 && plan.canLoadMore; round++) {
-        final start = calls.length;
         await plan.next((tag, page) async {
           calls.add((tag: tag, page: page));
-          return _result(page: page, maxPage: 3);
+          return _result(page: page, maxPage: 1);
         }, isCurrent: () => true);
-        final roundCalls = calls.sublist(start);
-        expect(roundCalls.length, lessThanOrEqualTo(3));
-        expect(roundCalls, isNotEmpty);
 
-        if (round > 0) {
-          final hasNew =
-              roundCalls.any((c) => !seenBeforeRound.contains(c.tag));
-          final hasDeeper = roundCalls.any((c) => c.page > 1);
-          if (hasNew && hasDeeper) {
-            mixedRound = true;
+        final firstTwoTags = plan.tags.take(2).toSet();
+        expect(calls.length, 3);
+        expect(calls.take(2).map((c) => c.tag).toSet(), firstTwoTags);
+        expect(calls.take(2).every((c) => c.page == 1), isTrue);
+        final third = calls[2];
+        expect(third.page, 1);
+        expect(firstTwoTags.contains(third.tag), isFalse);
+        expect(plan.tags.contains(third.tag), isTrue);
+        expect(calls.every((c) => c.page == 1), isTrue);
+      },
+    );
+
+    test(
+      'later batches mix fresh labels with deeper pages beyond three labels',
+      () async {
+        final plan = WideDiscoveryPlan(const <String>[
+          't1',
+          't2',
+          't3',
+          't4',
+          't5',
+          't6',
+        ]);
+        final calls = <({String tag, int page})>[];
+        final seenBeforeRound = <String>{};
+        var mixedRound = false;
+        var queried = 0;
+
+        for (var round = 0; round < 8 && plan.canLoadMore; round++) {
+          final start = calls.length;
+          await plan.next((tag, page) async {
+            calls.add((tag: tag, page: page));
+            return _result(page: page, maxPage: 3);
+          }, isCurrent: () => true);
+          final roundCalls = calls.sublist(start);
+          expect(roundCalls.length, lessThanOrEqualTo(3));
+          expect(roundCalls, isNotEmpty);
+
+          if (round > 0) {
+            final hasNew = roundCalls.any(
+              (c) => !seenBeforeRound.contains(c.tag),
+            );
+            final hasDeeper = roundCalls.any((c) => c.page > 1);
+            if (hasNew && hasDeeper) {
+              mixedRound = true;
+            }
+          }
+          for (final call in roundCalls) {
+            seenBeforeRound.add(call.tag);
+            queried++;
           }
         }
-        for (final call in roundCalls) {
-          seenBeforeRound.add(call.tag);
-          queried++;
-        }
-      }
 
-      expect(seenBeforeRound.length, greaterThan(3));
-      expect(mixedRound, isTrue);
-      final keys = calls.map((c) => '${c.tag}:${c.page}').toList();
-      expect(keys.toSet().length, keys.length);
-      expect(calls.every((c) => c.page >= 1 && c.page <= 3), isTrue);
-      expect(queried, calls.length);
-    });
+        expect(seenBeforeRound.length, greaterThan(3));
+        expect(mixedRound, isTrue);
+        final keys = calls.map((c) => '${c.tag}:${c.page}').toList();
+        expect(keys.toSet().length, keys.length);
+        expect(calls.every((c) => c.page >= 1 && c.page <= 3), isTrue);
+        expect(queried, calls.length);
+      },
+    );
 
     test('never requests pages beyond the observed maxPage', () async {
       final plan = WideDiscoveryPlan(const <String>['a', 'b', 'c']);
@@ -166,8 +173,10 @@ void main() {
       final keys = calls.map((c) => '${c.tag}:${c.page}').toList();
       expect(keys.toSet().length, keys.length);
       for (final tag in plan.tags) {
-        final pages =
-            calls.where((c) => c.tag == tag).map((c) => c.page).toSet();
+        final pages = calls
+            .where((c) => c.tag == tag)
+            .map((c) => c.page)
+            .toSet();
         expect(pages.length, lessThanOrEqualTo(5));
       }
     });
@@ -189,8 +198,10 @@ void main() {
       for (final tag in plan.tags) {
         final tagCalls = calls.where((c) => c.tag == tag).toList();
         expect(tagCalls.length, lessThanOrEqualTo(5));
-        expect(tagCalls.map((c) => c.page).toSet().length,
-            lessThanOrEqualTo(5));
+        expect(
+          tagCalls.map((c) => c.page).toSet().length,
+          lessThanOrEqualTo(5),
+        );
       }
       final finalCount = calls.length;
       final extra = await plan.next((tag, page) async {
@@ -224,42 +235,49 @@ void main() {
       expect(calls.length, before);
     });
 
-    test('reports precise retryable failure and retryOnly retries only it',
-        () async {
-      final plan = WideDiscoveryPlan(const <String>['a', 'b']);
-      final calls = <({String tag, int page})>[];
-      var failA = true;
+    test(
+      'reports precise retryable failure and retryOnly retries only it',
+      () async {
+        final plan = WideDiscoveryPlan(const <String>['a', 'b']);
+        final calls = <({String tag, int page})>[];
+        var failA = true;
 
-      Future<FetchComicResult> loader(String tag, int page) async {
-        calls.add((tag: tag, page: page));
-        if (tag == 'a' && failA) {
-          throw StateError('boom');
+        Future<FetchComicResult> loader(String tag, int page) async {
+          calls.add((tag: tag, page: page));
+          if (tag == 'a' && failA) {
+            throw StateError('boom');
+          }
+          return _result(page: page, maxPage: 1);
         }
-        return _result(page: page, maxPage: 1);
-      }
 
-      final first = await plan.next(loader, isCurrent: () => true);
+        final first = await plan.next(loader, isCurrent: () => true);
 
-      expect(calls.length, lessThanOrEqualTo(3));
-      final failure = first.where((o) => o.tag == 'a' && o.page == 1);
-      expect(failure, isNotEmpty);
-      expect(failure.every((o) => !o.succeeded && o.error != null), isTrue);
-      expect(failure.first.error, isA<StateError>());
-      expect(plan.failedCount, greaterThan(0));
+        expect(calls.length, lessThanOrEqualTo(3));
+        final failure = first.where((o) => o.tag == 'a' && o.page == 1);
+        expect(failure, isNotEmpty);
+        expect(failure.every((o) => !o.succeeded && o.error != null), isTrue);
+        expect(failure.first.error, isA<StateError>());
+        expect(plan.failedCount, greaterThan(0));
 
-      failA = false;
-      calls.clear();
-      final retry = await plan.next(loader,
-          isCurrent: () => true, retryOnly: true);
+        failA = false;
+        calls.clear();
+        final retry = await plan.next(
+          loader,
+          isCurrent: () => true,
+          retryOnly: true,
+        );
 
-      expect(calls.length, lessThanOrEqualTo(3));
-      expect(calls, contains((tag: 'a', page: 1)));
-      expect(calls.any((c) => c.tag == 'b'), isFalse);
-      expect(retry.any((o) => o.tag == 'a' && o.page == 1 && o.succeeded),
-          isTrue);
-      expect(plan.failedCount, 0);
-      expect(plan.canLoadMore, isFalse);
-    });
+        expect(calls.length, lessThanOrEqualTo(3));
+        expect(calls, contains((tag: 'a', page: 1)));
+        expect(calls.any((c) => c.tag == 'b'), isFalse);
+        expect(
+          retry.any((o) => o.tag == 'a' && o.page == 1 && o.succeeded),
+          isTrue,
+        );
+        expect(plan.failedCount, 0);
+        expect(plan.canLoadMore, isFalse);
+      },
+    );
 
     test('stops at the label cap instead of unbounded fanout', () async {
       final tags = List<String>.generate(60, (i) => 'tag$i');
@@ -313,46 +331,245 @@ void main() {
       expect(calls.length, lessThanOrEqualTo(20));
     });
 
-    test('stale before load skips requests and stale after await discards',
-        () async {
-      final plan = WideDiscoveryPlan(const <String>['a', 'b']);
+    test(
+      'stale before load skips requests and stale after await discards',
+      () async {
+        final plan = WideDiscoveryPlan(const <String>['a', 'b']);
 
-      final skipped = <({String tag, int page})>[];
-      final staleBefore = await plan.next((tag, page) async {
-        skipped.add((tag: tag, page: page));
-        return _result(page: page, maxPage: 1);
-      }, isCurrent: () => false);
-      expect(skipped, isEmpty);
-      expect(staleBefore, isEmpty);
+        final skipped = <({String tag, int page})>[];
+        final staleBefore = await plan.next((tag, page) async {
+          skipped.add((tag: tag, page: page));
+          return _result(page: page, maxPage: 1);
+        }, isCurrent: () => false);
+        expect(skipped, isEmpty);
+        expect(staleBefore, isEmpty);
 
-      var current = true;
-      final gate = Completer<void>();
-      final staleCalls = <({String tag, int page})>[];
-      final future = plan.next((tag, page) async {
-        staleCalls.add((tag: tag, page: page));
-        await gate.future;
-        return _result(page: page, maxPage: 1);
-      }, isCurrent: () => current);
+        var current = true;
+        final gate = Completer<void>();
+        final staleCalls = <({String tag, int page})>[];
+        final future = plan.next((tag, page) async {
+          staleCalls.add((tag: tag, page: page));
+          await gate.future;
+          return _result(page: page, maxPage: 1);
+        }, isCurrent: () => current);
 
-      await Future<void>.delayed(Duration.zero);
-      current = false;
-      gate.complete();
-      final staleAfter = await future;
-      expect(staleAfter, isEmpty);
+        await Future<void>.delayed(Duration.zero);
+        current = false;
+        gate.complete();
+        final staleAfter = await future;
+        expect(staleAfter, isEmpty);
 
-      final freshCalls = <({String tag, int page})>[];
-      final fresh = await plan.next((tag, page) async {
-        freshCalls.add((tag: tag, page: page));
-        return _result(page: page, maxPage: 1);
-      }, isCurrent: () => true);
+        final freshCalls = <({String tag, int page})>[];
+        final fresh = await plan.next((tag, page) async {
+          freshCalls.add((tag: tag, page: page));
+          return _result(page: page, maxPage: 1);
+        }, isCurrent: () => true);
 
-      expect(freshCalls.length, lessThanOrEqualTo(3));
-      expect(freshCalls, isNotEmpty);
-      // A stale aborted request rolls back its attempt so "a" page 1 can be fetched on a later tap.
-      expect(freshCalls, contains((tag: 'a', page: 1)));
-      expect(freshCalls, contains((tag: 'b', page: 1)));
-      expect(fresh.where((o) => o.succeeded), isNotEmpty);
-      expect(plan.canLoadMore, isFalse);
-    });
+        expect(freshCalls.length, lessThanOrEqualTo(3));
+        expect(freshCalls, isNotEmpty);
+        // A stale aborted request rolls back its attempt so "a" page 1 can be fetched on a later tap.
+        expect(freshCalls, contains((tag: 'a', page: 1)));
+        expect(freshCalls, contains((tag: 'b', page: 1)));
+        expect(fresh.where((o) => o.succeeded), isNotEmpty);
+        expect(plan.canLoadMore, isFalse);
+      },
+    );
+
+    test(
+      'circuit-open first load keeps cold-start unlatched and retries tag index 0 after cooldown',
+      () async {
+        var fakeNow = DateTime.utc(2026, 12, 26, 0, 0, 0);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: const Duration(seconds: 30),
+          now: () => fakeNow,
+          sleep: (_) async {},
+        );
+        const origin = 'https://cold-circuit.example';
+        governor.recordError(
+          origin,
+          const site.SiteHttpException('Too Many Requests', statusCode: 429),
+        );
+
+        final plan = WideDiscoveryPlan(const <String>['a', 'b', 'c', 'd']);
+        final calls = <({String tag, int page})>[];
+
+        final blockedOutcomes = await plan.next(
+          (tag, page) async {
+            calls.add((tag: tag, page: page));
+            return _result(page: page, maxPage: 2);
+          },
+          isCurrent: () => true,
+          governor: governor,
+          siteOrigin: origin,
+        );
+
+        expect(calls, isEmpty);
+        expect(blockedOutcomes, hasLength(1));
+        expect(blockedOutcomes.first.tag, 'a');
+        expect(
+          blockedOutcomes.first.error,
+          isA<RecommendGovernorCircuitOpenException>(),
+        );
+        expect(plan.failedCount, 0);
+        expect(plan.canLoadMore, isTrue);
+
+        // After cooldown expires, cold-start must still run from tag index 0.
+        fakeNow = fakeNow.add(const Duration(seconds: 31));
+        final recoveredOutcomes = await plan.next(
+          (tag, page) async {
+            calls.add((tag: tag, page: page));
+            return _result(page: page, maxPage: 2);
+          },
+          isCurrent: () => true,
+          governor: governor,
+          siteOrigin: origin,
+        );
+
+        expect(calls.map((c) => c.tag).toList(), <String>['a', 'b', 'c']);
+        expect(calls.every((c) => c.page == 1), isTrue);
+        expect(recoveredOutcomes.every((o) => o.succeeded), isTrue);
+      },
+    );
+
+    test(
+      'partial cold-start hitting circuit open on tag index 1 preserves tag 0 and resumes at tag 1',
+      () async {
+        var fakeNow = DateTime.utc(2026, 12, 26, 1, 0, 0);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: const Duration(seconds: 20),
+          now: () => fakeNow,
+          sleep: (_) async {},
+        );
+        const origin = 'https://partial-cold.example';
+        final plan = WideDiscoveryPlan(const <String>['a', 'b', 'c', 'd']);
+        final calls = <({String tag, int page})>[];
+
+        final firstOutcomes = await plan.next(
+          (tag, page) async {
+            calls.add((tag: tag, page: page));
+            if (tag == 'a') {
+              // Simulate another flow tripping the origin circuit right after
+              // tag 0 succeeds.
+              governor.recordError(
+                origin,
+                const site.SiteHttpException('429', statusCode: 429),
+              );
+            }
+            return _result(page: page, maxPage: 1);
+          },
+          isCurrent: () => true,
+          governor: governor,
+          siteOrigin: origin,
+        );
+
+        expect(calls, <({String tag, int page})>[(tag: 'a', page: 1)]);
+        expect(firstOutcomes, hasLength(2));
+        expect(firstOutcomes[0].tag, 'a');
+        expect(firstOutcomes[0].succeeded, isTrue);
+        expect(firstOutcomes[1].tag, 'b');
+        expect(
+          firstOutcomes[1].error,
+          isA<RecommendGovernorCircuitOpenException>(),
+        );
+        expect(plan.failedCount, 0);
+
+        // After cooldown expires, tag 0 must not be duplicated and tag 1 must
+        // be queried next.
+        fakeNow = fakeNow.add(const Duration(seconds: 25));
+        final nextCalls = <({String tag, int page})>[];
+        final secondOutcomes = await plan.next(
+          (tag, page) async {
+            nextCalls.add((tag: tag, page: page));
+            return _result(page: page, maxPage: 1);
+          },
+          isCurrent: () => true,
+          governor: governor,
+          siteOrigin: origin,
+        );
+
+        expect(secondOutcomes.every((o) => o.succeeded), isTrue);
+        expect(nextCalls.map((c) => c.tag).toList(), <String>['b', 'c', 'd']);
+      },
+    );
+
+    test(
+      'regular and retry batches stop immediately on circuit-open outcome',
+      () async {
+        var fakeNow = DateTime.utc(2026, 12, 26, 2, 0, 0);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: const Duration(seconds: 20),
+          now: () => fakeNow,
+          sleep: (_) async {},
+        );
+        const origin = 'https://regular-retry.example';
+        final plan = WideDiscoveryPlan(const <String>[
+          'a',
+          'b',
+          'c',
+          'd',
+          'e',
+          'f',
+        ]);
+
+        // Cold batch: 'a' and 'b' fail with retryable errors, 'c' succeeds.
+        await plan.next(
+          (tag, page) async {
+            if (tag == 'a' || tag == 'b') {
+              throw StateError('transient parse glitch');
+            }
+            return _result(page: page, maxPage: 1);
+          },
+          isCurrent: () => true,
+          governor: governor,
+          siteOrigin: origin,
+        );
+        expect(plan.failedCount, 2);
+
+        // Trip circuit before running regular batch and retry batch.
+        governor.recordError(
+          origin,
+          const site.SiteChallengeException('challenge'),
+        );
+
+        final regularCalls = <String>[];
+        final regularOutcomes = await plan.next(
+          (tag, page) async {
+            regularCalls.add(tag);
+            return _result(page: page, maxPage: 1);
+          },
+          isCurrent: () => true,
+          governor: governor,
+          siteOrigin: origin,
+        );
+        expect(regularCalls, isEmpty);
+        expect(regularOutcomes, hasLength(1));
+        expect(
+          regularOutcomes.first.error,
+          isA<RecommendGovernorCircuitOpenException>(),
+        );
+
+        final retryCalls = <String>[];
+        final retryOutcomes = await plan.next(
+          (tag, page) async {
+            retryCalls.add(tag);
+            return _result(page: page, maxPage: 1);
+          },
+          isCurrent: () => true,
+          retryOnly: true,
+          governor: governor,
+          siteOrigin: origin,
+        );
+        expect(retryCalls, isEmpty);
+        expect(retryOutcomes, hasLength(1));
+        expect(
+          retryOutcomes.first.error,
+          isA<RecommendGovernorCircuitOpenException>(),
+        );
+        expect(plan.failedCount, 2);
+      },
+    );
   });
 }

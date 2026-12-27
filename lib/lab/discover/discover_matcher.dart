@@ -6,20 +6,10 @@ import 'creator_watch.dart'
     show
         PreparedCreatorWatchMatcher,
         WatchedArtist,
-        creatorWatchMarkerBoost,
-        creatorWatchTitleBoost,
         registerCreatorWatchZhConverterProvider;
 import 'discover_filter.dart';
 import 'discover_models.dart';
 import 'recommend_preference_bridge.dart';
-
-/// Bounded additive boost for a comic whose title matches a user-confirmed
-/// [WatchedArtist] via an explicit artist marker (e.g. `[Circle (Artist)]`).
-const double discoverCreatorWatchMarkerBoost = creatorWatchMarkerBoost;
-
-/// Bounded additive boost for a comic whose title matches a user-confirmed
-/// [WatchedArtist] via unstructured title text.
-const double discoverCreatorWatchTitleBoost = creatorWatchTitleBoost;
 
 final RegExp _discoverWhitespacePattern = RegExp(r'\s+');
 
@@ -208,6 +198,109 @@ class DiscoverTextMatcher {
     );
   }
 
+  /// Precompiles exclusion and keep-exception rules from [rules] so repeated
+  /// incremental feed evaluations avoid re-normalizing and re-folding rule
+  /// keywords on every page append.
+  PreparedDiscoverExclusionRules prepareExclusionRules(DiscoverRuleSet rules) {
+    if (!rules.hasExcludes) {
+      return PreparedDiscoverExclusionRules._(
+        matcher: this,
+        excludes: _PreparedRuleGroup.empty,
+        keepExceptions: _PreparedRuleGroup.empty,
+      );
+    }
+    return PreparedDiscoverExclusionRules._(
+      matcher: this,
+      excludes: _prepareRules(rules.excludes),
+      keepExceptions: _prepareRules(rules.keepExceptions),
+    );
+  }
+
+  /// Evaluates whether a single [item] is excluded by [prepared] rules
+  /// (matches at least one exclude rule and zero keep-exception rules).
+  bool isItemExcludedPrepared({
+    required DiscoverLoadedItem item,
+    required PreparedDiscoverExclusionRules prepared,
+    Map<String, DiscoverDetailMetadata>? metadata,
+  }) {
+    if (prepared.isEmpty) {
+      return false;
+    }
+    final details = prepared.needsMetadata && metadata != null
+        ? metadata[item.stableKey]
+        : null;
+    final itemMetadata = details != null
+        ? _NormalizedItemMetadata(details, this)
+        : null;
+    final rawTitle = normalizeRaw(item.comic.title);
+    String? foldedTitleCache;
+    String getFoldedTitle() => foldedTitleCache ??= _foldRaw(rawTitle);
+
+    final excluded = _hasAnyMatch(
+      item.comic.id,
+      itemMetadata,
+      rawTitle,
+      getFoldedTitle,
+      prepared._excludes,
+    );
+    if (!excluded) {
+      return false;
+    }
+    if (prepared._keepExceptions.isEmpty) {
+      return true;
+    }
+    return !_hasAnyMatch(
+      item.comic.id,
+      itemMetadata,
+      rawTitle,
+      getFoldedTitle,
+      prepared._keepExceptions,
+    );
+  }
+
+  bool _hasAnyMatch(
+    int comicId,
+    _NormalizedItemMetadata? itemMetadata,
+    String rawTitle,
+    String Function() getFoldedTitle,
+    _PreparedRuleGroup prepared,
+  ) {
+    if (prepared.isEmpty) {
+      return false;
+    }
+    if (prepared.workDislikeById.containsKey(comicId)) {
+      return true;
+    }
+    for (final candidate in prepared.nonWorkDislikeRules) {
+      final target = candidate.rule.target;
+      if (target == DiscoverRuleTarget.title ||
+          target == DiscoverRuleTarget.seriesDislike) {
+        if (rawTitle.isEmpty) continue;
+        if (rawTitle.contains(candidate.raw)) {
+          return true;
+        }
+        if (supportsZhScriptFolding &&
+            candidate.folded.isNotEmpty &&
+            getFoldedTitle().contains(candidate.folded)) {
+          return true;
+        }
+        continue;
+      }
+      if (itemMetadata == null) continue;
+      for (final value in itemMetadata.valuesFor(target)) {
+        if (value.raw.contains(candidate.raw)) {
+          return true;
+        }
+        if (supportsZhScriptFolding &&
+            candidate.folded.isNotEmpty &&
+            value.folded.contains(candidate.folded)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   _PreparedRuleGroup _prepareRules(List<DiscoverRule> source) {
     if (source.isEmpty) {
       return _PreparedRuleGroup.empty;
@@ -389,6 +482,26 @@ class DiscoverTextMatcher {
     }
     return List<DiscoverRuleMatch>.unmodifiable(merged);
   }
+}
+
+/// Precompiled exclusion and keep-exception rules bound to a specific
+/// [DiscoverTextMatcher] instance (including its OpenCC `t2s` converter).
+class PreparedDiscoverExclusionRules {
+  final DiscoverTextMatcher matcher;
+  final _PreparedRuleGroup _excludes;
+  final _PreparedRuleGroup _keepExceptions;
+
+  const PreparedDiscoverExclusionRules._({
+    required this.matcher,
+    required _PreparedRuleGroup excludes,
+    required _PreparedRuleGroup keepExceptions,
+  }) : _excludes = excludes,
+       _keepExceptions = keepExceptions;
+
+  bool get isEmpty => _excludes.isEmpty;
+
+  bool get needsMetadata =>
+      _excludes.needsMetadata || _keepExceptions.needsMetadata;
 }
 
 class _IndexedPreparedRule {

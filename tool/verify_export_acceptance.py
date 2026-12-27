@@ -687,6 +687,7 @@ def run_cmd(
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        check=False,
     )
 
 
@@ -1070,6 +1071,7 @@ def run_abrupt_kill_probe(flutter_bin: str, workspace: Path) -> dict[str, Any]:
                             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                             capture_output=True,
                             text=True,
+                            check=False,
                         )
                     else:
                         proc.kill()
@@ -1085,6 +1087,7 @@ def run_abrupt_kill_probe(flutter_bin: str, workspace: Path) -> dict[str, Any]:
                     ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                     capture_output=True,
                     text=True,
+                    check=False,
                 )
             else:
                 proc.kill()

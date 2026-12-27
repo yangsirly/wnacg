@@ -13,19 +13,6 @@ class SystemCloudSyncClock implements CloudSyncClock {
   DateTime now() => DateTime.now();
 }
 
-class ManualCloudSyncClock implements CloudSyncClock {
-  ManualCloudSyncClock(DateTime start) : current = start;
-
-  DateTime current;
-
-  @override
-  DateTime now() => current;
-
-  void advance(Duration duration) {
-    current = current.add(duration);
-  }
-}
-
 abstract class CloudSyncConnectivity {
   bool get onWifi;
   bool get lowBattery;
@@ -83,6 +70,13 @@ class CloudSyncScheduler {
   void noteSuccess(String bucket) {
     _dirtyAt.remove(bucket);
     _retryNotBefore.remove(bucket);
+  }
+
+  /// Clears all pending dirty markers and retry backoffs (e.g. on logout or
+  /// account switch).
+  void reset() {
+    _dirtyAt.clear();
+    _retryNotBefore.clear();
   }
 
   bool allowsUpload(String bucket) {

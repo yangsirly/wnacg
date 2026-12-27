@@ -307,7 +307,7 @@ void main() {
                 Expanded(child: SearchScreen(keyword: '')),
                 Expanded(
                   child: SettingsCategoryScreen(
-                    category: SettingsCategory.account,
+                    category: SettingsCategory.network,
                   ),
                 ),
               ],

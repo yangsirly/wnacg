@@ -4,7 +4,7 @@ const _propertyName = "gestureSpeed";
 
 late double _gestureSpeed;
 
-Future initGestureSpeed() async {
+Future<void> initGestureSpeed() async {
   final value = await methods.loadProperty(k: _propertyName);
   _gestureSpeed = double.tryParse(value) ?? 1.0;
 }

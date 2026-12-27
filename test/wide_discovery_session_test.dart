@@ -1,10 +1,15 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' show ClientException;
+import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/lab/recommend/discovery_mixer.dart';
 import 'package:wnacg/lab/recommend/discovery_session.dart';
 import 'package:wnacg/lab/recommend/recommend_request_governor.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
+import 'package:wnacg/lab/recommend/wide_detail_enrichment.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_rank.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_session.dart';
 
@@ -1005,6 +1010,357 @@ void main() {
         for (final s in sleeps) {
           expect(s, greaterThanOrEqualTo(defaultRecommendGovernorMinInterval));
         }
+      },
+    );
+
+    test(
+      'RecommendRequestGovernor trips transientFailure circuit after 3 consecutive 5xx/timeout/network errors, resets on success, and expires after shorter cooldown',
+      () async {
+        var fakeNow = DateTime.utc(2026, 12, 26, 3, 0, 0);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          now: () => fakeNow,
+          sleep: (_) async {},
+        );
+        const origin = 'https://mirror-outage.example';
+
+        // Non-transient errors (404, 410, parse) must never trip the circuit.
+        for (final err in <Object>[
+          const site.SiteHttpException('Not Found', statusCode: 404),
+          const site.SiteHttpException('Gone', statusCode: 410),
+          const site.SiteParseException('bad html'),
+          const FormatException('bad format'),
+        ]) {
+          await expectLater(
+            governor.run(origin: origin, action: () async => throw err),
+            throwsA(anything),
+          );
+        }
+        expect(governor.isCircuitOpen(origin), isFalse);
+
+        // Two transient errors followed by a success reset the streak to zero.
+        for (final err in <Object>[
+          const site.SiteHttpException('Bad Gateway', statusCode: 502),
+          TimeoutException('timed out'),
+        ]) {
+          await expectLater(
+            governor.run(origin: origin, action: () async => throw err),
+            throwsA(anything),
+          );
+        }
+        expect(governor.isCircuitOpen(origin), isFalse);
+
+        final okVal = await governor.run(
+          origin: origin,
+          action: () async => 42,
+        );
+        expect(okVal, 42);
+        expect(governor.isCircuitOpen(origin), isFalse);
+
+        // Two more transient errors still do not trip because the streak reset.
+        await expectLater(
+          governor.run(
+            origin: origin,
+            action: () async => throw const SocketException('reset'),
+          ),
+          throwsA(isA<SocketException>()),
+        );
+        await expectLater(
+          governor.run(
+            origin: origin,
+            action: () async => throw ClientException('closed'),
+          ),
+          throwsA(isA<ClientException>()),
+        );
+        expect(governor.isCircuitOpen(origin), isFalse);
+
+        // Third consecutive transient error opens the transientFailure circuit.
+        await expectLater(
+          governor.run(
+            origin: origin,
+            action: () async => throw const site.SiteHttpException(
+              'Service Unavailable',
+              statusCode: 503,
+            ),
+          ),
+          throwsA(isA<site.SiteHttpException>()),
+        );
+        expect(governor.isCircuitOpen(origin), isTrue);
+        expect(
+          governor.circuitTripReason(origin),
+          RecommendCircuitTripReason.transientFailure,
+        );
+        final rem = governor.remainingCooldown(origin);
+        expect(rem, isNotNull);
+        expect(rem!, lessThan(defaultRecommendGovernorCircuitCooldown));
+
+        // Next call is rejected immediately without invoking action.
+        var invoked = false;
+        await expectLater(
+          governor.run(
+            origin: origin,
+            action: () async {
+              invoked = true;
+              return 1;
+            },
+          ),
+          throwsA(
+            isA<RecommendGovernorCircuitOpenException>().having(
+              (e) => e.isTransientFailure,
+              'isTransientFailure',
+              isTrue,
+            ),
+          ),
+        );
+        expect(invoked, isFalse);
+
+        // After transient cooldown expires, requests succeed again.
+        fakeNow = fakeNow.add(
+          defaultRecommendGovernorTransientCooldown +
+              const Duration(seconds: 1),
+        );
+        expect(governor.isCircuitOpen(origin), isFalse);
+        expect(await governor.run(origin: origin, action: () async => 99), 99);
+
+        // HTTP 503 WITH Retry-After must still trip rateLimited immediately.
+        const retryOrigin = 'https://retry-503.example';
+        await expectLater(
+          governor.run(
+            origin: retryOrigin,
+            action: () async => throw const site.SiteHttpException(
+              'Service Unavailable',
+              statusCode: 503,
+              retryAfter: Duration(seconds: 45),
+            ),
+          ),
+          throwsA(isA<site.SiteHttpException>()),
+        );
+        expect(
+          governor.circuitTripReason(retryOrigin),
+          RecommendCircuitTripReason.rateLimited,
+        );
+      },
+    );
+
+    test(
+      'enrichAndRerankDiscoveryPicks stops once transientFailure circuit opens and preserves fetched tags',
+      () async {
+        final profile = positiveProfile(count: 4);
+        final coarsePicks = <DiscoveryPick>[
+          for (var i = 1; i <= 8; i++)
+            DiscoveryPick(
+              comic: _comic(1000 + i),
+              score: 1.0,
+              matchedTags: const <String>['tag0'],
+            ),
+        ];
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          now: () => DateTime.utc(2026, 12, 26, 4, 0, 0),
+          sleep: (_) async {},
+        );
+        const origin = 'https://enrich-outage.example';
+        var loaderCalls = 0;
+
+        final result = await enrichAndRerankDiscoveryPicks(
+          profile: profile,
+          coarsePicks: coarsePicks,
+          siteOrigin: origin,
+          tagLoader: (workId) async {
+            loaderCalls++;
+            if (loaderCalls == 1) {
+              return const <String>['tag0', 'tag1'];
+            }
+            throw const site.SiteHttpException('Bad Gateway', statusCode: 502);
+          },
+          isCurrent: () => true,
+          maxUncachedRequests: 8,
+          requestDelay: Duration.zero,
+          allowShortDelayForTest: true,
+          governor: governor,
+        );
+
+        // 1 success + 3 consecutive 502s trip the circuit; remaining 4 targets
+        // are not probed.
+        expect(loaderCalls, 4);
+        expect(result.fetchedCount, 1);
+        expect(result.failedCount, 3);
+        expect(result.stopReason, DetailEnrichStopReason.transientFailure);
+        expect(result.picks, isNotEmpty);
+        expect(result.resolvedTagsById[1001], const <String>['tag0', 'tag1']);
+        expect(governor.isCircuitOpen(origin), isTrue);
+      },
+    );
+
+    test(
+      'runBudgetedScan stops once transientFailure circuit opens and preserves already collected picks',
+      () async {
+        final profile = positiveProfile(count: 8);
+        final session = WideDiscoverySession(profile: profile, seed: 1);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          now: () => DateTime.utc(2026, 12, 26, 5, 0, 0),
+          sleep: (_) async {},
+        );
+        const origin = 'https://scan-outage.example';
+        var loaderCalls = 0;
+
+        final progress = await session.runBudgetedScan(
+          (tag, page) async {
+            loaderCalls++;
+            if (loaderCalls == 1) {
+              return _page(
+                page: page,
+                maxPage: 2,
+                comics: <ComicSimple>[_comic(8001), _comic(8002)],
+              );
+            }
+            throw TimeoutException('mirror timeout');
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          maxRequests: 12,
+          requestDelay: Duration.zero,
+          governor: governor,
+          siteOrigin: origin,
+          ensureOlderStratum: false,
+        );
+
+        // 1 success + 3 consecutive timeouts trip the shared circuit; scan
+        // stops immediately without draining the 12-request budget.
+        expect(loaderCalls, 4);
+        expect(progress.requestsUsed, 4);
+        expect(
+          progress.stopReason,
+          WideDiscoveryScanStopReason.transientFailure,
+        );
+        expect(session.picks.map((p) => p.comic.id), containsAll([8001, 8002]));
+        expect(governor.isCircuitOpen(origin), isTrue);
+      },
+    );
+
+    test(
+      'WideDiscoverySession.load records lastCircuitOpenError and prevents loadOlderStratum probing',
+      () async {
+        final profile = positiveProfile(count: 6);
+        final session = WideDiscoverySession(profile: profile, seed: 2);
+        var fakeNow = DateTime.utc(2026, 12, 26, 6, 0, 0);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: const Duration(seconds: 30),
+          now: () => fakeNow,
+          sleep: (_) async {},
+        );
+        const origin = 'https://session-circuit.example';
+
+        // Case 1: Circuit already open on first load -> zero loader calls,
+        // lastCircuitOpenError populated, cold-start preserved.
+        governor.recordError(
+          origin,
+          const site.SiteHttpException(
+            'Too Many Requests',
+            statusCode: 429,
+            retryAfter: Duration(seconds: 25),
+          ),
+        );
+        var calls = 0;
+        await session.load(
+          (tag, page) async {
+            calls++;
+            return _page(
+              page: page,
+              maxPage: 10,
+              comics: <ComicSimple>[_comic(9000 + calls)],
+            );
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          ensureOlderStratum: true,
+          governor: governor,
+          siteOrigin: origin,
+        );
+        expect(calls, 0);
+        expect(session.lastCircuitOpenError, isNotNull);
+        expect(session.lastCircuitOpenError!.isRateLimited, isTrue);
+        expect(session.failedCount, 0);
+
+        // Case 2: After cooldown, tag 0 succeeds with maxPage=10 (eligible for
+        // older-stratum probing) and trips circuit right after; tag 1 hits open
+        // circuit and loadOlderStratum must NOT be called.
+        fakeNow = fakeNow.add(const Duration(seconds: 35));
+        final calledPages = <({String tag, int page})>[];
+        await session.load(
+          (tag, page) async {
+            calledPages.add((tag: tag, page: page));
+            if (calledPages.length == 1) {
+              governor.recordError(
+                origin,
+                const site.SiteChallengeException('challenge'),
+              );
+            }
+            return _page(
+              page: page,
+              maxPage: 10,
+              comics: <ComicSimple>[_comic(9100 + calledPages.length)],
+            );
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          ensureOlderStratum: true,
+          olderStratumDelay: Duration.zero,
+          governor: governor,
+          siteOrigin: origin,
+        );
+        expect(calledPages, <({String tag, int page})>[
+          (tag: session.tags.first, page: 1),
+        ]);
+        expect(session.lastCircuitOpenError, isNotNull);
+        expect(session.lastCircuitOpenError!.isSiteBlocked, isTrue);
+        expect(session.picks, isNotEmpty);
+      },
+    );
+
+    test(
+      'fetchDiscoveryTagBatch stops immediately after first RecommendGovernorCircuitOpenException',
+      () async {
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: const Duration(seconds: 60),
+          now: () => DateTime.utc(2026, 12, 26, 7, 0, 0),
+          sleep: (_) async {},
+        );
+        const origin = 'https://manual-circuit.example';
+        governor.recordError(
+          origin,
+          const site.SiteHttpException('429', statusCode: 429),
+        );
+
+        var loaderCalls = 0;
+        final outcomes = await fetchDiscoveryTagBatch(
+          const <({String tag, int page})>[
+            (tag: 'TagA', page: 1),
+            (tag: 'TagB', page: 1),
+            (tag: 'TagC', page: 1),
+          ],
+          (tag, page) async {
+            loaderCalls++;
+            return _page(
+              page: page,
+              maxPage: 1,
+              comics: <ComicSimple>[_comic(9500 + loaderCalls)],
+            );
+          },
+          governor: governor,
+          origin: origin,
+        );
+
+        expect(loaderCalls, 0);
+        expect(outcomes, hasLength(1));
+        expect(outcomes.first.tag, 'TagA');
+        expect(
+          outcomes.first.error,
+          isA<RecommendGovernorCircuitOpenException>(),
+        );
       },
     );
   });

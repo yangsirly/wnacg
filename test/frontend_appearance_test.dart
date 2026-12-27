@@ -276,6 +276,7 @@ void main() {
 
       for (final header in const <String>[
         '账号与同步',
+        '网络与搜索',
         '外观与显示',
         '阅读',
         '下载与存储',
@@ -290,8 +291,8 @@ void main() {
         expect(find.text(header), findsOneWidget);
       }
 
-      // Open 账号与同步 and verify manual host entry dialog shows explicit title and hint.
-      await tester.tap(find.byKey(settingsCategoryAccountKey));
+      // Open 网络与搜索 and verify manual host entry dialog shows explicit title and hint.
+      await tester.tap(find.byKey(settingsCategoryNetworkKey));
       await tester.pumpAndSettle();
       final hostTile = find.widgetWithText(ListTile, '分流');
       await tester.ensureVisible(hostTile);
@@ -314,6 +315,47 @@ void main() {
       await tester.tap(find.widgetWithText(TextButton, '取消'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'pureBlackDarkModeSetting appears below darkThemeSetting and persists toggle state',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: lightTheme,
+          darkTheme: darkTheme,
+          home: const SettingsCategoryScreen(
+            category: SettingsCategory.appearance,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final darkThemeTile = find.byKey(settingsDarkThemeKey);
+      final pureBlackTile = find.byKey(settingsPureBlackDarkModeKey);
+      expect(darkThemeTile, findsOneWidget);
+      expect(pureBlackTile, findsOneWidget);
+      expect(
+        tester.getTopLeft(pureBlackTile).dy,
+        greaterThan(tester.getTopLeft(darkThemeTile).dy),
+      );
+      expect(tester.widget<SwitchListTile>(pureBlackTile).value, isFalse);
+
+      await tester.tap(pureBlackTile);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(appearance.pureBlackDarkMode, isTrue);
+      expect(tester.widget<SwitchListTile>(pureBlackTile).value, isTrue);
+      expect(
+        await tester.runAsync(
+          () => readProperty('appearance.pure_black_dark_mode'),
+        ),
+        'true',
+      );
     },
   );
 }

@@ -99,14 +99,17 @@ void main() {
       final parsed = parseSearchQuery('纯爱 -NTR -"multi word" -ntr -生肉');
       expect(parsed.positiveQuery, '纯爱');
       expect(parsed.excludedTags, ['NTR', 'multi word', '生肉']);
-      expect(parsed.hasExclusions, isTrue);
-      expect(parsed.isPureExclusion, isFalse);
-      expect(parsed.format(), '纯爱 -NTR -"multi word" -生肉');
+      expect(
+        formatSearchQueryWithExclusions(
+          parsed.positiveQuery,
+          parsed.excludedTags,
+        ),
+        '纯爱 -NTR -"multi word" -生肉',
+      );
 
       final pure = parseSearchQuery('-NTR -生肉');
       expect(pure.positiveQuery, isEmpty);
       expect(pure.excludedTags, ['NTR', '生肉']);
-      expect(pure.isPureExclusion, isTrue);
 
       final numeric = parseSearchQuery('123456 -NTR');
       expect(numeric.positiveQuery, '123456');
@@ -142,17 +145,35 @@ void main() {
           favouriteId: 0,
         );
 
-        final filtered = filterSearchComics(
-          comics: const [titleMatchComic, cacheMatchComic, uncachedComic],
-          excludedTags: const ['汉化', '纯爱'],
-          cachedTagsByComicId: const {
-            2: ['純愛', '全彩'],
-          },
-          matcher: matcher,
-        );
+        const cachedTagsByComicId = <int, List<String>>{
+          2: ['純愛', '全彩'],
+        };
+        final preparedExcludes = prepareExcludedTagsForMatching(const [
+          '汉化',
+          '纯爱',
+        ], matcher: matcher);
+        final visible = <ComicSimple>[];
+        var hiddenCount = 0;
+        for (final comic in const [
+          titleMatchComic,
+          cacheMatchComic,
+          uncachedComic,
+        ]) {
+          final matched = comicMatchesPreNormalizedExcludedTags(
+            comic: comic,
+            normalizedExcludedTags: preparedExcludes,
+            cachedTags: cachedTagsByComicId[comic.id],
+            matcher: matcher,
+          );
+          if (matched) {
+            hiddenCount++;
+          } else {
+            visible.add(comic);
+          }
+        }
 
-        expect(filtered.hiddenCount, 2);
-        expect(filtered.visible.map((c) => c.id), [3]);
+        expect(hiddenCount, 2);
+        expect(visible.map((c) => c.id), [3]);
       },
     );
   });
@@ -732,6 +753,48 @@ void main() {
         expect(find.text('[NTR] 分页模式第二页隐藏'), findsNothing);
         expect(find.text('-NTR'), findsOneWidget);
 
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
+      },
+    );
+
+    testWidgets(
+      'SearchScreen defaults to sharedComicTagCache and reuses warm in-memory tag entries without SQLite misses',
+      (tester) async {
+        final origin = host_config.host;
+        await tester.runAsync(() async {
+          await sharedComicTagCache.clear();
+          await sharedComicTagCache.putMetadataBatch(origin, const <
+            int,
+            ({List<String> tags, int? pageCount, int? favoriteCount})
+          >{
+            801: (tags: <String>['NTR'], pageCount: 24, favoriteCount: 5),
+            802: (tags: <String>['纯爱'], pageCount: 20, favoriteCount: 8),
+          });
+          resetDebugRecommendTagCacheQueryCount();
+        });
+
+        site.setSiteHttpClient(
+          MockClient((request) async {
+            return _htmlResponse(
+              _searchListHtml(const [
+                (id: 801, title: '共享缓存隐藏作品'),
+                (id: 802, title: '共享缓存保留作品'),
+              ]),
+            );
+          }),
+        );
+
+        await tester.pumpWidget(
+          const MaterialApp(home: SearchScreen(keyword: '纯爱 -NTR')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('共享缓存保留作品'), findsOneWidget);
+        expect(find.text('共享缓存隐藏作品'), findsNothing);
+        expect(debugRecommendTagCacheQueryCount, 0);
+
+        await tester.runAsync(() => sharedComicTagCache.clear());
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 11));
       },

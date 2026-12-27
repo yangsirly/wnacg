@@ -456,9 +456,9 @@ void main() {
         await tester.tap(colorSwitch);
         await tester.pumpAndSettle();
 
-        // Panel open checked color status once (without fetching results),
-        // then enabling switch checked once & loaded already-colored partial pages once with zero polling.
-        expect(client.statusCalls, 2);
+        // Panel open checked translation + color status once (without fetching results),
+        // then enabling switch checked color once & loaded already-colored partial pages once with zero polling.
+        expect(client.statusCalls, 3);
         expect(client.resultCalls, 1);
         expect(latest!.colorPages, hasLength(1));
         expect(latest!.colorStatus.isStyleLocked, isTrue);
@@ -575,7 +575,10 @@ void main() {
         await tester.tap(colorSwitch);
         await tester.pumpAndSettle();
 
-        expect(find.textContaining('新注册账号次日登录可领每日 2 页免费额度'), findsOneWidget);
+        expect(
+          find.textContaining('新注册账号次日登录可领每日 2 页免费额度'),
+          findsNWidgets(2),
+        );
         expect(find.byKey(const ValueKey<String>('ai_request_color')), findsNothing);
         // Never exposes VIP exchange buttons even when vip_days > 0.
         expect(find.textContaining('换 1 天'), findsNothing);

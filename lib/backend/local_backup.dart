@@ -50,6 +50,7 @@ const Set<String> _readingListProperties = <String>{portableListsKey};
 
 const Set<String> _discoverRuleProperties = <String>{
   portableDiscoverEnabledKey,
+  portableDiscoverFeedExclusionsEnabledKey,
   portableDiscoverUpdatesKey,
   portableDiscoverRankKey,
   portableCreatorWatchKey,
@@ -90,6 +91,7 @@ const Set<String> _labJsonProperties = <String>{
 };
 
 const int _maxPropertyChars = 512 * 1024;
+const int _maxLocalRecommendChars = LocalBackupEngine.maxBackupBytes;
 const int _maxHistoryRows = 100000;
 const int _maxHistoryTitleChars = 400;
 const int _maxProperties = 80;
@@ -163,16 +165,19 @@ class LocalBackupEngine {
         : await storage.readBackupProperties(physicalToLogical.keys.toSet());
     final properties = <String, String>{};
     for (final entry in rawProperties.entries) {
-      if (entry.value.length > _maxPropertyChars) {
-        continue;
-      }
       final logicalKey = physicalToLogical[entry.key] ?? entry.key;
       if (logicalKey == portableRecommendKey) {
+        if (entry.value.length > _maxLocalRecommendChars) {
+          continue;
+        }
         final sanitized = _sanitizeRecommend(entry.value);
-        if (sanitized != null && sanitized.isNotEmpty) {
+        if (sanitized != null &&
+            sanitized.isNotEmpty &&
+            sanitized.length <= _maxPropertyChars) {
           properties[logicalKey] = sanitized;
         }
-      } else if (_isSafePropertyPayload(logicalKey, entry.value)) {
+      } else if (entry.value.length <= _maxPropertyChars &&
+          _isSafePropertyPayload(logicalKey, entry.value)) {
         properties[logicalKey] = entry.value;
       }
     }
@@ -727,7 +732,7 @@ String? _mergeDiscoveryStateForRestore(String? currentRaw, String incomingRaw) {
 
 String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
   if (currentRaw == null || currentRaw.trim().isEmpty) return incomingRaw;
-  if (currentRaw.length > _maxPropertyChars) return null;
+  if (currentRaw.length > _maxLocalRecommendChars) return null;
 
   try {
     final current = jsonDecode(currentRaw);
@@ -761,7 +766,7 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
         }
       }
       final encoded = jsonEncode(merged);
-      return encoded.length <= _maxPropertyChars ? encoded : null;
+      return encoded.length <= _maxLocalRecommendChars ? encoded : null;
     }
 
     final backupStyles = (incoming['styles'] as List).cast<Map>();
@@ -807,7 +812,7 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
         'styles': styles,
       };
       final encoded = jsonEncode(merged);
-      return encoded.length <= _maxPropertyChars ? encoded : null;
+      return encoded.length <= _maxLocalRecommendChars ? encoded : null;
     }
 
     if (current.keys.any(
@@ -884,7 +889,7 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
       minSeq,
     ].reduce((a, b) => a > b ? a : b);
     final encoded = jsonEncode(merged);
-    return encoded.length <= _maxPropertyChars ? encoded : null;
+    return encoded.length <= _maxLocalRecommendChars ? encoded : null;
   } on FormatException {
     return null;
   } on TypeError {

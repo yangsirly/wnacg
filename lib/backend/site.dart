@@ -1581,6 +1581,10 @@ Future<List<ComicSimple>?> _tryFetchChaptersJson({
 /// Fetches and extracts comic page image URLs from `/photos-item-aid-<id>.html`
 /// by strictly locating and decoding the JSON payload in `mReader.initData(...)`
 /// without executing JavaScript.
+///
+/// When the site truncates `page_url` (e.g. moving remaining pages into `p_enc`
+/// so `page_url` only holds the first 3 preview pages), fetches the full
+/// plaintext list from `/photos-gallery-aid-<id>.html` (`var imglist = [...]`).
 Future<ComicPagesResult> comicPages({
   required String host,
   required int id,
@@ -1594,11 +1598,29 @@ Future<ComicPagesResult> comicPages({
     client: client,
   );
   final baseUri = normalizeSiteHost(host);
-  return parseComicPagesScript(
+  final itemResult = parseComicPagesScript(
     response.body,
     baseUri: baseUri,
     requestUri: response.uri,
   );
+  final payload = _extractInitDataJson(response.body);
+  if (payload != null &&
+      _isInitDataPageListTruncated(payload, itemResult.pages.length)) {
+    final galleryResponse = await siteGet(
+      host: host,
+      path: '/photos-gallery-aid-$id.html',
+      client: client,
+    );
+    final galleryResult = parseComicGalleryScript(
+      galleryResponse.body,
+      baseUri: baseUri,
+      requestUri: galleryResponse.uri,
+    );
+    if (galleryResult.pages.length >= itemResult.pages.length) {
+      return galleryResult;
+    }
+  }
+  return itemResult;
 }
 
 /// Parses a comic listing HTML document (all comics, category, tag, search, or
@@ -2105,6 +2127,47 @@ ComicPagesResult parseComicPagesScript(
   if (pages.isEmpty) {
     throw SiteParseException(
       'mReader.initData contained no valid HTTPS-upgradable comic image URLs.',
+      uri: requestUri ?? baseUri,
+    );
+  }
+
+  return ComicPagesResult(pages: pages);
+}
+
+/// Extracts and validates comic page image URLs from the JS payload returned
+/// by `/photos-gallery-aid-<id>.html` (`var imglist = [{ url: ..., caption: ... }];`).
+///
+/// Handles both `document.writeln("...")`-wrapped responses and raw `<script>`
+/// blocks without evaluating JavaScript. Upgrades image URLs to HTTPS while
+/// preserving query parameters such as `?verify=...`, and filters out site
+/// bookmark/theme banner assets such as `/themes/weitu/images/bg/shoucang.jpg`.
+ComicPagesResult parseComicGalleryScript(
+  String script, {
+  required Uri baseUri,
+  Uri? requestUri,
+}) {
+  _ensureNotBlankOrChallenge(script, requestUri: requestUri ?? baseUri);
+
+  final rawEntries = _extractGalleryImgListEntries(script);
+  if (rawEntries == null || rawEntries.isEmpty) {
+    throw SiteParseException(
+      'Unable to locate valid imglist array in photos-gallery response.',
+      uri: requestUri ?? baseUri,
+    );
+  }
+
+  final pages = <ComicPage>[];
+  for (final entry in rawEntries) {
+    final normalized = normalizeSiteImageUrl(entry.url, baseUri: baseUri);
+    if (normalized == null || _isGalleryPromoAsset(normalized)) {
+      continue;
+    }
+    pages.add(ComicPage(caption: cleanHtmlText(entry.caption), url: normalized));
+  }
+
+  if (pages.isEmpty) {
+    throw SiteParseException(
+      'photos-gallery imglist contained no valid HTTPS-upgradable comic image URLs.',
       uri: requestUri ?? baseUri,
     );
   }
@@ -2642,6 +2705,260 @@ bool _hasRecognizedListContainer(
     return true;
   }
   return false;
+}
+
+bool _isInitDataPageListTruncated(
+  Map<String, dynamic> payload,
+  int parsedCount,
+) {
+  final pEnc = payload['p_enc'];
+  if (pEnc is List && pEnc.isNotEmpty) {
+    return true;
+  }
+  final pageSize = payload['page_size'];
+  if (pageSize is List && pageSize.length > parsedCount) {
+    return true;
+  }
+  final sumPages = payload['sum_pages'];
+  if (sumPages is num && sumPages.toInt() > parsedCount) {
+    return true;
+  }
+  final picNum = payload['picnum'];
+  if (picNum is num && picNum.toInt() > parsedCount) {
+    return true;
+  }
+  return false;
+}
+
+bool _isGalleryPromoAsset(String normalizedUrl) {
+  final uri = Uri.tryParse(normalizedUrl);
+  if (uri == null) {
+    return false;
+  }
+  final pathLower = uri.path.toLowerCase();
+  if (pathLower.startsWith('/themes/')) {
+    return true;
+  }
+  return pathLower.endsWith('/shoucang.jpg') ||
+      pathLower.endsWith('/shoucang.png') ||
+      pathLower.endsWith('/shoucang.webp');
+}
+
+class _RawGalleryEntry {
+  final String url;
+  final String caption;
+
+  const _RawGalleryEntry({required this.url, required this.caption});
+}
+
+final RegExp _galleryImgListPattern = RegExp(r'\bimglist\s*=\s*\[');
+final RegExp _galleryDocWritelnPattern = RegExp(
+  r'document\.writeln\(\s*"((?:\\.|[^"\\])*)"\s*\)\s*;?',
+);
+
+String _unescapeGalleryJsString(String raw) {
+  if (!raw.contains('\\')) {
+    return raw;
+  }
+  final buffer = StringBuffer();
+  for (var i = 0; i < raw.length; i++) {
+    final ch = raw.codeUnitAt(i);
+    if (ch == 0x5C /* \ */ && i + 1 < raw.length) {
+      final next = raw.codeUnitAt(++i);
+      switch (next) {
+        case 0x22: // "
+          buffer.write('"');
+        case 0x27: // '
+          buffer.write("'");
+        case 0x5C: // \
+          buffer.write('\\');
+        case 0x6E: // n
+          buffer.write('\n');
+        case 0x72: // r
+          buffer.write('\r');
+        case 0x74: // t
+          buffer.write('\t');
+        case 0x2F: // /
+          buffer.write('/');
+        default:
+          buffer.writeCharCode(next);
+      }
+    } else {
+      buffer.writeCharCode(ch);
+    }
+  }
+  return buffer.toString();
+}
+
+String _unwrapGalleryScript(String script) {
+  final matches = _galleryDocWritelnPattern.allMatches(script).toList();
+  if (matches.isEmpty) {
+    return script;
+  }
+  final buffer = StringBuffer();
+  for (final match in matches) {
+    buffer.writeln(_unescapeGalleryJsString(match.group(1) ?? ''));
+  }
+  return buffer.toString();
+}
+
+({String value, int nextIndex})? _readGalleryJsString(String input, int start) {
+  if (start >= input.length) {
+    return null;
+  }
+  final quote = input.codeUnitAt(start);
+  if (quote != 0x22 /* " */ && quote != 0x27 /* ' */ ) {
+    return null;
+  }
+  final buffer = StringBuffer();
+  for (var i = start + 1; i < input.length; i++) {
+    final ch = input.codeUnitAt(i);
+    if (ch == 0x5C /* \ */ && i + 1 < input.length) {
+      final next = input.codeUnitAt(++i);
+      switch (next) {
+        case 0x22:
+          buffer.write('"');
+        case 0x27:
+          buffer.write("'");
+        case 0x5C:
+          buffer.write('\\');
+        case 0x6E:
+          buffer.write('\n');
+        case 0x72:
+          buffer.write('\r');
+        case 0x74:
+          buffer.write('\t');
+        case 0x2F:
+          buffer.write('/');
+        default:
+          buffer.writeCharCode(next);
+      }
+      continue;
+    }
+    if (ch == quote) {
+      return (value: buffer.toString(), nextIndex: i + 1);
+    }
+    buffer.writeCharCode(ch);
+  }
+  return null;
+}
+
+List<_RawGalleryEntry>? _extractGalleryImgListEntries(String script) {
+  final source = _unwrapGalleryScript(script);
+  final match = _galleryImgListPattern.firstMatch(source);
+  if (match == null) {
+    return null;
+  }
+
+  final arrayStart = match.end - 1;
+  var depth = 0;
+  var quote = 0;
+  var escaped = false;
+  var arrayEnd = -1;
+
+  for (var i = arrayStart; i < source.length; i++) {
+    final ch = source.codeUnitAt(i);
+    if (quote != 0) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch == 0x5C /* \ */ ) {
+        escaped = true;
+      } else if (ch == quote) {
+        quote = 0;
+      }
+    } else if (ch == 0x22 /* " */ || ch == 0x27 /* ' */ ) {
+      quote = ch;
+    } else if (ch == 0x5B /* [ */ ) {
+      depth++;
+    } else if (ch == 0x5D /* ] */ ) {
+      depth--;
+      if (depth == 0) {
+        arrayEnd = i;
+        break;
+      }
+    }
+  }
+  if (arrayEnd == -1) {
+    return null;
+  }
+
+  final entries = <_RawGalleryEntry>[];
+  var pos = arrayStart + 1;
+  while (pos < arrayEnd) {
+    final objStart = source.indexOf('{', pos);
+    if (objStart == -1 || objStart >= arrayEnd) {
+      break;
+    }
+    var objDepth = 0;
+    var objQuote = 0;
+    var objEscaped = false;
+    var objEnd = -1;
+    for (var i = objStart; i < arrayEnd; i++) {
+      final ch = source.codeUnitAt(i);
+      if (objQuote != 0) {
+        if (objEscaped) {
+          objEscaped = false;
+        } else if (ch == 0x5C /* \ */ ) {
+          objEscaped = true;
+        } else if (ch == objQuote) {
+          objQuote = 0;
+        }
+      } else if (ch == 0x22 /* " */ || ch == 0x27 /* ' */ ) {
+        objQuote = ch;
+      } else if (ch == 0x7B /* { */ ) {
+        objDepth++;
+      } else if (ch == 0x7D /* } */ ) {
+        objDepth--;
+        if (objDepth == 0) {
+          objEnd = i;
+          break;
+        }
+      }
+    }
+    if (objEnd == -1) {
+      break;
+    }
+
+    final objectBody = source.substring(objStart + 1, objEnd);
+    final url = _extractGalleryObjectField(objectBody, 'url');
+    if (url != null && url.isNotEmpty) {
+      final caption = _extractGalleryObjectField(objectBody, 'caption') ?? '';
+      entries.add(_RawGalleryEntry(url: url, caption: caption));
+    }
+    pos = objEnd + 1;
+  }
+
+  return entries;
+}
+
+String? _extractGalleryObjectField(String objectBody, String fieldName) {
+  final pattern = RegExp('(?:^|[,\\s"\'])$fieldName\\s*:\\s*');
+  final match = pattern.firstMatch(objectBody);
+  if (match == null) {
+    return null;
+  }
+  var pos = match.end;
+  while (pos < objectBody.length &&
+      _isAsciiWhitespace(objectBody.codeUnitAt(pos))) {
+    pos++;
+  }
+  // Skip optional `fast_img_host + ` concatenation prefix.
+  const hostPrefix = 'fast_img_host';
+  if (objectBody.startsWith(hostPrefix, pos)) {
+    pos += hostPrefix.length;
+    while (pos < objectBody.length &&
+        _isAsciiWhitespace(objectBody.codeUnitAt(pos))) {
+      pos++;
+    }
+    if (pos < objectBody.length && objectBody.codeUnitAt(pos) == 0x2B /* + */) {
+      pos++;
+      while (pos < objectBody.length &&
+          _isAsciiWhitespace(objectBody.codeUnitAt(pos))) {
+        pos++;
+      }
+    }
+  }
+  return _readGalleryJsString(objectBody, pos)?.value;
 }
 
 Map<String, dynamic>? _extractInitDataJson(String script) {

@@ -1587,6 +1587,70 @@ void main() {
       expect(confirmAfter.onPressed, isNotNull);
     },
   );
+
+  testWidgets(
+    'ExportingScreen offers direct integrity check handoff on missing/corrupt page errors and hides it on unrelated errors',
+    (WidgetTester tester) async {
+      final storageRoot = createTempDirSync('integrity_handoff_');
+      final exportDir = createTempDirSync('integrity_handoff_out_');
+      await tester.runAsync(() async {
+        await initStorage(root: storageRoot.path);
+      });
+
+      FilePicker.platform = _FakeFilePicker(() async => exportDir.path);
+      final handedOffComicIds = <int>[];
+      Object nextError = ExportException(
+        'Comic 55001 page 4 file is missing or not a regular file.',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ExportingScreen(
+            const <int>[55001],
+            isAndroidForTest: false,
+            isIOSForTest: false,
+            exportToDirForTest:
+                (
+                  folder,
+                  comicIds,
+                  exportType, {
+                  cancelToken,
+                  onProgress,
+                }) async {
+                  throw nextError;
+                },
+            onCheckIntegrityForTest: (comicId) {
+              handedOffComicIds.add(comicId);
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Trigger ZIP export -> fails with missing file ExportException.
+      await tester.tap(find.byKey(exportingZipFormatCardKey));
+      await pumpUntil(
+        tester,
+        () =>
+            find.byKey(exportingCheckIntegrityButtonKey).evaluate().isNotEmpty,
+      );
+      expect(find.byKey(exportingCheckIntegrityButtonKey), findsOneWidget);
+      expect(find.text('检查并修复完整性'), findsOneWidget);
+
+      await tester.tap(find.byKey(exportingCheckIntegrityButtonKey));
+      await tester.pump();
+      expect(handedOffComicIds, <int>[55001]);
+
+      // Retry with an unrelated filesystem error -> integrity check button is hidden.
+      nextError = const FileSystemException('Disk full');
+      await tester.tap(find.byKey(exportingRetryButtonKey));
+      await pumpUntil(
+        tester,
+        () => find.byKey(exportingCheckIntegrityButtonKey).evaluate().isEmpty,
+      );
+      expect(find.byKey(exportingCheckIntegrityButtonKey), findsNothing);
+    },
+  );
 }
 
 class _FakeWidgetSafBridge implements SafExportBridge {

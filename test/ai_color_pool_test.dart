@@ -166,10 +166,11 @@ void main() {
 
         expect(clientCreated, 1);
         expect(client.colorStatusCalls, 1);
-        expect(client.translationStatusCalls, 0);
+        expect(client.translationStatusCalls, 1);
         expect(client.resultCalls, 0);
         expect(client.requestCalls, 0);
         expect(latest!.colorEnabled, isFalse);
+        expect(latest!.translationEnabled, isFalse);
 
         // Displays crowdfunding progress, remaining, contributed, days, and balance with switch OFF.
         expect(find.text('状态：众筹池'), findsOneWidget);
@@ -362,11 +363,11 @@ void main() {
           findsNothing,
         );
         expect(
-          find.descendant(of: dialog, matching: find.textContaining('不承诺精确扣款')),
+          find.descendant(of: dialog, matching: find.textContaining('实际扣除额度以提交时为准')),
           findsOneWidget,
         );
         expect(
-          find.descendant(of: dialog, matching: find.textContaining('凑满自动排队')),
+          find.descendant(of: dialog, matching: find.textContaining('凑满目标后自动进入上色排队')),
           findsOneWidget,
         );
         expect(
@@ -483,7 +484,7 @@ void main() {
           findsOneWidget,
         );
         expect(find.textContaining('本次将用尽当前全部可用上色额度'), findsOneWidget);
-        expect(find.textContaining('不承诺精确扣款'), findsOneWidget);
+        expect(find.textContaining('实际扣除额度以提交时为准'), findsOneWidget);
 
         await tester.tap(find.text('确认投入'));
         await tester.pumpAndSettle();
@@ -507,6 +508,9 @@ void main() {
         var pollStatusCalls = 0;
         final client = _PoolRecordClient(5012)
           ..onStatus = (AiKind kind) async {
+            if (kind == AiKind.translation) {
+              return const <String, dynamic>{'ok': 1, 'state': 'none'};
+            }
             pollStatusCalls++;
             // Call 1: panel open; Call 2: switch ON; Call 3: pre-POST read-only re-verify.
             if (pollStatusCalls <= 3) {
@@ -1257,6 +1261,11 @@ void main() {
         _PoolRecordClient makeClient(int aid) {
           final client = _PoolRecordClient(aid)
             ..onStatus = (AiKind kind) {
+              if (kind == AiKind.translation) {
+                return Future<Map<String, dynamic>>.value(
+                  const <String, dynamic>{'ok': 1, 'state': 'none'},
+                );
+              }
               statusCall++;
               if (statusCall == 1) {
                 return Future<Map<String, dynamic>>.value(

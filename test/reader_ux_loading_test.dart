@@ -699,6 +699,11 @@ void main() {
         await tester.tap(find.byIcon(Icons.more_horiz));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_setting_tab_controls')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
 
         final listFinder = find.byType(Scrollable).last;
         await tester.scrollUntilVisible(

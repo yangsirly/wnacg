@@ -620,6 +620,12 @@ Future<T> runWithFolderAnalysisRetry<T>(
         reason: '官网触发验证或暂时限制访问，已暂停请求并保留进度$waitHint，请稍后继续分析',
       );
     }
+    if (error.isTransientFailure) {
+      return (
+        kind: FolderAnalysisFailureKind.network,
+        reason: '当前分流响应异常，已暂停请求并保留进度$waitHint，请稍后继续分析',
+      );
+    }
     return (
       kind: FolderAnalysisFailureKind.network,
       reason: '官网限流冷却中，已暂停请求并保留进度$waitHint，请稍后继续分析',

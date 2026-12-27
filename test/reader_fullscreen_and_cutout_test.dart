@@ -8,9 +8,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/android_version.dart';
 import 'package:wnacg/configs/appearance.dart';
 import 'package:wnacg/configs/config_reload.dart';
+import 'package:wnacg/configs/full_screen_page_number.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/no_reader_anime.dart';
 import 'package:wnacg/configs/reader_display_cutout.dart';
@@ -89,6 +91,9 @@ void main() {
     Future<void> close() async {
       await setReaderFullscreen(true);
       await setReaderShowInCutout(true);
+      await setFullScreenShowPageNumber(false);
+      await setFullScreenShowClock(false);
+      await setFullScreenShowBattery(false);
       await Future<void>.delayed(const Duration(milliseconds: 50));
       await closeStorage();
     }
@@ -151,6 +156,69 @@ void main() {
         await teardownStorage();
       }
     });
+
+    test(
+      'fullScreenShowClock and fullScreenShowBattery default to false and persist across re-init',
+      () async {
+        await setupFreshStorage();
+        try {
+          expect(fullScreenShowPageNumber, isFalse);
+          expect(fullScreenShowClock, isFalse);
+          expect(fullScreenShowBattery, isFalse);
+          expect(fullScreenHasAnyStatusIndicator, isFalse);
+
+          await setFullScreenShowClock(true);
+          await setFullScreenShowBattery(true);
+          expect(fullScreenShowClock, isTrue);
+          expect(fullScreenShowBattery, isTrue);
+          expect(fullScreenHasAnyStatusIndicator, isTrue);
+
+          fullScreenShowClock = false;
+          fullScreenShowBattery = false;
+          await initFullScreenPageNumber();
+          expect(fullScreenShowClock, isTrue);
+          expect(fullScreenShowBattery, isTrue);
+        } finally {
+          await teardownStorage();
+        }
+      },
+    );
+
+    test(
+      'androidGetBatteryStatus handles Android responses, invalid payloads, and non-Android fallback',
+      () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        expect(await methods.androidGetBatteryStatus(), isNull);
+
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(methodsChannel, (call) async {
+              if (call.method == 'androidGetBatteryStatus') {
+                return <String, Object?>{'level': 84, 'isCharging': true};
+              }
+              return null;
+            });
+        final status = await methods.androidGetBatteryStatus();
+        expect(status, isNotNull);
+        expect(status!.level, 84);
+        expect(status.isCharging, isTrue);
+
+        // Out-of-range level returns null.
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(methodsChannel, (call) async {
+              if (call.method == 'androidGetBatteryStatus') {
+                return <String, Object?>{'level': 150, 'isCharging': false};
+              }
+              return null;
+            });
+        expect(await methods.androidGetBatteryStatus(), isNull);
+
+        // MissingPluginException returns null.
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(methodsChannel, null);
+        expect(await methods.androidGetBatteryStatus(), isNull);
+      },
+    );
   });
 
   group('Reader fullscreen & Android cutout runtime behavior', () {
@@ -236,6 +304,10 @@ void main() {
 
           await tester.tap(find.byTooltip('更多'));
           await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(const ValueKey<String>('reader_setting_tab_display')),
+          );
+          await tester.pumpAndSettle();
 
           final cutoutTile = find.byKey(
             const ValueKey<String>('reader_setting_display_cutout'),
@@ -308,6 +380,190 @@ void main() {
         } finally {
           debugDefaultTargetPlatformOverride = null;
           debugAndroidVersionOverride = null;
+          await teardownStorage(tester);
+        }
+      },
+    );
+
+    testWidgets(
+      'fullScreenPageNumberSetting shows clock/battery toggles and reveals position tile when any indicator is enabled',
+      (tester) async {
+        await setupFreshStorage(tester);
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: ListView(
+                  children: <Widget>[fullScreenPageNumberSetting()],
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.text('全屏时显示时间'), findsOneWidget);
+          expect(find.text('全屏时显示电量'), findsOneWidget);
+          expect(
+            find.byKey(const ValueKey<String>('settings_full_screen_position')),
+            findsNothing,
+          );
+
+          await tester.tap(
+            find.byKey(
+              const ValueKey<String>('settings_full_screen_show_clock'),
+            ),
+          );
+          await _flushIo(tester);
+          await tester.pumpAndSettle();
+
+          expect(fullScreenShowClock, isTrue);
+          expect(
+            find.byKey(const ValueKey<String>('settings_full_screen_position')),
+            findsOneWidget,
+          );
+        } finally {
+          await teardownStorage(tester);
+        }
+      },
+    );
+
+    testWidgets(
+      'fullscreen status pill renders page, clock, and battery with charging icon and cleans up timers on dispose',
+      (tester) async {
+        await setupFreshStorage(tester);
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        debugAndroidVersionOverride = 34;
+        var batteryCalls = 0;
+        var isCharging = false;
+        try {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(methodsChannel, (call) async {
+                if (call.method == 'androidGetBatteryStatus') {
+                  batteryCalls++;
+                  return <String, Object?>{
+                    'level': 84,
+                    'isCharging': isCharging,
+                  };
+                }
+                return null;
+              });
+
+          await tester.runAsync(() async {
+            await setFullScreenShowPageNumber(true);
+            await setFullScreenShowClock(true);
+            await setFullScreenShowBattery(true);
+          });
+
+          await tester.pumpWidget(
+            MaterialApp(
+              home: ComicReaderScreen(
+                comic: _sampleComic(903),
+                fullScreenOnInit: true,
+                loadResult: () async => _samplePages(),
+              ),
+            ),
+          );
+          await _flushIo(tester);
+          await tester.pump();
+
+          final pillFinder = find.byKey(
+            const ValueKey<String>('reader_fullscreen_status_pill'),
+          );
+          expect(pillFinder, findsOneWidget);
+          expect(batteryCalls, greaterThanOrEqualTo(1));
+          final pillText = tester
+              .widget<Text>(
+                find.descendant(of: pillFinder, matching: find.byType(Text)),
+              )
+              .data!;
+          expect(pillText, contains('1 / 2'));
+          expect(pillText, contains('84%'));
+          expect(RegExp(r'\d{2}:\d{2}').hasMatch(pillText), isTrue);
+          expect(
+            find.byKey(
+              const ValueKey<String>('reader_fullscreen_battery_icon'),
+            ),
+            findsOneWidget,
+          );
+
+          // Pause lifecycle stops polling; resume refreshes battery with charging bolt.
+          isCharging = true;
+          final callsBeforePause = batteryCalls;
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.paused,
+          );
+          await tester.pump(const Duration(minutes: 2));
+          expect(batteryCalls, callsBeforePause);
+
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await _flushIo(tester);
+          await tester.pump();
+          expect(batteryCalls, greaterThan(callsBeforePause));
+          expect(
+            find.byKey(
+              const ValueKey<String>('reader_fullscreen_battery_charging'),
+            ),
+            findsOneWidget,
+          );
+
+          // Disposing reader cancels the minute timer cleanly.
+          await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+          await tester.pump();
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+          debugAndroidVersionOverride = null;
+          await teardownStorage(tester);
+        }
+      },
+    );
+
+    testWidgets(
+      'fullscreen status pill omits battery segment gracefully on non-Android',
+      (tester) async {
+        await setupFreshStorage(tester);
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        try {
+          await tester.runAsync(() async {
+            await setFullScreenShowPageNumber(true);
+            await setFullScreenShowClock(false);
+            await setFullScreenShowBattery(true);
+          });
+
+          await tester.pumpWidget(
+            MaterialApp(
+              home: ComicReaderScreen(
+                comic: _sampleComic(904),
+                fullScreenOnInit: true,
+                loadResult: () async => _samplePages(),
+              ),
+            ),
+          );
+          await _flushIo(tester);
+          await tester.pump();
+
+          final pillFinder = find.byKey(
+            const ValueKey<String>('reader_fullscreen_status_pill'),
+          );
+          expect(pillFinder, findsOneWidget);
+          final pillText = tester
+              .widget<Text>(
+                find.descendant(of: pillFinder, matching: find.byType(Text)),
+              )
+              .data!;
+          expect(pillText, '1 / 2');
+          expect(
+            find.byKey(
+              const ValueKey<String>('reader_fullscreen_battery_icon'),
+            ),
+            findsNothing,
+          );
+
+          await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+          await tester.pump();
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
           await teardownStorage(tester);
         }
       },

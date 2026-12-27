@@ -13,13 +13,12 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest import mock
 import urllib.error
 import urllib.request
+from unittest import mock
 
 import site_verify
 import wnacg_sync
-
 
 SENTINEL = "sessionid=wnacg_cookie_SENTINEL_4f91c2e8b7; Path=/"
 ORIGIN = "https://example.com"
@@ -673,7 +672,7 @@ class ServerTest(unittest.TestCase):
             if_match=0,
             timeout=60,
         )
-        self.assertEqual(status, 200, None if status == 200 else payload)
+        self.assertEqual(status, 200, None if status == 200 else saved)
         too_big = b"b" * (wnacg_sync.BUCKET_LIMIT + 1)
         status, payload = self.call(
             "PUT",
@@ -696,7 +695,7 @@ class ServerTest(unittest.TestCase):
             if_match=0,
             timeout=90,
         )
-        self.assertEqual(status, 200, None if status == 200 else payload)
+        self.assertEqual(status, 200, None if status == 200 else saved)
         history_too_big = b"H" * (wnacg_sync.HISTORY_LIMIT + 1)
         status, payload = self.call(
             "PUT",
@@ -773,7 +772,7 @@ class ServerTest(unittest.TestCase):
                 status, saved = self.call(
                     "PUT",
                     f"/v1/buckets/{name}",
-                    bucket_body(f"payload-{name}".encode("utf-8")),
+                    bucket_body(f"payload-{name}".encode()),
                     token=token,
                     if_match=0,
                 )
@@ -1373,8 +1372,7 @@ class ServerTest(unittest.TestCase):
             if is_history:
                 with tracker_lock:
                     active_reads += 1
-                    if active_reads > max_active_reads:
-                        max_active_reads = active_reads
+                    max_active_reads = max(max_active_reads, active_reads)
                 first_entered.set()
                 time.sleep(0.15)
             try:
@@ -2401,9 +2399,11 @@ class HelperTest(unittest.TestCase):
         try:
             transport = _PlainTunnel(f"http://127.0.0.1:{port}")
             started = time.monotonic()
-            with mock.patch("site_verify.socket.getaddrinfo", _public_and_special):
-                with self.assertRaises(TimeoutError):
-                    transport.exchange("https://example.com/users.html", PROXY_COOKIE, 0.25)
+            with (
+                mock.patch("site_verify.socket.getaddrinfo", _public_and_special),
+                self.assertRaises(TimeoutError),
+            ):
+                transport.exchange("https://example.com/users.html", PROXY_COOKIE, 0.25)
             elapsed = time.monotonic() - started
             self.assertLess(elapsed, 1.0)
         finally:
@@ -2545,9 +2545,11 @@ class ProxyTest(unittest.TestCase):
         port, thread, server = _proxy_server(box, "ok")
         transport = site_verify.HttpsTransport(f"http://127.0.0.1:{port}")
         try:
-            with mock.patch("site_verify.socket.getaddrinfo", _public_and_lan):
-                with self.assertRaises(site_verify.VerifyError) as blocked:
-                    transport.exchange("https://example.com/users.html", PROXY_COOKIE, 1)
+            with (
+                mock.patch("site_verify.socket.getaddrinfo", _public_and_lan),
+                self.assertRaises(site_verify.VerifyError) as blocked,
+            ):
+                transport.exchange("https://example.com/users.html", PROXY_COOKIE, 1)
         finally:
             server.close()
             thread.join(2)
@@ -2559,9 +2561,11 @@ class ProxyTest(unittest.TestCase):
         port, thread, server = _proxy_server(box, "reject")
         transport = site_verify.HttpsTransport(f"http://user:supersecret@127.0.0.1:{port}")
         try:
-            with mock.patch("site_verify.socket.getaddrinfo", _public_and_special):
-                with self.assertRaises(OSError) as raised:
-                    transport.exchange("https://example.com/users.html", PROXY_COOKIE, 3)
+            with (
+                mock.patch("site_verify.socket.getaddrinfo", _public_and_special),
+                self.assertRaises(OSError) as raised,
+            ):
+                transport.exchange("https://example.com/users.html", PROXY_COOKIE, 3)
         finally:
             server.close()
             thread.join(3)
@@ -2603,9 +2607,11 @@ class ProxyTest(unittest.TestCase):
                     ],
                 )
 
-            with mock.patch("site_verify.socket.getaddrinfo", stub_dns):
-                with self.assertRaises(site_verify.VerifyError) as raised:
-                    site_verify.assert_proxy_hostname("example.com", 443)
+            with (
+                mock.patch("site_verify.socket.getaddrinfo", stub_dns),
+                self.assertRaises(site_verify.VerifyError) as raised,
+            ):
+                site_verify.assert_proxy_hostname("example.com", 443)
             self.assertEqual(raised.exception.code, "bad_origin", blocked_ip)
 
 
@@ -2964,7 +2970,7 @@ class StoreReaderWalTest(unittest.TestCase):
                 results["session"] = self.store.authenticate(self.token, self.base_ms + 1000)
                 results["blob"] = self.store.get_blob(self.user_id, "settings")
                 results["missing"] = self.store.get_blob(self.user_id, "themes")
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
             finally:
                 self.store.close_thread_reader()
@@ -3017,7 +3023,7 @@ class StoreReaderWalTest(unittest.TestCase):
                     self.assertIn(hist["sha256"], (sha_a, sha_b))
                     self.assertEqual(hashlib.sha256(hist["ciphertext"]).hexdigest(), hist["sha256"])
                     read_counts[idx] += 1
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
             finally:
                 self.store.close_thread_reader()
@@ -3186,7 +3192,7 @@ class StoreReaderWalTest(unittest.TestCase):
             release.wait(timeout=5.0)
             try:
                 self.store.get_blob(self.user_id, "settings")
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001
                 post_close_error.append(exc)
 
         t_live = threading.Thread(target=live_worker)

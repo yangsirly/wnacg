@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show LicenseRegistry;
+import 'package:flutter/foundation.dart' show LicenseRegistry, Uint8List;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart'
+    show MethodCall, SystemChannels, rootBundle;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wnacg/backend/diagnostic_log.dart';
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/android_version.dart';
@@ -881,6 +884,123 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('我的主页'), findsNothing);
         expect(find.text('重新登录'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'About diagnostic log sheet disables actions when empty and supports save, copy, and clear',
+      (WidgetTester tester) async {
+        diagnosticLog.resetForTest();
+        await tester.runAsync(() => diagnosticLog.attachStorage());
+        addTearDown(() {
+          resetDiagnosticLogFileSaverForTest();
+          diagnosticLog.resetForTest();
+        });
+
+        String? copiedClipboardText;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, (
+              MethodCall call,
+            ) async {
+              if (call.method == 'Clipboard.setData') {
+                final args = call.arguments as Map<Object?, Object?>;
+                copiedClipboardText = args['text'] as String?;
+              }
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(SystemChannels.platform, null);
+        });
+
+        String? savedFileName;
+        String? savedContent;
+        configureDiagnosticLogFileSaverForTest(({
+          required String fileName,
+          required Uint8List bytes,
+          required String dialogTitle,
+        }) async {
+          savedFileName = fileName;
+          savedContent = utf8.decode(bytes);
+          return '/tmp/$fileName';
+        });
+
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: SettingsCategoryScreen(category: SettingsCategory.about),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(settingsDiagnosticLogKey), findsOneWidget);
+        await tester.tap(find.byKey(settingsDiagnosticLogKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(settingsDiagnosticLogSheetKey), findsOneWidget);
+        expect(find.text('暂无本地诊断日志'), findsOneWidget);
+        expect(
+          tester
+              .widget<FilledButton>(find.byKey(settingsDiagnosticLogSaveKey))
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<OutlinedButton>(find.byKey(settingsDiagnosticLogCopyKey))
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<TextButton>(find.byKey(settingsDiagnosticLogClearKey))
+              .onPressed,
+          isNull,
+        );
+
+        // Close sheet, record an error, reopen sheet, and test Save/Copy/Clear.
+        Navigator.of(
+          tester.element(find.byKey(settingsDiagnosticLogSheetKey)),
+        ).pop();
+        await tester.pumpAndSettle();
+
+        await tester.runAsync(() async {
+          diagnosticLog.recordError(
+            StateError('network failure cookie=secret_cookie'),
+            StackTrace.current,
+            source: 'flutter',
+          );
+          await diagnosticLog.flush();
+        });
+
+        await tester.tap(find.byKey(settingsDiagnosticLogKey));
+        await tester.pumpAndSettle();
+        expect(find.text('已记录 1 条本地诊断日志'), findsOneWidget);
+
+        await tester.tap(find.byKey(settingsDiagnosticLogSaveKey));
+        await tester.pumpAndSettle();
+        expect(savedFileName, startsWith('wnacg-diagnostic-'));
+        expect(savedFileName, endsWith('.txt'));
+        expect(savedContent, contains('network failure'));
+        expect(savedContent, isNot(contains('secret_cookie')));
+        expect(find.text('诊断日志已保存。'), findsOneWidget);
+
+        await tester.tap(find.byKey(settingsDiagnosticLogCopyKey));
+        await tester.pumpAndSettle();
+        expect(copiedClipboardText, contains('network failure'));
+        expect(copiedClipboardText, isNot(contains('secret_cookie')));
+        expect(find.text('已复制脱敏诊断日志到剪贴板。'), findsOneWidget);
+
+        await tester.tap(find.byKey(settingsDiagnosticLogClearKey));
+        await _waitFor(
+          tester,
+          () => find.text('已清理本地诊断日志。').evaluate().isNotEmpty,
+          reason:
+              'Clearing diagnostic log should finish and update status text',
+        );
+        await tester.pumpAndSettle();
+        expect(diagnosticLog.entryCount, 0);
+        expect(find.text('暂无本地诊断日志'), findsOneWidget);
+        expect(find.text('已清理本地诊断日志。'), findsOneWidget);
       },
     );
   });

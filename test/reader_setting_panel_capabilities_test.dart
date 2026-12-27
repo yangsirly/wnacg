@@ -161,7 +161,12 @@ void main() {
     }
   }
 
-  Future<bool> sheetContains(WidgetTester tester, Finder target) async {
+  Future<void> selectSettingsTab(WidgetTester tester, String tabKey) async {
+    await tester.tap(find.byKey(ValueKey<String>(tabKey)));
+    await tester.pump();
+  }
+
+  Future<bool> _tabContains(WidgetTester tester, Finder target) async {
     final sheet = find.byKey(const ValueKey<String>('reader_setting_sheet'));
     final scopedTarget = find.descendant(of: sheet, matching: target);
     await scrollSheetToTop(tester);
@@ -169,10 +174,38 @@ void main() {
       return true;
     }
     final scrollable = sheetScrollableFinder();
-    for (var i = 0; i < 20; i++) {
-      await tester.drag(scrollable, const Offset(0, -240));
+    final controller = tester.widget<Scrollable>(scrollable).controller;
+    if (controller != null && controller.hasClients) {
+      final maxExtent = controller.position.maxScrollExtent;
+      for (double offset = 280; offset <= maxExtent + 280; offset += 280) {
+        final targetOffset = offset > maxExtent ? maxExtent : offset;
+        controller.jumpTo(targetOffset);
+        await tester.pump();
+        if (scopedTarget.evaluate().isNotEmpty) {
+          return true;
+        }
+        if (targetOffset >= maxExtent) break;
+      }
+      return false;
+    }
+    for (var i = 0; i < 12; i++) {
+      await tester.drag(scrollable, const Offset(0, -320));
       await tester.pump();
       if (scopedTarget.evaluate().isNotEmpty) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<bool> sheetContains(WidgetTester tester, Finder target) async {
+    for (final tabKey in const <String>[
+      'reader_setting_tab_layout',
+      'reader_setting_tab_display',
+      'reader_setting_tab_controls',
+    ]) {
+      await selectSettingsTab(tester, tabKey);
+      if (await _tabContains(tester, target)) {
         return true;
       }
     }
@@ -338,8 +371,15 @@ void main() {
               pages: pages,
             );
 
-            // Top scoped card preserved.
-            expect(find.text('排版设置（支持单本覆盖）'), findsOneWidget);
+            // Top scoped card preserved inside 排版 tab.
+            expect(
+              find.byKey(const ValueKey<String>('reader_setting_scoped_card')),
+              findsOneWidget,
+            );
+            expect(
+              find.byKey(const ValueKey<String>('reader_setting_scope_toggle')),
+              findsOneWidget,
+            );
 
             // Margin section unlocked in gallery & twoPageGallery.
             expect(await sheetContains(tester, find.text('画面留白')), isTrue);
@@ -441,14 +481,10 @@ void main() {
         expect(await sheetContains(tester, find.text('滚轮每次滚动距离')), isTrue);
         expect(await sheetContains(tester, find.text('取消滚轮翻页动画')), isTrue);
 
-        // Tap 连续滚动方式 and verify plain Chinese dialog title + live update to 按屏幕.
+        // Tap 按屏幕 inline option under 连续滚动方式 (no modal dialog) and verify live update.
         expect(await sheetContains(tester, find.text('连续滚动方式')), isTrue);
-        await tester.tap(find.text('连续滚动方式'));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-        expect(find.text('请选择连续滚动方式'), findsOneWidget);
-        expect(find.text('请选择 WebToon 滚动方式'), findsNothing);
-
+        expect(find.byType(SimpleDialog), findsNothing);
+        expect(find.byType(AlertDialog), findsNothing);
         await tester.tap(find.text('按屏幕'));
         await _pumpUntil(
           tester,
@@ -582,12 +618,15 @@ void main() {
         );
         expect(await sheetContains(tester, find.text('缩放与手势')), isFalse);
 
-        // Switch mode to 连续滚动（自由缩放） while sheet remains open.
+        // Switch mode to 连续滚动（自由缩放） inline while sheet remains open.
+        await selectSettingsTab(tester, 'reader_setting_tab_layout');
         await scrollSheetToTop(tester);
-        await tester.tap(find.text('阅读模式'));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-        await tester.tap(find.text('连续滚动（自由缩放）'));
+        await tester.tap(
+          find.descendant(
+            of: find.byType(ChoiceChip),
+            matching: find.text('连续滚动（自由缩放）'),
+          ),
+        );
         await _pumpUntil(
           tester,
           () => currentReaderType == ReaderType.webToonFreeZoom,
@@ -603,14 +642,12 @@ void main() {
         expect(await sheetContains(tester, find.text('放大倍数')), isTrue);
         expect(await sheetContains(tester, find.text('手势速度倍率')), isTrue);
 
-        // Switch direction to 从左到右 (restores gallery): trim & continuous-scroll hide immediately.
+        // Switch direction to 从左到右 inline (restores gallery): trim & continuous-scroll hide immediately.
+        await selectSettingsTab(tester, 'reader_setting_tab_layout');
         await scrollSheetToTop(tester);
-        await tester.tap(find.text('阅读方向'));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
         await tester.tap(
           find.descendant(
-            of: find.byType(AlertDialog),
+            of: find.byType(SegmentedButton<ReaderDirection>),
             matching: find.text('从左到右'),
           ),
         );

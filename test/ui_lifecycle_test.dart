@@ -273,6 +273,115 @@ void main() {
     );
 
     testWidgets(
+      'showColorPickerDialog formats #RRGGBB, validates inline, disables confirm on invalid hex, and renders seeded preview',
+      (tester) async {
+        late BuildContext hostContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.light(useMaterial3: false),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) {
+                  hostContext = context;
+                  return const SizedBox.shrink();
+                },
+              ),
+            ),
+          ),
+        );
+
+        final colorFuture = showColorPickerDialog(
+          hostContext,
+          initial: const Color(0x801976D2),
+          title: '自定义强调色',
+        );
+        await tester.pumpAndSettle();
+
+        // Initializes with 6-digit #RRGGBB (stripping alpha) and #RRGGBB hint.
+        final field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.controller?.text, '#1976D2');
+        expect(field.decoration?.hintText, '#RRGGBB');
+        expect(field.decoration?.errorText, isNull);
+
+        // Seeded preview renders primary, onPrimary, primaryContainer, and secondaryContainer tokens.
+        final initialSeeded = ColorScheme.fromSeed(
+          seedColor: const Color(0xFF1976D2),
+          brightness: Brightness.light,
+        );
+        final previewAppBar = tester.widget<Container>(
+          find.byKey(const ValueKey<String>('color_picker_preview_appbar')),
+        );
+        expect(previewAppBar.color, initialSeeded.primary);
+        final previewButton = tester.widget<Container>(
+          find.byKey(const ValueKey<String>('color_picker_preview_button')),
+        );
+        expect(
+          (previewButton.decoration as BoxDecoration).color,
+          initialSeeded.primary,
+        );
+        final previewPrimaryChip = tester.widget<Container>(
+          find.byKey(
+            const ValueKey<String>('color_picker_preview_chip_primary'),
+          ),
+        );
+        expect(
+          (previewPrimaryChip.decoration as BoxDecoration).color,
+          initialSeeded.primaryContainer,
+        );
+        final previewSecondaryChip = tester.widget<Container>(
+          find.byKey(
+            const ValueKey<String>('color_picker_preview_chip_secondary'),
+          ),
+        );
+        expect(
+          (previewSecondaryChip.decoration as BoxDecoration).color,
+          initialSeeded.secondaryContainer,
+        );
+        expect(find.text('书架'), findsOneWidget);
+        expect(find.text('阅读'), findsOneWidget);
+        expect(find.text('全彩'), findsOneWidget);
+        expect(find.text('汉化'), findsOneWidget);
+
+        // Invalid hex (#ZZZ and #12345) shows inline error and disables 确定.
+        for (final invalid in const <String>['#ZZZ', '#12345', '#1976G']) {
+          await tester.enterText(find.byType(TextField), invalid);
+          await tester.pump();
+          final updatedField = tester.widget<TextField>(find.byType(TextField));
+          expect(updatedField.decoration?.errorText, isNotNull);
+          final confirmBtn = tester.widget<FilledButton>(
+            find.widgetWithText(FilledButton, '确定'),
+          );
+          expect(confirmBtn.onPressed, isNull);
+        }
+
+        // Tapping a preset swatch clears error, formats 6-digit hex, and re-enables 确定.
+        final firstSwatch = find
+            .descendant(
+              of: find.byType(AlertDialog),
+              matching: find.byType(InkWell),
+            )
+            .first;
+        await tester.tap(firstSwatch);
+        await tester.pump();
+
+        final expectedPreset = accentColorPickerPresets.first.withAlpha(0xFF);
+        final recoveredField = tester.widget<TextField>(find.byType(TextField));
+        expect(recoveredField.decoration?.errorText, isNull);
+        expect(recoveredField.controller?.text, colorToHex(expectedPreset));
+        expect(recoveredField.controller?.text.length, 7);
+        final enabledConfirmBtn = tester.widget<FilledButton>(
+          find.widgetWithText(FilledButton, '确定'),
+        );
+        expect(enabledConfirmBtn.onPressed, isNotNull);
+
+        await tester.tap(find.widgetWithText(FilledButton, '确定'));
+        await tester.pumpAndSettle();
+        expect(await colorFuture, expectedPreset);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
       'confirmDialog styles destructive FilledButton with error colors',
       (tester) async {
         late BuildContext hostContext;

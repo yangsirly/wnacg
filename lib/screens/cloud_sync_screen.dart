@@ -31,14 +31,18 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   final FocusNode _urlFocusNode = FocusNode();
   final TextEditingController _recoveryInput = TextEditingController();
   final FocusNode _recoveryInputFocus = FocusNode();
+  final TextEditingController _mismatchRecoveryInput = TextEditingController();
   final TextEditingController _customPassphrase = TextEditingController();
   final TextEditingController _customPassphraseConfirm =
       TextEditingController();
   final TextEditingController _pairInput = TextEditingController();
+  final ExpansibleController _pairingController = ExpansibleController();
   bool _urlTouched = false;
   String? _urlValidationError;
   String? _customPassphraseError;
+  String? _mismatchRecoveryError;
   bool _obscureCustomPassphrase = true;
+  bool _obscureMismatchRecovery = true;
   bool _pairingExpanded = false;
   bool _setupHelpExpanded = false;
   String? _copiedRecoveryCode;
@@ -67,9 +71,11 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     _url.dispose();
     _recoveryInput.dispose();
     _recoveryInputFocus.dispose();
+    _mismatchRecoveryInput.dispose();
     _customPassphrase.dispose();
     _customPassphraseConfirm.dispose();
     _pairInput.dispose();
+    _pairingController.dispose();
     super.dispose();
   }
 
@@ -91,12 +97,27 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         _model.recoveryCode != _copiedRecoveryCode) {
       _copiedRecoveryCode = null;
     }
+    if (!_model.hasDecryptError && _mismatchRecoveryError != null) {
+      _mismatchRecoveryError = null;
+    }
+    if (_model.pairCode != null && !_pairingExpanded) {
+      _expandPairingSection();
+    }
     if (_model.error != _lastError || _model.message != _lastMessage) {
       _lastError = _model.error;
       _lastMessage = _model.message;
       _bannerDismissed = false;
     }
     setState(() {});
+  }
+
+  void _expandPairingSection() {
+    _pairingExpanded = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _model.loggedIn && !_pairingController.isExpanded) {
+        _pairingController.expand();
+      }
+    });
   }
 
   Future<bool> _commitServerUrl() async {
@@ -312,8 +333,26 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     _customPassphraseConfirm.clear();
   }
 
+  Future<void> _submitMismatchRecovery() async {
+    final trimmed = _mismatchRecoveryInput.text.trim();
+    if (trimmed.isEmpty) {
+      setState(() {
+        _mismatchRecoveryError = '请输入旧口令或恢复码';
+      });
+      return;
+    }
+    setState(() {
+      _mismatchRecoveryError = null;
+    });
+    await _run(() => _model.restoreWithRecoveryCode(trimmed), commitUrl: true);
+    if (!mounted || _model.error != null) {
+      return;
+    }
+    _mismatchRecoveryInput.clear();
+  }
+
   Future<void> _confirmOverwriteCloud() async {
-    if (_model.busy || !_model.enabled || _model.needsRecoveryConfirm) {
+    if (_model.busy || !_model.canOverwriteCloud) {
       return;
     }
     final confirmed = await showDialog<bool>(
@@ -323,7 +362,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         return AlertDialog(
           title: const Text('确认用当前口令覆盖云端数据？'),
           content: const Text(
-            '这将使用本机当前的口令/密钥和本地数据，直接覆盖云端全部同步桶。云端此前用旧口令加密且本机没有的数据将无法再通过旧口令恢复。请确认你要继续。',
+            '这将使用本机当前的口令/密钥和本地数据，直接覆盖云端全部旧数据。云端此前用旧口令加密且本机没有的数据将无法再通过旧口令恢复。请确认你要继续。',
           ),
           actions: <Widget>[
             TextButton(
@@ -465,7 +504,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
           borderRadius: BorderRadius.circular(12),
           border: Border.all(color: colorScheme.error.withValues(alpha: 0.35)),
         ),
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.all(12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
@@ -473,48 +512,87 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
               '云端数据与本机口令不匹配',
               style: theme.textTheme.titleSmall?.copyWith(
                 color: colorScheme.error,
+                fontWeight: FontWeight.w600,
               ),
             ),
             const SizedBox(height: 4),
             Text(
-              '你可以重新输入正确的旧口令/恢复码来解密云端数据，或确认用当前本机口令和数据覆盖云端全部同步桶。',
+              '输入旧口令或恢复码即可解密并合并云端数据，或用当前本机口令和数据覆盖云端全部旧数据。',
               style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurface,
+                color: colorScheme.onSurfaceVariant,
+                height: 1.4,
               ),
             ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                OutlinedButton(
-                  key: const Key('cloud_sync_retry_recovery_action'),
-                  onPressed: busy
-                      ? null
-                      : () {
-                          setState(() {
-                            _pairingExpanded = true;
-                          });
-                          WidgetsBinding.instance.addPostFrameCallback((_) {
-                            if (mounted) {
-                              _recoveryInputFocus.requestFocus();
-                            }
-                          });
-                        },
-                  child: const Text('重新输入口令/恢复码'),
+            const SizedBox(height: 8),
+            TextField(
+              key: const Key('cloud_sync_mismatch_recovery_input'),
+              controller: _mismatchRecoveryInput,
+              enabled: !busy,
+              obscureText: _obscureMismatchRecovery,
+              onSubmitted: busy
+                  ? null
+                  : (_) => unawaited(_submitMismatchRecovery()),
+              decoration: InputDecoration(
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
                 ),
-                FilledButton(
-                  key: const Key('cloud_sync_overwrite_cloud_action'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: colorScheme.error,
-                    foregroundColor: colorScheme.onError,
+                labelText: '旧口令或恢复码',
+                hintText: '输入原口令或 WNCG-... 恢复码',
+                errorText: _mismatchRecoveryError,
+                filled: true,
+                fillColor: colorScheme.surfaceContainerLowest,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                suffixIcon: IconButton(
+                  key: const Key('cloud_sync_mismatch_toggle_visibility'),
+                  tooltip: _obscureMismatchRecovery ? '显示口令' : '隐藏口令',
+                  onPressed: () {
+                    setState(() {
+                      _obscureMismatchRecovery = !_obscureMismatchRecovery;
+                    });
+                  },
+                  icon: Icon(
+                    _obscureMismatchRecovery
+                        ? Icons.visibility_off_outlined
+                        : Icons.visibility_outlined,
                   ),
-                  onPressed: busy
-                      ? null
-                      : () => unawaited(_confirmOverwriteCloud()),
-                  child: const Text('用当前口令覆盖云端'),
                 ),
-              ],
+              ),
+              onChanged: (_) {
+                if (_mismatchRecoveryError != null) {
+                  setState(() {
+                    _mismatchRecoveryError = null;
+                  });
+                }
+              },
+            ),
+            const SizedBox(height: 8),
+            FilledButton(
+              key: const Key('cloud_sync_retry_recovery_action'),
+              onPressed: busy
+                  ? null
+                  : () => unawaited(_submitMismatchRecovery()),
+              child: const Text('解密并合并云端数据'),
+            ),
+            Divider(
+              height: 12,
+              color: colorScheme.error.withValues(alpha: 0.20),
+            ),
+            OutlinedButton(
+              key: const Key('cloud_sync_overwrite_cloud_action'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: colorScheme.error,
+                side: BorderSide(
+                  color: colorScheme.error.withValues(alpha: 0.50),
+                ),
+              ),
+              onPressed: busy || !_model.canOverwriteCloud
+                  ? null
+                  : () => unawaited(_confirmOverwriteCloud()),
+              child: const Text('用当前口令覆盖云端'),
             ),
           ],
         ),
@@ -779,7 +857,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                               key: const Key('cloud_sync_setup_help_content'),
                               padding: const EdgeInsets.only(bottom: 8),
                               child: Text(
-                                '云同步需要连接到你自建的 HTTPS 同步服务（可使用项目中的 server/cloud_sync/wnacg_sync.py 部署在自己的服务器上并配置 HTTPS）。部署完成后填入完整地址，例如 https://sync.example.com（不支持 http://、查询参数或账号信息）。',
+                                '云同步需要连接到你自建的 HTTPS 同步服务。在自己的服务器上部署同步服务并配置有效 HTTPS 证书后，将完整服务地址填入上方输入框，例如 https://sync.example.com（不支持 http://、查询参数或账号信息）。',
                                 style: Theme.of(context).textTheme.bodySmall
                                     ?.copyWith(
                                       color: Theme.of(
@@ -801,7 +879,9 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                           ? null
                           : (bool value) => unawaited(_toggle(value)),
                     ),
-                    if (!_model.enabled && _model.recoveryCode == null)
+                    if (!_model.enabled &&
+                        _model.recoveryCode == null &&
+                        !_model.hasDecryptError)
                       _buildCustomPassphraseCard(context, busy: busy),
                     if (_model.recoveryCode != null) _recoveryPanel(busy: busy),
                     if (_model.hasDecryptError)
@@ -820,6 +900,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                     const Divider(),
                     ExpansionTile(
                       key: const Key('cloud_sync_pairing_section'),
+                      controller: _pairingController,
                       initiallyExpanded:
                           _pairingExpanded || _model.pairCode != null,
                       onExpansionChanged: (bool expanded) {

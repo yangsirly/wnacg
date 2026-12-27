@@ -27,14 +27,14 @@ String appOrientationName(AppOrientation type) {
   }
 }
 
-Future initAppOrientation() async {
+Future<void> initAppOrientation() async {
   final v = await methods.loadProperty(k: _propertyName);
   appOrientationNotifier.value = parseEnumValue(
     v,
     AppOrientation.values,
     AppOrientation.normal,
   );
-  _set();
+  await _set();
 }
 
 AppOrientation get currentAppOrientation => appOrientationNotifier.value;
@@ -42,10 +42,10 @@ AppOrientation get currentAppOrientation => appOrientationNotifier.value;
 Future<void> setAppOrientation(AppOrientation value) async {
   await methods.saveProperty(k: _propertyName, v: "$value");
   appOrientationNotifier.value = value;
-  _set();
+  await _set();
 }
 
-Future chooseAppOrientation(BuildContext context) async {
+Future<void> chooseAppOrientation(BuildContext context) async {
   final Map<String, AppOrientation> map = {};
   for (var element in AppOrientation.values) {
     map[appOrientationName(element)] = element;
@@ -85,21 +85,21 @@ void applyAppOrientation() {
   _set();
 }
 
-void _set() {
+Future<void> _set() async {
   if (defaultTargetPlatform == TargetPlatform.android ||
       defaultTargetPlatform == TargetPlatform.iOS) {
     switch (appOrientationNotifier.value) {
       case AppOrientation.normal:
-        SystemChrome.setPreferredOrientations([]);
+        await SystemChrome.setPreferredOrientations([]);
         break;
       case AppOrientation.landscape:
-        SystemChrome.setPreferredOrientations([
+        await SystemChrome.setPreferredOrientations([
           DeviceOrientation.landscapeLeft,
           DeviceOrientation.landscapeRight,
         ]);
         break;
       case AppOrientation.portrait:
-        SystemChrome.setPreferredOrientations([
+        await SystemChrome.setPreferredOrientations([
           DeviceOrientation.portraitUp,
           DeviceOrientation.portraitDown,
         ]);

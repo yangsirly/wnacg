@@ -42,6 +42,17 @@ jobs:
           fi
           echo "No tracked keystore or key.properties files found."
 
+      - name: Lint shell release script
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f scripts/github_release.sh ]; then
+            bash -n scripts/github_release.sh
+            shellcheck scripts/github_release.sh
+          else
+            echo "scripts/github_release.sh not present (public export); skipping."
+          fi
+
       - name: Setup flutter
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
@@ -76,6 +87,25 @@ jobs:
         with:
           ref: ${{ inputs.checkout_ref }}
           persist-credentials: false
+
+      - name: Lint Python sources with ruff
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=()
+          for path in server/cloud_sync scripts/build_launcher_icons.py test/github_release_test.py; do
+            if [ -e "$path" ]; then
+              targets+=("$path")
+            fi
+          done
+          if [ "${#targets[@]}" -eq 0 ]; then
+            echo "No Python lint targets present; skipping."
+            exit 0
+          fi
+          ruff_venv="${RUNNER_TEMP:-/tmp}/ruff-venv"
+          python3 -m venv "$ruff_venv"
+          "$ruff_venv/bin/pip" install --quiet ruff==0.17.6
+          "$ruff_venv/bin/ruff" check "${targets[@]}"
 
       - name: Test release naming and checksums
         shell: bash
@@ -143,33 +173,14 @@ jobs:
           SHARD_COUNT: 2
         run: |
           set -euo pipefail
-          # Known pre-existing failures tracked separately; keep CI focused on regressions.
-          excluded=(
-            "test/recommend_milestone3a_test.dart"
-            "test/cover_edge_test.dart"
-            "test/motion_budget_test.dart"
-          )
           mapfile -t test_files < <(find test -name '*_test.dart' -type f | LC_ALL=C sort)
-          selected=()
-          for file in "${test_files[@]}"; do
-            skip=false
-            for ex in "${excluded[@]}"; do
-              if [ "$file" = "$ex" ]; then
-                skip=true
-                break
-              fi
-            done
-            if [ "$skip" = "false" ]; then
-              selected+=("$file")
-            fi
-          done
           shard_files=()
-          for i in "${!selected[@]}"; do
+          for i in "${!test_files[@]}"; do
             if (( i % SHARD_COUNT == SHARD )); then
-              shard_files+=("${selected[$i]}")
+              shard_files+=("${test_files[$i]}")
             fi
           done
-          echo "Shard ${SHARD}/${SHARD_COUNT}: running ${#shard_files[@]} of ${#selected[@]} test file(s); skipping ${#excluded[@]} known pre-existing failure file(s)."
+          echo "Shard ${SHARD}/${SHARD_COUNT}: running ${#shard_files[@]} of ${#test_files[@]} test file(s)."
           if [ "${#shard_files[@]}" -eq 0 ]; then
             echo "No test files assigned to shard ${SHARD}."
             exit 0
@@ -235,3 +246,10 @@ jobs:
           set -euo pipefail
           chmod +x android/gradlew
           (cd android && ./gradlew testStableDebugUnitTest)
+
+      - name: Lint Android sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          (cd android && ./gradlew lintStableDebug)

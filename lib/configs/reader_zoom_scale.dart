@@ -9,6 +9,7 @@ const _readerZoomMaxPropertyName = "readerZoomMaxScale";
 const _readerZoomDoubleTapPropertyName = "readerZoomDoubleTapScale";
 const readerScaleTypePropertyName = "readerScaleType";
 const readerZoomStartPropertyName = "readerZoomStart";
+const readerNavigatePanPropertyName = "readerNavigatePan";
 
 enum ReaderScaleType {
   fitScreen,
@@ -29,12 +30,14 @@ final ValueNotifier<ReaderScaleType> readerScaleTypeNotifier =
     ValueNotifier<ReaderScaleType>(ReaderScaleType.fitScreen);
 final ValueNotifier<ReaderZoomStart> readerZoomStartNotifier =
     ValueNotifier<ReaderZoomStart>(ReaderZoomStart.automatic);
+final ValueNotifier<bool> readerNavigatePanNotifier = ValueNotifier<bool>(true);
 
 double get readerZoomMinScale => _readerZoomMinScale;
 double get readerZoomMaxScale => _readerZoomMaxScale;
 double get readerZoomDoubleTapScale => _readerZoomDoubleTapScale;
 ReaderScaleType get currentReaderScaleType => readerScaleTypeNotifier.value;
 ReaderZoomStart get currentReaderZoomStart => readerZoomStartNotifier.value;
+bool get currentReaderNavigatePan => readerNavigatePanNotifier.value;
 
 String readerScaleTypeName(ReaderScaleType type) {
   switch (type) {
@@ -107,15 +110,18 @@ ReaderZoomStart resolveEffectiveZoomStart(
 }
 
 Future<void> initReaderZoomScale() async {
-  _readerZoomMinScale = double.tryParse(
+  _readerZoomMinScale =
+      double.tryParse(
         await methods.loadProperty(k: _readerZoomMinPropertyName),
       ) ??
       1.0;
-  _readerZoomMaxScale = double.tryParse(
+  _readerZoomMaxScale =
+      double.tryParse(
         await methods.loadProperty(k: _readerZoomMaxPropertyName),
       ) ??
       2.0;
-  _readerZoomDoubleTapScale = double.tryParse(
+  _readerZoomDoubleTapScale =
+      double.tryParse(
         await methods.loadProperty(k: _readerZoomDoubleTapPropertyName),
       ) ??
       2.0;
@@ -129,6 +135,10 @@ Future<void> initReaderZoomScale() async {
     ReaderZoomStart.values,
     ReaderZoomStart.automatic,
   );
+  final rawNavigatePan = await methods.loadProperty(
+    k: readerNavigatePanPropertyName,
+  );
+  readerNavigatePanNotifier.value = rawNavigatePan != 'false';
 }
 
 Future<void> setReaderZoomMinScale(double value) async {
@@ -163,6 +173,11 @@ Future<void> setReaderScaleType(ReaderScaleType type) async {
 Future<void> setReaderZoomStart(ReaderZoomStart start) async {
   readerZoomStartNotifier.value = start;
   await methods.saveProperty(k: readerZoomStartPropertyName, v: '$start');
+}
+
+Future<void> setReaderNavigatePan(bool value) async {
+  readerNavigatePanNotifier.value = value;
+  await methods.saveProperty(k: readerNavigatePanPropertyName, v: '$value');
 }
 
 Future<void> chooseReaderScaleType(BuildContext context) async {
@@ -232,7 +247,25 @@ Widget readerZoomStartSetting() {
   );
 }
 
+Widget readerNavigatePanSetting() {
+  return ValueListenableBuilder<bool>(
+    valueListenable: readerNavigatePanNotifier,
+    builder: (BuildContext context, bool navigatePan, Widget? _) {
+      return SwitchListTile.adaptive(
+        key: const ValueKey<String>('settings_reader_navigate_pan'),
+        title: const Text('缩放时先平移再翻页'),
+        subtitle: const Text('点击翻页区域或按音量键时，先平移浏览当前缩放页面，到达边缘后再翻页'),
+        value: navigatePan,
+        onChanged: (value) async {
+          await setReaderNavigatePan(value);
+        },
+      );
+    },
+  );
+}
+
 void resetReaderScaleConfigForTest() {
   readerScaleTypeNotifier.value = ReaderScaleType.fitScreen;
   readerZoomStartNotifier.value = ReaderZoomStart.automatic;
+  readerNavigatePanNotifier.value = true;
 }

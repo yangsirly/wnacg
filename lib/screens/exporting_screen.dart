@@ -16,10 +16,12 @@ import 'package:wnacg/backend/export.dart'
         ExportProgressCallback;
 import 'package:wnacg/backend/export_path_policy.dart';
 import 'package:wnacg/backend/saf_export.dart';
+import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
 import '../basic/commons.dart';
 import '../configs/android_version.dart';
 import '../configs/content_convert.dart';
+import 'download_info_screen.dart';
 
 const Key exportingDestinationCardKey = Key('EXPORTING_DESTINATION_CARD');
 const Key exportingPickFolderButtonKey = Key('EXPORTING_PICK_FOLDER_BUTTON');
@@ -31,6 +33,9 @@ const Key exportingPreflightStatusKey = Key('EXPORTING_PREFLIGHT_STATUS');
 const Key exportingCopyPathButtonKey = Key('EXPORTING_COPY_PATH_BUTTON');
 const Key exportingDoneButtonKey = Key('EXPORTING_DONE_BUTTON');
 const Key exportingRetryButtonKey = Key('EXPORTING_RETRY_BUTTON');
+const Key exportingCheckIntegrityButtonKey = Key(
+  'EXPORTING_CHECK_INTEGRITY_BUTTON',
+);
 const Key exportingChangeFolderButtonKey = Key(
   'EXPORTING_CHANGE_FOLDER_BUTTON',
 );
@@ -175,6 +180,7 @@ class ExportingScreen extends StatefulWidget {
     ExportProgressCallback? onProgress,
   })?
   _exportToDirForTest;
+  final void Function(int comicId)? _onCheckIntegrityForTest;
 
   const ExportingScreen(
     this.selected, {
@@ -195,12 +201,14 @@ class ExportingScreen extends StatefulWidget {
       ExportProgressCallback? onProgress,
     })?
     exportToDirForTest,
+    @visibleForTesting void Function(int comicId)? onCheckIntegrityForTest,
   }) : _isAndroidForTest = isAndroidForTest,
        _isIOSForTest = isIOSForTest,
        _requestAndroidPermissionForTest = requestAndroidPermissionForTest,
        _openAppSettingsForTest = openAppSettingsForTest,
        _iosGetDocumentDirForTest = iosGetDocumentDirForTest,
-       _exportToDirForTest = exportToDirForTest;
+       _exportToDirForTest = exportToDirForTest,
+       _onCheckIntegrityForTest = onCheckIntegrityForTest;
 
   @override
   State<StatefulWidget> createState() => _ExportingScreenState();
@@ -225,6 +233,7 @@ class _ExportingScreenState extends State<ExportingScreen> {
   String _exportMessage = '';
   int? _failedComicId;
   int? _failedPageIndex;
+  bool _failedIsIntegrityError = false;
   SavedExportDestination? _savedDestination;
   bool _savedDestinationExpired = false;
   String? _selectedFolder;
@@ -977,6 +986,10 @@ class _ExportingScreenState extends State<ExportingScreen> {
             progress.currentComicTitle.trim().isNotEmpty)
         ? progress.currentComicTitle.trim()
         : null;
+    final int? integrityTargetComicId = _failedIsIntegrityError
+        ? (_failedComicId ??
+              (widget.selected.length == 1 ? widget.selected.first : null))
+        : null;
 
     return Center(
       child: SingleChildScrollView(
@@ -1039,6 +1052,18 @@ class _ExportingScreenState extends State<ExportingScreen> {
               spacing: 10,
               runSpacing: 10,
               children: [
+                if (integrityTargetComicId != null)
+                  FilledButton.icon(
+                    key: exportingCheckIntegrityButtonKey,
+                    onPressed: _choosingFolder
+                        ? null
+                        : () => _openIntegrityCheck(
+                            comicId: integrityTargetComicId,
+                            title: failedTitle ?? '',
+                          ),
+                    icon: const Icon(Icons.verified_outlined, size: 18),
+                    label: const Text('检查并修复完整性'),
+                  ),
                 if (canRetrySameFolder)
                   FilledButton.icon(
                     key: exportingRetryButtonKey,
@@ -1072,6 +1097,37 @@ class _ExportingScreenState extends State<ExportingScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  void _openIntegrityCheck({required int comicId, required String title}) {
+    final testHook = widget._onCheckIntegrityForTest;
+    if (testHook != null) {
+      testHook(comicId);
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext context) {
+          return DownloadInfoScreen(
+            ComicDownloadDto(
+              host: '',
+              id: comicId,
+              cover: '',
+              title: title,
+              status: 1,
+              coverDownload: false,
+              fetchedInfo: true,
+              fetchPage: true,
+              pageCount: 0,
+              pageDown: 0,
+              deleting: false,
+              coverPath: '',
+            ),
+            autoCheckIntegrity: true,
+          );
+        },
       ),
     );
   }
@@ -1316,6 +1372,7 @@ class _ExportingScreenState extends State<ExportingScreen> {
       _exportMessage = '';
       _failedComicId = null;
       _failedPageIndex = null;
+      _failedIsIntegrityError = false;
       _cancelRequested = false;
       _popAfterCancel = false;
       _cancelledCompletedCount = 0;
@@ -1397,6 +1454,7 @@ class _ExportingScreenState extends State<ExportingScreen> {
         _exportMessage = formatExportError(e);
         _failedComicId = location.comicId;
         _failedPageIndex = location.pageIndex;
+        _failedIsIntegrityError = isExportIntegrityError(e);
       });
     }
   }
@@ -1629,6 +1687,26 @@ String _appendExportErrorLocation(
       ? '（漫画 #${location.comicId} 第 ${location.pageIndex! + 1} 页）'
       : '（漫画 #${location.comicId}）';
   return '$baseMessage$suffix';
+}
+
+@visibleForTesting
+bool isExportIntegrityError(Object error) {
+  if (error is! ExportException) {
+    return false;
+  }
+  final msg = error.message;
+  return msg.contains('file is missing or not a regular file') ||
+      msg.contains('file is empty') ||
+      msg.contains('outside app storage') ||
+      msg.contains('internal database file') ||
+      msg.contains('empty or invalid path') ||
+      msg.contains('Failed to decode image') ||
+      msg.contains('Failed to compress image') ||
+      msg.contains('unsupported or corrupt image data') ||
+      msg.contains('invalid dimensions') ||
+      msg.contains('failed to extract pixel data') ||
+      msg.contains('failed to encode fallback PNG') ||
+      msg.contains('RGBA buffer');
 }
 
 @visibleForTesting

@@ -438,6 +438,12 @@ class RecommendPreferenceBridge {
   Future<BridgedRecommendPreferences> loadForRanking() =>
       load(includeWeights: true);
 
+  /// Refreshes the underlying [DiscoveryStateStore] cache after external
+  /// storage writes (such as cloud sync or local backup restore).
+  Future<void> reloadDiscoveryStateAfterExternalStorageWrite() async {
+    await _discoveryStateStore.reloadAfterExternalStorageWrite();
+  }
+
   /// Loads the current read-only snapshot of bridged Recommend preferences.
   Future<BridgedRecommendPreferences> load({
     required bool includeWeights,

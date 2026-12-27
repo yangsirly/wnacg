@@ -1508,10 +1508,10 @@ void main() {
         expect(currentPagerViewMode, PagerViewMode.info);
 
         await initPagerColumnCount();
-        expect(pagerColumnNumber, 3);
+        expect(pagerColumnNumber, pagerColumnNumberAuto);
         await methods.saveProperty(k: 'pager_column_number', v: 'invalid');
         await initPagerColumnCount();
-        expect(pagerColumnNumber, 3);
+        expect(pagerColumnNumber, pagerColumnNumberAuto);
         await methods.saveProperty(k: 'pager_column_number', v: '2');
         await initPagerColumnCount();
         expect(pagerColumnNumber, 2);

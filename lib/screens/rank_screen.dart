@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart'
     show RenderAbstractViewport, RenderProxyBox, RevealedOffset;
@@ -8,6 +9,7 @@ import '../basic/entities.dart';
 import '../basic/methods.dart';
 import '../configs/appearance.dart' show AppAppearanceTheme, appearance;
 import '../configs/host.dart';
+import '../configs/themes.dart' show appShouldReduceMotion;
 import '../lab/discover/discover_access.dart';
 import '../lab/discover/discover_models.dart';
 import '../lab/discover/discover_store.dart';
@@ -40,11 +42,13 @@ class RankScreen extends StatefulWidget {
   final bool inMainTab;
   final RankPositionStore? positionStore;
   final RankCategoryFilterStore? filterStore;
+  final ValueListenable<int>? reselectListenable;
 
   const RankScreen({
     this.inMainTab = false,
     this.positionStore,
     this.filterStore,
+    this.reselectListenable,
     super.key,
   });
 
@@ -149,12 +153,23 @@ class _RankScreenState extends State<RankScreen>
     _origin = host;
     _tabController.addListener(_onTabControllerChanged);
     hostEvent.addListener(_onHostChanged);
+    widget.reselectListenable?.addListener(_onTabReselected);
     unawaited(_loadPosition(_slot));
     unawaited(_loadFilter(_origin));
   }
 
   @override
+  void didUpdateWidget(covariant RankScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.reselectListenable != widget.reselectListenable) {
+      oldWidget.reselectListenable?.removeListener(_onTabReselected);
+      widget.reselectListenable?.addListener(_onTabReselected);
+    }
+  }
+
+  @override
   void dispose() {
+    widget.reselectListenable?.removeListener(_onTabReselected);
     hostEvent.removeListener(_onHostChanged);
     _tabController.removeListener(_onTabControllerChanged);
     _tabController.dispose();
@@ -163,6 +178,18 @@ class _RankScreenState extends State<RankScreen>
       pager.dispose();
     }
     super.dispose();
+  }
+
+  void _onTabReselected() {
+    if (!mounted || !_hasCurrentPager) {
+      return;
+    }
+    unawaited(
+      _currentPager.restorePosition(
+        const ComicPagerRestoreTarget(page: 1),
+        reduceMotion: appShouldReduceMotion(context),
+      ),
+    );
   }
 
   void _onTabControllerChanged() {

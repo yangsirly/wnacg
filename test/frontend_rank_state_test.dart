@@ -138,11 +138,11 @@ void main() {
     'column defaults and legacy values normalize without overwriting storage',
     () async {
       for (final (raw, expected) in const [
-        ('', 3),
-        ('not-a-number', 3),
-        ('4', 3),
-        ('12', 3),
-        ('0', 1),
+        ('', pagerColumnNumberAuto),
+        ('not-a-number', pagerColumnNumberAuto),
+        ('4', 4),
+        ('12', 6),
+        ('0', pagerColumnNumberAuto),
       ]) {
         expect(
           normalizePagerColumnNumber(raw),
@@ -155,12 +155,12 @@ void main() {
       );
       root = dir;
       await initStorage(root: dir.path);
-      await writeProperty('pager_column_number', '4');
+      await writeProperty('pager_column_number', '12');
       await closeStorage();
       await initStorage(root: dir.path);
       await initPagerColumnCount();
-      expect(pagerColumnNumber, 3);
-      expect(await readProperty('pager_column_number'), '4');
+      expect(pagerColumnNumber, 6);
+      expect(await readProperty('pager_column_number'), '12');
     },
   );
 
@@ -250,9 +250,13 @@ void main() {
       find.descendant(of: dialog, matching: find.byType(ListTile)),
     );
     expect(options.map((option) => (option.title as Text).data), [
-      '1',
-      '2',
-      '3',
+      '自动',
+      '1 列',
+      '2 列',
+      '3 列',
+      '4 列',
+      '5 列',
+      '6 列',
     ]);
     Navigator.of(tester.element(dialog)).pop();
     await tester.pumpAndSettle();

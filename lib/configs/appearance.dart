@@ -5,6 +5,7 @@ import '../basic/methods.dart';
 const String _simpleKey = 'appearance.simple_mode';
 const String _reduceKey = 'appearance.reduce_animations';
 const String _accentKey = 'appearance.accent_color';
+const String _pureBlackKey = 'appearance.pure_black_dark_mode';
 
 /// Visual preferences use the existing key/value settings store. They never
 /// change the selected theme preset, account state, or the storage schema.
@@ -12,11 +13,13 @@ class AppAppearanceTheme extends ThemeExtension<AppAppearanceTheme> {
   final bool simpleMode;
   final bool reduceAnimations;
   final Color? accentColor;
+  final bool pureBlackDarkMode;
 
   const AppAppearanceTheme({
     this.simpleMode = false,
     this.reduceAnimations = false,
     this.accentColor,
+    this.pureBlackDarkMode = false,
   });
 
   @override
@@ -24,10 +27,12 @@ class AppAppearanceTheme extends ThemeExtension<AppAppearanceTheme> {
     bool? simpleMode,
     bool? reduceAnimations,
     Color? accentColor,
+    bool? pureBlackDarkMode,
   }) => AppAppearanceTheme(
     simpleMode: simpleMode ?? this.simpleMode,
     reduceAnimations: reduceAnimations ?? this.reduceAnimations,
     accentColor: accentColor ?? this.accentColor,
+    pureBlackDarkMode: pureBlackDarkMode ?? this.pureBlackDarkMode,
   );
 
   @override
@@ -42,10 +47,12 @@ class AppAppearanceTheme extends ThemeExtension<AppAppearanceTheme> {
       other is AppAppearanceTheme &&
       other.simpleMode == simpleMode &&
       other.reduceAnimations == reduceAnimations &&
-      other.accentColor == accentColor;
+      other.accentColor == accentColor &&
+      other.pureBlackDarkMode == pureBlackDarkMode;
 
   @override
-  int get hashCode => Object.hash(simpleMode, reduceAnimations, accentColor);
+  int get hashCode =>
+      Object.hash(simpleMode, reduceAnimations, accentColor, pureBlackDarkMode);
 }
 
 AppAppearanceTheme _appearance = const AppAppearanceTheme();
@@ -66,11 +73,13 @@ Future<void> loadAppearance() async {
     methods.loadProperty(k: _simpleKey),
     methods.loadProperty(k: _reduceKey),
     methods.loadProperty(k: _accentKey),
+    methods.loadProperty(k: _pureBlackKey),
   ]);
   _appearance = AppAppearanceTheme(
     simpleMode: values[0] == 'true',
     reduceAnimations: values[1] == 'true',
     accentColor: _decodeAccent(values[2]),
+    pureBlackDarkMode: values[3] == 'true',
   );
 }
 
@@ -84,6 +93,11 @@ Future<void> saveReduceAnimations(bool value) async {
   _appearance = _appearance.copyWith(reduceAnimations: value);
 }
 
+Future<void> savePureBlackDarkMode(bool value) async {
+  await methods.saveProperty(k: _pureBlackKey, v: value.toString());
+  _appearance = _appearance.copyWith(pureBlackDarkMode: value);
+}
+
 Future<void> saveAccentColor(Color? color) async {
   final opaque = color?.withAlpha(0xFF);
   await methods.saveProperty(
@@ -94,5 +108,6 @@ Future<void> saveAccentColor(Color? color) async {
     simpleMode: _appearance.simpleMode,
     reduceAnimations: _appearance.reduceAnimations,
     accentColor: opaque,
+    pureBlackDarkMode: _appearance.pureBlackDarkMode,
   );
 }

@@ -341,6 +341,10 @@ void main() {
 
           await tester.tap(find.byTooltip('更多'));
           await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(const ValueKey<String>('reader_setting_tab_display')),
+          );
+          await tester.pumpAndSettle();
 
           final brightnessTile = find.byKey(
             const ValueKey<String>('reader_setting_custom_brightness_slider'),
@@ -462,6 +466,10 @@ void main() {
 
           await tester.tap(find.byTooltip('更多'));
           await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(const ValueKey<String>('reader_setting_tab_display')),
+          );
+          await tester.pumpAndSettle();
 
           // 1. Tap 暖色 chip -> reveals 暖色强度 slider.
           final warmChip = find.byKey(
@@ -519,6 +527,10 @@ void main() {
           );
 
           // 3. Disabled switch row (打开章节时显示触控分区提示 when not threeArea) ignores row taps.
+          await tester.tap(
+            find.byKey(const ValueKey<String>('reader_setting_tab_controls')),
+          );
+          await tester.pumpAndSettle();
           final disabledTile = find.byKey(
             const ValueKey<String>('reader_setting_tap_zone_overlay'),
           );
@@ -534,7 +546,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(readerTapZoneShowOverlayOnStart, beforeOverlay);
 
-          // 4. Reader orientation tile uses 阅读器方向 and opens 请选择阅读器方向 dialog.
+          // 4. Reader orientation row uses 阅读器方向 with inline selector (no modal dialog).
           final orientationTile = find.byKey(
             const ValueKey<String>('reader_setting_orientation'),
           );
@@ -543,9 +555,12 @@ void main() {
             find.descendant(of: orientationTile, matching: find.text('阅读器方向')),
             findsOneWidget,
           );
-          await tester.tap(orientationTile);
+          await tester.tap(
+            find.descendant(of: orientationTile, matching: find.text('横屏')),
+          );
+          await _flushIo(tester);
           await tester.pumpAndSettle();
-          expect(find.text('请选择阅读器方向'), findsOneWidget);
+          expect(find.byType(SimpleDialog), findsNothing);
         } finally {
           await teardownStorage(tester);
         }

@@ -13,15 +13,6 @@ class ParsedSearchQuery {
     required this.positiveQuery,
     required this.excludedTags,
   });
-
-  bool get hasExclusions => excludedTags.isNotEmpty;
-
-  bool get isEmpty => positiveQuery.isEmpty && excludedTags.isEmpty;
-
-  bool get isPureExclusion => positiveQuery.isEmpty && excludedTags.isNotEmpty;
-
-  String format() =>
-      formatSearchQueryWithExclusions(positiveQuery, excludedTags);
 }
 
 /// Parses whitespace-separated `-tag` and `-"multi word"` exclusion tokens from
@@ -204,81 +195,4 @@ bool comicMatchesPreNormalizedExcludedTags({
   }
 
   return false;
-}
-
-/// Returns `true` when [comic] matches at least one tag in [excludedTags]
-/// using its title or locally cached detail [cachedTags].
-///
-/// Comics with neither a matching title nor matching local [cachedTags] are
-/// always retained (`false`) with zero extra network requests.
-bool comicMatchesExcludedTags({
-  required ComicSimple comic,
-  required List<String> excludedTags,
-  Iterable<String>? cachedTags,
-  DiscoverTextMatcher? matcher,
-}) {
-  if (excludedTags.isEmpty) return false;
-  final effectiveMatcher = matcher ?? discoverMatcherProvider.current;
-  final normalizedExcludes = prepareExcludedTagsForMatching(
-    excludedTags,
-    matcher: effectiveMatcher,
-  );
-  if (normalizedExcludes.isEmpty) return false;
-  return comicMatchesPreNormalizedExcludedTags(
-    comic: comic,
-    normalizedExcludedTags: normalizedExcludes,
-    cachedTags: cachedTags,
-    matcher: effectiveMatcher,
-  );
-}
-
-/// Result of filtering a list of loaded search comics locally.
-class FilteredSearchComics {
-  final List<ComicSimple> visible;
-  final int hiddenCount;
-
-  const FilteredSearchComics({
-    required this.visible,
-    required this.hiddenCount,
-  });
-}
-
-/// Filters [comics] locally against [excludedTags] using title text and
-/// already-cached [cachedTagsByComicId].
-FilteredSearchComics filterSearchComics({
-  required List<ComicSimple> comics,
-  required List<String> excludedTags,
-  Map<int, List<String>> cachedTagsByComicId = const <int, List<String>>{},
-  DiscoverTextMatcher? matcher,
-}) {
-  if (excludedTags.isEmpty || comics.isEmpty) {
-    return FilteredSearchComics(visible: comics, hiddenCount: 0);
-  }
-  final effectiveMatcher = matcher ?? discoverMatcherProvider.current;
-  final normalizedExcludes = prepareExcludedTagsForMatching(
-    excludedTags,
-    matcher: effectiveMatcher,
-  );
-  if (normalizedExcludes.isEmpty) {
-    return FilteredSearchComics(visible: comics, hiddenCount: 0);
-  }
-  final visible = <ComicSimple>[];
-  var hidden = 0;
-  for (final comic in comics) {
-    final matched = comicMatchesPreNormalizedExcludedTags(
-      comic: comic,
-      normalizedExcludedTags: normalizedExcludes,
-      cachedTags: comic.id > 0 ? cachedTagsByComicId[comic.id] : null,
-      matcher: effectiveMatcher,
-    );
-    if (matched) {
-      hidden++;
-    } else {
-      visible.add(comic);
-    }
-  }
-  return FilteredSearchComics(
-    visible: List<ComicSimple>.unmodifiable(visible),
-    hiddenCount: hidden,
-  );
 }

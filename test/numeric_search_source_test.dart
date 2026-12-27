@@ -85,7 +85,7 @@ void main() {
       await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(settingsCategoryAccountKey));
+      await tester.tap(find.byKey(settingsCategoryNetworkKey));
       await tester.pumpAndSettle();
 
       final tile = find.byKey(settingsNumericSearchSourceKey);

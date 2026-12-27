@@ -17,7 +17,6 @@ import urllib.parse
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
-
 MAX_PAGE_BYTES = 1024 * 1024
 MAX_REDIRECTS = 3
 FETCH_TIMEOUT_SECONDS = 8.0
@@ -183,7 +182,7 @@ def parse_allowed_origins(raw: str | None) -> tuple[str, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, str):
-        raise ValueError("bad_allowed_origins")
+        raise ValueError("bad_allowed_origins")  # noqa: TRY004
     stripped = raw.strip()
     if stripped == "":
         return ()
@@ -278,7 +277,7 @@ def parse_verify_proxy(raw: object) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str):
-        raise ValueError("bad proxy")
+        raise ValueError("bad proxy")  # noqa: TRY004
     text = raw.strip()
     if text == "":
         return None

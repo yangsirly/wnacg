@@ -10,6 +10,21 @@ import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart';
+import 'package:wnacg/lab/discover/creator_watch.dart'
+    show parseCreatorTitleCandidates, suggestArtistFromTitle;
+import 'package:wnacg/lab/discover/creator_watch_screen.dart';
+import 'package:wnacg/lab/discover/discover_filter.dart'
+    show DiscoverFilterMetadataIndex, discoverFilterMetadata;
+import 'package:wnacg/lab/discover/discover_store.dart'
+    show normalizeDiscoverOrigin;
+import 'package:wnacg/lab/recommend/comic_tag_cache.dart'
+    show ComicTagCache, sharedComicTagCache;
+import 'package:wnacg/lab/recommend/discovery_state_store.dart';
+import 'package:wnacg/lab/recommend/recommend_controller.dart'
+    show
+        TagRecommendController,
+        addExcludedTagToRecommendWithUndo,
+        labTagRecommendController;
 import 'package:wnacg/lab/shelf/later_controller.dart';
 import 'package:wnacg/screens/comic_info_screen.dart'
     show buildCanonicalWnacgComicUrl;
@@ -22,6 +37,14 @@ const Key comicQuickActionLaterKey = Key('COMIC_QUICK_ACTION_LATER');
 const Key comicQuickActionDownloadKey = Key('COMIC_QUICK_ACTION_DOWNLOAD');
 const Key comicQuickActionCopyKey = Key('COMIC_QUICK_ACTION_COPY');
 const Key comicQuickActionSelectKey = Key('COMIC_QUICK_ACTION_SELECT');
+const Key comicQuickActionHideKey = Key('COMIC_QUICK_ACTION_HIDE');
+const Key comicQuickActionWatchCreatorKey = Key(
+  'COMIC_QUICK_ACTION_WATCH_CREATOR',
+);
+const Key comicQuickActionBlockTagKey = Key('COMIC_QUICK_ACTION_BLOCK_TAG');
+const Key comicQuickActionBlockTagPickerKey = Key(
+  'COMIC_QUICK_ACTION_BLOCK_TAG_PICKER',
+);
 
 class OfficialFavoriteBatchResult {
   final List<ComicSimple> succeeded;
@@ -313,6 +336,217 @@ Future<void> _defaultCopyComicLinkOrId(
   }
 }
 
+/// Resolves locally cached tags for [comicId] from [ComicTagCache] and
+/// [DiscoverFilterMetadataIndex] synchronously with zero network requests.
+List<String> resolveLocalQuickActionTagsSync({
+  required int comicId,
+  String? origin,
+  ComicTagCache? tagCache,
+  DiscoverFilterMetadataIndex? metadataIndex,
+}) {
+  if (comicId <= 0) {
+    return const <String>[];
+  }
+  final activeOrigin = origin ?? host_config.host;
+  final seen = <String>{};
+  final tags = <String>[];
+  void addAll(Iterable<String>? rawTags) {
+    if (rawTags == null) return;
+    for (final raw in rawTags) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) continue;
+      if (seen.add(trimmed.toLowerCase())) {
+        tags.add(trimmed);
+      }
+    }
+  }
+
+  final cache = tagCache ?? sharedComicTagCache;
+  addAll(cache.lookup(activeOrigin, comicId));
+  final normalizedOrigin = normalizeDiscoverOrigin(activeOrigin);
+  final index = metadataIndex ?? discoverFilterMetadata;
+  addAll(index.forOriginAndId(normalizedOrigin, comicId)?.tags);
+  return List<String>.unmodifiable(tags);
+}
+
+Future<void> _defaultHideComicWithUndo(
+  BuildContext context,
+  ComicSimple comic, {
+  DiscoveryStateStore? discoveryStateStore,
+  TagRecommendController? recommendController,
+}) async {
+  if (comic.id <= 0) {
+    return;
+  }
+  final store = discoveryStateStore ?? DiscoveryStateStore();
+  final controller = recommendController ?? labTagRecommendController;
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  try {
+    await store.dismiss(<int>[comic.id]);
+  } catch (_) {
+    if (context.mounted) {
+      defaultToast(context, '隐藏作品失败，请稍后重试');
+    }
+    return;
+  }
+  if (!context.mounted) {
+    return;
+  }
+  final label = controller.isEnabled ? '已隐藏该作品' : '已隐藏该作品（开启阅读偏好后自动过滤）';
+  if (messenger == null || !messenger.mounted) {
+    defaultToast(context, label);
+    return;
+  }
+  messenger
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        content: Text(label),
+        duration: const Duration(seconds: 3),
+        action: SnackBarAction(
+          label: '撤销',
+          onPressed: () {
+            unawaited(
+              store
+                  .undismiss(<int>[comic.id])
+                  .then((_) {
+                    if (messenger.mounted) {
+                      messenger
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(
+                          const SnackBar(
+                            content: Text('已恢复显示该作品'),
+                            duration: Duration(seconds: 2),
+                          ),
+                        );
+                    }
+                  })
+                  .catchError((Object _) {}),
+            );
+          },
+        ),
+      ),
+    );
+}
+
+void _defaultWatchCreatorFromQuickAction(
+  BuildContext context,
+  ComicSimple comic,
+) {
+  final candidates = parseCreatorTitleCandidates(comic.title);
+  if (candidates.isEmpty || !context.mounted) {
+    return;
+  }
+  final suggested =
+      suggestArtistFromTitle(comic.title) ?? candidates.first.value;
+  unawaited(
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => CreatorWatchScreen(
+          suggestedName: suggested,
+          titleCandidates: candidates,
+        ),
+      ),
+    ),
+  );
+}
+
+Future<void> _defaultBlockTagFromQuickAction(
+  BuildContext context, {
+  required List<String> localTags,
+  TagRecommendController? recommendController,
+}) async {
+  if (localTags.isEmpty || !context.mounted) {
+    return;
+  }
+  final chosenTag = await showModalBottomSheet<String>(
+    context: context,
+    showDragHandle: true,
+    useSafeArea: true,
+    isScrollControlled: true,
+    builder: (BuildContext pickerContext) {
+      final theme = Theme.of(pickerContext);
+      return SafeArea(
+        top: false,
+        child: Padding(
+          key: comicQuickActionBlockTagPickerKey,
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '选择要屏蔽的标签',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '仅使用本地已缓存标签，不发起网络请求。',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 12),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 280),
+                child: SingleChildScrollView(
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final tag in localTags)
+                        ActionChip(
+                          label: CcText(tag),
+                          onPressed: () => Navigator.of(pickerContext).pop(tag),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+  if (chosenTag == null || chosenTag.trim().isEmpty || !context.mounted) {
+    return;
+  }
+  final controller = recommendController ?? labTagRecommendController;
+  await controller.ensureOptInLoaded();
+  if (!context.mounted) {
+    return;
+  }
+  if (!controller.isEnabled) {
+    final confirmed = await confirmDialog(
+      context,
+      '开启本地阅读偏好？',
+      '屏蔽标签「$chosenTag」需要先开启本地阅读偏好。阅读偏好仅在本地计算与保存，不上传任何数据，可随时关闭。',
+    );
+    if (!confirmed || !context.mounted) {
+      return;
+    }
+    try {
+      await controller.setEnabled(true);
+    } catch (_) {
+      if (context.mounted) {
+        defaultToast(context, '开启阅读偏好失败，请稍后重试');
+      }
+      return;
+    }
+    if (!context.mounted) {
+      return;
+    }
+  }
+  await addExcludedTagToRecommendWithUndo(
+    context,
+    tag: chosenTag,
+    controller: controller,
+  );
+}
+
 /// Opens the unified long-press quick-action bottom sheet for [comic].
 ///
 /// Pass [onEnterMultiSelect] on discovery feeds (`BrowserScreen`,
@@ -323,8 +557,23 @@ Future<void> showComicQuickActionSheet(
   required ComicSimple comic,
   VoidCallback? onEnterMultiSelect,
   Future<void> Function(List<ComicSimple>)? enqueueDownload,
+  DiscoveryStateStore? discoveryStateStore,
+  TagRecommendController? recommendController,
+  ComicTagCache? tagCache,
+  DiscoverFilterMetadataIndex? metadataIndex,
 }) {
   final parentContext = context;
+  final activeOrigin = host_config.host;
+  final localTags = resolveLocalQuickActionTagsSync(
+    comicId: comic.id,
+    origin: activeOrigin,
+    tagCache: tagCache,
+    metadataIndex: metadataIndex,
+  );
+  final hasCreatorCandidates = parseCreatorTitleCandidates(
+    comic.title,
+  ).isNotEmpty;
+
   return showModalBottomSheet<void>(
     context: parentContext,
     showDragHandle: true,
@@ -366,6 +615,37 @@ Future<void> showComicQuickActionSheet(
                 Navigator.of(sheetContext).pop();
                 onEnterMultiSelect();
               },
+        onHideWork: comic.id > 0
+            ? () {
+                Navigator.of(sheetContext).pop();
+                unawaited(
+                  _defaultHideComicWithUndo(
+                    parentContext,
+                    comic,
+                    discoveryStateStore: discoveryStateStore,
+                    recommendController: recommendController,
+                  ),
+                );
+              }
+            : null,
+        onWatchCreator: hasCreatorCandidates
+            ? () {
+                Navigator.of(sheetContext).pop();
+                _defaultWatchCreatorFromQuickAction(parentContext, comic);
+              }
+            : null,
+        onBlockTag: localTags.isNotEmpty
+            ? () {
+                Navigator.of(sheetContext).pop();
+                unawaited(
+                  _defaultBlockTagFromQuickAction(
+                    parentContext,
+                    localTags: localTags,
+                    recommendController: recommendController,
+                  ),
+                );
+              }
+            : null,
       );
     },
   );
@@ -378,6 +658,9 @@ class ComicQuickActionSheet extends StatelessWidget {
   final VoidCallback onDownload;
   final VoidCallback onCopy;
   final VoidCallback? onEnterMultiSelect;
+  final VoidCallback? onHideWork;
+  final VoidCallback? onWatchCreator;
+  final VoidCallback? onBlockTag;
 
   const ComicQuickActionSheet({
     super.key,
@@ -387,6 +670,9 @@ class ComicQuickActionSheet extends StatelessWidget {
     required this.onDownload,
     required this.onCopy,
     this.onEnterMultiSelect,
+    this.onHideWork,
+    this.onWatchCreator,
+    this.onBlockTag,
   });
 
   @override
@@ -496,6 +782,38 @@ class ComicQuickActionSheet extends StatelessWidget {
                   title: const Text('进入多选'),
                   onTap: onEnterMultiSelect,
                 ),
+              if (onHideWork != null ||
+                  onWatchCreator != null ||
+                  onBlockTag != null) ...[
+                const Divider(height: 1),
+                if (onHideWork != null)
+                  ListTile(
+                    key: comicQuickActionHideKey,
+                    minTileHeight: 44,
+                    dense: true,
+                    leading: const Icon(Icons.visibility_off_outlined),
+                    title: const Text('隐藏此作品'),
+                    onTap: onHideWork,
+                  ),
+                if (onWatchCreator != null)
+                  ListTile(
+                    key: comicQuickActionWatchCreatorKey,
+                    minTileHeight: 44,
+                    dense: true,
+                    leading: const Icon(Icons.person_add_alt_1_outlined),
+                    title: const Text('关注画师'),
+                    onTap: onWatchCreator,
+                  ),
+                if (onBlockTag != null)
+                  ListTile(
+                    key: comicQuickActionBlockTagKey,
+                    minTileHeight: 44,
+                    dense: true,
+                    leading: const Icon(Icons.block_outlined),
+                    title: const Text('屏蔽标签'),
+                    onTap: onBlockTag,
+                  ),
+              ],
               const SizedBox(height: 8),
             ],
           ),

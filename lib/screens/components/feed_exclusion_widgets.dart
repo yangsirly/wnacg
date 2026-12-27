@@ -105,17 +105,37 @@ class FeedExclusionStatusStrip extends StatelessWidget {
   }
 }
 
-/// Shared filter-empty recovery view rendered by [ComicPager.filterEmptyBuilder]
-/// when all loaded items on the current page(s) are hidden by feed exclusions.
-class FeedExclusionEmptyView extends StatelessWidget {
-  final ComicPagerFilterEmptyContext filterContext;
+/// Shared filter-empty recovery view rendered when all loaded comics are hidden
+/// by feed exclusions or search tag exclusions.
+///
+/// When [filterContext] is `null`, renders in non-paginated mode (e.g. Home) by
+/// omitting the load-next-page button and pagination error text while preserving
+/// [AlwaysScrollableScrollPhysics] for pull-to-refresh.
+class ComicFilterEmptyView extends StatelessWidget {
+  final ComicPagerFilterEmptyContext? filterContext;
+  final String titleText;
+  final String subtitleText;
   final VoidCallback onShowAll;
-  final VoidCallback onOpenPreferences;
+  final String secondaryActionLabel;
+  final VoidCallback onSecondaryAction;
+  final Key? scrollViewKey;
+  final Key? errorKey;
+  final Key? loadNextButtonKey;
+  final Key? showAllButtonKey;
+  final Key? secondaryActionButtonKey;
 
-  const FeedExclusionEmptyView({
-    required this.filterContext,
+  const ComicFilterEmptyView({
+    this.filterContext,
+    required this.titleText,
+    required this.subtitleText,
     required this.onShowAll,
-    required this.onOpenPreferences,
+    required this.secondaryActionLabel,
+    required this.onSecondaryAction,
+    this.scrollViewKey,
+    this.errorKey,
+    this.loadNextButtonKey,
+    this.showAllButtonKey,
+    this.secondaryActionButtonKey,
     super.key,
   });
 
@@ -124,22 +144,14 @@ class FeedExclusionEmptyView extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final iconColor = colors.onSurface.withValues(alpha: 0.55);
-    final totalLoadedCount = filterContext.totalLoadedCount;
-    final loadedPages = filterContext.loadedPages;
-    final maxPage = filterContext.maxPage;
-    final hasMorePages = filterContext.hasMorePages;
-    final isLoadingNextPage = filterContext.isLoadingNextPage;
-    final hasError = filterContext.loadNextPageError != null;
-    final titleText = maxPage > 1
-        ? '已加载 $loadedPages / $maxPage 页，共隐藏 $totalLoadedCount 项'
-        : '当前页已隐藏 $totalLoadedCount 项';
-    final subtitleText = hasMorePages
-        ? '当前页内容均被阅读偏好或过滤规则隐藏，可继续加载下一页、临时查看全部或调整偏好。'
-        : '已加载全部 $loadedPages / $maxPage 页，所有内容均被阅读偏好或过滤规则隐藏，可临时查看全部或调整偏好。';
+    final pagerContext = filterContext;
+    final hasMorePages = pagerContext?.hasMorePages ?? false;
+    final isLoadingNextPage = pagerContext?.isLoadingNextPage ?? false;
+    final hasError = pagerContext?.loadNextPageError != null;
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         return SingleChildScrollView(
-          key: feedExclusionEmptyViewKey,
+          key: scrollViewKey,
           physics: const AlwaysScrollableScrollPhysics(),
           child: ConstrainedBox(
             constraints: BoxConstraints(minHeight: constraints.maxHeight),
@@ -189,7 +201,7 @@ class FeedExclusionEmptyView extends StatelessWidget {
                         constraints: const BoxConstraints(maxWidth: 280),
                         child: Text(
                           '加载下一页失败，请检查网络后重试。',
-                          key: feedExclusionEmptyErrorKey,
+                          key: errorKey,
                           textAlign: TextAlign.center,
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: colors.error,
@@ -207,13 +219,13 @@ class FeedExclusionEmptyView extends StatelessWidget {
                             SizedBox(
                               width: double.infinity,
                               child: FilledButton(
-                                key: feedExclusionEmptyLoadNextKey,
+                                key: loadNextButtonKey,
                                 style: FilledButton.styleFrom(
                                   minimumSize: const Size(double.infinity, 44),
                                 ),
                                 onPressed: isLoadingNextPage
                                     ? null
-                                    : filterContext.onLoadNextPage,
+                                    : pagerContext?.onLoadNextPage,
                                 child: isLoadingNextPage
                                     ? const Row(
                                         mainAxisSize: MainAxisSize.min,
@@ -266,7 +278,7 @@ class FeedExclusionEmptyView extends StatelessWidget {
                             alignment: WrapAlignment.center,
                             children: [
                               FilledButton.tonal(
-                                key: feedExclusionEmptyShowAllKey,
+                                key: showAllButtonKey,
                                 style: FilledButton.styleFrom(
                                   minimumSize: const Size(88, 44),
                                 ),
@@ -274,12 +286,12 @@ class FeedExclusionEmptyView extends StatelessWidget {
                                 child: const Text('查看全部'),
                               ),
                               OutlinedButton(
-                                key: feedExclusionEmptyPreferencesKey,
+                                key: secondaryActionButtonKey,
                                 style: OutlinedButton.styleFrom(
                                   minimumSize: const Size(88, 44),
                                 ),
-                                onPressed: onOpenPreferences,
-                                child: const Text('调整偏好'),
+                                onPressed: onSecondaryAction,
+                                child: Text(secondaryActionLabel),
                               ),
                             ],
                           ),
@@ -293,6 +305,66 @@ class FeedExclusionEmptyView extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// Shared filter-empty recovery view rendered by [ComicPager.filterEmptyBuilder]
+/// (Updates / Ranking) or non-paginated feeds ([HomeScreen]) when all loaded
+/// items are hidden by feed exclusions.
+class FeedExclusionEmptyView extends StatelessWidget {
+  final ComicPagerFilterEmptyContext? filterContext;
+  final int? hiddenCount;
+  final VoidCallback onShowAll;
+  final VoidCallback onOpenPreferences;
+
+  const FeedExclusionEmptyView({
+    required ComicPagerFilterEmptyContext this.filterContext,
+    required this.onShowAll,
+    required this.onOpenPreferences,
+    super.key,
+  }) : hiddenCount = null;
+
+  const FeedExclusionEmptyView.nonPaginated({
+    required int this.hiddenCount,
+    required this.onShowAll,
+    required this.onOpenPreferences,
+    super.key,
+  }) : filterContext = null;
+
+  @override
+  Widget build(BuildContext context) {
+    final pagerContext = filterContext;
+    final String titleText;
+    final String subtitleText;
+    if (pagerContext != null) {
+      final totalLoadedCount = pagerContext.totalLoadedCount;
+      final loadedPages = pagerContext.loadedPages;
+      final maxPage = pagerContext.maxPage;
+      final hasMorePages = pagerContext.hasMorePages;
+      titleText = maxPage > 1
+          ? '已加载 $loadedPages / $maxPage 页，共隐藏 $totalLoadedCount 项'
+          : '当前页已隐藏 $totalLoadedCount 项';
+      subtitleText = hasMorePages
+          ? '当前页内容均被阅读偏好或过滤规则隐藏，可继续加载下一页、临时查看全部或调整偏好。'
+          : '已加载全部 $loadedPages / $maxPage 页，所有内容均被阅读偏好或过滤规则隐藏，可临时查看全部或调整偏好。';
+    } else {
+      final count = hiddenCount ?? 0;
+      titleText = '首页已隐藏 $count 项';
+      subtitleText = '当前首页内容均被阅读偏好或过滤规则隐藏，可临时查看全部或调整偏好。';
+    }
+    return ComicFilterEmptyView(
+      filterContext: pagerContext,
+      titleText: titleText,
+      subtitleText: subtitleText,
+      onShowAll: onShowAll,
+      secondaryActionLabel: '调整偏好',
+      onSecondaryAction: onOpenPreferences,
+      scrollViewKey: feedExclusionEmptyViewKey,
+      errorKey: feedExclusionEmptyErrorKey,
+      loadNextButtonKey: feedExclusionEmptyLoadNextKey,
+      showAllButtonKey: feedExclusionEmptyShowAllKey,
+      secondaryActionButtonKey: feedExclusionEmptyPreferencesKey,
     );
   }
 }

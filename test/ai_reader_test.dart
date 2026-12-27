@@ -275,7 +275,7 @@ void main() {
       expect(find.text('AI 翻译与上色'), findsOneWidget);
       expect(factoryCalls, 1);
       expect(createdClient!.colorStatusCalls, 1);
-      expect(createdClient!.translationStatusCalls, 0);
+      expect(createdClient!.translationStatusCalls, 1);
       expect(createdClient!.resultCalls, 0);
       expect(createdClient!.requestCalls, 0);
       expect(captured!.enabled, isFalse);
@@ -347,10 +347,11 @@ void main() {
         await tester.pumpAndSettle();
 
         // Enable translation -> queries status only, NEVER auto-calls request().
+        // (Panel open already performed 1 read-only status check.)
         await tester.tap(find.byKey(const ValueKey<String>('ai_switch_translation')));
         await tester.pumpAndSettle();
 
-        expect(client.translationStatusCalls, 1);
+        expect(client.translationStatusCalls, 2);
         expect(client.requestCalls, 0);
         expect(find.textContaining('剩余额度 80'), findsOneWidget);
         expect(find.textContaining('剩余额度 80 · 总页数 24 页 · 需要消耗 24'), findsOneWidget);
@@ -485,7 +486,10 @@ void main() {
         _FakeAiClient makeClient(int aid) {
           final client = _FakeAiClient(aid);
           client.onStatus = (AiKind kind, int call) async {
-            if (call <= 2) {
+            if (kind == AiKind.translation) {
+              return const <String, dynamic>{'state': 'none'};
+            }
+            if (call <= 3) {
               return const <String, dynamic>{
                 'state': 'running',
                 'pages': 4,
@@ -566,8 +570,8 @@ void main() {
         await tester.pump(const Duration(milliseconds: 10));
 
         final client401 = clients[401]!;
-        // 1 read-only check on panel open (zero result/polling) + 1 check on enabling color switch.
-        expect(client401.statusCalls, 2);
+        // 2 read-only checks on panel open (tr+color, zero result/polling) + 1 check on enabling color switch.
+        expect(client401.statusCalls, 3);
         expect(client401.resultCalls, 1);
         expect(latest!.colorPages.length, 2);
 

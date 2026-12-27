@@ -14,7 +14,7 @@ const _positionNames = {
 const _propertyName = "reader_slider_position";
 late ReaderSliderPosition _readerSliderPosition;
 
-Future initReaderSliderPosition() async {
+Future<void> initReaderSliderPosition() async {
   _readerSliderPosition = parseEnumValue(
     await methods.loadProperty(k: _propertyName),
     ReaderSliderPosition.values,
@@ -24,8 +24,16 @@ Future initReaderSliderPosition() async {
 
 ReaderSliderPosition get currentReaderSliderPosition => _readerSliderPosition;
 
+String readerSliderPositionName(ReaderSliderPosition position) =>
+    _positionNames[position] ?? "";
+
 String get currentReaderSliderPositionName =>
-    _positionNames[_readerSliderPosition] ?? "";
+    readerSliderPositionName(_readerSliderPosition);
+
+Future<void> setReaderSliderPosition(ReaderSliderPosition value) async {
+  _readerSliderPosition = value;
+  await methods.saveProperty(k: _propertyName, v: '$value');
+}
 
 Future<void> chooseReaderSliderPosition(BuildContext context) async {
   await chooseAndSaveEnumConfig<ReaderSliderPosition>(
