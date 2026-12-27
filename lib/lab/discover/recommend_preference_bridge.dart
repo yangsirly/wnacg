@@ -238,6 +238,107 @@ BridgeSessionSnapshot defaultBridgeSessionReader() {
   );
 }
 
+class _BridgeControllerSignature {
+  final bool isEnabled;
+  final int styleEpoch;
+  final Object? storageIssue;
+  final Object storedState;
+  final Object? ranking;
+
+  const _BridgeControllerSignature({
+    required this.isEnabled,
+    required this.styleEpoch,
+    required this.storageIssue,
+    required this.storedState,
+    required this.ranking,
+  });
+
+  factory _BridgeControllerSignature.capture(
+    TagRecommendController controller,
+  ) {
+    final snapshot = controller.snapshot;
+    return _BridgeControllerSignature(
+      isEnabled: snapshot.isEnabled,
+      styleEpoch: controller.styleEpoch,
+      storageIssue: snapshot.storageIssue,
+      storedState: snapshot.stored,
+      ranking: snapshot.ranking,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    return other is _BridgeControllerSignature &&
+        other.isEnabled == isEnabled &&
+        other.styleEpoch == styleEpoch &&
+        identical(other.storageIssue, storageIssue) &&
+        identical(other.storedState, storedState) &&
+        identical(other.ranking, ranking);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    isEnabled,
+    styleEpoch,
+    identityHashCode(storageIssue),
+    identityHashCode(storedState),
+    identityHashCode(ranking),
+  );
+}
+
+class _BridgeSessionSignal {
+  final String origin;
+  final bool isLoggedIn;
+  final int loginSessionVersion;
+  final String customKey;
+  final String? accountScope;
+  final bool isVerifying;
+  final bool suspended;
+  final bool allowed;
+
+  const _BridgeSessionSignal({
+    required this.origin,
+    required this.isLoggedIn,
+    required this.loginSessionVersion,
+    required this.customKey,
+    required this.accountScope,
+    required this.isVerifying,
+    required this.suspended,
+    required this.allowed,
+  });
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    return other is _BridgeSessionSignal &&
+        other.origin == origin &&
+        other.isLoggedIn == isLoggedIn &&
+        other.loginSessionVersion == loginSessionVersion &&
+        other.customKey == customKey &&
+        other.accountScope == accountScope &&
+        other.isVerifying == isVerifying &&
+        other.suspended == suspended &&
+        other.allowed == allowed;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    origin,
+    isLoggedIn,
+    loginSessionVersion,
+    customKey,
+    accountScope,
+    isVerifying,
+    suspended,
+    allowed,
+  );
+}
+
 /// Read-only local bridge exposing active Recommend excluded tags, active style
 /// tag weights, and dismissed work IDs to Discover filtering and ranking.
 ///
@@ -247,7 +348,7 @@ BridgeSessionSnapshot defaultBridgeSessionReader() {
 /// - Zero network requests and zero background timers.
 /// - Automatically returns [BridgedRecommendPreferences.empty] whenever
 ///   Recommend is disabled, reset, corrupt, or switched across account sessions.
-class RecommendPreferenceBridge {
+class RecommendPreferenceBridge extends ChangeNotifier {
   final TagRecommendController _controller;
   final DiscoveryStateStore _discoveryStateStore;
   final BridgeSessionSnapshot Function() _sessionReader;
@@ -261,7 +362,10 @@ class RecommendPreferenceBridge {
   bool _suspendedForSessionSwitch = false;
   int _lastObservedStyleEpoch = -1;
   bool _lastObservedEnabled = false;
+  _BridgeControllerSignature? _lastControllerSignature;
   bool _listenersAttached = false;
+  bool _disposed = false;
+  _BridgeSessionSignal? _lastSessionSignal;
 
   RecommendPreferenceBridge({
     TagRecommendController? controller,
@@ -275,6 +379,17 @@ class RecommendPreferenceBridge {
     _attachListeners();
   }
 
+  /// Reactive listenable emitting whenever bridged preferences or session
+  /// boundary state change.
+  Listenable get changes => this;
+
+  void _notifySafe() {
+    if (_disposed) {
+      return;
+    }
+    notifyListeners();
+  }
+
   void _attachListeners() {
     if (_listenersAttached) {
       return;
@@ -282,26 +397,35 @@ class RecommendPreferenceBridge {
     _listenersAttached = true;
     _lastObservedStyleEpoch = _controller.styleEpoch;
     _lastObservedEnabled = _controller.isEnabled;
+    _lastControllerSignature = _BridgeControllerSignature.capture(_controller);
     _controller.addListener(_onControllerChanged);
+    DiscoveryStateStore.changes.addListener(_onDiscoveryStateChanged);
     if (_subscribeGlobalEvents) {
       login_config.loginEvent.addListener(_onSessionEvent);
       host_config.hostEvent.addListener(_onSessionEvent);
     }
   }
 
+  @override
   void dispose() {
-    if (!_listenersAttached) {
+    if (_disposed) {
       return;
     }
-    _listenersAttached = false;
-    _controller.removeListener(_onControllerChanged);
-    if (_subscribeGlobalEvents) {
-      login_config.loginEvent.removeListener(_onSessionEvent);
-      host_config.hostEvent.removeListener(_onSessionEvent);
+    _disposed = true;
+    if (_listenersAttached) {
+      _listenersAttached = false;
+      _controller.removeListener(_onControllerChanged);
+      DiscoveryStateStore.changes.removeListener(_onDiscoveryStateChanged);
+      if (_subscribeGlobalEvents) {
+        login_config.loginEvent.removeListener(_onSessionEvent);
+        host_config.hostEvent.removeListener(_onSessionEvent);
+      }
     }
+    super.dispose();
   }
 
   void _onControllerChanged() {
+    final nextSignature = _BridgeControllerSignature.capture(_controller);
     final enabled = _controller.isEnabled;
     final styleEpoch = _controller.styleEpoch;
     if (!enabled) {
@@ -313,16 +437,43 @@ class RecommendPreferenceBridge {
       _boundCustomKey = '';
       _boundAccountScope = null;
       _suspendedForSessionSwitch = false;
+      _lastSessionSignal = null;
     } else if (!_lastObservedEnabled || styleEpoch != _lastObservedStyleEpoch) {
       // Explicit enable or style mutation in the current session re-binds.
       _bindCurrentSession();
+      _lastSessionSignal = null;
     }
     _lastObservedEnabled = enabled;
     _lastObservedStyleEpoch = styleEpoch;
+    if (nextSignature == _lastControllerSignature) {
+      return;
+    }
+    _lastControllerSignature = nextSignature;
+    _notifySafe();
+  }
+
+  void _onDiscoveryStateChanged() {
+    _notifySafe();
   }
 
   void _onSessionEvent() {
-    _evaluateSessionBoundary();
+    final current = _sessionReader();
+    final allowed = _evaluateSessionBoundaryFor(current);
+    final signal = _BridgeSessionSignal(
+      origin: current.origin,
+      isLoggedIn: current.isLoggedIn,
+      loginSessionVersion: current.loginSessionVersion,
+      customKey: current.customKey,
+      accountScope: _normalizeAccountScope(current.accountScope),
+      isVerifying: current.isVerifying,
+      suspended: _suspendedForSessionSwitch,
+      allowed: allowed,
+    );
+    if (signal == _lastSessionSignal) {
+      return;
+    }
+    _lastSessionSignal = signal;
+    _notifySafe();
   }
 
   void _bindCurrentSession() {
@@ -347,10 +498,25 @@ class RecommendPreferenceBridge {
   }
 
   bool _evaluateSessionBoundary() {
+    final current = _sessionReader();
+    final allowed = _evaluateSessionBoundaryFor(current);
+    _lastSessionSignal = _BridgeSessionSignal(
+      origin: current.origin,
+      isLoggedIn: current.isLoggedIn,
+      loginSessionVersion: current.loginSessionVersion,
+      customKey: current.customKey,
+      accountScope: _normalizeAccountScope(current.accountScope),
+      isVerifying: current.isVerifying,
+      suspended: _suspendedForSessionSwitch,
+      allowed: allowed,
+    );
+    return allowed;
+  }
+
+  bool _evaluateSessionBoundaryFor(BridgeSessionSnapshot current) {
     if (_suspendedForSessionSwitch) {
       return false;
     }
-    final current = _sessionReader();
     if (current.isVerifying) {
       // Transient LoginState.logging verification: fail closed without
       // latching suspension so the same account resumes once verified.
@@ -442,6 +608,7 @@ class RecommendPreferenceBridge {
   /// storage writes (such as cloud sync or local backup restore).
   Future<void> reloadDiscoveryStateAfterExternalStorageWrite() async {
     await _discoveryStateStore.reloadAfterExternalStorageWrite();
+    _notifySafe();
   }
 
   /// Loads the current read-only snapshot of bridged Recommend preferences.

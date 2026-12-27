@@ -19,7 +19,11 @@ import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/backend/cache.dart' as image_cache;
 import 'package:wnacg/backend/downloads.dart' show downloadStatusSuccess;
 import 'package:wnacg/backend/history.dart' as reader_history;
-import 'package:wnacg/backend/offline.dart' show OfflineDownloadImageException;
+import 'package:wnacg/backend/offline.dart'
+    show
+        OfflineDownloadImageException,
+        isOfflineDownloadImageUri,
+        resolveOfflineDownloadImage;
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/translation_visibility.dart';
@@ -2289,48 +2293,52 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
   }
 
   Widget _buildAiFailureDock() {
-    final aiState = AiReaderScope.of(context);
-    if (aiState == null || aiState.pageFailures.isEmpty) {
-      return const SizedBox.shrink();
-    }
-    return ValueListenableBuilder<int>(
-      valueListenable: _currentNotifier,
-      builder: (BuildContext context, int current, Widget? _) {
-        final pages = widget.pagesResult.pages;
-        if (pages.isEmpty) return const SizedBox.shrink();
-        final options = _currentPageOptions();
-        String? failingUrl;
-        for (final option in options) {
-          if (aiState.failuresFor(option.url).isNotEmpty) {
-            failingUrl = option.url;
-            break;
-          }
+    return Builder(
+      builder: (BuildContext dockContext) {
+        final aiState = AiReaderScope.of(dockContext);
+        if (aiState == null || aiState.pageFailures.isEmpty) {
+          return const SizedBox.shrink();
         }
-        if (failingUrl == null) {
-          final idx = current.clamp(0, pages.length - 1).toInt();
-          final url = pages[idx].url;
-          if (aiState.failuresFor(url).isNotEmpty) {
-            failingUrl = url;
-          }
-        }
-        if (failingUrl == null) return const SizedBox.shrink();
-        return SafeArea(
-          top: _fullScreen,
-          bottom: false,
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: Padding(
-              key: const ValueKey<String>('reader_ai_failure_dock'),
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 420),
-                child: ReaderPressZoomExclude(
-                  controller: _pressZoomController,
-                  child: AiPageFailureNotice(url: failingUrl),
+        return ValueListenableBuilder<int>(
+          valueListenable: _currentNotifier,
+          builder: (BuildContext context, int current, Widget? _) {
+            final pages = widget.pagesResult.pages;
+            if (pages.isEmpty) return const SizedBox.shrink();
+            final options = _currentPageOptions();
+            String? failingUrl;
+            for (final option in options) {
+              if (aiState.failuresFor(option.url).isNotEmpty) {
+                failingUrl = option.url;
+                break;
+              }
+            }
+            if (failingUrl == null) {
+              final idx = current.clamp(0, pages.length - 1).toInt();
+              final url = pages[idx].url;
+              if (aiState.failuresFor(url).isNotEmpty) {
+                failingUrl = url;
+              }
+            }
+            if (failingUrl == null) return const SizedBox.shrink();
+            return SafeArea(
+              top: _fullScreen,
+              bottom: false,
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: Padding(
+                  key: const ValueKey<String>('reader_ai_failure_dock'),
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 420),
+                    child: ReaderPressZoomExclude(
+                      controller: _pressZoomController,
+                      child: AiPageFailureNotice(url: failingUrl),
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     );
@@ -3055,14 +3063,36 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     _pressZoomController.cancel(immediate: true);
     _settingsOpen = true;
     int? targetPage;
-    final initialPage = (_currentNotifier.value + 1).clamp(1, pageCount);
+    final initialPageIndex = _currentNotifier.value.clamp(0, pageCount - 1);
+    final bookmarkedIndices = Set<int>.unmodifiable(_bookmarkedPageIndices);
+    String currentHost;
     try {
-      targetPage = await showDialog<int>(
+      currentHost = host_config.host;
+    } catch (_) {
+      currentHost = '';
+    }
+    try {
+      targetPage = await showReaderDarkBottomSheet<int>(
         context: context,
-        builder: (BuildContext dialogContext) {
-          return _ReaderPageJumpDialog(
-            initialPage: initialPage,
-            pageCount: pageCount,
+        isScrollControlled: true,
+        builder: (BuildContext sheetContext) {
+          final size = MediaQuery.sizeOf(sheetContext);
+          final isLandscape = size.width > size.height;
+          return DraggableScrollableSheet(
+            expand: false,
+            initialChildSize: isLandscape ? 0.88 : 0.78,
+            minChildSize: isLandscape ? 0.55 : 0.45,
+            maxChildSize: 0.94,
+            builder: (BuildContext context, ScrollController scrollController) {
+              return _ReaderThumbnailGridSheet(
+                pages: widget.pagesResult.pages,
+                initialPageIndex: initialPageIndex,
+                bookmarkedPageIndices: bookmarkedIndices,
+                scrollController: scrollController,
+                host: currentHost,
+                networkPolicy: feedNetwork,
+              );
+            },
           );
         },
       );
@@ -3726,6 +3756,7 @@ class _SettingPanelState extends State<_SettingPanel>
   bool _dirtyDimOpacity = false;
   bool _dirtyCustomBrightness = false;
   bool _dirtyWarmStrength = false;
+  bool _dirtyCustomColorFilter = false;
 
   @override
   void initState() {
@@ -3807,6 +3838,9 @@ class _SettingPanelState extends State<_SettingPanel>
     }
     if (_dirtyWarmStrength) {
       unawaited(commitReaderFilterWarmStrength().catchError((_) {}));
+    }
+    if (_dirtyCustomColorFilter) {
+      unawaited(commitReaderFilterCustomRgba().catchError((_) {}));
     }
     super.dispose();
   }
@@ -4662,6 +4696,22 @@ class _SettingPanelState extends State<_SettingPanel>
             if (mounted) setState(() {});
           },
         ),
+      _switchTile(
+        key: const ValueKey<String>(
+          'reader_setting_custom_color_filter_enabled',
+        ),
+        icon: Icons.palette_outlined,
+        title: "自定义滤镜",
+        subtitle: "自定义 RGBA 颜色叠加与混合模式（仅作用于漫画页面）",
+        value: readerFilterCustomEnabled,
+        onChanged: (v) async {
+          final future = setReaderFilterCustomEnabled(v);
+          if (mounted) setState(() {});
+          await future;
+          if (mounted) setState(() {});
+        },
+      ),
+      if (readerFilterCustomEnabled) _buildCustomColorFilterCard(),
       if (capabilities.showReaderTrim) ...[
         if (capabilities.showContinuousScrollSection)
           const ReaderTrimSetting()
@@ -5589,6 +5639,221 @@ class _SettingPanelState extends State<_SettingPanel>
           ),
       ],
     ];
+  }
+
+  Widget _buildCustomColorFilterCard() {
+    final r = readerFilterCustomRed;
+    final g = readerFilterCustomGreen;
+    final b = readerFilterCustomBlue;
+    final a = readerFilterCustomAlpha;
+    final blendMode = readerFilterCustomBlendMode;
+    final swatchColor = Color.fromARGB(a, r, g, b);
+
+    Widget channelSlider({
+      required Key key,
+      required String label,
+      required int value,
+      required Color accent,
+      required ValueChanged<int> onPreview,
+      required Future<void> Function(int) onCommit,
+    }) {
+      return Row(
+        children: [
+          SizedBox(
+            width: 56,
+            child: Text(
+              label,
+              style: const TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+          ),
+          Expanded(
+            child: SliderTheme(
+              data: Theme.of(context).sliderTheme.copyWith(
+                activeTrackColor: accent,
+                thumbColor: accent,
+                overlayColor: accent.withValues(alpha: 0.22),
+              ),
+              child: Slider(
+                key: key,
+                min: readerFilterCustomChannelMin.toDouble(),
+                max: readerFilterCustomChannelMax.toDouble(),
+                divisions:
+                    readerFilterCustomChannelMax - readerFilterCustomChannelMin,
+                value: value
+                    .clamp(
+                      readerFilterCustomChannelMin,
+                      readerFilterCustomChannelMax,
+                    )
+                    .toDouble(),
+                onChanged: (next) {
+                  _dirtyCustomColorFilter = true;
+                  onPreview(next.round());
+                  if (mounted) setState(() {});
+                },
+                onChangeEnd: (next) async {
+                  _dirtyCustomColorFilter = false;
+                  await onCommit(next.round());
+                  if (mounted) setState(() {});
+                },
+              ),
+            ),
+          ),
+          SizedBox(
+            width: 34,
+            child: Text(
+              '$value',
+              textAlign: TextAlign.end,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 13,
+                fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
+      child: Material(
+        key: const ValueKey<String>('reader_setting_custom_color_filter_card'),
+        color: const Color(0xFF242428),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: const BorderSide(color: Colors.white12),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    key: const ValueKey<String>(
+                      'reader_custom_color_filter_swatch',
+                    ),
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF3A3A40),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.white24),
+                    ),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: swatchColor,
+                        borderRadius: BorderRadius.circular(7),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'RGBA($r, $g, $b, $a)',
+                          key: const ValueKey<String>(
+                            'reader_custom_color_filter_summary',
+                          ),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            fontFeatures: <FontFeature>[
+                              FontFeature.tabularFigures(),
+                            ],
+                          ),
+                        ),
+                        Text(
+                          '混合模式：${blendMode.label}',
+                          style: const TextStyle(
+                            color: Colors.white60,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    key: const ValueKey<String>(
+                      'reader_custom_color_filter_reset',
+                    ),
+                    onPressed: () async {
+                      _dirtyCustomColorFilter = false;
+                      await resetReaderFilterCustomRgba();
+                      if (mounted) setState(() {});
+                    },
+                    child: const Text('重置'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              channelSlider(
+                key: const ValueKey<String>('reader_custom_color_filter_r'),
+                label: '红 R',
+                value: r,
+                accent: const Color(0xFFFF6B6B),
+                onPreview: (v) => previewReaderFilterCustomRgba(r: v),
+                onCommit: (v) => commitReaderFilterCustomRgba(r: v),
+              ),
+              channelSlider(
+                key: const ValueKey<String>('reader_custom_color_filter_g'),
+                label: '绿 G',
+                value: g,
+                accent: const Color(0xFF51CF66),
+                onPreview: (v) => previewReaderFilterCustomRgba(g: v),
+                onCommit: (v) => commitReaderFilterCustomRgba(g: v),
+              ),
+              channelSlider(
+                key: const ValueKey<String>('reader_custom_color_filter_b'),
+                label: '蓝 B',
+                value: b,
+                accent: const Color(0xFF5C9EFF),
+                onPreview: (v) => previewReaderFilterCustomRgba(b: v),
+                onCommit: (v) => commitReaderFilterCustomRgba(b: v),
+              ),
+              channelSlider(
+                key: const ValueKey<String>('reader_custom_color_filter_a'),
+                label: '透明 A',
+                value: a,
+                accent: Colors.white,
+                onPreview: (v) => previewReaderFilterCustomRgba(a: v),
+                onCommit: (v) => commitReaderFilterCustomRgba(a: v),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                '混合模式',
+                style: TextStyle(color: Colors.white70, fontSize: 12),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final mode in ReaderCustomColorBlendMode.values)
+                    ChoiceChip(
+                      key: ValueKey<String>(
+                        'reader_custom_color_blend_${mode.name}',
+                      ),
+                      label: Text(mode.label),
+                      selected: blendMode == mode,
+                      onSelected: (selected) async {
+                        if (!selected) return;
+                        await setReaderFilterCustomBlendMode(mode);
+                        if (mounted) setState(() {});
+                      },
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _inlineLabel(String title) {
@@ -7427,9 +7692,7 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
     ImageProvider<Object> provider, {
     bool force = false,
   }) {
-    if (!force &&
-        _dimensionStream != null &&
-        _dimensionProvider == provider) {
+    if (!force && _dimensionStream != null && _dimensionProvider == provider) {
       return;
     }
     _detachDimensionStream();
@@ -7595,126 +7858,690 @@ class _ReaderGalleryPageImageState extends State<_ReaderGalleryPageImage> {
   }
 }
 
-class _ReaderPageJumpDialog extends StatefulWidget {
-  final int initialPage;
-  final int pageCount;
+class _ReaderThumbnailGridSheet extends StatefulWidget {
+  final List<ComicPage> pages;
+  final int initialPageIndex;
+  final Set<int> bookmarkedPageIndices;
+  final ScrollController scrollController;
+  final String host;
+  final FeedNetworkPolicy networkPolicy;
 
-  const _ReaderPageJumpDialog({
-    required this.initialPage,
-    required this.pageCount,
+  const _ReaderThumbnailGridSheet({
+    required this.pages,
+    required this.initialPageIndex,
+    required this.bookmarkedPageIndices,
+    required this.scrollController,
+    required this.host,
+    required this.networkPolicy,
   });
 
   @override
-  State<_ReaderPageJumpDialog> createState() => _ReaderPageJumpDialogState();
+  State<_ReaderThumbnailGridSheet> createState() =>
+      _ReaderThumbnailGridSheetState();
 }
 
-class _ReaderPageJumpDialogState extends State<_ReaderPageJumpDialog> {
-  late final TextEditingController _controller;
+class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
+  static const int _maxConcurrentFetches = 2;
+  static const int _maxDecodeWidth = 360;
+  static const double _gridSpacing = 8.0;
+  static const double _gridHorizontalPadding = 16.0;
+  static const double _tileAspectRatio = 3.0 / 4.0;
+
+  late final TextEditingController _jumpController;
+  final Map<int, String> _resolvedPaths = <int, String>{};
+  final Set<int> _diskChecked = <int>{};
+  final Set<int> _diskChecking = <int>{};
+  final Set<int> _failedIndices = <int>{};
+  final Set<int> _manualPendingIndices = <int>{};
+  final Set<int> _manualRequestedIndices = <int>{};
+  final Map<int, image_cache.ImageRequestCancelToken> _inFlight =
+      <int, image_cache.ImageRequestCancelToken>{};
+  final Set<int> _visibleIndices = <int>{};
+
+  int _lastCrossAxisCount = 3;
+  double _lastTileWidth = 100.0;
+  bool _didInitialScroll = false;
+  bool _viewportUpdateScheduled = false;
+
+  bool get _canAutoFetchOnline {
+    final kind = widget.networkPolicy.kind;
+    if (kind == FeedNetworkKind.offline) {
+      return false;
+    }
+    if (kind == FeedNetworkKind.mobile &&
+        !widget.networkPolicy.allowMobilePreload) {
+      return false;
+    }
+    return true;
+  }
 
   @override
   void initState() {
     super.initState();
-    final initialText = '${widget.initialPage}';
-    _controller = TextEditingController(text: initialText)
-      ..selection = TextSelection(
-        baseOffset: 0,
-        extentOffset: initialText.length,
-      );
+    _jumpController = TextEditingController();
+    widget.scrollController.addListener(_onScroll);
+    widget.networkPolicy.addListener(_onNetworkPolicyChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _scrollToInitialPage();
+      _updateVisibleWindow();
+    });
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    widget.scrollController.removeListener(_onScroll);
+    widget.networkPolicy.removeListener(_onNetworkPolicyChanged);
+    for (final token in _inFlight.values) {
+      token.cancel();
+    }
+    _inFlight.clear();
+    _jumpController.dispose();
     super.dispose();
   }
 
-  void _submit() {
-    final parsed = int.tryParse(_controller.text.trim());
+  void _onNetworkPolicyChanged() {
+    if (!mounted) return;
+    if (_canAutoFetchOnline && _manualPendingIndices.isNotEmpty) {
+      setState(() {
+        _manualPendingIndices.clear();
+      });
+      _fillNetworkSlots();
+    }
+  }
+
+  void _onScroll() {
+    if (!mounted || _viewportUpdateScheduled) return;
+    _viewportUpdateScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _viewportUpdateScheduled = false;
+      if (!mounted) return;
+      _updateVisibleWindow();
+    });
+  }
+
+  void _scrollToInitialPage() {
+    if (_didInitialScroll || !widget.scrollController.hasClients) return;
+    _didInitialScroll = true;
+    final pageCount = widget.pages.length;
+    if (pageCount <= 0) return;
+    final position = widget.scrollController.position;
+    if (!position.hasViewportDimension || position.maxScrollExtent <= 0) {
+      return;
+    }
+    final columns = _lastCrossAxisCount;
+    final tileHeight = _lastTileWidth / _tileAspectRatio;
+    final rowExtent = tileHeight + _gridSpacing;
+    final targetRow = widget.initialPageIndex ~/ columns;
+    final centeredOffset =
+        targetRow * rowExtent - (position.viewportDimension - tileHeight) / 2;
+    final clampedOffset = centeredOffset.clamp(0.0, position.maxScrollExtent);
+    if ((position.pixels - clampedOffset).abs() > 1.0) {
+      widget.scrollController.jumpTo(clampedOffset);
+    }
+  }
+
+  void _updateVisibleWindow() {
+    final pageCount = widget.pages.length;
+    if (pageCount <= 0) return;
+
+    var firstIndex = 0;
+    var lastIndex = math.min(pageCount - 1, _lastCrossAxisCount * 4 - 1);
+    if (widget.scrollController.hasClients) {
+      final position = widget.scrollController.position;
+      if (position.hasViewportDimension) {
+        final columns = _lastCrossAxisCount;
+        final tileHeight = _lastTileWidth / _tileAspectRatio;
+        final rowExtent = tileHeight + _gridSpacing;
+        if (rowExtent > 0) {
+          final totalRows = (pageCount + columns - 1) ~/ columns;
+          final firstRow = math.max(0, (position.pixels / rowExtent).floor());
+          final lastRow = math.min(
+            totalRows - 1,
+            ((position.pixels + position.viewportDimension) / rowExtent).ceil(),
+          );
+          firstIndex = firstRow * columns;
+          lastIndex = math.min(pageCount - 1, (lastRow + 1) * columns - 1);
+        }
+      }
+    }
+
+    _visibleIndices
+      ..clear()
+      ..addAll(
+        Iterable<int>.generate(
+          math.max(0, lastIndex - firstIndex + 1),
+          (offset) => firstIndex + offset,
+        ),
+      );
+
+    // Cancelling a cache waiter cannot abort an active HTTP download.
+    // Keep both slots occupied until completion, then refill from this window.
+    for (final index in _visibleIndices) {
+      _ensureTileResolved(index);
+    }
+    _fillNetworkSlots();
+  }
+
+  void _ensureTileResolved(int index) {
+    if (index < 0 || index >= widget.pages.length) return;
+    if (_resolvedPaths.containsKey(index) ||
+        _diskChecking.contains(index) ||
+        _inFlight.containsKey(index)) {
+      return;
+    }
+    final url = widget.pages[index].url;
+    if (isOfflineDownloadImageUri(url)) {
+      _diskChecking.add(index);
+      unawaited(_resolveOfflineTile(index, url));
+      return;
+    }
+    if (!_diskChecked.contains(index)) {
+      _diskChecking.add(index);
+      unawaited(_lookupDiskCacheTile(index, url));
+    }
+  }
+
+  Future<void> _resolveOfflineTile(int index, String url) async {
+    try {
+      final result = await resolveOfflineDownloadImage(
+        url,
+        decodeDimensions: false,
+      );
+      if (!mounted) return;
+      setState(() {
+        _diskChecking.remove(index);
+        _diskChecked.add(index);
+        _failedIndices.remove(index);
+        _resolvedPaths[index] = result.localPath;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _diskChecking.remove(index);
+        _diskChecked.add(index);
+        _failedIndices.add(index);
+      });
+    }
+  }
+
+  Future<void> _lookupDiskCacheTile(int index, String url) async {
+    CacheImageResult? cached;
+    if (widget.host.isNotEmpty) {
+      cached = await image_cache.lookupCachedImage(
+        host: widget.host,
+        url: url,
+        ignoreFormat: true,
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _diskChecking.remove(index);
+      _diskChecked.add(index);
+      if (cached != null) {
+        _failedIndices.remove(index);
+        _manualPendingIndices.remove(index);
+        _resolvedPaths[index] = cached.localPath;
+      } else if (!_canAutoFetchOnline &&
+          !_manualRequestedIndices.contains(index)) {
+        _manualPendingIndices.add(index);
+      }
+    });
+    if (cached == null) {
+      _fillNetworkSlots();
+    }
+  }
+
+  void _requestManualTileLoad(int index) {
+    if (index < 0 || index >= widget.pages.length) return;
+    final url = widget.pages[index].url;
+    if (isOfflineDownloadImageUri(url)) {
+      _failedIndices.remove(index);
+      _ensureTileResolved(index);
+      return;
+    }
+    setState(() {
+      _failedIndices.remove(index);
+      _manualPendingIndices.remove(index);
+      _manualRequestedIndices.add(index);
+      _diskChecked.add(index);
+    });
+    _fillNetworkSlots();
+  }
+
+  void _fillNetworkSlots() {
+    if (!mounted || widget.host.isEmpty) return;
+    for (final index in _visibleIndices) {
+      if (_inFlight.length >= _maxConcurrentFetches) return;
+      if (_resolvedPaths.containsKey(index) ||
+          _inFlight.containsKey(index) ||
+          _failedIndices.contains(index) ||
+          !_diskChecked.contains(index)) {
+        continue;
+      }
+      final url = widget.pages[index].url;
+      if (isOfflineDownloadImageUri(url)) continue;
+      final allowed =
+          _canAutoFetchOnline || _manualRequestedIndices.contains(index);
+      if (!allowed) continue;
+
+      final token = image_cache.ImageRequestCancelToken();
+      _inFlight[index] = token;
+      unawaited(_fetchOnlineTile(index, url, token));
+    }
+  }
+
+  Future<void> _fetchOnlineTile(
+    int index,
+    String url,
+    image_cache.ImageRequestCancelToken token,
+  ) async {
+    try {
+      final result = await image_cache.cacheImage(
+        host: widget.host,
+        url: url,
+        ignoreFormat: true,
+        priority: image_cache.ImageLoadPriority.visible,
+        cancelToken: token,
+      );
+      if (!mounted || token.isCancelled) return;
+      setState(() {
+        _failedIndices.remove(index);
+        _manualPendingIndices.remove(index);
+        _resolvedPaths[index] = result.localPath;
+      });
+    } on image_cache.ImageRequestCancelledException {
+      // Cancelled due to scroll or sheet dismiss; allow future retry.
+    } catch (_) {
+      if (!mounted || token.isCancelled) return;
+      setState(() {
+        _failedIndices.add(index);
+      });
+    } finally {
+      if (identical(_inFlight[index], token)) {
+        _inFlight.remove(index);
+      }
+      if (mounted) {
+        _fillNetworkSlots();
+      }
+    }
+  }
+
+  void _submitNumericJump() {
+    final parsed = int.tryParse(_jumpController.text.trim());
     if (parsed == null) {
       Navigator.of(context).pop();
       return;
     }
-    Navigator.of(context).pop(parsed.clamp(1, widget.pageCount));
+    Navigator.of(context).pop(parsed.clamp(1, widget.pages.length));
+  }
+
+  int _computeCrossAxisCount(double width, bool isLandscape) {
+    if (!isLandscape) return 3;
+    if (width >= 720) return 5;
+    if (width >= 520) return 4;
+    return 3;
+  }
+
+  Widget _buildThumbnailTile({
+    required BuildContext context,
+    required int index,
+    required double tileLogicalWidth,
+    required double dpr,
+    required ColorScheme scheme,
+  }) {
+    final isCurrent = index == widget.initialPageIndex;
+    final isBookmarked = widget.bookmarkedPageIndices.contains(index);
+    final localPath = _resolvedPaths[index];
+    final isManualPending = _manualPendingIndices.contains(index);
+    final isFailed = _failedIndices.contains(index);
+    final isLoading =
+        _inFlight.containsKey(index) || _diskChecking.contains(index);
+
+    final decodeWidth = math.min(
+      _maxDecodeWidth,
+      (tileLogicalWidth * dpr).round().clamp(1, _maxDecodeWidth),
+    );
+    final decodeHeight = (decodeWidth / _tileAspectRatio).round();
+
+    Widget content;
+    if (localPath != null) {
+      content = Image(
+        image: ResizeImage.resizeIfNeeded(
+          decodeWidth,
+          decodeHeight,
+          FileImage(File(localPath)),
+        ),
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.low,
+        errorBuilder: (_, _, _) => const Center(
+          child: Icon(
+            Icons.broken_image_outlined,
+            color: Colors.white38,
+            size: 24,
+          ),
+        ),
+      );
+    } else if (isManualPending || isFailed) {
+      content = Center(
+        child: Tooltip(
+          message: isFailed ? '点击重试加载缩略图' : '流量网络下点击加载缩略图',
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              key: ValueKey<String>('reader_thumbnail_load_$index'),
+              borderRadius: BorderRadius.circular(22),
+              onTap: () => _requestManualTileLoad(index),
+              child: SizedBox(
+                width: 44,
+                height: 44,
+                child: Icon(
+                  isFailed
+                      ? Icons.refresh_rounded
+                      : Icons.cloud_download_outlined,
+                  color: Colors.white60,
+                  size: 24,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    } else if (isLoading) {
+      content = const Center(
+        child: SizedBox(
+          width: 18,
+          height: 18,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+      );
+    } else {
+      content = const Center(
+        child: Icon(Icons.image_outlined, color: Colors.white24, size: 24),
+      );
+    }
+
+    return Semantics(
+      button: true,
+      selected: isCurrent,
+      label:
+          '第 ${index + 1} 页${isCurrent ? '，当前页' : ''}${isBookmarked ? '，已加书签' : ''}',
+      child: Material(
+        color: const Color(0xFF2A2A2C),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: isCurrent
+              ? BorderSide(color: scheme.primary, width: 2)
+              : const BorderSide(color: Colors.white12, width: 1),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: ValueKey<String>('reader_thumbnail_tile_$index'),
+          onTap: () => Navigator.of(context).pop(index + 1),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              content,
+              if (isCurrent)
+                Positioned(
+                  top: 6,
+                  left: 6,
+                  child: Container(
+                    key: ValueKey<String>(
+                      'reader_thumbnail_current_badge_$index',
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: scheme.primary,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      '当前',
+                      style: TextStyle(
+                        color: scheme.onPrimary,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              if (isBookmarked)
+                Positioned(
+                  top: 4,
+                  right: 4,
+                  child: Icon(
+                    Icons.bookmark,
+                    key: ValueKey<String>('reader_thumbnail_bookmark_$index'),
+                    color: Colors.amber,
+                    size: 18,
+                    shadows: const <Shadow>[
+                      Shadow(color: Color(0xAA000000), blurRadius: 4),
+                    ],
+                  ),
+                ),
+              Positioned(
+                bottom: 6,
+                right: 6,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xD90E0E10),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    '${index + 1}',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final sheetTheme = buildReaderDarkSheetTheme(Theme.of(context));
-    return Theme(
-      data: sheetTheme,
-      child: AlertDialog(
-        key: const ValueKey<String>('reader_page_jump_dialog'),
-        backgroundColor: const Color(0xFF1E1E22),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        title: const Text(
-          '跳转页码',
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 17,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              '请输入页码（1 - ${widget.pageCount}）',
-              style: const TextStyle(color: Colors.white70, fontSize: 13),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              key: const ValueKey<String>('reader_page_jump_input'),
-              controller: _controller,
-              autofocus: true,
-              keyboardType: TextInputType.number,
-              textInputAction: TextInputAction.go,
-              inputFormatters: <TextInputFormatter>[
-                FilteringTextInputFormatter.digitsOnly,
-              ],
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 16,
-                fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+    final pageCount = widget.pages.length;
+    final currentPage = (widget.initialPageIndex + 1).clamp(1, pageCount);
+    final media = MediaQuery.of(context);
+    final isLandscape = media.size.width > media.size.height;
+    final dpr = media.devicePixelRatio;
+
+    return ReaderDarkSheetChrome(
+      key: const ValueKey<String>('reader_page_jump_dialog'),
+      dragHandleKey: const ValueKey<String>(
+        'reader_thumbnail_grid_drag_handle',
+      ),
+      expandChild: true,
+      child: Builder(
+        builder: (BuildContext themedContext) {
+          final scheme = Theme.of(themedContext).colorScheme;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 8, 6),
+                child: Row(
+                  children: [
+                    const Text(
+                      '页面预览',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const Spacer(),
+                    Text(
+                      '$currentPage/$pageCount',
+                      key: const ValueKey<String>(
+                        'reader_thumbnail_sheet_counter',
+                      ),
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 13,
+                        fontFeatures: <FontFeature>[
+                          FontFeature.tabularFigures(),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      key: const ValueKey<String>('reader_page_jump_cancel'),
+                      tooltip: '关闭',
+                      icon: const Icon(
+                        Icons.close,
+                        color: Colors.white70,
+                        size: 20,
+                      ),
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      onPressed: () => Navigator.of(themedContext).pop(),
+                    ),
+                  ],
+                ),
               ),
-              decoration: InputDecoration(
-                filled: true,
-                fillColor: Colors.white.withValues(alpha: 0.08),
-                hintText: '1 - ${widget.pageCount}',
-                hintStyle: const TextStyle(color: Colors.white38),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: const BorderSide(color: Colors.white24),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: const BorderSide(color: Colors.white24),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: BorderSide(color: sheetTheme.colorScheme.primary),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey<String>('reader_page_jump_input'),
+                        controller: _jumpController,
+                        keyboardType: TextInputType.number,
+                        textInputAction: TextInputAction.go,
+                        inputFormatters: <TextInputFormatter>[
+                          FilteringTextInputFormatter.digitsOnly,
+                        ],
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 14,
+                          fontFeatures: <FontFeature>[
+                            FontFeature.tabularFigures(),
+                          ],
+                        ),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          filled: true,
+                          fillColor: const Color(0xFF2A2A2C),
+                          hintText: '输入页码 (1 - $pageCount)',
+                          hintStyle: const TextStyle(
+                            color: Colors.white38,
+                            fontSize: 14,
+                          ),
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 12,
+                          ),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: const BorderSide(color: Colors.white24),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: const BorderSide(color: Colors.white24),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: BorderSide(color: scheme.primary),
+                          ),
+                        ),
+                        onSubmitted: (_) => _submitNumericJump(),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      child: ElevatedButton(
+                        key: const ValueKey<String>('reader_page_jump_confirm'),
+                        style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 18),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                        onPressed: _submitNumericJump,
+                        child: const Text('跳转'),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              onSubmitted: (_) => _submit(),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            key: const ValueKey<String>('reader_page_jump_cancel'),
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            key: const ValueKey<String>('reader_page_jump_confirm'),
-            onPressed: _submit,
-            child: const Text('跳转'),
-          ),
-        ],
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (BuildContext context, BoxConstraints constraints) {
+                    final crossAxisCount = _computeCrossAxisCount(
+                      constraints.maxWidth,
+                      isLandscape,
+                    );
+                    final gridWidth = math.max(
+                      1.0,
+                      constraints.maxWidth - _gridHorizontalPadding * 2,
+                    );
+                    final tileWidth =
+                        (gridWidth - _gridSpacing * (crossAxisCount - 1)) /
+                        crossAxisCount;
+                    _lastCrossAxisCount = crossAxisCount;
+                    _lastTileWidth = tileWidth;
+                    return GridView.builder(
+                      key: const ValueKey<String>('reader_thumbnail_grid'),
+                      controller: widget.scrollController,
+                      padding: const EdgeInsets.fromLTRB(
+                        _gridHorizontalPadding,
+                        0,
+                        _gridHorizontalPadding,
+                        20,
+                      ),
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: crossAxisCount,
+                        mainAxisSpacing: _gridSpacing,
+                        crossAxisSpacing: _gridSpacing,
+                        childAspectRatio: _tileAspectRatio,
+                      ),
+                      itemCount: pageCount,
+                      itemBuilder: (BuildContext context, int index) {
+                        if (!_resolvedPaths.containsKey(index) &&
+                            !_diskChecking.contains(index) &&
+                            !_diskChecked.contains(index) &&
+                            !_inFlight.containsKey(index)) {
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted) {
+                              _ensureTileResolved(index);
+                            }
+                          });
+                        }
+                        return _buildThumbnailTile(
+                          context: context,
+                          index: index,
+                          tileLogicalWidth: tileWidth,
+                          dpr: dpr,
+                          scheme: scheme,
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }

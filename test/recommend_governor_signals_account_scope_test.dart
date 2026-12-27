@@ -278,13 +278,21 @@ void main() {
         };
         expect(maxConcurrent, 1, reason: 'Must execute strictly sequentially');
         expect(order, <String>['TagA', 'TagB']);
+        expect(outcomes, hasLength(2));
         expect(results['TagA']!.succeeded, isTrue);
         expect(results['TagB']!.succeeded, isFalse);
-        expect(results['TagC']!.succeeded, isFalse);
         expect(
-          results['TagC']!.error,
-          isA<RecommendGovernorCircuitOpenException>(),
+          results['TagB']!.error,
+          isA<RecommendGovernorCircuitOpenException>()
+              .having((e) => e.isRateLimited, 'isRateLimited', isTrue)
+              .having(
+                (e) => e.retryAfter,
+                'retryAfter',
+                const Duration(seconds: 30),
+              )
+              .having((e) => e.cause, 'cause', isA<site.SiteHttpException>()),
         );
+        expect(results.containsKey('TagC'), isFalse);
         expect(governor.isCircuitOpen(origin), isTrue);
         expect(slept, isNotEmpty);
       },
@@ -391,7 +399,16 @@ void main() {
             shouldStopRetrying: () => governor.isCircuitOpen(origin),
             sleep: (_, _) async {},
           ),
-          throwsA(isA<site.SiteHttpException>()),
+          throwsA(
+            isA<RecommendGovernorCircuitOpenException>()
+                .having((e) => e.isRateLimited, 'isRateLimited', isTrue)
+                .having(
+                  (e) => e.retryAfter,
+                  'retryAfter',
+                  const Duration(seconds: 45),
+                )
+                .having((e) => e.cause, 'cause', isA<site.SiteHttpException>()),
+          ),
         );
         expect(attempts, 1, reason: 'Must not retry 429 into open circuit');
         expect(governor.isCircuitOpen(origin), isTrue);
@@ -454,6 +471,98 @@ void main() {
         }, isCurrent: () => true);
         expect(seen, contains((tag: 'TagA', page: 1)));
         expect(okOut.where((o) => o.succeeded).length, 2);
+      },
+    );
+
+    test(
+      'RecommendRequestGovernor.run throws circuit-open with cause on trip and honors shorter Retry-After and rateLimitCooldownOverride',
+      () async {
+        var fakeNow = DateTime.utc(2026, 12, 27, 0, 0, 0);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: const Duration(seconds: 60),
+          now: () => fakeNow,
+          sleep: (_) async {},
+        );
+
+        // 1) Shorter positive Retry-After (12s < 60s defaultCooldown) is honored.
+        const shortRetryOrigin = 'https://short-retry-after.example';
+        await expectLater(
+          governor.run(
+            origin: shortRetryOrigin,
+            action: () async => throw const site.SiteHttpException(
+              'Too Many Requests',
+              statusCode: 429,
+              retryAfter: Duration(seconds: 12),
+            ),
+          ),
+          throwsA(
+            isA<RecommendGovernorCircuitOpenException>()
+                .having((e) => e.isRateLimited, 'isRateLimited', isTrue)
+                .having(
+                  (e) => e.retryAfter,
+                  'retryAfter',
+                  const Duration(seconds: 12),
+                )
+                .having((e) => e.cause, 'cause', isA<site.SiteHttpException>()),
+          ),
+        );
+        expect(
+          governor.remainingCooldown(shortRetryOrigin),
+          const Duration(seconds: 12),
+        );
+
+        // 2) Absent Retry-After with rateLimitCooldownOverride (5s < 60s) uses 5s.
+        const overrideOrigin = 'https://override-cooldown.example';
+        await expectLater(
+          governor.run(
+            origin: overrideOrigin,
+            rateLimitCooldownOverride: const Duration(seconds: 5),
+            action: () async => throw const site.SiteHttpException(
+              'Too Many Requests',
+              statusCode: 429,
+            ),
+          ),
+          throwsA(
+            isA<RecommendGovernorCircuitOpenException>()
+                .having((e) => e.isRateLimited, 'isRateLimited', isTrue)
+                .having((e) => e.retryAfter, 'retryAfter', isNull)
+                .having((e) => e.cause, 'cause', isA<site.SiteHttpException>()),
+          ),
+        );
+        expect(
+          governor.remainingCooldown(overrideOrigin),
+          const Duration(seconds: 5),
+        );
+
+        // 3) Pre-open rejection throws with cause == null.
+        await expectLater(
+          governor.run(origin: overrideOrigin, action: () async => 1),
+          throwsA(
+            isA<RecommendGovernorCircuitOpenException>()
+                .having((e) => e.isRateLimited, 'isRateLimited', isTrue)
+                .having((e) => e.cause, 'cause', isNull),
+          ),
+        );
+
+        // 4) SiteChallengeException trips immediately with cause preserved.
+        const challengeOrigin = 'https://challenge-trip.example';
+        await expectLater(
+          governor.run(
+            origin: challengeOrigin,
+            action: () async =>
+                throw const site.SiteChallengeException('challenge'),
+          ),
+          throwsA(
+            isA<RecommendGovernorCircuitOpenException>()
+                .having((e) => e.isSiteBlocked, 'isSiteBlocked', isTrue)
+                .having(
+                  (e) => e.cause,
+                  'cause',
+                  isA<site.SiteChallengeException>(),
+                ),
+          ),
+        );
       },
     );
   });
@@ -631,19 +740,23 @@ void main() {
         expect(find.byKey(discoveryDislikeDismissKey(501)), findsOneWidget);
         expect(find.byKey(discoveryDislikeDismissKey(502)), findsOneWidget);
 
-        // 1) Tap inline dislike-and-dismiss on 501.
+        // 1) Tap thumbs-down on 501 -> opens negative-feedback sheet (zero auto-dislike).
         await tester.tap(find.byKey(discoveryDislikeDismissKey(501)));
         await tester.pumpAndSettle();
 
         expect(loaderCalls, callsAfterSearch, reason: 'Zero extra HTTP calls');
+        expect(find.byKey(discoveryNegativeFeedbackSheetKey), findsOneWidget);
+        expect(controller.snapshot.stored.feedback[501], isNull);
+
+        // Choose "仅隐藏此作品" -> hides 501 without mutating tag feedback.
+        await tester.tap(find.byKey(discoveryNegativeFeedbackHideOnlyKey));
+        await tester.pumpAndSettle();
+
         expect(stateStore.current.dismissedIds, contains(501));
-        expect(
-          controller.snapshot.stored.feedback[501]?.vote,
-          TagFeedbackVote.dislike,
-        );
+        expect(controller.snapshot.stored.feedback[501], isNull);
         expect(find.text('Tagged Work 501'), findsNothing);
 
-        // Tap SnackBar Undo -> atomically restores BOTH visibility AND feedback.
+        // Tap SnackBar Undo -> restores visibility.
         await tester.tap(find.text('撤销'));
         await tester.pumpAndSettle();
 
@@ -663,7 +776,7 @@ void main() {
     );
 
     testWidgets(
-      'dismissing a discovery pick with empty matchedTags resolves prior-mirror tags asynchronously and supports snackbar undo',
+      'thumbs-down sheet resolves local tags synchronously without auto-disliking and supports explicit tag exclusion',
       (tester) async {
         host_config.host = 'https://new-mirror.example';
         final kv = _MemKv();
@@ -693,19 +806,16 @@ void main() {
         await controller.setEnabled(true);
 
         final tagCache = ComicTagCache(kv: _MemKv());
-        // Seed tags ONLY under a prior mirror (not active origin).
-        await tagCache.putMetadataBatch('https://old-mirror.example', const <
+        await tagCache.putMetadataBatch('https://new-mirror.example', const <
           int,
           ({List<String> tags, int? pageCount, int? favoriteCount})
         >{
           601: (
-            tags: <String>['PriorMirrorTagA', 'PriorMirrorTagB'],
+            tags: <String>['LocalCachedTagA', 'LocalCachedTagB'],
             pageCount: 24,
             favoriteCount: 5,
           ),
         });
-        // Active-origin sync lookup returns null, forcing async fallback.
-        expect(tagCache.lookup('https://new-mirror.example', 601), isNull);
 
         // Pre-seed a manual session containing a pick with empty matchedTags.
         final sessionController = RecommendDiscoverySessionController();
@@ -718,7 +828,7 @@ void main() {
           activeTags: const <String>['纯爱'],
           picks: <DiscoveryPick>[
             DiscoveryPick(
-              comic: _comic(601, title: 'Prior Mirror Work 601'),
+              comic: _comic(601, title: 'Cached Work 601'),
               score: 0.5,
               matchedTags: const <String>[],
             ),
@@ -747,21 +857,25 @@ void main() {
         await tester.tap(find.byKey(discoveryDislikeDismissKey(601)));
         await tester.pumpAndSettle();
 
-        expect(stateStore.current.dismissedIds, contains(601));
+        expect(find.byKey(discoveryNegativeFeedbackSheetKey), findsOneWidget);
         expect(
-          controller.snapshot.stored.feedback[601]?.vote,
-          TagFeedbackVote.dislike,
+          find.byKey(discoveryNegativeFeedbackBlockTagKey('LocalCachedTagA')),
+          findsOneWidget,
         );
-        expect(controller.snapshot.stored.feedback[601]?.tags, const <String>[
-          'PriorMirrorTagA',
-          'PriorMirrorTagB',
-        ]);
-
-        // Undo restores both visibility and feedback.
-        await tester.tap(find.text('撤销'));
-        await tester.pumpAndSettle();
-        expect(stateStore.current.dismissedIds, isNot(contains(601)));
         expect(controller.snapshot.stored.feedback[601], isNull);
+
+        // Explicitly block LocalCachedTagA.
+        await tester.tap(
+          find.byKey(discoveryNegativeFeedbackBlockTagKey('LocalCachedTagA')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(stateStore.current.dismissedIds, contains(601));
+        expect(controller.snapshot.stored.feedback[601], isNull);
+        expect(
+          controller.snapshot.stored.importedTags.excludedTags,
+          contains('LocalCachedTagA'),
+        );
       },
     );
   });

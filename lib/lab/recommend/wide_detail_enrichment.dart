@@ -31,7 +31,10 @@ import 'recommend_helpers.dart';
 import 'recommend_request_governor.dart';
 import 'tag_engine.dart';
 import 'wide_discovery_rank.dart'
-    show computeOlderStratumRelevanceFloor, meetsOlderStratumRelevanceFloor;
+    show
+        WideDiscoverySessionConfig,
+        computeOlderStratumRelevanceFloor,
+        meetsOlderStratumRelevanceFloor;
 import 'wide_feed_gate.dart';
 
 /// Default uncached detail-request budget for the automatic quality-first
@@ -89,10 +92,14 @@ typedef ComicDetailTagLoader = Future<List<String>> Function(int workId);
 typedef ComicDetailMetadataLoader =
     Future<ComicDetailMetadata> Function(int workId);
 const int _favoriteQualityAgeCapDays = 730;
-const double _favoriteQualityMinFactor = 0.75;
+const int _favoriteQualityFreshRampDays = 7;
+const double _favoriteQualityMinFactor = 0.90;
 const double _favoriteQualityMaxFactor = 1.45;
+const double _favoriteQualityUpSlope = 0.12;
+const double _favoriteQualityDownSlope = 0.04;
 
-/// Computes an empirically calibrated age-adjusted favorite quality multiplier.
+/// Computes an empirically calibrated asymmetric age-adjusted favorite quality
+/// multiplier.
 ///
 /// Calibration based on anonymous proxy sampling of `www.wnacg.buzz` (2026-12-20):
 /// - 0–1d: fav 16–56 (missing label on brand-new upload -> `null`)
@@ -102,8 +109,10 @@ const double _favoriteQualityMaxFactor = 1.45;
 /// - ~891d (29m): fav 111–703
 ///
 /// Returns `1.0` when [favoriteCount] is absent/null (safe degradation).
-/// Caps age growth at 730 days and bounds output to `[0.75, 1.45]` so standout
-/// older works earn a calibrated lift without unbounded age penalties.
+/// Uses a flatter age baseline stabilizing around ~160 favorites at 730 days,
+/// dampens early-age noise during the first 7 days, and applies an asymmetric
+/// `[0.90, 1.45]` curve so standout older classics earn a bounded upward lift
+/// while moderate-favorite older niche works avoid steep penalties.
 double computeAgeAdjustedFavoriteQualityFactor({
   required int? favoriteCount,
   required DateTime? listedDate,
@@ -114,6 +123,7 @@ double computeAgeAdjustedFavoriteQualityFactor({
   }
   final hasAge = listedDate != null;
   final double expectedFav;
+  var ageConfidence = 1.0;
   if (hasAge) {
     final ref = (nowUtc ?? DateTime.now()).toUtc();
     final refDay = DateTime.utc(ref.year, ref.month, ref.day);
@@ -121,16 +131,24 @@ double computeAgeAdjustedFavoriteQualityFactor({
     final itemDay = DateTime.utc(itemUtc.year, itemUtc.month, itemUtc.day);
     final rawAgeDays = math.max(0, refDay.difference(itemDay).inDays);
     final cappedAgeDays = math.min(rawAgeDays, _favoriteQualityAgeCapDays);
-    expectedFav = 20.0 + 13.0 * math.sqrt(cappedAgeDays);
+    expectedFav = 25.0 + 5.0 * math.sqrt(cappedAgeDays);
+    if (rawAgeDays < _favoriteQualityFreshRampDays) {
+      ageConfidence =
+          0.25 + 0.75 * (rawAgeDays / _favoriteQualityFreshRampDays);
+    }
   } else {
-    expectedFav = 120.0;
+    expectedFav = 100.0;
+    ageConfidence = 0.5;
   }
   final ratio = (favoriteCount + 1.0) / (expectedFav + 1.0);
   final log2Ratio = math.log(ratio) / math.ln2;
-  final rawFactor = (1.0 + 0.14 * log2Ratio)
+  final slope = log2Ratio >= 0.0
+      ? _favoriteQualityUpSlope
+      : _favoriteQualityDownSlope;
+  final rawFactor = (1.0 + slope * log2Ratio)
       .clamp(_favoriteQualityMinFactor, _favoriteQualityMaxFactor)
       .toDouble();
-  return hasAge ? rawFactor : (1.0 + 0.5 * (rawFactor - 1.0));
+  return 1.0 + ageConfidence * (rawFactor - 1.0);
 }
 
 /// Reason why [enrichAndRerankDiscoveryPicks] finished.
@@ -324,7 +342,9 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
   bool applyFavoriteQuality = true,
   bool applyTagRarity = true,
   bool filterLowScore = true,
-  int minPageCount = defaultWideMinPageCount,
+  int? minPageCount,
+  WideDiscoverySessionConfig sessionConfig =
+      WideDiscoverySessionConfig.defaults,
   bool stratifyOlderCandidates = true,
   Map<String, int>? tagMaxPages,
   Set<int> priorSeenIds = const <int>{},
@@ -475,13 +495,19 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       ? DateTime.fromMillisecondsSinceEpoch(nowMs, isUtc: true)
       : DateTime.now().toUtc();
 
-  bool isOlderCandidate(DiscoveryPick pick) {
-    final listed = pick.comic.listedDate?.toUtc();
-    if (listed == null) {
-      return false;
-    }
-    return nowUtc.difference(listed).inDays >= olderStratumMinAgeDays;
-  }
+  final effectiveMinPageCount = minPageCount ?? sessionConfig.minPageCount;
+  final effectiveOlderMinAgeDays = sessionConfig.olderStratumMinAgeDays;
+  final rerankSession = _RerankSessionState(
+    ageDays: sessionConfig.olderStratumMinAgeDays,
+    profile: profile,
+    coarsePicks: coarsePicks,
+    priorPicks: priorPicks,
+    watchedArtists: watchedArtists,
+    nowUtc: nowUtc,
+  );
+
+  bool isOlderCandidate(DiscoveryPick pick) =>
+      rerankSession.isOlderTier(pick.comic.id, pick);
 
   final olderCandidateCount = coarsePicks.where(isOlderCandidate).length;
   final clampedBudget = tapBudget != null
@@ -493,6 +519,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           uncachedTargets: uncachedTargets,
           budget: effectiveTargetBudget,
           nowUtc: nowUtc,
+          minAgeDays: effectiveOlderMinAgeDays,
         )
       : (uncachedTargets.length <= effectiveTargetBudget
             ? uncachedTargets
@@ -517,7 +544,8 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       applyFavoriteQuality: applyFavoriteQuality,
       applyTagRarity: applyTagRarity,
       filterLowScore: filterLowScore,
-      minPageCount: minPageCount,
+      minPageCount: effectiveMinPageCount,
+      sessionConfig: sessionConfig,
       tagMaxPages: tagMaxPages,
       priorSeenIds: priorSeenIds,
       priorPicks: priorPicks,
@@ -526,6 +554,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       engine: engine,
       discoverExclusions: discoverExclusions,
       discoverMetadataLookup: discoverMetadataLookup,
+      sessionState: rerankSession,
     );
     var olderEnrichedCount = 0;
     for (final pick in coarsePicks) {
@@ -768,6 +797,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     final workId = target.comic.id;
     fetchAttempted++;
     var workRetryAttempt = 0;
+    var targetDispatched = false;
     while (true) {
       try {
         Future<({List<String> tags, int? pageCount, int? favoriteCount})>
@@ -789,19 +819,33 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
 
         final ({List<String> tags, int? pageCount, int? favoriteCount}) fetched;
         if (governor != null) {
+          Duration? rateLimitCooldownOverride;
+          if (retryOnRateLimit && workRetryAttempt < safeMaxRateLimitRetries) {
+            final baseWait = Duration(seconds: 5 * (1 << workRetryAttempt));
+            rateLimitCooldownOverride = baseWait > safeMaxRateLimitBackoff
+                ? safeMaxRateLimitBackoff
+                : baseWait;
+          }
           fetched = await governor.run(
             origin: siteOrigin,
             action: performFetch,
             isCurrent: isCurrent,
             tapBudget: tapBudget,
             minIntervalOverride: delay > governor.minInterval ? delay : null,
+            rateLimitCooldownOverride: rateLimitCooldownOverride,
           );
+          targetDispatched = true;
         } else {
           if (tapBudget != null && !tapBudget.tryConsume()) {
-            fetchAttempted--;
+            if (!targetDispatched) {
+              fetchAttempted--;
+            } else {
+              failedCount++;
+            }
             tapBudgetExhausted = true;
             break;
           }
+          targetDispatched = true;
           fetched = await performFetch();
         }
         if (!isCurrent()) {
@@ -836,15 +880,23 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
         }
         break;
       } on RecommendGovernorCancelledException {
-        fetchAttempted--;
+        if (!targetDispatched) {
+          fetchAttempted--;
+        }
         cancelled = true;
         break;
       } on RecommendGovernorBudgetExhaustedException {
-        fetchAttempted--;
+        if (!targetDispatched) {
+          fetchAttempted--;
+        } else {
+          failedCount++;
+        }
         tapBudgetExhausted = true;
         break;
       } on RecommendGovernorCircuitOpenException catch (error) {
-        fetchAttempted--;
+        if (error.cause != null) {
+          targetDispatched = true;
+        }
         if (error.isRateLimited) {
           final clamped = clampRetryAfter(error.retryAfter, safeRetryCap);
           if (clamped != null) {
@@ -852,8 +904,10 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           }
           if (tapBudget != null && tapBudget.isExhausted) {
             tapBudgetExhausted = true;
-            if (workRetryAttempt > 0) {
+            if (targetDispatched) {
               failedCount++;
+            } else {
+              fetchAttempted--;
             }
             break;
           }
@@ -862,18 +916,22 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
             workRetryAttempt,
           );
           if (cancelled) {
+            if (!targetDispatched) {
+              fetchAttempted--;
+            }
             break;
           }
           if (shouldRetry) {
             if (tapBudget != null && tapBudget.isExhausted) {
               tapBudgetExhausted = true;
-              if (workRetryAttempt > 0) {
+              if (targetDispatched) {
                 failedCount++;
+              } else {
+                fetchAttempted--;
               }
               break;
             }
             workRetryAttempt++;
-            fetchAttempted++;
             continue;
           }
           rateLimited = true;
@@ -885,11 +943,14 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           siteBlocked = true;
           lastErrorMessage = '触发站点安全限制，已停止详情补全并保留已有结果';
         }
-        if (workRetryAttempt > 0) {
+        if (targetDispatched) {
           failedCount++;
+        } else {
+          fetchAttempted--;
         }
         break;
       } catch (error) {
+        targetDispatched = true;
         lastErrorMessage = sanitizeWideSiteError(
           error,
           retryAfterCap: safeRetryCap,
@@ -926,7 +987,6 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
               break;
             }
             workRetryAttempt++;
-            fetchAttempted++;
             continue;
           }
           rateLimited = true;
@@ -960,14 +1020,12 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       break;
     }
 
-    var hitsExcludedTag = false;
     final latestTags = resolvedTagsById[workId];
     if (latestTags != null &&
         latestTags.isNotEmpty &&
         profile.excludedTags.isNotEmpty) {
       for (final rawTag in latestTags) {
         if (profile.excludedTags.contains(profile.tagKey(rawTag))) {
-          hitsExcludedTag = true;
           immediateExcludedIds.add(workId);
           break;
         }
@@ -978,7 +1036,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     final shouldRerankNow =
         rerankOnEachItem ||
         lastReranked == null ||
-        hitsExcludedTag ||
+        (!enrichAllCandidates && immediateExcludedIds.isNotEmpty) ||
         itemsSinceLastRerank >= effectiveBatchSize;
     if (shouldRerankNow) {
       final snap = buildSnapshot(
@@ -987,6 +1045,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
       );
       lastReranked = snap;
       itemsSinceLastRerank = 0;
+      immediateExcludedIds.clear();
       onProgress?.call(snap);
     } else {
       onProgress?.call(
@@ -1041,7 +1100,129 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
     stopReason = DetailEnrichStopReason.completed;
   }
 
+  if (lastReranked != null &&
+      itemsSinceLastRerank == 0 &&
+      immediateExcludedIds.isEmpty) {
+    return DetailEnrichProgress(
+      cacheHits: cacheHits,
+      fetchedCount: fetchedCount,
+      emptyTagCount: emptyTagCount,
+      fetchAttempted: fetchAttempted,
+      budget: displayBudget,
+      totalTargets: targetsToFetch.length,
+      olderCandidateCount: olderCandidateCount,
+      olderEnrichedCount: lastReranked.olderEnrichedCount,
+      failedCount: failedCount,
+      excludedCount: lastReranked.excludedCount,
+      filteredLowScoreCount: lastReranked.filteredLowScoreCount,
+      rateLimited: rateLimited,
+      cancelled: cancelled,
+      cacheCorrupted: cacheCorrupted,
+      cacheErrorMessage: cacheErrorMessage,
+      retryAfterApplied: retryAfterApplied,
+      retryCountdownSeconds: 0,
+      retryAttempt: 0,
+      maxRetryAttempts: retryOnRateLimit ? safeMaxRateLimitRetries : 0,
+      analyzeAll: enrichAllCandidates,
+      lastErrorMessage: lastErrorMessage,
+      phase: DetailEnrichPhase.finished,
+      stopReason: stopReason,
+      isProgressOnly: false,
+      picks: lastReranked.picks,
+      enrichedIds: lastReranked.enrichedIds,
+      excludedIds: lastReranked.excludedIds,
+      filteredLowScoreIds: lastReranked.filteredLowScoreIds,
+      resolvedTagsById: lastReranked.resolvedTagsById,
+      resolvedPageCountById: lastReranked.resolvedPageCountById,
+      resolvedFavoriteCountById: lastReranked.resolvedFavoriteCountById,
+    );
+  }
+
   return buildSnapshot(stopReason);
+}
+
+/// Session-scoped invariant data and lazy creator-watch boost memoization
+/// hoisted out of [_rerankWithEngine] for a single
+/// [enrichAndRerankDiscoveryPicks] run.
+class _RerankSessionState {
+  final List<WatchedArtist> _watchedArtists;
+  final DateTime _nowUtc;
+  final Map<int, DiscoveryPick> pickById;
+  final Set<int> coarseIds;
+  final Map<int, bool> isOlderTierById;
+  final Map<String, int> initialTagExposure;
+
+  PreparedCreatorWatchMatcher? _creatorMatcher;
+  final Map<int, ({double boost, List<String> matchedCreators})>
+  _creatorBoostByWorkId =
+      <int, ({double boost, List<String> matchedCreators})>{};
+
+  final int ageDays;
+  _RerankSessionState({
+    required this.ageDays,
+    required TagPreferenceProfile profile,
+    required List<DiscoveryPick> coarsePicks,
+    required List<DiscoveryPick> priorPicks,
+    required List<WatchedArtist> watchedArtists,
+    required DateTime nowUtc,
+  }) : _watchedArtists = watchedArtists,
+       _nowUtc = nowUtc,
+       pickById = <int, DiscoveryPick>{},
+       coarseIds = <int>{},
+       isOlderTierById = <int, bool>{},
+       initialTagExposure = <String, int>{} {
+    for (final pick in coarsePicks) {
+      final id = pick.comic.id;
+      pickById[id] = pick;
+      if (id > 0) {
+        coarseIds.add(id);
+      }
+      final listedUtc = pick.comic.listedDate?.toUtc();
+      isOlderTierById[id] =
+          listedUtc != null && nowUtc.difference(listedUtc).inDays >= ageDays;
+    }
+    for (final prior in priorPicks) {
+      if (prior.score <= 0.0 || coarseIds.contains(prior.comic.id)) {
+        continue;
+      }
+      final seenPriorKeys = <String>{};
+      for (final rawTag in prior.matchedTags) {
+        final key = profile.tagKey(rawTag);
+        if (key.isNotEmpty && seenPriorKeys.add(key)) {
+          initialTagExposure[key] = (initialTagExposure[key] ?? 0) + 1;
+        }
+      }
+    }
+  }
+
+  bool isOlderTier(int workId, DiscoveryPick pick) {
+    final cached = isOlderTierById[workId];
+    if (cached != null) {
+      return cached;
+    }
+    final listedUtc = pick.comic.listedDate?.toUtc();
+    return listedUtc != null && _nowUtc.difference(listedUtc).inDays >= ageDays;
+  }
+
+  ({double boost, List<String> matchedCreators}) creatorBoostFor(
+    int workId,
+    String title,
+  ) {
+    if (_watchedArtists.isEmpty) {
+      return (boost: 0.0, matchedCreators: const <String>[]);
+    }
+    final cached = _creatorBoostByWorkId[workId];
+    if (cached != null) {
+      return cached;
+    }
+    final matcher = _creatorMatcher ??= PreparedCreatorWatchMatcher(
+      _watchedArtists,
+      zhConverter: discoverMatcherProvider.currentConverter,
+    );
+    final computed = matcher.scoreBoost(title);
+    _creatorBoostByWorkId[workId] = computed;
+    return computed;
+  }
 }
 
 class _RerankOutput {
@@ -1172,19 +1353,28 @@ List<DiscoveryPick> selectEnrichTargets({
     return const <DiscoveryPick>[];
   }
   final targetLimit = math.min(budget, uncachedTargets.length);
-  final older = <DiscoveryPick>[];
+  final olderEntries = <({DiscoveryPick pick, int coarseIndex})>[];
   final freshOrUndated = <DiscoveryPick>[];
-  for (final pick in uncachedTargets) {
+  for (var i = 0; i < uncachedTargets.length; i++) {
+    final pick = uncachedTargets[i];
     final listed = pick.comic.listedDate?.toUtc();
     if (listed != null && nowUtc.difference(listed).inDays >= minAgeDays) {
-      older.add(pick);
+      olderEntries.add((pick: pick, coarseIndex: i));
     } else {
       freshOrUndated.add(pick);
     }
   }
-  if (older.isEmpty) {
+  if (olderEntries.isEmpty) {
     return uncachedTargets.sublist(0, targetLimit);
   }
+  olderEntries.sort((a, b) {
+    final byScore = b.pick.score.compareTo(a.pick.score);
+    if (byScore != 0) {
+      return byScore;
+    }
+    return a.coarseIndex.compareTo(b.coarseIndex);
+  });
+  final older = <DiscoveryPick>[for (final entry in olderEntries) entry.pick];
   final olderTargetCount = math.min(
     older.length,
     math.max(1, (targetLimit * olderQuotaRatio).floor()),
@@ -1256,6 +1446,8 @@ _RerankOutput _rerankWithEngine({
   required bool applyTagRarity,
   required bool filterLowScore,
   int minPageCount = defaultWideMinPageCount,
+  WideDiscoverySessionConfig sessionConfig =
+      WideDiscoverySessionConfig.defaults,
   Map<String, int>? tagMaxPages,
   Set<int> priorSeenIds = const <int>{},
   List<DiscoveryPick> priorPicks = const <DiscoveryPick>[],
@@ -1264,13 +1456,23 @@ _RerankOutput _rerankWithEngine({
   required TagRecommendationEngine engine,
   BridgedDiscoverExclusions? discoverExclusions,
   DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
+  _RerankSessionState? sessionState,
 }) {
-  final pickById = <int, DiscoveryPick>{};
+  final state =
+      sessionState ??
+      _RerankSessionState(
+        ageDays: sessionConfig.olderStratumMinAgeDays,
+        profile: profile,
+        coarsePicks: coarsePicks,
+        priorPicks: priorPicks,
+        watchedArtists: watchedArtists,
+        nowUtc: nowUtc,
+      );
+  final pickById = state.pickById;
   final candidates = <TagWorkCandidate>[];
   for (var i = 0; i < coarsePicks.length; i++) {
     final pick = coarsePicks[i];
     final id = pick.comic.id;
-    pickById[id] = pick;
     final resolved = resolvedTagsById[id];
     final tags = (resolved != null && resolved.isNotEmpty)
         ? resolved
@@ -1283,6 +1485,7 @@ _RerankOutput _rerankWithEngine({
     candidates: candidates,
     tagMaxPages: tagMaxPages,
     applyTagRarity: applyTagRarity,
+    applyOrderedTagFallback: true,
   );
   final excludedIds = Set<int>.unmodifiable(
     ranking.excludedWorkIds.where((id) => id > 0),
@@ -1294,7 +1497,6 @@ _RerankOutput _rerankWithEngine({
   final negatives = <_RerankEntry>[];
   final disliked = <_RerankEntry>[];
   final gatedOutIds = <int>{};
-  PreparedCreatorWatchMatcher? preparedCreatorMatcher;
 
   for (var i = 0; i < ranking.items.length; i++) {
     final ranked = ranking.items[i];
@@ -1312,7 +1514,20 @@ _RerankOutput _rerankWithEngine({
     final primaryKey = matchedTags.isNotEmpty
         ? profile.tagKey(matchedTags.first)
         : '';
+    final effectiveTags = resolvedTagsById[ranked.workId] ?? matchedTags;
+    final canonicalEffectiveTags = <String>[
+      for (final raw in effectiveTags)
+        if (profile.tagKey(raw).isNotEmpty) profile.tagKey(raw),
+    ];
+    if (sessionConfig.isMutedForTags(canonicalEffectiveTags)) {
+      if (ranked.workId > 0) {
+        gatedOutIds.add(ranked.workId);
+      }
+      continue;
+    }
     var adjustedScore = ranked.score;
+    int? resolvedFavCount;
+    double? favQualityFactor;
     if (applyFavoriteQuality && adjustedScore > 0.0) {
       final favCount = resolvedFavoriteCountById[ranked.workId];
       if (favCount != null) {
@@ -1321,7 +1536,17 @@ _RerankOutput _rerankWithEngine({
           listedDate: original.comic.listedDate,
           nowUtc: nowUtc,
         );
+        resolvedFavCount = favCount;
+        favQualityFactor = factor;
         adjustedScore = quantizeRecommendScore(adjustedScore * factor);
+      }
+    }
+    if (adjustedScore > 0.0 && sessionConfig.boostedTagKeys.isNotEmpty) {
+      final boostFactor = sessionConfig.sessionBoostFactor(
+        canonicalEffectiveTags,
+      );
+      if (boostFactor != 1.0) {
+        adjustedScore = quantizeRecommendScore(adjustedScore * boostFactor);
       }
     }
     var creatorBoost = 0.0;
@@ -1330,17 +1555,13 @@ _RerankOutput _rerankWithEngine({
         !ranked.isExplicitlyDisliked &&
         !excludedIds.contains(ranked.workId) &&
         watchedArtists.isNotEmpty) {
-      preparedCreatorMatcher ??= PreparedCreatorWatchMatcher(
-        watchedArtists,
-        zhConverter: discoverMatcherProvider.currentConverter,
-      );
-      final creatorResult = preparedCreatorMatcher.scoreBoost(
+      final creatorResult = state.creatorBoostFor(
+        ranked.workId,
         original.comic.title,
       );
       creatorBoost = creatorResult.boost;
       matchedCreators = creatorResult.matchedCreators;
     }
-    final effectiveTags = resolvedTagsById[ranked.workId] ?? matchedTags;
     final resolvedPageCount = resolveCandidatePageCount(
       ranked.workId,
       resolvedPageCountById: resolvedPageCountById,
@@ -1364,16 +1585,33 @@ _RerankOutput _rerankWithEngine({
       }
       continue;
     }
+    final listedUtc = original.comic.listedDate?.toUtc();
+    final derivedAgeTier = _enrichClassicAgeTier(
+      listedUtc,
+      nowUtc,
+      sessionConfig: sessionConfig,
+    );
+    final prevMeta = original.rankingMetadata;
+    final combinedTier = derivedAgeTier > (prevMeta?.classicAgeTier ?? 0)
+        ? derivedAgeTier
+        : (prevMeta?.classicAgeTier ?? 0);
+    final mergedMeta = DiscoveryRankingMetadata(
+      isDeepStratum: prevMeta?.isDeepStratum ?? false,
+      promotedAsDeep: prevMeta?.promotedAsDeep ?? false,
+      classicAgeTier: combinedTier,
+      resolvedFavoriteCount:
+          resolvedFavCount ?? prevMeta?.resolvedFavoriteCount,
+      favoriteQualityFactor:
+          favQualityFactor ?? prevMeta?.favoriteQualityFactor,
+    );
     final updatedPick = DiscoveryPick(
       comic: original.comic,
       matchedTags: matchedTags,
       matchedCreators: matchedCreators,
       score: adjustedScore,
+      rankingMetadata: mergedMeta.hasAnySignal ? mergedMeta : null,
     );
-    final listedUtc = original.comic.listedDate?.toUtc();
-    final isOlderTier =
-        listedUtc != null &&
-        nowUtc.difference(listedUtc).inDays >= olderStratumMinAgeDays;
+    final isOlderTier = state.isOlderTier(ranked.workId, original);
     final positiveKeys = <String>{
       for (final contribution in ranked.contributions)
         if (contribution.score > 0.0 && contribution.canonicalTag.isNotEmpty)
@@ -1381,6 +1619,7 @@ _RerankOutput _rerankWithEngine({
     };
     final entry = _RerankEntry(
       pick: updatedPick,
+      baseScore: ranked.score,
       primaryKey: primaryKey,
       positiveKeys: positiveKeys,
       positiveMatchCount: ranked.positiveMatchCount,
@@ -1405,23 +1644,7 @@ _RerankOutput _rerankWithEngine({
     }
   }
 
-  final coarseIds = <int>{
-    for (final pick in coarsePicks)
-      if (pick.comic.id > 0) pick.comic.id,
-  };
-  final initialTagExposure = <String, int>{};
-  for (final prior in priorPicks) {
-    if (prior.score <= 0.0 || coarseIds.contains(prior.comic.id)) {
-      continue;
-    }
-    final seenPriorKeys = <String>{};
-    for (final rawTag in prior.matchedTags) {
-      final key = profile.tagKey(rawTag);
-      if (key.isNotEmpty && seenPriorKeys.add(key)) {
-        initialTagExposure[key] = (initialTagExposure[key] ?? 0) + 1;
-      }
-    }
-  }
+  final initialTagExposure = state.initialTagExposure;
 
   final ordered = <DiscoveryPick>[
     ..._diversifyTier(unseenPositives, initialTagExposure: initialTagExposure),
@@ -1448,6 +1671,29 @@ _RerankOutput _rerankWithEngine({
     filteredLowScoreCount: combinedFilteredIds.length,
     filteredLowScoreIds: Set<int>.unmodifiable(combinedFilteredIds),
   );
+}
+
+int _enrichClassicAgeTier(
+  DateTime? listedUtc,
+  DateTime nowUtc, {
+  required WideDiscoverySessionConfig sessionConfig,
+}) {
+  if (listedUtc == null) {
+    return 0;
+  }
+  final monthDelta =
+      (nowUtc.year * 12 + (nowUtc.month - 1)) -
+      (listedUtc.year * 12 + (listedUtc.month - 1));
+  if (monthDelta >= sessionConfig.olderDeepClassicTierMonths) {
+    return 3;
+  }
+  if (monthDelta >= sessionConfig.olderDeepMidTierMonths) {
+    return 2;
+  }
+  if (monthDelta >= sessionConfig.olderDeepMinMonths) {
+    return 1;
+  }
+  return 0;
 }
 
 List<String> _buildMatchedTags({
@@ -1576,17 +1822,22 @@ List<DiscoveryPick> _diversifyTier(
 
   final olderFloor = computeOlderStratumRelevanceFloor(
     entries.map(
-      (entry) => (score: entry.pick.score, tagCount: entry.positiveMatchCount),
+      (entry) =>
+          (score: entry.preFavoriteScore, tagCount: entry.positiveMatchCount),
     ),
   );
   final qualifiesForOlder = List<bool>.filled(n, false);
   for (var i = 0; i < n; i++) {
     final entry = entries[i];
-    if (!entry.isOlderTier || entry.pick.score <= 0.0) {
+    final baseScore = entry.preFavoriteScore;
+    if (!entry.isOlderTier || entry.pick.score <= 0.0 || baseScore <= 0.0) {
       continue;
     }
+    final baseComparisonScore = entry.creatorBoost > 0.0
+        ? quantizeRecommendScore(baseScore + entry.creatorBoost)
+        : baseScore;
     qualifiesForOlder[i] = meetsOlderStratumRelevanceFloor(
-      score: comparisonScores[i],
+      score: baseComparisonScore,
       relevanceFloor: olderFloor,
     );
   }
@@ -2157,6 +2408,7 @@ bool _isBetterCandidate(
 
 class _RerankEntry {
   final DiscoveryPick pick;
+  final double? baseScore;
   final String primaryKey;
   final Set<String> positiveKeys;
   final int positiveMatchCount;
@@ -2168,6 +2420,7 @@ class _RerankEntry {
 
   const _RerankEntry({
     required this.pick,
+    this.baseScore,
     required this.primaryKey,
     required this.positiveKeys,
     required this.positiveMatchCount,
@@ -2177,6 +2430,8 @@ class _RerankEntry {
     this.isOlderTier = false,
     this.creatorBoost = 0.0,
   });
+
+  double get preFavoriteScore => baseScore ?? pick.score;
 }
 
 List<String> _cleanTagList(Iterable<String> raw) {

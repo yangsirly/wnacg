@@ -487,6 +487,11 @@ void main() {
         expect(folderFake.listCalls, 0);
         expect(folderFake.fetchCalls, isEmpty);
         expect(find.byKey(recommendRankedListKey), findsOneWidget);
+        await revealRecommendAction(
+          tester,
+          find.textContaining('未标注本地作品：1 条（其中历史 1 条）'),
+          delta: -200,
+        );
         expect(find.textContaining('未标注本地作品：1 条（其中历史 1 条）'), findsOneWidget);
         final item101 = find.byKey(const Key('RECOMMEND_ITEM_101'));
         await revealRecommendAction(tester, item101, delta: 200);
@@ -605,6 +610,8 @@ void main() {
         expect(untaggedSummary, findsOneWidget);
         expect(find.textContaining('历史 2'), findsOneWidget);
 
+        Navigator.of(tester.element(untaggedSummary)).pop();
+        await tester.pumpAndSettle();
         final item201 = find.byKey(const Key('RECOMMEND_ITEM_201'));
         await revealRecommendAction(tester, item201, delta: 200);
 
@@ -877,6 +884,11 @@ void main() {
           expect(snap.maxPage, 3);
 
           // UI explicitly displays matched & missing counts + manual next-page option.
+          await revealRecommendAction(
+            tester,
+            find.byKey(recommendFolderSnapshotCardKey),
+            delta: -200,
+          );
           expect(find.byKey(recommendFolderSnapshotCardKey), findsOneWidget);
           expect(
             find.descendant(
@@ -1118,6 +1130,11 @@ void main() {
           // Work 403 (with excluded tag 重口) is hard-excluded; work 402 (奇幻) ranks #1.
           expect(find.byKey(const Key('RECOMMEND_ITEM_403')), findsNothing);
           expect(controller.snapshot.rankedItems.first.workId, 402);
+          await revealRecommendAction(
+            tester,
+            find.byKey(recommendImportedTagsCardKey),
+            delta: -200,
+          );
           expect(find.byKey(recommendImportedTagsCardKey), findsOneWidget);
 
           // Persisted KV contains ONLY normalized tags, NEVER raw pasted text or secrets.

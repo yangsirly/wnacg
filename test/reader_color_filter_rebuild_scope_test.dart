@@ -469,5 +469,115 @@ void main() {
         await unmountAndFlush(tester);
       },
     );
+
+    for (final readerType in <ReaderType>[
+      ReaderType.gallery,
+      ReaderType.webtoon,
+    ]) {
+      testWidgets(
+        '$readerType: custom RGBA ticks and blend mode switches rebuild only colorFilteredAnimatedBuilders',
+        (tester) async {
+          final root = await createTempRoot(
+            tester,
+            'custom_rgba_${readerType.name}_',
+          );
+          final pages = await seedPages(
+            tester: tester,
+            root: root,
+            readerType: readerType,
+            direction: readerType == ReaderType.webtoon
+                ? ReaderDirection.topToBottom
+                : ReaderDirection.leftToRight,
+            pageCount: 4,
+          );
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: ThemeData.dark().copyWith(
+                platform: TargetPlatform.android,
+              ),
+              navigatorObservers: [routeObserver],
+              home: ComicReaderScreen(
+                comic: const ComicSimple(
+                  id: 93003,
+                  cover: 'https://img4.wnimg2.cfd/data/sc/cover.png',
+                  title: 'Custom RGBA Rebuild Scope Test',
+                  favouriteId: 0,
+                ),
+                initRank: 0,
+                loadResult: () async => ComicPagesResult(pages: pages),
+              ),
+            ),
+          );
+
+          await _pumpUntil(
+            tester,
+            () =>
+                find.byKey(_kBottomPageIndicatorKey).evaluate().isNotEmpty &&
+                find.byType(RawImage).evaluate().isNotEmpty &&
+                _noLoadingIconsInReader(tester),
+          );
+
+          expect(find.byType(ColorFiltered), findsNothing);
+
+          await tester.runAsync(() => setReaderFilterCustomEnabled(true));
+          await tester.pump();
+          expect(find.byType(ColorFiltered), findsWidgets);
+
+          resetComicImageProviderResolveCount();
+
+          final counter = _ColorFilterRebuildCounter();
+          final previousCallback = debugOnRebuildDirtyWidget;
+          debugOnRebuildDirtyWidget = counter.record;
+          try {
+            for (var tick = 1; tick <= 20; tick++) {
+              previewReaderFilterCustomRgba(
+                r: (tick * 12).clamp(0, 255),
+                g: (255 - tick * 6).clamp(0, 255),
+                b: (tick * 9).clamp(0, 255),
+                a: (20 + tick * 5).clamp(1, 255),
+              );
+              await tester.pump();
+            }
+            for (final mode in ReaderCustomColorBlendMode.values) {
+              await tester.runAsync(() => setReaderFilterCustomBlendMode(mode));
+              await tester.pump();
+            }
+          } finally {
+            debugOnRebuildDirtyWidget = previousCallback;
+          }
+
+          expect(counter.comicReader, equals(0));
+          expect(counter.appBar, equals(0));
+          expect(counter.readerPressZoom, equals(0));
+          expect(counter.zoomablePositionedList, equals(0));
+          expect(counter.galleryPageImage, equals(0));
+          expect(counter.comicImage, equals(0));
+          expect(counter.rawImage, equals(0));
+          expect(
+            counter.colorFilteredAnimatedBuilders,
+            greaterThanOrEqualTo(20),
+          );
+          expect(debugComicImageProviderResolveCount, equals(0));
+
+          // Alpha == 0 removes ColorFiltered save layer immediately.
+          previewReaderFilterCustomRgba(a: 0);
+          await tester.pump();
+          expect(find.byType(ColorFiltered), findsNothing);
+
+          // Restoring alpha re-applies ColorFiltered; reset removes it.
+          previewReaderFilterCustomRgba(a: 64);
+          await tester.pump();
+          expect(find.byType(ColorFiltered), findsWidgets);
+
+          await tester.runAsync(() => resetReaderColorFilters());
+          await tester.pump();
+          expect(find.byType(ColorFiltered), findsNothing);
+          expect(tester.takeException(), isNull);
+
+          await unmountAndFlush(tester);
+        },
+      );
+    }
   });
 }

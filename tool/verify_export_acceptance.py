@@ -41,7 +41,6 @@ from typing import Any
 from PIL import Image
 from pypdf import PdfReader
 
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 

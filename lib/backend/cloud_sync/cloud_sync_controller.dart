@@ -32,6 +32,7 @@ class CloudSyncController extends CloudSyncScreenModel {
     http.Client Function()? httpClientFactory,
     CloudSyncCryptoWorker? cryptoWorker,
     this.automatic = false,
+    this.autoPullInterval = const Duration(minutes: 5),
   }) : _clock = clock,
        _httpClient = httpClient,
        _httpClientFactory = httpClientFactory,
@@ -44,12 +45,14 @@ class CloudSyncController extends CloudSyncScreenModel {
   final String? Function()? accountScopeProvider;
   final CloudSyncScheduler scheduler;
   final bool automatic;
+  final Duration autoPullInterval;
   final CloudSyncClock _clock;
   final http.Client? _httpClient;
   final http.Client Function()? _httpClientFactory;
   final CloudSyncCryptoWorker _cryptoWorker;
 
   Timer? _timer;
+  DateTime? _lastAutoPullAt;
   bool _flushing = false;
   int _sessionEpoch = 0;
   String? _activeScope;
@@ -63,6 +66,7 @@ class CloudSyncController extends CloudSyncScreenModel {
   final Map<String, int> _syncedAt = <String, int>{};
   final Map<String, String> _errors = <String, String>{};
   final Map<String, String> _digests = <String, String>{};
+  final Map<String, int> _clearedAt = <String, int>{};
   CloudSyncStampBook _stamps = const CloudSyncStampBook();
 
   @override
@@ -650,17 +654,46 @@ class CloudSyncController extends CloudSyncScreenModel {
           nowMs: _clock.now().millisecondsSinceEpoch,
         );
         _stamps = exported.stamps;
+        final workingDocs = <String, Map<String, Object?>>{
+          for (final entry in exported.buckets.entries) entry.key: entry.value,
+        };
         try {
-          await _pushBucketsBatch(
+          final pullResult = await _pullBucketsIfNewer(
             bucketNames: cloudSyncBucketNames,
-            documents: exported.buckets,
+            documents: workingDocs,
             exportErrors: exported.bucketErrors,
             client: client,
-            checkScheduler: true,
-            clearDigestsBeforeSeal: false,
-            isolateNonAuthErrors: false,
-            reportScheduler: false,
+            snapshot: snapshot,
           );
+          _lastAutoPullAt = _clock.now();
+          final pushBuckets = pullResult.failedBuckets.isEmpty
+              ? cloudSyncBucketNames
+              : cloudSyncBucketNames
+                    .where((name) => !pullResult.failedBuckets.contains(name))
+                    .toList(growable: false);
+          Object? pushError;
+          if (pushBuckets.isNotEmpty) {
+            try {
+              await _pushBucketsBatch(
+                bucketNames: pushBuckets,
+                documents: workingDocs,
+                exportErrors: exported.bucketErrors,
+                client: client,
+                checkScheduler: true,
+                clearDigestsBeforeSeal: false,
+                isolateNonAuthErrors: false,
+                reportScheduler: false,
+              );
+            } catch (error) {
+              pushError = error;
+            }
+          }
+          if (pullResult.firstError != null) {
+            throw pullResult.firstError!;
+          }
+          if (pushError != null) {
+            throw pushError;
+          }
         } finally {
           await _persistMeta();
         }
@@ -701,7 +734,9 @@ class CloudSyncController extends CloudSyncScreenModel {
     _clearPendingKey();
     _revs.clear();
     _digests.clear();
+    _clearedAt.clear();
     _errors.clear();
+    _lastAutoPullAt = null;
     enabled = false;
     needsRecoveryConfirm = false;
     recoveryCode = null;
@@ -727,7 +762,13 @@ class CloudSyncController extends CloudSyncScreenModel {
       return;
     }
     final due = scheduler.dueBuckets();
-    if (due.isEmpty) {
+    final now = _clock.now();
+    final autoPullDue =
+        !scheduler.readerSilent &&
+        (_lastAutoPullAt == null
+            ? due.isEmpty
+            : now.difference(_lastAutoPullAt!) >= autoPullInterval);
+    if (due.isEmpty && !autoPullDue) {
       return;
     }
     final capturedEpoch = _sessionEpoch;
@@ -743,34 +784,81 @@ class CloudSyncController extends CloudSyncScreenModel {
         if (_sessionEpoch != capturedEpoch) {
           return;
         }
-        final dueSet = due.toSet();
-        final snapshot = await local.read(buckets: dueSet);
-        if (_sessionEpoch != capturedEpoch) {
-          return;
+        if (due.isNotEmpty) {
+          final dueSet = due.toSet();
+          final snapshot = await local.read(buckets: dueSet);
+          if (_sessionEpoch != capturedEpoch) {
+            return;
+          }
+          final exported = exportCloudSyncBuckets(
+            properties: snapshot.properties,
+            history: snapshot.history,
+            stamps: _stamps,
+            nowMs: _clock.now().millisecondsSinceEpoch,
+            bucketNames: dueSet,
+          );
+          if (_sessionEpoch != capturedEpoch) {
+            return;
+          }
+          _stamps = exported.stamps;
+          metaDirty = true;
+          final workingDocs = <String, Map<String, Object?>>{
+            for (final entry in exported.buckets.entries)
+              entry.key: entry.value,
+          };
+          final pullResult = await _pullBucketsIfNewer(
+            bucketNames: due,
+            documents: workingDocs,
+            exportErrors: exported.bucketErrors,
+            client: client,
+            snapshot: snapshot,
+            expectedEpoch: capturedEpoch,
+          );
+          if (_sessionEpoch != capturedEpoch) {
+            return;
+          }
+          for (final failed in pullResult.failedBuckets) {
+            scheduler.noteFailure(failed);
+          }
+          final pushBuckets = pullResult.failedBuckets.isEmpty
+              ? due
+              : due
+                    .where((name) => !pullResult.failedBuckets.contains(name))
+                    .toList(growable: false);
+          if (pushBuckets.isNotEmpty) {
+            await _pushBucketsBatch(
+              bucketNames: pushBuckets,
+              documents: workingDocs,
+              exportErrors: exported.bucketErrors,
+              client: client,
+              checkScheduler: false,
+              clearDigestsBeforeSeal: false,
+              isolateNonAuthErrors: true,
+              reportScheduler: true,
+              expectedEpoch: capturedEpoch,
+            );
+          }
         }
-        final exported = exportCloudSyncBuckets(
-          properties: snapshot.properties,
-          history: snapshot.history,
-          stamps: _stamps,
-          nowMs: _clock.now().millisecondsSinceEpoch,
-          bucketNames: dueSet,
-        );
-        if (_sessionEpoch != capturedEpoch) {
-          return;
+        if (autoPullDue && _sessionEpoch == capturedEpoch) {
+          final dueSet = due.toSet();
+          final pullCandidates = <String>[
+            for (final name in cloudSyncBucketNames)
+              if (!dueSet.contains(name) && scheduler.allowsUpload(name)) name,
+          ];
+          if (pullCandidates.isNotEmpty) {
+            final changed = await _pullIdleRemoteBuckets(
+              bucketNames: pullCandidates,
+              client: client,
+              expectedEpoch: capturedEpoch,
+            );
+            if (changed) {
+              metaDirty = true;
+            }
+          }
+          if (_sessionEpoch == capturedEpoch) {
+            _lastAutoPullAt = _clock.now();
+          }
         }
-        _stamps = exported.stamps;
-        metaDirty = true;
-        await _pushBucketsBatch(
-          bucketNames: due,
-          documents: exported.buckets,
-          exportErrors: exported.bucketErrors,
-          client: client,
-          checkScheduler: false,
-          clearDigestsBeforeSeal: false,
-          isolateNonAuthErrors: true,
-          reportScheduler: true,
-          expectedEpoch: capturedEpoch,
-        );
       });
     } catch (error) {
       if (_sessionEpoch != capturedEpoch) {
@@ -781,7 +869,9 @@ class CloudSyncController extends CloudSyncScreenModel {
         scheduler.noteFailure(name);
         _errors[name] = message;
       }
-      metaDirty = true;
+      if (due.isNotEmpty) {
+        metaDirty = true;
+      }
     } finally {
       try {
         if (metaDirty && _sessionEpoch == capturedEpoch) {
@@ -947,15 +1037,34 @@ class CloudSyncController extends CloudSyncScreenModel {
         }
         continue;
       }
-      final doc = documents[name] ?? <String, Object?>{};
-      if (cloudSyncBucketIsEmpty(name, doc)) {
+      final rawDoc = documents[name] ?? <String, Object?>{};
+      final rev = _revs[name] ?? 0;
+      final isEmpty = cloudSyncBucketIsEmpty(name, rawDoc);
+      if (isEmpty && rev <= 0) {
+        _clearedAt.remove(name);
         _errors.remove(name);
         if (reportScheduler) {
           scheduler.noteSuccess(name);
         }
         continue;
       }
-      final rev = _revs[name] ?? 0;
+      final Map<String, Object?> doc;
+      if (isEmpty) {
+        final clearedAt =
+            rawDoc['cleared'] == true &&
+                rawDoc['clearedAt'] is int &&
+                (rawDoc['clearedAt'] as int) > 0
+            ? rawDoc['clearedAt'] as int
+            : (_clearedAt[name] ??= _clock.now().millisecondsSinceEpoch);
+        doc = <String, Object?>{
+          ...rawDoc,
+          'cleared': true,
+          'clearedAt': clearedAt,
+        };
+      } else {
+        _clearedAt.remove(name);
+        doc = rawDoc;
+      }
       docsByBucket[name] = doc;
       toSeal.add(
         CloudSyncSealDocumentInput(
@@ -1114,6 +1223,248 @@ class CloudSyncController extends CloudSyncScreenModel {
     }
   }
 
+  Future<({bool pulledAny, Set<String> failedBuckets, Object? firstError})>
+  _pullBucketsIfNewer({
+    required List<String> bucketNames,
+    required Map<String, Map<String, Object?>> documents,
+    required Map<String, String> exportErrors,
+    required CloudSyncClient client,
+    required CloudSyncLocalSnapshot snapshot,
+    int? expectedEpoch,
+  }) async {
+    final fetchBuckets = <String>[
+      for (final name in bucketNames)
+        if (!exportErrors.containsKey(name)) name,
+    ];
+    if (fetchBuckets.isEmpty) {
+      return (
+        pulledAny: false,
+        failedBuckets: const <String>{},
+        firstError: null,
+      );
+    }
+    final fetched = <String, CloudSyncRemoteBucket>{};
+    final failedBuckets = <String>{};
+    Object? firstError;
+    var stop = false;
+    await _runBoundedPool(
+      fetchBuckets,
+      concurrency: cloudSyncBucketDownloadConcurrency,
+      shouldStop: () =>
+          stop || (expectedEpoch != null && _sessionEpoch != expectedEpoch),
+      task: (name) async {
+        try {
+          final remote = await client.getBucket(name);
+          if (remote != null) {
+            fetched[name] = remote;
+          }
+        } catch (error) {
+          _errors[name] = _describeError(error);
+          failedBuckets.add(name);
+          firstError ??= error;
+          if (_isAuthError(error)) {
+            stop = true;
+          }
+        }
+      },
+    );
+    if (firstError != null && _isAuthError(firstError!)) {
+      throw firstError!;
+    }
+    if (expectedEpoch != null && _sessionEpoch != expectedEpoch) {
+      return (
+        pulledAny: false,
+        failedBuckets: failedBuckets,
+        firstError: firstError,
+      );
+    }
+    final openInputs = <CloudSyncOpenDocumentInput>[];
+    for (final name in fetchBuckets) {
+      if (failedBuckets.contains(name)) {
+        continue;
+      }
+      final remoteBucket = fetched[name];
+      if (remoteBucket == null) {
+        continue;
+      }
+      final localRev = _revs[name] ?? 0;
+      if (remoteBucket.rev <= localRev) {
+        continue;
+      }
+      openInputs.add(
+        CloudSyncOpenDocumentInput(
+          bucket: name,
+          ciphertext: remoteBucket.ciphertext,
+        ),
+      );
+    }
+    if (openInputs.isEmpty) {
+      return (
+        pulledAny: false,
+        failedBuckets: failedBuckets,
+        firstError: firstError,
+      );
+    }
+    final openedMap = await _cryptoWorker.openDocuments(
+      documents: openInputs,
+      dataKey: _dataKey!,
+    );
+    if (expectedEpoch != null && _sessionEpoch != expectedEpoch) {
+      return (
+        pulledAny: false,
+        failedBuckets: failedBuckets,
+        firstError: firstError,
+      );
+    }
+    final pulledMerged = <String, Map<String, Object?>>{};
+    var notice = false;
+    for (final input in openInputs) {
+      final name = input.bucket;
+      final opened = openedMap[name]!;
+      if (_wrappedKey.isEmpty && opened.wrappedKey.isNotEmpty) {
+        _wrappedKey = opened.wrappedKey;
+        unawaited(
+          secrets.write(
+            _secretKey(cloudSyncWrappedKeyName),
+            base64Encode(opened.wrappedKey),
+          ),
+        );
+      }
+      final remoteBucket = fetched[name]!;
+      final localDoc = documents[name];
+      final result = mergeCloudSyncBucket(name, localDoc, opened.document);
+      documents[name] = result.document;
+      pulledMerged[name] = result.document;
+      _revs[name] = remoteBucket.rev;
+      _digests[name] = opened.digest;
+      if (remoteBucket.updatedAt > 0) {
+        _syncedAt[name] = remoteBucket.updatedAt;
+      }
+      _errors.remove(name);
+      notice = notice || result.viewLogCleanChanged;
+    }
+    if (notice) {
+      viewLogCleanNotice = cloudSyncViewLogCleanNotice;
+    }
+    if (pulledMerged.isNotEmpty) {
+      await _applyDocumentsSerialized(pulledMerged, snapshot: snapshot);
+    }
+    return (
+      pulledAny: pulledMerged.isNotEmpty,
+      failedBuckets: failedBuckets,
+      firstError: firstError,
+    );
+  }
+
+  Future<bool> _pullIdleRemoteBuckets({
+    required List<String> bucketNames,
+    required CloudSyncClient client,
+    int? expectedEpoch,
+  }) async {
+    final fetched = await _fetchRemoteBuckets(client, bucketNames: bucketNames);
+    if (expectedEpoch != null && _sessionEpoch != expectedEpoch) {
+      return false;
+    }
+    final changedNames = <String>[];
+    for (final name in bucketNames) {
+      final remoteBucket = fetched[name];
+      if (remoteBucket == null) {
+        continue;
+      }
+      if (remoteBucket.rev > (_revs[name] ?? 0)) {
+        changedNames.add(name);
+      }
+    }
+    if (changedNames.isEmpty) {
+      return false;
+    }
+    final changedSet = changedNames.toSet();
+    final snapshot = await local.read(buckets: changedSet);
+    if (expectedEpoch != null && _sessionEpoch != expectedEpoch) {
+      return false;
+    }
+    final exported = exportCloudSyncBuckets(
+      properties: snapshot.properties,
+      history: snapshot.history,
+      stamps: _stamps,
+      nowMs: _clock.now().millisecondsSinceEpoch,
+      bucketNames: changedSet,
+    );
+    if (expectedEpoch != null && _sessionEpoch != expectedEpoch) {
+      return false;
+    }
+    _stamps = exported.stamps;
+    final openInputs = <CloudSyncOpenDocumentInput>[
+      for (final name in changedNames)
+        if (!exported.bucketErrors.containsKey(name))
+          CloudSyncOpenDocumentInput(
+            bucket: name,
+            ciphertext: fetched[name]!.ciphertext,
+          ),
+    ];
+    if (openInputs.isEmpty) {
+      return false;
+    }
+    final openedMap = await _cryptoWorker.openDocuments(
+      documents: openInputs,
+      dataKey: _dataKey!,
+    );
+    if (expectedEpoch != null && _sessionEpoch != expectedEpoch) {
+      return false;
+    }
+    final pulledMerged = <String, Map<String, Object?>>{};
+    final pushBackCandidates = <String>[];
+    var notice = false;
+    for (final input in openInputs) {
+      final name = input.bucket;
+      final opened = openedMap[name]!;
+      if (_wrappedKey.isEmpty && opened.wrappedKey.isNotEmpty) {
+        _wrappedKey = opened.wrappedKey;
+        unawaited(
+          secrets.write(
+            _secretKey(cloudSyncWrappedKeyName),
+            base64Encode(opened.wrappedKey),
+          ),
+        );
+      }
+      final remoteBucket = fetched[name]!;
+      final localDoc = exported.buckets[name];
+      final result = mergeCloudSyncBucket(name, localDoc, opened.document);
+      pulledMerged[name] = result.document;
+      _revs[name] = remoteBucket.rev;
+      _digests[name] = opened.digest;
+      if (remoteBucket.updatedAt > 0) {
+        _syncedAt[name] = remoteBucket.updatedAt;
+      }
+      _errors.remove(name);
+      if (!cloudSyncBucketIsEmpty(name, localDoc)) {
+        pushBackCandidates.add(name);
+      }
+      notice = notice || result.viewLogCleanChanged;
+    }
+    if (notice) {
+      viewLogCleanNotice = cloudSyncViewLogCleanNotice;
+    }
+    if (pulledMerged.isNotEmpty) {
+      await _applyDocumentsSerialized(pulledMerged, snapshot: snapshot);
+    }
+    if (pushBackCandidates.isNotEmpty &&
+        (expectedEpoch == null || _sessionEpoch == expectedEpoch)) {
+      await _pushBucketsBatch(
+        bucketNames: pushBackCandidates,
+        documents: pulledMerged,
+        exportErrors: const <String, String>{},
+        client: client,
+        checkScheduler: false,
+        clearDigestsBeforeSeal: false,
+        isolateNonAuthErrors: true,
+        reportScheduler: false,
+        expectedEpoch: expectedEpoch,
+      );
+    }
+    return pulledMerged.isNotEmpty;
+  }
+
   Future<void> _pullAll({
     required bool uploadMerged,
     CloudSyncClient? client,
@@ -1151,10 +1502,7 @@ class CloudSyncController extends CloudSyncScreenModel {
           }
         } else {
           fetched.addAll(
-            await _fetchRemoteBuckets(
-              activeClient,
-              bucketNames: fetchBuckets,
-            ),
+            await _fetchRemoteBuckets(activeClient, bucketNames: fetchBuckets),
           );
         }
 
@@ -1446,6 +1794,8 @@ class CloudSyncController extends CloudSyncScreenModel {
     _syncedAt.clear();
     _errors.clear();
     _digests.clear();
+    _clearedAt.clear();
+    _lastAutoPullAt = null;
     _stamps = const CloudSyncStampBook();
     serverUrl = '';
     enabled = false;

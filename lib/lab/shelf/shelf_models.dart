@@ -20,12 +20,7 @@ enum ShelfReadingState {
 }
 
 /// Objective local download state from the `downloads` table.
-enum ShelfDownloadState {
-  none,
-  completed,
-  downloading,
-  failed,
-}
+enum ShelfDownloadState { none, completed, downloading, failed }
 
 /// Smart bookshelf filter categories.
 enum ShelfFilter {
@@ -102,6 +97,26 @@ const int maxShelfTagsPerItem = 20;
 /// to "稍后再看" so it stays recognizable even without history or downloads.
 const int maxShelfTitleSnapshotLength = 120;
 
+/// Maximum length of a per-comic local note persisted in KV.
+const int maxShelfNoteLength = 500;
+
+/// Normalizes a per-comic local note: normalizes line endings, strips
+/// non-newline control characters, trims leading/trailing whitespace, and caps
+/// length at [maxShelfNoteLength]. Returns `''` when blank.
+String normalizeShelfNote(String? raw) {
+  if (raw == null) return '';
+  final normalized = raw
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+'), '')
+      .trim();
+  if (normalized.isEmpty) return '';
+  if (normalized.length <= maxShelfNoteLength) {
+    return normalized;
+  }
+  return normalized.substring(0, maxShelfNoteLength).trimRight();
+}
+
 /// Normalizes a single tag string; returns `null` if blank after trimming.
 String? normalizeShelfTag(String raw) {
   final collapsed = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
@@ -172,6 +187,7 @@ class ShelfMarker {
   final int updatedAt;
   final int laterAddedAt;
   final String titleSnapshot;
+  final String note;
 
   const ShelfMarker({
     this.readLater = false,
@@ -179,11 +195,12 @@ class ShelfMarker {
     this.updatedAt = 0,
     this.laterAddedAt = 0,
     this.titleSnapshot = '',
+    this.note = '',
   });
 
   static const ShelfMarker empty = ShelfMarker();
 
-  bool get isEmpty => !readLater && tags.isEmpty;
+  bool get isEmpty => !readLater && tags.isEmpty && note.isEmpty;
 
   bool get isNotEmpty => !isEmpty;
 
@@ -198,6 +215,7 @@ class ShelfMarker {
     int? updatedAt,
     int? laterAddedAt,
     String? titleSnapshot,
+    String? note,
   }) {
     final nextReadLater = readLater ?? this.readLater;
     final nextLaterAddedAt = !nextReadLater
@@ -206,23 +224,28 @@ class ShelfMarker {
     final nextTitle = !nextReadLater
         ? ''
         : normalizeShelfTitleSnapshot(titleSnapshot ?? this.titleSnapshot);
+    final nextNote = note == null ? this.note : normalizeShelfNote(note);
     return ShelfMarker(
       readLater: nextReadLater,
       tags: tags == null ? this.tags : normalizeShelfTags(tags),
       updatedAt: updatedAt ?? this.updatedAt,
       laterAddedAt: nextLaterAddedAt < 0 ? 0 : nextLaterAddedAt,
       titleSnapshot: nextTitle,
+      note: nextNote,
     );
   }
 
   Map<String, Object?> toJson() {
-    final normalizedTitle =
-        readLater ? normalizeShelfTitleSnapshot(titleSnapshot) : '';
+    final normalizedTitle = readLater
+        ? normalizeShelfTitleSnapshot(titleSnapshot)
+        : '';
+    final normalizedNote = normalizeShelfNote(note);
     return <String, Object?>{
       if (readLater) 'rl': true,
       if (readLater && laterAddedAt > 0) 'la': laterAddedAt,
       if (readLater && normalizedTitle.isNotEmpty) 't': normalizedTitle,
       if (tags.isNotEmpty) 'tags': tags,
+      if (normalizedNote.isNotEmpty) 'n': normalizedNote,
       if (updatedAt > 0) 'at': updatedAt,
     };
   }
@@ -240,12 +263,15 @@ class ShelfMarker {
     final title = rl && rawTitle is String
         ? normalizeShelfTitleSnapshot(rawTitle)
         : '';
+    final rawNote = json['n'];
+    final note = rawNote is String ? normalizeShelfNote(rawNote) : '';
     return ShelfMarker(
       readLater: rl,
       tags: tags,
       updatedAt: at,
       laterAddedAt: la,
       titleSnapshot: title,
+      note: note,
     );
   }
 
@@ -266,6 +292,7 @@ class ShelfMarker {
         other.updatedAt != updatedAt ||
         other.laterAddedAt != laterAddedAt ||
         other.titleSnapshot != titleSnapshot ||
+        other.note != note ||
         other.tags.length != tags.length) {
       return false;
     }
@@ -277,12 +304,13 @@ class ShelfMarker {
 
   @override
   int get hashCode => Object.hash(
-        readLater,
-        updatedAt,
-        laterAddedAt,
-        titleSnapshot,
-        Object.hashAll(tags),
-      );
+    readLater,
+    updatedAt,
+    laterAddedAt,
+    titleSnapshot,
+    note,
+    Object.hashAll(tags),
+  );
 }
 
 /// Read-only snapshot of a local `view_log` row.
@@ -407,8 +435,9 @@ ShelfClassification classifyShelfSignals({
 
   final int? totalPages = download?.knownTotalPages;
   final bool hasView = history != null && history.hasViewRecord;
-  final int? lastPage =
-      hasView ? (history.lastPage < 0 ? 0 : history.lastPage) : null;
+  final int? lastPage = hasView
+      ? (history.lastPage < 0 ? 0 : history.lastPage)
+      : null;
 
   // 1. Finished: strictly requires known totalPages >= 2 and reaching final page.
   if (hasView &&
@@ -425,8 +454,9 @@ ShelfClassification classifyShelfSignals({
 
   // 2. Reading: strictly requires objective page turn (`last_page > 0`).
   if (hasView && lastPage != null && lastPage > 0) {
-    final displayPage =
-        totalPages != null ? (lastPage + 1).clamp(1, totalPages) : lastPage + 1;
+    final displayPage = totalPages != null
+        ? (lastPage + 1).clamp(1, totalPages)
+        : lastPage + 1;
     final basis = totalPages != null
         ? '阅读至第 $displayPage/$totalPages 页'
         : '阅读至第 $displayPage 页（总页数未知）';
@@ -516,6 +546,10 @@ class ShelfItem {
 
   List<String> get customTags => marker.tags;
 
+  String get note => marker.note;
+
+  bool get hasNote => marker.note.isNotEmpty;
+
   List<String> get downloadTags => download?.tags ?? const <String>[];
 
   List<String> get downloadLabels => download?.labels ?? const <String>[];
@@ -540,8 +574,9 @@ class ShelfItem {
   int? get laterAddedAtMs =>
       marker.effectiveLaterAddedAt > 0 ? marker.effectiveLaterAddedAt : null;
 
-  int? get downloadCreatedAtMs =>
-      (download != null && download!.createdAt > 0) ? download!.createdAt : null;
+  int? get downloadCreatedAtMs => (download != null && download!.createdAt > 0)
+      ? download!.createdAt
+      : null;
 
   int? get totalPages => download?.knownTotalPages;
 
@@ -615,6 +650,7 @@ class ShelfItem {
     if (query.isEmpty) return true;
     if (comicId.toString().contains(query)) return true;
     if (displayTitle.toLowerCase().contains(query)) return true;
+    if (note.isNotEmpty && note.toLowerCase().contains(query)) return true;
     for (final t in customTags) {
       if (t.toLowerCase().contains(query)) return true;
     }
@@ -668,14 +704,15 @@ List<ShelfItem> mergeShelfItems({
     final title = (download != null && download.title.trim().isNotEmpty)
         ? download.title.trim()
         : (history != null && history.title.trim().isNotEmpty)
-            ? history.title.trim()
-            : marker.titleSnapshot.trim();
+        ? history.title.trim()
+        : marker.titleSnapshot.trim();
     final coverUrl = (download != null && download.cover.trim().isNotEmpty)
         ? download.cover.trim()
         : (history != null && history.cover.trim().isNotEmpty)
-            ? history.cover.trim()
-            : '';
-    final hasLocalCover = download != null &&
+        ? history.cover.trim()
+        : '';
+    final hasLocalCover =
+        download != null &&
         download.coverDownload &&
         download.coverPath.trim().isNotEmpty;
     final localCoverPath = hasLocalCover ? download.coverPath.trim() : '';
@@ -734,16 +771,18 @@ List<ShelfItem> filterAndSortShelfItems(
       });
     case ShelfFilter.readLater:
       filtered.sort((a, b) {
-        final cmp = b.marker.effectiveLaterAddedAt
-            .compareTo(a.marker.effectiveLaterAddedAt);
+        final cmp = b.marker.effectiveLaterAddedAt.compareTo(
+          a.marker.effectiveLaterAddedAt,
+        );
         if (cmp != 0) return cmp;
         return _compareDefault(a, b);
       });
     case ShelfFilter.downloadedUnread:
     case ShelfFilter.downloaded:
       filtered.sort((a, b) {
-        final cmp =
-            (b.downloadCreatedAtMs ?? 0).compareTo(a.downloadCreatedAtMs ?? 0);
+        final cmp = (b.downloadCreatedAtMs ?? 0).compareTo(
+          a.downloadCreatedAtMs ?? 0,
+        );
         if (cmp != 0) return cmp;
         return b.comicId.compareTo(a.comicId);
       });
@@ -792,23 +831,25 @@ List<({String tag, bool isCustom, int count})> collectShelfTags(
   // Remove download tags that collide with custom tags added later in iteration.
   downloadCounts.removeWhere((key, _) => customCounts.containsKey(key));
 
-  final customEntries = customCounts.values
-      .map((e) => (tag: e.display, isCustom: true, count: e.count))
-      .toList()
-    ..sort((a, b) {
-      final cmp = b.count.compareTo(a.count);
-      if (cmp != 0) return cmp;
-      return a.tag.compareTo(b.tag);
-    });
+  final customEntries =
+      customCounts.values
+          .map((e) => (tag: e.display, isCustom: true, count: e.count))
+          .toList()
+        ..sort((a, b) {
+          final cmp = b.count.compareTo(a.count);
+          if (cmp != 0) return cmp;
+          return a.tag.compareTo(b.tag);
+        });
 
-  final downloadEntries = downloadCounts.values
-      .map((e) => (tag: e.display, isCustom: false, count: e.count))
-      .toList()
-    ..sort((a, b) {
-      final cmp = b.count.compareTo(a.count);
-      if (cmp != 0) return cmp;
-      return a.tag.compareTo(b.tag);
-    });
+  final downloadEntries =
+      downloadCounts.values
+          .map((e) => (tag: e.display, isCustom: false, count: e.count))
+          .toList()
+        ..sort((a, b) {
+          final cmp = b.count.compareTo(a.count);
+          if (cmp != 0) return cmp;
+          return a.tag.compareTo(b.tag);
+        });
 
   return <({String tag, bool isCustom, int count})>[
     ...customEntries,
@@ -834,10 +875,7 @@ class ShelfHistoryDateHeader extends ShelfHistoryListEntry {
   final String label;
   final int count;
 
-  const ShelfHistoryDateHeader({
-    required this.label,
-    required this.count,
-  });
+  const ShelfHistoryDateHeader({required this.label, required this.count});
 }
 
 /// Comic row item within a reading history date bucket.
@@ -860,8 +898,11 @@ String formatHistoryDateBucket(int? viewedAtMs, {DateTime? now}) {
   final localNow = (now ?? DateTime.now()).toLocal();
   final localViewed = DateTime.fromMillisecondsSinceEpoch(viewedAtMs).toLocal();
   final utcToday = DateTime.utc(localNow.year, localNow.month, localNow.day);
-  final utcViewed =
-      DateTime.utc(localViewed.year, localViewed.month, localViewed.day);
+  final utcViewed = DateTime.utc(
+    localViewed.year,
+    localViewed.month,
+    localViewed.day,
+  );
   final diffDays = utcToday.difference(utcViewed).inDays;
   if (diffDays == 0) {
     return '今天';
@@ -899,10 +940,7 @@ List<ShelfHistoryListEntry> groupHistoryItemsByDate(
       return;
     }
     entries.add(
-      ShelfHistoryDateHeader(
-        label: label,
-        count: currentBucketItems.length,
-      ),
+      ShelfHistoryDateHeader(label: label, count: currentBucketItems.length),
     );
     for (final item in currentBucketItems) {
       entries.add(ShelfHistoryComicEntry(item));
@@ -921,4 +959,3 @@ List<ShelfHistoryListEntry> groupHistoryItemsByDate(
   flushBucket();
   return List<ShelfHistoryListEntry>.unmodifiable(entries);
 }
-

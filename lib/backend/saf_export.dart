@@ -70,6 +70,21 @@ class SafTreeAccessResult {
   });
 }
 
+/// Result returned by `beginBatchExport` on `wnacg/saf_export`.
+class SafBatchExportSession {
+  final String? sessionId;
+  final bool accessible;
+  final String? displayLabel;
+  final String? reason;
+
+  const SafBatchExportSession({
+    required this.accessible,
+    this.sessionId,
+    this.displayLabel,
+    this.reason,
+  });
+}
+
 /// Result returned by `writeFileToTree` on `wnacg/saf_export`.
 class SafWriteResult {
   final String documentUri;
@@ -86,6 +101,10 @@ abstract class SafExportBridge {
 
   Future<bool> releaseTree(String treeUri);
 
+  Future<SafBatchExportSession> beginBatchExport(String treeUri);
+
+  Future<void> endBatchExport(String sessionId);
+
   Future<SafWriteResult> writeFileToTree({
     required String treeUri,
     required String sourcePath,
@@ -93,6 +112,7 @@ abstract class SafExportBridge {
     required String extension,
     required String mimeType,
     required String transferId,
+    String? sessionId,
   });
 
   Future<void> cancelTransfer(String transferId);
@@ -154,6 +174,44 @@ class _MethodChannelSafExportBridge implements SafExportBridge {
   }
 
   @override
+  Future<SafBatchExportSession> beginBatchExport(String treeUri) async {
+    final raw = await _channel.invokeMapMethod<String, dynamic>(
+      'beginBatchExport',
+      <String, Object?>{'treeUri': treeUri},
+    );
+    if (raw == null) {
+      return const SafBatchExportSession(
+        accessible: false,
+        reason: 'not_found',
+      );
+    }
+    final accessible = raw['accessible'] == true;
+    final sessionId = (raw['sessionId'] as String?)?.trim();
+    final label = (raw['displayLabel'] as String?)?.trim();
+    final reason = (raw['reason'] as String?)?.trim();
+    return SafBatchExportSession(
+      accessible: accessible,
+      sessionId: sessionId != null && sessionId.isNotEmpty ? sessionId : null,
+      displayLabel: label != null && label.isNotEmpty ? label : null,
+      reason: reason != null && reason.isNotEmpty ? reason : null,
+    );
+  }
+
+  @override
+  Future<void> endBatchExport(String sessionId) async {
+    if (sessionId.isEmpty) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<void>('endBatchExport', <String, Object?>{
+        'sessionId': sessionId,
+      });
+    } catch (_) {
+      // Best-effort session cleanup.
+    }
+  }
+
+  @override
   Future<SafWriteResult> writeFileToTree({
     required String treeUri,
     required String sourcePath,
@@ -161,16 +219,21 @@ class _MethodChannelSafExportBridge implements SafExportBridge {
     required String extension,
     required String mimeType,
     required String transferId,
+    String? sessionId,
   }) async {
-    final raw = await _channel
-        .invokeMapMethod<String, dynamic>('writeFileToTree', <String, Object?>{
-          'treeUri': treeUri,
-          'sourcePath': sourcePath,
-          'baseName': baseName,
-          'extension': extension,
-          'mimeType': mimeType,
-          'transferId': transferId,
-        });
+    final args = <String, Object?>{
+      'treeUri': treeUri,
+      'sourcePath': sourcePath,
+      'baseName': baseName,
+      'extension': extension,
+      'mimeType': mimeType,
+      'transferId': transferId,
+      if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+    };
+    final raw = await _channel.invokeMapMethod<String, dynamic>(
+      'writeFileToTree',
+      args,
+    );
     final docUri = (raw?['documentUri'] as String?)?.trim() ?? '';
     final fileName = (raw?['fileName'] as String?)?.trim() ?? '';
     return SafWriteResult(documentUri: docUri, fileName: fileName);

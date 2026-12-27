@@ -218,28 +218,30 @@ class FeedPersonalizationCoordinator {
     }
 
     final perSourceRules = <DiscoverSource, DiscoverRuleSet>{};
+    late final BridgedRecommendPreferences bridged;
     if (_discoverFeedExclusionsEnabledReader()) {
-      for (final source in DiscoverSource.values) {
-        try {
-          perSourceRules[source] = await _loadSourceRules(source);
-        } catch (_) {
-          perSourceRules[source] = DiscoverRuleSet.empty;
-        }
-        if (!_isScopeCurrent(
-          expectedOrigin: normalizedOrigin,
-          expectedAccountScope: scopeBefore,
-          isStillCurrent: isStillCurrent,
-        )) {
-          return comics;
-        }
+      final sourceFutures = <Future<DiscoverRuleSet>>[
+        for (final source in DiscoverSource.values)
+          Future<DiscoverRuleSet>.sync(
+            () => _loadSourceRules(source),
+          ).catchError((Object _) => DiscoverRuleSet.empty),
+      ];
+      final bridgedFuture = _loadBridgedPreferences();
+      final results = await Future.wait<Object>(<Future<Object>>[
+        bridgedFuture,
+        ...sourceFutures,
+      ]);
+      bridged = results[0] as BridgedRecommendPreferences;
+      for (var i = 0; i < DiscoverSource.values.length; i++) {
+        perSourceRules[DiscoverSource.values[i]] =
+            results[i + 1] as DiscoverRuleSet;
       }
     } else {
       for (final source in DiscoverSource.values) {
         perSourceRules[source] = DiscoverRuleSet.empty;
       }
+      bridged = await _loadBridgedPreferences();
     }
-
-    final bridged = await _loadBridgedPreferences();
     if (!_isScopeCurrent(
       expectedOrigin: normalizedOrigin,
       expectedAccountScope: scopeBefore,
@@ -266,7 +268,39 @@ class FeedPersonalizationCoordinator {
       return comics;
     }
 
-    final matcher = await _ensureMatcherLoaded();
+    final exclusions = buildFeedExclusionRuleSet(
+      rules: combinedRules,
+      bridgedPreferences: bridged,
+    );
+    if (comics.isEmpty || !exclusions.hasExcludes) {
+      return comics;
+    }
+
+    final items = <DiscoverLoadedItem>[
+      for (final comic in comics)
+        DiscoverLoadedItem(
+          origin: origin,
+          source: DiscoverSource.updates,
+          channelKey: 'home',
+          channelLabel: '首页',
+          page: 1,
+          comic: comic,
+        ),
+    ];
+
+    final matcherFuture = _ensureMatcherLoaded();
+    final metadataFuture = loadDiscoverFilterMetadata(
+      enabled: true,
+      origin: origin,
+      items: items,
+      rules: exclusions,
+      index: _metadataIndex,
+      tagCache: _tagCache,
+    );
+    final results = await Future.wait<Object>(<Future<Object>>[
+      matcherFuture,
+      metadataFuture,
+    ]);
     if (!_isScopeCurrent(
       expectedOrigin: normalizedOrigin,
       expectedAccountScope: scopeBefore,
@@ -275,38 +309,24 @@ class FeedPersonalizationCoordinator {
       return comics;
     }
 
-    final visible = await filterLoadedFeed(
-      enabled: true,
+    final matcher = results[0] as DiscoverTextMatcher;
+    final metadata = results[1] as Map<String, DiscoverDetailMetadata>;
+    final evaluation = evaluateLoadedFeedExclusionsSync(
       origin: origin,
       source: DiscoverSource.updates,
       comics: comics,
-      rules: combinedRules,
+      exclusions: exclusions,
       matcher: matcher,
-      bridgedPreferences: bridged,
-      metadataIndex: _metadataIndex,
-      tagCache: _tagCache,
+      metadata: metadata,
       channelKey: 'home',
       channelLabel: '首页',
       page: 1,
     );
 
-    if (_isScopeCurrent(
-      expectedOrigin: normalizedOrigin,
-      expectedAccountScope: scopeBefore,
-      isStillCurrent: isStillCurrent,
-    )) {
-      // Restore accurate per-source metadata flags after passing combined rules
-      // through filterLoadedFeed under DiscoverSource.updates.
-      for (final source in DiscoverSource.values) {
-        _metadataIndex.setRules(
-          source,
-          effectivePerSource[source] ?? DiscoverRuleSet.empty,
-        );
-      }
-      _metadataIndex.setBridgedNeedsMetadata(bridged.needsTagMetadata);
-    }
-
-    return visible;
+    return List<ComicSimple>.unmodifiable(<ComicSimple>[
+      for (final comic in comics)
+        if (!evaluation.isExcluded(comic)) comic,
+    ]);
   }
 
   DiscoverRuleSet _combineRules(

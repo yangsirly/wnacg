@@ -28,6 +28,7 @@ import 'recommend_store.dart' show recommendAccountScopeId;
 import 'recommend_request_governor.dart';
 import 'tag_engine.dart';
 import 'wide_detail_enrichment.dart';
+import 'wide_discovery_rank.dart' show WideDiscoverySessionConfig;
 import 'wide_discovery_session.dart';
 
 /// Mutable in-memory discovery state for one account scope.
@@ -74,6 +75,8 @@ class DiscoveryScopedState {
   bool wideCreatorWatchStale = false;
   String? wideResetNotice;
   WideDiscoverySession? wideSession;
+  WideDiscoverySessionConfig wideSessionConfig =
+      WideDiscoverySessionConfig.defaults;
 
   bool wideEnriching = false;
   bool wideEnrichIsAuto = false;
@@ -114,6 +117,7 @@ class DiscoveryScopedState {
     wideEpoch++;
     wideListGen++;
     wideSession = null;
+    wideSessionConfig = WideDiscoverySessionConfig.defaults;
     wideSessionKey = '';
     wideSessionExcludedKey = '';
     wideProfileStale = false;
@@ -435,6 +439,8 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
     required BridgedDiscoverExclusions discoverExclusions,
     required DiscoverDetailMetadata? Function(int workId)
     discoverMetadataLookup,
+    WideDiscoverySessionConfig sessionConfig =
+        WideDiscoverySessionConfig.defaults,
     bool automatic = false,
     bool fromDeepScan = false,
   }) async {
@@ -515,6 +521,7 @@ class RecommendDiscoverySessionController extends ChangeNotifier {
         applyFavoriteQuality: true,
         applyTagRarity: true,
         filterLowScore: true,
+        sessionConfig: sessionConfig,
         stratifyOlderCandidates: true,
         tagMaxPages: tagMaxPages,
         priorSeenIds: priorSeenIds,

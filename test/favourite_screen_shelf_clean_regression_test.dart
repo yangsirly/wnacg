@@ -15,6 +15,7 @@ import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/download_thread_count.dart';
+import 'package:wnacg/configs/feed_network.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart' as login_state;
 import 'package:wnacg/configs/pager_column_number.dart';
@@ -23,6 +24,7 @@ import 'package:wnacg/configs/pager_view_mode.dart';
 import 'package:wnacg/configs/show_viewed_mark.dart';
 import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/configs/versions.dart';
+import 'package:wnacg/screens/components/batch_download_helper.dart';
 import 'package:wnacg/screens/components/comic_pager.dart';
 import 'package:wnacg/screens/components/favorite_folder_picker.dart'
     show favoriteFolderConfirmButtonKey, favoriteFolderOptionKey;
@@ -1421,6 +1423,114 @@ void main() {
         expect(writesOnA, equals(<String>['SAVE:301']));
         expect(writesOnB, isEmpty);
         expect(find.byKey(favouriteFilterClearButtonKey), findsNothing);
+        expect(tester.takeException(), isNull);
+        await unmountAndDrain(tester);
+      },
+    );
+  });
+
+  group('FavouriteScreen batch download loaded items', () {
+    testWidgets(
+      'downloads loaded favorites via shared helper without remote writes and rejects stale capture after host switch',
+      (tester) async {
+        await initTestEnv(tester, 'fav_batch_download_');
+        final store = _MemorySessionStore();
+        await store.writeCookie(_originA, 'MPIC_AUTH=fixture_tok_a');
+        await store.writeCookie(_originB, 'MPIC_AUTH=fixture_tok_b');
+        final remoteWrites = <String>[];
+
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            final isA = request.url.origin == _originA;
+            final path = request.url.path;
+            if (path == '/users-login.html' || path == '/users.html') {
+              return _utf8Html(_userCenterHtml(isA ? 'UserA' : 'UserB'));
+            }
+            if (path == '/users-users_fav.html') {
+              return _utf8Html(
+                _favoritesHtml(
+                  username: isA ? 'UserA' : 'UserB',
+                  folders: const [(id: 11, name: '常用夹')],
+                  items: isA
+                      ? const [
+                          (comicId: 401, favId: 9401, title: '收藏作品A1'),
+                          (comicId: 402, favId: 9402, title: '收藏作品A2'),
+                        ]
+                      : const [(comicId: 501, favId: 9501, title: '收藏作品B1')],
+                ),
+              );
+            }
+            if (path.contains('fav_del') || path.contains('save_fav')) {
+              remoteWrites.add('${request.method} $path');
+            }
+            return _utf8Html('not found', statusCode: 404);
+          }),
+        );
+        account.configureAccountServiceForTest(service);
+        await runRealAsync<void>(tester, () => login_state.initLogin());
+
+        final pushed = <List<ComicSimple>>[];
+        final policy =
+            FeedNetworkPolicy.forTesting(
+                loadProperty: () async => '',
+                saveProperty: (_) async {},
+                monitorNetwork: false,
+              )
+              ..setDownloadOnlyWifi(false)
+              ..debugSetKind(FeedNetworkKind.wifi);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: FavouriteScreen(
+              inMainTab: true,
+              batchDownloadStatusLookupForTest: (_) async => const <int, int>{
+                401: downloads.downloadStatusSuccess,
+              },
+              batchDownloadPusherForTest: (list) async => pushed.add(list),
+              networkPolicyForTest: policy,
+            ),
+          ),
+        );
+        await pumpUntil(
+          tester,
+          () => find.text('收藏作品A1').evaluate().isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        // Partition selector key remains intact.
+        expect(find.byKey(favouritePartitionSelectorKey), findsOneWidget);
+
+        // Open more menu -> 下载当前已加载作品
+        await tester.tap(find.byKey(favouriteShareMenuButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(favouriteDownloadLoadedMenuKey), findsOneWidget);
+        await tester.tap(find.byKey(favouriteDownloadLoadedMenuKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(batchDownloadConfirmDialogKey), findsOneWidget);
+        expect(find.text('将加入下载队列：1 部作品'), findsOneWidget);
+        expect(find.text('已跳过：1 部（已下载或在下载队列中）'), findsOneWidget);
+        await tester.tap(find.byKey(batchDownloadConfirmButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(pushed, hasLength(1));
+        expect(pushed.single.map((c) => c.id).toList(), <int>[402]);
+        expect(remoteWrites, isEmpty);
+
+        // Open menu on origin A, switch host to origin B before selecting -> stale capture rejected.
+        await tester.tap(find.byKey(favouriteShareMenuButtonKey));
+        await tester.pumpAndSettle();
+        await runRealAsync<void>(
+          tester,
+          () => host_config.applyHostSelection(_originB, isCustom: false),
+        );
+        await tester.tap(find.byKey(favouriteDownloadLoadedMenuKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(batchDownloadConfirmDialogKey), findsNothing);
+        expect(pushed, hasLength(1));
+        expect(remoteWrites, isEmpty);
         expect(tester.takeException(), isNull);
         await unmountAndDrain(tester);
       },

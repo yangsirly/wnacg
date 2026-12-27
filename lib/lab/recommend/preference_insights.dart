@@ -16,7 +16,12 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:wnacg/configs/content_convert.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
 
+import '../discover/discover_filter.dart'
+    show DiscoverFilterMetadataIndex, discoverFilterMetadata;
+import '../discover/discover_store.dart' show normalizeDiscoverOrigin;
+import 'discovery_state_store.dart';
 import 'recommend_controller.dart';
 import 'recommend_models.dart';
 import 'recommend_screen.dart' show RecommendScreen;
@@ -27,6 +32,15 @@ const Key preferenceInsightsOptInOffKey = Key('PREF_INSIGHT_OPT_IN_OFF');
 const Key preferenceInsightsTabBarKey = Key('PREF_INSIGHT_TAB_BAR');
 const Key preferenceInsightsTagsTabKey = Key('PREF_INSIGHT_TAB_TAGS');
 const Key preferenceInsightsFeedbackTabKey = Key('PREF_INSIGHT_TAB_FEEDBACK');
+const Key preferenceInsightsHiddenTabKey = Key('PREF_INSIGHT_TAB_HIDDEN');
+const Key preferenceInsightsHiddenListKey = Key('PREF_INSIGHT_HIDDEN_LIST');
+const Key preferenceInsightsHiddenEmptyKey = Key('PREF_INSIGHT_HIDDEN_EMPTY');
+const Key preferenceInsightsHiddenRestoreAllButtonKey = Key(
+  'PREF_INSIGHT_HIDDEN_RESTORE_ALL',
+);
+
+Key preferenceInsightsHiddenRestoreButtonKey(int workId) =>
+    Key('PREF_INSIGHT_HIDDEN_RESTORE_$workId');
 const Key preferenceInsightsSummaryCardKey = Key('PREF_INSIGHT_SUMMARY_CARD');
 const Key preferenceInsightsSearchFieldKey = Key('PREF_INSIGHT_SEARCH_FIELD');
 const Key preferenceInsightsSearchClearKey = Key('PREF_INSIGHT_SEARCH_CLEAR');
@@ -523,22 +537,43 @@ _TagEditOutcome _planRestoreExcludedTag(
 /// without introducing new persistence, network calls, or clipboard reads.
 class PreferenceInsightsScreen extends StatelessWidget {
   final TagRecommendController controller;
+  final DiscoveryStateStore? discoveryStateStore;
+  final DiscoverFilterMetadataIndex? metadataIndexForTest;
+  final String Function()? originProviderForTest;
 
-  const PreferenceInsightsScreen({super.key, required this.controller});
+  const PreferenceInsightsScreen({
+    super.key,
+    required this.controller,
+    this.discoveryStateStore,
+    this.metadataIndexForTest,
+    this.originProviderForTest,
+  });
 
   @override
   Widget build(BuildContext context) {
     return _PreferenceInsightsBody(
       key: ValueKey<TagRecommendController>(controller),
       controller: controller,
+      discoveryStateStore: discoveryStateStore,
+      metadataIndexForTest: metadataIndexForTest,
+      originProviderForTest: originProviderForTest,
     );
   }
 }
 
 class _PreferenceInsightsBody extends StatefulWidget {
   final TagRecommendController controller;
+  final DiscoveryStateStore? discoveryStateStore;
+  final DiscoverFilterMetadataIndex? metadataIndexForTest;
+  final String Function()? originProviderForTest;
 
-  const _PreferenceInsightsBody({super.key, required this.controller});
+  const _PreferenceInsightsBody({
+    super.key,
+    required this.controller,
+    this.discoveryStateStore,
+    this.metadataIndexForTest,
+    this.originProviderForTest,
+  });
 
   @override
   State<_PreferenceInsightsBody> createState() =>
@@ -548,9 +583,12 @@ class _PreferenceInsightsBody extends StatefulWidget {
 class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
     with SingleTickerProviderStateMixin {
   late final TabController _tabController;
+  late final DiscoveryStateStore _discoveryStateStore;
   final TextEditingController _searchController = TextEditingController();
   final Set<String> _expandedTags = <String>{};
 
+  DiscoveryPersistentState _discoveryState = DiscoveryPersistentState.empty;
+  bool _hiddenMutating = false;
   int _activeTab = 0;
   String _searchQuery = '';
   bool _showNegativeTags = false;
@@ -568,14 +606,39 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
+    _tabController = TabController(length: 3, vsync: this);
     _tabController.addListener(_onTabChanged);
+    _discoveryStateStore = widget.discoveryStateStore ?? DiscoveryStateStore();
+    _discoveryState = _discoveryStateStore.current;
+    DiscoveryStateStore.changes.addListener(_onDiscoveryStateChanged);
     _observedStyleEpoch = widget.controller.styleEpoch;
     _observedStyleId = widget.controller.activeStyleId;
     _wasSwitchingStyle = widget.controller.isSwitchingStyle;
     widget.controller.addListener(_onControllerChanged);
     contentConvertEvent.addListener(_onContentConvertChanged);
     unawaited(_ensureLoaded(notifyBeforeAwait: false));
+    unawaited(_loadHiddenWorks());
+  }
+
+  void _onDiscoveryStateChanged() {
+    if (!mounted) {
+      return;
+    }
+    unawaited(_loadHiddenWorks());
+  }
+
+  Future<void> _loadHiddenWorks() async {
+    try {
+      final loaded = await _discoveryStateStore.load();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _discoveryState = loaded;
+      });
+    } catch (_) {
+      // Corrupt or unreadable state degrades safely without blocking insights.
+    }
   }
 
   void _onContentConvertChanged() {
@@ -608,6 +671,7 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
 
   @override
   void dispose() {
+    DiscoveryStateStore.changes.removeListener(_onDiscoveryStateChanged);
     widget.controller.removeListener(_onControllerChanged);
     contentConvertEvent.removeListener(_onContentConvertChanged);
     _tabController.removeListener(_onTabChanged);
@@ -1093,17 +1157,19 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
     final feedbackTabLabel = validFeedbackCount > 0
         ? '反馈记录（$validFeedbackCount）'
         : '反馈记录';
+    final hiddenCount = _discoveryState.dismissedOrder.length;
+    final hiddenTabLabel = hiddenCount > 0 ? '已隐藏（$hiddenCount）' : '已隐藏';
     final tabHeight = enabled
         ? _measureTabHeight(
             context,
-            labels: <String>['标签偏好', feedbackTabLabel],
+            labels: <String>['标签偏好', feedbackTabLabel, hiddenTabLabel],
             labelStyle: DefaultTextStyle.of(
               context,
             ).style.merge(theme.textTheme.titleSmall).merge(tabLabelStyle),
             maxWidth: math.max(
               1.0,
-              (screenWidth - MediaQuery.paddingOf(context).horizontal) / 2 -
-                  26.0,
+              (screenWidth - MediaQuery.paddingOf(context).horizontal) / 3 -
+                  20.0,
             ),
           )
         : 0.0;
@@ -1168,6 +1234,15 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
                     height: tabHeight,
                     child: Text(
                       feedbackTabLabel,
+                      softWrap: true,
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                  Tab(
+                    key: preferenceInsightsHiddenTabKey,
+                    height: tabHeight,
+                    child: Text(
+                      hiddenTabLabel,
                       softWrap: true,
                       textAlign: TextAlign.center,
                     ),
@@ -1279,7 +1354,256 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
     if (_activeTab == 1) {
       return _buildFeedbackTab(context, snap);
     }
+    if (_activeTab == 2) {
+      return _buildHiddenWorksTab(context, snap);
+    }
     return _buildTagsTab(context, snap);
+  }
+
+  String? _resolveHiddenWorkTitleLocally(int workId) {
+    final origin = widget.originProviderForTest?.call() ?? host_config.host;
+    final normalizedOrigin = normalizeDiscoverOrigin(origin);
+    final index = widget.metadataIndexForTest ?? discoverFilterMetadata;
+    final metaTitle = index.forOriginAndId(normalizedOrigin, workId)?.title;
+    if (metaTitle != null && metaTitle.trim().isNotEmpty) {
+      return metaTitle.trim();
+    }
+    return null;
+  }
+
+  Future<void> _restoreHiddenWork(int workId) async {
+    if (_hiddenMutating || workId <= 0) {
+      return;
+    }
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    setState(() {
+      _hiddenMutating = true;
+    });
+    try {
+      final next = await _discoveryStateStore.undismiss(<int>[workId]);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _discoveryState = next;
+        _hiddenMutating = false;
+      });
+      _showSnackWithMessenger(messenger, '已恢复作品 #$workId');
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _hiddenMutating = false;
+      });
+      _showSnackWithMessenger(messenger, '恢复失败，请稍后重试');
+    }
+  }
+
+  Future<void> _confirmAndRestoreAllHiddenWorks() async {
+    if (_hiddenMutating || _discoveryState.dismissedOrder.isEmpty) {
+      return;
+    }
+    final count = _discoveryState.dismissedOrder.length;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('恢复全部已隐藏作品？'),
+        content: Text('将清除本地已隐藏的 $count 部作品记录，它们会重新在首页、更新、排行、搜索和发现中显示。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('全部恢复'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    setState(() {
+      _hiddenMutating = true;
+    });
+    try {
+      final next = await _discoveryStateStore.clearDismissed();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _discoveryState = next;
+        _hiddenMutating = false;
+      });
+      _showSnackWithMessenger(messenger, '已恢复全部隐藏作品');
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _hiddenMutating = false;
+      });
+      _showSnackWithMessenger(messenger, '全部恢复失败，请稍后重试');
+    }
+  }
+
+  Widget _buildHiddenWorksTab(
+    BuildContext context,
+    RecommendViewSnapshot snap,
+  ) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final muted = cs.onSurface.withValues(alpha: 0.72);
+    final dismissedReversed = _discoveryState.dismissedOrder.reversed.toList(
+      growable: false,
+    );
+
+    if (dismissedReversed.isEmpty) {
+      return ListView(
+        key: preferenceInsightsHiddenEmptyKey,
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+        children: [
+          if (_discoveryStateStore.hasCorruption)
+            Card(
+              margin: const EdgeInsets.only(bottom: 10),
+              color: cs.error.withValues(alpha: 0.09),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(
+                  '检测到本地隐藏记录数据格式异常，已保留原始数据且未覆盖。',
+                  style: theme.textTheme.bodySmall,
+                ),
+              ),
+            ),
+          Card(
+            margin: EdgeInsets.zero,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Text(
+                '暂无已隐藏作品。在首页、分类、排行、搜索或个性发现中隐藏作品后，'
+                '作品编号会保存在本地列表，可随时在此恢复显示（不发起网络请求）。',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: muted,
+                  height: 1.45,
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '已隐藏 ${dismissedReversed.length} 部作品（按最近隐藏排序）',
+                  style: theme.textTheme.bodySmall?.copyWith(color: muted),
+                ),
+              ),
+              TextButton.icon(
+                key: preferenceInsightsHiddenRestoreAllButtonKey,
+                onPressed: _hiddenMutating
+                    ? null
+                    : () => unawaited(_confirmAndRestoreAllHiddenWorks()),
+                icon: const Icon(Icons.restore, size: 18),
+                label: const Text('全部恢复'),
+              ),
+            ],
+          ),
+        ),
+        if (_discoveryStateStore.hasCorruption)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+            child: Card(
+              margin: EdgeInsets.zero,
+              color: cs.error.withValues(alpha: 0.09),
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Text(
+                  '检测到本地隐藏记录数据格式异常，已保留原始数据且未覆盖。',
+                  style: theme.textTheme.bodySmall,
+                ),
+              ),
+            ),
+          ),
+        Expanded(
+          child: ListView.builder(
+            key: preferenceInsightsHiddenListKey,
+            padding: const EdgeInsets.fromLTRB(14, 4, 14, 24),
+            itemCount: dismissedReversed.length,
+            itemBuilder: (context, index) {
+              final workId = dismissedReversed[index];
+              final resolvedTitle = _resolveHiddenWorkTitleLocally(workId);
+              return Card(
+                margin: const EdgeInsets.only(bottom: 8),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (resolvedTitle != null)
+                              CcText(
+                                resolvedTitle,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              )
+                            else
+                              Text(
+                                '作品 #$workId',
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            if (resolvedTitle != null) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                'ID: $workId',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: muted,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton(
+                        key: preferenceInsightsHiddenRestoreButtonKey(workId),
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                        ),
+                        onPressed: _hiddenMutating
+                            ? null
+                            : () => unawaited(_restoreHiddenWork(workId)),
+                        child: const Text('恢复'),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _buildOptInOffView(BuildContext context, RecommendViewSnapshot snap) {

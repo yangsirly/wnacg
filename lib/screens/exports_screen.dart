@@ -158,7 +158,7 @@ class _ExportsScreenState extends State<ExportsScreen> {
       unawaited(
         _loadDownloadSizes(
           _exportableItems.map((e) => e.id).toList(growable: false),
-          forceRefresh: true,
+          forceRefresh: false,
         ),
       );
     } catch (_) {

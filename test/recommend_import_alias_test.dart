@@ -335,6 +335,11 @@ void main() {
           find.text('已导入 2 个优先标签、$maxRecommendExcludedTags 个排除标签'),
           findsOneWidget,
         );
+        await revealRecommendAction(
+          tester,
+          find.byKey(recommendImportedTagsCardKey),
+          delta: -200,
+        );
         expect(
           find.descendant(
             of: find.byKey(recommendImportedTagsCardKey),

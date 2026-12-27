@@ -4,10 +4,12 @@ import 'dart:async';
 import 'dart:convert' show utf8;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/favorite_membership.dart' as fm;
+import 'package:wnacg/backend/favorite_status.dart';
 import 'package:wnacg/basic/entities.dart';
 
 const String _originA = 'https://status-a.example.test';
@@ -533,6 +535,46 @@ void main() {
         expect(await membership.probe(token, 555), isNull);
         expect(slideLog, hasLength(countAfterLogout));
         expect(membership.revision, 0);
+      },
+    );
+
+    test(
+      'parseFavoriteStatusFromSlideDocument matches parseFavoriteStatusFromSlideHtml',
+      () {
+        final originUri = Uri.parse(_originA);
+        final requestUri = originUri.resolve('/photos-slide-aid-888.html');
+        final favTrueHtml = _validSlide(888, fav: 1);
+        final favFalseHtml = _validSlide(888, fav: 0);
+        final guestHtml = _validSlide(888, logged: 0, fav: 1);
+        final challengeHtml =
+            '<html><body>cf-browser-verification $favTrueHtml</body></html>';
+
+        for (final (html, expected) in <(String, bool?)>[
+          (favTrueHtml, true),
+          (favFalseHtml, false),
+          (guestHtml, null),
+          (challengeHtml, null),
+        ]) {
+          expect(
+            parseFavoriteStatusFromSlideHtml(
+              html,
+              requestUri: requestUri,
+              originUri: originUri,
+              comicId: 888,
+            ),
+            expected,
+          );
+          expect(
+            parseFavoriteStatusFromSlideDocument(
+              html_parser.parse(html),
+              requestUri: requestUri,
+              originUri: originUri,
+              comicId: 888,
+              rawHtml: html,
+            ),
+            expected,
+          );
+        }
       },
     );
 

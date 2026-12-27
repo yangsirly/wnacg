@@ -1036,7 +1036,16 @@ void main() {
               );
             },
           ),
-          throwsA(isA<site.SiteHttpException>()),
+          throwsA(
+            isA<RecommendGovernorCircuitOpenException>()
+                .having((e) => e.isRateLimited, 'isRateLimited', isTrue)
+                .having(
+                  (e) => e.retryAfter,
+                  'retryAfter',
+                  const Duration(seconds: 75),
+                )
+                .having((e) => e.cause, 'cause', isA<site.SiteHttpException>()),
+          ),
         );
 
         expect(governor.isCircuitOpen(originA), isTrue);

@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wnacg/backend/account.dart' as account;
@@ -9,6 +10,7 @@ import 'package:wnacg/backend/favorite_membership.dart' as fm;
 import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/content_convert.dart';
+import 'package:wnacg/configs/feed_network.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/login_state.dart';
 import 'package:wnacg/configs/themes.dart' show appShouldReduceMotion;
@@ -19,6 +21,7 @@ import 'package:wnacg/lab/share/reading_lists_screen.dart' show copyReadingList;
 import 'package:wnacg/lab/share/shelf_lists.dart';
 import 'package:wnacg/screens/comic_histories_screen.dart';
 import 'package:wnacg/screens/downloads_screen.dart';
+import 'components/batch_download_helper.dart';
 import 'components/comic_list.dart';
 import 'components/comic_pager.dart';
 import 'components/favorite_folder_picker.dart';
@@ -43,6 +46,9 @@ const Key favouriteRecommendEntryKey = Key('FAVOURITE_RECOMMEND_ENTRY');
 const Key favouritePartitionSelectorKey = Key('FAVOURITE_PARTITION_SELECTOR');
 const Key favouriteShareMenuButtonKey = Key('FAVOURITE_SHARE_MENU_BUTTON');
 const Key favouriteCopyShareMenuKey = Key('FAVOURITE_COPY_SHARE_MENU');
+const Key favouriteDownloadLoadedMenuKey = Key(
+  'FAVOURITE_DOWNLOAD_LOADED_MENU',
+);
 // Kept for test symbol compatibility; import entry moved to 我的清单.
 const Key favouriteReadingListsMenuKey = Key('FAVOURITE_READING_LISTS_MENU');
 // Kept for test symbol compatibility; unified into favouritePartitionSelectorKey.
@@ -64,7 +70,7 @@ const Key favouriteFilterDownloadedChipKey = Key(
   'FAVOURITE_FILTER_DOWNLOADED_CHIP',
 );
 
-enum _FavouriteShareAction { copyLoaded }
+enum _FavouriteShareAction { copyLoaded, downloadLoaded }
 
 class _PagerLists {
   final List<ComicSimple> data;
@@ -171,10 +177,16 @@ const Key favouriteBackToTopButtonKey = Key('FAVOURITE_BACK_TO_TOP_BUTTON');
 class FavouriteScreen extends StatefulWidget {
   final bool inMainTab;
   final ValueListenable<int>? reselectListenable;
+  final BatchDownloadStatusLookup? batchDownloadStatusLookupForTest;
+  final BatchDownloadPusher? batchDownloadPusherForTest;
+  final FeedNetworkPolicy? networkPolicyForTest;
 
   const FavouriteScreen({
     this.inMainTab = false,
     this.reselectListenable,
+    @visibleForTesting this.batchDownloadStatusLookupForTest,
+    @visibleForTesting this.batchDownloadPusherForTest,
+    @visibleForTesting this.networkPolicyForTest,
     super.key,
   });
 
@@ -978,6 +990,30 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     await copyReadingList(context, capture.works);
   }
 
+  Future<void> _downloadShareCapture(_FavouriteShareCapture? capture) async {
+    if (capture == null || capture.works.isEmpty) {
+      return;
+    }
+    if (!_isShareCaptureCurrent(capture)) {
+      _showCopyStaleFeedback();
+      return;
+    }
+    final comics = capture.selecting
+        ? (capture.selected ?? const <ComicSimple>[])
+        : capture.data;
+    if (comics.isEmpty) {
+      return;
+    }
+    await confirmAndEnqueueBatchDownload(
+      context,
+      comics: comics,
+      sourceLabel: _currentPartitionName,
+      statusLookupForTest: widget.batchDownloadStatusLookupForTest,
+      pushToDownloadsForTest: widget.batchDownloadPusherForTest,
+      networkPolicyForTest: widget.networkPolicyForTest,
+    );
+  }
+
   void _showCopyStaleFeedback() {
     if (!mounted) {
       return;
@@ -1146,10 +1182,15 @@ class _FavouriteScreenState extends State<FavouriteScreen>
               onCanceled: () {
                 _shareCapture = null;
               },
-              onSelected: (_) {
+              onSelected: (action) {
                 final capture = _shareCapture;
                 _shareCapture = null;
-                unawaited(_copyShareCapture(capture));
+                switch (action) {
+                  case _FavouriteShareAction.copyLoaded:
+                    unawaited(_copyShareCapture(capture));
+                  case _FavouriteShareAction.downloadLoaded:
+                    unawaited(_downloadShareCapture(capture));
+                }
               },
               itemBuilder: (menuContext) {
                 var capture = _shareCapture;
@@ -1166,6 +1207,15 @@ class _FavouriteScreenState extends State<FavouriteScreen>
                     : selecting
                     ? (count > 0 ? '复制分享（已选 $count 项）' : '复制分享（请选择作品）')
                     : (count > 0 ? '复制分享（已加载 $count 项）' : '复制分享（暂无已加载作品）');
+                final downloadTitle = !loggedIn
+                    ? '下载当前已加载作品（登录后可用）'
+                    : selecting
+                    ? (count > 0
+                          ? '下载当前已加载作品（已选 $count 项）'
+                          : '下载当前已加载作品（请选择作品）')
+                    : (count > 0
+                          ? '下载当前已加载作品（已加载 $count 项）'
+                          : '下载当前已加载作品（暂无已加载作品）');
                 return <PopupMenuEntry<_FavouriteShareAction>>[
                   PopupMenuItem<_FavouriteShareAction>(
                     key: favouriteCopyShareMenuKey,
@@ -1177,6 +1227,18 @@ class _FavouriteScreenState extends State<FavouriteScreen>
                       subtitle: selecting
                           ? '仅复制已选作品的编号和标题，不联网、不预取、不批量添加'
                           : '仅复制当前收藏夹已加载的编号和标题，不联网、不预取、不批量添加',
+                    ),
+                  ),
+                  PopupMenuItem<_FavouriteShareAction>(
+                    key: favouriteDownloadLoadedMenuKey,
+                    value: _FavouriteShareAction.downloadLoaded,
+                    enabled: canCopy,
+                    height: 64,
+                    child: _FavouriteShareMenuLabel(
+                      title: downloadTitle,
+                      subtitle: selecting
+                          ? '仅将已选作品加入本地下载队列，不修改站点收藏'
+                          : '仅将当前已加载作品加入本地下载队列，不预取未加载页、不修改站点收藏',
                     ),
                   ),
                 ];
@@ -1685,15 +1747,50 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     var missingTargetCount = 0;
     Object? lastError;
     var sessionChanged = false;
+    Object? sessionChangedError;
     await _runWithActiveDeleteGuard(() async {
+      final outcomes =
+          await _runBoundedBatchMutations<
+            ComicSimple,
+            ({_FavouriteDeleteItemStatus status, Object? error})
+          >(
+            items,
+            concurrency: _favouriteBatchMutationConcurrency,
+            shouldContinue: () {
+              if (sessionChanged) {
+                return false;
+              }
+              if (!_ensureSessionSnapshotCurrent(session)) {
+                sessionChanged = true;
+                sessionChangedError ??=
+                    const account.AccountSessionChangedException();
+                return false;
+              }
+              return true;
+            },
+            task: (item) async {
+              final outcome = await _deleteSingleFavouriteItem(item, session);
+              if (outcome.status == _FavouriteDeleteItemStatus.sessionChanged) {
+                sessionChanged = true;
+                sessionChangedError ??=
+                    outcome.error ??
+                    const account.AccountSessionChangedException();
+              }
+              return outcome;
+            },
+          );
+      if (sessionChanged) {
+        lastError =
+            sessionChangedError ??
+            const account.AccountSessionChangedException();
+        return;
+      }
       for (var i = 0; i < items.length; i++) {
-        if (!_ensureSessionSnapshotCurrent(session)) {
-          sessionChanged = true;
-          lastError = const account.AccountSessionChangedException();
-          break;
+        final outcome = outcomes[i];
+        if (outcome == null) {
+          continue;
         }
         final item = items[i];
-        final outcome = await _deleteSingleFavouriteItem(item, session);
         switch (outcome.status) {
           case _FavouriteDeleteItemStatus.deleted:
             removed.add(item);
@@ -1706,7 +1803,8 @@ class _FavouriteScreenState extends State<FavouriteScreen>
             missingTargetCount++;
           case _FavouriteDeleteItemStatus.sessionChanged:
             sessionChanged = true;
-            lastError = outcome.error;
+            lastError =
+                outcome.error ?? const account.AccountSessionChangedException();
           case _FavouriteDeleteItemStatus.failed:
             lastError = outcome.error;
             failed.add(item);
@@ -1757,6 +1855,7 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       var savedButDeleteFailedCount = 0;
       Object? lastError;
       var sessionChanged = false;
+      Object? sessionChangedError;
 
       if (_partitions.isEmpty) {
         try {
@@ -1826,62 +1925,135 @@ class _FavouriteScreenState extends State<FavouriteScreen>
         return const ComicMoveResult.cancelled(message: '作品已在当前收藏夹中');
       }
 
+      final outcomes =
+          await _runBoundedBatchMutations<
+            ComicSimple,
+            ({_FavouriteMoveItemStatus status, Object? error})
+          >(
+            items,
+            concurrency: _favouriteBatchMutationConcurrency,
+            shouldContinue: () {
+              if (sessionChanged) {
+                return false;
+              }
+              if (!_ensureSessionSnapshotCurrent(session)) {
+                sessionChanged = true;
+                sessionChangedError ??=
+                    const account.AccountSessionChangedException();
+                return false;
+              }
+              return true;
+            },
+            task: (item) async {
+              try {
+                await account.favoriteComic(
+                  host: session.originHost,
+                  comicId: item.id,
+                  partitionId: target.id,
+                  expectedSession: session.sessionToken,
+                );
+              } on account.AccountSessionChangedException catch (e) {
+                _triggerSessionRefreshForSnapshot(session);
+                sessionChanged = true;
+                sessionChangedError ??= e;
+                return (
+                  status: _FavouriteMoveItemStatus.sessionChanged,
+                  error: e,
+                );
+              } catch (e) {
+                if (!_ensureSessionSnapshotCurrent(session)) {
+                  sessionChanged = true;
+                  sessionChangedError ??=
+                      const account.AccountSessionChangedException();
+                  return (
+                    status: _FavouriteMoveItemStatus.sessionChanged,
+                    error: const account.AccountSessionChangedException(),
+                  );
+                }
+                return (status: _FavouriteMoveItemStatus.failedSave, error: e);
+              }
+
+              if (!_ensureSessionSnapshotCurrent(session)) {
+                sessionChanged = true;
+                sessionChangedError ??=
+                    const account.AccountSessionChangedException();
+                return (
+                  status: _FavouriteMoveItemStatus.sessionChanged,
+                  error: const account.AccountSessionChangedException(),
+                );
+              }
+
+              if (isAllFavorites) {
+                return (status: _FavouriteMoveItemStatus.assigned, error: null);
+              }
+
+              final deleteOutcome = await _deleteSingleFavouriteItem(
+                item,
+                session,
+              );
+              switch (deleteOutcome.status) {
+                case _FavouriteDeleteItemStatus.deleted:
+                  return (status: _FavouriteMoveItemStatus.moved, error: null);
+                case _FavouriteDeleteItemStatus.missingTarget:
+                  return (
+                    status: _FavouriteMoveItemStatus.missingTarget,
+                    error: null,
+                  );
+                case _FavouriteDeleteItemStatus.sessionChanged:
+                  sessionChanged = true;
+                  sessionChangedError ??=
+                      deleteOutcome.error ??
+                      const account.AccountSessionChangedException();
+                  return (
+                    status: _FavouriteMoveItemStatus.sessionChanged,
+                    error: deleteOutcome.error,
+                  );
+                case _FavouriteDeleteItemStatus.failed:
+                  return (
+                    status: _FavouriteMoveItemStatus.failedDelete,
+                    error: deleteOutcome.error,
+                  );
+              }
+            },
+          );
+
+      if (sessionChanged) {
+        return ComicMoveResult(
+          moved: const <ComicSimple>[],
+          assigned: const <ComicSimple>[],
+          failed: const <ComicSimple>[],
+          lastError:
+              sessionChangedError ??
+              const account.AccountSessionChangedException(),
+        );
+      }
+
       for (var i = 0; i < items.length; i++) {
-        if (!_ensureSessionSnapshotCurrent(session)) {
-          sessionChanged = true;
-          lastError = const account.AccountSessionChangedException();
-          break;
+        final outcome = outcomes[i];
+        if (outcome == null) {
+          continue;
         }
         final item = items[i];
-        try {
-          await account.favoriteComic(
-            host: session.originHost,
-            comicId: item.id,
-            partitionId: target.id,
-            expectedSession: session.sessionToken,
-          );
-        } on account.AccountSessionChangedException catch (e) {
-          _triggerSessionRefreshForSnapshot(session);
-          sessionChanged = true;
-          lastError = e;
-          break;
-        } catch (e) {
-          if (!_ensureSessionSnapshotCurrent(session)) {
-            sessionChanged = true;
-            lastError = const account.AccountSessionChangedException();
-            break;
-          }
-          lastError = e;
-          failed.add(item);
-          continue;
-        }
-
-        if (!_ensureSessionSnapshotCurrent(session)) {
-          sessionChanged = true;
-          lastError = const account.AccountSessionChangedException();
-          break;
-        }
-
-        if (isAllFavorites) {
-          assigned.add(item);
-          continue;
-        }
-
-        final outcome = await _deleteSingleFavouriteItem(item, session);
         switch (outcome.status) {
-          case _FavouriteDeleteItemStatus.deleted:
+          case _FavouriteMoveItemStatus.moved:
             moved.add(item);
-          case _FavouriteDeleteItemStatus.missingTarget:
+          case _FavouriteMoveItemStatus.assigned:
+            assigned.add(item);
+          case _FavouriteMoveItemStatus.failedSave:
+            lastError = outcome.error;
+            failed.add(item);
+          case _FavouriteMoveItemStatus.missingTarget:
             failed.add(item);
             missingTargetCount++;
             savedButDeleteFailedCount++;
-          case _FavouriteDeleteItemStatus.sessionChanged:
-            sessionChanged = true;
-            lastError = outcome.error;
-          case _FavouriteDeleteItemStatus.failed:
+          case _FavouriteMoveItemStatus.failedDelete:
             lastError = outcome.error;
             failed.add(item);
             savedButDeleteFailedCount++;
+          case _FavouriteMoveItemStatus.sessionChanged:
+            sessionChanged = true;
+            lastError =
+                outcome.error ?? const account.AccountSessionChangedException();
         }
         if (sessionChanged) {
           break;
@@ -1945,11 +2117,55 @@ class _FavouriteScreenState extends State<FavouriteScreen>
   }
 }
 
+const int _favouriteBatchMutationConcurrency = 4;
+
+Future<List<R?>> _runBoundedBatchMutations<T, R>(
+  List<T> items, {
+  required int concurrency,
+  required Future<R> Function(T item) task,
+  bool Function()? shouldContinue,
+}) async {
+  final results = List<R?>.filled(items.length, null);
+  if (items.isEmpty) {
+    return results;
+  }
+  // Leave one mutation queued until a worker finishes and rechecks the
+  // session. A two-item batch must not dispatch both requests up front.
+  final workerCount = (items.length - 1).clamp(1, concurrency);
+  var stopped = false;
+  var nextIndex = 0;
+
+  Future<void> worker() async {
+    while (!stopped && nextIndex < items.length) {
+      if (shouldContinue != null && !shouldContinue()) {
+        stopped = true;
+        return;
+      }
+      final index = nextIndex++;
+      results[index] = await task(items[index]);
+    }
+  }
+
+  await Future.wait<void>(
+    List<Future<void>>.generate(workerCount, (_) => worker()),
+  );
+  return results;
+}
+
 enum _FavouriteDeleteItemStatus {
   deleted,
   missingTarget,
   sessionChanged,
   failed,
+}
+
+enum _FavouriteMoveItemStatus {
+  moved,
+  assigned,
+  failedSave,
+  failedDelete,
+  missingTarget,
+  sessionChanged,
 }
 
 class _FavouriteShareMenuLabel extends StatelessWidget {

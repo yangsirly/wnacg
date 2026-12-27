@@ -53,6 +53,8 @@ class ShelfLaterController {
   bool isLaterSync(int comicId) =>
       _markersNotifier.value[comicId]?.readLater == true;
 
+  String noteSync(int comicId) => _markersNotifier.value[comicId]?.note ?? '';
+
   void _syncStorageBinding() {
     if (!_tracksDefaultStorage) return;
     Database? currentDb;
@@ -173,6 +175,24 @@ class ShelfLaterController {
     });
   }
 
+  Future<ShelfNoteMutationResult> setNote(int comicId, String? note) {
+    return _guardedWrite(() async {
+      final result = await _store.setNote(comicId, note);
+      _publish(result.markers);
+      return result;
+    });
+  }
+
+  Future<Map<int, ShelfMarker>> undoNoteMutation(
+    ShelfNoteMutationResult mutation,
+  ) {
+    return _guardedWrite(() async {
+      final saved = await _store.undoNoteMutation(mutation);
+      _publish(saved);
+      return _markersNotifier.value;
+    });
+  }
+
   Future<Map<int, ShelfMarker>> removeMarker(int comicId) {
     _claimFeedbackToken();
     return _guardedWrite(() async {
@@ -251,6 +271,48 @@ class ShelfLaterController {
       final saved = await _store.removeMarkersBatch(comicIds);
       _publish(saved);
       return _markersNotifier.value;
+    });
+  }
+
+  Future<ShelfGlobalTagMutationResult> renameTagGlobally(
+    String oldTag,
+    String newTag,
+  ) {
+    _claimFeedbackToken();
+    return _guardedWrite(() async {
+      final result = await _store.renameTagGlobally(oldTag, newTag);
+      _publish(result.markers);
+      return ShelfGlobalTagMutationResult(
+        markers: _markersNotifier.value,
+        affectedCount: result.affectedCount,
+      );
+    });
+  }
+
+  Future<ShelfGlobalTagMutationResult> mergeTags(
+    String sourceTag,
+    String targetTag,
+  ) {
+    _claimFeedbackToken();
+    return _guardedWrite(() async {
+      final result = await _store.mergeTags(sourceTag, targetTag);
+      _publish(result.markers);
+      return ShelfGlobalTagMutationResult(
+        markers: _markersNotifier.value,
+        affectedCount: result.affectedCount,
+      );
+    });
+  }
+
+  Future<ShelfGlobalTagMutationResult> deleteTagGlobally(String tag) {
+    _claimFeedbackToken();
+    return _guardedWrite(() async {
+      final result = await _store.deleteTagGlobally(tag);
+      _publish(result.markers);
+      return ShelfGlobalTagMutationResult(
+        markers: _markersNotifier.value,
+        affectedCount: result.affectedCount,
+      );
     });
   }
 

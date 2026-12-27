@@ -126,6 +126,12 @@ class ComicTagCacheEntry {
   };
 }
 
+typedef _SqliteRowMeta = ({
+  String origin,
+  int lastAccessAt,
+  bool negativeCrossMirrorChecked,
+});
+
 /// Serialized, origin-scoped bounded LRU cache backed by SQLite
 /// `recommend_tag_cache` (or an injected [RecommendKvStore] in tests).
 class ComicTagCache {
@@ -138,14 +144,19 @@ class ComicTagCache {
   final Duration touchDebounce;
   final LinkedHashMap<String, ComicTagCacheEntry> _lru =
       LinkedHashMap<String, ComicTagCacheEntry>();
-  final Map<String, ({String origin, int lastAccessAt})> _sqliteRowMeta =
-      <String, ({String origin, int lastAccessAt})>{};
+  final Map<String, _SqliteRowMeta> _sqliteRowMeta = <String, _SqliteRowMeta>{};
   final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
   Database? _boundDb;
   bool _loaded = false;
   bool _corruptDetected = false;
   bool _dirty = false;
   int _lastPruneMs = 0;
+  int _mutationEpoch = 0;
+  int _globalInvalidationEpoch = 0;
+  final Map<int, int> _workMutationEpoch = <int, int>{};
+  bool _inFlightGlobalInvalidation = false;
+  final Set<int> _inFlightMutatedWorkIds = <int>{};
+  int _inFlightSqliteReads = 0;
 
   ComicTagCache({
     RecommendKvStore? kv,
@@ -233,6 +244,61 @@ class ComicTagCache {
     );
   }
 
+  void _recordGlobalMutation() {
+    _mutationEpoch += 1;
+    _globalInvalidationEpoch = _mutationEpoch;
+    _workMutationEpoch.clear();
+  }
+
+  void _recordWorkMutations(Iterable<int> workIds) {
+    var bumped = false;
+    for (final workId in workIds) {
+      if (workId <= 0) {
+        continue;
+      }
+      if (!bumped) {
+        _mutationEpoch += 1;
+        bumped = true;
+      }
+      _workMutationEpoch[workId] = _mutationEpoch;
+    }
+    if (_inFlightSqliteReads == 0 && _workMutationEpoch.length > 4096) {
+      _workMutationEpoch.clear();
+    }
+  }
+
+  void _clearNegativeCrossMirrorCheckForWorkIds(Set<int> workIds) {
+    if (workIds.isEmpty || _sqliteRowMeta.isEmpty) {
+      return;
+    }
+    for (final entry in _sqliteRowMeta.entries.toList(growable: false)) {
+      if (!entry.value.negativeCrossMirrorChecked) {
+        continue;
+      }
+      final sep = entry.key.lastIndexOf('\x00');
+      if (sep < 0 || sep + 1 >= entry.key.length) {
+        continue;
+      }
+      final parsedId = int.tryParse(entry.key.substring(sep + 1));
+      if (parsedId != null && workIds.contains(parsedId)) {
+        _sqliteRowMeta[entry.key] = (
+          origin: entry.value.origin,
+          lastAccessAt: entry.value.lastAccessAt,
+          negativeCrossMirrorChecked: false,
+        );
+      }
+    }
+  }
+
+  bool _isGloballyInvalidatedSince(Database? capturedDb, int capturedEpoch) =>
+      !identical(_boundDb, capturedDb) ||
+      _inFlightGlobalInvalidation ||
+      _globalInvalidationEpoch > capturedEpoch;
+
+  bool _isWorkMutatedSince(int workId, int capturedEpoch) =>
+      _inFlightMutatedWorkIds.contains(workId) ||
+      (_workMutationEpoch[workId] ?? 0) > capturedEpoch;
+
   void _syncDbBinding() {
     if (!_allowSqlite) {
       return;
@@ -246,6 +312,7 @@ class ComicTagCache {
       _lastPruneMs = 0;
       _lru.clear();
       _sqliteRowMeta.clear();
+      _recordGlobalMutation();
     }
   }
 
@@ -277,35 +344,52 @@ class ComicTagCache {
   /// legacy KV import if empty) without hydrating the full table into memory.
   Future<void> load({bool force = false}) => _mutationQueue.run(() async {
     _syncDbBinding();
-    if (force && _useSqlite) {
-      _lru.clear();
-      _sqliteRowMeta.clear();
-    }
     if (!force && _loaded) {
       return;
     }
-    await _loadUnlocked();
+    final resettingHotCache = force && _useSqlite;
+    if (resettingHotCache) {
+      _inFlightGlobalInvalidation = true;
+      _lru.clear();
+      _sqliteRowMeta.clear();
+      _recordGlobalMutation();
+    }
+    try {
+      await _loadUnlocked();
+    } finally {
+      if (resettingHotCache) {
+        _inFlightGlobalInvalidation = false;
+        _recordGlobalMutation();
+      }
+    }
   });
 
   /// Clears all cached entries from memory and persistent storage.
   Future<void> clear() {
     return _mutationQueue.run(() async {
       _syncDbBinding();
+      _inFlightGlobalInvalidation = true;
       _lru.clear();
       _sqliteRowMeta.clear();
       _corruptDetected = false;
       _dirty = false;
       _lastPruneMs = 0;
       _loaded = true;
-      if (_useSqlite) {
-        await storage.clearRecommendTagCache();
-      }
+      _recordGlobalMutation();
       try {
-        await _kv.write(labComicTagsCachePropertyKey, '');
-      } catch (_) {
-        if (!_useSqlite) {
-          rethrow;
+        if (_useSqlite) {
+          await storage.clearRecommendTagCache();
         }
+        try {
+          await _kv.write(labComicTagsCachePropertyKey, '');
+        } catch (_) {
+          if (!_useSqlite) {
+            rethrow;
+          }
+        }
+      } finally {
+        _inFlightGlobalInvalidation = false;
+        _recordGlobalMutation();
       }
     });
   }
@@ -463,20 +547,27 @@ class ComicTagCache {
       required String rowOrigin,
       required int workId,
       required int lastAccessAt,
+      bool? negativeCrossMirrorChecked,
     }) {
       if (!_useSqlite) {
         return;
       }
+      final negChecked =
+          negativeCrossMirrorChecked ??
+          _sqliteRowMeta[cacheKey]?.negativeCrossMirrorChecked ??
+          false;
       if (effectiveNow - lastAccessAt >= touchDebounceMs) {
         keysToTouch.add((origin: rowOrigin, workId: workId));
         _sqliteRowMeta[cacheKey] = (
           origin: rowOrigin,
           lastAccessAt: effectiveNow,
+          negativeCrossMirrorChecked: negChecked,
         );
       } else {
         _sqliteRowMeta[cacheKey] = (
           origin: rowOrigin,
           lastAccessAt: lastAccessAt,
+          negativeCrossMirrorChecked: negChecked,
         );
       }
     }
@@ -500,20 +591,45 @@ class ComicTagCache {
               rowOrigin: meta.origin,
               workId: id,
               lastAccessAt: meta.lastAccessAt,
+              negativeCrossMirrorChecked: meta.negativeCrossMirrorChecked,
             );
           }
         }
       }
     }
 
+    final capturedDb = _boundDb;
     if (_useSqlite) {
       var inserted = false;
       final queryIds = <int>[
         for (final id in uniqueIds)
-          if (!result.containsKey(id) || !result[id]!.tagsFetched) id,
+          if (!result.containsKey(id) ||
+              (!result[id]!.tagsFetched &&
+                  !(_sqliteRowMeta[_entryKey(origin, id)]
+                          ?.negativeCrossMirrorChecked ??
+                      false)))
+            id,
       ];
       if (queryIds.isNotEmpty) {
-        final rows = await storage.readRecommendTagCacheRowsByWorkIds(queryIds);
+        // The last reader still needs the epochs while applying its rows.
+        // Compact only before a new read when no older reads are pending.
+        if (_inFlightSqliteReads == 0 && _workMutationEpoch.length > 4096) {
+          _workMutationEpoch.clear();
+        }
+        final capturedEpoch = _mutationEpoch;
+        _inFlightSqliteReads += 1;
+        final List<storage.RecommendTagCacheRow> rows;
+        try {
+          rows = await storage.readRecommendTagCacheRowsByWorkIds(queryIds);
+        } finally {
+          _inFlightSqliteReads -= 1;
+        }
+        _syncDbBinding();
+        if (_isGloballyInvalidatedSince(capturedDb, capturedEpoch)) {
+          keysToTouch.clear();
+          result.clear();
+          return result;
+        }
         final activeByWorkId =
             <
               int,
@@ -524,10 +640,14 @@ class ComicTagCache {
               int,
               ({ComicTagCacheEntry entry, storage.RecommendTagCacheRow row})
             >{};
+        final sawAnyTaggedRowForId = <int>{};
         for (final row in rows) {
           final entry = _decodeSqliteRow(row);
           if (entry == null) {
             continue;
+          }
+          if (entry.tagsFetched) {
+            sawAnyTaggedRowForId.add(row.workId);
           }
           if (_isEntryExpired(
             entry,
@@ -535,7 +655,9 @@ class ComicTagCache {
             ttlOverride: ttlOverride,
             allowExpiredNonEmpty: allowExpiredNonEmpty,
           )) {
-            _dirty = true;
+            if (!_isWorkMutatedSince(row.workId, capturedEpoch)) {
+              _dirty = true;
+            }
             continue;
           }
           final rowOrigin = normalizeComicTagCacheOrigin(row.origin);
@@ -555,6 +677,22 @@ class ComicTagCache {
         }
 
         for (final id in queryIds) {
+          final key = _entryKey(origin, id);
+          if (_isWorkMutatedSince(id, capturedEpoch)) {
+            final current = _lru[key];
+            if (current != null &&
+                !_isEntryExpired(
+                  current,
+                  nowMs: effectiveNow,
+                  ttlOverride: ttlOverride,
+                  allowExpiredNonEmpty: allowExpiredNonEmpty,
+                )) {
+              result[id] = current;
+            } else {
+              result.remove(id);
+            }
+            continue;
+          }
           final activeRec = activeByWorkId[id];
           final fallbackRec = fallbackByWorkId[id];
           final inMemoryActive = result[id];
@@ -569,7 +707,13 @@ class ComicTagCache {
               touchRow = activeRec.row;
             }
           } else if (activeEntry != null) {
-            if (fallbackRec != null && fallbackRec.entry.tagsFetched) {
+            if (activeRec != null && activeRec.entry.tagsFetched) {
+              resolved = _mergeActiveUntaggedWithFallback(
+                activeEntry,
+                activeRec.entry,
+              );
+              touchRow = activeRec.row;
+            } else if (fallbackRec != null && fallbackRec.entry.tagsFetched) {
               resolved = _mergeActiveUntaggedWithFallback(
                 activeEntry,
                 fallbackRec.entry,
@@ -585,7 +729,6 @@ class ComicTagCache {
           }
 
           if (resolved != null && touchRow != null) {
-            final key = _entryKey(origin, id);
             _lru.remove(key);
             _lru[key] = resolved;
             inserted = true;
@@ -595,6 +738,21 @@ class ComicTagCache {
               rowOrigin: touchRow.origin,
               workId: id,
               lastAccessAt: touchRow.lastAccessAt,
+              negativeCrossMirrorChecked:
+                  !resolved.tagsFetched && !sawAnyTaggedRowForId.contains(id),
+            );
+          } else if (inMemoryActive != null &&
+              !inMemoryActive.tagsFetched &&
+              !sawAnyTaggedRowForId.contains(id) &&
+              _lru.containsKey(key)) {
+            final existingMeta = _sqliteRowMeta[key];
+            _sqliteRowMeta[key] = (
+              origin: existingMeta?.origin ?? activeRec?.row.origin ?? origin,
+              lastAccessAt:
+                  existingMeta?.lastAccessAt ??
+                  activeRec?.row.lastAccessAt ??
+                  effectiveNow,
+              negativeCrossMirrorChecked: true,
             );
           }
         }
@@ -627,7 +785,9 @@ class ComicTagCache {
       }
     }
 
-    if (keysToTouch.isNotEmpty && _useSqlite) {
+    if (keysToTouch.isNotEmpty &&
+        _useSqlite &&
+        identical(_boundDb, capturedDb)) {
       unawaited(_scheduleSqliteTouch(keysToTouch, effectiveNow));
     }
     return result;
@@ -777,11 +937,13 @@ class ComicTagCache {
         }
       }
       final sqliteRows = <storage.RecommendTagCacheRow>[];
+      final mutatedWorkIds = <int>{};
       for (final item in entries.entries) {
         final workId = item.key;
         if (workId <= 0) {
           continue;
         }
+        mutatedWorkIds.add(workId);
         final sanitized = sanitizeRecommendTags(
           item.value.tags,
           maxCount: _maxTagsPerWork,
@@ -822,7 +984,11 @@ class ComicTagCache {
         );
         _lru[key] = nextEntry;
         if (_useSqlite) {
-          _sqliteRowMeta[key] = (origin: origin, lastAccessAt: timestamp);
+          _sqliteRowMeta[key] = (
+            origin: origin,
+            lastAccessAt: timestamp,
+            negativeCrossMirrorChecked: false,
+          );
           final tagsJson = _encodeTagsJson(nextEntry);
           sqliteRows.add(
             storage.RecommendTagCacheRow(
@@ -839,28 +1005,36 @@ class ComicTagCache {
         }
         changed = true;
       }
+      _clearNegativeCrossMirrorCheckForWorkIds(mutatedWorkIds);
       _evictOverflow();
-      if (_useSqlite) {
-        if (shouldPrune) {
-          await storage.deleteExpiredRecommendTagCacheRows(
-            nonEmptyCutoffMs: timestamp - ttl.inMilliseconds,
-            emptyCutoffMs: timestamp - emptyTtl.inMilliseconds,
-          );
-        }
-        if (sqliteRows.isNotEmpty) {
-          await storage.upsertRecommendTagCacheRows(
-            sqliteRows,
-            maxEntries: maxEntries,
-            maxBytes: maxBytes,
-            forcePrune: shouldPrune,
-          );
-        }
-        if (changed || shouldPrune) {
+      _inFlightMutatedWorkIds.addAll(mutatedWorkIds);
+      _recordWorkMutations(mutatedWorkIds);
+      try {
+        if (_useSqlite) {
+          if (shouldPrune) {
+            await storage.deleteExpiredRecommendTagCacheRows(
+              nonEmptyCutoffMs: timestamp - ttl.inMilliseconds,
+              emptyCutoffMs: timestamp - emptyTtl.inMilliseconds,
+            );
+          }
+          if (sqliteRows.isNotEmpty) {
+            await storage.upsertRecommendTagCacheRows(
+              sqliteRows,
+              maxEntries: maxEntries,
+              maxBytes: maxBytes,
+              forcePrune: shouldPrune,
+            );
+          }
+          if (changed || shouldPrune) {
+            _dirty = false;
+          }
+        } else if (changed) {
+          await _saveKvUnlocked();
           _dirty = false;
         }
-      } else if (changed) {
-        await _saveKvUnlocked();
-        _dirty = false;
+      } finally {
+        _inFlightMutatedWorkIds.removeAll(mutatedWorkIds);
+        _recordWorkMutations(mutatedWorkIds);
       }
     });
   }
@@ -976,32 +1150,44 @@ class ComicTagCache {
         _lru[key] = updated;
       }
       if (_useSqlite) {
-        _sqliteRowMeta[key] = (origin: origin, lastAccessAt: timestamp);
-      }
-      _evictOverflow();
-      if (_useSqlite) {
-        final tagsJson = _encodeTagsJson(updated);
-        await storage.upsertRecommendTagCacheRows(
-          <storage.RecommendTagCacheRow>[
-            storage.RecommendTagCacheRow(
-              origin: origin,
-              workId: workId,
-              tagsJson: tagsJson,
-              pageCount: updated.pageCount,
-              favoriteCount: updated.favoriteCount,
-              fetchedAt: updated.fetchedAtMs,
-              lastAccessAt: timestamp,
-              byteSize: _estimateRowBytes(origin, tagsJson),
-            ),
-          ],
-          maxEntries: maxEntries,
-          maxBytes: maxBytes,
-          forcePrune: false,
+        _sqliteRowMeta[key] = (
+          origin: origin,
+          lastAccessAt: timestamp,
+          negativeCrossMirrorChecked: false,
         );
-      } else {
-        await _saveKvUnlocked();
       }
-      _dirty = false;
+      _clearNegativeCrossMirrorCheckForWorkIds(<int>{workId});
+      _evictOverflow();
+      _inFlightMutatedWorkIds.add(workId);
+      _recordWorkMutations(<int>[workId]);
+      try {
+        if (_useSqlite) {
+          final tagsJson = _encodeTagsJson(updated);
+          await storage.upsertRecommendTagCacheRows(
+            <storage.RecommendTagCacheRow>[
+              storage.RecommendTagCacheRow(
+                origin: origin,
+                workId: workId,
+                tagsJson: tagsJson,
+                pageCount: updated.pageCount,
+                favoriteCount: updated.favoriteCount,
+                fetchedAt: updated.fetchedAtMs,
+                lastAccessAt: timestamp,
+                byteSize: _estimateRowBytes(origin, tagsJson),
+              ),
+            ],
+            maxEntries: maxEntries,
+            maxBytes: maxBytes,
+            forcePrune: false,
+          );
+        } else {
+          await _saveKvUnlocked();
+        }
+        _dirty = false;
+      } finally {
+        _inFlightMutatedWorkIds.remove(workId);
+        _recordWorkMutations(<int>[workId]);
+      }
     });
   }
 
@@ -1111,6 +1297,7 @@ class ComicTagCache {
       }
 
       final sqliteRows = <storage.RecommendTagCacheRow>[];
+      final mutatedWorkIds = <int>{};
       var changed = false;
       for (final item in validPageCounts.entries) {
         final workId = item.key;
@@ -1157,9 +1344,14 @@ class ComicTagCache {
           }
           _lru[key] = updated;
         }
+        mutatedWorkIds.add(workId);
         changed = true;
         if (_useSqlite) {
-          _sqliteRowMeta[key] = (origin: origin, lastAccessAt: timestamp);
+          _sqliteRowMeta[key] = (
+            origin: origin,
+            lastAccessAt: timestamp,
+            negativeCrossMirrorChecked: false,
+          );
           final tagsJson = _encodeTagsJson(updated);
           sqliteRows.add(
             storage.RecommendTagCacheRow(
@@ -1175,20 +1367,28 @@ class ComicTagCache {
           );
         }
       }
+      _clearNegativeCrossMirrorCheckForWorkIds(mutatedWorkIds);
       _evictOverflow();
-      if (_useSqlite) {
-        if (sqliteRows.isNotEmpty) {
-          await storage.upsertRecommendTagCacheRows(
-            sqliteRows,
-            maxEntries: maxEntries,
-            maxBytes: maxBytes,
-            forcePrune: false,
-          );
+      _inFlightMutatedWorkIds.addAll(mutatedWorkIds);
+      _recordWorkMutations(mutatedWorkIds);
+      try {
+        if (_useSqlite) {
+          if (sqliteRows.isNotEmpty) {
+            await storage.upsertRecommendTagCacheRows(
+              sqliteRows,
+              maxEntries: maxEntries,
+              maxBytes: maxBytes,
+              forcePrune: false,
+            );
+            _dirty = false;
+          }
+        } else if (changed) {
+          await _saveKvUnlocked();
           _dirty = false;
         }
-      } else if (changed) {
-        await _saveKvUnlocked();
-        _dirty = false;
+      } finally {
+        _inFlightMutatedWorkIds.removeAll(mutatedWorkIds);
+        _recordWorkMutations(mutatedWorkIds);
       }
     });
   }
@@ -1218,12 +1418,19 @@ class ComicTagCache {
         _lru.remove(key);
         _sqliteRowMeta.remove(key);
       }
-      if (_useSqlite) {
-        await storage.deleteRecommendTagCacheByWorkId(workId);
-      } else if (toRemove.isNotEmpty) {
-        await _saveKvUnlocked();
+      _inFlightMutatedWorkIds.add(workId);
+      _recordWorkMutations(<int>[workId]);
+      try {
+        if (_useSqlite) {
+          await storage.deleteRecommendTagCacheByWorkId(workId);
+        } else if (toRemove.isNotEmpty) {
+          await _saveKvUnlocked();
+        }
+        _dirty = false;
+      } finally {
+        _inFlightMutatedWorkIds.remove(workId);
+        _recordWorkMutations(<int>[workId]);
       }
-      _dirty = false;
     });
   }
 
@@ -1263,12 +1470,19 @@ class ComicTagCache {
         _lru.remove(key);
         _sqliteRowMeta.remove(key);
       }
-      if (_useSqlite) {
-        await storage.deleteRecommendTagCacheByWorkIds(uniqueIds);
-      } else if (toRemove.isNotEmpty) {
-        await _saveKvUnlocked();
+      _inFlightMutatedWorkIds.addAll(uniqueIds);
+      _recordWorkMutations(uniqueIds);
+      try {
+        if (_useSqlite) {
+          await storage.deleteRecommendTagCacheByWorkIds(uniqueIds);
+        } else if (toRemove.isNotEmpty) {
+          await _saveKvUnlocked();
+        }
+        _dirty = false;
+      } finally {
+        _inFlightMutatedWorkIds.removeAll(uniqueIds);
+        _recordWorkMutations(uniqueIds);
       }
-      _dirty = false;
     });
   }
 
@@ -1441,10 +1655,12 @@ class ComicTagCache {
           _sqliteRowMeta[entry.key] = (
             origin: entry.key.substring(0, sep),
             lastAccessAt: entry.value.fetchedAtMs,
+            negativeCrossMirrorChecked: false,
           );
         }
       }
       _evictOverflow();
+      _recordGlobalMutation();
     } catch (_) {
       await _recoverTopLevelCorruptionUnlocked();
     }
@@ -1455,6 +1671,7 @@ class ComicTagCache {
     _sqliteRowMeta.clear();
     _corruptDetected = false;
     _dirty = false;
+    _recordGlobalMutation();
     try {
       await _kv.write(labComicTagsCachePropertyKey, '');
     } catch (_) {

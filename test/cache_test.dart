@@ -69,10 +69,8 @@ void main() {
         await initStorage(root: root.path);
 
         final pngBytes = _createTestPng(width: 37, height: 53, seed: 1);
-        network.onRequest = (req) async => _FakeResponseSpec.ok(
-          pngBytes,
-          contentType: 'image/png',
-        );
+        network.onRequest = (req) async =>
+            _FakeResponseSpec.ok(pngBytes, contentType: 'image/png');
 
         const imageUrl = 'https://img4.wnimg2.cfd/data/2889/45/001.png';
         final first = await cacheImage(host: _defaultSiteHost, url: imageUrl);
@@ -206,10 +204,8 @@ void main() {
         await initStorage(root: root.path);
 
         final pngBytes = _createTestPng(width: 12, height: 14, seed: 3);
-        network.onRequest = (req) async => _FakeResponseSpec.ok(
-          pngBytes,
-          contentType: 'image/png',
-        );
+        network.onRequest = (req) async =>
+            _FakeResponseSpec.ok(pngBytes, contentType: 'image/png');
 
         final rejectedUrls = <String>[
           'http://img4.wnimg2.cfd/data/1.png',
@@ -236,10 +232,7 @@ void main() {
 
         // Non-HTTPS site host must also be rejected.
         await expectLater(
-          cacheImage(
-            host: 'http://www.cloudwn.shop',
-            url: '/data/cover.png',
-          ),
+          cacheImage(host: 'http://www.cloudwn.shop', url: '/data/cover.png'),
           throwsA(isA<ImageCacheException>()),
         );
 
@@ -326,10 +319,7 @@ void main() {
           ),
           throwsA(isA<ImageCacheException>()),
         );
-        expect(
-          network.requests.any((r) => r.uri.scheme == 'http'),
-          isFalse,
-        );
+        expect(network.requests.any((r) => r.uri.scheme == 'http'), isFalse);
 
         await expectLater(
           cacheImage(
@@ -442,7 +432,10 @@ void main() {
         );
         expect(lenient.width, 0);
         expect(lenient.height, 0);
-        expect(await File(lenient.localPath).readAsBytes(), equals(opaqueBytes));
+        expect(
+          await File(lenient.localPath).readAsBytes(),
+          equals(opaqueBytes),
+        );
         expect(network.requests, hasLength(2));
 
         // Subsequent ignoreFormat: true hits cache without network.
@@ -557,10 +550,8 @@ void main() {
         await initStorage(root: root.path);
 
         final pngBytes = _createTestPng(width: 19, height: 23, seed: 11);
-        network.onRequest = (req) async => _FakeResponseSpec.ok(
-          pngBytes,
-          contentType: 'image/png',
-        );
+        network.onRequest = (req) async =>
+            _FakeResponseSpec.ok(pngBytes, contentType: 'image/png');
 
         const url = 'https://img4.wnimg2.cfd/data/recoverable.png';
         final first = await cacheImage(host: _defaultSiteHost, url: url);
@@ -743,10 +734,8 @@ void main() {
         await initStorage(root: root.path);
 
         final pngBytes = _createTestPng(width: 15, height: 21, seed: 13);
-        network.onRequest = (req) async => _FakeResponseSpec.ok(
-          pngBytes,
-          contentType: 'image/png',
-        );
+        network.onRequest = (req) async =>
+            _FakeResponseSpec.ok(pngBytes, contentType: 'image/png');
 
         final rejectedForDefaultSite = <String>[
           // Malicious lookalike domains
@@ -788,7 +777,8 @@ void main() {
           await expectLater(
             cacheImage(host: _defaultSiteHost, url: badUrl),
             throwsA(isA<ImageCacheException>()),
-            reason: 'Expected URL "$badUrl" to be rejected for $_defaultSiteHost',
+            reason:
+                'Expected URL "$badUrl" to be rejected for $_defaultSiteHost',
           );
         }
 
@@ -987,10 +977,7 @@ void main() {
                 'https://alice:PASS_SECRET_2@img4.wnimg2.cfd/data/2.png?sign=SIG_SECRET_2',
           ),
         );
-        expect(
-          credsErr.uri?.toString(),
-          'https://img4.wnimg2.cfd/data/2.png',
-        );
+        expect(credsErr.uri?.toString(), 'https://img4.wnimg2.cfd/data/2.png');
         expectRedacted(credsErr, <String>[
           'alice',
           'PASS_SECRET_2',
@@ -1096,8 +1083,7 @@ void main() {
         final redirDisallowedErr = await captureError(
           cacheImage(
             host: _defaultSiteHost,
-            url:
-                'https://img4.wnimg2.cfd/redir-disallowed.png?sign=SRC_SIG_6',
+            url: 'https://img4.wnimg2.cfd/redir-disallowed.png?sign=SRC_SIG_6',
           ),
         );
         expectRedacted(redirDisallowedErr, <String>[
@@ -1159,6 +1145,146 @@ void main() {
       await expectLater(cleanAllCache(), throwsStateError);
       await expectLater(imageCacheSizeBytes(), throwsStateError);
     });
+  });
+
+  group('setImageCacheMaxBytes & configurable disk cap', () {
+    test(
+      'validates positive bytes, updates currentImageCacheMaxBytes, and tolerates uninitialized storage',
+      () async {
+        await closeStorage();
+
+        expect(currentImageCacheMaxBytes(), defaultMaxCacheBytes);
+        expect(() => setImageCacheMaxBytes(0), throwsArgumentError);
+        expect(() => setImageCacheMaxBytes(-1024), throwsArgumentError);
+
+        // Lowering cap while storage is not initialized must not throw StateError.
+        final trim = setImageCacheMaxBytes(128 * 1024 * 1024);
+        expect(trim, isNull);
+        expect(currentImageCacheMaxBytes(), 128 * 1024 * 1024);
+
+        // Raising cap does not schedule a trim.
+        final raiseTrim = setImageCacheMaxBytes(512 * 1024 * 1024);
+        expect(raiseTrim, isNull);
+        expect(currentImageCacheMaxBytes(), 512 * 1024 * 1024);
+      },
+    );
+
+    test(
+      'lowering cap trims warm cache index by LRU while keeping downloads and SQLite intact',
+      () async {
+        final root = await createTempRoot('cap_trim_warm_');
+        await initStorage(root: root.path);
+
+        final png1 = _createTestPng(width: 64, height: 64, seed: 101);
+        final png2 = _createTestPng(width: 64, height: 64, seed: 102);
+        final png3 = _createTestPng(width: 64, height: 64, seed: 103);
+
+        final payloads = <String, Uint8List>{
+          'https://img4.wnimg2.cfd/data/cap/1.png': png1,
+          'https://img4.wnimg2.cfd/data/cap/2.png': png2,
+          'https://img4.wnimg2.cfd/data/cap/3.png': png3,
+        };
+        network.onRequest = (req) async => _FakeResponseSpec.ok(
+          payloads[req.uri.toString()]!,
+          contentType: 'image/png',
+        );
+
+        // Seed a download file and SQLite property that must never be touched.
+        final downloadFile = File(
+          p.join(dataDir.path, 'downloads', '501', '001.jpg'),
+        );
+        await downloadFile.parent.create(recursive: true);
+        await downloadFile.writeAsBytes(
+          List<int>.filled(4096, 0x55),
+          flush: true,
+        );
+        await writeProperty('preserve_after_cap_trim', 'ok');
+
+        final r1 = await cacheImage(
+          host: _defaultSiteHost,
+          url: 'https://img4.wnimg2.cfd/data/cap/1.png',
+        );
+        fakeNow = fakeNow.add(const Duration(seconds: 10));
+        final r2 = await cacheImage(
+          host: _defaultSiteHost,
+          url: 'https://img4.wnimg2.cfd/data/cap/2.png',
+        );
+        fakeNow = fakeNow.add(const Duration(seconds: 10));
+        final r3 = await cacheImage(
+          host: _defaultSiteHost,
+          url: 'https://img4.wnimg2.cfd/data/cap/3.png',
+        );
+
+        // Wait for any initial hydration to settle so _cacheIndex is warm.
+        await activeCacheIndexHydrationForTest;
+
+        final size1 = await File(r1.localPath).length();
+        final size2 = await File(r2.localPath).length();
+        final size3 = await File(r3.localPath).length();
+        // Set cap large enough for r3 (and maybe r2 if smaller), smaller than r1+r2+r3.
+        final newCap = size3 + size2 - 1;
+        expect(newCap, lessThan(size1 + size2 + size3));
+        expect(newCap, greaterThanOrEqualTo(size3));
+
+        final trimFuture = setImageCacheMaxBytes(newCap);
+        expect(trimFuture, isNotNull);
+        await trimFuture;
+
+        // Oldest entry (r1) must be evicted; newest entry (r3) must remain.
+        expect(await File(r1.localPath).exists(), isFalse);
+        expect(await File(r3.localPath).exists(), isTrue);
+
+        // Downloads and SQLite properties remain untouched.
+        expect(await downloadFile.exists(), isTrue);
+        expect(await readProperty('preserve_after_cap_trim'), 'ok');
+      },
+    );
+
+    test(
+      'lowering cap trims cold cache index via reconciliation without touching downloads',
+      () async {
+        final root = await createTempRoot('cap_trim_cold_');
+        await initStorage(root: root.path);
+
+        final pngOld = _createTestPng(width: 64, height: 64, seed: 201);
+        final pngNew = _createTestPng(width: 64, height: 64, seed: 202);
+        final payloads = <String, Uint8List>{
+          'https://img4.wnimg2.cfd/data/cold/old.png': pngOld,
+          'https://img4.wnimg2.cfd/data/cold/new.png': pngNew,
+        };
+        network.onRequest = (req) async => _FakeResponseSpec.ok(
+          payloads[req.uri.toString()]!,
+          contentType: 'image/png',
+        );
+
+        final oldEntry = await cacheImage(
+          host: _defaultSiteHost,
+          url: 'https://img4.wnimg2.cfd/data/cold/old.png',
+        );
+        fakeNow = fakeNow.add(const Duration(seconds: 30));
+        final newEntry = await cacheImage(
+          host: _defaultSiteHost,
+          url: 'https://img4.wnimg2.cfd/data/cold/new.png',
+        );
+        await activeCacheIndexHydrationForTest;
+
+        final newSize = await File(newEntry.localPath).length();
+
+        // Simulate cold start: reset in-memory cache state while keeping disk files.
+        resetImageCacheForTest();
+        configureImageCacheForTest(
+          httpClientFactory: network.createClient,
+          clock: () => fakeNow,
+        );
+
+        final trimFuture = setImageCacheMaxBytes(newSize + 10);
+        expect(trimFuture, isNotNull);
+        await trimFuture;
+
+        expect(await File(oldEntry.localPath).exists(), isFalse);
+        expect(await File(newEntry.localPath).exists(), isTrue);
+      },
+    );
   });
 }
 

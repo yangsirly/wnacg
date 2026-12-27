@@ -40,9 +40,6 @@ export 'scoring_kernel.dart'
         computeTagGeneralityFactor,
         computeTagGeneralityFactors;
 
-const double _orderedFallbackBase =
-    0.002; // strictly below 1 opened read (0.003)
-const double _orderedFallbackDecay = 0.25;
 const double _multiExposureDecay = 0.12;
 const double _multiExposureFloor = 0.80;
 const double _singleExposureDecay = 0.50;
@@ -53,8 +50,98 @@ const int _maxPrimarySingleBuckets = 8;
 final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1F\x7F]+');
 final RegExp _collapseWhitespacePattern = RegExp(r'\s+');
 
-/// Immutable ranked new-work discovery item merged from explicit WNACG tag
-/// pages.
+/// Optional ranking and promotion metadata attached to a [DiscoveryPick]
+/// during wide discovery ranking or Stage-2 detail enrichment.
+///
+/// Carries only observed/derived local ranking signals (deep-stratum status,
+/// classic age tier, resolved favorite count, and age-adjusted favorite quality
+/// factor) so cards and expanded reason panels can explain why older or
+/// high-favorite works rank near the top.
+final class DiscoveryRankingMetadata {
+  /// Whether the work was observed on a deeper tag page (page > 1).
+  final bool isDeepStratum;
+
+  /// Whether the work was explicitly promoted into an earlier visibility slot
+  /// by deep/classic promotion logic.
+  final bool promotedAsDeep;
+
+  /// Classic age tier relative to the batch's newest positive listing date:
+  /// - `0`: recent or undated
+  /// - `1`: older tier (e.g. >= 3 months)
+  /// - `2`: mid-classic tier (e.g. >= 12 months)
+  /// - `3`: classic tier (e.g. >= 24 months)
+  final int classicAgeTier;
+
+  /// Resolved favorite count from detail metadata when available.
+  final int? resolvedFavoriteCount;
+
+  /// Age-adjusted favorite quality multiplier (`[0.75, 1.45]`) when computed.
+  final double? favoriteQualityFactor;
+
+  const DiscoveryRankingMetadata({
+    this.isDeepStratum = false,
+    this.promotedAsDeep = false,
+    this.classicAgeTier = 0,
+    this.resolvedFavoriteCount,
+    this.favoriteQualityFactor,
+  });
+
+  bool get hasFavoriteBoost =>
+      favoriteQualityFactor != null && favoriteQualityFactor! >= 1.08;
+
+  bool get hasAnySignal =>
+      isDeepStratum ||
+      promotedAsDeep ||
+      classicAgeTier > 0 ||
+      resolvedFavoriteCount != null ||
+      (favoriteQualityFactor != null && favoriteQualityFactor != 1.0);
+
+  DiscoveryRankingMetadata copyWith({
+    bool? isDeepStratum,
+    bool? promotedAsDeep,
+    int? classicAgeTier,
+    int? resolvedFavoriteCount,
+    double? favoriteQualityFactor,
+  }) {
+    return DiscoveryRankingMetadata(
+      isDeepStratum: isDeepStratum ?? this.isDeepStratum,
+      promotedAsDeep: promotedAsDeep ?? this.promotedAsDeep,
+      classicAgeTier: classicAgeTier ?? this.classicAgeTier,
+      resolvedFavoriteCount:
+          resolvedFavoriteCount ?? this.resolvedFavoriteCount,
+      favoriteQualityFactor:
+          favoriteQualityFactor ?? this.favoriteQualityFactor,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    return other is DiscoveryRankingMetadata &&
+        other.isDeepStratum == isDeepStratum &&
+        other.promotedAsDeep == promotedAsDeep &&
+        other.classicAgeTier == classicAgeTier &&
+        other.resolvedFavoriteCount == resolvedFavoriteCount &&
+        other.favoriteQualityFactor == favoriteQualityFactor;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    isDeepStratum,
+    promotedAsDeep,
+    classicAgeTier,
+    resolvedFavoriteCount,
+    favoriteQualityFactor,
+  );
+
+  @override
+  String toString() =>
+      'DiscoveryRankingMetadata(deep: $isDeepStratum, promoted: $promotedAsDeep, classicTier: $classicAgeTier, favCount: $resolvedFavoriteCount, favFactor: $favoriteQualityFactor)';
+}
+
+/// Immutable ranked discovery item merged from explicit WNACG tag pages.
 ///
 /// [matchedTags] contains only normalized real tags from `byTag` under which
 /// [comic] appeared, ordered from strongest to weakest preference signal.
@@ -65,12 +152,14 @@ final class DiscoveryPick {
   final List<String> matchedTags;
   final List<String> matchedCreators;
   final double score;
+  final DiscoveryRankingMetadata? rankingMetadata;
 
   DiscoveryPick({
     required this.comic,
     required List<String> matchedTags,
     List<String> matchedCreators = const <String>[],
     required this.score,
+    this.rankingMetadata,
   }) : matchedTags = List<String>.unmodifiable(matchedTags),
        matchedCreators = List<String>.unmodifiable(matchedCreators);
 
@@ -82,6 +171,7 @@ final class DiscoveryPick {
     if (other is! DiscoveryPick ||
         other.comic != comic ||
         other.score != score ||
+        other.rankingMetadata != rankingMetadata ||
         other.matchedTags.length != matchedTags.length ||
         other.matchedCreators.length != matchedCreators.length) {
       return false;
@@ -103,13 +193,14 @@ final class DiscoveryPick {
   int get hashCode => Object.hash(
     comic,
     score,
+    rankingMetadata,
     Object.hashAll(matchedTags),
     Object.hashAll(matchedCreators),
   );
 
   @override
   String toString() =>
-      'DiscoveryPick(id: ${comic.id}, score: $score, matchedTags: $matchedTags, matchedCreators: $matchedCreators)';
+      'DiscoveryPick(id: ${comic.id}, score: $score, matchedTags: $matchedTags, matchedCreators: $matchedCreators, rankingMetadata: $rankingMetadata)';
 }
 
 /// Selects up to [limit] positive, non-excluded tags from [profile] for
@@ -936,15 +1027,11 @@ double _resolveTagWeight({
     return quantizeRecommendScore(affinity);
   }
   final direct = profile.tagAffinities[canonicalKey];
-  if (direct != null && direct.explicitContribution < 0.0) {
-    return 0.0;
-  }
-  if (orderedRank != null) {
-    return quantizeRecommendScore(
-      _orderedFallbackBase / (1.0 + _orderedFallbackDecay * orderedRank),
-    );
-  }
-  return 0.0;
+  return computeOrderedTagFallbackWeight(
+    orderedRank,
+    isExcluded: _isTagExcluded(profile, cleanedRaw, canonicalKey),
+    explicitContribution: direct?.explicitContribution ?? 0.0,
+  );
 }
 
 int _compareNullableRank(int? a, int? b) {

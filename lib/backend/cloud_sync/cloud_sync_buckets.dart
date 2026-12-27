@@ -35,6 +35,7 @@ const Set<String> cloudSyncSettingsKeys = portableSettingsKeys;
 
 const String cloudSyncViewLogCleanKey = portableViewLogCleanKey;
 const String cloudSyncRecommendKey = portableRecommendKey;
+const String cloudSyncRecommendTombstonesKey = portableRecommendTombstonesKey;
 const String cloudSyncListsKey = portableListsKey;
 const String cloudSyncListsMetaKey = 'lab_shared_reading_lists_meta_v1';
 const String cloudSyncShelfKey = portableShelfKey;
@@ -70,8 +71,14 @@ const Map<String, Set<String>> cloudSyncBucketPropertyKeys =
         cloudSyncThemeDarkKey,
         cloudSyncThemeCustomsKey,
       },
-      'recommend': <String>{cloudSyncRecommendKey},
-      'recommend_folder': <String>{cloudSyncRecommendKey},
+      'recommend': <String>{
+        cloudSyncRecommendKey,
+        cloudSyncRecommendTombstonesKey,
+      },
+      'recommend_folder': <String>{
+        cloudSyncRecommendKey,
+        cloudSyncRecommendTombstonesKey,
+      },
       'lists': <String>{cloudSyncListsKey, cloudSyncListsMetaKey},
       'shelf': <String>{cloudSyncShelfKey},
       'history': <String>{},
@@ -87,6 +94,7 @@ const Map<String, Set<String>> cloudSyncBucketPropertyKeys =
 
 const Set<String> _cloudSyncAccountScopedLogicalKeys = <String>{
   cloudSyncRecommendKey,
+  cloudSyncRecommendTombstonesKey,
   cloudSyncDiscoverUpdatesKey,
   cloudSyncDiscoverRankKey,
   cloudSyncCreatorWatchKey,
@@ -149,6 +157,7 @@ const Set<String> cloudSyncReadablePropertyKeys = <String>{
   cloudSyncThemeDarkKey,
   cloudSyncThemeCustomsKey,
   cloudSyncRecommendKey,
+  cloudSyncRecommendTombstonesKey,
   cloudSyncListsKey,
   cloudSyncListsMetaKey,
   cloudSyncShelfKey,
@@ -187,6 +196,12 @@ class CloudSyncMergeLimits {
     this.maxAuthors = 40,
     this.maxHits = 240,
     this.maxHistoryTitleChars = 400,
+    this.maxDeletedStyleTombstones = 64,
+    this.maxRetractedFeedbackTombstonesPerStyle = 500,
+    this.maxRemovedTagTombstonesPerStyle = 150,
+    this.maxFolderClearTombstones = 64,
+    this.maxUndismissedTombstones = 500,
+    this.tombstoneRetentionMs = 90 * 24 * 60 * 60 * 1000,
   });
 
   final int maxStyles;
@@ -206,6 +221,12 @@ class CloudSyncMergeLimits {
   final int maxAuthors;
   final int maxHits;
   final int maxHistoryTitleChars;
+  final int maxDeletedStyleTombstones;
+  final int maxRetractedFeedbackTombstonesPerStyle;
+  final int maxRemovedTagTombstonesPerStyle;
+  final int maxFolderClearTombstones;
+  final int maxUndismissedTombstones;
+  final int tombstoneRetentionMs;
 }
 
 class CloudSyncMergeResult {
@@ -410,13 +431,36 @@ CloudSyncExported exportCloudSyncBuckets({
         folderIds: <String, List<int>>{},
       );
     }
+    final localTombstones = _parseRecommendTombstonesFromLocal(
+      properties[cloudSyncRecommendTombstonesKey],
+      limits,
+    );
     if (wantsRecommend) {
-      buckets['recommend'] = split.document;
+      final doc = Map<String, Object?>.of(split.document);
+      final encodedTombstones = localTombstones.toBucketJson();
+      if (encodedTombstones.isNotEmpty) {
+        doc['tombstones'] = encodedTombstones;
+      }
+      buckets['recommend'] = doc;
     }
     if (wantsRecommendFolder) {
+      final folderStyles = <String, Object?>{
+        for (final entry in split.folderEntries.entries)
+          entry.key: Map<String, Object?>.of(entry.value),
+      };
+      for (final entry in localTombstones.folderCleared.entries) {
+        final existing = folderStyles[entry.key];
+        final existingAt = existing is Map ? _asInt(existing['at']) : 0;
+        if (existing == null || existingAt <= entry.value) {
+          folderStyles[entry.key] = <String, Object?>{
+            'cleared': true,
+            'at': entry.value,
+          };
+        }
+      }
       buckets['recommend_folder'] = <String, Object?>{
         'v': 1,
-        'styles': split.folderIds,
+        'styles': folderStyles,
       };
     }
   }
@@ -473,10 +517,15 @@ CloudSyncExported exportCloudSyncBuckets({
 }
 
 class SplitRecommend {
-  const SplitRecommend({required this.document, required this.folderIds});
+  const SplitRecommend({
+    required this.document,
+    required this.folderIds,
+    this.folderEntries = const <String, Map<String, Object?>>{},
+  });
 
   final Map<String, Object?> document;
   final Map<String, List<int>> folderIds;
+  final Map<String, Map<String, Object?>> folderEntries;
 }
 
 /// Removes rebuildable fetched tags. Whole-folder work ids move to the
@@ -498,8 +547,14 @@ SplitRecommend _splitRecommendMap(Map<String, Object?> decoded) {
     throw CloudSyncBucketException('阅读偏好版本无法识别');
   }
   final folderIds = <String, List<int>>{};
+  final folderEntries = <String, Map<String, Object?>>{};
   if (version == 1) {
-    final folder = _splitFolder(decoded['folder'], 'default', folderIds);
+    final folder = _splitFolder(
+      decoded['folder'],
+      'default',
+      folderIds,
+      folderEntries,
+    );
     final rawFeedback = decoded['feedback'];
     final rawImported = decoded['imported'];
     final rawImp = decoded['imp'];
@@ -515,6 +570,7 @@ SplitRecommend _splitRecommendMap(Map<String, Object?> decoded) {
         if (at > 0) 'at': at,
       }),
       folderIds: folderIds,
+      folderEntries: folderEntries,
     );
   }
   final styles = <Map<String, Object?>>[];
@@ -528,7 +584,7 @@ SplitRecommend _splitRecommendMap(Map<String, Object?> decoded) {
       if (id.isEmpty) {
         continue;
       }
-      final folder = _splitFolder(raw['folder'], id, folderIds);
+      final folder = _splitFolder(raw['folder'], id, folderIds, folderEntries);
       final rawFeedback = raw['feedback'];
       final rawImported = raw['imported'];
       final rawImp = raw['imp'];
@@ -558,6 +614,7 @@ SplitRecommend _splitRecommendMap(Map<String, Object?> decoded) {
       if (seq > 0) 'seq': seq,
     },
     folderIds: folderIds,
+    folderEntries: folderEntries,
   );
 }
 
@@ -580,9 +637,18 @@ bool cloudSyncBucketIsEmpty(String name, Map<String, Object?>? document) {
       if (styles is! Map) {
         return true;
       }
-      for (final ids in styles.values) {
-        if (ids is List && ids.isNotEmpty) {
+      for (final raw in styles.values) {
+        if (raw is List && raw.isNotEmpty) {
           return false;
+        }
+        if (raw is Map) {
+          if (raw['cleared'] == true && _asInt(raw['at']) > 0) {
+            return false;
+          }
+          final ids = raw['ids'];
+          if (ids is List && ids.isNotEmpty) {
+            return false;
+          }
         }
       }
       return true;
@@ -611,12 +677,33 @@ CloudSyncMergeResult mergeCloudSyncBucket(
   final localEmpty = cloudSyncBucketIsEmpty(name, local);
   final remoteEmpty = cloudSyncBucketIsEmpty(name, remote);
   if (localEmpty && remoteEmpty) {
+    final localClearedAt = _asInt(local?['clearedAt']);
+    final remoteClearedAt = _asInt(remote?['clearedAt']);
+    if (localClearedAt > 0 || remoteClearedAt > 0) {
+      return CloudSyncMergeResult(
+        document: _copyDocument(
+          remoteClearedAt > localClearedAt ? remote! : local!,
+        ),
+      );
+    }
     return const CloudSyncMergeResult(document: <String, Object?>{});
   }
   if (remoteEmpty) {
+    final remoteClearedAt = _asInt(remote?['clearedAt']);
+    if (remote?['cleared'] == true &&
+        remoteClearedAt > 0 &&
+        remoteClearedAt >= _bucketUpdatedAt(name, local!)) {
+      return CloudSyncMergeResult(document: _copyDocument(remote!));
+    }
     return CloudSyncMergeResult(document: _copyDocument(local!));
   }
   if (localEmpty) {
+    final localClearedAt = _asInt(local?['clearedAt']);
+    if (local?['cleared'] == true &&
+        localClearedAt > 0 &&
+        localClearedAt >= _bucketUpdatedAt(name, remote!)) {
+      return CloudSyncMergeResult(document: _copyDocument(local!));
+    }
     return CloudSyncMergeResult(document: _copyDocument(remote!));
   }
   switch (name) {
@@ -678,6 +765,14 @@ CloudSyncMaterialized materializeCloudSyncBuckets({
       recommend: buckets['recommend'],
       folder: buckets['recommend_folder'],
     );
+    final materializedTombstones = _materializeRecommendTombstones(
+      currentRaw: currentProperties[cloudSyncRecommendTombstonesKey],
+      recommend: buckets['recommend'],
+      folder: buckets['recommend_folder'],
+    );
+    if (materializedTombstones != null) {
+      properties[cloudSyncRecommendTombstonesKey] = materializedTombstones;
+    }
   }
   if (buckets.containsKey('lists')) {
     final lists = buckets['lists']!;
@@ -725,12 +820,16 @@ CloudSyncMaterialized materializeCloudSyncBuckets({
     }
     final state = discover['state'];
     if (state is Map) {
+      final dismissedAt = _cleanPositiveIntStampMap(state['dismissedAt']);
+      final undismissed = _cleanPositiveIntStampMap(state['undismissed']);
       properties[cloudSyncDiscoveryStateKey] = jsonEncode(<String, Object?>{
         'v': 1,
         'seen': state['seen'] is List ? state['seen'] : const <Object>[],
         'dismissed': state['dismissed'] is List
             ? state['dismissed']
             : const <Object>[],
+        if (dismissedAt.isNotEmpty) 'dismissedAt': dismissedAt,
+        if (undismissed.isNotEmpty) 'undismissed': undismissed,
       });
     }
   }
@@ -750,12 +849,21 @@ String stitchRecommendProperty({
   Map<String, Object?>? recommend,
   Map<String, Object?>? folder,
 }) {
+  if (recommend != null &&
+      recommend['cleared'] == true &&
+      !_recommendHasPayload(recommend)) {
+    return '';
+  }
   final current = currentRaw == null || currentRaw.trim().isEmpty
       ? null
       : _tryDecodeMap(currentRaw);
-  final folderIds = _folderIdMap(folder);
+  final folderEntries = _folderEntryMap(folder);
+  final hasRecommendBucket = recommend != null;
   final base = recommend ?? _recommendDocFromProperty(current);
   if (base.isEmpty || !_recommendHasPayload(base)) {
+    if (hasRecommendBucket && base['cleared'] == true) {
+      return '';
+    }
     if (current == null) {
       return '';
     }
@@ -773,39 +881,54 @@ String stitchRecommendProperty({
         final style = _shallowStringMap(raw);
         final id = _string(style['id']);
         final currentStyle = currentStylesById[id];
-        final ids = _preferFolderIds(
-          folderIds[id],
-          style['folder'],
-          currentStyle?['folder'],
-        );
-        final ftags = _ftagsFor(currentStyle?['folder'], ids);
         final candidateFolder = style['folder'] is Map
             ? style['folder'] as Map
-            : (currentStyle?['folder'] is Map
+            : (!hasRecommendBucket && currentStyle?['folder'] is Map
                   ? currentStyle!['folder'] as Map
                   : null);
-        final rawFolder =
+        final bucketEntry = folderEntries[id];
+        var rawFolder =
             candidateFolder != null &&
                 !_isSyntheticFolderMissingPageBounds(candidateFolder)
             ? candidateFolder
             : null;
-        Map<String, Object?>? folderMap;
+        if (rawFolder != null &&
+            bucketEntry != null &&
+            bucketEntry.cleared &&
+            bucketEntry.at >= _asInt(rawFolder['at'])) {
+          rawFolder = null;
+        }
         if (rawFolder != null) {
-          folderMap = <String, Object?>{};
-          rawFolder.forEach((key, value) {
-            final k = key is String ? key : key.toString();
-            if (k == 'ftags' || (k == 'ids' && ids.isNotEmpty)) {
-              return;
-            }
-            folderMap![k] = value;
-          });
-          if (ids.isNotEmpty) {
+          final isMismatchedSelfDescribing =
+              rawFolder['whole'] == true &&
+              bucketEntry != null &&
+              !bucketEntry.cleared &&
+              !bucketEntry.isLegacyList &&
+              (bucketEntry.fid != _asInt(rawFolder['fid']) ||
+                  bucketEntry.at != _asInt(rawFolder['at']));
+          final ids = _stitchedFolderIds(
+            bucketEntry: bucketEntry,
+            rawFolder: rawFolder,
+            currentFolder: currentStyle?['folder'],
+          );
+          if (isMismatchedSelfDescribing && ids.isEmpty) {
+            style.remove('folder');
+          } else {
+            final ftags = _ftagsFor(currentStyle?['folder'], ids);
+            final folderMap = <String, Object?>{};
+            rawFolder.forEach((key, value) {
+              final k = key is String ? key : key.toString();
+              if (k == 'ftags' || k == 'ids') {
+                return;
+              }
+              folderMap[k] = value;
+            });
             folderMap['ids'] = ids;
+            if (ftags != null) {
+              folderMap['ftags'] = ftags;
+            }
+            style['folder'] = folderMap;
           }
-          if (ftags != null) {
-            folderMap['ftags'] = ftags;
-          }
-          style['folder'] = folderMap;
         } else {
           style.remove('folder');
         }
@@ -828,14 +951,22 @@ String stitchRecommendProperty({
   if (folderMap != null && _isSyntheticFolderMissingPageBounds(folderMap)) {
     folderMap = null;
   }
-  final ids = _preferFolderIds(
-    folderIds['default'],
-    folderMap,
-    current?['folder'],
-  );
-  final ftags = _ftagsFor(current?['folder'], ids);
+  final defaultBucketEntry = folderEntries['default'];
+  if (folderMap != null &&
+      defaultBucketEntry != null &&
+      defaultBucketEntry.cleared &&
+      defaultBucketEntry.at >= _asInt(folderMap['at'])) {
+    folderMap = null;
+  }
   if (folderMap != null) {
+    final ids = _stitchedFolderIds(
+      bucketEntry: defaultBucketEntry,
+      rawFolder: folderMap,
+      currentFolder: current?['folder'],
+    );
+    final ftags = _ftagsFor(current?['folder'], ids);
     folderMap.remove('ftags');
+    folderMap.remove('ids');
     if (ids.isNotEmpty) {
       folderMap['ids'] = ids;
     }
@@ -925,18 +1056,44 @@ CloudSyncMergeResult _mergeRecommend(
   final warnings = <String>[];
   final localStyles = _styleList(local);
   final remoteStyles = _styleList(remote);
+  final tombstones = _RecommendBucketTombstones.merge(
+    _RecommendBucketTombstones.fromBucketJson(local['tombstones'], limits),
+    _RecommendBucketTombstones.fromBucketJson(remote['tombstones'], limits),
+  );
   final remoteById = <String, Map<String, Object?>>{
     for (final style in remoteStyles) _string(style['id']): style,
   };
   final usedNames = <String, String>{};
   final merged = <Map<String, Object?>>[];
   var stopped = false;
+
+  bool isStyleDeletedByTombstone(String id, int styleAt) {
+    if (id.isEmpty || id == 'default') {
+      return false;
+    }
+    final deletedAt = tombstones.deletedStyles[id] ?? 0;
+    if (deletedAt <= 0) {
+      return false;
+    }
+    if (styleAt > deletedAt) {
+      tombstones.deletedStyles.remove(id);
+      return false;
+    }
+    return true;
+  }
+
   for (final style in localStyles) {
     final id = _string(style['id']);
     final other = remoteById.remove(id);
+    final localAt = _asInt(style['at']);
+    final remoteAt = other == null ? 0 : _asInt(other['at']);
+    final newestAt = localAt > remoteAt ? localAt : remoteAt;
+    if (isStyleDeletedByTombstone(id, newestAt)) {
+      continue;
+    }
     final next = other == null
-        ? style
-        : _mergeStyle(style, other, limits, warnings);
+        ? _applyStyleTombstones(style, tombstones, limits, warnings)
+        : _mergeStyle(style, other, limits, warnings, tombstones);
     final nameKey = _string(next['name']).toLowerCase();
     usedNames[nameKey] = id;
     merged.add(next);
@@ -946,20 +1103,24 @@ CloudSyncMergeResult _mergeRecommend(
     if (!remoteById.containsKey(id)) {
       continue;
     }
+    remoteById.remove(id);
+    if (isStyleDeletedByTombstone(id, _asInt(style['at']))) {
+      continue;
+    }
     if (stopped || merged.length >= limits.maxStyles) {
       stopped = true;
       warnings.add('风格已达 ${limits.maxStyles} 个上限，其余风格没有并入');
       break;
     }
-    final nameKey = _string(style['name']).toLowerCase();
+    final cleaned = _applyStyleTombstones(style, tombstones, limits, warnings);
+    final nameKey = _string(cleaned['name']).toLowerCase();
     final owner = usedNames[nameKey];
     if (owner != null && owner != id) {
-      warnings.add('风格「${_string(style['name'])}」与已有风格重名，已保留原风格');
+      warnings.add('风格「${_string(cleaned['name'])}」与已有风格重名，已保留原风格');
       continue;
     }
     usedNames[nameKey] = id;
-    merged.add(style);
-    remoteById.remove(id);
+    merged.add(cleaned);
   }
   if (merged.isEmpty) {
     merged.add(<String, Object?>{'id': 'default', 'name': '综合'});
@@ -1010,7 +1171,13 @@ CloudSyncMergeResult _mergeRecommend(
     _asInt(remote['seq']),
     maxSerial + 1,
   ].reduce((a, b) => a > b ? a : b);
-  final maxAt = localAt > remoteAt ? localAt : remoteAt;
+  final maxAt = <int>[
+    localAt,
+    remoteAt,
+    tombstones.maxTimestamp,
+  ].reduce((a, b) => a > b ? a : b);
+  tombstones.prune(limits: limits, referenceNowMs: maxAt);
+  final encodedTombstones = tombstones.toBucketJson();
   final localRev = _asInt(local['rev']);
   final remoteRev = _asInt(remote['rev']);
   final maxRev = localRev > remoteRev ? localRev : remoteRev;
@@ -1027,6 +1194,7 @@ CloudSyncMergeResult _mergeRecommend(
         if (only['imported'] is Map) 'imported': only['imported'],
         if (only['imp'] is bool) 'imp': only['imp'],
         if (maxAt > 0) 'at': maxAt,
+        if (encodedTombstones.isNotEmpty) 'tombstones': encodedTombstones,
       }),
       warnings: warnings,
     );
@@ -1040,9 +1208,53 @@ CloudSyncMergeResult _mergeRecommend(
       if (maxAt > 0) 'at': maxAt,
       if (maxRev > 0) 'rev': maxRev,
       'seq': seq,
+      if (encodedTombstones.isNotEmpty) 'tombstones': encodedTombstones,
     },
     warnings: warnings,
   );
+}
+
+Map<String, Object?> _applyStyleTombstones(
+  Map<String, Object?> style,
+  _RecommendBucketTombstones tombstones,
+  CloudSyncMergeLimits limits,
+  List<String> warnings,
+) {
+  final id = _string(style['id']);
+  final feedback = _mergeFeedback(
+    _copyMap(style['feedback']) ?? <String, Object?>{},
+    const <String, Object?>{},
+    limits,
+    warnings,
+    retractedFeedbackAt: tombstones.retractedFeedback[id],
+  );
+  final imported = _mergeImported(
+    _copyMap(style['imported']),
+    null,
+    limits,
+    removedOrdAt: tombstones.removedOrd[id],
+    removedExcAt: tombstones.removedExc[id],
+  );
+  var folder = _prepareSyncedFolder(_copyMap(style['folder']));
+  final folderClearedAt = tombstones.folderCleared[id] ?? 0;
+  if (folder != null && folderClearedAt > 0) {
+    if (_asInt(folder['at']) <= folderClearedAt) {
+      folder = null;
+    } else {
+      tombstones.folderCleared.remove(id);
+    }
+  }
+  final styleAt = _asInt(style['at']);
+  final imp = style['imp'] is bool ? style['imp'] as bool : null;
+  return _cleanStyle(<String, Object?>{
+    'id': id,
+    'name': id == 'default' ? '综合' : _string(style['name']),
+    if (feedback.isNotEmpty) 'feedback': feedback,
+    if (folder != null && folder.isNotEmpty) 'folder': folder,
+    if (imported != null && imported.isNotEmpty) 'imported': imported,
+    'imp': ?imp,
+    if (styleAt > 0) 'at': styleAt,
+  });
 }
 
 Map<String, Object?> _mergeStyle(
@@ -1050,7 +1262,9 @@ Map<String, Object?> _mergeStyle(
   Map<String, Object?> remote,
   CloudSyncMergeLimits limits,
   List<String> warnings,
+  _RecommendBucketTombstones tombstones,
 ) {
+  final id = _string(local['id']);
   final localAt = _asInt(local['at']);
   final remoteAt = _asInt(remote['at']);
   final preferred = remoteAt > localAt
@@ -1065,15 +1279,26 @@ Map<String, Object?> _mergeStyle(
     _copyMap(remote['feedback']) ?? <String, Object?>{},
     limits,
     warnings,
+    retractedFeedbackAt: tombstones.retractedFeedback[id],
   );
   final imported = _mergeImported(
     _copyMap(local['imported']),
     _copyMap(remote['imported']),
     limits,
+    removedOrdAt: tombstones.removedOrd[id],
+    removedExcAt: tombstones.removedExc[id],
   );
-  final folder = _prepareSyncedFolder(
+  var folder = _prepareSyncedFolder(
     _newerMap(_copyMap(local['folder']), _copyMap(remote['folder'])),
   );
+  final folderClearedAt = tombstones.folderCleared[id] ?? 0;
+  if (folder != null && folderClearedAt > 0) {
+    if (_asInt(folder['at']) <= folderClearedAt) {
+      folder = null;
+    } else {
+      tombstones.folderCleared.remove(id);
+    }
+  }
   final localImp = local['imp'] is bool ? local['imp'] as bool : null;
   final remoteImp = remote['imp'] is bool ? remote['imp'] as bool : null;
   final bool? imp = remoteAt > localAt
@@ -1081,8 +1306,8 @@ Map<String, Object?> _mergeStyle(
       : (localImp ?? remoteImp);
   final maxStyleAt = localAt > remoteAt ? localAt : remoteAt;
   return _cleanStyle(<String, Object?>{
-    'id': _string(local['id']),
-    'name': _string(local['id']) == 'default' ? '综合' : name,
+    'id': id,
+    'name': id == 'default' ? '综合' : name,
     if (feedback.isNotEmpty) 'feedback': feedback,
     if (folder != null && folder.isNotEmpty) 'folder': folder,
     if (imported != null && imported.isNotEmpty) 'imported': imported,
@@ -1095,8 +1320,9 @@ Map<String, Object?> _mergeFeedback(
   Map<String, Object?> local,
   Map<String, Object?> remote,
   CloudSyncMergeLimits limits,
-  List<String> warnings,
-) {
+  List<String> warnings, {
+  Map<String, int>? retractedFeedbackAt,
+}) {
   final ids = <String>{...local.keys, ...remote.keys};
   final merged = <String, Map<String, Object?>>{};
   for (final id in ids) {
@@ -1109,6 +1335,14 @@ Map<String, Object?> _mergeFeedback(
         : (_asInt(right['at']) > _asInt(left['at']) ? right : left);
     if (winner == null) {
       continue;
+    }
+    final winnerAt = _asInt(winner['at']);
+    final retractedAt = retractedFeedbackAt?[id] ?? 0;
+    if (retractedAt > 0) {
+      if (winnerAt <= retractedAt) {
+        continue;
+      }
+      retractedFeedbackAt?.remove(id);
     }
     final vote = winner['v'];
     final tags = winner['tags'];
@@ -1125,7 +1359,7 @@ Map<String, Object?> _mergeFeedback(
     merged[id] = <String, Object?>{
       'v': vote,
       'tags': normalizedTags,
-      if (_asInt(winner['at']) > 0) 'at': _asInt(winner['at']),
+      if (winnerAt > 0) 'at': winnerAt,
     };
   }
   if (merged.length <= limits.maxFeedbackPerStyle) {
@@ -1149,20 +1383,31 @@ Map<String, Object?> _mergeFeedback(
 Map<String, Object?>? _mergeImported(
   Map<String, Object?>? local,
   Map<String, Object?>? remote,
-  CloudSyncMergeLimits limits,
-) {
+  CloudSyncMergeLimits limits, {
+  Map<String, int>? removedOrdAt,
+  Map<String, int>? removedExcAt,
+}) {
   if (local == null && remote == null) {
     return null;
   }
-  final ordered = _unionStrings(
-    _stringList(local?['ord']),
-    _stringList(remote?['ord']),
-    limits.maxOrderedTags,
+  final localAt = _asInt(local?['at']);
+  final remoteAt = _asInt(remote?['at']);
+  final maxAt = localAt > remoteAt ? localAt : remoteAt;
+  final ordered = _mergeImportedTagList(
+    localTags: _stringList(local?['ord']),
+    localAt: localAt,
+    remoteTags: _stringList(remote?['ord']),
+    remoteAt: remoteAt,
+    cap: limits.maxOrderedTags,
+    removedAt: removedOrdAt,
   );
-  final excluded = _unionStrings(
-    _stringList(local?['exc']),
-    _stringList(remote?['exc']),
-    limits.maxExcludedTags,
+  final excluded = _mergeImportedTagList(
+    localTags: _stringList(local?['exc']),
+    localAt: localAt,
+    remoteTags: _stringList(remote?['exc']),
+    remoteAt: remoteAt,
+    cap: limits.maxExcludedTags,
+    removedAt: removedExcAt,
   );
   if (ordered.isEmpty && excluded.isEmpty) {
     return null;
@@ -1170,7 +1415,40 @@ Map<String, Object?>? _mergeImported(
   return <String, Object?>{
     if (ordered.isNotEmpty) 'ord': ordered,
     if (excluded.isNotEmpty) 'exc': excluded,
+    if (maxAt > 0) 'at': maxAt,
   };
+}
+
+List<String> _mergeImportedTagList({
+  required List<String> localTags,
+  required int localAt,
+  required List<String> remoteTags,
+  required int remoteAt,
+  required int cap,
+  Map<String, int>? removedAt,
+}) {
+  final localSet = localTags.toSet();
+  final remoteSet = remoteTags.toSet();
+  final combined = _unionStrings(localTags, remoteTags, cap + 100);
+  final kept = <String>[];
+  for (final tag in combined) {
+    final tombstoneAt = removedAt?[tag] ?? 0;
+    if (tombstoneAt > 0) {
+      final activeAt = <int>[
+        if (localSet.contains(tag)) localAt,
+        if (remoteSet.contains(tag)) remoteAt,
+      ].fold<int>(0, (a, b) => a > b ? a : b);
+      if (activeAt <= tombstoneAt) {
+        continue;
+      }
+      removedAt?.remove(tag);
+    }
+    if (kept.length >= cap) {
+      break;
+    }
+    kept.add(tag);
+  }
+  return kept;
 }
 
 CloudSyncMergeResult _mergeFolder(
@@ -1179,26 +1457,70 @@ CloudSyncMergeResult _mergeFolder(
   CloudSyncMergeLimits limits,
 ) {
   final warnings = <String>[];
-  final styles = <String, List<int>>{};
-  final localStyles = _folderIdMap(local);
-  final remoteStyles = _folderIdMap(remote);
+  final styles = <String, Object?>{};
+  final localStyles = _folderEntryMap(local);
+  final remoteStyles = _folderEntryMap(remote);
   final ids = <String>{...localStyles.keys, ...remoteStyles.keys};
   for (final id in ids) {
+    final left = localStyles[id];
+    final right = remoteStyles[id];
+    final _FolderBucketEntry winner;
+    if (left == null) {
+      winner = right!;
+    } else if (right == null) {
+      winner = left;
+    } else if (right.at > left.at) {
+      winner = right;
+    } else if (left.at > right.at) {
+      winner = left;
+    } else if (right.cleared && !left.cleared) {
+      winner = right;
+    } else if (left.cleared && !right.cleared) {
+      winner = left;
+    } else if (!right.isLegacyList && left.isLegacyList) {
+      winner = right;
+    } else {
+      winner = left;
+    }
+    if (winner.cleared) {
+      if (winner.at > 0) {
+        styles[id] = <String, Object?>{'cleared': true, 'at': winner.at};
+      }
+      continue;
+    }
+    final effectiveCap = winner.lim != null && winner.lim! > 0
+        ? (winner.lim! - winner.miss < 0 ? 0 : winner.lim! - winner.miss)
+        : limits.maxFolderIdsPerStyle;
+    final cap = effectiveCap < limits.maxFolderIdsPerStyle
+        ? effectiveCap
+        : limits.maxFolderIdsPerStyle;
     final kept = <int>[];
     final seen = <int>{};
-    for (final workId in <int>[...?localStyles[id], ...?remoteStyles[id]]) {
+    for (final workId in winner.ids) {
       if (workId <= 0 || !seen.add(workId)) {
         continue;
       }
-      if (kept.length >= limits.maxFolderIdsPerStyle) {
-        warnings.add('风格 $id 的整夹作品已达到 ${limits.maxFolderIdsPerStyle} 个上限');
+      if (kept.length >= cap) {
+        warnings.add('风格 $id 的整夹作品已达到 $cap 个上限');
         break;
       }
       kept.add(workId);
     }
     kept.sort();
-    if (kept.isNotEmpty) {
+    if (kept.isEmpty) {
+      continue;
+    }
+    if (winner.isLegacyList) {
       styles[id] = kept;
+    } else {
+      styles[id] = <String, Object?>{
+        'ids': kept,
+        'fid': winner.fid,
+        'at': winner.at,
+        'miss': winner.miss,
+        if (winner.lim != null && winner.lim! > 0) 'lim': winner.lim!,
+        'whole': winner.whole,
+      };
     }
   }
   return CloudSyncMergeResult(
@@ -1447,6 +1769,19 @@ Map<String, Object?> _mergeListMeta(
   return <String, Object?>{'v': 1, 'lists': lists};
 }
 
+Map<String, Object?> _copyShelfItem(Map raw) {
+  final copy = _copyMapEntries(raw);
+  if (copy.containsKey('n')) {
+    final note = _clip(_string(copy['n']).trim(), 500);
+    if (note.isEmpty) {
+      copy.remove('n');
+    } else {
+      copy['n'] = note;
+    }
+  }
+  return copy;
+}
+
 CloudSyncMergeResult _mergeShelf(
   Map<String, Object?> local,
   Map<String, Object?> remote,
@@ -1466,11 +1801,11 @@ CloudSyncMergeResult _mergeShelf(
       continue;
     }
     if (a == null) {
-      items[id] = _copyMapEntries(b!);
+      items[id] = _copyShelfItem(b!);
       continue;
     }
     if (b == null) {
-      items[id] = _copyMapEntries(a);
+      items[id] = _copyShelfItem(a);
       continue;
     }
     final aAt = _asInt(a['at']);
@@ -1483,6 +1818,7 @@ CloudSyncMergeResult _mergeShelf(
       maxChars: 24,
     );
     final title = _clip(_string(winner['t']), 120);
+    final note = _clip(_string(winner['n']).trim(), 500);
     final maxAt = aAt > bAt ? aAt : bAt;
     items[id] = <String, Object?>{
       if (winner['rl'] == true) 'rl': true,
@@ -1490,6 +1826,7 @@ CloudSyncMergeResult _mergeShelf(
         'la': _asInt(winner['la']),
       if (title.isNotEmpty) 't': title,
       if (tags.isNotEmpty) 'tags': tags,
+      if (note.isNotEmpty) 'n': note,
       if (maxAt > 0) 'at': maxAt,
     };
   }
@@ -1711,14 +2048,55 @@ Map<String, Object?> _mergeDiscoveryState(
 ) {
   final local = _copyMap(localRaw) ?? <String, Object?>{};
   final remote = _copyMap(remoteRaw) ?? <String, Object?>{};
+  final dismissedAt = _mergePositiveIntStampMaps(
+    _cleanPositiveIntStampMap(local['dismissedAt']),
+    _cleanPositiveIntStampMap(remote['dismissedAt']),
+  );
+  final undismissed = _mergePositiveIntStampMaps(
+    _cleanPositiveIntStampMap(local['undismissed']),
+    _cleanPositiveIntStampMap(remote['undismissed']),
+  );
+  final rawDismissed = _unionTailIds(
+    local['dismissed'],
+    remote['dismissed'],
+    limits.maxDismissed + limits.maxUndismissedTombstones,
+  );
+  final dismissed = <int>[];
+  for (final id in rawDismissed) {
+    final key = '$id';
+    final dAt = dismissedAt[key] ?? 0;
+    final uAt = undismissed[key] ?? 0;
+    if (uAt > 0 && uAt >= dAt) {
+      dismissedAt.remove(key);
+      continue;
+    }
+    if (dAt > uAt) {
+      undismissed.remove(key);
+    }
+    dismissed.add(id);
+  }
+  final boundedDismissed = dismissed.length <= limits.maxDismissed
+      ? dismissed
+      : dismissed.sublist(dismissed.length - limits.maxDismissed);
+  final dismissedKeys = <String>{for (final id in boundedDismissed) '$id'};
+  dismissedAt.removeWhere((key, _) => !dismissedKeys.contains(key));
+  final maxAt = <int>[
+    0,
+    ...dismissedAt.values,
+    ...undismissed.values,
+  ].reduce((a, b) => a > b ? a : b);
+  _pruneStringStampMap(
+    undismissed,
+    maxCount: limits.maxUndismissedTombstones,
+    referenceNowMs: maxAt,
+    retentionMs: limits.tombstoneRetentionMs,
+  );
   return <String, Object?>{
     'v': 1,
     'seen': _unionTailIds(local['seen'], remote['seen'], limits.maxSeen),
-    'dismissed': _unionTailIds(
-      local['dismissed'],
-      remote['dismissed'],
-      limits.maxDismissed,
-    ),
+    'dismissed': boundedDismissed,
+    if (dismissedAt.isNotEmpty) 'dismissedAt': dismissedAt,
+    if (undismissed.isNotEmpty) 'undismissed': undismissed,
   };
 }
 
@@ -1880,23 +2258,62 @@ Map<String, Object?> _exportDiscover(
         'dismissed': state['dismissed'] is List
             ? state['dismissed']
             : const <Object>[],
+        if (_cleanPositiveIntStampMap(state['dismissedAt']).isNotEmpty)
+          'dismissedAt': _cleanPositiveIntStampMap(state['dismissedAt']),
+        if (_cleanPositiveIntStampMap(state['undismissed']).isNotEmpty)
+          'undismissed': _cleanPositiveIntStampMap(state['undismissed']),
       },
   };
 }
 
-List<int> _preferFolderIds(
-  List<int>? bucketIds,
-  Object? mergedFolder,
-  Object? currentFolder,
-) {
-  if (bucketIds != null && bucketIds.isNotEmpty) {
-    return bucketIds;
+List<int> _stitchedFolderIds({
+  required _FolderBucketEntry? bucketEntry,
+  required Map rawFolder,
+  required Object? currentFolder,
+}) {
+  final isWhole = rawFolder['whole'] == true;
+  final rawFid = _asInt(rawFolder['fid']);
+  final rawAt = _asInt(rawFolder['at']);
+  final rawMiss = _asInt(rawFolder['miss']);
+  final rawLim = _asInt(rawFolder['lim']);
+  List<int> ids;
+  if (isWhole) {
+    if (bucketEntry != null && !bucketEntry.cleared) {
+      if (bucketEntry.isLegacyList) {
+        ids = bucketEntry.ids;
+      } else if (bucketEntry.fid == rawFid && bucketEntry.at == rawAt) {
+        ids = bucketEntry.ids;
+      } else {
+        ids = const <int>[];
+      }
+    } else {
+      ids = _idsOf(rawFolder);
+    }
+    if (ids.isEmpty &&
+        currentFolder is Map &&
+        _asInt(currentFolder['fid']) == rawFid &&
+        _asInt(currentFolder['at']) == rawAt) {
+      ids = _idsOf(currentFolder);
+    }
+    if (rawLim > 0) {
+      final allowed = rawLim - rawMiss;
+      if (allowed <= 0) {
+        return const <int>[];
+      }
+      if (ids.length > allowed) {
+        ids = ids.sublist(0, allowed);
+      }
+    }
+    return ids;
   }
-  final mergedIds = _idsOf(mergedFolder);
-  if (mergedIds.isNotEmpty) {
-    return mergedIds;
+  ids = _idsOf(rawFolder);
+  if (ids.isEmpty &&
+      currentFolder is Map &&
+      _asInt(currentFolder['fid']) == rawFid &&
+      _asInt(currentFolder['at']) == rawAt) {
+    ids = _idsOf(currentFolder);
   }
-  return _idsOf(currentFolder);
+  return ids;
 }
 
 bool _isSyntheticFolderMissingPageBounds(Map rawFolder) {
@@ -1935,7 +2352,8 @@ void _capQuickFolderIds(Map<String, Object?>? folder) {
 Map<String, Object?>? _splitFolder(
   Object? rawFolder,
   String styleId,
-  Map<String, List<int>> into,
+  Map<String, List<int>> intoIds,
+  Map<String, Map<String, Object?>> intoEntries,
 ) {
   if (rawFolder is! Map) {
     return null;
@@ -1945,7 +2363,16 @@ Map<String, Object?>? _splitFolder(
   if (isWhole) {
     final ids = _idsOf(rawFolder);
     if (ids.isNotEmpty) {
-      into[styleId] = ids;
+      intoIds[styleId] = ids;
+      final lim = _asInt(rawFolder['lim']);
+      intoEntries[styleId] = <String, Object?>{
+        'ids': ids,
+        'fid': _asInt(rawFolder['fid']),
+        'at': _asInt(rawFolder['at']),
+        'miss': _asInt(rawFolder['miss']),
+        if (lim > 0) 'lim': lim,
+        'whole': true,
+      };
     }
   } else {
     final ids = _idsOf(rawFolder);
@@ -2042,6 +2469,10 @@ bool _recommendHasPayload(Map<String, Object?> document) {
   if (styles is List && styles.isNotEmpty) {
     return true;
   }
+  final tombstones = document['tombstones'];
+  if (tombstones is Map && tombstones.isNotEmpty) {
+    return true;
+  }
   return false;
 }
 
@@ -2071,8 +2502,10 @@ bool _discoverHasPayload(Map<String, Object?> document) {
   if (state is Map) {
     final seen = state['seen'];
     final dismissed = state['dismissed'];
+    final undismissed = state['undismissed'];
     if ((seen is List && seen.isNotEmpty) ||
-        (dismissed is List && dismissed.isNotEmpty)) {
+        (dismissed is List && dismissed.isNotEmpty) ||
+        (undismissed is Map && undismissed.isNotEmpty)) {
       return true;
     }
   }
@@ -2153,19 +2586,557 @@ Map<String, Map<Object?, Object?>> _indexStylesById(
   return byId;
 }
 
-Map<String, List<int>> _folderIdMap(Map<String, Object?>? document) {
+class _FolderBucketEntry {
+  const _FolderBucketEntry({
+    required this.ids,
+    required this.fid,
+    required this.at,
+    required this.miss,
+    required this.lim,
+    required this.whole,
+    required this.cleared,
+    required this.isLegacyList,
+  });
+
+  final List<int> ids;
+  final int fid;
+  final int at;
+  final int miss;
+  final int? lim;
+  final bool whole;
+  final bool cleared;
+  final bool isLegacyList;
+}
+
+Map<String, _FolderBucketEntry> _folderEntryMap(
+  Map<String, Object?>? document,
+) {
   final styles = document?['styles'];
   if (styles is! Map) {
-    return <String, List<int>>{};
+    return const <String, _FolderBucketEntry>{};
   }
-  final out = <String, List<int>>{};
+  final out = <String, _FolderBucketEntry>{};
   for (final entry in styles.entries) {
-    final ids = _idsOf(entry.value);
-    if (ids.isNotEmpty) {
-      out[entry.key.toString()] = ids;
+    final styleId = entry.key.toString();
+    final raw = entry.value;
+    if (raw is List) {
+      final ids = _idsOf(raw);
+      if (ids.isNotEmpty) {
+        out[styleId] = _FolderBucketEntry(
+          ids: ids,
+          fid: 0,
+          at: 0,
+          miss: 0,
+          lim: null,
+          whole: true,
+          cleared: false,
+          isLegacyList: true,
+        );
+      }
+      continue;
+    }
+    if (raw is Map) {
+      final cleared = raw['cleared'] == true;
+      final at = _asInt(raw['at']);
+      if (cleared) {
+        if (at > 0) {
+          out[styleId] = _FolderBucketEntry(
+            ids: const <int>[],
+            fid: 0,
+            at: at,
+            miss: 0,
+            lim: null,
+            whole: true,
+            cleared: true,
+            isLegacyList: false,
+          );
+        }
+        continue;
+      }
+      final ids = _idsOf(raw);
+      if (ids.isNotEmpty) {
+        final rawLim = _asInt(raw['lim']);
+        out[styleId] = _FolderBucketEntry(
+          ids: ids,
+          fid: _asInt(raw['fid']),
+          at: at,
+          miss: _asInt(raw['miss']),
+          lim: rawLim > 0 ? rawLim : null,
+          whole: raw['whole'] != false,
+          cleared: false,
+          isLegacyList: false,
+        );
+      }
     }
   }
   return out;
+}
+
+int _bucketUpdatedAt(String name, Map<String, Object?> document) {
+  switch (name) {
+    case 'recommend':
+      final styles = _styleList(document);
+      final tombstones = _RecommendBucketTombstones.fromBucketJson(
+        document['tombstones'],
+        const CloudSyncMergeLimits(),
+      );
+      final docAt = _docAt(document, styles);
+      return docAt > tombstones.maxTimestamp ? docAt : tombstones.maxTimestamp;
+    case 'recommend_folder':
+      var maxAt = 0;
+      for (final entry in _folderEntryMap(document).values) {
+        if (entry.at > maxAt) {
+          maxAt = entry.at;
+        }
+      }
+      return maxAt;
+    default:
+      return _asInt(document['at']);
+  }
+}
+
+class _RecommendBucketTombstones {
+  _RecommendBucketTombstones({
+    required this.deletedStyles,
+    required this.retractedFeedback,
+    required this.removedOrd,
+    required this.removedExc,
+    required this.folderCleared,
+  });
+
+  factory _RecommendBucketTombstones.empty() => _RecommendBucketTombstones(
+    deletedStyles: <String, int>{},
+    retractedFeedback: <String, Map<String, int>>{},
+    removedOrd: <String, Map<String, int>>{},
+    removedExc: <String, Map<String, int>>{},
+    folderCleared: <String, int>{},
+  );
+
+  final Map<String, int> deletedStyles;
+  final Map<String, Map<String, int>> retractedFeedback;
+  final Map<String, Map<String, int>> removedOrd;
+  final Map<String, Map<String, int>> removedExc;
+  final Map<String, int> folderCleared;
+
+  bool get isEmpty =>
+      deletedStyles.isEmpty &&
+      retractedFeedback.isEmpty &&
+      removedOrd.isEmpty &&
+      removedExc.isEmpty &&
+      folderCleared.isEmpty;
+
+  int get maxTimestamp {
+    var maxAt = 0;
+    for (final v in deletedStyles.values) {
+      if (v > maxAt) maxAt = v;
+    }
+    for (final v in folderCleared.values) {
+      if (v > maxAt) maxAt = v;
+    }
+    for (final inner in retractedFeedback.values) {
+      for (final v in inner.values) {
+        if (v > maxAt) maxAt = v;
+      }
+    }
+    for (final inner in removedOrd.values) {
+      for (final v in inner.values) {
+        if (v > maxAt) maxAt = v;
+      }
+    }
+    for (final inner in removedExc.values) {
+      for (final v in inner.values) {
+        if (v > maxAt) maxAt = v;
+      }
+    }
+    return maxAt;
+  }
+
+  static _RecommendBucketTombstones fromBucketJson(
+    Object? raw,
+    CloudSyncMergeLimits limits,
+  ) {
+    if (raw is! Map) {
+      return _RecommendBucketTombstones.empty();
+    }
+    final deletedStyles = _cleanStringStampMap(raw['deletedStyles'])
+      ..remove('default');
+    final retractedFeedback = _cleanNestedStringStampMap(
+      raw['retractedFeedback'],
+      requirePositiveIntKey: true,
+    );
+    final removedOrd = _cleanNestedStringStampMap(raw['removedOrd']);
+    final removedExc = _cleanNestedStringStampMap(raw['removedExc']);
+    final folderCleared = _cleanStringStampMap(raw['folderCleared']);
+    final result = _RecommendBucketTombstones(
+      deletedStyles: deletedStyles,
+      retractedFeedback: retractedFeedback,
+      removedOrd: removedOrd,
+      removedExc: removedExc,
+      folderCleared: folderCleared,
+    );
+    result.prune(limits: limits, referenceNowMs: 0);
+    return result;
+  }
+
+  static _RecommendBucketTombstones merge(
+    _RecommendBucketTombstones a,
+    _RecommendBucketTombstones b,
+  ) {
+    return _RecommendBucketTombstones(
+      deletedStyles: _mergeStringStampMaps(a.deletedStyles, b.deletedStyles),
+      retractedFeedback: _mergeNestedStampMaps(
+        a.retractedFeedback,
+        b.retractedFeedback,
+      ),
+      removedOrd: _mergeNestedStampMaps(a.removedOrd, b.removedOrd),
+      removedExc: _mergeNestedStampMaps(a.removedExc, b.removedExc),
+      folderCleared: _mergeStringStampMaps(a.folderCleared, b.folderCleared),
+    );
+  }
+
+  void prune({
+    required CloudSyncMergeLimits limits,
+    required int referenceNowMs,
+  }) {
+    _pruneStringStampMap(
+      deletedStyles,
+      maxCount: limits.maxDeletedStyleTombstones,
+      referenceNowMs: referenceNowMs,
+      retentionMs: limits.tombstoneRetentionMs,
+    );
+    _pruneStringStampMap(
+      folderCleared,
+      maxCount: limits.maxFolderClearTombstones,
+      referenceNowMs: referenceNowMs,
+      retentionMs: limits.tombstoneRetentionMs,
+    );
+    _pruneNestedStampMap(
+      retractedFeedback,
+      maxStyles: limits.maxDeletedStyleTombstones,
+      maxPerStyle: limits.maxRetractedFeedbackTombstonesPerStyle,
+      referenceNowMs: referenceNowMs,
+      retentionMs: limits.tombstoneRetentionMs,
+    );
+    _pruneNestedStampMap(
+      removedOrd,
+      maxStyles: limits.maxDeletedStyleTombstones,
+      maxPerStyle: limits.maxRemovedTagTombstonesPerStyle,
+      referenceNowMs: referenceNowMs,
+      retentionMs: limits.tombstoneRetentionMs,
+    );
+    _pruneNestedStampMap(
+      removedExc,
+      maxStyles: limits.maxDeletedStyleTombstones,
+      maxPerStyle: limits.maxRemovedTagTombstonesPerStyle,
+      referenceNowMs: referenceNowMs,
+      retentionMs: limits.tombstoneRetentionMs,
+    );
+  }
+
+  Map<String, Object?> toBucketJson() => <String, Object?>{
+    if (deletedStyles.isNotEmpty) 'deletedStyles': deletedStyles,
+    if (retractedFeedback.isNotEmpty) 'retractedFeedback': retractedFeedback,
+    if (removedOrd.isNotEmpty) 'removedOrd': removedOrd,
+    if (removedExc.isNotEmpty) 'removedExc': removedExc,
+    if (folderCleared.isNotEmpty) 'folderCleared': folderCleared,
+  };
+}
+
+_RecommendBucketTombstones _parseRecommendTombstonesFromLocal(
+  String? raw,
+  CloudSyncMergeLimits limits,
+) {
+  final decoded = _tryDecodeMap(raw);
+  if (decoded == null) {
+    return _RecommendBucketTombstones.empty();
+  }
+  final deletedStyles = _cleanStringStampMap(decoded['sidsAt'])
+    ..remove('default');
+  final rawSids = decoded['sids'];
+  if (rawSids is List) {
+    for (final item in rawSids) {
+      final id = _string(item);
+      if (id.isNotEmpty && id != 'default') {
+        deletedStyles.putIfAbsent(id, () => 1);
+      }
+    }
+  }
+  final retractedFeedback = _cleanNestedStringStampMap(
+    decoded['fbAt'],
+    requirePositiveIntKey: true,
+  );
+  final rawFb = decoded['fb'];
+  if (rawFb is Map) {
+    for (final entry in rawFb.entries) {
+      final styleId = _string(entry.key);
+      if (styleId.isEmpty || entry.value is! List) {
+        continue;
+      }
+      final map = retractedFeedback.putIfAbsent(styleId, () => <String, int>{});
+      for (final item in entry.value as List) {
+        final workId = _asInt(item);
+        if (workId > 0) {
+          map.putIfAbsent('$workId', () => 1);
+        }
+      }
+    }
+  }
+  final removedOrd = _cleanNestedStringStampMap(decoded['ordAt']);
+  final removedExc = _cleanNestedStringStampMap(decoded['excAt']);
+  final folderCleared = _cleanStringStampMap(decoded['fclrAt']);
+  final parsed = _RecommendBucketTombstones(
+    deletedStyles: deletedStyles,
+    retractedFeedback: retractedFeedback,
+    removedOrd: removedOrd,
+    removedExc: removedExc,
+    folderCleared: folderCleared,
+  );
+  parsed.prune(limits: limits, referenceNowMs: 0);
+  return parsed;
+}
+
+String? _materializeRecommendTombstones({
+  required String? currentRaw,
+  Map<String, Object?>? recommend,
+  Map<String, Object?>? folder,
+}) {
+  if (recommend != null &&
+      recommend['cleared'] == true &&
+      !_recommendHasPayload(recommend)) {
+    return '';
+  }
+  final hasRecommendTombstones =
+      recommend != null && recommend['tombstones'] is Map;
+  final folderEntries = _folderEntryMap(folder);
+  final hasFolderClears = folderEntries.values.any((e) => e.cleared);
+  if (!hasRecommendTombstones && !hasFolderClears) {
+    return null;
+  }
+  const limits = CloudSyncMergeLimits();
+  final existing = _parseRecommendTombstonesFromLocal(currentRaw, limits);
+  final incoming = _RecommendBucketTombstones.fromBucketJson(
+    recommend?['tombstones'],
+    limits,
+  );
+  final merged = _RecommendBucketTombstones.merge(existing, incoming);
+  for (final entry in folderEntries.entries) {
+    if (entry.value.cleared && entry.value.at > 0) {
+      final prev = merged.folderCleared[entry.key] ?? 0;
+      if (entry.value.at > prev) {
+        merged.folderCleared[entry.key] = entry.value.at;
+      }
+    } else if (!entry.value.cleared && entry.value.at > 0) {
+      final prev = merged.folderCleared[entry.key] ?? 0;
+      if (entry.value.at > prev) {
+        merged.folderCleared.remove(entry.key);
+      }
+    }
+  }
+  if (merged.isEmpty) {
+    return '';
+  }
+  final currentDecoded = _tryDecodeMap(currentRaw);
+  final existingSnames = currentDecoded?['snames'] is List
+      ? (currentDecoded!['snames'] as List).whereType<String>().toList()
+      : const <String>[];
+  return jsonEncode(<String, Object?>{
+    'v': 1,
+    if (merged.retractedFeedback.isNotEmpty)
+      'fb': <String, List<int>>{
+        for (final entry in merged.retractedFeedback.entries)
+          entry.key: <int>[
+            for (final workId in entry.value.keys)
+              if (int.tryParse(workId) != null) int.parse(workId),
+          ],
+      },
+    if (merged.retractedFeedback.isNotEmpty) 'fbAt': merged.retractedFeedback,
+    if (merged.deletedStyles.isNotEmpty)
+      'sids': merged.deletedStyles.keys.toList(growable: false),
+    if (merged.deletedStyles.isNotEmpty) 'sidsAt': merged.deletedStyles,
+    if (existingSnames.isNotEmpty) 'snames': existingSnames,
+    if (merged.removedOrd.isNotEmpty) 'ordAt': merged.removedOrd,
+    if (merged.removedExc.isNotEmpty) 'excAt': merged.removedExc,
+    if (merged.folderCleared.isNotEmpty) 'fclrAt': merged.folderCleared,
+  });
+}
+
+Map<String, int> _cleanPositiveIntStampMap(Object? raw) {
+  if (raw is! Map) {
+    return <String, int>{};
+  }
+  final out = <String, int>{};
+  for (final entry in raw.entries) {
+    final id = int.tryParse(entry.key.toString());
+    final at = _asInt(entry.value);
+    if (id != null && id > 0 && at > 0) {
+      out['$id'] = at;
+    }
+  }
+  return out;
+}
+
+Map<String, int> _mergePositiveIntStampMaps(
+  Map<String, int> a,
+  Map<String, int> b,
+) => _mergeStringStampMaps(a, b);
+
+Map<String, int> _cleanStringStampMap(Object? raw) {
+  if (raw is! Map) {
+    return <String, int>{};
+  }
+  final out = <String, int>{};
+  for (final entry in raw.entries) {
+    final key = entry.key.toString().trim();
+    final at = _asInt(entry.value);
+    if (key.isNotEmpty && at > 0) {
+      out[key] = at;
+    }
+  }
+  return out;
+}
+
+Map<String, Map<String, int>> _cleanNestedStringStampMap(
+  Object? raw, {
+  bool requirePositiveIntKey = false,
+}) {
+  if (raw is! Map) {
+    return <String, Map<String, int>>{};
+  }
+  final out = <String, Map<String, int>>{};
+  for (final entry in raw.entries) {
+    final outerKey = entry.key.toString().trim();
+    final innerRaw = entry.value;
+    if (outerKey.isEmpty || innerRaw is! Map) {
+      continue;
+    }
+    final inner = <String, int>{};
+    for (final item in innerRaw.entries) {
+      final k = item.key.toString();
+      final at = _asInt(item.value);
+      if (k.isEmpty || at <= 0) {
+        continue;
+      }
+      if (requirePositiveIntKey) {
+        final parsed = int.tryParse(k);
+        if (parsed == null || parsed <= 0) {
+          continue;
+        }
+        inner['$parsed'] = at;
+      } else {
+        inner[k] = at;
+      }
+    }
+    if (inner.isNotEmpty) {
+      out[outerKey] = inner;
+    }
+  }
+  return out;
+}
+
+Map<String, int> _mergeStringStampMaps(Map<String, int> a, Map<String, int> b) {
+  final out = Map<String, int>.of(a);
+  for (final entry in b.entries) {
+    final prev = out[entry.key] ?? 0;
+    if (entry.value > prev) {
+      out[entry.key] = entry.value;
+    }
+  }
+  return out;
+}
+
+Map<String, Map<String, int>> _mergeNestedStampMaps(
+  Map<String, Map<String, int>> a,
+  Map<String, Map<String, int>> b,
+) {
+  final out = <String, Map<String, int>>{
+    for (final entry in a.entries) entry.key: Map<String, int>.of(entry.value),
+  };
+  for (final entry in b.entries) {
+    final target = out.putIfAbsent(entry.key, () => <String, int>{});
+    for (final item in entry.value.entries) {
+      final prev = target[item.key] ?? 0;
+      if (item.value > prev) {
+        target[item.key] = item.value;
+      }
+    }
+  }
+  return out;
+}
+
+void _pruneStringStampMap(
+  Map<String, int> map, {
+  required int maxCount,
+  required int referenceNowMs,
+  required int retentionMs,
+}) {
+  if (referenceNowMs > 0 && retentionMs > 0) {
+    final cutoff = referenceNowMs - retentionMs;
+    if (cutoff > 0) {
+      map.removeWhere((_, at) => at < cutoff);
+    }
+  }
+  if (maxCount <= 0) {
+    map.clear();
+    return;
+  }
+  if (map.length <= maxCount) {
+    return;
+  }
+  final ranked = map.entries.toList()
+    ..sort((a, b) {
+      final cmp = b.value.compareTo(a.value);
+      if (cmp != 0) {
+        return cmp;
+      }
+      return a.key.compareTo(b.key);
+    });
+  map
+    ..clear()
+    ..addEntries(ranked.take(maxCount));
+}
+
+void _pruneNestedStampMap(
+  Map<String, Map<String, int>> map, {
+  required int maxStyles,
+  required int maxPerStyle,
+  required int referenceNowMs,
+  required int retentionMs,
+}) {
+  final emptyKeys = <String>[];
+  for (final entry in map.entries) {
+    _pruneStringStampMap(
+      entry.value,
+      maxCount: maxPerStyle,
+      referenceNowMs: referenceNowMs,
+      retentionMs: retentionMs,
+    );
+    if (entry.value.isEmpty) {
+      emptyKeys.add(entry.key);
+    }
+  }
+  for (final key in emptyKeys) {
+    map.remove(key);
+  }
+  if (maxStyles <= 0) {
+    map.clear();
+    return;
+  }
+  if (map.length <= maxStyles) {
+    return;
+  }
+  final rankedStyles = map.entries.toList()
+    ..sort((a, b) {
+      final maxA = a.value.values.fold<int>(0, (x, y) => x > y ? x : y);
+      final maxB = b.value.values.fold<int>(0, (x, y) => x > y ? x : y);
+      final cmp = maxB.compareTo(maxA);
+      if (cmp != 0) {
+        return cmp;
+      }
+      return a.key.compareTo(b.key);
+    });
+  map
+    ..clear()
+    ..addEntries(rankedStyles.take(maxStyles));
 }
 
 List<int> _idsOf(Object? raw) {

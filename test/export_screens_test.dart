@@ -1135,7 +1135,7 @@ void main() {
       String nextPickedUri = safUri2;
       String nextPickedLabel = 'Documents / comics';
 
-      debugSafExportBridgeOverride = _FakeWidgetSafBridge(
+      final widgetSafBridge = _FakeWidgetSafBridge(
         onPick: () async {
           pickCalls++;
           return SafPickedTree(
@@ -1160,6 +1160,7 @@ void main() {
         },
         resolveTargetDir: () => activeTargetDir,
       );
+      debugSafExportBridgeOverride = widgetSafBridge;
 
       // 1. Reopening ExportingScreen shows remembered SAF card and exports in one tap.
       await tester.pumpWidget(
@@ -1194,6 +1195,10 @@ void main() {
       }
 
       expect(pickCalls, 0);
+      expect(widgetSafBridge.beginBatchExportCalls, 1);
+      expect(widgetSafBridge.endBatchExportCalls, 1);
+      expect(widgetSafBridge.writeSessionIds, hasLength(1));
+      expect(widgetSafBridge.writeSessionIds.single, isNotNull);
       expect(find.text('导出完成'), findsOneWidget);
       expect(find.text('Download / wnacg'), findsOneWidget);
       expect(find.textContaining('content://'), findsNothing);
@@ -1663,6 +1668,10 @@ class _FakeWidgetSafBridge implements SafExportBridge {
   final Future<SafPickedTree?> Function() onPick;
   final Future<SafTreeAccessResult> Function(String treeUri) onCheckAccess;
   final Directory Function() resolveTargetDir;
+  int _sessionSeq = 0;
+  int beginBatchExportCalls = 0;
+  int endBatchExportCalls = 0;
+  final List<String?> writeSessionIds = <String?>[];
 
   @override
   Future<SafPickedTree?> pickTree({String? previousTreeUri}) => onPick();
@@ -1675,6 +1684,29 @@ class _FakeWidgetSafBridge implements SafExportBridge {
   Future<bool> releaseTree(String treeUri) async => true;
 
   @override
+  Future<SafBatchExportSession> beginBatchExport(String treeUri) async {
+    beginBatchExportCalls++;
+    final access = await onCheckAccess(treeUri);
+    if (!access.accessible) {
+      return SafBatchExportSession(
+        accessible: false,
+        displayLabel: access.displayLabel,
+        reason: access.reason,
+      );
+    }
+    return SafBatchExportSession(
+      accessible: true,
+      sessionId: 'widget_saf_session_${++_sessionSeq}',
+      displayLabel: access.displayLabel,
+    );
+  }
+
+  @override
+  Future<void> endBatchExport(String sessionId) async {
+    endBatchExportCalls++;
+  }
+
+  @override
   Future<SafWriteResult> writeFileToTree({
     required String treeUri,
     required String sourcePath,
@@ -1682,7 +1714,9 @@ class _FakeWidgetSafBridge implements SafExportBridge {
     required String extension,
     required String mimeType,
     required String transferId,
+    String? sessionId,
   }) async {
+    writeSessionIds.add(sessionId);
     final dir = resolveTargetDir();
     final dest = File(p.join(dir.path, '$baseName$extension'));
     await File(sourcePath).copy(dest.path);

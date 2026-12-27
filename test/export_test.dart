@@ -1869,6 +1869,9 @@ void main() {
             safTargetDir.listSync().map((e) => p.basename(e.path)).toList()
               ..sort();
         expect(writtenNames, equals(<String>['First SAF Comic.cbz']));
+        expect(bridge.beginBatchExportCalls, 1);
+        expect(bridge.endBatchExportCalls, 1);
+        expect(bridge.endedSessionIds, hasLength(1));
         final stagingDir = Directory(p.join(dataDir.path, '.export_staging'));
         expect(
           stagingDir.existsSync()
@@ -1916,6 +1919,139 @@ void main() {
         expect(safTargetDir.listSync(), isEmpty);
       },
     );
+
+    test(
+      'batch SAF export queries access and children once across N comics in M-file folder and closes session',
+      () async {
+        const existingFileCount = 25;
+        const comicCount = 10;
+        final storageRoot = await createTempDir('saf_batch_count_storage_');
+        final safTargetDir = await createTempDir('saf_batch_count_target_');
+        await initStorage(root: storageRoot.path);
+
+        // Pre-populate M existing files in the SAF folder, including a
+        // case-insensitive collision for the first comic title.
+        await File(
+          p.join(safTargetDir.path, 'batch comic 1.cbz'),
+        ).writeAsBytes(const <int>[1, 2, 3]);
+        for (var i = 1; i < existingFileCount; i++) {
+          await File(
+            p.join(safTargetDir.path, 'existing_$i.cbz'),
+          ).writeAsBytes(const <int>[1, 2, 3]);
+        }
+
+        final comicIds = <int>[];
+        for (var i = 1; i <= comicCount; i++) {
+          final id = 900 + i;
+          comicIds.add(id);
+          final page = await writePageFile(
+            'downloads/$id/0.jpg',
+            _sampleJpegBytes,
+          );
+          await seedComic(
+            id: id,
+            title: 'Batch Comic $i',
+            pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: page.path)],
+          );
+        }
+
+        final bridge = _FakeSafExportBridge(targetDir: safTargetDir);
+        debugSafExportBridgeOverride = bridge;
+
+        await exportToDir(
+          folder: safTreeUri,
+          comicIds: comicIds,
+          exportType: exportTypeCbz,
+        );
+
+        expect(bridge.beginBatchExportCalls, 1);
+        expect(bridge.endBatchExportCalls, 1);
+        expect(bridge.checkTreeAccessCalls, 0);
+        expect(bridge.accessQueryCount, 1);
+        expect(bridge.childListQueryCount, 1);
+        expect(bridge.scannedRowCount, existingFileCount);
+        expect(bridge.writeCalls, comicCount);
+        expect(bridge.writeSessionIds, hasLength(comicCount));
+        final sessionId = bridge.writeSessionIds.first;
+        expect(sessionId, isNotNull);
+        expect(
+          bridge.writeSessionIds.every((id) => id == sessionId),
+          isTrue,
+          reason: 'All commits in one exportToDir run must reuse one sessionId',
+        );
+        expect(bridge.endedSessionIds, equals(<String>[sessionId!]));
+        expect(
+          File(p.join(safTargetDir.path, 'Batch Comic 1 (1).cbz')).existsSync(),
+          isTrue,
+        );
+        expect(
+          File(p.join(safTargetDir.path, 'Batch Comic 10.cbz')).existsSync(),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'mid-batch SAF permission revocation surfaces ExportException and closes batch session',
+      () async {
+        final storageRoot = await createTempDir('saf_mid_revoked_storage_');
+        final safTargetDir = await createTempDir('saf_mid_revoked_target_');
+        await initStorage(root: storageRoot.path);
+
+        final p1 = await writePageFile('downloads/951/0.jpg', _sampleJpegBytes);
+        final p2 = await writePageFile('downloads/952/0.jpg', _sampleJpegBytes);
+        await seedComic(
+          id: 951,
+          title: 'Before Revoke',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: p1.path)],
+        );
+        await seedComic(
+          id: 952,
+          title: 'After Revoke',
+          pages: <_SeedPage>[_SeedPage(pageIndex: 0, path: p2.path)],
+        );
+
+        final bridge = _FakeSafExportBridge(
+          targetDir: safTargetDir,
+          onWriteStart: (int callIndex, String transferId) {
+            if (callIndex == 2) {
+              throw PlatformException(
+                code: 'SAF_PERMISSION_REVOKED',
+                message: 'Permission revoked mid-batch.',
+              );
+            }
+          },
+        );
+        debugSafExportBridgeOverride = bridge;
+
+        await expectLater(
+          () => exportToDir(
+            folder: safTreeUri,
+            comicIds: const <int>[951, 952],
+            exportType: exportTypeCbz,
+          ),
+          throwsA(
+            isA<ExportException>().having(
+              (e) => e.message,
+              'message',
+              contains('Android SAF export folder access revoked'),
+            ),
+          ),
+        );
+
+        expect(bridge.beginBatchExportCalls, 1);
+        expect(bridge.endBatchExportCalls, 1);
+        expect(bridge.endedSessionIds, hasLength(1));
+        expect(
+          File(p.join(safTargetDir.path, 'Before Revoke.cbz')).existsSync(),
+          isTrue,
+        );
+        expect(
+          File(p.join(safTargetDir.path, 'After Revoke.cbz')).existsSync(),
+          isFalse,
+        );
+      },
+    );
   });
 }
 
@@ -1932,13 +2068,26 @@ class _FakeSafExportBridge implements SafExportBridge {
   String? inaccessibleReason;
   final void Function(int callIndex, String transferId)? onWriteStart;
   final Set<String> cancelledTransfers = <String>{};
+  final Map<String, ({String treeUri, Set<String> normalizedNames})> _sessions =
+      <String, ({String treeUri, Set<String> normalizedNames})>{};
+  int _sessionSeq = 0;
+  int checkTreeAccessCalls = 0;
+  int beginBatchExportCalls = 0;
+  int endBatchExportCalls = 0;
+  int accessQueryCount = 0;
+  int childListQueryCount = 0;
+  int scannedRowCount = 0;
   int writeCalls = 0;
+  final List<String?> writeSessionIds = <String?>[];
+  final List<String> endedSessionIds = <String>[];
 
   @override
   Future<SafPickedTree?> pickTree({String? previousTreeUri}) async => null;
 
   @override
   Future<SafTreeAccessResult> checkTreeAccess(String treeUri) async {
+    checkTreeAccessCalls++;
+    accessQueryCount++;
     return SafTreeAccessResult(
       accessible: accessible,
       displayLabel: 'Download / wnacg',
@@ -1947,7 +2096,50 @@ class _FakeSafExportBridge implements SafExportBridge {
   }
 
   @override
-  Future<bool> releaseTree(String treeUri) async => true;
+  Future<bool> releaseTree(String treeUri) async {
+    _sessions.removeWhere((_, value) => value.treeUri == treeUri);
+    return true;
+  }
+
+  @override
+  Future<SafBatchExportSession> beginBatchExport(String treeUri) async {
+    beginBatchExportCalls++;
+    accessQueryCount++;
+    if (!accessible) {
+      return SafBatchExportSession(
+        accessible: false,
+        displayLabel: 'Download / wnacg',
+        reason: inaccessibleReason ?? 'revoked',
+      );
+    }
+    final normalizedNames = _scanChildDisplayNames();
+    final sessionId = 'saf_session_${++_sessionSeq}';
+    _sessions[sessionId] = (treeUri: treeUri, normalizedNames: normalizedNames);
+    return SafBatchExportSession(
+      accessible: true,
+      sessionId: sessionId,
+      displayLabel: 'Download / wnacg',
+    );
+  }
+
+  @override
+  Future<void> endBatchExport(String sessionId) async {
+    endBatchExportCalls++;
+    endedSessionIds.add(sessionId);
+    _sessions.remove(sessionId);
+  }
+
+  Set<String> _scanChildDisplayNames() {
+    childListQueryCount++;
+    final entries = targetDir.existsSync()
+        ? targetDir.listSync()
+        : const <FileSystemEntity>[];
+    scannedRowCount += entries.length;
+    return entries
+        .map((e) => p.basename(e.path).trim().toLowerCase())
+        .where((name) => name.isNotEmpty)
+        .toSet();
+  }
 
   @override
   Future<SafWriteResult> writeFileToTree({
@@ -1957,30 +2149,49 @@ class _FakeSafExportBridge implements SafExportBridge {
     required String extension,
     required String mimeType,
     required String transferId,
+    String? sessionId,
   }) async {
     writeCalls++;
+    writeSessionIds.add(sessionId);
     onWriteStart?.call(writeCalls, transferId);
     if (cancelledTransfers.contains(transferId)) {
       throw PlatformException(code: 'SAF_CANCELLED', message: 'Cancelled');
     }
+    final session = sessionId != null ? _sessions[sessionId] : null;
+    final Set<String> normalizedNames;
+    if (session != null && session.treeUri == treeUri) {
+      normalizedNames = session.normalizedNames;
+    } else {
+      accessQueryCount++;
+      if (!accessible) {
+        throw PlatformException(
+          code: 'SAF_PERMISSION_REVOKED',
+          message: 'Revoked',
+        );
+      }
+      normalizedNames = _scanChildDisplayNames();
+    }
     var suffix = 0;
-    late File dest;
+    late String candidate;
     while (true) {
-      final candidate = suffix == 0
+      candidate = suffix == 0
           ? '$baseName$extension'
           : '$baseName ($suffix)$extension';
-      dest = File(p.join(targetDir.path, candidate));
-      if (!dest.existsSync()) {
+      if (!normalizedNames.contains(candidate.toLowerCase())) {
         break;
       }
       suffix++;
     }
+    final dest = File(p.join(targetDir.path, candidate));
     await File(sourcePath).copy(dest.path);
     if (cancelledTransfers.contains(transferId)) {
       if (dest.existsSync()) {
         await dest.delete();
       }
       throw PlatformException(code: 'SAF_CANCELLED', message: 'Cancelled');
+    }
+    if (session != null && session.treeUri == treeUri) {
+      session.normalizedNames.add(candidate.trim().toLowerCase());
     }
     return SafWriteResult(
       documentUri:

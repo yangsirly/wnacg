@@ -8,6 +8,8 @@
 //   acknowledges HongShi2333/jmcomic-next @ 50428f13efd23e359897972442afb0ebdd0c7dfd
 //   (GPL-3.0) as read-only reference; no upstream source code was copied.
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:wnacg/backend/convert.dart' show ZhConverter;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/discover/creator_watch.dart'
@@ -128,9 +130,13 @@ class WideDiscoverySession {
   final Set<int> _displayedDeeperIds = <int>{};
   final List<DiscoveryPick> _picks = <DiscoveryPick>[];
   final Map<int, _WidePoolEntry> _pool = <int, _WidePoolEntry>{};
+  final Map<int, _WidePoolEntry> _allCandidates = <int, _WidePoolEntry>{};
+  WideDiscoverySessionConfig _sessionConfig;
   bool _loading = false;
   int _sequence = 0;
   RecommendGovernorCircuitOpenException? _lastCircuitOpenError;
+  PreparedCreatorWatchMatcher? _cachedCreatorWatchMatcher;
+  ZhConverter? _cachedCreatorWatchConverter;
 
   WideDiscoverySession({
     required TagPreferenceProfile profile,
@@ -140,11 +146,14 @@ class WideDiscoverySession {
         BridgedDiscoverExclusions.empty,
     DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
     Map<String, int>? initialTagMaxPages,
+    WideDiscoverySessionConfig sessionConfig =
+        WideDiscoverySessionConfig.defaults,
   }) : _profile = profile,
        _seed = seed,
        _watchedArtists = List<WatchedArtist>.unmodifiable(watchedArtists),
        _discoverExclusions = discoverExclusions,
-       _discoverMetadataLookup = discoverMetadataLookup {
+       _discoverMetadataLookup = discoverMetadataLookup,
+       _sessionConfig = sessionConfig {
     if (initialTagMaxPages != null && initialTagMaxPages.isNotEmpty) {
       _observedTagMaxPages.addAll(initialTagMaxPages);
     }
@@ -162,6 +171,95 @@ class WideDiscoverySession {
 
   /// Ordered positive tag labels assigned to the planner (up to 50).
   List<String> get tags => _tags;
+
+  /// Active immutable session-scoped preset and tag steering configuration.
+  WideDiscoverySessionConfig get sessionConfig => _sessionConfig;
+
+  /// Updates the session-scoped preset/steering configuration and immediately
+  /// reranks already-buffered candidates locally with zero network requests.
+  void applySessionConfig(
+    WideDiscoverySessionConfig nextConfig, {
+    Set<int> excludedIds = const <int>{},
+    Map<int, int> resolvedPageCountById = const <int, int>{},
+    Map<int, int> resolvedFavoriteCountById = const <int, int>{},
+    DateTime? nowUtc,
+  }) {
+    if (_sessionConfig == nextConfig) {
+      return;
+    }
+    _sessionConfig = nextConfig;
+    if (_allCandidates.isEmpty) {
+      return;
+    }
+    final effectiveExcluded = _effectiveExcluded(excludedIds);
+    final revealExcluded = _savedListIds.isEmpty
+        ? effectiveExcluded
+        : <int>{
+            ...effectiveExcluded,
+            for (final id in _savedListIds)
+              if (!_explicitlySelectedIds.contains(id)) id,
+          };
+    final targetCount = _picks.isNotEmpty
+        ? (_picks.length < _wideBatchLimit ? _wideBatchLimit : _picks.length)
+        : _wideBatchLimit;
+    final limit = targetCount > _wideMaxDisplayed
+        ? _wideMaxDisplayed
+        : targetCount;
+    final byTag = _buildByTagFrom(_allCandidates);
+    final deeperIds = <int>{
+      for (final entry in _allCandidates.values)
+        if (entry.isDeeper) entry.id,
+    };
+    final ranked = byTag.isEmpty
+        ? const <DiscoveryPick>[]
+        : rankWidePicks(
+            profile: _profile,
+            byTag: byTag,
+            excludedIds: Set<int>.unmodifiable(revealExcluded),
+            seenIds: const <int>{},
+            deeperIds: Set<int>.unmodifiable(deeperIds),
+            priorSeenIds: Set<int>.unmodifiable(_priorSeenIds),
+            explicitlySelectedIds: Set<int>.unmodifiable(
+              _explicitlySelectedIds,
+            ),
+            hardExcludedIds: Set<int>.unmodifiable(_hardExcludedIds),
+            resolvedPageCountById: resolvedPageCountById,
+            resolvedFavoriteCountById: resolvedFavoriteCountById,
+            nowUtc: nowUtc,
+            sessionConfig: _sessionConfig,
+            limit: limit,
+            applyTagRarity: true,
+            tagMaxPages: _observedTagMaxPages.isEmpty
+                ? null
+                : Map<String, int>.unmodifiable(_observedTagMaxPages),
+            watchedArtists: _watchedArtists,
+            discoverExclusions: _discoverExclusions,
+            discoverMetadataLookup: _discoverMetadataLookup,
+          );
+    _picks.clear();
+    _displayedIds.clear();
+    _displayedDeeperIds.clear();
+    _pool.clear();
+    for (final pick in ranked) {
+      final id = pick.comic.id;
+      if (id <= 0 ||
+          revealExcluded.contains(id) ||
+          _displayedIds.contains(id)) {
+        continue;
+      }
+      _picks.add(pick);
+      _displayedIds.add(id);
+      if (deeperIds.contains(id)) {
+        _displayedDeeperIds.add(id);
+      }
+    }
+    for (final entry in _allCandidates.entries) {
+      if (!_displayedIds.contains(entry.key) &&
+          !revealExcluded.contains(entry.key)) {
+        _pool[entry.key] = entry.value;
+      }
+    }
+  }
 
   /// Displayed picks in discovery order, capped at 150.
   List<DiscoveryPick> get picks => List<DiscoveryPick>.unmodifiable(_picks);
@@ -253,6 +351,15 @@ class WideDiscoverySession {
         _pool.remove(id);
       }
     }
+    if (_allCandidates.isNotEmpty) {
+      final hiddenAllIds = <int>[
+        for (final id in _allCandidates.keys)
+          if (_hiddenIds.contains(id)) id,
+      ];
+      for (final id in hiddenAllIds) {
+        _allCandidates.remove(id);
+      }
+    }
   }
 
   /// Unhides a previously dismissed [pick] and restores it at [index] (clamped
@@ -294,7 +401,9 @@ class WideDiscoverySession {
     Map<int, int> resolvedFavoriteCountById = const <int, int>{},
     DateTime? nowUtc,
     Map<String, int>? initialTagMaxPages,
-    int minPageCount = defaultWideMinPageCount,
+    int? minPageCount,
+    WideDiscoverySessionConfig sessionConfig =
+        WideDiscoverySessionConfig.defaults,
     Set<int> priorSeenIds = const <int>{},
     Set<int> explicitlySelectedIds = const <int>{},
     Set<int> displayedDeeperIds = const <int>{},
@@ -303,6 +412,7 @@ class WideDiscoverySession {
         BridgedDiscoverExclusions.empty,
     DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
   }) {
+    final effectiveMinPageCount = minPageCount ?? sessionConfig.minPageCount;
     final session = WideDiscoverySession(
       profile: profile,
       seed: seed,
@@ -310,6 +420,7 @@ class WideDiscoverySession {
       discoverExclusions: discoverExclusions,
       discoverMetadataLookup: discoverMetadataLookup,
       initialTagMaxPages: initialTagMaxPages,
+      sessionConfig: sessionConfig,
     );
     session._updatePreferenceSets(
       priorSeenIds: priorSeenIds,
@@ -345,7 +456,7 @@ class WideDiscoverySession {
         excludedIds: effectiveExcluded,
         hardExcludedIds: session._hardExcludedIds,
         pageCount: resolvedPageCount,
-        minPageCount: minPageCount,
+        minPageCount: effectiveMinPageCount,
         requirePositiveScore: false,
         title: pick.comic.title,
         discoverExclusions: discoverExclusions,
@@ -377,7 +488,8 @@ class WideDiscoverySession {
             resolvedPageCountById: resolvedPageCountById,
             resolvedFavoriteCountById: resolvedFavoriteCountById,
             nowUtc: nowUtc,
-            minPageCount: minPageCount,
+            minPageCount: effectiveMinPageCount,
+            sessionConfig: sessionConfig,
             limit: safePrevious.length,
             applyTagRarity: true,
             tagMaxPages: session._observedTagMaxPages.isEmpty
@@ -404,7 +516,7 @@ class WideDiscoverySession {
             excludedIds: effectiveExcluded,
             hardExcludedIds: session._hardExcludedIds,
             pageCount: resolvedPageCount,
-            minPageCount: minPageCount,
+            minPageCount: effectiveMinPageCount,
             title: pick.comic.title,
             discoverExclusions: discoverExclusions,
             discoverMetadata: discoverMetadataLookup?.call(id),
@@ -756,7 +868,9 @@ class WideDiscoverySession {
           rethrow;
         }
         if (error is RecommendGovernorCircuitOpenException) {
-          requestsUsed--;
+          if (error.cause == null) {
+            requestsUsed--;
+          }
           if (error.isRateLimited) {
             rateLimited = true;
             final clamped = clampRetryAfter(error.retryAfter, safeRetryCap);
@@ -1214,15 +1328,53 @@ class WideDiscoverySession {
       }
       _pool.remove(oldestId);
     }
+    _allCandidates[id] = entry;
+    while (_allCandidates.length > _wideMaxPoolDistinct) {
+      final oldestId = _allCandidates.keys.first;
+      if (oldestId == id) {
+        break;
+      }
+      _allCandidates.remove(oldestId);
+    }
   }
 
   static const int _minUnseenOlderStratumCandidates = 2;
 
-  bool _hasOlderStratumCandidate({
+  PreparedCreatorWatchMatcher? _creatorWatchMatcher() {
+    if (_watchedArtists.isEmpty) {
+      return null;
+    }
+    final currentConverter = discoverMatcherProvider.currentConverter;
+    if (_cachedCreatorWatchMatcher == null ||
+        !identical(_cachedCreatorWatchConverter, currentConverter)) {
+      _cachedCreatorWatchConverter = currentConverter;
+      _cachedCreatorWatchMatcher = PreparedCreatorWatchMatcher(
+        _watchedArtists,
+        zhConverter: currentConverter,
+      );
+    }
+    return _cachedCreatorWatchMatcher;
+  }
+
+  /// Exposes [_hasOlderStratumCandidate] for equivalence and performance
+  /// regression tests.
+  @visibleForTesting
+  bool hasOlderStratumCandidateForTest({
     Set<int> excludedIds = const <int>{},
     int minDays = 90,
     int minCount = _minUnseenOlderStratumCandidates,
+  }) => _hasOlderStratumCandidate(
+    excludedIds: excludedIds,
+    minDays: minDays,
+    minCount: minCount,
+  );
+
+  bool _hasOlderStratumCandidate({
+    Set<int> excludedIds = const <int>{},
+    int? minDays,
+    int minCount = _minUnseenOlderStratumCandidates,
   }) {
+    final effectiveMinDays = minDays ?? _sessionConfig.olderStratumMinAgeDays;
     if (_pool.isEmpty) {
       return false;
     }
@@ -1234,31 +1386,9 @@ class WideDiscoverySession {
             for (final id in _savedListIds)
               if (!_explicitlySelectedIds.contains(id)) id,
           };
-    final entryById = <int, _WidePoolEntry>{};
-    final candidates = <TagWorkCandidate>[];
-    for (final entry in _pool.values) {
-      if (_displayedIds.contains(entry.id)) {
-        continue;
-      }
-      entryById[entry.id] = entry;
-      candidates.add(
-        TagWorkCandidate(
-          workId: entry.id,
-          tags: entry.placements.keys.toList(growable: false),
-        ),
-      );
-    }
-    if (candidates.isEmpty) {
-      return false;
-    }
 
-    final ranking = const TagRecommendationEngine().rankCandidates(
-      profile: _profile,
-      candidates: candidates,
-      tagMaxPages: _observedTagMaxPages.isEmpty ? null : _observedTagMaxPages,
-      applyTagRarity: true,
-    );
-
+    // O(N) listedDate pre-check: find newest date across displayed picks and
+    // unseen pool entries, then collect unseen entries meeting the age cutoff.
     var newest = DateTime.now().toUtc();
     for (final pick in _picks) {
       final d = pick.comic.listedDate?.toUtc();
@@ -1267,39 +1397,15 @@ class WideDiscoverySession {
       }
     }
 
-    final preparedCreatorMatcher = _watchedArtists.isEmpty
-        ? null
-        : PreparedCreatorWatchMatcher(
-            _watchedArtists,
-            zhConverter: discoverMatcherProvider.currentConverter,
-          );
-    final qualified =
-        <
-          ({
-            _WidePoolEntry entry,
-            double score,
-            double rankingScore,
-            int tagCount,
-            DateTime? date,
-          })
-        >[];
-    for (final ranked in ranking.items) {
-      final entry = entryById[ranked.workId];
-      if (entry == null) {
+    final unseenEntries = <_WidePoolEntry>[];
+    final oldestDateById = <int, DateTime>{};
+    for (final entry in _pool.values) {
+      if (_displayedIds.contains(entry.id)) {
         continue;
       }
-      int? pageCount;
+      unseenEntries.add(entry);
       DateTime? oldestDate;
-      var title = '';
       for (final placement in entry.placements.values) {
-        final t = placement.comic.title.trim();
-        if (t.length > title.length) {
-          title = t;
-        }
-        final p = placement.comic.pageCount;
-        if (p != null && p > 0 && (pageCount == null || p > pageCount)) {
-          pageCount = p;
-        }
         final d = placement.comic.listedDate?.toUtc();
         if (d != null) {
           if (d.isAfter(newest)) {
@@ -1310,7 +1416,89 @@ class WideDiscoverySession {
           }
         }
       }
-      if (!passesStrictWideFeedGate(
+      if (oldestDate != null) {
+        oldestDateById[entry.id] = oldestDate;
+      }
+    }
+    if (unseenEntries.isEmpty || oldestDateById.length < requiredCount) {
+      return false;
+    }
+
+    final olderEntryIds = <int>{};
+    for (final entry in unseenEntries) {
+      final oldestDate = oldestDateById[entry.id];
+      if (oldestDate == null ||
+          newest.difference(oldestDate).inDays < effectiveMinDays) {
+        continue;
+      }
+      if (_hardExcludedIds.contains(entry.id) ||
+          revealExcluded.contains(entry.id)) {
+        continue;
+      }
+      olderEntryIds.add(entry.id);
+    }
+    if (olderEntryIds.length < requiredCount) {
+      return false;
+    }
+
+    final entryById = <int, _WidePoolEntry>{};
+    final candidates = <TagWorkCandidate>[];
+    for (final entry in unseenEntries) {
+      entryById[entry.id] = entry;
+      candidates.add(
+        TagWorkCandidate(
+          workId: entry.id,
+          tags: entry.placements.keys.toList(growable: false),
+        ),
+      );
+    }
+
+    final ranking = const TagRecommendationEngine().rankCandidates(
+      profile: _profile,
+      candidates: candidates,
+      tagMaxPages: _observedTagMaxPages.isEmpty ? null : _observedTagMaxPages,
+      applyTagRarity: true,
+      applyOrderedTagFallback: true,
+    );
+
+    final positiveRanked = <RankedTagWork>[];
+    final olderPositiveRanked = <RankedTagWork>[];
+    for (final ranked in ranking.items) {
+      if (ranked.score <= 0.0 || !entryById.containsKey(ranked.workId)) {
+        continue;
+      }
+      positiveRanked.add(ranked);
+      if (olderEntryIds.contains(ranked.workId)) {
+        olderPositiveRanked.add(ranked);
+      }
+    }
+    if (olderPositiveRanked.length < requiredCount) {
+      return false;
+    }
+
+    final titleById = <int, String>{};
+    final gatePassedById = <int, bool>{};
+
+    bool passesGate(RankedTagWork ranked) {
+      final cached = gatePassedById[ranked.workId];
+      if (cached != null) {
+        return cached;
+      }
+      final entry = entryById[ranked.workId]!;
+      int? pageCount;
+      var title = '';
+      for (final placement in entry.placements.values) {
+        final t = placement.comic.title.trim();
+        if (t.length > title.length) {
+          title = t;
+        }
+        final p = placement.comic.pageCount;
+        if (p != null && p > 0 && (pageCount == null || p > pageCount)) {
+          pageCount = p;
+        }
+      }
+      titleById[ranked.workId] = title;
+      final passed = passesStrictWideFeedGate(
         workId: entry.id,
         score: ranked.score,
         tags: entry.placements.keys,
@@ -1318,44 +1506,68 @@ class WideDiscoverySession {
         excludedIds: revealExcluded,
         hardExcludedIds: _hardExcludedIds,
         pageCount: pageCount,
+        minPageCount: _sessionConfig.minPageCount,
         title: title,
         discoverExclusions: _discoverExclusions,
         discoverMetadata: _discoverMetadataLookup?.call(entry.id),
-      )) {
-        continue;
-      }
-      final tagCount = ranked.positiveMatchCount > 0
-          ? ranked.positiveMatchCount
-          : 1;
-      final creatorBoost = preparedCreatorMatcher == null || ranked.score <= 0.0
-          ? 0.0
-          : preparedCreatorMatcher.scoreBoost(title).boost;
-      final rankingScore = creatorBoost > 0.0
-          ? quantizeRecommendScore(ranked.score + creatorBoost)
-          : ranked.score;
-      qualified.add((
-        entry: entry,
-        score: ranked.score,
-        rankingScore: rankingScore,
-        tagCount: tagCount,
-        date: oldestDate,
-      ));
+      );
+      gatePassedById[ranked.workId] = passed;
+      return passed;
     }
 
+    // Lazily compute olderRelevanceFloor: sort positive items by single-tag
+    // equivalent score descending and stop at the first item passing the strict
+    // wide feed gate.
+    positiveRanked.sort((a, b) {
+      final aTagCount = a.positiveMatchCount > 1 ? a.positiveMatchCount : 1;
+      final bTagCount = b.positiveMatchCount > 1 ? b.positiveMatchCount : 1;
+      return (b.score / bTagCount).compareTo(a.score / aTagCount);
+    });
+    RankedTagWork? floorAnchor;
+    for (final ranked in positiveRanked) {
+      if (passesGate(ranked)) {
+        floorAnchor = ranked;
+        break;
+      }
+    }
+    if (floorAnchor == null) {
+      return false;
+    }
+    final anchorTagCount = floorAnchor.positiveMatchCount > 0
+        ? floorAnchor.positiveMatchCount
+        : 1;
     final olderRelevanceFloor = computeOlderStratumRelevanceFloor(
-      qualified.map((item) => (score: item.score, tagCount: item.tagCount)),
+      <({double score, int tagCount})>[
+        (score: floorAnchor.score, tagCount: anchorTagCount),
+      ],
     );
 
     var unseenOlderCount = 0;
-    for (final item in qualified) {
-      final d = item.date;
-      if (d == null || newest.difference(d).inDays < minDays) {
+    for (final ranked in olderPositiveRanked) {
+      if (!passesGate(ranked)) {
         continue;
       }
-      if (!meetsOlderStratumRelevanceFloor(
-        score: item.rankingScore,
+      var qualifies = meetsOlderStratumRelevanceFloor(
+        score: ranked.score,
         relevanceFloor: olderRelevanceFloor,
-      )) {
+      );
+      if (!qualifies && _watchedArtists.isNotEmpty) {
+        final matcher = _creatorWatchMatcher();
+        if (matcher != null) {
+          final title = titleById[ranked.workId] ?? '';
+          final creatorBoost = matcher.scoreBoost(title).boost;
+          if (creatorBoost > 0.0) {
+            final rankingScore = quantizeRecommendScore(
+              ranked.score + creatorBoost,
+            );
+            qualifies = meetsOlderStratumRelevanceFloor(
+              score: rankingScore,
+              relevanceFloor: olderRelevanceFloor,
+            );
+          }
+        }
+      }
+      if (!qualifies) {
         continue;
       }
       unseenOlderCount++;
@@ -1397,6 +1609,7 @@ class WideDiscoverySession {
       explicitlySelectedIds: Set<int>.unmodifiable(_explicitlySelectedIds),
       hardExcludedIds: Set<int>.unmodifiable(_hardExcludedIds),
       priorPicks: List<DiscoveryPick>.unmodifiable(_picks),
+      sessionConfig: _sessionConfig,
       limit: limit,
       applyTagRarity: true,
       tagMaxPages: _observedTagMaxPages.isEmpty
@@ -1425,9 +1638,13 @@ class WideDiscoverySession {
     }
   }
 
-  Map<String, List<ComicSimple>> _buildByTag() {
+  Map<String, List<ComicSimple>> _buildByTag() => _buildByTagFrom(_pool);
+
+  Map<String, List<ComicSimple>> _buildByTagFrom(
+    Map<int, _WidePoolEntry> source,
+  ) {
     final perTag = <String, List<_WidePlacedComic>>{};
-    for (final entry in _pool.values) {
+    for (final entry in source.values) {
       for (final placement in entry.placements.entries) {
         perTag
             .putIfAbsent(placement.key, () => <_WidePlacedComic>[])

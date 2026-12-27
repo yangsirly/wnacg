@@ -57,7 +57,12 @@ class _BrowserScreenState extends State<BrowserScreen>
 
   final ComicPagerController _pagerController = ComicPagerController();
   late final FeedExclusionController _exclusionController =
-      FeedExclusionController(source: DiscoverSource.updates);
+      FeedExclusionController(
+        source: DiscoverSource.updates,
+        exemptTagQueries: widget.tag.trim().isNotEmpty
+            ? <String>[widget.tag]
+            : const <String>[],
+      );
   late String _uploaderOrigin;
   int _feedGeneration = 0;
   int _uploaderGeneration = 0;
@@ -87,6 +92,9 @@ class _BrowserScreenState extends State<BrowserScreen>
     if (oldWidget.tag != widget.tag || uploaderChanged) {
       _feedGeneration++;
       _exclusionController.clearAllScopes(resetShowAll: true);
+      _exclusionController.setExemptTagQueries(
+        widget.tag.trim().isNotEmpty ? <String>[widget.tag] : const <String>[],
+      );
     }
     if (uploaderChanged) {
       _uploaderOrigin = widget.uploaderOrigin ?? host;
@@ -157,7 +165,10 @@ class _BrowserScreenState extends State<BrowserScreen>
             reqCate.isEmpty
         ? '$reqHost:updates:$reqTag:$reqCate'
         : null;
-    final applyFeedExclusions = uploader == null && reqTag.isEmpty;
+    final scopeKey = uploader != null
+        ? 'uploader:${uploader.listPath ?? uploader.name}'
+        : (reqTag.isNotEmpty ? 'tag:$reqTag' : _exclusionScopeKey);
+    final effectiveOrigin = uploader != null ? _uploaderOrigin : reqHost;
     final showUploaderHostMismatch =
         uploader != null && reqHost != _uploaderOrigin;
     return Scaffold(
@@ -185,29 +196,33 @@ class _BrowserScreenState extends State<BrowserScreen>
           : ListenableBuilder(
               listenable: _exclusionController,
               builder: (context, _) {
-                final itemFilter = applyFeedExclusions
-                    ? _exclusionController.itemFilterFor(_exclusionScopeKey)
-                    : null;
-                final hiddenCount = applyFeedExclusions
-                    ? _exclusionController.hiddenCountFor(_exclusionScopeKey)
-                    : 0;
-                final showAllExcluded =
-                    applyFeedExclusions && _exclusionController.showAllExcluded;
-                final channelKey = reqCate.isNotEmpty ? 'cate:$reqCate' : 'all';
-                final channelLabel = reqCate.isNotEmpty
-                    ? (catesVnMap[reqCate] ?? '分类:$reqCate')
-                    : '全部更新';
+                final itemFilter = _exclusionController.itemFilterFor(scopeKey);
+                final hiddenCount = _exclusionController.hiddenCountFor(
+                  scopeKey,
+                );
+                final showAllExcluded = _exclusionController.showAllExcluded;
+                final channelKey = uploader != null
+                    ? 'uploader:${uploader.listPath ?? uploader.name}'
+                    : (reqTag.isNotEmpty
+                          ? 'tag:$reqTag'
+                          : (reqCate.isNotEmpty ? 'cate:$reqCate' : 'all'));
+                final channelLabel = uploader != null
+                    ? _title()
+                    : (reqTag.isNotEmpty
+                          ? '标签:$reqTag'
+                          : (reqCate.isNotEmpty
+                                ? (catesVnMap[reqCate] ?? '分类:$reqCate')
+                                : '全部更新'));
                 return Column(
                   children: [
-                    if (applyFeedExclusions)
-                      FeedExclusionStatusStrip(
-                        hiddenCount: hiddenCount,
-                        showAllExcluded: showAllExcluded,
-                        onToggleShowAll:
-                            _exclusionController.toggleShowAllExcluded,
-                        onOpenPreferences: () =>
-                            openReadingPreferencesScreen(context),
-                      ),
+                    FeedExclusionStatusStrip(
+                      hiddenCount: hiddenCount,
+                      showAllExcluded: showAllExcluded,
+                      onToggleShowAll:
+                          _exclusionController.toggleShowAllExcluded,
+                      onOpenPreferences: () =>
+                          openReadingPreferencesScreen(context),
+                    ),
                     Expanded(
                       child: ComicPager(
                         key: Key(
@@ -223,11 +238,15 @@ class _BrowserScreenState extends State<BrowserScreen>
                                 tag: reqTag,
                                 cate: reqCate,
                                 requestOrigin: reqHost,
+                                scopeKey: scopeKey,
                                 generation: reqGeneration,
                                 page: page,
-                                updatesFeed: applyFeedExclusions,
                               )
-                            : (page) => _fetchUploaderPage(uploader, page),
+                            : (page) => _fetchUploaderPage(
+                                uploader,
+                                page,
+                                scopeKey: scopeKey,
+                              ),
                         itemFilter: itemFilter,
                         filterEmptyBuilder: itemFilter != null
                             ? (context, filterContext) =>
@@ -239,18 +258,16 @@ class _BrowserScreenState extends State<BrowserScreen>
                                         openReadingPreferencesScreen(context),
                                   )
                             : null,
-                        onLoadedItemsChanged: applyFeedExclusions
-                            ? (items) => _exclusionController.syncLoadedItems(
-                                _exclusionScopeKey,
-                                items,
-                                origin: reqHost,
-                                channelKey: channelKey,
-                                channelLabel: channelLabel,
-                              )
-                            : null,
-                        onManualRefresh: applyFeedExclusions
-                            ? _exclusionController.resetShowAllExcluded
-                            : null,
+                        onLoadedItemsChanged: (items) =>
+                            _exclusionController.syncLoadedItems(
+                              scopeKey,
+                              items,
+                              origin: effectiveOrigin,
+                              channelKey: channelKey,
+                              channelLabel: channelLabel,
+                            ),
+                        onManualRefresh:
+                            _exclusionController.resetShowAllExcluded,
                         showViewedMark: true,
                         enableDiscoveryQuickActions: true,
                         emptyTitle: uploader != null
@@ -289,9 +306,9 @@ class _BrowserScreenState extends State<BrowserScreen>
     required String tag,
     required String cate,
     required String requestOrigin,
+    required String scopeKey,
     required int generation,
     required int page,
-    required bool updatesFeed,
   }) async {
     final shouldCapture = discoverEnabled.value;
     final captureEpoch = shouldCapture ? discoverCaptureEpoch : -1;
@@ -334,7 +351,6 @@ class _BrowserScreenState extends State<BrowserScreen>
         observeLoadedCreatorPage(result.comics).catchError((Object _) {}),
       );
     }
-    if (!updatesFeed) return result;
     final channelKey = tag.isNotEmpty
         ? 'tag:$tag'
         : (cate.isNotEmpty ? 'cate:$cate' : 'all');
@@ -343,7 +359,7 @@ class _BrowserScreenState extends State<BrowserScreen>
         : (cate.isNotEmpty ? (catesVnMap[cate] ?? '分类:$cate') : '全部更新');
     await _exclusionController.preparePage(
       origin: requestOrigin,
-      scopeKey: _exclusionScopeKey,
+      scopeKey: scopeKey,
       comics: result.comics,
       channelKey: channelKey,
       channelLabel: channelLabel,
@@ -361,8 +377,9 @@ class _BrowserScreenState extends State<BrowserScreen>
 
   Future<FetchComicResult> _fetchUploaderPage(
     Uploader uploader,
-    int page,
-  ) async {
+    int page, {
+    required String scopeKey,
+  }) async {
     final origin = _uploaderOrigin;
     if (uploader != widget.uploader ||
         host != origin ||
@@ -434,6 +451,19 @@ class _BrowserScreenState extends State<BrowserScreen>
     if (canAdvance) {
       _uploaderPagePaths[page + 1] = next;
     }
+    await _exclusionController.preparePage(
+      origin: origin,
+      scopeKey: scopeKey,
+      comics: result.page.comics,
+      channelKey: 'uploader:${uploader.listPath ?? uploader.name}',
+      channelLabel: _title(),
+      page: page,
+      isStillCurrent: () =>
+          mounted &&
+          request == _uploaderGeneration &&
+          host == origin &&
+          uploader == widget.uploader,
+    );
     return FetchComicResult(
       comics: result.page.comics,
       currentPage: page,

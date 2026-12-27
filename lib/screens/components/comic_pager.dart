@@ -1393,24 +1393,28 @@ mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
     setState(() {
       _savingLater = true;
     });
-    final failed = <ComicSimple>[];
-    var succeededCount = 0;
+    var succeeded = false;
     try {
+      if (!mounted || loadVersion != _loadVersion) {
+        return;
+      }
+      final comicIds = <int>[];
+      final titleSnapshots = <int, String>{};
       for (final comic in batch) {
-        if (!mounted || loadVersion != _loadVersion) {
-          return;
-        }
-        try {
-          await labShelfLaterController.setLater(
-            comic.id,
-            true,
-            titleSnapshot: comic.title,
-          );
-          succeededCount++;
-        } catch (_) {
-          failed.add(comic);
+        comicIds.add(comic.id);
+        final title = comic.title.trim();
+        if (title.isNotEmpty) {
+          titleSnapshots[comic.id] = title;
         }
       }
+      await labShelfLaterController.setLaterBatch(
+        comicIds,
+        true,
+        titleSnapshots: titleSnapshots,
+      );
+      succeeded = true;
+    } catch (_) {
+      succeeded = false;
     } finally {
       if (mounted) {
         setState(() {
@@ -1421,21 +1425,19 @@ mixin _PagerSelectionActionsMixin<T extends StatefulWidget> on State<T> {
     if (!mounted || loadVersion != _loadVersion) {
       return;
     }
-    if (succeededCount > 0 && failed.isEmpty) {
-      defaultToast(context, '已加入稍后再看（$succeededCount 项）');
-    } else if (succeededCount > 0 && failed.isNotEmpty) {
-      defaultToast(context, '已加入 $succeededCount 项，${failed.length} 项失败已保留');
-    } else if (failed.isNotEmpty) {
+    if (succeeded) {
+      defaultToast(context, '已加入稍后再看（${batch.length} 项）');
+    } else {
       defaultToast(context, '加入稍后再看失败，请稍后重试');
     }
     if (identical(_selected, selected) && listEquals(selected, batch)) {
-      if (failed.isEmpty && succeededCount > 0) {
+      if (succeeded) {
         setState(() {
           _updateSelected(null);
         });
-      } else if (failed.isNotEmpty) {
+      } else {
         setState(() {
-          _updateSelected(failed);
+          _updateSelected(List<ComicSimple>.from(batch));
         });
       }
     }

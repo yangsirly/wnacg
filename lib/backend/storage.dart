@@ -32,6 +32,7 @@ const String recommendTagCacheTable = 'recommend_tag_cache';
 const String recommendFeedbackTable = 'recommend_feedback';
 const String recommendFolderSnapshotsTable = 'recommend_folder_snapshots';
 const String recommendFeedbackMigratedKeyPrefix = 'lab_tag_recommend_v2_fb_';
+const int _recommendFeedbackInsertChunkSize = 150;
 const String _backupRecommendPropertyKey = 'lab_tag_recommend_v1';
 const String _backupRecommendPropertyKeyPrefix =
     '${_backupRecommendPropertyKey}_';
@@ -234,6 +235,11 @@ int get debugRecommendTagCacheQueryCount => _debugRecommendTagCacheQueryCount;
 void resetDebugRecommendTagCacheQueryCount() {
   _debugRecommendTagCacheQueryCount = 0;
 }
+
+/// Optional test hook invoked after [readRecommendTagCacheRowsByWorkIds]
+/// fetches SQLite rows and before returning them to the caller.
+@visibleForTesting
+Future<void> Function(List<int> workIds)? debugOnAfterRecommendTagCacheRead;
 
 Map<String, String>? _activePropertiesCacheFor(Database database) {
   if (identical(_propertiesCacheDb, database)) {
@@ -941,6 +947,7 @@ Future<void> _closeUnlocked() async {
   _propertiesCache = null;
   _dataDir = null;
   _activeDataDirPath = null;
+  debugOnAfterRecommendTagCacheRead = null;
   clearOfflineDownloadsRootCache();
 
   if (closingDb != null) {
@@ -1364,6 +1371,10 @@ Future<List<RecommendTagCacheRow>> readRecommendTagCacheRowsByWorkIds(
       }
     }
   }
+  final onAfterRead = debugOnAfterRecommendTagCacheRead;
+  if (onAfterRead != null) {
+    await onAfterRead(uniqueIds);
+  }
   return result;
 }
 
@@ -1713,10 +1724,13 @@ Future<void> _pruneRecommendTagCacheInTxn(
   // evaluating normal and pinned view_log storage caps.
   await _deduplicateRecommendTagCacheInTxn(txn);
 
-  Future<({int count, int bytes})?> readSummary() async {
+  Future<({int count, int bytes})?> readSummary({
+    String whereClause = '',
+  }) async {
     final summary = await txn.rawQuery(
       'SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes '
-      'FROM $recommendTagCacheTable',
+      'FROM $recommendTagCacheTable '
+      '$whereClause',
     );
     if (summary.isEmpty) {
       return null;
@@ -1732,7 +1746,7 @@ Future<void> _pruneRecommendTagCacheInTxn(
     required int byteLimit,
     required String whereClause,
   }) async {
-    final current = await readSummary();
+    final current = await readSummary(whereClause: whereClause);
     if (current == null) {
       return;
     }
@@ -1754,7 +1768,7 @@ Future<void> _pruneRecommendTagCacheInTxn(
         ')',
         <Object?>[excessCount],
       );
-      final refreshed = await readSummary();
+      final refreshed = await readSummary(whereClause: whereClause);
       if (refreshed == null) {
         return;
       }
@@ -1973,6 +1987,68 @@ Future<void> deleteRecommendFeedbackRow({
   _notifyCloudSyncRecommendFeedbackCommitted();
 }
 
+/// Queues scope deletion, chunked multi-row `INSERT OR REPLACE` statements
+/// (capped at 150 rows = 900 bind variables per statement), and migration-flag
+/// writes onto a single [txn.batch()] committed with `noResult: true`.
+Future<void> _replaceRecommendFeedbackScopeInTransaction(
+  Transaction txn, {
+  required String accountScope,
+  required List<RecommendFeedbackRow> rows,
+  required bool markMigratedWhenEmpty,
+}) async {
+  final batch = txn.batch();
+  final flagKey = '$recommendFeedbackMigratedKeyPrefix$accountScope';
+  batch.delete(
+    recommendFeedbackTable,
+    where: 'account_scope = ?',
+    whereArgs: <Object?>[accountScope],
+  );
+  if (!markMigratedWhenEmpty) {
+    batch.delete(
+      _propertiesTable,
+      where: 'k = ?',
+      whereArgs: <Object?>[flagKey],
+    );
+  }
+  for (
+    var offset = 0;
+    offset < rows.length;
+    offset += _recommendFeedbackInsertChunkSize
+  ) {
+    final end = offset + _recommendFeedbackInsertChunkSize < rows.length
+        ? offset + _recommendFeedbackInsertChunkSize
+        : rows.length;
+    final chunk = rows.sublist(offset, end);
+    final placeholders = List<String>.filled(
+      chunk.length,
+      '(?, ?, ?, ?, ?, ?)',
+    ).join(', ');
+    final args = <Object?>[];
+    for (final row in chunk) {
+      args
+        ..add(accountScope)
+        ..add(row.styleId)
+        ..add(row.workId)
+        ..add(row.vote)
+        ..add(row.tagsJson)
+        ..add(row.updatedAt);
+    }
+    batch.execute(
+      'INSERT OR REPLACE INTO $recommendFeedbackTable '
+      '(account_scope, style_id, work_id, vote, tags_json, updated_at) '
+      'VALUES $placeholders',
+      args,
+    );
+  }
+  if (markMigratedWhenEmpty || rows.isNotEmpty) {
+    batch.insert(_propertiesTable, <String, Object?>{
+      'k': flagKey,
+      'v': '1',
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+  await batch.commit(noResult: true);
+}
+
 /// Atomically replaces all `recommend_feedback` rows for [accountScope] and
 /// marks the scope as SQLite-feedback-migrated.
 Future<void> replaceRecommendFeedbackScope(
@@ -1981,25 +2057,12 @@ Future<void> replaceRecommendFeedbackScope(
 ) async {
   await _runSerializedWrite<void>((database) async {
     await database.transaction((txn) async {
-      await txn.delete(
-        recommendFeedbackTable,
-        where: 'account_scope = ?',
-        whereArgs: <Object?>[accountScope],
+      await _replaceRecommendFeedbackScopeInTransaction(
+        txn,
+        accountScope: accountScope,
+        rows: rows,
+        markMigratedWhenEmpty: true,
       );
-      for (final row in rows) {
-        await txn.insert(recommendFeedbackTable, <String, Object?>{
-          'account_scope': accountScope,
-          'style_id': row.styleId,
-          'work_id': row.workId,
-          'vote': row.vote,
-          'tags_json': row.tagsJson,
-          'updated_at': row.updatedAt,
-        }, conflictAlgorithm: ConflictAlgorithm.replace);
-      }
-      await txn.insert(_propertiesTable, <String, Object?>{
-        'k': '$recommendFeedbackMigratedKeyPrefix$accountScope',
-        'v': '1',
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
     });
     _cachePut(
       database,
@@ -2213,7 +2276,7 @@ Future<bool?> _syncBackupRecommendFeedbackToSqlite(
     return null;
   }
 
-  final rowsToInsert = <Map<String, Object?>>[];
+  final rowsToInsert = <RecommendFeedbackRow>[];
   for (final styleEntry in styleFeedbacks.entries) {
     for (final fbEntry in styleEntry.value.entries) {
       final workId = fbEntry.key is String
@@ -2236,14 +2299,16 @@ Future<bool?> _syncBackupRecommendFeedbackToSqlite(
       if (vote != -1 && normalizedTags.isEmpty) {
         continue;
       }
-      rowsToInsert.add(<String, Object?>{
-        'account_scope': accountScope,
-        'style_id': styleEntry.key,
-        'work_id': workId,
-        'vote': vote,
-        'tags_json': jsonEncode(normalizedTags),
-        'updated_at': at is int && at >= 0 ? at : 0,
-      });
+      rowsToInsert.add(
+        RecommendFeedbackRow(
+          accountScope: accountScope,
+          styleId: styleEntry.key,
+          workId: workId,
+          vote: vote,
+          tagsJson: jsonEncode(normalizedTags),
+          updatedAt: at is int && at >= 0 ? at : 0,
+        ),
+      );
     }
   }
 
@@ -2251,30 +2316,11 @@ Future<bool?> _syncBackupRecommendFeedbackToSqlite(
     return null;
   }
 
-  await txn.delete(
-    recommendFeedbackTable,
-    where: 'account_scope = ?',
-    whereArgs: <Object?>[accountScope],
+  await _replaceRecommendFeedbackScopeInTransaction(
+    txn,
+    accountScope: accountScope,
+    rows: rowsToInsert,
+    markMigratedWhenEmpty: false,
   );
-  await txn.delete(
-    _propertiesTable,
-    where: 'k = ?',
-    whereArgs: <Object?>['$recommendFeedbackMigratedKeyPrefix$accountScope'],
-  );
-
-  for (final row in rowsToInsert) {
-    await txn.insert(
-      recommendFeedbackTable,
-      row,
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-  }
-  final insertedAny = rowsToInsert.isNotEmpty;
-  if (insertedAny) {
-    await txn.insert(_propertiesTable, <String, Object?>{
-      'k': '$recommendFeedbackMigratedKeyPrefix$accountScope',
-      'v': '1',
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
-  }
-  return insertedAny;
+  return rowsToInsert.isNotEmpty;
 }

@@ -987,6 +987,7 @@ class TagRecommendationEngine {
     required Iterable<TagWorkCandidate> candidates,
     Map<String, int>? tagMaxPages,
     bool applyTagRarity = false,
+    bool applyOrderedTagFallback = false,
     int? limit,
     int? maxCandidates,
   }) {
@@ -1039,7 +1040,26 @@ class TagRecommendationEngine {
 
     final orderedRankMap = <String, int>{};
     for (var i = 0; i < profile.orderedTags.length; i++) {
-      orderedRankMap[profile.orderedTags[i]] = i;
+      final canonical = profile.tagKey(profile.orderedTags[i]);
+      if (canonical.isEmpty || profile.excludedTags.contains(canonical)) {
+        continue;
+      }
+      orderedRankMap.putIfAbsent(canonical, () => i);
+    }
+
+    double resolveCandidateTagRawWeight(String tag) {
+      final affinity = profile.tagAffinities[tag];
+      if (affinity != null && affinity.score != 0.0) {
+        return affinity.score;
+      }
+      if (!applyOrderedTagFallback) {
+        return 0.0;
+      }
+      return computeOrderedTagFallbackWeight(
+        orderedRankMap[tag],
+        isExcluded: profile.excludedTags.contains(tag),
+        explicitContribution: affinity?.explicitContribution ?? 0.0,
+      );
     }
 
     final generalityFactors = buildCanonicalTagGeneralityFactors(
@@ -1074,8 +1094,8 @@ class TagRecommendationEngine {
         }
         var hasScoredTag = false;
         for (final tag in candidate.canonicalTags) {
-          final affinity = profile.tagAffinities[tag];
-          if (affinity == null || affinity.score == 0.0) {
+          final rawWeight = resolveCandidateTagRawWeight(tag);
+          if (rawWeight == 0.0) {
             continue;
           }
           hasScoredTag = true;
@@ -1137,25 +1157,26 @@ class TagRecommendationEngine {
         }
 
         final affinity = profile.tagAffinities[tag];
-        if (affinity == null || affinity.score == 0.0) {
+        final rawWeight = resolveCandidateTagRawWeight(tag);
+        if (rawWeight == 0.0) {
           continue;
         }
 
-        tagWeights.add((canonicalTag: tag, rawWeight: affinity.score));
+        tagWeights.add((canonicalTag: tag, rawWeight: rawWeight));
         final effectiveScore = computeEffectiveTagWeight(
-          affinity.score,
+          rawWeight,
           generalityFactor: generalityFactors[tag] ?? 1.0,
           rarityFactor: rarityFactors[tag] ?? 1.0,
         );
         contributions.add(
           TagScoreContribution(
-            canonicalTag: affinity.canonicalTag,
-            displayTag: affinity.displayTag,
+            canonicalTag: affinity?.canonicalTag ?? tag,
+            displayTag: affinity?.displayTag ?? profile._tagLabels[tag] ?? tag,
             score: effectiveScore,
-            explicitContribution: affinity.explicitContribution,
-            folderContribution: affinity.folderContribution,
-            importedContribution: affinity.importedContribution,
-            implicitContribution: affinity.implicitContribution,
+            explicitContribution: affinity?.explicitContribution ?? 0.0,
+            folderContribution: affinity?.folderContribution ?? 0.0,
+            importedContribution: affinity?.importedContribution ?? 0.0,
+            implicitContribution: affinity?.implicitContribution ?? 0.0,
           ),
         );
       }

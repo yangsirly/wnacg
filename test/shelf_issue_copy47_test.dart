@@ -75,7 +75,7 @@ void main() {
         stage: account.AccountFailureStage.challengeOrBlocked,
       ),
     );
-    expect(challenge, (isNetwork: false, message: '站点返回验证拦截，请稍后重试'));
+    expect(challenge, (isNetwork: false, message: '站点返回验证拦截，请先完成验证或切换分流后重试'));
     expect(challenge!.message.contains('F01'), isFalse);
     _expectNoRawLeak(challenge.message);
   });

@@ -15,6 +15,8 @@ import 'package:wnacg/configs/download_thread_count.dart';
 import 'package:wnacg/configs/storage_size_controller.dart';
 import 'package:wnacg/screens/components/comic_description_card.dart';
 import 'package:wnacg/screens/components/download_delete_dialog.dart';
+import 'package:wnacg/screens/downloads_screen.dart';
+import 'package:wnacg/screens/exports_screen.dart';
 
 Future<void> _insertDownloadRow({
   required int id,
@@ -585,6 +587,272 @@ void main() {
         }
         ToastManager().dismissAll();
         await tester.pump(const Duration(seconds: 4));
+      },
+    );
+  });
+
+  group('DownloadsScreen and ExportsScreen rely on backend size cache', () {
+    testWidgets(
+      'DownloadsScreen cold open and refresh perform zero file stats when sizes are persisted, and single completion rescans only completed comic',
+      (WidgetTester tester) async {
+        await tester.runAsync(() async {
+          await _insertDownloadRow(
+            id: 501,
+            title: 'Cached Comic Alpha',
+            status: downloads_backend.downloadStatusSuccess,
+            pageCount: 3,
+            pageDown: 3,
+          );
+          await _insertDownloadRow(
+            id: 502,
+            title: 'Cached Comic Beta',
+            status: downloads_backend.downloadStatusSuccess,
+            pageCount: 4,
+            pageDown: 4,
+          );
+          await _insertDownloadRow(
+            id: 503,
+            title: 'Active Comic Gamma',
+            status: downloads_backend.downloadStatusPending,
+            pageCount: 2,
+            pageDown: 1,
+          );
+          await _writeComicPages(
+            comicId: 501,
+            pageCount: 3,
+            bytesPerPage: 1024,
+          );
+          await _writeComicPages(
+            comicId: 502,
+            pageCount: 4,
+            bytesPerPage: 2048,
+          );
+          await _writeComicPages(
+            comicId: 503,
+            pageCount: 1,
+            bytesPerPage: 1024,
+          );
+
+          // Persist sizes for all three comics in SQLite.
+          final seededSizes = await downloads_backend.downloadSizeBytesByIds(
+            ids: const <int>[501, 502, 503],
+          );
+          expect(seededSizes[501], 3072);
+          expect(seededSizes[502], 8192);
+          expect(seededSizes[503], 1024);
+
+          // Cold start: reopen storage to clear in-memory size cache.
+          await closeStorage();
+          await initStorage(root: tempDir.path);
+        });
+
+        final scannedPaths = <String>[];
+        downloads_backend.setDownloadSizeScanFileLengthForTest((File file) {
+          scannedPaths.add(file.path);
+          return file.length();
+        });
+
+        final busyNotifier = ValueNotifier<bool>(true);
+        addTearDown(busyNotifier.dispose);
+
+        await tester.pumpWidget(
+          StyledToast(
+            child: MaterialApp(
+              home: DownloadsScreen(
+                downloadBusyForTest: busyNotifier,
+                progressThrottleForTest: const Duration(milliseconds: 20),
+              ),
+            ),
+          ),
+        );
+
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+          if (find.text('Cached Comic Alpha').evaluate().isNotEmpty &&
+              find.textContaining('12.0 KB').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+
+        expect(find.text('Cached Comic Alpha'), findsOneWidget);
+        expect(find.text('Cached Comic Beta'), findsOneWidget);
+        expect(find.textContaining('12.0 KB'), findsOneWidget);
+        expect(
+          scannedPaths,
+          isEmpty,
+          reason:
+              'Cold open of DownloadsScreen must read persisted SQLite sizes with 0 file stats',
+        );
+
+        // Explicit list refresh must also reuse cached sizes with 0 file stats.
+        await tester.tap(find.byKey(downloadsRefreshButtonKey));
+        await tester.pump();
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(
+          scannedPaths,
+          isEmpty,
+          reason:
+              'Routine DownloadsScreen refresh must not force-rescan unchanged comics',
+        );
+
+        // Simulate comic 503 finishing its final page and invalidating only its
+        // own size_bytes = -1 in SQLite (as DownloadManager does on finalization).
+        await tester.runAsync(() async {
+          await _writeComicPages(
+            comicId: 503,
+            pageCount: 2,
+            bytesPerPage: 1024,
+          );
+          await db.update(
+            'downloads',
+            <String, Object?>{
+              'status': downloads_backend.downloadStatusSuccess,
+              'page_down': 2,
+              'size_bytes': -1,
+            },
+            where: 'id = ?',
+            whereArgs: const <Object>[503],
+          );
+        });
+
+        // Reopen storage so RAM cache is cleared while SQLite retains persisted
+        // sizes for comics 501 & 502 and -1 (invalidated) for comic 503.
+        await tester.runAsync(() async {
+          await closeStorage();
+          await initStorage(root: tempDir.path);
+        });
+
+        // Trigger active progress sync by letting the throttle timer fire while
+        // downloads are active (exercises _runActiveProgressSync completion path).
+        await tester.pump(const Duration(milliseconds: 30));
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+          if (find.textContaining('13.0 KB').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+
+        expect(find.textContaining('13.0 KB'), findsOneWidget);
+        expect(
+          scannedPaths,
+          hasLength(2),
+          reason:
+              'Single-comic completion must rescan only the completed comic directory (2 pages)',
+        );
+        expect(
+          scannedPaths.every(
+            (path) => path.contains('${p.separator}503${p.separator}'),
+          ),
+          isTrue,
+          reason: 'Cached comics 501 and 502 must not be rescanned',
+        );
+
+        busyNotifier.value = false;
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'ExportsScreen cold open and refresh perform zero file stats when sizes are persisted',
+      (WidgetTester tester) async {
+        await tester.runAsync(() async {
+          await _insertDownloadRow(
+            id: 601,
+            title: 'Export Cached One',
+            status: downloads_backend.downloadStatusSuccess,
+            pageCount: 2,
+            pageDown: 2,
+          );
+          await _insertDownloadRow(
+            id: 602,
+            title: 'Export Cached Two',
+            status: downloads_backend.downloadStatusSuccess,
+            pageCount: 3,
+            pageDown: 3,
+          );
+          await _writeComicPages(
+            comicId: 601,
+            pageCount: 2,
+            bytesPerPage: 2048,
+          );
+          await _writeComicPages(
+            comicId: 602,
+            pageCount: 3,
+            bytesPerPage: 2048,
+          );
+
+          final seeded = await downloads_backend.downloadSizeBytesByIds(
+            ids: const <int>[601, 602],
+          );
+          expect(seeded[601], 4096);
+          expect(seeded[602], 6144);
+
+          await closeStorage();
+          await initStorage(root: tempDir.path);
+        });
+
+        final scannedPaths = <String>[];
+        downloads_backend.setDownloadSizeScanFileLengthForTest((File file) {
+          scannedPaths.add(file.path);
+          return file.length();
+        });
+
+        await tester.pumpWidget(
+          const StyledToast(child: MaterialApp(home: ExportsScreen())),
+        );
+
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+          if (find.text('Export Cached One').evaluate().isNotEmpty &&
+              find.textContaining('4.0 KB').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+
+        expect(find.text('Export Cached One'), findsOneWidget);
+        expect(find.text('Export Cached Two'), findsOneWidget);
+        expect(find.textContaining('4.0 KB'), findsOneWidget);
+        expect(find.textContaining('6.0 KB'), findsOneWidget);
+        expect(
+          scannedPaths,
+          isEmpty,
+          reason:
+              'Cold open of ExportsScreen must read persisted SQLite sizes with 0 file stats',
+        );
+
+        await tester.tap(find.byKey(exportsRefreshButtonKey));
+        await tester.pump();
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+
+        expect(
+          scannedPaths,
+          isEmpty,
+          reason:
+              'ExportsScreen refresh must not force-rescan unchanged comics',
+        );
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
       },
     );
   });

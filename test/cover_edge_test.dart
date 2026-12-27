@@ -61,9 +61,9 @@ void main() {
     final delegate =
         grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
     expect(card.clipBehavior, Clip.antiAlias);
-    // The supported compact grid default is three columns; legacy 4+ values
-    // are normalized rather than reintroduced by the cover view.
-    expect(delegate.crossAxisCount, 3);
+    // Auto-column sizing derives the column count from the available width
+    // (400px resolves to 2 columns).
+    expect(delegate.crossAxisCount, resolvePagerColumnCount(400));
     expect(find.byIcon(Icons.visibility), findsOneWidget);
   });
 

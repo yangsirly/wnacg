@@ -8,9 +8,11 @@ import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/lab/shelf/shelf_models.dart';
 
 import '../discover/discover_matcher.dart' show discoverMatcherProvider;
 import 'comic_tag_cache.dart';
+import 'discovery_state_store.dart';
 import 'folder_analysis_task.dart';
 import 'folder_tag_checkpoint.dart';
 import 'recommend_models.dart';
@@ -108,6 +110,7 @@ class TagRecommendController extends ChangeNotifier {
   final FolderTagCheckpointStore? _folderCheckpointStore;
   final FolderAnalysisTaskStore? _folderTaskStore;
   final ComicTagCache? _tagCache;
+  final DiscoveryStateStore? _discoveryStateStore;
   final RecommendRequestGovernor? _requestGovernor;
   final Duration _retryBaseDelay;
   final Duration _rateLimitAutoRetryBaseDelay;
@@ -170,6 +173,7 @@ class TagRecommendController extends ChangeNotifier {
     FolderTagCheckpointStore? checkpointStore,
     FolderAnalysisTaskStore? folderTaskStore,
     ComicTagCache? tagCache,
+    DiscoveryStateStore? discoveryStateStore,
     RecommendRequestGovernor? requestGovernor,
     Duration retryBaseDelay = folderAnalysisBaseRetryDelay,
     Duration rateLimitAutoRetryBaseDelay = folderAnalysisRateLimitBaseDelay,
@@ -199,6 +203,20 @@ class TagRecommendController extends ChangeNotifier {
            tagCache ??
            (store == null && localDataSource == null
                ? sharedComicTagCache
+               : null),
+       _discoveryStateStore =
+           discoveryStateStore ??
+           (store == null && localDataSource == null
+               ? DiscoveryStateStore(
+                   scopeProvider: () {
+                     final Object source =
+                         folderSource ?? const AccountOfficialFolderSource();
+                     if (source is FolderTagCheckpointScopeSource) {
+                       return source.verifiedFolderTagCheckpointScope;
+                     }
+                     return null;
+                   },
+                 )
                : null),
        _requestGovernor =
            requestGovernor ??
@@ -452,6 +470,14 @@ class TagRecommendController extends ChangeNotifier {
       await _tagCache?.clear();
     } catch (_) {
       // Best-effort local tag cache cleanup must never block preference reset.
+    }
+  }
+
+  Future<void> _clearDiscoveryDismissedBestEffort() async {
+    try {
+      await _discoveryStateStore?.clearDismissed();
+    } catch (_) {
+      // Best-effort hidden-works cleanup must never block preference reset.
     }
   }
 
@@ -818,7 +844,10 @@ class TagRecommendController extends ChangeNotifier {
     if (!_stored.enabled || matchingEpoch != _stateEpoch) return snapshot;
     if (_dataset == null || forceReloadLocal) {
       final epoch = _stateEpoch;
-      final loaded = await _localDataSource.loadTaggedLocalData();
+      final localSource = _localDataSource;
+      final loaded = localSource is ShelfBackedRecommendLocalDataSource
+          ? await localSource.loadTaggedLocalData(forceReload: forceReloadLocal)
+          : await localSource.loadTaggedLocalData();
       if (!_stored.enabled || epoch != _stateEpoch) {
         _clearInMemoryComputation();
         notifyListeners();
@@ -829,6 +858,17 @@ class TagRecommendController extends ChangeNotifier {
     _recomputeRanking();
     notifyListeners();
     return snapshot;
+  }
+
+  /// Hydrates omitted detail fields (`host`, `cover`, `coverPath`, etc.) on a
+  /// projected [ShelfItem] via primary-key lookup when the user opens a ranked
+  /// item.
+  Future<ShelfItem> hydrateItemForDetail(ShelfItem item) {
+    final localSource = _localDataSource;
+    if (localSource is ShelfBackedRecommendLocalDataSource) {
+      return localSource.hydrateItemForDetail(item);
+    }
+    return Future<ShelfItem>.value(item);
   }
 
   /// Explicitly toggles the opt-in experiment ON or OFF.
@@ -1617,6 +1657,11 @@ class TagRecommendController extends ChangeNotifier {
           }
         },
       );
+    } on RecommendGovernorCircuitOpenException catch (error, stack) {
+      // Preserve the original folder request failure after the governor trips.
+      final cause = error.cause;
+      if (cause != null) Error.throwWithStackTrace(cause, stack);
+      rethrow;
     } on WholeFolderTagLookupCancelledException {
       await sharedCacheBatcher.flush();
       throw const RecommendFolderSessionChangedException();
@@ -2751,6 +2796,7 @@ class TagRecommendController extends ChangeNotifier {
       _largeTagConfirmCompleter = null;
       await _clearFolderTagCheckpointBestEffort();
       await _clearComicTagCacheBestEffort();
+      await _clearDiscoveryDismissedBestEffort();
       await dismissFolderAnalysisTask();
       _clearWholeFolderScope();
       _clearInMemoryComputation();

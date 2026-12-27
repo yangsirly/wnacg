@@ -19,6 +19,7 @@ import 'package:wnacg/screens/download_info_screen.dart';
 import '../share/reading_list_codec.dart';
 import '../share/reading_lists_screen.dart';
 import 'shelf_models.dart';
+import 'shelf_note_sheet.dart';
 import 'shelf_repository.dart';
 import 'shelf_store.dart';
 
@@ -54,6 +55,20 @@ const Key shelfBatchRemoveMarkersButtonKey = Key(
 const Key shelfBatchDeleteHistoryButtonKey = Key(
   'LAB_SHELF_BATCH_DELETE_HISTORY',
 );
+const Key shelfManageTagsButtonKey = Key('LAB_SHELF_MANAGE_TAGS_BUTTON');
+const Key shelfManageTagsSheetKey = Key('LAB_SHELF_MANAGE_TAGS_SHEET');
+const Key shelfManageTagConfirmDeleteKey = Key(
+  'LAB_SHELF_MANAGE_TAG_CONFIRM_DELETE',
+);
+
+Key shelfManageTagRenameKey(String tag) =>
+    Key('LAB_SHELF_MANAGE_TAG_RENAME_$tag');
+
+Key shelfManageTagMergeKey(String tag) =>
+    Key('LAB_SHELF_MANAGE_TAG_MERGE_$tag');
+
+Key shelfManageTagDeleteKey(String tag) =>
+    Key('LAB_SHELF_MANAGE_TAG_DELETE_$tag');
 
 enum _ShelfViewMode { all, laterOnly, historyOnly, collectionOnly }
 
@@ -89,6 +104,7 @@ enum _ShelfAppBarAction {
 enum _ShelfCardAction {
   toggleReadLater,
   editTags,
+  editNote,
   inspectBasis,
   openOfflineDetail,
   openOnlineDetail,
@@ -611,6 +627,137 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     );
   }
 
+  List<({String tag, int count})> _currentCustomTagCounts() {
+    final snapshot = _snapshot;
+    if (snapshot == null) return const <({String tag, int count})>[];
+    final counts = <String, ({String display, int count})>{};
+    for (final marker in snapshot.markers.values) {
+      final seenInMarker = <String>{};
+      for (final raw in marker.tags) {
+        final key = raw.toLowerCase();
+        if (!seenInMarker.add(key)) continue;
+        final existing = counts[key];
+        counts[key] = existing == null
+            ? (display: raw, count: 1)
+            : (display: existing.display, count: existing.count + 1);
+      }
+    }
+    final list =
+        counts.values
+            .map((entry) => (tag: entry.display, count: entry.count))
+            .toList()
+          ..sort((a, b) {
+            final cmp = b.count.compareTo(a.count);
+            if (cmp != 0) return cmp;
+            return a.tag.toLowerCase().compareTo(b.tag.toLowerCase());
+          });
+    return list;
+  }
+
+  Future<void> _openGlobalTagManagerSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        return _GlobalTagManagerSheet(
+          loadTags: _currentCustomTagCounts,
+          onRenameTag: _renameTagGlobally,
+          onMergeTag: _mergeTagsGlobally,
+          onDeleteTag: _deleteTagGlobally,
+        );
+      },
+    );
+  }
+
+  Future<bool> _renameTagGlobally(String oldTag, String newTag) async {
+    final normalizedNew = normalizeShelfTag(newTag);
+    if (normalizedNew == null) {
+      _showMessage('标签名称不能为空');
+      return false;
+    }
+    try {
+      final result = await _repository.renameTagGlobally(oldTag, normalizedNew);
+      if (!mounted) return false;
+      if (_selectedTag != null &&
+          _selectedTag!.toLowerCase() == oldTag.toLowerCase()) {
+        _selectedTag = normalizedNew;
+      }
+      _applyMarkers(result.markers);
+      _showMessage(
+        '已将标签「#$oldTag」重命名为「#$normalizedNew」（影响 ${result.affectedCount} 部作品）',
+      );
+      return true;
+    } on ShelfMarkerStorageException catch (error) {
+      if (!mounted) return false;
+      _handleStorageIssue(error);
+      return false;
+    } on FormatException catch (error) {
+      if (!mounted) return false;
+      _showMessage(error.message);
+      return false;
+    } catch (_) {
+      if (!mounted) return false;
+      _showMessage('重命名标签失败，请重试');
+      return false;
+    }
+  }
+
+  Future<bool> _mergeTagsGlobally(String sourceTag, String targetTag) async {
+    try {
+      final result = await _repository.mergeTags(sourceTag, targetTag);
+      if (!mounted) return false;
+      if (_selectedTag != null &&
+          _selectedTag!.toLowerCase() == sourceTag.toLowerCase()) {
+        _selectedTag = targetTag;
+      }
+      _applyMarkers(result.markers);
+      _showMessage(
+        '已将「#$sourceTag」合并到「#$targetTag」（影响 ${result.affectedCount} 部作品）',
+      );
+      return true;
+    } on ShelfMarkerStorageException catch (error) {
+      if (!mounted) return false;
+      _handleStorageIssue(error);
+      return false;
+    } on FormatException catch (error) {
+      if (!mounted) return false;
+      _showMessage(error.message);
+      return false;
+    } catch (_) {
+      if (!mounted) return false;
+      _showMessage('合并标签失败，请重试');
+      return false;
+    }
+  }
+
+  Future<bool> _deleteTagGlobally(String tag) async {
+    try {
+      final result = await _repository.deleteTagGlobally(tag);
+      if (!mounted) return false;
+      if (_selectedTag != null &&
+          _selectedTag!.toLowerCase() == tag.toLowerCase()) {
+        _selectedTag = null;
+      }
+      _applyMarkers(result.markers);
+      _showMessage('已全局删除标签「#$tag」（影响 ${result.affectedCount} 部作品）');
+      return true;
+    } on ShelfMarkerStorageException catch (error) {
+      if (!mounted) return false;
+      _handleStorageIssue(error);
+      return false;
+    } on FormatException catch (error) {
+      if (!mounted) return false;
+      _showMessage(error.message);
+      return false;
+    } catch (_) {
+      if (!mounted) return false;
+      _showMessage('删除标签失败，请重试');
+      return false;
+    }
+  }
+
   Future<void> _editTags(ShelfItem item) async {
     final allCustomTags = (_snapshot?.items ?? const <ShelfItem>[])
         .expand((entry) => entry.customTags)
@@ -643,6 +790,30 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     }
   }
 
+  Future<void> _editNote(ShelfItem item) async {
+    final updatedNote = await showShelfNoteEditorSheet(
+      context,
+      initialNote: item.note,
+      comicTitle: item.displayTitle,
+    );
+    if (updatedNote == null || !mounted) return;
+    final normalized = normalizeShelfNote(updatedNote);
+    if (normalized == item.note) return;
+
+    try {
+      final result = await _repository.setNote(item.comicId, normalized);
+      if (!mounted) return;
+      _applyMarkers(result.markers);
+      _showMessage(normalized.isEmpty ? '已清空本地备注' : '已保存本地备注');
+    } on ShelfMarkerStorageException catch (error) {
+      if (!mounted) return;
+      _handleStorageIssue(error);
+    } catch (_) {
+      if (!mounted) return;
+      _showMessage('保存本地备注失败');
+    }
+  }
+
   Future<void> _deleteSingleMarker(ShelfItem item) async {
     if (!item.hasLocalMarker) return;
     final confirmed = await showDialog<bool>(
@@ -650,7 +821,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       builder: (dialogContext) => AlertDialog(
         title: const Text('删除本地标记'),
         content: Text(
-          '确定移除《${item.displayTitle}》的「稍后再看」与自定义标签吗？\n\n不会删除本地历史记录、下载文件或官网收藏。',
+          '确定移除《${item.displayTitle}》的「稍后再看」、自定义标签与本地备注吗？\n\n不会删除本地历史记录、下载文件或官网收藏。',
         ),
         actions: [
           TextButton(
@@ -1924,6 +2095,9 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                 _selectedTag = _selectedTag == tag ? null : tag;
               });
             },
+            onManageTags: tags.any((entry) => entry.isCustom)
+                ? () => unawaited(_openGlobalTagManagerSheet())
+                : null,
           ),
         const Divider(height: 1),
         Expanded(
@@ -2019,6 +2193,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                                 ),
                           onToggleReadLater: () => _toggleReadLater(item),
                           onEditTags: () => _editTags(item),
+                          onEditNote: () => _editNote(item),
                           onResume: useGroupedHistory
                               ? () => unawaited(_resumeItem(item))
                               : null,
@@ -2031,6 +2206,8 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                                 unawaited(_toggleReadLater(item));
                               case _ShelfCardAction.editTags:
                                 unawaited(_editTags(item));
+                              case _ShelfCardAction.editNote:
+                                unawaited(_editNote(item));
                               case _ShelfCardAction.inspectBasis:
                                 _showBasisDialog(item);
                               case _ShelfCardAction.openOfflineDetail:
@@ -2382,11 +2559,13 @@ class _TagChipBar extends StatelessWidget {
   final List<({String tag, bool isCustom, int count})> tags;
   final String? selectedTag;
   final ValueChanged<String> onSelected;
+  final VoidCallback? onManageTags;
 
   const _TagChipBar({
     required this.tags,
     required this.selectedTag,
     required this.onSelected,
+    this.onManageTags,
   });
 
   @override
@@ -2395,45 +2574,420 @@ class _TagChipBar extends StatelessWidget {
     final colorScheme = theme.colorScheme;
     return SizedBox(
       width: double.infinity,
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-        child: Row(
-          children: [
-            for (var i = 0; i < tags.length; i++) ...[
-              if (i > 0) const SizedBox(width: 6),
-              Builder(
-                builder: (context) {
-                  final entry = tags[i];
-                  final selected =
-                      selectedTag != null &&
-                      selectedTag!.toLowerCase() == entry.tag.toLowerCase();
-                  return FilterChip(
-                    key: ValueKey<String>('shelf_tag_${entry.tag}'),
-                    label: Text(
-                      entry.isCustom
-                          ? '#${entry.tag} (${entry.count})'
-                          : '${entry.tag} (${entry.count})',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: selected
-                            ? colorScheme.onSecondaryContainer
-                            : (entry.isCustom
-                                  ? colorScheme.primary
-                                  : colorScheme.onSurfaceVariant),
+      child: Row(
+        children: [
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: EdgeInsets.fromLTRB(
+                12,
+                0,
+                onManageTags != null ? 4 : 12,
+                6,
+              ),
+              child: Row(
+                children: [
+                  for (var i = 0; i < tags.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 6),
+                    Builder(
+                      builder: (context) {
+                        final entry = tags[i];
+                        final selected =
+                            selectedTag != null &&
+                            selectedTag!.toLowerCase() ==
+                                entry.tag.toLowerCase();
+                        return FilterChip(
+                          key: ValueKey<String>('shelf_tag_${entry.tag}'),
+                          label: Text(
+                            entry.isCustom
+                                ? '#${entry.tag} (${entry.count})'
+                                : '${entry.tag} (${entry.count})',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: selected
+                                  ? colorScheme.onSecondaryContainer
+                                  : (entry.isCustom
+                                        ? colorScheme.primary
+                                        : colorScheme.onSurfaceVariant),
+                            ),
+                          ),
+                          selected: selected,
+                          showCheckmark: false,
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          onSelected: (_) => onSelected(entry.tag),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          if (onManageTags != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 0, 12, 6),
+              child: FilledButton.tonal(
+                key: shelfManageTagsButtonKey,
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: onManageTags,
+                child: const Text('管理标签'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _GlobalTagManagerSheet extends StatefulWidget {
+  final List<({String tag, int count})> Function() loadTags;
+  final Future<bool> Function(String oldTag, String newTag) onRenameTag;
+  final Future<bool> Function(String sourceTag, String targetTag) onMergeTag;
+  final Future<bool> Function(String tag) onDeleteTag;
+
+  const _GlobalTagManagerSheet({
+    required this.loadTags,
+    required this.onRenameTag,
+    required this.onMergeTag,
+    required this.onDeleteTag,
+  });
+
+  @override
+  State<_GlobalTagManagerSheet> createState() => _GlobalTagManagerSheetState();
+}
+
+class _GlobalTagManagerSheetState extends State<_GlobalTagManagerSheet> {
+  bool _busy = false;
+
+  Future<void> _promptRename(String tag) async {
+    if (_busy) return;
+    final nextName = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => _RenameTagDialog(initialTag: tag),
+    );
+    if (nextName == null || !mounted) return;
+    setState(() {
+      _busy = true;
+    });
+    try {
+      await widget.onRenameTag(tag, nextName);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _promptMerge(
+    String sourceTag,
+    List<({String tag, int count})> allTags,
+  ) async {
+    if (_busy) return;
+    final targets = allTags
+        .where((entry) => entry.tag.toLowerCase() != sourceTag.toLowerCase())
+        .toList(growable: false);
+    if (targets.isEmpty) return;
+
+    final targetTag = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('将「#$sourceTag」合并到'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: ListView.separated(
+            shrinkWrap: true,
+            itemCount: targets.length,
+            separatorBuilder: (_, _) => const Divider(height: 1),
+            itemBuilder: (_, index) {
+              final target = targets[index];
+              return ListTile(
+                dense: true,
+                title: Text('#${target.tag}'),
+                subtitle: Text('${target.count} 部作品'),
+                onTap: () => Navigator.of(dialogContext).pop(target.tag),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+    if (targetTag == null || !mounted) return;
+    setState(() {
+      _busy = true;
+    });
+    try {
+      await widget.onMergeTag(sourceTag, targetTag);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _promptDelete(String tag, int count) async {
+    if (_busy) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('全局删除标签？'),
+        content: Text(
+          '确定从全部 $count 部作品中删除标签「#$tag」吗？\n\n仅移除此标签，保留其他标签和稍后再看状态。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: shelfManageTagConfirmDeleteKey,
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('确认删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _busy = true;
+    });
+    try {
+      await widget.onDeleteTag(tag);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final tags = widget.loadTags();
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.72;
+
+    return Material(
+      key: shelfManageTagsSheetKey,
+      color: colorScheme.surfaceContainerLowest,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: colorScheme.outlineVariant,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '管理标签',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
-                    selected: selected,
-                    showCheckmark: false,
-                    visualDensity: VisualDensity.compact,
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    onSelected: (_) => onSelected(entry.tag),
-                  );
-                },
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
               ),
+              if (tags.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 28),
+                  child: Text(
+                    '暂无自定义标签',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                )
+              else
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: tags.length,
+                    separatorBuilder: (_, _) => Divider(
+                      height: 1,
+                      color: colorScheme.outlineVariant.withValues(alpha: 0.4),
+                    ),
+                    itemBuilder: (context, index) {
+                      final entry = tags[index];
+                      final canMerge = tags.length > 1;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '#${entry.tag}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.titleSmall?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${entry.count} 部作品',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              key: shelfManageTagRenameKey(entry.tag),
+                              tooltip: '重命名标签',
+                              onPressed: _busy
+                                  ? null
+                                  : () => unawaited(_promptRename(entry.tag)),
+                              icon: const Icon(Icons.edit_outlined, size: 20),
+                            ),
+                            IconButton(
+                              key: shelfManageTagMergeKey(entry.tag),
+                              tooltip: '合并标签',
+                              onPressed: (_busy || !canMerge)
+                                  ? null
+                                  : () => unawaited(
+                                      _promptMerge(entry.tag, tags),
+                                    ),
+                              icon: const Icon(Icons.call_merge, size: 20),
+                            ),
+                            IconButton(
+                              key: shelfManageTagDeleteKey(entry.tag),
+                              tooltip: '删除标签',
+                              onPressed: _busy
+                                  ? null
+                                  : () => unawaited(
+                                      _promptDelete(entry.tag, entry.count),
+                                    ),
+                              icon: Icon(
+                                Icons.delete_outline,
+                                size: 20,
+                                color: colorScheme.error,
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
             ],
-          ],
+          ),
         ),
       ),
+    );
+  }
+}
+
+class _RenameTagDialog extends StatefulWidget {
+  final String initialTag;
+
+  const _RenameTagDialog({required this.initialTag});
+
+  @override
+  State<_RenameTagDialog> createState() => _RenameTagDialogState();
+}
+
+class _RenameTagDialogState extends State<_RenameTagDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialTag);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('重命名标签'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        maxLength: maxShelfTagLength,
+        decoration: InputDecoration(
+          labelText: '新标签名称',
+          hintText: '输入新标签名',
+          errorText: _errorText,
+          border: const OutlineInputBorder(),
+          isDense: true,
+        ),
+        onChanged: (_) {
+          if (_errorText != null) {
+            setState(() {
+              _errorText = null;
+            });
+          }
+        },
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final normalized = normalizeShelfTag(_controller.text);
+            if (normalized == null) {
+              setState(() {
+                _errorText = '标签名称不能为空';
+              });
+              return;
+            }
+            Navigator.of(context).pop(normalized);
+          },
+          child: const Text('保存'),
+        ),
+      ],
     );
   }
 }
@@ -2497,6 +3051,7 @@ class _ShelfItemCard extends StatelessWidget {
   final VoidCallback? onLongPress;
   final VoidCallback onToggleReadLater;
   final VoidCallback onEditTags;
+  final VoidCallback onEditNote;
   final VoidCallback? onResume;
   final bool resuming;
   final bool selectionMode;
@@ -2511,6 +3066,7 @@ class _ShelfItemCard extends StatelessWidget {
     this.onLongPress,
     required this.onToggleReadLater,
     required this.onEditTags,
+    required this.onEditNote,
     this.onResume,
     this.resuming = false,
     this.selectionMode = false,
@@ -2636,6 +3192,15 @@ class _ShelfItemCard extends StatelessWidget {
                                     value: _ShelfCardAction.editTags,
                                     child: Text('编辑自定义标签'),
                                   ),
+                                  PopupMenuItem<_ShelfCardAction>(
+                                    key: ValueKey<String>(
+                                      'shelf_menu_edit_note_${item.comicId}',
+                                    ),
+                                    value: _ShelfCardAction.editNote,
+                                    child: Text(
+                                      item.hasNote ? '编辑本地备注' : '添加本地备注',
+                                    ),
+                                  ),
                                   const PopupMenuItem<_ShelfCardAction>(
                                     value: _ShelfCardAction.inspectBasis,
                                     child: Text('查看分类依据'),
@@ -2700,6 +3265,49 @@ class _ShelfItemCard extends StatelessWidget {
                             label: '稍后再看',
                             background: colorScheme.tertiaryContainer,
                             foreground: colorScheme.onTertiaryContainer,
+                          ),
+                        if (item.hasNote)
+                          Tooltip(
+                            message: item.note,
+                            child: InkWell(
+                              key: ValueKey<String>(
+                                'shelf_note_badge_${item.comicId}',
+                              ),
+                              borderRadius: BorderRadius.circular(4),
+                              onTap: selectionMode ? null : onEditNote,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: colorScheme.primaryContainer,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.sticky_note_2_outlined,
+                                      size: 11,
+                                      color: colorScheme.onPrimaryContainer,
+                                    ),
+                                    const SizedBox(width: 3),
+                                    Text(
+                                      '备注',
+                                      style: theme.textTheme.labelSmall
+                                          ?.copyWith(
+                                            fontSize: 11,
+                                            height: 1.15,
+                                            fontWeight: FontWeight.w600,
+                                            color:
+                                                colorScheme.onPrimaryContainer,
+                                          ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ),
                       ],
                     ),

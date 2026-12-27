@@ -9,6 +9,12 @@ const readerFilterGrayscaleProperty = 'readerFilterGrayscale';
 const readerFilterInvertProperty = 'readerFilterInvert';
 const readerFilterWarmProperty = 'readerFilterWarm';
 const readerFilterWarmStrengthProperty = 'readerFilterWarmStrength';
+const readerFilterCustomEnabledProperty = 'readerFilterCustomEnabled';
+const readerFilterCustomRedProperty = 'readerFilterCustomRed';
+const readerFilterCustomGreenProperty = 'readerFilterCustomGreen';
+const readerFilterCustomBlueProperty = 'readerFilterCustomBlue';
+const readerFilterCustomAlphaProperty = 'readerFilterCustomAlpha';
+const readerFilterCustomBlendModeProperty = 'readerFilterCustomBlendMode';
 
 const double readerCustomBrightnessMin = 0.01;
 const double readerCustomBrightnessMax = 1.0;
@@ -17,6 +23,43 @@ const double readerCustomBrightnessDefault = 0.50;
 const double readerFilterWarmMinStrength = 0.0;
 const double readerFilterWarmMaxStrength = 1.0;
 const double readerFilterWarmDefaultStrength = 0.35;
+
+const int readerFilterCustomChannelMin = 0;
+const int readerFilterCustomChannelMax = 255;
+const int readerFilterCustomRedDefault = 255;
+const int readerFilterCustomGreenDefault = 210;
+const int readerFilterCustomBlueDefault = 150;
+const int readerFilterCustomAlphaDefault = 64;
+
+enum ReaderCustomColorBlendMode {
+  srcOver(BlendMode.srcOver, '默认'),
+  multiply(BlendMode.multiply, '正片叠底'),
+  screen(BlendMode.screen, '滤色'),
+  overlay(BlendMode.overlay, '叠加'),
+  colorDodge(BlendMode.colorDodge, '颜色减淡'),
+  colorBurn(BlendMode.colorBurn, '颜色加深');
+
+  final BlendMode blendMode;
+  final String label;
+
+  const ReaderCustomColorBlendMode(this.blendMode, this.label);
+}
+
+const ReaderCustomColorBlendMode readerFilterCustomBlendModeDefault =
+    ReaderCustomColorBlendMode.srcOver;
+
+ReaderCustomColorBlendMode parseReaderCustomColorBlendMode(String? raw) {
+  final normalized = raw?.trim();
+  if (normalized == null || normalized.isEmpty) {
+    return readerFilterCustomBlendModeDefault;
+  }
+  for (final mode in ReaderCustomColorBlendMode.values) {
+    if (mode.name == normalized) {
+      return mode;
+    }
+  }
+  return readerFilterCustomBlendModeDefault;
+}
 
 final ValueNotifier<bool> readerCustomBrightnessEnabledNotifier =
     ValueNotifier<bool>(false);
@@ -31,6 +74,24 @@ final ValueNotifier<bool> readerFilterInvertNotifier = ValueNotifier<bool>(
 final ValueNotifier<bool> readerFilterWarmNotifier = ValueNotifier<bool>(false);
 final ValueNotifier<double> readerFilterWarmStrengthNotifier =
     ValueNotifier<double>(readerFilterWarmDefaultStrength);
+final ValueNotifier<bool> readerFilterCustomEnabledNotifier =
+    ValueNotifier<bool>(false);
+final ValueNotifier<int> readerFilterCustomRedNotifier = ValueNotifier<int>(
+  readerFilterCustomRedDefault,
+);
+final ValueNotifier<int> readerFilterCustomGreenNotifier = ValueNotifier<int>(
+  readerFilterCustomGreenDefault,
+);
+final ValueNotifier<int> readerFilterCustomBlueNotifier = ValueNotifier<int>(
+  readerFilterCustomBlueDefault,
+);
+final ValueNotifier<int> readerFilterCustomAlphaNotifier = ValueNotifier<int>(
+  readerFilterCustomAlphaDefault,
+);
+final ValueNotifier<ReaderCustomColorBlendMode>
+readerFilterCustomBlendModeNotifier = ValueNotifier<ReaderCustomColorBlendMode>(
+  readerFilterCustomBlendModeDefault,
+);
 
 final Listenable readerBrightnessListenable = Listenable.merge(<Listenable>[
   readerCustomBrightnessEnabledNotifier,
@@ -42,10 +103,20 @@ final Listenable readerColorFilterListenable = Listenable.merge(<Listenable>[
   readerFilterInvertNotifier,
   readerFilterWarmNotifier,
   readerFilterWarmStrengthNotifier,
+  readerFilterCustomEnabledNotifier,
+  readerFilterCustomRedNotifier,
+  readerFilterCustomGreenNotifier,
+  readerFilterCustomBlueNotifier,
+  readerFilterCustomAlphaNotifier,
+  readerFilterCustomBlendModeNotifier,
 ]);
 
 String? _persistedBrightness;
 String? _persistedWarmStrength;
+String? _persistedCustomRed;
+String? _persistedCustomGreen;
+String? _persistedCustomBlue;
+String? _persistedCustomAlpha;
 
 bool get readerCustomBrightnessEnabled =>
     readerCustomBrightnessEnabledNotifier.value;
@@ -54,12 +125,21 @@ bool get readerFilterGrayscale => readerFilterGrayscaleNotifier.value;
 bool get readerFilterInvert => readerFilterInvertNotifier.value;
 bool get readerFilterWarm => readerFilterWarmNotifier.value;
 double get readerFilterWarmStrength => readerFilterWarmStrengthNotifier.value;
+bool get readerFilterCustomEnabled => readerFilterCustomEnabledNotifier.value;
+int get readerFilterCustomRed => readerFilterCustomRedNotifier.value;
+int get readerFilterCustomGreen => readerFilterCustomGreenNotifier.value;
+int get readerFilterCustomBlue => readerFilterCustomBlueNotifier.value;
+int get readerFilterCustomAlpha => readerFilterCustomAlphaNotifier.value;
+ReaderCustomColorBlendMode get readerFilterCustomBlendMode =>
+    readerFilterCustomBlendModeNotifier.value;
 
 bool get hasActiveReaderColorFilter =>
     readerFilterGrayscaleNotifier.value ||
     readerFilterInvertNotifier.value ||
     (readerFilterWarmNotifier.value &&
-        readerFilterWarmStrengthNotifier.value > 0);
+        readerFilterWarmStrengthNotifier.value > 0) ||
+    (readerFilterCustomEnabledNotifier.value &&
+        readerFilterCustomAlphaNotifier.value > 0);
 
 double _clampBrightness(double value) {
   if (value.isNaN || value.isInfinite) {
@@ -85,6 +165,18 @@ double _clampWarmStrength(double value) {
 String _serializeWarmStrength(double value) =>
     _clampWarmStrength(value).toStringAsFixed(2);
 
+int _clampCustomChannel(int value) => value
+    .clamp(readerFilterCustomChannelMin, readerFilterCustomChannelMax)
+    .toInt();
+
+int _parseCustomChannel(String raw, int fallback) {
+  final parsed = int.tryParse(raw.trim());
+  if (parsed == null) {
+    return fallback;
+  }
+  return _clampCustomChannel(parsed);
+}
+
 Future<void> initReaderColorFilter() async {
   final brightnessEnabledRaw = await methods.loadProperty(
     k: readerCustomBrightnessEnabledProperty,
@@ -99,6 +191,24 @@ Future<void> initReaderColorFilter() async {
   final warmRaw = await methods.loadProperty(k: readerFilterWarmProperty);
   final warmStrengthRaw = await methods.loadProperty(
     k: readerFilterWarmStrengthProperty,
+  );
+  final customEnabledRaw = await methods.loadProperty(
+    k: readerFilterCustomEnabledProperty,
+  );
+  final customRedRaw = await methods.loadProperty(
+    k: readerFilterCustomRedProperty,
+  );
+  final customGreenRaw = await methods.loadProperty(
+    k: readerFilterCustomGreenProperty,
+  );
+  final customBlueRaw = await methods.loadProperty(
+    k: readerFilterCustomBlueProperty,
+  );
+  final customAlphaRaw = await methods.loadProperty(
+    k: readerFilterCustomAlphaProperty,
+  );
+  final customBlendModeRaw = await methods.loadProperty(
+    k: readerFilterCustomBlendModeProperty,
   );
   final legacyDimWarmRaw = await methods.loadProperty(
     k: readerDimOverlayWarmProperty,
@@ -122,6 +232,35 @@ Future<void> initReaderColorFilter() async {
       : _clampWarmStrength(parsedWarmStrength);
   readerFilterWarmStrengthNotifier.value = clampedWarmStrength;
   _persistedWarmStrength = _serializeWarmStrength(clampedWarmStrength);
+
+  readerFilterCustomEnabledNotifier.value = customEnabledRaw == 'true';
+  final clampedCustomRed = _parseCustomChannel(
+    customRedRaw,
+    readerFilterCustomRedDefault,
+  );
+  final clampedCustomGreen = _parseCustomChannel(
+    customGreenRaw,
+    readerFilterCustomGreenDefault,
+  );
+  final clampedCustomBlue = _parseCustomChannel(
+    customBlueRaw,
+    readerFilterCustomBlueDefault,
+  );
+  final clampedCustomAlpha = _parseCustomChannel(
+    customAlphaRaw,
+    readerFilterCustomAlphaDefault,
+  );
+  readerFilterCustomRedNotifier.value = clampedCustomRed;
+  readerFilterCustomGreenNotifier.value = clampedCustomGreen;
+  readerFilterCustomBlueNotifier.value = clampedCustomBlue;
+  readerFilterCustomAlphaNotifier.value = clampedCustomAlpha;
+  _persistedCustomRed = '$clampedCustomRed';
+  _persistedCustomGreen = '$clampedCustomGreen';
+  _persistedCustomBlue = '$clampedCustomBlue';
+  _persistedCustomAlpha = '$clampedCustomAlpha';
+  readerFilterCustomBlendModeNotifier.value = parseReaderCustomColorBlendMode(
+    customBlendModeRaw,
+  );
 
   if (legacyDimWarmRaw == 'true') {
     if (!readerFilterWarmNotifier.value) {
@@ -238,13 +377,123 @@ Future<void> commitReaderFilterWarmStrength([double? value]) async {
   }
 }
 
+Future<void> setReaderFilterCustomEnabled(bool value) async {
+  readerFilterCustomEnabledNotifier.value = value;
+  await methods.saveProperty(
+    k: readerFilterCustomEnabledProperty,
+    v: value ? 'true' : 'false',
+  );
+}
+
+void previewReaderFilterCustomRgba({int? r, int? g, int? b, int? a}) {
+  if (r != null) {
+    final clamped = _clampCustomChannel(r);
+    if (readerFilterCustomRedNotifier.value != clamped) {
+      readerFilterCustomRedNotifier.value = clamped;
+    }
+  }
+  if (g != null) {
+    final clamped = _clampCustomChannel(g);
+    if (readerFilterCustomGreenNotifier.value != clamped) {
+      readerFilterCustomGreenNotifier.value = clamped;
+    }
+  }
+  if (b != null) {
+    final clamped = _clampCustomChannel(b);
+    if (readerFilterCustomBlueNotifier.value != clamped) {
+      readerFilterCustomBlueNotifier.value = clamped;
+    }
+  }
+  if (a != null) {
+    final clamped = _clampCustomChannel(a);
+    if (readerFilterCustomAlphaNotifier.value != clamped) {
+      readerFilterCustomAlphaNotifier.value = clamped;
+    }
+  }
+}
+
+Future<void> commitReaderFilterCustomRgba({
+  int? r,
+  int? g,
+  int? b,
+  int? a,
+}) async {
+  if (r != null || g != null || b != null || a != null) {
+    previewReaderFilterCustomRgba(r: r, g: g, b: b, a: a);
+  }
+  final nextR = '${readerFilterCustomRedNotifier.value}';
+  final nextG = '${readerFilterCustomGreenNotifier.value}';
+  final nextB = '${readerFilterCustomBlueNotifier.value}';
+  final nextA = '${readerFilterCustomAlphaNotifier.value}';
+
+  if (_persistedCustomRed != nextR) {
+    _persistedCustomRed = nextR;
+    try {
+      await methods.saveProperty(k: readerFilterCustomRedProperty, v: nextR);
+    } catch (_) {
+      if (_persistedCustomRed == nextR) _persistedCustomRed = null;
+      rethrow;
+    }
+  }
+  if (_persistedCustomGreen != nextG) {
+    _persistedCustomGreen = nextG;
+    try {
+      await methods.saveProperty(k: readerFilterCustomGreenProperty, v: nextG);
+    } catch (_) {
+      if (_persistedCustomGreen == nextG) _persistedCustomGreen = null;
+      rethrow;
+    }
+  }
+  if (_persistedCustomBlue != nextB) {
+    _persistedCustomBlue = nextB;
+    try {
+      await methods.saveProperty(k: readerFilterCustomBlueProperty, v: nextB);
+    } catch (_) {
+      if (_persistedCustomBlue == nextB) _persistedCustomBlue = null;
+      rethrow;
+    }
+  }
+  if (_persistedCustomAlpha != nextA) {
+    _persistedCustomAlpha = nextA;
+    try {
+      await methods.saveProperty(k: readerFilterCustomAlphaProperty, v: nextA);
+    } catch (_) {
+      if (_persistedCustomAlpha == nextA) _persistedCustomAlpha = null;
+      rethrow;
+    }
+  }
+}
+
+Future<void> setReaderFilterCustomBlendMode(
+  ReaderCustomColorBlendMode mode,
+) async {
+  readerFilterCustomBlendModeNotifier.value = mode;
+  await methods.saveProperty(
+    k: readerFilterCustomBlendModeProperty,
+    v: mode.name,
+  );
+}
+
+Future<void> resetReaderFilterCustomRgba() async {
+  previewReaderFilterCustomRgba(
+    r: readerFilterCustomRedDefault,
+    g: readerFilterCustomGreenDefault,
+    b: readerFilterCustomBlueDefault,
+    a: readerFilterCustomAlphaDefault,
+  );
+  await commitReaderFilterCustomRgba();
+  await setReaderFilterCustomBlendMode(readerFilterCustomBlendModeDefault);
+}
+
 Future<void> resetReaderColorFilters() async {
   readerFilterGrayscaleNotifier.value = false;
   readerFilterInvertNotifier.value = false;
   readerFilterWarmNotifier.value = false;
+  readerFilterCustomEnabledNotifier.value = false;
   await methods.saveProperty(k: readerFilterGrayscaleProperty, v: 'false');
   await methods.saveProperty(k: readerFilterInvertProperty, v: 'false');
   await methods.saveProperty(k: readerFilterWarmProperty, v: 'false');
+  await methods.saveProperty(k: readerFilterCustomEnabledProperty, v: 'false');
 }
 
 const List<double> _identityColorMatrix = <double>[
@@ -420,4 +669,38 @@ ColorFilter? resolveReaderPageColorFilter({
     return null;
   }
   return ColorFilter.matrix(matrix);
+}
+
+/// Returns a [ColorFilter.mode] for the custom RGBA page filter when enabled
+/// with `alpha > 0`, or `null` otherwise so no extra save layer is inserted.
+ColorFilter? resolveReaderPageCustomColorFilter({
+  bool? enabled,
+  int? r,
+  int? g,
+  int? b,
+  int? a,
+  ReaderCustomColorBlendMode? blendMode,
+}) {
+  final isEnabled = enabled ?? readerFilterCustomEnabledNotifier.value;
+  final effectiveAlpha = _clampCustomChannel(
+    a ?? readerFilterCustomAlphaNotifier.value,
+  );
+  if (!isEnabled || effectiveAlpha <= 0) {
+    return null;
+  }
+  final effectiveRed = _clampCustomChannel(
+    r ?? readerFilterCustomRedNotifier.value,
+  );
+  final effectiveGreen = _clampCustomChannel(
+    g ?? readerFilterCustomGreenNotifier.value,
+  );
+  final effectiveBlue = _clampCustomChannel(
+    b ?? readerFilterCustomBlueNotifier.value,
+  );
+  final effectiveBlendMode =
+      blendMode ?? readerFilterCustomBlendModeNotifier.value;
+  return ColorFilter.mode(
+    Color.fromARGB(effectiveAlpha, effectiveRed, effectiveGreen, effectiveBlue),
+    effectiveBlendMode.blendMode,
+  );
 }

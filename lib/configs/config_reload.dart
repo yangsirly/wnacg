@@ -4,6 +4,7 @@ import '../lab/discover/discover_reload.dart'
     show reloadDiscoverAfterExternalStorageWrite;
 import '../lab/recommend/recommend_controller.dart'
     show labTagRecommendController;
+import '../lab/stats/reading_stats_access.dart' show reloadReadingStatsEnabled;
 import 'android_display_mode.dart';
 import 'app_orientation.dart';
 import 'content_convert.dart';
@@ -12,6 +13,7 @@ import 'drag_region_lock.dart';
 import 'feed_network.dart';
 import 'full_screen_page_number.dart';
 import 'gesture_speed.dart';
+import 'image_cache_limit.dart';
 import 'no_reader_anime.dart';
 import 'pager_column_number.dart';
 import 'pager_controller_mode.dart';
@@ -91,6 +93,7 @@ Future<void> initRestorablePreferenceConfigs() async {
   await initReaderOrientation();
   await initContentConvert();
   await initAutoDeleteReadDownloads();
+  await initImageCacheLimitConfig();
 }
 
 /// Reloads in-memory preference modules and cached lab state after a local
@@ -148,6 +151,8 @@ Future<void> reloadRestoredConfigs({
       reloadAllReaderTrimSettings,
       reloadViewLogCleanConfig,
       reloadAutoDeleteReadDownloads,
+      reloadImageCacheLimitConfig,
+      reloadReadingStatsEnabled,
       feedNetwork.reloadAllowMobilePreload,
       feedNetwork.reloadDownloadOnlyWifi,
     ];

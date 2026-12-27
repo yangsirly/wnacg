@@ -1209,4 +1209,148 @@ void main() {
       },
     );
   });
+
+  group('replaceRecommendFeedbackScope chunked batching', () {
+    List<RecommendFeedbackRow> buildRows(String scope, int count) {
+      return List<RecommendFeedbackRow>.generate(
+        count,
+        (i) => RecommendFeedbackRow(
+          accountScope: scope,
+          styleId: i.isEven ? 'default' : 's1',
+          workId: i + 1,
+          vote: i % 3 == 0 ? -1 : 1,
+          tagsJson: jsonEncode(<String>['tag_$i', "quote's; --"]),
+          updatedAt: 1700000000000 + i,
+        ),
+        growable: false,
+      );
+    }
+
+    for (final count in const <int>[0, 1, 150, 151]) {
+      test(
+        'replaces $count row(s), preserves migration flag, and isolates other scopes',
+        () async {
+          final root = await createTempRoot('fb_batch_${count}_');
+          await initStorage(root: root.path);
+
+          const scopeA = 'scope_a';
+          const scopeB = 'scope_b';
+
+          // Seed unrelated scope B to verify scope isolation.
+          await replaceRecommendFeedbackScope(scopeB, <RecommendFeedbackRow>[
+            const RecommendFeedbackRow(
+              accountScope: scopeB,
+              styleId: 'default',
+              workId: 9999,
+              vote: 1,
+              tagsJson: '["keep"]',
+              updatedAt: 12345,
+            ),
+          ]);
+          // Seed stale row in scope A that must be deleted by replacement.
+          await replaceRecommendFeedbackScope(scopeA, <RecommendFeedbackRow>[
+            const RecommendFeedbackRow(
+              accountScope: scopeA,
+              styleId: 'default',
+              workId: 8888,
+              vote: -1,
+              tagsJson: '["stale"]',
+              updatedAt: 11111,
+            ),
+          ]);
+
+          final rows = buildRows(scopeA, count);
+          await replaceRecommendFeedbackScope(scopeA, rows);
+
+          final storedA = await readRecommendFeedbackRows(scopeA);
+          expect(storedA, hasLength(count));
+          final byWorkId = <int, RecommendFeedbackRow>{
+            for (final r in storedA) r.workId: r,
+          };
+          expect(byWorkId.containsKey(8888), isFalse);
+          for (final expected in rows) {
+            final actual = byWorkId[expected.workId];
+            expect(actual, isNotNull);
+            expect(actual!.styleId, expected.styleId);
+            expect(actual.vote, expected.vote);
+            expect(actual.tagsJson, expected.tagsJson);
+            expect(actual.updatedAt, expected.updatedAt);
+          }
+
+          // Migration flag is always set to '1' even when count == 0.
+          expect(
+            await readProperty('$recommendFeedbackMigratedKeyPrefix$scopeA'),
+            '1',
+          );
+
+          // Unrelated scope B remains completely untouched.
+          final storedB = await readRecommendFeedbackRows(scopeB);
+          expect(storedB, hasLength(1));
+          expect(storedB.single.workId, 9999);
+          expect(storedB.single.tagsJson, '["keep"]');
+        },
+      );
+    }
+
+    test(
+      'resolves duplicate primary keys with last-write-wins within and across 150-row chunks',
+      () async {
+        final root = await createTempRoot('fb_batch_dupes_');
+        await initStorage(root: root.path);
+
+        const scope = 'scope_dupes';
+        final rows = <RecommendFeedbackRow>[
+          // Duplicate within chunk 0: workId=1 appears twice.
+          const RecommendFeedbackRow(
+            accountScope: scope,
+            styleId: 'default',
+            workId: 1,
+            vote: 1,
+            tagsJson: '["first"]',
+            updatedAt: 100,
+          ),
+          const RecommendFeedbackRow(
+            accountScope: scope,
+            styleId: 'default',
+            workId: 1,
+            vote: -1,
+            tagsJson: '["second_in_chunk"]',
+            updatedAt: 200,
+          ),
+          // Fill remaining slots of chunk 0 (indices 2..149 -> 148 rows, total 150).
+          for (var i = 2; i < 150; i++)
+            RecommendFeedbackRow(
+              accountScope: scope,
+              styleId: 'default',
+              workId: i,
+              vote: 1,
+              tagsJson: '["row_$i"]',
+              updatedAt: 1000 + i,
+            ),
+          // Chunk 1 overwrites workId=2 from chunk 0 (cross-chunk duplicate).
+          const RecommendFeedbackRow(
+            accountScope: scope,
+            styleId: 'default',
+            workId: 2,
+            vote: -1,
+            tagsJson: '["overwritten_across_chunk"]',
+            updatedAt: 9999,
+          ),
+        ];
+
+        await replaceRecommendFeedbackScope(scope, rows);
+        final stored = await readRecommendFeedbackRows(scope);
+        expect(stored, hasLength(149));
+        final byId = <int, RecommendFeedbackRow>{
+          for (final r in stored) r.workId: r,
+        };
+        expect(byId[1]!.vote, -1);
+        expect(byId[1]!.tagsJson, '["second_in_chunk"]');
+        expect(byId[1]!.updatedAt, 200);
+        expect(byId[2]!.vote, -1);
+        expect(byId[2]!.tagsJson, '["overwritten_across_chunk"]');
+        expect(byId[2]!.updatedAt, 9999);
+      },
+    );
+  });
 }

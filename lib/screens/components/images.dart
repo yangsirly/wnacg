@@ -21,7 +21,10 @@ import '../../basic/methods.dart';
 import '../../configs/host.dart' as host_config;
 import '../../configs/reader_background.dart' show ReaderCanvasScope;
 import '../../configs/reader_color_filter.dart'
-    show readerColorFilterListenable, resolveReaderPageColorFilter;
+    show
+        readerColorFilterListenable,
+        resolveReaderPageColorFilter,
+        resolveReaderPageCustomColorFilter;
 import '../file_photo_view_screen.dart';
 import 'ai_reader.dart';
 import 'feed_prefetch_controller.dart' show FeedVisibilityScope;
@@ -2025,10 +2028,19 @@ Widget buildReaderPageColorFiltered({
       animation: readerColorFilterListenable,
       child: child,
       builder: (BuildContext context, Widget? animatedChild) {
-        final filter = staticColorFilter ?? resolveReaderPageColorFilter();
-        return filter != null
-            ? ColorFiltered(colorFilter: filter, child: animatedChild)
-            : animatedChild!;
+        Widget current = animatedChild!;
+        final presetFilter =
+            staticColorFilter ?? resolveReaderPageColorFilter();
+        if (presetFilter != null) {
+          current = ColorFiltered(colorFilter: presetFilter, child: current);
+        }
+        if (staticColorFilter == null) {
+          final customFilter = resolveReaderPageCustomColorFilter();
+          if (customFilter != null) {
+            current = ColorFiltered(colorFilter: customFilter, child: current);
+          }
+        }
+        return current;
       },
     );
   }

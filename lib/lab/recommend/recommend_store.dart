@@ -1180,6 +1180,7 @@ class RecommendStore {
               ? t.recordRetractedFeedback(
                   styleId: current.activeStyleId,
                   workId: workId,
+                  atMs: now,
                 )
               : t.clearRetractedFeedback(
                   styleId: current.activeStyleId,
@@ -1202,6 +1203,7 @@ class RecommendStore {
             ? t.recordRetractedFeedback(
                 styleId: current.activeStyleId,
                 workId: workId,
+                atMs: now,
               )
             : t.clearRetractedFeedback(
                 styleId: current.activeStyleId,
@@ -1280,29 +1282,37 @@ class RecommendStore {
         _cachedStorageKey = currentStorageKey;
         _cachedDb = storage.db;
         _cachedFeedbackSyncEpoch = storage.recommendFeedbackSyncEpoch;
-        if (prev != null && prev.isValid) {
-          await _updateTombstonesUnlocked(
-            accountScope,
-            (t) => t.clearRetractedFeedback(
-              styleId: current.activeStyleId,
-              workId: mutation.workId,
-            ),
-          );
-        }
+        await _updateTombstonesUnlocked(
+          accountScope,
+          (t) => prev != null && prev.isValid
+              ? t.clearRetractedFeedback(
+                  styleId: current.activeStyleId,
+                  workId: mutation.workId,
+                )
+              : t.recordRetractedFeedback(
+                  styleId: current.activeStyleId,
+                  workId: mutation.workId,
+                  atMs: now,
+                ),
+        );
         return saved;
       }
       final saved = await _writeStateUnlocked(
         current.copyWith(feedback: nextFeedback, updatedAtMs: now),
       );
-      if (prev != null && prev.isValid) {
-        await _updateTombstonesUnlocked(
-          currentAccountScope,
-          (t) => t.clearRetractedFeedback(
-            styleId: current.activeStyleId,
-            workId: mutation.workId,
-          ),
-        );
-      }
+      await _updateTombstonesUnlocked(
+        currentAccountScope,
+        (t) => prev != null && prev.isValid
+            ? t.clearRetractedFeedback(
+                styleId: current.activeStyleId,
+                workId: mutation.workId,
+              )
+            : t.recordRetractedFeedback(
+                styleId: current.activeStyleId,
+                workId: mutation.workId,
+                atMs: now,
+              ),
+      );
       return saved;
     });
   }
@@ -1345,6 +1355,10 @@ class RecommendStore {
       final saved = await _writeStateUnlocked(
         current.copyWith(folderSnapshot: stamped, updatedAtMs: now),
       );
+      await _updateTombstonesUnlocked(
+        currentAccountScope,
+        (t) => t.clearFolderCleared(styleId: current.activeStyleId),
+      );
       return saved;
     });
   }
@@ -1353,8 +1367,9 @@ class RecommendStore {
   Future<RecommendStoredState> clearFolderSnapshot() {
     return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
+      final now = _nowMs();
       final saved = await _writeStateUnlocked(
-        current.copyWith(clearFolderSnapshot: true, updatedAtMs: _nowMs()),
+        current.copyWith(clearFolderSnapshot: true, updatedAtMs: now),
       );
       if (_useSqliteTables) {
         await storage.deleteRecommendFolderSnapshotForStyle(
@@ -1362,6 +1377,10 @@ class RecommendStore {
           styleId: current.activeStyleId,
         );
       }
+      await _updateTombstonesUnlocked(
+        currentAccountScope,
+        (t) => t.recordFolderCleared(styleId: current.activeStyleId, atMs: now),
+      );
       return saved;
     });
   }
@@ -1381,9 +1400,27 @@ class RecommendStore {
         updatedAtMs: now,
         canonicalizer: canonicalizer,
       );
-      return _writeStateUnlocked(
+      final removedOrd = current.importedTags.orderedTags
+          .where((tag) => !normalized.orderedTags.contains(tag))
+          .toList(growable: false);
+      final removedExc = current.importedTags.excludedTags
+          .where((tag) => !normalized.excludedTags.contains(tag))
+          .toList(growable: false);
+      final saved = await _writeStateUnlocked(
         current.copyWith(importedTags: normalized, updatedAtMs: now),
       );
+      await _updateTombstonesUnlocked(
+        currentAccountScope,
+        (t) => t.updateImportedTagTombstones(
+          styleId: current.activeStyleId,
+          addedOrd: normalized.orderedTags,
+          removedOrd: removedOrd,
+          addedExc: normalized.excludedTags,
+          removedExc: removedExc,
+          atMs: now,
+        ),
+      );
+      return saved;
     });
   }
 
@@ -1391,12 +1428,29 @@ class RecommendStore {
   Future<RecommendStoredState> clearImportedTags() {
     return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
-      return _writeStateUnlocked(
+      final now = _nowMs();
+      final removedOrd = current.importedTags.orderedTags;
+      final removedExc = current.importedTags.excludedTags;
+      final saved = await _writeStateUnlocked(
         current.copyWith(
           importedTags: RecommendImportedTags.empty,
-          updatedAtMs: _nowMs(),
+          updatedAtMs: now,
         ),
       );
+      if (removedOrd.isNotEmpty || removedExc.isNotEmpty) {
+        await _updateTombstonesUnlocked(
+          currentAccountScope,
+          (t) => t.updateImportedTagTombstones(
+            styleId: current.activeStyleId,
+            addedOrd: const <String>[],
+            removedOrd: removedOrd,
+            addedExc: const <String>[],
+            removedExc: removedExc,
+            atMs: now,
+          ),
+        );
+      }
+      return saved;
     });
   }
 
@@ -1641,7 +1695,11 @@ class RecommendStore {
       }
       await _updateTombstonesUnlocked(
         accountScope,
-        (t) => t.recordDeletedStyle(styleId: id, styleName: deletedName),
+        (t) => t.recordDeletedStyle(
+          styleId: id,
+          styleName: deletedName,
+          atMs: now,
+        ),
       );
       return saved;
     });
@@ -3222,28 +3280,46 @@ RecommendStoredState _unionSqliteFeedbackIntoLegacyState({
   );
 }
 
-/// Bounded per-account tombstone record preventing v2 legacy recovery from
-/// resurrecting intentionally retracted feedback votes or deleted styles.
+/// Bounded per-account tombstone record preventing legacy recovery and Cloud
+/// Sync merges from resurrecting intentionally retracted feedback votes,
+/// deleted styles, removed imported tags, or cleared folder snapshots.
 class _RecommendTombstones {
   final Map<String, List<int>> retractedFeedbackByStyle;
+  final Map<String, Map<int, int>> retractedFeedbackAtByStyle;
   final List<String> deletedStyleIds;
+  final Map<String, int> deletedStyleAtById;
   final List<String> deletedStyleNamesLower;
+  final Map<String, Map<String, int>> removedOrdTagsAtByStyle;
+  final Map<String, Map<String, int>> removedExcTagsAtByStyle;
+  final Map<String, int> folderClearedAtByStyle;
 
   const _RecommendTombstones({
     this.retractedFeedbackByStyle = const <String, List<int>>{},
+    this.retractedFeedbackAtByStyle = const <String, Map<int, int>>{},
     this.deletedStyleIds = const <String>[],
+    this.deletedStyleAtById = const <String, int>{},
     this.deletedStyleNamesLower = const <String>[],
+    this.removedOrdTagsAtByStyle = const <String, Map<String, int>>{},
+    this.removedExcTagsAtByStyle = const <String, Map<String, int>>{},
+    this.folderClearedAtByStyle = const <String, int>{},
   });
 
   static const _RecommendTombstones empty = _RecommendTombstones();
 
   bool get isEmpty =>
       retractedFeedbackByStyle.isEmpty &&
+      retractedFeedbackAtByStyle.isEmpty &&
       deletedStyleIds.isEmpty &&
-      deletedStyleNamesLower.isEmpty;
+      deletedStyleAtById.isEmpty &&
+      deletedStyleNamesLower.isEmpty &&
+      removedOrdTagsAtByStyle.isEmpty &&
+      removedExcTagsAtByStyle.isEmpty &&
+      folderClearedAtByStyle.isEmpty;
 
   bool isStyleDeleted({required String styleId, required String styleName}) {
-    if (styleId.isNotEmpty && deletedStyleIds.contains(styleId)) {
+    if (styleId.isNotEmpty &&
+        (deletedStyleIds.contains(styleId) ||
+            deletedStyleAtById.containsKey(styleId))) {
       return true;
     }
     final normalizedName = styleName.trim().toLowerCase();
@@ -3258,6 +3334,10 @@ class _RecommendTombstones {
     if (styleId.isEmpty || workId <= 0) {
       return false;
     }
+    final map = retractedFeedbackAtByStyle[styleId];
+    if (map != null && map.containsKey(workId)) {
+      return true;
+    }
     final list = retractedFeedbackByStyle[styleId];
     return list != null && list.contains(workId);
   }
@@ -3265,10 +3345,14 @@ class _RecommendTombstones {
   _RecommendTombstones recordRetractedFeedback({
     required String styleId,
     required int workId,
+    int? atMs,
   }) {
     if (styleId.isEmpty || workId <= 0) {
       return this;
     }
+    final stamp = (atMs != null && atMs > 0)
+        ? atMs
+        : DateTime.now().millisecondsSinceEpoch;
     final nextByStyle = <String, List<int>>{
       for (final entry in retractedFeedbackByStyle.entries)
         entry.key: List<int>.of(entry.value),
@@ -3282,14 +3366,33 @@ class _RecommendTombstones {
     while (nextByStyle.length > _maxRecommendTombstoneStyles) {
       nextByStyle.remove(nextByStyle.keys.first);
     }
+    final nextAtByStyle = <String, Map<int, int>>{
+      for (final entry in retractedFeedbackAtByStyle.entries)
+        entry.key: Map<int, int>.of(entry.value),
+    };
+    final atMap = nextAtByStyle.putIfAbsent(styleId, () => <int, int>{});
+    atMap[workId] = stamp;
+    _trimIntStampMap(atMap, _maxRecommendTombstoneWorkIdsPerStyle);
+    while (nextAtByStyle.length > _maxRecommendTombstoneStyles) {
+      nextAtByStyle.remove(nextAtByStyle.keys.first);
+    }
     return _RecommendTombstones(
       retractedFeedbackByStyle:
           Map<String, List<int>>.unmodifiable(<String, List<int>>{
             for (final entry in nextByStyle.entries)
               entry.key: List<int>.unmodifiable(entry.value),
           }),
+      retractedFeedbackAtByStyle:
+          Map<String, Map<int, int>>.unmodifiable(<String, Map<int, int>>{
+            for (final entry in nextAtByStyle.entries)
+              entry.key: Map<int, int>.unmodifiable(entry.value),
+          }),
       deletedStyleIds: deletedStyleIds,
+      deletedStyleAtById: deletedStyleAtById,
       deletedStyleNamesLower: deletedStyleNamesLower,
+      removedOrdTagsAtByStyle: removedOrdTagsAtByStyle,
+      removedExcTagsAtByStyle: removedExcTagsAtByStyle,
+      folderClearedAtByStyle: folderClearedAtByStyle,
     );
   }
 
@@ -3311,22 +3414,47 @@ class _RecommendTombstones {
         nextByStyle.remove(styleId);
       }
     }
+    final nextAtByStyle = <String, Map<int, int>>{
+      for (final entry in retractedFeedbackAtByStyle.entries)
+        entry.key: Map<int, int>.of(entry.value),
+    };
+    final atMap = nextAtByStyle[styleId];
+    if (atMap != null) {
+      atMap.remove(workId);
+      if (atMap.isEmpty) {
+        nextAtByStyle.remove(styleId);
+      }
+    }
     return _RecommendTombstones(
       retractedFeedbackByStyle:
           Map<String, List<int>>.unmodifiable(<String, List<int>>{
             for (final entry in nextByStyle.entries)
               entry.key: List<int>.unmodifiable(entry.value),
           }),
+      retractedFeedbackAtByStyle:
+          Map<String, Map<int, int>>.unmodifiable(<String, Map<int, int>>{
+            for (final entry in nextAtByStyle.entries)
+              entry.key: Map<int, int>.unmodifiable(entry.value),
+          }),
       deletedStyleIds: deletedStyleIds,
+      deletedStyleAtById: deletedStyleAtById,
       deletedStyleNamesLower: deletedStyleNamesLower,
+      removedOrdTagsAtByStyle: removedOrdTagsAtByStyle,
+      removedExcTagsAtByStyle: removedExcTagsAtByStyle,
+      folderClearedAtByStyle: folderClearedAtByStyle,
     );
   }
 
   _RecommendTombstones recordDeletedStyle({
     required String styleId,
     required String styleName,
+    int? atMs,
   }) {
+    final stamp = (atMs != null && atMs > 0)
+        ? atMs
+        : DateTime.now().millisecondsSinceEpoch;
     final nextIds = List<String>.of(deletedStyleIds);
+    final nextIdAt = Map<String, int>.of(deletedStyleAtById);
     final nextNames = List<String>.of(deletedStyleNamesLower);
     final cleanId = styleId.trim();
     if (cleanId.isNotEmpty && cleanId != recommendDefaultStyleId) {
@@ -3335,6 +3463,8 @@ class _RecommendTombstones {
       if (nextIds.length > _maxRecommendTombstoneStyles) {
         nextIds.removeRange(0, nextIds.length - _maxRecommendTombstoneStyles);
       }
+      nextIdAt[cleanId] = stamp;
+      _trimStringStampMap(nextIdAt, _maxRecommendTombstoneStyles);
     }
     final cleanName = styleName.trim().toLowerCase();
     if (cleanName.isNotEmpty) {
@@ -3349,23 +3479,33 @@ class _RecommendTombstones {
     }
     return _RecommendTombstones(
       retractedFeedbackByStyle: retractedFeedbackByStyle,
+      retractedFeedbackAtByStyle: retractedFeedbackAtByStyle,
       deletedStyleIds: List<String>.unmodifiable(nextIds),
+      deletedStyleAtById: Map<String, int>.unmodifiable(nextIdAt),
       deletedStyleNamesLower: List<String>.unmodifiable(nextNames),
+      removedOrdTagsAtByStyle: removedOrdTagsAtByStyle,
+      removedExcTagsAtByStyle: removedExcTagsAtByStyle,
+      folderClearedAtByStyle: folderClearedAtByStyle,
     );
   }
 
   _RecommendTombstones clearDeletedStyle({String? styleId, String? styleName}) {
     final cleanId = styleId?.trim() ?? '';
     final cleanName = styleName?.trim().toLowerCase() ?? '';
-    final hasId = cleanId.isNotEmpty && deletedStyleIds.contains(cleanId);
+    final hasId =
+        cleanId.isNotEmpty &&
+        (deletedStyleIds.contains(cleanId) ||
+            deletedStyleAtById.containsKey(cleanId));
     final hasName =
         cleanName.isNotEmpty && deletedStyleNamesLower.contains(cleanName);
     if (!hasId && !hasName) {
       return this;
     }
     final nextIds = List<String>.of(deletedStyleIds);
+    final nextIdAt = Map<String, int>.of(deletedStyleAtById);
     if (hasId) {
       nextIds.remove(cleanId);
+      nextIdAt.remove(cleanId);
     }
     final nextNames = List<String>.of(deletedStyleNamesLower);
     if (hasName) {
@@ -3373,17 +3513,182 @@ class _RecommendTombstones {
     }
     return _RecommendTombstones(
       retractedFeedbackByStyle: retractedFeedbackByStyle,
+      retractedFeedbackAtByStyle: retractedFeedbackAtByStyle,
       deletedStyleIds: List<String>.unmodifiable(nextIds),
+      deletedStyleAtById: Map<String, int>.unmodifiable(nextIdAt),
       deletedStyleNamesLower: List<String>.unmodifiable(nextNames),
+      removedOrdTagsAtByStyle: removedOrdTagsAtByStyle,
+      removedExcTagsAtByStyle: removedExcTagsAtByStyle,
+      folderClearedAtByStyle: folderClearedAtByStyle,
     );
+  }
+
+  _RecommendTombstones recordFolderCleared({
+    required String styleId,
+    required int atMs,
+  }) {
+    final cleanId = styleId.trim();
+    if (cleanId.isEmpty || atMs <= 0) {
+      return this;
+    }
+    final next = Map<String, int>.of(folderClearedAtByStyle);
+    next[cleanId] = atMs;
+    _trimStringStampMap(next, _maxRecommendTombstoneStyles);
+    return _RecommendTombstones(
+      retractedFeedbackByStyle: retractedFeedbackByStyle,
+      retractedFeedbackAtByStyle: retractedFeedbackAtByStyle,
+      deletedStyleIds: deletedStyleIds,
+      deletedStyleAtById: deletedStyleAtById,
+      deletedStyleNamesLower: deletedStyleNamesLower,
+      removedOrdTagsAtByStyle: removedOrdTagsAtByStyle,
+      removedExcTagsAtByStyle: removedExcTagsAtByStyle,
+      folderClearedAtByStyle: Map<String, int>.unmodifiable(next),
+    );
+  }
+
+  _RecommendTombstones clearFolderCleared({required String styleId}) {
+    final cleanId = styleId.trim();
+    if (cleanId.isEmpty || !folderClearedAtByStyle.containsKey(cleanId)) {
+      return this;
+    }
+    final next = Map<String, int>.of(folderClearedAtByStyle)..remove(cleanId);
+    return _RecommendTombstones(
+      retractedFeedbackByStyle: retractedFeedbackByStyle,
+      retractedFeedbackAtByStyle: retractedFeedbackAtByStyle,
+      deletedStyleIds: deletedStyleIds,
+      deletedStyleAtById: deletedStyleAtById,
+      deletedStyleNamesLower: deletedStyleNamesLower,
+      removedOrdTagsAtByStyle: removedOrdTagsAtByStyle,
+      removedExcTagsAtByStyle: removedExcTagsAtByStyle,
+      folderClearedAtByStyle: Map<String, int>.unmodifiable(next),
+    );
+  }
+
+  _RecommendTombstones updateImportedTagTombstones({
+    required String styleId,
+    required Iterable<String> addedOrd,
+    required Iterable<String> removedOrd,
+    required Iterable<String> addedExc,
+    required Iterable<String> removedExc,
+    required int atMs,
+  }) {
+    final cleanId = styleId.trim();
+    if (cleanId.isEmpty || atMs <= 0) {
+      return this;
+    }
+    final nextOrd = _updateTagTombstoneMap(
+      removedOrdTagsAtByStyle,
+      styleId: cleanId,
+      added: addedOrd,
+      removed: removedOrd,
+      atMs: atMs,
+    );
+    final nextExc = _updateTagTombstoneMap(
+      removedExcTagsAtByStyle,
+      styleId: cleanId,
+      added: addedExc,
+      removed: removedExc,
+      atMs: atMs,
+    );
+    if (identical(nextOrd, removedOrdTagsAtByStyle) &&
+        identical(nextExc, removedExcTagsAtByStyle)) {
+      return this;
+    }
+    return _RecommendTombstones(
+      retractedFeedbackByStyle: retractedFeedbackByStyle,
+      retractedFeedbackAtByStyle: retractedFeedbackAtByStyle,
+      deletedStyleIds: deletedStyleIds,
+      deletedStyleAtById: deletedStyleAtById,
+      deletedStyleNamesLower: deletedStyleNamesLower,
+      removedOrdTagsAtByStyle: nextOrd,
+      removedExcTagsAtByStyle: nextExc,
+      folderClearedAtByStyle: folderClearedAtByStyle,
+    );
+  }
+
+  static Map<String, Map<String, int>> _updateTagTombstoneMap(
+    Map<String, Map<String, int>> current, {
+    required String styleId,
+    required Iterable<String> added,
+    required Iterable<String> removed,
+    required int atMs,
+  }) {
+    var changed = false;
+    final next = <String, Map<String, int>>{
+      for (final entry in current.entries)
+        entry.key: Map<String, int>.of(entry.value),
+    };
+    final map = next[styleId] ?? <String, int>{};
+    for (final tag in added) {
+      if (map.remove(tag) != null) {
+        changed = true;
+      }
+    }
+    for (final tag in removed) {
+      if (tag.isNotEmpty) {
+        map[tag] = atMs;
+        changed = true;
+      }
+    }
+    if (!changed) {
+      return current;
+    }
+    if (map.isEmpty) {
+      next.remove(styleId);
+    } else {
+      _trimStringStampMap(map, 150);
+      next[styleId] = map;
+      while (next.length > _maxRecommendTombstoneStyles) {
+        next.remove(next.keys.first);
+      }
+    }
+    return Map<String, Map<String, int>>.unmodifiable(
+      <String, Map<String, int>>{
+        for (final entry in next.entries)
+          entry.key: Map<String, int>.unmodifiable(entry.value),
+      },
+    );
+  }
+
+  static void _trimIntStampMap(Map<int, int> map, int cap) {
+    if (map.length <= cap) {
+      return;
+    }
+    final ranked = map.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    map
+      ..clear()
+      ..addEntries(ranked.take(cap));
+  }
+
+  static void _trimStringStampMap(Map<String, int> map, int cap) {
+    if (map.length <= cap) {
+      return;
+    }
+    final ranked = map.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    map
+      ..clear()
+      ..addEntries(ranked.take(cap));
   }
 
   String toJsonString() {
     return jsonEncode(<String, Object?>{
       'v': 1,
       if (retractedFeedbackByStyle.isNotEmpty) 'fb': retractedFeedbackByStyle,
+      if (retractedFeedbackAtByStyle.isNotEmpty)
+        'fbAt': <String, Map<String, int>>{
+          for (final entry in retractedFeedbackAtByStyle.entries)
+            entry.key: <String, int>{
+              for (final item in entry.value.entries) '${item.key}': item.value,
+            },
+        },
       if (deletedStyleIds.isNotEmpty) 'sids': deletedStyleIds,
+      if (deletedStyleAtById.isNotEmpty) 'sidsAt': deletedStyleAtById,
       if (deletedStyleNamesLower.isNotEmpty) 'snames': deletedStyleNamesLower,
+      if (removedOrdTagsAtByStyle.isNotEmpty) 'ordAt': removedOrdTagsAtByStyle,
+      if (removedExcTagsAtByStyle.isNotEmpty) 'excAt': removedExcTagsAtByStyle,
+      if (folderClearedAtByStyle.isNotEmpty) 'fclrAt': folderClearedAtByStyle,
     });
   }
 
@@ -3402,6 +3707,7 @@ class _RecommendTombstones {
       return empty;
     }
     final byStyle = <String, List<int>>{};
+    final fbAtByStyle = <String, Map<int, int>>{};
     final rawFb = decoded['fb'];
     if (rawFb is Map) {
       for (final entry in rawFb.entries) {
@@ -3431,6 +3737,32 @@ class _RecommendTombstones {
         }
       }
     }
+    final rawFbAt = decoded['fbAt'];
+    if (rawFbAt is Map) {
+      for (final entry in rawFbAt.entries) {
+        if (fbAtByStyle.length >= _maxRecommendTombstoneStyles) {
+          break;
+        }
+        final styleId = entry.key is String ? (entry.key as String).trim() : '';
+        final rawMap = entry.value;
+        if (styleId.isEmpty || rawMap is! Map) {
+          continue;
+        }
+        final map = <int, int>{};
+        for (final item in rawMap.entries) {
+          final workId = int.tryParse(item.key.toString());
+          final at = item.value is int ? item.value as int : null;
+          if (workId != null && workId > 0 && at != null && at > 0) {
+            map[workId] = at;
+          }
+        }
+        _trimIntStampMap(map, _maxRecommendTombstoneWorkIdsPerStyle);
+        if (map.isNotEmpty) {
+          fbAtByStyle[styleId] = Map<int, int>.unmodifiable(map);
+          byStyle.putIfAbsent(styleId, () => List<int>.unmodifiable(map.keys));
+        }
+      }
+    }
     final sids = <String>[];
     final seenSids = <String>{};
     final rawSids = decoded['sids'];
@@ -3445,6 +3777,27 @@ class _RecommendTombstones {
           }
         }
       }
+      if (sids.length > _maxRecommendTombstoneStyles) {
+        sids.removeRange(0, sids.length - _maxRecommendTombstoneStyles);
+      }
+    }
+    final sidsAt = <String, int>{};
+    final rawSidsAt = decoded['sidsAt'];
+    if (rawSidsAt is Map) {
+      for (final entry in rawSidsAt.entries) {
+        final clean = entry.key.toString().trim();
+        final at = entry.value is int ? entry.value as int : null;
+        if (clean.isNotEmpty &&
+            clean != recommendDefaultStyleId &&
+            at != null &&
+            at > 0) {
+          sidsAt[clean] = at;
+          if (seenSids.add(clean)) {
+            sids.add(clean);
+          }
+        }
+      }
+      _trimStringStampMap(sidsAt, _maxRecommendTombstoneStyles);
       if (sids.length > _maxRecommendTombstoneStyles) {
         sids.removeRange(0, sids.length - _maxRecommendTombstoneStyles);
       }
@@ -3465,13 +3818,71 @@ class _RecommendTombstones {
         snames.removeRange(0, snames.length - _maxRecommendTombstoneStyles);
       }
     }
-    if (byStyle.isEmpty && sids.isEmpty && snames.isEmpty) {
+    Map<String, Map<String, int>> parseTagStampMap(Object? raw) {
+      if (raw is! Map) {
+        return const <String, Map<String, int>>{};
+      }
+      final out = <String, Map<String, int>>{};
+      for (final entry in raw.entries) {
+        if (out.length >= _maxRecommendTombstoneStyles) {
+          break;
+        }
+        final styleId = entry.key.toString().trim();
+        final inner = entry.value;
+        if (styleId.isEmpty || inner is! Map) {
+          continue;
+        }
+        final tags = <String, int>{};
+        for (final item in inner.entries) {
+          final tag = item.key.toString();
+          final at = item.value is int ? item.value as int : null;
+          if (tag.isNotEmpty && at != null && at > 0) {
+            tags[tag] = at;
+          }
+        }
+        _trimStringStampMap(tags, 150);
+        if (tags.isNotEmpty) {
+          out[styleId] = Map<String, int>.unmodifiable(tags);
+        }
+      }
+      return Map<String, Map<String, int>>.unmodifiable(out);
+    }
+
+    final ordAt = parseTagStampMap(decoded['ordAt']);
+    final excAt = parseTagStampMap(decoded['excAt']);
+    final fclrAt = <String, int>{};
+    final rawFclrAt = decoded['fclrAt'];
+    if (rawFclrAt is Map) {
+      for (final entry in rawFclrAt.entries) {
+        final styleId = entry.key.toString().trim();
+        final at = entry.value is int ? entry.value as int : null;
+        if (styleId.isNotEmpty && at != null && at > 0) {
+          fclrAt[styleId] = at;
+        }
+      }
+      _trimStringStampMap(fclrAt, _maxRecommendTombstoneStyles);
+    }
+    if (byStyle.isEmpty &&
+        fbAtByStyle.isEmpty &&
+        sids.isEmpty &&
+        sidsAt.isEmpty &&
+        snames.isEmpty &&
+        ordAt.isEmpty &&
+        excAt.isEmpty &&
+        fclrAt.isEmpty) {
       return empty;
     }
     return _RecommendTombstones(
       retractedFeedbackByStyle: Map<String, List<int>>.unmodifiable(byStyle),
+      retractedFeedbackAtByStyle: Map<String, Map<int, int>>.unmodifiable(
+        fbAtByStyle,
+      ),
       deletedStyleIds: List<String>.unmodifiable(sids),
+      deletedStyleAtById: Map<String, int>.unmodifiable(sidsAt),
       deletedStyleNamesLower: List<String>.unmodifiable(snames),
+      removedOrdTagsAtByStyle: ordAt,
+      removedExcTagsAtByStyle: excAt,
+      folderClearedAtByStyle: Map<String, int>.unmodifiable(fclrAt),
     );
   }
 }

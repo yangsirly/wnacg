@@ -78,13 +78,38 @@ void main() {
             .toList();
         expect(
           labEntries.map((e) => e.id),
-          containsAll(<String>['lab_discover', 'lab_creator_watch']),
+          containsAll(<String>[
+            'lab_discover',
+            'lab_creator_watch',
+            'lab_reading_stats',
+          ]),
         );
 
         final ids = allSettingsSearchEntries.map((e) => e.id).toSet();
         expect(ids.length, allSettingsSearchEntries.length);
         expect(ids, contains('appearance_pure_black_dark_mode'));
         expect(ids, contains('about_diagnostic_log'));
+        expect(ids, contains('storage_image_cache_limit'));
+        expect(ids, contains('lab_reading_stats'));
+
+        final capMatches = filterSettingsSearchEntries(
+          'cap',
+          platform: TargetPlatform.android,
+          isAndroidIo: true,
+          supportsCutout: true,
+        );
+        expect(
+          capMatches.map((e) => e.id),
+          contains('storage_image_cache_limit'),
+        );
+
+        final statsMatches = filterSettingsSearchEntries(
+          'stats',
+          platform: TargetPlatform.android,
+          isAndroidIo: true,
+          supportsCutout: true,
+        );
+        expect(statsMatches.map((e) => e.id), contains('lab_reading_stats'));
       },
     );
 
@@ -221,6 +246,48 @@ void main() {
 
         expect(find.byType(LabScreen), findsOneWidget);
         expect(find.byKey(labCreatorWatchEntryKey), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 1500));
+        await tester.pumpAndSettle();
+
+        // Go back and search for storage_image_cache_limit.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(settingsSearchActionKey));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(find.byType(TextField), '图片缓存上限');
+        await tester.pumpAndSettle();
+        final cacheLimitResult = find.byKey(
+          const ValueKey<String>(
+            'settings_search_result_storage_image_cache_limit',
+          ),
+        );
+        expect(cacheLimitResult, findsOneWidget);
+        await tester.tap(cacheLimitResult);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(SettingsCategoryScreen), findsOneWidget);
+        expect(find.text('图片缓存上限'), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 1500));
+        await tester.pumpAndSettle();
+
+        // Go back and search for lab_reading_stats.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(settingsSearchActionKey));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(find.byType(TextField), '阅读统计');
+        await tester.pumpAndSettle();
+        final statsResult = find.byKey(
+          const ValueKey<String>('settings_search_result_lab_reading_stats'),
+        );
+        expect(statsResult, findsOneWidget);
+        await tester.tap(statsResult);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(LabScreen), findsOneWidget);
+        expect(find.text('阅读统计'), findsOneWidget);
         await tester.pump(const Duration(milliseconds: 1500));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);

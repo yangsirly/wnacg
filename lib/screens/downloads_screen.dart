@@ -860,7 +860,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
       final res = await _loadDownloads();
       if (!mounted || seq != _loadSeq) return;
       _applyDownloadsDiff(res.downloads);
-      _scheduleStorageAndReadRefresh(forceRefresh: true);
+      _scheduleStorageAndReadRefresh(forceRefresh: false);
       completeLiveSyncLoad();
     } catch (error) {
       if (!mounted || seq != _loadSeq) return;
@@ -950,7 +950,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
       _recomputeSummary();
     }
     if (anyCompletedTransition) {
-      _scheduleStorageAndReadRefresh(forceRefresh: true);
+      _scheduleStorageAndReadRefresh(forceRefresh: false);
     }
     if (visibleInputsChanged) {
       _invalidateVisibleCache();
@@ -1014,7 +1014,7 @@ class _DownloadsScreenState extends State<DownloadsScreen>
 
     if (structureChanged) {
       _itemIds = nextIds;
-      _scheduleStorageAndReadRefresh(forceRefresh: true);
+      _scheduleStorageAndReadRefresh(forceRefresh: false);
     }
     if (visibleInputsChanged) {
       _invalidateVisibleCache();

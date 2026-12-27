@@ -223,7 +223,13 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
           'home_ready(imgNet=$unexpectedImageNetworkAttempts,raw=${rawHttpRequests.length})',
     );
     expect(p.isWithin(storageRootPath, dataDir.path), isTrue);
-    expect(find.byKey(mainBottomNavKey), findsOneWidget);
+    final appWidth = tester.getSize(find.byType(AppScreen)).width;
+    final activeNavKey = appWidth >= 600.0 ? mainNavRailKey : mainBottomNavKey;
+    final inactiveNavKey = appWidth >= 600.0
+        ? mainBottomNavKey
+        : mainNavRailKey;
+    expect(find.byKey(activeNavKey), findsOneWidget);
+    expect(find.byKey(inactiveNavKey), findsNothing);
     expect(find.byType(BrowserScreen), findsNothing);
     expect(find.byIcon(Icons.error_outline), findsNothing);
 
@@ -268,9 +274,9 @@ Future<Map<String, Object?>> runOfflineMotionProfileSuite(
       ),
     );
 
-    // Switch via real 4-tab bottom navigation bar from 首页 -> 更新 (BrowserScreen).
+    // Switch via real 4-tab navigation (rail or bottom bar) from 首页 -> 更新 (BrowserScreen).
     final updatesTab = find.descendant(
-      of: find.byKey(mainBottomNavKey),
+      of: find.byKey(activeNavKey),
       matching: find.text('更新'),
     );
     expect(updatesTab, findsOneWidget);

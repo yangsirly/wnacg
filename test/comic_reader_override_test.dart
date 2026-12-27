@@ -23,6 +23,7 @@ import 'package:wnacg/configs/full_screen_page_number.dart';
 import 'package:wnacg/configs/gesture_speed.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/no_reader_anime.dart';
+import 'package:wnacg/configs/reader_chapter_transition.dart';
 import 'package:wnacg/configs/reader_controller_type.dart';
 import 'package:wnacg/configs/reader_direction.dart';
 import 'package:wnacg/configs/reader_scroll_by_screen_percentage.dart';
@@ -154,7 +155,7 @@ void main() {
     test(
       'keeps schema version unchanged, resolves global defaults when empty, and isolates overrides from global properties',
       () async {
-        expect(storageSchemaVersion, 2);
+        expect(storageSchemaVersion, 5);
 
         final root = await createPlainTempRoot('store_basic_');
         await initStorage(root: root.path);
@@ -847,6 +848,8 @@ void main() {
           await setReaderDirection(ReaderDirection.leftToRight);
           await setReaderType(ReaderType.twoPageGallery);
           await setTwoPageSingleCover(true);
+          // Exercise the legacy pill, which the transition page replaces.
+          await setReaderShowChapterTransition(false);
           for (final page in pages5) {
             await _seedDiskCacheImage(
               url: page.url,

@@ -1074,7 +1074,8 @@ void main() {
         );
         expect(governor.isCircuitOpen(origin), isFalse);
 
-        // Third consecutive transient error opens the transientFailure circuit.
+        // Third consecutive transient error opens the transientFailure circuit
+        // and throws RecommendGovernorCircuitOpenException with cause.
         await expectLater(
           governor.run(
             origin: origin,
@@ -1083,7 +1084,15 @@ void main() {
               statusCode: 503,
             ),
           ),
-          throwsA(isA<site.SiteHttpException>()),
+          throwsA(
+            isA<RecommendGovernorCircuitOpenException>()
+                .having(
+                  (e) => e.isTransientFailure,
+                  'isTransientFailure',
+                  isTrue,
+                )
+                .having((e) => e.cause, 'cause', isA<site.SiteHttpException>()),
+          ),
         );
         expect(governor.isCircuitOpen(origin), isTrue);
         expect(
@@ -1105,11 +1114,13 @@ void main() {
             },
           ),
           throwsA(
-            isA<RecommendGovernorCircuitOpenException>().having(
-              (e) => e.isTransientFailure,
-              'isTransientFailure',
-              isTrue,
-            ),
+            isA<RecommendGovernorCircuitOpenException>()
+                .having(
+                  (e) => e.isTransientFailure,
+                  'isTransientFailure',
+                  isTrue,
+                )
+                .having((e) => e.cause, 'cause', isNull),
           ),
         );
         expect(invoked, isFalse);
@@ -1122,7 +1133,8 @@ void main() {
         expect(governor.isCircuitOpen(origin), isFalse);
         expect(await governor.run(origin: origin, action: () async => 99), 99);
 
-        // HTTP 503 WITH Retry-After must still trip rateLimited immediately.
+        // HTTP 503 WITH Retry-After must still trip rateLimited immediately
+        // and honor the 45s Retry-After shorter than the 60s defaultCooldown.
         const retryOrigin = 'https://retry-503.example';
         await expectLater(
           governor.run(
@@ -1133,11 +1145,24 @@ void main() {
               retryAfter: Duration(seconds: 45),
             ),
           ),
-          throwsA(isA<site.SiteHttpException>()),
+          throwsA(
+            isA<RecommendGovernorCircuitOpenException>()
+                .having((e) => e.isRateLimited, 'isRateLimited', isTrue)
+                .having(
+                  (e) => e.retryAfter,
+                  'retryAfter',
+                  const Duration(seconds: 45),
+                )
+                .having((e) => e.cause, 'cause', isA<site.SiteHttpException>()),
+          ),
         );
         expect(
           governor.circuitTripReason(retryOrigin),
           RecommendCircuitTripReason.rateLimited,
+        );
+        expect(
+          governor.remainingCooldown(retryOrigin),
+          const Duration(seconds: 45),
         );
       },
     );
@@ -1361,6 +1386,152 @@ void main() {
           outcomes.first.error,
           isA<RecommendGovernorCircuitOpenException>(),
         );
+      },
+    );
+
+    test(
+      'WideDiscoverySession.load surfaces final-slot 429 pause notice and blocks older-stratum probing on transient-failure trip',
+      () async {
+        final profile = positiveProfile(count: 6);
+        final fakeNow = DateTime.utc(2026, 12, 27, 2, 0, 0);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: const Duration(seconds: 30),
+          now: () => fakeNow,
+          sleep: (_) async {},
+        );
+
+        // Case 1: Final batch slot (slot 3) trips 429 -> lastCircuitOpenError
+        // is populated and ensureOlderStratum does not probe deeper pages.
+        const finalSlotOrigin = 'https://final-slot-429.example';
+        final session1 = WideDiscoverySession(profile: profile, seed: 3);
+        final pages1 = <({String tag, int page})>[];
+        await session1.load(
+          (tag, page) async {
+            pages1.add((tag: tag, page: page));
+            if (pages1.length == 3) {
+              throw const site.SiteHttpException(
+                'Too Many Requests',
+                statusCode: 429,
+                retryAfter: Duration(seconds: 15),
+              );
+            }
+            return _page(
+              page: page,
+              maxPage: 10,
+              comics: <ComicSimple>[_comic(9600 + pages1.length)],
+            );
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          ensureOlderStratum: true,
+          olderStratumDelay: Duration.zero,
+          governor: governor,
+          siteOrigin: finalSlotOrigin,
+        );
+        expect(pages1, hasLength(3));
+        expect(pages1.every((p) => p.page == 1), isTrue);
+        expect(session1.lastCircuitOpenError, isNotNull);
+        expect(session1.lastCircuitOpenError!.isRateLimited, isTrue);
+        expect(
+          session1.lastCircuitOpenError!.retryAfter,
+          const Duration(seconds: 15),
+        );
+        expect(
+          session1.lastCircuitOpenError!.cause,
+          isA<site.SiteHttpException>(),
+        );
+        expect(session1.picks, hasLength(2));
+
+        // Case 2: 3rd consecutive transient failure on final slot ->
+        // lastCircuitOpenError is transientFailure and ensureOlderStratum is skipped.
+        const transientOrigin = 'https://transient-slot.example';
+        final session2 = WideDiscoverySession(profile: profile, seed: 4);
+        // Prime 1 prior transient failure on the same origin before load, so
+        // slot 1 succeeds (resetting streak), or prime 2 after slot 1.
+        // Instead, use a governor with transientFailureThreshold = 2:
+        // slot 1 succeeds (maxPage: 10), slot 2 & 3 throw 502 -> trips on slot 3!
+        final governor2 = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          transientFailureThreshold: 2,
+          now: () => fakeNow,
+          sleep: (_) async {},
+        );
+        final pages2 = <({String tag, int page})>[];
+        await session2.load(
+          (tag, page) async {
+            pages2.add((tag: tag, page: page));
+            if (pages2.length >= 2) {
+              throw const site.SiteHttpException(
+                'Bad Gateway',
+                statusCode: 502,
+              );
+            }
+            return _page(
+              page: page,
+              maxPage: 10,
+              comics: <ComicSimple>[_comic(9700 + pages2.length)],
+            );
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          ensureOlderStratum: true,
+          olderStratumDelay: Duration.zero,
+          governor: governor2,
+          siteOrigin: transientOrigin,
+        );
+        expect(pages2, hasLength(3));
+        expect(pages2.every((p) => p.page == 1), isTrue);
+        expect(session2.lastCircuitOpenError, isNotNull);
+        expect(session2.lastCircuitOpenError!.isTransientFailure, isTrue);
+        expect(session2.picks, hasLength(1));
+      },
+    );
+
+    test(
+      'runBudgetedScan keeps requestsUsed counted when a dispatched request trips governor 429',
+      () async {
+        final profile = positiveProfile(count: 6);
+        final session = WideDiscoverySession(profile: profile, seed: 5);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: const Duration(seconds: 60),
+          now: () => DateTime.utc(2026, 12, 27, 3, 0, 0),
+          sleep: (_) async {},
+        );
+        const origin = 'https://scan-429-dispatched.example';
+        var dispatched = 0;
+
+        final progress = await session.runBudgetedScan(
+          (tag, page) async {
+            dispatched++;
+            if (dispatched == 2) {
+              throw const site.SiteHttpException(
+                'Too Many Requests',
+                statusCode: 429,
+                retryAfter: Duration(seconds: 10),
+              );
+            }
+            return _page(
+              page: page,
+              maxPage: 2,
+              comics: <ComicSimple>[_comic(9800 + dispatched)],
+            );
+          },
+          excludedIds: const <int>{},
+          isCurrent: () => true,
+          maxRequests: 6,
+          requestDelay: Duration.zero,
+          governor: governor,
+          siteOrigin: origin,
+          ensureOlderStratum: false,
+        );
+
+        expect(dispatched, 2);
+        expect(progress.requestsUsed, 2);
+        expect(progress.stopReason, WideDiscoveryScanStopReason.rateLimited);
+        expect(progress.rateLimited, isTrue);
+        expect(session.picks.map((p) => p.comic.id), contains(9801));
       },
     );
   });

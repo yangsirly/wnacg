@@ -412,10 +412,15 @@ void main() {
 
       await tester.tap(find.byKey(wideDiscoveryPoolToggleKey));
       await tester.pump();
-      final poolText =
-          tester.widget<Text>(find.byKey(wideDiscoveryPoolListKey)).data ?? '';
-      expect(poolText, isNot(contains('Banned')));
-      expect(poolText, contains('WideA'));
+      expect(find.byKey(wideDiscoveryPoolListKey), findsOneWidget);
+      expect(
+        find.byKey(wideDiscoveryTagSteeringChipKey('Banned')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(wideDiscoveryTagSteeringChipKey('WideA')),
+        findsOneWidget,
+      );
       expect(calls, isEmpty);
 
       await tester.ensureVisible(find.byKey(wideDiscoverySearchButtonKey));

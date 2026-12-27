@@ -280,26 +280,30 @@ Future<void> exportToDir({
 
   await _checkCancelled(cancelToken);
   final isSafDestination = isAndroidSafTreeUri(trimmedFolder);
-  final Directory outDir;
-  if (isSafDestination) {
-    await _verifySafTreeAccess(trimmedFolder);
-    await _checkCancelled(cancelToken);
-    outDir = await _prepareOutputDirectory(
-      p.join(canonicalDataDir, _exportStagingDirName),
-    );
-  } else {
-    outDir = await _prepareOutputDirectory(trimmedFolder);
-  }
-
-  // On-demand cleanup of provably app-owned, OS-lock-verified inactive temp
-  // files left behind by an earlier force-killed export session.
-  await cleanupOrphanExportTempFiles(canonicalDataDir: canonicalDataDir);
-  await _checkCancelled(cancelToken);
-
-  final session = await _ExportSessionLock.acquire(canonicalDataDir);
-  var completedCount = 0;
+  String? safBatchSessionId;
+  _ExportSessionLock? session;
 
   try {
+    final Directory outDir;
+    if (isSafDestination) {
+      safBatchSessionId = await _beginSafBatchExport(trimmedFolder);
+      await _checkCancelled(cancelToken);
+      outDir = await _prepareOutputDirectory(
+        p.join(canonicalDataDir, _exportStagingDirName),
+      );
+    } else {
+      outDir = await _prepareOutputDirectory(trimmedFolder);
+    }
+
+    // On-demand cleanup of provably app-owned, OS-lock-verified inactive temp
+    // files left behind by an earlier force-killed export session.
+    await cleanupOrphanExportTempFiles(canonicalDataDir: canonicalDataDir);
+    await _checkCancelled(cancelToken);
+
+    final activeSession = await _ExportSessionLock.acquire(canonicalDataDir);
+    session = activeSession;
+    var completedCount = 0;
+
     for (final comic in comics) {
       await _checkCancelled(cancelToken, completedCount: completedCount);
 
@@ -311,7 +315,7 @@ Future<void> exportToDir({
       final trackedTemp = await _createTrackedTempExportFile(
         outDir: outDir,
         comicId: comic.id,
-        session: session,
+        session: activeSession,
       );
       var committed = false;
 
@@ -333,7 +337,7 @@ Future<void> exportToDir({
             tempFile: trackedTemp.file,
             outDir: outDir,
             comic: comic,
-            session: session,
+            session: activeSession,
             completedComics: completedCount,
             totalComics: comics.length,
             comicInfoXml: comicInfoXml,
@@ -362,6 +366,7 @@ Future<void> exportToDir({
             exportType: exportType,
             completedCount: completedCount,
             cancelToken: cancelToken,
+            sessionId: safBatchSessionId,
           );
         } else {
           await _commitTempFileToUniqueTarget(
@@ -382,18 +387,29 @@ Future<void> exportToDir({
         }
         await _releaseTrackedTempFile(
           trackedTemp,
-          session: session,
+          session: activeSession,
           removeFromLedger: removeLedgerEntry,
         );
       }
     }
   } on ExportCancelledException catch (error) {
-    if (session.hasPendingLedgerCleanup && !error.hasPendingTempCleanup) {
+    if (session != null &&
+        session.hasPendingLedgerCleanup &&
+        !error.hasPendingTempCleanup) {
       throw ExportCancelledException(error.message, error.completedCount, true);
     }
     rethrow;
   } finally {
-    await session.release();
+    if (safBatchSessionId != null) {
+      try {
+        await safExportBridge.endBatchExport(safBatchSessionId);
+      } catch (_) {
+        // Best-effort SAF batch session cleanup.
+      }
+    }
+    if (session != null) {
+      await session.release();
+    }
   }
 }
 
@@ -570,9 +586,9 @@ String _mimeTypeForExportType(int exportType) {
   }
 }
 
-Future<void> _verifySafTreeAccess(String treeUri) async {
+Future<String?> _beginSafBatchExport(String treeUri) async {
   try {
-    final result = await safExportBridge.checkTreeAccess(treeUri);
+    final result = await safExportBridge.beginBatchExport(treeUri);
     if (!result.accessible) {
       if (result.reason == 'revoked') {
         throw const ExportException(
@@ -583,6 +599,8 @@ Future<void> _verifySafTreeAccess(String treeUri) async {
         'Android SAF export folder is not accessible or writable. Please select a folder again.',
       );
     }
+    final sessionId = result.sessionId?.trim();
+    return sessionId != null && sessionId.isNotEmpty ? sessionId : null;
   } on ExportException {
     rethrow;
   } on PlatformException catch (error) {
@@ -612,6 +630,7 @@ Future<void> _commitTempFileToSafTree({
   required int exportType,
   required int completedCount,
   ExportCancelToken? cancelToken,
+  String? sessionId,
 }) async {
   await _checkCancelled(cancelToken, completedCount: completedCount);
   final transferId =
@@ -629,6 +648,7 @@ Future<void> _commitTempFileToSafTree({
       extension: extension,
       mimeType: _mimeTypeForExportType(exportType),
       transferId: transferId,
+      sessionId: sessionId,
     );
     await _checkCancelled(cancelToken, completedCount: completedCount);
   } on ExportCancelledException {

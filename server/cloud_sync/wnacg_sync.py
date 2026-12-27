@@ -17,6 +17,7 @@ import base64
 import binascii
 import collections
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -26,6 +27,7 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import cast
 
 import site_verify
 
@@ -685,6 +687,7 @@ class App:
                 else ipaddress.ip_network(item, strict=False)
                 for item in trusted_proxies
             )
+        parsed_allowed_origins: tuple[str, ...]
         if allowed_origins is None:
             parsed_allowed_origins = ()
         elif isinstance(allowed_origins, str):
@@ -870,6 +873,7 @@ class _DeadlineFile:
 
 
 class Handler(BaseHTTPRequestHandler):
+    server: SyncHTTPServer
     protocol_version = "HTTP/1.1"
     server_version = "wnacg-sync"
     sys_version = ""
@@ -883,7 +887,10 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         if self.timeout is not None:
             self.connection.settimeout(self.timeout)
-        self.rfile = _DeadlineFile(self.rfile, self.connection, self._active_deadline)
+        self.rfile = cast(
+            io.BufferedIOBase,
+            _DeadlineFile(self.rfile, self.connection, self._active_deadline),
+        )
 
     def _active_deadline(self) -> float | None:
         if self._body_deadline is not None:

@@ -1,14 +1,19 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/configs/login_state.dart' as login_config;
 
 import '../discover/discover_access.dart';
 import '../discover/discover_filter.dart';
 import '../discover/discover_matcher.dart';
 import '../discover/discover_models.dart';
 import '../discover/discover_store.dart';
+import '../discover/feed_exclusions.dart' show discoverFeedRuleCache;
+import 'comic_tag_cache.dart';
 import 'recommend_store.dart' show recommendAccountScopeId;
 
 class _PreparedBridgedRule {
@@ -330,6 +335,10 @@ class BridgedDiscoverExclusions {
 
   bool get isEmpty => !active || excludeRules.isEmpty;
   bool get hasExclusions => active && excludeRules.isNotEmpty;
+  bool get needsCompletionMetadata =>
+      hasExclusions &&
+      (_preparedExcludes.matchesCompleted ||
+          _preparedExceptions.matchesCompleted);
 
   /// Evaluates whether a discovery candidate should be hidden by bridged
   /// Discover exclusion rules while honoring [DiscoverRuleTarget] and
@@ -486,6 +495,36 @@ class BridgedDiscoverExclusions {
   }
 }
 
+class _DiscoverBridgeSignal {
+  final String origin;
+  final String accountScope;
+  final bool discoverEnabled;
+  final int ruleCacheVersion;
+
+  const _DiscoverBridgeSignal({
+    required this.origin,
+    required this.accountScope,
+    required this.discoverEnabled,
+    required this.ruleCacheVersion,
+  });
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    return other is _DiscoverBridgeSignal &&
+        other.origin == origin &&
+        other.accountScope == accountScope &&
+        other.discoverEnabled == discoverEnabled &&
+        other.ruleCacheVersion == ruleCacheVersion;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(origin, accountScope, discoverEnabled, ruleCacheVersion);
+}
+
 /// Read-only local bridge loading active account-scoped Discover exclusion and
 /// keep-exception rules into personalized discovery (`RecommendDiscoveryScreen`).
 ///
@@ -495,7 +534,7 @@ class BridgedDiscoverExclusions {
 /// - Zero network requests.
 /// - Respects `discoverEnabled`, account scope, and site origin boundaries so
 ///   rules from another account scope never leak.
-class DiscoverExclusionBridge {
+class DiscoverExclusionBridge extends ChangeNotifier {
   final DiscoverRuleRepository Function() _ruleRepositoryReader;
   final bool Function() _discoverEnabledReader;
   final Future<void> Function() _ensureDiscoverEnabledLoaded;
@@ -503,6 +542,18 @@ class DiscoverExclusionBridge {
   final String Function() _originReader;
   final DiscoverMatcherProvider _matcherProvider;
   final DiscoverFilterMetadataIndex _metadataIndex;
+  final DiscoverHistoryBatchReader _readHistory;
+  final ComicTagCache _tagCache;
+  final int _maxCompletionCacheEntries;
+  final bool _subscribeGlobalEvents;
+
+  final LinkedHashMap<String, bool> _completionCache =
+      LinkedHashMap<String, bool>();
+  String _completionCacheOrigin = '';
+  String _completionCacheAccountScope = '';
+  _DiscoverBridgeSignal? _lastSignal;
+  bool _listenersAttached = false;
+  bool _disposed = false;
 
   DiscoverExclusionBridge({
     DiscoverRuleRepository? ruleRepository,
@@ -513,7 +564,12 @@ class DiscoverExclusionBridge {
     String Function()? originReader,
     DiscoverMatcherProvider? matcherProvider,
     DiscoverFilterMetadataIndex? metadataIndex,
-  }) : _ruleRepositoryReader =
+    DiscoverHistoryBatchReader? readHistory,
+    ComicTagCache? tagCache,
+    int maxCompletionCacheEntries = 300,
+    bool subscribeGlobalEvents = true,
+  }) : assert(maxCompletionCacheEntries > 0),
+       _ruleRepositoryReader =
            ruleRepositoryReader ??
            (ruleRepository != null
                ? () => ruleRepository
@@ -527,7 +583,208 @@ class DiscoverExclusionBridge {
            (() => recommendAccountScopeId(account.activeAccountScope())),
        _originReader = originReader ?? currentDiscoverOrigin,
        _matcherProvider = matcherProvider ?? discoverMatcherProvider,
-       _metadataIndex = metadataIndex ?? discoverFilterMetadata;
+       _metadataIndex = metadataIndex ?? discoverFilterMetadata,
+       _readHistory = readHistory ?? readDiscoverHistoryBatch,
+       _tagCache = tagCache ?? sharedComicTagCache,
+       _maxCompletionCacheEntries = maxCompletionCacheEntries,
+       _subscribeGlobalEvents = subscribeGlobalEvents {
+    _attachListeners();
+  }
+
+  /// Reactive listenable emitting whenever Discover enablement, cached rules,
+  /// or account/origin session scope change.
+  Listenable get changes => this;
+
+  void _attachListeners() {
+    if (_listenersAttached || !_subscribeGlobalEvents) {
+      return;
+    }
+    _listenersAttached = true;
+    _lastSignal = _captureSignal();
+    discoverEnabled.addListener(_onGlobalRuleOrToggleEvent);
+    discoverFeedRuleCache.version.addListener(_onGlobalRuleOrToggleEvent);
+    login_config.loginEvent.addListener(_onSessionEvent);
+    host_config.hostEvent.addListener(_onSessionEvent);
+  }
+
+  _DiscoverBridgeSignal _captureSignal() => _DiscoverBridgeSignal(
+    origin: _originReader(),
+    accountScope: _accountScopeReader(),
+    discoverEnabled: _discoverEnabledReader(),
+    ruleCacheVersion: discoverFeedRuleCache.version.value,
+  );
+
+  void _notifySafe() {
+    if (_disposed) {
+      return;
+    }
+    notifyListeners();
+  }
+
+  void _onGlobalRuleOrToggleEvent() {
+    if (_disposed) {
+      return;
+    }
+    final next = _captureSignal();
+    if (!next.discoverEnabled) {
+      _completionCache.clear();
+    } else {
+      _clearCompletionCacheIfScopeChanged(next.origin, next.accountScope);
+    }
+    if (next == _lastSignal) {
+      return;
+    }
+    _lastSignal = next;
+    _notifySafe();
+  }
+
+  void _onSessionEvent() {
+    if (_disposed) {
+      return;
+    }
+    final next = _captureSignal();
+    _clearCompletionCacheIfScopeChanged(next.origin, next.accountScope);
+    if (next == _lastSignal) {
+      return;
+    }
+    _lastSignal = next;
+    _notifySafe();
+  }
+
+  void _clearCompletionCacheIfScopeChanged(
+    String normalizedOrigin,
+    String accountScope,
+  ) {
+    if (_completionCacheOrigin != normalizedOrigin ||
+        _completionCacheAccountScope != accountScope) {
+      _completionCache.clear();
+      _completionCacheOrigin = normalizedOrigin;
+      _completionCacheAccountScope = accountScope;
+    }
+  }
+
+  /// Clears all locally hydrated reading-completion entries.
+  void clearCompletionCache() {
+    _completionCache.clear();
+    _completionCacheOrigin = '';
+    _completionCacheAccountScope = '';
+  }
+
+  /// Returns the locally hydrated completion state for [workId] under [origin],
+  /// or `null` when unknown or outside the active origin/account scope.
+  bool? lookupCompleted(String origin, int workId) {
+    if (workId <= 0 || origin.isEmpty) {
+      return null;
+    }
+    final normalizedOrigin = normalizeDiscoverOrigin(origin);
+    final currentScope = _accountScopeReader();
+    if (_completionCacheOrigin != normalizedOrigin ||
+        _completionCacheAccountScope != currentScope) {
+      return null;
+    }
+    return _completionCache['$normalizedOrigin#$workId'];
+  }
+
+  /// Hydrates bounded local reading-completion evidence for [comics] via
+  /// [readDiscoverHistoryBatch] strictly when [exclusions.needsCompletionMetadata]
+  /// is `true`. Performs zero SQL queries when no completion rule is active.
+  Future<void> hydrateCompletionForComics({
+    required String origin,
+    required Iterable<ComicSimple> comics,
+    required BridgedDiscoverExclusions exclusions,
+    ComicTagCache? tagCache,
+  }) async {
+    if (_disposed || !exclusions.needsCompletionMetadata || origin.isEmpty) {
+      return;
+    }
+    final normalizedOrigin = normalizeDiscoverOrigin(origin);
+    final scopeBefore = _accountScopeReader();
+    final originBefore = _originReader();
+    _clearCompletionCacheIfScopeChanged(normalizedOrigin, scopeBefore);
+
+    final candidatesById = <int, ComicSimple>{};
+    for (final comic in comics) {
+      if (comic.id > 0 &&
+          !candidatesById.containsKey(comic.id) &&
+          !_completionCache.containsKey('$normalizedOrigin#${comic.id}')) {
+        candidatesById[comic.id] = comic;
+        if (candidatesById.length >= 300) {
+          break;
+        }
+      }
+    }
+    if (candidatesById.isEmpty) {
+      return;
+    }
+
+    Map<int, DiscoverReadingEvidence> history;
+    try {
+      history = await _readHistory(
+        normalizedOrigin,
+        candidatesById.keys.toList(growable: false),
+      );
+    } catch (_) {
+      // Unknown or unavailable SQLite degrades safely without hiding works.
+      return;
+    }
+    if (_disposed ||
+        _accountScopeReader() != scopeBefore ||
+        _originReader() != originBefore) {
+      clearCompletionCache();
+      return;
+    }
+
+    final effectiveTagCache = tagCache ?? _tagCache;
+    for (final entry in candidatesById.entries) {
+      final workId = entry.key;
+      final comic = entry.value;
+      final progress = history[workId];
+      final indexed =
+          _metadataIndex.forOriginAndId(normalizedOrigin, workId) ??
+          (normalizedOrigin != origin
+              ? _metadataIndex.forOriginAndId(origin, workId)
+              : null);
+      final cached = effectiveTagCache.lookupEntry(origin, workId);
+      final total =
+          progress?.totalPages ??
+          indexed?.totalPages ??
+          cached?.pageCount ??
+          comic.pageCount;
+      final comicTitle = comic.title.trim().toLowerCase();
+      final sameKnownTitle =
+          progress != null &&
+          comicTitle.isNotEmpty &&
+          progress.title.trim().toLowerCase() == comicTitle;
+      final completed = sameKnownTitle && total != null && total >= 2
+          ? progress.lastPage >= total - 1
+          : null;
+      final key = '$normalizedOrigin#$workId';
+      _completionCache.remove(key);
+      if (completed != null) {
+        _completionCache[key] = completed;
+      }
+    }
+    while (_completionCache.length > _maxCompletionCacheEntries) {
+      _completionCache.remove(_completionCache.keys.first);
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) {
+      return;
+    }
+    _disposed = true;
+    if (_listenersAttached) {
+      _listenersAttached = false;
+      discoverEnabled.removeListener(_onGlobalRuleOrToggleEvent);
+      discoverFeedRuleCache.version.removeListener(_onGlobalRuleOrToggleEvent);
+      login_config.loginEvent.removeListener(_onSessionEvent);
+      host_config.hostEvent.removeListener(_onSessionEvent);
+    }
+    _completionCache.clear();
+    super.dispose();
+  }
 
   void _clearDiscoverMetadata() {
     for (final source in DiscoverSource.values) {
@@ -569,21 +826,24 @@ class DiscoverExclusionBridge {
     final scopeBefore = _accountScopeReader();
     final originBefore = _originReader();
     final repo = _ruleRepositoryReader();
+    final loadedRuleSets =
+        await Future.wait<DiscoverRuleSet>(<Future<DiscoverRuleSet>>[
+          for (final source in DiscoverSource.values)
+            Future<DiscoverRuleSet>.sync(
+              () => repo.load(source),
+            ).catchError((Object _) => DiscoverRuleSet.empty),
+        ]);
     final combined = <DiscoverRule>[];
     final perSourceRuleSets = <DiscoverSource, DiscoverRuleSet>{};
-    for (final source in DiscoverSource.values) {
+    for (var i = 0; i < DiscoverSource.values.length; i++) {
+      final source = DiscoverSource.values[i];
       final sourceRules = <DiscoverRule>[];
-      try {
-        final ruleSet = await repo.load(source);
-        for (final rule in ruleSet.rules) {
-          if (rule.kind == DiscoverRuleKind.exclude ||
-              rule.kind == DiscoverRuleKind.keepException) {
-            sourceRules.add(rule);
-            combined.add(rule);
-          }
+      for (final rule in loadedRuleSets[i].rules) {
+        if (rule.kind == DiscoverRuleKind.exclude ||
+            rule.kind == DiscoverRuleKind.keepException) {
+          sourceRules.add(rule);
+          combined.add(rule);
         }
-      } catch (_) {
-        // Storage corruption or missing KV for one source degrades safely.
       }
       perSourceRuleSets[source] = DiscoverRuleSet(sourceRules);
     }
@@ -629,8 +889,16 @@ class DiscoverExclusionBridge {
 
 DiscoverExclusionBridge discoverExclusionBridge = DiscoverExclusionBridge();
 
+/// Replaces the global [discoverExclusionBridge] for isolated tests.
+@visibleForTesting
+void configureDiscoverExclusionBridgeForTest(DiscoverExclusionBridge bridge) {
+  discoverExclusionBridge.dispose();
+  discoverExclusionBridge = bridge;
+}
+
 /// Restores the default [discoverExclusionBridge] after tests.
 @visibleForTesting
 void resetDiscoverExclusionBridgeForTest() {
+  discoverExclusionBridge.dispose();
   discoverExclusionBridge = DiscoverExclusionBridge();
 }

@@ -593,7 +593,13 @@ void main() {
       expect(recommend.contains('soft'), isTrue);
       expect(recommend.contains('"42"'), isTrue);
       final folder = exported.buckets['recommend_folder']!['styles'] as Map;
-      expect(folder['default'], <int>[4, 5, 6]);
+      expect(folder['default'], <String, Object?>{
+        'ids': <int>[4, 5, 6],
+        'fid': 1,
+        'at': 0,
+        'miss': 0,
+        'whole': true,
+      });
       expect(folder.containsKey('s1'), isFalse);
       expect(recommend.contains('"8"') || recommend.contains('8'), isTrue);
       final history = exported.buckets['history']!['items'] as List;
@@ -777,19 +783,34 @@ void main() {
         'recommend_folder',
         <String, Object?>{
           'v': 1,
-          'styles': <String, List<int>>{
-            'default': <int>[3, 1],
+          'styles': <String, Object?>{
+            'default': <String, Object?>{
+              'ids': <int>[3, 1],
+              'fid': 10,
+              'at': 100,
+              'miss': 0,
+              'whole': true,
+            },
           },
         },
         <String, Object?>{
           'v': 1,
-          'styles': <String, List<int>>{
-            'default': <int>[2, 1, 4],
+          'styles': <String, Object?>{
+            'default': <String, Object?>{
+              'ids': <int>[2, 1, 4],
+              'fid': 10,
+              'at': 200,
+              'miss': 0,
+              'whole': true,
+            },
           },
         },
         limits: const CloudSyncMergeLimits(maxFolderIdsPerStyle: 2),
       );
-      expect((folders.document['styles'] as Map)['default'], <int>[1, 3]);
+      final mergedFolder =
+          (folders.document['styles'] as Map)['default'] as Map;
+      expect(mergedFolder['ids'], <int>[1, 2]);
+      expect(mergedFolder['at'], 200);
       expect(folders.warnings, isNotEmpty);
 
       final listsResult = mergeCloudSyncBucket(
@@ -2205,7 +2226,8 @@ void main() {
             (call) => call.method == 'PUT' && call.path.endsWith('/recommend'),
           )
           .toList();
-      expect(puts.map((call) => call.ifMatch), <String>['3', '7']);
+      // Pull-before-push fetches remote rev 7 and merges before pushing with If-Match: 7.
+      expect(puts.map((call) => call.ifMatch), <String>['7']);
       expect(puts.last.authorization, 'Bearer sync-token-1');
       final session = rig.server.calls.singleWhere(
         (call) => call.method == 'POST' && call.path.endsWith('/v1/session'),
@@ -2713,13 +2735,14 @@ void main() {
         expect(secrets.readCounts[cloudSyncTokenName], 1);
 
         // Second syncNow with existing token and 1 modified bucket:
-        // 1 batched sealDocuments call + 1 putBucket response decode.
+        // 8 rev-check getBucket response decodes (0 decryptions since revs match)
+        // + 1 batched sealDocuments call + 1 putBucket response decode.
         local.properties['showViewedMark'] = 'false';
         runnerCalls = 0;
         secrets.resetCounts();
         await controller.syncNow();
         expect(controller.error, isNull);
-        expect(runnerCalls, 2);
+        expect(runnerCalls, 10);
         expect(secrets.readCounts[cloudSyncTokenName], 1);
 
         // restoreFromCloud with uploadMerged=true:

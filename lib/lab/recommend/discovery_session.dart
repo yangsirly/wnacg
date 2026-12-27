@@ -999,13 +999,15 @@ List<DiscoveryPick> _demotePriorSeenByTier(
 }
 
 /// Formats a concise match reason using ONLY the matched tags present in
-/// [matchedTags] and matched watched artists in [matchedCreators]; never
-/// invents or infers unseen tags.
+/// [matchedTags], matched watched artists in [matchedCreators], and optional
+/// [rankingMetadata] (classic age tier, deep-stratum promotion, and
+/// age-adjusted favorite quality); never invents or infers unseen tags.
 String formatDiscoveryMatchReason(
   List<String> matchedTags, {
   List<String> matchedCreators = const <String>[],
   TagPreferenceProfile? profile,
   bool detailEnriched = false,
+  DiscoveryRankingMetadata? rankingMetadata,
 }) {
   final uniqueCreators = <String>[];
   final seenCreators = <String>{};
@@ -1025,25 +1027,49 @@ String formatDiscoveryMatchReason(
     if (key.isEmpty || !seen.add(key)) continue;
     unique.add(trimmed);
   }
-  final String? creatorReason;
-  if (uniqueCreators.isEmpty) {
-    creatorReason = null;
-  } else {
+  final parts = <String>[];
+  if (uniqueCreators.isNotEmpty) {
     final shown = uniqueCreators.take(2).join('、');
     final suffix = uniqueCreators.length > 2 ? ' 等' : '';
-    creatorReason = '关注画师：$shown$suffix';
+    parts.add('关注画师：$shown$suffix');
   }
-  if (unique.isEmpty) {
-    if (creatorReason != null) {
-      return creatorReason;
+  if (unique.isNotEmpty) {
+    parts.add(
+      unique.length == 1
+          ? (detailEnriched ? '命中偏好标签：${unique.first}' : '来自标签：${unique.first}')
+          : '同时命中 ${unique.length} 个标签：${unique.join('、')}',
+    );
+  }
+  if (rankingMetadata != null) {
+    final tierCue = formatDiscoveryClassicTierCue(rankingMetadata);
+    if (tierCue != null) {
+      parts.add(tierCue);
     }
+    if (rankingMetadata.hasFavoriteBoost) {
+      final favCount = rankingMetadata.resolvedFavoriteCount;
+      parts.add(favCount != null ? '高收藏口碑（$favCount收藏）' : '高收藏口碑');
+    }
+  }
+  if (parts.isEmpty) {
     return detailEnriched ? '详情已核验（暂无正向偏好命中）' : '来自所选标签页';
   }
-  final tagReason = unique.length == 1
-      ? (detailEnriched ? '命中偏好标签：${unique.first}' : '来自标签：${unique.first}')
-      : '同时命中 ${unique.length} 个标签：${unique.join('、')}';
-  if (creatorReason != null) {
-    return '$creatorReason · $tagReason';
+  return parts.join(' · ');
+}
+
+/// Formats a concise classic-tier or deep-stratum cue for [metadata], or
+/// `null` when the pick has no classic/deep promotion cue to show.
+String? formatDiscoveryClassicTierCue(DiscoveryRankingMetadata metadata) {
+  if (metadata.classicAgeTier >= 3) {
+    return '经典老作';
   }
-  return tagReason;
+  if (metadata.classicAgeTier == 2) {
+    return '年度佳作';
+  }
+  if (metadata.classicAgeTier == 1) {
+    return '往期推荐';
+  }
+  if (metadata.promotedAsDeep) {
+    return '深页精选';
+  }
+  return null;
 }

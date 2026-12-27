@@ -9,6 +9,7 @@ import 'discover_models.dart';
 /// publication's completion status. Null is unknown and must never hide a work.
 class DiscoverDetailMetadata {
   final List<String> tags;
+  final String title;
   final String uploaderName;
   final String uploaderUid;
   final int? totalPages;
@@ -16,6 +17,7 @@ class DiscoverDetailMetadata {
 
   const DiscoverDetailMetadata({
     this.tags = const <String>[],
+    this.title = '',
     this.uploaderName = '',
     this.uploaderUid = '',
     this.totalPages,
@@ -101,6 +103,7 @@ class DiscoverFilterMetadataIndex {
       tags: List<String>.unmodifiable(
         metadata.tags.take(32).map(bounded).where((value) => value.isNotEmpty),
       ),
+      title: bounded(metadata.title),
       uploaderName: bounded(metadata.uploaderName),
       uploaderUid: bounded(metadata.uploaderUid),
       totalPages: metadata.totalPages,
@@ -226,29 +229,39 @@ Future<Map<String, DiscoverDetailMetadata>> loadDiscoverFilterMetadata({
         .toSet()
         .toList();
     if (ids.isNotEmpty) {
+      final tasks = <Future<void>>[];
       if (needsCompleted) {
-        try {
-          history = await readHistory(origin, ids);
-        } catch (_) {
-          // Unknown is not completed. Existing title/tag rules still apply.
-        }
+        tasks.add(() async {
+          try {
+            history = await readHistory(origin, ids);
+          } catch (_) {
+            // Unknown is not completed. Existing title/tag rules still apply.
+          }
+        }());
       }
       if (needsTagCache) {
-        try {
-          final cache = tagCache ?? sharedComicTagCache;
-          final hits = await cache.lookupEntryBatchAsync(origin, ids);
-          for (final entry in hits.entries) {
-            final p = entry.value.pageCount;
-            if (p != null && p > 0) {
-              cachedPages[entry.key] = p;
+        tasks.add(() async {
+          try {
+            final cache = tagCache ?? sharedComicTagCache;
+            final hits = await cache.lookupEntryBatchAsync(origin, ids);
+            for (final entry in hits.entries) {
+              final p = entry.value.pageCount;
+              if (p != null && p > 0) {
+                cachedPages[entry.key] = p;
+              }
+              if (entry.value.tags.isNotEmpty) {
+                cachedTags[entry.key] = entry.value.tags;
+              }
             }
-            if (entry.value.tags.isNotEmpty) {
-              cachedTags[entry.key] = entry.value.tags;
-            }
+          } catch (_) {
+            // Persisted tag/page-count fallback is best-effort; unknown stays null.
           }
-        } catch (_) {
-          // Persisted tag/page-count fallback is best-effort; unknown stays null.
-        }
+        }());
+      }
+      if (tasks.length == 1) {
+        await tasks.first;
+      } else {
+        await Future.wait<void>(tasks);
       }
     }
   }

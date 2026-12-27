@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/appearance.dart';
 import 'package:wnacg/configs/config_reload.dart';
 import 'package:wnacg/configs/host.dart';
@@ -234,6 +235,139 @@ void main() {
         await teardownStorage();
       }
     });
+
+    test(
+      'resolveReaderPageCustomColorFilter handles disabled, zero alpha, and all 6 blend modes',
+      () {
+        expect(
+          resolveReaderPageCustomColorFilter(
+            enabled: false,
+            r: 255,
+            g: 200,
+            b: 120,
+            a: 80,
+            blendMode: ReaderCustomColorBlendMode.multiply,
+          ),
+          isNull,
+        );
+        expect(
+          resolveReaderPageCustomColorFilter(
+            enabled: true,
+            r: 255,
+            g: 200,
+            b: 120,
+            a: 0,
+            blendMode: ReaderCustomColorBlendMode.srcOver,
+          ),
+          isNull,
+        );
+
+        for (final mode in ReaderCustomColorBlendMode.values) {
+          final filter = resolveReaderPageCustomColorFilter(
+            enabled: true,
+            r: 255,
+            g: 210,
+            b: 150,
+            a: 64,
+            blendMode: mode,
+          );
+          expect(
+            filter,
+            equals(
+              ColorFilter.mode(
+                const Color.fromARGB(64, 255, 210, 150),
+                mode.blendMode,
+              ),
+            ),
+          );
+        }
+      },
+    );
+
+    test(
+      'persists custom RGBA filter, clamps corrupt values, and resets cleanly',
+      () async {
+        await setupFreshStorage();
+        try {
+          await setReaderFilterCustomEnabled(true);
+          await commitReaderFilterCustomRgba(r: 120, g: 80, b: 40, a: 96);
+          await setReaderFilterCustomBlendMode(
+            ReaderCustomColorBlendMode.overlay,
+          );
+
+          readerFilterCustomEnabledNotifier.value = false;
+          readerFilterCustomRedNotifier.value = 0;
+          readerFilterCustomGreenNotifier.value = 0;
+          readerFilterCustomBlueNotifier.value = 0;
+          readerFilterCustomAlphaNotifier.value = 0;
+          readerFilterCustomBlendModeNotifier.value =
+              ReaderCustomColorBlendMode.srcOver;
+
+          await initReaderColorFilter();
+          expect(readerFilterCustomEnabled, isTrue);
+          expect(readerFilterCustomRed, 120);
+          expect(readerFilterCustomGreen, 80);
+          expect(readerFilterCustomBlue, 40);
+          expect(readerFilterCustomAlpha, 96);
+          expect(
+            readerFilterCustomBlendMode,
+            ReaderCustomColorBlendMode.overlay,
+          );
+          expect(hasActiveReaderColorFilter, isTrue);
+
+          // Corrupt / out-of-range stored values clamp safely or fall back.
+          await methods.saveProperty(
+            k: readerFilterCustomRedProperty,
+            v: '999',
+          );
+          await methods.saveProperty(
+            k: readerFilterCustomGreenProperty,
+            v: '-20',
+          );
+          await methods.saveProperty(
+            k: readerFilterCustomBlueProperty,
+            v: 'corrupt',
+          );
+          await methods.saveProperty(
+            k: readerFilterCustomAlphaProperty,
+            v: '300',
+          );
+          await methods.saveProperty(
+            k: readerFilterCustomBlendModeProperty,
+            v: 'invalidMode',
+          );
+
+          await initReaderColorFilter();
+          expect(readerFilterCustomRed, 255);
+          expect(readerFilterCustomGreen, 0);
+          expect(readerFilterCustomBlue, readerFilterCustomBlueDefault);
+          expect(readerFilterCustomAlpha, 255);
+          expect(
+            readerFilterCustomBlendMode,
+            ReaderCustomColorBlendMode.srcOver,
+          );
+
+          // Reset custom RGBA restores defaults.
+          await resetReaderFilterCustomRgba();
+          expect(readerFilterCustomRed, readerFilterCustomRedDefault);
+          expect(readerFilterCustomGreen, readerFilterCustomGreenDefault);
+          expect(readerFilterCustomBlue, readerFilterCustomBlueDefault);
+          expect(readerFilterCustomAlpha, readerFilterCustomAlphaDefault);
+          expect(
+            readerFilterCustomBlendMode,
+            readerFilterCustomBlendModeDefault,
+          );
+
+          // resetReaderColorFilters disables custom filter too.
+          await resetReaderColorFilters();
+          expect(readerFilterCustomEnabled, isFalse);
+          expect(hasActiveReaderColorFilter, isFalse);
+          expect(resolveReaderPageCustomColorFilter(), isNull);
+        } finally {
+          await teardownStorage();
+        }
+      },
+    );
   });
 
   group('Android brightness lifecycle and UI controls', () {
@@ -369,6 +503,113 @@ void main() {
 
           expect(hasActiveReaderColorFilter, isFalse);
           expect(resolveReaderPageColorFilter(), isNull);
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+          await teardownStorage(tester);
+        }
+      },
+    );
+
+    testWidgets(
+      'custom RGBA card in Display tab updates filter, blend mode, resets, and keeps reader chrome untinted',
+      (tester) async {
+        await setupFreshStorage(tester);
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        try {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(methodsChannel, (call) async => null);
+          await tester.pumpWidget(
+            MaterialApp(
+              home: ComicReaderScreen(
+                comic: _sampleComic(803),
+                fullScreenOnInit: false,
+                loadResult: () async => _samplePages(),
+              ),
+            ),
+          );
+          await _flushIo(tester);
+          await tester.pumpAndSettle();
+
+          await tester.tap(find.byTooltip('更多'));
+          await tester.pumpAndSettle();
+
+          final customSwitch = find.byKey(
+            const ValueKey<String>(
+              'reader_setting_custom_color_filter_enabled',
+            ),
+          );
+          await _scrollSettingsUntilVisible(tester, customSwitch);
+          await tester.tap(customSwitch);
+          await _flushIo(tester);
+          await tester.pumpAndSettle();
+
+          expect(readerFilterCustomEnabled, isTrue);
+          expect(
+            find.byKey(
+              const ValueKey<String>('reader_setting_custom_color_filter_card'),
+            ),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey<String>('reader_custom_color_filter_r')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey<String>('reader_custom_color_filter_g')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey<String>('reader_custom_color_filter_b')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey<String>('reader_custom_color_filter_a')),
+            findsOneWidget,
+          );
+
+          final multiplyChip = find.byKey(
+            const ValueKey<String>('reader_custom_color_blend_multiply'),
+          );
+          await _scrollSettingsUntilVisible(tester, multiplyChip);
+          await tester.tap(multiplyChip);
+          await _flushIo(tester);
+          await tester.pumpAndSettle();
+
+          expect(
+            readerFilterCustomBlendMode,
+            ReaderCustomColorBlendMode.multiply,
+          );
+          expect(resolveReaderPageCustomColorFilter(), isNotNull);
+
+          // Reader chrome (AppBar / bottom bar) must remain untinted (no ColorFiltered ancestor).
+          expect(
+            find.ancestor(
+              of: find.byType(AppBar),
+              matching: find.byType(ColorFiltered),
+            ),
+            findsNothing,
+          );
+          expect(
+            find.ancestor(
+              of: find.byKey(const ValueKey<String>('reader_bottom_bar')),
+              matching: find.byType(ColorFiltered),
+            ),
+            findsNothing,
+          );
+
+          final resetBtn = find.byKey(
+            const ValueKey<String>('reader_custom_color_filter_reset'),
+          );
+          await _scrollSettingsUntilVisible(tester, resetBtn);
+          await tester.tap(resetBtn);
+          await _flushIo(tester);
+          await tester.pumpAndSettle();
+
+          expect(
+            readerFilterCustomBlendMode,
+            ReaderCustomColorBlendMode.srcOver,
+          );
+          expect(readerFilterCustomRed, readerFilterCustomRedDefault);
         } finally {
           debugDefaultTargetPlatformOverride = null;
           await teardownStorage(tester);

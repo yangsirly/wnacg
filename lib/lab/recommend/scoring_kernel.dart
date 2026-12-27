@@ -30,6 +30,36 @@ const double recommendGeneralityLogAlpha = 0.10;
 /// Lower bound for observed tag `maxPage` generality multipliers.
 const double recommendGeneralityFactorFloor = 0.55;
 
+/// Base fallback weight for non-disliked, non-excluded `profile.orderedTags`
+/// entries when no non-zero affinity score exists. Strictly below 1 opened read
+/// (`0.003`).
+const double recommendOrderedTagFallbackBase = 0.002;
+
+/// Rank decay factor for ordered-tag fallback weights.
+const double recommendOrderedTagFallbackDecay = 0.25;
+
+/// Computes the deterministic quantized fallback weight for an entry in
+/// `profile.orderedTags` at 0-based [orderedRank].
+///
+/// Returns `0.0` when [orderedRank] is null or negative, when [isExcluded] is
+/// `true`, or when [explicitContribution] `< 0.0`.
+double computeOrderedTagFallbackWeight(
+  int? orderedRank, {
+  bool isExcluded = false,
+  double explicitContribution = 0.0,
+}) {
+  if (orderedRank == null ||
+      orderedRank < 0 ||
+      isExcluded ||
+      explicitContribution < 0.0) {
+    return 0.0;
+  }
+  return quantizeRecommendScore(
+    recommendOrderedTagFallbackBase /
+        (1.0 + recommendOrderedTagFallbackDecay * orderedRank),
+  );
+}
+
 /// Computes deterministic local rarity (IDF-like) multipliers in `[0.55, 1.0]`
 /// from surviving candidate-pool document frequencies.
 ///

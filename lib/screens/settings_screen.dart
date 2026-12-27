@@ -28,6 +28,7 @@ import '../configs/download_read_auto_clean.dart';
 import '../configs/feed_network.dart';
 import '../configs/full_screen_page_number.dart';
 import '../configs/image_cache_clean.dart';
+import '../configs/image_cache_limit.dart';
 import '../configs/login_state.dart';
 import '../configs/numeric_search_source.dart';
 import '../configs/pager_column_number.dart';
@@ -294,7 +295,7 @@ class SettingsScreen extends StatelessWidget {
             tileKey: settingsLabEntryKey,
             icon: Icons.science_outlined,
             title: '实验室',
-            subtitle: '发现筛选与画师关注等可选实验功能',
+            subtitle: '发现筛选、画师关注与阅读统计等可选实验功能',
             onTap: () => _openLab(context),
           ),
           _SettingsHubTile(
@@ -540,6 +541,10 @@ class _SettingsCategoryScreenState extends State<SettingsCategoryScreen> {
           _slot(
             'storage_image_cache_clean',
             imageCacheCleanSetting(controller: _imageCacheController!),
+          ),
+          _slot(
+            'storage_image_cache_limit',
+            imageCacheLimitSetting(controller: _imageCacheController!),
           ),
           _slot('storage_view_log_clean', viewLogCleanSetting()),
           _slot('storage_auto_clean', autoCleanSetting()),

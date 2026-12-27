@@ -25,55 +25,6 @@ const Key discoverOpenRecommendDiscoveryActionKey = Key(
 
 enum _DiscoverViewTab { filtered, subscriptions, rules }
 
-class _RecommendPreferenceSignature {
-  final bool isEnabled;
-  final int styleEpoch;
-  final Object? storageIssue;
-  final Object storedState;
-  final Object? ranking;
-
-  const _RecommendPreferenceSignature({
-    required this.isEnabled,
-    required this.styleEpoch,
-    required this.storageIssue,
-    required this.storedState,
-    required this.ranking,
-  });
-
-  factory _RecommendPreferenceSignature.capture() {
-    final snapshot = labTagRecommendController.snapshot;
-    return _RecommendPreferenceSignature(
-      isEnabled: snapshot.isEnabled,
-      styleEpoch: labTagRecommendController.styleEpoch,
-      storageIssue: snapshot.storageIssue,
-      storedState: snapshot.stored,
-      ranking: snapshot.ranking,
-    );
-  }
-
-  @override
-  bool operator ==(Object other) {
-    if (identical(this, other)) {
-      return true;
-    }
-    return other is _RecommendPreferenceSignature &&
-        other.isEnabled == isEnabled &&
-        other.styleEpoch == styleEpoch &&
-        identical(other.storageIssue, storageIssue) &&
-        identical(other.storedState, storedState) &&
-        identical(other.ranking, ranking);
-  }
-
-  @override
-  int get hashCode => Object.hash(
-    isEnabled,
-    styleEpoch,
-    identityHashCode(storageIssue),
-    identityHashCode(storedState),
-    identityHashCode(ranking),
-  );
-}
-
 class _DiscoverRecommendationEntry {
   final DiscoverEvaluatedItem evaluated;
   final DiscoverRecommendation recommendation;
@@ -99,6 +50,8 @@ class DiscoverScreen extends StatefulWidget {
 class _DiscoverScreenState extends State<DiscoverScreen> {
   late final DiscoverViewEvaluation _viewEvaluation =
       widget.viewEvaluationForTest ?? DiscoverViewEvaluation();
+  late final RecommendPreferenceBridge _preferenceBridge =
+      recommendPreferenceBridge;
   DiscoverSource _source = DiscoverSource.updates;
   _DiscoverViewTab _tab = _DiscoverViewTab.filtered;
   // Opt-in, screen-local results; null restores the unchanged current tab.
@@ -147,8 +100,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   BridgedRecommendPreferences _bridgedPreferences =
       BridgedRecommendPreferences.empty;
   bool _bridgedPreferencesLoaded = false;
-  _RecommendPreferenceSignature? _lastRecommendSignature;
   int _bridgedLoadGen = 0;
+  int _lastAppliedBridgedGen = 0;
   bool _savingFeedExclusions = false;
 
   @override
@@ -166,10 +119,9 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     if (updatesSnap.isEmpty && rankSnap.isNotEmpty) {
       _source = DiscoverSource.rank;
     }
-    _lastRecommendSignature = _RecommendPreferenceSignature.capture();
     discoverStore.addListener(_onStoreChanged);
     discoverFeedExclusionsOptIn.addListener(_onFeedExclusionsChanged);
-    labTagRecommendController.addListener(_onRecommendChanged);
+    _preferenceBridge.addListener(_onPreferenceBridgeChanged);
     creatorWatchController.addListener(_onCreatorWatchChanged);
     hostEvent.addListener(_onHostChanged);
     loginEvent.addListener(_onLoginChanged);
@@ -180,7 +132,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
   void dispose() {
     discoverStore.removeListener(_onStoreChanged);
     discoverFeedExclusionsOptIn.removeListener(_onFeedExclusionsChanged);
-    labTagRecommendController.removeListener(_onRecommendChanged);
+    _preferenceBridge.removeListener(_onPreferenceBridgeChanged);
     creatorWatchController.removeListener(_onCreatorWatchChanged);
     hostEvent.removeListener(_onHostChanged);
     loginEvent.removeListener(_onLoginChanged);
@@ -237,26 +189,20 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     }
   }
 
-  void _onRecommendChanged() {
+  void _onPreferenceBridgeChanged() {
     if (!mounted) {
       return;
     }
-    final nextSignature = _RecommendPreferenceSignature.capture();
-    if (nextSignature == _lastRecommendSignature) {
-      return;
-    }
-    _lastRecommendSignature = nextSignature;
     unawaited(_loadBridgedPreferences());
   }
 
   Future<void> _loadBridgedPreferences() async {
     final gen = ++_bridgedLoadGen;
-    _lastRecommendSignature = _RecommendPreferenceSignature.capture();
-    final bridged = await recommendPreferenceBridge.loadForRanking();
-    if (!mounted || gen != _bridgedLoadGen) {
+    final bridged = await _preferenceBridge.loadForRanking();
+    if (!mounted || gen < _lastAppliedBridgedGen) {
       return;
     }
-    _lastRecommendSignature = _RecommendPreferenceSignature.capture();
+    _lastAppliedBridgedGen = gen;
     _bridgedPreferencesLoaded = true;
     discoverFilterMetadata.setBridgedNeedsMetadata(bridged.needsTagMetadata);
     if (bridged == _bridgedPreferences) {

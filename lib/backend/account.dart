@@ -820,16 +820,11 @@ class AccountService {
           .convert(utf8.encode('wnacg-account:v1:${rawName.toLowerCase()}'))
           .toString();
     }
-    final doc = verified.landingPage.doc;
-    for (final anchor in doc.querySelectorAll('a[href]')) {
-      final href = anchor.attributes['href'] ?? '';
-      final match = _userIdHrefPattern.firstMatch(href);
-      final uid = match?.group(1);
-      if (uid != null && uid.isNotEmpty && uid != '0') {
-        return sha256
-            .convert(utf8.encode('wnacg-account-uid:v1:$uid'))
-            .toString();
-      }
+    final uid = verified.landingPage.parsed.firstUserId;
+    if (uid != null && uid.isNotEmpty && uid != '0') {
+      return sha256
+          .convert(utf8.encode('wnacg-account-uid:v1:$uid'))
+          .toString();
     }
     final existing = _persistedAccountScopeHash;
     if (existing != null && _sha256HexPattern.hasMatch(existing)) {
@@ -1090,31 +1085,31 @@ class AccountService {
       cookieHeader: cookie,
     );
     final landing = verified.landingPage;
-    if (_looksLikeFavoritesPage(
-      landing.doc,
-      landing.result.uri,
-      originUri: originUri,
-    )) {
+    if (landing.parsed.looksLikeFavoritesPage) {
       _cacheFor(origin).favoritesListUri = landing.result.uri;
-      final partitionsResult = _parsePartitionsFromDocument(
-        doc: landing.doc,
-        pageUri: landing.result.uri,
-        originUri: originUri,
-        includeVerifiedNumericFolderNames: includeVerifiedNumericFolderNames,
+      final snapshot = await runSiteHtmlParse(
+        _parseFavoritesPartitionsPageTask,
+        _FavoritesPartitionsParseRequest(
+          body: landing.result.body,
+          pageUri: landing.result.uri,
+          originUri: originUri,
+          includeVerifiedNumericFolderNames: includeVerifiedNumericFolderNames,
+          checkAuthGuards: false,
+        ),
+        html: landing.result.body,
       );
-      _applyPartitionCacheUpdates(origin, partitionsResult.cachePartitionUris);
+      _applyPartitionCacheUpdates(
+        origin,
+        snapshot.partitionsResult.cachePartitionUris,
+      );
       return FavoritesPartitionResult(
-        partitionList: partitionsResult.partitions,
+        partitionList: snapshot.partitionsResult.partitions,
       );
     }
 
     final discoveredFav =
         _existingCacheFor(origin)?.favoritesListUri ??
-        _findConfirmedFavoritesLink(
-          doc: landing.doc,
-          pageUri: landing.result.uri,
-          originUri: originUri,
-        );
+        landing.parsed.confirmedFavoritesLink;
     if (discoveredFav == null) {
       throw AccountException.unsupportedRoute('未在已登录页面中确认收藏夹列表入口链接');
     }
@@ -1387,15 +1382,11 @@ class AccountService {
         cookieHeader: cookie,
       );
       final landing = verified.landingPage;
-      if (_looksLikeFavoritesPage(
-        landing.doc,
-        landing.result.uri,
-        originUri: originUri,
-      )) {
+      if (landing.parsed.looksLikeFavoritesPage) {
         _cacheFor(origin).favoritesListUri = landing.result.uri;
-        initialOutcome = _analyzeFavoriteBaseDocument(
-          doc: landing.doc,
-          request: _FavoriteBasePageParseRequest(
+        initialOutcome = await runSiteHtmlParse(
+          _parseFavoriteBasePageTask,
+          _FavoriteBasePageParseRequest(
             body: landing.result.body,
             pageUri: landing.result.uri,
             originUri: originUri,
@@ -1409,15 +1400,12 @@ class AccountService {
             cachedPartitionUri: cachedPartitionUri,
             checkAuthGuards: false,
           ),
+          html: landing.result.body,
         );
       } else {
         final discoveredFav =
             _existingCacheFor(origin)?.favoritesListUri ??
-            _findConfirmedFavoritesLink(
-              doc: landing.doc,
-              pageUri: landing.result.uri,
-              originUri: originUri,
-            );
+            landing.parsed.confirmedFavoritesLink;
         if (discoveredFav == null) {
           throw AccountException.unsupportedRoute('未在已登录页面中确认收藏夹列表入口链接');
         }
@@ -1667,13 +1655,14 @@ class AccountService {
     if (comicId <= 0) return null;
     final origin = normalizeHttpsOrigin(host);
     final originUri = Uri.parse(origin);
-    final _LoadedHtmlPage page;
+    final _HttpResult result;
     try {
       final cookie = await _requireStoredCookie(origin);
-      page = await _fetchHtmlPage(
+      result = await _sendAuthenticated(
         originUri: originUri,
-        targetUri: originUri.resolve('/photos-slide-aid-$comicId.html'),
+        initialUri: originUri.resolve('/photos-slide-aid-$comicId.html'),
         cookieHeader: cookie,
+        method: 'GET',
         referer: '$origin/',
         maxRedirects: 2,
       );
@@ -1686,20 +1675,16 @@ class AccountService {
       }
       return null;
     }
-    if (_isLoginPath(page.result.uri.path)) return null;
-    if (_isChallengeDocument(page.doc, page.result.body)) return null;
-    if (_isUnauthenticatedDocument(
-      page.doc,
-      page.result.uri,
-      originUri: originUri,
-    )) {
-      return null;
-    }
-    return parseFavoriteStatusFromSlideHtml(
-      page.result.body,
-      requestUri: page.result.uri,
-      originUri: originUri,
-      comicId: comicId,
+    if (_isLoginPath(result.uri.path)) return null;
+    return runSiteHtmlParse(
+      _parseSlideFavoriteStatusTask,
+      _SlideFavoriteStatusParseRequest(
+        body: result.body,
+        pageUri: result.uri,
+        originUri: originUri,
+        comicId: comicId,
+      ),
+      html: result.body,
     );
   }
 
@@ -1764,7 +1749,7 @@ class AccountService {
         formFields: <String, String>{'favc_id': '$partitionId'},
         referer: '$origin/',
       );
-      _assertMutationSucceeded(
+      await _assertMutationSucceeded(
         postResult,
         mode: _MutationMode.favoriteSave,
         initialUri: saveFavUri,
@@ -1803,7 +1788,7 @@ class AccountService {
         formFields: <String, String>{'favc_id': '$partitionId'},
         referer: result.uri.toString(),
       );
-      _assertMutationSucceeded(
+      await _assertMutationSucceeded(
         postResult,
         mode: _MutationMode.favoriteSave,
         initialUri: saveFavUri,
@@ -1812,49 +1797,38 @@ class AccountService {
       return;
     }
 
-    final doc = html_parser.parse(result.body);
-    _assertAuthenticatedDocument(
-      doc,
-      rawBody: result.body,
-      pageUri: result.uri,
-      originUri: originUri,
-      challengeMessage: 'Verification challenge returned on save_fav',
+    final snapshot = await runSiteHtmlParse(
+      _parseSaveFavoritePageTask,
+      _SaveFavoritePageParseRequest(
+        body: result.body,
+        pageUri: result.uri,
+        originUri: originUri,
+        comicId: comicId,
+      ),
+      html: result.body,
     );
-
-    final formLookup = _findSaveFavoriteForm(
-      doc: doc,
-      pageUri: result.uri,
-      originUri: originUri,
-      comicId: comicId,
-    );
-    final form = formLookup.form;
+    final form = snapshot.form;
     if (form == null) {
-      final hasSaveSuccess = _looksLikeMutationSuccess(
-        result.body,
-        doc: doc,
-        mode: _MutationMode.favoriteSave,
-      );
-      final hasSaveFailure = _looksLikeMutationFailure(doc, result.body);
-      if (hasSaveSuccess && !hasSaveFailure) {
+      if (snapshot.hasSaveSuccess && !snapshot.hasSaveFailure) {
         return;
       }
-      if (hasSaveSuccess && hasSaveFailure) {
+      if (snapshot.hasSaveSuccess && snapshot.hasSaveFailure) {
         throw AccountException.invalidResponse('GET 收藏响应存在冲突，已中止补发写入');
       }
-      if (_hasAlertMutationSignal(doc, mode: _MutationMode.favoriteSave)) {
+      if (snapshot.hasAlertMutationSignal) {
         throw AccountException.invalidResponse('GET 收藏响应包含混合提示，已中止补发写入');
       }
-      if (hasSaveFailure) {
+      if (snapshot.hasSaveFailure) {
         throw AccountException.invalidResponse('收藏请求被站点拒绝');
       }
       if (result.uri.normalizePath().removeFragment() !=
           saveFavUri.normalizePath().removeFragment()) {
         throw AccountException.invalidResponse('GET 收藏发生跳转，响应状态不明，已中止补发写入');
       }
-      if (formLookup.hasUnconfirmedForm) {
+      if (snapshot.hasUnconfirmedForm) {
         throw AccountException.unsupportedRoute('页面包含未确认的收藏提交表单，已拒绝提交');
       }
-      if (_looksLikeSelectFavoriteFolderPrompt(doc, result.body)) {
+      if (snapshot.looksLikeSelectFavoriteFolderPrompt) {
         final postResult = await _sendAuthenticated(
           originUri: originUri,
           initialUri: saveFavUri,
@@ -1863,7 +1837,7 @@ class AccountService {
           formFields: <String, String>{'favc_id': '$partitionId'},
           referer: result.uri.toString(),
         );
-        _assertMutationSucceeded(
+        await _assertMutationSucceeded(
           postResult,
           mode: _MutationMode.favoriteSave,
           initialUri: saveFavUri,
@@ -1959,7 +1933,7 @@ class AccountService {
       cookieHeader: result.effectiveCookie,
       referer: result.uri.toString(),
     );
-    _assertMutationSucceeded(
+    await _assertMutationSucceeded(
       submitResult,
       mode: _MutationMode.favoriteSave,
       initialUri: form.actionUri,
@@ -2016,68 +1990,33 @@ class AccountService {
       return;
     }
 
-    final doc = html_parser.parse(result.body);
-    _assertAuthenticatedDocument(
-      doc,
-      rawBody: result.body,
-      pageUri: result.uri,
-      originUri: originUri,
-      challengeMessage: 'Verification challenge returned on fav_del',
-    );
-
-    if (_looksLikeMutationFailure(doc, result.body)) {
-      throw AccountException.invalidResponse('站点返回操作失败');
-    }
-    if (_looksLikeMutationSuccess(
-      result.body,
-      doc: doc,
-      mode: _MutationMode.favoriteDelete,
-    )) {
-      return;
-    }
-
-    final stayedOnDeleteRoute =
-        result.uri.normalizePath().removeFragment() ==
-        deleteUri.normalizePath().removeFragment();
-    if (stayedOnDeleteRoute) {
-      final confirmLookup = _findDeleteFavConfirmForm(
-        doc: doc,
+    final confirmForm = await runSiteHtmlParse(
+      _parseDeleteFavouritePageTask,
+      _DeleteFavouritePageParseRequest(
+        body: result.body,
         pageUri: result.uri,
         originUri: originUri,
+        deleteUri: deleteUri,
         favouriteId: favouriteId,
-      );
-      final confirmForm = confirmLookup.form;
-      if (confirmForm != null) {
-        final submitResult = await _submitConfirmedForm(
-          originUri: originUri,
-          form: confirmForm,
-          fields: Map<String, String>.from(confirmForm.hiddenFields),
-          cookieHeader: result.effectiveCookie,
-          referer: result.uri.toString(),
-        );
-        _assertMutationSucceeded(
-          submitResult,
-          mode: _MutationMode.favoriteDelete,
-          initialUri: confirmForm.actionUri,
-          originUri: originUri,
-          expectedDeletedFavId: favouriteId,
-        );
-        return;
-      }
-      if (confirmLookup.hasUnconfirmedForm) {
-        throw AccountException.unsupportedRoute(
-          '删除收藏确认表单未绑定目标收藏(ID: $favouriteId)，已拒绝提交',
-        );
-      }
-    }
-
-    _assertMutationSucceeded(
-      result,
-      mode: _MutationMode.favoriteDelete,
-      initialUri: deleteUri,
-      originUri: originUri,
-      expectedDeletedFavId: favouriteId,
+      ),
+      html: result.body,
     );
+    if (confirmForm != null) {
+      final submitResult = await _submitConfirmedForm(
+        originUri: originUri,
+        form: confirmForm,
+        fields: Map<String, String>.from(confirmForm.hiddenFields),
+        cookieHeader: result.effectiveCookie,
+        referer: result.uri.toString(),
+      );
+      await _assertMutationSucceeded(
+        submitResult,
+        mode: _MutationMode.favoriteDelete,
+        initialUri: confirmForm.actionUri,
+        originUri: originUri,
+        expectedDeletedFavId: favouriteId,
+      );
+    }
   }
 
   /// Removes a favourite record via the verified mobile route
@@ -2139,26 +2078,15 @@ class AccountService {
       return;
     }
 
-    final doc = html_parser.parse(result.body);
-    _assertAuthenticatedDocument(
-      doc,
-      rawBody: result.body,
-      pageUri: result.uri,
-      originUri: originUri,
-      challengeMessage: 'Verification challenge returned on fav_del',
-      rejectGuestLoginPage: true,
+    await runSiteHtmlParse(
+      _parseDeleteFavouriteRecordTask,
+      _DeleteFavouriteRecordParseRequest(
+        body: result.body,
+        pageUri: result.uri,
+        originUri: originUri,
+      ),
+      html: result.body,
     );
-    if (_looksLikeMutationFailure(doc, result.body)) {
-      throw AccountException.invalidResponse('站点返回操作失败');
-    }
-    if (_looksLikeMutationSuccess(
-      result.body,
-      doc: doc,
-      mode: _MutationMode.favoriteDelete,
-    )) {
-      return;
-    }
-    throw AccountException.invalidResponse('站点响应未确认删除收藏成功');
   }
 
   /// Creates a favorites partition ONLY when an explicit same-origin create
@@ -2190,14 +2118,11 @@ class AccountService {
     final pages = await _loadConfirmedPartitionManagePages(
       originUri: originUri,
       cookieHeader: cookie,
+      target: const _PartitionManageTarget.create(),
     );
 
     for (final page in pages) {
-      final match = _findCreatePartitionForm(
-        doc: page.doc,
-        pageUri: page.result.uri,
-        originUri: originUri,
-      );
+      final match = page.createForm;
       if (match != null) {
         final fields = Map<String, String>.from(match.form.hiddenFields);
         fields[match.nameField] = trimmedName;
@@ -2208,7 +2133,7 @@ class AccountService {
           cookieHeader: page.result.effectiveCookie,
           referer: page.result.uri.toString(),
         );
-        _assertMutationSucceeded(
+        await _assertMutationSucceeded(
           submitResult,
           mode: _MutationMode.partitionWrite,
           initialUri: match.form.actionUri,
@@ -2252,15 +2177,11 @@ class AccountService {
     final pages = await _loadConfirmedPartitionManagePages(
       originUri: originUri,
       cookieHeader: cookie,
+      target: _PartitionManageTarget.rename(id),
     );
 
     for (final page in pages) {
-      final formMatch = _findRenamePartitionForm(
-        doc: page.doc,
-        pageUri: page.result.uri,
-        originUri: originUri,
-        partitionId: id,
-      );
+      final formMatch = page.renameForm;
       if (formMatch != null) {
         final fields = Map<String, String>.from(formMatch.form.hiddenFields);
         fields[formMatch.nameField] = trimmedName;
@@ -2271,7 +2192,7 @@ class AccountService {
           cookieHeader: page.result.effectiveCookie,
           referer: page.result.uri.toString(),
         );
-        _assertMutationSucceeded(
+        await _assertMutationSucceeded(
           submitResult,
           mode: _MutationMode.partitionWrite,
           initialUri: formMatch.form.actionUri,
@@ -2280,26 +2201,24 @@ class AccountService {
         return;
       }
 
-      final editLink = _findPartitionActionLink(
-        doc: page.doc,
-        pageUri: page.result.uri,
-        originUri: originUri,
-        partitionId: id,
-        isDelete: false,
-      );
+      final editLink = page.actionLink;
       if (editLink != null) {
-        final editPage = await _fetchHtmlPage(
+        final editResult = await _sendAuthenticated(
           originUri: originUri,
-          targetUri: editLink,
+          initialUri: editLink,
           cookieHeader: page.result.effectiveCookie,
+          method: 'GET',
           referer: page.result.uri.toString(),
         );
-        final editForm = _findRenamePartitionForm(
-          doc: editPage.doc,
-          pageUri: editPage.result.uri,
-          originUri: originUri,
-          partitionId: id,
-          allowSingleEditFormOnDedicatedPage: true,
+        final editForm = await runSiteHtmlParse(
+          _parseRenameEditPageTask,
+          _RenameEditPageParseRequest(
+            body: editResult.body,
+            pageUri: editResult.uri,
+            originUri: originUri,
+            partitionId: id,
+          ),
+          html: editResult.body,
         );
         if (editForm != null) {
           final fields = Map<String, String>.from(editForm.form.hiddenFields);
@@ -2308,10 +2227,10 @@ class AccountService {
             originUri: originUri,
             form: editForm.form,
             fields: fields,
-            cookieHeader: editPage.result.effectiveCookie,
-            referer: editPage.result.uri.toString(),
+            cookieHeader: editResult.effectiveCookie,
+            referer: editResult.uri.toString(),
           );
-          _assertMutationSucceeded(
+          await _assertMutationSucceeded(
             submitResult,
             mode: _MutationMode.partitionWrite,
             initialUri: editForm.form.actionUri,
@@ -2355,15 +2274,11 @@ class AccountService {
     final pages = await _loadConfirmedPartitionManagePages(
       originUri: originUri,
       cookieHeader: cookie,
+      target: _PartitionManageTarget.delete(id),
     );
 
     for (final page in pages) {
-      final deleteForm = _findDeletePartitionForm(
-        doc: page.doc,
-        pageUri: page.result.uri,
-        originUri: originUri,
-        partitionId: id,
-      );
+      final deleteForm = page.deleteForm;
       if (deleteForm != null) {
         final submitResult = await _submitConfirmedForm(
           originUri: originUri,
@@ -2372,7 +2287,7 @@ class AccountService {
           cookieHeader: page.result.effectiveCookie,
           referer: page.result.uri.toString(),
         );
-        _assertMutationSucceeded(
+        await _assertMutationSucceeded(
           submitResult,
           mode: _MutationMode.partitionWrite,
           initialUri: deleteForm.actionUri,
@@ -2382,13 +2297,7 @@ class AccountService {
         return;
       }
 
-      final deleteLink = _findPartitionActionLink(
-        doc: page.doc,
-        pageUri: page.result.uri,
-        originUri: originUri,
-        partitionId: id,
-        isDelete: true,
-      );
+      final deleteLink = page.actionLink;
       if (deleteLink != null) {
         final delResult = await _sendAuthenticated(
           originUri: originUri,
@@ -2406,20 +2315,16 @@ class AccountService {
           throw AccountException.invalidResponse('删除收藏夹被站点拒绝');
         }
         if (jsonStatus != _JsonStatus.success) {
-          final delDoc = html_parser.parse(delResult.body);
-          _assertAuthenticatedDocument(
-            delDoc,
-            rawBody: delResult.body,
-            pageUri: delResult.uri,
-            originUri: originUri,
-            challengeMessage:
-                'Verification challenge returned on partition delete',
-          );
-          final confirmForm = _findDeletePartitionForm(
-            doc: delDoc,
-            pageUri: delResult.uri,
-            originUri: originUri,
-            partitionId: id,
+          final confirmForm = await runSiteHtmlParse(
+            _parseDeletePartitionLinkPageTask,
+            _DeletePartitionLinkParseRequest(
+              body: delResult.body,
+              pageUri: delResult.uri,
+              originUri: originUri,
+              deleteLink: deleteLink,
+              partitionId: id,
+            ),
+            html: delResult.body,
           );
           if (confirmForm != null) {
             final submitResult = await _submitConfirmedForm(
@@ -2429,17 +2334,10 @@ class AccountService {
               cookieHeader: delResult.effectiveCookie,
               referer: delResult.uri.toString(),
             );
-            _assertMutationSucceeded(
+            await _assertMutationSucceeded(
               submitResult,
               mode: _MutationMode.partitionWrite,
               initialUri: confirmForm.actionUri,
-              originUri: originUri,
-            );
-          } else {
-            _assertMutationSucceeded(
-              delResult,
-              mode: _MutationMode.partitionWrite,
-              initialUri: deleteLink,
               originUri: originUri,
             );
           }
@@ -2472,7 +2370,7 @@ class AccountService {
     required String cookieHeader,
   }) async {
     final loginUri = originUri.resolve(verifiedLoginPath);
-    var page = await _fetchHtmlPage(
+    var page = await _fetchSessionPage(
       originUri: originUri,
       targetUri: loginUri,
       cookieHeader: cookieHeader,
@@ -2483,15 +2381,7 @@ class AccountService {
     // Follow at most 2 same-origin meta-refresh or inline JS redirects if the
     // site uses one on `/users-login.html` when already logged in.
     for (var hop = 0; hop < 2; hop++) {
-      final redirectTarget =
-          _extractMetaRefreshUri(page.doc, page.result.uri) ??
-          (_hasLoginPasswordForm(page.doc)
-              ? null
-              : _extractSameOriginJsRedirectUri(
-                  page.doc,
-                  page.result.uri,
-                  originUri,
-                ));
+      final redirectTarget = page.parsed.redirectTarget;
       if (redirectTarget == null) {
         break;
       }
@@ -2507,7 +2397,7 @@ class AccountService {
           stage: AccountFailureStage.siteRejectedUnauthenticated,
         );
       }
-      page = await _fetchHtmlPage(
+      page = await _fetchSessionPage(
         originUri: originUri,
         targetUri: redirectTarget,
         cookieHeader: page.result.effectiveCookie,
@@ -2516,18 +2406,14 @@ class AccountService {
       );
     }
 
-    if (_isChallengeDocument(page.doc, page.result.body)) {
+    if (page.parsed.isChallenge) {
       throw AccountException.network(
         'Verification challenge returned by site',
         stage: AccountFailureStage.challengeOrBlocked,
       );
     }
 
-    final initialUnauth = _isUnauthenticatedDocument(
-      page.doc,
-      page.result.uri,
-      originUri: originUri,
-    );
+    final initialUnauth = page.parsed.isUnauthenticated;
     final stayedOnLoginPath = _isLoginPath(page.result.uri.path);
 
     if (!initialUnauth) {
@@ -2564,7 +2450,7 @@ class AccountService {
       );
     }
 
-    if (_hasLoginLink(page.doc) || stayedOnLoginPath) {
+    if (page.parsed.hasLoginLink || stayedOnLoginPath) {
       throw AccountException.noLogin(
         'NO_LOGIN: guest page returned',
         stage: AccountFailureStage.siteRejectedUnauthenticated,
@@ -2584,9 +2470,9 @@ class AccountService {
     bool allowDesktopFallbackOn404 = false,
   }) async {
     final favUri = originUri.resolve(verifiedFavoritesPath);
-    final _LoadedHtmlPage favPage;
+    final _LoadedSessionPage favPage;
     try {
-      favPage = await _fetchHtmlPage(
+      favPage = await _fetchSessionPage(
         originUri: originUri,
         targetUri: favUri,
         cookieHeader: cookieHeader,
@@ -2608,11 +2494,8 @@ class AccountService {
       rethrow;
     }
 
-    _assertAuthenticatedDocument(
-      favPage.doc,
-      rawBody: favPage.result.body,
-      pageUri: favPage.result.uri,
-      originUri: originUri,
+    _assertAuthenticatedSessionPage(
+      favPage.parsed,
       challengeMessage: 'Verification challenge returned on favorites check',
       noLoginMessage: 'NO_LOGIN: favorites page requires login',
     );
@@ -2620,7 +2503,7 @@ class AccountService {
     final verified = await _tryVerifyFromLoadedPage(
       originUri: originUri,
       page: favPage,
-      allowFallbackUserCenter: !_hasLoginLink(favPage.doc),
+      allowFallbackUserCenter: !favPage.parsed.hasLoginLink,
     );
     if (verified != null) {
       return verified;
@@ -2644,7 +2527,7 @@ class AccountService {
       }
     }
 
-    if (_hasLoginLink(favPage.doc)) {
+    if (favPage.parsed.hasLoginLink) {
       throw AccountException.noLogin(
         'NO_LOGIN: guest favorites page returned',
         stage: AccountFailureStage.siteRejectedUnauthenticated,
@@ -2674,9 +2557,9 @@ class AccountService {
 
     for (final path in candidatePaths) {
       final targetUri = originUri.resolve(path);
-      final _LoadedHtmlPage desktopPage;
+      final _LoadedSessionPage desktopPage;
       try {
-        desktopPage = await _fetchHtmlPage(
+        desktopPage = await _fetchSessionPage(
           originUri: originUri,
           targetUri: targetUri,
           cookieHeader: activeCookie,
@@ -2694,11 +2577,8 @@ class AccountService {
       activeCookie = desktopPage.result.effectiveCookie;
       activeReferer = desktopPage.result.uri.toString();
 
-      _assertAuthenticatedDocument(
-        desktopPage.doc,
-        rawBody: desktopPage.result.body,
-        pageUri: desktopPage.result.uri,
-        originUri: originUri,
+      _assertAuthenticatedSessionPage(
+        desktopPage.parsed,
         challengeMessage:
             'Verification challenge returned on desktop session check',
         noLoginMessage: 'NO_LOGIN: desktop auth-gated route requires login',
@@ -2714,7 +2594,7 @@ class AccountService {
         return verified;
       }
 
-      if (_hasLoginLink(desktopPage.doc)) {
+      if (desktopPage.parsed.hasLoginLink) {
         sawGuestLoginLink = true;
       }
     }
@@ -2731,38 +2611,21 @@ class AccountService {
 
   Future<_VerifiedSession?> _tryVerifyFromLoadedPage({
     required Uri originUri,
-    required _LoadedHtmlPage page,
+    required _LoadedSessionPage page,
     required bool allowFallbackUserCenter,
     String? userAgentOverride,
   }) async {
-    _recordDiscoveredRoutesFromDoc(
-      origin: originUri.toString(),
-      originUri: originUri,
-      pageUri: page.result.uri,
-      doc: page.doc,
-    );
+    _applyDiscoveredRoutes(originUri.toString(), page.parsed.discoveredRoutes);
 
     var currentPage = page;
-    var nicename = _extractNicename(
-      currentPage.doc,
-      pageUri: currentPage.result.uri,
-      originUri: originUri,
-    );
-    var hasLogout = _hasLogoutLink(
-      currentPage.doc,
-      pageUri: currentPage.result.uri,
-      originUri: originUri,
-    );
+    var nicename = currentPage.parsed.nicename;
+    var hasLogout = currentPage.parsed.hasLogout;
 
     // If the landing page did not include a username, follow a confirmed
     // same-origin user-center link once (or `/users.html` when already on a
     // verified non-guest auth-gated page) to obtain user details and routes.
     if (nicename == null) {
-      Uri? userCenterUri = _findConfirmedUserCenterLink(
-        doc: currentPage.doc,
-        pageUri: currentPage.result.uri,
-        originUri: originUri,
-      );
+      Uri? userCenterUri = currentPage.parsed.confirmedUserCenterLink;
       if (userCenterUri == null && allowFallbackUserCenter) {
         final candidate = originUri.resolve(verifiedUserCenterPath);
         if (candidate != currentPage.result.uri) {
@@ -2771,40 +2634,25 @@ class AccountService {
       }
       if (userCenterUri != null && userCenterUri != currentPage.result.uri) {
         try {
-          final userPage = await _fetchHtmlPage(
+          final userPage = await _fetchSessionPage(
             originUri: originUri,
             targetUri: userCenterUri,
             cookieHeader: currentPage.result.effectiveCookie,
             referer: currentPage.result.uri.toString(),
             userAgentOverride: userAgentOverride,
           );
-          _assertAuthenticatedDocument(
-            userPage.doc,
-            rawBody: userPage.result.body,
-            pageUri: userPage.result.uri,
-            originUri: originUri,
+          _assertAuthenticatedSessionPage(
+            userPage.parsed,
             challengeMessage: 'Verification challenge returned on user center',
             noLoginMessage: 'NO_LOGIN: user center requires login',
           );
-          _recordDiscoveredRoutesFromDoc(
-            origin: originUri.toString(),
-            originUri: originUri,
-            pageUri: userPage.result.uri,
-            doc: userPage.doc,
+          _applyDiscoveredRoutes(
+            originUri.toString(),
+            userPage.parsed.discoveredRoutes,
           );
           currentPage = userPage;
-          nicename = _extractNicename(
-            userPage.doc,
-            pageUri: userPage.result.uri,
-            originUri: originUri,
-          );
-          hasLogout =
-              hasLogout ||
-              _hasLogoutLink(
-                userPage.doc,
-                pageUri: userPage.result.uri,
-                originUri: originUri,
-              );
+          nicename = userPage.parsed.nicename;
+          hasLogout = hasLogout || userPage.parsed.hasLogout;
         } on AccountException catch (e) {
           if (e.kind != AccountErrorKind.unsupportedRoute) {
             rethrow;
@@ -2832,34 +2680,28 @@ class AccountService {
     return null;
   }
 
-  Future<_LoadedHtmlPage> _loadConfirmedFavoritesPage({
+  Future<_LoadedSessionPage> _loadConfirmedFavoritesPage({
     required Uri originUri,
     required String cookieHeader,
     bool tagFavoriteListIssue = false,
+    _PartitionManageTarget? manageTarget,
   }) async {
     final origin = originUri.toString();
     final cachedFav = _existingCacheFor(origin)?.favoritesListUri;
     if (cachedFav != null) {
-      final page = await _fetchHtmlPage(
+      final page = await _fetchSessionPage(
         originUri: originUri,
         targetUri: cachedFav,
         cookieHeader: cookieHeader,
         referer: '$origin/',
         tagFavoriteListIssue: tagFavoriteListIssue,
+        manageTarget: manageTarget,
       );
-      _assertAuthenticatedDocument(
-        page.doc,
-        rawBody: page.result.body,
-        pageUri: page.result.uri,
-        originUri: originUri,
+      _assertAuthenticatedSessionPage(
+        page.parsed,
         challengeMessage: 'Verification challenge returned on favorites page',
       );
-      _recordDiscoveredRoutesFromDoc(
-        origin: origin,
-        originUri: originUri,
-        pageUri: page.result.uri,
-        doc: page.doc,
-      );
+      _applyDiscoveredRoutes(origin, page.parsed.discoveredRoutes);
       return page;
     }
 
@@ -2868,88 +2710,104 @@ class AccountService {
       cookieHeader: cookieHeader,
     );
     final landing = verified.landingPage;
-    if (_looksLikeFavoritesPage(
-      landing.doc,
-      landing.result.uri,
-      originUri: originUri,
-    )) {
+    if (landing.parsed.looksLikeFavoritesPage) {
       _cacheFor(origin).favoritesListUri = landing.result.uri;
-      return landing;
+      if (manageTarget == null) {
+        return landing;
+      }
+      final manageParsed = await runSiteHtmlParse(
+        _parseSessionPageTask,
+        _SessionPageParseRequest(
+          body: landing.result.body,
+          pageUri: landing.result.uri,
+          originUri: originUri,
+          manageTarget: manageTarget,
+        ),
+        html: landing.result.body,
+      );
+      return _LoadedSessionPage(result: landing.result, parsed: manageParsed);
     }
 
     final discoveredFav =
         _existingCacheFor(origin)?.favoritesListUri ??
-        _findConfirmedFavoritesLink(
-          doc: landing.doc,
-          pageUri: landing.result.uri,
-          originUri: originUri,
-        );
+        landing.parsed.confirmedFavoritesLink;
     if (discoveredFav == null) {
       throw AccountException.unsupportedRoute('未在已登录页面中确认收藏夹列表入口链接');
     }
 
     _cacheFor(origin).favoritesListUri = discoveredFav;
-    final favPage = await _fetchHtmlPage(
+    final favPage = await _fetchSessionPage(
       originUri: originUri,
       targetUri: discoveredFav,
       cookieHeader: verified.effectiveCookie,
       referer: landing.result.uri.toString(),
       tagFavoriteListIssue: tagFavoriteListIssue,
+      manageTarget: manageTarget,
     );
-    _assertAuthenticatedDocument(
-      favPage.doc,
-      rawBody: favPage.result.body,
-      pageUri: favPage.result.uri,
-      originUri: originUri,
+    _assertAuthenticatedSessionPage(
+      favPage.parsed,
       challengeMessage: 'Verification challenge returned on favorites page',
     );
-    _recordDiscoveredRoutesFromDoc(
-      origin: origin,
-      originUri: originUri,
-      pageUri: favPage.result.uri,
-      doc: favPage.doc,
-    );
+    _applyDiscoveredRoutes(origin, favPage.parsed.discoveredRoutes);
     return favPage;
   }
 
-  Future<List<_LoadedHtmlPage>> _loadConfirmedPartitionManagePages({
+  Future<List<_PartitionManagePageSnapshot>>
+  _loadConfirmedPartitionManagePages({
     required Uri originUri,
     required String cookieHeader,
+    required _PartitionManageTarget target,
   }) async {
     final favPage = await _loadConfirmedFavoritesPage(
       originUri: originUri,
       cookieHeader: cookieHeader,
+      manageTarget: target,
     );
-    final pages = <_LoadedHtmlPage>[favPage];
+    final pages = <_PartitionManagePageSnapshot>[
+      _PartitionManagePageSnapshot(
+        result: favPage.result,
+        createForm: favPage.parsed.createForm,
+        renameForm: favPage.parsed.renameForm,
+        deleteForm: favPage.parsed.deleteForm,
+        actionLink: favPage.parsed.actionLink,
+      ),
+    ];
     final origin = originUri.toString();
     final discoveredManageUri =
         _existingCacheFor(origin)?.favoritesManageUri ??
-        _findConfirmedPartitionManageLink(
-          doc: favPage.doc,
-          pageUri: favPage.result.uri,
-          originUri: originUri,
-        );
+        favPage.parsed.confirmedPartitionManageLink;
     final isVerifiedFallback = discoveredManageUri == null;
     final manageUri =
         discoveredManageUri ?? originUri.resolve(verifiedFavClassPath);
     if (manageUri != favPage.result.uri) {
       try {
-        final managePage = await _fetchHtmlPage(
+        final manageResult = await _sendAuthenticated(
           originUri: originUri,
-          targetUri: manageUri,
+          initialUri: manageUri,
           cookieHeader: favPage.result.effectiveCookie,
+          method: 'GET',
           referer: favPage.result.uri.toString(),
         );
-        _assertAuthenticatedDocument(
-          managePage.doc,
-          rawBody: managePage.result.body,
-          pageUri: managePage.result.uri,
-          originUri: originUri,
-          challengeMessage:
-              'Verification challenge returned on partition management page',
+        final manageParsed = await runSiteHtmlParse(
+          _parsePartitionManagePageTask,
+          _PartitionManagePageParseRequest(
+            body: manageResult.body,
+            pageUri: manageResult.uri,
+            originUri: originUri,
+            target: target,
+          ),
+          html: manageResult.body,
         );
-        _cacheFor(origin).favoritesManageUri = managePage.result.uri;
-        pages.add(managePage);
+        _cacheFor(origin).favoritesManageUri = manageResult.uri;
+        pages.add(
+          _PartitionManagePageSnapshot(
+            result: manageResult,
+            createForm: manageParsed.createForm,
+            renameForm: manageParsed.renameForm,
+            deleteForm: manageParsed.deleteForm,
+            actionLink: manageParsed.actionLink,
+          ),
+        );
       } on AccountException catch (e) {
         if (!(isVerifiedFallback &&
             e.kind == AccountErrorKind.unsupportedRoute)) {
@@ -2960,7 +2818,7 @@ class AccountService {
     return pages;
   }
 
-  Future<_LoadedHtmlPage> _fetchHtmlPage({
+  Future<_LoadedSessionPage> _fetchSessionPage({
     required Uri originUri,
     required Uri targetUri,
     required String cookieHeader,
@@ -2969,6 +2827,7 @@ class AccountService {
     String? userAgentOverride,
     int maxRedirects = 5,
     bool tagFavoriteListIssue = false,
+    _PartitionManageTarget? manageTarget,
   }) async {
     final result = await _sendAuthenticated(
       originUri: originUri,
@@ -2981,7 +2840,17 @@ class AccountService {
       maxRedirects: maxRedirects,
       tagFavoriteListIssue: tagFavoriteListIssue,
     );
-    return _LoadedHtmlPage(result: result, doc: html_parser.parse(result.body));
+    final parsed = await runSiteHtmlParse(
+      _parseSessionPageTask,
+      _SessionPageParseRequest(
+        body: result.body,
+        pageUri: result.uri,
+        originUri: originUri,
+        manageTarget: manageTarget,
+      ),
+      html: result.body,
+    );
+    return _LoadedSessionPage(result: result, parsed: parsed);
   }
 
   Future<_HttpResult> _submitConfirmedForm({
@@ -3183,8 +3052,16 @@ class AccountService {
         throw AccountException.noLogin('NO_LOGIN: HTTP 401');
       }
       if (statusCode == 403) {
-        final doc = html_parser.parse(body);
-        if (_isUnauthenticatedDocument(doc, currentUri, originUri: originUri)) {
+        final isUnauthenticated = await runSiteHtmlParse(
+          _parseHttp403UnauthenticatedTask,
+          _Http403ParseRequest(
+            body: body,
+            pageUri: currentUri,
+            originUri: originUri,
+          ),
+          html: body,
+        );
+        if (isUnauthenticated) {
           throw AccountException.noLogin(
             'NO_LOGIN: HTTP 403 login required',
             stage: AccountFailureStage.siteRejectedUnauthenticated,
@@ -3276,22 +3153,6 @@ class AccountService {
     _cacheFor(origin).partitionUris.addAll(updates);
   }
 
-  void _recordDiscoveredRoutesFromDoc({
-    required String origin,
-    required Uri originUri,
-    required Uri pageUri,
-    required dom.Document doc,
-  }) {
-    _applyDiscoveredRoutes(
-      origin,
-      _extractDiscoveredRoutesFromDoc(
-        doc: doc,
-        pageUri: pageUri,
-        originUri: originUri,
-      ),
-    );
-  }
-
   Future<_ParsedFavoriteListPage> _completeFavoriteListParseOutcome({
     required _FavoriteListParseOutcome outcome,
     required Uri pageUri,
@@ -3380,13 +3241,13 @@ class AccountService {
     );
   }
 
-  void _assertMutationSucceeded(
+  Future<void> _assertMutationSucceeded(
     _HttpResult result, {
     required _MutationMode mode,
     required Uri initialUri,
     required Uri originUri,
     int? expectedDeletedFavId,
-  }) {
+  }) async {
     final jsonStatus = _tryCheckJsonResponse(result.body);
     if (jsonStatus == _JsonStatus.noLogin) {
       throw AccountException.noLogin('NO_LOGIN: site requires login');
@@ -3399,73 +3260,149 @@ class AccountService {
       return;
     }
 
-    final doc = html_parser.parse(result.body);
-    _assertAuthenticatedDocument(
-      doc,
-      rawBody: result.body,
-      pageUri: result.uri,
-      originUri: originUri,
-      challengeMessage: 'Verification challenge returned on mutation',
+    await runSiteHtmlParse(
+      _assertMutationDocumentTask,
+      _MutationAssertParseRequest(
+        body: result.body,
+        pageUri: result.uri,
+        mode: mode,
+        initialUri: initialUri,
+        originUri: originUri,
+        expectedDeletedFavId: expectedDeletedFavId,
+      ),
+      html: result.body,
     );
-    if (_looksLikeMutationFailure(doc, result.body)) {
-      throw AccountException.invalidResponse('站点返回操作失败');
-    }
-    if (_looksLikeMutationSuccess(result.body, doc: doc, mode: mode)) {
-      return;
-    }
-
-    // Some server routes respond with a 302 redirect back to the favorites or
-    // partition-management listing after mutating state.
-    final redirectedAway = result.uri.path != initialUri.path;
-    final hasGuestLoginOnly =
-        _hasLoginLink(doc) &&
-        !_hasLogoutLink(doc, pageUri: result.uri, originUri: originUri);
-    final redirectedToFavorites = _looksLikeFavoritesPage(
-      doc,
-      result.uri,
-      originUri: originUri,
-    );
-    final favoriteSaveRedirectConfirmed =
-        mode == _MutationMode.favoriteSave &&
-        redirectedToFavorites &&
-        _hasFavoritesPageStructureMarkers(
-          doc: doc,
-          pageUri: result.uri,
-          originUri: originUri,
-        );
-    if (redirectedAway &&
-        !hasGuestLoginOnly &&
-        ((mode != _MutationMode.favoriteSave &&
-                (redirectedToFavorites ||
-                    (mode == _MutationMode.partitionWrite &&
-                        _isPartitionManagePath(
-                          result.uri.path.toLowerCase(),
-                        )))) ||
-            favoriteSaveRedirectConfirmed)) {
-      if (mode == _MutationMode.favoriteDelete &&
-          expectedDeletedFavId != null &&
-          expectedDeletedFavId > 0 &&
-          _docContainsVerifiedDeleteFavId(
-            doc,
-            pageUri: result.uri,
-            originUri: originUri,
-            favouriteId: expectedDeletedFavId,
-          )) {
-        throw AccountException.invalidResponse('删除收藏后目标仍在列表中，操作未确认生效');
-      }
-      return;
-    }
-
-    throw AccountException.invalidResponse('站点响应未确认操作成功');
   }
 }
 
 enum _MutationMode { favoriteSave, favoriteDelete, partitionWrite }
 
+enum _PartitionManageAction { create, rename, delete }
+
+class _PartitionManageTarget {
+  final _PartitionManageAction action;
+  final int? partitionId;
+
+  const _PartitionManageTarget.create()
+    : action = _PartitionManageAction.create,
+      partitionId = null;
+
+  const _PartitionManageTarget.rename(int id)
+    : action = _PartitionManageAction.rename,
+      partitionId = id;
+
+  const _PartitionManageTarget.delete(int id)
+    : action = _PartitionManageAction.delete,
+      partitionId = id;
+}
+
+class _PartitionManagePageSnapshot {
+  final _HttpResult result;
+  final _NamedFormMatch? createForm;
+  final _NamedFormMatch? renameForm;
+  final _ParsedForm? deleteForm;
+  final Uri? actionLink;
+
+  const _PartitionManagePageSnapshot({
+    required this.result,
+    this.createForm,
+    this.renameForm,
+    this.deleteForm,
+    this.actionLink,
+  });
+}
+
+class _PartitionManagePageParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+  final _PartitionManageTarget target;
+
+  const _PartitionManagePageParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+    required this.target,
+  });
+}
+
+class _PartitionManagePageParseResult {
+  final _NamedFormMatch? createForm;
+  final _NamedFormMatch? renameForm;
+  final _ParsedForm? deleteForm;
+  final Uri? actionLink;
+
+  const _PartitionManagePageParseResult({
+    this.createForm,
+    this.renameForm,
+    this.deleteForm,
+    this.actionLink,
+  });
+}
+
+class _SessionPageParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+  final _PartitionManageTarget? manageTarget;
+
+  const _SessionPageParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+    this.manageTarget,
+  });
+}
+
+class _SessionPageParseResult {
+  final Uri? redirectTarget;
+  final bool isChallenge;
+  final bool isUnauthenticated;
+  final bool hasLoginLink;
+  final bool hasLogout;
+  final _DiscoveredRoutesSnapshot discoveredRoutes;
+  final String? nicename;
+  final Uri? confirmedUserCenterLink;
+  final bool looksLikeFavoritesPage;
+  final Uri? confirmedFavoritesLink;
+  final Uri? confirmedPartitionManageLink;
+  final String? firstUserId;
+  final _NamedFormMatch? createForm;
+  final _NamedFormMatch? renameForm;
+  final _ParsedForm? deleteForm;
+  final Uri? actionLink;
+
+  const _SessionPageParseResult({
+    required this.redirectTarget,
+    required this.isChallenge,
+    required this.isUnauthenticated,
+    required this.hasLoginLink,
+    required this.hasLogout,
+    required this.discoveredRoutes,
+    required this.nicename,
+    required this.confirmedUserCenterLink,
+    required this.looksLikeFavoritesPage,
+    required this.confirmedFavoritesLink,
+    required this.confirmedPartitionManageLink,
+    required this.firstUserId,
+    this.createForm,
+    this.renameForm,
+    this.deleteForm,
+    this.actionLink,
+  });
+}
+
+class _LoadedSessionPage {
+  final _HttpResult result;
+  final _SessionPageParseResult parsed;
+
+  const _LoadedSessionPage({required this.result, required this.parsed});
+}
+
 class _VerifiedSession {
   final LoginUser user;
   final String effectiveCookie;
-  final _LoadedHtmlPage landingPage;
+  final _LoadedSessionPage landingPage;
 
   const _VerifiedSession({
     required this.user,
@@ -3474,11 +3411,138 @@ class _VerifiedSession {
   });
 }
 
-class _LoadedHtmlPage {
-  final _HttpResult result;
-  final dom.Document doc;
+class _SlideFavoriteStatusParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+  final int comicId;
 
-  const _LoadedHtmlPage({required this.result, required this.doc});
+  const _SlideFavoriteStatusParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+    required this.comicId,
+  });
+}
+
+class _SaveFavoritePageParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+  final int comicId;
+
+  const _SaveFavoritePageParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+    required this.comicId,
+  });
+}
+
+class _SaveFavoritePageSnapshot {
+  final _ParsedForm? form;
+  final bool hasSaveSuccess;
+  final bool hasSaveFailure;
+  final bool hasAlertMutationSignal;
+  final bool hasUnconfirmedForm;
+  final bool looksLikeSelectFavoriteFolderPrompt;
+
+  const _SaveFavoritePageSnapshot({
+    this.form,
+    this.hasSaveSuccess = false,
+    this.hasSaveFailure = false,
+    this.hasAlertMutationSignal = false,
+    this.hasUnconfirmedForm = false,
+    this.looksLikeSelectFavoriteFolderPrompt = false,
+  });
+}
+
+class _DeleteFavouritePageParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+  final Uri deleteUri;
+  final int favouriteId;
+
+  const _DeleteFavouritePageParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+    required this.deleteUri,
+    required this.favouriteId,
+  });
+}
+
+class _DeleteFavouriteRecordParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+
+  const _DeleteFavouriteRecordParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+  });
+}
+
+class _RenameEditPageParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+  final int partitionId;
+
+  const _RenameEditPageParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+    required this.partitionId,
+  });
+}
+
+class _DeletePartitionLinkParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+  final Uri deleteLink;
+  final int partitionId;
+
+  const _DeletePartitionLinkParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+    required this.deleteLink,
+    required this.partitionId,
+  });
+}
+
+class _Http403ParseRequest {
+  final String body;
+  final Uri pageUri;
+  final Uri originUri;
+
+  const _Http403ParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.originUri,
+  });
+}
+
+class _MutationAssertParseRequest {
+  final String body;
+  final Uri pageUri;
+  final _MutationMode mode;
+  final Uri initialUri;
+  final Uri originUri;
+  final int? expectedDeletedFavId;
+
+  const _MutationAssertParseRequest({
+    required this.body,
+    required this.pageUri,
+    required this.mode,
+    required this.initialUri,
+    required this.originUri,
+    this.expectedDeletedFavId,
+  });
 }
 
 class _FavoritePaginationEntry {
@@ -3525,12 +3589,14 @@ class _FavoritesPartitionsParseRequest {
   final Uri pageUri;
   final Uri originUri;
   final bool includeVerifiedNumericFolderNames;
+  final bool checkAuthGuards;
 
   const _FavoritesPartitionsParseRequest({
     required this.body,
     required this.pageUri,
     required this.originUri,
     required this.includeVerifiedNumericFolderNames,
+    this.checkAuthGuards = true,
   });
 }
 
@@ -4243,13 +4309,15 @@ _FavoritesPartitionsPageSnapshot _parseFavoritesPartitionsPageTask(
   _FavoritesPartitionsParseRequest request,
 ) {
   final doc = html_parser.parse(request.body);
-  _assertAuthenticatedDocument(
-    doc,
-    rawBody: request.body,
-    pageUri: request.pageUri,
-    originUri: request.originUri,
-    challengeMessage: 'Verification challenge returned on favorites page',
-  );
+  if (request.checkAuthGuards) {
+    _assertAuthenticatedDocument(
+      doc,
+      rawBody: request.body,
+      pageUri: request.pageUri,
+      originUri: request.originUri,
+      challengeMessage: 'Verification challenge returned on favorites page',
+    );
+  }
   return _FavoritesPartitionsPageSnapshot(
     discoveredRoutes: _extractDiscoveredRoutesFromDoc(
       doc: doc,
@@ -4264,6 +4332,444 @@ _FavoritesPartitionsPageSnapshot _parseFavoritesPartitionsPageTask(
           request.includeVerifiedNumericFolderNames,
     ),
   );
+}
+
+void _assertAuthenticatedSessionPage(
+  _SessionPageParseResult parsed, {
+  required String challengeMessage,
+  String noLoginMessage = 'NO_LOGIN: login required',
+}) {
+  if (parsed.isChallenge) {
+    throw AccountException.network(
+      challengeMessage,
+      stage: AccountFailureStage.challengeOrBlocked,
+    );
+  }
+  if (parsed.isUnauthenticated) {
+    throw AccountException.noLogin(noLoginMessage);
+  }
+}
+
+_PartitionManagePageParseResult _extractPartitionManageControls({
+  required dom.Document doc,
+  required Uri pageUri,
+  required Uri originUri,
+  required _PartitionManageTarget target,
+}) {
+  switch (target.action) {
+    case _PartitionManageAction.create:
+      return _PartitionManagePageParseResult(
+        createForm: _findCreatePartitionForm(
+          doc: doc,
+          pageUri: pageUri,
+          originUri: originUri,
+        ),
+      );
+    case _PartitionManageAction.rename:
+      final partitionId = target.partitionId!;
+      return _PartitionManagePageParseResult(
+        renameForm: _findRenamePartitionForm(
+          doc: doc,
+          pageUri: pageUri,
+          originUri: originUri,
+          partitionId: partitionId,
+        ),
+        actionLink: _findPartitionActionLink(
+          doc: doc,
+          pageUri: pageUri,
+          originUri: originUri,
+          partitionId: partitionId,
+          isDelete: false,
+        ),
+      );
+    case _PartitionManageAction.delete:
+      final partitionId = target.partitionId!;
+      return _PartitionManagePageParseResult(
+        deleteForm: _findDeletePartitionForm(
+          doc: doc,
+          pageUri: pageUri,
+          originUri: originUri,
+          partitionId: partitionId,
+        ),
+        actionLink: _findPartitionActionLink(
+          doc: doc,
+          pageUri: pageUri,
+          originUri: originUri,
+          partitionId: partitionId,
+          isDelete: true,
+        ),
+      );
+  }
+}
+
+_SessionPageParseResult _parseSessionPageTask(
+  _SessionPageParseRequest request,
+) {
+  final doc = html_parser.parse(request.body);
+  final redirectTarget =
+      _extractMetaRefreshUri(doc, request.pageUri) ??
+      (_hasLoginPasswordForm(doc)
+          ? null
+          : _extractSameOriginJsRedirectUri(
+              doc,
+              request.pageUri,
+              request.originUri,
+            ));
+  String? firstUserId;
+  for (final anchor in doc.querySelectorAll('a[href]')) {
+    final href = anchor.attributes['href'] ?? '';
+    final match = AccountService._userIdHrefPattern.firstMatch(href);
+    final uid = match?.group(1);
+    if (uid != null && uid.isNotEmpty && uid != '0') {
+      firstUserId = uid;
+      break;
+    }
+  }
+  final manageControls = request.manageTarget == null
+      ? null
+      : _extractPartitionManageControls(
+          doc: doc,
+          pageUri: request.pageUri,
+          originUri: request.originUri,
+          target: request.manageTarget!,
+        );
+  return _SessionPageParseResult(
+    redirectTarget: redirectTarget,
+    isChallenge: _isChallengeDocument(doc, request.body),
+    isUnauthenticated: _isUnauthenticatedDocument(
+      doc,
+      request.pageUri,
+      originUri: request.originUri,
+    ),
+    hasLoginLink: _hasLoginLink(doc),
+    hasLogout: _hasLogoutLink(
+      doc,
+      pageUri: request.pageUri,
+      originUri: request.originUri,
+    ),
+    discoveredRoutes: _extractDiscoveredRoutesFromDoc(
+      doc: doc,
+      pageUri: request.pageUri,
+      originUri: request.originUri,
+    ),
+    nicename: _extractNicename(
+      doc,
+      pageUri: request.pageUri,
+      originUri: request.originUri,
+    ),
+    confirmedUserCenterLink: _findConfirmedUserCenterLink(
+      doc: doc,
+      pageUri: request.pageUri,
+      originUri: request.originUri,
+    ),
+    looksLikeFavoritesPage: _looksLikeFavoritesPage(
+      doc,
+      request.pageUri,
+      originUri: request.originUri,
+    ),
+    confirmedFavoritesLink: _findConfirmedFavoritesLink(
+      doc: doc,
+      pageUri: request.pageUri,
+      originUri: request.originUri,
+    ),
+    confirmedPartitionManageLink: _findConfirmedPartitionManageLink(
+      doc: doc,
+      pageUri: request.pageUri,
+      originUri: request.originUri,
+    ),
+    firstUserId: firstUserId,
+    createForm: manageControls?.createForm,
+    renameForm: manageControls?.renameForm,
+    deleteForm: manageControls?.deleteForm,
+    actionLink: manageControls?.actionLink,
+  );
+}
+
+_PartitionManagePageParseResult _parsePartitionManagePageTask(
+  _PartitionManagePageParseRequest request,
+) {
+  final doc = html_parser.parse(request.body);
+  _assertAuthenticatedDocument(
+    doc,
+    rawBody: request.body,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+    challengeMessage:
+        'Verification challenge returned on partition management page',
+  );
+  return _extractPartitionManageControls(
+    doc: doc,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+    target: request.target,
+  );
+}
+
+bool? _parseSlideFavoriteStatusTask(_SlideFavoriteStatusParseRequest request) {
+  final doc = html_parser.parse(request.body);
+  if (_isChallengeDocument(doc, request.body)) return null;
+  if (_isUnauthenticatedDocument(
+    doc,
+    request.pageUri,
+    originUri: request.originUri,
+  )) {
+    return null;
+  }
+  return parseFavoriteStatusFromSlideDocument(
+    doc,
+    requestUri: request.pageUri,
+    originUri: request.originUri,
+    comicId: request.comicId,
+    rawHtml: request.body,
+  );
+}
+
+_SaveFavoritePageSnapshot _parseSaveFavoritePageTask(
+  _SaveFavoritePageParseRequest request,
+) {
+  final doc = html_parser.parse(request.body);
+  _assertAuthenticatedDocument(
+    doc,
+    rawBody: request.body,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+    challengeMessage: 'Verification challenge returned on save_fav',
+  );
+  final formLookup = _findSaveFavoriteForm(
+    doc: doc,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+    comicId: request.comicId,
+  );
+  if (formLookup.form != null) {
+    return _SaveFavoritePageSnapshot(form: formLookup.form);
+  }
+  return _SaveFavoritePageSnapshot(
+    hasSaveSuccess: _looksLikeMutationSuccess(
+      request.body,
+      doc: doc,
+      mode: _MutationMode.favoriteSave,
+    ),
+    hasSaveFailure: _looksLikeMutationFailure(doc, request.body),
+    hasAlertMutationSignal: _hasAlertMutationSignal(
+      doc,
+      mode: _MutationMode.favoriteSave,
+    ),
+    hasUnconfirmedForm: formLookup.hasUnconfirmedForm,
+    looksLikeSelectFavoriteFolderPrompt: _looksLikeSelectFavoriteFolderPrompt(
+      doc,
+      request.body,
+    ),
+  );
+}
+
+_ParsedForm? _parseDeleteFavouritePageTask(
+  _DeleteFavouritePageParseRequest request,
+) {
+  final doc = html_parser.parse(request.body);
+  _assertAuthenticatedDocument(
+    doc,
+    rawBody: request.body,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+    challengeMessage: 'Verification challenge returned on fav_del',
+  );
+  if (_looksLikeMutationFailure(doc, request.body)) {
+    throw AccountException.invalidResponse('站点返回操作失败');
+  }
+  if (_looksLikeMutationSuccess(
+    request.body,
+    doc: doc,
+    mode: _MutationMode.favoriteDelete,
+  )) {
+    return null;
+  }
+  final stayedOnDeleteRoute =
+      request.pageUri.normalizePath().removeFragment() ==
+      request.deleteUri.normalizePath().removeFragment();
+  if (stayedOnDeleteRoute) {
+    final confirmLookup = _findDeleteFavConfirmForm(
+      doc: doc,
+      pageUri: request.pageUri,
+      originUri: request.originUri,
+      favouriteId: request.favouriteId,
+    );
+    if (confirmLookup.form != null) {
+      return confirmLookup.form;
+    }
+    if (confirmLookup.hasUnconfirmedForm) {
+      throw AccountException.unsupportedRoute(
+        '删除收藏确认表单未绑定目标收藏(ID: ${request.favouriteId})，已拒绝提交',
+      );
+    }
+  }
+  _assertMutationDocumentSucceeded(
+    doc: doc,
+    body: request.body,
+    pageUri: request.pageUri,
+    mode: _MutationMode.favoriteDelete,
+    initialUri: request.deleteUri,
+    originUri: request.originUri,
+    expectedDeletedFavId: request.favouriteId,
+  );
+  return null;
+}
+
+void _parseDeleteFavouriteRecordTask(
+  _DeleteFavouriteRecordParseRequest request,
+) {
+  final doc = html_parser.parse(request.body);
+  _assertAuthenticatedDocument(
+    doc,
+    rawBody: request.body,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+    challengeMessage: 'Verification challenge returned on fav_del',
+    rejectGuestLoginPage: true,
+  );
+  if (_looksLikeMutationFailure(doc, request.body)) {
+    throw AccountException.invalidResponse('站点返回操作失败');
+  }
+  if (_looksLikeMutationSuccess(
+    request.body,
+    doc: doc,
+    mode: _MutationMode.favoriteDelete,
+  )) {
+    return;
+  }
+  throw AccountException.invalidResponse('站点响应未确认删除收藏成功');
+}
+
+_NamedFormMatch? _parseRenameEditPageTask(
+  _RenameEditPageParseRequest request,
+) {
+  final doc = html_parser.parse(request.body);
+  return _findRenamePartitionForm(
+    doc: doc,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+    partitionId: request.partitionId,
+    allowSingleEditFormOnDedicatedPage: true,
+  );
+}
+
+_ParsedForm? _parseDeletePartitionLinkPageTask(
+  _DeletePartitionLinkParseRequest request,
+) {
+  final delDoc = html_parser.parse(request.body);
+  _assertAuthenticatedDocument(
+    delDoc,
+    rawBody: request.body,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+    challengeMessage: 'Verification challenge returned on partition delete',
+  );
+  final confirmForm = _findDeletePartitionForm(
+    doc: delDoc,
+    pageUri: request.pageUri,
+    originUri: request.originUri,
+    partitionId: request.partitionId,
+  );
+  if (confirmForm != null) {
+    return confirmForm;
+  }
+  _assertMutationDocumentSucceeded(
+    doc: delDoc,
+    body: request.body,
+    pageUri: request.pageUri,
+    mode: _MutationMode.partitionWrite,
+    initialUri: request.deleteLink,
+    originUri: request.originUri,
+  );
+  return null;
+}
+
+bool _parseHttp403UnauthenticatedTask(_Http403ParseRequest request) {
+  final doc = html_parser.parse(request.body);
+  return _isUnauthenticatedDocument(
+    doc,
+    request.pageUri,
+    originUri: request.originUri,
+  );
+}
+
+void _assertMutationDocumentTask(_MutationAssertParseRequest request) {
+  final doc = html_parser.parse(request.body);
+  _assertMutationDocumentSucceeded(
+    doc: doc,
+    body: request.body,
+    pageUri: request.pageUri,
+    mode: request.mode,
+    initialUri: request.initialUri,
+    originUri: request.originUri,
+    expectedDeletedFavId: request.expectedDeletedFavId,
+  );
+}
+
+void _assertMutationDocumentSucceeded({
+  required dom.Document doc,
+  required String body,
+  required Uri pageUri,
+  required _MutationMode mode,
+  required Uri initialUri,
+  required Uri originUri,
+  int? expectedDeletedFavId,
+}) {
+  _assertAuthenticatedDocument(
+    doc,
+    rawBody: body,
+    pageUri: pageUri,
+    originUri: originUri,
+    challengeMessage: 'Verification challenge returned on mutation',
+  );
+  if (_looksLikeMutationFailure(doc, body)) {
+    throw AccountException.invalidResponse('站点返回操作失败');
+  }
+  if (_looksLikeMutationSuccess(body, doc: doc, mode: mode)) {
+    return;
+  }
+
+  // Some server routes respond with a 302 redirect back to the favorites or
+  // partition-management listing after mutating state.
+  final redirectedAway = pageUri.path != initialUri.path;
+  final hasGuestLoginOnly =
+      _hasLoginLink(doc) &&
+      !_hasLogoutLink(doc, pageUri: pageUri, originUri: originUri);
+  final redirectedToFavorites = _looksLikeFavoritesPage(
+    doc,
+    pageUri,
+    originUri: originUri,
+  );
+  final favoriteSaveRedirectConfirmed =
+      mode == _MutationMode.favoriteSave &&
+      redirectedToFavorites &&
+      _hasFavoritesPageStructureMarkers(
+        doc: doc,
+        pageUri: pageUri,
+        originUri: originUri,
+      );
+  if (redirectedAway &&
+      !hasGuestLoginOnly &&
+      ((mode != _MutationMode.favoriteSave &&
+              (redirectedToFavorites ||
+                  (mode == _MutationMode.partitionWrite &&
+                      _isPartitionManagePath(pageUri.path.toLowerCase())))) ||
+          favoriteSaveRedirectConfirmed)) {
+    if (mode == _MutationMode.favoriteDelete &&
+        expectedDeletedFavId != null &&
+        expectedDeletedFavId > 0 &&
+        _docContainsVerifiedDeleteFavId(
+          doc,
+          pageUri: pageUri,
+          originUri: originUri,
+          favouriteId: expectedDeletedFavId,
+        )) {
+      throw AccountException.invalidResponse('删除收藏后目标仍在列表中，操作未确认生效');
+    }
+    return;
+  }
+
+  throw AccountException.invalidResponse('站点响应未确认操作成功');
 }
 
 _FavoriteBasePageParseOutcome _analyzeFavoriteBaseDocument({

@@ -42,6 +42,7 @@ internal class SafExportChannel(
     private val activityRef = WeakReference(activity)
     private val uiHandler = Handler(Looper.getMainLooper())
     private val activeTransfers = ConcurrentHashMap<String, AtomicBoolean>()
+    private val batchSessions = SafBatchSessionManager<Uri>()
 
     private var channel: MethodChannel? = null
     private var ioExecutor: ExecutorService? = null
@@ -68,6 +69,7 @@ internal class SafExportChannel(
         pendingPick = null
         activeTransfers.values.forEach { it.set(true) }
         activeTransfers.clear()
+        batchSessions.clear()
 
         ioExecutor?.shutdownNow()
         ioExecutor = null
@@ -82,6 +84,8 @@ internal class SafExportChannel(
             METHOD_PICK_TREE -> handlePickTree(call, result)
             METHOD_CHECK_TREE_ACCESS -> handleCheckTreeAccess(call, result)
             METHOD_RELEASE_TREE -> handleReleaseTree(call, result)
+            METHOD_BEGIN_BATCH_EXPORT -> handleBeginBatchExport(call, result)
+            METHOD_END_BATCH_EXPORT -> handleEndBatchExport(call, result)
             METHOD_WRITE_FILE_TO_TREE -> handleWriteFileToTree(call, result)
             METHOD_CANCEL_TRANSFER -> handleCancelTransfer(call, result)
             else -> result.notImplemented()
@@ -177,6 +181,7 @@ internal class SafExportChannel(
             val newTreeUriStr = treeUri.toString()
             val prevUriStr = pick.previousTreeUri
             if (!prevUriStr.isNullOrBlank() && prevUriStr != newTreeUriStr) {
+                batchSessions.invalidateTreeUri(prevUriStr)
                 runCatching {
                     resolver.releasePersistableUriPermission(
                         Uri.parse(prevUriStr),
@@ -232,6 +237,7 @@ internal class SafExportChannel(
             result.success(false)
             return
         }
+        batchSessions.invalidateTreeUri(treeUriStr)
         runOnIo(result) {
             runCatching {
                 appContext.contentResolver.releasePersistableUriPermission(
@@ -244,6 +250,58 @@ internal class SafExportChannel(
         }
     }
 
+    private fun handleBeginBatchExport(call: MethodCall, result: MethodChannel.Result) {
+        val treeUriStr = call.argument<String>("treeUri")
+        if (!SafExportHelpers.isTreeUriString(treeUriStr)) {
+            result.success(
+                mapOf(
+                    "sessionId" to null,
+                    "accessible" to false,
+                    "displayLabel" to null,
+                    "reason" to "invalid_uri",
+                ),
+            )
+            return
+        }
+        val validTreeUriStr = treeUriStr!!
+
+        runOnIo(result) {
+            val treeUri = Uri.parse(validTreeUriStr)
+            val access = inspectTreeAccess(appContext, treeUri)
+            if (!access.accessible) {
+                return@runOnIo mapOf(
+                    "sessionId" to null,
+                    "accessible" to false,
+                    "displayLabel" to access.displayLabel,
+                    "reason" to access.reason,
+                )
+            }
+
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+            val existingNames = queryChildDisplayNames(appContext, treeUri, treeDocId)
+            val session = batchSessions.createSession(
+                treeUriStr = validTreeUriStr,
+                treeDocId = treeDocId,
+                parentDocRef = parentDocUri,
+                existingNames = existingNames,
+            )
+
+            mapOf(
+                "sessionId" to session.sessionId,
+                "accessible" to true,
+                "displayLabel" to access.displayLabel,
+                "reason" to null,
+            )
+        }
+    }
+
+    private fun handleEndBatchExport(call: MethodCall, result: MethodChannel.Result) {
+        val sessionId = call.argument<String>("sessionId")
+        batchSessions.endSession(sessionId)
+        result.success(null)
+    }
+
     private fun handleWriteFileToTree(call: MethodCall, result: MethodChannel.Result) {
         val treeUriStr = call.argument<String>("treeUri")
         val sourcePath = call.argument<String>("sourcePath")
@@ -251,6 +309,7 @@ internal class SafExportChannel(
         val extension = call.argument<String>("extension")
         val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
         val transferId = call.argument<String>("transferId") ?: ""
+        val sessionId = call.argument<String>("sessionId")
 
         if (!SafExportHelpers.isTreeUriString(treeUriStr)) {
             result.error("SAF_INVALID_URI", "Invalid Android SAF tree URI.", null)
@@ -280,29 +339,42 @@ internal class SafExportChannel(
                     )
                 }
 
-                val treeUri = Uri.parse(treeUriStr)
-                val access = inspectTreeAccess(appContext, treeUri)
-                if (!access.accessible) {
-                    val code = when (access.reason) {
-                        "revoked" -> "SAF_PERMISSION_REVOKED"
-                        "not_found" -> "SAF_TREE_NOT_FOUND"
-                        else -> "SAF_NOT_WRITABLE"
+                val validTreeUriStr = treeUriStr!!
+                val resolver = appContext.contentResolver
+                val batchSession = batchSessions.getSession(sessionId, validTreeUriStr)
+                val parentDocUri: Uri
+                val targetName: String
+                if (batchSession != null) {
+                    parentDocUri = batchSession.parentDocRef
+                    targetName = batchSessions.resolveUniqueDisplayName(
+                        session = batchSession,
+                        baseName = baseName,
+                        extension = extension,
+                    )
+                } else {
+                    val treeUri = Uri.parse(validTreeUriStr)
+                    val access = inspectTreeAccess(appContext, treeUri)
+                    if (!access.accessible) {
+                        val code = when (access.reason) {
+                            "revoked" -> "SAF_PERMISSION_REVOKED"
+                            "not_found" -> "SAF_TREE_NOT_FOUND"
+                            else -> "SAF_NOT_WRITABLE"
+                        }
+                        throw SafOperationException(
+                            code,
+                            "Android SAF export folder is no longer accessible (${access.reason}).",
+                        )
                     }
-                    throw SafOperationException(
-                        code,
-                        "Android SAF export folder is no longer accessible (${access.reason}).",
+
+                    val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                    parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+                    val existingNames = queryChildDisplayNames(appContext, treeUri, treeDocId)
+                    targetName = SafExportHelpers.resolveUniqueDisplayName(
+                        baseName = baseName,
+                        extension = extension,
+                        existingNames = existingNames,
                     )
                 }
-
-                val resolver = appContext.contentResolver
-                val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
-                val existingNames = queryChildDisplayNames(appContext, treeUri, treeDocId)
-                val targetName = SafExportHelpers.resolveUniqueDisplayName(
-                    baseName = baseName,
-                    extension = extension,
-                    existingNames = existingNames,
-                )
 
                 if (cancelFlag.get() || Thread.currentThread().isInterrupted) {
                     throw SafOperationException("SAF_CANCELLED", "Export cancelled.")
@@ -350,6 +422,9 @@ internal class SafExportChannel(
                         throw SafOperationException("SAF_CANCELLED", "Export cancelled.")
                     }
                     committed = true
+                    if (batchSession != null) {
+                        batchSessions.recordCommittedName(batchSession, targetName)
+                    }
                 } catch (e: SafOperationException) {
                     throw e
                 } catch (e: SecurityException) {
@@ -452,6 +527,8 @@ internal class SafExportChannel(
         const val METHOD_PICK_TREE = "pickTree"
         const val METHOD_CHECK_TREE_ACCESS = "checkTreeAccess"
         const val METHOD_RELEASE_TREE = "releaseTree"
+        const val METHOD_BEGIN_BATCH_EXPORT = "beginBatchExport"
+        const val METHOD_END_BATCH_EXPORT = "endBatchExport"
         const val METHOD_WRITE_FILE_TO_TREE = "writeFileToTree"
         const val METHOD_CANCEL_TRANSFER = "cancelTransfer"
         private const val REQUEST_CODE_OPEN_EXPORT_TREE = 0x5341

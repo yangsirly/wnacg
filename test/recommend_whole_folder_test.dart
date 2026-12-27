@@ -164,6 +164,7 @@ TagRecommendController _makeController({
   required _FakeFolderSource folder,
   Future<List<String>> Function(int id)? folderTagLoader,
   TagRecommendationEngine? engine,
+  DateTime Function()? clock,
   int nowMs = 1700001000000,
 }) => TagRecommendController(
   store: RecommendStore(kv: kv, nowMs: () => nowMs),
@@ -174,7 +175,7 @@ TagRecommendController _makeController({
   tagCanonicalizerLoader: engine == null
       ? () async => defaultCanonicalizeTag
       : null,
-  now: () => DateTime.fromMillisecondsSinceEpoch(nowMs),
+  now: clock ?? () => DateTime.fromMillisecondsSinceEpoch(nowMs),
 );
 
 void main() {
@@ -1131,7 +1132,10 @@ void main() {
           onFetchPage: (_, p) async => _page(p, 1, const <int>[101, 202]),
         );
         var tagLoaderImpl = (int id) async => const <String>['既有标签'];
+        // Advance beyond the page resume TTL between independent failures.
+        var clock = DateTime.fromMillisecondsSinceEpoch(1700001000000);
         final controller = _makeController(
+          clock: () => clock,
           kv: kv,
           local: local,
           folder: folder,
@@ -1163,6 +1167,7 @@ void main() {
           throwsStateError,
         );
 
+        clock = clock.add(const Duration(hours: 1));
         // 2) Repeated page loop.
         folder.onFetchPage = (_, p) async => _page(p, 2, const <int>[101, 303]);
         await expectLater(
@@ -1173,6 +1178,7 @@ void main() {
           throwsFormatException,
         );
 
+        clock = clock.add(const Duration(hours: 1));
         // 3) Detail loader network failure aborts and preserves prior snapshot.
         folder.onFetchPage = (_, p) async => _page(p, 1, const <int>[101, 404]);
         tagLoaderImpl = (_) async =>
@@ -1186,6 +1192,7 @@ void main() {
           throwsA(isA<SocketException>()),
         );
 
+        clock = clock.add(const Duration(hours: 1));
         // 4) Cancelled mid-scan.
         var cancelNow = false;
         folder.onFetchPage = (_, p) async => p == 1
@@ -1203,6 +1210,7 @@ void main() {
           throwsA(isA<RecommendFolderSessionChangedException>()),
         );
 
+        clock = clock.add(const Duration(hours: 1));
         // 5) Cancelled during tag fetch.
         var cancelTag = false;
         folder.onFetchPage = (_, p) async => _page(p, 1, const <int>[101, 404]);
@@ -1220,6 +1228,7 @@ void main() {
           throwsA(isA<RecommendFolderSessionChangedException>()),
         );
 
+        clock = clock.add(const Duration(hours: 1));
         // 6) Session scope changes mid-scan.
         folder.onFetchPage = (_, p) async {
           folder.sessionScopeKey = 'https://example.invalid|success|other_user';

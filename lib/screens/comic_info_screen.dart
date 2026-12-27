@@ -36,6 +36,9 @@ import 'package:wnacg/lab/recommend/recommend_models.dart'
 import 'package:wnacg/lab/shelf/later_button.dart';
 import 'package:wnacg/lab/shelf/later_controller.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
+import 'package:wnacg/lab/shelf/shelf_note_sheet.dart';
+import 'package:wnacg/lab/shelf/shelf_store.dart'
+    show ShelfMarkerStorageException;
 import 'package:wnacg/screens/components/main_tab_header.dart'
     show openRecommendDiscoveryScreen;
 
@@ -63,6 +66,7 @@ import 'components/series_detail_preview.dart';
 import 'download_info_screen.dart';
 import 'downloads_screen.dart';
 import 'favourite_screen.dart';
+import 'official_comic_webview_screen.dart';
 import 'search_screen.dart';
 
 const Key comicInfoCoverTapKey = Key('COMIC_INFO_COVER_TAP');
@@ -147,10 +151,20 @@ const Key comicInfoChapterSheetBulkProgressLabelKey = Key(
 const Key comicInfoFloatingActionsKey = Key('COMIC_INFO_FLOATING_ACTIONS');
 const Key comicInfoQuickActionsKey = Key('COMIC_INFO_QUICK_ACTIONS');
 const Key comicInfoLaterButtonKey = Key('COMIC_INFO_LATER_BUTTON');
+const Key comicInfoNoteButtonKey = Key('COMIC_INFO_NOTE_BUTTON');
+const Key comicInfoNoteCardKey = Key('COMIC_INFO_NOTE_CARD');
+const Key comicInfoNoteEditButtonKey = Key('COMIC_INFO_NOTE_EDIT_BUTTON');
+const Key comicInfoNoteExpandButtonKey = Key('COMIC_INFO_NOTE_EXPAND_BUTTON');
 const Key comicInfoCommentsButtonKey = Key('COMIC_INFO_COMMENTS_BUTTON');
 const Key comicInfoFindSimilarButtonKey = Key('COMIC_INFO_FIND_SIMILAR_BUTTON');
 const Key comicInfoDownloadBusyKey = Key('COMIC_INFO_DOWNLOAD_BUSY');
 const Key comicInfoCopyLinkButtonKey = Key('COMIC_INFO_COPY_LINK_BUTTON');
+const Key comicInfoOverflowMenuButtonKey = Key(
+  'COMIC_INFO_OVERFLOW_MENU_BUTTON',
+);
+const Key comicInfoOpenInWebViewButtonKey = Key(
+  'COMIC_INFO_OPEN_IN_WEBVIEW_BUTTON',
+);
 const Key comicInfoRefreshButtonKey = Key('COMIC_INFO_REFRESH_BUTTON');
 const Key comicInfoRefreshBusyKey = Key('COMIC_INFO_REFRESH_BUSY');
 const Key comicInfoRefreshErrorSnackBarKey = Key(
@@ -191,6 +205,12 @@ class ComicInfoScreen extends StatefulWidget {
   _saveChapterProgressBatchForTest;
   final Future<void> Function(int id)? _clearHistoryByIdForTest;
   final Future<void> Function(Iterable<int> ids)? _clearHistoryByIdsForTest;
+  final Future<void> Function(
+    BuildContext context,
+    int comicId,
+    String? preferredHost,
+  )?
+  _openInWebViewForTest;
 
   const ComicInfoScreen(
     this.comicSimple, {
@@ -209,13 +229,21 @@ class ComicInfoScreen extends StatefulWidget {
     @visibleForTesting Future<void> Function(int id)? clearHistoryByIdForTest,
     @visibleForTesting
     Future<void> Function(Iterable<int> ids)? clearHistoryByIdsForTest,
+    @visibleForTesting
+    Future<void> Function(
+      BuildContext context,
+      int comicId,
+      String? preferredHost,
+    )?
+    openInWebViewForTest,
   }) : _openLoginForTest = openLoginForTest,
        _laterControllerForTest = laterControllerForTest,
        _pushToDownloadsForTest = pushToDownloadsForTest,
        _saveChapterProgressForTest = saveChapterProgressForTest,
        _saveChapterProgressBatchForTest = saveChapterProgressBatchForTest,
        _clearHistoryByIdForTest = clearHistoryByIdForTest,
-       _clearHistoryByIdsForTest = clearHistoryByIdsForTest;
+       _clearHistoryByIdsForTest = clearHistoryByIdsForTest,
+       _openInWebViewForTest = openInWebViewForTest;
 
   @override
   State<StatefulWidget> createState() => _ComicInfoScreenState();
@@ -1283,6 +1311,32 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
                   );
                 },
           ),
+          PopupMenuButton<_ComicInfoOverflowAction>(
+            key: comicInfoOverflowMenuButtonKey,
+            tooltip: '更多操作',
+            onSelected: (action) {
+              switch (action) {
+                case _ComicInfoOverflowAction.openInWebView:
+                  unawaited(_openInWebView());
+              }
+            },
+            itemBuilder: (menuContext) =>
+                <PopupMenuEntry<_ComicInfoOverflowAction>>[
+                  PopupMenuItem<_ComicInfoOverflowAction>(
+                    key: comicInfoOpenInWebViewButtonKey,
+                    value: _ComicInfoOverflowAction.openInWebView,
+                    enabled: canCopyComic,
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.public_outlined, size: 18),
+                        SizedBox(width: 8),
+                        Text('在网页中查看'),
+                      ],
+                    ),
+                  ),
+                ],
+          ),
         ],
       ),
       body: Stack(
@@ -2132,6 +2186,13 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
                       laterController: widget._laterControllerForTest,
                     ),
                   ),
+                  SliverToBoxAdapter(
+                    key: ValueKey<String>('local-note-$generation'),
+                    child: _ComicInfoLocalNoteCard(
+                      comic: widget.comicSimple,
+                      laterController: widget._laterControllerForTest,
+                    ),
+                  ),
                   if (tags.isNotEmpty)
                     ComicDetailTagSliver(
                       key: ValueKey<String>('tags-$generation'),
@@ -2685,6 +2746,22 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
     }
     if (!mounted) return;
     _showDetailFeedback(copied ? '已复制链接' : '无法复制链接');
+  }
+
+  Future<void> _openInWebView() async {
+    final comicId = widget.comicSimple.id;
+    if (comicId <= 0) return;
+    final openForTest = widget._openInWebViewForTest;
+    if (openForTest != null) {
+      await openForTest(context, comicId, _detailHost);
+      return;
+    }
+    await openOfficialComicWebView(
+      context,
+      comicId: comicId,
+      title: widget.comicSimple.title,
+      preferredHost: _detailHost,
+    );
   }
 
   Future<void> _copyJmId(String jmId) async {
@@ -5533,6 +5610,59 @@ class _ComicInfoSecondaryActionsState
               );
             },
           ),
+          ValueListenableBuilder<Map<int, ShelfMarker>>(
+            valueListenable: controller.markersListenable,
+            builder: (BuildContext context, Map<int, ShelfMarker> markers, _) {
+              final hasNote = (markers[comic.id]?.note ?? '').isNotEmpty;
+              final noteStyle = hasNote
+                  ? TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      minimumSize: const Size(48, 48),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      foregroundColor: colorScheme.primary,
+                      backgroundColor: colorScheme.primaryContainer.withValues(
+                        alpha: 0.45,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                      textStyle: theme.textTheme.bodySmall?.copyWith(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    )
+                  : commentsStyle;
+              return Tooltip(
+                message: hasNote ? '编辑本地备注' : '添加本地备注',
+                child: TextButton.icon(
+                  key: comicInfoNoteButtonKey,
+                  style: noteStyle,
+                  onPressed: comic.id > 0
+                      ? () => unawaited(
+                          _editComicLocalNote(
+                            context,
+                            comic: comic,
+                            controller: controller,
+                          ),
+                        )
+                      : null,
+                  icon: Icon(
+                    hasNote ? Icons.edit_note : Icons.edit_note_outlined,
+                    size: 18,
+                  ),
+                  label: const Text(
+                    '备注',
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              );
+            },
+          ),
           if (parseCreatorTitleCandidates(comic.title).isNotEmpty)
             CreatorWatchButton(title: comic.title),
           Tooltip(
@@ -5592,6 +5722,198 @@ class _ComicInfoSecondaryActionsState
             ),
         ],
       ),
+    );
+  }
+}
+
+enum _ComicInfoOverflowAction { openInWebView }
+
+Future<void> _editComicLocalNote(
+  BuildContext context, {
+  required ComicSimple comic,
+  required ShelfLaterController controller,
+}) async {
+  if (comic.id <= 0) return;
+  await controller.ensureLoaded();
+  if (!context.mounted) return;
+  final currentNote = controller.noteSync(comic.id);
+  final edited = await showShelfNoteEditorSheet(
+    context,
+    initialNote: currentNote,
+    comicTitle: comic.title,
+  );
+  if (edited == null || !context.mounted) return;
+  final normalized = normalizeShelfNote(edited);
+  if (normalized == currentNote) return;
+
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  try {
+    final result = await controller.setNote(comic.id, normalized);
+    if (!context.mounted) return;
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(normalized.isEmpty ? '已清空本地备注' : '已保存本地备注'),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 3),
+        action: SnackBarAction(
+          label: '撤销',
+          onPressed: () {
+            unawaited(controller.undoNoteMutation(result));
+          },
+        ),
+      ),
+    );
+  } on ShelfMarkerStorageException catch (error) {
+    if (!context.mounted) return;
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(error.userMessage),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  } catch (_) {
+    if (!context.mounted) return;
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(
+      const SnackBar(
+        content: Text('保存本地备注失败'),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+}
+
+class _ComicInfoLocalNoteCard extends StatefulWidget {
+  final ComicSimple comic;
+  final ShelfLaterController? laterController;
+
+  const _ComicInfoLocalNoteCard({required this.comic, this.laterController});
+
+  @override
+  State<_ComicInfoLocalNoteCard> createState() =>
+      _ComicInfoLocalNoteCardState();
+}
+
+class _ComicInfoLocalNoteCardState extends State<_ComicInfoLocalNoteCard> {
+  bool _expanded = false;
+
+  ShelfLaterController get _controller =>
+      widget.laterController ?? labShelfLaterController;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_controller.ensureLoaded());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = _controller;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    return ValueListenableBuilder<Map<int, ShelfMarker>>(
+      valueListenable: controller.markersListenable,
+      builder: (BuildContext context, Map<int, ShelfMarker> markers, _) {
+        final note = markers[widget.comic.id]?.note ?? '';
+        if (note.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        final isLong = note.contains('\n') || note.length > 60;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+          child: Material(
+            key: comicInfoNoteCardKey,
+            color: colorScheme.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: isLong
+                  ? () => setState(() => _expanded = !_expanded)
+                  : () => unawaited(
+                      _editComicLocalNote(
+                        context,
+                        comic: widget.comic,
+                        controller: controller,
+                      ),
+                    ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 10, 10, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.sticky_note_2_outlined,
+                          size: 18,
+                          color: colorScheme.primary,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '本地备注',
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: colorScheme.onSurface,
+                          ),
+                        ),
+                        const Spacer(),
+                        if (isLong)
+                          TextButton(
+                            key: comicInfoNoteExpandButtonKey,
+                            onPressed: () =>
+                                setState(() => _expanded = !_expanded),
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(40, 32),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              foregroundColor: colorScheme.onSurfaceVariant,
+                            ),
+                            child: Text(_expanded ? '收起' : '展开'),
+                          ),
+                        TextButton(
+                          key: comicInfoNoteEditButtonKey,
+                          onPressed: () => unawaited(
+                            _editComicLocalNote(
+                              context,
+                              comic: widget.comic,
+                              controller: controller,
+                            ),
+                          ),
+                          style: TextButton.styleFrom(
+                            minimumSize: const Size(40, 32),
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            foregroundColor: colorScheme.primary,
+                          ),
+                          child: const Text('编辑'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      note,
+                      maxLines: _expanded ? null : 2,
+                      overflow: _expanded
+                          ? TextOverflow.visible
+                          : TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                        height: 1.4,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

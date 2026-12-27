@@ -671,7 +671,10 @@ class HttpsTransport:
         deadline: float | None = None,
     ):
         effective_deadline = time.monotonic() + float(timeout) if deadline is None else deadline
-        sock = open_http_tunnel(self.proxy, target, port, timeout, deadline=effective_deadline)
+        proxy = self.proxy
+        if proxy is None:
+            raise RuntimeError("proxy required for tunneled connection")
+        sock = open_http_tunnel(proxy, target, port, timeout, deadline=effective_deadline)
         try:
             sock.settimeout(_remaining_timeout(effective_deadline))
             tls = self._wrap_tls(sock, host)
@@ -811,12 +814,15 @@ class _PageParser(HTMLParser):
             self.signals.nicename = self._nicename_from_text() or self._nicename_from_links()
 
     def _note_input(self, attr: dict) -> None:
+        form = self._form
+        if form is None:
+            return
         name = attr.get("name", "").lower()
         kind = attr.get("type", "").lower()
         if kind == "password" or "pass" in name:
-            self._form["password"] = True
+            form["password"] = True
         if any(part in name for part in ("login", "user", "account", "name")):
-            self._form["user"] = True
+            form["user"] = True
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
@@ -875,10 +881,13 @@ class _PageParser(HTMLParser):
             self.signals.nicename = accepted
 
     def _finish_anchor(self) -> None:
-        href = self._anchor["href"]
-        onclick = self._anchor["onclick"]
-        classes = self._anchor["classes"]
-        text = _clean("".join(self._anchor["text"]))
+        anchor = self._anchor
+        if anchor is None:
+            return
+        href = anchor["href"]
+        onclick = anchor["onclick"]
+        classes = anchor["classes"]
+        text = _clean("".join(anchor["text"]))
         record = {"href": href, "text": text}
         self._anchors.append(record)
         if not _href_allowed(self.origin, href):

@@ -22,18 +22,21 @@ void main() {
 
   group('portable property registry allowlist deltas', () {
     const expectedDeviceLocalKeys = <String>{
+      'imageCacheMaxMb',
+      'lab_reading_stats_enabled_v1',
       'androidDisplayMode',
       'appOrientation',
       'dragRegionLock',
       'readerOrientation',
     };
     const expectedSyncOnlyKeys = <String>{
+      'recommend_tombstones_v1',
       'cloud_sync_device_meta_v1',
       'lab_shared_reading_lists_meta_v1',
     };
 
     test('registry counts and shared key coverage match specification', () {
-      expect(portableSettingsKeys.length, 56);
+      expect(portableSettingsKeys.length, 62);
       expect(portableThemeKeys.length, 4);
       expect(portableThemeKeys, contains(portableThemeModeKey));
       expect(deviceLocalBackupPropertyKeys, expectedDeviceLocalKeys);
@@ -45,6 +48,12 @@ void main() {
           'full_screen_show_battery',
           'full_screen_show_clock',
           'readerAutoMarginTrimPaged',
+          'readerFilterCustomEnabled',
+          'readerFilterCustomRed',
+          'readerFilterCustomGreen',
+          'readerFilterCustomBlue',
+          'readerFilterCustomAlpha',
+          'readerFilterCustomBlendMode',
           'readerInvertWidePageSplit',
           'readerNavigatePan',
           'readerRotateWidePages',
@@ -61,8 +70,8 @@ void main() {
         ]),
       );
       expect(cloudSyncSettingsKeys, same(portableSettingsKeys));
-      expect(cloudSyncReadablePropertyKeys.length, 71);
-      expect(localBackupAllowedPropertyKeys.length, 73);
+      expect(cloudSyncReadablePropertyKeys.length, 78);
+      expect(localBackupAllowedPropertyKeys.length, 81);
       expect(
         localBackupAllowedPropertyKeys,
         contains(portableDiscoveryStateKey),
@@ -272,6 +281,7 @@ void main() {
 
     test('previewBackup rejects sync-only metadata keys', () async {
       for (final syncOnlyKey in const <String>[
+        portableRecommendTombstonesKey,
         cloudSyncDeviceMetaKey,
         cloudSyncListsMetaKey,
       ]) {

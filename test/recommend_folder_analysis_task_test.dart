@@ -324,12 +324,19 @@ void main() {
           folderTaskStore: FolderAnalysisTaskStore(kv: kv),
           retryBaseDelay: const Duration(milliseconds: 1),
         );
+        Future<void> waitForTask() async {
+          for (var i = 0; i < 200 && controller.isFolderAnalysisRunning; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(controller.isFolderAnalysisRunning, isFalse);
+        }
+
         await controller.setEnabled(true);
         await controller.startFolderAnalysisTask(
           folderId: 7,
           folderName: '测试夹',
         );
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await waitForTask();
 
         expect(
           controller.folderAnalysisTask?.stage,
@@ -343,7 +350,7 @@ void main() {
         // Simulate login expired on retry.
         folder.errorOnPage = const RecommendFolderNotLoggedInException();
         await controller.resumeFolderAnalysisTask();
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await waitForTask();
         expect(
           controller.folderAnalysisTask?.stage,
           FolderAnalysisStage.failed,

@@ -14,12 +14,14 @@ import 'package:wnacg/lab/shelf/shelf_store.dart';
 
 class _InMemoryShelfKvStore implements ShelfKvStore {
   final Map<String, String> data = <String, String>{};
+  int writeCount = 0;
 
   @override
   Future<String> read(String key) async => data[key] ?? '';
 
   @override
   Future<void> write(String key, String value) async {
+    writeCount++;
     data[key] = value;
   }
 }
@@ -352,6 +354,59 @@ void main() {
       kv.data[labShelfMarkersPropertyKey] = '{not-valid-json';
       expect(await store.loadMarkers(), isEmpty);
     });
+
+    test(
+      'setReadLaterBatch performs one KV write, assigns strictly increasing timestamps, and preserves existing timestamps',
+      () async {
+        final kv = _InMemoryShelfKvStore();
+        const fixedNow = 1734160000000;
+        final store = ShelfMarkerStore(kv: kv, nowMs: () => fixedNow);
+
+        await store.saveMarkers(const <int, ShelfMarker>{
+          10: ShelfMarker(
+            readLater: true,
+            laterAddedAt: fixedNow + 50,
+            titleSnapshot: '已有作品',
+            updatedAt: fixedNow,
+          ),
+          11: ShelfMarker(
+            readLater: false,
+            tags: <String>['保留标签'],
+            updatedAt: fixedNow,
+          ),
+        });
+        kv.writeCount = 0;
+
+        final result = await store.setReadLaterBatch(
+          const <int>[10, 11, 12, 13, 12],
+          true,
+          titleSnapshots: const <int, String>{
+            11: '作品十一',
+            12: '作品十二',
+            13: '作品十三',
+          },
+        );
+
+        expect(kv.writeCount, equals(1));
+        expect(result.affectedCount, equals(3));
+
+        final markers = result.markers;
+        // Existing readLater comic preserves its original laterAddedAt.
+        expect(markers[10]?.laterAddedAt, equals(fixedNow + 50));
+        expect(markers[10]?.titleSnapshot, equals('已有作品'));
+
+        // Newly marked comics get strictly increasing timestamps above the existing floor.
+        final ts11 = markers[11]!.laterAddedAt;
+        final ts12 = markers[12]!.laterAddedAt;
+        final ts13 = markers[13]!.laterAddedAt;
+        expect(ts11, equals(fixedNow + 51));
+        expect(ts12, equals(fixedNow + 52));
+        expect(ts13, equals(fixedNow + 53));
+        expect(markers[11]?.tags, equals(const <String>['保留标签']));
+        expect(markers[12]?.titleSnapshot, equals('作品十二'));
+        expect(markers[13]?.titleSnapshot, equals('作品十三'));
+      },
+    );
 
     test('SqliteShelfRepository reads existing SQLite tables on demand without mutating history/downloads', () async {
       final tempDir = await Directory.systemTemp.createTemp('wnacg_lab_shelf_');

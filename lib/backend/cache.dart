@@ -309,11 +309,18 @@ Future<void> Function(int batchIndex)? _onStartupCleanBatchForTest;
 final List<_CacheMutationDeltaLog> _activeDeltaLogs =
     <_CacheMutationDeltaLog>[];
 _HydrationTask? _activeHydration;
+int _capTrimGeneration = 0;
+Future<void>? _activeCapTrim;
 
 /// Exposes the currently running background cache index hydration future for
 /// deterministic unit test synchronization.
 @visibleForTesting
 Future<void>? get activeCacheIndexHydrationForTest => _activeHydration?.future;
+
+/// Exposes the currently running background cache cap trim future for
+/// deterministic unit test synchronization.
+@visibleForTesting
+Future<void>? get activeImageCacheCapTrimForTest => _activeCapTrim;
 
 int _httpClientPoolEpoch = 0;
 String? _activeHttpClientPoolKey;
@@ -446,6 +453,131 @@ void _releaseHttpClient(_LeasedHttpClient lease, {required bool reusable}) {
   );
 }
 
+/// Returns the currently configured maximum disk size (in bytes) for temporary
+/// cached images.
+int currentImageCacheMaxBytes() => _maxCacheBytes;
+
+/// Updates the maximum disk size (in bytes) for temporary cached images.
+///
+/// Validates that [bytes] is positive. When [bytes] is smaller than the
+/// previous cap and [triggerTrim] is true, schedules a non-blocking LRU trim
+/// scoped strictly to `dataDir/image_cache` and returns its completion future
+/// (or `null` when no trim is needed or storage is not initialized yet).
+Future<void>? setImageCacheMaxBytes(int bytes, {bool triggerTrim = true}) {
+  if (bytes <= 0) {
+    throw ArgumentError.value(bytes, 'bytes', 'must be > 0');
+  }
+  final previousCap = _maxCacheBytes;
+  _maxCacheBytes = bytes;
+  final trimGeneration = ++_capTrimGeneration;
+  if (!triggerTrim || bytes >= previousCap) {
+    return null;
+  }
+
+  final Directory cacheDir;
+  try {
+    cacheDir = _resolveCacheDir();
+  } on StateError {
+    return null;
+  }
+  if (!cacheDir.existsSync()) {
+    return null;
+  }
+
+  final startEpoch = _cleanupEpoch;
+  late final Future<void> run;
+  run =
+      _trimImageCacheToMaxBytes(
+        cacheDir: cacheDir,
+        trimGeneration: trimGeneration,
+        startEpoch: startEpoch,
+      ).whenComplete(() {
+        if (identical(_activeCapTrim, run)) {
+          _activeCapTrim = null;
+        }
+      });
+  _activeCapTrim = run;
+  return run;
+}
+
+Future<void> _trimImageCacheToMaxBytes({
+  required Directory cacheDir,
+  required int trimGeneration,
+  required int startEpoch,
+}) async {
+  bool isStillCurrent() {
+    if (trimGeneration != _capTrimGeneration || startEpoch != _cleanupEpoch) {
+      return false;
+    }
+    try {
+      return _resolveCacheDir().path == cacheDir.path;
+    } on StateError {
+      return false;
+    }
+  }
+
+  try {
+    if (!isStillCurrent()) {
+      return;
+    }
+    var indexWasLoaded = false;
+    var victims = <_CacheIndexEntry>[];
+    await _runMaintenance(() async {
+      if (!isStillCurrent()) {
+        return;
+      }
+      final index = _activeIndexFor(cacheDir);
+      if (index != null) {
+        indexWasLoaded = true;
+        victims = _selectOverflowVictimsUnlocked(cacheDir);
+      }
+    });
+
+    if (!isStillCurrent()) {
+      return;
+    }
+
+    if (indexWasLoaded) {
+      if (victims.isEmpty) {
+        return;
+      }
+      final result = await _evictOverflowVictimsOutsideLock(
+        cacheDir: cacheDir,
+        initialVictims: victims,
+        allowReconcileRequest: true,
+      );
+      if (result.needsReconcile && isStillCurrent()) {
+        await _reconcileCacheIndex(cacheDir, protectedKey: '');
+      }
+      return;
+    }
+
+    await _reconcileCacheIndex(cacheDir, protectedKey: '');
+    if (!isStillCurrent()) {
+      return;
+    }
+
+    // Re-check once in case an in-flight hydration finished with an older cap.
+    final followUpVictims = await _runMaintenance<List<_CacheIndexEntry>>(
+      () async {
+        if (!isStillCurrent()) {
+          return const <_CacheIndexEntry>[];
+        }
+        return _selectOverflowVictimsUnlocked(cacheDir);
+      },
+    );
+    if (followUpVictims.isNotEmpty && isStillCurrent()) {
+      await _evictOverflowVictimsOutsideLock(
+        cacheDir: cacheDir,
+        initialVictims: followUpVictims,
+        allowReconcileRequest: false,
+      );
+    }
+  } catch (_) {
+    // Best-effort background trim; never propagate unhandled errors to root zone.
+  }
+}
+
 /// Configures image cache runtime hooks for isolated offline tests.
 @visibleForTesting
 void configureImageCacheForTest({
@@ -521,6 +653,8 @@ void resetImageCacheForTest() {
   _onStartupCleanBatchForTest = null;
   _activeDeltaLogs.clear();
   _activeHydration = null;
+  _capTrimGeneration++;
+  _activeCapTrim = null;
 }
 
 /// Gently moves queued (unstarted) visible requests for already off-screen
@@ -560,6 +694,35 @@ void deprioritizeOffscreenVisibleImages({
   }
   if (offscreenKeys.isNotEmpty) {
     _downloadSemaphore.deprioritizeVisibleWaiters(offscreenKeys);
+  }
+}
+
+/// Checks disk cache for an already-cached valid image without starting any
+/// network request. Returns `null` on cache miss or invalid URL.
+Future<CacheImageResult?> lookupCachedImage({
+  required String host,
+  required String url,
+  bool ignoreFormat = false,
+  bool allowAiColorSource = false,
+}) async {
+  try {
+    final cacheDir = _resolveCacheDir();
+    final siteContext = _SiteContext.parse(host);
+    final imageUri = _resolveAndValidateImageUri(
+      siteContext,
+      url,
+      allowAiColorSource: allowAiColorSource,
+    );
+    final cacheKey = _deriveCacheKey(imageUri);
+    return await _readValidCacheEntry(
+      cacheDir: cacheDir,
+      cacheKey: cacheKey,
+      ignoreFormat: ignoreFormat,
+      uri: imageUri,
+      touch: false,
+    );
+  } catch (_) {
+    return null;
   }
 }
 
@@ -1840,6 +2003,7 @@ Future<CacheImageResult?> _readValidCacheEntry({
   required String cacheKey,
   required bool ignoreFormat,
   required Uri uri,
+  bool touch = true,
 }) async {
   final metaFile = File(_metaFilePath(cacheDir, cacheKey));
   final meta = await _readMetaFile(metaFile);
@@ -1918,21 +2082,23 @@ Future<CacheImageResult?> _readValidCacheEntry({
     }
   }
 
-  final nowMs = _clock().millisecondsSinceEpoch;
-  final elapsed = nowMs - meta.accessedAt;
-  final canDefer =
-      width == meta.width &&
-      height == meta.height &&
-      stat.modified.millisecondsSinceEpoch == meta.fileMtime &&
-      elapsed >= 0 &&
-      elapsed < _touchWindowMs;
-  if (!canDefer || elapsed != 0) {
-    await _touchEntrySafe(
-      cacheDir: cacheDir,
-      cacheKey: cacheKey,
-      updated: meta.copyWith(width: width, height: height, accessedAt: nowMs),
-      canDefer: canDefer,
-    );
+  if (touch) {
+    final nowMs = _clock().millisecondsSinceEpoch;
+    final elapsed = nowMs - meta.accessedAt;
+    final canDefer =
+        width == meta.width &&
+        height == meta.height &&
+        stat.modified.millisecondsSinceEpoch == meta.fileMtime &&
+        elapsed >= 0 &&
+        elapsed < _touchWindowMs;
+    if (!canDefer || elapsed != 0) {
+      await _touchEntrySafe(
+        cacheDir: cacheDir,
+        cacheKey: cacheKey,
+        updated: meta.copyWith(width: width, height: height, accessedAt: nowMs),
+        canDefer: canDefer,
+      );
+    }
   }
 
   return CacheImageResult(localPath: filePath, width: width, height: height);

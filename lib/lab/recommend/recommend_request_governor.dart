@@ -75,11 +75,13 @@ class RecommendGovernorCircuitOpenException implements Exception {
   final String origin;
   final RecommendCircuitTripReason reason;
   final Duration? retryAfter;
+  final Object? cause;
 
   const RecommendGovernorCircuitOpenException({
     required this.origin,
     required this.reason,
     this.retryAfter,
+    this.cause,
   });
 
   bool get isRateLimited => reason == RecommendCircuitTripReason.rateLimited;
@@ -258,7 +260,15 @@ class RecommendRequestGovernor {
   /// Records an upstream error against [origin] and trips the circuit breaker
   /// immediately on HTTP 429, `Retry-After`, or a site challenge/block, or
   /// after [transientFailureThreshold] consecutive transient upstream failures.
-  void recordError(String origin, Object error) {
+  ///
+  /// Returns the resulting [RecommendGovernorCircuitOpenException] (with
+  /// [RecommendGovernorCircuitOpenException.cause] set to [error]) when this
+  /// error opens the circuit breaker, or `null` otherwise.
+  RecommendGovernorCircuitOpenException? recordError(
+    String origin,
+    Object error, {
+    Duration? rateLimitCooldownOverride,
+  }) {
     final originKey = _normalizeOriginKey(origin);
     final retryAfter = folderAnalysisRetryAfter(error);
     final isHttp429 =
@@ -267,17 +277,26 @@ class RecommendRequestGovernor {
     if (isHttp429 || retryAfter != null) {
       _transientFailureStreaks.remove(originKey);
       var cooldown = defaultCooldown;
-      if (retryAfter != null && retryAfter > cooldown) {
+      if (retryAfter != null && retryAfter > Duration.zero) {
         cooldown = retryAfter > maxRecommendGovernorCircuitCooldown
             ? maxRecommendGovernorCircuitCooldown
             : retryAfter;
+      } else if (rateLimitCooldownOverride != null &&
+          rateLimitCooldownOverride > Duration.zero &&
+          rateLimitCooldownOverride < cooldown) {
+        cooldown = rateLimitCooldownOverride;
       }
       _circuits[originKey] = _OriginCircuitState(
         reason: RecommendCircuitTripReason.rateLimited,
         opensUntil: _now().add(cooldown),
         retryAfter: retryAfter,
       );
-      return;
+      return RecommendGovernorCircuitOpenException(
+        origin: originKey,
+        reason: RecommendCircuitTripReason.rateLimited,
+        retryAfter: retryAfter,
+        cause: error,
+      );
     }
     if (error is site.SiteChallengeException ||
         error is site.SiteCrossOriginException ||
@@ -289,7 +308,11 @@ class RecommendRequestGovernor {
         reason: RecommendCircuitTripReason.siteBlocked,
         opensUntil: _now().add(defaultCooldown),
       );
-      return;
+      return RecommendGovernorCircuitOpenException(
+        origin: originKey,
+        reason: RecommendCircuitTripReason.siteBlocked,
+        cause: error,
+      );
     }
     if (_isTransientUpstreamFailure(error)) {
       final streak = (_transientFailureStreaks[originKey] ?? 0) + 1;
@@ -299,10 +322,16 @@ class RecommendRequestGovernor {
           reason: RecommendCircuitTripReason.transientFailure,
           opensUntil: _now().add(transientCooldown),
         );
+        return RecommendGovernorCircuitOpenException(
+          origin: originKey,
+          reason: RecommendCircuitTripReason.transientFailure,
+          cause: error,
+        );
       } else {
         _transientFailureStreaks[originKey] = streak;
       }
     }
+    return null;
   }
 
   /// Executes [action] sequentially under the governor's pacing, per-tap
@@ -313,6 +342,7 @@ class RecommendRequestGovernor {
     bool Function()? isCurrent,
     RecommendTapBudget? tapBudget,
     Duration? minIntervalOverride,
+    Duration? rateLimitCooldownOverride,
   }) {
     final result = _tail.then((_) async {
       if (isCurrent != null && !isCurrent()) {
@@ -363,7 +393,14 @@ class RecommendRequestGovernor {
         recordSuccess(originKey);
         return value;
       } catch (error) {
-        recordError(originKey, error);
+        final tripped = recordError(
+          originKey,
+          error,
+          rateLimitCooldownOverride: rateLimitCooldownOverride,
+        );
+        if (tripped != null) {
+          throw tripped;
+        }
         rethrow;
       } finally {
         _lastRequestFinishedAt = _now();

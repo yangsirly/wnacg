@@ -511,21 +511,22 @@ void main() {
           siteOrigin: origin,
         );
 
-        // 'alpha' dispatched and tripped circuit (1 failure), 'beta' hit open
-        // circuit, rolled back its attempt, and propagated the circuit-open
-        // outcome (batch aborted before 'gamma').
+        // 'alpha' dispatched and tripped circuit: governor threw
+        // RecommendGovernorCircuitOpenException directly, rolling back 'alpha'
+        // and aborting the batch immediately before 'beta' and 'gamma'.
         expect(loaderCalls, 1);
-        expect(outcomes1.length, 2);
+        expect(outcomes1.length, 1);
         expect(outcomes1.first.tag, 'alpha');
-        expect(outcomes1[1].tag, 'beta');
         expect(
-          outcomes1[1].error,
-          isA<RecommendGovernorCircuitOpenException>(),
+          outcomes1.first.error,
+          isA<RecommendGovernorCircuitOpenException>()
+              .having((e) => e.isRateLimited, 'isRateLimited', isTrue)
+              .having((e) => e.cause, 'cause', isA<site.SiteHttpException>()),
         );
-        expect(plan.failedCount, 1);
+        expect(plan.failedCount, 0);
 
-        // Advance past cooldown and fetch again: 'beta' and 'gamma' must still be
-        // fresh unattempted tags (never burned or queued in _pendingRetries).
+        // Advance past cooldown and fetch again: 'alpha', 'beta', and 'gamma'
+        // must all be fresh unattempted tags (never burned or queued).
         fakeNow = fakeNow.add(const Duration(seconds: 15));
         final fetchedTags = <String>[];
         final outcomes2 = await plan.next(
@@ -543,8 +544,7 @@ void main() {
         );
 
         expect(outcomes2.every((o) => o.succeeded), isTrue);
-        expect(fetchedTags, contains('beta:1'));
-        expect(fetchedTags, contains('gamma:1'));
+        expect(fetchedTags, <String>['alpha:1', 'beta:1', 'gamma:1']);
       },
     );
 
@@ -781,7 +781,8 @@ void main() {
         expect(resB.failedCount, 0);
         expect(resB.stopReason, DetailEnrichStopReason.rateLimited);
 
-        // Case C: Dispatched 429 retry that succeeds -> fetchAttempted == tapBudget.used (2).
+        // Case C: Dispatched 429 retry that succeeds -> wireCalls & tapBudget.used
+        // count both wire attempts (2), while fetchAttempted counts target attempts (1).
         final govRetry = RecommendRequestGovernor(
           minInterval: Duration.zero,
           defaultCooldown: const Duration(milliseconds: 120),
@@ -815,10 +816,194 @@ void main() {
         );
         expect(wireCalls, 2);
         expect(budgetRetry.used, 2);
-        expect(resC.fetchAttempted, 2);
+        expect(resC.fetchAttempted, 1);
         expect(resC.fetchedCount, 1);
         expect(resC.failedCount, 0);
         expect(resC.stopReason, DetailEnrichStopReason.completed);
+      },
+    );
+
+    test(
+      'enrichAndRerankDiscoveryPicks honors 5s initial backoff over 60s governor cooldown when Retry-After is absent and aborts when Retry-After exceeds 60s',
+      () async {
+        final profile = _profile(scores: const <String, double>{'alpha': 1.0});
+        final picks = <DiscoveryPick>[
+          DiscoveryPick(
+            comic: _comic(401, listedDate: now),
+            matchedTags: const <String>['alpha'],
+            score: 1.0,
+          ),
+        ];
+
+        // Case 1: Absent Retry-After with default 60s governor cooldown ->
+        // rateLimitCooldownOverride caps cooldown to 5s initial backoff.
+        final gov60 = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: defaultRecommendGovernorCircuitCooldown,
+        );
+        const origin5s = 'https://enrich-5s-backoff.example';
+        var current = true;
+        int? firstCountdownSeconds;
+        final res5s = await enrichAndRerankDiscoveryPicks(
+          profile: profile,
+          coarsePicks: picks,
+          siteOrigin: origin5s,
+          tagLoader: (_) async {
+            throw const site.SiteHttpException(
+              'Too Many Requests',
+              statusCode: 429,
+            );
+          },
+          isCurrent: () => current,
+          maxUncachedRequests: 2,
+          enrichAllCandidates: true,
+          retryOnRateLimit: true,
+          maxRateLimitRetries: 3,
+          maxRateLimitBackoff: maxFullEnrichRetryBackoff,
+          requestDelay: Duration.zero,
+          allowShortDelayForTest: true,
+          governor: gov60,
+          onProgress: (p) {
+            if (p.phase == DetailEnrichPhase.waitingRateLimit &&
+                firstCountdownSeconds == null) {
+              firstCountdownSeconds = p.retryCountdownSeconds;
+              current = false;
+            }
+          },
+        );
+        expect(firstCountdownSeconds, 5);
+        expect(
+          gov60.remainingCooldown(origin5s),
+          lessThanOrEqualTo(const Duration(seconds: 5)),
+        );
+        expect(res5s.stopReason, DetailEnrichStopReason.cancelled);
+        expect(res5s.fetchAttempted, 1);
+
+        // Case 2: Retry-After > maxFullEnrichRetryBackoff (60s) -> aborts
+        // immediately without sleeping.
+        final govLong = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: defaultRecommendGovernorCircuitCooldown,
+        );
+        var waitingPhases = 0;
+        final sw = Stopwatch()..start();
+        final resLong = await enrichAndRerankDiscoveryPicks(
+          profile: profile,
+          coarsePicks: picks,
+          siteOrigin: 'https://enrich-90s-abort.example',
+          tagLoader: (_) async {
+            throw const site.SiteHttpException(
+              'Too Many Requests',
+              statusCode: 429,
+              retryAfter: Duration(seconds: 90),
+            );
+          },
+          isCurrent: () => true,
+          maxUncachedRequests: 2,
+          enrichAllCandidates: true,
+          retryOnRateLimit: true,
+          maxRateLimitRetries: 3,
+          maxRateLimitBackoff: maxFullEnrichRetryBackoff,
+          requestDelay: Duration.zero,
+          allowShortDelayForTest: true,
+          governor: govLong,
+          onProgress: (p) {
+            if (p.phase == DetailEnrichPhase.waitingRateLimit) {
+              waitingPhases++;
+            }
+          },
+        );
+        sw.stop();
+        expect(sw.elapsedMilliseconds, lessThan(500));
+        expect(waitingPhases, 0);
+        expect(resLong.stopReason, DetailEnrichStopReason.rateLimited);
+        expect(resLong.fetchAttempted, 1);
+        expect(resLong.failedCount, 1);
+      },
+    );
+
+    test(
+      'enrichAndRerankDiscoveryPicks keeps fetchAttempted == failedCount and returns allFailed after 429 retry fails terminally with or without governor',
+      () async {
+        final profile = _profile(scores: const <String, double>{'alpha': 1.0});
+        final picks = <DiscoveryPick>[
+          DiscoveryPick(
+            comic: _comic(501, listedDate: now),
+            matchedTags: const <String>['alpha'],
+            score: 1.0,
+          ),
+        ];
+
+        // Case 1: With governor (on RecommendGovernorCircuitOpenException retry path).
+        final gov = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: const Duration(milliseconds: 80),
+        );
+        var govCalls = 0;
+        final resGov = await enrichAndRerankDiscoveryPicks(
+          profile: profile,
+          coarsePicks: picks,
+          siteOrigin: 'https://enrich-allfailed-gov.example',
+          tagLoader: (_) async {
+            govCalls++;
+            if (govCalls == 1) {
+              throw const site.SiteHttpException(
+                'Too Many Requests',
+                statusCode: 429,
+                retryAfter: Duration(milliseconds: 80),
+              );
+            }
+            throw const site.SiteHttpException(
+              'Internal Error',
+              statusCode: 500,
+            );
+          },
+          isCurrent: () => true,
+          maxUncachedRequests: 2,
+          retryOnRateLimit: true,
+          maxRateLimitRetries: 2,
+          maxRateLimitBackoff: const Duration(milliseconds: 120),
+          requestDelay: Duration.zero,
+          allowShortDelayForTest: true,
+          governor: gov,
+        );
+        expect(govCalls, 2);
+        expect(resGov.fetchAttempted, 1);
+        expect(resGov.failedCount, 1);
+        expect(resGov.stopReason, DetailEnrichStopReason.allFailed);
+
+        // Case 2: Without governor (fallback catch retry path).
+        var noGovCalls = 0;
+        final resNoGov = await enrichAndRerankDiscoveryPicks(
+          profile: profile,
+          coarsePicks: picks,
+          siteOrigin: 'https://enrich-allfailed-nogov.example',
+          tagLoader: (_) async {
+            noGovCalls++;
+            if (noGovCalls == 1) {
+              throw const site.SiteHttpException(
+                'Too Many Requests',
+                statusCode: 429,
+                retryAfter: Duration(milliseconds: 80),
+              );
+            }
+            throw const site.SiteHttpException(
+              'Internal Error',
+              statusCode: 500,
+            );
+          },
+          isCurrent: () => true,
+          maxUncachedRequests: 2,
+          retryOnRateLimit: true,
+          maxRateLimitRetries: 2,
+          maxRateLimitBackoff: const Duration(milliseconds: 120),
+          requestDelay: Duration.zero,
+          allowShortDelayForTest: true,
+        );
+        expect(noGovCalls, 2);
+        expect(resNoGov.fetchAttempted, 1);
+        expect(resNoGov.failedCount, 1);
+        expect(resNoGov.stopReason, DetailEnrichStopReason.allFailed);
       },
     );
   });

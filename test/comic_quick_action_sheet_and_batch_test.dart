@@ -21,6 +21,8 @@ import 'package:wnacg/configs/pager_controller_mode.dart';
 import 'package:wnacg/configs/pager_view_mode.dart';
 import 'package:wnacg/configs/show_viewed_mark.dart';
 import 'package:wnacg/lab/shelf/later_controller.dart';
+import 'package:wnacg/lab/shelf/shelf_store.dart'
+    show labShelfMarkersPropertyKey;
 import 'package:wnacg/screens/components/comic_pager.dart';
 import 'package:wnacg/screens/components/comic_quick_action_sheet.dart';
 import 'package:wnacg/screens/components/favorite_folder_picker.dart';
@@ -414,13 +416,24 @@ void main() {
       expect(find.text('已选 2'), findsNothing);
       await tester.pump(const Duration(seconds: 5));
 
-      // 5. Batch Read Later marks both selected comics.
+      // 5. Batch Read Later marks both selected comics with a single listener notification.
+      await tester.runAsync(() => labShelfLaterController.ensureLoaded());
+      var laterNotifications = 0;
+      void onLaterChange() => laterNotifications++;
+      labShelfLaterController.markersListenable.addListener(onLaterChange);
+      addTearDown(
+        () => labShelfLaterController.markersListenable.removeListener(
+          onLaterChange,
+        ),
+      );
+
       await tester.longPress(find.text('发现作品-1'));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(comicQuickActionSelectKey));
       await tester.pumpAndSettle();
       await tester.tap(find.text('发现作品-2'));
       await tester.pumpAndSettle();
+      laterNotifications = 0;
       await tester.tap(find.byKey(comicPagerBatchLaterActionKey));
       await waitUntil(
         tester,
@@ -430,7 +443,42 @@ void main() {
         reason: 'Batch Read Later persisted both comics',
       );
       await tester.pumpAndSettle();
+      expect(laterNotifications, equals(1));
       expect(find.text('已选 2'), findsNothing);
+      await tester.pump(const Duration(seconds: 5));
+
+      // Repeating batch Read Later when comics are already marked still clears selection
+      // and emits only one listener notification.
+      laterNotifications = 0;
+      await tester.longPress(find.text('发现作品-1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(comicQuickActionSelectKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('发现作品-2'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(comicPagerBatchLaterActionKey));
+      await waitUntil(
+        tester,
+        () => find.text('已选 2').evaluate().isEmpty,
+        reason: 'Selection cleared even when comics were already Read Later',
+      );
+      await tester.pumpAndSettle();
+      expect(laterNotifications, equals(1));
+      await tester.pump(const Duration(seconds: 5));
+
+      // Corrupted shelf KV payload causes atomic batch error and retains selection for retry.
+      await tester.runAsync(
+        () => writeProperty(labShelfMarkersPropertyKey, '{corrupt-json'),
+      );
+      await tester.longPress(find.text('发现作品-1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(comicQuickActionSelectKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('发现作品-2'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(comicPagerBatchLaterActionKey));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 2'), findsOneWidget);
       await tester.pump(const Duration(seconds: 5));
     },
   );

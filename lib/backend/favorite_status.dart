@@ -1,3 +1,4 @@
+import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 
 /// Strict parser for the read-only single-work favorite flag embedded by the
@@ -23,7 +24,30 @@ bool? parseFavoriteStatusFromSlideHtml(
   }
   if (_looksLikeChallenge(html)) return null;
 
-  final document = html_parser.parse(html);
+  return parseFavoriteStatusFromSlideDocument(
+    html_parser.parse(html),
+    requestUri: requestUri,
+    originUri: originUri,
+    comicId: comicId,
+  );
+}
+
+/// Strict parser for the read-only single-work favorite flag from an
+/// already-parsed slide [document], avoiding redundant HTML parsing when the
+/// caller has already parsed the page (e.g. for auth/challenge checks).
+bool? parseFavoriteStatusFromSlideDocument(
+  dom.Document document, {
+  required Uri requestUri,
+  required Uri originUri,
+  required int comicId,
+  String? rawHtml,
+}) {
+  if (comicId <= 0) return null;
+  if (!isExactSlideUri(requestUri, originUri: originUri, comicId: comicId)) {
+    return null;
+  }
+  if (rawHtml != null && _looksLikeChallenge(rawHtml)) return null;
+
   String? objectBody;
   for (final script in document.querySelectorAll('script')) {
     if (script.attributes.containsKey('src')) continue;

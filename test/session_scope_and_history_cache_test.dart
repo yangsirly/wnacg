@@ -446,8 +446,10 @@ void main() {
         expect(warm.keys, containsAll(<int>[201, 202]));
         expect(jsonDecode(warm[201]!.tagsJson), <String>['tag_201']);
 
-        // Under LRU pressure (maxEntries: 2), inserting a pinned work 203
-        // evicts unpinned 201 first while keeping pinned 202 and 203.
+        // Under partitioned eviction budgets, pinned works do not starve
+        // unpinned 201; unpinned LRU pressure (maxEntries: 1 with a newer
+        // unpinned work 204) evicts unpinned 201 while keeping pinned 202/203
+        // and newer unpinned 204.
         await saveViewInfo(_comic(203));
         await upsertRecommendTagCacheRows(
           <RecommendTagCacheRow>[
@@ -460,19 +462,28 @@ void main() {
               byteSize: 32,
               pageCount: 20,
             ),
+            RecommendTagCacheRow(
+              origin: origin,
+              workId: 204,
+              tagsJson: jsonEncode(<String>['tag_204']),
+              fetchedAt: ts3 + 1000,
+              lastAccessAt: ts3 + 1000,
+              byteSize: 32,
+              pageCount: 22,
+            ),
           ],
-          maxEntries: 2,
+          maxEntries: 1,
           maxBytes: 1024 * 1024,
           forcePrune: true,
         );
 
         final afterLru = await readRecommendTagCacheRowsByOriginAndWorkIds(
           origin,
-          const <int>[201, 202, 203],
+          const <int>[201, 202, 203, 204],
         );
         final remainingIds = afterLru.map((row) => row.workId).toSet();
         expect(remainingIds, isNot(contains(201)));
-        expect(remainingIds, containsAll(<int>[202, 203]));
+        expect(remainingIds, containsAll(<int>[202, 203, 204]));
       },
     );
   });

@@ -363,7 +363,8 @@ void main() {
           },
         );
 
-        expect(result.propertiesSkipped, 1);
+        expect(result.propertiesReplaced, 1);
+        expect(result.propertiesSkipped, 0);
         expect(result.warnings, isNotEmpty);
         expect(result.warnings.first, contains('推荐风格'));
         expect(result.refreshNotice, contains('推荐风格'));

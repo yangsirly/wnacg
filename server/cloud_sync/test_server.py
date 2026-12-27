@@ -15,6 +15,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from typing import Any
 from unittest import mock
 
 import site_verify
@@ -36,8 +37,8 @@ BUCKETS = (
 
 class ScriptedTransport:
     def __init__(self) -> None:
-        self.routes = {}
-        self.calls = []
+        self.routes: dict[str, dict[str, Any]] = {}
+        self.calls: list[dict[str, Any]] = []
 
     def add(self, url, status=200, headers=None, body=b"", error=None) -> None:
         if isinstance(body, str):
@@ -495,7 +496,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 429, payload)
         self.assertEqual(self.query("SELECT COUNT(*) FROM pair_codes")[0][0], wnacg_sync.PAIR_CODE_LIMIT)
 
-        guesses = []
+        guesses: list[str] = []
         number = 0
         while len(guesses) < wnacg_sync.REDEEM_LIMIT + 1:
             candidate = f"{number:06d}"
@@ -1927,7 +1928,7 @@ class ServerTest(unittest.TestCase):
             handler.server = self.httpd
             handler.connection = _FakeConn()
             handler.wfile = io.BytesIO()
-            handler._headers_buffer = []
+            handler._headers_buffer = []  # type: ignore[attr-defined]
 
             handler._write_bucket_json(200, row)
 
@@ -2512,7 +2513,7 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(code, 2)
 
     def test_connect_tunnel_hides_cookie_and_forwards_get(self) -> None:
-        box = {"connect": b"", "request": b"", "accepted": 0}
+        box: dict[str, Any] = {"connect": b"", "request": b"", "accepted": 0}
         port, thread, server = _proxy_server(box, "ok")
         transport = _PlainTunnel(f"http://127.0.0.1:{port}")
         try:
@@ -2541,7 +2542,7 @@ class ProxyTest(unittest.TestCase):
                 site_verify._reject_private_host("www.wnacg.com", 443)
         self.assertEqual(raised.exception.code, "bad_origin")
 
-        box = {"connect": b"", "request": b"", "accepted": 0}
+        box: dict[str, Any] = {"connect": b"", "request": b"", "accepted": 0}
         port, thread, server = _proxy_server(box, "ok")
         transport = site_verify.HttpsTransport(f"http://127.0.0.1:{port}")
         try:
@@ -2557,7 +2558,7 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(box["accepted"], 0)
 
     def test_proxy_reject_and_ssrf_hide_secrets(self) -> None:
-        box = {"connect": b"", "request": b"", "accepted": 0}
+        box: dict[str, Any] = {"connect": b"", "request": b"", "accepted": 0}
         port, thread, server = _proxy_server(box, "reject")
         transport = site_verify.HttpsTransport(f"http://user:supersecret@127.0.0.1:{port}")
         try:
@@ -2656,7 +2657,7 @@ class _PinnedSocketHarness:
                 self._family = family
                 self._sock_type = sock_type
                 self._timeout = None
-                self._client = None
+                self._client: socket.socket | None = None
 
             def settimeout(self, value) -> None:
                 self._timeout = value
@@ -2982,11 +2983,15 @@ class StoreReaderWalTest(unittest.TestCase):
             self.assertFalse(worker.is_alive(), "read worker blocked on Store._lock")
 
         self.assertEqual(errors, [])
-        self.assertIsNotNone(results["session"])
-        self.assertEqual(results["session"]["sync_user_id"], self.user_id)
-        self.assertEqual(results["blob"]["ciphertext"], payload)
-        self.assertEqual(results["blob"]["sha256"], digest)
-        self.assertEqual(results["blob"]["rev"], 1)
+        session = results["session"]
+        blob = results["blob"]
+        self.assertIsNotNone(session)
+        assert isinstance(session, dict)
+        assert isinstance(blob, dict)
+        self.assertEqual(session["sync_user_id"], self.user_id)
+        self.assertEqual(blob["ciphertext"], payload)
+        self.assertEqual(blob["sha256"], digest)
+        self.assertEqual(blob["rev"], 1)
         self.assertIsNone(results["missing"])
 
     def test_concurrent_reads_during_4mib_put_blob_writes(self) -> None:
@@ -3080,7 +3085,7 @@ class StoreReaderWalTest(unittest.TestCase):
         # 2) Two threads race to refresh the same token -> single UPDATE / COMMIT.
         race_token = "r" * 64
         self.store.save_token(race_token, self.user_id, self.base_ms)
-        race_results: list[object] = [None, None]
+        race_results: list[dict[str, Any] | None] = [None, None]
 
         def auth_refresh(slot: int) -> None:
             try:
@@ -3105,8 +3110,11 @@ class StoreReaderWalTest(unittest.TestCase):
         self.assertFalse(t1.is_alive())
         self.assertFalse(t2.is_alive())
         expected_expires = refresh_ms + wnacg_sync.TOKEN_TTL_SECONDS * 1000
-        self.assertEqual(race_results[0]["expires_at"], expected_expires)
-        self.assertEqual(race_results[1]["expires_at"], expected_expires)
+        first_race, second_race = race_results[0], race_results[1]
+        assert first_race is not None
+        assert second_race is not None
+        self.assertEqual(first_race["expires_at"], expected_expires)
+        self.assertEqual(second_race["expires_at"], expected_expires)
         updates = [q for q in queries if "UPDATE tokens" in q]
         commits = [q for q in queries if q.strip().upper() == "COMMIT"]
         self.assertEqual(len(updates), 1, queries)
@@ -3116,7 +3124,7 @@ class StoreReaderWalTest(unittest.TestCase):
         rebound_token = "b" * 64
         self.store.save_token(rebound_token, self.user_id, self.base_ms)
         owner_id = self.store.ensure_user(ORIGIN, "owner-bob", self.base_ms)
-        rebind_result: dict[str, object] = {}
+        rebind_result: dict[str, dict[str, Any] | None] = {}
 
         def auth_rebound() -> None:
             try:
@@ -3136,9 +3144,11 @@ class StoreReaderWalTest(unittest.TestCase):
             self.store._conn.execute("COMMIT")
         t_rebind.join(timeout=3.0)
         self.assertFalse(t_rebind.is_alive())
-        self.assertIsNotNone(rebind_result["value"])
-        self.assertEqual(rebind_result["value"]["sync_user_id"], owner_id)
-        self.assertEqual(rebind_result["value"]["expires_at"], expected_expires)
+        rebound = rebind_result["value"]
+        self.assertIsNotNone(rebound)
+        assert rebound is not None
+        self.assertEqual(rebound["sync_user_id"], owner_id)
+        self.assertEqual(rebound["expires_at"], expected_expires)
 
     def test_reader_lifecycle_close_thread_reader_pruning_and_store_close(self) -> None:
         # 1) close_thread_reader closes and untracks the current thread's handle.

@@ -275,7 +275,7 @@ void main() {
             },
           );
 
-          // Guardrail: exported local backup must strip feedback.
+          // Exported local backup preserves validated feedback while stripping folder snapshots.
           final exportedMap =
               jsonDecode(utf8.decode(backupBytes)) as Map<String, Object?>;
           final exportedProps =
@@ -283,8 +283,16 @@ void main() {
           final exportedRec =
               jsonDecode(exportedProps[portableRecommendKey] as String)
                   as Map<String, Object?>;
+          final exportedDefault = (exportedRec['styles'] as List)
+              .cast<Map>()
+              .firstWhere((s) => s['id'] == 'default');
+          expect(exportedDefault['feedback'], isA<Map>());
+          expect(
+            (exportedDefault['feedback'] as Map).containsKey('501'),
+            isTrue,
+          );
           for (final style in (exportedRec['styles'] as List).cast<Map>()) {
-            expect(style.containsKey('feedback'), isFalse);
+            expect(style.containsKey('folder'), isFalse);
           }
 
           // Simulate deleting `s1` locally and recording additional migrated
@@ -607,7 +615,7 @@ void main() {
         };
         await storage.writeProperty(recommendKey, jsonEncode(currentMap));
 
-        // Export strips feedback/folder/imported but keeps imp.
+        // Export strips folder while preserving validated feedback, imported, and imp.
         final bytes = await engine.exportBackup(
           categories: const <LocalBackupCategory>{
             LocalBackupCategory.recommendStyles,
@@ -622,14 +630,13 @@ void main() {
                 )
                 as Map<String, Object?>;
         final exportedStyles = (exportedRec['styles'] as List).cast<Map>();
-        expect(
-          exportedStyles.firstWhere((s) => s['id'] == 'default')['imp'],
-          isFalse,
+        final exportedDefault = exportedStyles.firstWhere(
+          (s) => s['id'] == 'default',
         );
-        expect(
-          exportedStyles.firstWhere((s) => s['id'] == 'default')['feedback'],
-          isNull,
-        );
+        expect(exportedDefault['imp'], isFalse);
+        expect(exportedDefault['folder'], isNull);
+        expect((exportedDefault['feedback'] as Map)['301'], isNotNull);
+        expect(exportedDefault['imported'], isNotNull);
         expect(
           exportedStyles.firstWhere((s) => s['name'] == '夜间')['imp'],
           isTrue,
@@ -954,5 +961,97 @@ void main() {
         expect(await storage.readProperty(recommendKey), isNotEmpty);
       },
     );
+  });
+
+  group('writeRecommendPropertyAndSyncFeedback chunked batching', () {
+    String buildRecommendDoc(int count) {
+      final feedback = <String, Object?>{};
+      for (var i = 1; i <= count; i++) {
+        feedback['$i'] = <String, Object?>{
+          'v': i.isEven ? 1 : -1,
+          'tags': <String>['标签_$i'],
+          'at': 1700000000000 + i,
+        };
+      }
+      return jsonEncode(<String, Object?>{
+        'v': 2,
+        'enabled': true,
+        'activeStyleId': 'default',
+        'seq': 1,
+        'styles': <Map<String, Object?>>[
+          <String, Object?>{
+            'id': 'default',
+            'name': '综合',
+            'feedback': feedback,
+          },
+        ],
+      });
+    }
+
+    for (final count in const <int>[0, 1, 150, 151]) {
+      test(
+        'syncs $count feedback row(s) with exact migration-flag semantics, epoch bump, and scope isolation',
+        () async {
+          const accountA = 'https://example.invalid::uid=batch_a';
+          const accountB = 'https://example.invalid::uid=batch_b';
+          final scopeA = recommendAccountScopeId(accountA);
+          final scopeB = recommendAccountScopeId(accountB);
+          final propKeyA = recommendStorageKeyForScope(accountA);
+
+          // Seed unrelated scope B.
+          await storage.replaceRecommendFeedbackScope(
+            scopeB,
+            <storage.RecommendFeedbackRow>[
+              storage.RecommendFeedbackRow(
+                accountScope: scopeB,
+                styleId: 'default',
+                workId: 7777,
+                vote: 1,
+                tagsJson: '["isolated"]',
+                updatedAt: 5555,
+              ),
+            ],
+          );
+
+          // Seed prior row + migration flag in scope A so count == 0 verifies
+          // both row deletion and migration-flag deletion.
+          await storage.replaceRecommendFeedbackScope(
+            scopeA,
+            <storage.RecommendFeedbackRow>[
+              storage.RecommendFeedbackRow(
+                accountScope: scopeA,
+                styleId: 'default',
+                workId: 6666,
+                vote: 1,
+                tagsJson: '["old"]',
+                updatedAt: 4444,
+              ),
+            ],
+          );
+
+          final epochBefore = storage.recommendFeedbackSyncEpoch;
+          await storage.writeRecommendPropertyAndSyncFeedback(
+            propertyKey: propKeyA,
+            value: buildRecommendDoc(count),
+            accountScope: scopeA,
+          );
+
+          expect(storage.recommendFeedbackSyncEpoch, epochBefore + 1);
+          final syncedA = await storage.readRecommendFeedbackRows(scopeA);
+          expect(syncedA, hasLength(count));
+          expect(syncedA.any((r) => r.workId == 6666), isFalse);
+
+          final flagA = await storage.readProperty(
+            '${storage.recommendFeedbackMigratedKeyPrefix}$scopeA',
+          );
+          expect(flagA, count == 0 ? '' : '1');
+
+          // Scope B remains untouched.
+          final syncedB = await storage.readRecommendFeedbackRows(scopeB);
+          expect(syncedB, hasLength(1));
+          expect(syncedB.single.workId, 7777);
+        },
+      );
+    }
   });
 }

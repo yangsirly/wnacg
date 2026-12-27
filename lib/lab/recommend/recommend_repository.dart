@@ -4,7 +4,9 @@ import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/login_state.dart';
+import 'package:wnacg/lab/shelf/shelf_models.dart';
 import 'package:wnacg/lab/shelf/shelf_repository.dart';
+import 'package:wnacg/lab/shelf/shelf_store.dart';
 
 import 'comic_tag_cache.dart';
 import 'folder_tag_checkpoint.dart';
@@ -61,36 +63,149 @@ class ShelfBackedRecommendLocalDataSource implements RecommendLocalDataSource {
     }
   }
 
-  @override
-  Future<RecommendLocalDataset> loadTaggedLocalData({
-    int historyLimit = defaultRecommendHistoryLimit,
-  }) async {
-    final snapshot = await _shelfRepository.load(historyLimit: historyLimit);
-    var extraKnownWorkIds = const <int>{};
+  Future<Set<int>> _loadExtraKnownWorkIdsBestEffort(
+    SqliteShelfRepository? sqliteRepo,
+  ) async {
     try {
       if (_allViewedIdsLoader != null) {
-        extraKnownWorkIds = await _allViewedIdsLoader();
-      } else if (_shelfRepository is SqliteShelfRepository) {
-        extraKnownWorkIds = await _shelfRepository.loadAllViewedComicIds();
+        return await _allViewedIdsLoader();
+      }
+      if (sqliteRepo != null) {
+        return await sqliteRepo.loadAllViewedComicIds();
       }
     } catch (_) {
       // Best-effort unbounded ID index; fall back to snapshot items on error.
     }
+    return const <int>{};
+  }
 
-    var cachedMetadataById = const <int, ComicTagCacheEntry>{};
-    final origin = _resolveSiteOrigin();
-    if (origin.isNotEmpty && snapshot.items.isNotEmpty) {
-      try {
-        final cache = _tagCache ?? sharedComicTagCache;
-        cachedMetadataById = await cache.lookupEntryBatchAsync(
-          origin,
-          snapshot.items.map((item) => item.comicId),
-          allowExpiredNonEmpty: true,
-        );
-      } catch (_) {
-        // Corrupt or unavailable tag cache must never break local dataset load.
-      }
+  Future<Map<int, ComicTagCacheEntry>> _lookupCachedMetadataBestEffort(
+    String origin,
+    Iterable<int> workIds,
+  ) async {
+    if (origin.isEmpty) {
+      return const <int, ComicTagCacheEntry>{};
     }
+    try {
+      final cache = _tagCache ?? sharedComicTagCache;
+      return await cache.lookupEntryBatchAsync(
+        origin,
+        workIds,
+        allowExpiredNonEmpty: true,
+      );
+    } catch (_) {
+      // Corrupt or unavailable tag cache must never break local dataset load.
+      return const <int, ComicTagCacheEntry>{};
+    }
+  }
+
+  /// Hydrates omitted detail fields (`host`, `cover`, `coverPath`, etc.) on a
+  /// projected [ShelfItem] via primary-key lookup when backed by
+  /// [SqliteShelfRepository].
+  Future<ShelfItem> hydrateItemForDetail(ShelfItem item) async {
+    final repo = _shelfRepository;
+    if (repo is SqliteShelfRepository) {
+      return repo.hydrateItemForDetail(item);
+    }
+    return item;
+  }
+
+  @override
+  Future<RecommendLocalDataset> loadTaggedLocalData({
+    int historyLimit = defaultRecommendHistoryLimit,
+    bool forceReload = false,
+  }) async {
+    final repo = _shelfRepository;
+    if (repo is SqliteShelfRepository) {
+      // Stage 1: load markers (reusing in-memory cache unless forced),
+      // projected active downloads, projected recent histories, and all viewed
+      // comic IDs concurrently.
+      final stage1 = await Future.wait<Object>(<Future<Object>>[
+        repo.loadProjectedCore(
+          historyLimit: historyLimit,
+          forceReloadMarkers: forceReload,
+        ),
+        _loadExtraKnownWorkIdsBestEffort(repo),
+      ]);
+
+      final core =
+          stage1[0]
+              as ({
+                Map<int, ShelfMarker> markers,
+                List<ShelfDownloadRecord> downloads,
+                List<ShelfHistoryRecord> recentHistories,
+                bool hasMoreHistory,
+                ShelfMarkerStorageException? storageIssue,
+              });
+      final extraKnownWorkIds = stage1[1] as Set<int>;
+
+      final historyById = <int, ShelfHistoryRecord>{
+        for (final record in core.recentHistories) record.comicId: record,
+      };
+      final missingIds = <int>{
+        for (final d in core.downloads)
+          if (!historyById.containsKey(d.id)) d.id,
+        for (final id in core.markers.keys)
+          if (!historyById.containsKey(id)) id,
+      }.toList(growable: false);
+
+      final candidateIds = <int>{
+        for (final d in core.downloads)
+          if (!d.deleting) d.id,
+        for (final entry in core.markers.entries)
+          if (entry.value.isNotEmpty) entry.key,
+        for (final record in core.recentHistories)
+          if (record.hasBrowsingMetadata) record.comicId,
+      };
+
+      final origin = _resolveSiteOrigin();
+
+      // Stage 2: run supplemental projected view_log queries and tag cache
+      // batch lookup concurrently once candidate IDs are known.
+      final stage2 = await Future.wait<Object>(<Future<Object>>[
+        missingIds.isEmpty
+            ? Future<List<ShelfHistoryRecord>>.value(
+                const <ShelfHistoryRecord>[],
+              )
+            : repo.loadProjectedViewLogsByIds(missingIds),
+        (origin.isEmpty || candidateIds.isEmpty)
+            ? Future<Map<int, ComicTagCacheEntry>>.value(
+                const <int, ComicTagCacheEntry>{},
+              )
+            : _lookupCachedMetadataBestEffort(origin, candidateIds),
+      ]);
+
+      final supplemental = stage2[0] as List<ShelfHistoryRecord>;
+      final cachedMetadataById = stage2[1] as Map<int, ComicTagCacheEntry>;
+
+      for (final record in supplemental) {
+        historyById[record.comicId] = record;
+      }
+
+      final items = mergeShelfItems(
+        histories: historyById.values.toList(growable: false),
+        downloads: core.downloads,
+        markers: core.markers,
+      );
+
+      return buildRecommendLocalDataset(
+        items,
+        shelfStorageIssue: core.storageIssue,
+        cachedMetadataById: cachedMetadataById,
+        extraKnownWorkIds: extraKnownWorkIds,
+      );
+    }
+
+    // Fallback path for non-SQLite ShelfRepository implementations and fakes.
+    final snapshot = await repo.load(historyLimit: historyLimit);
+    final extraKnownWorkIds = await _loadExtraKnownWorkIdsBestEffort(null);
+    final origin = _resolveSiteOrigin();
+    final cachedMetadataById = (origin.isNotEmpty && snapshot.items.isNotEmpty)
+        ? await _lookupCachedMetadataBestEffort(
+            origin,
+            snapshot.items.map((item) => item.comicId),
+          )
+        : const <int, ComicTagCacheEntry>{};
 
     return buildRecommendLocalDataset(
       snapshot.items,

@@ -9,7 +9,8 @@ import 'package:wnacg/lab/recommend/recommend_store.dart'
     show
         recommendAccountScopeId,
         recommendGuestAccountScope,
-        recommendStorageKeyForScope;
+        recommendStorageKeyForScope,
+        recommendTombstonesKeyPrefix;
 
 export 'package:wnacg/lab/recommend/recommend_store.dart'
     show
@@ -23,6 +24,7 @@ export 'package:wnacg/lab/recommend/recommend_store.dart'
 
 const String portableViewLogCleanKey = 'viewLog_clean';
 const String portableRecommendKey = 'lab_tag_recommend_v1';
+const String portableRecommendTombstonesKey = 'recommend_tombstones_v1';
 const String portableListsKey = 'lab_shared_reading_lists_v1';
 const String portableShelfKey = 'lab_shelf_markers_v1';
 const String portableDiscoverEnabledKey = 'lab_discover_enabled_v1';
@@ -64,6 +66,12 @@ const Set<String> portableSettingsKeys = <String>{
   'readerAutoMarginTrim',
   'readerAutoMarginTrimPaged',
   'readerDirection',
+  'readerFilterCustomEnabled',
+  'readerFilterCustomRed',
+  'readerFilterCustomGreen',
+  'readerFilterCustomBlue',
+  'readerFilterCustomAlpha',
+  'readerFilterCustomBlendMode',
   'readerInvertWidePageSplit',
   'readerNavigatePan',
   'readerRotateWidePages',
@@ -107,6 +115,8 @@ const Set<String> portableSettingsKeys = <String>{
 /// Device-local preference keys preserved by local backup only (excluded from
 /// cross-device cloud sync).
 const Set<String> deviceLocalBackupPropertyKeys = <String>{
+  'imageCacheMaxMb',
+  'lab_reading_stats_enabled_v1',
   'androidDisplayMode',
   'appOrientation',
   'dragRegionLock',
@@ -122,6 +132,8 @@ String physicalPropertyKeyForLogical(
   switch (logicalKey) {
     case portableRecommendKey:
       return recommendStorageKeyForScope(accountScope);
+    case portableRecommendTombstonesKey:
+      return '$recommendTombstonesKeyPrefix${recommendAccountScopeId(accountScope)}';
     case portableDiscoverUpdatesKey:
       return DiscoverRuleRepository.storageKeyFor(
         DiscoverSource.updates,

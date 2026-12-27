@@ -28,26 +28,32 @@ void main() {
     store = buildStore();
   });
 
-  test('save stores deduped works under scoped key with default name', () async {
-    final saved = await store.save([
-      work(2, 'B'),
-      work(1, 'A'),
-      work(2, 'B'),
-    ]);
+  test(
+    'save stores deduped works under scoped key with default name',
+    () async {
+      final saved = await store.save([
+        work(2, 'B'),
+        work(1, 'A'),
+        work(2, 'B'),
+      ]);
 
-    expect(saved.id, isNotEmpty);
-    expect(saved.name, isNotEmpty);
-    expect(saved.works.map((item) => item.id).toList(), [2, 1]);
-    expect(kv.keys.toList(), [ReadingListStore.storageKey]);
-    expect(() => saved.works.add(work(3)), throwsA(isA<UnsupportedError>()));
+      expect(saved.id, isNotEmpty);
+      expect(saved.name, isNotEmpty);
+      expect(saved.works.map((item) => item.id).toList(), [2, 1]);
+      expect(kv.keys.toList(), [ReadingListStore.storageKey]);
+      expect(() => saved.works.add(work(3)), throwsA(isA<UnsupportedError>()));
 
-    final loaded = await store.load();
-    expect(loaded, hasLength(1));
-    expect(loaded.single.id, saved.id);
-    expect(loaded.single.name, saved.name);
-    expect(loaded.single.works.map((item) => item.id).toList(), [2, 1]);
-    expect(loaded.single.works.map((item) => item.title).toList(), ['B', 'A']);
-  });
+      final loaded = await store.load();
+      expect(loaded, hasLength(1));
+      expect(loaded.single.id, saved.id);
+      expect(loaded.single.name, saved.name);
+      expect(loaded.single.works.map((item) => item.id).toList(), [2, 1]);
+      expect(loaded.single.works.map((item) => item.title).toList(), [
+        'B',
+        'A',
+      ]);
+    },
+  );
 
   test('save validates names and generates distinct defaults', () async {
     final first = await store.save([work(1)]);
@@ -62,10 +68,9 @@ void main() {
       throwsA(isA<FormatException>()),
     );
     await expectLater(
-      store.save(
-        [work(5)],
-        name: List.filled(ReadingListStore.maxNameLength + 1, 'x').join(),
-      ),
+      store.save([
+        work(5),
+      ], name: List.filled(ReadingListStore.maxNameLength + 1, 'x').join()),
       throwsA(isA<FormatException>()),
     );
     await expectLater(
@@ -102,10 +107,9 @@ void main() {
     ]);
     final loaded = await store.load();
     expect(loaded, hasLength(8));
-    expect(
-      loaded.map((item) => item.name).toSet(),
-      {for (var i = 1; i <= 8; i++) 'L$i'},
-    );
+    expect(loaded.map((item) => item.name).toSet(), {
+      for (var i = 1; i <= 8; i++) 'L$i',
+    });
 
     final duplicate = await Future.wait([
       store.save([work(99)]),
@@ -131,10 +135,7 @@ void main() {
     kv[ReadingListStore.storageKey] = corrupt;
 
     await expectLater(store.load(), throwsA(isA<FormatException>()));
-    await expectLater(
-      store.save([work(1)]),
-      throwsA(isA<FormatException>()),
-    );
+    await expectLater(store.save([work(1)]), throwsA(isA<FormatException>()));
     await expectLater(
       store.remove('anything'),
       throwsA(isA<FormatException>()),
@@ -148,10 +149,7 @@ void main() {
     kv[ReadingListStore.storageKey] = corrupt;
 
     await expectLater(store.load(), throwsA(isA<FormatException>()));
-    await expectLater(
-      store.save([work(1)]),
-      throwsA(isA<FormatException>()),
-    );
+    await expectLater(store.save([work(1)]), throwsA(isA<FormatException>()));
     expect(kv[ReadingListStore.storageKey], corrupt);
   });
 
@@ -172,22 +170,21 @@ void main() {
     expect(await buildEmptyStringStore().load(), isEmpty);
   });
 
-  test('whitespace-only stored payload is corrupt and not overwritten',
-      () async {
-    const corrupt = '   \n';
-    kv[ReadingListStore.storageKey] = corrupt;
+  test(
+    'whitespace-only stored payload is corrupt and not overwritten',
+    () async {
+      const corrupt = '   \n';
+      kv[ReadingListStore.storageKey] = corrupt;
 
-    await expectLater(store.load(), throwsA(isA<FormatException>()));
-    await expectLater(
-      store.save([work(1)]),
-      throwsA(isA<FormatException>()),
-    );
-    await expectLater(
-      store.remove('anything'),
-      throwsA(isA<FormatException>()),
-    );
-    expect(kv[ReadingListStore.storageKey], corrupt);
-  });
+      await expectLater(store.load(), throwsA(isA<FormatException>()));
+      await expectLater(store.save([work(1)]), throwsA(isA<FormatException>()));
+      await expectLater(
+        store.remove('anything'),
+        throwsA(isA<FormatException>()),
+      );
+      expect(kv[ReadingListStore.storageKey], corrupt);
+    },
+  );
 
   test('invalid and over-limit inputs fail without writing', () async {
     await expectLater(
@@ -197,10 +194,7 @@ void main() {
     expect(kv, isEmpty);
 
     final tooMany = [for (var i = 1; i <= maxSharedWorks + 1; i++) work(i)];
-    await expectLater(
-      store.save(tooMany),
-      throwsA(isA<FormatException>()),
-    );
+    await expectLater(store.save(tooMany), throwsA(isA<FormatException>()));
     expect(kv, isEmpty);
   });
 
@@ -215,5 +209,199 @@ void main() {
     );
     expect(kv[ReadingListStore.storageKey], before);
     expect(await store.load(), hasLength(ReadingListStore.maxSavedLists));
+  });
+
+  group('local reading list CRUD extensions', () {
+    test(
+      'createEmptyList persists empty list across reload and validates name',
+      () async {
+        final created = await store.createEmptyList('  待读精选  ');
+        expect(created.id, isNotEmpty);
+        expect(created.name, '待读精选');
+        expect(created.works, isEmpty);
+
+        final reloaded = await buildStore().load();
+        expect(reloaded, hasLength(1));
+        expect(reloaded.single.id, created.id);
+        expect(reloaded.single.name, '待读精选');
+        expect(reloaded.single.works, isEmpty);
+
+        await expectLater(
+          store.createEmptyList('   '),
+          throwsA(isA<FormatException>()),
+        );
+        await expectLater(
+          store.createEmptyList(
+            List.filled(ReadingListStore.maxNameLength + 1, 'a').join(),
+          ),
+          throwsA(isA<FormatException>()),
+        );
+        await expectLater(
+          store.createEmptyList('bad\nname'),
+          throwsA(isA<FormatException>()),
+        );
+      },
+    );
+
+    test(
+      'createEmptyList respects maxSavedLists and refuses corrupt KV',
+      () async {
+        for (var i = 0; i < ReadingListStore.maxSavedLists; i++) {
+          await store.createEmptyList('Empty $i');
+        }
+        final before = kv[ReadingListStore.storageKey];
+        await expectLater(
+          store.createEmptyList('Overflow'),
+          throwsA(isA<FormatException>()),
+        );
+        expect(kv[ReadingListStore.storageKey], before);
+
+        kv[ReadingListStore.storageKey] = '{corrupt';
+        await expectLater(
+          store.createEmptyList('Safe'),
+          throwsA(isA<FormatException>()),
+        );
+        expect(kv[ReadingListStore.storageKey], '{corrupt');
+      },
+    );
+
+    test(
+      'renameList updates name while preserving works and rejects missing id',
+      () async {
+        final saved = await store.save([
+          work(10, '甲'),
+          work(20, '乙'),
+        ], name: '旧名');
+        final renamed = await store.renameList(saved.id, '  新名称  ');
+        expect(renamed.id, saved.id);
+        expect(renamed.name, '新名称');
+        expect(renamed.works.map((w) => w.id).toList(), [10, 20]);
+
+        final reloaded = await buildStore().load();
+        expect(reloaded.single.name, '新名称');
+        expect(reloaded.single.works.map((w) => w.title).toList(), ['甲', '乙']);
+
+        await expectLater(
+          store.renameList('missing-id', '新名称'),
+          throwsA(isA<FormatException>()),
+        );
+        await expectLater(
+          store.renameList(saved.id, '  '),
+          throwsA(isA<FormatException>()),
+        );
+      },
+    );
+
+    test(
+      'reorderLists persists exact order and rejects invalid permutations',
+      () async {
+        final a = await store.createEmptyList('A');
+        final b = await store.save([work(1)], name: 'B');
+        final c = await store.save([work(2)], name: 'C');
+        // Default order is newest-first: [c, b, a].
+        final reordered = await store.reorderLists([a.id, c.id, b.id]);
+        expect(reordered.map((l) => l.id).toList(), [a.id, c.id, b.id]);
+
+        final reloaded = await buildStore().load();
+        expect(reloaded.map((l) => l.id).toList(), [a.id, c.id, b.id]);
+
+        await expectLater(
+          store.reorderLists([a.id, b.id]),
+          throwsA(isA<FormatException>()),
+        );
+        await expectLater(
+          store.reorderLists([a.id, a.id, b.id]),
+          throwsA(isA<FormatException>()),
+        );
+        await expectLater(
+          store.reorderLists([a.id, b.id, 'unknown']),
+          throwsA(isA<FormatException>()),
+        );
+      },
+    );
+
+    test('reorderWorks persists exact order and preserves metadata', () async {
+      const w1 = SharedWork(
+        id: 101,
+        title: '作品101',
+        sourceHost: 'https://www.wnacg.buzz',
+      );
+      const w2 = SharedWork(
+        id: 202,
+        title: '作品202',
+        sourceHost: 'https://www.wnacg.buzz',
+      );
+      const w3 = SharedWork(id: 303, title: '作品303');
+      final saved = await store.save(const [w1, w2, w3], name: '排序清单');
+
+      final updated = await store.reorderWorks(saved.id, [
+        w3.compositeKey,
+        w1.compositeKey,
+        w2.compositeKey,
+      ]);
+      expect(updated.works.map((w) => w.id).toList(), [303, 101, 202]);
+      expect(updated.works[1].sourceHost, 'www.wnacg.buzz');
+
+      final reloaded = await buildStore().load();
+      expect(reloaded.single.works.map((w) => w.id).toList(), [303, 101, 202]);
+
+      await expectLater(
+        store.reorderWorks('missing', [
+          w3.compositeKey,
+          w1.compositeKey,
+          w2.compositeKey,
+        ]),
+        throwsA(isA<FormatException>()),
+      );
+    });
+
+    test(
+      'addWorkToList appends new work, deduplicates compatible host, and guards corrupt KV',
+      () async {
+        final list = await store.createEmptyList('手动清单');
+
+        final afterFirst = await store.addWorkToList(
+          list.id,
+          ReadingListWorkEntry(id: 501, title: '初始标题'),
+        );
+        expect(afterFirst.list.works.map((w) => w.id).toList(), [501]);
+
+        // Adding the same ID with compatible host enriches metadata without duplicating.
+        final afterDedup = await store.addWorkToList(
+          list.id,
+          ReadingListWorkEntry(
+            id: 501,
+            title: '初始标题',
+            sourceHost: 'https://www.wnacg.buzz',
+          ),
+        );
+        expect(afterDedup.list.works, hasLength(1));
+        expect(afterDedup.list.works.single.sourceHost, 'www.wnacg.buzz');
+
+        final afterSecond = await store.addWorkToList(
+          list.id,
+          ReadingListWorkEntry(id: 502, title: '第二部'),
+        );
+        expect(afterSecond.list.works.map((w) => w.id).toList(), [501, 502]);
+
+        await expectLater(
+          store.addWorkToList(
+            'missing-id',
+            ReadingListWorkEntry(id: 503, title: 'X'),
+          ),
+          throwsA(isA<FormatException>()),
+        );
+
+        kv[ReadingListStore.storageKey] = '{broken';
+        await expectLater(
+          store.addWorkToList(
+            list.id,
+            ReadingListWorkEntry(id: 504, title: 'Y'),
+          ),
+          throwsA(isA<FormatException>()),
+        );
+        expect(kv[ReadingListStore.storageKey], '{broken');
+      },
+    );
   });
 }

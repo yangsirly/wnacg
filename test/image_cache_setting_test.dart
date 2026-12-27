@@ -17,6 +17,7 @@ import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/full_screen_page_number.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/image_cache_clean.dart';
+import 'package:wnacg/configs/image_cache_limit.dart';
 import 'package:wnacg/configs/login_state.dart';
 import 'package:wnacg/configs/no_reader_anime.dart';
 import 'package:wnacg/configs/pager_column_number.dart';
@@ -57,6 +58,7 @@ void main() {
     await initAppOrientation();
     await initViewLogClean();
     await initAutoCleanConfig();
+    await initImageCacheLimitConfig();
   }
 
   Future<void> pumpUntil(
@@ -106,6 +108,7 @@ void main() {
     resetAndroidDisplayModeForTest();
     resetLoginStateForTest();
     resetImageCacheForTest();
+    resetImageCacheLimitForTest();
   });
 
   group('formatImageCacheSize & backend imageCacheSizeBytes', () {
@@ -561,6 +564,117 @@ void main() {
           await tester.pump(const Duration(seconds: 5));
         } finally {
           ToastManager().dismissAll();
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            await closeStorage();
+            await cleanupTempDirs();
+          });
+        }
+      },
+    );
+  });
+
+  group('ImageCacheLimit config & setting tile', () {
+    test(
+      'persists preset, falls back to 256 MB on missing/corrupt/non-positive values, and rejects invalid apply',
+      () async {
+        final root = await createTempRoot('cap_config_');
+        try {
+          await initStorage(root: root.path);
+
+          // Missing property -> default 256 MB.
+          await initImageCacheLimitConfig();
+          expect(currentImageCacheLimitMb, defaultImageCacheLimitMb);
+          expect(currentImageCacheMaxBytes(), 256 * 1024 * 1024);
+
+          // Corrupt property -> fallback 256 MB.
+          await writeProperty('imageCacheMaxMb', 'not-a-number');
+          await reloadImageCacheLimitConfig();
+          expect(currentImageCacheLimitMb, defaultImageCacheLimitMb);
+          expect(currentImageCacheMaxBytes(), 256 * 1024 * 1024);
+
+          // Non-positive property -> fallback 256 MB.
+          await writeProperty('imageCacheMaxMb', '0');
+          await reloadImageCacheLimitConfig();
+          expect(currentImageCacheLimitMb, defaultImageCacheLimitMb);
+          expect(currentImageCacheMaxBytes(), 256 * 1024 * 1024);
+
+          // Valid apply persists and updates backend cap.
+          await applyImageCacheLimitMb(512, triggerTrim: false);
+          expect(currentImageCacheLimitMb, 512);
+          expect(currentImageCacheMaxBytes(), 512 * 1024 * 1024);
+          expect(await readProperty('imageCacheMaxMb'), '512');
+
+          // Reload restores persisted 512 MB.
+          resetImageCacheLimitForTest();
+          expect(currentImageCacheLimitMb, 256);
+          await reloadImageCacheLimitConfig();
+          expect(currentImageCacheLimitMb, 512);
+          expect(currentImageCacheMaxBytes(), 512 * 1024 * 1024);
+
+          // Invalid apply throws ArgumentError.
+          await expectLater(applyImageCacheLimitMb(0), throwsArgumentError);
+          await expectLater(applyImageCacheLimitMb(-128), throwsArgumentError);
+        } finally {
+          await closeStorage();
+          await cleanupTempDirs();
+        }
+      },
+    );
+
+    testWidgets(
+      'renders usage-vs-cap subtitle, shows 5 presets with scope note, and updates persisted cap on selection',
+      (WidgetTester tester) async {
+        final root = await tester.runAsync(() => createTempRoot('cap_widget_'));
+        final controller = ImageCacheCleanController(
+          loadSizeBytes: () async => 10 * 1024 * 1024,
+          clearCache: () async {},
+        );
+        addTearDown(controller.dispose);
+
+        try {
+          await tester.runAsync(() async {
+            await initStorage(root: root!.path);
+            await initImageCacheLimitConfig();
+          });
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: lightTheme,
+              home: Scaffold(
+                body: imageCacheLimitSetting(controller: controller),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.text('图片缓存上限'), findsOneWidget);
+          expect(find.text('当前已用 10.00 MB / 上限 256 MB'), findsOneWidget);
+
+          await tester.tap(find.text('图片缓存上限'));
+          await tester.pumpAndSettle();
+
+          expect(find.byType(AlertDialog), findsOneWidget);
+          expect(find.text('仅限制临时图片缓存，不影响已下载漫画与阅读历史。'), findsOneWidget);
+          expect(find.text('128 MB'), findsOneWidget);
+          expect(find.text('256 MB（默认）'), findsOneWidget);
+          expect(find.text('512 MB'), findsOneWidget);
+          expect(find.text('1 GB'), findsOneWidget);
+          expect(find.text('2 GB'), findsOneWidget);
+
+          await tester.tap(find.text('1 GB'));
+          await pumpUntil(tester, () => currentImageCacheLimitMb == 1024);
+          await tester.pumpAndSettle();
+
+          expect(currentImageCacheLimitMb, 1024);
+          expect(currentImageCacheMaxBytes(), 1024 * 1024 * 1024);
+          expect(find.text('当前已用 10.00 MB / 上限 1 GB'), findsOneWidget);
+          expect(
+            await tester.runAsync(() => readProperty('imageCacheMaxMb')),
+            '1024',
+          );
+        } finally {
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
           await tester.runAsync(() async {

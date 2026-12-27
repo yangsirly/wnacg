@@ -16,12 +16,14 @@ import 'package:wnacg/configs/pager_controller_mode.dart'
 import 'package:wnacg/configs/search_history.dart' as search_history;
 import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/lab/discover/discover_matcher.dart';
+import 'package:wnacg/lab/discover/discover_models.dart';
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 
 import 'package:wnacg/basic/entities.dart';
 import 'comic_info_screen.dart';
 import 'components/comic_pager.dart';
+import 'components/feed_exclusion_controller.dart';
 import 'components/feed_exclusion_widgets.dart';
 import 'components/jm_bridge_dialog.dart';
 import 'components/jm_search_metadata.dart';
@@ -193,16 +195,48 @@ class _SearchScreenState extends State<SearchScreen> {
   final Map<int, List<String>> _cachedTagsByComicId = {};
   late final ComicTagCache _tagCache = widget.tagCache ?? sharedComicTagCache;
   late TagRecommendController _recommendController;
+  late final FeedExclusionController _feedExclusionController;
+  bool _feedExclusionInitialized = false;
   late String _positiveKeyword;
   late List<String> _excludedTags;
   List<String>? _previousExcludedTags;
-  bool _showAllExcluded = false;
   bool _showExclusionBar = false;
   DiscoverTextMatcher? _loadedTextMatcher;
   DiscoverTextMatcher? _cachedNormalizedMatcher;
   List<String>? _cachedNormalizedExcludedTags;
   final Map<String, _SourceExclusionSnapshot> _sourceExclusionCache = {};
   final Map<String, bool Function(ComicSimple)> _itemFilterBySource = {};
+
+  bool get _showAllExcluded =>
+      _feedExclusionInitialized && _feedExclusionController.showAllExcluded;
+
+  List<String> _currentExemptTagQueries() {
+    final queries = <String>[];
+    void addTerms(String? raw) {
+      final trimmed = raw?.trim() ?? '';
+      if (trimmed.isEmpty) {
+        return;
+      }
+      queries.add(trimmed);
+      for (final token in trimmed.split(RegExp(r'\s+'))) {
+        if (token.isNotEmpty && token != trimmed) {
+          queries.add(token);
+        }
+      }
+    }
+
+    addTerms(_positiveKeyword);
+    if (_titleQuery != null && _titleQuery != _positiveKeyword) {
+      addTerms(_titleQuery);
+    }
+    return queries;
+  }
+
+  void _syncExemptTagQueries() {
+    if (_feedExclusionInitialized) {
+      _feedExclusionController.setExemptTagQueries(_currentExemptTagQueries());
+    }
+  }
 
   void _invalidateAllExclusionCaches() {
     _cachedNormalizedMatcher = null;
@@ -263,7 +297,10 @@ class _SearchScreenState extends State<SearchScreen> {
       ]),
     );
     _previousExcludedTags = null;
-    _showAllExcluded = false;
+    if (_feedExclusionInitialized) {
+      _feedExclusionController.resetShowAllExcluded();
+      _feedExclusionController.setExemptTagQueries(_currentExemptTagQueries());
+    }
     _showExclusionBar = _excludedTags.isNotEmpty;
     _invalidateAllExclusionCaches();
   }
@@ -295,6 +332,18 @@ class _SearchScreenState extends State<SearchScreen> {
         widget.recommendController ?? labTagRecommendController;
     _recommendController.addListener(_onRecommendChanged);
     _syncQueryFromWidget();
+    _feedExclusionController = FeedExclusionController(
+      source: DiscoverSource.updates,
+      sources: DiscoverSource.values,
+      recommendController: _recommendController,
+      tagCache: _tagCache,
+      ensureMatcherLoaded: widget.textMatcher != null
+          ? () async => widget.textMatcher!
+          : null,
+      exemptTagQueries: _currentExemptTagQueries(),
+    );
+    _feedExclusionInitialized = true;
+    _feedExclusionController.addListener(_onFeedExclusionsChanged);
     _host = _readCurrentHost();
     _numericSearchSource = numeric_source.numericSearchSource;
     host_config.hostEvent.addListener(_onHostChanged);
@@ -308,6 +357,15 @@ class _SearchScreenState extends State<SearchScreen> {
     if (_isLanding) {
       unawaited(_loadSearchHistory());
     }
+  }
+
+  void _onFeedExclusionsChanged() {
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _invalidateAllExclusionCaches();
+    });
   }
 
   void _onRecommendChanged() {
@@ -498,7 +556,7 @@ class _SearchScreenState extends State<SearchScreen> {
           _previousExcludedTags = List<String>.of(_excludedTags);
           _excludedTags = List<String>.of(mergedExclusions);
           _showExclusionBar = true;
-          _showAllExcluded = false;
+          _feedExclusionController.resetShowAllExcluded();
           _invalidateAllExclusionCaches();
         });
         unawaited(_ensureTextMatcherLoaded());
@@ -531,6 +589,7 @@ class _SearchScreenState extends State<SearchScreen> {
           jmMetadataFetcher: widget.jmMetadataFetcher,
           tagCache: widget.tagCache,
           textMatcher: widget.textMatcher,
+          recommendController: widget.recommendController,
         ),
       ),
     );
@@ -544,6 +603,9 @@ class _SearchScreenState extends State<SearchScreen> {
     _pageCursors.clear();
     _pageFlights.clear();
     _loadedComicsBySource.clear();
+    if (_feedExclusionInitialized) {
+      _feedExclusionController.clearAllScopes(resetShowAll: true);
+    }
     _invalidateAllExclusionCaches();
   }
 
@@ -784,6 +846,8 @@ class _SearchScreenState extends State<SearchScreen> {
     _requestGeneration++;
     _lookupGeneration++;
     _recommendController.removeListener(_onRecommendChanged);
+    _feedExclusionController.removeListener(_onFeedExclusionsChanged);
+    _feedExclusionController.dispose();
     host_config.hostEvent.removeListener(_onHostChanged);
     numeric_source.numericSearchSourceEvent.removeListener(
       _onNumericSearchSourceChanged,
@@ -814,6 +878,7 @@ class _SearchScreenState extends State<SearchScreen> {
       _manualBridge = true;
       _titleQuery = title.trim();
       _titleController.text = title.trim();
+      _syncExemptTagQueries();
     });
   }
 
@@ -868,6 +933,7 @@ class _SearchScreenState extends State<SearchScreen> {
           // Preserve a title the user submitted while the lookup was pending.
           if (_titleQuery == null) {
             _titleQuery = title;
+            _syncExemptTagQueries();
             if (_both && title == _positiveKeyword) {
               _titleResultCount = _digitResultCount;
               if (_titleResultCount == 0) {
@@ -906,6 +972,7 @@ class _SearchScreenState extends State<SearchScreen> {
             : null;
         _titleQuery = query;
         _pageCursors.remove('title');
+        _syncExemptTagQueries();
       }
       _jmQueryMode = mode;
       _showTitle = true;
@@ -1166,7 +1233,7 @@ class _SearchScreenState extends State<SearchScreen> {
     setState(() {
       _previousExcludedTags = List<String>.of(_excludedTags);
       _excludedTags = normalized;
-      _showAllExcluded = false;
+      _feedExclusionController.resetShowAllExcluded();
       _invalidateAllExclusionCaches();
       if (_excludedTags.isNotEmpty) {
         _showExclusionBar = true;
@@ -1200,7 +1267,7 @@ class _SearchScreenState extends State<SearchScreen> {
     setState(() {
       _excludedTags = List<String>.of(previous);
       _previousExcludedTags = null;
-      _showAllExcluded = false;
+      _feedExclusionController.resetShowAllExcluded();
       _invalidateAllExclusionCaches();
       if (_excludedTags.isNotEmpty) {
         _showExclusionBar = true;
@@ -1313,14 +1380,22 @@ class _SearchScreenState extends State<SearchScreen> {
     return snapshot;
   }
 
-  bool Function(ComicSimple) _itemFilterForSource(String sourceKey) {
+  bool Function(ComicSimple)? _itemFilterForSource(String sourceKey) {
+    if (_showAllExcluded) {
+      return null;
+    }
+    final hasManual = _excludedTags.isNotEmpty;
+    final savedFilter = _feedExclusionController.itemFilterFor(sourceKey);
+    if (!hasManual) {
+      return savedFilter;
+    }
     final normalizedExcludes = _ensureNormalizedExcludedTags();
     final matcher = _effectiveTextMatcher;
+    if (normalizedExcludes.isEmpty) {
+      return savedFilter;
+    }
     return _itemFilterBySource.putIfAbsent(sourceKey, () {
-      if (normalizedExcludes.isEmpty) {
-        return (_) => true;
-      }
-      return (ComicSimple comic) {
+      bool manualAllowed(ComicSimple comic) {
         final cached = _exclusionSnapshotForSource(sourceKey).lookup(comic);
         if (cached != null) {
           return !cached;
@@ -1331,7 +1406,12 @@ class _SearchScreenState extends State<SearchScreen> {
           cachedTags: comic.id > 0 ? _cachedTagsByComicId[comic.id] : null,
           matcher: matcher,
         );
-      };
+      }
+
+      if (savedFilter == null) {
+        return manualAllowed;
+      }
+      return (ComicSimple comic) => manualAllowed(comic) && savedFilter(comic);
     });
   }
 
@@ -1345,7 +1425,34 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   int _hiddenCountForSource(String sourceKey) {
-    return _exclusionSnapshotForSource(sourceKey).hiddenCount;
+    final hasManual = _excludedTags.isNotEmpty;
+    final hasSaved = _feedExclusionController.hasActiveExclusions;
+    if (!hasManual && !hasSaved) {
+      return 0;
+    }
+    if (!hasManual) {
+      return _feedExclusionController.hiddenCountFor(sourceKey);
+    }
+    if (!hasSaved) {
+      return _exclusionSnapshotForSource(sourceKey).hiddenCount;
+    }
+    final loaded = _loadedComicsBySource[sourceKey];
+    if (loaded == null || loaded.isEmpty) {
+      return _feedExclusionController.hiddenCountFor(sourceKey);
+    }
+    final manualSnapshot = _exclusionSnapshotForSource(sourceKey);
+    var hidden = 0;
+    for (final comic in loaded) {
+      final manualHidden = manualSnapshot.lookup(comic) ?? false;
+      final savedHidden = _feedExclusionController.isComicExcluded(
+        sourceKey,
+        comic,
+      );
+      if (manualHidden || savedHidden) {
+        hidden++;
+      }
+    }
+    return hidden;
   }
 
   Future<void> _hydrateTagCacheForComics(
@@ -1618,11 +1725,7 @@ class _SearchScreenState extends State<SearchScreen> {
                       padding: const EdgeInsets.symmetric(horizontal: 8),
                       visualDensity: VisualDensity.compact,
                     ),
-                    onPressed: () {
-                      setState(() {
-                        _showAllExcluded = !_showAllExcluded;
-                      });
-                    },
+                    onPressed: _feedExclusionController.toggleShowAllExcluded,
                     child: Text(_showAllExcluded ? '恢复过滤' : '查看全部'),
                   ),
                 if (_previousExcludedTags != null)
@@ -1635,6 +1738,17 @@ class _SearchScreenState extends State<SearchScreen> {
                     ),
                     onPressed: _undoExclusionChange,
                     child: const Text('撤销'),
+                  ),
+                if (hiddenCount > 0 || _showAllExcluded)
+                  TextButton(
+                    key: feedExclusionPreferencesButtonKey,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () => openReadingPreferencesScreen(context),
+                    child: const Text('调整偏好'),
                   ),
               ],
             ),
@@ -1702,8 +1816,9 @@ class _SearchScreenState extends State<SearchScreen> {
     final revision = _titleRevision;
     final sort = _sort;
     final activeHost = _host;
-    final hasActiveFilter = _excludedTags.isNotEmpty && !_showAllExcluded;
     final sourceKey = title ? 'title' : 'digits';
+    final itemFilter = _itemFilterForSource(sourceKey);
+    final hasManualFilter = _excludedTags.isNotEmpty && !_showAllExcluded;
     return ComicPager(
       key: ValueKey<String>(
         'search:$title:$query:$sort:$activeHost:$generation:${title ? revision : 0}',
@@ -1714,10 +1829,19 @@ class _SearchScreenState extends State<SearchScreen> {
           : _jmQueryMode == _JmQueryMode.author
           ? 'WNACG 暂无作者匹配结果「$query」'
           : 'WNACG 暂无匹配「$query」的结果',
-      itemFilter: hasActiveFilter ? _itemFilterForSource(sourceKey) : null,
-      onClearFilter: hasActiveFilter ? _clearExcludedTags : null,
-      filterEmptyBuilder: hasActiveFilter
+      itemFilter: itemFilter,
+      onClearFilter: hasManualFilter ? _clearExcludedTags : null,
+      filterEmptyBuilder: itemFilter != null
           ? (BuildContext context, ComicPagerFilterEmptyContext filterContext) {
+              if (!hasManualFilter) {
+                return FeedExclusionEmptyView(
+                  filterContext: filterContext,
+                  onShowAll: () =>
+                      _feedExclusionController.setShowAllExcluded(true),
+                  onOpenPreferences: () =>
+                      openReadingPreferencesScreen(context),
+                );
+              }
               final totalLoadedCount = filterContext.totalLoadedCount;
               final loadedPages = filterContext.loadedPages;
               final maxPage = filterContext.maxPage;
@@ -1728,13 +1852,10 @@ class _SearchScreenState extends State<SearchScreen> {
                     ? '已加载 $loadedPages / $maxPage 页，共隐藏 $totalLoadedCount 项结果'
                     : '当前页已隐藏 $totalLoadedCount 项结果',
                 subtitleText: hasMorePages
-                    ? '当前页内容均被排除标签隐藏，可继续加载下一页或调整过滤条件。'
-                    : '已加载全部 $loadedPages / $maxPage 页，所有结果均被排除标签隐藏，可临时查看全部或清除当前排除标签。',
-                onShowAll: () {
-                  setState(() {
-                    _showAllExcluded = true;
-                  });
-                },
+                    ? '当前页内容均被排除标签或阅读偏好隐藏，可继续加载下一页或调整过滤条件。'
+                    : '已加载全部 $loadedPages / $maxPage 页，所有结果均被排除标签或阅读偏好隐藏，可临时查看全部或清除当前排除标签。',
+                onShowAll: () =>
+                    _feedExclusionController.setShowAllExcluded(true),
                 secondaryActionLabel: '清除排除',
                 onSecondaryAction: _clearExcludedTags,
                 scrollViewKey: searchExclusionEmptyViewKey,
@@ -1745,6 +1866,14 @@ class _SearchScreenState extends State<SearchScreen> {
               );
             }
           : null,
+      onLoadedItemsChanged: (items) => _feedExclusionController.syncLoadedItems(
+        sourceKey,
+        items,
+        origin: activeHost,
+        channelKey: 'search:$sourceKey:$query',
+        channelLabel: '搜索:$query',
+      ),
+      onManualRefresh: _feedExclusionController.resetShowAllExcluded,
       onPage: (page) => _fetch(
         page,
         query: query,
@@ -2006,8 +2135,7 @@ class _SearchScreenState extends State<SearchScreen> {
     final activeSource = _activeSourceKey(bridge);
     final hiddenCount = _hiddenCountForSource(activeSource);
     final showStatusStrip =
-        (_excludedTags.isNotEmpty && (hiddenCount > 0 || _showAllExcluded)) ||
-        _previousExcludedTags != null;
+        hiddenCount > 0 || _showAllExcluded || _previousExcludedTags != null;
     final activeController = activeSource == 'title'
         ? _titlePagerController
         : _digitsPagerController;
@@ -2106,6 +2234,16 @@ class _SearchScreenState extends State<SearchScreen> {
     _pageFlights[flightKey] = future;
     try {
       final result = await future;
+      if (!current()) throw const site.SiteException('搜索已更新，请重试。');
+      await _feedExclusionController.preparePage(
+        origin: activeHost,
+        scopeKey: source,
+        comics: result.comics,
+        channelKey: 'search:$source:$query',
+        channelLabel: '搜索:$query',
+        page: page,
+        isStillCurrent: current,
+      );
       if (!current()) throw const site.SiteException('搜索已更新，请重试。');
       unawaited(
         _hydrateTagCacheForComics(

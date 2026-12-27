@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -938,7 +939,8 @@ void main() {
           forcePrune: true,
         );
         final afterPrune = await readAllRecommendTagCacheRows();
-        expect(afterPrune.length, 5);
+        // Unpinned rows have their own maxEntries=5 quota alongside pinned 101.
+        expect(afterPrune.length, 6);
         expect(afterPrune.map((r) => r.workId), contains(101));
 
         // 3) Normal lookup rejects expired 101, while allowExpiredNonEmpty
@@ -1547,6 +1549,305 @@ void main() {
       },
     );
   });
+
+  group(
+    'Partitioned eviction budgets, epoch-guarded hot reads, and negative fallback tracking',
+    () {
+      test(
+        'pruning preserves all 100 unpinned discovery rows when 4500 pinned view_log rows exist and enforces hardMaxEntries cap',
+        () async {
+          final root = await createTempRoot('partitioned_eviction_');
+          await initStorage(root: root.path);
+          const origin = 'https://www.wnacg.buzz';
+          const t0 = 1700000000000;
+
+          // Insert 4,500 pinned view_log rows and their tag cache rows.
+          await db.transaction((txn) async {
+            final batch = txn.batch();
+            for (var id = 1; id <= 4500; id++) {
+              batch.insert('view_log', <String, Object?>{
+                'comic_id': id,
+                'title': 'Pinned $id',
+                'cover': '',
+                'favourite_id': 0,
+                'last_page': 10,
+                'viewed_at': t0 + id,
+              });
+              batch.insert(recommendTagCacheTable, <String, Object?>{
+                'origin': origin,
+                'work_id': id,
+                'tags_json': '["Pinned"]',
+                'page_count': 20,
+                'favorite_count': 1,
+                'fetched_at': t0 + id,
+                'last_access_at': t0 + id,
+                'byte_size': 64,
+              });
+            }
+            await batch.commit(noResult: true);
+          });
+
+          // Insert 100 unpinned discovery rows and trigger pruning with the
+          // shared 4,000-entry unpinned budget (hardMaxEntries = 16,000).
+          final unpinnedRows = <RecommendTagCacheRow>[
+            for (var id = 10001; id <= 10100; id++)
+              RecommendTagCacheRow(
+                origin: origin,
+                workId: id,
+                tagsJson: '["Discovery"]',
+                pageCount: 24,
+                favoriteCount: 5,
+                fetchedAt: t0 + id,
+                lastAccessAt: t0 + id,
+                byteSize: 64,
+              ),
+          ];
+          await upsertRecommendTagCacheRows(
+            unpinnedRows,
+            maxEntries: maxUnifiedComicTagCacheEntries,
+            maxBytes: maxComicTagCacheBytes,
+            forcePrune: true,
+          );
+
+          final remaining = await readAllRecommendTagCacheRows();
+          final remainingIds = remaining.map((r) => r.workId).toSet();
+          final remainingUnpinned = remainingIds
+              .where((id) => id >= 10001 && id <= 10100)
+              .length;
+          final remainingPinned = remainingIds
+              .where((id) => id >= 1 && id <= 4500)
+              .length;
+          expect(remainingUnpinned, 100);
+          expect(remainingPinned, 4500);
+          expect(
+            remaining.length,
+            lessThanOrEqualTo(maxUnifiedComicTagCacheEntries * 4),
+          );
+
+          // Also verify the second pass enforces hardMaxEntries (maxEntries * 4)
+          // when total rows exceed 4x the budget.
+          await upsertRecommendTagCacheRows(
+            <RecommendTagCacheRow>[
+              RecommendTagCacheRow(
+                origin: origin,
+                workId: 10101,
+                tagsJson: '["NewestDiscovery"]',
+                pageCount: 24,
+                favoriteCount: 5,
+                fetchedAt: t0 + 20000,
+                lastAccessAt: t0 + 20000,
+                byteSize: 64,
+              ),
+            ],
+            maxEntries: 500,
+            maxBytes: maxComicTagCacheBytes,
+            forcePrune: true,
+          );
+          final afterHardCap = await readAllRecommendTagCacheRows();
+          expect(afterHardCap.length, 2000); // hardMaxEntries = 500 * 4
+          final afterHardCapIds = afterHardCap.map((r) => r.workId).toSet();
+          expect(
+            afterHardCapIds.where((id) => id >= 10001 && id <= 10101).length,
+            101,
+          );
+        },
+      );
+
+      test(
+        'epoch-guarded lookupEntryBatchAsync does not overwrite concurrent putMetadataBatch or resurrect removeWork and clear',
+        () async {
+          final root = await createTempRoot('epoch_guard_concurrency_');
+          await initStorage(root: root.path);
+          const origin = 'https://www.wnacg.buzz';
+          const t0 = 1700000000000;
+
+          final cache = ComicTagCache(
+            maxEntries: maxUnifiedComicTagCacheEntries,
+          );
+          await cache.putMetadataBatch(origin, const <
+            int,
+            ({List<String> tags, int? pageCount, int? favoriteCount})
+          >{
+            101: (tags: <String>['Old101'], pageCount: 20, favoriteCount: 1),
+            102: (tags: <String>['Old102'], pageCount: 22, favoriteCount: 2),
+            103: (tags: <String>['Keep103'], pageCount: 24, favoriteCount: 3),
+          }, nowMs: t0);
+
+          // Evict in-memory _lru so lookupEntryBatchAsync must query SQLite.
+          await cache.load(force: true);
+          expect(cache.length, 0);
+
+          // 1) Suspend lookup during SQLite read while putMetadataBatch(101)
+          //    and removeWork(102) execute; untouched 103 should still fill.
+          final readEntered = Completer<void>();
+          final releaseRead = Completer<void>();
+          debugOnAfterRecommendTagCacheRead = (_) async {
+            if (!readEntered.isCompleted) {
+              readEntered.complete();
+            }
+            await releaseRead.future;
+          };
+
+          final lookupFuture = cache.lookupEntryBatchAsync(origin, const <int>[
+            101,
+            102,
+            103,
+          ], nowMs: t0 + 1000);
+          await readEntered.future;
+
+          await cache.putMetadataBatch(origin, const <
+            int,
+            ({List<String> tags, int? pageCount, int? favoriteCount})
+          >{
+            101: (tags: <String>['Fresh101'], pageCount: 99, favoriteCount: 9),
+          }, nowMs: t0 + 2000);
+          await cache.removeWork(102);
+          // Cross the mutation bookkeeping limit while the read is suspended.
+          await cache.removeWorks(List<int>.generate(4097, (i) => 10000 + i));
+
+          releaseRead.complete();
+          final result = await lookupFuture;
+          debugOnAfterRecommendTagCacheRead = null;
+
+          // _lru must retain Fresh101, NOT resurrect 102, and hydrate 103.
+          expect(
+            cache.lookupEntry(origin, 101, nowMs: t0 + 2000)?.tags,
+            equals(const <String>['Fresh101']),
+          );
+          expect(
+            cache.lookupEntry(origin, 101, nowMs: t0 + 2000)?.pageCount,
+            99,
+          );
+          expect(cache.lookupEntry(origin, 102, nowMs: t0 + 2000), isNull);
+          expect(
+            cache.lookupEntry(origin, 103, nowMs: t0 + 2000)?.tags,
+            equals(const <String>['Keep103']),
+          );
+          expect(result[101]?.tags, equals(const <String>['Fresh101']));
+          expect(result[102], isNull);
+          expect(result[103]?.tags, equals(const <String>['Keep103']));
+
+          // 2) Suspend lookup during SQLite read while clear() executes.
+          await cache.load(force: true);
+          final clearReadEntered = Completer<void>();
+          final clearReleaseRead = Completer<void>();
+          debugOnAfterRecommendTagCacheRead = (_) async {
+            if (!clearReadEntered.isCompleted) {
+              clearReadEntered.complete();
+            }
+            await clearReleaseRead.future;
+          };
+
+          final clearLookupFuture = cache.lookupEntryBatchAsync(
+            origin,
+            const <int>[101, 103],
+            nowMs: t0 + 3000,
+          );
+          await clearReadEntered.future;
+          await cache.clear();
+          clearReleaseRead.complete();
+          final clearResult = await clearLookupFuture;
+          debugOnAfterRecommendTagCacheRead = null;
+
+          expect(cache.length, 0);
+          expect(cache.lookupEntry(origin, 101, nowMs: t0 + 3000), isNull);
+          expect(cache.lookupEntry(origin, 103, nowMs: t0 + 3000), isNull);
+          expect(clearResult, isEmpty);
+        },
+      );
+
+      test(
+        'hot backfillPageCount entries skip repeated SQLite queries after negative cross-mirror check and immediately return tags once written',
+        () async {
+          final root = await createTempRoot('negative_cross_mirror_check_');
+          await initStorage(root: root.path);
+          const mirrorA = 'https://www.wnacg.buzz';
+          const mirrorB = 'https://www.wnacg.site';
+          const t0 = 1700000000000;
+
+          final cache = ComicTagCache(
+            maxEntries: maxUnifiedComicTagCacheEntries,
+          );
+          await cache.backfillPageCount(mirrorA, 901, 32, nowMs: t0);
+          await cache.backfillPageCount(mirrorA, 902, 48, nowMs: t0);
+
+          // First lookup checks SQLite once for cross-mirror tagged fallbacks
+          // and records negative check flags on both hot entries.
+          resetDebugRecommendTagCacheQueryCount();
+          final firstHits = await cache.lookupEntryBatchAsync(
+            mirrorA,
+            const <int>[901, 902],
+            nowMs: t0 + 1000,
+          );
+          expect(debugRecommendTagCacheQueryCount, 1);
+          expect(firstHits[901]?.pageCount, 32);
+          expect(firstHits[901]?.tagsFetched, isFalse);
+          expect(firstHits[902]?.pageCount, 48);
+          expect(firstHits[902]?.tagsFetched, isFalse);
+
+          // Second lookup for the same hot entries executes ZERO SQLite queries.
+          resetDebugRecommendTagCacheQueryCount();
+          final secondHits = await cache.lookupEntryBatchAsync(
+            mirrorA,
+            const <int>[901, 902],
+            nowMs: t0 + 2000,
+          );
+          expect(debugRecommendTagCacheQueryCount, 0);
+          expect(secondHits[901]?.pageCount, 32);
+          expect(secondHits[901]?.tagsFetched, isFalse);
+          expect(secondHits[902]?.pageCount, 48);
+          expect(secondHits[902]?.tagsFetched, isFalse);
+
+          // Writing tagged metadata on the same origin immediately returns the
+          // new tags on subsequent lookups (preserving pageCount).
+          await cache.putMetadataBatch(mirrorA, const <
+            int,
+            ({List<String> tags, int? pageCount, int? favoriteCount})
+          >{
+            901: (
+              tags: <String>['纯爱', '单行本'],
+              pageCount: null,
+              favoriteCount: 12,
+            ),
+          }, nowMs: t0 + 3000);
+          resetDebugRecommendTagCacheQueryCount();
+          final afterSameOriginWrite = await cache.lookupEntryBatchAsync(
+            mirrorA,
+            const <int>[901, 902],
+            nowMs: t0 + 4000,
+          );
+          expect(debugRecommendTagCacheQueryCount, 0);
+          expect(
+            afterSameOriginWrite[901]?.tags,
+            equals(const <String>['纯爱', '单行本']),
+          );
+          expect(afterSameOriginWrite[901]?.tagsFetched, isTrue);
+          expect(afterSameOriginWrite[901]?.pageCount, 32);
+          expect(afterSameOriginWrite[902]?.tagsFetched, isFalse);
+
+          // Writing tagged metadata on a DIFFERENT mirror clears the negative
+          // check flag for work 902 so mirrorA immediately resolves the tags.
+          await cache.putMetadataBatch(mirrorB, const <
+            int,
+            ({List<String> tags, int? pageCount, int? favoriteCount})
+          >{
+            902: (tags: <String>['全彩'], pageCount: null, favoriteCount: 7),
+          }, nowMs: t0 + 5000);
+          final afterCrossMirrorWrite = await cache.lookupEntryBatchAsync(
+            mirrorA,
+            const <int>[902],
+            nowMs: t0 + 6000,
+          );
+          expect(
+            afterCrossMirrorWrite[902]?.tags,
+            equals(const <String>['全彩']),
+          );
+          expect(afterCrossMirrorWrite[902]?.tagsFetched, isTrue);
+          expect(afterCrossMirrorWrite[902]?.pageCount, 48);
+        },
+      );
+    },
+  );
 }
 
 class _ResumeCountingFolderSource extends _FakeAccountFolderSource {

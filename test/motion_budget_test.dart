@@ -559,10 +559,11 @@ void main() {
           findsOneWidget,
         );
         expect(find.byType(PopScope, skipOffstage: false), findsNothing);
-        // The categorized hub keeps initial inflation bounded to 6 top-level tiles.
+        // The categorized hub keeps initial inflation bounded to the 7
+        // top-level hub tiles in SettingsScreen.
         expect(
           find.byType(ListTile, skipOffstage: false).evaluate().length,
-          lessThanOrEqualTo(6),
+          lessThanOrEqualTo(7),
         );
 
         await tester.pumpAndSettle();

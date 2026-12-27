@@ -1263,12 +1263,18 @@ void main() {
           await tester.pumpAndSettle();
 
           expect(
-            requestLog,
-            equals(<String>[
+            requestLog.toSet(),
+            equals(<String>{
               'SAVE:701:favc_id=22',
               'DEL:9701',
               'SAVE:702:favc_id=22',
-            ]),
+            }),
+          );
+          expect(requestLog.length, equals(3));
+          expect(requestLog, isNot(contains('DEL:9702')));
+          expect(
+            requestLog.indexOf('SAVE:701:favc_id=22'),
+            lessThan(requestLog.indexOf('DEL:9701')),
           );
           expect(find.text('移动甲'), findsNothing);
           expect(find.text('移动乙'), findsOneWidget);
@@ -1858,5 +1864,296 @@ void main() {
         },
       );
     }
+
+    testWidgets(
+      'batch delete and batch move run with bounded 4-worker concurrency and enforce per-item save-before-delete',
+      (tester) async {
+        await initTestEnv(
+          tester,
+          'batch_bounded_concurrency_',
+          controllerMode: PagerControllerMode.stream,
+        );
+        final store = _MemorySessionStore();
+        await store.writeCookie(_originA, 'MPIC_AUTH=tok_pool');
+
+        final folder11Items =
+            List<({int comicId, int favId, String title})>.generate(
+              6,
+              (i) =>
+                  (comicId: 801 + i, favId: 9801 + i, title: '并发作品-${i + 1}'),
+            );
+        final folder22Items =
+            List<({int comicId, int favId, String title})>.generate(
+              6,
+              (i) => (comicId: 811 + i, favId: 9811 + i, title: '删并发-${i + 1}'),
+            );
+
+        final moveEvents = <String>[];
+        var moveInFlight = 0;
+        var movePeakInFlight = 0;
+        final moveSaveCompleters = <int, Completer<void>>{};
+
+        var deleteInFlight = 0;
+        var deletePeakInFlight = 0;
+        final deleteCompleters = <int, Completer<void>>{};
+
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            final path = request.url.path;
+            if (path == '/users-login.html' || path == '/users.html') {
+              return _utf8Html(_userCenterHtml('PoolUser'));
+            }
+            if (path == '/users-users_fav.html' ||
+                path == '/users-users_fav-c-11.html') {
+              return _utf8Html(
+                _favoritesHtml(
+                  username: 'PoolUser',
+                  folders: const [(id: 11, name: '常用'), (id: 22, name: '精选')],
+                  items: folder11Items,
+                ),
+              );
+            }
+            if (path == '/users-users_fav-c-22.html') {
+              return _utf8Html(
+                _favoritesHtml(
+                  username: 'PoolUser',
+                  folders: const [(id: 11, name: '常用'), (id: 22, name: '精选')],
+                  items: folder22Items,
+                ),
+              );
+            }
+            final saveMatch = RegExp(
+              r'^/users-save_fav-id-(\d+)\.html$',
+            ).firstMatch(path);
+            if (saveMatch != null) {
+              final comicId = int.parse(saveMatch.group(1)!);
+              if (request.method == 'GET') {
+                return _utf8Html('{"ret": false}', statusCode: 405);
+              }
+              moveInFlight++;
+              if (moveInFlight > movePeakInFlight) {
+                movePeakInFlight = moveInFlight;
+              }
+              moveEvents.add('SAVE:$comicId');
+              final completer = moveSaveCompleters.putIfAbsent(
+                comicId,
+                Completer<void>.new,
+              );
+              try {
+                await completer.future;
+              } finally {
+                moveInFlight--;
+              }
+              return _utf8Html('{"ret": true}');
+            }
+            final delMatch = RegExp(
+              r'^/users-fav_del-aid-(\d+)\.html$',
+            ).firstMatch(path);
+            if (delMatch != null) {
+              final favId = int.parse(delMatch.group(1)!);
+              if (favId >= 9801 && favId <= 9806) {
+                moveEvents.add('DEL:$favId');
+                folder11Items.removeWhere((e) => e.favId == favId);
+                return _utf8Html('{"ret": true}');
+              }
+              deleteInFlight++;
+              if (deleteInFlight > deletePeakInFlight) {
+                deletePeakInFlight = deleteInFlight;
+              }
+              final completer = deleteCompleters.putIfAbsent(
+                favId,
+                Completer<void>.new,
+              );
+              try {
+                await completer.future;
+              } finally {
+                deleteInFlight--;
+              }
+              folder22Items.removeWhere((e) => e.favId == favId);
+              return _utf8Html('{"ret": true}');
+            }
+            return _utf8Html('not found', statusCode: 404);
+          }),
+        );
+        account.configureAccountServiceForTest(service);
+        await runRealAsync<void>(tester, () => login_state.initLogin());
+
+        await tester.pumpWidget(
+          const MaterialApp(home: FavouriteScreen(inMainTab: true)),
+        );
+        await pumpUntil(
+          tester,
+          () => find.text('并发作品-1').evaluate().isNotEmpty,
+        );
+
+        // Switch to folder 11 and batch-move all 6 items to folder 22.
+        await tester.tap(find.byKey(favouritePartitionSelectorKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('常用'),
+          ),
+        );
+        await pumpUntil(
+          tester,
+          () => find.text('并发作品-1').evaluate().isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('选择'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('全选'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(comicPagerMoveActionKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(favoriteFolderOptionKey(22)));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(favoriteFolderConfirmButtonKey));
+
+        // Wait until the first wave of 4 workers is simultaneously in flight.
+        await pumpUntil(tester, () => moveSaveCompleters.length == 4);
+        expect(movePeakInFlight, inInclusiveRange(2, 4));
+        expect(movePeakInFlight, equals(4));
+
+        // Release wave 1, then release wave 2 as soon as both start.
+        for (final c in moveSaveCompleters.values.toList()) {
+          if (!c.isCompleted) c.complete();
+        }
+        await pumpUntil(tester, () => moveSaveCompleters.length == 6);
+        for (final c in moveSaveCompleters.values.toList()) {
+          if (!c.isCompleted) c.complete();
+        }
+        await pumpUntil(tester, () => folder11Items.isEmpty);
+        await tester.pumpAndSettle();
+
+        expect(movePeakInFlight, inInclusiveRange(2, 4));
+        for (var i = 0; i < 6; i++) {
+          final saveIdx = moveEvents.indexOf('SAVE:${801 + i}');
+          final delIdx = moveEvents.indexOf('DEL:${9801 + i}');
+          expect(saveIdx, greaterThanOrEqualTo(0));
+          expect(delIdx, greaterThan(saveIdx));
+        }
+
+        // Switch to folder 22 and batch-delete all 6 items with bounded 4-worker pool.
+        await tester.tap(find.byKey(favouritePartitionSelectorKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('精选'),
+          ),
+        );
+        await pumpUntil(tester, () => find.text('删并发-1').evaluate().isNotEmpty);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('选择'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('全选'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('移除收藏'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确定'));
+
+        await pumpUntil(tester, () => deleteCompleters.length == 4);
+        expect(deletePeakInFlight, inInclusiveRange(2, 4));
+        expect(deletePeakInFlight, equals(4));
+
+        for (final c in deleteCompleters.values.toList()) {
+          if (!c.isCompleted) c.complete();
+        }
+        await pumpUntil(tester, () => deleteCompleters.length == 6);
+        for (final c in deleteCompleters.values.toList()) {
+          if (!c.isCompleted) c.complete();
+        }
+        await pumpUntil(tester, () => folder22Items.isEmpty);
+        await tester.pumpAndSettle();
+
+        expect(deletePeakInFlight, inInclusiveRange(2, 4));
+        expect(tester.takeException(), isNull);
+        await unmountAndDrain(tester);
+      },
+    );
+
+    testWidgets(
+      'mid-batch session change stops unclaimed favourite delete items from starting',
+      (tester) async {
+        await initTestEnv(
+          tester,
+          'batch_delete_session_change_',
+          controllerMode: PagerControllerMode.stream,
+        );
+        final store = _MemorySessionStore();
+        await store.writeCookie(_originA, 'MPIC_AUTH=tok_sess_del');
+
+        final items = List<({int comicId, int favId, String title})>.generate(
+          6,
+          (i) => (comicId: 831 + i, favId: 9831 + i, title: '切会话-${i + 1}'),
+        );
+        final startedFavIds = <int>[];
+        final completers = <int, Completer<void>>{};
+
+        final service = account.AccountService(
+          store: store,
+          client: MockClient((request) async {
+            final path = request.url.path;
+            if (path == '/users-login.html' || path == '/users.html') {
+              return _utf8Html(_userCenterHtml('SessUser'));
+            }
+            if (path == '/users-users_fav.html') {
+              return _utf8Html(
+                _favoritesHtml(
+                  username: 'SessUser',
+                  folders: const [(id: 11, name: '常用')],
+                  items: items,
+                ),
+              );
+            }
+            final delMatch = RegExp(
+              r'^/users-fav_del-aid-(\d+)\.html$',
+            ).firstMatch(path);
+            if (delMatch != null) {
+              final favId = int.parse(delMatch.group(1)!);
+              startedFavIds.add(favId);
+              final c = completers.putIfAbsent(favId, Completer<void>.new);
+              await c.future;
+              return _utf8Html('{"ret": true}');
+            }
+            return _utf8Html('not found', statusCode: 404);
+          }),
+        );
+        account.configureAccountServiceForTest(service);
+        await runRealAsync<void>(tester, () => login_state.initLogin());
+
+        await tester.pumpWidget(
+          const MaterialApp(home: FavouriteScreen(inMainTab: true)),
+        );
+        await pumpUntil(tester, () => find.text('切会话-1').evaluate().isNotEmpty);
+
+        await tester.tap(find.text('选择'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('全选'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('移除收藏'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确定'));
+
+        // First wave of 4 workers starts; items 5 and 6 remain unclaimed.
+        await pumpUntil(tester, () => startedFavIds.length == 4);
+
+        // Switch mirror host mid-batch to invalidate the active session snapshot.
+        host_config.host = _originB;
+        for (final c in completers.values) {
+          if (!c.isCompleted) c.complete();
+        }
+        await tester.pumpAndSettle();
+
+        // Remaining 2 items must never have been claimed or started.
+        expect(startedFavIds.length, equals(4));
+        expect(tester.takeException(), isNull);
+        await unmountAndDrain(tester);
+      },
+    );
   });
 }

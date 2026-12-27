@@ -67,6 +67,7 @@ class FeedExclusionController extends ChangeNotifier {
   final DiscoverSource source;
   final List<DiscoverSource> sources;
   final TagRecommendController _recommendController;
+  final RecommendPreferenceBridge _preferenceBridge;
   final DiscoverFilterMetadataIndex? _metadataIndex;
   final DiscoverFilterMetadataIndex Function()? _metadataIndexProvider;
   final ComicTagCache? _tagCache;
@@ -80,12 +81,14 @@ class FeedExclusionController extends ChangeNotifier {
 
   DiscoverRuleSet _activeExclusions = DiscoverRuleSet.empty;
   DiscoverTextMatcher _matcher = discoverMatcherProvider.current;
+  Set<String> _exemptTagQueries = const <String>{};
   late PreparedDiscoverExclusionRules _preparedRules = _matcher
-      .prepareExclusionRules(_activeExclusions);
+      .prepareExclusionRules(_effectiveExclusions());
   bool _hasActiveExclusions = false;
   bool _showAllExcluded = false;
   int _filterRevision = 0;
   int _refreshGeneration = 0;
+  bool _refreshScheduled = false;
   bool _disposed = false;
 
   int _debugEvaluatedComicCount = 0;
@@ -105,6 +108,7 @@ class FeedExclusionController extends ChangeNotifier {
     required this.source,
     List<DiscoverSource>? sources,
     TagRecommendController? recommendController,
+    RecommendPreferenceBridge? preferenceBridge,
     DiscoverFilterMetadataIndex? metadataIndex,
     DiscoverFilterMetadataIndex Function()? metadataIndexProvider,
     ComicTagCache? tagCache,
@@ -113,6 +117,7 @@ class FeedExclusionController extends ChangeNotifier {
     Future<DiscoverRuleSet> Function(DiscoverSource source)? loadSourceRules,
     Future<BridgedRecommendPreferences> Function()? loadBridgedPreferences,
     Future<DiscoverTextMatcher> Function()? ensureMatcherLoaded,
+    Iterable<String> exemptTagQueries = const <String>[],
     int maxMetadataCacheEntries = 600,
   }) : sources = List<DiscoverSource>.unmodifiable(
          sources == null || sources.isEmpty
@@ -120,6 +125,7 @@ class FeedExclusionController extends ChangeNotifier {
              : sources,
        ),
        _recommendController = recommendController ?? labTagRecommendController,
+       _preferenceBridge = preferenceBridge ?? recommendPreferenceBridge,
        _metadataIndex = metadataIndex,
        _metadataIndexProvider = metadataIndexProvider,
        _tagCache = tagCache,
@@ -135,12 +141,15 @@ class FeedExclusionController extends ChangeNotifier {
            )),
        _loadBridgedPreferences =
            loadBridgedPreferences ??
-           (() => recommendPreferenceBridge.loadForFiltering()),
+           (() => (preferenceBridge ?? recommendPreferenceBridge)
+               .loadForFiltering()),
        _ensureMatcherLoaded =
            ensureMatcherLoaded ??
            (() => discoverMatcherProvider.ensureLoaded()),
        _maxMetadataCacheEntries = maxMetadataCacheEntries {
+    _exemptTagQueries = _normalizeExemptTagQueries(exemptTagQueries);
     _recommendController.addListener(_onPreferencesChanged);
+    _preferenceBridge.addListener(_onPreferencesChanged);
     discoverFeedExclusionsOptIn.addListener(_onPreferencesChanged);
     discoverEnabled.addListener(_onPreferencesChanged);
     discoverFeedRuleCache.version.addListener(_onPreferencesChanged);
@@ -166,8 +175,55 @@ class FeedExclusionController extends ChangeNotifier {
 
   bool get showAllExcluded => _showAllExcluded;
 
+  bool get hasActiveExclusions =>
+      _hasActiveExclusions && !_preparedRules.isEmpty;
+
   int hiddenCountFor(String scopeKey) =>
       _evaluationsByScope[scopeKey]?.hiddenCount ?? 0;
+
+  /// Updates the exact explicitly requested tag or positive search query terms
+  /// that should be exempted from automatic [DiscoverRuleTarget.tag] hiding
+  /// while keeping dismissed/disliked works and all other blocked tags active.
+  void setExemptTagQueries(Iterable<String> queries) {
+    if (_disposed) {
+      return;
+    }
+    final next = _normalizeExemptTagQueries(queries);
+    if (setEquals(next, _exemptTagQueries)) {
+      return;
+    }
+    _exemptTagQueries = next;
+    _rebuildPreparedRules();
+    _reevaluateAllScopes();
+    _bumpFilterRevision();
+    notifyListeners();
+  }
+
+  /// Returns whether [comic] is currently excluded by saved feed exclusion
+  /// rules for [scopeKey], ignoring temporary show-all state.
+  bool isComicExcluded(String scopeKey, ComicSimple comic) {
+    if (!hasActiveExclusions) {
+      return false;
+    }
+    final eval = _evaluationsByScope[scopeKey];
+    if (eval != null) {
+      return eval.isExcluded(comic);
+    }
+    final scope = _loadedByScope[scopeKey];
+    final item = DiscoverLoadedItem(
+      origin: scope?.origin ?? '',
+      source: source,
+      channelKey: scope?.channelKey ?? '',
+      channelLabel: scope?.channelLabel ?? '',
+      page: 1,
+      comic: comic,
+    );
+    return _matcher.isItemExcludedPrepared(
+      item: item,
+      prepared: _preparedRules,
+      metadata: _metadataCache,
+    );
+  }
 
   /// Returns the [ComicPager.itemFilter] closure for [scopeKey], or `null`
   /// when exclusions are inactive or temporary show-all is enabled.
@@ -177,7 +233,7 @@ class FeedExclusionController extends ChangeNotifier {
   /// and recomputes immediately whenever exclusions, metadata, or show-all
   /// state change.
   bool Function(ComicSimple)? itemFilterFor(String scopeKey) {
-    if (!_hasActiveExclusions || _showAllExcluded) {
+    if (!hasActiveExclusions || _showAllExcluded) {
       return null;
     }
     final cached = _itemFilterCache[scopeKey];
@@ -185,26 +241,7 @@ class FeedExclusionController extends ChangeNotifier {
       return cached.filter;
     }
     final revision = _filterRevision;
-    bool filter(ComicSimple comic) {
-      final eval = _evaluationsByScope[scopeKey];
-      if (eval != null) {
-        return !eval.isExcluded(comic);
-      }
-      final scope = _loadedByScope[scopeKey];
-      final item = DiscoverLoadedItem(
-        origin: scope?.origin ?? '',
-        source: source,
-        channelKey: scope?.channelKey ?? '',
-        channelLabel: scope?.channelLabel ?? '',
-        page: 1,
-        comic: comic,
-      );
-      return !_matcher.isItemExcludedPrepared(
-        item: item,
-        prepared: _preparedRules,
-        metadata: _metadataCache,
-      );
-    }
+    bool filter(ComicSimple comic) => !isComicExcluded(scopeKey, comic);
 
     _itemFilterCache[scopeKey] = (revision: revision, filter: filter);
     return filter;
@@ -285,28 +322,24 @@ class FeedExclusionController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
-    final generation = _refreshGeneration;
-    final loaded = await _loadRuleState();
-    if (_disposed ||
-        generation != _refreshGeneration ||
-        (isStillCurrent != null && !isStillCurrent())) {
+    var generation = _refreshGeneration;
+    var loaded = await _loadRuleState();
+    if (_disposed || (isStillCurrent != null && !isStillCurrent())) {
       return;
+    }
+    if (generation != _refreshGeneration) {
+      generation = _refreshGeneration;
+      loaded = await _loadRuleState();
+      if (_disposed || (isStillCurrent != null && !isStillCurrent())) {
+        return;
+      }
     }
     _applyRuleState(loaded);
     if (!loaded.active) {
       return;
     }
-    final matcher = await _ensureMatcherLoaded();
-    if (_disposed ||
-        generation != _refreshGeneration ||
-        (isStillCurrent != null && !isStillCurrent())) {
-      return;
-    }
-    final matcherChanged = !identical(_matcher, matcher);
-    if (matcherChanged) {
-      _matcher = matcher;
-      _rebuildPreparedRules();
-    }
+    final matcherFuture = _ensureMatcherLoaded();
+    Future<Map<String, DiscoverDetailMetadata>>? metadataFuture;
     if (comics.isNotEmpty) {
       final items = <DiscoverLoadedItem>[
         for (final comic in comics)
@@ -319,19 +352,38 @@ class FeedExclusionController extends ChangeNotifier {
             comic: comic,
           ),
       ];
-      final hydrated = await loadDiscoverFilterMetadata(
+      metadataFuture = loadDiscoverFilterMetadata(
         enabled: true,
         origin: origin,
         items: items,
-        rules: loaded.exclusions,
+        rules: _effectiveExclusions(),
         index: _resolveMetadataIndex(),
         tagCache: _resolveTagCache(),
       );
-      if (_disposed ||
-          generation != _refreshGeneration ||
-          (isStillCurrent != null && !isStillCurrent())) {
-        return;
-      }
+    }
+    late final DiscoverTextMatcher matcher;
+    Map<String, DiscoverDetailMetadata>? hydrated;
+    if (metadataFuture != null) {
+      final results = await Future.wait<Object>(<Future<Object>>[
+        matcherFuture,
+        metadataFuture,
+      ]);
+      matcher = results[0] as DiscoverTextMatcher;
+      hydrated = results[1] as Map<String, DiscoverDetailMetadata>;
+    } else {
+      matcher = await matcherFuture;
+    }
+    if (_disposed ||
+        generation != _refreshGeneration ||
+        (isStillCurrent != null && !isStillCurrent())) {
+      return;
+    }
+    final matcherChanged = !identical(_matcher, matcher);
+    if (matcherChanged) {
+      _matcher = matcher;
+      _rebuildPreparedRules();
+    }
+    if (hydrated != null) {
       _mergeMetadata(hydrated);
     }
     if (matcherChanged) {
@@ -397,10 +449,17 @@ class FeedExclusionController extends ChangeNotifier {
   }
 
   void _onPreferencesChanged() {
-    if (_disposed) {
+    if (_disposed || _refreshScheduled) {
       return;
     }
-    unawaited(refreshExclusions());
+    _refreshScheduled = true;
+    scheduleMicrotask(() {
+      _refreshScheduled = false;
+      if (_disposed) {
+        return;
+      }
+      unawaited(refreshExclusions());
+    });
   }
 
   /// Reloads local exclusion rules and bridged preferences and re-evaluates
@@ -424,46 +483,45 @@ class FeedExclusionController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    final matcher = await _ensureMatcherLoaded();
+    final matcherFuture = _ensureMatcherLoaded();
+    final scopesToHydrate = _loadedByScope.values
+        .where((scope) => scope.comics.isNotEmpty)
+        .toList(growable: false);
+    final metadataFutures = <Future<Map<String, DiscoverDetailMetadata>>>[
+      for (final scope in scopesToHydrate)
+        loadDiscoverFilterMetadata(
+          enabled: true,
+          origin: scope.origin,
+          items: <DiscoverLoadedItem>[
+            for (final comic in scope.comics)
+              DiscoverLoadedItem(
+                origin: scope.origin,
+                source: source,
+                channelKey: scope.channelKey,
+                channelLabel: scope.channelLabel,
+                page: 1,
+                comic: comic,
+              ),
+          ],
+          rules: _effectiveExclusions(),
+          index: _resolveMetadataIndex(),
+          tagCache: _resolveTagCache(),
+        ),
+    ];
+    final results = await Future.wait<Object>(<Future<Object>>[
+      matcherFuture,
+      ...metadataFutures,
+    ]);
     if (_disposed || generation != _refreshGeneration) {
       return;
     }
+    final matcher = results[0] as DiscoverTextMatcher;
     if (!identical(_matcher, matcher)) {
       _matcher = matcher;
       _rebuildPreparedRules();
     }
-    final scopesToHydrate = _loadedByScope.values
-        .where((scope) => scope.comics.isNotEmpty)
-        .toList(growable: false);
-    if (scopesToHydrate.isNotEmpty) {
-      final hydratedMaps =
-          await Future.wait<Map<String, DiscoverDetailMetadata>>([
-            for (final scope in scopesToHydrate)
-              loadDiscoverFilterMetadata(
-                enabled: true,
-                origin: scope.origin,
-                items: <DiscoverLoadedItem>[
-                  for (final comic in scope.comics)
-                    DiscoverLoadedItem(
-                      origin: scope.origin,
-                      source: source,
-                      channelKey: scope.channelKey,
-                      channelLabel: scope.channelLabel,
-                      page: 1,
-                      comic: comic,
-                    ),
-                ],
-                rules: loaded.exclusions,
-                index: _resolveMetadataIndex(),
-                tagCache: _resolveTagCache(),
-              ),
-          ]);
-      if (_disposed || generation != _refreshGeneration) {
-        return;
-      }
-      for (final hydrated in hydratedMaps) {
-        _mergeMetadata(hydrated);
-      }
+    for (var i = 1; i < results.length; i++) {
+      _mergeMetadata(results[i] as Map<String, DiscoverDetailMetadata>);
     }
     _reevaluateAllScopes();
     _bumpFilterRevision();
@@ -497,20 +555,29 @@ class FeedExclusionController extends ChangeNotifier {
 
   Future<({bool active, DiscoverRuleSet exclusions})> _loadRuleState() async {
     final perSourceRules = <DiscoverSource, DiscoverRuleSet>{};
+    late final BridgedRecommendPreferences bridged;
     if (_discoverFeedExclusionsEnabledReader()) {
-      for (final s in sources) {
-        try {
-          perSourceRules[s] = await _loadSourceRules(s);
-        } catch (_) {
-          perSourceRules[s] = DiscoverRuleSet.empty;
-        }
+      final sourceFutures = <Future<DiscoverRuleSet>>[
+        for (final s in sources)
+          Future<DiscoverRuleSet>.sync(
+            () => _loadSourceRules(s),
+          ).catchError((Object _) => DiscoverRuleSet.empty),
+      ];
+      final bridgedFuture = _loadBridgedPreferences();
+      final results = await Future.wait<Object>(<Future<Object>>[
+        bridgedFuture,
+        ...sourceFutures,
+      ]);
+      bridged = results[0] as BridgedRecommendPreferences;
+      for (var i = 0; i < sources.length; i++) {
+        perSourceRules[sources[i]] = results[i + 1] as DiscoverRuleSet;
       }
     } else {
       for (final s in sources) {
         perSourceRules[s] = DiscoverRuleSet.empty;
       }
+      bridged = await _loadBridgedPreferences();
     }
-    final bridged = await _loadBridgedPreferences();
     final discoverActive = _discoverFeedExclusionsEnabledReader();
     final effectiveMetadataIndex =
         _resolveMetadataIndex() ?? discoverFilterMetadata;
@@ -557,9 +624,59 @@ class FeedExclusionController extends ChangeNotifier {
     }
   }
 
+  static Set<String> _normalizeExemptTagQueries(Iterable<String> queries) {
+    final normalized = <String>{};
+    for (final raw in queries) {
+      final cleaned = DiscoverTextMatcher.normalizeRaw(raw);
+      if (cleaned.isNotEmpty) {
+        normalized.add(cleaned);
+      }
+    }
+    return normalized.isEmpty
+        ? const <String>{}
+        : Set<String>.unmodifiable(normalized);
+  }
+
+  DiscoverRuleSet _effectiveExclusions() {
+    if (!_hasActiveExclusions || _activeExclusions.isEmpty) {
+      return DiscoverRuleSet.empty;
+    }
+    if (_exemptTagQueries.isEmpty) {
+      return _activeExclusions;
+    }
+    final foldedExempts = _matcher.supportsZhScriptFolding
+        ? <String>{
+            for (final raw in _exemptTagQueries)
+              if (_matcher.foldRaw(raw).isNotEmpty) _matcher.foldRaw(raw),
+          }
+        : const <String>{};
+    final filtered = <DiscoverRule>[];
+    for (final rule in _activeExclusions.rules) {
+      if (rule.kind == DiscoverRuleKind.exclude &&
+          rule.target == DiscoverRuleTarget.tag) {
+        final rawKeyword = DiscoverTextMatcher.normalizeRaw(rule.keyword);
+        if (rawKeyword.isNotEmpty && _exemptTagQueries.contains(rawKeyword)) {
+          continue;
+        }
+        if (foldedExempts.isNotEmpty) {
+          final foldedKeyword = _matcher.foldRaw(rawKeyword);
+          if (foldedKeyword.isNotEmpty &&
+              foldedExempts.contains(foldedKeyword)) {
+            continue;
+          }
+        }
+      }
+      filtered.add(rule);
+    }
+    return filtered.isEmpty
+        ? DiscoverRuleSet.empty
+        : DiscoverRuleSet(List<DiscoverRule>.unmodifiable(filtered));
+  }
+
   void _rebuildPreparedRules() {
-    _preparedRules = _hasActiveExclusions
-        ? _matcher.prepareExclusionRules(_activeExclusions)
+    final effective = _effectiveExclusions();
+    _preparedRules = effective.hasExcludes
+        ? _matcher.prepareExclusionRules(effective)
         : _matcher.prepareExclusionRules(DiscoverRuleSet.empty);
   }
 
@@ -713,6 +830,7 @@ class FeedExclusionController extends ChangeNotifier {
     }
     _disposed = true;
     _recommendController.removeListener(_onPreferencesChanged);
+    _preferenceBridge.removeListener(_onPreferencesChanged);
     discoverFeedExclusionsOptIn.removeListener(_onPreferencesChanged);
     discoverEnabled.removeListener(_onPreferencesChanged);
     discoverFeedRuleCache.version.removeListener(_onPreferencesChanged);

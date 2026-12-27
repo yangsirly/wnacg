@@ -941,23 +941,26 @@ class _RecommendScreenState extends State<RecommendScreen>
     }
   }
 
-  void _openItem(ShelfItem item) {
+  Future<void> _openItem(ShelfItem item) async {
     final testOpener = widget._onOpenItemForTest;
     if (testOpener != null) {
       testOpener(context, item);
       return;
     }
-    if (item.canOpenOfflineDetail && item.download != null) {
+    final hydrated = await _controller.hydrateItemForDetail(item);
+    if (!mounted) return;
+    if (hydrated.canOpenOfflineDetail && hydrated.download != null) {
       Navigator.of(context).push(
         MaterialPageRoute<void>(
-          builder: (_) => DownloadInfoScreen(item.download!.toDownloadDto()),
+          builder: (_) =>
+              DownloadInfoScreen(hydrated.download!.toDownloadDto()),
         ),
       );
       return;
     }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => ComicInfoScreen(item.toComicSimple()),
+        builder: (_) => ComicInfoScreen(hydrated.toComicSimple()),
       ),
     );
   }
@@ -1276,7 +1279,7 @@ class _RecommendScreenState extends State<RecommendScreen>
         return _RankedWorkCard(
           rankIndex: rankIdx + 1,
           entry: entry,
-          onOpen: () => _openItem(entry.localWork.shelfItem),
+          onOpen: () => unawaited(_openItem(entry.localWork.shelfItem)),
           onVote: (vote) => unawaited(
             toggleRecommendFeedbackWithUndo(
               context,

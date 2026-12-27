@@ -16,6 +16,10 @@ on:
         required: false
         default: ''
 
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   static-and-hygiene:
     name: Static analysis and secret hygiene
@@ -92,12 +96,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          targets=()
-          for path in server/cloud_sync scripts/build_launcher_icons.py test/github_release_test.py; do
-            if [ -e "$path" ]; then
-              targets+=("$path")
-            fi
-          done
+          mapfile -d '' targets < <(git ls-files -z '*.py')
           if [ "${#targets[@]}" -eq 0 ]; then
             echo "No Python lint targets present; skipping."
             exit 0
@@ -106,6 +105,20 @@ jobs:
           python3 -m venv "$ruff_venv"
           "$ruff_venv/bin/pip" install --quiet ruff==0.17.6
           "$ruff_venv/bin/ruff" check "${targets[@]}"
+
+      - name: Type-check Python sources with mypy
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' targets < <(git ls-files -z '*.py')
+          if [ "${#targets[@]}" -eq 0 ]; then
+            echo "No Python type-check targets present; skipping."
+            exit 0
+          fi
+          mypy_venv="${RUNNER_TEMP:-/tmp}/mypy-venv"
+          python3 -m venv "$mypy_venv"
+          "$mypy_venv/bin/pip" install --quiet mypy==2.4.1
+          "$mypy_venv/bin/mypy" "${targets[@]}"
 
       - name: Test release naming and checksums
         shell: bash

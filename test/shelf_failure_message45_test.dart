@@ -116,7 +116,7 @@ void main() {
                 _sensitiveError('challenge'),
                 stage: account.AccountFailureStage.challengeOrBlocked,
               ),
-              message: '站点返回验证拦截，请稍后重试',
+              message: '站点返回验证拦截，请先完成验证或切换分流后重试',
               isNetwork: false,
             ),
             (
@@ -128,7 +128,7 @@ void main() {
             ),
             (
               error: const account.AccountSessionChangedException(),
-              message: '登录状态已变化，请重新加载',
+              message: '登录状态已变化，请重新登录或重新加载',
               isNetwork: false,
             ),
             (
@@ -223,18 +223,26 @@ void main() {
             }
             final nonNetworkIcon = mode == PagerControllerMode.stream
                 ? Icons.sync_problem_rounded
+                : failure.message == '站点返回验证拦截，请先完成验证或切换分流后重试'
+                ? Icons.verified_user_outlined
                 : Icons.highlight_off;
             if (failure.isNetwork) {
               expect(find.byIcon(Icons.wifi_off_rounded), findsOneWidget);
               expect(find.byIcon(nonNetworkIcon), findsNothing);
             } else {
-              expect(find.byIcon(nonNetworkIcon), findsOneWidget);
+              if (nonNetworkIcon == Icons.verified_user_outlined) {
+                // The error illustration and the verification action each use it.
+                expect(find.byIcon(nonNetworkIcon), findsNWidgets(2));
+                expect(find.text('前往验证'), findsOneWidget);
+              } else {
+                expect(find.byIcon(nonNetworkIcon), findsOneWidget);
+              }
               expect(find.byIcon(Icons.wifi_off_rounded), findsNothing);
             }
             if (failure.error is StateError) {
               expect(find.text('页面结构无法确认，请稍后重试'), findsNothing);
             }
-            if (failure.message == '站点返回验证拦截，请稍后重试') {
+            if (failure.message == '站点返回验证拦截，请先完成验证或切换分流后重试') {
               expect(find.text('连接不上啦, 请检查网络'), findsNothing);
             }
             _expectNoLeak(tester);

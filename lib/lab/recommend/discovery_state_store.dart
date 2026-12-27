@@ -54,32 +54,56 @@ const int maxDiscoveryDismissedIds = 500;
 class DiscoveryPersistentState {
   final List<int> seenOrder;
   final List<int> dismissedOrder;
+  final Map<int, int> dismissedAt;
+  final Map<int, int> undismissedAt;
   late final Set<int> seenIds = Set<int>.unmodifiable(seenOrder);
   late final Set<int> dismissedIds = Set<int>.unmodifiable(dismissedOrder);
 
   DiscoveryPersistentState({
     List<int> seenOrder = const <int>[],
     List<int> dismissedOrder = const <int>[],
+    Map<int, int> dismissedAt = const <int, int>{},
+    Map<int, int> undismissedAt = const <int, int>{},
   }) : seenOrder = List<int>.unmodifiable(
          _sanitizeBounded(seenOrder, maxDiscoverySeenIds),
        ),
        dismissedOrder = List<int>.unmodifiable(
          _sanitizeBounded(dismissedOrder, maxDiscoveryDismissedIds),
+       ),
+       dismissedAt = Map<int, int>.unmodifiable(
+         _sanitizeStampMap(dismissedAt, maxDiscoveryDismissedIds),
+       ),
+       undismissedAt = Map<int, int>.unmodifiable(
+         _sanitizeStampMap(undismissedAt, maxDiscoveryDismissedIds),
        );
 
   DiscoveryPersistentState._sanitized({
     required this.seenOrder,
     required this.dismissedOrder,
+    required this.dismissedAt,
+    required this.undismissedAt,
   });
 
   static final DiscoveryPersistentState empty = DiscoveryPersistentState();
 
-  bool get isEmpty => seenOrder.isEmpty && dismissedOrder.isEmpty;
+  bool get isEmpty =>
+      seenOrder.isEmpty &&
+      dismissedOrder.isEmpty &&
+      dismissedAt.isEmpty &&
+      undismissedAt.isEmpty;
 
   Map<String, Object?> toJson() => <String, Object?>{
     'v': _discoveryStateSchemaVersion,
     'seen': seenOrder,
     'dismissed': dismissedOrder,
+    if (dismissedAt.isNotEmpty)
+      'dismissedAt': <String, int>{
+        for (final entry in dismissedAt.entries) '${entry.key}': entry.value,
+      },
+    if (undismissedAt.isNotEmpty)
+      'undismissed': <String, int>{
+        for (final entry in undismissedAt.entries) '${entry.key}': entry.value,
+      },
   };
 
   /// Returns a new snapshot with [ids] appended to the seen list (deduped, bounded).
@@ -91,23 +115,57 @@ class DiscoveryPersistentState {
     return DiscoveryPersistentState._sanitized(
       seenOrder: List<int>.unmodifiable(next),
       dismissedOrder: dismissedOrder,
+      dismissedAt: dismissedAt,
+      undismissedAt: undismissedAt,
     );
   }
 
   /// Returns a new snapshot with [ids] appended to the dismissed list (deduped, bounded).
-  DiscoveryPersistentState withDismissed(Iterable<int> ids) {
-    final next = _appendBounded(dismissedOrder, ids, maxDiscoveryDismissedIds);
-    if (_sameList(next, dismissedOrder)) {
+  DiscoveryPersistentState withDismissed(Iterable<int> ids, {int? atMs}) {
+    final validIds = <int>[
+      for (final id in ids)
+        if (id > 0) id,
+    ];
+    if (validIds.isEmpty) {
+      return this;
+    }
+    final next = _appendBounded(
+      dismissedOrder,
+      validIds,
+      maxDiscoveryDismissedIds,
+    );
+    final stamp = atMs ?? DateTime.now().millisecondsSinceEpoch;
+    final nextDismissedAt = <int, int>{...dismissedAt};
+    final nextUndismissedAt = <int, int>{...undismissedAt};
+    var stampChanged = false;
+    for (final id in validIds) {
+      if (nextUndismissedAt.remove(id) != null) {
+        stampChanged = true;
+      }
+      if (stamp > 0 && nextDismissedAt[id] != stamp) {
+        nextDismissedAt[id] = stamp;
+        stampChanged = true;
+      }
+    }
+    final nextDismissedSet = next.toSet();
+    nextDismissedAt.removeWhere((id, _) => !nextDismissedSet.contains(id));
+    if (_sameList(next, dismissedOrder) && !stampChanged) {
       return this;
     }
     return DiscoveryPersistentState._sanitized(
       seenOrder: seenOrder,
       dismissedOrder: List<int>.unmodifiable(next),
+      dismissedAt: Map<int, int>.unmodifiable(
+        _sanitizeStampMap(nextDismissedAt, maxDiscoveryDismissedIds),
+      ),
+      undismissedAt: Map<int, int>.unmodifiable(
+        _sanitizeStampMap(nextUndismissedAt, maxDiscoveryDismissedIds),
+      ),
     );
   }
 
   /// Returns a new snapshot with [ids] removed from the dismissed list.
-  DiscoveryPersistentState withoutDismissed(Iterable<int> ids) {
+  DiscoveryPersistentState withoutDismissed(Iterable<int> ids, {int? atMs}) {
     final remove = <int>{
       for (final id in ids)
         if (id > 0) id,
@@ -122,11 +180,31 @@ class DiscoveryPersistentState {
     if (next.length == dismissedOrder.length) {
       return this;
     }
+    final stamp = atMs ?? DateTime.now().millisecondsSinceEpoch;
+    final nextDismissedAt = <int, int>{...dismissedAt};
+    final nextUndismissedAt = <int, int>{...undismissedAt};
+    for (final id in remove) {
+      nextDismissedAt.remove(id);
+      if (stamp > 0) {
+        nextUndismissedAt[id] = stamp;
+      }
+    }
     return DiscoveryPersistentState._sanitized(
       seenOrder: seenOrder,
       dismissedOrder: List<int>.unmodifiable(next),
+      dismissedAt: Map<int, int>.unmodifiable(
+        _sanitizeStampMap(nextDismissedAt, maxDiscoveryDismissedIds),
+      ),
+      undismissedAt: Map<int, int>.unmodifiable(
+        _sanitizeStampMap(nextUndismissedAt, maxDiscoveryDismissedIds),
+      ),
     );
   }
+
+  /// Returns a new snapshot with all dismissed IDs cleared while preserving
+  /// [seenOrder].
+  DiscoveryPersistentState withoutAllDismissed({int? atMs}) =>
+      withoutDismissed(dismissedOrder, atMs: atMs);
 }
 
 /// Serialized KV store for [DiscoveryPersistentState].
@@ -137,15 +215,20 @@ class DiscoveryStateStore {
 
   final RecommendKvStore _kv;
   final String? Function() _scopeProvider;
+  final int Function() _nowMs;
   final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
   String? _cachedStorageKey;
   String? _cachedRaw;
   DiscoveryPersistentState _cached = DiscoveryPersistentState.empty;
   bool _corruptDetected = false;
 
-  DiscoveryStateStore({RecommendKvStore? kv, String? Function()? scopeProvider})
-    : _kv = kv ?? const StorageRecommendKvStore(),
-      _scopeProvider = scopeProvider ?? account.activeAccountScope;
+  DiscoveryStateStore({
+    RecommendKvStore? kv,
+    String? Function()? scopeProvider,
+    int Function()? nowMs,
+  }) : _kv = kv ?? const StorageRecommendKvStore(),
+       _scopeProvider = scopeProvider ?? account.activeAccountScope,
+       _nowMs = nowMs ?? _defaultDiscoveryNowMs;
 
   /// Active account-scoped `properties` KV key.
   String get currentStorageKey =>
@@ -164,10 +247,16 @@ class DiscoveryStateStore {
   /// restore). Never triggers network requests.
   Future<DiscoveryPersistentState> reloadAfterExternalStorageWrite() {
     return _mutationQueue.run(() async {
+      final previousDismissed = _cached.dismissedOrder;
       _cachedStorageKey = null;
+      _cachedRaw = null;
       _cached = DiscoveryPersistentState.empty;
       _corruptDetected = false;
-      return _loadUnlocked();
+      final reloaded = await _loadUnlocked();
+      if (!_sameList(previousDismissed, reloaded.dismissedOrder)) {
+        changes.value++;
+      }
+      return reloaded;
     });
   }
 
@@ -192,12 +281,14 @@ class DiscoveryStateStore {
       if (_corruptDetected) {
         return current;
       }
-      final next = current.withDismissed(ids);
+      final next = current.withDismissed(ids, atMs: _nowMs());
       if (identical(next, current)) {
         return current;
       }
       await _saveUnlocked(next);
-      changes.value++;
+      if (!_sameList(current.dismissedOrder, next.dismissedOrder)) {
+        changes.value++;
+      }
       return next;
     });
   }
@@ -208,7 +299,25 @@ class DiscoveryStateStore {
       if (_corruptDetected) {
         return current;
       }
-      final next = current.withoutDismissed(ids);
+      final next = current.withoutDismissed(ids, atMs: _nowMs());
+      if (identical(next, current)) {
+        return current;
+      }
+      await _saveUnlocked(next);
+      changes.value++;
+      return next;
+    });
+  }
+
+  /// Empties `dismissedOrder`, saves `lab_discovery_state_v1`, and increments
+  /// [changes] unless the stored payload is corrupt or already empty.
+  Future<DiscoveryPersistentState> clearDismissed() {
+    return _mutationQueue.run(() async {
+      final current = await _loadUnlocked();
+      if (_corruptDetected) {
+        return current;
+      }
+      final next = current.withoutAllDismissed(atMs: _nowMs());
       if (identical(next, current)) {
         return current;
       }
@@ -268,11 +377,15 @@ class DiscoveryStateStore {
         }
         dismissed.add(item);
       }
+      final dismissedAt = _parseStampMap(decoded['dismissedAt']);
+      final undismissedAt = _parseStampMap(decoded['undismissed']);
       _corruptDetected = false;
       _cachedRaw = raw;
       _cached = DiscoveryPersistentState(
         seenOrder: seen,
         dismissedOrder: dismissed,
+        dismissedAt: dismissedAt,
+        undismissedAt: undismissedAt,
       );
       return _cached;
     } catch (_) {
@@ -291,6 +404,46 @@ class DiscoveryStateStore {
     _cached = next;
     _corruptDetected = false;
   }
+}
+
+int _defaultDiscoveryNowMs() => DateTime.now().millisecondsSinceEpoch;
+
+Map<int, int> _parseStampMap(Object? raw) {
+  if (raw is! Map) {
+    return const <int, int>{};
+  }
+  final out = <int, int>{};
+  for (final entry in raw.entries) {
+    final id = int.tryParse(entry.key.toString());
+    final at = entry.value is int ? entry.value as int : null;
+    if (id != null && id > 0 && at != null && at > 0) {
+      out[id] = at;
+    }
+  }
+  return out;
+}
+
+Map<int, int> _sanitizeStampMap(Map<int, int> raw, int cap) {
+  if (cap <= 0 || raw.isEmpty) {
+    return const <int, int>{};
+  }
+  final entries = <MapEntry<int, int>>[
+    for (final entry in raw.entries)
+      if (entry.key > 0 && entry.value > 0) entry,
+  ];
+  if (entries.length <= cap) {
+    return <int, int>{for (final entry in entries) entry.key: entry.value};
+  }
+  entries.sort((a, b) {
+    final cmp = b.value.compareTo(a.value);
+    if (cmp != 0) {
+      return cmp;
+    }
+    return a.key.compareTo(b.key);
+  });
+  return <int, int>{
+    for (final entry in entries.take(cap)) entry.key: entry.value,
+  };
 }
 
 List<int> _sanitizeBounded(Iterable<int> ids, int cap) {

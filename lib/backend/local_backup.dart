@@ -243,7 +243,7 @@ class LocalBackupEngine {
       ),
       counts: Map<String, int>.unmodifiable(counts),
       replacementScope:
-          '恢复备份中的本地设置、书架标记、清单与发现规则。推荐样式合并时保留本机反馈，冲突时保留本机偏好。阅读历史只合并更新的记录。',
+          '恢复备份中的本地设置、书架标记、清单与发现规则。推荐样式按条目合并（保留导入标签规则与显式反馈，跳过重名或超限样式，冲突时保留本机名称与较新反馈）。阅读历史只合并更新的记录。',
       refreshNotice: '恢复完成后将立即重载本地设置与实验室状态，无需重启应用。',
     );
   }
@@ -290,9 +290,15 @@ class LocalBackupEngine {
               entry.value,
     };
 
+    final recommendMergeWarnings = <String>[];
     final mergeProperties = <String, String? Function(String?, String)>{
       if (selected.contains(LocalBackupCategory.recommendStyles))
-        activeRecommendKey: _mergeRecommendForRestore,
+        activeRecommendKey: (currentRaw, incomingRaw) =>
+            _mergeRecommendForRestore(
+              currentRaw,
+              incomingRaw,
+              warnings: recommendMergeWarnings,
+            ),
       if (selected.contains(LocalBackupCategory.discoverRules))
         activeDiscoveryStateKey: _mergeDiscoveryStateForRestore,
     };
@@ -314,15 +320,20 @@ class LocalBackupEngine {
     );
 
     final warnings = <String>[];
+    var recommendSkipped = false;
     var otherSkipped = 0;
     for (final skippedKey in result.skippedProperties) {
       if (skippedKey == activeRecommendKey) {
-        warnings.add('推荐风格未能合并（可能存在名称冲突或超出容量限制），已保留当前本地推荐数据。');
+        recommendSkipped = true;
+        warnings.add('推荐风格未能合并（本地数据异常或超出容量限制），已保留当前本地推荐数据。');
       } else if (skippedKey == activeDiscoveryStateKey) {
         warnings.add('发现状态未能合并，已保留当前本地发现状态。');
       } else {
         otherSkipped++;
       }
+    }
+    if (!recommendSkipped && recommendMergeWarnings.isNotEmpty) {
+      warnings.addAll(recommendMergeWarnings);
     }
     if (otherSkipped > 0) {
       warnings.add('有 $otherSkipped 项配置未能合并，已保留当前本地数据。');
@@ -627,7 +638,7 @@ bool _isSafePropertyPayload(String key, String value) {
 }
 
 bool _safeShelfItem(Map item) {
-  const fields = <String>{'rl', 'la', 't', 'tags', 'at'};
+  const fields = <String>{'rl', 'la', 't', 'tags', 'n', 'at'};
   if (item.keys.any((key) => key is! String || !fields.contains(key))) {
     return false;
   }
@@ -642,6 +653,10 @@ bool _safeShelfItem(Map item) {
   }
   if (item.containsKey('t') &&
       (item['t'] is! String || (item['t'] as String).length > 120)) {
+    return false;
+  }
+  if (item.containsKey('n') &&
+      (item['n'] is! String || (item['n'] as String).length > 500)) {
     return false;
   }
   if (item.containsKey('tags')) {
@@ -730,7 +745,11 @@ String? _mergeDiscoveryStateForRestore(String? currentRaw, String incomingRaw) {
   }
 }
 
-String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
+String? _mergeRecommendForRestore(
+  String? currentRaw,
+  String incomingRaw, {
+  List<String>? warnings,
+}) {
   if (currentRaw == null || currentRaw.trim().isEmpty) return incomingRaw;
   if (currentRaw.length > _maxLocalRecommendChars) return null;
 
@@ -746,24 +765,52 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
     if (incoming['v'] == 1) {
       final merged = Map<String, Object?>.from(current);
       merged['enabled'] = incoming['enabled'] == true;
-      if (incoming['imp'] is bool) {
-        if (merged['v'] == 1) {
+      if (merged['v'] == 1) {
+        if (incoming['imp'] is bool) {
           merged['imp'] = incoming['imp'];
-        } else if (merged['v'] == 2 && merged['styles'] is List) {
-          final updatedStyles = <Object?>[];
-          for (final style in merged['styles'] as List) {
-            if (style is Map && style['id'] == 'default') {
-              final copy = Map<String, Object?>.from(style);
-              if (!copy.containsKey('imp')) {
-                copy['imp'] = incoming['imp'];
-              }
-              updatedStyles.add(copy);
-            } else {
-              updatedStyles.add(style);
-            }
-          }
-          merged['styles'] = updatedStyles;
         }
+        final mergedImported = _mergeBackupImported(
+          merged['imported'],
+          incoming['imported'],
+        );
+        if (mergedImported != null) {
+          merged['imported'] = mergedImported;
+        }
+        final mergedFeedback = _mergeBackupFeedback(
+          merged['feedback'],
+          incoming['feedback'],
+        );
+        if (mergedFeedback != null) {
+          merged['feedback'] = mergedFeedback;
+        }
+      } else if (merged['v'] == 2 && merged['styles'] is List) {
+        final updatedStyles = <Object?>[];
+        for (final style in merged['styles'] as List) {
+          if (style is Map && style['id'] == 'default') {
+            final copy = Map<String, Object?>.from(style);
+            if (!copy.containsKey('imp') && incoming['imp'] is bool) {
+              copy['imp'] = incoming['imp'];
+            }
+            final mergedImported = _mergeBackupImported(
+              copy['imported'],
+              incoming['imported'],
+            );
+            if (mergedImported != null) {
+              copy['imported'] = mergedImported;
+            }
+            final mergedFeedback = _mergeBackupFeedback(
+              copy['feedback'],
+              incoming['feedback'],
+            );
+            if (mergedFeedback != null) {
+              copy['feedback'] = mergedFeedback;
+            }
+            updatedStyles.add(copy);
+          } else {
+            updatedStyles.add(style);
+          }
+        }
+        merged['styles'] = updatedStyles;
       }
       final encoded = jsonEncode(merged);
       return encoded.length <= _maxLocalRecommendChars ? encoded : null;
@@ -792,7 +839,25 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
       final styles = <Map<String, Object?>>[];
       for (final style in backupStyles) {
         if (style['id'] == 'default') {
-          styles.add(<String, Object?>{...style, ...defaultStyle});
+          final mergedDefault = Map<String, Object?>.from(defaultStyle);
+          if (!mergedDefault.containsKey('imp') && style['imp'] is bool) {
+            mergedDefault['imp'] = style['imp'];
+          }
+          final mergedImported = _mergeBackupImported(
+            mergedDefault['imported'],
+            style['imported'],
+          );
+          if (mergedImported != null) {
+            mergedDefault['imported'] = mergedImported;
+          }
+          final mergedFeedback = _mergeBackupFeedback(
+            mergedDefault['feedback'],
+            style['feedback'],
+          );
+          if (mergedFeedback != null) {
+            mergedDefault['feedback'] = mergedFeedback;
+          }
+          styles.add(mergedDefault);
         } else {
           styles.add(Map<String, Object?>.from(style));
         }
@@ -846,25 +911,59 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
       byId[id] = Map<String, Object?>.from(style);
       names[name.toLowerCase()] = id;
     }
+    final localWarnings = <String>[];
+    var skippedOverCap = false;
     for (final backupStyle in backupStyles) {
       final id = backupStyle['id'] as String;
       final name = backupStyle['name'] as String;
       final local = byId[id];
       if (local != null) {
-        if (local['name'] != name) return null;
+        if (local['name'] != name) {
+          localWarnings.add(
+            '推荐风格「$name」与本机同 ID 风格名称不同，已保留本机名称「${local['name']}」并合并其偏好规则。',
+          );
+        }
         if (!local.containsKey('imp') && backupStyle['imp'] is bool) {
           local['imp'] = backupStyle['imp'];
+        }
+        final mergedImported = _mergeBackupImported(
+          local['imported'],
+          backupStyle['imported'],
+        );
+        if (mergedImported != null) {
+          local['imported'] = mergedImported;
+        }
+        final mergedFeedback = _mergeBackupFeedback(
+          local['feedback'],
+          backupStyle['feedback'],
+        );
+        if (mergedFeedback != null) {
+          local['feedback'] = mergedFeedback;
         }
         continue;
       }
       final nameOwner = names[name.toLowerCase()];
-      if (nameOwner != null && nameOwner != id) return null;
-      if (byId.length >= 12) return null;
+      if (nameOwner != null && nameOwner != id) {
+        localWarnings.add('推荐风格「$name」与本机已有风格重名，已跳过该风格。');
+        continue;
+      }
+      if (byId.length >= 12) {
+        if (!skippedOverCap) {
+          skippedOverCap = true;
+          localWarnings.add('推荐风格已达 12 个上限，已跳过多余的备份风格。');
+        }
+        continue;
+      }
       byId[id] = Map<String, Object?>.from(backupStyle);
       names[name.toLowerCase()] = id;
     }
-    final active = incoming['activeStyleId'] as String;
-    if (!byId.containsKey(active)) return null;
+    final incomingActive = incoming['activeStyleId'] as String;
+    final localActive = current['activeStyleId'] is String
+        ? current['activeStyleId'] as String
+        : '';
+    final active = byId.containsKey(incomingActive)
+        ? incomingActive
+        : (byId.containsKey(localActive) ? localActive : 'default');
     final merged = Map<String, Object?>.from(current)
       ..['enabled'] = incoming['enabled'] == true
       ..['activeStyleId'] = active
@@ -889,12 +988,220 @@ String? _mergeRecommendForRestore(String? currentRaw, String incomingRaw) {
       minSeq,
     ].reduce((a, b) => a > b ? a : b);
     final encoded = jsonEncode(merged);
-    return encoded.length <= _maxLocalRecommendChars ? encoded : null;
+    if (encoded.length > _maxLocalRecommendChars) {
+      return null;
+    }
+    warnings?.addAll(localWarnings);
+    return encoded;
   } on FormatException {
     return null;
   } on TypeError {
     return null;
   }
+}
+
+const int _maxBackupOrderedTags = 50;
+const int _maxBackupExcludedTags = 100;
+const int _maxBackupFeedbackPerStyle = 500;
+
+Map<String, Object?>? _sanitizeBackupImported(Object? raw) {
+  if (raw == null) return const <String, Object?>{};
+  if (raw is! Map) return null;
+  for (final key in raw.keys) {
+    if (key is! String || (key != 'ord' && key != 'exc' && key != 'at')) {
+      return null;
+    }
+  }
+  final ord = _sanitizeBackupTagList(raw['ord'], _maxBackupOrderedTags);
+  if (ord == null) return null;
+  final exc = _sanitizeBackupTagList(raw['exc'], _maxBackupExcludedTags);
+  if (exc == null) return null;
+  final rawAt = raw['at'];
+  if (rawAt != null && (rawAt is! int || rawAt < 0)) {
+    return null;
+  }
+  final at = rawAt is int ? rawAt : 0;
+  if (ord.isEmpty && exc.isEmpty) {
+    return const <String, Object?>{};
+  }
+  return <String, Object?>{
+    if (ord.isNotEmpty) 'ord': ord,
+    if (exc.isNotEmpty) 'exc': exc,
+    if (at > 0) 'at': at,
+  };
+}
+
+List<String>? _sanitizeBackupTagList(Object? raw, int cap) {
+  if (raw == null) return const <String>[];
+  if (raw is! List) return null;
+  final out = <String>[];
+  final seen = <String>{};
+  for (final item in raw) {
+    if (item is! String) return null;
+    final trimmed = item.trim();
+    if (trimmed.isEmpty ||
+        trimmed.length > 100 ||
+        RegExp(r'[\x00-\x1F\x7F-\x9F]').hasMatch(trimmed)) {
+      return null;
+    }
+    if (seen.add(trimmed)) {
+      out.add(trimmed);
+      if (out.length >= cap) break;
+    }
+  }
+  return out;
+}
+
+Map<String, Object?>? _sanitizeBackupFeedback(Object? raw) {
+  if (raw == null) return const <String, Object?>{};
+  if (raw is! Map) return null;
+  final entries = <String, Map<String, Object?>>{};
+  for (final entry in raw.entries) {
+    if (entry.key is! String) return null;
+    final key = entry.key as String;
+    final workId = int.tryParse(key);
+    if (workId == null || workId <= 0) return null;
+    final value = entry.value;
+    if (value is! Map) return null;
+    for (final k in value.keys) {
+      if (k is! String || (k != 'v' && k != 'tags' && k != 'at')) {
+        return null;
+      }
+    }
+    final vote = value['v'];
+    if (vote != 1 && vote != -1) return null;
+    final rawTags = value['tags'];
+    if (rawTags is! List) return null;
+    final tags = _sanitizeBackupTagList(rawTags, 100);
+    if (tags == null) return null;
+    if (vote == 1 && tags.isEmpty) return null;
+    final rawAt = value['at'];
+    if (rawAt != null && (rawAt is! int || rawAt < 0)) return null;
+    final at = rawAt is int ? rawAt : 0;
+    entries['$workId'] = <String, Object?>{
+      'v': vote,
+      'tags': tags,
+      if (at > 0) 'at': at,
+    };
+  }
+  if (entries.length <= _maxBackupFeedbackPerStyle) {
+    return entries;
+  }
+  final ranked = entries.entries.toList()
+    ..sort((a, b) {
+      final aAt = a.value['at'] is int ? a.value['at'] as int : 0;
+      final bAt = b.value['at'] is int ? b.value['at'] as int : 0;
+      final cmp = bAt.compareTo(aAt);
+      if (cmp != 0) return cmp;
+      return a.key.compareTo(b.key);
+    });
+  return <String, Object?>{
+    for (final entry in ranked.take(_maxBackupFeedbackPerStyle))
+      entry.key: entry.value,
+  };
+}
+
+Map<String, Object?>? _mergeBackupImported(
+  Object? localRaw,
+  Object? backupRaw,
+) {
+  final localMap = localRaw is Map ? localRaw : null;
+  final backupMap = backupRaw is Map ? backupRaw : null;
+  if (localMap == null && backupMap == null) return null;
+  List<String> unionTags(Object? a, Object? b, int cap) {
+    final out = <String>[];
+    final seen = <String>{};
+    for (final list in <Object?>[a, b]) {
+      if (list is! List) continue;
+      for (final item in list) {
+        if (item is! String) continue;
+        final trimmed = item.trim();
+        if (trimmed.isEmpty || !seen.add(trimmed)) continue;
+        out.add(trimmed);
+        if (out.length >= cap) return out;
+      }
+    }
+    return out;
+  }
+
+  final ord = unionTags(
+    localMap?['ord'],
+    backupMap?['ord'],
+    _maxBackupOrderedTags,
+  );
+  final exc = unionTags(
+    localMap?['exc'],
+    backupMap?['exc'],
+    _maxBackupExcludedTags,
+  );
+  if (ord.isEmpty && exc.isEmpty) return null;
+  final localAt = localMap?['at'] is int ? localMap!['at'] as int : 0;
+  final backupAt = backupMap?['at'] is int ? backupMap!['at'] as int : 0;
+  final maxAt = localAt > backupAt ? localAt : backupAt;
+  return <String, Object?>{
+    if (ord.isNotEmpty) 'ord': ord,
+    if (exc.isNotEmpty) 'exc': exc,
+    if (maxAt > 0) 'at': maxAt,
+  };
+}
+
+Map<String, Object?>? _mergeBackupFeedback(
+  Object? localRaw,
+  Object? backupRaw,
+) {
+  final localMap = localRaw is Map ? localRaw : null;
+  final backupMap = backupRaw is Map ? backupRaw : null;
+  if (localMap == null && backupMap == null) return null;
+  if (backupMap == null || backupMap.isEmpty) {
+    return localMap == null
+        ? null
+        : <String, Object?>{
+            for (final entry in localMap.entries)
+              entry.key.toString(): entry.value,
+          };
+  }
+  final merged = <String, Object?>{
+    if (localMap != null)
+      for (final entry in localMap.entries) entry.key.toString(): entry.value,
+  };
+  for (final entry in backupMap.entries) {
+    final key = entry.key.toString();
+    final incoming = entry.value;
+    if (incoming is! Map) continue;
+    final existing = merged[key];
+    if (existing == null) {
+      merged[key] = Map<String, Object?>.from(incoming);
+      continue;
+    }
+    if (existing is Map) {
+      final localAt = existing['at'] is int ? existing['at'] as int : 0;
+      final incomingAt = incoming['at'] is int ? incoming['at'] as int : 0;
+      if (incomingAt > localAt) {
+        merged[key] = Map<String, Object?>.from(incoming);
+      }
+    }
+  }
+  if (merged.length <= _maxBackupFeedbackPerStyle) {
+    return merged.isEmpty ? null : merged;
+  }
+  final allCanonical = merged.values.every((v) => v is Map);
+  if (!allCanonical) {
+    return merged;
+  }
+  final ranked = merged.entries.toList()
+    ..sort((a, b) {
+      final aMap = a.value as Map;
+      final bMap = b.value as Map;
+      final aAt = aMap['at'] is int ? aMap['at'] as int : 0;
+      final bAt = bMap['at'] is int ? bMap['at'] as int : 0;
+      final cmp = bAt.compareTo(aAt);
+      if (cmp != 0) return cmp;
+      return a.key.compareTo(b.key);
+    });
+  return <String, Object?>{
+    for (final entry in ranked.take(_maxBackupFeedbackPerStyle))
+      entry.key: entry.value,
+  };
 }
 
 String? _sanitizeRecommend(String raw) {
@@ -911,12 +1218,15 @@ String? _sanitizeRecommend(String raw) {
     if (decoded['v'] == 1) {
       final imp = decoded['imp'];
       if (imp != null && imp is! bool) return null;
-      // Preserve only the legacy schema's validated switch and implicit-history
-      // toggle; all account-derived feedback and folder metadata are
-      // intentionally excluded.
+      final imported = _sanitizeBackupImported(decoded['imported']);
+      if (imported == null) return null;
+      final feedback = _sanitizeBackupFeedback(decoded['feedback']);
+      if (feedback == null) return null;
       return jsonEncode(<String, Object?>{
         'v': 1,
         'enabled': enabled == true,
+        if (feedback.isNotEmpty) 'feedback': feedback,
+        if (imported.isNotEmpty) 'imported': imported,
         if (imp is bool) 'imp': imp,
       });
     }
@@ -954,9 +1264,15 @@ String? _sanitizeRecommend(String raw) {
         if (name != '综合') return null;
         hasDefault = true;
       }
+      final imported = _sanitizeBackupImported(style['imported']);
+      if (imported == null) return null;
+      final feedback = _sanitizeBackupFeedback(style['feedback']);
+      if (feedback == null) return null;
       safeStyles.add(<String, Object?>{
         'id': id,
         'name': name,
+        if (feedback.isNotEmpty) 'feedback': feedback,
+        if (imported.isNotEmpty) 'imported': imported,
         if (imp is bool) 'imp': imp,
       });
     }

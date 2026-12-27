@@ -5,6 +5,8 @@ import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/lab/discover/creator_watch_screen.dart';
 import 'package:wnacg/lab/discover/discover_access.dart';
 import 'package:wnacg/lab/discover/discover_screen.dart';
+import 'package:wnacg/lab/stats/reading_stats_access.dart';
+import 'package:wnacg/lab/stats/reading_stats_screen.dart';
 import 'package:wnacg/screens/settings_search.dart';
 
 // Kept for test symbol compatibility; 阅读偏好 moved out of Lab to FavouriteScreen AppBar.
@@ -13,19 +15,25 @@ const Key labDiscoverEntryKey = Key('LAB_DISCOVER_ENTRY');
 const Key labCreatorWatchEntryKey = Key('LAB_CREATOR_WATCH_ENTRY');
 const Key labDiscoverSwitchKey = Key('LAB_DISCOVER_SWITCH');
 const Key labDiscoverErrorKey = Key('LAB_DISCOVER_ERROR');
+const Key labReadingStatsEntryKey = Key('LAB_READING_STATS_ENTRY');
+const Key labReadingStatsSwitchKey = Key('LAB_READING_STATS_SWITCH');
+const Key labReadingStatsErrorKey = Key('LAB_READING_STATS_ERROR');
 
 class LabScreen extends StatefulWidget {
   final String? highlightSettingId;
   final WidgetBuilder? _discoverBuilderForTest;
   final WidgetBuilder? _creatorWatchBuilderForTest;
+  final WidgetBuilder? _readingStatsBuilderForTest;
 
   const LabScreen({
     super.key,
     this.highlightSettingId,
     @visibleForTesting WidgetBuilder? discoverBuilderForTest,
     @visibleForTesting WidgetBuilder? creatorWatchBuilderForTest,
+    @visibleForTesting WidgetBuilder? readingStatsBuilderForTest,
   }) : _discoverBuilderForTest = discoverBuilderForTest,
-       _creatorWatchBuilderForTest = creatorWatchBuilderForTest;
+       _creatorWatchBuilderForTest = creatorWatchBuilderForTest,
+       _readingStatsBuilderForTest = readingStatsBuilderForTest;
 
   @override
   State<LabScreen> createState() => _LabScreenState();
@@ -35,12 +43,17 @@ class _LabScreenState extends State<LabScreen> {
   bool _discoverLoading = true;
   bool _discoverSaving = false;
   String? _discoverError;
+  bool _readingStatsLoading = true;
+  bool _readingStatsSaving = false;
+  String? _readingStatsError;
   String? _activeHighlightId;
   Timer? _highlightTimer;
   final GlobalKey _discoverSlotKey = GlobalKey();
   final GlobalKey _creatorWatchSlotKey = GlobalKey();
+  final GlobalKey _readingStatsSlotKey = GlobalKey();
 
   bool get _discoverBusy => _discoverLoading || _discoverSaving;
+  bool get _readingStatsBusy => _readingStatsLoading || _readingStatsSaving;
 
   @override
   void initState() {
@@ -53,6 +66,8 @@ class _LabScreenState extends State<LabScreen> {
             ? _discoverSlotKey
             : _activeHighlightId == 'lab_creator_watch'
             ? _creatorWatchSlotKey
+            : _activeHighlightId == 'lab_reading_stats'
+            ? _readingStatsSlotKey
             : null;
         final targetContext = targetKey?.currentContext;
         if (targetContext != null) {
@@ -73,6 +88,7 @@ class _LabScreenState extends State<LabScreen> {
       });
     }
     unawaited(_loadDiscoverState());
+    unawaited(_loadReadingStatsState());
   }
 
   @override
@@ -134,6 +150,64 @@ class _LabScreenState extends State<LabScreen> {
       MaterialPageRoute<void>(
         builder:
             widget._discoverBuilderForTest ?? (_) => const DiscoverScreen(),
+      ),
+    );
+  }
+
+  Future<void> _loadReadingStatsState() async {
+    try {
+      await loadReadingStatsEnabled();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _readingStatsLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _readingStatsLoading = false;
+        _readingStatsError = '读取状态失败，请稍后重试';
+      });
+    }
+  }
+
+  Future<void> _toggleReadingStats(bool nextValue) async {
+    if (_readingStatsBusy) {
+      return;
+    }
+    setState(() {
+      _readingStatsSaving = true;
+      _readingStatsError = null;
+    });
+    var ok = false;
+    try {
+      ok = await setReadingStatsEnabled(nextValue);
+    } catch (_) {
+      ok = false;
+    }
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _readingStatsSaving = false;
+      if (!ok) {
+        _readingStatsError = nextValue ? '未能保存开启状态，请重试' : '未能保存关闭状态，请重试';
+      }
+    });
+  }
+
+  void _openReadingStats(BuildContext context) {
+    if (_readingStatsBusy) {
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder:
+            widget._readingStatsBuilderForTest ??
+            (_) => const ReadingStatsScreen(),
       ),
     );
   }
@@ -265,6 +339,80 @@ class _LabScreenState extends State<LabScreen> {
                       ),
                     ),
                   ),
+                  const Divider(height: 1),
+                  SettingsHighlightContainer(
+                    key: _readingStatsSlotKey,
+                    settingId: 'lab_reading_stats',
+                    highlighted: _activeHighlightId == 'lab_reading_stats',
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: readingStatsEnabled,
+                      builder: (BuildContext context, bool enabled, Widget? _) {
+                        if (!enabled) {
+                          return SwitchListTile.adaptive(
+                            key: labReadingStatsSwitchKey,
+                            secondary: const Icon(Icons.bar_chart_rounded),
+                            title: const Text('阅读统计'),
+                            subtitle: Text(
+                              _readingStatsSaving
+                                  ? '正在保存...'
+                                  : '默认关闭，开启后按需统计本地阅读记录、下载与书签',
+                            ),
+                            value: false,
+                            onChanged: _readingStatsBusy
+                                ? null
+                                : (bool value) => _toggleReadingStats(value),
+                          );
+                        }
+                        return Semantics(
+                          container: true,
+                          child: ListTile(
+                            key: labReadingStatsEntryKey,
+                            leading: const Icon(Icons.bar_chart_rounded),
+                            title: const Text('阅读统计'),
+                            subtitle: Text(
+                              _readingStatsSaving
+                                  ? '正在保存...'
+                                  : '已开启，点按查看本地阅读总量、标签与趋势',
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Tooltip(
+                                  message: '关闭阅读统计',
+                                  child: Semantics(
+                                    label: '关闭阅读统计',
+                                    child: Switch.adaptive(
+                                      key: labReadingStatsSwitchKey,
+                                      value: true,
+                                      onChanged: _readingStatsBusy
+                                          ? null
+                                          : (bool value) =>
+                                                _toggleReadingStats(value),
+                                    ),
+                                  ),
+                                ),
+                                const Icon(Icons.chevron_right),
+                              ],
+                            ),
+                            onTap: _readingStatsBusy
+                                ? null
+                                : () => _openReadingStats(context),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  if (_readingStatsError != null)
+                    Padding(
+                      key: labReadingStatsErrorKey,
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      child: Text(
+                        _readingStatsError!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colorScheme.error,
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),

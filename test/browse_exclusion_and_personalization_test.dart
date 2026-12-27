@@ -227,7 +227,7 @@ void main() {
     );
 
     testWidgets(
-      'Pushed category BrowserScreen (inMainTab: false) enforces exclusions and shows status strip, while tag search bypasses',
+      'Pushed category and tag BrowserScreen (inMainTab: false) enforce exclusions and show status strip',
       (WidgetTester tester) async {
         await initEnv(tester, 'wnacg_cat_excl_');
         final discoveryKv = _MemoryRecommendKv();
@@ -280,13 +280,16 @@ void main() {
         expect(fetchCount, 1);
         expect(find.text('被忽略分类本'), findsOneWidget);
 
-        // Explicit tag search bypasses feed exclusions.
+        // Explicit tag route still enforces dismissed work exclusions and shows
+        // status strip (while exempting the exact requested tag itself).
         await tester.pumpWidget(
           const MaterialApp(home: BrowserScreen(tag: '純愛', inMainTab: false)),
         );
         await settleAsync(tester);
-        expect(find.text('被忽略分类本'), findsOneWidget);
-        expect(find.byKey(feedExclusionStatusStripKey), findsNothing);
+        expect(find.text('被忽略分类本'), findsNothing);
+        expect(find.text('可见分类本'), findsOneWidget);
+        expect(find.byKey(feedExclusionStatusStripKey), findsOneWidget);
+        expect(find.text('已隐藏 1 项'), findsOneWidget);
       },
     );
 

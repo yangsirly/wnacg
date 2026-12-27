@@ -540,7 +540,7 @@ void main() {
     );
 
     test(
-      'rankWidePicks deep promotion qualifies 3-23m works in tiers and blocks bestDeep fallback below relevance floor',
+      'rankWidePicks deep promotion ranks unified 3m+ older stratum strictly by relevance and blocks bestDeep fallback below relevance floor',
       () {
         final profile = _profileWith(const <String, double>{
           't0': 0.90,
@@ -554,7 +554,9 @@ void main() {
           'deep_recent': 0.60,
         });
 
-        // 15m (tier 2) outranks 4m (tier 1) which outranks 1m (tier 0).
+        // Both 4m (0.55) and 15m (0.54) are >= 3 months old and compete in one
+        // unified older stratum ranked by relevance, so 4m (id 21) beats 15m
+        // (id 22), while both outrank 1m recent deep work (id 20).
         final tieredPicks = rankWidePicks(
           profile: profile,
           byTag: <String, List<ComicSimple>>{
@@ -592,7 +594,7 @@ void main() {
           applyTagRarity: false,
           limit: 10,
         );
-        expect(tieredPicks[5].comic.id, 22);
+        expect(tieredPicks[5].comic.id, 21);
 
         // Low-relevance deep work below 0.5 * strongestPositiveScore must NOT be
         // promoted even via the bestDeep fallback path.
@@ -735,7 +737,7 @@ void main() {
     );
 
     test(
-      'computeAgeAdjustedFavoriteQualityFactor plateaus at 730 days, lifts high-favorite older works up to 1.45, and keeps 0.75 floor and 1.0 null fallback',
+      'computeAgeAdjustedFavoriteQualityFactor plateaus at 730 days, lifts high-favorite older works up to 1.45, and keeps 0.90 floor and 1.0 null fallback',
       () {
         final now = DateTime.utc(2026, 12, 23);
 
@@ -772,7 +774,7 @@ void main() {
           listedDate: DateTime.utc(2020, 1, 1),
           nowUtc: now,
         );
-        expect(lowFav, closeTo(0.75, 1e-9));
+        expect(lowFav, closeTo(0.90, 1e-9));
       },
     );
   });

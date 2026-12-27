@@ -571,5 +571,92 @@ void main() {
         expect(plan.failedCount, 2);
       },
     );
+
+    test(
+      'triggering 429 and third transient failure stop batch immediately and roll back without queuing retries',
+      () async {
+        var fakeNow = DateTime.utc(2026, 12, 27, 1, 0, 0);
+        final governor = RecommendRequestGovernor(
+          minInterval: Duration.zero,
+          defaultCooldown: const Duration(seconds: 20),
+          now: () => fakeNow,
+          sleep: (_) async {},
+        );
+        const origin429 = 'https://plan-trigger-429.example';
+        final plan429 = WideDiscoveryPlan(const <String>['a', 'b', 'c', 'd']);
+        final calls429 = <String>[];
+
+        final out429 = await plan429.next(
+          (tag, page) async {
+            calls429.add(tag);
+            if (tag == 'b') {
+              throw const site.SiteHttpException(
+                'Too Many Requests',
+                statusCode: 429,
+              );
+            }
+            return _result(page: page, maxPage: 1);
+          },
+          isCurrent: () => true,
+          governor: governor,
+          siteOrigin: origin429,
+        );
+
+        expect(calls429, <String>['a', 'b']);
+        expect(out429, hasLength(2));
+        expect(out429[0].succeeded, isTrue);
+        expect(
+          out429[1].error,
+          isA<RecommendGovernorCircuitOpenException>()
+              .having((e) => e.isRateLimited, 'isRateLimited', isTrue)
+              .having((e) => e.cause, 'cause', isA<site.SiteHttpException>()),
+        );
+        expect(plan429.failedCount, 0);
+
+        // After cooldown, 'b' is fetched fresh (not skipped or duplicated).
+        fakeNow = fakeNow.add(const Duration(seconds: 25));
+        final afterCalls = <String>[];
+        final recovered = await plan429.next(
+          (tag, page) async {
+            afterCalls.add(tag);
+            return _result(page: page, maxPage: 1);
+          },
+          isCurrent: () => true,
+          governor: governor,
+          siteOrigin: origin429,
+        );
+        expect(recovered.every((o) => o.succeeded), isTrue);
+        expect(afterCalls, <String>['b', 'c', 'd']);
+
+        // 3rd consecutive transient failure in a batch trips circuit and rolls back.
+        const originTransient = 'https://plan-trigger-transient.example';
+        final planTransient = WideDiscoveryPlan(const <String>[
+          't1',
+          't2',
+          't3',
+          't4',
+        ]);
+        final outTransient = await planTransient.next(
+          (tag, page) async {
+            throw const site.SiteHttpException('Bad Gateway', statusCode: 502);
+          },
+          isCurrent: () => true,
+          governor: governor,
+          siteOrigin: originTransient,
+        );
+
+        expect(outTransient, hasLength(3));
+        expect(outTransient[0].error, isA<site.SiteHttpException>());
+        expect(outTransient[1].error, isA<site.SiteHttpException>());
+        expect(
+          outTransient[2].error,
+          isA<RecommendGovernorCircuitOpenException>()
+              .having((e) => e.isTransientFailure, 'isTransientFailure', isTrue)
+              .having((e) => e.cause, 'cause', isA<site.SiteHttpException>()),
+        );
+        // Only the 2 non-tripping failures are queued; 't3' was rolled back.
+        expect(planTransient.failedCount, 2);
+      },
+    );
   });
 }

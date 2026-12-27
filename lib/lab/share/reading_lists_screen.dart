@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/feed_network.dart';
+import 'package:wnacg/configs/host.dart' show host;
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/discover/creator_watch_screen.dart';
 import 'package:wnacg/lab/recommend/discovery_screen.dart';
@@ -10,6 +12,7 @@ import 'package:wnacg/lab/recommend/recommend_controller.dart'
     show labTagRecommendController;
 import 'package:wnacg/screens/batch_favorite_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
+import 'package:wnacg/screens/components/batch_download_helper.dart';
 import 'package:wnacg/screens/components/images.dart' show ComicImage;
 import 'package:wnacg/screens/favorite_import_screen.dart';
 
@@ -35,6 +38,26 @@ const Key readingListConfirmDeleteKey = Key('READING_LIST_CONFIRM_DELETE');
 const Key readingListDetailCopyKey = Key('READING_LIST_DETAIL_COPY');
 const Key favoriteImportEntryKey = Key('FAVORITE_IMPORT_ENTRY');
 const Key batchFavoriteEntryKey = Key('BATCH_FAVORITE_ENTRY');
+const Key readingListCreateButtonKey = Key('READING_LIST_CREATE_BUTTON');
+const Key readingListSearchFieldKey = Key('READING_LIST_SEARCH_FIELD');
+const Key readingListReorderToggleKey = Key('READING_LIST_REORDER_TOGGLE');
+const Key readingListPreviewBatchDownloadKey = Key(
+  'READING_LIST_PREVIEW_BATCH_DOWNLOAD',
+);
+const Key readingListDetailBatchDownloadKey = Key(
+  'READING_LIST_DETAIL_BATCH_DOWNLOAD',
+);
+const Key readingListDetailRenameKey = Key('READING_LIST_DETAIL_RENAME');
+const Key readingListDetailAddWorkKey = Key('READING_LIST_DETAIL_ADD_WORK');
+const Key readingListDetailReorderToggleKey = Key(
+  'READING_LIST_DETAIL_REORDER_TOGGLE',
+);
+const Key readingListDetailSearchToggleKey = Key(
+  'READING_LIST_DETAIL_SEARCH_TOGGLE',
+);
+const Key readingListDetailSearchFieldKey = Key(
+  'READING_LIST_DETAIL_SEARCH_FIELD',
+);
 
 Key readingListSavedCardKey(String id) => Key('READING_LIST_SAVED_CARD_$id');
 
@@ -47,6 +70,14 @@ Key readingListImportSavedKey(String id) =>
 
 Key readingListDeleteSavedKey(String id) =>
     Key('READING_LIST_DELETE_SAVED_$id');
+
+Key readingListRenameSavedKey(String id) =>
+    Key('READING_LIST_RENAME_SAVED_$id');
+
+Key readingListSavedBatchDownloadKey(String id) =>
+    Key('READING_LIST_BATCH_DOWNLOAD_SAVED_$id');
+
+Key readingListDragHandleKey(String id) => Key('READING_LIST_DRAG_HANDLE_$id');
 
 Key readingListWorkKey(int id) => Key('READING_LIST_WORK_$id');
 
@@ -102,6 +133,9 @@ class ReadingListsScreen extends StatefulWidget {
   final ReadingListClipboardWriter? clipboardWriterForTest;
   final ReadingListClipboardReader? clipboardReaderForTest;
   final ReadingListWorkOpener? openWorkForTest;
+  final BatchDownloadStatusLookup? batchDownloadStatusLookupForTest;
+  final BatchDownloadPusher? batchDownloadPusherForTest;
+  final FeedNetworkPolicy? networkPolicyForTest;
 
   const ReadingListsScreen({
     super.key,
@@ -110,6 +144,9 @@ class ReadingListsScreen extends StatefulWidget {
     @visibleForTesting this.clipboardWriterForTest,
     @visibleForTesting this.clipboardReaderForTest,
     @visibleForTesting this.openWorkForTest,
+    @visibleForTesting this.batchDownloadStatusLookupForTest,
+    @visibleForTesting this.batchDownloadPusherForTest,
+    @visibleForTesting this.networkPolicyForTest,
   });
 
   @override
@@ -118,6 +155,7 @@ class ReadingListsScreen extends StatefulWidget {
 
 class _ReadingListsScreenState extends State<ReadingListsScreen> {
   final TextEditingController _importController = TextEditingController();
+  final TextEditingController _searchController = TextEditingController();
 
   late bool _importVisible;
   bool _loadingLists = true;
@@ -125,10 +163,13 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
   bool _pasteBusy = false;
   bool _copyBusy = false;
   bool _deleting = false;
+  bool _mutatingList = false;
+  bool _reorderMode = false;
   bool _fieldIsAutoPaste = false;
   int _inputRevision = 0;
   int _pasteRequestId = 0;
 
+  String _searchQuery = '';
   String? _listsError;
   List<SavedReadingList> _lists = const <SavedReadingList>[];
   List<SharedWork>? _previewWorks;
@@ -161,6 +202,7 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
   @override
   void dispose() {
     _importController.dispose();
+    _searchController.dispose();
     super.dispose();
   }
 
@@ -514,6 +556,211 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
     );
   }
 
+  List<SavedReadingList> get _filteredLists {
+    final query = _searchQuery.trim().toLowerCase();
+    if (query.isEmpty) {
+      return _lists;
+    }
+    return _lists
+        .where((list) {
+          if (list.name.toLowerCase().contains(query)) {
+            return true;
+          }
+          for (final work in list.works) {
+            if (work.title.toLowerCase().contains(query)) {
+              return true;
+            }
+          }
+          return false;
+        })
+        .toList(growable: false);
+  }
+
+  Future<void> _promptCreateList() async {
+    if (!_storageReady || _mutatingList || _deleting) {
+      return;
+    }
+    final name = await _showListNameDialog(
+      context,
+      title: '新建清单',
+      confirmLabel: '创建',
+    );
+    if (name == null || !mounted) {
+      return;
+    }
+    setState(() {
+      _mutatingList = true;
+    });
+    try {
+      final created = await _store.createEmptyList(name);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _lists = List<SavedReadingList>.unmodifiable(<SavedReadingList>[
+          ..._lists,
+          created,
+        ]);
+      });
+      _showFeedback(context, '已创建清单「${created.name}」');
+    } on FormatException catch (error) {
+      if (mounted) {
+        _showFeedback(context, _formatReason(error) ?? '创建失败，请重试');
+      }
+    } catch (_) {
+      if (mounted) {
+        _showFeedback(context, '创建失败，请重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _mutatingList = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _promptRenameList(SavedReadingList list) async {
+    if (!_storageReady || _mutatingList || _deleting) {
+      return;
+    }
+    final name = await _showListNameDialog(
+      context,
+      title: '重命名清单',
+      initialValue: list.name,
+      confirmLabel: '保存',
+    );
+    if (name == null || name == list.name || !mounted) {
+      return;
+    }
+    setState(() {
+      _mutatingList = true;
+    });
+    try {
+      final updated = await _store.renameList(list.id, name);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        final next = List<SavedReadingList>.of(_lists);
+        final idx = next.indexWhere((item) => item.id == updated.id);
+        if (idx >= 0) {
+          next[idx] = updated;
+        }
+        _lists = List<SavedReadingList>.unmodifiable(next);
+      });
+      _showFeedback(context, '已重命名为「${updated.name}」');
+    } on FormatException catch (error) {
+      if (mounted) {
+        _showFeedback(context, _formatReason(error) ?? '重命名失败，请重试');
+      }
+    } catch (_) {
+      if (mounted) {
+        _showFeedback(context, '重命名失败，请重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _mutatingList = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _onReorderLists(int oldIndex, int newIndex) async {
+    if (!_storageReady || _mutatingList || _deleting || _lists.length < 2) {
+      return;
+    }
+    var targetIndex = newIndex;
+    if (targetIndex > oldIndex) {
+      targetIndex -= 1;
+    }
+    if (oldIndex == targetIndex ||
+        oldIndex < 0 ||
+        oldIndex >= _lists.length ||
+        targetIndex < 0 ||
+        targetIndex >= _lists.length) {
+      return;
+    }
+    final previous = _lists;
+    final next = List<SavedReadingList>.of(previous);
+    final moved = next.removeAt(oldIndex);
+    next.insert(targetIndex, moved);
+    setState(() {
+      _lists = List<SavedReadingList>.unmodifiable(next);
+      _mutatingList = true;
+    });
+    try {
+      final saved = await _store.reorderLists(
+        next.map((item) => item.id).toList(growable: false),
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _lists = saved;
+      });
+    } on FormatException catch (error) {
+      if (mounted) {
+        setState(() {
+          _lists = previous;
+        });
+        _showFeedback(context, _formatReason(error) ?? '保存顺序失败，请重试');
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _lists = previous;
+        });
+        _showFeedback(context, '保存顺序失败，请重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _mutatingList = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _batchDownloadPreview(List<SharedWork> works) async {
+    if (works.isEmpty) {
+      return;
+    }
+    final comics = _sharedWorksToCompatibleComics(works);
+    if (comics.isEmpty) {
+      _showFeedback(context, '当前站点与清单来源站点不匹配，无法批量下载');
+      return;
+    }
+    await confirmAndEnqueueBatchDownload(
+      context,
+      comics: comics,
+      sourceLabel: '分享预览',
+      statusLookupForTest: widget.batchDownloadStatusLookupForTest,
+      pushToDownloadsForTest: widget.batchDownloadPusherForTest,
+      networkPolicyForTest: widget.networkPolicyForTest,
+    );
+  }
+
+  Future<void> _batchDownloadSavedList(SavedReadingList list) async {
+    if (_deleting || list.items.isEmpty) {
+      return;
+    }
+    final comics = _workEntriesToCompatibleComics(list.items);
+    if (comics.isEmpty) {
+      _showFeedback(context, '当前站点与清单来源站点不匹配，无法批量下载');
+      return;
+    }
+    await confirmAndEnqueueBatchDownload(
+      context,
+      comics: comics,
+      sourceLabel: list.name,
+      statusLookupForTest: widget.batchDownloadStatusLookupForTest,
+      pushToDownloadsForTest: widget.batchDownloadPusherForTest,
+      networkPolicyForTest: widget.networkPolicyForTest,
+    );
+  }
+
   Future<void> _openSavedList(SavedReadingList list) async {
     await Navigator.of(context).push<void>(
       _pageRoute<void>(
@@ -523,6 +770,10 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
           store: _store,
           clipboardWriterForTest: widget.clipboardWriterForTest,
           openWorkForTest: widget.openWorkForTest,
+          batchDownloadStatusLookupForTest:
+              widget.batchDownloadStatusLookupForTest,
+          batchDownloadPusherForTest: widget.batchDownloadPusherForTest,
+          networkPolicyForTest: widget.networkPolicyForTest,
           onListChanged: (updated) {
             if (!mounted) {
               return;
@@ -543,15 +794,57 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final compactActions =
+        MediaQuery.sizeOf(context).width < 480 ||
+        MediaQuery.textScalerOf(context).scale(14) > 18;
+    final canReorder =
+        _storageReady && _lists.length > 1 && _searchQuery.trim().isEmpty;
     return Scaffold(
       key: readingListScreenKey,
       appBar: AppBar(
         title: const Text('我的清单', overflow: TextOverflow.ellipsis),
         actions: [
+          FilledButton.tonal(
+            key: readingListCreateButtonKey,
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              minimumSize: const Size(0, 32),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: (_storageReady && !_mutatingList && !_deleting)
+                ? () => unawaited(_promptCreateList())
+                : null,
+            child: compactActions
+                ? const Tooltip(message: '新建清单', child: Icon(Icons.add))
+                : const Text('+ 新建清单'),
+          ),
+          IconButton(
+            key: readingListReorderToggleKey,
+            tooltip: _reorderMode ? '完成排序' : '排序清单',
+            onPressed: canReorder
+                ? () {
+                    setState(() {
+                      _reorderMode = !_reorderMode;
+                    });
+                  }
+                : null,
+            icon: Icon(_reorderMode ? Icons.check : Icons.sort),
+          ),
           TextButton(
             key: favoriteImportEntryKey,
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              minimumSize: const Size(0, 36),
+            ),
             onPressed: _openFavoriteImport,
-            child: const Text('导入外部收藏'),
+            child: compactActions
+                ? const Tooltip(
+                    message: '导入外部收藏',
+                    child: Icon(Icons.file_download_outlined),
+                  )
+                : const Text('导入外部收藏'),
           ),
         ],
       ),
@@ -561,10 +854,11 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
 
   List<Widget> _buildSlivers(BuildContext context) {
     final slivers = <Widget>[
-      SliverPadding(
-        padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-        sliver: SliverToBoxAdapter(child: _buildPinnedEntriesCard(context)),
-      ),
+      if (!_importVisible)
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+          sliver: SliverToBoxAdapter(child: _buildPinnedEntriesCard(context)),
+        ),
       SliverPadding(
         padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
         sliver: SliverToBoxAdapter(
@@ -627,17 +921,47 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
         ),
       );
     } else {
-      slivers.add(
-        SliverPadding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
-          sliver: SliverList(
-            delegate: SliverChildBuilderDelegate(
-              (context, index) => _buildSavedListCard(context, _lists[index]),
-              childCount: _lists.length,
+      final visibleLists = _filteredLists;
+      if (visibleLists.isEmpty) {
+        slivers.add(
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
+            sliver: SliverToBoxAdapter(
+              child: _buildNoSearchResultCard(context),
             ),
           ),
-        ),
-      );
+        );
+      } else if (_reorderMode && _searchQuery.trim().isEmpty) {
+        slivers.add(
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
+            sliver: SliverReorderableList(
+              itemCount: visibleLists.length,
+              onReorder: (oldIndex, newIndex) {
+                unawaited(_onReorderLists(oldIndex, newIndex));
+              },
+              itemBuilder: (context, index) => _buildSavedListCard(
+                context,
+                visibleLists[index],
+                reorderIndex: index,
+              ),
+            ),
+          ),
+        );
+      } else {
+        slivers.add(
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
+            sliver: SliverList(
+              delegate: SliverChildBuilderDelegate(
+                (context, index) =>
+                    _buildSavedListCard(context, visibleLists[index]),
+                childCount: visibleLists.length,
+              ),
+            ),
+          ),
+        );
+      }
     }
     return slivers;
   }
@@ -890,6 +1214,12 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
                 icon: const Icon(Icons.copy, size: 18),
                 label: const Text('复制分享'),
               ),
+              OutlinedButton.icon(
+                key: readingListPreviewBatchDownloadKey,
+                onPressed: () => unawaited(_batchDownloadPreview(works)),
+                icon: const Icon(Icons.download_outlined, size: 18),
+                label: const Text('批量下载'),
+              ),
               FilledButton.icon(
                 key: readingListSavePreviewKey,
                 onPressed: (!saved && !_saving && _storageReady)
@@ -915,10 +1245,91 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
   Widget _buildSavedHeader(BuildContext context) {
     final theme = Theme.of(context);
     final ready = !_loadingLists && _listsError == null;
-    final title = ready ? '已保存的清单（${_lists.length}）' : '已保存的清单';
-    return Text(
-      title,
-      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+    final filteredCount = _filteredLists.length;
+    final isSearching = _searchQuery.trim().isNotEmpty;
+    final title = ready
+        ? (isSearching
+              ? '已保存的清单（$filteredCount/${_lists.length}）'
+              : '已保存的清单（${_lists.length}）')
+        : '已保存的清单';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (ready && _lists.isNotEmpty && (!_importVisible || isSearching)) ...[
+          TextField(
+            key: readingListSearchFieldKey,
+            controller: _searchController,
+            textInputAction: TextInputAction.search,
+            onChanged: (value) {
+              setState(() {
+                _searchQuery = value;
+                if (value.trim().isNotEmpty && _reorderMode) {
+                  _reorderMode = false;
+                }
+              });
+            },
+            decoration: InputDecoration(
+              hintText: '搜索清单名称或作品',
+              prefixIcon: const Icon(Icons.search, size: 20),
+              suffixIcon: _searchQuery.isNotEmpty
+                  ? IconButton(
+                      tooltip: '清空搜索',
+                      onPressed: () {
+                        _searchController.clear();
+                        setState(() {
+                          _searchQuery = '';
+                        });
+                      },
+                      icon: const Icon(Icons.clear, size: 18),
+                    )
+                  : null,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10,
+              ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                title,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            if (_reorderMode)
+              Text(
+                '拖动左侧图标排序',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.primary,
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildNoSearchResultCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurface.withValues(alpha: 0.68);
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
+        child: Text(
+          '没有匹配的阅读清单',
+          style: theme.textTheme.bodyMedium?.copyWith(color: muted),
+        ),
+      ),
     );
   }
 
@@ -982,10 +1393,14 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
     );
   }
 
-  Widget _buildSavedListCard(BuildContext context, SavedReadingList list) {
+  Widget _buildSavedListCard(
+    BuildContext context,
+    SavedReadingList list, {
+    int? reorderIndex,
+  }) {
     final theme = Theme.of(context);
     final muted = theme.colorScheme.onSurface.withValues(alpha: 0.68);
-    final actionsEnabled = !_deleting;
+    final actionsEnabled = !_deleting && !_mutatingList;
     return Card(
       key: readingListSavedCardKey(list.id),
       margin: const EdgeInsets.only(bottom: 8),
@@ -998,9 +1413,23 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
                 ? () => unawaited(_openSavedList(list))
                 : null,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+              padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
               child: Row(
                 children: [
+                  if (reorderIndex != null) ...[
+                    ReorderableDragStartListener(
+                      key: readingListDragHandleKey(list.id),
+                      index: reorderIndex,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: Icon(
+                          Icons.drag_indicator,
+                          size: 20,
+                          color: muted,
+                        ),
+                      ),
+                    ),
+                  ],
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1027,6 +1456,15 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
                         ),
                       ],
                     ),
+                  ),
+                  IconButton(
+                    key: readingListRenameSavedKey(list.id),
+                    tooltip: '重命名',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: (actionsEnabled && _storageReady)
+                        ? () => unawaited(_promptRenameList(list))
+                        : null,
+                    icon: Icon(Icons.edit_outlined, size: 18, color: muted),
                   ),
                   Icon(Icons.chevron_right, size: 20, color: muted),
                 ],
@@ -1055,11 +1493,20 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
                 ),
                 OutlinedButton.icon(
                   key: readingListCopySavedKey(list.id),
-                  onPressed: (_copyBusy || !actionsEnabled)
+                  onPressed:
+                      (_copyBusy || !actionsEnabled || list.works.isEmpty)
                       ? null
                       : () => unawaited(_copy(list.works)),
                   icon: const Icon(Icons.copy, size: 18),
                   label: const Text('复制分享'),
+                ),
+                OutlinedButton.icon(
+                  key: readingListSavedBatchDownloadKey(list.id),
+                  onPressed: (!actionsEnabled || list.items.isEmpty)
+                      ? null
+                      : () => unawaited(_batchDownloadSavedList(list)),
+                  icon: const Icon(Icons.download_outlined, size: 18),
+                  label: const Text('批量下载'),
                 ),
                 FilledButton.tonalIcon(
                   key: readingListImportSavedKey(list.id),
@@ -1152,6 +1599,9 @@ class _SavedReadingListDetailPage extends StatefulWidget {
     required this.store,
     this.clipboardWriterForTest,
     this.openWorkForTest,
+    this.batchDownloadStatusLookupForTest,
+    this.batchDownloadPusherForTest,
+    this.networkPolicyForTest,
     this.onListChanged,
   });
 
@@ -1159,6 +1609,9 @@ class _SavedReadingListDetailPage extends StatefulWidget {
   final ReadingListStore store;
   final ReadingListClipboardWriter? clipboardWriterForTest;
   final ReadingListWorkOpener? openWorkForTest;
+  final BatchDownloadStatusLookup? batchDownloadStatusLookupForTest;
+  final BatchDownloadPusher? batchDownloadPusherForTest;
+  final FeedNetworkPolicy? networkPolicyForTest;
   final ValueChanged<SavedReadingList>? onListChanged;
 
   @override
@@ -1168,8 +1621,12 @@ class _SavedReadingListDetailPage extends StatefulWidget {
 
 class _SavedReadingListDetailPageState
     extends State<_SavedReadingListDetailPage> {
+  final TextEditingController _searchController = TextEditingController();
   late SavedReadingList _list;
   bool _mutating = false;
+  bool _reorderMode = false;
+  bool _searchVisible = false;
+  String _searchQuery = '';
   final Map<
     String,
     ({SavedReadingList list, ReadingListWorkEntry removed, int index})
@@ -1184,6 +1641,202 @@ class _SavedReadingListDetailPageState
   void initState() {
     super.initState();
     _list = widget.list;
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  List<ReadingListWorkEntry> get _filteredItems {
+    final query = _searchQuery.trim().toLowerCase();
+    if (query.isEmpty) {
+      return _list.items;
+    }
+    return _list.items
+        .where(
+          (item) =>
+              item.title.toLowerCase().contains(query) ||
+              item.id.toString().contains(query),
+        )
+        .toList(growable: false);
+  }
+
+  Future<void> _promptRename() async {
+    if (_mutating) {
+      return;
+    }
+    final name = await _showListNameDialog(
+      context,
+      title: '重命名清单',
+      initialValue: _list.name,
+      confirmLabel: '保存',
+    );
+    if (name == null || name == _list.name || !mounted) {
+      return;
+    }
+    setState(() {
+      _mutating = true;
+    });
+    try {
+      final updated = await widget.store.renameList(_list.id, name);
+      widget.onListChanged?.call(updated);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _list = updated;
+      });
+      _showFeedback(context, '已重命名为「${updated.name}」');
+    } on FormatException catch (error) {
+      if (mounted) {
+        _showFeedback(context, _formatReason(error) ?? '重命名失败，请重试');
+      }
+    } catch (_) {
+      if (mounted) {
+        _showFeedback(context, '重命名失败，请重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _mutating = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _promptAddWork() async {
+    if (_mutating) {
+      return;
+    }
+    final input = await _showAddWorkDialog(context);
+    if (input == null || !mounted) {
+      return;
+    }
+    setState(() {
+      _mutating = true;
+    });
+    try {
+      final result = await widget.store.addWorkToList(
+        _list.id,
+        ReadingListWorkEntry(
+          id: input.id,
+          title: input.title,
+          sourceHost: canonicalizeReadingListHost(_safeCurrentHost()),
+        ),
+      );
+      widget.onListChanged?.call(result.list);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _list = result.list;
+      });
+      _showFeedback(
+        context,
+        result.addedCount > 0
+            ? '已添加「${input.title}」'
+            : '「${input.title}」已在清单中（已合并）',
+      );
+    } on FormatException catch (error) {
+      if (mounted) {
+        _showFeedback(context, _formatReason(error) ?? '添加失败，请重试');
+      }
+    } catch (_) {
+      if (mounted) {
+        _showFeedback(context, '添加失败，请重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _mutating = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _onReorderWorks(int oldIndex, int newIndex) async {
+    if (_mutating || _list.items.length < 2) {
+      return;
+    }
+    var targetIndex = newIndex;
+    if (targetIndex > oldIndex) {
+      targetIndex -= 1;
+    }
+    if (oldIndex == targetIndex ||
+        oldIndex < 0 ||
+        oldIndex >= _list.items.length ||
+        targetIndex < 0 ||
+        targetIndex >= _list.items.length) {
+      return;
+    }
+    final previous = _list;
+    final nextItems = List<ReadingListWorkEntry>.of(previous.items);
+    final moved = nextItems.removeAt(oldIndex);
+    nextItems.insert(targetIndex, moved);
+    setState(() {
+      _list = SavedReadingList(
+        id: previous.id,
+        name: previous.name,
+        works: nextItems.map((item) => item.toSharedWork()).toList(),
+        items: nextItems,
+        batchMeta: previous.batchMeta,
+      );
+      _mutating = true;
+    });
+    try {
+      final saved = await widget.store.reorderWorks(
+        previous.id,
+        nextItems.map((item) => item.compositeKey).toList(growable: false),
+      );
+      widget.onListChanged?.call(saved);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _list = saved;
+      });
+    } on FormatException catch (error) {
+      if (mounted) {
+        setState(() {
+          _list = previous;
+        });
+        _showFeedback(context, _formatReason(error) ?? '保存顺序失败，请重试');
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _list = previous;
+        });
+        _showFeedback(context, '保存顺序失败，请重试');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _mutating = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _batchDownloadList() async {
+    if (_list.items.isEmpty) {
+      return;
+    }
+    final comics = _workEntriesToCompatibleComics(_list.items);
+    if (comics.isEmpty) {
+      _showFeedback(context, '当前站点与清单来源站点不匹配，无法批量下载');
+      return;
+    }
+    await confirmAndEnqueueBatchDownload(
+      context,
+      comics: comics,
+      sourceLabel: _list.name,
+      statusLookupForTest: widget.batchDownloadStatusLookupForTest,
+      pushToDownloadsForTest: widget.batchDownloadPusherForTest,
+      networkPolicyForTest: widget.networkPolicyForTest,
+    );
   }
 
   Future<({SavedReadingList list, ReadingListWorkEntry removed, int index})?>
@@ -1311,100 +1964,219 @@ class _SavedReadingListDetailPageState
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final muted = theme.colorScheme.onSurface.withValues(alpha: 0.68);
-    final items = _list.items;
+    final allItems = _list.items;
+    final items = _filteredItems;
     final batchLabel = _list.batchMeta?.batchLabel ?? '';
-    return Scaffold(
-      appBar: AppBar(title: Text(_list.name, overflow: TextOverflow.ellipsis)),
-      body: SafeArea(
-        child: ListView.builder(
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
-          itemCount: items.isEmpty ? 2 : items.length + 1,
-          itemBuilder: (context, index) {
-            if (index == 0) {
-              return Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Card(
-                  margin: EdgeInsets.zero,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            Text(
-                              '${items.length} 部作品',
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w600,
+    final canReorder = allItems.length > 1 && _searchQuery.trim().isEmpty;
+
+    Widget buildHeader() {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Card(
+          margin: EdgeInsets.zero,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      '${allItems.length} 部作品',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      key: readingListDetailCopyKey,
+                      onPressed: allItems.isEmpty
+                          ? null
+                          : () => unawaited(
+                              _copyWorks(
+                                context,
+                                _list.works,
+                                writer: widget.clipboardWriterForTest,
                               ),
                             ),
-                            OutlinedButton.icon(
-                              key: readingListDetailCopyKey,
-                              onPressed: items.isEmpty
-                                  ? null
-                                  : () => unawaited(
-                                      _copyWorks(
-                                        context,
-                                        _list.works,
-                                        writer: widget.clipboardWriterForTest,
-                                      ),
-                                    ),
-                              icon: const Icon(Icons.copy, size: 18),
-                              label: const Text('复制分享'),
+                      icon: const Icon(Icons.copy, size: 18),
+                      label: const Text('复制分享'),
+                    ),
+                    OutlinedButton.icon(
+                      key: readingListDetailBatchDownloadKey,
+                      onPressed: allItems.isEmpty
+                          ? null
+                          : () => unawaited(_batchDownloadList()),
+                      icon: const Icon(Icons.download_outlined, size: 18),
+                      label: const Text('批量下载'),
+                    ),
+                    FilledButton.icon(
+                      key: batchFavoriteEntryKey,
+                      onPressed: allItems.isEmpty
+                          ? null
+                          : () => unawaited(
+                              openReadingListFavoriteImport(
+                                context,
+                                works: _list.items,
+                                listName: _list.name,
+                              ),
                             ),
-                            FilledButton.icon(
-                              key: batchFavoriteEntryKey,
-                              onPressed: items.isEmpty
-                                  ? null
-                                  : () => unawaited(
-                                      openReadingListFavoriteImport(
-                                        context,
-                                        works: _list.items,
-                                        listName: _list.name,
-                                      ),
-                                    ),
-                              icon: const Icon(Icons.star_outline, size: 18),
-                              label: const Text('一键导入收藏'),
-                            ),
-                          ],
-                        ),
-                        if (batchLabel.isNotEmpty) ...[
-                          const SizedBox(height: 4),
-                          Text(
-                            '批次：$batchLabel',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: muted,
-                            ),
-                          ),
-                        ],
-                      ],
+                      icon: const Icon(Icons.star_outline, size: 18),
+                      label: const Text('一键导入收藏'),
+                    ),
+                  ],
+                ),
+                if (batchLabel.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '批次：$batchLabel',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(color: muted),
+                  ),
+                ],
+                if (allItems.isNotEmpty &&
+                    (_searchVisible || _searchQuery.isNotEmpty)) ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    key: readingListDetailSearchFieldKey,
+                    controller: _searchController,
+                    textInputAction: TextInputAction.search,
+                    onChanged: (value) {
+                      setState(() {
+                        _searchQuery = value;
+                        if (value.trim().isNotEmpty && _reorderMode) {
+                          _reorderMode = false;
+                        }
+                      });
+                    },
+                    decoration: InputDecoration(
+                      hintText: '搜索清单内作品标题或编号',
+                      prefixIcon: const Icon(Icons.search, size: 18),
+                      suffixIcon: _searchQuery.isNotEmpty
+                          ? IconButton(
+                              tooltip: '清空搜索',
+                              onPressed: () {
+                                _searchController.clear();
+                                setState(() {
+                                  _searchQuery = '';
+                                });
+                              },
+                              icon: const Icon(Icons.clear, size: 18),
+                            )
+                          : null,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
                     ),
                   ),
-                ),
-              );
-            }
-            if (items.isEmpty) {
-              return Card(
-                key: readingListDetailEmptyKey,
-                margin: EdgeInsets.zero,
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Text(
-                    '清单已空。可点击下方“撤销”恢复，或从推荐结果重新保存。',
-                    style: theme.textTheme.bodyMedium?.copyWith(color: muted),
-                  ),
-                ),
-              );
-            }
-            final entry = items[index - 1];
-            return _buildSwipeableWorkCard(context, entry);
-          },
+                ],
+              ],
+            ),
+          ),
         ),
+      );
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_list.name, overflow: TextOverflow.ellipsis),
+        actions: [
+          if (allItems.isNotEmpty)
+            IconButton(
+              key: readingListDetailSearchToggleKey,
+              tooltip: _searchVisible ? '关闭搜索' : '搜索作品',
+              onPressed: () {
+                setState(() {
+                  _searchVisible = !_searchVisible;
+                  if (!_searchVisible && _searchQuery.isNotEmpty) {
+                    _searchController.clear();
+                    _searchQuery = '';
+                  }
+                });
+              },
+              icon: Icon(_searchVisible ? Icons.search_off : Icons.search),
+            ),
+          IconButton(
+            key: readingListDetailRenameKey,
+            tooltip: '重命名',
+            onPressed: _mutating ? null : () => unawaited(_promptRename()),
+            icon: const Icon(Icons.edit_outlined),
+          ),
+          IconButton(
+            key: readingListDetailAddWorkKey,
+            tooltip: '添加作品',
+            onPressed: _mutating ? null : () => unawaited(_promptAddWork()),
+            icon: const Icon(Icons.add),
+          ),
+          IconButton(
+            key: readingListDetailReorderToggleKey,
+            tooltip: _reorderMode ? '完成排序' : '排序作品',
+            onPressed: canReorder
+                ? () {
+                    setState(() {
+                      _reorderMode = !_reorderMode;
+                    });
+                  }
+                : null,
+            icon: Icon(_reorderMode ? Icons.check : Icons.swap_vert),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: _reorderMode && canReorder
+            ? ReorderableListView.builder(
+                padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+                header: buildHeader(),
+                buildDefaultDragHandles: false,
+                itemCount: allItems.length,
+                onReorder: (oldIndex, newIndex) {
+                  unawaited(_onReorderWorks(oldIndex, newIndex));
+                },
+                itemBuilder: (context, index) {
+                  final entry = allItems[index];
+                  return Padding(
+                    key: ValueKey<String>('reorder_${entry.compositeKey}'),
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: _buildWorkCard(context, entry, reorderIndex: index),
+                  );
+                },
+              )
+            : ListView.builder(
+                padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+                itemCount: items.isEmpty ? 2 : items.length + 1,
+                itemBuilder: (context, index) {
+                  if (index == 0) {
+                    return buildHeader();
+                  }
+                  if (items.isEmpty) {
+                    return Card(
+                      key: readingListDetailEmptyKey,
+                      margin: EdgeInsets.zero,
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Text(
+                          allItems.isEmpty
+                              ? '清单已空。可点击右上角“+”添加作品，或从推荐结果重新保存。'
+                              : '没有匹配的作品',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: muted,
+                          ),
+                        ),
+                      ),
+                    );
+                  }
+                  final entry = items[index - 1];
+                  return _buildSwipeableWorkCard(context, entry);
+                },
+              ),
       ),
     );
   }
@@ -1481,7 +2253,11 @@ class _SavedReadingListDetailPageState
     );
   }
 
-  Widget _buildWorkCard(BuildContext context, ReadingListWorkEntry entry) {
+  Widget _buildWorkCard(
+    BuildContext context,
+    ReadingListWorkEntry entry, {
+    int? reorderIndex,
+  }) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final muted = cs.onSurface.withValues(alpha: 0.68);
@@ -1497,13 +2273,23 @@ class _SavedReadingListDetailPageState
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: () => _openWorkEntry(context, entry, widget.openWorkForTest),
+        onTap: reorderIndex != null
+            ? null
+            : () => _openWorkEntry(context, entry, widget.openWorkForTest),
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: 86),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(8, 8, 4, 8),
             child: Row(
               children: [
+                if (reorderIndex != null)
+                  ReorderableDragStartListener(
+                    index: reorderIndex,
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Icon(Icons.drag_indicator, size: 20, color: muted),
+                    ),
+                  ),
                 _buildWorkCover(context, entry),
                 const SizedBox(width: 10),
                 Expanded(
@@ -1534,14 +2320,15 @@ class _SavedReadingListDetailPageState
                     ],
                   ),
                 ),
-                IconButton(
-                  key: readingListWorkDeleteKey(entry.id),
-                  tooltip: '删除',
-                  onPressed: _mutating
-                      ? null
-                      : () => unawaited(_deleteByButton(entry)),
-                  icon: Icon(Icons.delete_outline, color: muted),
-                ),
+                if (reorderIndex == null)
+                  IconButton(
+                    key: readingListWorkDeleteKey(entry.id),
+                    tooltip: '删除',
+                    onPressed: _mutating
+                        ? null
+                        : () => unawaited(_deleteByButton(entry)),
+                    icon: Icon(Icons.delete_outline, color: muted),
+                  ),
               ],
             ),
           ),
@@ -1696,6 +2483,252 @@ void _showFeedback(BuildContext context, String message) {
         persist: false,
       ),
     );
+}
+
+String _safeCurrentHost() {
+  try {
+    return host;
+  } catch (_) {
+    return '';
+  }
+}
+
+List<ComicSimple> _workEntriesToCompatibleComics(
+  Iterable<ReadingListWorkEntry> entries,
+) {
+  final activeHost = _safeCurrentHost();
+  final result = <ComicSimple>[];
+  for (final entry in entries) {
+    if (entry.sourceHost.isNotEmpty &&
+        !readingListHostsCompatible(entry.sourceHost, activeHost)) {
+      continue;
+    }
+    result.add(
+      ComicSimple(
+        id: entry.id,
+        cover: entry.cover,
+        title: entry.title,
+        favouriteId: 0,
+        pageCount: entry.pageCount,
+      ),
+    );
+  }
+  return result;
+}
+
+List<ComicSimple> _sharedWorksToCompatibleComics(Iterable<SharedWork> works) {
+  final activeHost = _safeCurrentHost();
+  final result = <ComicSimple>[];
+  for (final work in works) {
+    if (work.sourceHost.isNotEmpty &&
+        !readingListHostsCompatible(work.sourceHost, activeHost)) {
+      continue;
+    }
+    result.add(
+      ComicSimple(id: work.id, cover: '', title: work.title, favouriteId: 0),
+    );
+  }
+  return result;
+}
+
+Future<String?> _showListNameDialog(
+  BuildContext context, {
+  required String title,
+  required String confirmLabel,
+  String initialValue = '',
+}) {
+  return showDialog<String>(
+    context: context,
+    builder: (dialogContext) => _ListNameDialog(
+      title: title,
+      confirmLabel: confirmLabel,
+      initialValue: initialValue,
+    ),
+  );
+}
+
+class _ListNameDialog extends StatefulWidget {
+  final String title;
+  final String confirmLabel;
+  final String initialValue;
+
+  const _ListNameDialog({
+    required this.title,
+    required this.confirmLabel,
+    required this.initialValue,
+  });
+
+  @override
+  State<_ListNameDialog> createState() => _ListNameDialogState();
+}
+
+class _ListNameDialogState extends State<_ListNameDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialValue);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        maxLength: ReadingListStore.maxNameLength,
+        decoration: InputDecoration(
+          labelText: '清单名称',
+          hintText: '输入清单名称',
+          errorText: _errorText,
+          border: const OutlineInputBorder(),
+          isDense: true,
+        ),
+        onChanged: (_) {
+          if (_errorText != null) {
+            setState(() {
+              _errorText = null;
+            });
+          }
+        },
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final trimmed = _controller.text.trim();
+            if (trimmed.isEmpty) {
+              setState(() {
+                _errorText = '列表名称不能为空';
+              });
+              return;
+            }
+            if (trimmed.length > ReadingListStore.maxNameLength) {
+              setState(() {
+                _errorText = '列表名称过长';
+              });
+              return;
+            }
+            Navigator.of(context).pop(trimmed);
+          },
+          child: Text(widget.confirmLabel),
+        ),
+      ],
+    );
+  }
+}
+
+Future<({int id, String title})?> _showAddWorkDialog(BuildContext context) {
+  return showDialog<({int id, String title})>(
+    context: context,
+    builder: (dialogContext) => const _AddWorkDialog(),
+  );
+}
+
+class _AddWorkDialog extends StatefulWidget {
+  const _AddWorkDialog();
+
+  @override
+  State<_AddWorkDialog> createState() => _AddWorkDialogState();
+}
+
+class _AddWorkDialogState extends State<_AddWorkDialog> {
+  final TextEditingController _idController = TextEditingController();
+  final TextEditingController _titleController = TextEditingController();
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _idController.dispose();
+    _titleController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('添加作品到清单'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _idController,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: '作品编号（数字 ID）',
+              hintText: '例如：12345',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            onChanged: (_) {
+              if (_errorText != null) {
+                setState(() {
+                  _errorText = null;
+                });
+              }
+            },
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _titleController,
+            decoration: InputDecoration(
+              labelText: '作品标题',
+              hintText: '输入作品标题',
+              errorText: _errorText,
+              border: const OutlineInputBorder(),
+              isDense: true,
+            ),
+            onChanged: (_) {
+              if (_errorText != null) {
+                setState(() {
+                  _errorText = null;
+                });
+              }
+            },
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final parsedId = int.tryParse(_idController.text.trim());
+            final title = _titleController.text.trim();
+            if (parsedId == null || parsedId <= 0) {
+              setState(() {
+                _errorText = '请输入有效的正整数作品编号';
+              });
+              return;
+            }
+            if (title.isEmpty) {
+              setState(() {
+                _errorText = '作品标题不能为空';
+              });
+              return;
+            }
+            Navigator.of(context).pop((id: parsedId, title: title));
+          },
+          child: const Text('添加'),
+        ),
+      ],
+    );
+  }
 }
 
 String? _formatReason(Object error) {
