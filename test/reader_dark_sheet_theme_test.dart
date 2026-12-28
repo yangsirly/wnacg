@@ -530,11 +530,36 @@ void main() {
           findsOneWidget,
         );
 
-        // 4. Zoom-start gating under fitScreen -> fitWidth.
+        // 4. Zoom-start gating under fitScreen (active while landscape zoom is on; disabled when off) -> fitWidth.
+        final landscapeZoomFinder = find.byKey(
+          const ValueKey<String>('reader_setting_landscape_zoom'),
+        );
         final zoomStartFinder = find.byKey(
           const ValueKey<String>('reader_setting_zoom_start'),
         );
         await scrollSheetTo(tester, zoomStartFinder);
+        expect(
+          tester
+              .widget<SegmentedButton<ReaderZoomStart>>(zoomStartFinder)
+              .onSelectionChanged,
+          isNotNull,
+        );
+        await tester.ensureVisible(landscapeZoomFinder);
+        await tester.pump();
+        await tester.tap(
+          find.descendant(
+            of: landscapeZoomFinder,
+            matching: find.byType(Switch),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () =>
+              tester
+                  .widget<SegmentedButton<ReaderZoomStart>>(zoomStartFinder)
+                  .onSelectionChanged ==
+              null,
+        );
         expect(
           tester
               .widget<SegmentedButton<ReaderZoomStart>>(zoomStartFinder)

@@ -20,6 +20,8 @@ import 'package:wnacg/configs/pager_view_mode.dart';
 import 'package:wnacg/configs/show_viewed_mark.dart';
 import 'package:wnacg/configs/themes.dart';
 import 'package:wnacg/screens/browser_screen.dart';
+import 'package:wnacg/screens/category_picker_sheet.dart'
+    show categoryPickerAllOptionKey, categoryPickerSheetKey;
 import 'package:wnacg/screens/components/feed_prefetch_controller.dart'
     show FeedVisibilityScope;
 import 'package:wnacg/screens/components/quick_resume.dart';
@@ -723,21 +725,17 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       await pumpUntil(
         tester,
-        () => find.byType(SimpleDialog).evaluate().isNotEmpty,
+        () => find.byKey(categoryPickerSheetKey).evaluate().isNotEmpty,
       );
-      await tester.tap(
-        find.descendant(
-          of: find.byType(SimpleDialog),
-          matching: find.text('全部漫画'),
-        ),
-      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(categoryPickerAllOptionKey));
       await tester.pump(const Duration(milliseconds: 300));
       await pumpUntil(
         tester,
         () => find
             .descendant(
               of: find.byType(AppBar),
-              matching: find.text('全部漫画'),
+              matching: find.text('更新'),
             )
             .evaluate()
             .isNotEmpty,

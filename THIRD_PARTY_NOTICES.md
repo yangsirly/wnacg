@@ -33,7 +33,6 @@
   - Android 匿名 JM 元数据查询使用 `io.github.jukomu:jmcomic-api`、`jmcomic-core` 与 `jmcomic-android-support` `v1.1.15`（MIT，Copyright (c) 2025 JUKOMU；上游：[JMComic-Api-Java](https://github.com/JUKOMU/JMComic-Api-Java)）。`webp-imageio` 已从 Android 运行依赖排除。传递运行依赖 `jsoup` `1.17.2` 与 `slf4j-api` / `slf4j-nop` `2.0.12` 为 MIT；`commons-lang3` `3.18.0`、OkHttp/Okio `4.12.0`/`3.6.0`、Gson `2.13.2`、Error Prone annotations `2.41.0`、Kotlin stdlib `1.8.21`/`1.9.10`、JetBrains annotations `13.0` 及 Android `desugar_jdk_libs_nio` `2.1.4` 为 Apache-2.0。MIT 文本、Commons Lang NOTICE 与共用 Apache-2.0 文本保留于 [`third_party/jm_metadata/`](third_party/jm_metadata/)，作为应用许可资源随包提供。`HongShi2333/jmcomic-next`（[上游](https://github.com/HongShi2333/jmcomic-next)，GPL-3.0）仅作集成参考，未复制其源码。
   - 初始提交曾误跟踪的旧 Gradle 构建诊断网页已从当前工作树移除，不再进入公开源码导出或运行产物（仅私有 Git 历史另行留存）。
 - **辅助脚本与 CI 打包工具（不打入 Android APK）**：
-  - [scripts/site_probe/pyproject.toml](scripts/site_probe/pyproject.toml) 与 [scripts/site_probe/uv.lock](scripts/site_probe/uv.lock) 声明了站点探测脚本的 Python 依赖（以 `patchright` 为主及其传递包）。
   - [.github/workflows/Build.yml](.github/workflows/Build.yml) 的 Linux 构建仅使用系统 `tar` 打包，不再下载外部 `appimagetool`。私有发布工作流仅在维护者显式配置固定 HTTPS 地址与 SHA-256 校验值并通过校验后，才在 Linux 发布任务中使用外部 `appimagetool`。该私有工作流不包含在公开源码包中。
 
 ## 4. 维护与对外分发前核查步骤

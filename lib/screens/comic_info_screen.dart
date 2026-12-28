@@ -62,6 +62,7 @@ import 'components/favorite_feedback_button.dart';
 import 'components/favorite_folder_picker.dart';
 import 'components/images.dart';
 import 'components/quick_resume.dart';
+import 'components/search_exclusion_template_sheet.dart';
 import 'components/series_detail_preview.dart';
 import 'download_info_screen.dart';
 import 'downloads_screen.dart';
@@ -734,6 +735,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
         comicId: comicId,
         metadata: DiscoverDetailMetadata(
           tags: info.comicInfo.tags,
+          title: widget.comicSimple.title,
           uploaderName: info.uploader.name,
           uploaderUid: info.uploader.uid ?? '',
           totalPages: info.comicInfo.pageCount,
@@ -5422,6 +5424,15 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
                   builder: (BuildContext context) {
                     return SearchScreen(initialExcludedTags: <String>[rawTag]);
                   },
+                ),
+              );
+            },
+            onAddToExclusionTemplate: (rawTag) {
+              unawaited(
+                showAddTagToExclusionTemplateDialog(
+                  context,
+                  tag: rawTag,
+                  displayLabel: ccConvert(rawTag),
                 ),
               );
             },

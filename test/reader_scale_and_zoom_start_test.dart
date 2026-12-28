@@ -167,6 +167,95 @@ void main() {
     );
 
     test(
+      'fitScreen with landscapeZoom zooms intact wide spreads to viewport height and respects zoomStart',
+      () {
+        const portraitViewport = Size(400, 800);
+        const landscapeViewport = Size(900, 500);
+        const wideImage = Size(1600, 800);
+        const portraitImage = Size(600, 900);
+
+        // Portrait viewport + wide image + landscapeZoom=true -> zooms to height (4.0x), LTR starts left (+600).
+        final wideLtr = computeReaderInitialTransform(
+          scaleType: ReaderScaleType.fitScreen,
+          zoomStart: ReaderZoomStart.automatic,
+          direction: ReaderDirection.leftToRight,
+          viewport: portraitViewport,
+          imageSize: wideImage,
+          maxScaleMultiplier: 6.0,
+          landscapeZoom: true,
+        );
+        expect(wideLtr.scaleMultiplier, closeTo(4.0, 1e-6));
+        expect(wideLtr.position.dx, closeTo(600.0, 1e-6));
+        expect(wideLtr.position.dy, closeTo(0.0, 1e-6));
+
+        // RTL automatic aligns to right edge (-600).
+        final wideRtl = computeReaderInitialTransform(
+          scaleType: ReaderScaleType.fitScreen,
+          zoomStart: ReaderZoomStart.automatic,
+          direction: ReaderDirection.rightToLeft,
+          viewport: portraitViewport,
+          imageSize: wideImage,
+          maxScaleMultiplier: 6.0,
+          landscapeZoom: true,
+        );
+        expect(wideRtl.scaleMultiplier, closeTo(4.0, 1e-6));
+        expect(wideRtl.position.dx, closeTo(-600.0, 1e-6));
+
+        // Center zoomStart aligns to 0.
+        final wideCenter = computeReaderInitialTransform(
+          scaleType: ReaderScaleType.fitScreen,
+          zoomStart: ReaderZoomStart.center,
+          direction: ReaderDirection.rightToLeft,
+          viewport: portraitViewport,
+          imageSize: wideImage,
+          maxScaleMultiplier: 6.0,
+          landscapeZoom: true,
+        );
+        expect(wideCenter.scaleMultiplier, closeTo(4.0, 1e-6));
+        expect(wideCenter.position.dx, closeTo(0.0, 1e-6));
+
+        // landscapeZoom=false keeps wide image at 1.0x centered.
+        final wideDisabled = computeReaderInitialTransform(
+          scaleType: ReaderScaleType.fitScreen,
+          zoomStart: ReaderZoomStart.automatic,
+          direction: ReaderDirection.leftToRight,
+          viewport: portraitViewport,
+          imageSize: wideImage,
+          maxScaleMultiplier: 6.0,
+          landscapeZoom: false,
+        );
+        expect(wideDisabled.scaleMultiplier, closeTo(1.0, 1e-6));
+        expect(wideDisabled.position, Offset.zero);
+
+        // Portrait image is unaffected even when landscapeZoom=true.
+        final portraitPage = computeReaderInitialTransform(
+          scaleType: ReaderScaleType.fitScreen,
+          zoomStart: ReaderZoomStart.automatic,
+          direction: ReaderDirection.leftToRight,
+          viewport: portraitViewport,
+          imageSize: portraitImage,
+          maxScaleMultiplier: 6.0,
+          landscapeZoom: true,
+        );
+        expect(portraitPage.scaleMultiplier, closeTo(1.0, 1e-6));
+        expect(portraitPage.position, Offset.zero);
+
+        // Landscape viewport is a no-op (does not over-zoom wide image).
+        final landscapeVp = computeReaderInitialTransform(
+          scaleType: ReaderScaleType.fitScreen,
+          zoomStart: ReaderZoomStart.automatic,
+          direction: ReaderDirection.leftToRight,
+          viewport: landscapeViewport,
+          imageSize: wideImage,
+          maxScaleMultiplier: 6.0,
+          landscapeZoom: true,
+        );
+        expect(landscapeVp.scaleMultiplier, closeTo(1.0, 1e-6));
+        expect(landscapeVp.position, Offset.zero);
+      },
+    );
+
+    test(
       'computeReaderNextPanOffset returns null when unzoomed or invalid',
       () {
         const viewport = Size(400, 800);
@@ -463,7 +552,7 @@ void main() {
     });
 
     testWidgets(
-      'gates global readerZoomStartSetting on readerScaleTypeNotifier with inline reason',
+      'gates global readerZoomStartSetting on readerScaleTypeNotifier and readerLandscapeZoomNotifier with inline reason',
       (tester) async {
         resetReaderScaleConfigForTest();
         await tester.pumpWidget(
@@ -472,6 +561,7 @@ void main() {
               body: ListView(
                 children: <Widget>[
                   readerScaleTypeSetting(),
+                  readerLandscapeZoomSetting(),
                   readerZoomStartSetting(),
                 ],
               ),
@@ -482,7 +572,15 @@ void main() {
         final tileFinder = find.byKey(
           const ValueKey<String>('settings_reader_zoom_start'),
         );
+        // Default fitScreen + readerLandscapeZoom=true keeps zoomStart enabled.
         var tile = tester.widget<ListTile>(tileFinder);
+        expect(tile.enabled, isTrue);
+        expect(tile.onTap, isNotNull);
+
+        // Turning off readerLandscapeZoom disables zoomStart in fitScreen.
+        readerLandscapeZoomNotifier.value = false;
+        await tester.pump();
+        tile = tester.widget<ListTile>(tileFinder);
         expect(tile.enabled, isFalse);
         expect(tile.onTap, isNull);
         expect(
@@ -490,7 +588,8 @@ void main() {
           findsOneWidget,
         );
 
-        // Switching to stretch keeps tile disabled with updated reason.
+        // Switching to stretch keeps tile disabled even if landscapeZoom is true.
+        readerLandscapeZoomNotifier.value = true;
         readerScaleTypeNotifier.value = ReaderScaleType.stretch;
         await tester.pump();
         tile = tester.widget<ListTile>(tileFinder);
@@ -501,7 +600,8 @@ void main() {
           findsOneWidget,
         );
 
-        // Switching to fitWidth immediately enables tile and hides inactive reason.
+        // Switching to fitWidth/fitHeight/smartFit/originalSize enables tile even with landscapeZoom off.
+        readerLandscapeZoomNotifier.value = false;
         for (final activeType in const <ReaderScaleType>[
           ReaderScaleType.fitWidth,
           ReaderScaleType.fitHeight,

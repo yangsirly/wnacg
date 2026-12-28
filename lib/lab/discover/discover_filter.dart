@@ -42,46 +42,97 @@ class DiscoverDetailMetadata {
   }
 }
 
+/// Distinct consumers that can register metadata indexing demand on
+/// [DiscoverFilterMetadataIndex] without overwriting each other's state.
+enum DiscoverMetadataDemandConsumer {
+  /// Ranking-weight / bridged Reading Preferences demand registered by
+  /// `DiscoverScreen`.
+  discoverBridgedPreferences,
+
+  /// Bridged Reading Preferences filtering demand registered by
+  /// `FeedExclusionController`.
+  feedExclusionBridged,
+
+  /// Discover exclusion/keep-exception bridge demand registered by
+  /// `DiscoverExclusionBridge`.
+  discoverExclusionBridge,
+}
+
 /// Opt-in, origin-scoped RAM index, at most 300 entries by default. No fetches,
 /// disk writes, title parsing, or asset loading. All supplied lists are copied.
 class DiscoverFilterMetadataIndex {
   final int maxEntries;
   final LinkedHashMap<String, DiscoverDetailMetadata> _entries =
       LinkedHashMap<String, DiscoverDetailMetadata>();
-  final Map<DiscoverSource, bool> _needsMetadata = <DiscoverSource, bool>{};
-  bool _bridgedNeedsMetadata = false;
-  bool _discoverBridgeNeedsMetadata = false;
+  final Map<DiscoverSource, bool> _discoverSourceNeedsMetadata =
+      <DiscoverSource, bool>{};
+  final Map<DiscoverSource, bool> _feedSourceNeedsMetadata =
+      <DiscoverSource, bool>{};
+  final Map<DiscoverMetadataDemandConsumer, bool> _consumerNeedsMetadata =
+      <DiscoverMetadataDemandConsumer, bool>{};
 
   DiscoverFilterMetadataIndex({this.maxEntries = 300}) : assert(maxEntries > 0);
 
+  static bool rulesNeedMetadata(DiscoverRuleSet rules) => rules.rules.any(
+    (rule) =>
+        rule.target == DiscoverRuleTarget.tag ||
+        rule.target == DiscoverRuleTarget.uploader ||
+        rule.target == DiscoverRuleTarget.completed,
+  );
+
   bool get needsMetadata =>
-      _bridgedNeedsMetadata ||
-      _discoverBridgeNeedsMetadata ||
-      _needsMetadata.values.any((value) => value);
+      _discoverSourceNeedsMetadata.values.any((value) => value) ||
+      _feedSourceNeedsMetadata.values.any((value) => value) ||
+      _consumerNeedsMetadata.values.any((value) => value);
   int get length => _entries.length;
 
+  /// Updates `DiscoverScreen`'s per-source metadata demand slot.
   void setRules(DiscoverSource source, DiscoverRuleSet rules) {
-    _needsMetadata[source] = rules.rules.any(
-      (rule) =>
-          rule.target == DiscoverRuleTarget.tag ||
-          rule.target == DiscoverRuleTarget.uploader ||
-          rule.target == DiscoverRuleTarget.completed,
-    );
+    _discoverSourceNeedsMetadata[source] = rulesNeedMetadata(rules);
     if (!needsMetadata) _entries.clear();
   }
 
-  /// Marks whether bridged Recommend tag exclusions or tag weights require
-  /// local detail tag indexing.
-  void setBridgedNeedsMetadata(bool value) {
-    _bridgedNeedsMetadata = value;
+  /// Updates `FeedExclusionController`'s per-source metadata demand slot
+  /// without overwriting `DiscoverScreen`'s rules.
+  void setFeedExclusionRules(DiscoverSource source, DiscoverRuleSet rules) {
+    _feedSourceNeedsMetadata[source] = rulesNeedMetadata(rules);
     if (!needsMetadata) _entries.clear();
+  }
+
+  /// Updates the metadata demand slot for a specific [consumer].
+  void setConsumerNeedsMetadata(
+    DiscoverMetadataDemandConsumer consumer,
+    bool value,
+  ) {
+    _consumerNeedsMetadata[consumer] = value;
+    if (!needsMetadata) _entries.clear();
+  }
+
+  /// Marks whether `DiscoverScreen`'s bridged Recommend tag exclusions or
+  /// ranking tag weights require local detail tag indexing.
+  void setBridgedNeedsMetadata(bool value) {
+    setConsumerNeedsMetadata(
+      DiscoverMetadataDemandConsumer.discoverBridgedPreferences,
+      value,
+    );
+  }
+
+  /// Marks whether `FeedExclusionController`'s bridged Recommend tag
+  /// exclusions require local detail tag indexing.
+  void setFeedExclusionBridgedNeedsMetadata(bool value) {
+    setConsumerNeedsMetadata(
+      DiscoverMetadataDemandConsumer.feedExclusionBridged,
+      value,
+    );
   }
 
   /// Marks whether bridged Discover exclusion or keep-exception rules (loaded
   /// for Recommend discovery) require local detail metadata indexing.
   void setDiscoverBridgeNeedsMetadata(bool value) {
-    _discoverBridgeNeedsMetadata = value;
-    if (!needsMetadata) _entries.clear();
+    setConsumerNeedsMetadata(
+      DiscoverMetadataDemandConsumer.discoverExclusionBridge,
+      value,
+    );
   }
 
   /// Only call with details already fetched for another user action. Hydrate
@@ -122,9 +173,9 @@ class DiscoverFilterMetadataIndex {
 
   void clear() {
     _entries.clear();
-    _needsMetadata.clear();
-    _bridgedNeedsMetadata = false;
-    _discoverBridgeNeedsMetadata = false;
+    _discoverSourceNeedsMetadata.clear();
+    _feedSourceNeedsMetadata.clear();
+    _consumerNeedsMetadata.clear();
   }
 }
 

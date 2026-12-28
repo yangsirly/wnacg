@@ -623,9 +623,16 @@ void main() {
         await tester.tap(find.byTooltip('更多'));
         await _pumpUntil(
           tester,
-          () => find.byType(ListView).evaluate().isNotEmpty,
+          () => find
+              .byKey(const ValueKey<String>('reader_setting_tab_controls'))
+              .evaluate()
+              .isNotEmpty,
         );
         await tester.pump(const Duration(seconds: 1));
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_setting_tab_controls')),
+        );
+        await tester.pumpAndSettle();
 
         // 1. Multi-step drag on 按距离翻页长度: 0 DB writes mid-drag, 1 write on release.
         final scrollSlider = await scrollToSlider(tester, '按距离翻页长度');

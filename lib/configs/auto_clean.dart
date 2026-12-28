@@ -7,6 +7,7 @@ import '../basic/methods.dart';
 
 const _propertyName = "auto_clean";
 const _lastCleanPropertyName = "auto_clean_last_at";
+const int _neverAutoCleanMs = 0;
 const int _defaultAutoCleanMs = 1000 * 3600 * 24 * 7;
 const int _startupCleanCooldownMs = 1000 * 3600 * 12;
 
@@ -21,11 +22,12 @@ Map<String, String> _nameMap(BuildContext context) => {
   (1000 * 3600 * 24 * 7).toString(): "一周",
   (1000 * 3600 * 24 * 30).toString(): "一月",
   (1000 * 3600 * 24 * 30 * 12).toString(): "一年",
+  "$_neverAutoCleanMs": "永不自动清理",
 };
 
 int _parseAutoCleanMs(String raw) {
   final parsed = int.tryParse(raw.trim());
-  if (parsed == null || parsed <= 0) {
+  if (parsed == null || parsed < 0) {
     return _defaultAutoCleanMs;
   }
   return parsed;
@@ -45,14 +47,15 @@ Future<void> initAutoCleanConfig() async {
   }
   final expireMs = _parseAutoCleanMs(saved);
   autoClean = "$expireMs";
-  cache.configureAutoCleanExpireMs(expireMs);
+  cache.configureAutoCleanExpireMs(expireMs <= 0 ? null : expireMs);
 }
 
 /// Runs a single bounded, interruptible cache expiration pass when due.
 ///
-/// Skips disk scanning when a full cleanup already succeeded within the
-/// cooldown window (12 hours, capped by the configured retention window) unless
-/// [force] is true. Returns `true` only when a full bounded pass completed.
+/// Skips disk scanning when automatic cleanup is disabled (`0`), or when a full
+/// cleanup already succeeded within the cooldown window (12 hours, capped by
+/// the configured retention window) unless [force] is true. Returns `true` only
+/// when a full bounded pass completed.
 Future<bool> runStartupAutoCleanIfDue({
   bool force = false,
   int? batchSize,
@@ -60,6 +63,10 @@ Future<bool> runStartupAutoCleanIfDue({
 }) {
   final startGeneration = _autoCleanSettingGeneration;
   final expireMs = _parseAutoCleanMs(autoClean);
+  if (expireMs <= 0) {
+    cache.configureAutoCleanExpireMs(null);
+    return Future<bool>.value(false);
+  }
   late final Future<bool> run;
   run =
       _runStartupAutoCleanIfDueInternal(
@@ -86,6 +93,10 @@ Future<bool> _runStartupAutoCleanIfDueInternal({
 }) async {
   bool generationMatches() => _autoCleanSettingGeneration == startGeneration;
   if (!generationMatches()) {
+    return false;
+  }
+  if (expireMs <= 0) {
+    cache.configureAutoCleanExpireMs(null);
     return false;
   }
   cache.configureAutoCleanExpireMs(expireMs);
@@ -129,7 +140,8 @@ String autoCleanName(BuildContext context) {
 
 /// Persists a new cache retention setting, updates read-time expiry
 /// immediately, and clears cooldown + triggers bounded disk cleanup when the
-/// retention period is shortened.
+/// retention period is shortened (including switching from Never to a finite
+/// window). Switching to Never (`0`) cancels any active sweep.
 Future<void> applyAutoCleanSetting(
   String value, {
   bool triggerCleanupIfShortened = true,
@@ -149,8 +161,11 @@ Future<void> applyAutoCleanSetting(
     return;
   }
   autoClean = normalized;
-  cache.configureAutoCleanExpireMs(nextExpireMs);
-  if (nextExpireMs < previousExpireMs) {
+  cache.configureAutoCleanExpireMs(nextExpireMs <= 0 ? null : nextExpireMs);
+  final bool shortened =
+      nextExpireMs > 0 &&
+      (previousExpireMs <= 0 || nextExpireMs < previousExpireMs);
+  if (shortened) {
     await methods.saveProperty(k: _lastCleanPropertyName, v: "");
     if (generation != _autoCleanSettingGeneration) {
       return;
@@ -173,6 +188,7 @@ Future<void> chooseAutoClean(BuildContext context) async {
     title: "图片缓存自动清理",
     values: _nameMap(context).map((key, value) => MapEntry(value, key)),
     currentValue: autoClean,
+    tips: "选择“永不自动清理”后，图片缓存仍受上方图片缓存上限控制",
   );
   if (choose != null) {
     await applyAutoCleanSetting(choose);

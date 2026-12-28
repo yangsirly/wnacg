@@ -48,4 +48,72 @@ class AndroidPlatformHelpersTest {
         assertEquals(1, AndroidPlatformHelpers.resolveDisplayCutoutMode(true, 1, 2))
         assertEquals(2, AndroidPlatformHelpers.resolveDisplayCutoutMode(false, 1, 2))
     }
+
+    @Test
+    fun buildDownloadVolumeMaps_deduplicatesFiltersUnmountedAndLabelsVolumes() {
+        val maps = AndroidPlatformHelpers.buildDownloadVolumeMaps(
+            listOf(
+                AndroidPlatformHelpers.StorageVolumeCandidate(
+                    canonicalPath = "/data/user/0/opensource.wnacg/files",
+                    isInternal = true,
+                    isRemovable = false,
+                    isEmulated = false,
+                    mounted = true,
+                    writable = true,
+                    totalBytes = 64_000_000_000L,
+                    availableBytes = 12_000_000_000L,
+                ),
+                AndroidPlatformHelpers.StorageVolumeCandidate(
+                    canonicalPath = "/data/user/0/opensource.wnacg/files",
+                    isInternal = true,
+                    isRemovable = false,
+                    isEmulated = false,
+                    mounted = true,
+                    writable = true,
+                    totalBytes = 64_000_000_000L,
+                    availableBytes = 12_000_000_000L,
+                ),
+                AndroidPlatformHelpers.StorageVolumeCandidate(
+                    canonicalPath = "/storage/unmounted/Android/data/opensource.wnacg/files",
+                    isInternal = false,
+                    isRemovable = true,
+                    isEmulated = false,
+                    mounted = false,
+                    writable = false,
+                    totalBytes = 128_000_000_000L,
+                    availableBytes = 80_000_000_000L,
+                ),
+                AndroidPlatformHelpers.StorageVolumeCandidate(
+                    canonicalPath = "/storage/ABCD-1234/Android/data/opensource.wnacg/files",
+                    isInternal = false,
+                    isRemovable = true,
+                    isEmulated = false,
+                    mounted = true,
+                    writable = true,
+                    totalBytes = 128_000_000_000L,
+                    availableBytes = 80_000_000_000L,
+                    systemDescription = null,
+                ),
+                AndroidPlatformHelpers.StorageVolumeCandidate(
+                    canonicalPath = "/storage/EFGH-5678/Android/data/opensource.wnacg/files",
+                    isInternal = false,
+                    isRemovable = true,
+                    isEmulated = false,
+                    mounted = true,
+                    writable = false,
+                    totalBytes = 32_000_000_000L,
+                    availableBytes = 4_000_000_000L,
+                    systemDescription = "SanDisk SD",
+                ),
+            ),
+        )
+        assertEquals(3, maps.size)
+        assertEquals("内部存储", maps[0]["label"])
+        assertEquals(true, maps[0]["isInternal"])
+        assertEquals("SD 卡", maps[1]["label"])
+        assertEquals(true, maps[1]["writable"])
+        assertEquals(true, maps[1]["isRemovable"])
+        assertEquals("SanDisk SD", maps[2]["label"])
+        assertEquals(false, maps[2]["writable"])
+    }
 }

@@ -104,7 +104,7 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          expect(find.byKey(labRecommendEntryKey), findsNothing);
+          expect(find.byKey(const Key('LAB_RECOMMEND_ENTRY')), findsNothing);
           final creatorFinder = find.byKey(labCreatorWatchEntryKey);
           final switchFinder = find.byKey(labDiscoverSwitchKey);
           final discoverFinder = find.byKey(labDiscoverEntryKey);

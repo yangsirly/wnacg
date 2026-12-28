@@ -90,12 +90,7 @@ void main() {
 
         // Empty incoming title/cover should preserve existing stored metadata.
         await saveViewInfo(
-          const ComicSimple(
-            id: 10,
-            cover: '',
-            title: '',
-            favouriteId: 88,
-          ),
+          const ComicSimple(id: 10, cover: '', title: '', favouriteId: 88),
         );
         final pageBeforeRestart = await fetchHistory(1);
         expect(pageBeforeRestart.comics, hasLength(1));
@@ -120,19 +115,18 @@ void main() {
         await updateViewLog(20, 6);
         expect(await loadViewLog(20), 6);
         expect(await hasViewLog(20), isTrue);
-        expect(
-          (await fetchHistory(1)).comics.map((e) => e.id).toList(),
-          <int>[10],
-        );
+        expect((await fetchHistory(1)).comics.map((e) => e.id).toList(), <int>[
+          10,
+        ]);
 
         // Later opening online info for comic 20 promotes it into history
         // while preserving last_page = 6.
         await saveViewInfo(makeComic(20, title: 'Downloaded Comic'));
         expect(await loadViewLog(20), 6);
-        expect(
-          (await fetchHistory(1)).comics.map((e) => e.id).toSet(),
-          <int>{10, 20},
-        );
+        expect((await fetchHistory(1)).comics.map((e) => e.id).toSet(), <int>{
+          10,
+          20,
+        });
 
         // Verify persistence across close and reopen.
         await closeStorage();
@@ -204,10 +198,7 @@ void main() {
         await saveChapterProgress(201, 25);
         expect(await loadViewLog(201), 25);
         final history2 = await fetchHistory(1);
-        expect(
-          history2.comics,
-          <ComicSimple>[series, standaloneChapter],
-        );
+        expect(history2.comics, <ComicSimple>[series, standaloneChapter]);
 
         // Opening chapter 102 directly later promotes it into history while
         // preserving its previously saved progress (last_page = 12).
@@ -215,10 +206,7 @@ void main() {
         await saveViewInfo(promotedChapter);
         expect(await loadViewLog(102), 12);
         final history3 = await fetchHistory(1);
-        expect(
-          history3.comics.map((e) => e.id).toSet(),
-          <int>{100, 102, 201},
-        );
+        expect(history3.comics.map((e) => e.id).toSet(), <int>{100, 102, 201});
       },
     );
 
@@ -368,10 +356,9 @@ void main() {
         expect(await loadViewLog(2), 11);
         expect(await hasViewLog(4), isTrue);
         expect(await loadViewLog(4), 15);
-        expect(
-          (await fetchHistory(1)).comics.map((e) => e.id).toList(),
-          <int>[2],
-        );
+        expect((await fetchHistory(1)).comics.map((e) => e.id).toList(), <int>[
+          2,
+        ]);
 
         // Verify real UI retention option: 1 week in milliseconds.
         const oneWeekMs = 1000 * 3600 * 24 * 7;
@@ -477,16 +464,18 @@ void main() {
           'properties',
           columns: const <String>['k'],
         );
-        final remainingKeys =
-            remainingRows.map((row) => row['k'] as String).toSet();
+        final remainingKeys = remainingRows
+            .map((row) => row['k'] as String)
+            .toSet();
 
         expect(
           remainingKeys.contains('reader_position52:10:webtoon:vertical'),
           isFalse,
         );
         expect(
-          remainingKeys
-              .contains('reader_position52:10:webToonFreeZoom:vertical'),
+          remainingKeys.contains(
+            'reader_position52:10:webToonFreeZoom:vertical',
+          ),
           isFalse,
         );
         expect(
@@ -544,9 +533,11 @@ void main() {
               <Object?>['reader_position52:$id:webToonFreeZoom:vertical', 'v2'],
             );
           }
-          for (var id = expiredCount + 1;
-              id <= expiredCount + freshCount;
-              id++) {
+          for (
+            var id = expiredCount + 1;
+            id <= expiredCount + freshCount;
+            id++
+          ) {
             batch.insert('view_log', <String, Object?>{
               'comic_id': id,
               'title': 'Fresh $id',
@@ -588,8 +579,9 @@ void main() {
             'reader_position52;',
           ],
         );
-        final remainingKeys =
-            remainingProps.map((row) => row['k'] as String).toSet();
+        final remainingKeys = remainingProps
+            .map((row) => row['k'] as String)
+            .toSet();
 
         // Only the 30 fresh keys + 1 orphan + 1 malformed key should remain.
         expect(remainingKeys, hasLength(freshCount + 2));
@@ -598,8 +590,9 @@ void main() {
           isFalse,
         );
         expect(
-          remainingKeys
-              .contains('reader_position52:$expiredCount:webToonFreeZoom:vertical'),
+          remainingKeys.contains(
+            'reader_position52:$expiredCount:webToonFreeZoom:vertical',
+          ),
           isFalse,
         );
         expect(
@@ -665,10 +658,7 @@ void main() {
 
         // Spot-check single-item hasViewLog consistency.
         for (final sampleId in <int>[1, 2, 250, 500, 750, 999, 1000, 1250]) {
-          expect(
-            await hasViewLog(sampleId),
-            result[sampleId.toString()],
-          );
+          expect(await hasViewLog(sampleId), result[sampleId.toString()]);
         }
       },
     );
@@ -697,10 +687,9 @@ void main() {
         expect(await loadViewLog(2), 8);
         expect(await hasViewLog(3), isTrue);
         expect(await loadViewLog(3), 12);
-        expect(
-          (await fetchHistory(1)).comics.map((e) => e.id).toList(),
-          <int>[2],
-        );
+        expect((await fetchHistory(1)).comics.map((e) => e.id).toList(), <int>[
+          2,
+        ]);
 
         // Clearing all history removes both history and chapter progress.
         await clearHistory();
@@ -731,6 +720,169 @@ void main() {
         final page2 = await fetchHistory(2);
         expect(page1.maxPage, 2);
         expect(page1.comics.length + page2.comics.length, count);
+      },
+    );
+
+    test(
+      'clearHistoryInRange deletes only entries in the requested time window and cleans reader positions',
+      () async {
+        await expectLater(
+          clearHistoryInRange(newerThanMs: 1),
+          throwsStateError,
+        );
+
+        final root = await createTempRoot('clear_range_');
+        await initStorage(root: root.path);
+
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        final hourMs = const Duration(hours: 1).inMilliseconds;
+        final dayMs = const Duration(days: 1).inMilliseconds;
+
+        await saveViewInfo(makeComic(1, title: 'Within 24h'));
+        await updateViewLog(1, 3);
+        await saveReaderPosition(1, 3, 'webtoon', 'topToBottom', '0.25');
+
+        await saveViewInfo(makeComic(2, title: '3 days ago'));
+        await updateViewLog(2, 5);
+        await saveReaderPosition(2, 5, 'webtoon', 'topToBottom', '0.50');
+
+        await saveViewInfo(makeComic(3, title: '15 days ago'));
+        await updateViewLog(3, 7);
+        await saveReaderPosition(3, 7, 'webtoon', 'topToBottom', '0.75');
+
+        await saveViewInfo(makeComic(4, title: '45 days ago'));
+        await updateViewLog(4, 9);
+        await saveReaderPosition(4, 9, 'webtoon', 'topToBottom', '0.90');
+
+        await db.update(
+          'view_log',
+          <String, Object?>{'viewed_at': nowMs - 2 * hourMs},
+          where: 'comic_id = ?',
+          whereArgs: <Object?>[1],
+        );
+        await db.update(
+          'view_log',
+          <String, Object?>{'viewed_at': nowMs - 3 * dayMs},
+          where: 'comic_id = ?',
+          whereArgs: <Object?>[2],
+        );
+        await db.update(
+          'view_log',
+          <String, Object?>{'viewed_at': nowMs - 15 * dayMs},
+          where: 'comic_id = ?',
+          whereArgs: <Object?>[3],
+        );
+        await db.update(
+          'view_log',
+          <String, Object?>{'viewed_at': nowMs - 45 * dayMs},
+          where: 'comic_id = ?',
+          whereArgs: <Object?>[4],
+        );
+
+        // Inverted window is a safe no-op.
+        expect(
+          await clearHistoryInRange(newerThanMs: nowMs, olderThanMs: nowMs),
+          0,
+        );
+
+        // Delete last 24 hours -> removes comic #1 and its reader position only.
+        final deleted24h = await clearHistoryInRange(
+          newerThanMs: nowMs - 24 * hourMs,
+        );
+        expect(deleted24h, 1);
+        expect(await hasViewLog(1), isFalse);
+        expect(
+          await loadReaderPosition(1, 3, 'webtoon', 'topToBottom'),
+          isEmpty,
+        );
+        expect(await hasViewLog(2), isTrue);
+        expect(await hasViewLog(3), isTrue);
+        expect(await hasViewLog(4), isTrue);
+
+        // Delete older than 30 days -> removes comic #4 and its reader position only.
+        final deleted30d = await clearHistoryInRange(
+          olderThanMs: nowMs - 30 * dayMs,
+        );
+        expect(deleted30d, 1);
+        expect(await hasViewLog(4), isFalse);
+        expect(
+          await loadReaderPosition(4, 9, 'webtoon', 'topToBottom'),
+          isEmpty,
+        );
+        expect(await hasViewLog(2), isTrue);
+        expect(await hasViewLog(3), isTrue);
+        expect(
+          await loadReaderPosition(2, 5, 'webtoon', 'topToBottom'),
+          '0.50',
+        );
+
+        // Delete last 7 days -> removes comic #2, keeps comic #3.
+        final deleted7d = await clearHistoryInRange(
+          newerThanMs: nowMs - 7 * dayMs,
+        );
+        expect(deleted7d, 1);
+        expect(await hasViewLog(2), isFalse);
+        expect(await hasViewLog(3), isTrue);
+        expect(
+          await loadReaderPosition(3, 7, 'webtoon', 'topToBottom'),
+          '0.75',
+        );
+
+        // Unbounded range clears remaining entries.
+        final deletedAll = await clearHistoryInRange();
+        expect(deletedAll, 1);
+        expect(await hasViewLog(3), isFalse);
+      },
+    );
+
+    test(
+      'loadHistoryEntrySnapshot and restoreHistoryEntrySnapshot restore deleted row and guard against overwriting newer sessions',
+      () async {
+        final root = await createTempRoot('snapshot_restore_');
+        await initStorage(root: root.path);
+
+        await saveViewInfo(
+          makeComic(77, title: 'Snapshot Comic', favouriteId: 9),
+        );
+        await updateViewLog(77, 12);
+        await saveReaderPosition(77, 12, 'webtoon', 'topToBottom', '0.42');
+
+        final snapshot = await loadHistoryEntrySnapshot(77);
+        expect(snapshot, isNotNull);
+        expect(snapshot!.comicId, 77);
+        expect(snapshot.title, 'Snapshot Comic');
+        expect(snapshot.favouriteId, 9);
+        expect(snapshot.lastPage, 12);
+        expect(snapshot.readerPositions, isNotEmpty);
+
+        // Delete and restore -> row and reader position return intact.
+        await clearHistoryById(77);
+        expect(await hasViewLog(77), isFalse);
+        expect(
+          await loadReaderPosition(77, 12, 'webtoon', 'topToBottom'),
+          isEmpty,
+        );
+
+        final restored = await restoreHistoryEntrySnapshot(snapshot);
+        expect(restored, isTrue);
+        expect(await hasViewLog(77), isTrue);
+        expect(await loadViewLog(77), 12);
+        expect(
+          await loadReaderPosition(77, 12, 'webtoon', 'topToBottom'),
+          '0.42',
+        );
+
+        // Delete again, then simulate user opening the comic in a newer session
+        // before tapping Undo -> restore must NOT overwrite the newer session.
+        await clearHistoryById(77);
+        await saveViewInfo(makeComic(77, title: 'Newer Session Title'));
+        await updateViewLog(77, 25);
+
+        final skipped = await restoreHistoryEntrySnapshot(snapshot);
+        expect(skipped, isFalse);
+        expect(await loadViewLog(77), 25);
+        final page = await fetchHistory(1);
+        expect(page.comics.single.title, 'Newer Session Title');
       },
     );
   });

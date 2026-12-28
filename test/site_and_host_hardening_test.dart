@@ -712,6 +712,9 @@ void main() {
           (u) => u.host == 'www.wnacg.site' && u.queryParameters['p'] == '3',
         );
         expect(bPage3Req.queryParameters['c'], 'cursor_b_p3');
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 11));
       },
     );
 

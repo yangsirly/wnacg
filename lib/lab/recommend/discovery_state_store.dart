@@ -14,7 +14,17 @@ import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
 import 'package:wnacg/basic/serial_async_queue.dart';
 import 'package:wnacg/backend/account.dart' as account;
 
+import 'discovery_state_codec.dart';
 import 'recommend_store.dart';
+
+export 'discovery_state_codec.dart'
+    show
+        defaultDiscoveryTombstoneRetentionMs,
+        discoveryStateSchemaVersion,
+        isValidDiscoveryStateMap,
+        maxDiscoveryDismissedIds,
+        maxDiscoverySeenIds,
+        mergeDiscoveryStateMaps;
 
 /// Isolated `properties` KV key for persistent discovery seen/dismissed IDs.
 const String labDiscoveryStatePropertyKey = 'lab_discovery_state_v1';
@@ -42,13 +52,7 @@ String discoveryWideModeStorageKeyForScope(String? verifiedAccountScope) {
   return '${labDiscoveryWideModePropertyKey}_$scopeId';
 }
 
-const int _discoveryStateSchemaVersion = 1;
-
-/// Maximum number of previously seen candidate IDs retained locally.
-const int maxDiscoverySeenIds = 1000;
-
-/// Maximum number of user-dismissed candidate IDs retained locally.
-const int maxDiscoveryDismissedIds = 500;
+const int _discoveryStateSchemaVersion = discoveryStateSchemaVersion;
 
 /// Immutable snapshot of persistent cross-session discovery candidate state.
 class DiscoveryPersistentState {
@@ -408,43 +412,10 @@ class DiscoveryStateStore {
 
 int _defaultDiscoveryNowMs() => DateTime.now().millisecondsSinceEpoch;
 
-Map<int, int> _parseStampMap(Object? raw) {
-  if (raw is! Map) {
-    return const <int, int>{};
-  }
-  final out = <int, int>{};
-  for (final entry in raw.entries) {
-    final id = int.tryParse(entry.key.toString());
-    final at = entry.value is int ? entry.value as int : null;
-    if (id != null && id > 0 && at != null && at > 0) {
-      out[id] = at;
-    }
-  }
-  return out;
-}
+Map<int, int> _parseStampMap(Object? raw) => parseDiscoveryStampIntMap(raw);
 
-Map<int, int> _sanitizeStampMap(Map<int, int> raw, int cap) {
-  if (cap <= 0 || raw.isEmpty) {
-    return const <int, int>{};
-  }
-  final entries = <MapEntry<int, int>>[
-    for (final entry in raw.entries)
-      if (entry.key > 0 && entry.value > 0) entry,
-  ];
-  if (entries.length <= cap) {
-    return <int, int>{for (final entry in entries) entry.key: entry.value};
-  }
-  entries.sort((a, b) {
-    final cmp = b.value.compareTo(a.value);
-    if (cmp != 0) {
-      return cmp;
-    }
-    return a.key.compareTo(b.key);
-  });
-  return <int, int>{
-    for (final entry in entries.take(cap)) entry.key: entry.value,
-  };
-}
+Map<int, int> _sanitizeStampMap(Map<int, int> raw, int cap) =>
+    sanitizeDiscoveryStampIntMap(raw, cap);
 
 List<int> _sanitizeBounded(Iterable<int> ids, int cap) {
   if (cap <= 0) {

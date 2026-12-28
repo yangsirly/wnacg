@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/downloads.dart' as downloads_backend;
 import 'package:wnacg/backend/history.dart' as history;
+import 'package:wnacg/backend/jm_id_lookup.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/entities.dart';
@@ -74,7 +75,7 @@ void main() {
         store.toggleReadLater(30, titleSnapshot: '作品三十'),
       ]);
 
-      final loaded = await store.loadMarkers();
+      final loaded = (await store.inspectMarkers()).markers;
       expect(loaded.keys.toSet(), <int>{10, 20, 30});
       expect(loaded[10]!.titleSnapshot, '作品十');
       expect(loaded[20]!.titleSnapshot, '作品二十');
@@ -104,7 +105,7 @@ void main() {
           '{"v":1,"items":{"5":{"rl":true,"tags":["老标签"],"at":1700000000000}}}';
 
       final store = ShelfMarkerStore(kv: kv, nowMs: () => 1734200001000);
-      final legacyLoaded = await store.loadMarkers();
+      final legacyLoaded = (await store.inspectMarkers()).markers;
       expect(legacyLoaded[5]?.readLater, isTrue);
       expect(legacyLoaded[5]?.effectiveLaterAddedAt, 1700000000000);
       expect(legacyLoaded[5]?.tags, <String>['老标签']);
@@ -115,7 +116,7 @@ void main() {
       final removeRes = await store.setReadLaterDetailed(9, false);
 
       expect(removeRes.isLater, isFalse);
-      final afterRemove = await store.loadMarkers();
+      final afterRemove = (await store.inspectMarkers()).markers;
       expect(afterRemove[9]?.readLater, isFalse);
       expect(afterRemove[9]?.titleSnapshot, isEmpty);
       expect(afterRemove[9]?.tags, <String>['精品']);
@@ -123,7 +124,7 @@ void main() {
 
       // Undo restores readLater + titleSnapshot while keeping tags.
       await store.undoLaterMutation(removeRes);
-      final afterUndo = await store.loadMarkers();
+      final afterUndo = (await store.inspectMarkers()).markers;
       expect(afterUndo[9]?.readLater, isTrue);
       expect(afterUndo[9]?.titleSnapshot, '本地标题快照');
       expect(afterUndo[9]?.tags, <String>['精品']);
@@ -352,8 +353,14 @@ void main() {
         expect(customMenuCalled, isFalse);
 
         // 4. Favourite item (favouriteId > 0) does NOT trigger 稍后再看 on long-press.
+        configureJmIdLookupForTest(
+          resolver: ({required String title, String? author}) async => null,
+          loadProperty: (_) async => '',
+          saveProperty: (_, _) async {},
+        );
         await tester.pumpWidget(
           const MaterialApp(
+            key: ValueKey<String>('lab_later_step_4_fav'),
             home: Scaffold(
               body: ComicList(
                 data: <ComicSimple>[favComic],
@@ -365,6 +372,12 @@ void main() {
         await tester.longPress(find.byType(Card).first);
         await tester.pumpAndSettle();
         expect(labShelfLaterController.isLaterSync(502), isFalse);
+        expect(find.text('删除收藏'), findsOneWidget);
+        // Dismiss the action dialog, then tap the card to open ComicInfoScreen.
+        Navigator.of(tester.element(find.text('删除收藏'))).pop();
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(Card).first);
+        await tester.pumpAndSettle();
         expect(find.byType(ComicInfoScreen), findsOneWidget);
         expect(find.text('上传者：Fixture detail uploader'), findsOneWidget);
 
@@ -381,6 +394,7 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
       } finally {
+        resetJmIdLookupForTest();
         site.setSiteHttpClient(null);
         siteClient.close();
         if (previousHost != null) host_config.host = previousHost;

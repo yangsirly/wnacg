@@ -215,8 +215,12 @@ void main() {
           const ValueKey<String>('reader_page_jump_cancel'),
         );
         if (jumpCancel1.evaluate().isNotEmpty) {
+          await _pumpUntil(
+            tester,
+            () => jumpCancel1.hitTestable().evaluate().isNotEmpty,
+          );
           await tester.tap(jumpCancel1);
-          await tester.pumpAndSettle();
+          await _pumpUntil(tester, () => jumpCancel1.evaluate().isEmpty);
         }
 
         // AppBar Back button still exits cleanly.
@@ -253,7 +257,10 @@ void main() {
           const Offset(-400, 0),
           1200,
         );
-        await tester.pumpAndSettle();
+        await _pumpUntil(
+          tester,
+          () => find.text('结束阅读').hitTestable().evaluate().isNotEmpty,
+        );
         expect(find.text('结束阅读'), findsOneWidget);
 
         await tester.tap(find.text('结束阅读'));
@@ -343,8 +350,12 @@ void main() {
           const ValueKey<String>('reader_page_jump_cancel'),
         );
         if (jumpCancel2.evaluate().isNotEmpty) {
+          await _pumpUntil(
+            tester,
+            () => jumpCancel2.hitTestable().evaluate().isNotEmpty,
+          );
           await tester.tap(jumpCancel2);
-          await tester.pumpAndSettle();
+          await _pumpUntil(tester, () => jumpCancel2.evaluate().isEmpty);
         }
 
         // End-of-chapter '结束阅读' button in WebToon footer is preserved & exits.

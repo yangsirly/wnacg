@@ -1,5 +1,8 @@
 import 'dart:convert';
+import 'dart:isolate';
 
+import 'package:flutter/foundation.dart'
+    show kIsWeb, visibleForTesting;
 import 'package:sqflite/sqflite.dart' show Database;
 import 'package:wnacg/backend/storage.dart';
 
@@ -7,6 +10,24 @@ import 'package:wnacg/backend/storage.dart';
 /// `lib/backend/history.dart`), excluding metadata-less chapter-progress rows.
 const String _realHistoryWhereClause =
     "viewed_at > 0 AND (title != '' OR cover != '')";
+
+/// Filtered query over `recommend_tag_cache` scoped to viewed comics and
+/// non-deleting downloads so SQLite uses `idx_recommend_tag_cache_work_id`.
+@visibleForTesting
+const String readingStatsTagCacheQuerySql =
+    '''
+  SELECT work_id, page_count, tags_json
+  FROM $recommendTagCacheTable
+  WHERE work_id IN (
+    SELECT comic_id FROM view_log WHERE $_realHistoryWhereClause
+    UNION
+    SELECT id FROM downloads WHERE deleting = 0
+  )
+''';
+
+/// Combined `downloadRows` + `tagCacheRows` row count above which pure-Dart
+/// aggregation and JSON tag decoding is offloaded to a background isolate.
+const int readingStatsIsolateOffloadRows = 64;
 
 /// Download status value representing a completed download (`downloadStatusSuccess`).
 const int _completedDownloadStatus = 1;
@@ -141,46 +162,33 @@ List<String> _decodeTagsJson(Object? raw) {
   }
 }
 
-/// Computes local reading statistics on demand using read-only SQLite queries
-/// over `view_log`, `downloads`, `recommend_tag_cache`, and `reader_bookmarks`.
-///
-/// Performs zero network requests and zero database writes.
-Future<ReadingStatsSnapshot> computeLocalReadingStats({
-  Database? database,
-  DateTime Function()? nowProvider,
-  int topTagsLimit = defaultTopTagsLimit,
-}) async {
-  final targetDb = database ?? db;
-  final now = (nowProvider ?? DateTime.now)();
+class _ReadingStatsAggregationInput {
+  const _ReadingStatsAggregationInput({
+    required this.historyRows,
+    required this.downloadRows,
+    required this.tagCacheRows,
+    required this.bookmarkCount,
+    required this.now,
+    required this.topTagsLimit,
+  });
 
-  // 1. Read real browsing/reading history entries from `view_log`.
-  final historyRows = await targetDb.rawQuery('''
-    SELECT comic_id, last_page, viewed_at
-    FROM view_log
-    WHERE $_realHistoryWhereClause
-  ''');
+  final List<Map<String, Object?>> historyRows;
+  final List<Map<String, Object?>> downloadRows;
+  final List<Map<String, Object?>> tagCacheRows;
+  final int bookmarkCount;
+  final DateTime now;
+  final int topTagsLimit;
+}
 
-  // 2. Read non-deleting download metadata (for page counts, completion totals,
-  //    cached sizes, and cached tags).
-  final downloadRows = await targetDb.rawQuery('''
-    SELECT id, status, page_count, size_bytes, tags_json
-    FROM downloads
-    WHERE deleting = 0
-  ''');
-
-  // 3. Read cached tags and page counts from `recommend_tag_cache`.
-  final tagCacheRows = await targetDb.rawQuery('''
-    SELECT work_id, page_count, tags_json
-    FROM $recommendTagCacheTable
-  ''');
-
-  // 4. Count saved reader bookmarks.
-  final bookmarkCountRows = await targetDb.rawQuery(
-    'SELECT COUNT(*) AS cnt FROM $readerBookmarksTable',
-  );
-  final bookmarkCount = bookmarkCountRows.isNotEmpty
-      ? _asInt(bookmarkCountRows.first['cnt'])
-      : 0;
+ReadingStatsSnapshot _aggregateLocalReadingStats(
+  _ReadingStatsAggregationInput input,
+) {
+  final historyRows = input.historyRows;
+  final downloadRows = input.downloadRows;
+  final tagCacheRows = input.tagCacheRows;
+  final bookmarkCount = input.bookmarkCount;
+  final now = input.now;
+  final topTagsLimit = input.topTagsLimit;
 
   // Build known page_count map (downloads preferred over recommend_tag_cache)
   // and per-comic deduplicated tag sets.
@@ -328,4 +336,69 @@ Future<ReadingStatsSnapshot> computeLocalReadingStats({
     monthlyCounts: monthlyCounts,
     computedAt: now,
   );
+}
+
+/// Computes local reading statistics on demand using read-only SQLite queries
+/// over `view_log`, `downloads`, `recommend_tag_cache`, and `reader_bookmarks`.
+///
+/// Performs zero network requests and zero database writes.
+Future<ReadingStatsSnapshot> computeLocalReadingStats({
+  Database? database,
+  DateTime Function()? nowProvider,
+  int topTagsLimit = defaultTopTagsLimit,
+}) async {
+  final targetDb = database ?? db;
+  final now = (nowProvider ?? DateTime.now)();
+
+  final queryResults = await Future.wait<List<Map<String, Object?>>>(
+    <Future<List<Map<String, Object?>>>>[
+      // 1. Read real browsing/reading history entries from `view_log`.
+      targetDb.rawQuery('''
+        SELECT comic_id, last_page, viewed_at
+        FROM view_log
+        WHERE $_realHistoryWhereClause
+      '''),
+      // 2. Read non-deleting download metadata (for page counts, completion
+      //    totals, cached sizes, and cached tags).
+      targetDb.rawQuery('''
+        SELECT id, status, page_count, size_bytes, tags_json
+        FROM downloads
+        WHERE deleting = 0
+      '''),
+      // 3. Read cached tags and page counts from `recommend_tag_cache` scoped
+      //    to viewed and non-deleting downloaded works.
+      targetDb.rawQuery(readingStatsTagCacheQuerySql),
+      // 4. Count saved reader bookmarks.
+      targetDb.rawQuery('SELECT COUNT(*) AS cnt FROM $readerBookmarksTable'),
+    ],
+  );
+
+  final historyRows = queryResults[0];
+  final downloadRows = queryResults[1];
+  final tagCacheRows = queryResults[2];
+  final bookmarkCountRows = queryResults[3];
+  final bookmarkCount = bookmarkCountRows.isNotEmpty
+      ? _asInt(bookmarkCountRows.first['cnt'])
+      : 0;
+
+  final input = _ReadingStatsAggregationInput(
+    historyRows: historyRows,
+    downloadRows: downloadRows,
+    tagCacheRows: tagCacheRows,
+    bookmarkCount: bookmarkCount,
+    now: now,
+    topTagsLimit: topTagsLimit,
+  );
+
+  final shouldOffload =
+      downloadRows.length + tagCacheRows.length >
+      readingStatsIsolateOffloadRows;
+  if (shouldOffload && !kIsWeb) {
+    try {
+      return await Isolate.run(() => _aggregateLocalReadingStats(input));
+    } on UnsupportedError {
+      return _aggregateLocalReadingStats(input);
+    }
+  }
+  return _aggregateLocalReadingStats(input);
 }

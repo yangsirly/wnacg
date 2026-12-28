@@ -1848,6 +1848,359 @@ void main() {
       );
     },
   );
+
+  group('Preserve expired non-empty entries in tag cache writes', () {
+    test(
+      'SQLite backfillPageCount, backfillPageCountBatch, and putMetadataBatch preserve expired non-empty metadata while expired empty rows still backfill',
+      () async {
+        final root = await createTempRoot('expired_non_empty_sqlite_');
+        await initStorage(root: root.path);
+        const mirrorA = 'https://www.wnacg.buzz';
+        const mirrorB = 'https://www.wnacg.site';
+        const t0 = 1700000000000;
+        final tExpired = t0 + const Duration(days: 20).inMilliseconds;
+
+        // Seed rows older than 14 days in SQLite.
+        final writer = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        await writer.putMetadataBatch(mirrorA, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          // 1: expired tagged row with positive pageCount & favoriteCount
+          1: (tags: <String>['纯爱', '全彩'], pageCount: 32, favoriteCount: 88),
+          // 2: expired tagged row missing pageCount
+          2: (tags: <String>['单行本'], pageCount: null, favoriteCount: 45),
+          // 3: expired empty row (older than 24h emptyTtl)
+          3: (tags: <String>[], pageCount: null, favoriteCount: null),
+          // 4: expired tagged row for backfillPageCountBatch (has pageCount)
+          4: (tags: <String>['校园'], pageCount: 24, favoriteCount: 19),
+          // 5: expired tagged row for backfillPageCountBatch (missing pageCount)
+          5: (tags: <String>['治愈'], pageCount: null, favoriteCount: 27),
+          // 6: expired empty row for backfillPageCountBatch
+          6: (tags: <String>[], pageCount: null, favoriteCount: null),
+          // 7: expired tagged row for putMetadataBatch count preservation (cold)
+          7: (tags: <String>['旧标签'], pageCount: 50, favoriteCount: 120),
+          // 8: expired tagged row for putMetadataBatch count preservation (hot)
+          8: (tags: <String>['热旧标签'], pageCount: 64, favoriteCount: 210),
+        }, nowMs: t0);
+        await writer.putMetadataBatch(mirrorB, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          // 9: cross-mirror expired row for backfillPageCount
+          9: (tags: <String>['跨镜单条'], pageCount: null, favoriteCount: 33),
+          // 10: cross-mirror expired row for backfillPageCountBatch
+          10: (tags: <String>['跨镜批量'], pageCount: 40, favoriteCount: 55),
+          // 11: cross-mirror expired row for putMetadataBatch
+          11: (tags: <String>['跨镜刷新'], pageCount: 72, favoriteCount: 99),
+        }, nowMs: t0);
+
+        // 1) Cold SQLite backfillPageCount on expired rows.
+        final coldCache = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        await coldCache.backfillPageCount(mirrorA, 1, 99, nowMs: tExpired);
+        await coldCache.backfillPageCount(mirrorA, 2, 28, nowMs: tExpired);
+        await coldCache.backfillPageCount(mirrorA, 3, 16, nowMs: tExpired);
+        await coldCache.backfillPageCount(mirrorA, 9, 44, nowMs: tExpired);
+
+        // Verify persisted SQLite rows directly.
+        final row1 = (await readRecommendTagCacheRowsByOriginAndWorkIds(
+          mirrorA,
+          const <int>[1],
+        )).single;
+        expect(jsonDecode(row1.tagsJson), equals(const <String>['纯爱', '全彩']));
+        expect(row1.pageCount, 32);
+        expect(row1.favoriteCount, 88);
+        expect(row1.fetchedAt, t0);
+
+        final row2 = (await readRecommendTagCacheRowsByOriginAndWorkIds(
+          mirrorA,
+          const <int>[2],
+        )).single;
+        expect(jsonDecode(row2.tagsJson), equals(const <String>['单行本']));
+        expect(row2.pageCount, 28);
+        expect(row2.favoriteCount, 45);
+        expect(row2.fetchedAt, t0);
+
+        final row3 = (await readRecommendTagCacheRowsByOriginAndWorkIds(
+          mirrorA,
+          const <int>[3],
+        )).single;
+        expect(row3.tagsJson, 'null');
+        expect(row3.pageCount, 16);
+        expect(row3.fetchedAt, tExpired);
+
+        final row9 = (await readRecommendTagCacheRowsByOriginAndWorkIds(
+          mirrorA,
+          const <int>[9],
+        )).single;
+        expect(jsonDecode(row9.tagsJson), equals(const <String>['跨镜单条']));
+        expect(row9.pageCount, 44);
+        expect(row9.favoriteCount, 33);
+        expect(row9.fetchedAt, t0);
+
+        // Also verify hot LRU backfillPageCount on expired row 1 does not erase it.
+        await writer.backfillPageCount(mirrorA, 1, 101, nowMs: tExpired + 1000);
+        final hot1 = writer.lookupEntry(
+          mirrorA,
+          1,
+          nowMs: tExpired + 1000,
+          allowExpiredNonEmpty: true,
+        );
+        expect(hot1?.tags, equals(const <String>['纯爱', '全彩']));
+        expect(hot1?.pageCount, 32);
+        expect(hot1?.favoriteCount, 88);
+        expect(hot1?.fetchedAtMs, t0);
+
+        // 2) Cold SQLite backfillPageCountBatch on expired rows.
+        final batchCache = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        await batchCache.backfillPageCountBatch(mirrorA, const <int, int>{
+          4: 99,
+          5: 30,
+          6: 18,
+          10: 12,
+        }, nowMs: tExpired);
+
+        final batchRows = {
+          for (final row in await readRecommendTagCacheRowsByOriginAndWorkIds(
+            mirrorA,
+            const <int>[4, 5, 6, 10],
+          ))
+            row.workId: row,
+        };
+        expect(
+          jsonDecode(batchRows[4]!.tagsJson),
+          equals(const <String>['校园']),
+        );
+        expect(batchRows[4]!.pageCount, 24);
+        expect(batchRows[4]!.favoriteCount, 19);
+        expect(batchRows[4]!.fetchedAt, t0);
+
+        expect(
+          jsonDecode(batchRows[5]!.tagsJson),
+          equals(const <String>['治愈']),
+        );
+        expect(batchRows[5]!.pageCount, 30);
+        expect(batchRows[5]!.favoriteCount, 27);
+        expect(batchRows[5]!.fetchedAt, t0);
+
+        expect(batchRows[6]!.tagsJson, 'null');
+        expect(batchRows[6]!.pageCount, 18);
+        expect(batchRows[6]!.fetchedAt, tExpired);
+
+        expect(
+          jsonDecode(batchRows[10]!.tagsJson),
+          equals(const <String>['跨镜批量']),
+        );
+        expect(batchRows[10]!.pageCount, 40);
+        expect(batchRows[10]!.favoriteCount, 55);
+        expect(batchRows[10]!.fetchedAt, t0);
+
+        // 3) putMetadataBatch omitting counts preserves counts from expired
+        //    non-empty SQLite rows (same-origin and cross-mirror) and hot LRU.
+        final refreshCache = ComicTagCache(
+          maxEntries: maxUnifiedComicTagCacheEntries,
+        );
+        await refreshCache.putMetadataBatch(mirrorA, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          7: (tags: <String>['新标签7'], pageCount: null, favoriteCount: null),
+          11: (tags: <String>['新标签11'], pageCount: null, favoriteCount: null),
+        }, nowMs: tExpired);
+
+        final refreshed7 = await refreshCache.lookupEntryAsync(
+          mirrorA,
+          7,
+          nowMs: tExpired,
+        );
+        expect(refreshed7?.tags, equals(const <String>['新标签7']));
+        expect(refreshed7?.pageCount, 50);
+        expect(refreshed7?.favoriteCount, 120);
+        expect(refreshed7?.fetchedAtMs, tExpired);
+
+        final refreshed11 = await refreshCache.lookupEntryAsync(
+          mirrorA,
+          11,
+          nowMs: tExpired,
+        );
+        expect(refreshed11?.tags, equals(const <String>['新标签11']));
+        expect(refreshed11?.pageCount, 72);
+        expect(refreshed11?.favoriteCount, 99);
+        expect(refreshed11?.fetchedAtMs, tExpired);
+
+        // Hot LRU putMetadataBatch (within prune interval so _lru retains 8).
+        await writer.putMetadataBatch(mirrorA, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          8: (tags: <String>['新标签8'], pageCount: null, favoriteCount: null),
+        }, nowMs: tExpired);
+        final refreshed8 = writer.lookupEntry(mirrorA, 8, nowMs: tExpired);
+        expect(refreshed8?.tags, equals(const <String>['新标签8']));
+        expect(refreshed8?.pageCount, 64);
+        expect(refreshed8?.favoriteCount, 210);
+        expect(refreshed8?.fetchedAtMs, tExpired);
+      },
+    );
+
+    test(
+      'KV/LRU backfillPageCount, backfillPageCountBatch, and putMetadataBatch preserve expired non-empty entries and original fetchedAtMs',
+      () async {
+        final kv = _MemoryKv();
+        const mirrorA = 'https://www.wnacg.buzz';
+        const mirrorB = 'https://www.wnacg.site';
+        const t0 = 1700000000000;
+        final tExpired = t0 + const Duration(days: 20).inMilliseconds;
+
+        final cache = ComicTagCache(kv: kv);
+        await cache.load();
+        await cache.putMetadataBatch(mirrorA, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          1: (tags: <String>['纯爱'], pageCount: 32, favoriteCount: 88),
+          2: (tags: <String>['单行本'], pageCount: null, favoriteCount: 45),
+          3: (tags: <String>[], pageCount: null, favoriteCount: null),
+          4: (tags: <String>['校园'], pageCount: 24, favoriteCount: 19),
+          5: (tags: <String>['治愈'], pageCount: null, favoriteCount: 27),
+          6: (tags: <String>[], pageCount: null, favoriteCount: null),
+          7: (tags: <String>['旧标签'], pageCount: 50, favoriteCount: 120),
+        }, nowMs: t0);
+        await cache.putMetadataBatch(mirrorB, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          9: (tags: <String>['跨镜单条'], pageCount: null, favoriteCount: 33),
+          10: (tags: <String>['跨镜批量'], pageCount: 40, favoriteCount: 55),
+          11: (tags: <String>['跨镜刷新'], pageCount: 72, favoriteCount: 99),
+        }, nowMs: t0);
+
+        // 1) backfillPageCount on expired LRU entries.
+        await cache.backfillPageCount(mirrorA, 1, 99, nowMs: tExpired);
+        await cache.backfillPageCount(mirrorA, 2, 28, nowMs: tExpired);
+        await cache.backfillPageCount(mirrorA, 3, 16, nowMs: tExpired);
+        await cache.backfillPageCount(mirrorA, 9, 44, nowMs: tExpired);
+
+        final e1 = cache.lookupEntry(
+          mirrorA,
+          1,
+          nowMs: tExpired,
+          allowExpiredNonEmpty: true,
+        );
+        expect(e1?.tags, equals(const <String>['纯爱']));
+        expect(e1?.pageCount, 32);
+        expect(e1?.favoriteCount, 88);
+        expect(e1?.fetchedAtMs, t0);
+        expect(e1?.tagsFetched, isTrue);
+
+        final e2 = cache.lookupEntry(
+          mirrorA,
+          2,
+          nowMs: tExpired,
+          allowExpiredNonEmpty: true,
+        );
+        expect(e2?.tags, equals(const <String>['单行本']));
+        expect(e2?.pageCount, 28);
+        expect(e2?.favoriteCount, 45);
+        expect(e2?.fetchedAtMs, t0);
+        expect(e2?.tagsFetched, isTrue);
+
+        final e3 = cache.lookupEntry(mirrorA, 3, nowMs: tExpired);
+        expect(e3?.tags, isEmpty);
+        expect(e3?.pageCount, 16);
+        expect(e3?.fetchedAtMs, tExpired);
+        expect(e3?.tagsFetched, isFalse);
+
+        final e9 = cache.lookupEntry(
+          mirrorA,
+          9,
+          nowMs: tExpired,
+          allowExpiredNonEmpty: true,
+        );
+        expect(e9?.tags, equals(const <String>['跨镜单条']));
+        expect(e9?.pageCount, 44);
+        expect(e9?.favoriteCount, 33);
+        expect(e9?.fetchedAtMs, t0);
+        expect(e9?.tagsFetched, isTrue);
+
+        // 2) backfillPageCountBatch on expired LRU entries.
+        await cache.backfillPageCountBatch(mirrorA, const <int, int>{
+          4: 99,
+          5: 30,
+          6: 18,
+          10: 12,
+        }, nowMs: tExpired);
+
+        final e4 = cache.lookupEntry(
+          mirrorA,
+          4,
+          nowMs: tExpired,
+          allowExpiredNonEmpty: true,
+        );
+        expect(e4?.tags, equals(const <String>['校园']));
+        expect(e4?.pageCount, 24);
+        expect(e4?.favoriteCount, 19);
+        expect(e4?.fetchedAtMs, t0);
+
+        final e5 = cache.lookupEntry(
+          mirrorA,
+          5,
+          nowMs: tExpired,
+          allowExpiredNonEmpty: true,
+        );
+        expect(e5?.tags, equals(const <String>['治愈']));
+        expect(e5?.pageCount, 30);
+        expect(e5?.favoriteCount, 27);
+        expect(e5?.fetchedAtMs, t0);
+
+        final e6 = cache.lookupEntry(mirrorA, 6, nowMs: tExpired);
+        expect(e6?.tags, isEmpty);
+        expect(e6?.pageCount, 18);
+        expect(e6?.fetchedAtMs, tExpired);
+        expect(e6?.tagsFetched, isFalse);
+
+        final e10 = cache.lookupEntry(
+          mirrorA,
+          10,
+          nowMs: tExpired,
+          allowExpiredNonEmpty: true,
+        );
+        expect(e10?.tags, equals(const <String>['跨镜批量']));
+        expect(e10?.pageCount, 40);
+        expect(e10?.favoriteCount, 55);
+        expect(e10?.fetchedAtMs, t0);
+
+        // 3) putMetadataBatch omitting counts preserves counts from expired
+        //    non-empty LRU entries (same-origin and cross-mirror) even when
+        //    expiry pruning triggers on the write.
+        await cache.putMetadataBatch(mirrorA, const <
+          int,
+          ({List<String> tags, int? pageCount, int? favoriteCount})
+        >{
+          7: (tags: <String>['新标签7'], pageCount: null, favoriteCount: null),
+          11: (tags: <String>['新标签11'], pageCount: null, favoriteCount: null),
+        }, nowMs: tExpired);
+
+        final e7 = cache.lookupEntry(mirrorA, 7, nowMs: tExpired);
+        expect(e7?.tags, equals(const <String>['新标签7']));
+        expect(e7?.pageCount, 50);
+        expect(e7?.favoriteCount, 120);
+        expect(e7?.fetchedAtMs, tExpired);
+
+        final e11 = cache.lookupEntry(mirrorA, 11, nowMs: tExpired);
+        expect(e11?.tags, equals(const <String>['新标签11']));
+        expect(e11?.pageCount, 72);
+        expect(e11?.favoriteCount, 99);
+        expect(e11?.fetchedAtMs, tExpired);
+      },
+    );
+  });
 }
 
 class _ResumeCountingFolderSource extends _FakeAccountFolderSource {

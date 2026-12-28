@@ -26,6 +26,7 @@ import 'package:wnacg/lab/recommend/recommend_store.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/share/reading_list_store.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
+import 'package:wnacg/screens/components/feed_exclusion_controller.dart';
 
 const String _origin = 'https://bridge.example.test';
 
@@ -906,22 +907,41 @@ void main() {
           _comic(5, '精选但曾忽略作品五'),
         ];
 
+        final combined = buildFeedExclusionRuleSet(
+          rules: rules,
+          bridgedPreferences: bridged,
+        );
+        expect(combined.hasExcludes, isTrue);
+        expect(combined.keepExceptions.map((r) => r.id), <String>[
+          'keep-special',
+        ]);
+
         for (final source in DiscoverSource.values) {
-          final visible = await filterLoadedFeed(
-            enabled: true,
-            origin: _origin,
+          final controller = FeedExclusionController(
             source: source,
-            comics: feed,
-            rules: rules,
-            matcher: matcher,
-            bridgedPreferences: bridged,
+            discoverFeedExclusionsEnabledReader: () => true,
+            loadSourceRules: (_) async => rules,
+            loadBridgedPreferences: () async => bridged,
+            ensureMatcherLoaded: () async => matcher,
             metadataIndex: metadataIndex,
           );
-          expect(visible.map((c) => c.id), <int>[
-            2,
-            3,
-            5,
-          ], reason: 'Failed for source ${source.id}');
+          try {
+            await controller.preparePage(
+              origin: _origin,
+              scopeKey: source.id,
+              comics: feed,
+            );
+            controller.syncLoadedItems(source.id, feed, origin: _origin);
+            final itemFilter = controller.itemFilterFor(source.id)!;
+            final visible = feed.where(itemFilter).toList();
+            expect(visible.map((c) => c.id), <int>[
+              2,
+              3,
+              5,
+            ], reason: 'Failed for source ${source.id}');
+          } finally {
+            controller.dispose();
+          }
         }
       },
     );

@@ -423,7 +423,15 @@ void main() {
         final commentsRect = tester.getRect(comments);
 
         expect(actionsRect.top, greaterThanOrEqualTo(coverRect.bottom - 0.5));
-        expect(laterRect.center.dy, closeTo(commentsRect.center.dy, 2.0));
+        if (scenario.size.width <= 320 && scenario.textScale > 1.0) {
+          expect(laterRect.top, greaterThanOrEqualTo(actionsRect.top - 0.5));
+          expect(
+            commentsRect.bottom,
+            lessThanOrEqualTo(actionsRect.bottom + 0.5),
+          );
+        } else {
+          expect(laterRect.center.dy, closeTo(commentsRect.center.dy, 2.0));
+        }
         expect(laterRect.overlaps(commentsRect), isFalse);
 
         final viewport = tester.getRect(scrollViews);

@@ -11,6 +11,8 @@ import 'package:wnacg/basic/entities.dart' show FetchComicResult;
 import 'discovery_session.dart';
 import 'recommend_helpers.dart';
 import 'recommend_request_governor.dart';
+import 'tag_engine.dart' show defaultCanonicalizeTag;
+import 'wide_discovery_rank.dart' show WideDiscoverySessionConfig;
 
 /// Maximum number of distinct label spellings a wide plan keeps.
 const int maxDiscoveryWideLabels = 50;
@@ -36,6 +38,8 @@ const int maxDiscoveryWideAttemptsPerPage = 3;
 class WideDiscoveryPlan {
   final int _seed;
   final List<String> _tags;
+  final String Function(String tag) _tagKey;
+  WideDiscoverySessionConfig _sessionConfig;
   late final List<_WideTagState> _states;
   late final Map<String, _WideTagState> _stateByTag;
   final Map<({String tag, int page}), Object> _pendingRetries =
@@ -45,12 +49,21 @@ class WideDiscoveryPlan {
   int _deepTagCursor = 0;
   bool _coldStarted = false;
 
-  WideDiscoveryPlan(List<String> tags, {int seed = 0})
-    : _seed = seed,
-      _tags = List<String>.unmodifiable(
-        sanitizeRecommendTags(tags, maxCount: maxDiscoveryWideLabels),
-      ) {
-    _states = <_WideTagState>[for (final tag in _tags) _WideTagState(tag)];
+  WideDiscoveryPlan(
+    List<String> tags, {
+    int seed = 0,
+    WideDiscoverySessionConfig sessionConfig =
+        WideDiscoverySessionConfig.defaults,
+    String Function(String tag)? tagKey,
+  }) : _seed = seed,
+       _tagKey = tagKey ?? defaultCanonicalizeTag,
+       _sessionConfig = sessionConfig,
+       _tags = List<String>.unmodifiable(
+         sanitizeRecommendTags(tags, maxCount: maxDiscoveryWideLabels),
+       ) {
+    _states = <_WideTagState>[
+      for (final tag in _tags) _WideTagState(tag, _tagKey(tag)),
+    ];
     _stateByTag = <String, _WideTagState>{
       for (final state in _states) state.tag: state,
     };
@@ -59,6 +72,24 @@ class WideDiscoveryPlan {
   /// Deduplicated label spellings retained for this session, in input order.
   List<String> get tags => _tags;
 
+  /// Active session-scoped steering configuration.
+  WideDiscoverySessionConfig get sessionConfig => _sessionConfig;
+
+  /// Updates the active steering configuration without resetting per-tag
+  /// pagination or retry state.
+  void updateSessionConfig(WideDiscoverySessionConfig nextConfig) {
+    _sessionConfig = nextConfig;
+  }
+
+  bool _isMuted(_WideTagState state) =>
+      state.canonicalKey.isNotEmpty &&
+      _sessionConfig.mutedTagKeys.contains(state.canonicalKey);
+
+  bool _isBoosted(_WideTagState state) =>
+      state.canonicalKey.isNotEmpty &&
+      !_isMuted(state) &&
+      _sessionConfig.boostedTagKeys.contains(state.canonicalKey);
+
   /// Whether another explicit [next] call can still make progress.
   bool get canLoadMore {
     if (_tags.isEmpty) {
@@ -66,7 +97,9 @@ class WideDiscoveryPlan {
     }
     for (final key in _pendingRetries.keys) {
       final state = _stateByTag[key.tag];
-      if (state != null && _isRetryablePending(state, key.page)) {
+      if (state != null &&
+          !_isMuted(state) &&
+          _isRetryablePending(state, key.page)) {
         return true;
       }
     }
@@ -74,7 +107,7 @@ class WideDiscoveryPlan {
       return true;
     }
     for (final state in _states) {
-      if (_hasDeeperPage(state)) {
+      if (!_isMuted(state) && _hasDeeperPage(state)) {
         return true;
       }
     }
@@ -86,7 +119,9 @@ class WideDiscoveryPlan {
     var count = 0;
     for (final key in _pendingRetries.keys) {
       final state = _stateByTag[key.tag];
-      if (state != null && _isRetryablePending(state, key.page)) {
+      if (state != null &&
+          !_isMuted(state) &&
+          _isRetryablePending(state, key.page)) {
         count++;
       }
     }
@@ -179,19 +214,34 @@ class WideDiscoveryPlan {
     List<DiscoveryTagFetchOutcome> outcomes,
     int maxRequests,
   ) async {
-    final firstCap = _tags.length < maxDiscoveryWideRequestsPerBatch
-        ? _tags.length
+    final candidateIndexes = <int>[
+      if (_sessionConfig.boostedTagKeys.isNotEmpty)
+        for (var i = 0; i < _states.length; i++)
+          if (_isBoosted(_states[i]) &&
+              _states[i].attemptedPages.isEmpty &&
+              !_states[i].exhausted)
+            i,
+      for (var i = 0; i < _states.length; i++)
+        if (!_isMuted(_states[i]) &&
+            !_isBoosted(_states[i]) &&
+            _states[i].attemptedPages.isEmpty &&
+            !_states[i].exhausted)
+          i,
+    ];
+    final firstCap = candidateIndexes.length < maxDiscoveryWideRequestsPerBatch
+        ? candidateIndexes.length
         : maxDiscoveryWideRequestsPerBatch;
     final firstCount = firstCap < maxRequests ? firstCap : maxRequests;
     final loadedIndexes = <int>[];
-    for (var i = 0; i < firstCount; i++) {
+    for (var pos = 0; pos < firstCount; pos++) {
       if (!isCurrent()) {
         return;
       }
+      final index = candidateIndexes[pos];
       final outcome = await _performRequest(
         loader: loader,
         isCurrent: isCurrent,
-        request: _WideRequest(tag: _tags[i], page: 1, isRetry: false),
+        request: _WideRequest(tag: _tags[index], page: 1, isRetry: false),
       );
       if (outcome == null) {
         return;
@@ -201,8 +251,8 @@ class WideDiscoveryPlan {
         return;
       }
       _coldStarted = true;
-      _newTagCursor = (i + 1) % _tags.length;
-      loadedIndexes.add(i);
+      _newTagCursor = (index + 1) % _tags.length;
+      loadedIndexes.add(index);
     }
 
     if (!isCurrent() || outcomes.length >= maxRequests) {
@@ -210,7 +260,7 @@ class WideDiscoveryPlan {
     }
     for (final index in loadedIndexes) {
       final state = _states[index];
-      if (!_hasDeeperPage(state)) {
+      if (_isMuted(state) || !_hasDeeperPage(state)) {
         continue;
       }
       final page = _pickDeeperPage(state);
@@ -296,23 +346,35 @@ class WideDiscoveryPlan {
     List<DiscoveryTagFetchOutcome> outcomes,
     int maxRequests,
   ) async {
-    final keys = <({String tag, int page})>[];
+    final boostedKeys = <({String tag, int page})>[];
+    final normalKeys = <({String tag, int page})>[];
     for (final key in _pendingRetries.keys) {
-      if (keys.length >= maxRequests) {
-        break;
-      }
       final state = _stateByTag[key.tag];
-      if (state == null || !_isRetryablePending(state, key.page)) {
+      if (state == null ||
+          _isMuted(state) ||
+          !_isRetryablePending(state, key.page)) {
         continue;
       }
-      keys.add(key);
+      if (_isBoosted(state)) {
+        boostedKeys.add(key);
+      } else {
+        normalKeys.add(key);
+      }
     }
+    final orderedKeys = <({String tag, int page})>[
+      ...boostedKeys,
+      ...normalKeys,
+    ];
+    final keys = orderedKeys.length <= maxRequests
+        ? orderedKeys
+        : orderedKeys.sublist(0, maxRequests);
     for (final key in keys) {
       if (!isCurrent()) {
         return;
       }
       final state = _stateByTag[key.tag];
       if (state == null ||
+          _isMuted(state) ||
           !_pendingRetries.containsKey(key) ||
           !_isRetryablePending(state, key.page)) {
         continue;
@@ -336,10 +398,23 @@ class WideDiscoveryPlan {
     if (_states.isEmpty) {
       return null;
     }
+    if (_sessionConfig.boostedTagKeys.isNotEmpty) {
+      for (var offset = 0; offset < _states.length; offset++) {
+        final index = (_newTagCursor + offset) % _states.length;
+        final state = _states[index];
+        if (_isBoosted(state) &&
+            state.attemptedPages.isEmpty &&
+            !state.exhausted) {
+          return index;
+        }
+      }
+    }
     for (var offset = 0; offset < _states.length; offset++) {
       final index = (_newTagCursor + offset) % _states.length;
       final state = _states[index];
-      if (state.attemptedPages.isEmpty && !state.exhausted) {
+      if (!_isMuted(state) &&
+          state.attemptedPages.isEmpty &&
+          !state.exhausted) {
         return index;
       }
     }
@@ -359,9 +434,27 @@ class WideDiscoveryPlan {
     if (_states.isEmpty) {
       return null;
     }
+    if (_sessionConfig.boostedTagKeys.isNotEmpty) {
+      for (var offset = 0; offset < _states.length; offset++) {
+        final index = (_deepTagCursor + offset) % _states.length;
+        final state = _states[index];
+        if (!_isBoosted(state)) {
+          continue;
+        }
+        final page = _pickDeeperPage(state);
+        if (page == null) {
+          continue;
+        }
+        _deepTagCursor = (index + 1) % _states.length;
+        return _WideRequest(tag: state.tag, page: page, isRetry: false);
+      }
+    }
     for (var offset = 0; offset < _states.length; offset++) {
       final index = (_deepTagCursor + offset) % _states.length;
       final state = _states[index];
+      if (_isMuted(state)) {
+        continue;
+      }
       final page = _pickDeeperPage(state);
       if (page == null) {
         continue;
@@ -373,12 +466,28 @@ class WideDiscoveryPlan {
   }
 
   _WideRequest? _takeRetryRequest(Set<({String tag, int page})> visited) {
+    if (_sessionConfig.boostedTagKeys.isNotEmpty) {
+      for (final key in _pendingRetries.keys) {
+        if (visited.contains(key)) {
+          continue;
+        }
+        final state = _stateByTag[key.tag];
+        if (state == null ||
+            !_isBoosted(state) ||
+            !_isRetryablePending(state, key.page)) {
+          continue;
+        }
+        return _WideRequest(tag: key.tag, page: key.page, isRetry: true);
+      }
+    }
     for (final key in _pendingRetries.keys) {
       if (visited.contains(key)) {
         continue;
       }
       final state = _stateByTag[key.tag];
-      if (state == null || !_isRetryablePending(state, key.page)) {
+      if (state == null ||
+          _isMuted(state) ||
+          !_isRetryablePending(state, key.page)) {
         continue;
       }
       return _WideRequest(tag: key.tag, page: key.page, isRetry: true);
@@ -427,9 +536,35 @@ class WideDiscoveryPlan {
       siteOrigin: siteOrigin,
       tapBudget: tapBudget,
     );
+    if (_sessionConfig.boostedTagKeys.isNotEmpty) {
+      for (var offset = 0; offset < _states.length; offset++) {
+        final index = (_deepTagCursor + offset) % _states.length;
+        final state = _states[index];
+        if (!_isBoosted(state)) {
+          continue;
+        }
+        final maxPage = state.observedMaxPage;
+        if (maxPage == null || maxPage < minMaxPage) {
+          continue;
+        }
+        final page = _pickDeeperPage(state, preferOlder: true);
+        if (page == null) {
+          continue;
+        }
+        _deepTagCursor = (index + 1) % _states.length;
+        return _performRequest(
+          loader: loader,
+          isCurrent: isCurrent,
+          request: _WideRequest(tag: state.tag, page: page, isRetry: false),
+        );
+      }
+    }
     for (var offset = 0; offset < _states.length; offset++) {
       final index = (_deepTagCursor + offset) % _states.length;
       final state = _states[index];
+      if (_isMuted(state)) {
+        continue;
+      }
       final maxPage = state.observedMaxPage;
       if (maxPage == null || maxPage < minMaxPage) {
         continue;
@@ -716,6 +851,7 @@ class WideDiscoveryPlan {
 
 class _WideTagState {
   final String tag;
+  final String canonicalKey;
   final Set<int> attemptedPages = <int>{};
   final Map<int, int> attempts = <int, int>{};
   int? observedMaxPage;
@@ -724,7 +860,7 @@ class _WideTagState {
   int olderBandCursor = 0;
   bool exhausted = false;
 
-  _WideTagState(this.tag);
+  _WideTagState(this.tag, this.canonicalKey);
 }
 
 class _WideRequest {

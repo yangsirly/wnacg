@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/cache.dart' as cache;
 import 'package:wnacg/backend/downloads.dart' as downloads_backend;
+import 'package:wnacg/backend/jm_id_lookup.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/commons.dart' show routeObserver;
@@ -223,6 +224,11 @@ void main() {
         throw const SocketException('Offline test: image HTTP disabled');
       },
     );
+    configureJmIdLookupForTest(
+      resolver: ({required String title, String? author}) async => null,
+      loadProperty: (_) async => '',
+      saveProperty: (_, _) async {},
+    );
 
     resetContentConvertForTest();
     PaintingBinding.instance.imageCache.clear();
@@ -230,6 +236,7 @@ void main() {
   });
 
   tearDown(() async {
+    resetJmIdLookupForTest();
     await downloads_backend.stopDownloads();
     downloads_backend.resetDownloadManagerConfig();
     cache.resetImageCacheForTest();

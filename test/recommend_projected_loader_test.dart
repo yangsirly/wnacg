@@ -21,6 +21,8 @@ import 'package:wnacg/lab/shelf/shelf_store.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/download_info_screen.dart';
 
+import 'support/shelf_fakes.dart';
+
 class _RecordedQuery {
   final String table;
   final List<String>? columns;
@@ -118,7 +120,7 @@ class _CountingShelfKvStore implements ShelfKvStore {
   }
 }
 
-class _FakeShelfRepository implements ShelfRepository {
+class _FakeShelfRepository extends FakeShelfRepository {
   final ShelfSnapshot snapshot;
   int loadCalls = 0;
 
@@ -127,14 +129,11 @@ class _FakeShelfRepository implements ShelfRepository {
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     loadCalls++;
     return snapshot;
   }
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) =>
-      throw UnimplementedError('Unexpected call: ${invocation.memberName}');
 }
 
 class _FakeOfficialFolderSource implements OfficialFolderSource {
@@ -552,9 +551,14 @@ void main() {
           await laterController.setTags(702, const <String>['奇幻']);
 
           final repo = SqliteShelfRepository(controller: laterController);
-          final projected = await repo.loadProjected(historyLimit: 500);
+          final core = await repo.loadProjectedCore(historyLimit: 500);
+          final projectedItems = mergeShelfItems(
+            histories: core.recentHistories,
+            downloads: core.downloads,
+            markers: core.markers,
+          );
           final projectedById = <int, ShelfItem>{
-            for (final item in projected.items) item.comicId: item,
+            for (final item in projectedItems) item.comicId: item,
           };
 
           // Projected items omit cover/host/coverPath/labels.

@@ -756,7 +756,6 @@ void main() {
         // Must never issue generation requests.
         expect(client.requestCalls, 0);
         expect(latestState!.colorCdnFallback, isNotNull);
-        expect(latestState!.colorCdnFallback!.untrustedHosts, isEmpty);
         expect(latestState!.colorCdnFallback!.hasUnsafeUrl, isTrue);
         expect(latestState!.colorCdnFallback!.blockedPages, 1);
         expect(latestState!.colorCdnFallback!.totalColorPages, 2);
@@ -994,7 +993,6 @@ void main() {
 
         // Runtime block surfaced cleanly in state and UI without leaking query signature.
         expect(latestState!.colorCdnFallback, isNotNull);
-        expect(latestState!.colorCdnFallback!.untrustedHosts, isEmpty);
         expect(latestState!.colorCdnFallback!.hasUnsafeUrl, isTrue);
         final noticeFinder = find.byKey(
           const ValueKey<String>('ai_color_cdn_fallback_notice'),

@@ -9,8 +9,6 @@ import 'package:wnacg/lab/stats/reading_stats_access.dart';
 import 'package:wnacg/lab/stats/reading_stats_screen.dart';
 import 'package:wnacg/screens/settings_search.dart';
 
-// Kept for test symbol compatibility; 阅读偏好 moved out of Lab to FavouriteScreen AppBar.
-const Key labRecommendEntryKey = Key('LAB_RECOMMEND_ENTRY');
 const Key labDiscoverEntryKey = Key('LAB_DISCOVER_ENTRY');
 const Key labCreatorWatchEntryKey = Key('LAB_CREATOR_WATCH_ENTRY');
 const Key labDiscoverSwitchKey = Key('LAB_DISCOVER_SWITCH');

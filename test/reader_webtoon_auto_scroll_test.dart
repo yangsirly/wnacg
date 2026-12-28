@@ -408,13 +408,17 @@ void main() {
         await tester.scrollUntilVisible(
           speedSettingFinder,
           200,
-          scrollable: find.descendant(
-            of: find.descendant(
-              of: find.byKey(const ValueKey<String>('reader_setting_sheet')),
-              matching: find.byType(ListView),
-            ),
-            matching: find.byType(Scrollable),
-          ).first,
+          scrollable: find
+              .descendant(
+                of: find.descendant(
+                  of: find.byKey(
+                    const ValueKey<String>('reader_setting_sheet'),
+                  ),
+                  matching: find.byType(ListView),
+                ),
+                matching: find.byType(Scrollable),
+              )
+              .first,
         );
         expect(speedSettingFinder, findsOneWidget);
         await tester.tapAt(const Offset(20, 20));
@@ -528,7 +532,7 @@ void main() {
 
         await unmountAndFlush(tester);
 
-        // Verify Gallery mode does NOT show the WebToon auto-scroll button.
+        // Verify Gallery mode exposes the paged auto-page-turn button.
         await tester.runAsync(() async {
           await initConfigs(
             readerType: ReaderType.gallery,
@@ -543,7 +547,7 @@ void main() {
               comic: const ComicSimple(
                 id: 95103,
                 cover: 'https://img4.wnimg2.cfd/data/as/c3.png',
-                title: '画廊模式无自动滚动',
+                title: '画廊模式自动翻页入口',
                 favouriteId: 0,
               ),
               initRank: 0,
@@ -552,7 +556,8 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(autoScrollBtn, findsNothing);
+        expect(autoScrollBtn, findsOneWidget);
+        expect(find.byTooltip('自动翻页'), findsOneWidget);
 
         await unmountAndFlush(tester);
       },

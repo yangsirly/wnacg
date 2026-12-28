@@ -7,10 +7,16 @@ import 'enum_config_helper.dart';
 const webtoonPageGapProperty = 'webtoonPageGap';
 const webtoonScrollHideToolbarProperty = 'webtoonScrollHideToolbar';
 const webtoonAutoScrollSpeedProperty = 'webtoonAutoScrollSpeed';
+const pagedAutoTurnIntervalProperty = 'pagedAutoTurnInterval';
 
 const double webtoonAutoScrollSpeedMin = 20.0;
 const double webtoonAutoScrollSpeedMax = 240.0;
 const double webtoonAutoScrollSpeedDefault = 80.0;
+
+const int pagedAutoTurnIntervalMin = 1;
+const int pagedAutoTurnIntervalMax = 30;
+const int pagedAutoTurnIntervalDefault = 8;
+const List<int> pagedAutoTurnIntervalPresets = <int>[3, 5, 8, 12, 20];
 
 enum WebToonPageGap { none, small, medium, large }
 
@@ -25,6 +31,10 @@ final ValueNotifier<WebToonScrollHideToolbar> webtoonScrollHideToolbarNotifier =
 final ValueNotifier<double> webtoonAutoScrollSpeedNotifier =
     ValueNotifier<double>(webtoonAutoScrollSpeedDefault);
 
+final ValueNotifier<int> pagedAutoTurnIntervalNotifier = ValueNotifier<int>(
+  pagedAutoTurnIntervalDefault,
+);
+
 WebToonPageGap get currentWebToonPageGap => webtoonPageGapNotifier.value;
 
 WebToonScrollHideToolbar get currentWebToonScrollHideToolbar =>
@@ -32,6 +42,22 @@ WebToonScrollHideToolbar get currentWebToonScrollHideToolbar =>
 
 double get currentWebToonAutoScrollSpeed =>
     webtoonAutoScrollSpeedNotifier.value;
+
+int get currentPagedAutoTurnInterval => pagedAutoTurnIntervalNotifier.value;
+
+int clampPagedAutoTurnInterval(num value) {
+  if (value.isNaN || value.isInfinite) {
+    return pagedAutoTurnIntervalDefault;
+  }
+  return value
+      .round()
+      .clamp(pagedAutoTurnIntervalMin, pagedAutoTurnIntervalMax)
+      .toInt();
+}
+
+String formatPagedAutoTurnInterval(int seconds) {
+  return '${clampPagedAutoTurnInterval(seconds)} 秒/页';
+}
 
 double clampWebToonAutoScrollSpeed(double value) {
   if (value.isNaN || value.isInfinite) {
@@ -101,6 +127,27 @@ Future<void> commitWebToonAutoScrollSpeed(double value) async {
   await methods.saveProperty(
     k: webtoonAutoScrollSpeedProperty,
     v: clamped.round().toString(),
+  );
+}
+
+Future<void> initPagedAutoTurnInterval() async {
+  final raw = await methods.loadProperty(k: pagedAutoTurnIntervalProperty);
+  final parsed = int.tryParse(raw.trim());
+  pagedAutoTurnIntervalNotifier.value = parsed == null
+      ? pagedAutoTurnIntervalDefault
+      : clampPagedAutoTurnInterval(parsed);
+}
+
+void previewPagedAutoTurnInterval(int value) {
+  pagedAutoTurnIntervalNotifier.value = clampPagedAutoTurnInterval(value);
+}
+
+Future<void> commitPagedAutoTurnInterval(int value) async {
+  final clamped = clampPagedAutoTurnInterval(value);
+  pagedAutoTurnIntervalNotifier.value = clamped;
+  await methods.saveProperty(
+    k: pagedAutoTurnIntervalProperty,
+    v: clamped.toString(),
   );
 }
 

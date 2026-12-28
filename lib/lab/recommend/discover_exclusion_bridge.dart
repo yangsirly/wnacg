@@ -787,22 +787,10 @@ class DiscoverExclusionBridge extends ChangeNotifier {
   }
 
   void _clearDiscoverMetadata() {
-    for (final source in DiscoverSource.values) {
-      _metadataIndex.setRules(source, DiscoverRuleSet.empty);
-    }
     _metadataIndex.setDiscoverBridgeNeedsMetadata(false);
   }
 
-  void _syncDiscoverMetadata(
-    Map<DiscoverSource, DiscoverRuleSet> perSourceRuleSets,
-    List<DiscoverRule> combinedRules,
-  ) {
-    for (final source in DiscoverSource.values) {
-      _metadataIndex.setRules(
-        source,
-        perSourceRuleSets[source] ?? DiscoverRuleSet.empty,
-      );
-    }
+  void _syncDiscoverMetadata(List<DiscoverRule> combinedRules) {
     final needsMetadata = combinedRules.any(
       (rule) =>
           rule.target == DiscoverRuleTarget.tag ||
@@ -834,18 +822,13 @@ class DiscoverExclusionBridge extends ChangeNotifier {
             ).catchError((Object _) => DiscoverRuleSet.empty),
         ]);
     final combined = <DiscoverRule>[];
-    final perSourceRuleSets = <DiscoverSource, DiscoverRuleSet>{};
     for (var i = 0; i < DiscoverSource.values.length; i++) {
-      final source = DiscoverSource.values[i];
-      final sourceRules = <DiscoverRule>[];
       for (final rule in loadedRuleSets[i].rules) {
         if (rule.kind == DiscoverRuleKind.exclude ||
             rule.kind == DiscoverRuleKind.keepException) {
-          sourceRules.add(rule);
           combined.add(rule);
         }
       }
-      perSourceRuleSets[source] = DiscoverRuleSet(sourceRules);
     }
     if (!_discoverEnabledReader() ||
         _accountScopeReader() != scopeBefore ||
@@ -876,7 +859,7 @@ class DiscoverExclusionBridge extends ChangeNotifier {
       }
       return BridgedDiscoverExclusions.empty;
     }
-    _syncDiscoverMetadata(perSourceRuleSets, combined);
+    _syncDiscoverMetadata(combined);
     return BridgedDiscoverExclusions(
       active: true,
       accountScope: scopeBefore,

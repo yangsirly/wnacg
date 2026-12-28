@@ -5074,11 +5074,17 @@ class _CountingLocalStore extends MemoryCloudSyncLocalStore {
   }
 
   @override
-  Future<void> writeProperties(Map<String, String> values) {
+  Future<void> writeProperties(
+    Map<String, String> values, {
+    String? expectedAccountScope,
+  }) {
     if (values.containsKey(cloudSyncDeviceMetaKey)) {
       metaWriteCount++;
     }
-    return super.writeProperties(values);
+    return super.writeProperties(
+      values,
+      expectedAccountScope: expectedAccountScope,
+    );
   }
 }
 

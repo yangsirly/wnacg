@@ -4,7 +4,6 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:wnacg/backend/home.dart' as home_backend;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/lab/discover/discover_access.dart';
@@ -12,7 +11,6 @@ import 'package:wnacg/lab/discover/discover_filter.dart';
 import 'package:wnacg/lab/discover/discover_matcher.dart';
 import 'package:wnacg/lab/discover/discover_models.dart';
 import 'package:wnacg/lab/discover/discover_store.dart';
-import 'package:wnacg/lab/discover/feed_personalization_coordinator.dart';
 import 'package:wnacg/lab/discover/recommend_preference_bridge.dart';
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 import 'package:wnacg/lab/recommend/discover_exclusion_bridge.dart';
@@ -129,23 +127,6 @@ DiscoverLoadedItem _loadedItem(int id, String title) => DiscoverLoadedItem(
   comic: _comic(id, title),
 );
 
-home_backend.HomePageResult _homePage(List<ComicSimple> comics) {
-  return home_backend.HomePageResult(
-    sections: <home_backend.HomeSection>[
-      home_backend.HomeSection(
-        id: 'sec1',
-        title: 'Latest',
-        morePath: null,
-        cateId: null,
-        items: <home_backend.HomeComicItem>[
-          for (final comic in comics) home_backend.HomeComicItem(comic: comic),
-        ],
-      ),
-    ],
-    sourceUri: Uri.parse('$_testOrigin/'),
-  );
-}
-
 Future<TagRecommendController> _createEnabledController() async {
   final kv = _MemoryRecommendKv();
   final controller = TagRecommendController(
@@ -164,234 +145,6 @@ Future<TagRecommendController> _createEnabledController() async {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-
-  group('FeedPersonalizationCoordinator parallelization', () {
-    test(
-      'loads all DiscoverSource rule sets and bridged preferences concurrently with per-source error isolation',
-      () async {
-        final sourceGates = <DiscoverSource, Completer<DiscoverRuleSet>>{
-          for (final source in DiscoverSource.values)
-            source: Completer<DiscoverRuleSet>(),
-        };
-        final bridgedGate = Completer<BridgedRecommendPreferences>();
-        final startedSources = <DiscoverSource>{};
-        var bridgedStarted = false;
-
-        final coordinator = FeedPersonalizationCoordinator(
-          observeCreators: (_) async {},
-          discoverFeedExclusionsEnabledReader: () => true,
-          loadSourceRules: (source) {
-            startedSources.add(source);
-            return sourceGates[source]!.future;
-          },
-          loadBridgedPreferences: () {
-            bridgedStarted = true;
-            return bridgedGate.future;
-          },
-          ensureMatcherLoaded: () async => const DiscoverTextMatcher(),
-          metadataIndex: DiscoverFilterMetadataIndex(),
-          tagCache: _GatedComicTagCache(),
-          hostReader: () => _testOrigin,
-          accountScopeReader: () => 'scope-a',
-        );
-
-        final page = _homePage(<ComicSimple>[
-          _comic(1, 'Keep this work'),
-          _comic(2, 'Blocked by source rule'),
-          _comic(3, 'Dismissed by bridged prefs'),
-        ]);
-
-        final future = coordinator.personalizeHomePage(
-          origin: _testOrigin,
-          pageResult: page,
-          isStillCurrent: () => true,
-        );
-
-        await Future<void>.delayed(Duration.zero);
-
-        // Every source and bridged preferences must have started before any completes.
-        expect(startedSources, equals(DiscoverSource.values.toSet()));
-        expect(bridgedStarted, isTrue);
-
-        // Fail the first source to verify per-source error isolation.
-        sourceGates[DiscoverSource.values.first]!.completeError(
-          StateError('corrupt source'),
-        );
-        for (var i = 1; i < DiscoverSource.values.length; i++) {
-          final source = DiscoverSource.values[i];
-          sourceGates[source]!.complete(
-            i == 1
-                ? DiscoverRuleSet(const <DiscoverRule>[
-                    DiscoverRule(
-                      id: 'r_block',
-                      kind: DiscoverRuleKind.exclude,
-                      target: DiscoverRuleTarget.title,
-                      keyword: 'Blocked by source rule',
-                    ),
-                  ])
-                : DiscoverRuleSet.empty,
-          );
-        }
-        bridgedGate.complete(
-          BridgedRecommendPreferences(
-            excludedTags: const <String>[],
-            dismissedWorkIds: const <int>{3},
-          ),
-        );
-
-        final result = await future;
-        final visibleIds = result.sections.single.items
-            .map((item) => item.comic.id)
-            .toList();
-        expect(visibleIds, <int>[1]);
-      },
-    );
-
-    test(
-      'runs _ensureMatcherLoaded and loadDiscoverFilterMetadata concurrently after exclusions are confirmed',
-      () async {
-        final matcherGate = Completer<DiscoverTextMatcher>();
-        final tagCache = _GatedComicTagCache()
-          ..gate = Completer<Map<int, ComicTagCacheEntry>>();
-        var matcherStarted = false;
-
-        final coordinator = FeedPersonalizationCoordinator(
-          observeCreators: (_) async {},
-          discoverFeedExclusionsEnabledReader: () => true,
-          loadSourceRules: (source) async => source == DiscoverSource.updates
-              ? DiscoverRuleSet(const <DiscoverRule>[
-                  DiscoverRule(
-                    id: 'r_tag',
-                    kind: DiscoverRuleKind.exclude,
-                    target: DiscoverRuleTarget.tag,
-                    keyword: 'forbidden-tag',
-                  ),
-                ])
-              : DiscoverRuleSet.empty,
-          loadBridgedPreferences: () async => BridgedRecommendPreferences.empty,
-          ensureMatcherLoaded: () {
-            matcherStarted = true;
-            return matcherGate.future;
-          },
-          metadataIndex: DiscoverFilterMetadataIndex(),
-          tagCache: tagCache,
-          hostReader: () => _testOrigin,
-          accountScopeReader: () => 'scope-a',
-        );
-
-        final page = _homePage(<ComicSimple>[
-          _comic(10, 'Visible work'),
-          _comic(11, 'Tagged hidden work'),
-        ]);
-
-        final future = coordinator.personalizeHomePage(
-          origin: _testOrigin,
-          pageResult: page,
-          isStillCurrent: () => true,
-        );
-
-        await Future<void>.delayed(Duration.zero);
-
-        expect(matcherStarted, isTrue);
-        expect(tagCache.lookupCalls, 1);
-
-        tagCache.gate!.complete(<int, ComicTagCacheEntry>{
-          11: ComicTagCacheEntry(
-            tags: const <String>['forbidden-tag'],
-            pageCount: 20,
-            fetchedAtMs: 1,
-          ),
-        });
-        matcherGate.complete(const DiscoverTextMatcher());
-
-        final result = await future;
-        final visibleIds = result.sections.single.items
-            .map((item) => item.comic.id)
-            .toList();
-        expect(visibleIds, <int>[10]);
-      },
-    );
-
-    test(
-      'skips rule, matcher, and metadata loads when exclusions are disabled and aborts on stale scope',
-      () async {
-        var ruleCalls = 0;
-        var matcherCalls = 0;
-        final tagCache = _GatedComicTagCache();
-
-        final disabledCoordinator = FeedPersonalizationCoordinator(
-          observeCreators: (_) async {},
-          discoverFeedExclusionsEnabledReader: () => false,
-          loadSourceRules: (_) async {
-            ruleCalls++;
-            return DiscoverRuleSet.empty;
-          },
-          loadBridgedPreferences: () async => BridgedRecommendPreferences.empty,
-          ensureMatcherLoaded: () async {
-            matcherCalls++;
-            return const DiscoverTextMatcher();
-          },
-          metadataIndex: DiscoverFilterMetadataIndex(),
-          tagCache: tagCache,
-          hostReader: () => _testOrigin,
-          accountScopeReader: () => 'scope-a',
-        );
-
-        final page = _homePage(<ComicSimple>[_comic(1, 'Work 1')]);
-        final disabledResult = await disabledCoordinator.personalizeHomePage(
-          origin: _testOrigin,
-          pageResult: page,
-          isStillCurrent: () => true,
-        );
-        expect(identical(disabledResult, page), isTrue);
-        expect(ruleCalls, 0);
-        expect(matcherCalls, 0);
-        expect(tagCache.lookupCalls, 0);
-
-        // Stale scope during concurrent matcher + metadata load returns original page.
-        var currentHost = _testOrigin;
-        final matcherGate = Completer<DiscoverTextMatcher>();
-        final staleTagCache = _GatedComicTagCache()
-          ..gate = Completer<Map<int, ComicTagCacheEntry>>();
-        final staleCoordinator = FeedPersonalizationCoordinator(
-          observeCreators: (_) async {},
-          discoverFeedExclusionsEnabledReader: () => true,
-          loadSourceRules: (_) async => DiscoverRuleSet(const <DiscoverRule>[
-            DiscoverRule(
-              id: 'r_tag',
-              kind: DiscoverRuleKind.exclude,
-              target: DiscoverRuleTarget.tag,
-              keyword: 'blocked',
-            ),
-          ]),
-          loadBridgedPreferences: () async => BridgedRecommendPreferences.empty,
-          ensureMatcherLoaded: () => matcherGate.future,
-          metadataIndex: DiscoverFilterMetadataIndex(),
-          tagCache: staleTagCache,
-          hostReader: () => currentHost,
-          accountScopeReader: () => 'scope-a',
-        );
-
-        final staleFuture = staleCoordinator.personalizeHomePage(
-          origin: _testOrigin,
-          pageResult: page,
-          isStillCurrent: () => true,
-        );
-        await Future<void>.delayed(Duration.zero);
-        currentHost = 'https://other-host.example.test';
-        staleTagCache.gate!.complete(<int, ComicTagCacheEntry>{
-          1: ComicTagCacheEntry(
-            tags: const <String>['blocked'],
-            fetchedAtMs: 1,
-          ),
-        });
-        matcherGate.complete(const DiscoverTextMatcher());
-
-        final staleResult = await staleFuture;
-        expect(identical(staleResult, page), isTrue);
-      },
-    );
-  });
 
   group('FeedExclusionController parallelization', () {
     test(

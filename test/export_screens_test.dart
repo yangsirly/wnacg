@@ -268,6 +268,8 @@ void main() {
       expect(find.textContaining('将跳过没有下载的页面'), findsNothing);
       expect(find.textContaining('仅导出已完成下载的漫画'), findsOneWidget);
       expect(offlineGuard.blockedRequests, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
     },
   );
 

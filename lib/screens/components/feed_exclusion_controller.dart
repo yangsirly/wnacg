@@ -587,9 +587,11 @@ class FeedExclusionController extends ChangeNotifier {
           ? (perSourceRules[s] ?? DiscoverRuleSet.empty)
           : DiscoverRuleSet.empty;
       effectivePerSource[s] = effective;
-      effectiveMetadataIndex.setRules(s, effective);
+      effectiveMetadataIndex.setFeedExclusionRules(s, effective);
     }
-    effectiveMetadataIndex.setBridgedNeedsMetadata(bridged.needsTagMetadata);
+    effectiveMetadataIndex.setFeedExclusionBridgedNeedsMetadata(
+      bridged.needsTagMetadata,
+    );
     final effectiveRules = _combineSourceRules(effectivePerSource);
     final active =
         (discoverActive && effectiveRules.hasExcludes) || bridged.hasExclusions;

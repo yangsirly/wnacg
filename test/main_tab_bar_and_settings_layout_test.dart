@@ -413,7 +413,10 @@ void main() {
       expect(find.byKey(favouriteHistoryEntryKey), findsOneWidget);
       expect(find.byKey(favouriteLocalReadingListsEntryKey), findsOneWidget);
       expect(find.byKey(favouriteDownloadsEntryKey), findsOneWidget);
-      expect(find.byKey(favouriteLocalShelfEntryKey), findsNothing);
+      expect(
+        find.byKey(const Key('FAVOURITE_LOCAL_SHELF_ENTRY')),
+        findsNothing,
+      );
       expect(tester.takeException(), isNull);
 
       await tester.pumpWidget(const SizedBox.shrink());

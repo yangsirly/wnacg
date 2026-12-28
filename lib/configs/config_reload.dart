@@ -25,6 +25,7 @@ import 'reader_controller_type.dart';
 import 'reader_dim_overlay.dart';
 import 'reader_direction.dart';
 import 'reader_display_cutout.dart';
+import 'reader_eink_flash.dart';
 import 'reader_keep_screen_on.dart';
 import 'reader_orientation.dart';
 import 'reader_scroll_by_screen_percentage.dart';
@@ -37,6 +38,7 @@ import 'reader_type.dart';
 import 'reader_wheel.dart';
 import 'reader_wide_page.dart';
 import 'reader_zoom_scale.dart';
+import 'search_exclusion_templates.dart';
 import 'show_viewed_mark.dart';
 import 'themes.dart';
 import 'two_page_direction.dart';
@@ -63,6 +65,7 @@ Future<void> initRestorablePreferenceConfigs() async {
   await initWebToonPageGap();
   await initWebToonScrollHideToolbar();
   await initWebToonAutoScrollSpeed();
+  await initPagedAutoTurnInterval();
   await initReaderShowChapterTransition();
   await initReaderScrollByScreenPercentage();
   await initReaderZoomScale();
@@ -88,12 +91,14 @@ Future<void> initRestorablePreferenceConfigs() async {
   await initReaderBackground();
   await initReaderDimOverlay();
   await initReaderColorFilter();
+  await initReaderEinkFlash();
   await initNoReaderAnime();
   await initAppOrientation();
   await initReaderOrientation();
   await initContentConvert();
   await initAutoDeleteReadDownloads();
   await initImageCacheLimitConfig();
+  await initSearchExclusionTemplates();
 }
 
 /// Reloads in-memory preference modules and cached lab state after a local
@@ -120,6 +125,7 @@ Future<void> reloadRestoredConfigs({
       initWebToonPageGap,
       initWebToonScrollHideToolbar,
       initWebToonAutoScrollSpeed,
+      initPagedAutoTurnInterval,
       initReaderShowChapterTransition,
       initReaderScrollByScreenPercentage,
       initReaderZoomScale,
@@ -144,6 +150,7 @@ Future<void> reloadRestoredConfigs({
       initReaderBackground,
       initReaderDimOverlay,
       initReaderColorFilter,
+      initReaderEinkFlash,
       initNoReaderAnime,
       initAppOrientation,
       initReaderOrientation,
@@ -152,6 +159,7 @@ Future<void> reloadRestoredConfigs({
       reloadViewLogCleanConfig,
       reloadAutoDeleteReadDownloads,
       reloadImageCacheLimitConfig,
+      reloadSearchExclusionTemplates,
       reloadReadingStatsEnabled,
       feedNetwork.reloadAllowMobilePreload,
       feedNetwork.reloadDownloadOnlyWifi,

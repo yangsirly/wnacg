@@ -5,6 +5,9 @@ const Key comicDetailTagSheetKey = Key('COMIC_DETAIL_TAG_SHEET');
 const Key comicDetailTagSheetCopyKey = Key('COMIC_DETAIL_TAG_SHEET_COPY');
 const Key comicDetailTagSheetSearchKey = Key('COMIC_DETAIL_TAG_SHEET_SEARCH');
 const Key comicDetailTagSheetExcludeKey = Key('COMIC_DETAIL_TAG_SHEET_EXCLUDE');
+const Key comicDetailTagSheetAddTemplateKey = Key(
+  'COMIC_DETAIL_TAG_SHEET_ADD_TEMPLATE',
+);
 const Key comicDetailTagSheetExcludeRecommendKey = Key(
   'COMIC_DETAIL_TAG_SHEET_EXCLUDE_RECOMMEND',
 );
@@ -21,6 +24,7 @@ class ComicDetailTagChip extends StatelessWidget {
     required this.onSearch,
     this.onSearchKeyword,
     this.onExcludeTag,
+    this.onAddToExclusionTemplate,
     this.onExcludeInPreferences,
     this.maxLines,
   }) : assert(maxLines == null || maxLines > 0);
@@ -30,6 +34,7 @@ class ComicDetailTagChip extends StatelessWidget {
   final ValueChanged<String> onSearch;
   final ValueChanged<String>? onSearchKeyword;
   final ValueChanged<String>? onExcludeTag;
+  final ValueChanged<String>? onAddToExclusionTemplate;
   final ValueChanged<String>? onExcludeInPreferences;
 
   /// Defaults to the enclosing text layout; expanded tags remain unrestricted.
@@ -38,6 +43,7 @@ class ComicDetailTagChip extends StatelessWidget {
   bool get _hasActionSheet =>
       onExcludeTag != null ||
       onSearchKeyword != null ||
+      onAddToExclusionTemplate != null ||
       onExcludeInPreferences != null;
 
   Future<void> _copy(BuildContext context) async {
@@ -100,6 +106,13 @@ class ComicDetailTagChip extends StatelessWidget {
                   title: const Text('搜索并排除此标签'),
                   onTap: () => Navigator.of(sheetContext).pop('exclude'),
                 ),
+              if (onAddToExclusionTemplate != null)
+                ListTile(
+                  key: comicDetailTagSheetAddTemplateKey,
+                  leading: const Icon(Icons.bookmark_add_outlined),
+                  title: const Text('加入排除模板'),
+                  onTap: () => Navigator.of(sheetContext).pop('add_template'),
+                ),
               if (onExcludeInPreferences != null)
                 ListTile(
                   key: comicDetailTagSheetExcludeRecommendKey,
@@ -121,6 +134,8 @@ class ComicDetailTagChip extends StatelessWidget {
         (onSearchKeyword ?? onSearch)(tag);
       case 'exclude':
         onExcludeTag?.call(tag);
+      case 'add_template':
+        onAddToExclusionTemplate?.call(tag);
       case 'exclude_preferences':
         onExcludeInPreferences?.call(tag);
     }

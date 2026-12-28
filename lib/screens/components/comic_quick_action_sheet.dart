@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/favorite_membership.dart' as fm;
+import 'package:wnacg/basic/bounded_batch_runner.dart';
 import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
@@ -63,6 +64,13 @@ class OfficialFavoriteBatchResult {
     : succeeded = const <ComicSimple>[],
       failed = const <ComicSimple>[],
       cancelled = true;
+}
+
+enum _OfficialFavoriteItemStatus {
+  succeeded,
+  failed,
+  cancelledBySession,
+  noLogin,
 }
 
 bool _isNoLoginFavoriteError(Object error) {
@@ -206,42 +214,75 @@ Future<OfficialFavoriteBatchResult> runOfficialFavoriteWithFolderPicker(
   final succeeded = <ComicSimple>[];
   final failed = <ComicSimple>[];
   var cancelledBySession = false;
+  var needsLoginPrompt = false;
 
-  for (final comic in comics) {
-    if (!stillCurrent()) {
-      cancelledBySession = true;
-      break;
-    }
-    try {
-      await account.favoriteComic(
-        host: origin,
-        comicId: comic.id,
-        partitionId: target.id,
-        expectedSession: sessionToken,
+  final outcomes =
+      await runBoundedBatchMutations<ComicSimple, _OfficialFavoriteItemStatus>(
+        comics,
+        concurrency: defaultBatchMutationConcurrency,
+        shouldContinue: () {
+          if (cancelledBySession) {
+            return false;
+          }
+          if (!stillCurrent()) {
+            cancelledBySession = true;
+            return false;
+          }
+          return true;
+        },
+        task: (comic) async {
+          try {
+            await account.favoriteComic(
+              host: origin,
+              comicId: comic.id,
+              partitionId: target.id,
+              expectedSession: sessionToken,
+            );
+            if (!stillCurrent()) {
+              cancelledBySession = true;
+              return _OfficialFavoriteItemStatus.cancelledBySession;
+            }
+            return _OfficialFavoriteItemStatus.succeeded;
+          } on account.AccountSessionChangedException {
+            cancelledBySession = true;
+            return _OfficialFavoriteItemStatus.cancelledBySession;
+          } catch (error) {
+            if (!stillCurrent()) {
+              cancelledBySession = true;
+              return _OfficialFavoriteItemStatus.cancelledBySession;
+            }
+            if (_isNoLoginFavoriteError(error)) {
+              cancelledBySession = true;
+              needsLoginPrompt = true;
+              return _OfficialFavoriteItemStatus.noLogin;
+            }
+            return _OfficialFavoriteItemStatus.failed;
+          }
+        },
       );
-      if (!stillCurrent()) {
-        cancelledBySession = true;
-        break;
-      }
-      fm.favorites.added(sessionToken, comic.id);
-      succeeded.add(comic);
-    } on account.AccountSessionChangedException {
-      cancelledBySession = true;
-      break;
-    } catch (error) {
-      if (!stillCurrent()) {
-        cancelledBySession = true;
-        break;
-      }
-      if (_isNoLoginFavoriteError(error)) {
-        cancelledBySession = true;
-        if (context.mounted) {
-          await _promptLoginForQuickFavorite(context);
-        }
-        break;
-      }
-      failed.add(comic);
+
+  for (var i = 0; i < comics.length; i++) {
+    final status = outcomes[i];
+    if (status == null) {
+      continue;
     }
+    final comic = comics[i];
+    switch (status) {
+      case _OfficialFavoriteItemStatus.succeeded:
+        fm.favorites.added(sessionToken, comic.id);
+        succeeded.add(comic);
+      case _OfficialFavoriteItemStatus.failed:
+        failed.add(comic);
+      case _OfficialFavoriteItemStatus.cancelledBySession:
+        cancelledBySession = true;
+      case _OfficialFavoriteItemStatus.noLogin:
+        cancelledBySession = true;
+        needsLoginPrompt = true;
+    }
+  }
+
+  if (needsLoginPrompt && context.mounted) {
+    await _promptLoginForQuickFavorite(context);
   }
 
   if (context.mounted) {

@@ -5,6 +5,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:wnacg/basic/bounded_batch_runner.dart';
 import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/basic/entities.dart';
@@ -980,16 +981,37 @@ Future<ComicDeleteResult> _runDefaultDelete({
   final removed = <ComicSimple>[];
   final failed = <ComicSimple>[];
   Object? lastError;
-  for (final item in items) {
-    try {
-      if (item.favouriteId > 0) {
-        await methods.deleteFavourite(item.favouriteId);
-        removed.add(item);
-      } else {
-        failed.add(item);
+  final outcomes =
+      await runBoundedBatchMutations<
+        ComicSimple,
+        ({bool removed, Object? error})
+      >(
+        items,
+        concurrency: defaultBatchMutationConcurrency,
+        task: (item) async {
+          if (item.favouriteId <= 0) {
+            return (removed: false, error: null);
+          }
+          try {
+            await methods.deleteFavourite(item.favouriteId);
+            return (removed: true, error: null);
+          } catch (e) {
+            return (removed: false, error: e);
+          }
+        },
+      );
+  for (var i = 0; i < items.length; i++) {
+    final outcome = outcomes[i];
+    if (outcome == null) {
+      continue;
+    }
+    final item = items[i];
+    if (outcome.removed) {
+      removed.add(item);
+    } else {
+      if (outcome.error != null) {
+        lastError = outcome.error;
       }
-    } catch (e) {
-      lastError = e;
       failed.add(item);
     }
   }
@@ -999,6 +1021,12 @@ Future<ComicDeleteResult> _runDefaultDelete({
     lastError: lastError,
   );
 }
+
+@visibleForTesting
+Future<ComicDeleteResult> runDefaultDeleteForTest({
+  required List<ComicSimple> items,
+  required bool isHistoryPager,
+}) => _runDefaultDelete(items: items, isHistoryPager: isHistoryPager);
 
 class _PrefetchedPageEntry {
   final int pageNumber;

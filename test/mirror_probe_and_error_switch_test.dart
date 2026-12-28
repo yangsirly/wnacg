@@ -924,7 +924,7 @@ void main() {
           },
         );
 
-        await login_state.initLogin();
+        await tester.runAsync(() => login_state.initLogin());
         expect(login_state.loginState, login_state.LoginState.fail);
         expect(
           login_state.lastLoginFailureStage,
@@ -948,7 +948,8 @@ void main() {
           tester,
           () =>
               find.byKey(mirrorPickerSheetKey).evaluate().isEmpty &&
-              login_state.loginState == login_state.LoginState.noLogin,
+              login_state.loginState == login_state.LoginState.noLogin &&
+              !hasPendingStorageWriteForTest,
         );
         await tester.pumpAndSettle();
 
@@ -973,7 +974,7 @@ void main() {
             );
           },
         );
-        await login_state.initLogin();
+        await tester.runAsync(() => login_state.initLogin());
         await tester.pumpAndSettle();
         expect(login_state.loginState, login_state.LoginState.fail);
         expect(find.byKey(favouriteSwitchMirrorButtonKey), findsNothing);
@@ -988,7 +989,7 @@ void main() {
             );
           },
         );
-        await login_state.initLogin();
+        await tester.runAsync(() => login_state.initLogin());
         await tester.pumpAndSettle();
         expect(login_state.loginState, login_state.LoginState.fail);
         expect(find.byKey(favouriteSwitchMirrorButtonKey), findsOneWidget);

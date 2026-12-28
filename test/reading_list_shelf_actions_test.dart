@@ -37,6 +37,8 @@ import 'package:wnacg/lab/share/reading_lists_screen.dart';
 import 'package:wnacg/screens/components/comic_list.dart';
 import 'package:wnacg/screens/favourite_screen.dart';
 
+import 'support/shelf_fakes.dart';
+
 const String _originA = 'https://www.wnacg.buzz';
 
 http.Response _utf8Html(String body, {int statusCode = 200}) {
@@ -158,20 +160,19 @@ class _InMemoryShelfKvStore implements ShelfKvStore {
   }
 }
 
-class _FakeShelfRepository implements ShelfRepository {
+class _FakeShelfRepository extends FakeShelfRepository {
   final List<ShelfHistoryRecord> histories;
   final List<ShelfDownloadRecord> downloads;
-  final ShelfMarkerStore _store;
+  final _InMemoryShelfKvStore _kv = _InMemoryShelfKvStore();
+  late final ShelfMarkerStore _store;
   int mutationCalls = 0;
 
   _FakeShelfRepository({
     this.histories = const <ShelfHistoryRecord>[],
     this.downloads = const <ShelfDownloadRecord>[],
     Map<int, ShelfMarker>? initialMarkers,
-  }) : _store = ShelfMarkerStore(
-          kv: _InMemoryShelfKvStore(),
-          nowMs: () => 1734160000000,
-        ) {
+  }) {
+    _store = ShelfMarkerStore(kv: _kv, nowMs: () => 1734160000000);
     if (initialMarkers != null && initialMarkers.isNotEmpty) {
       _initialMarkers = Map<int, ShelfMarker>.of(initialMarkers);
     }
@@ -185,16 +186,17 @@ class _FakeShelfRepository implements ShelfRepository {
     _seeded = true;
     final seed = _initialMarkers;
     if (seed != null) {
-      await _store.saveMarkers(seed);
+      await seedShelfMarkers(_kv, seed);
     }
   }
 
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     await _ensureSeeded();
-    final markers = await _store.loadMarkers();
+    final markers = (await _store.inspectMarkers()).markers;
     return ShelfSnapshot(
       histories: histories,
       downloads: downloads,
@@ -865,8 +867,11 @@ void main() {
         expect(clipboard.reads, 0);
         expect(clipboard.writes, isEmpty);
         expect(find.byKey(favouriteLocalReadingListsEntryKey), findsOneWidget);
-        expect(find.byKey(favouriteLaterEntryKey), findsNothing);
-        expect(find.byKey(favouriteLocalShelfEntryKey), findsNothing);
+        expect(find.byKey(const Key('FAVOURITE_LATER_ENTRY')), findsNothing);
+        expect(
+          find.byKey(const Key('FAVOURITE_LOCAL_SHELF_ENTRY')),
+          findsNothing,
+        );
         expect(find.text('我的清单'), findsOneWidget);
         expect(find.text('本地清单'), findsNothing);
         _expectOfficialReadOnly(accountCalls);
@@ -875,7 +880,10 @@ void main() {
         await tester.tap(find.byKey(favouriteShareMenuButtonKey));
         await tester.pumpAndSettle();
         expect(find.text('复制分享（已加载 3 项）'), findsOneWidget);
-        expect(find.byKey(favouriteReadingListsMenuKey), findsNothing);
+        expect(
+          find.byKey(const Key('FAVOURITE_READING_LISTS_MENU')),
+          findsNothing,
+        );
         expect(clipboard.reads, 0);
         await tester.tap(find.byKey(favouriteCopyShareMenuKey));
         await tester.pumpAndSettle();
@@ -1094,7 +1102,10 @@ void main() {
         await tester.tap(find.byKey(favouriteShareMenuButtonKey));
         await tester.pumpAndSettle();
         expect(find.text('复制分享（暂无已加载作品）'), findsOneWidget);
-        expect(find.byKey(favouriteReadingListsMenuKey), findsNothing);
+        expect(
+          find.byKey(const Key('FAVOURITE_READING_LISTS_MENU')),
+          findsNothing,
+        );
         expect(
           tester
               .widget<PopupMenuItem>(
@@ -1141,8 +1152,11 @@ void main() {
 
         expect(find.byKey(favouriteGuestLoginPromptKey), findsOneWidget);
         expect(find.byKey(favouriteShareMenuButtonKey), findsNothing);
-        expect(find.byKey(favouriteLaterEntryKey), findsNothing);
-        expect(find.byKey(favouriteLocalShelfEntryKey), findsNothing);
+        expect(find.byKey(const Key('FAVOURITE_LATER_ENTRY')), findsNothing);
+        expect(
+          find.byKey(const Key('FAVOURITE_LOCAL_SHELF_ENTRY')),
+          findsNothing,
+        );
         expect(find.byKey(favouriteHistoryEntryKey), findsOneWidget);
         expect(find.byKey(favouriteDownloadsEntryKey), findsOneWidget);
         final entry = find.byKey(favouriteLocalReadingListsEntryKey);

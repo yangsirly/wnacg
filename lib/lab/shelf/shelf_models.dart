@@ -100,6 +100,13 @@ const int maxShelfTitleSnapshotLength = 120;
 /// Maximum length of a per-comic local note persisted in KV.
 const int maxShelfNoteLength = 500;
 
+final RegExp _shelfNoteControlCharsRegExp = RegExp(
+  r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+',
+);
+final RegExp _shelfWhitespaceRegExp = RegExp(r'\s+');
+final RegExp _shelfTitleControlCharsRegExp = RegExp(r'[\x00-\x1F\x7F]+');
+final RegExp _shelfTagSplitRegExp = RegExp(r'[,，、\n\r]+');
+
 /// Normalizes a per-comic local note: normalizes line endings, strips
 /// non-newline control characters, trims leading/trailing whitespace, and caps
 /// length at [maxShelfNoteLength]. Returns `''` when blank.
@@ -108,7 +115,7 @@ String normalizeShelfNote(String? raw) {
   final normalized = raw
       .replaceAll('\r\n', '\n')
       .replaceAll('\r', '\n')
-      .replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+'), '')
+      .replaceAll(_shelfNoteControlCharsRegExp, '')
       .trim();
   if (normalized.isEmpty) return '';
   if (normalized.length <= maxShelfNoteLength) {
@@ -119,7 +126,7 @@ String normalizeShelfNote(String? raw) {
 
 /// Normalizes a single tag string; returns `null` if blank after trimming.
 String? normalizeShelfTag(String raw) {
-  final collapsed = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+  final collapsed = raw.trim().replaceAll(_shelfWhitespaceRegExp, ' ');
   if (collapsed.isEmpty) {
     return null;
   }
@@ -135,9 +142,9 @@ String? normalizeShelfTag(String raw) {
 String normalizeShelfTitleSnapshot(String? raw) {
   if (raw == null) return '';
   final cleaned = raw
-      .replaceAll(RegExp(r'[\x00-\x1F\x7F]+'), ' ')
+      .replaceAll(_shelfTitleControlCharsRegExp, ' ')
       .trim()
-      .replaceAll(RegExp(r'\s+'), ' ');
+      .replaceAll(_shelfWhitespaceRegExp, ' ');
   if (cleaned.isEmpty) return '';
   if (cleaned.length <= maxShelfTitleSnapshotLength) {
     return cleaned;
@@ -171,7 +178,7 @@ List<String> parseShelfTagInput(String rawInput) {
   if (rawInput.trim().isEmpty) {
     return const <String>[];
   }
-  final parts = rawInput.split(RegExp(r'[,，、\n\r]+'));
+  final parts = rawInput.split(_shelfTagSplitRegExp);
   return normalizeShelfTags(parts);
 }
 
@@ -246,6 +253,19 @@ class ShelfMarker {
       if (readLater && normalizedTitle.isNotEmpty) 't': normalizedTitle,
       if (tags.isNotEmpty) 'tags': tags,
       if (normalizedNote.isNotEmpty) 'n': normalizedNote,
+      if (updatedAt > 0) 'at': updatedAt,
+    };
+  }
+
+  /// Serializes an already-canonical [ShelfMarker] without repeating string
+  /// normalization.
+  Map<String, Object?> toCanonicalJson() {
+    return <String, Object?>{
+      if (readLater) 'rl': true,
+      if (readLater && laterAddedAt > 0) 'la': laterAddedAt,
+      if (readLater && titleSnapshot.isNotEmpty) 't': titleSnapshot,
+      if (tags.isNotEmpty) 'tags': tags,
+      if (note.isNotEmpty) 'n': note,
       if (updatedAt > 0) 'at': updatedAt,
     };
   }
@@ -563,8 +583,6 @@ class ShelfItem {
   bool get hasDownload => download != null && !download!.deleting;
 
   bool get isDownloadCompleted => downloadState == ShelfDownloadState.completed;
-
-  bool get isOrphanMarker => !hasViewRecord && !hasDownload && hasLocalMarker;
 
   bool get canOpenOfflineDetail => download?.canOpenOfflineDetail ?? false;
 

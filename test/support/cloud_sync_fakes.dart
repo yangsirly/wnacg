@@ -1,6 +1,8 @@
 import 'package:wnacg/backend/cloud_sync/cloud_sync_buckets.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_scheduler.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_store.dart';
+import 'package:wnacg/lab/recommend/recommend_store.dart'
+    show recommendAccountScopeId;
 
 class MemoryCloudSyncSecretStore implements CloudSyncSecretStore {
   final Map<String, String> values = <String, String>{};
@@ -21,8 +23,20 @@ class MemoryCloudSyncSecretStore implements CloudSyncSecretStore {
 }
 
 class MemoryCloudSyncLocalStore implements CloudSyncLocalStore {
+  MemoryCloudSyncLocalStore({String? Function()? scopeProvider})
+    : _scopeProvider = scopeProvider;
+
+  final String? Function()? _scopeProvider;
   final Map<String, String> properties = <String, String>{};
   final List<CloudSyncHistoryRow> history = <CloudSyncHistoryRow>[];
+
+  bool _matchesExpectedScope(String? expectedAccountScope) {
+    if (expectedAccountScope == null || _scopeProvider == null) {
+      return true;
+    }
+    return recommendAccountScopeId(expectedAccountScope) ==
+        recommendAccountScopeId(_scopeProvider());
+  }
 
   @override
   Future<String?> readDeviceMeta() async => properties[cloudSyncDeviceMetaKey];
@@ -50,12 +64,24 @@ class MemoryCloudSyncLocalStore implements CloudSyncLocalStore {
   }
 
   @override
-  Future<void> writeProperties(Map<String, String> values) async {
+  Future<void> writeProperties(
+    Map<String, String> values, {
+    String? expectedAccountScope,
+  }) async {
+    if (!_matchesExpectedScope(expectedAccountScope)) {
+      return;
+    }
     properties.addAll(values);
   }
 
   @override
-  Future<void> writeHistory(List<CloudSyncHistoryRow> rows) async {
+  Future<void> writeHistory(
+    List<CloudSyncHistoryRow> rows, {
+    String? expectedAccountScope,
+  }) async {
+    if (!_matchesExpectedScope(expectedAccountScope)) {
+      return;
+    }
     final byId = <int, CloudSyncHistoryRow>{
       for (final row in history) row.id: row,
     };

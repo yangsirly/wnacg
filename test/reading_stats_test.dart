@@ -283,6 +283,154 @@ void main() {
         expect(byMonth[6], 0);
       },
     );
+
+    test(
+      'excludes unread recommend_tag_cache rows and uses idx_recommend_tag_cache_work_id',
+      () async {
+        final root = await createTempRoot('tag_filter_');
+        await initStorage(root: root.path);
+
+        final now = DateTime(2026, 12, 20, 12, 0);
+        final dec2026 = DateTime(2026, 12, 10).millisecondsSinceEpoch;
+
+        // Viewed comic 101.
+        await db.insert('view_log', <String, Object?>{
+          'comic_id': 101,
+          'title': 'Viewed 101',
+          'cover': '',
+          'last_page': 5,
+          'viewed_at': dec2026,
+        });
+        // Non-deleting downloaded comic 201 (never opened in view_log).
+        await db.insert('downloads', <String, Object?>{
+          'id': 201,
+          'status': 1,
+          'deleting': 0,
+          'page_count': 24,
+          'size_bytes': 1024,
+          'tags_json': '["下载标签"]',
+        });
+        // Deleting downloaded comic 202 (should be excluded even if cached).
+        await db.insert('downloads', <String, Object?>{
+          'id': 202,
+          'status': 1,
+          'deleting': 1,
+          'page_count': 24,
+          'size_bytes': 1024,
+          'tags_json': '["删除中标签"]',
+        });
+
+        // recommend_tag_cache rows: viewed (101), downloaded (201),
+        // deleting download (202), and unread discovery cache items (301..305).
+        await db.insert(recommendTagCacheTable, <String, Object?>{
+          'origin': 'https://a.invalid',
+          'work_id': 101,
+          'tags_json': '["已读标签", "共有标签"]',
+          'page_count': 12,
+          'fetched_at': dec2026,
+          'last_access_at': dec2026,
+          'byte_size': 64,
+        });
+        await db.insert(recommendTagCacheTable, <String, Object?>{
+          'origin': 'https://a.invalid',
+          'work_id': 201,
+          'tags_json': '["共有标签", "下载缓存标签"]',
+          'page_count': 24,
+          'fetched_at': dec2026,
+          'last_access_at': dec2026,
+          'byte_size': 64,
+        });
+        await db.insert(recommendTagCacheTable, <String, Object?>{
+          'origin': 'https://a.invalid',
+          'work_id': 202,
+          'tags_json': '["删除中缓存标签"]',
+          'page_count': 24,
+          'fetched_at': dec2026,
+          'last_access_at': dec2026,
+          'byte_size': 64,
+        });
+        for (var unreadId = 301; unreadId <= 305; unreadId++) {
+          await db.insert(recommendTagCacheTable, <String, Object?>{
+            'origin': 'https://a.invalid',
+            'work_id': unreadId,
+            'tags_json': '["未读发现标签"]',
+            'page_count': 30,
+            'fetched_at': dec2026,
+            'last_access_at': dec2026,
+            'byte_size': 64,
+          });
+        }
+
+        final planRows = await db.rawQuery(
+          'EXPLAIN QUERY PLAN $readingStatsTagCacheQuerySql',
+        );
+        final planText = planRows
+            .map((row) => '${row['detail'] ?? row.values.join(' ')}')
+            .join('\n');
+        expect(planText, contains('idx_recommend_tag_cache_work_id'));
+
+        final stats = await computeLocalReadingStats(
+          nowProvider: () => now,
+          topTagsLimit: 10,
+        );
+        final tagMap = <String, int>{
+          for (final t in stats.topTags) t.tag: t.count,
+        };
+        expect(tagMap['共有标签'], 2);
+        expect(tagMap['已读标签'], 1);
+        expect(tagMap['下载标签'], 1);
+        expect(tagMap['下载缓存标签'], 1);
+        expect(tagMap.containsKey('未读发现标签'), isFalse);
+        expect(tagMap.containsKey('删除中标签'), isFalse);
+        expect(tagMap.containsKey('删除中缓存标签'), isFalse);
+      },
+    );
+
+    test(
+      'offloads heavy aggregation via Isolate.run when combined rows exceed threshold',
+      () async {
+        final root = await createTempRoot('isolate_offload_');
+        await initStorage(root: root.path);
+
+        final now = DateTime(2026, 12, 20, 12, 0);
+        final dec2026 = DateTime(2026, 12, 12).millisecondsSinceEpoch;
+        const totalViewed = readingStatsIsolateOffloadRows + 16;
+
+        final batch = db.batch();
+        for (var i = 1; i <= totalViewed; i++) {
+          batch.insert('view_log', <String, Object?>{
+            'comic_id': i,
+            'title': 'Comic $i',
+            'cover': '',
+            'last_page': 9,
+            'viewed_at': dec2026,
+          });
+          batch.insert(recommendTagCacheTable, <String, Object?>{
+            'origin': 'https://a.invalid',
+            'work_id': i,
+            'tags_json': i.isEven ? '["高频标签", "偶数标签"]' : '["高频标签"]',
+            'page_count': 10,
+            'fetched_at': dec2026,
+            'last_access_at': dec2026,
+            'byte_size': 64,
+          });
+        }
+        await batch.commit(noResult: true);
+
+        final stats = await computeLocalReadingStats(nowProvider: () => now);
+        expect(stats.totalComicsRead, totalViewed);
+        expect(stats.completedCount, totalViewed);
+        expect(stats.estimatedPagesRead, totalViewed * 10);
+        expect(
+          stats.topTags.first,
+          const TagFrequency(tag: '高频标签', count: totalViewed),
+        );
+        expect(
+          stats.topTags[1],
+          const TagFrequency(tag: '偶数标签', count: totalViewed ~/ 2),
+        );
+      },
+    );
   });
 
   group('ReadingStatsScreen & LabScreen widget flows', () {

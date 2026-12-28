@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:wnacg/basic/serial_async_queue.dart';
 
 import '../../backend/storage.dart' as backend;
@@ -65,6 +66,61 @@ class ReadingListStore {
   final Future<String?> Function(String key) _read;
   final Future<void> Function(String key, String value) _write;
 
+  bool _hasCachedEntries = false;
+  String _cachedEntriesRaw = '';
+  List<_StoredList> _cachedEntries = const <_StoredList>[];
+  int _entriesGeneration = 0;
+
+  bool _hasCachedMeta = false;
+  String _cachedMetaRaw = '';
+  _MetaState _cachedMetaState = const _MetaState(data: _MetaData.empty);
+  int _metaGeneration = 0;
+
+  List<SavedReadingList>? _cachedHydratedLists;
+  int _hydratedEntriesGen = -1;
+  int _hydratedMetaGen = -1;
+
+  final Map<String, ReadingListSavedIdsSnapshot> _cachedSavedIdsByHost =
+      <String, ReadingListSavedIdsSnapshot>{};
+  int _savedIdsEntriesGen = -1;
+  int _savedIdsMetaGen = -1;
+
+  int _decodeCallCount = 0;
+
+  /// Number of `decodeReadingList()` invocations performed by this store
+  /// instance during primary payload reads.
+  @visibleForTesting
+  int get decodeCallCountForTest => _decodeCallCount;
+
+  void _invalidateDerivedCaches() {
+    _cachedHydratedLists = null;
+    _cachedSavedIdsByHost.clear();
+  }
+
+  void _updateEntriesCache(String raw, List<_StoredList> entries) {
+    _hasCachedEntries = true;
+    _cachedEntriesRaw = raw;
+    _cachedEntries = entries;
+    _entriesGeneration++;
+    _invalidateDerivedCaches();
+  }
+
+  void _updateMetaCache(String raw, _MetaState state) {
+    _hasCachedMeta = true;
+    _cachedMetaRaw = raw;
+    _cachedMetaState = state;
+    _metaGeneration++;
+    _invalidateDerivedCaches();
+  }
+
+  void _clearMetaCache() {
+    _hasCachedMeta = false;
+    _cachedMetaRaw = '';
+    _cachedMetaState = const _MetaState(data: _MetaData.empty);
+    _metaGeneration++;
+    _invalidateDerivedCaches();
+  }
+
   static Future<String?> _defaultRead(String key) async {
     return await backend.readProperty(key);
   }
@@ -76,11 +132,28 @@ class ReadingListStore {
   /// Loads all saved lists, throwing [FormatException] on corrupt or oversized data.
   Future<List<SavedReadingList>> load() {
     return _queue.run(() async {
-      final entries = await _readEntries();
-      final metaState = await _readMetaSafe();
-      return List<SavedReadingList>.unmodifiable(
+      final results = await Future.wait<Object>(<Future<Object>>[
+        _readEntries(),
+        _readMetaSafe(),
+      ]);
+      final entries = results[0] as List<_StoredList>;
+      final metaState = results[1] as _MetaState;
+      if (_hasCachedEntries &&
+          _hasCachedMeta &&
+          _cachedHydratedLists != null &&
+          _hydratedEntriesGen == _entriesGeneration &&
+          _hydratedMetaGen == _metaGeneration) {
+        return _cachedHydratedLists!;
+      }
+      final hydrated = List<SavedReadingList>.unmodifiable(
         entries.map((entry) => _hydrateEntry(entry, metaState.data)),
       );
+      if (_hasCachedEntries && _hasCachedMeta) {
+        _cachedHydratedLists = hydrated;
+        _hydratedEntriesGen = _entriesGeneration;
+        _hydratedMetaGen = _metaGeneration;
+      }
+      return hydrated;
     });
   }
 
@@ -99,6 +172,15 @@ class ReadingListStore {
       final entries = results[0] as List<_StoredList>;
       final metaState = results[1] as _MetaState;
       final host = canonicalizeReadingListHost(sourceHost);
+      final canCache = _hasCachedEntries && _hasCachedMeta;
+      if (canCache &&
+          _savedIdsEntriesGen == _entriesGeneration &&
+          _savedIdsMetaGen == _metaGeneration) {
+        final cached = _cachedSavedIdsByHost[host];
+        if (cached != null) {
+          return cached;
+        }
+      }
       final ids = <int>{};
       for (final entry in entries) {
         final listMeta = metaState.data.worksByListId[entry.id];
@@ -122,10 +204,20 @@ class ReadingListStore {
           ids.add(work.id);
         }
       }
-      return ReadingListSavedIdsSnapshot(
+      final snapshot = ReadingListSavedIdsSnapshot(
         ids: Set<int>.unmodifiable(ids),
         warning: metaState.warning,
       );
+      if (canCache) {
+        if (_savedIdsEntriesGen != _entriesGeneration ||
+            _savedIdsMetaGen != _metaGeneration) {
+          _cachedSavedIdsByHost.clear();
+          _savedIdsEntriesGen = _entriesGeneration;
+          _savedIdsMetaGen = _metaGeneration;
+        }
+        _cachedSavedIdsByHost[host] = snapshot;
+      }
+      return snapshot;
     });
   }
 
@@ -229,8 +321,9 @@ class ReadingListStore {
       final sharedWorks = <SharedWork>[
         for (final item in mergedItems) item.toSharedWork(),
       ];
-      final encodedWorks = encodeReadingList(sharedWorks);
-      final normalizedWorks = decodeReadingList(encodedWorks);
+      final encodedResult = encodeReadingListWithNormalizedWorks(sharedWorks);
+      final encodedWorks = encodedResult.encoded;
+      final normalizedWorks = encodedResult.works;
       if (normalizedWorks.isEmpty) {
         throw const FormatException('阅读列表不能为空');
       }
@@ -318,8 +411,9 @@ class ReadingListStore {
     final snapshot = List<SharedWork>.of(works);
 
     return _queue.run(() async {
-      final encodedWorks = encodeReadingList(snapshot);
-      final normalizedWorks = decodeReadingList(encodedWorks);
+      final encodedResult = encodeReadingListWithNormalizedWorks(snapshot);
+      final encodedWorks = encodedResult.encoded;
+      final normalizedWorks = encodedResult.works;
       if (normalizedWorks.isEmpty) {
         throw const FormatException('阅读列表不能为空');
       }
@@ -406,10 +500,11 @@ class ReadingListStore {
       }
       final nextItems = List<ReadingListWorkEntry>.of(hydrated.items);
       final removed = nextItems.removeAt(itemIndex);
-      final encodedWorks = encodeReadingList(
+      final encodedResult = encodeReadingListWithNormalizedWorks(
         nextItems.map((item) => item.toSharedWork()),
       );
-      final normalizedWorks = decodeReadingList(encodedWorks);
+      final encodedWorks = encodedResult.encoded;
+      final normalizedWorks = encodedResult.works;
       final updatedStored = _StoredList(
         id: hydrated.id,
         name: hydrated.name,
@@ -470,10 +565,11 @@ class ReadingListStore {
         final insertAt = (index ?? nextItems.length).clamp(0, nextItems.length);
         nextItems.insert(insertAt, entry);
       }
-      final encodedWorks = encodeReadingList(
+      final encodedResult = encodeReadingListWithNormalizedWorks(
         nextItems.map((item) => item.toSharedWork()),
       );
-      final normalizedWorks = decodeReadingList(encodedWorks);
+      final encodedWorks = encodedResult.encoded;
+      final normalizedWorks = encodedResult.works;
       final updatedStored = _StoredList(
         id: hydrated.id,
         name: hydrated.name,
@@ -608,10 +704,11 @@ class ReadingListStore {
         }
         reorderedItems.add(match);
       }
-      final encodedWorks = encodeReadingList(
+      final encodedResult = encodeReadingListWithNormalizedWorks(
         reorderedItems.map((item) => item.toSharedWork()),
       );
-      final normalizedWorks = decodeReadingList(encodedWorks);
+      final encodedWorks = encodedResult.encoded;
+      final normalizedWorks = encodedResult.works;
       final updatedStored = _StoredList(
         id: hydrated.id,
         name: hydrated.name,
@@ -705,10 +802,11 @@ class ReadingListStore {
         duplicateCount = 0;
       }
 
-      final encodedWorks = encodeReadingList(
+      final encodedResult = encodeReadingListWithNormalizedWorks(
         nextItems.map((item) => item.toSharedWork()),
       );
-      final normalizedWorks = decodeReadingList(encodedWorks);
+      final encodedWorks = encodedResult.encoded;
+      final normalizedWorks = encodedResult.works;
       final updatedStored = _StoredList(
         id: hydrated.id,
         name: hydrated.name,
@@ -756,15 +854,22 @@ class ReadingListStore {
 
   Future<List<_StoredList>> _readEntries() async {
     final raw = await _read(storageKey);
-    if (raw == null || raw.isEmpty) {
-      return <_StoredList>[];
+    final normalizedRaw = raw ?? '';
+    if (_hasCachedEntries &&
+        (identical(_cachedEntriesRaw, normalizedRaw) ||
+            _cachedEntriesRaw == normalizedRaw)) {
+      return _cachedEntries;
     }
-    if (raw.length > maxStoredChars) {
+    if (normalizedRaw.isEmpty) {
+      _updateEntriesCache('', const <_StoredList>[]);
+      return _cachedEntries;
+    }
+    if (normalizedRaw.length > maxStoredChars) {
       throw const FormatException('阅读列表数据过大');
     }
     final Object? decoded;
     try {
-      decoded = jsonDecode(raw);
+      decoded = jsonDecode(normalizedRaw);
     } on FormatException {
       throw const FormatException('阅读列表数据损坏');
     }
@@ -800,6 +905,7 @@ class ReadingListStore {
       }
       final List<SharedWork> works;
       try {
+        _decodeCallCount++;
         works = decodeReadingList(worksText);
       } on FormatException {
         throw const FormatException('阅读列表数据损坏');
@@ -817,7 +923,9 @@ class ReadingListStore {
         ),
       );
     }
-    return entries;
+    final unmodifiableEntries = List<_StoredList>.unmodifiable(entries);
+    _updateEntriesCache(normalizedRaw, unmodifiableEntries);
+    return unmodifiableEntries;
   }
 
   Future<_MetaState> _readMetaSafe() async {
@@ -825,16 +933,25 @@ class ReadingListStore {
     try {
       raw = await _read(metaStorageKey);
     } catch (_) {
-      return _MetaState(
+      _clearMetaCache();
+      return const _MetaState(
         data: _MetaData.empty,
         corrupted: true,
         warning: '清单元数据读取失败，已保留基础列表',
       );
     }
-    if (raw == null || raw.isEmpty) {
-      return const _MetaState(data: _MetaData.empty);
+    final normalizedRaw = raw ?? '';
+    if (_hasCachedMeta &&
+        (identical(_cachedMetaRaw, normalizedRaw) ||
+            _cachedMetaRaw == normalizedRaw)) {
+      return _cachedMetaState;
     }
-    if (raw.length > maxMetaStoredChars) {
+    if (normalizedRaw.isEmpty) {
+      _updateMetaCache('', const _MetaState(data: _MetaData.empty));
+      return _cachedMetaState;
+    }
+    if (normalizedRaw.length > maxMetaStoredChars) {
+      _clearMetaCache();
       return const _MetaState(
         data: _MetaData.empty,
         corrupted: true,
@@ -842,8 +959,9 @@ class ReadingListStore {
       );
     }
     try {
-      final decoded = jsonDecode(raw);
+      final decoded = jsonDecode(normalizedRaw);
       if (decoded is! Map || decoded['v'] != 1) {
+        _clearMetaCache();
         return const _MetaState(
           data: _MetaData.empty,
           corrupted: true,
@@ -852,6 +970,7 @@ class ReadingListStore {
       }
       final listsRaw = decoded['lists'];
       if (listsRaw is! Map) {
+        _clearMetaCache();
         return const _MetaState(
           data: _MetaData.empty,
           corrupted: true,
@@ -887,13 +1006,16 @@ class ReadingListStore {
           }
         }
       }
-      return _MetaState(
+      final parsedState = _MetaState(
         data: _MetaData(
           worksByListId: worksByListId,
           batchByListId: batchByListId,
         ),
       );
+      _updateMetaCache(normalizedRaw, parsedState);
+      return parsedState;
     } catch (_) {
+      _clearMetaCache();
       return const _MetaState(
         data: _MetaData.empty,
         corrupted: true,
@@ -908,6 +1030,7 @@ class ReadingListStore {
       throw const FormatException('清单元数据大小已达上限');
     }
     await _write(metaStorageKey, encoded);
+    _updateMetaCache(encoded, _MetaState(data: data));
   }
 
   SavedReadingList _hydrateEntry(_StoredList entry, _MetaData meta) {
@@ -970,6 +1093,7 @@ class ReadingListStore {
       throw const FormatException('阅读列表总大小已达上限');
     }
     await _write(storageKey, encoded);
+    _updateEntriesCache(encoded, List<_StoredList>.unmodifiable(entries));
   }
 
   static String _normalizeName(String name) {

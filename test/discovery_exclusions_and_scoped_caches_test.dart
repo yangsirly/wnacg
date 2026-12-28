@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/cache.dart' as cache;
+import 'package:wnacg/backend/jm_id_lookup.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
@@ -163,6 +164,11 @@ void main() {
       httpClientFactory: () =>
           throw const SocketException('Offline cover fixture'),
     );
+    configureJmIdLookupForTest(
+      resolver: ({required String title, String? author}) async => null,
+      loadProperty: (_) async => '',
+      saveProperty: (_, _) async {},
+    );
     discoverStore.clear();
     discoverFilterMetadata.clear();
     discoverFeedRuleCache.clear();
@@ -173,6 +179,7 @@ void main() {
   });
 
   tearDown(() async {
+    resetJmIdLookupForTest();
     site.setSiteHttpClient(null);
     site.closeSiteHttpClient();
     cache.resetImageCacheForTest();
@@ -767,6 +774,7 @@ void main() {
       (tester) async {
         await initStorageEnv(tester, 'wnacg_detail_pref_');
         await tester.runAsync(() async {
+          await labTagRecommendController.ensureTagCanonicalizer();
           await labTagRecommendController.setEnabled(true);
           await labTagRecommendController.clearImportedTags();
         });
@@ -799,11 +807,32 @@ void main() {
           findsOneWidget,
         );
 
+        Future<void> pumpUntilReady(
+          bool Function() predicate, {
+          Duration timeout = const Duration(seconds: 5),
+        }) async {
+          final sw = Stopwatch()..start();
+          while (!predicate() || hasPendingStorageWriteForTest) {
+            if (sw.elapsed > timeout) {
+              break;
+            }
+            await tester.pump(const Duration(milliseconds: 20));
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+          }
+          await tester.pumpAndSettle();
+        }
+
         await tester.tap(find.byKey(comicDetailTagSheetExcludeRecommendKey));
-        await tester.runAsync(() async {
-          await Future<void>.delayed(const Duration(milliseconds: 80));
-        });
-        await tester.pumpAndSettle();
+        await pumpUntilReady(
+          () => labTagRecommendController
+              .snapshot
+              .stored
+              .importedTags
+              .excludedTags
+              .contains('NTR'),
+        );
 
         expect(
           labTagRecommendController.snapshot.stored.importedTags.excludedTags,
@@ -813,10 +842,14 @@ void main() {
 
         // Undo removes the tag from Reading Preferences excluded tags.
         await tester.tap(find.text('撤销'));
-        await tester.runAsync(() async {
-          await Future<void>.delayed(const Duration(milliseconds: 80));
-        });
-        await tester.pumpAndSettle();
+        await pumpUntilReady(
+          () => !labTagRecommendController
+              .snapshot
+              .stored
+              .importedTags
+              .excludedTags
+              .contains('NTR'),
+        );
         expect(
           labTagRecommendController.snapshot.stored.importedTags.excludedTags,
           isNot(contains('NTR')),
@@ -842,10 +875,11 @@ void main() {
         expect(find.byKey(comicInfoRecommendDislikeKey), findsOneWidget);
 
         await tester.tap(find.byKey(comicInfoRecommendDislikeKey));
-        await tester.runAsync(() async {
-          await Future<void>.delayed(const Duration(milliseconds: 80));
-        });
-        await tester.pumpAndSettle();
+        await pumpUntilReady(
+          () =>
+              labTagRecommendController.activeVoteFor(8102) ==
+              TagFeedbackVote.dislike,
+        );
 
         expect(
           labTagRecommendController.activeVoteFor(8102),
@@ -853,6 +887,7 @@ void main() {
         );
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 11));
+        await pumpUntilReady(() => true);
       },
     );
 

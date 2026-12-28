@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:wnacg/backend/history.dart' show HistoryEntrySnapshot;
 import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
@@ -27,6 +28,12 @@ const Key shelfSearchButtonKey = Key('LAB_SHELF_SEARCH_BUTTON');
 const Key shelfSearchFieldKey = Key('LAB_SHELF_SEARCH_FIELD');
 const Key shelfRefreshButtonKey = Key('LAB_SHELF_REFRESH_BUTTON');
 const Key shelfClearHistoryButtonKey = Key('LAB_SHELF_CLEAR_HISTORY_BUTTON');
+const Key shelfClearRange24HoursKey = Key('LAB_SHELF_CLEAR_RANGE_24H');
+const Key shelfClearRange7DaysKey = Key('LAB_SHELF_CLEAR_RANGE_7D');
+const Key shelfClearRangeOlder30DaysKey = Key(
+  'LAB_SHELF_CLEAR_RANGE_OLDER_30D',
+);
+const Key shelfClearRangeAllKey = Key('LAB_SHELF_CLEAR_RANGE_ALL');
 const Key shelfLoadMoreHistoryButtonKey = Key(
   'LAB_SHELF_LOAD_MORE_HISTORY_BUTTON',
 );
@@ -71,6 +78,8 @@ Key shelfManageTagDeleteKey(String tag) =>
     Key('LAB_SHELF_MANAGE_TAG_DELETE_$tag');
 
 enum _ShelfViewMode { all, laterOnly, historyOnly, collectionOnly }
+
+enum _HistoryClearRange { last24Hours, last7Days, olderThan30Days, all }
 
 const List<ShelfFilter> _historyModeFilters = <ShelfFilter>[
   ShelfFilter.all,
@@ -133,6 +142,12 @@ class ShelfScreen extends StatefulWidget {
   final Future<void> Function(Iterable<int> comicIds)?
   _onDeleteHistoryByIdsForTest;
   final Future<void> Function()? _onClearAllHistoryForTest;
+  final Future<void> Function({int? newerThanMs, int? olderThanMs})?
+  _onClearHistoryInRangeForTest;
+  final Future<HistoryEntrySnapshot?> Function(int comicId)?
+  _onLoadHistorySnapshotForTest;
+  final Future<bool> Function(HistoryEntrySnapshot snapshot)?
+  _onRestoreHistorySnapshotForTest;
   final Future<void> Function(List<ComicSimple> comics)?
   _onPushToDownloadsForTest;
   final DateTime Function()? _nowForTest;
@@ -155,6 +170,15 @@ class ShelfScreen extends StatefulWidget {
     Future<void> Function(Iterable<int> comicIds)? onDeleteHistoryByIdsForTest,
     @visibleForTesting Future<void> Function()? onClearAllHistoryForTest,
     @visibleForTesting
+    Future<void> Function({int? newerThanMs, int? olderThanMs})?
+    onClearHistoryInRangeForTest,
+    @visibleForTesting
+    Future<HistoryEntrySnapshot?> Function(int comicId)?
+    onLoadHistorySnapshotForTest,
+    @visibleForTesting
+    Future<bool> Function(HistoryEntrySnapshot snapshot)?
+    onRestoreHistorySnapshotForTest,
+    @visibleForTesting
     Future<void> Function(List<ComicSimple> comics)? onPushToDownloadsForTest,
     @visibleForTesting DateTime Function()? nowForTest,
     @visibleForTesting
@@ -172,6 +196,9 @@ class ShelfScreen extends StatefulWidget {
        _onDeleteHistoryByIdForTest = onDeleteHistoryByIdForTest,
        _onDeleteHistoryByIdsForTest = onDeleteHistoryByIdsForTest,
        _onClearAllHistoryForTest = onClearAllHistoryForTest,
+       _onClearHistoryInRangeForTest = onClearHistoryInRangeForTest,
+       _onLoadHistorySnapshotForTest = onLoadHistorySnapshotForTest,
+       _onRestoreHistorySnapshotForTest = onRestoreHistorySnapshotForTest,
        _onPushToDownloadsForTest = onPushToDownloadsForTest,
        _nowForTest = nowForTest,
        _resolveResumeForTest = resolveResumeForTest;
@@ -196,14 +223,23 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
 
   ShelfFilter _selectedFilter = ShelfFilter.all;
   String? _selectedTag;
+  static const Duration _historySearchDebounceDuration = Duration(
+    milliseconds: 220,
+  );
+
   bool _searchOpen = false;
   String _searchQuery = '';
+  Timer? _historySearchDebounce;
+  int _historySearchSeq = 0;
+  String? _historySearchActiveQuery;
+  List<ShelfItem>? _historySearchItems;
   int _historyLimit = defaultShelfHistoryLimit;
 
   // Memoized derived state so rebuilds (scroll/keyboard/theme) avoid
   // repeating full filter/sort/tag aggregation work.
   ShelfSnapshot? _cachedBaseSnapshot;
   _ShelfViewMode? _cachedBaseMode;
+  List<ShelfItem>? _cachedHistorySearchItems;
   List<ShelfItem> _baseItems = const <ShelfItem>[];
   List<ShelfFilter> _availableFilters = const <ShelfFilter>[];
   Map<ShelfFilter, int> _filterCounts = const <ShelfFilter, int>{};
@@ -269,9 +305,12 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     final snapshot = _snapshot;
     final mode = _mode;
     if (snapshot == null) {
-      if (_cachedBaseSnapshot != null || _cachedBaseMode != mode) {
+      if (_cachedBaseSnapshot != null ||
+          _cachedBaseMode != mode ||
+          _cachedHistorySearchItems != null) {
         _cachedBaseSnapshot = null;
         _cachedBaseMode = mode;
+        _cachedHistorySearchItems = null;
         _baseItems = const <ShelfItem>[];
         _availableFilters = const <ShelfFilter>[];
         _filterCounts = const <ShelfFilter, int>{};
@@ -287,12 +326,24 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       return;
     }
 
+    final trimmedQuery = _searchQuery.trim();
+    final List<ShelfItem>? activeHistorySearchItems =
+        mode == _ShelfViewMode.historyOnly &&
+            trimmedQuery.isNotEmpty &&
+            _historySearchItems != null &&
+            _historySearchActiveQuery == trimmedQuery
+        ? _historySearchItems
+        : null;
+
     final baseChanged =
-        !identical(_cachedBaseSnapshot, snapshot) || _cachedBaseMode != mode;
+        !identical(_cachedBaseSnapshot, snapshot) ||
+        _cachedBaseMode != mode ||
+        !identical(_cachedHistorySearchItems, activeHistorySearchItems);
     if (baseChanged) {
       _cachedBaseSnapshot = snapshot;
       _cachedBaseMode = mode;
-      _baseItems = _selectBaseItems(snapshot, mode);
+      _cachedHistorySearchItems = activeHistorySearchItems;
+      _baseItems = activeHistorySearchItems ?? _selectBaseItems(snapshot, mode);
       switch (mode) {
         case _ShelfViewMode.laterOnly:
           _availableFilters = const <ShelfFilter>[];
@@ -407,6 +458,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       _selectedTag = null;
       _selectionMode = false;
       _selectedIds.clear();
+      _clearHistorySearchState();
     }
     if (!identical(widget._repositoryForTest, oldWidget._repositoryForTest)) {
       _repository = widget._repositoryForTest ?? SqliteShelfRepository();
@@ -422,6 +474,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
   @override
   void dispose() {
     _loadSeq++;
+    _clearHistorySearchState();
     _searchController.dispose();
     if (_subscribedRoute != null) {
       routeObserver.unsubscribe(this);
@@ -430,7 +483,60 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     super.dispose();
   }
 
-  Future<void> _load({bool silent = false}) async {
+  void _clearHistorySearchState() {
+    _historySearchDebounce?.cancel();
+    _historySearchDebounce = null;
+    _historySearchSeq++;
+    _historySearchActiveQuery = null;
+    _historySearchItems = null;
+  }
+
+  void _scheduleHistorySearch(String rawQuery, {bool immediate = false}) {
+    _historySearchDebounce?.cancel();
+    _historySearchDebounce = null;
+    final seq = ++_historySearchSeq;
+    final trimmed = rawQuery.trim();
+    if (_mode != _ShelfViewMode.historyOnly || trimmed.isEmpty) {
+      _historySearchActiveQuery = null;
+      _historySearchItems = null;
+      return;
+    }
+    if (immediate) {
+      unawaited(_runHistorySearch(trimmed, seq));
+      return;
+    }
+    _historySearchDebounce = Timer(_historySearchDebounceDuration, () {
+      unawaited(_runHistorySearch(trimmed, seq));
+    });
+  }
+
+  Future<void> _runHistorySearch(String query, int seq) async {
+    try {
+      final matchedHistories = await _repository.searchHistory(query);
+      if (!mounted || seq != _historySearchSeq) return;
+      final snapshot = _snapshot;
+      final merged =
+          mergeShelfItems(
+                histories: matchedHistories,
+                downloads: snapshot?.downloads ?? const <ShelfDownloadRecord>[],
+                markers: snapshot?.markers ?? const <int, ShelfMarker>{},
+              )
+              .where((item) => item.hasViewRecord && item.matchesQuery(query))
+              .toList(growable: false);
+      setState(() {
+        _historySearchActiveQuery = query;
+        _historySearchItems = merged;
+      });
+    } catch (_) {
+      if (!mounted || seq != _historySearchSeq) return;
+      // Preserve in-memory fallback results if full-DB search fails.
+    }
+  }
+
+  Future<void> _load({
+    bool silent = false,
+    bool forceReloadMarkers = false,
+  }) async {
     final seq = ++_loadSeq;
     if (!silent && mounted) {
       setState(() {
@@ -439,7 +545,10 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       });
     }
     try {
-      final snapshot = await _repository.load(historyLimit: _historyLimit);
+      final snapshot = await _repository.load(
+        historyLimit: _historyLimit,
+        forceReloadMarkers: forceReloadMarkers,
+      );
       if (!mounted || seq != _loadSeq) return;
       _syncSelectedTag(_selectBaseItems(snapshot, _mode));
       setState(() {
@@ -450,6 +559,10 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         _failedHistoryPageSize = null;
         _loadError = null;
       });
+      if (_mode == _ShelfViewMode.historyOnly &&
+          _searchQuery.trim().isNotEmpty) {
+        _scheduleHistorySearch(_searchQuery, immediate: true);
+      }
     } catch (error) {
       if (!mounted || seq != _loadSeq) return;
       if (silent && _snapshot != null) {
@@ -557,52 +670,116 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     _showMessage(error.userMessage, duration: const Duration(seconds: 4));
   }
 
-  Future<void> _toggleReadLater(ShelfItem item) async {
-    final nextValue = !item.isReadLater;
+  Future<void> _runMarkerMutation({
+    required Future<void> Function() action,
+    required String fallbackErrorMessage,
+    bool showFormatExceptionMessage = false,
+  }) async {
     try {
-      final result = await _repository.setReadLater(
-        item.comicId,
-        nextValue,
-        titleSnapshot: nextValue ? item.title : null,
-      );
-      if (!mounted) return;
-      _applyMarkers(result.markers);
-      _showUndoMessage(
-        result.isLater ? '已加入稍后再看' : '已移出稍后再看',
-        onUndo: () => _undoLaterMutation(result),
-      );
+      await action();
     } on ShelfMarkerStorageException catch (error) {
       if (!mounted) return;
       _handleStorageIssue(error);
+    } on FormatException catch (error) {
+      if (!mounted) return;
+      _showMessage(
+        showFormatExceptionMessage ? error.message : fallbackErrorMessage,
+      );
     } catch (_) {
       if (!mounted) return;
-      _showMessage('保存稍后再看标记失败，请重试');
+      _showMessage(fallbackErrorMessage);
     }
+  }
+
+  Future<bool> _confirmDestructiveAction({
+    required String title,
+    required String content,
+    required String confirmLabel,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        content: Text(content),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(dialogContext).colorScheme.error,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(confirmLabel),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true && mounted;
+  }
+
+  Future<void> _toggleReadLater(ShelfItem item) async {
+    final nextValue = !item.isReadLater;
+    await _runMarkerMutation(
+      action: () async {
+        final result = await _repository.setReadLater(
+          item.comicId,
+          nextValue,
+          titleSnapshot: nextValue ? item.title : null,
+        );
+        if (!mounted) return;
+        _applyMarkers(result.markers);
+        _showUndoMessage(
+          result.isLater ? '已加入稍后再看' : '已移出稍后再看',
+          onUndo: () => _undoLaterMutation(result),
+        );
+      },
+      fallbackErrorMessage: '保存稍后再看标记失败，请重试',
+    );
   }
 
   void _applyMarkers(Map<int, ShelfMarker> nextMarkers) {
     final snapshot = _snapshot;
     if (snapshot == null) return;
     final updated = snapshot.withUpdatedMarkers(nextMarkers);
-    _syncSelectedTag(_selectBaseItems(updated, _mode));
+    List<ShelfItem>? updatedSearchItems = _historySearchItems;
+    final activeQuery = _historySearchActiveQuery;
+    if (_mode == _ShelfViewMode.historyOnly &&
+        updatedSearchItems != null &&
+        activeQuery != null) {
+      final matchedHistories = updatedSearchItems
+          .map((item) => item.history)
+          .whereType<ShelfHistoryRecord>()
+          .toList(growable: false);
+      updatedSearchItems =
+          mergeShelfItems(
+                histories: matchedHistories,
+                downloads: updated.downloads,
+                markers: updated.markers,
+              )
+              .where(
+                (item) => item.hasViewRecord && item.matchesQuery(activeQuery),
+              )
+              .toList(growable: false);
+    }
+    _syncSelectedTag(updatedSearchItems ?? _selectBaseItems(updated, _mode));
     setState(() {
       _snapshot = updated;
+      _historySearchItems = updatedSearchItems;
     });
   }
 
   Future<void> _undoLaterMutation(ShelfLaterMutationResult mutation) async {
-    try {
-      final restored = await _repository.undoLaterMutation(mutation);
-      if (!mounted) return;
-      _applyMarkers(restored);
-      _showMessage('已撤销');
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return;
-      _handleStorageIssue(error);
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('撤销失败，请重试');
-    }
+    await _runMarkerMutation(
+      action: () async {
+        final restored = await _repository.undoLaterMutation(mutation);
+        if (!mounted) return;
+        _applyMarkers(restored);
+        _showMessage('已撤销');
+      },
+      fallbackErrorMessage: '撤销失败，请重试',
+    );
   }
 
   void _showUndoMessage(
@@ -671,91 +848,68 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     );
   }
 
+  Future<bool> _runGlobalTagMutation({
+    required Future<ShelfGlobalTagMutationResult> Function() mutate,
+    required String matchedSelectedTag,
+    String? replacementSelectedTag,
+    required String Function(ShelfGlobalTagMutationResult result)
+    successMessage,
+    required String fallbackErrorMessage,
+  }) async {
+    var succeeded = false;
+    await _runMarkerMutation(
+      action: () async {
+        final result = await mutate();
+        if (!mounted) return;
+        if (_selectedTag != null &&
+            _selectedTag!.toLowerCase() == matchedSelectedTag.toLowerCase()) {
+          _selectedTag = replacementSelectedTag;
+        }
+        _applyMarkers(result.markers);
+        _showMessage(successMessage(result));
+        succeeded = true;
+      },
+      fallbackErrorMessage: fallbackErrorMessage,
+      showFormatExceptionMessage: true,
+    );
+    return succeeded;
+  }
+
   Future<bool> _renameTagGlobally(String oldTag, String newTag) async {
     final normalizedNew = normalizeShelfTag(newTag);
     if (normalizedNew == null) {
       _showMessage('标签名称不能为空');
       return false;
     }
-    try {
-      final result = await _repository.renameTagGlobally(oldTag, normalizedNew);
-      if (!mounted) return false;
-      if (_selectedTag != null &&
-          _selectedTag!.toLowerCase() == oldTag.toLowerCase()) {
-        _selectedTag = normalizedNew;
-      }
-      _applyMarkers(result.markers);
-      _showMessage(
-        '已将标签「#$oldTag」重命名为「#$normalizedNew」（影响 ${result.affectedCount} 部作品）',
-      );
-      return true;
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return false;
-      _handleStorageIssue(error);
-      return false;
-    } on FormatException catch (error) {
-      if (!mounted) return false;
-      _showMessage(error.message);
-      return false;
-    } catch (_) {
-      if (!mounted) return false;
-      _showMessage('重命名标签失败，请重试');
-      return false;
-    }
+    return _runGlobalTagMutation(
+      mutate: () => _repository.renameTagGlobally(oldTag, normalizedNew),
+      matchedSelectedTag: oldTag,
+      replacementSelectedTag: normalizedNew,
+      successMessage: (result) =>
+          '已将标签「#$oldTag」重命名为「#$normalizedNew」（影响 ${result.affectedCount} 部作品）',
+      fallbackErrorMessage: '重命名标签失败，请重试',
+    );
   }
 
   Future<bool> _mergeTagsGlobally(String sourceTag, String targetTag) async {
-    try {
-      final result = await _repository.mergeTags(sourceTag, targetTag);
-      if (!mounted) return false;
-      if (_selectedTag != null &&
-          _selectedTag!.toLowerCase() == sourceTag.toLowerCase()) {
-        _selectedTag = targetTag;
-      }
-      _applyMarkers(result.markers);
-      _showMessage(
-        '已将「#$sourceTag」合并到「#$targetTag」（影响 ${result.affectedCount} 部作品）',
-      );
-      return true;
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return false;
-      _handleStorageIssue(error);
-      return false;
-    } on FormatException catch (error) {
-      if (!mounted) return false;
-      _showMessage(error.message);
-      return false;
-    } catch (_) {
-      if (!mounted) return false;
-      _showMessage('合并标签失败，请重试');
-      return false;
-    }
+    return _runGlobalTagMutation(
+      mutate: () => _repository.mergeTags(sourceTag, targetTag),
+      matchedSelectedTag: sourceTag,
+      replacementSelectedTag: targetTag,
+      successMessage: (result) =>
+          '已将「#$sourceTag」合并到「#$targetTag」（影响 ${result.affectedCount} 部作品）',
+      fallbackErrorMessage: '合并标签失败，请重试',
+    );
   }
 
   Future<bool> _deleteTagGlobally(String tag) async {
-    try {
-      final result = await _repository.deleteTagGlobally(tag);
-      if (!mounted) return false;
-      if (_selectedTag != null &&
-          _selectedTag!.toLowerCase() == tag.toLowerCase()) {
-        _selectedTag = null;
-      }
-      _applyMarkers(result.markers);
-      _showMessage('已全局删除标签「#$tag」（影响 ${result.affectedCount} 部作品）');
-      return true;
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return false;
-      _handleStorageIssue(error);
-      return false;
-    } on FormatException catch (error) {
-      if (!mounted) return false;
-      _showMessage(error.message);
-      return false;
-    } catch (_) {
-      if (!mounted) return false;
-      _showMessage('删除标签失败，请重试');
-      return false;
-    }
+    return _runGlobalTagMutation(
+      mutate: () => _repository.deleteTagGlobally(tag),
+      matchedSelectedTag: tag,
+      successMessage: (result) =>
+          '已全局删除标签「#$tag」（影响 ${result.affectedCount} 部作品）',
+      fallbackErrorMessage: '删除标签失败，请重试',
+    );
   }
 
   Future<void> _editTags(ShelfItem item) async {
@@ -774,20 +928,20 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     );
     if (updatedTags == null || !mounted) return;
 
-    try {
-      final nextMarkers = await _repository.setTags(item.comicId, updatedTags);
-      if (!mounted) return;
-      _applyMarkers(nextMarkers);
-      _showMessage(
-        updatedTags.isEmpty ? '已清空此条自定义标签' : '已保存 ${updatedTags.length} 个标签',
-      );
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return;
-      _handleStorageIssue(error);
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('保存标签失败');
-    }
+    await _runMarkerMutation(
+      action: () async {
+        final nextMarkers = await _repository.setTags(
+          item.comicId,
+          updatedTags,
+        );
+        if (!mounted) return;
+        _applyMarkers(nextMarkers);
+        _showMessage(
+          updatedTags.isEmpty ? '已清空此条自定义标签' : '已保存 ${updatedTags.length} 个标签',
+        );
+      },
+      fallbackErrorMessage: '保存标签失败',
+    );
   }
 
   Future<void> _editNote(ShelfItem item) async {
@@ -800,85 +954,47 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     final normalized = normalizeShelfNote(updatedNote);
     if (normalized == item.note) return;
 
-    try {
-      final result = await _repository.setNote(item.comicId, normalized);
-      if (!mounted) return;
-      _applyMarkers(result.markers);
-      _showMessage(normalized.isEmpty ? '已清空本地备注' : '已保存本地备注');
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return;
-      _handleStorageIssue(error);
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('保存本地备注失败');
-    }
+    await _runMarkerMutation(
+      action: () async {
+        final result = await _repository.setNote(item.comicId, normalized);
+        if (!mounted) return;
+        _applyMarkers(result.markers);
+        _showMessage(normalized.isEmpty ? '已清空本地备注' : '已保存本地备注');
+      },
+      fallbackErrorMessage: '保存本地备注失败',
+    );
   }
 
   Future<void> _deleteSingleMarker(ShelfItem item) async {
     if (!item.hasLocalMarker) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('删除本地标记'),
-        content: Text(
+    final confirmed = await _confirmDestructiveAction(
+      title: '删除本地标记',
+      content:
           '确定移除《${item.displayTitle}》的「稍后再看」、自定义标签与本地备注吗？\n\n不会删除本地历史记录、下载文件或官网收藏。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            style: TextButton.styleFrom(
-              foregroundColor: Theme.of(dialogContext).colorScheme.error,
-            ),
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('删除标记'),
-          ),
-        ],
-      ),
+      confirmLabel: '删除标记',
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed) return;
 
-    try {
-      final nextMarkers = await _repository.removeMarker(item.comicId);
-      if (!mounted) return;
-      _applyMarkers(nextMarkers);
-      _showMessage('已删除此条本地标记');
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return;
-      _handleStorageIssue(error);
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('删除标记失败');
-    }
+    await _runMarkerMutation(
+      action: () async {
+        final nextMarkers = await _repository.removeMarker(item.comicId);
+        if (!mounted) return;
+        _applyMarkers(nextMarkers);
+        _showMessage('已删除此条本地标记');
+      },
+      fallbackErrorMessage: '删除标记失败',
+    );
   }
 
   Future<void> _deleteSingleHistory(ShelfItem item) async {
     if (!item.hasViewRecord) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('删除阅读历史'),
-        content: Text(
+    final confirmed = await _confirmDestructiveAction(
+      title: '删除阅读历史',
+      content:
           '确定删除《${item.displayTitle}》的本地阅读历史与阅读进度吗？\n\n仅清除此条阅读历史，不会删除本地下载、稍后再看、自定义标签或官网收藏。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            style: TextButton.styleFrom(
-              foregroundColor: Theme.of(dialogContext).colorScheme.error,
-            ),
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('删除历史'),
-          ),
-        ],
-      ),
+      confirmLabel: '删除历史',
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed) return;
     try {
       final remover =
           widget._onDeleteHistoryByIdForTest ?? methods.clearHistoryById;
@@ -893,38 +1009,184 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     }
   }
 
-  Future<void> _confirmClearAllHistory() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('清空阅读历史'),
-        content: const Text(
-          '确定清空全部本地阅读历史吗？\n\n仅清除本地阅读历史记录，不会删除本地下载、稍后再看、自定义标签或官网收藏。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            style: TextButton.styleFrom(
-              foregroundColor: Theme.of(dialogContext).colorScheme.error,
-            ),
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('确定'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
+  Future<void> _deleteSingleHistoryInline(ShelfItem item) async {
+    if (!item.hasViewRecord) return;
+    HistoryEntrySnapshot? snapshot;
     try {
-      final clearer = widget._onClearAllHistoryForTest ?? methods.clearHistory;
-      await clearer();
+      if (widget._onLoadHistorySnapshotForTest != null) {
+        snapshot = await widget._onLoadHistorySnapshotForTest!(item.comicId);
+      } else if (widget._onDeleteHistoryByIdForTest == null) {
+        snapshot = await methods.loadHistoryEntrySnapshot(item.comicId);
+      } else if (item.history != null) {
+        snapshot = HistoryEntrySnapshot(
+          comicId: item.comicId,
+          title: item.history!.title,
+          cover: item.history!.cover,
+          favouriteId: 0,
+          lastPage: item.history!.lastPage,
+          viewedAt: item.history!.viewedAt,
+        );
+      }
+      final remover =
+          widget._onDeleteHistoryByIdForTest ?? methods.clearHistoryById;
+      await remover(item.comicId);
       if (!mounted) return;
-      _historyLimit = defaultShelfHistoryLimit;
       await _load(silent: true);
       if (!mounted) return;
-      _showMessage('已清空本地阅读历史');
+      final capturedSnapshot = snapshot;
+      final restorer =
+          widget._onRestoreHistorySnapshotForTest ??
+          (widget._onDeleteHistoryByIdForTest == null
+              ? methods.restoreHistoryEntrySnapshot
+              : null);
+      if (capturedSnapshot != null && restorer != null) {
+        _showUndoMessage(
+          '已删除《${item.displayTitle}》的阅读历史',
+          onUndo: () async {
+            try {
+              final restored = await restorer(capturedSnapshot);
+              if (!mounted) return;
+              await _load(silent: true);
+              if (!mounted) return;
+              _showMessage(restored ? '已撤销' : '已有更新的阅读记录，未覆盖');
+            } catch (_) {
+              if (!mounted) return;
+              _showMessage('撤销失败，请重试');
+            }
+          },
+        );
+      } else {
+        _showMessage('已删除此条历史记录');
+      }
+    } catch (_) {
+      if (!mounted) return;
+      _showMessage('删除历史记录失败，请重试');
+    }
+  }
+
+  Future<void> _confirmClearAllHistory() async {
+    final selectedRange = await showDialog<_HistoryClearRange>(
+      context: context,
+      builder: (dialogContext) {
+        var currentRange = _HistoryClearRange.all;
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('清空阅读历史'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  RadioGroup<_HistoryClearRange>(
+                    groupValue: currentRange,
+                    onChanged: (value) {
+                      if (value == null) return;
+                      setDialogState(() {
+                        currentRange = value;
+                      });
+                    },
+                    child: const Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        RadioListTile<_HistoryClearRange>(
+                          key: shelfClearRange24HoursKey,
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          title: Text('最近 24 小时'),
+                          value: _HistoryClearRange.last24Hours,
+                        ),
+                        RadioListTile<_HistoryClearRange>(
+                          key: shelfClearRange7DaysKey,
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          title: Text('最近 7 天'),
+                          value: _HistoryClearRange.last7Days,
+                        ),
+                        RadioListTile<_HistoryClearRange>(
+                          key: shelfClearRangeOlder30DaysKey,
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          title: Text('30 天前'),
+                          value: _HistoryClearRange.olderThan30Days,
+                        ),
+                        RadioListTile<_HistoryClearRange>(
+                          key: shelfClearRangeAllKey,
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          title: Text('全部历史'),
+                          value: _HistoryClearRange.all,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    '仅清理本地阅读历史，不会删除本地下载、稍后再看、自定义标签或官网收藏。',
+                    style: Theme.of(dialogContext).textTheme.bodySmall
+                        ?.copyWith(
+                          color: Theme.of(
+                            dialogContext,
+                          ).colorScheme.onSurfaceVariant,
+                        ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: Theme.of(dialogContext).colorScheme.error,
+                ),
+                onPressed: () => Navigator.of(dialogContext).pop(currentRange),
+                child: const Text('确定'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (selectedRange == null || !mounted) return;
+    try {
+      final nowMs =
+          (widget._nowForTest ?? DateTime.now)().millisecondsSinceEpoch;
+      final rangeClearer =
+          widget._onClearHistoryInRangeForTest ??
+          ({int? newerThanMs, int? olderThanMs}) => methods.clearHistoryInRange(
+            newerThanMs: newerThanMs,
+            olderThanMs: olderThanMs,
+          );
+      final String message;
+      switch (selectedRange) {
+        case _HistoryClearRange.last24Hours:
+          await rangeClearer(
+            newerThanMs: nowMs - const Duration(hours: 24).inMilliseconds,
+          );
+          message = '已清理最近 24 小时的阅读历史';
+        case _HistoryClearRange.last7Days:
+          await rangeClearer(
+            newerThanMs: nowMs - const Duration(days: 7).inMilliseconds,
+          );
+          message = '已清理最近 7 天的阅读历史';
+        case _HistoryClearRange.olderThan30Days:
+          await rangeClearer(
+            olderThanMs: nowMs - const Duration(days: 30).inMilliseconds,
+          );
+          message = '已清理 30 天前的阅读历史';
+        case _HistoryClearRange.all:
+          final clearer =
+              widget._onClearAllHistoryForTest ?? methods.clearHistory;
+          await clearer();
+          _historyLimit = defaultShelfHistoryLimit;
+          message = '已清空本地阅读历史';
+      }
+      if (!mounted) return;
+      await _load(silent: true);
+      if (!mounted) return;
+      _showMessage(message);
     } catch (_) {
       if (!mounted) return;
       _showMessage('清空阅读历史失败，请重试');
@@ -940,41 +1202,22 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         _showMessage('当前没有可清空的稍后再看作品');
         return;
       }
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('清空稍后再看'),
-          content: Text(
+      final confirmed = await _confirmDestructiveAction(
+        title: '清空稍后再看',
+        content:
             '确定清空全部 $laterCount 条「稍后再看」记录吗？\n\n会清除对应本地标题快照，保留已有自定义标签，且不会删除历史记录、下载文件或官网收藏。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              style: TextButton.styleFrom(
-                foregroundColor: Theme.of(dialogContext).colorScheme.error,
-              ),
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('全部清空'),
-            ),
-          ],
-        ),
+        confirmLabel: '全部清空',
       );
-      if (confirmed != true || !mounted) return;
-      try {
-        final nextMarkers = await _repository.clearAllReadLater();
-        if (!mounted) return;
-        _applyMarkers(nextMarkers);
-        _showMessage('已清空全部稍后再看');
-      } on ShelfMarkerStorageException catch (error) {
-        if (!mounted) return;
-        _handleStorageIssue(error);
-      } catch (_) {
-        if (!mounted) return;
-        _showMessage('清空稍后再看失败，请重试');
-      }
+      if (!confirmed) return;
+      await _runMarkerMutation(
+        action: () async {
+          final nextMarkers = await _repository.clearAllReadLater();
+          if (!mounted) return;
+          _applyMarkers(nextMarkers);
+          _showMessage('已清空全部稍后再看');
+        },
+        fallbackErrorMessage: '清空稍后再看失败，请重试',
+      );
       return;
     }
 
@@ -984,60 +1227,56 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       return;
     }
 
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('清空全部本地标记'),
-        content: Text(
+    final confirmed = await _confirmDestructiveAction(
+      title: '清空全部本地标记',
+      content:
           '确定清空全部 $markerCount 条本地标记（稍后再看与自定义标签）吗？\n\n仅清除本地标记，不会删除历史记录、本地下载或官网收藏。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            style: TextButton.styleFrom(
-              foregroundColor: Theme.of(dialogContext).colorScheme.error,
-            ),
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('全部清空'),
-          ),
-        ],
-      ),
+      confirmLabel: '全部清空',
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed) return;
 
-    try {
-      final nextMarkers = await _repository.clearAllMarkers();
-      if (!mounted) return;
-      _applyMarkers(nextMarkers);
-      _showMessage('已清空全部本地标记');
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return;
-      _handleStorageIssue(error);
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('清空标记失败，请重试');
-    }
+    await _runMarkerMutation(
+      action: () async {
+        final nextMarkers = await _repository.clearAllMarkers();
+        if (!mounted) return;
+        _applyMarkers(nextMarkers);
+        _showMessage('已清空全部本地标记');
+      },
+      fallbackErrorMessage: '清空标记失败，请重试',
+    );
   }
 
-  void _openItem(ShelfItem item, {bool forceOnline = false}) {
+  Future<ShelfItem> _hydrateItemForDetail(ShelfItem item) async {
+    final repo = _repository;
+    if (repo is SqliteShelfRepository) {
+      return repo.hydrateItemForDetail(item);
+    }
+    return item;
+  }
+
+  Future<void> _openItem(ShelfItem item, {bool forceOnline = false}) async {
     final testOpener = widget._onOpenItemForTest;
     if (testOpener != null) {
       testOpener(context, item, forceOnline: forceOnline);
       return;
     }
-    if (!forceOnline && item.canOpenOfflineDetail && item.download != null) {
+    final hydrated = await _hydrateItemForDetail(item);
+    if (!mounted) return;
+    if (!forceOnline &&
+        hydrated.canOpenOfflineDetail &&
+        hydrated.download != null) {
       Navigator.of(context).push(
         MaterialPageRoute(
-          builder: (_) => DownloadInfoScreen(item.download!.toDownloadDto()),
+          builder: (_) =>
+              DownloadInfoScreen(hydrated.download!.toDownloadDto()),
         ),
       );
       return;
     }
     Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => ComicInfoScreen(item.toComicSimple())),
+      MaterialPageRoute(
+        builder: (_) => ComicInfoScreen(hydrated.toComicSimple()),
+      ),
     );
   }
 
@@ -1054,14 +1293,16 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       if (resolver != null) {
         target = await resolver(item);
       } else {
+        final hydrated = await _hydrateItemForDetail(item);
+        if (!mounted) return;
         target = await resolveComicResume(
           QuickResumeHistoryEntry(
-            comicId: item.comicId,
-            title: item.displayTitle,
-            cover: item.coverUrl,
+            comicId: hydrated.comicId,
+            title: hydrated.displayTitle,
+            cover: hydrated.coverUrl,
             favouriteId: 0,
-            lastPage: item.lastPage ?? 0,
-            viewedAt: item.viewedAtMs ?? 0,
+            lastPage: hydrated.lastPage ?? 0,
+            viewedAt: hydrated.viewedAtMs ?? 0,
           ),
         );
       }
@@ -1237,6 +1478,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       _selectedTag = null;
       _searchQuery = '';
       _searchController.clear();
+      _clearHistorySearchState();
     });
   }
 
@@ -1311,6 +1553,37 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         item.downloadState != ShelfDownloadState.downloading;
   }
 
+  Future<void> _runBatchMutation({
+    required Future<void> Function() action,
+    required String fallbackErrorMessage,
+    bool handleStorageException = true,
+  }) async {
+    setState(() {
+      _batchMutating = true;
+    });
+    try {
+      if (handleStorageException) {
+        await _runMarkerMutation(
+          action: action,
+          fallbackErrorMessage: fallbackErrorMessage,
+        );
+      } else {
+        try {
+          await action();
+        } catch (_) {
+          if (!mounted) return;
+          _showMessage(fallbackErrorMessage);
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _batchMutating = false;
+        });
+      }
+    }
+  }
+
   Future<void> _batchSetReadLater(List<ShelfItem> selectedItems) async {
     if (_batchMutating || selectedItems.isEmpty) return;
     final targetReadLater = !selectedItems.every((item) => item.isReadLater);
@@ -1322,54 +1595,39 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         for (final item in selectedItems) item.comicId: item.title,
     };
 
-    setState(() {
-      _batchMutating = true;
-    });
-    try {
-      final result = await _repository.setReadLaterBatch(
-        ids,
-        targetReadLater,
-        titleSnapshots: titleSnapshots,
-      );
-      if (!mounted) return;
-      _applyMarkers(result.markers);
-      final count = result.affectedCount > 0
-          ? result.affectedCount
-          : ids.length;
-      _showUndoMessage(
-        targetReadLater ? '已将 $count 项加入稍后再看' : '已将 $count 项移出稍后再看',
-        onUndo: () => _undoBatchLaterMutation(result),
-      );
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return;
-      _handleStorageIssue(error);
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('批量保存稍后再看失败，请重试');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _batchMutating = false;
-        });
-      }
-    }
+    await _runBatchMutation(
+      action: () async {
+        final result = await _repository.setReadLaterBatch(
+          ids,
+          targetReadLater,
+          titleSnapshots: titleSnapshots,
+        );
+        if (!mounted) return;
+        _applyMarkers(result.markers);
+        final count = result.affectedCount > 0
+            ? result.affectedCount
+            : ids.length;
+        _showUndoMessage(
+          targetReadLater ? '已将 $count 项加入稍后再看' : '已将 $count 项移出稍后再看',
+          onUndo: () => _undoBatchLaterMutation(result),
+        );
+      },
+      fallbackErrorMessage: '批量保存稍后再看失败，请重试',
+    );
   }
 
   Future<void> _undoBatchLaterMutation(
     ShelfBatchLaterMutationResult mutation,
   ) async {
-    try {
-      final restored = await _repository.undoBatchLaterMutation(mutation);
-      if (!mounted) return;
-      _applyMarkers(restored);
-      _showMessage('已撤销');
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return;
-      _handleStorageIssue(error);
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('撤销失败，请重试');
-    }
+    await _runMarkerMutation(
+      action: () async {
+        final restored = await _repository.undoBatchLaterMutation(mutation);
+        if (!mounted) return;
+        _applyMarkers(restored);
+        _showMessage('已撤销');
+      },
+      fallbackErrorMessage: '撤销失败，请重试',
+    );
   }
 
   Future<void> _batchEditTags(List<ShelfItem> selectedItems) async {
@@ -1413,31 +1671,19 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     final ids = selectedItems
         .map((item) => item.comicId)
         .toList(growable: false);
-    setState(() {
-      _batchMutating = true;
-    });
-    try {
-      final nextMarkers = await _repository.updateTagsBatch(
-        ids,
-        addTags: result.addTags,
-        removeTags: result.removeTags,
-      );
-      if (!mounted) return;
-      _applyMarkers(nextMarkers);
-      _showMessage('已更新 ${ids.length} 项自定义标签');
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return;
-      _handleStorageIssue(error);
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('批量保存标签失败，请重试');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _batchMutating = false;
-        });
-      }
-    }
+    await _runBatchMutation(
+      action: () async {
+        final nextMarkers = await _repository.updateTagsBatch(
+          ids,
+          addTags: result.addTags,
+          removeTags: result.removeTags,
+        );
+        if (!mounted) return;
+        _applyMarkers(nextMarkers);
+        _showMessage('已更新 ${ids.length} 项自定义标签');
+      },
+      fallbackErrorMessage: '批量保存标签失败，请重试',
+    );
   }
 
   Future<void> _batchDownload(List<ShelfItem> selectedItems) async {
@@ -1454,29 +1700,21 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         .map((item) => item.toComicSimple())
         .toList(growable: false);
 
-    setState(() {
-      _batchMutating = true;
-    });
-    try {
-      final pusher =
-          widget._onPushToDownloadsForTest ?? methods.pushToDownloads;
-      await pusher(batch);
-      if (!mounted) return;
-      final summary = skipped > 0
-          ? '已将 ${batch.length} 项加入下载队列（已跳过 $skipped 项已下载）'
-          : '已将 ${batch.length} 项加入下载队列';
-      _showMessage(summary);
-      unawaited(_load(silent: true));
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('加入下载队列失败，请重试');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _batchMutating = false;
-        });
-      }
-    }
+    await _runBatchMutation(
+      handleStorageException: false,
+      action: () async {
+        final pusher =
+            widget._onPushToDownloadsForTest ?? methods.pushToDownloads;
+        await pusher(batch);
+        if (!mounted) return;
+        final summary = skipped > 0
+            ? '已将 ${batch.length} 项加入下载队列（已跳过 $skipped 项已下载）'
+            : '已将 ${batch.length} 项加入下载队列';
+        _showMessage(summary);
+        unawaited(_load(silent: true));
+      },
+      fallbackErrorMessage: '加入下载队列失败，请重试',
+    );
   }
 
   Future<void> _batchRemoveMarkers(List<ShelfItem> selectedItems) async {
@@ -1486,53 +1724,25 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         .toList(growable: false);
     if (markedItems.isEmpty) return;
 
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('移除本地标记'),
-        content: Text(
+    final confirmed = await _confirmDestructiveAction(
+      title: '移除本地标记',
+      content:
           '确定移除所选 ${markedItems.length} 项的本地标记（稍后再看与自定义标签）吗？\n\n仅清除本地标记，不会删除本地阅读历史、下载文件或官网收藏。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            style: TextButton.styleFrom(
-              foregroundColor: Theme.of(dialogContext).colorScheme.error,
-            ),
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('移除标记'),
-          ),
-        ],
-      ),
+      confirmLabel: '移除标记',
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed) return;
 
     final ids = markedItems.map((item) => item.comicId).toList(growable: false);
-    setState(() {
-      _batchMutating = true;
-    });
-    try {
-      final nextMarkers = await _repository.removeMarkersBatch(ids);
-      if (!mounted) return;
-      _applyMarkers(nextMarkers);
-      _exitSelectionMode();
-      _showMessage('已移除 ${ids.length} 项本地标记');
-    } on ShelfMarkerStorageException catch (error) {
-      if (!mounted) return;
-      _handleStorageIssue(error);
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('批量移除标记失败，请重试');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _batchMutating = false;
-        });
-      }
-    }
+    await _runBatchMutation(
+      action: () async {
+        final nextMarkers = await _repository.removeMarkersBatch(ids);
+        if (!mounted) return;
+        _applyMarkers(nextMarkers);
+        _exitSelectionMode();
+        _showMessage('已移除 ${ids.length} 项本地标记');
+      },
+      fallbackErrorMessage: '批量移除标记失败，请重试',
+    );
   }
 
   Future<void> _batchDeleteHistory(List<ShelfItem> selectedItems) async {
@@ -1542,55 +1752,31 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         .toList(growable: false);
     if (historyItems.isEmpty) return;
 
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('删除阅读历史'),
-        content: Text(
+    final confirmed = await _confirmDestructiveAction(
+      title: '删除阅读历史',
+      content:
           '确定删除所选 ${historyItems.length} 项的本地阅读历史与阅读进度吗？\n\n仅清除本地阅读历史记录，不会删除本地下载、稍后再看、自定义标签或官网收藏。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            style: TextButton.styleFrom(
-              foregroundColor: Theme.of(dialogContext).colorScheme.error,
-            ),
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('删除历史'),
-          ),
-        ],
-      ),
+      confirmLabel: '删除历史',
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed) return;
 
     final ids = historyItems
         .map((item) => item.comicId)
         .toList(growable: false);
-    setState(() {
-      _batchMutating = true;
-    });
-    try {
-      final remover =
-          widget._onDeleteHistoryByIdsForTest ?? methods.clearHistoryByIds;
-      await remover(ids);
-      if (!mounted) return;
-      _exitSelectionMode();
-      await _load(silent: true);
-      if (!mounted) return;
-      _showMessage('已删除 ${ids.length} 项阅读历史');
-    } catch (_) {
-      if (!mounted) return;
-      _showMessage('批量删除阅读历史失败，请重试');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _batchMutating = false;
-        });
-      }
-    }
+    await _runBatchMutation(
+      handleStorageException: false,
+      action: () async {
+        final remover =
+            widget._onDeleteHistoryByIdsForTest ?? methods.clearHistoryByIds;
+        await remover(ids);
+        if (!mounted) return;
+        _exitSelectionMode();
+        await _load(silent: true);
+        if (!mounted) return;
+        _showMessage('已删除 ${ids.length} 项阅读历史');
+      },
+      fallbackErrorMessage: '批量删除阅读历史失败，请重试',
+    );
   }
 
   PreferredSizeWidget _buildSelectionAppBar(BuildContext context) {
@@ -1821,6 +2007,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                                     onChanged: (value) {
                                       setState(() {
                                         _searchQuery = value;
+                                        _scheduleHistorySearch(value);
                                       });
                                     },
                                   )
@@ -1846,6 +2033,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                               _searchOpen = false;
                               _searchQuery = '';
                               _searchController.clear();
+                              _clearHistorySearchState();
                             });
                           },
                         )
@@ -1869,7 +2057,10 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                           key: shelfRefreshButtonKey,
                           tooltip: '刷新本地数据',
                           icon: const Icon(Icons.refresh),
-                          onPressed: () => _load(silent: _snapshot != null),
+                          onPressed: () => _load(
+                            silent: _snapshot != null,
+                            forceReloadMarkers: true,
+                          ),
                         ),
                       PopupMenuButton<_ShelfAppBarAction>(
                         key: shelfMoreMenuButtonKey,
@@ -1879,7 +2070,12 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                             case _ShelfAppBarAction.multiSelect:
                               _enterSelectionMode();
                             case _ShelfAppBarAction.refresh:
-                              unawaited(_load(silent: _snapshot != null));
+                              unawaited(
+                                _load(
+                                  silent: _snapshot != null,
+                                  forceReloadMarkers: true,
+                                ),
+                              );
                             case _ShelfAppBarAction.clearHistory:
                               unawaited(_confirmClearAllHistory());
                             case _ShelfAppBarAction.copyShare:
@@ -2035,7 +2231,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
               ),
               const SizedBox(height: 16),
               FilledButton.tonal(
-                onPressed: () => _load(),
+                onPressed: () => _load(forceReloadMarkers: true),
                 child: const Text('重试'),
               ),
             ],
@@ -2056,9 +2252,17 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     final listItemCount = useGroupedHistory
         ? historyEntries.length
         : visibleItems.length;
+    final trimmedSearchQuery = _searchQuery.trim();
+    final isHistorySearchActive =
+        mode == _ShelfViewMode.historyOnly && trimmedSearchQuery.isNotEmpty;
+    final isFullDbSearchMatched =
+        isHistorySearchActive &&
+        _historySearchItems != null &&
+        _historySearchActiveQuery == trimmedSearchQuery;
     final showLoadMore =
         (mode == _ShelfViewMode.all || mode == _ShelfViewMode.historyOnly) &&
-        snapshot.hasMoreHistory;
+        snapshot.hasMoreHistory &&
+        !isHistorySearchActive;
 
     return Column(
       children: [
@@ -2067,6 +2271,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
           totalCount: baseItems.length,
           markerCount: snapshot.markers.length,
           selectionMode: _selectionMode,
+          isFullDbSearch: isFullDbSearchMatched,
           onTapInfo: _showAboutDialog,
         ),
         if (snapshot.storageIssue != null)
@@ -2102,7 +2307,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         const Divider(height: 1),
         Expanded(
           child: RefreshIndicator(
-            onRefresh: () => _load(silent: true),
+            onRefresh: () => _load(silent: true, forceReloadMarkers: true),
             child: visibleItems.isEmpty
                 ? _buildEmptyView(
                     context,
@@ -2185,13 +2390,18 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                           reduceMotion: reduceMotion,
                           onTap: _selectionMode
                               ? () => _toggleItemSelection(item.comicId)
-                              : () => _openItem(item),
+                              : () => unawaited(_openItem(item)),
                           onLongPress: _selectionMode
                               ? () => _toggleItemSelection(item.comicId)
                               : () => _enterSelectionMode(
                                   initialComicId: item.comicId,
                                 ),
                           onToggleReadLater: () => _toggleReadLater(item),
+                          onDeleteHistoryInline:
+                              useGroupedHistory && item.hasViewRecord
+                              ? () =>
+                                    unawaited(_deleteSingleHistoryInline(item))
+                              : null,
                           onEditTags: () => _editTags(item),
                           onEditNote: () => _editNote(item),
                           onResume: useGroupedHistory
@@ -2211,9 +2421,9 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                               case _ShelfCardAction.inspectBasis:
                                 _showBasisDialog(item);
                               case _ShelfCardAction.openOfflineDetail:
-                                _openItem(item, forceOnline: false);
+                                unawaited(_openItem(item, forceOnline: false));
                               case _ShelfCardAction.openOnlineDetail:
-                                _openItem(item, forceOnline: true);
+                                unawaited(_openItem(item, forceOnline: true));
                               case _ShelfCardAction.deleteHistory:
                                 unawaited(_deleteSingleHistory(item));
                               case _ShelfCardAction.deleteMarker:
@@ -2341,7 +2551,8 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                       )
                     else
                       OutlinedButton.icon(
-                        onPressed: () => _load(silent: true),
+                        onPressed: () =>
+                            _load(silent: true, forceReloadMarkers: true),
                         icon: const Icon(Icons.refresh, size: 18),
                         label: const Text('刷新本地数据'),
                       ),
@@ -2448,6 +2659,7 @@ class _LocalNoticeBanner extends StatelessWidget {
   final int totalCount;
   final int markerCount;
   final bool selectionMode;
+  final bool isFullDbSearch;
   final VoidCallback onTapInfo;
 
   const _LocalNoticeBanner({
@@ -2455,6 +2667,7 @@ class _LocalNoticeBanner extends StatelessWidget {
     required this.totalCount,
     required this.markerCount,
     this.selectionMode = false,
+    this.isFullDbSearch = false,
     required this.onTapInfo,
   });
 
@@ -2465,6 +2678,8 @@ class _LocalNoticeBanner extends StatelessWidget {
     final String bannerText;
     if (selectionMode) {
       bannerText = '仅操作本地记录，不影响官网收藏';
+    } else if (isFullDbSearch && mode == _ShelfViewMode.historyOnly) {
+      bannerText = '全库匹配 $totalCount 条历史记录，独立于官网收藏';
     } else {
       switch (mode) {
         case _ShelfViewMode.laterOnly:
@@ -3050,6 +3265,7 @@ class _ShelfItemCard extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final VoidCallback onToggleReadLater;
+  final VoidCallback? onDeleteHistoryInline;
   final VoidCallback onEditTags;
   final VoidCallback onEditNote;
   final VoidCallback? onResume;
@@ -3065,6 +3281,7 @@ class _ShelfItemCard extends StatelessWidget {
     required this.onTap,
     this.onLongPress,
     required this.onToggleReadLater,
+    this.onDeleteHistoryInline,
     required this.onEditTags,
     required this.onEditNote,
     this.onResume,
@@ -3166,6 +3383,16 @@ class _ShelfItemCard extends StatelessWidget {
                                 : colorScheme.onSurfaceVariant,
                             onPressed: onToggleReadLater,
                           ),
+                          if (onDeleteHistoryInline != null)
+                            _CompactIconButton(
+                              key: ValueKey<String>(
+                                'shelf_delete_history_${item.comicId}',
+                              ),
+                              tooltip: '删除此条历史记录',
+                              icon: Icons.delete_outline,
+                              color: colorScheme.onSurfaceVariant,
+                              onPressed: onDeleteHistoryInline!,
+                            ),
                           PopupMenuButton<_ShelfCardAction>(
                             key: ValueKey<String>('shelf_menu_${item.comicId}'),
                             tooltip: '条目操作',

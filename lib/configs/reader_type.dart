@@ -3,7 +3,29 @@ import 'package:flutter/material.dart';
 import '../basic/methods.dart';
 import 'reader_direction.dart';
 
-enum ReaderType { webtoon, gallery, webToonFreeZoom, twoPageGallery }
+enum ReaderType {
+  webtoon,
+  gallery,
+  webToonFreeZoom,
+  twoPageGallery,
+  autoTwoPageGallery,
+}
+
+/// Resolves [configuredType] to a concrete viewer mode for [viewportSize].
+/// When [ReaderType.autoTwoPageGallery] is selected, wide viewports
+/// (`width > height`) activate two-page spreads and portrait/square viewports
+/// activate single-page gallery mode.
+ReaderType resolveConcreteReaderType(
+  ReaderType configuredType,
+  Size viewportSize,
+) {
+  if (configuredType != ReaderType.autoTwoPageGallery) {
+    return configuredType;
+  }
+  return viewportSize.width > viewportSize.height
+      ? ReaderType.twoPageGallery
+      : ReaderType.gallery;
+}
 
 const legacyReaderTypePropertyName = "readerType";
 
@@ -98,6 +120,8 @@ String readerTypeName(ReaderType type, BuildContext context) {
       return "连续滚动（自由缩放）";
     case ReaderType.twoPageGallery:
       return "双页翻页";
+    case ReaderType.autoTwoPageGallery:
+      return "宽屏自动双页";
   }
 }
 
@@ -111,6 +135,8 @@ String readerTypeDescription(ReaderType type, BuildContext context) {
       return "连续滚动，支持自由缩放";
     case ReaderType.twoPageGallery:
       return "双页逐页翻页";
+    case ReaderType.autoTwoPageGallery:
+      return "横屏或展开宽屏时自动双页，竖屏时自动单页";
   }
 }
 

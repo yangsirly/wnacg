@@ -631,11 +631,15 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(offlineGuard.blockedRequests, 0);
 
-      // Long-press tag copies label to clipboard.
+      // Long-press tag opens action sheet with copy and template quick-save.
       await tester.ensureVisible(find.widgetWithText(ComicDetailTagChip, '纯爱'));
       await tester.pump();
       await tester.longPress(find.widgetWithText(ComicDetailTagChip, '纯爱'));
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(find.byKey(comicDetailTagSheetKey), findsOneWidget);
+      expect(find.byKey(comicDetailTagSheetAddTemplateKey), findsOneWidget);
+      await tester.tap(find.byKey(comicDetailTagSheetCopyKey));
+      await tester.pumpAndSettle();
       expect(copiedText, '纯爱');
       expect(find.text('已复制标签'), findsOneWidget);
 

@@ -310,6 +310,9 @@ class ContentError extends StatelessWidget {
   final Key switchMirrorButtonKey;
   final Key dohButtonKey;
   @visibleForTesting
+  static String? debugOperatingSystemOverride;
+
+  @visibleForTesting
   final String? operatingSystemOverride;
 
   const ContentError({
@@ -448,7 +451,10 @@ class ContentError extends StatelessWidget {
     final detail = showDetail && type.isEmpty && mapped == null
         ? _formatErrorDetail(error)
         : '';
-    final os = operatingSystemOverride ?? Platform.operatingSystem;
+    final os =
+        operatingSystemOverride ??
+        ContentError.debugOperatingSystemOverride ??
+        Platform.operatingSystem;
     final showVerifyWebView =
         allowChallengeRecovery &&
         isChallengeOrBlockError(error) &&

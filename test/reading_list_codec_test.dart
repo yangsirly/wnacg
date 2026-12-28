@@ -87,10 +87,8 @@ void main() {
     );
 
     expect(
-      () => encodeReadingList([
-        ...works,
-        const SharedWork(id: 501, title: '超限'),
-      ]),
+      () =>
+          encodeReadingList([...works, const SharedWork(id: 501, title: '超限')]),
       _formatError('列表过大'),
     );
     expect(
@@ -245,9 +243,11 @@ void main() {
         () => encodeReadingList([SharedWork(id: badId, title: 'x')]),
         throwsA(isA<FormatException>()),
       );
-      _expectInvalid(_payload([
-        [badId, 'x'],
-      ]));
+      _expectInvalid(
+        _payload([
+          [badId, 'x'],
+        ]),
+      );
     }
   });
 
@@ -288,9 +288,11 @@ void main() {
       () => encodeReadingList([SharedWork(id: 1, title: 'a' * 201)]),
       _formatError('标题过长'),
     );
-    _expectInvalid(_payload([
-      [1, 'a' * 201],
-    ]));
+    _expectInvalid(
+      _payload([
+        [1, 'a' * 201],
+      ]),
+    );
 
     for (final badTitle in [
       '',
@@ -310,9 +312,11 @@ void main() {
         () => encodeReadingList([SharedWork(id: 1, title: badTitle)]),
         throwsA(isA<FormatException>()),
       );
-      _expectInvalid(_payload([
-        [1, badTitle],
-      ]));
+      _expectInvalid(
+        _payload([
+          [1, badTitle],
+        ]),
+      );
     }
 
     _expectInvalid(_rawJsonPayload(r'[[1,"\ud800"]]'));
@@ -356,13 +360,53 @@ void main() {
     expect(decoded[2].sourceHost, isEmpty);
 
     // Rejects non-canonical host or wrong tuple length in WNACG3.
-    final badHost = 'WNACG3:${base64Url.encode(utf8.encode(jsonEncode([
-      [1, 't', 'UPPER.EXAMPLE'],
-    ])))}';
+    final badHost =
+        'WNACG3:${base64Url.encode(utf8.encode(jsonEncode([
+          [1, 't', 'UPPER.EXAMPLE'],
+        ])))}';
     _expectInvalid(badHost);
-    final badLen = 'WNACG3:${base64Url.encode(utf8.encode(jsonEncode([
-      [1, 't'],
-    ])))}';
+    final badLen =
+        'WNACG3:${base64Url.encode(utf8.encode(jsonEncode([
+          [1, 't'],
+        ])))}';
     _expectInvalid(badLen);
   });
+
+  test(
+    'encodeReadingListWithNormalizedWorks matches encode+decode for V1, V3, and empty lists',
+    () {
+      final cases = <List<SharedWork>>[
+        const <SharedWork>[],
+        const <SharedWork>[
+          SharedWork(id: 10, title: '作品A'),
+          SharedWork(id: 20, title: '作品B'),
+          SharedWork(id: 10, title: '重复A'),
+        ],
+        const <SharedWork>[
+          SharedWork(id: 100, title: '站点A', sourceHost: 'https://A.Example/'),
+          SharedWork(id: 100, title: '站点B', sourceHost: 'b.example'),
+          SharedWork(id: 100, title: '站点A重复', sourceHost: 'a.example'),
+          SharedWork(id: 101, title: '无站点'),
+        ],
+      ];
+
+      for (final input in cases) {
+        final singlePass = encodeReadingListWithNormalizedWorks(input);
+        final legacyEncoded = encodeReadingList(input);
+        final legacyDecoded = decodeReadingList(legacyEncoded);
+
+        expect(singlePass.encoded, legacyEncoded);
+        expect(singlePass.works, hasLength(legacyDecoded.length));
+        for (var i = 0; i < legacyDecoded.length; i++) {
+          expect(singlePass.works[i].id, legacyDecoded[i].id);
+          expect(singlePass.works[i].title, legacyDecoded[i].title);
+          expect(singlePass.works[i].sourceHost, legacyDecoded[i].sourceHost);
+        }
+        expect(
+          () => singlePass.works.add(const SharedWork(id: 999, title: 'x')),
+          throwsA(isA<UnsupportedError>()),
+        );
+      }
+    },
+  );
 }

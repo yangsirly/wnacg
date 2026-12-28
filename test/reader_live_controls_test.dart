@@ -628,10 +628,12 @@ void main() {
                 .ancestor(of: overlayFinder, matching: find.byType(Stack))
                 .first,
           );
-          expect(controllerStack.children.length, 3);
-          // index 0 = viewer, index 1 = dim overlay, index 2 = HUD bar.
+          expect(controllerStack.children.length, 4);
+          // Viewer, dim overlay, non-interactive e-ink flash, HUD bar.
           expect(controllerStack.children[1], isA<Positioned>());
-          expect(controllerStack.children[2], isA<Column>());
+          final flash = controllerStack.children[2] as Positioned;
+          expect((flash.child as IgnorePointer).ignoring, isTrue);
+          expect(controllerStack.children[3], isA<Column>());
 
           // Re-opening '更多' confirms HUD is not blocked by dim overlay.
           await tester.tap(find.byTooltip('更多'));

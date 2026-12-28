@@ -6,7 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:wnacg/backend/cache.dart' as cache;
-import 'package:wnacg/backend/home.dart' as home_backend;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/entities.dart';
@@ -237,17 +236,12 @@ void main() {
 
   group('FeedPersonalizationCoordinator unit tests', () {
     test(
-      'personalizeHomePage combines rules across sources + bridged prefs, honors keepException, drops empty sections, and observes Creator Watch',
+      'observeHomeComics observes Creator Watch when scope is current, skips empty lists, and exposes live getters',
       () async {
         const origin = 'https://www.wnacg.buzz';
-        final observedIds = <int>[];
+        final observedBatches = <List<int>>[];
         final metadata = DiscoverFilterMetadataIndex();
         final tagCache = ComicTagCache(kv: _MemoryRecommendKv());
-        await tagCache.putMetadataBatch(origin, <int, ({List<String> tags, int? pageCount, int? favoriteCount})>{
-          102: (tags: <String>['猎奇', '重口'], pageCount: null, favoriteCount: null),
-          103: (tags: <String>['猎奇', '白名单'], pageCount: null, favoriteCount: null),
-        });
-
         final updatesRules = DiscoverRuleSet(const <DiscoverRule>[
           DiscoverRule(
             id: 'e_title',
@@ -255,154 +249,106 @@ void main() {
             keyword: '机翻',
             target: DiscoverRuleTarget.title,
           ),
-          DiscoverRule(
-            id: 'k_tag',
-            kind: DiscoverRuleKind.keepException,
-            keyword: '白名单',
-            target: DiscoverRuleTarget.tag,
-          ),
-        ]);
-        final rankRules = DiscoverRuleSet(const <DiscoverRule>[
-          DiscoverRule(
-            id: 'e_tag',
-            kind: DiscoverRuleKind.exclude,
-            keyword: '猎奇',
-            target: DiscoverRuleTarget.tag,
-          ),
         ]);
         final bridged = BridgedRecommendPreferences(
           active: true,
           dislikedWorkIds: const <int>{201},
         );
+        const matcher = DiscoverTextMatcher();
+
+        final coordinator = FeedPersonalizationCoordinator(
+          observeCreators: (comics) async {
+            observedBatches.add(comics.map((c) => c.id).toList());
+          },
+          discoverFeedExclusionsEnabledReader: () => true,
+          loadSourceRules: (source) async => source == DiscoverSource.updates
+              ? updatesRules
+              : DiscoverRuleSet.empty,
+          loadBridgedPreferences: () async => bridged,
+          ensureMatcherLoaded: () async => matcher,
+          metadataIndex: metadata,
+          tagCache: tagCache,
+          hostReader: () => 'HTTPS://WWW.WNACG.BUZZ/',
+          accountScopeReader: () => 'guest',
+        );
+
+        coordinator.observeHomeComics(
+          origin: origin,
+          comics: const <ComicSimple>[],
+          isStillCurrent: () => true,
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(observedBatches, isEmpty);
+
+        coordinator.observeHomeComics(
+          origin: origin,
+          comics: <ComicSimple>[_comic(101, '作品一'), _comic(102, '作品二')],
+          isStillCurrent: () => true,
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          observedBatches,
+          equals(<List<int>>[
+            <int>[101, 102],
+          ]),
+        );
+
+        expect(coordinator.discoverFeedExclusionsActive, isTrue);
+        expect(
+          await coordinator.loadSourceRules(DiscoverSource.updates),
+          updatesRules,
+        );
+        expect(await coordinator.loadBridgedPreferences(), bridged);
+        expect(await coordinator.ensureMatcherLoaded(), same(matcher));
+        expect(coordinator.metadataIndex, same(metadata));
+        expect(coordinator.tagCache, same(tagCache));
+      },
+    );
+
+    test(
+      'observeHomeComics skips observation when caller is stale or host origin mismatches, and swallows observer errors',
+      () async {
+        var currentHost = 'https://www.wnacg.buzz';
+        final observedIds = <int>[];
 
         final coordinator = FeedPersonalizationCoordinator(
           observeCreators: (comics) async {
             observedIds.addAll(comics.map((c) => c.id));
           },
-          discoverFeedExclusionsEnabledReader: () => true,
-          loadSourceRules: (source) async =>
-              source == DiscoverSource.updates ? updatesRules : rankRules,
-          loadBridgedPreferences: () async => bridged,
-          ensureMatcherLoaded: () async => const DiscoverTextMatcher(),
-          metadataIndex: metadata,
-          tagCache: tagCache,
-          hostReader: () => origin,
-          accountScopeReader: () => 'guest',
-        );
-
-        final rawPage = home_backend.HomePageResult(
-          sourceUri: Uri.parse('$origin/'),
-          sections: <home_backend.HomeSection>[
-            home_backend.HomeSection(
-              id: 'latest',
-              title: '最新更新',
-              morePath: '/albums.html',
-              cateId: '',
-              items: <home_backend.HomeComicItem>[
-                home_backend.HomeComicItem(
-                  comic: _comic(101, '[机翻] 应被隐藏'),
-                  subtitle: 's1',
-                ),
-                home_backend.HomeComicItem(
-                  comic: _comic(102, '标签命中猎奇应被隐藏'),
-                  subtitle: 's2',
-                ),
-                home_backend.HomeComicItem(
-                  comic: _comic(103, '猎奇但命中保留例外'),
-                  subtitle: 's3',
-                  badges: const <String>['汉化'],
-                ),
-                home_backend.HomeComicItem(
-                  comic: _comic(104, '未知标签必须保留'),
-                  subtitle: 's4',
-                ),
-              ],
-            ),
-            home_backend.HomeSection(
-              id: 'cate-5',
-              title: '全部被隐藏的分区',
-              morePath: '/albums-index-cate-5.html',
-              cateId: '5',
-              items: <home_backend.HomeComicItem>[
-                home_backend.HomeComicItem(comic: _comic(201, '阅读偏好不喜欢')),
-              ],
-            ),
-          ],
-        );
-
-        final filtered = await coordinator.personalizeHomePage(
-          origin: origin,
-          pageResult: rawPage,
-          isStillCurrent: () => true,
-        );
-
-        expect(observedIds, equals(<int>[101, 102, 103, 104, 201]));
-        expect(filtered.sections, hasLength(1));
-        expect(filtered.sections.single.id, 'latest');
-        expect(filtered.sections.single.cateId, '');
-        expect(filtered.sourceUri, rawPage.sourceUri);
-        expect(
-          filtered.sections.single.items.map((i) => i.comic.id).toList(),
-          equals(<int>[103, 104]),
-        );
-        expect(
-          filtered.sections.single.items.first.badges,
-          equals(const <String>['汉化']),
-        );
-        expect(metadata.needsMetadata, isTrue);
-      },
-    );
-
-    test(
-      'personalizeHomePage aborts filtering when host or account scope changes mid-flight',
-      () async {
-        var currentHost = 'https://www.wnacg.buzz';
-        var currentScope = 'acct_a';
-        var matcherLoaded = false;
-
-        final coordinator = FeedPersonalizationCoordinator(
-          observeCreators: (_) async {},
-          discoverFeedExclusionsEnabledReader: () => true,
-          loadSourceRules: (_) async {
-            currentScope = 'acct_b';
-            return DiscoverRuleSet(const <DiscoverRule>[
-              DiscoverRule(
-                id: 'e1',
-                kind: DiscoverRuleKind.exclude,
-                keyword: '机翻',
-              ),
-            ]);
-          },
-          loadBridgedPreferences: () async => BridgedRecommendPreferences.empty,
-          ensureMatcherLoaded: () async {
-            matcherLoaded = true;
-            return const DiscoverTextMatcher();
-          },
-          metadataIndex: DiscoverFilterMetadataIndex(),
           hostReader: () => currentHost,
-          accountScopeReader: () => currentScope,
+          accountScopeReader: () => 'acct_a',
         );
 
-        final rawPage = home_backend.HomePageResult(
-          sections: <home_backend.HomeSection>[
-            home_backend.HomeSection(
-              id: 'latest',
-              title: '最新更新',
-              items: <home_backend.HomeComicItem>[
-                home_backend.HomeComicItem(comic: _comic(1, '[机翻] 作品')),
-              ],
-            ),
-          ],
-        );
-
-        final result = await coordinator.personalizeHomePage(
+        // Stale caller guard.
+        coordinator.observeHomeComics(
           origin: currentHost,
-          pageResult: rawPage,
+          comics: <ComicSimple>[_comic(1, 'Stale caller')],
+          isStillCurrent: () => false,
+        );
+        // Host origin mismatch guard.
+        currentHost = 'https://mirror.wnacg.buzz';
+        coordinator.observeHomeComics(
+          origin: 'https://www.wnacg.buzz',
+          comics: <ComicSimple>[_comic(2, 'Origin mismatch')],
           isStillCurrent: () => true,
         );
+        await Future<void>.delayed(Duration.zero);
+        expect(observedIds, isEmpty);
 
-        expect(matcherLoaded, isFalse);
-        expect(identical(result, rawPage), isTrue);
+        // Observer errors are swallowed without propagating unhandled exceptions.
+        final throwingCoordinator = FeedPersonalizationCoordinator(
+          observeCreators: (_) async {
+            throw StateError('observer failure');
+          },
+          hostReader: () => currentHost,
+          accountScopeReader: () => 'acct_a',
+        );
+        throwingCoordinator.observeHomeComics(
+          origin: currentHost,
+          comics: <ComicSimple>[_comic(3, 'Throwing observer')],
+          isStillCurrent: () => true,
+        );
+        await Future<void>.delayed(Duration.zero);
       },
     );
   });

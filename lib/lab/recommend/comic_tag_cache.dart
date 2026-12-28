@@ -868,14 +868,6 @@ class ComicTagCache {
           _lru.length >= maxEntries ||
           _lastPruneMs <= 0 ||
           (timestamp - _lastPruneMs) >= _expiredPruneInterval.inMilliseconds;
-      if (shouldPrune) {
-        final removed = _pruneExpiredUnlocked(nowMs: timestamp);
-        if (removed > 0) {
-          changed = true;
-        } else if (_dirty) {
-          changed = true;
-        }
-      }
       final sqliteExistingById = <int, ComicTagCacheEntry>{};
       if (_useSqlite) {
         final idsNeedingExisting = <int>[];
@@ -885,7 +877,13 @@ class ComicTagCache {
             continue;
           }
           final key = _entryKey(origin, workId);
-          if (_lru.containsKey(key)) {
+          final lruEntry = _lru[key];
+          if (lruEntry != null &&
+              !_isEntryExpired(
+                lruEntry,
+                nowMs: timestamp,
+                allowExpiredNonEmpty: true,
+              )) {
             continue;
           }
           final rawPageCount = item.value.pageCount;
@@ -908,9 +906,10 @@ class ComicTagCache {
             if (decoded == null) {
               continue;
             }
-            if (decoded.isExpired(
+            if (_isEntryExpired(
+              decoded,
               nowMs: timestamp,
-              ttl: _effectiveTtlFor(decoded, null),
+              allowExpiredNonEmpty: true,
             )) {
               continue;
             }
@@ -952,9 +951,10 @@ class ComicTagCache {
         var existing = _lru.remove(key);
         _sqliteRowMeta.remove(key);
         if (existing != null &&
-            existing.isExpired(
+            _isEntryExpired(
+              existing,
               nowMs: timestamp,
-              ttl: _effectiveTtlFor(existing, null),
+              allowExpiredNonEmpty: true,
             )) {
           existing = null;
         }
@@ -964,6 +964,7 @@ class ComicTagCache {
             workId,
             excludeOrigin: origin,
             nowMs: timestamp,
+            allowExpiredNonEmpty: true,
           );
         }
         final rawPageCount = item.value.pageCount;
@@ -1004,6 +1005,14 @@ class ComicTagCache {
           );
         }
         changed = true;
+      }
+      if (shouldPrune) {
+        final removed = _pruneExpiredUnlocked(nowMs: timestamp);
+        if (removed > 0) {
+          changed = true;
+        } else if (_dirty) {
+          changed = true;
+        }
       }
       _clearNegativeCrossMirrorCheckForWorkIds(mutatedWorkIds);
       _evictOverflow();
@@ -1065,9 +1074,10 @@ class ComicTagCache {
       var existing = _lru[key];
       var fromActiveOrigin = existing != null;
       if (existing != null &&
-          existing.isExpired(
+          _isEntryExpired(
+            existing,
             nowMs: timestamp,
-            ttl: _effectiveTtlFor(existing, null),
+            allowExpiredNonEmpty: true,
           )) {
         existing = null;
         fromActiveOrigin = false;
@@ -1084,9 +1094,10 @@ class ComicTagCache {
             if (decoded == null) {
               continue;
             }
-            if (decoded.isExpired(
+            if (_isEntryExpired(
+              decoded,
               nowMs: timestamp,
-              ttl: _effectiveTtlFor(decoded, null),
+              allowExpiredNonEmpty: true,
             )) {
               continue;
             }
@@ -1114,6 +1125,7 @@ class ComicTagCache {
             workId,
             excludeOrigin: origin,
             nowMs: timestamp,
+            allowExpiredNonEmpty: true,
           );
         }
       }
@@ -1228,9 +1240,10 @@ class ComicTagCache {
         final key = _entryKey(origin, workId);
         final existing = _lru[key];
         if (existing != null) {
-          if (!existing.isExpired(
+          if (!_isEntryExpired(
+            existing,
             nowMs: timestamp,
-            ttl: _effectiveTtlFor(existing, null),
+            allowExpiredNonEmpty: true,
           )) {
             activeOriginExistingById[workId] = existing;
           }
@@ -1246,9 +1259,10 @@ class ComicTagCache {
           if (decoded == null) {
             continue;
           }
-          if (!decoded.isExpired(
+          if (!_isEntryExpired(
+            decoded,
             nowMs: timestamp,
-            ttl: _effectiveTtlFor(decoded, null),
+            allowExpiredNonEmpty: true,
           )) {
             activeOriginExistingById[row.workId] = decoded;
           }
@@ -1270,9 +1284,10 @@ class ComicTagCache {
             if (decoded == null) {
               continue;
             }
-            if (decoded.isExpired(
+            if (_isEntryExpired(
+              decoded,
               nowMs: timestamp,
-              ttl: _effectiveTtlFor(decoded, null),
+              allowExpiredNonEmpty: true,
             )) {
               continue;
             }
@@ -1288,6 +1303,7 @@ class ComicTagCache {
               workId,
               excludeOrigin: origin,
               nowMs: timestamp,
+              allowExpiredNonEmpty: true,
             );
             if (fallback != null) {
               fallbackExistingById[workId] = fallback;

@@ -24,8 +24,7 @@ class ShelfLaterController {
 
   final ValueNotifier<Map<int, ShelfMarker>> _markersNotifier =
       ValueNotifier<Map<int, ShelfMarker>>(const <int, ShelfMarker>{});
-  final ValueNotifier<ShelfMarkerStorageException?> _storageIssueNotifier =
-      ValueNotifier<ShelfMarkerStorageException?>(null);
+  ShelfMarkerStorageException? _storageIssue;
 
   Database? _boundDb;
   bool _loaded = false;
@@ -43,12 +42,9 @@ class ShelfLaterController {
   ValueListenable<Map<int, ShelfMarker>> get markersListenable =>
       _markersNotifier;
 
-  ValueListenable<ShelfMarkerStorageException?> get storageIssueListenable =>
-      _storageIssueNotifier;
-
   Map<int, ShelfMarker> get markers => _markersNotifier.value;
 
-  ShelfMarkerStorageException? get storageIssue => _storageIssueNotifier.value;
+  ShelfMarkerStorageException? get storageIssue => _storageIssue;
 
   bool isLaterSync(int comicId) =>
       _markersNotifier.value[comicId]?.readLater == true;
@@ -70,9 +66,7 @@ class ShelfLaterController {
       if (_markersNotifier.value.isNotEmpty) {
         _markersNotifier.value = const <int, ShelfMarker>{};
       }
-      if (_storageIssueNotifier.value != null) {
-        _storageIssueNotifier.value = null;
-      }
+      _storageIssue = null;
     }
   }
 
@@ -98,7 +92,7 @@ class ShelfLaterController {
               inspection.markers,
             );
             _markersNotifier.value = immutable;
-            _storageIssueNotifier.value = inspection.issue;
+            _storageIssue = inspection.issue;
             _loaded = true;
           }
           return _markersNotifier.value;
@@ -115,7 +109,7 @@ class ShelfLaterController {
   void _publish(Map<int, ShelfMarker> next) {
     _syncStorageBinding();
     _loaded = true;
-    _storageIssueNotifier.value = null;
+    _storageIssue = null;
     _markersNotifier.value = Map<int, ShelfMarker>.unmodifiable(next);
   }
 
@@ -124,7 +118,7 @@ class ShelfLaterController {
     try {
       return await action();
     } on ShelfMarkerStorageException catch (error) {
-      _storageIssueNotifier.value = error;
+      _storageIssue = error;
       rethrow;
     }
   }
@@ -329,7 +323,7 @@ class ShelfLaterController {
     _inflightLoad = null;
     _feedbackEpoch = 0;
     _markersNotifier.value = const <int, ShelfMarker>{};
-    _storageIssueNotifier.value = null;
+    _storageIssue = null;
   }
 }
 

@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/lab/share/reading_list_codec.dart';
 import 'package:wnacg/lab/share/reading_list_store.dart';
@@ -403,5 +406,163 @@ void main() {
         expect(kv[ReadingListStore.storageKey], '{broken');
       },
     );
+  });
+
+  group('raw-keyed in-memory cache and parallel load', () {
+    test(
+      'reuses cached entries across repeated load, loadSavedWorkIds, and addWorkToList without redundant decodes',
+      () async {
+        // Seed KV via a separate writer store so the reader store starts cold.
+        final writer = buildStore();
+        final list1 = await writer.save([
+          work(1, 'A'),
+          work(2, 'B'),
+        ], name: 'L1');
+        await writer.save([work(3, 'C')], name: 'L2');
+
+        final reader = buildStore();
+        expect(reader.decodeCallCountForTest, 0);
+
+        // Cold load decodes the two stored lists once.
+        final firstLoad = await reader.load();
+        expect(firstLoad, hasLength(2));
+        expect(reader.decodeCallCountForTest, 2);
+        expect(
+          () => firstLoad.add(firstLoad.first),
+          throwsA(isA<UnsupportedError>()),
+        );
+
+        // Warm load hits the cache without decoding again.
+        final secondLoad = await reader.load();
+        expect(identical(secondLoad, firstLoad), isTrue);
+        expect(reader.decodeCallCountForTest, 2);
+
+        // Repeated loadSavedWorkIds hits the entries/meta cache and per-host cache.
+        final ids1 = await reader.loadSavedWorkIds();
+        final ids2 = await reader.loadSavedWorkIds();
+        expect(ids1.ids, equals(<int>{1, 2, 3}));
+        expect(identical(ids2, ids1), isTrue);
+        expect(() => ids1.ids.add(999), throwsA(isA<UnsupportedError>()));
+        expect(reader.decodeCallCountForTest, 2);
+
+        // addWorkToList uses cached entries + single-pass encode and updates
+        // the cache in place so subsequent reads also require zero decodes.
+        final added = await reader.addWorkToList(
+          list1.id,
+          ReadingListWorkEntry(id: 4, title: 'D'),
+        );
+        expect(added.addedCount, 1);
+        expect(reader.decodeCallCountForTest, 2);
+
+        final afterAddLoad = await reader.load();
+        expect(
+          afterAddLoad
+              .firstWhere((l) => l.id == list1.id)
+              .works
+              .map((w) => w.id),
+          [1, 2, 4],
+        );
+        final afterAddIds = await reader.loadSavedWorkIds();
+        expect(afterAddIds.ids, equals(<int>{1, 2, 3, 4}));
+        expect(reader.decodeCallCountForTest, 2);
+      },
+    );
+
+    test(
+      'invalidates cache on external KV overwrite to valid or corrupt JSON without overwriting corrupt data',
+      () async {
+        final saved = await store.save([work(10, 'Initial')], name: 'Primary');
+        final initialLoad = await store.load();
+        expect(initialLoad.single.works.map((w) => w.id), [10]);
+        final initialDecodes = store.decodeCallCountForTest;
+
+        // Externally overwrite storage with new valid JSON (simulating sync/backup).
+        final externalPayload = jsonEncode(<String, Object>{
+          'v': 1,
+          'lists': <Map<String, String>>[
+            <String, String>{
+              'id': saved.id,
+              'name': 'Synced',
+              'works': encodeReadingList(const <SharedWork>[
+                SharedWork(id: 20, title: 'Synced Work'),
+              ]),
+            },
+          ],
+        });
+        kv[ReadingListStore.storageKey] = externalPayload;
+
+        final syncedLoad = await store.load();
+        expect(syncedLoad.single.name, 'Synced');
+        expect(syncedLoad.single.works.map((w) => w.id), [20]);
+        expect(store.decodeCallCountForTest, initialDecodes + 1);
+
+        final syncedIds = await store.loadSavedWorkIds();
+        expect(syncedIds.ids, equals(<int>{20}));
+        expect(store.decodeCallCountForTest, initialDecodes + 1);
+
+        // Externally corrupt primary storage -> must throw without overwriting.
+        const corrupt = '{externally-corrupted';
+        kv[ReadingListStore.storageKey] = corrupt;
+        await expectLater(store.load(), throwsA(isA<FormatException>()));
+        await expectLater(
+          store.loadSavedWorkIds(),
+          throwsA(isA<FormatException>()),
+        );
+        expect(kv[ReadingListStore.storageKey], corrupt);
+      },
+    );
+
+    test('load overlaps primary and metadata reads concurrently', () async {
+      final entriesGate = Completer<String?>();
+      final metaGate = Completer<String?>();
+      final startedKeys = <String>[];
+
+      final concurrentStore = ReadingListStore(
+        read: (key) {
+          startedKeys.add(key);
+          if (key == ReadingListStore.storageKey) {
+            return entriesGate.future;
+          }
+          if (key == ReadingListStore.metaStorageKey) {
+            return metaGate.future;
+          }
+          return Future<String?>.value(null);
+        },
+        write: (_, _) async {},
+      );
+
+      final loadFuture = concurrentStore.load();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(
+        startedKeys,
+        containsAll(<String>[
+          ReadingListStore.storageKey,
+          ReadingListStore.metaStorageKey,
+        ]),
+      );
+
+      entriesGate.complete(null);
+      metaGate.complete(null);
+      expect(await loadFuture, isEmpty);
+    });
+
+    test('cache state is isolated per ReadingListStore instance', () async {
+      final storeA = buildStore();
+      final storeB = buildStore();
+
+      await storeA.save([work(7, 'Seven')], name: 'A');
+      expect(storeA.decodeCallCountForTest, 0);
+      expect(storeB.decodeCallCountForTest, 0);
+
+      final loadedA = await storeA.load();
+      expect(loadedA, hasLength(1));
+      expect(storeA.decodeCallCountForTest, 0);
+
+      // storeB has its own cold cache and decodes from KV independently.
+      final loadedB = await storeB.load();
+      expect(loadedB, hasLength(1));
+      expect(storeB.decodeCallCountForTest, 1);
+    });
   });
 }

@@ -525,6 +525,28 @@ Future<FetchComicResult> fetchHistory(int page) async {
   });
 }
 
+/// Snapshot of a single `view_log` entry and its associated reader-position
+/// properties, used for undoable single-row deletion.
+class HistoryEntrySnapshot {
+  final int comicId;
+  final String title;
+  final String cover;
+  final int favouriteId;
+  final int lastPage;
+  final int viewedAt;
+  final Map<String, String> readerPositions;
+
+  const HistoryEntrySnapshot({
+    required this.comicId,
+    required this.title,
+    required this.cover,
+    required this.favouriteId,
+    required this.lastPage,
+    required this.viewedAt,
+    this.readerPositions = const <String, String>{},
+  });
+}
+
 /// Clears all view log entries (both browsing history and chapter progress).
 Future<void> clearHistory() async {
   await _runHistoryWrite((database) async {
@@ -542,6 +564,196 @@ Future<void> clearHistory() async {
     );
   });
   await clearCachedComicTranslationStatuses();
+}
+
+/// Deletes view log entries whose `viewed_at` falls within the specified range:
+/// - `viewed_at >= newerThanMs` when [newerThanMs] is provided
+/// - `viewed_at < olderThanMs` when [olderThanMs] is provided
+/// - all entries when both [newerThanMs] and [olderThanMs] are `null`
+///
+/// Cleans up associated reader position properties and cached translation
+/// statuses, returning the number of deleted `view_log` rows.
+Future<int> clearHistoryInRange({int? newerThanMs, int? olderThanMs}) async {
+  if (!db.isOpen) {
+    throw StateError(
+      'Storage is not initialized. Call initStorage() before accessing db.',
+    );
+  }
+  if (newerThanMs == null && olderThanMs == null) {
+    final deletedCount = await _runHistoryWrite((database) async {
+      var deleted = 0;
+      await database.transaction((txn) async {
+        deleted = await txn.delete(_viewLogTable);
+        await txn.delete(
+          'properties',
+          where: 'k GLOB ?',
+          whereArgs: <Object?>['$_readerPositionPrefix*'],
+        );
+      });
+      syncCachedPropertiesAfterCommit(
+        database,
+        removedPrefix: _readerPositionPrefix,
+      );
+      return deleted;
+    });
+    await clearCachedComicTranslationStatuses();
+    return deletedCount;
+  }
+  if (newerThanMs != null &&
+      olderThanMs != null &&
+      newerThanMs >= olderThanMs) {
+    return 0;
+  }
+
+  final clauses = <String>[];
+  final args = <Object?>[];
+  if (newerThanMs != null) {
+    clauses.add('viewed_at >= ?');
+    args.add(newerThanMs);
+  }
+  if (olderThanMs != null) {
+    clauses.add('viewed_at < ?');
+    args.add(olderThanMs);
+  }
+  final whereClause = clauses.join(' AND ');
+
+  final deletedCount = await _runHistoryWrite((database) async {
+    var deletedKeys = const <String>[];
+    var deleted = 0;
+    await database.transaction((txn) async {
+      final keysByComicId = await _loadReaderPositionKeysByComicId(txn);
+      if (keysByComicId.isNotEmpty) {
+        final candidateIds = keysByComicId.keys.toList(growable: false);
+        final matchedIds = <int>{};
+        await _forEachQueryChunk(candidateIds, (chunk, placeholders) async {
+          final matchedRows = await txn.rawQuery(
+            'SELECT comic_id FROM $_viewLogTable '
+            'WHERE $whereClause AND comic_id IN ($placeholders)',
+            <Object?>[...args, ...chunk],
+          );
+          for (final row in matchedRows) {
+            final rawId = row['comic_id'];
+            if (rawId is num) {
+              matchedIds.add(rawId.toInt());
+            }
+          }
+        });
+
+        if (matchedIds.isNotEmpty) {
+          final keysToDelete = <String>[
+            for (final comicId in matchedIds) ...?keysByComicId[comicId],
+          ];
+          await _deletePropertyKeys(txn, keysToDelete);
+          deletedKeys = keysToDelete;
+        }
+      }
+      deleted = await txn.delete(
+        _viewLogTable,
+        where: whereClause,
+        whereArgs: args,
+      );
+    });
+    if (deletedKeys.isNotEmpty) {
+      syncCachedPropertiesAfterCommit(database, removedKeys: deletedKeys);
+    }
+    return deleted;
+  });
+  await pruneCachedComicTranslationStatusesAgainstViewLog();
+  return deletedCount;
+}
+
+/// Loads a snapshot of the `view_log` row and associated reader-position
+/// properties for [id], or `null` if no entry exists.
+Future<HistoryEntrySnapshot?> loadHistoryEntrySnapshot(int id) async {
+  final database = db;
+  final rows = await database.query(
+    _viewLogTable,
+    columns: const <String>[
+      'comic_id',
+      'title',
+      'cover',
+      'favourite_id',
+      'last_page',
+      'viewed_at',
+    ],
+    where: 'comic_id = ?',
+    whereArgs: <Object?>[id],
+    limit: 1,
+  );
+  if (rows.isEmpty) {
+    return null;
+  }
+  final row = rows.first;
+  final posRows = await database.query(
+    'properties',
+    columns: const <String>['k', 'v'],
+    where: 'k GLOB ?',
+    whereArgs: <Object?>['$_readerPositionPrefix$id:*'],
+  );
+  final positions = <String, String>{};
+  for (final posRow in posRows) {
+    final k = posRow['k'];
+    final v = posRow['v'];
+    if (k is String && v is String) {
+      positions[k] = v;
+    }
+  }
+  return HistoryEntrySnapshot(
+    comicId: _toInt(row['comic_id']),
+    title: row['title'] as String? ?? '',
+    cover: row['cover'] as String? ?? '',
+    favouriteId: _toInt(row['favourite_id']),
+    lastPage: _normalizeRank(_toInt(row['last_page'])),
+    viewedAt: _toInt(row['viewed_at']),
+    readerPositions: Map<String, String>.unmodifiable(positions),
+  );
+}
+
+/// Restores a previously deleted [HistoryEntrySnapshot] unless a newer
+/// `view_log` row for the same `comicId` already exists (for example, if the
+/// user re-opened the comic before tapping undo).
+///
+/// Returns `true` if the snapshot was restored, or `false` if skipped.
+Future<bool> restoreHistoryEntrySnapshot(HistoryEntrySnapshot snapshot) async {
+  return _runHistoryWrite((database) async {
+    var restored = false;
+    await database.transaction((txn) async {
+      final existing = await txn.query(
+        _viewLogTable,
+        columns: const <String>['comic_id'],
+        where: 'comic_id = ?',
+        whereArgs: <Object?>[snapshot.comicId],
+        limit: 1,
+      );
+      if (existing.isNotEmpty) {
+        return;
+      }
+      await txn.insert(_viewLogTable, <String, Object?>{
+        'comic_id': snapshot.comicId,
+        'title': snapshot.title,
+        'cover': snapshot.cover,
+        'favourite_id': snapshot.favouriteId,
+        'last_page': _normalizeRank(snapshot.lastPage),
+        'viewed_at': snapshot.viewedAt,
+      });
+      if (snapshot.readerPositions.isNotEmpty) {
+        for (final entry in snapshot.readerPositions.entries) {
+          await txn.rawInsert(
+            'INSERT OR REPLACE INTO properties (k, v) VALUES (?, ?)',
+            <Object?>[entry.key, entry.value],
+          );
+        }
+      }
+      restored = true;
+    });
+    if (restored && snapshot.readerPositions.isNotEmpty) {
+      syncCachedPropertiesAfterCommit(
+        database,
+        upserts: snapshot.readerPositions,
+      );
+    }
+    return restored;
+  });
 }
 
 /// Removes a single comic's view log entry by [id].

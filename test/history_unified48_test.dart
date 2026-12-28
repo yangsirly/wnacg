@@ -15,6 +15,8 @@ import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
 import 'package:wnacg/screens/comic_histories_screen.dart';
 
+import 'support/shelf_fakes.dart';
+
 class _RejectingHttpOverrides extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
@@ -34,10 +36,11 @@ class _InMemoryShelfKvStore implements ShelfKvStore {
   }
 }
 
-class _FakeHistoryShelfRepository implements ShelfRepository {
+class _FakeHistoryShelfRepository extends FakeShelfRepository {
   final List<ShelfHistoryRecord> histories;
   final List<ShelfDownloadRecord> downloads;
-  final ShelfMarkerStore _store;
+  final _InMemoryShelfKvStore _kv = _InMemoryShelfKvStore();
+  late final ShelfMarkerStore _store;
   Map<int, ShelfMarker>? _initialMarkers;
   bool _seeded = false;
 
@@ -50,11 +53,8 @@ class _FakeHistoryShelfRepository implements ShelfRepository {
        ),
        downloads = List<ShelfDownloadRecord>.of(
          downloads ?? const <ShelfDownloadRecord>[],
-       ),
-       _store = ShelfMarkerStore(
-         kv: _InMemoryShelfKvStore(),
-         nowMs: () => 1734160000000,
        ) {
+    _store = ShelfMarkerStore(kv: _kv, nowMs: () => 1734160000000);
     if (initialMarkers != null && initialMarkers.isNotEmpty) {
       _initialMarkers = Map<int, ShelfMarker>.of(initialMarkers);
     }
@@ -65,13 +65,13 @@ class _FakeHistoryShelfRepository implements ShelfRepository {
     _seeded = true;
     final seed = _initialMarkers;
     if (seed != null) {
-      await _store.saveMarkers(seed);
+      await seedShelfMarkers(_kv, seed);
     }
   }
 
   Future<Map<int, ShelfMarker>> currentMarkers() async {
     await _ensureSeeded();
-    return _store.loadMarkers();
+    return (await _store.inspectMarkers()).markers;
   }
 
   Future<void> deleteHistoryById(int comicId) async {
@@ -85,9 +85,10 @@ class _FakeHistoryShelfRepository implements ShelfRepository {
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     await _ensureSeeded();
-    final markers = await _store.loadMarkers();
+    final markers = (await _store.inspectMarkers()).markers;
     final currentHistories = List<ShelfHistoryRecord>.unmodifiable(histories);
     final currentDownloads = List<ShelfDownloadRecord>.unmodifiable(downloads);
     return ShelfSnapshot(

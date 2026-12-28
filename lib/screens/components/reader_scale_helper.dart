@@ -4,6 +4,7 @@ import 'package:flutter/painting.dart';
 
 import '../../configs/reader_direction.dart';
 import '../../configs/reader_zoom_scale.dart';
+import 'reader_wide_page_layout.dart';
 
 class ReaderInitialTransform {
   /// Scale multiplier relative to the contained (fit-screen) child size.
@@ -47,12 +48,15 @@ ReaderInitialTransform computeReaderInitialTransform({
   required Size? imageSize,
   required double maxScaleMultiplier,
   double devicePixelRatio = 1.0,
+  bool landscapeZoom = false,
 }) {
   if (viewport.width <= 0 || viewport.height <= 0) {
     return ReaderInitialTransform.identity;
   }
-  if (scaleType == ReaderScaleType.fitScreen ||
-      scaleType == ReaderScaleType.stretch) {
+  if (scaleType == ReaderScaleType.stretch) {
+    return ReaderInitialTransform.identity;
+  }
+  if (scaleType == ReaderScaleType.fitScreen && !landscapeZoom) {
     return ReaderInitialTransform.identity;
   }
   if (imageSize == null || imageSize.width <= 0 || imageSize.height <= 0) {
@@ -71,6 +75,13 @@ ReaderInitialTransform computeReaderInitialTransform({
   double multiplier = 1.0;
   switch (scaleType) {
     case ReaderScaleType.fitScreen:
+      multiplier =
+          (landscapeZoom &&
+              viewport.height > viewport.width &&
+              isWidePageSize(imageSize))
+          ? heightScale
+          : 1.0;
+      break;
     case ReaderScaleType.stretch:
       multiplier = 1.0;
       break;

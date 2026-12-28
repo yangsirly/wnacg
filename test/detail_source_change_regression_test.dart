@@ -12,6 +12,7 @@ import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/cache.dart' as cache;
 import 'package:wnacg/backend/downloads.dart' as downloads;
 import 'package:wnacg/backend/favorite_membership.dart';
+import 'package:wnacg/backend/jm_id_lookup.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/commons.dart' show routeObserver;
@@ -487,6 +488,11 @@ void main() {
     cache.configureImageCacheForTest(
       httpClientFactory: () => throw const SocketException('Offline image'),
     );
+    configureJmIdLookupForTest(
+      resolver: ({required String title, String? author}) async => null,
+      loadProperty: (_) async => '',
+      saveProperty: (_, _) async {},
+    );
     // Initialize the lazy DownloadManager singleton in the real async zone so
     // its idle _dbWriteLock Future is never bound to an ephemeral FakeAsync
     // zone that would deadlock tearDown()'s stopDownloads().
@@ -499,6 +505,7 @@ void main() {
   });
 
   tearDown(() async {
+    resetJmIdLookupForTest();
     site.setSiteHttpClient(null);
     site.closeSiteHttpClient();
     cache.resetImageCacheForTest();

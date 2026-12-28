@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import 'package:wnacg/backend/cache.dart' as cache;
 import 'package:wnacg/backend/downloads.dart' as downloads_backend;
 import 'package:wnacg/backend/history.dart' as history;
+import 'package:wnacg/backend/jm_id_lookup.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/commons.dart' show routeObserver;
@@ -197,10 +198,16 @@ void main() {
     cache.configureImageCacheForTest(
       httpClientFactory: () => throw const SocketException('Offline image'),
     );
+    configureJmIdLookupForTest(
+      resolver: ({required String title, String? author}) async => null,
+      loadProperty: (_) async => '',
+      saveProperty: (_, _) async {},
+    );
     resetContentConvertForTest();
   });
 
   tearDown(() async {
+    resetJmIdLookupForTest();
     downloads_backend.resetDownloadManagerConfig();
     cache.resetImageCacheForTest();
     resetContentConvertForTest();
@@ -369,9 +376,14 @@ void main() {
       final uploaderScreen = tester.widget<BrowserScreen>(browser);
       expect(uploaderScreen.uploader?.listPath, uploaderPath);
       expect(uploaderScreen.uploaderOrigin, _testHost);
-      // Title-and-cover layout appends a newline for its two-line card.
-      final firstTitle = find.descendant(of: browser, matching: find.text('$firstUploaderTitle\n'));
-      final secondTitle = find.descendant(of: browser, matching: find.text('$secondUploaderTitle\n'));
+      final firstTitle = find.descendant(
+        of: browser,
+        matching: find.text(firstUploaderTitle),
+      );
+      final secondTitle = find.descendant(
+        of: browser,
+        matching: find.text(secondUploaderTitle),
+      );
       await pumpUntil(tester, () => firstTitle.evaluate().isNotEmpty);
       expect(firstTitle, findsOneWidget);
       expect(siteRequests.map((uri) => uri.path).last, uploaderPath);

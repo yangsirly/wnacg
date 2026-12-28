@@ -1002,7 +1002,16 @@ void main() {
         expect(find.textContaining('2 部作品'), findsNothing);
 
         // 3. Re-open, delete remaining item via button, and undo.
-        await tester.tap(find.byKey(readingListViewSavedKey(saved.list.id)));
+        final viewSavedButton = find.byKey(
+          readingListViewSavedKey(saved.list.id),
+        );
+        ScaffoldMessenger.of(
+          tester.element(viewSavedButton),
+        ).clearSnackBars();
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(viewSavedButton);
+        await tester.pumpAndSettle();
+        await tester.tap(viewSavedButton);
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(readingListWorkDeleteKey(502)));
         await tester.pumpAndSettle();

@@ -28,6 +28,7 @@ import 'package:wnacg/lab/recommend/tag_engine.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
 import 'package:wnacg/screens/browser_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
+import 'package:wnacg/screens/components/feed_exclusion_controller.dart';
 import 'package:wnacg/screens/rank_position_store.dart';
 import 'package:wnacg/screens/rank_screen.dart';
 
@@ -223,33 +224,60 @@ void main() {
             favouriteId: 0,
           ),
         ];
-        final excludedResult = await filterLoadedFeed(
-          enabled: true,
-          origin: _testOrigin,
+        final excludedController = FeedExclusionController(
           source: DiscoverSource.updates,
-          comics: comics,
-          rules: DiscoverRuleSet.empty,
-          matcher: const DiscoverTextMatcher(),
-          bridgedPreferences: filtering,
+          discoverFeedExclusionsEnabledReader: () => true,
+          loadSourceRules: (_) async => DiscoverRuleSet.empty,
+          loadBridgedPreferences: () async => filtering,
+          ensureMatcherLoaded: () async => const DiscoverTextMatcher(),
+          metadataIndex: DiscoverFilterMetadataIndex(),
         );
-        expect(excludedResult.map((c) => c.id), [102]);
+        addTearDown(excludedController.dispose);
+        await excludedController.preparePage(
+          origin: _testOrigin,
+          scopeKey: 'updates',
+          comics: comics,
+        );
+        excludedController.syncLoadedItems(
+          'updates',
+          comics,
+          origin: _testOrigin,
+        );
+        final excludedFilter = excludedController.itemFilterFor('updates')!;
+        expect(comics.where(excludedFilter).map((c) => c.id), [102]);
 
-        final keptResult = await filterLoadedFeed(
-          enabled: true,
-          origin: _testOrigin,
-          source: DiscoverSource.updates,
-          comics: comics,
-          rules: DiscoverRuleSet(const <DiscoverRule>[
-            DiscoverRule(
-              id: 'keep-101',
-              kind: DiscoverRuleKind.keepException,
-              keyword: 'Keep Me',
-            ),
-          ]),
-          matcher: const DiscoverTextMatcher(),
+        final keepRules = DiscoverRuleSet(const <DiscoverRule>[
+          DiscoverRule(
+            id: 'keep-101',
+            kind: DiscoverRuleKind.keepException,
+            keyword: 'Keep Me',
+          ),
+        ]);
+        final combinedKeepRules = buildFeedExclusionRuleSet(
+          rules: keepRules,
           bridgedPreferences: filtering,
         );
-        expect(keptResult.map((c) => c.id), [101, 102]);
+        expect(
+          combinedKeepRules.keepExceptions.map((r) => r.id),
+          contains('keep-101'),
+        );
+        final keptController = FeedExclusionController(
+          source: DiscoverSource.updates,
+          discoverFeedExclusionsEnabledReader: () => true,
+          loadSourceRules: (_) async => keepRules,
+          loadBridgedPreferences: () async => filtering,
+          ensureMatcherLoaded: () async => const DiscoverTextMatcher(),
+          metadataIndex: DiscoverFilterMetadataIndex(),
+        );
+        addTearDown(keptController.dispose);
+        await keptController.preparePage(
+          origin: _testOrigin,
+          scopeKey: 'updates',
+          comics: comics,
+        );
+        keptController.syncLoadedItems('updates', comics, origin: _testOrigin);
+        final keptFilter = keptController.itemFilterFor('updates')!;
+        expect(comics.where(keptFilter).map((c) => c.id), [101, 102]);
 
         // loadForRanking also exports dislikedWorkIds from both stored feedback & profile.
         final ranking = await bridge.loadForRanking();
@@ -544,7 +572,7 @@ void main() {
 
   group('Direct feed browsing uploader metadata capture', () {
     testWidgets(
-      'filterLoadedFeed updates discoverFilterMetadata.needsMetadata so ComicInfoScreen captures uploader metadata without opening Discover',
+      'FeedExclusionController updates discoverFilterMetadata.needsMetadata so ComicInfoScreen captures uploader metadata without opening Discover',
       (tester) async {
         await tester.runAsync(() async {
           tempDir = await Directory.systemTemp.createTemp(
@@ -567,15 +595,21 @@ void main() {
         ]);
 
         // Direct feed filtering syncs discoverFilterMetadata.setRules().
-        await filterLoadedFeed(
-          enabled: true,
-          origin: _testOrigin,
+        final initialController = FeedExclusionController(
           source: DiscoverSource.updates,
+          discoverFeedExclusionsEnabledReader: () => true,
+          loadSourceRules: (_) async => uploaderRules,
+          loadBridgedPreferences: () async => BridgedRecommendPreferences.empty,
+          ensureMatcherLoaded: () async => const DiscoverTextMatcher(),
+          tagCache: ComicTagCache(kv: _MemoryRecommendKv()),
+        );
+        addTearDown(initialController.dispose);
+        await initialController.preparePage(
+          origin: _testOrigin,
+          scopeKey: 'updates',
           comics: const <ComicSimple>[
             ComicSimple(id: 501, cover: '', title: '待查看作品', favouriteId: 0),
           ],
-          rules: uploaderRules,
-          matcher: const DiscoverTextMatcher(),
         );
         expect(discoverFilterMetadata.needsMetadata, isTrue);
 
@@ -609,19 +643,35 @@ void main() {
         await tester.pumpAndSettle();
 
         // Subsequent feed filtering excludes the comic via captured uploader metadata.
-        final afterDetail = await filterLoadedFeed(
-          enabled: true,
-          origin: _testOrigin,
+        const postDetailComics = <ComicSimple>[
+          ComicSimple(id: 501, cover: '', title: '待查看作品', favouriteId: 0),
+          ComicSimple(id: 502, cover: '', title: '其他作品', favouriteId: 0),
+        ];
+        final afterDetailController = FeedExclusionController(
           source: DiscoverSource.updates,
-          comics: const <ComicSimple>[
-            ComicSimple(id: 501, cover: '', title: '待查看作品', favouriteId: 0),
-            ComicSimple(id: 502, cover: '', title: '其他作品', favouriteId: 0),
-          ],
-          rules: uploaderRules,
-          matcher: const DiscoverTextMatcher(),
+          discoverFeedExclusionsEnabledReader: () => true,
+          loadSourceRules: (_) async => uploaderRules,
+          loadBridgedPreferences: () async => BridgedRecommendPreferences.empty,
+          ensureMatcherLoaded: () async => const DiscoverTextMatcher(),
           tagCache: ComicTagCache(kv: _MemoryRecommendKv()),
         );
-        expect(afterDetail.map((c) => c.id), [502]);
+        addTearDown(afterDetailController.dispose);
+        await afterDetailController.preparePage(
+          origin: _testOrigin,
+          scopeKey: 'updates',
+          comics: postDetailComics,
+        );
+        afterDetailController.syncLoadedItems(
+          'updates',
+          postDetailComics,
+          origin: _testOrigin,
+        );
+        final afterDetailFilter = afterDetailController.itemFilterFor(
+          'updates',
+        )!;
+        expect(postDetailComics.where(afterDetailFilter).map((c) => c.id), [
+          502,
+        ]);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 11));
       },

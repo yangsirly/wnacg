@@ -629,13 +629,21 @@ void main() {
       }
     });
 
+    Future<void> openAppearanceCategory(WidgetTester tester) async {
+      final appearanceTile = find.byKey(settingsCategoryAppearanceKey);
+      expect(appearanceTile, findsOneWidget);
+      await tester.tap(appearanceTile);
+      await tester.pumpAndSettle();
+      expect(find.byType(SettingsCategoryScreen), findsOneWidget);
+    }
+
     Future<void> scrollSettingsTo(
       WidgetTester tester,
       Finder target, {
       double delta = 180,
     }) async {
       final scrollable = find.descendant(
-        of: find.byType(SettingsScreen),
+        of: find.byType(SettingsCategoryScreen),
         matching: find.byType(Scrollable),
       );
       await tester.scrollUntilVisible(target, delta, scrollable: scrollable);
@@ -702,6 +710,7 @@ void main() {
 
         expect(find.byType(SettingsScreen), findsOneWidget);
         expect(find.text('设置'), findsOneWidget);
+        await openAppearanceCategory(tester);
 
         final refreshTile = find.widgetWithText(ListTile, '屏幕刷新率(安卓)');
         await scrollSettingsTo(tester, refreshTile);
@@ -711,12 +720,10 @@ void main() {
           findsOneWidget,
         );
 
-        // Verify placement between content-convert and the next section header
-        // (列表与排版, which precedes 阅读). SettingsScreen uses
-        // ListView.builder(cacheExtent: 0), so centering refreshTile keeps its
-        // immediate neighbors above and below mounted.
+        // Verify placement between content-convert and the list/layout section
+        // (视图模式) inside the Appearance & Display category screen.
         final contentConvertFinder = find.text('繁简转换');
-        final nextSectionHeaderFinder = find.text('列表与排版');
+        final pagerViewModeFinder = find.text('视图模式');
         await Scrollable.ensureVisible(
           tester.element(refreshTile),
           alignment: 0.5,
@@ -724,14 +731,12 @@ void main() {
         await tester.pump();
         expect(contentConvertFinder, findsOneWidget);
         expect(refreshTile, findsOneWidget);
-        expect(nextSectionHeaderFinder, findsOneWidget);
+        expect(pagerViewModeFinder, findsOneWidget);
         final convertY = tester.getTopLeft(contentConvertFinder).dy;
         final refreshY = tester.getTopLeft(refreshTile).dy;
-        final nextSectionHeaderY = tester
-            .getTopLeft(nextSectionHeaderFinder)
-            .dy;
+        final pagerViewModeY = tester.getTopLeft(pagerViewModeFinder).dy;
         expect(refreshY, greaterThan(convertY));
-        expect(refreshY, lessThan(nextSectionHeaderY));
+        expect(refreshY, lessThan(pagerViewModeY));
 
         // Completing async startup sync refreshes subtitle in SettingsScreen.
         startupSync.complete({
@@ -811,78 +816,83 @@ void main() {
           FlutterError.onError = originalOnError;
         });
 
-        var savedValue = 'auto';
-        resetAndroidDisplayModeForTest(
-          hooks: AndroidDisplayModePlatformHooks(
-            isAndroid: () => true,
-            getAndroidVersion: () => 35,
-            loadProperty: (_) async => savedValue,
-            saveProperty: (_, value) async => savedValue = value,
-            setAndroidMode: (mode) async => {
-              'sdkInt': 35,
-              'supportedHz': [60, 90, 120, 144],
-              'powerSave': false,
-              'arrSupported': true,
-              'appliedStrategy': mode == 'auto' ? 'arr_auto' : 'manual_hz',
-              'appliedHz': mode == 'hz:144' ? 144.0 : null,
-              'requestedMode': mode,
-            },
-            loadAndroidDisplayState: () async => {
-              'sdkInt': 35,
-              'supportedHz': [60, 90, 120, 144],
-              'powerSave': false,
-              'arrSupported': true,
-              'appliedStrategy': savedValue == 'auto'
-                  ? 'arr_auto'
-                  : 'manual_hz',
-              'appliedHz': savedValue == 'hz:144' ? 144.0 : null,
-              'requestedMode': savedValue,
-            },
-            loadAndroidModes: () async => const [
-              'hz:60',
-              'hz:90',
-              'hz:120',
-              'hz:144',
-            ],
-          ),
-        );
-
-        await initAndroidDisplayMode();
-        await waitForAndroidDisplayModeSyncForTest();
-
-        await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
-        await tester.pump();
-
-        final refreshTile = find.widgetWithText(ListTile, '屏幕刷新率(安卓)');
-        await scrollSettingsTo(tester, refreshTile, delta: 120);
-        expect(refreshTile, findsOneWidget);
-
-        await tester.tap(refreshTile);
-        await tester.pumpAndSettle();
-        expect(find.byType(AlertDialog), findsOneWidget);
-        expect(find.text('安卓屏幕刷新率'), findsOneWidget);
-
-        final dialogScrollable = find.descendant(
-          of: find.byType(AlertDialog),
-          matching: find.byType(Scrollable),
-        );
-        final hz144Option = find.text('144 Hz');
-        if (dialogScrollable.evaluate().isNotEmpty) {
-          await tester.scrollUntilVisible(
-            hz144Option,
-            80,
-            scrollable: dialogScrollable,
+        try {
+          var savedValue = 'auto';
+          resetAndroidDisplayModeForTest(
+            hooks: AndroidDisplayModePlatformHooks(
+              isAndroid: () => true,
+              getAndroidVersion: () => 35,
+              loadProperty: (_) async => savedValue,
+              saveProperty: (_, value) async => savedValue = value,
+              setAndroidMode: (mode) async => {
+                'sdkInt': 35,
+                'supportedHz': [60, 90, 120, 144],
+                'powerSave': false,
+                'arrSupported': true,
+                'appliedStrategy': mode == 'auto' ? 'arr_auto' : 'manual_hz',
+                'appliedHz': mode == 'hz:144' ? 144.0 : null,
+                'requestedMode': mode,
+              },
+              loadAndroidDisplayState: () async => {
+                'sdkInt': 35,
+                'supportedHz': [60, 90, 120, 144],
+                'powerSave': false,
+                'arrSupported': true,
+                'appliedStrategy': savedValue == 'auto'
+                    ? 'arr_auto'
+                    : 'manual_hz',
+                'appliedHz': savedValue == 'hz:144' ? 144.0 : null,
+                'requestedMode': savedValue,
+              },
+              loadAndroidModes: () async => const [
+                'hz:60',
+                'hz:90',
+                'hz:120',
+                'hz:144',
+              ],
+            ),
           );
-        }
-        await tester.tap(hz144Option);
-        await tester.pumpAndSettle();
 
-        expect(savedValue, 'hz:144');
-        expect(
-          find.descendant(of: refreshTile, matching: find.text('144 Hz')),
-          findsOneWidget,
-        );
-        expect(errors, isEmpty);
+          await initAndroidDisplayMode();
+          await waitForAndroidDisplayModeSyncForTest();
+
+          await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
+          await tester.pump();
+          await openAppearanceCategory(tester);
+
+          final refreshTile = find.widgetWithText(ListTile, '屏幕刷新率(安卓)');
+          await scrollSettingsTo(tester, refreshTile, delta: 120);
+          expect(refreshTile, findsOneWidget);
+
+          await tester.tap(refreshTile);
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsOneWidget);
+          expect(find.text('安卓屏幕刷新率'), findsOneWidget);
+
+          final dialogScrollable = find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.byType(Scrollable),
+          );
+          final hz144Option = find.text('144 Hz');
+          if (dialogScrollable.evaluate().isNotEmpty) {
+            await tester.scrollUntilVisible(
+              hz144Option,
+              80,
+              scrollable: dialogScrollable,
+            );
+          }
+          await tester.tap(hz144Option);
+          await tester.pumpAndSettle();
+
+          expect(savedValue, 'hz:144');
+          expect(
+            find.descendant(of: refreshTile, matching: find.text('144 Hz')),
+            findsOneWidget,
+          );
+          expect(errors, isEmpty);
+        } finally {
+          FlutterError.onError = originalOnError;
+        }
       },
     );
 
@@ -895,17 +905,9 @@ void main() {
 
         await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
         await tester.pump();
+        await openAppearanceCategory(tester);
 
-        final settingsScrollable = find.descendant(
-          of: find.byType(SettingsScreen),
-          matching: find.byType(Scrollable),
-        );
-        await tester.scrollUntilVisible(
-          find.text('图片缓存自动清理'),
-          200,
-          scrollable: settingsScrollable,
-        );
-        await tester.pump();
+        await scrollSettingsTo(tester, find.text('视图模式'), delta: 200);
         expect(find.text('屏幕刷新率(安卓)'), findsNothing);
         expect(find.textContaining('刷新率'), findsNothing);
 
@@ -922,17 +924,11 @@ void main() {
           ),
         );
         await tester.pumpWidget(
-          const MaterialApp(home: SettingsScreen(key: ValueKey('sdk0'))),
+          const MaterialApp(key: ValueKey('sdk0'), home: SettingsScreen()),
         );
         await tester.pump();
-        await tester.scrollUntilVisible(
-          find.text('图片缓存自动清理'),
-          200,
-          scrollable: find.descendant(
-            of: find.byType(SettingsScreen),
-            matching: find.byType(Scrollable),
-          ),
-        );
+        await openAppearanceCategory(tester);
+        await scrollSettingsTo(tester, find.text('视图模式'), delta: 200);
         expect(find.text('屏幕刷新率(安卓)'), findsNothing);
 
         // 3. Android API 22 (< 23) stays hidden.
@@ -948,17 +944,11 @@ void main() {
           ),
         );
         await tester.pumpWidget(
-          const MaterialApp(home: SettingsScreen(key: ValueKey('sdk22'))),
+          const MaterialApp(key: ValueKey('sdk22'), home: SettingsScreen()),
         );
         await tester.pump();
-        await tester.scrollUntilVisible(
-          find.text('图片缓存自动清理'),
-          200,
-          scrollable: find.descendant(
-            of: find.byType(SettingsScreen),
-            matching: find.byType(Scrollable),
-          ),
-        );
+        await openAppearanceCategory(tester);
+        await scrollSettingsTo(tester, find.text('视图模式'), delta: 200);
         expect(find.text('屏幕刷新率(安卓)'), findsNothing);
       },
     );

@@ -704,3 +704,154 @@ ColorFilter? resolveReaderPageCustomColorFilter({
     effectiveBlendMode.blendMode,
   );
 }
+
+/// Builds a 20-element 4x5 affine color matrix for the custom RGBA filter when
+/// enabled with `alpha > 0` and [blendMode] is affine (`srcOver`, `multiply`,
+/// or `screen`), assuming opaque comic pages (`alpha = 1`) and preserving
+/// source alpha (`[0, 0, 0, 1, 0]`).
+///
+/// Returns `null` when custom filtering is inactive or when [blendMode] is
+/// non-affine (`overlay`, `colorDodge`, `colorBurn`).
+List<double>? buildReaderPageCustomColorMatrix({
+  bool? enabled,
+  int? r,
+  int? g,
+  int? b,
+  int? a,
+  ReaderCustomColorBlendMode? blendMode,
+}) {
+  final isEnabled = enabled ?? readerFilterCustomEnabledNotifier.value;
+  final effectiveAlpha = _clampCustomChannel(
+    a ?? readerFilterCustomAlphaNotifier.value,
+  );
+  if (!isEnabled || effectiveAlpha <= 0) {
+    return null;
+  }
+  final effectiveRed = _clampCustomChannel(
+    r ?? readerFilterCustomRedNotifier.value,
+  );
+  final effectiveGreen = _clampCustomChannel(
+    g ?? readerFilterCustomGreenNotifier.value,
+  );
+  final effectiveBlue = _clampCustomChannel(
+    b ?? readerFilterCustomBlueNotifier.value,
+  );
+  final effectiveBlendMode =
+      blendMode ?? readerFilterCustomBlendModeNotifier.value;
+
+  final alpha = effectiveAlpha / 255.0;
+  final double sr;
+  final double sg;
+  final double sb;
+  final double tr;
+  final double tg;
+  final double tb;
+
+  switch (effectiveBlendMode) {
+    case ReaderCustomColorBlendMode.srcOver:
+      sr = 1.0 - alpha;
+      sg = 1.0 - alpha;
+      sb = 1.0 - alpha;
+      tr = alpha * effectiveRed;
+      tg = alpha * effectiveGreen;
+      tb = alpha * effectiveBlue;
+    case ReaderCustomColorBlendMode.multiply:
+      sr = 1.0 - alpha + alpha * (effectiveRed / 255.0);
+      sg = 1.0 - alpha + alpha * (effectiveGreen / 255.0);
+      sb = 1.0 - alpha + alpha * (effectiveBlue / 255.0);
+      tr = 0.0;
+      tg = 0.0;
+      tb = 0.0;
+    case ReaderCustomColorBlendMode.screen:
+      sr = 1.0 - alpha * (effectiveRed / 255.0);
+      sg = 1.0 - alpha * (effectiveGreen / 255.0);
+      sb = 1.0 - alpha * (effectiveBlue / 255.0);
+      tr = alpha * effectiveRed;
+      tg = alpha * effectiveGreen;
+      tb = alpha * effectiveBlue;
+    case ReaderCustomColorBlendMode.overlay:
+    case ReaderCustomColorBlendMode.colorDodge:
+    case ReaderCustomColorBlendMode.colorBurn:
+      return null;
+  }
+
+  return <double>[
+    sr,
+    0,
+    0,
+    0,
+    tr,
+    0,
+    sg,
+    0,
+    0,
+    tg,
+    0,
+    0,
+    sb,
+    0,
+    tb,
+    0,
+    0,
+    0,
+    1,
+    0,
+  ];
+}
+
+/// Resolves the minimal ordered list of [ColorFilter] passes (inner-to-outer)
+/// for decoded comic pages.
+///
+/// Composes preset filters (`grayscale`, `invert`, `warm`) with affine custom
+/// RGBA blend modes (`srcOver`, `multiply`, `screen`) into a single 4x5
+/// [ColorFilter.matrix] pass, falling back to two filters only when both a
+/// preset filter and a non-affine custom mode (`overlay`, `colorDodge`,
+/// `colorBurn`) are active.
+List<ColorFilter> resolveReaderPageColorFilters({
+  bool? grayscale,
+  bool? invert,
+  bool? warm,
+  double? warmStrength,
+  bool? customEnabled,
+  int? r,
+  int? g,
+  int? b,
+  int? a,
+  ReaderCustomColorBlendMode? blendMode,
+}) {
+  final presetMatrix = buildReaderPageColorMatrix(
+    grayscale: grayscale,
+    invert: invert,
+    warm: warm,
+    warmStrength: warmStrength,
+  );
+  final customMatrix = buildReaderPageCustomColorMatrix(
+    enabled: customEnabled,
+    r: r,
+    g: g,
+    b: b,
+    a: a,
+    blendMode: blendMode,
+  );
+  if (customMatrix != null) {
+    final composed = presetMatrix == null
+        ? customMatrix
+        : _multiplyColorMatrices(customMatrix, presetMatrix);
+    return <ColorFilter>[ColorFilter.matrix(composed)];
+  }
+  final customFilter = resolveReaderPageCustomColorFilter(
+    enabled: customEnabled,
+    r: r,
+    g: g,
+    b: b,
+    a: a,
+    blendMode: blendMode,
+  );
+  if (presetMatrix == null && customFilter == null) {
+    return const <ColorFilter>[];
+  }
+  return <ColorFilter>[
+    if (presetMatrix != null) ColorFilter.matrix(presetMatrix),
+    ?customFilter,
+  ];
+}

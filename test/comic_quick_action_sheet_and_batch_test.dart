@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/cache.dart' as cache;
+import 'package:wnacg/backend/favorite_membership.dart' as fm;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/commons.dart' show routeObserver;
@@ -583,6 +584,366 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
 
       expect(writes, [301]);
+    },
+  );
+
+  testWidgets(
+    'Batch Favorite runs with bounded concurrency <= 4, preserves input-ordered succeeded/failed lists, updates fm.favorites, and keeps failed items selected',
+    (WidgetTester tester) async {
+      await initEnv(tester, 'qa_batch_fav_pool_');
+      final sessionStore = _MemorySessionStore();
+      await sessionStore.writeCookie(_hostA, 'uid=1; auth=ok');
+
+      var inFlight = 0;
+      var peakInFlight = 0;
+      final completers = <int, Completer<void>>{};
+      const failIds = <int>{402, 405};
+
+      account.configureAccountServiceForTest(
+        account.AccountService(
+          store: sessionStore,
+          client: MockClient((request) async {
+            final path = request.url.path;
+            if (path.contains('users-users_fav')) {
+              return _utf8Html(_foldersHtml(const [(id: 91, name: '并发收藏夹')]));
+            }
+            if (path.contains('users-save_fav')) {
+              if (request.method == 'GET') {
+                return http.Response('', 405);
+              }
+              final aid =
+                  int.tryParse(
+                    RegExp(r'id-(\d+)').firstMatch(path)?.group(1) ?? '',
+                  ) ??
+                  0;
+              inFlight++;
+              if (inFlight > peakInFlight) {
+                peakInFlight = inFlight;
+              }
+              final c = completers.putIfAbsent(aid, Completer<void>.new);
+              try {
+                await c.future;
+              } finally {
+                inFlight--;
+              }
+              if (failIds.contains(aid)) {
+                return _utf8Html('{"ret":false}', statusCode: 500);
+              }
+              return _utf8Html('{"ret":true}');
+            }
+            return _utf8Html('''<!doctype html><html><body>
+<p class="nikename_p">tester</p>
+<a href="/users-users_fav.html">我的收藏</a>
+<a href="/?ctl=users&amp;act=logout">退出登錄</a>
+</body></html>''');
+          }),
+        ),
+      );
+      await tester.runAsync(() async {
+        await login_state.initLogin();
+      });
+      final sessionToken = login_state.loginSessionToken!;
+
+      final comics = List<ComicSimple>.generate(
+        6,
+        (i) => _comic(401 + i, '并发收藏-${i + 1}'),
+      );
+      OfficialFavoriteBatchResult? batchResult;
+      late BuildContext hostContext;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: [routeObserver],
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                hostContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+
+      final future = runOfficialFavoriteWithFolderPicker(
+        hostContext,
+        comics: comics,
+      ).then((r) => batchResult = r);
+
+      await waitUntil(
+        tester,
+        () => find.byKey(favoriteFolderPickerDialogKey).evaluate().isNotEmpty,
+        reason: 'Folder picker opened for bounded batch favorite test',
+      );
+      await tester.tap(find.byKey(favoriteFolderOptionKey(91)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(favoriteFolderConfirmButtonKey));
+
+      await waitUntil(
+        tester,
+        () => completers.length == 4,
+        reason: 'First wave of 4 concurrent favorite writes in flight',
+      );
+      expect(peakInFlight, equals(4));
+
+      // Complete wave 1 in reverse order so out-of-order completion is exercised.
+      for (final aid in const <int>[404, 403, 402, 401]) {
+        completers[aid]!.complete();
+      }
+      await waitUntil(
+        tester,
+        () => completers.length == 6,
+        reason: 'Second wave of 2 favorite writes in flight',
+      );
+      completers[406]!.complete();
+      completers[405]!.complete();
+
+      await tester.runAsync(() => future);
+      await tester.pump();
+
+      expect(peakInFlight, inInclusiveRange(2, 4));
+      expect(batchResult, isNotNull);
+      expect(batchResult!.cancelled, isFalse);
+      expect(
+        batchResult!.succeeded.map((c) => c.id).toList(),
+        equals(<int>[401, 403, 404, 406]),
+      );
+      expect(
+        batchResult!.failed.map((c) => c.id).toList(),
+        equals(<int>[402, 405]),
+      );
+      for (final id in const <int>[401, 403, 404, 406]) {
+        expect(fm.favorites.contains(sessionToken, id), isTrue);
+      }
+      for (final id in const <int>[402, 405]) {
+        expect(fm.favorites.contains(sessionToken, id), isNot(isTrue));
+      }
+      expect(find.text('已收藏 4 项，2 项失败已保留'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+    },
+  );
+
+  testWidgets(
+    'Batch Favorite prompts login at most once on concurrent noLogin errors and stops dispatching queued items',
+    (WidgetTester tester) async {
+      await initEnv(tester, 'qa_batch_fav_nologin_');
+      final sessionStore = _MemorySessionStore();
+      await sessionStore.writeCookie(_hostA, 'uid=1; auth=ok');
+
+      final startedIds = <int>[];
+      final completers = <int, Completer<void>>{};
+
+      account.configureAccountServiceForTest(
+        account.AccountService(
+          store: sessionStore,
+          client: MockClient((request) async {
+            final path = request.url.path;
+            if (path.contains('users-users_fav')) {
+              return _utf8Html(_foldersHtml(const [(id: 92, name: '失效测试夹')]));
+            }
+            if (path.contains('users-save_fav')) {
+              final aid =
+                  int.tryParse(
+                    RegExp(r'id-(\d+)').firstMatch(path)?.group(1) ?? '',
+                  ) ??
+                  0;
+              startedIds.add(aid);
+              final c = completers.putIfAbsent(aid, Completer<void>.new);
+              await c.future;
+              return _utf8Html('{"ret":false,"msg":"请先登录"}');
+            }
+            return _utf8Html('''<!doctype html><html><body>
+<p class="nikename_p">tester</p>
+<a href="/users-users_fav.html">我的收藏</a>
+<a href="/?ctl=users&amp;act=logout">退出登錄</a>
+</body></html>''');
+          }),
+        ),
+      );
+      await tester.runAsync(() async {
+        await login_state.initLogin();
+      });
+
+      final comics = List<ComicSimple>.generate(
+        6,
+        (i) => _comic(501 + i, '登录失效-${i + 1}'),
+      );
+      OfficialFavoriteBatchResult? batchResult;
+      late BuildContext hostContext;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: [routeObserver],
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                hostContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+
+      final future = runOfficialFavoriteWithFolderPicker(
+        hostContext,
+        comics: comics,
+      ).then((r) => batchResult = r);
+
+      await waitUntil(
+        tester,
+        () => find.byKey(favoriteFolderPickerDialogKey).evaluate().isNotEmpty,
+        reason: 'Folder picker opened for concurrent noLogin test',
+      );
+      await tester.tap(find.byKey(favoriteFolderOptionKey(92)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(favoriteFolderConfirmButtonKey));
+
+      await waitUntil(
+        tester,
+        () => completers.length == 4,
+        reason: 'First wave of 4 workers in flight before concurrent noLogin',
+      );
+
+      // All 4 concurrent workers hit noLogin simultaneously.
+      for (final c in completers.values) {
+        if (!c.isCompleted) c.complete();
+      }
+
+      await waitUntil(
+        tester,
+        () => find.text('需要登录').evaluate().isNotEmpty,
+        reason: 'Single login prompt dialog shown',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('需要登录'), findsOneWidget);
+
+      // Dismissing the single dialog completes the batch with no second dialog.
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => future);
+
+      expect(find.text('需要登录'), findsNothing);
+      expect(startedIds.length, equals(4));
+      expect(batchResult, isNotNull);
+      expect(batchResult!.cancelled, isTrue);
+      expect(batchResult!.sessionChanged, isTrue);
+      expect(batchResult!.succeeded, isEmpty);
+      await tester.pump(const Duration(seconds: 5));
+    },
+  );
+
+  testWidgets(
+    'Batch Favorite stops dispatching unclaimed items on mid-flight host switch and preserves succeeded count',
+    (WidgetTester tester) async {
+      await initEnv(tester, 'qa_batch_fav_host_wave_');
+      final sessionStore = _MemorySessionStore();
+      await sessionStore.writeCookie(_hostA, 'uid=1; auth=ok');
+
+      final startedIds = <int>[];
+      final completers = <int, Completer<void>>{};
+
+      account.configureAccountServiceForTest(
+        account.AccountService(
+          store: sessionStore,
+          client: MockClient((request) async {
+            final path = request.url.path;
+            if (path.contains('users-users_fav')) {
+              return _utf8Html(_foldersHtml(const [(id: 93, name: '切流测试夹')]));
+            }
+            if (path.contains('users-save_fav')) {
+              if (request.method == 'GET') {
+                return http.Response('', 405);
+              }
+              final aid =
+                  int.tryParse(
+                    RegExp(r'id-(\d+)').firstMatch(path)?.group(1) ?? '',
+                  ) ??
+                  0;
+              startedIds.add(aid);
+              final c = completers.putIfAbsent(aid, Completer<void>.new);
+              await c.future;
+              return _utf8Html('{"ret":true}');
+            }
+            return _utf8Html('''<!doctype html><html><body>
+<p class="nikename_p">tester</p>
+<a href="/users-users_fav.html">我的收藏</a>
+<a href="/?ctl=users&amp;act=logout">退出登錄</a>
+</body></html>''');
+          }),
+        ),
+      );
+      await tester.runAsync(() async {
+        await login_state.initLogin();
+      });
+
+      final comics = List<ComicSimple>.generate(
+        6,
+        (i) => _comic(601 + i, '切流并发-${i + 1}'),
+      );
+      OfficialFavoriteBatchResult? batchResult;
+      late BuildContext hostContext;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: [routeObserver],
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                hostContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+
+      final future = runOfficialFavoriteWithFolderPicker(
+        hostContext,
+        comics: comics,
+      ).then((r) => batchResult = r);
+
+      await waitUntil(
+        tester,
+        () => find.byKey(favoriteFolderPickerDialogKey).evaluate().isNotEmpty,
+        reason: 'Folder picker opened for host switch wave test',
+      );
+      await tester.tap(find.byKey(favoriteFolderOptionKey(93)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(favoriteFolderConfirmButtonKey));
+
+      await waitUntil(
+        tester,
+        () => completers.length == 4,
+        reason: 'First wave of 4 items started',
+      );
+
+      // Let 601 finish while still on _hostA; worker claims 605, then switch host.
+      completers[601]!.complete();
+      await waitUntil(
+        tester,
+        () => completers.length == 5,
+        reason: '5th item claimed after 601 succeeded',
+      );
+
+      // Switch mirror host -> 606 must never be claimed, and 601 remains succeeded.
+      host_config.host = _hostB;
+      for (final c in completers.values) {
+        if (!c.isCompleted) c.complete();
+      }
+      await tester.runAsync(() => future);
+      await tester.pump();
+
+      expect(startedIds, isNot(contains(606)));
+      expect(batchResult, isNotNull);
+      expect(batchResult!.cancelled, isTrue);
+      expect(batchResult!.sessionChanged, isTrue);
+      expect(
+        batchResult!.succeeded.map((c) => c.id).toList(),
+        equals(<int>[601]),
+      );
+      expect(find.text('分流或登录状态已切换，已停止收藏（已成功 1 项）'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
     },
   );
 }

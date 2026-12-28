@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/downloads.dart' as downloads;
 import 'package:wnacg/backend/favorite_membership.dart' as fm;
+import 'package:wnacg/basic/bounded_batch_runner.dart';
 import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/content_convert.dart';
@@ -33,10 +34,6 @@ const Key favouriteLoginButtonKey = Key('FAVOURITE_LOGIN_BUTTON');
 const Key favouriteSwitchMirrorButtonKey = Key(
   'FAVOURITE_SWITCH_MIRROR_BUTTON',
 );
-// Kept for test symbol compatibility; no standalone widget is mounted.
-const Key favouriteLaterEntryKey = Key('FAVOURITE_LATER_ENTRY');
-// Kept for test symbol compatibility; no standalone widget is mounted.
-const Key favouriteLocalShelfEntryKey = Key('FAVOURITE_LOCAL_SHELF_ENTRY');
 const Key favouriteLocalReadingListsEntryKey = Key(
   'FAVOURITE_LOCAL_READING_LISTS_ENTRY',
 );
@@ -48,16 +45,6 @@ const Key favouriteShareMenuButtonKey = Key('FAVOURITE_SHARE_MENU_BUTTON');
 const Key favouriteCopyShareMenuKey = Key('FAVOURITE_COPY_SHARE_MENU');
 const Key favouriteDownloadLoadedMenuKey = Key(
   'FAVOURITE_DOWNLOAD_LOADED_MENU',
-);
-// Kept for test symbol compatibility; import entry moved to 我的清单.
-const Key favouriteReadingListsMenuKey = Key('FAVOURITE_READING_LISTS_MENU');
-// Kept for test symbol compatibility; unified into favouritePartitionSelectorKey.
-const Key favouritePartitionManageButtonKey = Key(
-  'FAVOURITE_PARTITION_MANAGE_BUTTON',
-);
-// Kept for test symbol compatibility; unified into favouriteManageRetryButtonKey.
-const Key favouritePartitionRetryButtonKey = Key(
-  'FAVOURITE_PARTITION_RETRY_BUTTON',
 );
 const Key favouriteManageRetryButtonKey = Key('FAVOURITE_MANAGE_RETRY_BUTTON');
 const Key favouriteManageWriteProgressKey = Key(
@@ -1750,12 +1737,12 @@ class _FavouriteScreenState extends State<FavouriteScreen>
     Object? sessionChangedError;
     await _runWithActiveDeleteGuard(() async {
       final outcomes =
-          await _runBoundedBatchMutations<
+          await runBoundedBatchMutations<
             ComicSimple,
             ({_FavouriteDeleteItemStatus status, Object? error})
           >(
             items,
-            concurrency: _favouriteBatchMutationConcurrency,
+            concurrency: defaultBatchMutationConcurrency,
             shouldContinue: () {
               if (sessionChanged) {
                 return false;
@@ -1926,12 +1913,12 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       }
 
       final outcomes =
-          await _runBoundedBatchMutations<
+          await runBoundedBatchMutations<
             ComicSimple,
             ({_FavouriteMoveItemStatus status, Object? error})
           >(
             items,
-            concurrency: _favouriteBatchMutationConcurrency,
+            concurrency: defaultBatchMutationConcurrency,
             shouldContinue: () {
               if (sessionChanged) {
                 return false;
@@ -2115,41 +2102,6 @@ class _FavouriteScreenState extends State<FavouriteScreen>
       );
     });
   }
-}
-
-const int _favouriteBatchMutationConcurrency = 4;
-
-Future<List<R?>> _runBoundedBatchMutations<T, R>(
-  List<T> items, {
-  required int concurrency,
-  required Future<R> Function(T item) task,
-  bool Function()? shouldContinue,
-}) async {
-  final results = List<R?>.filled(items.length, null);
-  if (items.isEmpty) {
-    return results;
-  }
-  // Leave one mutation queued until a worker finishes and rechecks the
-  // session. A two-item batch must not dispatch both requests up front.
-  final workerCount = (items.length - 1).clamp(1, concurrency);
-  var stopped = false;
-  var nextIndex = 0;
-
-  Future<void> worker() async {
-    while (!stopped && nextIndex < items.length) {
-      if (shouldContinue != null && !shouldContinue()) {
-        stopped = true;
-        return;
-      }
-      final index = nextIndex++;
-      results[index] = await task(items[index]);
-    }
-  }
-
-  await Future.wait<void>(
-    List<Future<void>>.generate(workerCount, (_) => worker()),
-  );
-  return results;
 }
 
 enum _FavouriteDeleteItemStatus {

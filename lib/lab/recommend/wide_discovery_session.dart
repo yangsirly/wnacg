@@ -166,7 +166,12 @@ class WideDiscoverySession {
         tagMaxPages: _observedTagMaxPages.isEmpty ? null : _observedTagMaxPages,
       ),
     );
-    _plan = WideDiscoveryPlan(_tags, seed: seed);
+    _plan = WideDiscoveryPlan(
+      _tags,
+      seed: seed,
+      sessionConfig: _sessionConfig,
+      tagKey: _profile.tagKey,
+    );
   }
 
   /// Ordered positive tag labels assigned to the planner (up to 50).
@@ -188,6 +193,7 @@ class WideDiscoverySession {
       return;
     }
     _sessionConfig = nextConfig;
+    _plan.updateSessionConfig(nextConfig);
     if (_allCandidates.isEmpty) {
       return;
     }
@@ -383,6 +389,26 @@ class WideDiscoverySession {
     if (isDeeper) {
       _displayedDeeperIds.add(id);
     }
+    final entry = _allCandidates.putIfAbsent(id, () => _WidePoolEntry(id));
+    final page = isDeeper ? 2 : 1;
+    final tags = pick.matchedTags.isNotEmpty
+        ? pick.matchedTags
+        : (_tags.isNotEmpty ? <String>[_tags.first] : const <String>[]);
+    for (final raw in tags) {
+      final tag = raw.trim();
+      if (tag.isEmpty) {
+        continue;
+      }
+      entry.placements.putIfAbsent(
+        tag,
+        () => _WideTagPlacement(
+          comic: pick.comic,
+          page: page,
+          ordinal: insertAt,
+          sequence: _sequence++,
+        ),
+      );
+    }
     return true;
   }
 
@@ -527,6 +553,34 @@ class WideDiscoverySession {
         if (displayedDeeperIds.contains(id)) {
           session._displayedDeeperIds.add(id);
         }
+      }
+    }
+    for (var ordinal = 0; ordinal < safePrevious.length; ordinal++) {
+      final pick = safePrevious[ordinal];
+      final id = pick.comic.id;
+      final sourceTags = sourceTagsById[id];
+      if (id <= 0 || sourceTags == null || sourceTags.isEmpty) {
+        continue;
+      }
+      final page = displayedDeeperIds.contains(id) ? 2 : 1;
+      final entry = session._allCandidates.putIfAbsent(
+        id,
+        () => _WidePoolEntry(id),
+      );
+      for (final raw in sourceTags) {
+        final tag = raw.trim();
+        if (tag.isEmpty) {
+          continue;
+        }
+        entry.placements.putIfAbsent(
+          tag,
+          () => _WideTagPlacement(
+            comic: pick.comic,
+            page: page,
+            ordinal: ordinal,
+            sequence: session._sequence++,
+          ),
+        );
       }
     }
     return session;
@@ -1330,11 +1384,17 @@ class WideDiscoverySession {
     }
     _allCandidates[id] = entry;
     while (_allCandidates.length > _wideMaxPoolDistinct) {
-      final oldestId = _allCandidates.keys.first;
-      if (oldestId == id) {
+      int? evictId;
+      for (final candidateId in _allCandidates.keys) {
+        if (candidateId != id && !_displayedIds.contains(candidateId)) {
+          evictId = candidateId;
+          break;
+        }
+      }
+      if (evictId == null) {
         break;
       }
-      _allCandidates.remove(oldestId);
+      _allCandidates.remove(evictId);
     }
   }
 
@@ -1478,6 +1538,36 @@ class WideDiscoverySession {
 
     final titleById = <int, String>{};
     final gatePassedById = <int, bool>{};
+    final canonicalTagsById = <int, Set<String>>{};
+    final boostedScoreById = <int, double>{};
+
+    Set<String> canonicalTagsFor(int workId) {
+      return canonicalTagsById.putIfAbsent(workId, () {
+        final entry = entryById[workId];
+        if (entry == null) {
+          return const <String>{};
+        }
+        return <String>{
+          for (final raw in entry.placements.keys)
+            if (_profile.tagKey(raw).isNotEmpty) _profile.tagKey(raw),
+        };
+      });
+    }
+
+    double boostedScoreFor(RankedTagWork ranked) {
+      return boostedScoreById.putIfAbsent(ranked.workId, () {
+        var score = ranked.score;
+        if (score > 0.0 && _sessionConfig.boostedTagKeys.isNotEmpty) {
+          final boostFactor = _sessionConfig.sessionBoostFactor(
+            canonicalTagsFor(ranked.workId),
+          );
+          if (boostFactor != 1.0) {
+            score = quantizeRecommendScore(score * boostFactor);
+          }
+        }
+        return score;
+      });
+    }
 
     bool passesGate(RankedTagWork ranked) {
       final cached = gatePassedById[ranked.workId];
@@ -1485,6 +1575,11 @@ class WideDiscoverySession {
         return cached;
       }
       final entry = entryById[ranked.workId]!;
+      if (_sessionConfig.mutedTagKeys.isNotEmpty &&
+          _sessionConfig.isMutedForTags(canonicalTagsFor(ranked.workId))) {
+        gatePassedById[ranked.workId] = false;
+        return false;
+      }
       int? pageCount;
       var title = '';
       for (final placement in entry.placements.values) {
@@ -1500,7 +1595,7 @@ class WideDiscoverySession {
       titleById[ranked.workId] = title;
       final passed = passesStrictWideFeedGate(
         workId: entry.id,
-        score: ranked.score,
+        score: boostedScoreFor(ranked),
         tags: entry.placements.keys,
         profile: _profile,
         excludedIds: revealExcluded,
@@ -1521,7 +1616,9 @@ class WideDiscoverySession {
     positiveRanked.sort((a, b) {
       final aTagCount = a.positiveMatchCount > 1 ? a.positiveMatchCount : 1;
       final bTagCount = b.positiveMatchCount > 1 ? b.positiveMatchCount : 1;
-      return (b.score / bTagCount).compareTo(a.score / aTagCount);
+      return (boostedScoreFor(b) / bTagCount).compareTo(
+        boostedScoreFor(a) / aTagCount,
+      );
     });
     RankedTagWork? floorAnchor;
     for (final ranked in positiveRanked) {
@@ -1538,7 +1635,7 @@ class WideDiscoverySession {
         : 1;
     final olderRelevanceFloor = computeOlderStratumRelevanceFloor(
       <({double score, int tagCount})>[
-        (score: floorAnchor.score, tagCount: anchorTagCount),
+        (score: boostedScoreFor(floorAnchor), tagCount: anchorTagCount),
       ],
     );
 
@@ -1547,8 +1644,9 @@ class WideDiscoverySession {
       if (!passesGate(ranked)) {
         continue;
       }
+      final candidateScore = boostedScoreFor(ranked);
       var qualifies = meetsOlderStratumRelevanceFloor(
-        score: ranked.score,
+        score: candidateScore,
         relevanceFloor: olderRelevanceFloor,
       );
       if (!qualifies && _watchedArtists.isNotEmpty) {
@@ -1558,7 +1656,7 @@ class WideDiscoverySession {
           final creatorBoost = matcher.scoreBoost(title).boost;
           if (creatorBoost > 0.0) {
             final rankingScore = quantizeRecommendScore(
-              ranked.score + creatorBoost,
+              candidateScore + creatorBoost,
             );
             qualifies = meetsOlderStratumRelevanceFloor(
               score: rankingScore,

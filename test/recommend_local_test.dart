@@ -44,6 +44,7 @@ import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/favourite_screen.dart';
 
 import 'support/reveal_recommend_action.dart';
+import 'support/shelf_fakes.dart';
 import 'package:wnacg/screens/settings_screen.dart';
 
 class _RejectHttpOverrides extends HttpOverrides {
@@ -151,76 +152,15 @@ class _DelayedOfficialFolderSource implements OfficialFolderSource {
       pageFuture;
 }
 
-class _FakeShelfRepo implements ShelfRepository {
+class _FakeShelfRepo extends FakeShelfRepository {
   final ShelfSnapshot snapshot;
   _FakeShelfRepo(this.snapshot);
 
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async => snapshot;
-
-  @override
-  Future<Map<int, ShelfMarker>> clearAllMarkers() async => const {};
-
-  @override
-  Future<Map<int, ShelfMarker>> clearAllReadLater() async => const {};
-
-  @override
-  Future<Map<int, ShelfMarker>> removeMarker(int comicId) async => const {};
-
-  @override
-  Future<ShelfLaterMutationResult> setReadLater(
-    int comicId,
-    bool readLater, {
-    String? titleSnapshot,
-  }) async => const ShelfLaterMutationResult(
-    comicId: 0,
-    isLater: false,
-    previousMarker: ShelfMarker.empty,
-    currentMarker: ShelfMarker.empty,
-    markers: <int, ShelfMarker>{},
-  );
-
-  @override
-  Future<Map<int, ShelfMarker>> setTags(
-    int comicId,
-    Iterable<String> tags,
-  ) async => const {};
-
-  @override
-  Future<Map<int, ShelfMarker>> undoLaterMutation(
-    ShelfLaterMutationResult mutation,
-  ) async => const {};
-
-  @override
-  Future<ShelfBatchLaterMutationResult> setReadLaterBatch(
-    Iterable<int> comicIds,
-    bool readLater, {
-    Map<int, String> titleSnapshots = const <int, String>{},
-  }) async => const ShelfBatchLaterMutationResult(
-    readLater: false,
-    previousMarkers: <int, ShelfMarker>{},
-    markers: <int, ShelfMarker>{},
-    affectedCount: 0,
-  );
-
-  @override
-  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
-    ShelfBatchLaterMutationResult mutation,
-  ) async => const {};
-
-  @override
-  Future<Map<int, ShelfMarker>> updateTagsBatch(
-    Iterable<int> comicIds, {
-    Iterable<String> addTags = const <String>[],
-    Iterable<String> removeTags = const <String>[],
-  }) async => const {};
-
-  @override
-  Future<Map<int, ShelfMarker>> removeMarkersBatch(
-    Iterable<int> comicIds,
-  ) async => const {};
 }
 
 ShelfItem _makeShelfItem({
@@ -696,7 +636,7 @@ void main() {
         );
         final shelfMarkersAfter = await runRealAsync<Map<int, ShelfMarker>>(
           tester,
-          () => ShelfMarkerStore().loadMarkers(),
+          () async => (await ShelfMarkerStore().inspectMarkers()).markers,
         );
         expect(
           shelfMarkersAfter[202]?.tags,
@@ -727,7 +667,7 @@ void main() {
         expect(rawProp, isEmpty);
         final shelfMarkersFinal = await runRealAsync<Map<int, ShelfMarker>>(
           tester,
-          () => ShelfMarkerStore().loadMarkers(),
+          () async => (await ShelfMarkerStore().inspectMarkers()).markers,
         );
         expect(
           shelfMarkersFinal[202]?.tags,
@@ -1378,7 +1318,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byKey(shelfRecommendEntryKey), findsNothing);
-        expect(find.byKey(labRecommendEntryKey), findsNothing);
+        expect(find.byKey(const Key('LAB_RECOMMEND_ENTRY')), findsNothing);
         expect(find.text('阅读偏好'), findsNothing);
 
         await tester.pumpWidget(
@@ -1393,7 +1333,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byKey(shelfRecommendEntryKey), findsNothing);
-        expect(find.byKey(labRecommendEntryKey), findsNothing);
+        expect(find.byKey(const Key('LAB_RECOMMEND_ENTRY')), findsNothing);
         expect(find.text('阅读偏好'), findsNothing);
 
         // 2. SettingsScreen and LabScreen expose no recommendation entry.
@@ -1407,7 +1347,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(settingsLabEntryKey), findsOneWidget);
         expect(find.byKey(const Key('SETTINGS_RECOMMEND_ENTRY')), findsNothing);
-        expect(find.byKey(labRecommendEntryKey), findsNothing);
+        expect(find.byKey(const Key('LAB_RECOMMEND_ENTRY')), findsNothing);
         expect(find.text('阅读偏好'), findsNothing);
 
         final settingsScrollable = find
@@ -1423,7 +1363,7 @@ void main() {
             find.byKey(const Key('SETTINGS_RECOMMEND_ENTRY')),
             findsNothing,
           );
-          expect(find.byKey(labRecommendEntryKey), findsNothing);
+          expect(find.byKey(const Key('LAB_RECOMMEND_ENTRY')), findsNothing);
           expect(find.text('阅读偏好'), findsNothing);
         }
         for (var i = 0; i < 6; i++) {
@@ -1440,7 +1380,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(LabScreen), findsOneWidget);
-        expect(find.byKey(labRecommendEntryKey), findsNothing);
+        expect(find.byKey(const Key('LAB_RECOMMEND_ENTRY')), findsNothing);
         expect(find.text('阅读偏好'), findsNothing);
 
         // 3. FavouriteScreen (我的书架) AppBar routes directly to RecommendScreen.

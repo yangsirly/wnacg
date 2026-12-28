@@ -6,7 +6,6 @@ import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/lab/shelf/later_button.dart';
 import 'package:wnacg/lab/shelf/later_controller.dart';
-import 'package:wnacg/lab/shelf/shelf_models.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
 
@@ -32,25 +31,12 @@ void main() {
         ..data[labShelfMarkersPropertyKey] = corruptRaw;
       final store = ShelfMarkerStore(kv: kv, nowMs: () => 1734200000000);
 
-      // Compatibility read does not throw and does not touch KV.
-      expect(await store.loadMarkers(), isEmpty);
-      expect(kv.writeCount, 0);
-      expect(kv.data[labShelfMarkersPropertyKey], corruptRaw);
-
       final inspection = await store.inspectMarkers();
+      expect(inspection.markers, isEmpty);
       expect(inspection.isHealthy, isFalse);
       expect(inspection.issue?.kind, ShelfMarkerStorageErrorKind.corruptJson);
-
-      await expectLater(
-        store.loadMarkersStrict(),
-        throwsA(
-          isA<ShelfMarkerStorageException>().having(
-            (e) => e.kind,
-            'kind',
-            ShelfMarkerStorageErrorKind.corruptJson,
-          ),
-        ),
-      );
+      expect(kv.writeCount, 0);
+      expect(kv.data[labShelfMarkersPropertyKey], corruptRaw);
 
       // Every write path must refuse to overwrite and perform 0 writes.
       await expectLater(
@@ -67,12 +53,6 @@ void main() {
       );
       await expectLater(
         store.removeMarker(10),
-        throwsA(isA<ShelfMarkerStorageException>()),
-      );
-      await expectLater(
-        store.saveMarkers(const <int, ShelfMarker>{
-          101: ShelfMarker(readLater: true, updatedAt: 1),
-        }),
         throwsA(isA<ShelfMarkerStorageException>()),
       );
       await expectLater(
@@ -165,10 +145,6 @@ void main() {
       );
       expect(inspection.issue?.corruptedEntryCount, 4);
 
-      // Compatibility read returns readable entry without touching KV.
-      final loaded = await store.loadMarkers();
-      expect(loaded.keys, <int>[10]);
-
       // Writes are blocked so broken/unrecognized entries are not silently lost.
       await expectLater(
         store.toggleReadLater(99, titleSnapshot: '新增'),
@@ -208,7 +184,9 @@ void main() {
 
       // Subsequent write preserves legacy #7 alongside new #8.
       await store.toggleReadLater(8, titleSnapshot: '新加入');
-      final after = await store.loadMarkersStrict();
+      final afterInspection = await store.inspectMarkers();
+      expect(afterInspection.isHealthy, isTrue);
+      final after = afterInspection.markers;
       expect(after.keys.toSet(), <int>{7, 8});
       expect(after[7]?.tags, <String>['经典']);
       expect(after[8]?.titleSnapshot, '新加入');

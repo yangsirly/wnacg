@@ -1,5 +1,3 @@
-import 'package:flutter/material.dart';
-
 import '../basic/methods.dart';
 import 'enum_config_helper.dart';
 
@@ -30,16 +28,4 @@ String webToonScrollModeName(WebToonScrollMode mode) {
 Future<void> setWebToonScrollMode(WebToonScrollMode value) async {
   _webToonScrollMode = value;
   await methods.saveProperty(k: _propertyName, v: '$value');
-}
-
-Future<void> chooseWebToonScrollMode(BuildContext context) async {
-  await chooseAndSaveEnumConfig<WebToonScrollMode>(
-    context,
-    title: "请选择连续滚动方式",
-    propertyKey: _propertyName,
-    values: WebToonScrollMode.values,
-    labelBuilder: webToonScrollModeName,
-    currentValue: _webToonScrollMode,
-    onSelected: (target) => _webToonScrollMode = target,
-  );
 }

@@ -21,8 +21,9 @@
 //   non-ubiquitous positive matched tag, tag-set, and exact title from selected
 //   and prior visible picks; only the base score is
 //   multiplied by a factor in (0, 1], and affinities are never added again.
-// - Work is O(E + N log N + K * N * tags) with K <= limit (18 by default), not
-//   a full N^2 all-pairs pass, and no per-item profile copies are made.
+// - Work is O(E + N log N + K * N) with K <= limit (18 by default) using
+//   single-pass selection and incremental tag-exposure tracking, not a full
+//   N^2 all-pairs pass, and no per-item profile copies are made.
 // - One relevant positive deep work is promoted into the first six slots when
 //   present; exclusions and non-positive works are never promoted.
 // - Optionally (when [ComicSimple.listedDate] is present) that single deep
@@ -36,6 +37,7 @@
 //   excluded works are never promoted on this basis.
 
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:wnacg/backend/convert.dart' show ZhConverter;
 import 'package:wnacg/basic/entities.dart';
@@ -223,18 +225,56 @@ final class WideDiscoverySessionConfig {
     }
   }
 
+  /// Periodic Stage-2 older-work reservation cadence (`0` disables periodic
+  /// reservation).
+  int get olderSlotCadence {
+    switch (eraPreset) {
+      case WideDiscoveryEraPreset.balanced:
+        return 6;
+      case WideDiscoveryEraPreset.moreClassics:
+        return 4;
+      case WideDiscoveryEraPreset.recentFirst:
+        return 0;
+    }
+  }
+
+  /// Maximum slot index eligible for periodic Stage-2 older-work reservation.
+  int get maxPeriodicOlderSlot {
+    switch (eraPreset) {
+      case WideDiscoveryEraPreset.balanced:
+        return 150;
+      case WideDiscoveryEraPreset.moreClassics:
+        return 150;
+      case WideDiscoveryEraPreset.recentFirst:
+        return 0;
+    }
+  }
+
+  /// Fraction of Stage-2 detail fetch budget allocated to older-stratum works.
+  double get olderEnrichQuotaRatio {
+    switch (eraPreset) {
+      case WideDiscoveryEraPreset.balanced:
+        return 0.35;
+      case WideDiscoveryEraPreset.moreClassics:
+        return 0.55;
+      case WideDiscoveryEraPreset.recentFirst:
+        return 0.10;
+    }
+  }
+
   /// Computes a session-only score multiplier for [canonicalTags] based on
   /// [boostedTagKeys]. Returns `1.0` when no boosted tags match.
   double sessionBoostFactor(Iterable<String> canonicalTags) {
     if (boostedTagKeys.isEmpty) {
       return 1.0;
     }
-    var matches = 0;
+    final matchedKeys = <String>{};
     for (final key in canonicalTags) {
-      if (boostedTagKeys.contains(key)) {
-        matches++;
+      if (key.isNotEmpty && boostedTagKeys.contains(key)) {
+        matchedKeys.add(key);
       }
     }
+    final matches = matchedKeys.length;
     if (matches <= 0) {
       return 1.0;
     }
@@ -665,60 +705,136 @@ void _selectDiversifiedPositives({
   required int maxPerTag,
   required _DiversityState state,
 }) {
+  final n = pool.length;
+  if (n == 0 || maxTake <= 0) {
+    return;
+  }
   final reserveUnrepresented = maxTake >= 6;
   final deepCountByTag = <String, int>{};
-  for (final candidate in pool) {
+  final maxExp = Int32List(n);
+  final unrepCount = Int32List(n);
+  final tagToCandidates = <String, List<int>>{};
+  for (var i = 0; i < n; i++) {
+    final candidate = pool[i];
     if (candidate.isPositiveDeep && candidate.primaryTag.isNotEmpty) {
       deepCountByTag[candidate.primaryTag] =
           (deepCountByTag[candidate.primaryTag] ?? 0) + 1;
     }
+    final routes = candidate.diversityTags;
+    var maxE = 0;
+    var unrep = 0;
+    for (var j = 0; j < routes.length; j++) {
+      final tag = routes[j];
+      final exp = state.tagExposure[tag] ?? 0;
+      if (exp > maxE) {
+        maxE = exp;
+      }
+      if (exp == 0) {
+        unrep++;
+      }
+      (tagToCandidates[tag] ??= <int>[]).add(i);
+    }
+    maxExp[i] = maxE;
+    unrepCount[i] = unrep;
   }
+
   for (var step = 0; step < maxTake; step++) {
-    var hasUncapped = false;
     var bestExposureRound = 0x3fffffff;
-    for (final candidate in pool) {
+    var bestAvailableBaseScore = double.negativeInfinity;
+    var bestUnrepBaseScore = double.negativeInfinity;
+    _WideCandidate? bestAny;
+    var bestAnyEffective = double.negativeInfinity;
+    _WideCandidate? bestUnrep;
+    var bestUnrepEffective = double.negativeInfinity;
+
+    for (var i = 0; i < n; i++) {
+      final candidate = pool[i];
       if (candidate.picked) {
         continue;
       }
       final routes = candidate.diversityTags;
-      final exposureRound = tagExposureRound(
-        routes,
-        state.tagExposure,
-        maxPerTag,
-      );
+      final int exposureRound;
+      if (maxPerTag <= 0) {
+        exposureRound = 0;
+      } else if (routes.isEmpty) {
+        exposureRound = 0x3fffffff;
+      } else {
+        final overflow = maxExp[i] - maxPerTag + 1;
+        exposureRound = overflow > 0 ? overflow : 0;
+      }
+
+      if (exposureRound > bestExposureRound) {
+        continue;
+      }
       if (exposureRound < bestExposureRound) {
         bestExposureRound = exposureRound;
+        bestAvailableBaseScore = double.negativeInfinity;
+        bestUnrepBaseScore = double.negativeInfinity;
+        bestAny = null;
+        bestAnyEffective = double.negativeInfinity;
+        bestUnrep = null;
+        bestUnrepEffective = double.negativeInfinity;
       }
-      if (exposureRound == 0) hasUncapped = true;
-    }
 
-    var bestAvailableBaseScore = double.negativeInfinity;
-    var bestUnrepresentedBaseScore = double.negativeInfinity;
-    var hasUnrepresented = false;
-    for (final candidate in pool) {
-      if (candidate.picked) {
-        continue;
-      }
-      final routes = candidate.diversityTags;
-      final exposureRound = tagExposureRound(
-        routes,
-        state.tagExposure,
-        maxPerTag,
-      );
-      if ((hasUncapped && exposureRound != 0) ||
-          (!hasUncapped && exposureRound != bestExposureRound)) {
-        continue;
-      }
       final baseScore = candidate.pick.score;
       if (baseScore > bestAvailableBaseScore) {
         bestAvailableBaseScore = baseScore;
       }
-      if (routes.any((tag) => (state.tagExposure[tag] ?? 0) == 0)) {
-        hasUnrepresented = true;
-        if (baseScore > bestUnrepresentedBaseScore) {
-          bestUnrepresentedBaseScore = baseScore;
+
+      final double factor;
+      if (routes.isEmpty) {
+        factor = 1.0;
+      } else {
+        final repeatedLabelExposure = maxExp[i];
+        final redundantSetExposure = candidate.tagSetKey.isEmpty
+            ? 0
+            : (state.setExposure[candidate.tagSetKey] ?? 0);
+        final repeatedTitleExposure = candidate.titleKey.isEmpty
+            ? 0
+            : (state.titleExposure[candidate.titleKey] ?? 0);
+        factor =
+            1.0 /
+            (1.0 +
+                _labelExposureDecay * repeatedLabelExposure +
+                _redundancyDecay * redundantSetExposure +
+                _titleExposureDecay * repeatedTitleExposure);
+      }
+      final effective = quantizeRecommendScore(candidate.rankingScore * factor);
+
+      if (bestAny == null ||
+          effective > bestAnyEffective ||
+          (effective == bestAnyEffective &&
+              _isPreferredSameScoreCandidate(
+                candidate,
+                bestAny,
+                state,
+                deepCountByTag,
+              ))) {
+        bestAny = candidate;
+        bestAnyEffective = effective;
+      }
+
+      if (reserveUnrepresented && unrepCount[i] > 0) {
+        if (baseScore > bestUnrepBaseScore) {
+          bestUnrepBaseScore = baseScore;
+        }
+        if (bestUnrep == null ||
+            effective > bestUnrepEffective ||
+            (effective == bestUnrepEffective &&
+                _isPreferredSameScoreCandidate(
+                  candidate,
+                  bestUnrep,
+                  state,
+                  deepCountByTag,
+                ))) {
+          bestUnrep = candidate;
+          bestUnrepEffective = effective;
         }
       }
+    }
+
+    if (bestAny == null) {
+      break;
     }
 
     // Prefer an uncovered positive interest only when its base relevance clears
@@ -727,74 +843,39 @@ void _selectDiversifiedPositives({
     final unrepresentedFloor = bestAvailableBaseScore > 0.0
         ? bestAvailableBaseScore * _unrepresentedRelevanceFloorRatio
         : 0.0;
-    final prioritizeUnrepresented =
-        reserveUnrepresented &&
-        hasUnrepresented &&
-        bestUnrepresentedBaseScore >= unrepresentedFloor;
+    final best =
+        (reserveUnrepresented &&
+            bestUnrep != null &&
+            bestUnrepBaseScore >= unrepresentedFloor)
+        ? bestUnrep
+        : bestAny;
 
-    _WideCandidate? best;
-    var bestEffective = double.negativeInfinity;
-    for (final candidate in pool) {
-      if (candidate.picked) {
-        continue;
-      }
-      final routes = candidate.diversityTags;
-      final exposureRound = tagExposureRound(
-        routes,
-        state.tagExposure,
-        maxPerTag,
-      );
-      if ((hasUncapped && exposureRound != 0) ||
-          (!hasUncapped && exposureRound != bestExposureRound)) {
-        continue;
-      }
-      if (prioritizeUnrepresented &&
-          !routes.any((tag) => (state.tagExposure[tag] ?? 0) == 0)) {
-        continue;
-      }
-      final factor = _diversityFactor(candidate, state);
-      final effective = quantizeRecommendScore(candidate.rankingScore * factor);
-      if (best == null ||
-          effective > bestEffective ||
-          (effective == bestEffective &&
-              _isPreferredSameScoreCandidate(
-                candidate,
-                best,
-                state,
-                deepCountByTag,
-              ))) {
-        best = candidate;
-        bestEffective = effective;
-      }
-    }
-    if (best == null) {
-      break;
-    }
     best.picked = true;
     selected.add(best);
     state.record(best);
-  }
-}
 
-double _diversityFactor(_WideCandidate candidate, _DiversityState state) {
-  if (candidate.diversityTags.isEmpty) {
-    return 1.0;
+    final pickedRoutes = best.diversityTags;
+    for (var j = 0; j < pickedRoutes.length; j++) {
+      final tag = pickedRoutes[j];
+      final newExp = state.tagExposure[tag]!;
+      final affected = tagToCandidates[tag];
+      if (affected == null) {
+        continue;
+      }
+      for (var k = 0; k < affected.length; k++) {
+        final idx = affected[k];
+        if (pool[idx].picked) {
+          continue;
+        }
+        if (newExp == 1) {
+          unrepCount[idx]--;
+        }
+        if (newExp > maxExp[idx]) {
+          maxExp[idx] = newExp;
+        }
+      }
+    }
   }
-  final repeatedLabelExposure = maximumTagExposure(
-    candidate.diversityTags,
-    state.tagExposure,
-  );
-  final redundantSetExposure = candidate.tagSetKey.isEmpty
-      ? 0
-      : (state.setExposure[candidate.tagSetKey] ?? 0);
-  final repeatedTitleExposure = candidate.titleKey.isEmpty
-      ? 0
-      : (state.titleExposure[candidate.titleKey] ?? 0);
-  return 1.0 /
-      (1.0 +
-          _labelExposureDecay * repeatedLabelExposure +
-          _redundancyDecay * redundantSetExposure +
-          _titleExposureDecay * repeatedTitleExposure);
 }
 
 void _promoteDeepWork({
@@ -913,10 +994,22 @@ void _promoteDeepWork({
       limit >= thirdWindow &&
       selected.length >= thirdWindow &&
       firstDeepInWindow != null) {
+    final newestPositiveDate = _newestPositiveDate(positives);
     final excluded = <_WideCandidate>{
       firstDeepInWindow,
       if (secondDeepInWindow != null) secondDeepInWindow,
     };
+    for (var i = 0; i < thirdWindow; i++) {
+      final candidate = selected[i];
+      if (_olderDeepAgeTier(
+            candidate.listedDate,
+            newestPositiveDate,
+            sessionConfig: sessionConfig,
+          ) >=
+          1) {
+        excluded.add(candidate);
+      }
+    }
     final thirdDeep = _selectDeepToPromote(
       positives,
       exclude: excluded,

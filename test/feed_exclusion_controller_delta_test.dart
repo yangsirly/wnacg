@@ -77,6 +77,55 @@ class _GateTagCache extends ComicTagCache {
 ComicSimple _comic(int id, String title) =>
     ComicSimple(id: id, cover: '/cover/$id.webp', title: title, favouriteId: 0);
 
+({int hiddenCount, bool Function(ComicSimple comic) isExcluded})
+_evaluateReferenceExclusions({
+  required String origin,
+  required DiscoverSource source,
+  required List<ComicSimple> comics,
+  required DiscoverRuleSet exclusions,
+  required DiscoverTextMatcher matcher,
+  required Map<String, DiscoverDetailMetadata> metadata,
+}) {
+  if (comics.isEmpty || !exclusions.hasExcludes) {
+    return (hiddenCount: 0, isExcluded: (_) => false);
+  }
+  final items = <DiscoverLoadedItem>[
+    for (final comic in comics)
+      DiscoverLoadedItem(
+        origin: origin,
+        source: source,
+        channelKey: '',
+        channelLabel: '',
+        page: 1,
+        comic: comic,
+      ),
+  ];
+  final evaluation = matcher.evaluateWithMetadata(
+    items: items,
+    rules: exclusions,
+    metadata: metadata,
+  );
+  final excludedIds = <int>{
+    for (final entry in evaluation.allItems)
+      if (entry.isExcluded && entry.item.comic.id > 0) entry.item.comic.id,
+  };
+  final excludedUnknownIdComics = <ComicSimple>{
+    for (final entry in evaluation.allItems)
+      if (entry.isExcluded && entry.item.comic.id <= 0) entry.item.comic,
+  };
+  bool isExcluded(ComicSimple comic) => comic.id > 0
+      ? excludedIds.contains(comic.id)
+      : excludedUnknownIdComics.contains(comic);
+
+  var hiddenCount = 0;
+  for (final comic in comics) {
+    if (isExcluded(comic)) {
+      hiddenCount++;
+    }
+  }
+  return (hiddenCount: hiddenCount, isExcluded: isExcluded);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -259,7 +308,7 @@ void main() {
           origin: _origin,
         );
 
-        final reference = evaluateLoadedFeedExclusionsSync(
+        final reference = _evaluateReferenceExclusions(
           origin: _origin,
           source: DiscoverSource.updates,
           comics: cumulative,

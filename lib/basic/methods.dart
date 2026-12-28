@@ -348,8 +348,13 @@ class Methods {
   Future<queue.DownloadIntegrityReport> repairDownloadIntegrity(
     int comicId, {
     String? host,
+    queue.DownloadIntegrityReport? report,
   }) {
-    return queue.repairDownloadIntegrity(id: comicId, host: host);
+    return queue.repairDownloadIntegrity(
+      id: comicId,
+      host: host,
+      report: report,
+    );
   }
 
   Future<void> pauseAllDownloads() => queue.pauseAllDownloads();
@@ -551,6 +556,23 @@ class Methods {
   }
 
   Future<void> clearHistory() => history.clearHistory();
+
+  Future<int> clearHistoryInRange({int? newerThanMs, int? olderThanMs}) {
+    return history.clearHistoryInRange(
+      newerThanMs: newerThanMs,
+      olderThanMs: olderThanMs,
+    );
+  }
+
+  Future<history.HistoryEntrySnapshot?> loadHistoryEntrySnapshot(int id) {
+    return history.loadHistoryEntrySnapshot(id);
+  }
+
+  Future<bool> restoreHistoryEntrySnapshot(
+    history.HistoryEntrySnapshot snapshot,
+  ) {
+    return history.restoreHistoryEntrySnapshot(snapshot);
+  }
 
   Future<void> clearHistoryById(int id) {
     return history.clearHistoryById(id);

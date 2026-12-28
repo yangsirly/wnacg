@@ -110,6 +110,25 @@ void main() {
           supportsCutout: true,
         );
         expect(statsMatches.map((e) => e.id), contains('lab_reading_stats'));
+
+        final neverMatches = filterSettingsSearchEntries(
+          'never',
+          platform: TargetPlatform.android,
+          isAndroidIo: true,
+          supportsCutout: true,
+        ).map((e) => e.id);
+        expect(
+          neverMatches,
+          containsAll(<String>['storage_view_log_clean', 'storage_auto_clean']),
+        );
+
+        final sdMatches = filterSettingsSearchEntries(
+          'SD卡',
+          platform: TargetPlatform.android,
+          isAndroidIo: true,
+          supportsCutout: true,
+        ).map((e) => e.id);
+        expect(sdMatches, contains('storage_download_location'));
       },
     );
 
@@ -128,6 +147,7 @@ void main() {
       expect(desktopIds, isNot(contains('reading_fullscreen')));
       expect(desktopIds, isNot(contains('reading_display_cutout')));
       expect(desktopIds, isNot(contains('storage_download_foreground_notice')));
+      expect(desktopIds, isNot(contains('storage_download_location')));
 
       final androidIds = filterSettingsSearchEntries(
         '',
@@ -143,6 +163,7 @@ void main() {
       expect(androidIds, contains('reading_fullscreen'));
       expect(androidIds, contains('reading_display_cutout'));
       expect(androidIds, contains('storage_download_foreground_notice'));
+      expect(androidIds, contains('storage_download_location'));
     });
 
     test(

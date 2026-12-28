@@ -520,4 +520,34 @@ void main() {
     );
     expect(seen.where((entry) => entry.startsWith('D ')), isEmpty);
   });
+
+  test(
+    'favoriteList and favoritePageReader reject negative partitionId consistently',
+    () async {
+      final store = _MemStore();
+      final paths = <String>[];
+      final service = await _authedService(store, (request) async {
+        paths.add(request.url.path);
+        return _html('unexpected', statusCode: 500);
+      });
+
+      final expectedError = isA<account.AccountException>()
+          .having(
+            (e) => e.kind,
+            'kind',
+            account.AccountErrorKind.unsupportedRoute,
+          )
+          .having((e) => e.message, 'message', '无效的收藏夹 ID');
+
+      await expectLater(
+        service.favoriteList(host: _origin, partitionId: -1, page: 1),
+        throwsA(expectedError),
+      );
+      await expectLater(
+        service.favoritePageReader(host: _origin, partitionId: -1)(1),
+        throwsA(expectedError),
+      );
+      expect(paths, isEmpty);
+    },
+  );
 }

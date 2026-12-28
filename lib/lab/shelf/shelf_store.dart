@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show compute, visibleForTesting;
+import 'package:sqflite/sqflite.dart' show Database;
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/basic/serial_async_queue.dart';
 
@@ -11,6 +13,7 @@ import 'shelf_models.dart';
 const String labShelfMarkersPropertyKey = 'lab_shelf_markers_v1';
 
 const int _schemaVersion = 1;
+const int _largePayloadComputeThreshold = 128 * 1024;
 const Set<String> _knownRootKeys = <String>{'v', 'items'};
 const Set<String> _knownItemKeys = <String>{'rl', 'la', 't', 'tags', 'n', 'at'};
 
@@ -199,72 +202,160 @@ class ShelfMarkerStore {
   final SerialAsyncQueue _mutationQueue = SerialAsyncQueue();
   int _lastLaterTimestamp = 0;
 
+  String? _cachedRaw;
+  Database? _cachedDb;
+  Map<int, ShelfMarker>? _cachedMarkers;
+  bool _cachedMarkersAreCanonical = false;
+  int _debugParseCount = 0;
+
   ShelfMarkerStore({ShelfKvStore? kv, int Function()? nowMs})
     : _kv = kv ?? const StorageShelfKvStore(),
       _nowMs = nowMs ?? _defaultNowMs;
 
   static int _defaultNowMs() => DateTime.now().millisecondsSinceEpoch;
 
-  int _nextMonotonicLaterTimestamp(Map<int, ShelfMarker> current) {
-    final now = _nowMs();
+  @visibleForTesting
+  int get debugParseCount => _debugParseCount;
+
+  Database? _currentStorageDb() {
+    if (_kv is! StorageShelfKvStore || !storage.isStorageReady) {
+      return null;
+    }
+    try {
+      return storage.db;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _clearCachedSnapshot() {
+    _cachedRaw = null;
+    _cachedDb = null;
+    _cachedMarkers = null;
+    _cachedMarkersAreCanonical = false;
+  }
+
+  int _computeLaterTimestampFloor(Map<int, ShelfMarker> current) {
     var floor = _lastLaterTimestamp;
     for (final marker in current.values) {
       if (marker.effectiveLaterAddedAt > floor) {
         floor = marker.effectiveLaterAddedAt;
       }
     }
+    return floor;
+  }
+
+  int _advanceLaterTimestamp(int floor) {
+    final now = _nowMs();
     final next = now > floor ? now : floor + 1;
     _lastLaterTimestamp = next;
     return next;
   }
 
+  void _putOrRemoveMarker(
+    Map<int, ShelfMarker> markers,
+    int comicId,
+    ShelfMarker marker,
+  ) {
+    if (marker.isEmpty) {
+      markers.remove(comicId);
+    } else {
+      markers[comicId] = marker;
+    }
+  }
+
+  ShelfMarker _applyReadLaterTransition(
+    ShelfMarker existing, {
+    required bool readLater,
+    required int now,
+    required int Function() allocateLaterAddedAt,
+    String? titleSnapshot,
+  }) {
+    if (readLater) {
+      final addedAt = existing.readLater && existing.effectiveLaterAddedAt > 0
+          ? existing.effectiveLaterAddedAt
+          : allocateLaterAddedAt();
+      final candidateTitle = normalizeShelfTitleSnapshot(titleSnapshot);
+      final resolvedTitle = candidateTitle.isNotEmpty
+          ? candidateTitle
+          : existing.titleSnapshot;
+      return existing.copyWith(
+        readLater: true,
+        laterAddedAt: addedAt,
+        titleSnapshot: resolvedTitle,
+        updatedAt: now,
+      );
+    }
+    // Removing clears later timestamp and title snapshot while preserving
+    // custom tags.
+    return existing.copyWith(
+      readLater: false,
+      laterAddedAt: 0,
+      titleSnapshot: '',
+      updatedAt: now,
+    );
+  }
+
   /// Inspects raw KV payload and returns both readable valid markers and any
   /// corruption/version issue without modifying KV.
+  ///
+  /// Always reads KV so external writes and database swaps stay visible;
+  /// reuses the cached immutable marker map only on an exact raw-string and
+  /// database-handle match.
   Future<ShelfMarkerInspection> inspectMarkers() async {
-    final raw = await _kv.read(labShelfMarkersPropertyKey);
-    return _inspectRawPayload(raw);
-  }
-
-  /// Strictly loads markers from KV, throwing [ShelfMarkerStorageException] on
-  /// corrupted JSON, invalid structure, unsupported version, or partial
-  /// corruption.
-  Future<Map<int, ShelfMarker>> loadMarkersStrict() async {
-    final inspection = await inspectMarkers();
-    if (inspection.issue != null) {
-      throw inspection.issue!;
+    final currentDb = _currentStorageDb();
+    final String raw;
+    try {
+      raw = await _kv.read(labShelfMarkersPropertyKey);
+    } catch (_) {
+      _clearCachedSnapshot();
+      rethrow;
     }
-    return Map<int, ShelfMarker>.of(inspection.markers);
-  }
+    if (raw.trim().isEmpty) {
+      _clearCachedSnapshot();
+      return const ShelfMarkerInspection(
+        markers: <int, ShelfMarker>{},
+        issue: null,
+      );
+    }
+    final cachedMarkers = _cachedMarkers;
+    if (cachedMarkers != null &&
+        raw == _cachedRaw &&
+        identical(currentDb, _cachedDb)) {
+      return ShelfMarkerInspection(markers: cachedMarkers, issue: null);
+    }
 
-  /// Loads readable markers from KV without throwing on corrupt payloads
-  /// (returns empty map for wholly unreadable/unsupported payloads, or valid
-  /// readable entries for partially corrupted payloads) and never mutates KV.
-  Future<Map<int, ShelfMarker>> loadMarkers() async {
-    final inspection = await inspectMarkers();
-    return Map<int, ShelfMarker>.of(inspection.markers);
+    _debugParseCount++;
+    final ShelfMarkerInspection inspection;
+    if (raw.length >= _largePayloadComputeThreshold) {
+      inspection = await compute(_inspectRawPayload, raw);
+    } else {
+      inspection = _inspectRawPayload(raw);
+    }
+    if (inspection.issue == null) {
+      _cachedRaw = raw;
+      _cachedDb = currentDb;
+      _cachedMarkers = inspection.markers;
+      _cachedMarkersAreCanonical = true;
+    } else {
+      _clearCachedSnapshot();
+    }
+    return inspection;
   }
 
   Future<Map<int, ShelfMarker>> _loadValidatedForWriteUnlocked() async {
-    final raw = await _kv.read(labShelfMarkersPropertyKey);
-    final inspection = _inspectRawPayload(raw);
+    final inspection = await inspectMarkers();
     if (inspection.issue != null) {
       throw inspection.issue!;
     }
     return Map<int, ShelfMarker>.of(inspection.markers);
-  }
-
-  Future<Map<int, ShelfMarker>> saveMarkers(Map<int, ShelfMarker> markers) {
-    return _mutationQueue.run(() async {
-      // Refuse to overwrite corrupted, unknown-version, or partially corrupted
-      // KV data with a brand-new map.
-      await _loadValidatedForWriteUnlocked();
-      return _saveMarkersUnlocked(markers);
-    });
   }
 
   Future<Map<int, ShelfMarker>> _saveMarkersUnlocked(
     Map<int, ShelfMarker> markers,
   ) async {
+    final currentDb = _currentStorageDb();
+    final trustedMarkers = _cachedMarkersAreCanonical ? _cachedMarkers : null;
     final cleaned = <int, ShelfMarker>{};
     final serializedItems = <String, Object?>{};
     final sortedIds = markers.keys.toList()..sort();
@@ -272,6 +363,12 @@ class ShelfMarkerStore {
       if (comicId < 0) continue;
       final marker = markers[comicId];
       if (marker == null || marker.isEmpty) continue;
+      if (trustedMarkers != null &&
+          identical(marker, trustedMarkers[comicId])) {
+        cleaned[comicId] = marker;
+        serializedItems['$comicId'] = marker.toCanonicalJson();
+        continue;
+      }
       final normalized = ShelfMarker(
         readLater: marker.readLater,
         tags: normalizeShelfTags(marker.tags),
@@ -286,63 +383,60 @@ class ShelfMarkerStore {
       );
       if (normalized.isEmpty) continue;
       cleaned[comicId] = normalized;
-      serializedItems['$comicId'] = normalized.toJson();
+      serializedItems['$comicId'] = normalized.toCanonicalJson();
     }
 
     if (serializedItems.isEmpty) {
-      await _kv.write(labShelfMarkersPropertyKey, '');
-      return cleaned;
+      try {
+        await _kv.write(labShelfMarkersPropertyKey, '');
+      } catch (_) {
+        _clearCachedSnapshot();
+        rethrow;
+      }
+      _clearCachedSnapshot();
+      return const <int, ShelfMarker>{};
     }
 
-    final payload = jsonEncode(<String, Object?>{
+    final payloadMap = <String, Object?>{
       'v': _schemaVersion,
       'items': serializedItems,
-    });
-    await _kv.write(labShelfMarkersPropertyKey, payload);
-    return cleaned;
+    };
+    final payload = _shouldOffloadEncode(cleaned)
+        ? await compute(_encodeShelfMarkersPayload, payloadMap)
+        : jsonEncode(payloadMap);
+    try {
+      await _kv.write(labShelfMarkersPropertyKey, payload);
+    } catch (_) {
+      _clearCachedSnapshot();
+      rethrow;
+    }
+    final immutableCleaned = Map<int, ShelfMarker>.unmodifiable(cleaned);
+    _cachedRaw = payload;
+    _cachedDb = currentDb;
+    _cachedMarkers = immutableCleaned;
+    _cachedMarkersAreCanonical = true;
+    return immutableCleaned;
   }
 
-  Future<ShelfLaterMutationResult> setReadLaterDetailed(
-    int comicId,
-    bool readLater, {
+  Future<ShelfLaterMutationResult> _mutateSingleReadLater(
+    int comicId, {
+    required bool Function(ShelfMarker existing) resolveTarget,
     String? titleSnapshot,
   }) {
     return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
       final existing = current[comicId] ?? ShelfMarker.empty;
+      final target = resolveTarget(existing);
       final now = _nowMs();
-
-      final ShelfMarker next;
-      if (readLater) {
-        final addedAt = existing.readLater && existing.effectiveLaterAddedAt > 0
-            ? existing.effectiveLaterAddedAt
-            : _nextMonotonicLaterTimestamp(current);
-        final candidateTitle = normalizeShelfTitleSnapshot(titleSnapshot);
-        final resolvedTitle = candidateTitle.isNotEmpty
-            ? candidateTitle
-            : existing.titleSnapshot;
-        next = existing.copyWith(
-          readLater: true,
-          laterAddedAt: addedAt,
-          titleSnapshot: resolvedTitle,
-          updatedAt: now,
-        );
-      } else {
-        // Removing clears later timestamp and title snapshot while preserving
-        // custom tags.
-        next = existing.copyWith(
-          readLater: false,
-          laterAddedAt: 0,
-          titleSnapshot: '',
-          updatedAt: now,
-        );
-      }
-
-      if (next.isEmpty) {
-        current.remove(comicId);
-      } else {
-        current[comicId] = next;
-      }
+      final next = _applyReadLaterTransition(
+        existing,
+        readLater: target,
+        now: now,
+        titleSnapshot: titleSnapshot,
+        allocateLaterAddedAt: () =>
+            _advanceLaterTimestamp(_computeLaterTimestampFloor(current)),
+      );
+      _putOrRemoveMarker(current, comicId, next);
 
       final saved = await _saveMarkersUnlocked(current);
       return ShelfLaterMutationResult(
@@ -355,52 +449,27 @@ class ShelfMarkerStore {
     });
   }
 
+  Future<ShelfLaterMutationResult> setReadLaterDetailed(
+    int comicId,
+    bool readLater, {
+    String? titleSnapshot,
+  }) {
+    return _mutateSingleReadLater(
+      comicId,
+      resolveTarget: (_) => readLater,
+      titleSnapshot: titleSnapshot,
+    );
+  }
+
   Future<ShelfLaterMutationResult> toggleReadLater(
     int comicId, {
     String? titleSnapshot,
   }) {
-    return _mutationQueue.run(() async {
-      final current = await _loadValidatedForWriteUnlocked();
-      final existing = current[comicId] ?? ShelfMarker.empty;
-      final target = !existing.readLater;
-      final now = _nowMs();
-
-      final ShelfMarker next;
-      if (target) {
-        final addedAt = _nextMonotonicLaterTimestamp(current);
-        final candidateTitle = normalizeShelfTitleSnapshot(titleSnapshot);
-        next = existing.copyWith(
-          readLater: true,
-          laterAddedAt: addedAt,
-          titleSnapshot: candidateTitle.isNotEmpty
-              ? candidateTitle
-              : existing.titleSnapshot,
-          updatedAt: now,
-        );
-      } else {
-        next = existing.copyWith(
-          readLater: false,
-          laterAddedAt: 0,
-          titleSnapshot: '',
-          updatedAt: now,
-        );
-      }
-
-      if (next.isEmpty) {
-        current.remove(comicId);
-      } else {
-        current[comicId] = next;
-      }
-
-      final saved = await _saveMarkersUnlocked(current);
-      return ShelfLaterMutationResult(
-        comicId: comicId,
-        isLater: target,
-        previousMarker: existing,
-        currentMarker: saved[comicId] ?? ShelfMarker.empty,
-        markers: saved,
-      );
-    });
+    return _mutateSingleReadLater(
+      comicId,
+      resolveTarget: (existing) => !existing.readLater,
+      titleSnapshot: titleSnapshot,
+    );
   }
 
   /// Reverts a previous "稍后再看" toggle/set mutation without overwriting any
@@ -537,8 +606,14 @@ class ShelfMarkerStore {
   Future<Map<int, ShelfMarker>> clearAllMarkers() {
     return _mutationQueue.run(() async {
       await _loadValidatedForWriteUnlocked();
-      await _kv.write(labShelfMarkersPropertyKey, '');
-      return <int, ShelfMarker>{};
+      try {
+        await _kv.write(labShelfMarkersPropertyKey, '');
+      } catch (_) {
+        _clearCachedSnapshot();
+        rethrow;
+      }
+      _clearCachedSnapshot();
+      return const <int, ShelfMarker>{};
     });
   }
 
@@ -571,14 +646,9 @@ class ShelfMarkerStore {
       final now = _nowMs();
       final previousMarkers = <int, ShelfMarker>{};
       var affectedCount = 0;
-      var timestampFloor = _lastLaterTimestamp;
-      if (readLater) {
-        for (final marker in current.values) {
-          if (marker.effectiveLaterAddedAt > timestampFloor) {
-            timestampFloor = marker.effectiveLaterAddedAt;
-          }
-        }
-      }
+      var timestampFloor = readLater
+          ? _computeLaterTimestampFloor(current)
+          : _lastLaterTimestamp;
 
       for (final comicId in uniqueIds) {
         final existing = current[comicId] ?? ShelfMarker.empty;
@@ -587,46 +657,17 @@ class ShelfMarkerStore {
           affectedCount++;
         }
 
-        final ShelfMarker next;
-        if (readLater) {
-          final int addedAt;
-          if (existing.readLater && existing.effectiveLaterAddedAt > 0) {
-            addedAt = existing.effectiveLaterAddedAt;
-          } else {
-            final tick = _nowMs();
-            final nextTimestamp = tick > timestampFloor
-                ? tick
-                : timestampFloor + 1;
-            timestampFloor = nextTimestamp;
-            _lastLaterTimestamp = nextTimestamp;
-            addedAt = nextTimestamp;
-          }
-          final candidateTitle = normalizeShelfTitleSnapshot(
-            titleSnapshots[comicId],
-          );
-          final resolvedTitle = candidateTitle.isNotEmpty
-              ? candidateTitle
-              : existing.titleSnapshot;
-          next = existing.copyWith(
-            readLater: true,
-            laterAddedAt: addedAt,
-            titleSnapshot: resolvedTitle,
-            updatedAt: now,
-          );
-        } else {
-          next = existing.copyWith(
-            readLater: false,
-            laterAddedAt: 0,
-            titleSnapshot: '',
-            updatedAt: now,
-          );
-        }
-
-        if (next.isEmpty) {
-          current.remove(comicId);
-        } else {
-          current[comicId] = next;
-        }
+        final next = _applyReadLaterTransition(
+          existing,
+          readLater: readLater,
+          now: now,
+          titleSnapshot: titleSnapshots[comicId],
+          allocateLaterAddedAt: () {
+            timestampFloor = _advanceLaterTimestamp(timestampFloor);
+            return timestampFloor;
+          },
+        );
+        _putOrRemoveMarker(current, comicId, next);
       }
 
       final saved = await _saveMarkersUnlocked(current);
@@ -734,6 +775,66 @@ class ShelfMarkerStore {
     });
   }
 
+  Future<ShelfGlobalTagMutationResult> _mutateGlobalTag({
+    required ({String matchKey, String? replacementTag, bool shortCircuitNoOp})
+    Function()
+    prepare,
+  }) {
+    return _mutationQueue.run(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      final spec = prepare();
+      if (spec.shortCircuitNoOp) {
+        return ShelfGlobalTagMutationResult(
+          markers: Map<int, ShelfMarker>.unmodifiable(current),
+          affectedCount: 0,
+        );
+      }
+
+      final now = _nowMs();
+      var affectedCount = 0;
+      final ids = current.keys.toList(growable: false);
+      for (final comicId in ids) {
+        final existing = current[comicId];
+        if (existing == null || existing.tags.isEmpty) {
+          continue;
+        }
+        var matched = false;
+        final updatedTags = <String>[];
+        for (final tag in existing.tags) {
+          if (tag.toLowerCase() == spec.matchKey) {
+            matched = true;
+            if (spec.replacementTag != null) {
+              updatedTags.add(spec.replacementTag!);
+            }
+          } else {
+            updatedTags.add(tag);
+          }
+        }
+        if (!matched) {
+          continue;
+        }
+        final nextTags = spec.replacementTag != null
+            ? normalizeShelfTags(updatedTags)
+            : updatedTags;
+        final next = existing.copyWith(tags: nextTags, updatedAt: now);
+        _putOrRemoveMarker(current, comicId, next);
+        affectedCount++;
+      }
+
+      if (affectedCount == 0) {
+        return ShelfGlobalTagMutationResult(
+          markers: Map<int, ShelfMarker>.unmodifiable(current),
+          affectedCount: 0,
+        );
+      }
+      final saved = await _saveMarkersUnlocked(current);
+      return ShelfGlobalTagMutationResult(
+        markers: saved,
+        affectedCount: affectedCount,
+      );
+    });
+  }
+
   /// Atomically renames a custom tag across every comic in `lab_shelf_markers_v1`.
   ///
   /// Matching is case-insensitive; collisions with an existing tag on the same
@@ -743,60 +844,22 @@ class ShelfMarkerStore {
     String oldTag,
     String newTag,
   ) {
-    return _mutationQueue.run(() async {
-      final current = await _loadValidatedForWriteUnlocked();
-      final normalizedOld = normalizeShelfTag(oldTag);
-      final normalizedNew = normalizeShelfTag(newTag);
-      if (normalizedOld == null || normalizedNew == null) {
-        throw const FormatException('标签名称不能为空');
-      }
-      final oldKey = normalizedOld.toLowerCase();
-      final newKey = normalizedNew.toLowerCase();
-      if (oldKey == newKey && normalizedOld == normalizedNew) {
-        return ShelfGlobalTagMutationResult(
-          markers: Map<int, ShelfMarker>.unmodifiable(current),
-          affectedCount: 0,
+    return _mutateGlobalTag(
+      prepare: () {
+        final normalizedOld = normalizeShelfTag(oldTag);
+        final normalizedNew = normalizeShelfTag(newTag);
+        if (normalizedOld == null || normalizedNew == null) {
+          throw const FormatException('标签名称不能为空');
+        }
+        final oldKey = normalizedOld.toLowerCase();
+        final newKey = normalizedNew.toLowerCase();
+        return (
+          matchKey: oldKey,
+          replacementTag: normalizedNew,
+          shortCircuitNoOp: oldKey == newKey && normalizedOld == normalizedNew,
         );
-      }
-
-      final now = _nowMs();
-      var affectedCount = 0;
-      final ids = current.keys.toList(growable: false);
-      for (final comicId in ids) {
-        final existing = current[comicId];
-        if (existing == null || existing.tags.isEmpty) {
-          continue;
-        }
-        var matched = false;
-        final replaced = <String>[];
-        for (final tag in existing.tags) {
-          if (tag.toLowerCase() == oldKey) {
-            matched = true;
-            replaced.add(normalizedNew);
-          } else {
-            replaced.add(tag);
-          }
-        }
-        if (!matched) {
-          continue;
-        }
-        final nextTags = normalizeShelfTags(replaced);
-        current[comicId] = existing.copyWith(tags: nextTags, updatedAt: now);
-        affectedCount++;
-      }
-
-      if (affectedCount == 0) {
-        return ShelfGlobalTagMutationResult(
-          markers: Map<int, ShelfMarker>.unmodifiable(current),
-          affectedCount: 0,
-        );
-      }
-      final saved = await _saveMarkersUnlocked(current);
-      return ShelfGlobalTagMutationResult(
-        markers: saved,
-        affectedCount: affectedCount,
-      );
-    });
+      },
+    );
   }
 
   /// Atomically merges [sourceTag] into [targetTag] across all comics in one
@@ -806,112 +869,63 @@ class ShelfMarkerStore {
     String sourceTag,
     String targetTag,
   ) {
-    return _mutationQueue.run(() async {
-      final current = await _loadValidatedForWriteUnlocked();
-      final normalizedSource = normalizeShelfTag(sourceTag);
-      final normalizedTarget = normalizeShelfTag(targetTag);
-      if (normalizedSource == null || normalizedTarget == null) {
-        throw const FormatException('标签名称不能为空');
-      }
-      final sourceKey = normalizedSource.toLowerCase();
-      final targetKey = normalizedTarget.toLowerCase();
-      if (sourceKey == targetKey) {
-        throw const FormatException('源标签和目标标签不能相同');
-      }
-
-      final now = _nowMs();
-      var affectedCount = 0;
-      final ids = current.keys.toList(growable: false);
-      for (final comicId in ids) {
-        final existing = current[comicId];
-        if (existing == null || existing.tags.isEmpty) {
-          continue;
+    return _mutateGlobalTag(
+      prepare: () {
+        final normalizedSource = normalizeShelfTag(sourceTag);
+        final normalizedTarget = normalizeShelfTag(targetTag);
+        if (normalizedSource == null || normalizedTarget == null) {
+          throw const FormatException('标签名称不能为空');
         }
-        var matched = false;
-        final merged = <String>[];
-        for (final tag in existing.tags) {
-          if (tag.toLowerCase() == sourceKey) {
-            matched = true;
-            merged.add(normalizedTarget);
-          } else {
-            merged.add(tag);
-          }
+        final sourceKey = normalizedSource.toLowerCase();
+        final targetKey = normalizedTarget.toLowerCase();
+        if (sourceKey == targetKey) {
+          throw const FormatException('源标签和目标标签不能相同');
         }
-        if (!matched) {
-          continue;
-        }
-        final nextTags = normalizeShelfTags(merged);
-        current[comicId] = existing.copyWith(tags: nextTags, updatedAt: now);
-        affectedCount++;
-      }
-
-      if (affectedCount == 0) {
-        return ShelfGlobalTagMutationResult(
-          markers: Map<int, ShelfMarker>.unmodifiable(current),
-          affectedCount: 0,
+        return (
+          matchKey: sourceKey,
+          replacementTag: normalizedTarget,
+          shortCircuitNoOp: false,
         );
-      }
-      final saved = await _saveMarkersUnlocked(current);
-      return ShelfGlobalTagMutationResult(
-        markers: saved,
-        affectedCount: affectedCount,
-      );
-    });
+      },
+    );
   }
 
   /// Atomically removes [tag] (case-insensitively) from every comic in one
   /// serialized write transaction while preserving other tags and `readLater`.
   Future<ShelfGlobalTagMutationResult> deleteTagGlobally(String tag) {
-    return _mutationQueue.run(() async {
-      final current = await _loadValidatedForWriteUnlocked();
-      final normalized = normalizeShelfTag(tag);
-      if (normalized == null) {
-        throw const FormatException('标签名称不能为空');
-      }
-      final targetKey = normalized.toLowerCase();
-
-      final now = _nowMs();
-      var affectedCount = 0;
-      final ids = current.keys.toList(growable: false);
-      for (final comicId in ids) {
-        final existing = current[comicId];
-        if (existing == null || existing.tags.isEmpty) {
-          continue;
+    return _mutateGlobalTag(
+      prepare: () {
+        final normalized = normalizeShelfTag(tag);
+        if (normalized == null) {
+          throw const FormatException('标签名称不能为空');
         }
-        final kept = <String>[];
-        var matched = false;
-        for (final existingTag in existing.tags) {
-          if (existingTag.toLowerCase() == targetKey) {
-            matched = true;
-          } else {
-            kept.add(existingTag);
-          }
-        }
-        if (!matched) {
-          continue;
-        }
-        final next = existing.copyWith(tags: kept, updatedAt: now);
-        if (next.isEmpty) {
-          current.remove(comicId);
-        } else {
-          current[comicId] = next;
-        }
-        affectedCount++;
-      }
-
-      if (affectedCount == 0) {
-        return ShelfGlobalTagMutationResult(
-          markers: Map<int, ShelfMarker>.unmodifiable(current),
-          affectedCount: 0,
+        return (
+          matchKey: normalized.toLowerCase(),
+          replacementTag: null,
+          shortCircuitNoOp: false,
         );
-      }
-      final saved = await _saveMarkersUnlocked(current);
-      return ShelfGlobalTagMutationResult(
-        markers: saved,
-        affectedCount: affectedCount,
-      );
-    });
+      },
+    );
   }
+}
+
+/// Pure top-level JSON encoder used with `compute()` for large payloads.
+String _encodeShelfMarkersPayload(Map<String, Object?> data) =>
+    jsonEncode(data);
+
+bool _shouldOffloadEncode(Map<int, ShelfMarker> markers) {
+  var estimatedBytes = 24;
+  for (final marker in markers.values) {
+    estimatedBytes +=
+        48 +
+        marker.titleSnapshot.length * 2 +
+        marker.note.length * 2 +
+        marker.tags.length * 24;
+    if (estimatedBytes >= _largePayloadComputeThreshold) {
+      return true;
+    }
+  }
+  return false;
 }
 
 ShelfMarkerInspection _inspectRawPayload(String raw) {
@@ -1018,9 +1032,11 @@ ShelfMarkerInspection _inspectRawPayload(String raw) {
       continue;
     }
 
-    final map = value.map<String, Object?>(
-      (k, v) => MapEntry<String, Object?>('$k', v),
-    );
+    final map = value is Map<String, Object?>
+        ? value
+        : value.map<String, Object?>(
+            (k, v) => MapEntry<String, Object?>('$k', v),
+          );
     final marker = ShelfMarker.fromJson(map);
     if (marker.isNotEmpty) {
       validMarkers[comicId] = marker;

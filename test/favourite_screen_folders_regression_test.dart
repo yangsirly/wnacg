@@ -361,7 +361,10 @@ void main() {
 
         // Unified top-bar selector opens bottom sheet with digit-only "1"
         // and excludes pagination "2" (no separate manage button).
-        expect(find.byKey(favouritePartitionManageButtonKey), findsNothing);
+        expect(
+          find.byKey(const Key('FAVOURITE_PARTITION_MANAGE_BUTTON')),
+          findsNothing,
+        );
         expect(find.byKey(favouritePartitionSelectorKey), findsOneWidget);
         await tester.tap(find.byKey(favouritePartitionSelectorKey));
         await pumpUntil(
@@ -530,7 +533,10 @@ void main() {
         );
         await settleRouteTransition(tester);
         final sheet = find.byType(BottomSheet);
-        expect(find.byKey(favouritePartitionRetryButtonKey), findsNothing);
+        expect(
+          find.byKey(const Key('FAVOURITE_PARTITION_RETRY_BUTTON')),
+          findsNothing,
+        );
         expect(
           find.descendant(of: sheet, matching: find.text('全部')),
           findsOneWidget,
@@ -630,7 +636,10 @@ void main() {
 
         // Unified selector sheet shows empty-state copy, keeps "新建收藏夹"
         // enabled, and avoids redundant refetch on reopen.
-        expect(find.byKey(favouritePartitionManageButtonKey), findsNothing);
+        expect(
+          find.byKey(const Key('FAVOURITE_PARTITION_MANAGE_BUTTON')),
+          findsNothing,
+        );
         await tester.tap(find.byKey(favouritePartitionSelectorKey));
         await pumpUntil(
           tester,
@@ -1085,8 +1094,14 @@ void main() {
           expect(rect.width, greaterThan(0));
           expect(rect.left, greaterThanOrEqualTo(0));
           expect(rect.right, lessThanOrEqualTo(320));
-          expect(find.byKey(favouritePartitionManageButtonKey), findsNothing);
-          expect(find.byKey(favouritePartitionRetryButtonKey), findsNothing);
+          expect(
+            find.byKey(const Key('FAVOURITE_PARTITION_MANAGE_BUTTON')),
+            findsNothing,
+          );
+          expect(
+            find.byKey(const Key('FAVOURITE_PARTITION_RETRY_BUTTON')),
+            findsNothing,
+          );
           expect(find.byTooltip('切换或管理收藏夹：全部'), findsOneWidget);
           expect(find.bySemanticsLabel('切换或管理收藏夹：全部'), findsOneWidget);
 
@@ -1124,15 +1139,21 @@ void main() {
           expect(historyRect.right, lessThan(listsRect.left));
           expect(listsRect.right, lessThan(downloadsRect.left));
           expect(downloadsRect.right, lessThanOrEqualTo(320));
-          expect(find.byKey(favouriteLaterEntryKey), findsNothing);
-          expect(find.byKey(favouriteLocalShelfEntryKey), findsNothing);
+          expect(find.byKey(const Key('FAVOURITE_LATER_ENTRY')), findsNothing);
+          expect(
+            find.byKey(const Key('FAVOURITE_LOCAL_SHELF_ENTRY')),
+            findsNothing,
+          );
           expect(find.text('稍后再看'), findsNothing);
           expect(find.text('本地书架'), findsNothing);
 
           await tester.tap(find.byKey(favouriteShareMenuButtonKey));
           await tester.pumpAndSettle();
           expect(find.byKey(favouriteCopyShareMenuKey), findsOneWidget);
-          expect(find.byKey(favouriteReadingListsMenuKey), findsNothing);
+          expect(
+            find.byKey(const Key('FAVOURITE_READING_LISTS_MENU')),
+            findsNothing,
+          );
           await tester.tapAt(const Offset(10, 500));
           await tester.pumpAndSettle();
 

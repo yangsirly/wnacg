@@ -11,6 +11,8 @@ import 'package:wnacg/lab/shelf/shelf_repository.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
 
+import 'support/shelf_fakes.dart';
+
 const List<int> _valid1x1PngBytes = <int>[
   0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
   0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR
@@ -249,11 +251,12 @@ class _InMemoryShelfKvStore implements ShelfKvStore {
   }
 }
 
-class _FakeShelfRepository implements ShelfRepository {
+class _FakeShelfRepository extends FakeShelfRepository {
   final List<ShelfHistoryRecord> histories;
   final List<ShelfDownloadRecord> downloads;
   final bool hasMoreHistory;
-  final ShelfMarkerStore _store;
+  final _InMemoryShelfKvStore _kv = _InMemoryShelfKvStore();
+  late final ShelfMarkerStore _store;
   final Map<int, ShelfMarker>? _initialMarkers;
 
   int loadCalls = 0;
@@ -267,29 +270,28 @@ class _FakeShelfRepository implements ShelfRepository {
     this.hasMoreHistory = false,
   }) : _initialMarkers = initialMarkers == null
            ? null
-           : Map<int, ShelfMarker>.of(initialMarkers),
-       _store = ShelfMarkerStore(
-         kv: _InMemoryShelfKvStore(),
-         nowMs: () => 1734160000000,
-       );
+           : Map<int, ShelfMarker>.of(initialMarkers) {
+    _store = ShelfMarkerStore(kv: _kv, nowMs: () => 1734160000000);
+  }
 
   Future<void> _ensureSeeded() async {
     if (_seeded) return;
     _seeded = true;
     final seed = _initialMarkers;
     if (seed != null && seed.isNotEmpty) {
-      await _store.saveMarkers(seed);
+      await seedShelfMarkers(_kv, seed);
     }
   }
 
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     loadCalls++;
     requestedHistoryLimits.add(historyLimit);
     await _ensureSeeded();
-    final markers = await _store.loadMarkers();
+    final markers = (await _store.inspectMarkers()).markers;
     return ShelfSnapshot(
       histories: histories,
       downloads: downloads,

@@ -1,5 +1,3 @@
-import 'package:flutter/material.dart';
-
 import '../basic/methods.dart';
 
 enum ReaderWheelMode { page, distance }
@@ -45,40 +43,11 @@ int _clampStep(int value) => value.clamp(10, 100).toInt();
 String readerWheelModeLabel(ReaderWheelMode mode) =>
     mode == ReaderWheelMode.distance ? "按距离" : "按页";
 
-String readerWheelModeName() => readerWheelModeLabel(_mode);
-
 Future<void> setReaderWheelMode(ReaderWheelMode value) async {
   _mode = value;
   await methods.saveProperty(
     k: _modeProperty,
     v: value == ReaderWheelMode.distance ? "distance" : "page",
-  );
-}
-
-Future<void> chooseReaderWheelMode(BuildContext context) async {
-  final result = await showDialog<ReaderWheelMode>(
-    context: context,
-    builder: (BuildContext context) {
-      return SimpleDialog(
-        title: const Text("选择滚轮翻页方式"),
-        children: [
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, ReaderWheelMode.page),
-            child: const Text("按页"),
-          ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, ReaderWheelMode.distance),
-            child: const Text("按距离"),
-          ),
-        ],
-      );
-    },
-  );
-  if (result == null) return;
-  _mode = result;
-  await methods.saveProperty(
-    k: _modeProperty,
-    v: result == ReaderWheelMode.distance ? "distance" : "page",
   );
 }
 

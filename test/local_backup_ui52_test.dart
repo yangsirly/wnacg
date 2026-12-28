@@ -52,7 +52,10 @@ class _RecordingEngine extends LocalBackupEngine {
   Future<LocalBackupRestoreResult> Function()? onRestore;
 
   @override
-  Future<Uint8List> exportBackup({Set<LocalBackupCategory>? categories}) async {
+  Future<Uint8List> exportBackup({
+    Set<LocalBackupCategory>? categories,
+    List<String>? warnings,
+  }) async {
     exports++;
     exportedCategories = categories;
     return onExport == null ? _backupBytes : await onExport!();

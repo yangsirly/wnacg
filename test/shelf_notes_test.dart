@@ -19,6 +19,8 @@ import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
 
+import 'support/shelf_fakes.dart';
+
 class _MemoryKvStore implements ShelfKvStore {
   final Map<String, String> data = <String, String>{};
 
@@ -31,7 +33,7 @@ class _MemoryKvStore implements ShelfKvStore {
   }
 }
 
-class _NoteShelfRepository implements ShelfNoteRepository {
+class _NoteShelfRepository extends FakeShelfRepository {
   final ShelfMarkerStore store;
   final List<ShelfHistoryRecord> histories;
 
@@ -43,6 +45,7 @@ class _NoteShelfRepository implements ShelfNoteRepository {
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     final inspection = await store.inspectMarkers();
     final items = mergeShelfItems(
@@ -220,8 +223,11 @@ void main() {
       expect(added.currentMarker.readLater, isFalse);
 
       // Re-instantiate store against same KV to verify persistence across restart.
-      final reloaded = await ShelfMarkerStore(kv: kv).loadMarkersStrict();
-      expect(reloaded[42]?.note, '记个提醒');
+      final reloadedInspection = await ShelfMarkerStore(
+        kv: kv,
+      ).inspectMarkers();
+      expect(reloadedInspection.isHealthy, isTrue);
+      expect(reloadedInspection.markers[42]?.note, '记个提醒');
 
       // Concurrent tag edit should survive undoing the note mutation.
       await store.setTags(42, <String>['精装']);
@@ -294,8 +300,9 @@ void main() {
       await storage.initStorage(root: restoreRoot.path);
       await engine.restoreBackup(preview, confirmed: true);
 
-      final restored = await ShelfMarkerStore().loadMarkersStrict();
-      expect(restored[88]?.note, '备份里的本地备注');
+      final restoredInspection = await ShelfMarkerStore().inspectMarkers();
+      expect(restoredInspection.isHealthy, isTrue);
+      expect(restoredInspection.markers[88]?.note, '备份里的本地备注');
     });
 
     test(
@@ -532,8 +539,9 @@ void main() {
         await tester.tap(find.byKey(shelfNoteEditorSaveButtonKey));
         await tester.pumpAndSettle();
 
-        final reloaded = await store.loadMarkersStrict();
-        expect(reloaded[101]?.note, '彩页合集已二刷');
+        final reloadedInspection = await store.inspectMarkers();
+        expect(reloadedInspection.isHealthy, isTrue);
+        expect(reloadedInspection.markers[101]?.note, '彩页合集已二刷');
       },
     );
   });

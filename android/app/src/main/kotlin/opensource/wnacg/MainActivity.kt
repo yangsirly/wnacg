@@ -9,9 +9,12 @@ import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.StatFs
+import android.os.storage.StorageManager
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
@@ -141,6 +144,9 @@ class MainActivity : FlutterActivity() {
                     }
                     "dataLocal" -> result.runOnIo(channel) {
                         AndroidPlatformHelpers.resolveDataLocalPath(filesDir)
+                    }
+                    "androidGetDownloadVolumes" -> result.runOnIo(channel) {
+                        listDownloadStorageVolumes()
                     }
                     else -> result.notImplemented()
                 }
@@ -632,6 +638,119 @@ class MainActivity : FlutterActivity() {
         if (attrs.layoutInDisplayCutoutMode != mode) {
             attrs.layoutInDisplayCutoutMode = mode
             currentWindow.attributes = attrs
+        }
+    }
+
+    private fun listDownloadStorageVolumes(): List<Map<String, Any>> {
+        val candidates = ArrayList<AndroidPlatformHelpers.StorageVolumeCandidate>()
+        val storageManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            getSystemService(StorageManager::class.java)
+        } else {
+            null
+        }
+
+        val internalDir = File(AndroidPlatformHelpers.resolveDataLocalPath(filesDir))
+        val internalCanonical = try {
+            internalDir.canonicalPath
+        } catch (_: Exception) {
+            internalDir.absolutePath
+        }
+        val (internalTotal, internalAvailable) = readVolumeSpace(internalDir)
+        candidates.add(
+            AndroidPlatformHelpers.StorageVolumeCandidate(
+                canonicalPath = internalCanonical,
+                isInternal = true,
+                isRemovable = false,
+                isEmulated = false,
+                mounted = true,
+                writable = internalDir.exists() && internalDir.canWrite(),
+                totalBytes = internalTotal,
+                availableBytes = internalAvailable,
+            ),
+        )
+
+        val externalDirs = ContextCompat.getExternalFilesDirs(this, null)
+        for ((index, dir) in externalDirs.withIndex()) {
+            if (dir == null) {
+                continue
+            }
+            val state = try {
+                Environment.getExternalStorageState(dir)
+            } catch (_: Exception) {
+                Environment.MEDIA_UNKNOWN
+            }
+            val mounted =
+                state == Environment.MEDIA_MOUNTED ||
+                    state == Environment.MEDIA_MOUNTED_READ_ONLY
+            if (!mounted) {
+                continue
+            }
+            val isRemovable = try {
+                Environment.isExternalStorageRemovable(dir)
+            } catch (_: Exception) {
+                index > 0
+            }
+            val isEmulated = try {
+                Environment.isExternalStorageEmulated(dir)
+            } catch (_: Exception) {
+                index == 0
+            }
+            // Skip primary emulated external storage when it shares internal flash
+            // so single-storage devices do not expose a duplicate volume selector.
+            if (index == 0 && !isRemovable && isEmulated) {
+                continue
+            }
+            if (!dir.exists()) {
+                try {
+                    dir.mkdirs()
+                } catch (_: Exception) {
+                    // Best-effort; writability check below reflects failure.
+                }
+            }
+            val canonicalPath = try {
+                dir.canonicalPath
+            } catch (_: Exception) {
+                dir.absolutePath
+            }
+            val (totalBytes, availableBytes) = readVolumeSpace(dir)
+            val writable =
+                state == Environment.MEDIA_MOUNTED &&
+                    dir.isDirectory &&
+                    dir.canWrite()
+            val description = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try {
+                    storageManager?.getStorageVolume(dir)?.getDescription(this)
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            candidates.add(
+                AndroidPlatformHelpers.StorageVolumeCandidate(
+                    canonicalPath = canonicalPath,
+                    isInternal = false,
+                    isRemovable = isRemovable,
+                    isEmulated = isEmulated,
+                    mounted = true,
+                    writable = writable,
+                    totalBytes = totalBytes,
+                    availableBytes = availableBytes,
+                    systemDescription = description,
+                ),
+            )
+        }
+
+        return AndroidPlatformHelpers.buildDownloadVolumeMaps(candidates)
+    }
+
+    private fun readVolumeSpace(dir: File): Pair<Long, Long> {
+        return try {
+            val target = if (dir.exists()) dir else dir.parentFile ?: dir
+            val stat = StatFs(target.path)
+            Pair(stat.totalBytes, stat.availableBytes)
+        } catch (_: Exception) {
+            Pair(0L, 0L)
         }
     }
 

@@ -232,29 +232,3 @@ class ReaderSideFrame {
         : EdgeInsets.symmetric(vertical: side);
   }
 }
-
-Future<void> chooseReaderSideInsetMode(BuildContext context) async {
-  final choose = await showDialog<ReaderSideInsetMode>(
-    context: context,
-    builder: (BuildContext context) {
-      return SimpleDialog(
-        title: const Text("选择两侧留白方式"),
-        children: [
-          SimpleDialogOption(
-            child: const Text("百分比"),
-            onPressed: () =>
-                Navigator.of(context).pop(ReaderSideInsetMode.percent),
-          ),
-          SimpleDialogOption(
-            child: const Text("固定尺寸"),
-            onPressed: () =>
-                Navigator.of(context).pop(ReaderSideInsetMode.size),
-          ),
-        ],
-      );
-    },
-  );
-  if (choose != null) {
-    await setReaderSideInsetMode(choose);
-  }
-}

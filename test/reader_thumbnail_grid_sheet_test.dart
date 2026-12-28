@@ -752,5 +752,462 @@ void main() {
         expect(hit!.localPath, seededPath);
       },
     );
+
+    test(
+      'loadOfflineDownloadPageIndex loads 200 pages in 1 SQLite query and enforces deleting, missing, empty, incomplete, and symlink security checks lazily',
+      () async {
+        final dir = await Directory.systemTemp.createTemp(
+          'wnacg_offline_batch_',
+        );
+        tempDirs.add(dir);
+        await initStorage(root: dir.path);
+
+        const comicId = 97201;
+        const deletingComicId = 97202;
+        const pageCount = 200;
+        final png = _createTestPng(width: 40, height: 60);
+        final dlDir = Directory(p.join(dataDir.path, 'downloads', '$comicId'));
+        await dlDir.create(recursive: true);
+
+        await db.insert('downloads', <String, Object?>{
+          'id': comicId,
+          'title': '200页离线漫画',
+          'cover': '',
+          'cover_path': 'downloads/$comicId/cover.png',
+          'cover_download': 1,
+          'status': downloads_backend.downloadStatusSuccess,
+          'fetch_page': 1,
+          'page_count': pageCount,
+          'page_down': pageCount,
+          'deleting': 0,
+        });
+
+        // Write valid files for pages 0..195, leave 196 missing, 197 empty,
+        // 198 symlink escaping downloads dir, 199 incomplete status.
+        final outsideFile = File(p.join(dir.path, 'outside_secret.png'));
+        await outsideFile.writeAsBytes(png, flush: true);
+
+        for (var i = 0; i < pageCount; i++) {
+          final relPath = 'downloads/$comicId/p$i.png';
+          final fullPath = p.join(dataDir.path, relPath);
+          var status = downloads_backend.downloadStatusSuccess;
+          if (i < 196) {
+            await File(fullPath).writeAsBytes(png, flush: true);
+          } else if (i == 197) {
+            await File(fullPath).writeAsBytes(const <int>[], flush: true);
+          } else if (i == 198) {
+            await Link(fullPath).create(outsideFile.path);
+          } else if (i == 199) {
+            await File(fullPath).writeAsBytes(png, flush: true);
+            status = 0;
+          }
+          await db.insert('download_pages', <String, Object?>{
+            'comic_id': comicId,
+            'page_index': i,
+            'caption': '${i + 1}.png',
+            'url': 'https://img4.wnimg2.cfd/offline200/$i.png',
+            'path': relPath,
+            'status': status,
+          });
+        }
+
+        await db.insert('downloads', <String, Object?>{
+          'id': deletingComicId,
+          'title': '删除中漫画',
+          'cover': '',
+          'cover_path': '',
+          'cover_download': 0,
+          'status': downloads_backend.downloadStatusSuccess,
+          'fetch_page': 1,
+          'page_count': 1,
+          'page_down': 1,
+          'deleting': 1,
+        });
+        await db.insert('download_pages', <String, Object?>{
+          'comic_id': deletingComicId,
+          'page_index': 0,
+          'caption': '1.png',
+          'url': 'https://img4.wnimg2.cfd/deleting/0.png',
+          'path': 'downloads/$comicId/p0.png',
+          'status': downloads_backend.downloadStatusSuccess,
+        });
+
+        offline_backend.resetOfflineResolverDebugStats();
+        final index = await offline_backend.loadOfflineDownloadPageIndex(
+          comicId,
+        );
+        expect(offline_backend.debugOfflinePageQueryCount, 1);
+        expect(index.found, isTrue);
+        expect(index.deleting, isFalse);
+        expect(index.pagesByIndex.length, pageCount);
+
+        // Resolving multiple pages from the preloaded index executes 0 extra SQLite queries.
+        for (final pageIndex in <int>[0, 50, 100, 195]) {
+          final uri = offline_backend.buildOfflineDownloadPageUri(
+            comicId,
+            pageIndex,
+          );
+          final resolved = await offline_backend
+              .resolveOfflineDownloadPageFromIndex(
+                index: index,
+                rawUrl: uri,
+                decodeDimensions: false,
+              );
+          expect(resolved.localPath, endsWith('p$pageIndex.png'));
+        }
+        expect(offline_backend.debugOfflinePageQueryCount, 1);
+
+        // Missing (196), empty (197), symlink-escaping (198), and incomplete (199) fail validation.
+        for (final badIndex in <int>[196, 197, 198, 199]) {
+          final uri = offline_backend.buildOfflineDownloadPageUri(
+            comicId,
+            badIndex,
+          );
+          await expectLater(
+            offline_backend.resolveOfflineDownloadPageFromIndex(
+              index: index,
+              rawUrl: uri,
+              decodeDimensions: false,
+            ),
+            throwsA(isA<offline_backend.OfflineDownloadImageException>()),
+          );
+        }
+
+        // Deleting comic is rejected.
+        final deletingIndex = await offline_backend
+            .loadOfflineDownloadPageIndex(deletingComicId);
+        expect(deletingIndex.deleting, isTrue);
+        await expectLater(
+          offline_backend.resolveOfflineDownloadPageFromIndex(
+            index: deletingIndex,
+            rawUrl: offline_backend.buildOfflineDownloadPageUri(
+              deletingComicId,
+              0,
+            ),
+            decodeDimensions: false,
+          ),
+          throwsA(isA<offline_backend.OfflineDownloadImageException>()),
+        );
+      },
+    );
+
+    testWidgets(
+      '60-page offline thumbnail sheet runs 1 SQLite query across open and scroll and triggers 0 chrome or jump-input rebuilds',
+      (tester) async {
+        final root = await createTempRoot(tester, 'offline_60_');
+        const comicId = 97203;
+        const pageCount = 60;
+        final png = _createTestPng(width: 80, height: 110);
+        late List<ComicPage> pages;
+
+        await tester.runAsync(() async {
+          await initStorage(root: root.path);
+          await initConfigs(readerType: ReaderType.gallery);
+
+          final dlDir = Directory(
+            p.join(dataDir.path, 'downloads', '$comicId'),
+          );
+          await dlDir.create(recursive: true);
+
+          await db.insert('downloads', <String, Object?>{
+            'id': comicId,
+            'title': '60页离线性能测试',
+            'cover': '',
+            'cover_path': 'downloads/$comicId/cover.png',
+            'cover_download': 1,
+            'status': downloads_backend.downloadStatusSuccess,
+            'fetch_page': 1,
+            'page_count': pageCount,
+            'page_down': pageCount,
+            'deleting': 0,
+          });
+          for (var i = 0; i < pageCount; i++) {
+            final file = File(p.join(dlDir.path, 'p$i.png'));
+            await file.writeAsBytes(png, flush: true);
+            await db.insert('download_pages', <String, Object?>{
+              'comic_id': comicId,
+              'page_index': i,
+              'caption': '${i + 1}.png',
+              'url': 'https://img4.wnimg2.cfd/offline60/$i.png',
+              'path': 'downloads/$comicId/p$i.png',
+              'status': downloads_backend.downloadStatusSuccess,
+            });
+          }
+          final loaded = await offline_backend.loadOfflineDownloadPages(
+            comicId,
+          );
+          pages = loaded.pages;
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
+            home: ComicReaderScreen(
+              comic: ComicSimple(
+                id: comicId,
+                cover: offline_backend.buildOfflineDownloadCoverUri(comicId),
+                title: '60页离线性能测试',
+                favouriteId: 0,
+              ),
+              initRank: 0,
+              loadResult: () async => ComicPagesResult(pages: pages),
+            ),
+          ),
+        );
+        await _flushIo(tester);
+        await tester.pumpAndSettle();
+
+        // Reset SQLite query stats right before opening the thumbnail sheet.
+        offline_backend.resetOfflineResolverDebugStats();
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_bottom_page_jump_button')),
+        );
+        // Pump once to mount the sheet route before tiles finish async resolution.
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        var sheetRebuilds = 0;
+        var chromeRebuilds = 0;
+        var jumpInputRebuilds = 0;
+        final previousCallback = debugOnRebuildDirtyWidget;
+        debugOnRebuildDirtyWidget = (Element element, bool builtOnce) {
+          final widget = element.widget;
+          final typeName = widget.runtimeType.toString();
+          if (typeName == '_ReaderThumbnailGridSheet') {
+            sheetRebuilds += 1;
+          } else if (typeName == 'ReaderDarkSheetChrome') {
+            chromeRebuilds += 1;
+          } else if (widget.key ==
+              const ValueKey<String>('reader_page_jump_input')) {
+            jumpInputRebuilds += 1;
+          }
+        };
+
+        try {
+          await _pumpUntil(
+            tester,
+            () =>
+                find
+                    .descendant(
+                      of: find.byKey(
+                        const ValueKey<String>('reader_thumbnail_tile_0'),
+                      ),
+                      matching: find.byType(Image),
+                    )
+                    .evaluate()
+                    .isNotEmpty &&
+                find
+                    .descendant(
+                      of: find.byKey(
+                        const ValueKey<String>('reader_thumbnail_grid'),
+                      ),
+                      matching: find.byType(CircularProgressIndicator),
+                    )
+                    .evaluate()
+                    .isEmpty,
+          );
+          await tester.pumpAndSettle();
+
+          // Opening the sheet executed exactly 1 batch SQLite query for the comic.
+          expect(offline_backend.debugOfflinePageQueryCount, 1);
+
+          // Scroll through the 60-page grid to resolve later tiles.
+          final gridFinder = find.byKey(
+            const ValueKey<String>('reader_thumbnail_grid'),
+          );
+          for (var step = 0; step < 5; step++) {
+            await tester.drag(gridFinder, const Offset(0, -500));
+            await tester.pump();
+            await _pumpUntil(
+              tester,
+              () => find
+                  .descendant(
+                    of: gridFinder,
+                    matching: find.byType(CircularProgressIndicator),
+                  )
+                  .evaluate()
+                  .isEmpty,
+            );
+            await tester.pump(const Duration(milliseconds: 50));
+          }
+
+          // Scrolling across pages must execute 0 additional SQLite queries.
+          expect(offline_backend.debugOfflinePageQueryCount, 1);
+          // Tile completions must never rebuild the sheet chrome or jump TextField.
+          expect(sheetRebuilds, 0);
+          expect(chromeRebuilds, 0);
+          expect(jumpInputRebuilds, 0);
+        } finally {
+          debugOnRebuildDirtyWidget = previousCallback;
+        }
+
+        expect(tester.takeException(), isNull);
+        await unmountAndFlush(tester);
+      },
+    );
+
+    testWidgets(
+      'missing offline page renders retry affordance and manual retry revalidates without rebuilding sheet chrome',
+      (tester) async {
+        final root = await createTempRoot(tester, 'offline_retry_');
+        const comicId = 97204;
+        final png = _createTestPng(width: 80, height: 110);
+        late List<ComicPage> pages;
+        late File missingFile;
+
+        await tester.runAsync(() async {
+          await initStorage(root: root.path);
+          await initConfigs(readerType: ReaderType.gallery);
+
+          final dlDir = Directory(
+            p.join(dataDir.path, 'downloads', '$comicId'),
+          );
+          await dlDir.create(recursive: true);
+
+          await db.insert('downloads', <String, Object?>{
+            'id': comicId,
+            'title': '离线重试测试',
+            'cover': '',
+            'cover_path': 'downloads/$comicId/cover.png',
+            'cover_download': 1,
+            'status': downloads_backend.downloadStatusSuccess,
+            'fetch_page': 1,
+            'page_count': 4,
+            'page_down': 4,
+            'deleting': 0,
+          });
+          for (var i = 0; i < 4; i++) {
+            final file = File(p.join(dlDir.path, 'p$i.png'));
+            if (i == 1) {
+              missingFile = file;
+            } else {
+              await file.writeAsBytes(png, flush: true);
+            }
+            await db.insert('download_pages', <String, Object?>{
+              'comic_id': comicId,
+              'page_index': i,
+              'caption': '${i + 1}.png',
+              'url': 'https://img4.wnimg2.cfd/offline_retry/$i.png',
+              'path': 'downloads/$comicId/p$i.png',
+              'status': downloads_backend.downloadStatusSuccess,
+            });
+          }
+          final loaded = await offline_backend.loadOfflineDownloadPages(
+            comicId,
+          );
+          pages = loaded.pages;
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
+            home: ComicReaderScreen(
+              comic: ComicSimple(
+                id: comicId,
+                cover: offline_backend.buildOfflineDownloadCoverUri(comicId),
+                title: '离线重试测试',
+                favouriteId: 0,
+              ),
+              initRank: 0,
+              loadResult: () async => ComicPagesResult(pages: pages),
+            ),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find
+              .byKey(const ValueKey<String>('reader_bottom_page_jump_button'))
+              .evaluate()
+              .isNotEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_bottom_page_jump_button')),
+        );
+        await _pumpUntil(
+          tester,
+          () =>
+              find
+                  .byKey(const ValueKey<String>('reader_thumbnail_load_1'))
+                  .evaluate()
+                  .isNotEmpty &&
+              find
+                  .descendant(
+                    of: find.byKey(
+                      const ValueKey<String>('reader_thumbnail_tile_0'),
+                    ),
+                    matching: find.byType(Image),
+                  )
+                  .evaluate()
+                  .isNotEmpty &&
+              find
+                  .descendant(
+                    of: find.byKey(
+                      const ValueKey<String>('reader_thumbnail_grid'),
+                    ),
+                    matching: find.byType(CircularProgressIndicator),
+                  )
+                  .evaluate()
+                  .isEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(
+          find.byKey(const ValueKey<String>('reader_thumbnail_load_1')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey<String>('reader_thumbnail_tile_0')),
+            matching: find.byType(Image),
+          ),
+          findsOneWidget,
+        );
+
+        // Restore the missing file on disk and trigger manual retry on tile 1.
+        await tester.runAsync(() => missingFile.writeAsBytes(png, flush: true));
+
+        var chromeRebuilds = 0;
+        var jumpInputRebuilds = 0;
+        final previousCallback = debugOnRebuildDirtyWidget;
+        debugOnRebuildDirtyWidget = (Element element, bool builtOnce) {
+          final widget = element.widget;
+          if (widget.runtimeType.toString() == 'ReaderDarkSheetChrome') {
+            chromeRebuilds += 1;
+          } else if (widget.key ==
+              const ValueKey<String>('reader_page_jump_input')) {
+            jumpInputRebuilds += 1;
+          }
+        };
+
+        try {
+          await tester.tap(
+            find.byKey(const ValueKey<String>('reader_thumbnail_load_1')),
+          );
+          await _pumpUntil(
+            tester,
+            () => find
+                .descendant(
+                  of: find.byKey(
+                    const ValueKey<String>('reader_thumbnail_tile_1'),
+                  ),
+                  matching: find.byType(Image),
+                )
+                .evaluate()
+                .isNotEmpty,
+          );
+          await tester.pumpAndSettle();
+        } finally {
+          debugOnRebuildDirtyWidget = previousCallback;
+        }
+
+        expect(chromeRebuilds, 0);
+        expect(jumpInputRebuilds, 0);
+        expect(tester.takeException(), isNull);
+        await unmountAndFlush(tester);
+      },
+    );
   });
 }

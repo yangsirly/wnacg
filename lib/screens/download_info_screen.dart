@@ -24,6 +24,7 @@ import 'components/download_delete_dialog.dart';
 import 'components/download_live_sync_mixin.dart';
 import 'components/images.dart';
 import 'components/quick_resume.dart';
+import 'components/search_exclusion_template_sheet.dart';
 import 'exporting_screen.dart';
 
 const Key downloadInfoStatusBannerKey = Key('DOWNLOAD_INFO_STATUS_BANNER');
@@ -580,9 +581,14 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
     });
     try {
       final targetHost = host_config.activeHostOrNull() ?? info.host;
-      final repairFn =
-          widget._repairIntegrityForTest ?? methods.repairDownloadIntegrity;
-      final report = await repairFn(comicId, host: targetHost);
+      final repairForTest = widget._repairIntegrityForTest;
+      final report = repairForTest != null
+          ? await repairForTest(comicId, host: targetHost)
+          : await methods.repairDownloadIntegrity(
+              comicId,
+              host: targetHost,
+              report: _integrityReport,
+            );
       if (!mounted || comicId != widget.e.id) {
         return;
       }
@@ -1698,6 +1704,15 @@ class _DownloadInfoScreenState extends State<DownloadInfoScreen>
               builder: (BuildContext context) {
                 return BrowserScreen(tag: rawTag);
               },
+            ),
+          );
+        },
+        onAddToExclusionTemplate: (rawTag) {
+          unawaited(
+            showAddTagToExclusionTemplateDialog(
+              context,
+              tag: rawTag,
+              displayLabel: ccConvert(rawTag),
             ),
           );
         },

@@ -10,6 +10,7 @@ const _readerZoomDoubleTapPropertyName = "readerZoomDoubleTapScale";
 const readerScaleTypePropertyName = "readerScaleType";
 const readerZoomStartPropertyName = "readerZoomStart";
 const readerNavigatePanPropertyName = "readerNavigatePan";
+const readerLandscapeZoomPropertyName = "readerLandscapeZoom";
 
 enum ReaderScaleType {
   fitScreen,
@@ -31,6 +32,9 @@ final ValueNotifier<ReaderScaleType> readerScaleTypeNotifier =
 final ValueNotifier<ReaderZoomStart> readerZoomStartNotifier =
     ValueNotifier<ReaderZoomStart>(ReaderZoomStart.automatic);
 final ValueNotifier<bool> readerNavigatePanNotifier = ValueNotifier<bool>(true);
+final ValueNotifier<bool> readerLandscapeZoomNotifier = ValueNotifier<bool>(
+  true,
+);
 
 double get readerZoomMinScale => _readerZoomMinScale;
 double get readerZoomMaxScale => _readerZoomMaxScale;
@@ -38,6 +42,7 @@ double get readerZoomDoubleTapScale => _readerZoomDoubleTapScale;
 ReaderScaleType get currentReaderScaleType => readerScaleTypeNotifier.value;
 ReaderZoomStart get currentReaderZoomStart => readerZoomStartNotifier.value;
 bool get currentReaderNavigatePan => readerNavigatePanNotifier.value;
+bool get currentReaderLandscapeZoom => readerLandscapeZoomNotifier.value;
 
 String readerScaleTypeName(ReaderScaleType type) {
   switch (type) {
@@ -57,10 +62,15 @@ String readerScaleTypeName(ReaderScaleType type) {
 }
 
 /// Returns whether [type] uses [ReaderZoomStart] for initial pan alignment.
-/// `fitScreen` and `stretch` always show the full page and ignore zoom start.
-bool readerScaleTypeUsesZoomStart(ReaderScaleType type) {
+/// `fitScreen` uses zoom start only when [landscapeZoom] is enabled for wide
+/// spreads; `stretch` always fills the viewport and ignores zoom start.
+bool readerScaleTypeUsesZoomStart(
+  ReaderScaleType type, {
+  bool landscapeZoom = false,
+}) {
   switch (type) {
     case ReaderScaleType.fitScreen:
+      return landscapeZoom;
     case ReaderScaleType.stretch:
       return false;
     case ReaderScaleType.fitWidth:
@@ -139,6 +149,10 @@ Future<void> initReaderZoomScale() async {
     k: readerNavigatePanPropertyName,
   );
   readerNavigatePanNotifier.value = rawNavigatePan != 'false';
+  final rawLandscapeZoom = await methods.loadProperty(
+    k: readerLandscapeZoomPropertyName,
+  );
+  readerLandscapeZoomNotifier.value = rawLandscapeZoom != 'false';
 }
 
 Future<void> setReaderZoomMinScale(double value) async {
@@ -178,6 +192,11 @@ Future<void> setReaderZoomStart(ReaderZoomStart start) async {
 Future<void> setReaderNavigatePan(bool value) async {
   readerNavigatePanNotifier.value = value;
   await methods.saveProperty(k: readerNavigatePanPropertyName, v: '$value');
+}
+
+Future<void> setReaderLandscapeZoom(bool value) async {
+  readerLandscapeZoomNotifier.value = value;
+  await methods.saveProperty(k: readerLandscapeZoomPropertyName, v: '$value');
 }
 
 Future<void> chooseReaderScaleType(BuildContext context) async {
@@ -222,11 +241,15 @@ Widget readerZoomStartSetting() {
     animation: Listenable.merge(<Listenable>[
       readerScaleTypeNotifier,
       readerZoomStartNotifier,
+      readerLandscapeZoomNotifier,
     ]),
     builder: (BuildContext context, Widget? _) {
       final scaleType = readerScaleTypeNotifier.value;
       final zoomStart = readerZoomStartNotifier.value;
-      final enabled = readerScaleTypeUsesZoomStart(scaleType);
+      final enabled = readerScaleTypeUsesZoomStart(
+        scaleType,
+        landscapeZoom: readerLandscapeZoomNotifier.value,
+      );
       return ListTile(
         key: const ValueKey<String>('settings_reader_zoom_start'),
         enabled: enabled,
@@ -242,6 +265,23 @@ Widget readerZoomStartSetting() {
                 ],
               ),
         onTap: enabled ? () => chooseReaderZoomStart(context) : null,
+      );
+    },
+  );
+}
+
+Widget readerLandscapeZoomSetting() {
+  return ValueListenableBuilder<bool>(
+    valueListenable: readerLandscapeZoomNotifier,
+    builder: (BuildContext context, bool landscapeZoom, Widget? _) {
+      return SwitchListTile.adaptive(
+        key: const ValueKey<String>('settings_reader_landscape_zoom'),
+        title: const Text('宽图自动缩放'),
+        subtitle: const Text('在适应屏幕模式下，自动将宽图放大至视口高度并按缩放起始位置对齐'),
+        value: landscapeZoom,
+        onChanged: (value) async {
+          await setReaderLandscapeZoom(value);
+        },
       );
     },
   );
@@ -268,4 +308,5 @@ void resetReaderScaleConfigForTest() {
   readerScaleTypeNotifier.value = ReaderScaleType.fitScreen;
   readerZoomStartNotifier.value = ReaderZoomStart.automatic;
   readerNavigatePanNotifier.value = true;
+  readerLandscapeZoomNotifier.value = true;
 }

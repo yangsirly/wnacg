@@ -1,9 +1,14 @@
 import 'dart:convert' show jsonEncode, utf8;
 import 'dart:io';
 import 'dart:typed_data' show Uint8List;
+import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart'
+    show ColorFilterLayer, ContainerLayer, Layer;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
@@ -23,6 +28,7 @@ import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/no_reader_anime.dart';
 import 'package:wnacg/configs/reader_color_filter.dart';
 import 'package:wnacg/configs/reader_controller_type.dart';
+import 'package:wnacg/configs/reader_dim_overlay.dart';
 import 'package:wnacg/configs/reader_direction.dart';
 import 'package:wnacg/configs/reader_scroll_by_screen_percentage.dart';
 import 'package:wnacg/configs/reader_side_inset.dart';
@@ -137,6 +143,48 @@ Future<void> _pumpUntil(
 bool _noLoadingIconsInReader(WidgetTester tester) =>
     find.byIcon(Icons.downloading).evaluate().isEmpty;
 
+int _countColorFilterLayers(Layer? root) {
+  if (root == null) return 0;
+  var count = root is ColorFilterLayer ? 1 : 0;
+  if (root is ContainerLayer) {
+    var child = root.firstChild;
+    while (child != null) {
+      count += _countColorFilterLayers(child);
+      child = child.nextSibling;
+    }
+  }
+  return count;
+}
+
+Future<Uint8List> _renderFilteredPixels(
+  ui.Image source,
+  List<ColorFilter> filters,
+) async {
+  var current = source;
+  final intermediates = <ui.Image>[];
+  try {
+    for (final filter in filters) {
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder);
+      final paint = ui.Paint()..colorFilter = filter;
+      canvas.drawImage(current, ui.Offset.zero, paint);
+      final picture = recorder.endRecording();
+      final next = await picture.toImage(source.width, source.height);
+      picture.dispose();
+      intermediates.add(next);
+      current = next;
+    }
+    final byteData = await current.toByteData(
+      format: ui.ImageByteFormat.rawRgba,
+    );
+    return byteData!.buffer.asUint8List();
+  } finally {
+    for (final image in intermediates) {
+      image.dispose();
+    }
+  }
+}
+
 class _ColorFilterRebuildCounter {
   int comicReader = 0;
   int appBar = 0;
@@ -221,6 +269,8 @@ void main() {
     await initNoReaderAnime();
     await setNoReaderAnime(true);
     await initContentConvert();
+    await initReaderDimOverlay();
+    await setReaderDimOverlayEnabled(false);
     await initReaderColorFilter();
     await resetReaderColorFilters();
   }
@@ -579,5 +629,449 @@ void main() {
         },
       );
     }
+
+    for (final readerType in <ReaderType>[
+      ReaderType.gallery,
+      ReaderType.twoPageGallery,
+      ReaderType.webtoon,
+    ]) {
+      testWidgets(
+        '$readerType: combining preset and affine custom filter renders 1 ColorFilterLayer per visible page, while non-affine renders 2',
+        (tester) async {
+          final root = await createTempRoot(
+            tester,
+            'layer_count_${readerType.name}_',
+          );
+          final pages = await seedPages(
+            tester: tester,
+            root: root,
+            readerType: readerType,
+            direction: readerType == ReaderType.webtoon
+                ? ReaderDirection.topToBottom
+                : ReaderDirection.leftToRight,
+            pageCount: 6,
+          );
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: ThemeData.dark().copyWith(
+                platform: TargetPlatform.android,
+              ),
+              navigatorObservers: [routeObserver],
+              home: ComicReaderScreen(
+                comic: const ComicSimple(
+                  id: 93010,
+                  cover: 'https://img4.wnimg2.cfd/data/sc/cover.png',
+                  title: 'ColorFilterLayer Count Test',
+                  favouriteId: 0,
+                ),
+                initRank: 0,
+                loadResult: () async => ComicPagesResult(pages: pages),
+              ),
+            ),
+          );
+
+          await _pumpUntil(
+            tester,
+            () =>
+                find.byKey(_kBottomPageIndicatorKey).evaluate().isNotEmpty &&
+                find.byType(RawImage).evaluate().isNotEmpty &&
+                _noLoadingIconsInReader(tester),
+          );
+
+          final visiblePages = find.byType(RawImage).evaluate().length;
+          expect(visiblePages, greaterThanOrEqualTo(1));
+          expect(
+            _countColorFilterLayers(tester.binding.renderView.debugLayer),
+            0,
+          );
+
+          // Enable both preset (grayscale + warm) and custom RGBA filter.
+          await tester.runAsync(() async {
+            await setReaderFilterGrayscale(true);
+            await setReaderFilterWarm(true);
+            await commitReaderFilterWarmStrength(0.6);
+            await setReaderFilterCustomEnabled(true);
+            await commitReaderFilterCustomRgba(r: 220, g: 160, b: 100, a: 96);
+          });
+          await tester.pump();
+
+          for (final mode in const <ReaderCustomColorBlendMode>[
+            ReaderCustomColorBlendMode.srcOver,
+            ReaderCustomColorBlendMode.multiply,
+            ReaderCustomColorBlendMode.screen,
+          ]) {
+            await tester.runAsync(() => setReaderFilterCustomBlendMode(mode));
+            await tester.pump();
+            expect(
+              _countColorFilterLayers(tester.binding.renderView.debugLayer),
+              equals(visiblePages),
+              reason:
+                  '$readerType + ${mode.name} should compose into 1 ColorFilterLayer per visible page',
+            );
+          }
+
+          for (final mode in const <ReaderCustomColorBlendMode>[
+            ReaderCustomColorBlendMode.overlay,
+            ReaderCustomColorBlendMode.colorDodge,
+            ReaderCustomColorBlendMode.colorBurn,
+          ]) {
+            await tester.runAsync(() => setReaderFilterCustomBlendMode(mode));
+            await tester.pump();
+            expect(
+              _countColorFilterLayers(tester.binding.renderView.debugLayer),
+              equals(visiblePages * 2),
+              reason:
+                  '$readerType + ${mode.name} should fall back to 2 ColorFilterLayers per visible page',
+            );
+          }
+
+          await tester.runAsync(() => resetReaderColorFilters());
+          await tester.pump();
+          expect(
+            _countColorFilterLayers(tester.binding.renderView.debugLayer),
+            0,
+          );
+          expect(tester.takeException(), isNull);
+          await unmountAndFlush(tester);
+        },
+      );
+    }
+
+    test(
+      'single-pass affine matrix output matches two-pass output within 1 LSB across all 12 preset x affine combinations',
+      () async {
+        // Build an 8x8 opaque RGBA image spanning dark, mid, bright, and saturated colors.
+        const width = 8;
+        const height = 8;
+        final rgba = Uint8List(width * height * 4);
+        for (var y = 0; y < height; y++) {
+          for (var x = 0; x < width; x++) {
+            final offset = (y * width + x) * 4;
+            rgba[offset + 0] = (x * 36).clamp(0, 255);
+            rgba[offset + 1] = (y * 36).clamp(0, 255);
+            rgba[offset + 2] = ((x + y) * 18).clamp(0, 255);
+            rgba[offset + 3] = 255;
+          }
+        }
+        final buffer = await ui.ImmutableBuffer.fromUint8List(rgba);
+        final descriptor = ui.ImageDescriptor.raw(
+          buffer,
+          width: width,
+          height: height,
+          pixelFormat: ui.PixelFormat.rgba8888,
+        );
+        final codec = await descriptor.instantiateCodec();
+        final frame = await codec.getNextFrame();
+        final sourceImage = frame.image;
+        codec.dispose();
+        descriptor.dispose();
+        buffer.dispose();
+
+        final presets =
+            <
+              ({
+                String name,
+                bool grayscale,
+                bool invert,
+                bool warm,
+                double warmStrength,
+              })
+            >[
+              (
+                name: 'grayscale',
+                grayscale: true,
+                invert: false,
+                warm: false,
+                warmStrength: 0.0,
+              ),
+              (
+                name: 'invert',
+                grayscale: false,
+                invert: true,
+                warm: false,
+                warmStrength: 0.0,
+              ),
+              (
+                name: 'warm',
+                grayscale: false,
+                invert: false,
+                warm: true,
+                warmStrength: 0.65,
+              ),
+              (
+                name: 'grayscale+invert+warm',
+                grayscale: true,
+                invert: true,
+                warm: true,
+                warmStrength: 0.50,
+              ),
+            ];
+        const affineModes = <ReaderCustomColorBlendMode>[
+          ReaderCustomColorBlendMode.srcOver,
+          ReaderCustomColorBlendMode.multiply,
+          ReaderCustomColorBlendMode.screen,
+        ];
+
+        try {
+          for (final preset in presets) {
+            for (final mode in affineModes) {
+              final singlePassFilters = resolveReaderPageColorFilters(
+                grayscale: preset.grayscale,
+                invert: preset.invert,
+                warm: preset.warm,
+                warmStrength: preset.warmStrength,
+                customEnabled: true,
+                r: 235,
+                g: 180,
+                b: 115,
+                a: 110,
+                blendMode: mode,
+              );
+              expect(
+                singlePassFilters,
+                hasLength(1),
+                reason: '${preset.name} + ${mode.name} must compose to 1 pass',
+              );
+
+              final presetFilter = resolveReaderPageColorFilter(
+                grayscale: preset.grayscale,
+                invert: preset.invert,
+                warm: preset.warm,
+                warmStrength: preset.warmStrength,
+              )!;
+              final customFilter = resolveReaderPageCustomColorFilter(
+                enabled: true,
+                r: 235,
+                g: 180,
+                b: 115,
+                a: 110,
+                blendMode: mode,
+              )!;
+
+              final singlePixels = await _renderFilteredPixels(
+                sourceImage,
+                singlePassFilters,
+              );
+              final twoPassPixels = await _renderFilteredPixels(
+                sourceImage,
+                <ColorFilter>[presetFilter, customFilter],
+              );
+
+              var maxDiff = 0;
+              for (var i = 0; i < singlePixels.length; i++) {
+                final diff = (singlePixels[i] - twoPassPixels[i]).abs();
+                if (diff > maxDiff) maxDiff = diff;
+              }
+              expect(
+                maxDiff,
+                lessThanOrEqualTo(1),
+                reason:
+                    '${preset.name} + ${mode.name} exceeded 1 LSB tolerance (maxDiff=$maxDiff)',
+              );
+            }
+          }
+        } finally {
+          sourceImage.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      '_SettingPanel: 20 RGBA slider ticks and other display/layout slider ticks trigger 0 _SettingPanel rebuilds',
+      (tester) async {
+        final root = await createTempRoot(tester, 'setting_panel_scope_');
+        final pages = await seedPages(
+          tester: tester,
+          root: root,
+          readerType: ReaderType.gallery,
+          direction: ReaderDirection.leftToRight,
+          pageCount: 4,
+        );
+
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        try {
+          await tester.runAsync(() async {
+            await setReaderFilterCustomEnabled(true);
+            await setReaderFilterWarm(true);
+            await setReaderDimOverlayEnabled(true);
+            await setReaderCustomBrightnessEnabled(true);
+          });
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: ThemeData.dark().copyWith(
+                platform: TargetPlatform.android,
+              ),
+              navigatorObservers: [routeObserver],
+              home: ComicReaderScreen(
+                comic: const ComicSimple(
+                  id: 93011,
+                  cover: 'https://img4.wnimg2.cfd/data/sc/cover.png',
+                  title: 'SettingPanel Slider Scope Test',
+                  favouriteId: 0,
+                ),
+                initRank: 0,
+                fullScreenOnInit: false,
+                loadResult: () async => ComicPagesResult(pages: pages),
+              ),
+            ),
+          );
+
+          await _pumpUntil(
+            tester,
+            () =>
+                find.byTooltip('更多').evaluate().isNotEmpty &&
+                find.byType(RawImage).evaluate().isNotEmpty,
+          );
+          await tester.pumpAndSettle();
+
+          // Open settings sheet.
+          await tester.tap(find.byTooltip('更多'));
+          await tester.pumpAndSettle();
+
+          // Switch to Display tab.
+          await tester.tap(
+            find.byKey(const ValueKey<String>('reader_setting_tab_display')),
+          );
+          await tester.pumpAndSettle();
+
+          final settingsScrollable = find
+              .descendant(
+                of: find.byType(ListView),
+                matching: find.byType(Scrollable),
+              )
+              .last;
+
+          Future<void> scrollTo(Finder target, {double delta = 180}) async {
+            await tester.scrollUntilVisible(
+              target,
+              delta,
+              scrollable: settingsScrollable,
+              maxScrolls: 25,
+            );
+            await tester.pumpAndSettle();
+          }
+
+          final rSliderFinder = find.byKey(
+            const ValueKey<String>('reader_custom_color_filter_r'),
+          );
+          await scrollTo(rSliderFinder);
+
+          var settingPanelRebuilds = 0;
+          final previousCallback = debugOnRebuildDirtyWidget;
+          debugOnRebuildDirtyWidget = (Element element, bool builtOnce) {
+            if (element.widget.runtimeType.toString() == '_SettingPanel') {
+              settingPanelRebuilds += 1;
+            }
+          };
+
+          try {
+            final rSlider = tester.widget<Slider>(rSliderFinder);
+            final gSlider = tester.widget<Slider>(
+              find.byKey(
+                const ValueKey<String>('reader_custom_color_filter_g'),
+              ),
+            );
+            final bSlider = tester.widget<Slider>(
+              find.byKey(
+                const ValueKey<String>('reader_custom_color_filter_b'),
+              ),
+            );
+            final aSlider = tester.widget<Slider>(
+              find.byKey(
+                const ValueKey<String>('reader_custom_color_filter_a'),
+              ),
+            );
+
+            for (var tick = 1; tick <= 20; tick++) {
+              rSlider.onChanged?.call((tick * 12).clamp(0, 255).toDouble());
+              gSlider.onChanged?.call(
+                (255 - tick * 5).clamp(0, 255).toDouble(),
+              );
+              bSlider.onChanged?.call((tick * 9).clamp(0, 255).toDouble());
+              aSlider.onChanged?.call((10 + tick * 6).clamp(1, 255).toDouble());
+              await tester.pump();
+            }
+
+            expect(settingPanelRebuilds, equals(0));
+            expect(
+              tester
+                  .widget<Text>(
+                    find.byKey(
+                      const ValueKey<String>(
+                        'reader_custom_color_filter_summary',
+                      ),
+                    ),
+                  )
+                  .data,
+              equals('RGBA(240, 155, 180, 130)'),
+            );
+
+            // Dragging alpha to 0 and warm strength to 0 updates reader_color_filter_none chip
+            // without rebuilding _SettingPanel.
+            aSlider.onChanged?.call(0.0);
+            previewReaderFilterWarmStrength(0.0);
+            await tester.pump();
+            expect(settingPanelRebuilds, equals(0));
+
+            await scrollTo(
+              find.byKey(const ValueKey<String>('reader_color_filter_none')),
+              delta: -180,
+            );
+            expect(
+              tester
+                  .widget<FilterChip>(
+                    find.byKey(
+                      const ValueKey<String>('reader_color_filter_none'),
+                    ),
+                  )
+                  .selected,
+              isTrue,
+            );
+            expect(settingPanelRebuilds, equals(0));
+
+            // Warm strength slider tick also causes 0 _SettingPanel rebuilds.
+            await scrollTo(
+              find.byKey(
+                const ValueKey<String>('reader_setting_warm_strength_slider'),
+              ),
+            );
+            final warmSlider = tester.widget<Slider>(
+              find.descendant(
+                of: find.byKey(
+                  const ValueKey<String>('reader_setting_warm_strength_slider'),
+                ),
+                matching: find.byType(Slider),
+              ),
+            );
+            warmSlider.onChanged?.call(0.5);
+            await tester.pump();
+            await scrollTo(
+              find.byKey(const ValueKey<String>('reader_color_filter_none')),
+              delta: -180,
+            );
+            expect(
+              tester
+                  .widget<FilterChip>(
+                    find.byKey(
+                      const ValueKey<String>('reader_color_filter_none'),
+                    ),
+                  )
+                  .selected,
+              isFalse,
+            );
+            expect(settingPanelRebuilds, equals(0));
+          } finally {
+            debugOnRebuildDirtyWidget = previousCallback;
+          }
+
+          expect(tester.takeException(), isNull);
+          await unmountAndFlush(tester);
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
+      },
+    );
   });
 }

@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:wnacg/backend/account.dart' as account;
-import 'package:wnacg/backend/home.dart' as home_backend;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
@@ -21,12 +20,12 @@ typedef FeedCreatorObserver = Future<void> Function(List<ComicSimple> comics);
 typedef FeedRuleLoader =
     Future<DiscoverRuleSet> Function(DiscoverSource source);
 
-/// Coordinates passive Creator Watch observation, Discover + bridged Reading
-/// Preferences exclusion loading, `discoverFilterMetadata` synchronization, and
-/// `filterLoadedFeed()` application for Home feed personalization.
+/// Coordinates passive Creator Watch observation (`observeHomeComics`) and
+/// shared Discover + bridged Reading Preferences dependency accessors for
+/// `HomeScreen`'s `FeedExclusionController`.
 ///
 /// Local-only: performs zero network requests and enforces origin, account
-/// scope, and caller freshness boundaries across every async step.
+/// scope, and caller freshness boundaries before triggering observation.
 class FeedPersonalizationCoordinator {
   final FeedCreatorObserver _observeCreators;
   final bool Function() _discoverFeedExclusionsEnabledReader;
@@ -127,223 +126,6 @@ class FeedPersonalizationCoordinator {
         () => _observeCreators(comics),
       ).catchError((Object _) {}),
     );
-  }
-
-  /// Runs passive Creator Watch observation and cross-source exclusion
-  /// filtering for a fetched [home_backend.HomePageResult], filtering each
-  /// [home_backend.HomeSection] item list and omitting any section whose
-  /// visible items become empty.
-  Future<home_backend.HomePageResult> personalizeHomePage({
-    required String origin,
-    required home_backend.HomePageResult pageResult,
-    required bool Function() isStillCurrent,
-  }) async {
-    final allComics = <ComicSimple>[
-      for (final section in pageResult.sections)
-        for (final item in section.items) item.comic,
-    ];
-    if (allComics.isEmpty) {
-      return pageResult;
-    }
-
-    final visibleComics = await _personalizeComics(
-      origin: origin,
-      comics: allComics,
-      isStillCurrent: isStillCurrent,
-    );
-
-    if (identical(visibleComics, allComics)) {
-      return pageResult;
-    }
-
-    final visibleIds = <int>{
-      for (final comic in visibleComics)
-        if (comic.id > 0) comic.id,
-    };
-    final visibleUnknownIdComics = <ComicSimple>{
-      for (final comic in visibleComics)
-        if (comic.id <= 0) comic,
-    };
-
-    final filteredSections = <home_backend.HomeSection>[];
-    for (final section in pageResult.sections) {
-      final visibleItems = <home_backend.HomeComicItem>[
-        for (final item in section.items)
-          if (item.comic.id > 0
-              ? visibleIds.contains(item.comic.id)
-              : visibleUnknownIdComics.contains(item.comic))
-            item,
-      ];
-      if (visibleItems.isEmpty) {
-        continue;
-      }
-      filteredSections.add(
-        home_backend.HomeSection(
-          id: section.id,
-          title: section.title,
-          morePath: section.morePath,
-          cateId: section.cateId,
-          items: List<home_backend.HomeComicItem>.unmodifiable(visibleItems),
-        ),
-      );
-    }
-
-    return home_backend.HomePageResult(
-      sections: List<home_backend.HomeSection>.unmodifiable(filteredSections),
-      sourceUri: pageResult.sourceUri,
-    );
-  }
-
-  Future<List<ComicSimple>> _personalizeComics({
-    required String origin,
-    required List<ComicSimple> comics,
-    required bool Function() isStillCurrent,
-  }) async {
-    final normalizedOrigin = normalizeDiscoverOrigin(origin);
-    final scopeBefore = _accountScopeReader();
-    final fresh = _isScopeCurrent(
-      expectedOrigin: normalizedOrigin,
-      expectedAccountScope: scopeBefore,
-      isStillCurrent: isStillCurrent,
-    );
-    if (!fresh) {
-      return comics;
-    }
-    if (comics.isNotEmpty) {
-      unawaited(
-        Future<void>.sync(
-          () => _observeCreators(comics),
-        ).catchError((Object _) {}),
-      );
-    }
-
-    final perSourceRules = <DiscoverSource, DiscoverRuleSet>{};
-    late final BridgedRecommendPreferences bridged;
-    if (_discoverFeedExclusionsEnabledReader()) {
-      final sourceFutures = <Future<DiscoverRuleSet>>[
-        for (final source in DiscoverSource.values)
-          Future<DiscoverRuleSet>.sync(
-            () => _loadSourceRules(source),
-          ).catchError((Object _) => DiscoverRuleSet.empty),
-      ];
-      final bridgedFuture = _loadBridgedPreferences();
-      final results = await Future.wait<Object>(<Future<Object>>[
-        bridgedFuture,
-        ...sourceFutures,
-      ]);
-      bridged = results[0] as BridgedRecommendPreferences;
-      for (var i = 0; i < DiscoverSource.values.length; i++) {
-        perSourceRules[DiscoverSource.values[i]] =
-            results[i + 1] as DiscoverRuleSet;
-      }
-    } else {
-      for (final source in DiscoverSource.values) {
-        perSourceRules[source] = DiscoverRuleSet.empty;
-      }
-      bridged = await _loadBridgedPreferences();
-    }
-    if (!_isScopeCurrent(
-      expectedOrigin: normalizedOrigin,
-      expectedAccountScope: scopeBefore,
-      isStillCurrent: isStillCurrent,
-    )) {
-      return comics;
-    }
-
-    final discoverActive = _discoverFeedExclusionsEnabledReader();
-    final effectivePerSource = <DiscoverSource, DiscoverRuleSet>{};
-    for (final source in DiscoverSource.values) {
-      final effective = discoverActive
-          ? (perSourceRules[source] ?? DiscoverRuleSet.empty)
-          : DiscoverRuleSet.empty;
-      effectivePerSource[source] = effective;
-      _metadataIndex.setRules(source, effective);
-    }
-    _metadataIndex.setBridgedNeedsMetadata(bridged.needsTagMetadata);
-
-    final combinedRules = _combineRules(effectivePerSource);
-    final exclusionsActive =
-        (discoverActive && combinedRules.hasExcludes) || bridged.hasExclusions;
-    if (!exclusionsActive) {
-      return comics;
-    }
-
-    final exclusions = buildFeedExclusionRuleSet(
-      rules: combinedRules,
-      bridgedPreferences: bridged,
-    );
-    if (comics.isEmpty || !exclusions.hasExcludes) {
-      return comics;
-    }
-
-    final items = <DiscoverLoadedItem>[
-      for (final comic in comics)
-        DiscoverLoadedItem(
-          origin: origin,
-          source: DiscoverSource.updates,
-          channelKey: 'home',
-          channelLabel: '首页',
-          page: 1,
-          comic: comic,
-        ),
-    ];
-
-    final matcherFuture = _ensureMatcherLoaded();
-    final metadataFuture = loadDiscoverFilterMetadata(
-      enabled: true,
-      origin: origin,
-      items: items,
-      rules: exclusions,
-      index: _metadataIndex,
-      tagCache: _tagCache,
-    );
-    final results = await Future.wait<Object>(<Future<Object>>[
-      matcherFuture,
-      metadataFuture,
-    ]);
-    if (!_isScopeCurrent(
-      expectedOrigin: normalizedOrigin,
-      expectedAccountScope: scopeBefore,
-      isStillCurrent: isStillCurrent,
-    )) {
-      return comics;
-    }
-
-    final matcher = results[0] as DiscoverTextMatcher;
-    final metadata = results[1] as Map<String, DiscoverDetailMetadata>;
-    final evaluation = evaluateLoadedFeedExclusionsSync(
-      origin: origin,
-      source: DiscoverSource.updates,
-      comics: comics,
-      exclusions: exclusions,
-      matcher: matcher,
-      metadata: metadata,
-      channelKey: 'home',
-      channelLabel: '首页',
-      page: 1,
-    );
-
-    return List<ComicSimple>.unmodifiable(<ComicSimple>[
-      for (final comic in comics)
-        if (!evaluation.isExcluded(comic)) comic,
-    ]);
-  }
-
-  DiscoverRuleSet _combineRules(
-    Map<DiscoverSource, DiscoverRuleSet> perSource,
-  ) {
-    final merged = <DiscoverRule>[];
-    for (final source in DiscoverSource.values) {
-      final ruleSet = perSource[source] ?? DiscoverRuleSet.empty;
-      for (final rule in ruleSet.rules) {
-        if (rule.kind != DiscoverRuleKind.exclude &&
-            rule.kind != DiscoverRuleKind.keepException) {
-          continue;
-        }
-        merged.add(rule.copyWith(id: '${source.id}:${rule.id}'));
-      }
-    }
-    return DiscoverRuleSet(merged);
   }
 }
 

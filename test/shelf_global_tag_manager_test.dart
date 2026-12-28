@@ -8,6 +8,8 @@ import 'package:wnacg/lab/shelf/shelf_repository.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
 
+import 'support/shelf_fakes.dart';
+
 class _CountingKvStore implements ShelfKvStore {
   final Map<String, String> data = <String, String>{};
   int writeCount = 0;
@@ -22,15 +24,16 @@ class _CountingKvStore implements ShelfKvStore {
   }
 }
 
-class _GlobalTagFakeRepository
-    implements ShelfRepository, GlobalTagShelfRepository {
+class _GlobalTagFakeRepository extends FakeShelfRepository {
   final List<ShelfDownloadRecord> downloads;
+  final ShelfKvStore kv;
   final ShelfMarkerStore store;
   final Map<int, ShelfMarker>? _initialMarkers;
   bool _seeded = false;
 
   _GlobalTagFakeRepository({
     required this.downloads,
+    required this.kv,
     required this.store,
     Map<int, ShelfMarker>? initialMarkers,
   }) : _initialMarkers = initialMarkers;
@@ -40,16 +43,17 @@ class _GlobalTagFakeRepository
     _seeded = true;
     final seed = _initialMarkers;
     if (seed != null && seed.isNotEmpty) {
-      await store.saveMarkers(seed);
+      await seedShelfMarkers(kv, seed);
     }
   }
 
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     await _ensureSeeded();
-    final markers = await store.loadMarkers();
+    final markers = (await store.inspectMarkers()).markers;
     return ShelfSnapshot(
       histories: const <ShelfHistoryRecord>[],
       downloads: downloads,
@@ -213,7 +217,7 @@ void main() {
     test(
       'renameTagGlobally updates all affected comics atomically with case-insensitive dedup',
       () async {
-        await store.saveMarkers(<int, ShelfMarker>{
+        await seedShelfMarkers(kv, <int, ShelfMarker>{
           1: const ShelfMarker(
             readLater: true,
             tags: <String>['OldTag', 'Keep'],
@@ -245,7 +249,7 @@ void main() {
     test(
       'mergeTags folds source into target across comics without duplicating',
       () async {
-        await store.saveMarkers(<int, ShelfMarker>{
+        await seedShelfMarkers(kv, <int, ShelfMarker>{
           1: const ShelfMarker(
             readLater: true,
             tags: <String>['短篇', '画风好'],
@@ -271,7 +275,7 @@ void main() {
     test(
       'deleteTagGlobally removes tag, drops empty markers, and preserves readLater',
       () async {
-        await store.saveMarkers(<int, ShelfMarker>{
+        await seedShelfMarkers(kv, <int, ShelfMarker>{
           1: const ShelfMarker(
             readLater: true,
             tags: <String>['临时'],
@@ -338,6 +342,7 @@ void main() {
             _dl(2, '作品二'),
             _dl(3, '作品三'),
           ],
+          kv: kv,
           store: store,
           initialMarkers: const <int, ShelfMarker>{
             1: ShelfMarker(
@@ -383,7 +388,7 @@ void main() {
         await tester.tap(find.text('保存'));
         await tester.pumpAndSettle();
 
-        final afterRename = await store.loadMarkers();
+        final afterRename = (await store.inspectMarkers()).markers;
         expect(afterRename[1]?.tags, contains('精选纯爱'));
         expect(afterRename[2]?.tags, equals(<String>['精选纯爱']));
 
@@ -398,7 +403,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final afterMerge = await store.loadMarkers();
+        final afterMerge = (await store.inspectMarkers()).markers;
         expect(afterMerge[1]?.tags, equals(<String>['精选纯爱']));
         expect(afterMerge[1]?.readLater, isTrue);
 
@@ -409,7 +414,7 @@ void main() {
         await tester.tap(find.byKey(shelfManageTagConfirmDeleteKey));
         await tester.pumpAndSettle();
 
-        final afterDelete = await store.loadMarkers();
+        final afterDelete = (await store.inspectMarkers()).markers;
         expect(afterDelete.containsKey(3), isFalse);
       },
     );

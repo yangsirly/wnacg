@@ -17,6 +17,7 @@ import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/configs/auto_clean.dart';
 import 'package:wnacg/configs/login_state.dart' as login_state;
+import 'package:wnacg/configs/view_log_clean.dart';
 import 'package:wnacg/screens/app_screen.dart';
 import 'package:wnacg/screens/components/quick_resume.dart';
 import 'package:wnacg/screens/home_screen.dart';
@@ -615,6 +616,199 @@ void main() {
       await storage.closeStorage();
       releaseB.complete();
       expect(await sweepB, isFalse);
+    },
+  );
+
+  test(
+    'viewLog_clean = "0" keeps expired view_log rows and reader_position keys while corrupt values fall back to 30 days',
+    () async {
+      final root = await createTempRoot('view_log_never_');
+      await storage.initStorage(root: root.path);
+      await storage.writeProperty('viewLog_clean', '0');
+
+      final realNowMs = DateTime.now().millisecondsSinceEpoch;
+      await storage.db.insert('view_log', <String, Object?>{
+        'comic_id': 3001,
+        'title': 'Ancient History',
+        'cover': 'https://img4.wnimg2.cfd/d01/ancient.jpg',
+        'favourite_id': 0,
+        'last_page': 12,
+        'viewed_at': realNowMs - const Duration(days: 400).inMilliseconds,
+      });
+      await storage.writeProperty('reader_position:3001', '12');
+
+      await initViewLogClean();
+      expect(viewLogClean, '0');
+
+      final viewed = await history.hasViewLogs(<int>[3001]);
+      expect(viewed['3001'], isTrue);
+      expect(await storage.readProperty('reader_position:3001'), '12');
+
+      // Reloading corrupt/negative values falls back to 30 days.
+      await storage.writeProperty('viewLog_clean', 'invalid');
+      await reloadViewLogCleanConfig();
+      expect(viewLogClean, '${1000 * 3600 * 24 * 30}');
+
+      await storage.writeProperty('viewLog_clean', '-10');
+      await reloadViewLogCleanConfig();
+      expect(viewLogClean, '${1000 * 3600 * 24 * 30}');
+    },
+  );
+
+  test(
+    'auto_clean = "0" disables read-time expiry and startup sweeps while keeping LRU maxCacheBytes active, and switching to 7d triggers cleanup',
+    () async {
+      final root = await createTempRoot('auto_clean_never_');
+      await storage.initStorage(root: root.path);
+      cache.configureImageCacheForTest(maxCacheBytes: 2 * _pngBytes.length);
+      await storage.writeProperty('auto_clean', '0');
+
+      final cacheDir = Directory(
+        p.join(storage.dataDir.path, cache.imageCacheDirName),
+      );
+      await cacheDir.create(recursive: true);
+
+      final veryOld = await seedCacheEntry(
+        cacheDir: cacheDir,
+        name: 'very_old',
+        timestamp: fakeNow.subtract(const Duration(days: 500)),
+      );
+
+      await initAutoCleanConfig();
+      expect(autoClean, '0');
+
+      // Zero directory listings when startup cleanup runs with Never.
+      final counted = _CountedDirectory(cacheDir);
+      final outer = Zone.current;
+      await IOOverrides.runZoned(
+        () async {
+          expect(await runStartupAutoCleanIfDue(), isFalse);
+          expect(await runStartupAutoCleanIfDue(force: true), isFalse);
+          expect(counted.listings, 0);
+        },
+        createDirectory: (path) => p.normalize(path) == cacheDir.path
+            ? counted
+            : outer.run(() => Directory(path)),
+      );
+
+      // 500-day-old file still hits disk cache offline when Never is active.
+      final hit = await cache.cacheImage(host: _siteHost, url: veryOld.url);
+      expect(hit.localPath, veryOld.dataFile.path);
+      expect(imageRequests, isEmpty);
+
+      // LRU disk limit (2 * _pngBytes.length) still bounds disk usage.
+      fakeNow = fakeNow.add(const Duration(seconds: 2));
+      final second = await cache.cacheImage(
+        host: _siteHost,
+        url: 'https://img4.wnimg2.cfd/d01/lru_2.png',
+      );
+      fakeNow = fakeNow.add(const Duration(seconds: 2));
+      final third = await cache.cacheImage(
+        host: _siteHost,
+        url: 'https://img4.wnimg2.cfd/d01/lru_3.png',
+      );
+      expect(await File(second.localPath).exists(), isTrue);
+      expect(await File(third.localPath).exists(), isTrue);
+      expect(await veryOld.dataFile.exists(), isFalse);
+
+      // Seed a 10-day-old file + a fresh cooldown stamp, then switch from Never
+      // ("0") to 7 days: cooldown must clear and expired file must be swept.
+      final expiredAfterSwitch = await seedCacheEntry(
+        cacheDir: cacheDir,
+        name: 'switch_target',
+        timestamp: fakeNow.subtract(const Duration(days: 10)),
+      );
+      await storage.writeProperty(
+        'auto_clean_last_at',
+        '${fakeNow.millisecondsSinceEpoch}',
+      );
+
+      await applyAutoCleanSetting(
+        '$_sevenDaysMs',
+        triggerCleanupIfShortened: false,
+      );
+      expect(autoClean, '$_sevenDaysMs');
+      expect(await storage.readProperty('auto_clean_last_at'), isEmpty);
+
+      // Read-time expiry is active immediately after switching to 7 days.
+      imageHandler = (uri) {
+        imageRequests.add(uri);
+        throw SocketException('Offline: $uri');
+      };
+      await expectLater(
+        cache.cacheImage(host: _siteHost, url: expiredAfterSwitch.url),
+        throwsA(isA<cache.ImageCacheException>()),
+      );
+      expect(await runStartupAutoCleanIfDue(), isTrue);
+      expect(await expiredAfterSwitch.dataFile.exists(), isFalse);
+    },
+  );
+
+  test(
+    'switching auto_clean to "0" cancels an in-flight startup sweep',
+    () async {
+      final root = await createTempRoot('switch_to_never_cancel_');
+      await storage.initStorage(root: root.path);
+      await storage.writeProperty('auto_clean', '$_sevenDaysMs');
+
+      final cacheDir = Directory(
+        p.join(storage.dataDir.path, cache.imageCacheDirName),
+      );
+      await cacheDir.create(recursive: true);
+      for (var i = 0; i < 4; i++) {
+        await seedCacheEntry(
+          cacheDir: cacheDir,
+          name: 'cancel_never_$i',
+          timestamp: fakeNow.subtract(const Duration(days: 10)),
+        );
+      }
+
+      final reach = Completer<void>();
+      final release = Completer<void>();
+      cache.configureImageCacheForTest(
+        onStartupCleanBatchForTest: (batchIndex) async {
+          if (batchIndex == 1 && !reach.isCompleted) {
+            reach.complete();
+            await release.future;
+          }
+        },
+      );
+
+      await initAutoCleanConfig();
+      final sweep = runStartupAutoCleanIfDue(batchSize: 2);
+      await reach.future;
+      await applyAutoCleanSetting('0');
+      release.complete();
+      expect(await sweep, isFalse);
+      expect(autoClean, '0');
+    },
+  );
+
+  testWidgets(
+    'chooseAutoClean dialog displays Never option and cache-limit helper note',
+    (tester) async {
+      late Directory root;
+      await tester.runAsync<void>(() async {
+        root = await createTempRoot('choose_auto_clean_ui_');
+        await storage.initStorage(root: root.path);
+        await storage.writeProperty('auto_clean', '0');
+        await initAutoCleanConfig();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: autoCleanSetting())),
+      );
+      expect(find.text('图片缓存自动清理'), findsOneWidget);
+      expect(find.text('永不自动清理'), findsOneWidget);
+
+      await tester.tap(find.text('图片缓存自动清理'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('永不自动清理'), findsWidgets);
+      expect(find.text('选择“永不自动清理”后，图片缓存仍受上方图片缓存上限控制'), findsOneWidget);
+
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
     },
   );
 }

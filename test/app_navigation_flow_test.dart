@@ -929,7 +929,10 @@ void main() {
             (request) => request.url.path == numericFolderPath,
           );
           expect(find.byKey(favouritePartitionSelectorKey), findsOneWidget);
-          expect(find.byKey(favouritePartitionManageButtonKey), findsNothing);
+          expect(
+            find.byKey(const Key('FAVOURITE_PARTITION_MANAGE_BUTTON')),
+            findsNothing,
+          );
           expect(
             find.descendant(of: selector, matching: find.text('全部')),
             findsOneWidget,

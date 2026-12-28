@@ -929,13 +929,11 @@ class AiFeatureStatus {
 /// fell back to the original image due to a URL security-policy failure.
 @immutable
 class AiColorCdnFallback {
-  final List<String> untrustedHosts;
   final bool hasUnsafeUrl;
   final int blockedPages;
   final int totalColorPages;
 
   const AiColorCdnFallback({
-    this.untrustedHosts = const <String>[],
     this.hasUnsafeUrl = false,
     this.blockedPages = 0,
     this.totalColorPages = 0,
@@ -954,19 +952,8 @@ class AiColorCdnFallback {
   }
 
   AiColorCdnFallback mergeRuntimeBlock(AiColorImageUrlCheck check) {
-    final hosts = <String>{...untrustedHosts};
-    var unsafe = hasUnsafeUrl;
-    if (check.blockReason == AiColorImageBlockReason.untrustedCdnHost &&
-        check.host != null &&
-        check.host!.isNotEmpty) {
-      hosts.add(check.host!);
-    } else {
-      unsafe = true;
-    }
-    final sorted = hosts.toList()..sort();
     return AiColorCdnFallback(
-      untrustedHosts: List<String>.unmodifiable(sorted),
-      hasUnsafeUrl: unsafe,
+      hasUnsafeUrl: true,
       blockedPages: blockedPages,
       totalColorPages: totalColorPages,
     );
@@ -977,18 +964,12 @@ class AiColorCdnFallback {
       identical(this, other) ||
       other is AiColorCdnFallback &&
           runtimeType == other.runtimeType &&
-          listEquals(untrustedHosts, other.untrustedHosts) &&
           hasUnsafeUrl == other.hasUnsafeUrl &&
           blockedPages == other.blockedPages &&
           totalColorPages == other.totalColorPages;
 
   @override
-  int get hashCode => Object.hash(
-    Object.hashAll(untrustedHosts),
-    hasUnsafeUrl,
-    blockedPages,
-    totalColorPages,
-  );
+  int get hashCode => Object.hash(hasUnsafeUrl, blockedPages, totalColorPages);
 }
 
 /// Failures of an existing result, never an indication to generate a new one.
@@ -2806,7 +2787,6 @@ class _AiReaderController extends ChangeNotifier {
 
   AiColorCdnFallback? _evaluateColorPagesFallback(Map<String, String> pages) {
     final siteHost = _siteHostFn();
-    final untrustedHosts = <String>{};
     var hasUnsafeUrl = false;
     var blockedPages = 0;
 
@@ -2814,28 +2794,19 @@ class _AiReaderController extends ChangeNotifier {
       final check = validateAiColorImageUrl(url, siteHost: siteHost);
       if (!check.allowed) {
         blockedPages++;
-        if (check.blockReason == AiColorImageBlockReason.untrustedCdnHost &&
-            check.host != null &&
-            check.host!.isNotEmpty) {
-          untrustedHosts.add(check.host!);
-        } else {
-          hasUnsafeUrl = true;
-        }
+        hasUnsafeUrl = true;
       }
     }
 
     final runtime = _runtimeColorCdnFallback;
     if (runtime != null) {
-      untrustedHosts.addAll(runtime.untrustedHosts);
       hasUnsafeUrl = hasUnsafeUrl || runtime.hasUnsafeUrl;
     }
 
-    if (blockedPages == 0 && untrustedHosts.isEmpty && !hasUnsafeUrl) {
+    if (blockedPages == 0 && !hasUnsafeUrl) {
       return null;
     }
-    final sortedHosts = untrustedHosts.toList()..sort();
     return AiColorCdnFallback(
-      untrustedHosts: List<String>.unmodifiable(sortedHosts),
       hasUnsafeUrl: hasUnsafeUrl,
       blockedPages: blockedPages,
       totalColorPages: pages.length,

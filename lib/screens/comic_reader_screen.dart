@@ -21,9 +21,13 @@ import 'package:wnacg/backend/downloads.dart' show downloadStatusSuccess;
 import 'package:wnacg/backend/history.dart' as reader_history;
 import 'package:wnacg/backend/offline.dart'
     show
+        OfflineDownloadComicPageIndex,
         OfflineDownloadImageException,
         isOfflineDownloadImageUri,
-        resolveOfflineDownloadImage;
+        loadOfflineDownloadPageIndex,
+        resolveOfflineDownloadImage,
+        resolveOfflineDownloadPageFromIndex,
+        tryParseOfflineDownloadPageUri;
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/translation_visibility.dart';
@@ -39,6 +43,7 @@ import '../../configs/reader_controller_type.dart';
 import '../../configs/reader_dim_overlay.dart';
 import '../../configs/reader_direction.dart';
 import '../../configs/reader_display_cutout.dart';
+import '../../configs/reader_eink_flash.dart';
 import '../../configs/reader_keep_screen_on.dart';
 import '../../configs/reader_orientation.dart';
 import '../../configs/reader_scroll_by_screen_percentage.dart';
@@ -236,12 +241,19 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     with WidgetsBindingObserver {
   late final _ReaderProgressQueue _progress;
   int _maxPageIndexReached = 0;
+  int _currentPageIndex = 0;
+  bool _currentFullScreen = false;
 
   void _handleReaderProgress(int index) {
+    _currentPageIndex = index;
     if (index > _maxPageIndexReached) {
       _maxPageIndexReached = index;
     }
     _progress.enqueue(index);
+  }
+
+  void _handleFullScreenChanged(bool fullScreen) {
+    _currentFullScreen = fullScreen;
   }
 
   late ReaderType _readerType;
@@ -495,7 +507,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     final effective = resolveReaderSettingsForComic(widget.comic.id);
     setState(() {
       _startIndex = index;
+      _currentPageIndex = index;
       _fullScreenOnInit = fullScreen;
+      _currentFullScreen = fullScreen;
       _previewTapZoneOnInit = previewTapZone;
       _readerType = effective.type;
       _readerDirection = effective.direction;
@@ -523,8 +537,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     readerShowInCutoutNotifier.addListener(_syncDisplayCutoutMode);
     _syncDisplayCutoutMode();
     _startIndex = widget.initRank;
+    _currentPageIndex = widget.initRank;
     _maxPageIndexReached = widget.initRank < 0 ? 0 : widget.initRank;
     _fullScreenOnInit = widget.fullScreenOnInit;
+    _currentFullScreen = widget.fullScreenOnInit;
     final effective = resolveReaderSettingsForComic(widget.comic.id);
     _readerType = effective.type;
     _readerDirection = effective.direction;
@@ -723,13 +739,19 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                     widget.comic,
                     pagesResult,
                   );
+                  final resolvedReaderType = resolveConcreteReaderType(
+                    _readerType,
+                    MediaQuery.sizeOf(context),
+                  );
                   Widget screen = Scaffold(
                     backgroundColor: readerBgColor,
                     body: _ComicReader(
-                      key: ValueKey<int>(_readerRevision),
+                      key: ValueKey<String>(
+                        '$_readerRevision:${resolvedReaderType.name}',
+                      ),
                       comic: widget.comic,
                       pagesResult: pagesResult,
-                      startIndex: _startIndex,
+                      startIndex: _currentPageIndex,
                       positionFuture: _readerRevision == 0
                           ? _positionFuture
                           : null,
@@ -765,13 +787,15 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                           ? widget.completionWorkId
                           : null,
                       onProgress: _handleReaderProgress,
-                      readerType: _readerType,
+                      onFullScreenChanged: _handleFullScreenChanged,
+                      readerType: resolvedReaderType,
+                      configuredReaderType: _readerType,
                       readerDirection: _readerDirection,
                       twoPageSingleCover: _twoPageSingleCover,
                       splitWidePages: _splitWidePages,
                       invertWidePageSplit: _invertWidePageSplit,
                       rotateWidePages: _rotateWidePages,
-                      fullScreenOnInit: _fullScreenOnInit,
+                      fullScreenOnInit: _currentFullScreen,
                     ),
                   );
                   if (!offline) {
@@ -918,10 +942,12 @@ class _ComicReader extends StatefulWidget {
   final int? completionWorkId;
   final ReaderNextChapterPagesLoader? nextChapterLoader;
   final ValueChanged<int> onProgress;
+  final ValueChanged<bool>? onFullScreenChanged;
   final bool showAiButton;
   final int startIndex;
   final Future<ReaderPosition?>? positionFuture;
   final ReaderType readerType;
+  final ReaderType configuredReaderType;
   final ReaderDirection readerDirection;
   final bool twoPageSingleCover;
   final bool splitWidePages;
@@ -937,6 +963,7 @@ class _ComicReader extends StatefulWidget {
     required this.startIndex,
     this.positionFuture,
     required this.readerType,
+    ReaderType? configuredReaderType,
     required this.readerDirection,
     this.twoPageSingleCover = false,
     this.splitWidePages = false,
@@ -945,6 +972,7 @@ class _ComicReader extends StatefulWidget {
     required this.fullScreenOnInit,
     this.previewTapZoneOnInit = false,
     required this.onProgress,
+    this.onFullScreenChanged,
     this.chapters = const <ComicSimple>[],
     this.chapterIndex = 0,
     this.onPreviousChapter,
@@ -955,7 +983,7 @@ class _ComicReader extends StatefulWidget {
     this.nextChapterLoader,
     this.showAiButton = false,
     super.key,
-  });
+  }) : configuredReaderType = configuredReaderType ?? readerType;
 
   @override
   // ignore: no_logic_in_create_state
@@ -964,6 +992,7 @@ class _ComicReader extends StatefulWidget {
       case ReaderType.webtoon:
         return _ComicReaderWebToonState(enableZoom: false);
       case ReaderType.gallery:
+      case ReaderType.autoTwoPageGallery:
         return _ComicReaderGalleryState();
       case ReaderType.webToonFreeZoom:
         return _ComicReaderWebToonState(enableZoom: true);
@@ -1038,11 +1067,123 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
 
   bool get _isAutoScrollTickApplying => false;
 
+  String get _autoScrollLabel => '自动滚动';
+
+  String get _autoScrollPauseLabel => '暂停自动滚动';
+
+  bool _suppressNextTapToolbarOpen = false;
+  bool _sliderDragging = false;
+  final ValueNotifier<Color?> _einkFlashColorNotifier = ValueNotifier<Color?>(
+    null,
+  );
+  Timer? _einkFlashTimer;
+  int _einkFlashTurnCounter = 0;
+  DateTime? _lastContinuousEinkFlashAt;
+
+  bool _consumeTapToolbarSuppression() {
+    if (!_suppressNextTapToolbarOpen) return false;
+    _suppressNextTapToolbarOpen = false;
+    return true;
+  }
+
   void _pauseWebToonAutoScroll() {}
 
   Future<void> _onOpenAutoScrollSheet() async {}
 
   void _onUserTouchInteraction() {}
+
+  void _cancelEinkFlash({bool resetCounter = false}) {
+    _einkFlashTimer?.cancel();
+    _einkFlashTimer = null;
+    if (resetCounter) {
+      _einkFlashTurnCounter = 0;
+    }
+    if (_einkFlashColorNotifier.value != null) {
+      _einkFlashColorNotifier.value = null;
+    }
+  }
+
+  void _onEinkFlashEnabledChanged() {
+    if (!readerEinkFlashEnabled) {
+      _cancelEinkFlash(resetCounter: true);
+    }
+  }
+
+  void _maybeTriggerEinkFlash(DateTime now) {
+    if (!readerEinkFlashEnabled ||
+        _sliderDragging ||
+        _settingsOpen ||
+        _positionApplying) {
+      return;
+    }
+    final isContinuous =
+        widget.readerType == ReaderType.webtoon ||
+        widget.readerType == ReaderType.webToonFreeZoom;
+    if (isContinuous) {
+      final minGapMs = math.max(250, readerEinkFlashDurationMs);
+      final lastFlashAt = _lastContinuousEinkFlashAt;
+      if (lastFlashAt != null &&
+          now.difference(lastFlashAt).inMilliseconds < minGapMs) {
+        return;
+      }
+    }
+    _einkFlashTurnCounter++;
+    final interval = clampReaderEinkFlashInterval(readerEinkFlashInterval);
+    if (_einkFlashTurnCounter < interval) {
+      return;
+    }
+    _einkFlashTurnCounter = 0;
+    if (isContinuous) {
+      _lastContinuousEinkFlashAt = now;
+    }
+    _triggerEinkFlash();
+  }
+
+  void _triggerEinkFlash() {
+    _cancelEinkFlash();
+    if (!mounted || !readerEinkFlashEnabled) return;
+    final durationMs = clampReaderEinkFlashDurationMs(
+      readerEinkFlashDurationMs,
+    );
+    switch (readerEinkFlashColor) {
+      case ReaderEinkFlashColor.black:
+        _einkFlashColorNotifier.value = Colors.black;
+        _einkFlashTimer = Timer(Duration(milliseconds: durationMs), () {
+          _einkFlashTimer = null;
+          if (mounted) {
+            _einkFlashColorNotifier.value = null;
+          }
+        });
+        break;
+      case ReaderEinkFlashColor.white:
+        _einkFlashColorNotifier.value = Colors.white;
+        _einkFlashTimer = Timer(Duration(milliseconds: durationMs), () {
+          _einkFlashTimer = null;
+          if (mounted) {
+            _einkFlashColorNotifier.value = null;
+          }
+        });
+        break;
+      case ReaderEinkFlashColor.whiteAndBlack:
+        final firstHalfMs = math.max(1, durationMs ~/ 2);
+        final secondHalfMs = math.max(1, durationMs - firstHalfMs);
+        _einkFlashColorNotifier.value = Colors.white;
+        _einkFlashTimer = Timer(Duration(milliseconds: firstHalfMs), () {
+          if (!mounted || !readerEinkFlashEnabled) {
+            _cancelEinkFlash();
+            return;
+          }
+          _einkFlashColorNotifier.value = Colors.black;
+          _einkFlashTimer = Timer(Duration(milliseconds: secondHalfMs), () {
+            _einkFlashTimer = null;
+            if (mounted) {
+              _einkFlashColorNotifier.value = null;
+            }
+          });
+        });
+        break;
+    }
+  }
 
   void _onReaderChapterTransitionChanged() {
     if (mounted) setState(() {});
@@ -1634,6 +1775,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
   Future<void> _onFullScreenChange(bool fullScreen) async {
     if (!mounted) return;
     _pressZoomController.cancel(immediate: true);
+    widget.onFullScreenChanged?.call(fullScreen);
     setState(() {
       _fullScreen = fullScreen;
     });
@@ -1670,6 +1812,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
       _currentNotifier.value = clamped;
       _sliderNotifier.value = clamped;
       widget.onProgress(clamped);
+      _maybeTriggerEinkFlash(now);
     }
   }
 
@@ -1694,10 +1837,12 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     readerBackgroundNotifier.addListener(_onReaderBackgroundChanged);
     readerSideInsetListenable.addListener(_onSideInsetChanged);
     readerScaleTypeNotifier.addListener(_onReaderScaleOrTapZoneChanged);
+    readerLandscapeZoomNotifier.addListener(_onReaderScaleOrTapZoneChanged);
     readerZoomStartNotifier.addListener(_onReaderScaleOrTapZoneChanged);
     readerControllerTypeNotifier.addListener(_onReaderScaleOrTapZoneChanged);
     readerTapZonePresetNotifier.addListener(_onReaderScaleOrTapZoneChanged);
     readerTapZoneInvertNotifier.addListener(_onReaderScaleOrTapZoneChanged);
+    readerEinkFlashEnabledNotifier.addListener(_onEinkFlashEnabledChanged);
     webtoonPageGapNotifier.addListener(_onWebToonPageGapChanged);
     readerShowChapterTransitionNotifier.addListener(
       _onReaderChapterTransitionChanged,
@@ -1882,6 +2027,8 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     _positionSettle = null;
     _tapZoneOverlayTimer?.cancel();
     _tapZoneOverlayTimer = null;
+    _cancelEinkFlash(resetCounter: true);
+    _einkFlashColorNotifier.dispose();
     _modalRoute = null;
     if (_prefetchRoute != null) routeObserver.unsubscribe(this);
     _prefetchRoute = null;
@@ -1889,10 +2036,12 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     readerBackgroundNotifier.removeListener(_onReaderBackgroundChanged);
     readerSideInsetListenable.removeListener(_onSideInsetChanged);
     readerScaleTypeNotifier.removeListener(_onReaderScaleOrTapZoneChanged);
+    readerLandscapeZoomNotifier.removeListener(_onReaderScaleOrTapZoneChanged);
     readerZoomStartNotifier.removeListener(_onReaderScaleOrTapZoneChanged);
     readerControllerTypeNotifier.removeListener(_onReaderScaleOrTapZoneChanged);
     readerTapZonePresetNotifier.removeListener(_onReaderScaleOrTapZoneChanged);
     readerTapZoneInvertNotifier.removeListener(_onReaderScaleOrTapZoneChanged);
+    readerEinkFlashEnabledNotifier.removeListener(_onEinkFlashEnabledChanged);
     webtoonPageGapNotifier.removeListener(_onWebToonPageGapChanged);
     readerShowChapterTransitionNotifier.removeListener(
       _onReaderChapterTransitionChanged,
@@ -2046,6 +2195,25 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     );
   }
 
+  Widget _buildEinkFlashOverlay() {
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: ValueListenableBuilder<Color?>(
+          valueListenable: _einkFlashColorNotifier,
+          builder: (BuildContext context, Color? flashColor, Widget? _) {
+            if (flashColor == null) {
+              return const SizedBox.shrink();
+            }
+            return ColoredBox(
+              key: const ValueKey<String>('reader_eink_flash_overlay'),
+              color: flashColor,
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   Widget _buildControllerBody() {
     switch (currentReaderControllerType) {
       // 按钮
@@ -2054,6 +2222,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
           children: [
             _buildViewer(),
             _buildDimOverlay(),
+            _buildEinkFlashOverlay(),
             _buildBar(_buildFullScreenControllerStackItem()),
           ],
         );
@@ -2062,6 +2231,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
           children: [
             _buildTouchOnceControllerAction(_buildViewer()),
             _buildDimOverlay(),
+            _buildEinkFlashOverlay(),
             _buildBar(Container()),
           ],
         );
@@ -2070,6 +2240,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
           children: [
             _buildTouchDoubleControllerAction(_buildViewer()),
             _buildDimOverlay(),
+            _buildEinkFlashOverlay(),
             _buildBar(Container()),
           ],
         );
@@ -2078,6 +2249,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
           children: [
             _buildTouchDoubleOnceNextControllerAction(_buildViewer()),
             _buildDimOverlay(),
+            _buildEinkFlashOverlay(),
             _buildBar(Container()),
           ],
         );
@@ -2086,6 +2258,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
           children: [
             _buildThreeAreaControllerAction(_buildViewer()),
             _buildDimOverlay(),
+            _buildEinkFlashOverlay(),
             _buildBar(Container()),
           ],
         );
@@ -2218,6 +2391,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onTap: () {
+        if (_consumeTapToolbarSuppression()) return;
         _onFullScreenChange(!_fullScreen);
       },
       child: child,
@@ -2280,6 +2454,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
                 _readerControllerEvent.add("DOWN");
                 break;
               case ReaderTapZoneAction.menu:
+                if (_consumeTapToolbarSuppression()) return;
                 _onFullScreenChange(!_fullScreen);
                 break;
               case ReaderTapZoneAction.none:
@@ -2449,13 +2624,14 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
                   theme.appBarTheme.foregroundColor ??
                   theme.colorScheme.onSurface)
             : Colors.white;
+        final label = active ? _autoScrollPauseLabel : _autoScrollLabel;
         return Tooltip(
-          message: active ? '暂停自动滚动' : '自动滚动',
+          message: label,
           excludeFromSemantics: true,
           child: Semantics(
             container: true,
             button: true,
-            label: active ? '暂停自动滚动' : '自动滚动',
+            label: label,
             child: Material(
               type: MaterialType.transparency,
               child: InkWell(
@@ -2884,6 +3060,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
           min: 0,
           max: maxIndex.toDouble(),
           onDragging: (handlerIndex, lowerValue, upperValue) {
+            _sliderDragging = true;
             _pauseWebToonAutoScroll();
             _sliderNotifier.value = lowerValue.toInt();
           },
@@ -2893,6 +3070,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
             if (target != _currentNotifier.value) {
               _needJumpTo(target, false);
             }
+            _sliderDragging = false;
           },
           trackBar: FlutterSliderTrackBar(
             inactiveTrackBar: BoxDecoration(
@@ -3160,7 +3338,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
   Future<void> _openMoreSetting() async {
     _pressZoomController.cancel(immediate: true);
     final openedDirection = widget.readerDirection;
-    final openedType = widget.readerType;
+    final openedType = widget.configuredReaderType;
     final openedSingleCover = widget.twoPageSingleCover;
     final openedSplitWide = widget.splitWidePages;
     final openedInvertSplit = widget.invertWidePageSplit;
@@ -3674,8 +3852,11 @@ class ReaderSettingCapabilities {
     final isMobilePlatform =
         platform == TargetPlatform.android || platform == TargetPlatform.iOS;
     final isAndroidPlatform = platform == TargetPlatform.android;
-    final isTwoPageMode = readerType == ReaderType.twoPageGallery;
-    final isSinglePageGallery = readerType == ReaderType.gallery;
+    final isAutoTwoPageMode = readerType == ReaderType.autoTwoPageGallery;
+    final isTwoPageMode =
+        readerType == ReaderType.twoPageGallery || isAutoTwoPageMode;
+    final isSinglePageGallery =
+        readerType == ReaderType.gallery || isAutoTwoPageMode;
     final isPagedGallery = isSinglePageGallery || isTwoPageMode;
     final isContinuousScroll =
         readerType == ReaderType.webtoon ||
@@ -3757,6 +3938,8 @@ class _SettingPanelState extends State<_SettingPanel>
   bool _dirtyCustomBrightness = false;
   bool _dirtyWarmStrength = false;
   bool _dirtyCustomColorFilter = false;
+  bool _dirtyEinkFlashDuration = false;
+  bool _dirtyEinkFlashInterval = false;
 
   @override
   void initState() {
@@ -3842,6 +4025,12 @@ class _SettingPanelState extends State<_SettingPanel>
     if (_dirtyCustomColorFilter) {
       unawaited(commitReaderFilterCustomRgba().catchError((_) {}));
     }
+    if (_dirtyEinkFlashDuration) {
+      unawaited(commitReaderEinkFlashDurationMs().catchError((_) {}));
+    }
+    if (_dirtyEinkFlashInterval) {
+      unawaited(commitReaderEinkFlashInterval().catchError((_) {}));
+    }
     super.dispose();
   }
 
@@ -3873,9 +4062,6 @@ class _SettingPanelState extends State<_SettingPanel>
     );
     final isThreeAreaController =
         currentReaderControllerType == ReaderControllerType.threeArea;
-    final zoomStartEnabled = readerScaleTypeUsesZoomStart(
-      currentReaderScaleType,
-    );
     final hasActiveOverride = effectiveForComic.hasOverride;
     final panelTheme = buildReaderDarkSheetTheme(Theme.of(context));
     final segmentedStyle = buildReaderDarkSegmentedButtonStyle(
@@ -3886,6 +4072,11 @@ class _SettingPanelState extends State<_SettingPanel>
       readerDirection: activeDirection,
       webToonScrollMode: currentWebToonScrollMode,
       platform: panelTheme.platform,
+    );
+    final zoomStartEnabled = readerScaleTypeUsesZoomStart(
+      currentReaderScaleType,
+      landscapeZoom:
+          currentReaderLandscapeZoom && capabilities.isSinglePageGallery,
     );
     final isTwoPageMode = capabilities.isTwoPageMode;
     final isMobilePlatform = capabilities.isMobilePlatform;
@@ -4131,7 +4322,9 @@ class _SettingPanelState extends State<_SettingPanel>
               ),
               const SizedBox(height: 4),
               Text(
-                isTwoPageMode
+                activeType == ReaderType.autoTwoPageGallery
+                    ? '以下排版、封面单页与宽图跨页设置可单独为本漫画保存，其余设置均全局生效'
+                    : isTwoPageMode
                     ? '仅以下三项可单独为本漫画保存，其余设置均全局生效'
                     : capabilities.isSinglePageGallery
                     ? '以下排版与宽图跨页设置可单独为本漫画保存，其余设置均全局生效'
@@ -4263,10 +4456,32 @@ class _SettingPanelState extends State<_SettingPanel>
                 ],
               ),
               const SizedBox(height: 6),
-              Text(
-                readerTypeDescription(activeType, context),
-                key: const ValueKey<String>('reader_setting_mode_desc'),
-                style: const TextStyle(color: Colors.white60, fontSize: 12),
+              Builder(
+                builder: (BuildContext descContext) {
+                  final baseDesc = readerTypeDescription(
+                    activeType,
+                    descContext,
+                  );
+                  final String resolvedDesc;
+                  if (activeType == ReaderType.autoTwoPageGallery) {
+                    final viewport = MediaQuery.sizeOf(descContext);
+                    final concrete = resolveConcreteReaderType(
+                      activeType,
+                      viewport,
+                    );
+                    final modeHint = concrete == ReaderType.twoPageGallery
+                        ? '当前宽屏：双页翻页'
+                        : '当前竖屏：逐页翻页';
+                    resolvedDesc = '$baseDesc（$modeHint）';
+                  } else {
+                    resolvedDesc = baseDesc;
+                  }
+                  return Text(
+                    resolvedDesc,
+                    key: const ValueKey<String>('reader_setting_mode_desc'),
+                    style: const TextStyle(color: Colors.white60, fontSize: 12),
+                  );
+                },
               ),
               if (isTwoPageMode) ...[
                 const SizedBox(height: 8),
@@ -4491,42 +4706,48 @@ class _SettingPanelState extends State<_SettingPanel>
           },
         ),
         const SizedBox(height: 4),
-        _sliderTile(
-          icon: Icons.stay_current_portrait,
-          title: "竖屏留白",
-          valueLabel: readerSideInsetValueLabel(readerSideInsetPortrait),
-          min: 0,
-          max: insetMax,
-          divisions: insetDivisions,
-          value: readerSideInsetPortrait.clamp(0, insetMax).toDouble(),
-          onChanged: (value) {
-            _dirtySideInsetPortrait = true;
-            previewReaderSideInsetPortrait(value.roundToDouble());
-            if (mounted) setState(() {});
-          },
-          onChangeEnd: (value) async {
-            _dirtySideInsetPortrait = false;
-            await commitReaderSideInsetPortrait(value.roundToDouble());
-            if (mounted) setState(() {});
+        ValueListenableBuilder<int>(
+          valueListenable: readerSideInsetListenable,
+          builder: (BuildContext context, int _, Widget? _) {
+            return _sliderTile(
+              icon: Icons.stay_current_portrait,
+              title: "竖屏留白",
+              valueLabel: readerSideInsetValueLabel(readerSideInsetPortrait),
+              min: 0,
+              max: insetMax,
+              divisions: insetDivisions,
+              value: readerSideInsetPortrait.clamp(0, insetMax).toDouble(),
+              onChanged: (value) {
+                _dirtySideInsetPortrait = true;
+                previewReaderSideInsetPortrait(value.roundToDouble());
+              },
+              onChangeEnd: (value) async {
+                _dirtySideInsetPortrait = false;
+                await commitReaderSideInsetPortrait(value.roundToDouble());
+              },
+            );
           },
         ),
-        _sliderTile(
-          icon: Icons.stay_current_landscape,
-          title: "横屏留白",
-          valueLabel: readerSideInsetValueLabel(readerSideInsetLandscape),
-          min: 0,
-          max: insetMax,
-          divisions: insetDivisions,
-          value: readerSideInsetLandscape.clamp(0, insetMax).toDouble(),
-          onChanged: (value) {
-            _dirtySideInsetLandscape = true;
-            previewReaderSideInsetLandscape(value.roundToDouble());
-            if (mounted) setState(() {});
-          },
-          onChangeEnd: (value) async {
-            _dirtySideInsetLandscape = false;
-            await commitReaderSideInsetLandscape(value.roundToDouble());
-            if (mounted) setState(() {});
+        ValueListenableBuilder<int>(
+          valueListenable: readerSideInsetListenable,
+          builder: (BuildContext context, int _, Widget? _) {
+            return _sliderTile(
+              icon: Icons.stay_current_landscape,
+              title: "横屏留白",
+              valueLabel: readerSideInsetValueLabel(readerSideInsetLandscape),
+              min: 0,
+              max: insetMax,
+              divisions: insetDivisions,
+              value: readerSideInsetLandscape.clamp(0, insetMax).toDouble(),
+              onChanged: (value) {
+                _dirtySideInsetLandscape = true;
+                previewReaderSideInsetLandscape(value.roundToDouble());
+              },
+              onChangeEnd: (value) async {
+                _dirtySideInsetLandscape = false;
+                await commitReaderSideInsetLandscape(value.roundToDouble());
+              },
+            );
           },
         ),
       ],
@@ -4595,28 +4816,31 @@ class _SettingPanelState extends State<_SettingPanel>
           },
         ),
         if (readerCustomBrightnessEnabled)
-          _sliderTile(
-            key: const ValueKey<String>(
-              'reader_setting_custom_brightness_slider',
-            ),
-            icon: Icons.brightness_medium_outlined,
-            title: "屏幕亮度",
-            valueLabel: "${(readerCustomBrightness * 100).round()}%",
-            min: readerCustomBrightnessMin,
-            max: readerCustomBrightnessMax,
-            divisions: 99,
-            value: readerCustomBrightness
-                .clamp(readerCustomBrightnessMin, readerCustomBrightnessMax)
-                .toDouble(),
-            onChanged: (value) {
-              _dirtyCustomBrightness = true;
-              previewReaderCustomBrightness(value);
-              if (mounted) setState(() {});
-            },
-            onChangeEnd: (value) async {
-              _dirtyCustomBrightness = false;
-              await commitReaderCustomBrightness(value);
-              if (mounted) setState(() {});
+          ValueListenableBuilder<double>(
+            valueListenable: readerCustomBrightnessNotifier,
+            builder: (BuildContext context, double brightness, Widget? _) {
+              return _sliderTile(
+                key: const ValueKey<String>(
+                  'reader_setting_custom_brightness_slider',
+                ),
+                icon: Icons.brightness_medium_outlined,
+                title: "屏幕亮度",
+                valueLabel: "${(brightness * 100).round()}%",
+                min: readerCustomBrightnessMin,
+                max: readerCustomBrightnessMax,
+                divisions: 99,
+                value: brightness
+                    .clamp(readerCustomBrightnessMin, readerCustomBrightnessMax)
+                    .toDouble(),
+                onChanged: (value) {
+                  _dirtyCustomBrightness = true;
+                  previewReaderCustomBrightness(value);
+                },
+                onChangeEnd: (value) async {
+                  _dirtyCustomBrightness = false;
+                  await commitReaderCustomBrightness(value);
+                },
+              );
             },
           ),
       ],
@@ -4631,14 +4855,19 @@ class _SettingPanelState extends State<_SettingPanel>
               spacing: 8,
               runSpacing: 8,
               children: [
-                FilterChip(
-                  key: const ValueKey<String>('reader_color_filter_none'),
-                  label: const Text('原色'),
-                  selected: !hasActiveReaderColorFilter,
-                  onSelected: (selected) async {
-                    if (!selected) return;
-                    await resetReaderColorFilters();
-                    if (mounted) setState(() {});
+                AnimatedBuilder(
+                  animation: readerColorFilterListenable,
+                  builder: (BuildContext context, Widget? _) {
+                    return FilterChip(
+                      key: const ValueKey<String>('reader_color_filter_none'),
+                      label: const Text('原色'),
+                      selected: !hasActiveReaderColorFilter,
+                      onSelected: (selected) async {
+                        if (!selected) return;
+                        await resetReaderColorFilters();
+                        if (mounted) setState(() {});
+                      },
+                    );
                   },
                 ),
                 FilterChip(
@@ -4674,26 +4903,34 @@ class _SettingPanelState extends State<_SettingPanel>
         ),
       ),
       if (readerFilterWarm)
-        _sliderTile(
-          key: const ValueKey<String>('reader_setting_warm_strength_slider'),
-          icon: Icons.wb_sunny_outlined,
-          title: "暖色强度",
-          valueLabel: "${(readerFilterWarmStrength * 100).round()}%",
-          min: readerFilterWarmMinStrength,
-          max: readerFilterWarmMaxStrength,
-          divisions: 20,
-          value: readerFilterWarmStrength
-              .clamp(readerFilterWarmMinStrength, readerFilterWarmMaxStrength)
-              .toDouble(),
-          onChanged: (value) {
-            _dirtyWarmStrength = true;
-            previewReaderFilterWarmStrength(value);
-            if (mounted) setState(() {});
-          },
-          onChangeEnd: (value) async {
-            _dirtyWarmStrength = false;
-            await commitReaderFilterWarmStrength(value);
-            if (mounted) setState(() {});
+        ValueListenableBuilder<double>(
+          valueListenable: readerFilterWarmStrengthNotifier,
+          builder: (BuildContext context, double warmStrength, Widget? _) {
+            return _sliderTile(
+              key: const ValueKey<String>(
+                'reader_setting_warm_strength_slider',
+              ),
+              icon: Icons.wb_sunny_outlined,
+              title: "暖色强度",
+              valueLabel: "${(warmStrength * 100).round()}%",
+              min: readerFilterWarmMinStrength,
+              max: readerFilterWarmMaxStrength,
+              divisions: 20,
+              value: warmStrength
+                  .clamp(
+                    readerFilterWarmMinStrength,
+                    readerFilterWarmMaxStrength,
+                  )
+                  .toDouble(),
+              onChanged: (value) {
+                _dirtyWarmStrength = true;
+                previewReaderFilterWarmStrength(value);
+              },
+              onChangeEnd: (value) async {
+                _dirtyWarmStrength = false;
+                await commitReaderFilterWarmStrength(value);
+              },
+            );
           },
         ),
       _switchTile(
@@ -4712,6 +4949,98 @@ class _SettingPanelState extends State<_SettingPanel>
         },
       ),
       if (readerFilterCustomEnabled) _buildCustomColorFilterCard(),
+      const Divider(color: Colors.white24),
+      _sectionSubHeader('墨水屏防残影'),
+      _switchTile(
+        key: const ValueKey<String>('reader_setting_eink_flash_enabled'),
+        icon: Icons.flash_on_outlined,
+        title: "翻页闪烁刷新",
+        subtitle: "翻页时短暂闪烁全屏，减少墨水屏残影",
+        value: readerEinkFlashEnabled,
+        onChanged: (v) async {
+          final future = setReaderEinkFlashEnabled(v);
+          if (mounted) setState(() {});
+          await future;
+          if (mounted) setState(() {});
+        },
+      ),
+      if (readerEinkFlashEnabled) ...[
+        Padding(
+          key: const ValueKey<String>('reader_setting_eink_flash_color'),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _inlineLabel('闪烁颜色'),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final color in ReaderEinkFlashColor.values)
+                    ChoiceChip(
+                      key: ValueKey<String>(
+                        'reader_eink_flash_color_${color.name}',
+                      ),
+                      label: Text(readerEinkFlashColorName(color)),
+                      selected: readerEinkFlashColor == color,
+                      onSelected: (selected) async {
+                        if (!selected) return;
+                        await setReaderEinkFlashColor(color);
+                        if (mounted) setState(() {});
+                      },
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        _sliderTile(
+          key: const ValueKey<String>('reader_setting_eink_flash_duration'),
+          icon: Icons.timer_outlined,
+          title: "闪烁时长",
+          valueLabel: "${readerEinkFlashDurationMs}ms",
+          min: readerEinkFlashDurationMinMs.toDouble(),
+          max: readerEinkFlashDurationMaxMs.toDouble(),
+          divisions:
+              (readerEinkFlashDurationMaxMs - readerEinkFlashDurationMinMs) ~/
+              readerEinkFlashDurationStepMs,
+          value: clampReaderEinkFlashDurationMs(
+            readerEinkFlashDurationMs,
+          ).toDouble(),
+          onChanged: (value) {
+            _dirtyEinkFlashDuration = true;
+            previewReaderEinkFlashDurationMs(value.round());
+            if (mounted) setState(() {});
+          },
+          onChangeEnd: (value) async {
+            _dirtyEinkFlashDuration = false;
+            await commitReaderEinkFlashDurationMs(value.round());
+            if (mounted) setState(() {});
+          },
+        ),
+        _sliderTile(
+          key: const ValueKey<String>('reader_setting_eink_flash_interval'),
+          icon: Icons.repeat_outlined,
+          title: "闪烁间隔",
+          valueLabel: "每 $readerEinkFlashInterval 页",
+          min: readerEinkFlashIntervalMin.toDouble(),
+          max: readerEinkFlashIntervalMax.toDouble(),
+          divisions: readerEinkFlashIntervalMax - readerEinkFlashIntervalMin,
+          value: clampReaderEinkFlashInterval(
+            readerEinkFlashInterval,
+          ).toDouble(),
+          onChanged: (value) {
+            _dirtyEinkFlashInterval = true;
+            previewReaderEinkFlashInterval(value.round());
+            if (mounted) setState(() {});
+          },
+          onChangeEnd: (value) async {
+            _dirtyEinkFlashInterval = false;
+            await commitReaderEinkFlashInterval(value.round());
+            if (mounted) setState(() {});
+          },
+        ),
+      ],
       if (capabilities.showReaderTrim) ...[
         if (capabilities.showContinuousScrollSection)
           const ReaderTrimSetting()
@@ -4731,26 +5060,29 @@ class _SettingPanelState extends State<_SettingPanel>
         },
       ),
       if (readerDimOverlayEnabled)
-        _sliderTile(
-          key: const ValueKey<String>('reader_setting_dim_opacity'),
-          icon: Icons.tune,
-          title: "调暗强度",
-          valueLabel: "${(readerDimOverlayOpacity * 100).round()}%",
-          min: readerDimOverlayMinOpacity,
-          max: readerDimOverlayMaxOpacity,
-          divisions: 15,
-          value: readerDimOverlayOpacity
-              .clamp(readerDimOverlayMinOpacity, readerDimOverlayMaxOpacity)
-              .toDouble(),
-          onChanged: (value) {
-            _dirtyDimOpacity = true;
-            previewReaderDimOverlayOpacity(value);
-            if (mounted) setState(() {});
-          },
-          onChangeEnd: (value) async {
-            _dirtyDimOpacity = false;
-            await commitReaderDimOverlayOpacity(value);
-            if (mounted) setState(() {});
+        ValueListenableBuilder<double>(
+          valueListenable: readerDimOverlayOpacityNotifier,
+          builder: (BuildContext context, double dimOpacity, Widget? _) {
+            return _sliderTile(
+              key: const ValueKey<String>('reader_setting_dim_opacity'),
+              icon: Icons.tune,
+              title: "调暗强度",
+              valueLabel: "${(dimOpacity * 100).round()}%",
+              min: readerDimOverlayMinOpacity,
+              max: readerDimOverlayMaxOpacity,
+              divisions: 15,
+              value: dimOpacity
+                  .clamp(readerDimOverlayMinOpacity, readerDimOverlayMaxOpacity)
+                  .toDouble(),
+              onChanged: (value) {
+                _dirtyDimOpacity = true;
+                previewReaderDimOverlayOpacity(value);
+              },
+              onChangeEnd: (value) async {
+                _dirtyDimOpacity = false;
+                await commitReaderDimOverlayOpacity(value);
+              },
+            );
           },
         ),
       Padding(
@@ -5307,6 +5639,32 @@ class _SettingPanelState extends State<_SettingPanel>
             },
           ),
       ],
+      if (capabilities.isPagedGallery) ...[
+        const Divider(color: Colors.white24),
+        _sectionSubHeader('自动翻页'),
+        _sliderTile(
+          key: const ValueKey<String>(
+            'reader_setting_paged_auto_turn_interval',
+          ),
+          icon: Icons.play_circle_outline,
+          title: "自动翻页间隔",
+          valueLabel: formatPagedAutoTurnInterval(currentPagedAutoTurnInterval),
+          min: pagedAutoTurnIntervalMin.toDouble(),
+          max: pagedAutoTurnIntervalMax.toDouble(),
+          divisions: pagedAutoTurnIntervalMax - pagedAutoTurnIntervalMin,
+          value: clampPagedAutoTurnInterval(
+            currentPagedAutoTurnInterval,
+          ).toDouble(),
+          onChanged: (value) {
+            previewPagedAutoTurnInterval(value.round());
+            if (mounted) setState(() {});
+          },
+          onChangeEnd: (value) async {
+            await commitPagedAutoTurnInterval(value.round());
+            if (mounted) setState(() {});
+          },
+        ),
+      ],
       if (capabilities.showZoomGestureSection) ...[
         const Divider(color: Colors.white24),
         _sectionSubHeader('缩放与手势'),
@@ -5340,6 +5698,29 @@ class _SettingPanelState extends State<_SettingPanel>
                       ),
                   ],
                 ),
+                if (capabilities.isSinglePageGallery) ...[
+                  const SizedBox(height: 8),
+                  SwitchListTile.adaptive(
+                    key: const ValueKey<String>(
+                      'reader_setting_landscape_zoom',
+                    ),
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: const Text(
+                      '宽图自动缩放',
+                      style: TextStyle(color: Colors.white, fontSize: 14),
+                    ),
+                    subtitle: const Text(
+                      '适应屏幕模式下，自动将宽图放大至视口高度并按起始位置对齐',
+                      style: TextStyle(color: Colors.white60, fontSize: 12),
+                    ),
+                    value: currentReaderLandscapeZoom,
+                    onChanged: (value) async {
+                      await setReaderLandscapeZoom(value);
+                      if (mounted) setState(() {});
+                    },
+                  ),
+                ],
                 const SizedBox(height: 12),
                 Padding(
                   padding: const EdgeInsets.only(bottom: 6),
@@ -5642,75 +6023,72 @@ class _SettingPanelState extends State<_SettingPanel>
   }
 
   Widget _buildCustomColorFilterCard() {
-    final r = readerFilterCustomRed;
-    final g = readerFilterCustomGreen;
-    final b = readerFilterCustomBlue;
-    final a = readerFilterCustomAlpha;
-    final blendMode = readerFilterCustomBlendMode;
-    final swatchColor = Color.fromARGB(a, r, g, b);
-
     Widget channelSlider({
       required Key key,
       required String label,
-      required int value,
+      required ValueListenable<int> valueListenable,
       required Color accent,
       required ValueChanged<int> onPreview,
       required Future<void> Function(int) onCommit,
     }) {
-      return Row(
-        children: [
-          SizedBox(
-            width: 56,
-            child: Text(
-              label,
-              style: const TextStyle(color: Colors.white70, fontSize: 13),
-            ),
-          ),
-          Expanded(
-            child: SliderTheme(
-              data: Theme.of(context).sliderTheme.copyWith(
-                activeTrackColor: accent,
-                thumbColor: accent,
-                overlayColor: accent.withValues(alpha: 0.22),
+      return ValueListenableBuilder<int>(
+        valueListenable: valueListenable,
+        builder: (BuildContext context, int value, Widget? _) {
+          return Row(
+            children: [
+              SizedBox(
+                width: 56,
+                child: Text(
+                  label,
+                  style: const TextStyle(color: Colors.white70, fontSize: 13),
+                ),
               ),
-              child: Slider(
-                key: key,
-                min: readerFilterCustomChannelMin.toDouble(),
-                max: readerFilterCustomChannelMax.toDouble(),
-                divisions:
-                    readerFilterCustomChannelMax - readerFilterCustomChannelMin,
-                value: value
-                    .clamp(
-                      readerFilterCustomChannelMin,
-                      readerFilterCustomChannelMax,
-                    )
-                    .toDouble(),
-                onChanged: (next) {
-                  _dirtyCustomColorFilter = true;
-                  onPreview(next.round());
-                  if (mounted) setState(() {});
-                },
-                onChangeEnd: (next) async {
-                  _dirtyCustomColorFilter = false;
-                  await onCommit(next.round());
-                  if (mounted) setState(() {});
-                },
+              Expanded(
+                child: SliderTheme(
+                  data: Theme.of(context).sliderTheme.copyWith(
+                    activeTrackColor: accent,
+                    thumbColor: accent,
+                    overlayColor: accent.withValues(alpha: 0.22),
+                  ),
+                  child: Slider(
+                    key: key,
+                    min: readerFilterCustomChannelMin.toDouble(),
+                    max: readerFilterCustomChannelMax.toDouble(),
+                    divisions:
+                        readerFilterCustomChannelMax -
+                        readerFilterCustomChannelMin,
+                    value: value
+                        .clamp(
+                          readerFilterCustomChannelMin,
+                          readerFilterCustomChannelMax,
+                        )
+                        .toDouble(),
+                    onChanged: (next) {
+                      _dirtyCustomColorFilter = true;
+                      onPreview(next.round());
+                    },
+                    onChangeEnd: (next) async {
+                      _dirtyCustomColorFilter = false;
+                      await onCommit(next.round());
+                    },
+                  ),
+                ),
               ),
-            ),
-          ),
-          SizedBox(
-            width: 34,
-            child: Text(
-              '$value',
-              textAlign: TextAlign.end,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 13,
-                fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+              SizedBox(
+                width: 34,
+                child: Text(
+                  '$value',
+                  textAlign: TextAlign.end,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 13,
+                    fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
+                  ),
+                ),
               ),
-            ),
-          ),
-        ],
+            ],
+          );
+        },
       );
     }
 
@@ -5729,73 +6107,83 @@ class _SettingPanelState extends State<_SettingPanel>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                children: [
-                  Container(
-                    key: const ValueKey<String>(
-                      'reader_custom_color_filter_swatch',
-                    ),
-                    width: 28,
-                    height: 28,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF3A3A40),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: Colors.white24),
-                    ),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: swatchColor,
-                        borderRadius: BorderRadius.circular(7),
+              AnimatedBuilder(
+                animation: readerColorFilterListenable,
+                builder: (BuildContext context, Widget? _) {
+                  final r = readerFilterCustomRed;
+                  final g = readerFilterCustomGreen;
+                  final b = readerFilterCustomBlue;
+                  final a = readerFilterCustomAlpha;
+                  final blendMode = readerFilterCustomBlendMode;
+                  final swatchColor = Color.fromARGB(a, r, g, b);
+                  return Row(
+                    children: [
+                      Container(
+                        key: const ValueKey<String>(
+                          'reader_custom_color_filter_swatch',
+                        ),
+                        width: 28,
+                        height: 28,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF3A3A40),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: swatchColor,
+                            borderRadius: BorderRadius.circular(7),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'RGBA($r, $g, $b, $a)',
-                          key: const ValueKey<String>(
-                            'reader_custom_color_filter_summary',
-                          ),
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500,
-                            fontFeatures: <FontFeature>[
-                              FontFeature.tabularFigures(),
-                            ],
-                          ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'RGBA($r, $g, $b, $a)',
+                              key: const ValueKey<String>(
+                                'reader_custom_color_filter_summary',
+                              ),
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                                fontFeatures: <FontFeature>[
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                            Text(
+                              '混合模式：${blendMode.label}',
+                              style: const TextStyle(
+                                color: Colors.white60,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
                         ),
-                        Text(
-                          '混合模式：${blendMode.label}',
-                          style: const TextStyle(
-                            color: Colors.white60,
-                            fontSize: 11,
-                          ),
+                      ),
+                      TextButton(
+                        key: const ValueKey<String>(
+                          'reader_custom_color_filter_reset',
                         ),
-                      ],
-                    ),
-                  ),
-                  TextButton(
-                    key: const ValueKey<String>(
-                      'reader_custom_color_filter_reset',
-                    ),
-                    onPressed: () async {
-                      _dirtyCustomColorFilter = false;
-                      await resetReaderFilterCustomRgba();
-                      if (mounted) setState(() {});
-                    },
-                    child: const Text('重置'),
-                  ),
-                ],
+                        onPressed: () async {
+                          _dirtyCustomColorFilter = false;
+                          await resetReaderFilterCustomRgba();
+                        },
+                        child: const Text('重置'),
+                      ),
+                    ],
+                  );
+                },
               ),
               const SizedBox(height: 6),
               channelSlider(
                 key: const ValueKey<String>('reader_custom_color_filter_r'),
                 label: '红 R',
-                value: r,
+                valueListenable: readerFilterCustomRedNotifier,
                 accent: const Color(0xFFFF6B6B),
                 onPreview: (v) => previewReaderFilterCustomRgba(r: v),
                 onCommit: (v) => commitReaderFilterCustomRgba(r: v),
@@ -5803,7 +6191,7 @@ class _SettingPanelState extends State<_SettingPanel>
               channelSlider(
                 key: const ValueKey<String>('reader_custom_color_filter_g'),
                 label: '绿 G',
-                value: g,
+                valueListenable: readerFilterCustomGreenNotifier,
                 accent: const Color(0xFF51CF66),
                 onPreview: (v) => previewReaderFilterCustomRgba(g: v),
                 onCommit: (v) => commitReaderFilterCustomRgba(g: v),
@@ -5811,7 +6199,7 @@ class _SettingPanelState extends State<_SettingPanel>
               channelSlider(
                 key: const ValueKey<String>('reader_custom_color_filter_b'),
                 label: '蓝 B',
-                value: b,
+                valueListenable: readerFilterCustomBlueNotifier,
                 accent: const Color(0xFF5C9EFF),
                 onPreview: (v) => previewReaderFilterCustomRgba(b: v),
                 onCommit: (v) => commitReaderFilterCustomRgba(b: v),
@@ -5819,7 +6207,7 @@ class _SettingPanelState extends State<_SettingPanel>
               channelSlider(
                 key: const ValueKey<String>('reader_custom_color_filter_a'),
                 label: '透明 A',
-                value: a,
+                valueListenable: readerFilterCustomAlphaNotifier,
                 accent: Colors.white,
                 onPreview: (v) => previewReaderFilterCustomRgba(a: v),
                 onCommit: (v) => commitReaderFilterCustomRgba(a: v),
@@ -5830,24 +6218,33 @@ class _SettingPanelState extends State<_SettingPanel>
                 style: TextStyle(color: Colors.white70, fontSize: 12),
               ),
               const SizedBox(height: 6),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final mode in ReaderCustomColorBlendMode.values)
-                    ChoiceChip(
-                      key: ValueKey<String>(
-                        'reader_custom_color_blend_${mode.name}',
-                      ),
-                      label: Text(mode.label),
-                      selected: blendMode == mode,
-                      onSelected: (selected) async {
-                        if (!selected) return;
-                        await setReaderFilterCustomBlendMode(mode);
-                        if (mounted) setState(() {});
-                      },
-                    ),
-                ],
+              ValueListenableBuilder<ReaderCustomColorBlendMode>(
+                valueListenable: readerFilterCustomBlendModeNotifier,
+                builder:
+                    (
+                      BuildContext context,
+                      ReaderCustomColorBlendMode blendMode,
+                      Widget? _,
+                    ) {
+                      return Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final mode in ReaderCustomColorBlendMode.values)
+                            ChoiceChip(
+                              key: ValueKey<String>(
+                                'reader_custom_color_blend_${mode.name}',
+                              ),
+                              label: Text(mode.label),
+                              selected: blendMode == mode,
+                              onSelected: (selected) async {
+                                if (!selected) return;
+                                await setReaderFilterCustomBlendMode(mode);
+                              },
+                            ),
+                        ],
+                      );
+                    },
               ),
             ],
           ),
@@ -6608,7 +7005,8 @@ class _ComicReaderWebToonState extends _ComicReaderState
   }
 }
 
-abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
+abstract class _BaseComicReaderGalleryState extends _ComicReaderState
+    with WidgetsBindingObserver {
   late PageController _pageController;
   late PhotoViewGallery _gallery;
   late final ReaderWheel _wheel;
@@ -6621,6 +7019,26 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
   bool _onTransitionSlot = false;
   bool _transitionAdvanceTriggered = false;
   double _transitionOverscrollAccum = 0.0;
+  final ValueNotifier<bool> _autoTurnActiveNotifier = ValueNotifier<bool>(
+    false,
+  );
+  Timer? _autoTurnTimer;
+  bool _autoTurnSheetOpen = false;
+
+  @override
+  bool get _supportsWebToonAutoScroll => true;
+
+  @override
+  ValueListenable<bool>? get _autoScrollActiveListenable =>
+      _autoTurnActiveNotifier;
+
+  @override
+  String get _autoScrollLabel => '自动翻页';
+
+  @override
+  String get _autoScrollPauseLabel => '暂停自动翻页';
+
+  bool get _supportsLandscapeZoom => false;
 
   bool get _wheelPageEnabled =>
       _wheelScale == PhotoViewScaleState.initial ||
@@ -6662,9 +7080,338 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
 
   @override
   void initState() {
+    WidgetsBinding.instance.addObserver(this);
+    pagedAutoTurnIntervalNotifier.addListener(_onPagedAutoTurnIntervalChanged);
     _pageController = PageController(initialPage: _initialGalleryIndex);
     _wheel = _newPageWheel(_wheelTurn);
     super.initState();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) {
+      _pauseWebToonAutoScroll();
+    }
+  }
+
+  void _onPagedAutoTurnIntervalChanged() {
+    if (_autoTurnActiveNotifier.value) {
+      _scheduleNextAutoTurn();
+    }
+  }
+
+  int _currentGalleryIndex() {
+    if (_pageController.hasClients) {
+      return _pageController.page?.round() ??
+          (_onTransitionSlot
+              ? _contentItemCount
+              : _pageToGalleryIndex(_currentNotifier.value));
+    }
+    return _onTransitionSlot
+        ? _contentItemCount
+        : _pageToGalleryIndex(_currentNotifier.value);
+  }
+
+  bool _hasRemainingForwardPan(int galleryIndex) {
+    if (!currentReaderNavigatePan || _isTransitionSlotIndex(galleryIndex)) {
+      return false;
+    }
+    final controller = _photoControllers[galleryIndex];
+    if (controller == null) return false;
+    return computeReaderNextPanOffset(
+          scale: controller.scale,
+          currentPosition: controller.position,
+          viewport: _lastGalleryViewport,
+          imageSize: _naturalSizeForGalleryIndex(galleryIndex),
+          direction: widget.readerDirection,
+          delta: 1,
+        ) !=
+        null;
+  }
+
+  bool _isAtPagedAutoTurnEnd() {
+    if (_contentItemCount <= 0) return true;
+    final current = _currentGalleryIndex();
+    if (_onTransitionSlot || _isTransitionSlotIndex(current)) {
+      return true;
+    }
+    if (current >= _contentItemCount - 1 && !_hasRemainingForwardPan(current)) {
+      return true;
+    }
+    return false;
+  }
+
+  void _scheduleNextAutoTurn() {
+    _autoTurnTimer?.cancel();
+    if (!mounted || !_autoTurnActiveNotifier.value) {
+      _autoTurnTimer = null;
+      return;
+    }
+    final seconds = clampPagedAutoTurnInterval(currentPagedAutoTurnInterval);
+    _autoTurnTimer = Timer(Duration(seconds: seconds), _onPagedAutoTurnTick);
+  }
+
+  void _startPagedAutoTurn() {
+    if (!mounted || _autoTurnActiveNotifier.value) return;
+    if (_isAtPagedAutoTurnEnd()) return;
+    _pressZoomController.cancel(immediate: true);
+    _suppressNextTapToolbarOpen = false;
+    _autoTurnActiveNotifier.value = true;
+    _scheduleNextAutoTurn();
+  }
+
+  @override
+  void _pauseWebToonAutoScroll() {
+    _autoTurnTimer?.cancel();
+    _autoTurnTimer = null;
+    if (_autoTurnActiveNotifier.value) {
+      _autoTurnActiveNotifier.value = false;
+    }
+  }
+
+  @override
+  void _onUserTouchInteraction() {
+    if (_autoTurnActiveNotifier.value) {
+      if (_fullScreen) {
+        _suppressNextTapToolbarOpen = true;
+      }
+      _pauseWebToonAutoScroll();
+    }
+  }
+
+  @override
+  Future<void> _onFullScreenChange(bool fullScreen) async {
+    if (!fullScreen) {
+      _pauseWebToonAutoScroll();
+    }
+    await super._onFullScreenChange(fullScreen);
+  }
+
+  void _onPagedAutoTurnTick() {
+    _autoTurnTimer = null;
+    if (!mounted || !_autoTurnActiveNotifier.value) {
+      _pauseWebToonAutoScroll();
+      return;
+    }
+    if (!_fullScreen ||
+        (_settingsOpen && !_autoTurnSheetOpen) ||
+        _pressZoomController.isActive ||
+        _pressZoomController.isTransforming) {
+      _pauseWebToonAutoScroll();
+      return;
+    }
+    if (_isAtPagedAutoTurnEnd()) {
+      _pauseWebToonAutoScroll();
+      return;
+    }
+    final current = _currentGalleryIndex();
+    final canPanCurrent = _hasRemainingForwardPan(current);
+    if (!canPanCurrent && current >= _contentItemCount - 1) {
+      _pauseWebToonAutoScroll();
+      return;
+    }
+    final stepped = _stepGalleryPage(1);
+    if (!stepped) {
+      _pauseWebToonAutoScroll();
+      return;
+    }
+    if (!canPanCurrent && current + 1 >= _contentItemCount - 1) {
+      // Reached the last content page; check if there is remaining pan on it.
+      if (!_hasRemainingForwardPan(current + 1)) {
+        _pauseWebToonAutoScroll();
+        return;
+      }
+    }
+    _scheduleNextAutoTurn();
+  }
+
+  @override
+  Future<void> _onOpenAutoScrollSheet() async {
+    if (_settingsOpen || !mounted) return;
+    _pressZoomController.cancel(immediate: true);
+    _settingsOpen = true;
+    _autoTurnSheetOpen = true;
+    try {
+      await showReaderDarkBottomSheet<void>(
+        context: context,
+        builder: (BuildContext sheetContext) {
+          final sheetTheme = buildReaderDarkSheetTheme(Theme.of(sheetContext));
+          return ReaderDarkSheetChrome(
+            child: StatefulBuilder(
+              builder: (BuildContext context, StateSetter setSheetState) {
+                return ValueListenableBuilder<bool>(
+                  valueListenable: _autoTurnActiveNotifier,
+                  builder: (BuildContext context, bool active, Widget? _) {
+                    final interval = clampPagedAutoTurnInterval(
+                      currentPagedAutoTurnInterval,
+                    );
+                    return Padding(
+                      key: const ValueKey<String>(
+                        'reader_quick_autoscroll_sheet',
+                      ),
+                      padding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                active
+                                    ? Icons.pause_circle_filled
+                                    : Icons.play_circle_outline,
+                                color: active
+                                    ? sheetTheme.colorScheme.primary
+                                    : Colors.white,
+                                size: 22,
+                              ),
+                              const SizedBox(width: 8),
+                              const Text(
+                                '自动翻页',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const Spacer(),
+                              Text(
+                                formatPagedAutoTurnInterval(interval),
+                                key: const ValueKey<String>(
+                                  'reader_quick_autoturn_interval_label',
+                                ),
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  fontFeatures: <FontFeature>[
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Switch.adaptive(
+                                key: const ValueKey<String>(
+                                  'reader_quick_autoscroll_switch',
+                                ),
+                                value: active,
+                                onChanged: (enabled) {
+                                  if (enabled) {
+                                    if (!_isAtPagedAutoTurnEnd()) {
+                                      unawaited(_onFullScreenChange(true));
+                                      _startPagedAutoTurn();
+                                      if (sheetContext.mounted) {
+                                        Navigator.of(sheetContext).pop();
+                                      }
+                                      return;
+                                    }
+                                  } else {
+                                    _pauseWebToonAutoScroll();
+                                  }
+                                  setSheetState(() {});
+                                },
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              const Text(
+                                '$pagedAutoTurnIntervalMin 秒',
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  fontFeatures: <FontFeature>[
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                              Expanded(
+                                child: Slider(
+                                  key: const ValueKey<String>(
+                                    'reader_quick_autoscroll_slider',
+                                  ),
+                                  min: pagedAutoTurnIntervalMin.toDouble(),
+                                  max: pagedAutoTurnIntervalMax.toDouble(),
+                                  divisions:
+                                      pagedAutoTurnIntervalMax -
+                                      pagedAutoTurnIntervalMin,
+                                  value: interval.toDouble(),
+                                  onChanged: (value) {
+                                    previewPagedAutoTurnInterval(value.round());
+                                    setSheetState(() {});
+                                  },
+                                  onChangeEnd: (value) async {
+                                    await commitPagedAutoTurnInterval(
+                                      value.round(),
+                                    );
+                                    if (context.mounted) {
+                                      setSheetState(() {});
+                                    }
+                                  },
+                                ),
+                              ),
+                              const Text(
+                                '$pagedAutoTurnIntervalMax 秒',
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  fontFeatures: <FontFeature>[
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            key: const ValueKey<String>(
+                              'reader_quick_autoturn_presets',
+                            ),
+                            alignment: WrapAlignment.spaceBetween,
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final seconds
+                                  in pagedAutoTurnIntervalPresets)
+                                ChoiceChip(
+                                  key: ValueKey<String>(
+                                    'reader_quick_autoturn_preset_$seconds',
+                                  ),
+                                  label: Text('$seconds秒'),
+                                  selected: interval == seconds,
+                                  onSelected: (selected) async {
+                                    if (!selected) return;
+                                    await commitPagedAutoTurnInterval(seconds);
+                                    if (context.mounted) {
+                                      setSheetState(() {});
+                                    }
+                                  },
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          const Text(
+                            '轻触画面、按键、打开工具栏或切到后台时立即暂停',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white60,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          );
+        },
+      );
+    } finally {
+      _autoTurnSheetOpen = false;
+      _settingsOpen = false;
+    }
   }
 
   void _disposePhotoControllers({bool defer = false}) {
@@ -6714,6 +7461,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
       imageSize: imageSize,
       maxScaleMultiplier: maxZoom,
       devicePixelRatio: dpr,
+      landscapeZoom: _supportsLandscapeZoom && currentReaderLandscapeZoom,
     );
     controller.updateMultiple(
       scale: transform.scaleMultiplier,
@@ -6722,8 +7470,13 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
   }
 
   Widget _syncedGallery() {
+    final effectiveLandscapeZoom =
+        _supportsLandscapeZoom && currentReaderLandscapeZoom;
     final effectiveZoomStart =
-        readerScaleTypeUsesZoomStart(currentReaderScaleType)
+        readerScaleTypeUsesZoomStart(
+          currentReaderScaleType,
+          landscapeZoom: effectiveLandscapeZoom,
+        )
         ? currentReaderZoomStart
         : null;
     final stamp = Object.hash(
@@ -6731,6 +7484,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
       currentReaderControllerType,
       readerZoomMaxScale,
       currentReaderScaleType,
+      effectiveLandscapeZoom,
       effectiveZoomStart,
       _readerPagedTrimEnabled,
       _galleryItemCount,
@@ -6763,6 +7517,10 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
 
   bool _onGalleryScrollNotification(ScrollNotification notification) {
     if (notification.depth != 0) return false;
+    if (notification is ScrollStartNotification &&
+        notification.dragDetails != null) {
+      _pauseWebToonAutoScroll();
+    }
     if (!_onTransitionSlot ||
         widget.onNextChapter == null ||
         _transitionAdvanceTriggered) {
@@ -6930,6 +7688,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
   }
 
   Future<void> _wheelTurn(int direction) {
+    _pauseWebToonAutoScroll();
     if (!_pageController.hasClients) return Future.value();
     final last = _galleryItemCount - 1;
     if (last < 0) return Future.value();
@@ -6943,6 +7702,12 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
 
   @override
   void dispose() {
+    _pauseWebToonAutoScroll();
+    WidgetsBinding.instance.removeObserver(this);
+    pagedAutoTurnIntervalNotifier.removeListener(
+      _onPagedAutoTurnIntervalChanged,
+    );
+    _autoTurnActiveNotifier.dispose();
     _cancelPanAnimation();
     _disposePhotoControllers();
     _wheel.dispose();
@@ -6959,50 +7724,55 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
     final bottomHeight = _fullScreen
         ? (_systemBarsHidden ? 0.0 : mediaPadding.bottom)
         : super._bottomBarHeight();
-    return Column(
-      children: [
-        Container(height: topHeight),
-        Expanded(
-          child: LayoutBuilder(
-            builder: (BuildContext context, BoxConstraints constraints) {
-              final nextViewport = Size(
-                constraints.maxWidth,
-                constraints.maxHeight,
-              );
-              if (_lastGalleryViewport != nextViewport &&
-                  nextViewport.width > 0 &&
-                  nextViewport.height > 0) {
-                _lastGalleryViewport = nextViewport;
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (!mounted) return;
-                  final activeIndex = _pageController.hasClients
-                      ? (_pageController.page?.round() ??
-                            _pageToGalleryIndex(_currentNotifier.value))
-                      : _pageToGalleryIndex(_currentNotifier.value);
-                  _applyScaleTransformForGalleryIndex(activeIndex);
-                });
-              }
-              return Stack(
-                children: [
-                  _wrapPressZoom(
-                    ColoredBox(
-                      key: _canvasBackgroundKey,
-                      color: _readerBackgroundColor,
-                      child: NotificationListener<ScrollNotification>(
-                        onNotification: _onGalleryScrollNotification,
-                        child: _syncedGallery(),
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _onUserTouchInteraction(),
+      onPointerSignal: (_) => _onUserTouchInteraction(),
+      child: Column(
+        children: [
+          Container(height: topHeight),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (BuildContext context, BoxConstraints constraints) {
+                final nextViewport = Size(
+                  constraints.maxWidth,
+                  constraints.maxHeight,
+                );
+                if (_lastGalleryViewport != nextViewport &&
+                    nextViewport.width > 0 &&
+                    nextViewport.height > 0) {
+                  _lastGalleryViewport = nextViewport;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!mounted) return;
+                    final activeIndex = _pageController.hasClients
+                        ? (_pageController.page?.round() ??
+                              _pageToGalleryIndex(_currentNotifier.value))
+                        : _pageToGalleryIndex(_currentNotifier.value);
+                    _applyScaleTransformForGalleryIndex(activeIndex);
+                  });
+                }
+                return Stack(
+                  children: [
+                    _wrapPressZoom(
+                      ColoredBox(
+                        key: _canvasBackgroundKey,
+                        color: _readerBackgroundColor,
+                        child: NotificationListener<ScrollNotification>(
+                          onNotification: _onGalleryScrollNotification,
+                          child: _syncedGallery(),
+                        ),
                       ),
+                      reservesBottomBar: true,
                     ),
-                    reservesBottomBar: true,
-                  ),
-                  _buildNextEpController(),
-                ],
-              );
-            },
+                    _buildNextEpController(),
+                  ],
+                );
+              },
+            ),
           ),
-        ),
-        Container(height: bottomHeight),
-      ],
+          Container(height: bottomHeight),
+        ],
+      ),
     );
   }
 
@@ -7010,6 +7780,9 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState {
   void _needJumpTo(int pageIndex, bool animation) {
     if (!_pageController.hasClients || _galleryItemCount <= 0) {
       return;
+    }
+    if (_autoTurnActiveNotifier.value) {
+      _scheduleNextAutoTurn();
     }
     final target = _pageToGalleryIndex(pageIndex);
     _goToGalleryIndex(target, animate: !_noAnimation() && animation);
@@ -7051,6 +7824,9 @@ class _ComicReaderGalleryState extends _BaseComicReaderGalleryState {
   final Map<int, Size> _pageNaturalSizes = <int, Size>{};
   List<GalleryVirtualSlot> _virtualSlots = const <GalleryVirtualSlot>[];
   WidePageHalf _currentHalf = WidePageHalf.full;
+
+  @override
+  bool get _supportsLandscapeZoom => true;
 
   EffectiveReaderSettings get _effectiveWideSettings =>
       resolveReaderSettingsForComic(widget.comic.id);
@@ -7880,6 +8656,34 @@ class _ReaderThumbnailGridSheet extends StatefulWidget {
       _ReaderThumbnailGridSheetState();
 }
 
+class _ThumbnailTileState {
+  final String? localPath;
+  final bool isLoading;
+  final bool isFailed;
+  final bool isManualPending;
+
+  const _ThumbnailTileState({
+    this.localPath,
+    this.isLoading = false,
+    this.isFailed = false,
+    this.isManualPending = false,
+  });
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is _ThumbnailTileState &&
+            other.localPath == localPath &&
+            other.isLoading == isLoading &&
+            other.isFailed == isFailed &&
+            other.isManualPending == isManualPending);
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(localPath, isLoading, isFailed, isManualPending);
+}
+
 class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
   static const int _maxConcurrentFetches = 2;
   static const int _maxDecodeWidth = 360;
@@ -7897,6 +8701,10 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
   final Map<int, image_cache.ImageRequestCancelToken> _inFlight =
       <int, image_cache.ImageRequestCancelToken>{};
   final Set<int> _visibleIndices = <int>{};
+  final Map<int, ValueNotifier<_ThumbnailTileState>> _tileNotifiers =
+      <int, ValueNotifier<_ThumbnailTileState>>{};
+  final Map<int, Future<OfflineDownloadComicPageIndex>> _offlineComicIndices =
+      <int, Future<OfflineDownloadComicPageIndex>>{};
 
   int _lastCrossAxisCount = 3;
   double _lastTileWidth = 100.0;
@@ -7915,10 +8723,50 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
     return true;
   }
 
+  _ThumbnailTileState _computeTileState(int index) {
+    return _ThumbnailTileState(
+      localPath: _resolvedPaths[index],
+      isLoading: _inFlight.containsKey(index) || _diskChecking.contains(index),
+      isFailed: _failedIndices.contains(index),
+      isManualPending: _manualPendingIndices.contains(index),
+    );
+  }
+
+  ValueNotifier<_ThumbnailTileState> _notifierForTile(int index) {
+    return _tileNotifiers.putIfAbsent(
+      index,
+      () => ValueNotifier<_ThumbnailTileState>(_computeTileState(index)),
+    );
+  }
+
+  void _updateTileState(int index) {
+    final notifier = _tileNotifiers[index];
+    if (notifier == null) return;
+    notifier.value = _computeTileState(index);
+  }
+
+  Future<OfflineDownloadComicPageIndex> _ensureOfflineComicIndex(int comicId) {
+    return _offlineComicIndices.putIfAbsent(
+      comicId,
+      () => loadOfflineDownloadPageIndex(comicId),
+    );
+  }
+
+  void _preloadOfflineComicIndices() {
+    for (final page in widget.pages) {
+      if (!isOfflineDownloadImageUri(page.url)) continue;
+      final parsed = tryParseOfflineDownloadPageUri(page.url);
+      if (parsed != null) {
+        _ensureOfflineComicIndex(parsed.comicId);
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _jumpController = TextEditingController();
+    _preloadOfflineComicIndices();
     widget.scrollController.addListener(_onScroll);
     widget.networkPolicy.addListener(_onNetworkPolicyChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -7936,6 +8784,11 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
       token.cancel();
     }
     _inFlight.clear();
+    for (final notifier in _tileNotifiers.values) {
+      notifier.dispose();
+    }
+    _tileNotifiers.clear();
+    _offlineComicIndices.clear();
     _jumpController.dispose();
     super.dispose();
   }
@@ -7943,9 +8796,11 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
   void _onNetworkPolicyChanged() {
     if (!mounted) return;
     if (_canAutoFetchOnline && _manualPendingIndices.isNotEmpty) {
-      setState(() {
-        _manualPendingIndices.clear();
-      });
+      final cleared = List<int>.of(_manualPendingIndices);
+      _manualPendingIndices.clear();
+      for (final index in cleared) {
+        _updateTileState(index);
+      }
       _fillNetworkSlots();
     }
   }
@@ -8032,36 +8887,54 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
     }
     final url = widget.pages[index].url;
     if (isOfflineDownloadImageUri(url)) {
+      if (_diskChecked.contains(index) && _failedIndices.contains(index)) {
+        return;
+      }
       _diskChecking.add(index);
+      _updateTileState(index);
       unawaited(_resolveOfflineTile(index, url));
       return;
     }
     if (!_diskChecked.contains(index)) {
       _diskChecking.add(index);
+      _updateTileState(index);
       unawaited(_lookupDiskCacheTile(index, url));
     }
   }
 
-  Future<void> _resolveOfflineTile(int index, String url) async {
+  Future<void> _resolveOfflineTile(
+    int index,
+    String url, {
+    bool forceRequery = false,
+  }) async {
     try {
-      final result = await resolveOfflineDownloadImage(
-        url,
-        decodeDimensions: false,
-      );
+      final CacheImageResult result;
+      final parsed = forceRequery ? null : tryParseOfflineDownloadPageUri(url);
+      if (parsed != null) {
+        final comicIndex = await _ensureOfflineComicIndex(parsed.comicId);
+        result = await resolveOfflineDownloadPageFromIndex(
+          index: comicIndex,
+          rawUrl: url,
+          decodeDimensions: false,
+        );
+      } else {
+        result = await resolveOfflineDownloadImage(
+          url,
+          decodeDimensions: false,
+        );
+      }
       if (!mounted) return;
-      setState(() {
-        _diskChecking.remove(index);
-        _diskChecked.add(index);
-        _failedIndices.remove(index);
-        _resolvedPaths[index] = result.localPath;
-      });
+      _diskChecking.remove(index);
+      _diskChecked.add(index);
+      _failedIndices.remove(index);
+      _resolvedPaths[index] = result.localPath;
+      _updateTileState(index);
     } catch (_) {
       if (!mounted) return;
-      setState(() {
-        _diskChecking.remove(index);
-        _diskChecked.add(index);
-        _failedIndices.add(index);
-      });
+      _diskChecking.remove(index);
+      _diskChecked.add(index);
+      _failedIndices.add(index);
+      _updateTileState(index);
     }
   }
 
@@ -8075,18 +8948,17 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
       );
     }
     if (!mounted) return;
-    setState(() {
-      _diskChecking.remove(index);
-      _diskChecked.add(index);
-      if (cached != null) {
-        _failedIndices.remove(index);
-        _manualPendingIndices.remove(index);
-        _resolvedPaths[index] = cached.localPath;
-      } else if (!_canAutoFetchOnline &&
-          !_manualRequestedIndices.contains(index)) {
-        _manualPendingIndices.add(index);
-      }
-    });
+    _diskChecking.remove(index);
+    _diskChecked.add(index);
+    if (cached != null) {
+      _failedIndices.remove(index);
+      _manualPendingIndices.remove(index);
+      _resolvedPaths[index] = cached.localPath;
+    } else if (!_canAutoFetchOnline &&
+        !_manualRequestedIndices.contains(index)) {
+      _manualPendingIndices.add(index);
+    }
+    _updateTileState(index);
     if (cached == null) {
       _fillNetworkSlots();
     }
@@ -8096,16 +8968,20 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
     if (index < 0 || index >= widget.pages.length) return;
     final url = widget.pages[index].url;
     if (isOfflineDownloadImageUri(url)) {
+      if (_diskChecking.contains(index) || _resolvedPaths.containsKey(index)) {
+        return;
+      }
       _failedIndices.remove(index);
-      _ensureTileResolved(index);
+      _diskChecking.add(index);
+      _updateTileState(index);
+      unawaited(_resolveOfflineTile(index, url, forceRequery: true));
       return;
     }
-    setState(() {
-      _failedIndices.remove(index);
-      _manualPendingIndices.remove(index);
-      _manualRequestedIndices.add(index);
-      _diskChecked.add(index);
-    });
+    _failedIndices.remove(index);
+    _manualPendingIndices.remove(index);
+    _manualRequestedIndices.add(index);
+    _diskChecked.add(index);
+    _updateTileState(index);
     _fillNetworkSlots();
   }
 
@@ -8127,6 +9003,7 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
 
       final token = image_cache.ImageRequestCancelToken();
       _inFlight[index] = token;
+      _updateTileState(index);
       unawaited(_fetchOnlineTile(index, url, token));
     }
   }
@@ -8145,23 +9022,22 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
         cancelToken: token,
       );
       if (!mounted || token.isCancelled) return;
-      setState(() {
-        _failedIndices.remove(index);
-        _manualPendingIndices.remove(index);
-        _resolvedPaths[index] = result.localPath;
-      });
+      _failedIndices.remove(index);
+      _manualPendingIndices.remove(index);
+      _resolvedPaths[index] = result.localPath;
+      _updateTileState(index);
     } on image_cache.ImageRequestCancelledException {
       // Cancelled due to scroll or sheet dismiss; allow future retry.
     } catch (_) {
       if (!mounted || token.isCancelled) return;
-      setState(() {
-        _failedIndices.add(index);
-      });
+      _failedIndices.add(index);
+      _updateTileState(index);
     } finally {
       if (identical(_inFlight[index], token)) {
         _inFlight.remove(index);
       }
       if (mounted) {
+        _updateTileState(index);
         _fillNetworkSlots();
       }
     }
@@ -8192,11 +9068,6 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
   }) {
     final isCurrent = index == widget.initialPageIndex;
     final isBookmarked = widget.bookmarkedPageIndices.contains(index);
-    final localPath = _resolvedPaths[index];
-    final isManualPending = _manualPendingIndices.contains(index);
-    final isFailed = _failedIndices.contains(index);
-    final isLoading =
-        _inFlight.containsKey(index) || _diskChecking.contains(index);
 
     final decodeWidth = math.min(
       _maxDecodeWidth,
@@ -8204,63 +9075,75 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
     );
     final decodeHeight = (decodeWidth / _tileAspectRatio).round();
 
-    Widget content;
-    if (localPath != null) {
-      content = Image(
-        image: ResizeImage.resizeIfNeeded(
-          decodeWidth,
-          decodeHeight,
-          FileImage(File(localPath)),
-        ),
-        fit: BoxFit.cover,
-        gaplessPlayback: true,
-        filterQuality: FilterQuality.low,
-        errorBuilder: (_, _, _) => const Center(
-          child: Icon(
-            Icons.broken_image_outlined,
-            color: Colors.white38,
-            size: 24,
-          ),
-        ),
-      );
-    } else if (isManualPending || isFailed) {
-      content = Center(
-        child: Tooltip(
-          message: isFailed ? '点击重试加载缩略图' : '流量网络下点击加载缩略图',
-          child: Material(
-            type: MaterialType.transparency,
-            child: InkWell(
-              key: ValueKey<String>('reader_thumbnail_load_$index'),
-              borderRadius: BorderRadius.circular(22),
-              onTap: () => _requestManualTileLoad(index),
-              child: SizedBox(
-                width: 44,
-                height: 44,
-                child: Icon(
-                  isFailed
-                      ? Icons.refresh_rounded
-                      : Icons.cloud_download_outlined,
-                  color: Colors.white60,
-                  size: 24,
+    final content = ValueListenableBuilder<_ThumbnailTileState>(
+      valueListenable: _notifierForTile(index),
+      builder:
+          (BuildContext context, _ThumbnailTileState tileState, Widget? _) {
+            final localPath = tileState.localPath;
+            if (localPath != null) {
+              return Image(
+                image: ResizeImage.resizeIfNeeded(
+                  decodeWidth,
+                  decodeHeight,
+                  FileImage(File(localPath)),
                 ),
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                filterQuality: FilterQuality.low,
+                errorBuilder: (_, _, _) => const Center(
+                  child: Icon(
+                    Icons.broken_image_outlined,
+                    color: Colors.white38,
+                    size: 24,
+                  ),
+                ),
+              );
+            }
+            if (tileState.isManualPending || tileState.isFailed) {
+              final isFailed = tileState.isFailed;
+              return Center(
+                child: Tooltip(
+                  message: isFailed ? '点击重试加载缩略图' : '流量网络下点击加载缩略图',
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: InkWell(
+                      key: ValueKey<String>('reader_thumbnail_load_$index'),
+                      borderRadius: BorderRadius.circular(22),
+                      onTap: () => _requestManualTileLoad(index),
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Icon(
+                          isFailed
+                              ? Icons.refresh_rounded
+                              : Icons.cloud_download_outlined,
+                          color: Colors.white60,
+                          size: 24,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }
+            if (tileState.isLoading) {
+              return const Center(
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              );
+            }
+            return const Center(
+              child: Icon(
+                Icons.image_outlined,
+                color: Colors.white24,
+                size: 24,
               ),
-            ),
-          ),
-        ),
-      );
-    } else if (isLoading) {
-      content = const Center(
-        child: SizedBox(
-          width: 18,
-          height: 18,
-          child: CircularProgressIndicator(strokeWidth: 2),
-        ),
-      );
-    } else {
-      content = const Center(
-        child: Icon(Icons.image_outlined, color: Colors.white24, size: 24),
-      );
-    }
+            );
+          },
+    );
 
     return Semantics(
       button: true,
@@ -8498,8 +9381,13 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
                     final tileWidth =
                         (gridWidth - _gridSpacing * (crossAxisCount - 1)) /
                         crossAxisCount;
+                    final crossAxisChanged =
+                        _lastCrossAxisCount != crossAxisCount;
                     _lastCrossAxisCount = crossAxisCount;
                     _lastTileWidth = tileWidth;
+                    if (crossAxisChanged && _didInitialScroll) {
+                      _onScroll();
+                    }
                     return GridView.builder(
                       key: const ValueKey<String>('reader_thumbnail_grid'),
                       controller: widget.scrollController,
@@ -8517,16 +9405,6 @@ class _ReaderThumbnailGridSheetState extends State<_ReaderThumbnailGridSheet> {
                       ),
                       itemCount: pageCount,
                       itemBuilder: (BuildContext context, int index) {
-                        if (!_resolvedPaths.containsKey(index) &&
-                            !_diskChecking.contains(index) &&
-                            !_diskChecked.contains(index) &&
-                            !_inFlight.containsKey(index)) {
-                          WidgetsBinding.instance.addPostFrameCallback((_) {
-                            if (mounted) {
-                              _ensureTileResolved(index);
-                            }
-                          });
-                        }
                         return _buildThumbnailTile(
                           context: context,
                           index: index,

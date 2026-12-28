@@ -355,8 +355,14 @@ void main() {
         // Display layout overflow menu and duplicate manage button are removed;
         // a single visible header folder trigger sits before share and settings.
         expect(find.byKey(mainTabOverflowActionKey), findsNothing);
-        expect(find.byKey(favouritePartitionManageButtonKey), findsNothing);
-        expect(find.byKey(favouritePartitionRetryButtonKey), findsNothing);
+        expect(
+          find.byKey(const Key('FAVOURITE_PARTITION_MANAGE_BUTTON')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const Key('FAVOURITE_PARTITION_RETRY_BUTTON')),
+          findsNothing,
+        );
         final selector = find.byKey(favouritePartitionSelectorKey);
         expect(selector, findsOneWidget);
         expect(
@@ -401,8 +407,11 @@ void main() {
             findsOneWidget,
           );
         }
-        expect(find.byKey(favouriteLaterEntryKey), findsNothing);
-        expect(find.byKey(favouriteLocalShelfEntryKey), findsNothing);
+        expect(find.byKey(const Key('FAVOURITE_LATER_ENTRY')), findsNothing);
+        expect(
+          find.byKey(const Key('FAVOURITE_LOCAL_SHELF_ENTRY')),
+          findsNothing,
+        );
         expect(find.text('稍后再看'), findsNothing);
         expect(find.text('本地书架'), findsNothing);
 

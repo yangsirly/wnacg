@@ -12,6 +12,7 @@ import 'package:wnacg/lab/recommend/recommend_store.dart'
 
 const creatorWatchMaxAuthors = 40;
 const creatorWatchMaxHits = 240;
+const creatorWatchMaxDeletedAuthors = 200;
 const _maxName = 100;
 const _maxTitle = 1000;
 
@@ -42,12 +43,14 @@ String _normalizeLowerTerm(String lowerTerm, ZhConverter? zhConverter) =>
 class WatchedArtist {
   final String name;
   final List<String> aliases;
+  final int updatedAt;
   final List<String> _terms;
   final List<String> _lowerTerms;
 
   factory WatchedArtist({
     required String name,
     List<String> aliases = const [],
+    int updatedAt = 0,
   }) {
     name = name.trim();
     if (name.isEmpty || name.length > _maxName || aliases.length > 12) {
@@ -61,16 +64,24 @@ class WatchedArtist {
       if (value.length > _maxName) throw const FormatException('别名最多 100 字');
       if (unique.add(value.toLowerCase())) clean.add(value);
     }
-    return WatchedArtist._(name, List.unmodifiable(clean));
+    return WatchedArtist._(
+      name,
+      List.unmodifiable(clean),
+      updatedAt > 0 ? updatedAt : 0,
+    );
   }
 
-  WatchedArtist._(this.name, this.aliases)
+  WatchedArtist._(this.name, this.aliases, this.updatedAt)
     : _terms = List.unmodifiable([name, ...aliases]),
       _lowerTerms = List.unmodifiable(
         [name, ...aliases].map((e) => e.toLowerCase()),
       );
   List<String> get terms => _terms;
-  Map<String, Object?> toJson() => {'name': name, 'aliases': aliases};
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'aliases': aliases,
+    if (updatedAt > 0) 'updatedAt': updatedAt,
+  };
 }
 
 class _TitlePart {
@@ -692,37 +703,68 @@ class CreatorWatchHit {
 class CreatorWatchState {
   final List<WatchedArtist> authors;
   final List<CreatorWatchHit> hits;
+  final Map<String, int> deletedAuthors;
   CreatorWatchState({
     List<WatchedArtist> authors = const [],
     List<CreatorWatchHit> hits = const [],
+    Map<String, int> deletedAuthors = const <String, int>{},
   }) : authors = List.unmodifiable(authors.take(creatorWatchMaxAuthors)),
-       hits = List.unmodifiable(hits.take(creatorWatchMaxHits));
+       hits = List.unmodifiable(hits.take(creatorWatchMaxHits)),
+       deletedAuthors = Map<String, int>.unmodifiable(
+         _sanitizeDeletedAuthors(deletedAuthors, creatorWatchMaxDeletedAuthors),
+       );
 
-  CreatorWatchState withAuthor(WatchedArtist author) {
-    final index = authors.indexWhere(
-      (a) => a.name.toLowerCase() == author.name.toLowerCase(),
-    );
+  CreatorWatchState withAuthor(WatchedArtist author, {int? atMs}) {
+    final key = author.name.toLowerCase();
+    final index = authors.indexWhere((a) => a.name.toLowerCase() == key);
     if (index < 0 && authors.length >= creatorWatchMaxAuthors) {
       throw const FormatException('最多关注 40 位画师，请先删除不需要的关注');
     }
+    final stamp =
+        atMs ??
+        (author.updatedAt > 0
+            ? author.updatedAt
+            : DateTime.now().millisecondsSinceEpoch);
     final next = [...authors];
     if (index < 0) {
-      next.add(author);
+      next.add(
+        WatchedArtist(
+          name: author.name,
+          aliases: author.aliases,
+          updatedAt: stamp > 0 ? stamp : author.updatedAt,
+        ),
+      );
     } else {
-      if (listEquals(authors[index].aliases, author.aliases)) return this;
+      if (listEquals(authors[index].aliases, author.aliases) &&
+          !deletedAuthors.containsKey(key)) {
+        return this;
+      }
       next[index] = WatchedArtist(
         name: authors[index].name,
         aliases: author.aliases,
+        updatedAt: stamp > 0 ? stamp : authors[index].updatedAt,
       );
     }
-    return CreatorWatchState(authors: next, hits: hits);
+    final nextDeleted = <String, int>{...deletedAuthors}..remove(key);
+    return CreatorWatchState(
+      authors: next,
+      hits: hits,
+      deletedAuthors: nextDeleted,
+    );
   }
 
-  CreatorWatchState withoutAuthor(String name) {
+  CreatorWatchState withoutAuthor(String name, {int? atMs}) {
     if (!authors.any((a) => a.name == name)) return this;
+    final stamp = atMs ?? DateTime.now().millisecondsSinceEpoch;
+    final nextDeleted = <String, int>{...deletedAuthors};
+    final key = name.trim().toLowerCase();
+    if (key.isNotEmpty && stamp > 0) {
+      nextDeleted[key] = stamp;
+    }
     return CreatorWatchState(
       authors: authors.where((a) => a.name != name).toList(),
       hits: hits.where((h) => h.artist != name).toList(),
+      deletedAuthors: nextDeleted,
     );
   }
 
@@ -731,6 +773,7 @@ class CreatorWatchState {
     return CreatorWatchState(
       authors: authors,
       hits: hits.map((h) => h.id == id ? h.asSeen() : h).toList(),
+      deletedAuthors: deletedAuthors,
     );
   }
 
@@ -766,8 +809,45 @@ class CreatorWatchState {
       known.add(comic.id);
       changed = true;
     }
-    return changed ? CreatorWatchState(authors: authors, hits: next) : this;
+    return changed
+        ? CreatorWatchState(
+            authors: authors,
+            hits: next,
+            deletedAuthors: deletedAuthors,
+          )
+        : this;
   }
+}
+
+Map<String, int> _sanitizeDeletedAuthors(Map<String, int> raw, int cap) {
+  if (cap <= 0 || raw.isEmpty) {
+    return const <String, int>{};
+  }
+  final out = <String, int>{};
+  for (final entry in raw.entries) {
+    final key = entry.key.trim().toLowerCase();
+    if (key.isEmpty || key.length > _maxName || entry.value <= 0) {
+      continue;
+    }
+    final prev = out[key] ?? 0;
+    if (entry.value > prev) {
+      out[key] = entry.value;
+    }
+  }
+  if (out.length <= cap) {
+    return out;
+  }
+  final ranked = out.entries.toList()
+    ..sort((a, b) {
+      final cmp = b.value.compareTo(a.value);
+      if (cmp != 0) {
+        return cmp;
+      }
+      return a.key.compareTo(b.key);
+    });
+  return <String, int>{
+    for (final entry in ranked.take(cap)) entry.key: entry.value,
+  };
 }
 
 /// Derives the per-account `properties` KV key for [CreatorWatchRepository].
@@ -814,14 +894,33 @@ class CreatorWatchRepository {
     for (final item in (decoded['authors'] as List).take(
       creatorWatchMaxAuthors,
     )) {
-      if (item is! Map || item['name'] is! String || item['aliases'] is! List) {
+      if (item is! Map ||
+          item['name'] is! String ||
+          item['aliases'] is! List ||
+          (item.containsKey('updatedAt') &&
+              (item['updatedAt'] is! int || (item['updatedAt'] as int) < 0))) {
         throw const FormatException('画师记录损坏');
       }
       final artist = WatchedArtist(
         name: item['name'] as String,
         aliases: (item['aliases'] as List).cast<String>(),
+        updatedAt: item['updatedAt'] is int ? item['updatedAt'] as int : 0,
       );
       if (names.add(artist.name.toLowerCase())) authors.add(artist);
+    }
+    final deletedAuthors = <String, int>{};
+    if (decoded.containsKey('deletedAuthors')) {
+      final rawDeleted = decoded['deletedAuthors'];
+      if (rawDeleted is! Map) {
+        throw const FormatException('无法识别关注数据');
+      }
+      for (final entry in rawDeleted.entries) {
+        final key = entry.key.toString().trim().toLowerCase();
+        final value = entry.value;
+        if (key.isNotEmpty && value is int && value > 0) {
+          deletedAuthors[key] = value;
+        }
+      }
     }
     final hits = <CreatorWatchHit>[];
     final ids = <int>{};
@@ -853,7 +952,11 @@ class CreatorWatchRepository {
         ),
       );
     }
-    return CreatorWatchState(authors: authors, hits: hits);
+    return CreatorWatchState(
+      authors: authors,
+      hits: hits,
+      deletedAuthors: deletedAuthors,
+    );
   }
 
   Future<void> save(CreatorWatchState state) => _write(
@@ -862,6 +965,8 @@ class CreatorWatchRepository {
       'v': 1,
       'authors': state.authors.map((e) => e.toJson()).toList(),
       'hits': state.hits.map((e) => e.toJson()).toList(),
+      if (state.deletedAuthors.isNotEmpty)
+        'deletedAuthors': state.deletedAuthors,
     }),
   );
 }

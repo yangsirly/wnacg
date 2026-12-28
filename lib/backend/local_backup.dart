@@ -1,13 +1,14 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show compute, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show compute, debugPrint, visibleForTesting;
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/configs/config_reload.dart';
-import 'package:wnacg/lab/recommend/discovery_state_store.dart'
-    show maxDiscoveryDismissedIds, maxDiscoverySeenIds;
+import 'package:wnacg/lab/recommend/discovery_state_codec.dart'
+    show isValidDiscoveryStateMap, mergeDiscoveryStateMaps;
 import 'package:wnacg/lab/recommend/recommend_store.dart'
     show recommendAccountScopeId, recommendStorageKeyForScope;
 
@@ -141,7 +142,10 @@ class LocalBackupEngine {
 
   static const int maxBackupBytes = 8 * 1024 * 1024;
 
-  Future<Uint8List> exportBackup({Set<LocalBackupCategory>? categories}) async {
+  Future<Uint8List> exportBackup({
+    Set<LocalBackupCategory>? categories,
+    List<String>? warnings,
+  }) async {
     final selected = categories ?? allLocalBackupCategories;
     if (selected.isEmpty) {
       throw ArgumentError.value(categories, 'categories', '至少选择一个备份分类');
@@ -179,6 +183,10 @@ class LocalBackupEngine {
       } else if (entry.value.length <= _maxPropertyChars &&
           _isSafePropertyPayload(logicalKey, entry.value)) {
         properties[logicalKey] = entry.value;
+      } else if (entry.value.trim().isNotEmpty) {
+        final warning = '已跳过异常或超限配置：$logicalKey';
+        warnings?.add(warning);
+        debugPrint('LocalBackupEngine.exportBackup skipped $logicalKey');
       }
     }
 
@@ -572,13 +580,21 @@ bool _isSafePropertyPayload(String key, String value) {
     if (key == portableCreatorWatchKey) {
       final authors = decoded['authors'];
       final hits = decoded['hits'];
+      final deletedAuthors = decoded['deletedAuthors'];
       if (decoded.keys.any(
             (item) =>
-                item is! String || !{'v', 'authors', 'hits'}.contains(item),
+                item is! String ||
+                !{'v', 'authors', 'hits', 'deletedAuthors'}.contains(item),
           ) ||
           authors is! List ||
           authors.length > 40 ||
-          (hits != null && (hits is! List || hits.length > 240))) {
+          (hits != null && (hits is! List || hits.length > 240)) ||
+          (deletedAuthors != null &&
+              !_isSafeStringStampMap(
+                deletedAuthors,
+                maxEntries: 200,
+                maxKeyChars: 100,
+              ))) {
         return false;
       }
       return authors.every(
@@ -592,18 +608,28 @@ bool _isSafePropertyPayload(String key, String value) {
                     (item['aliases'] as List).length <= 12 &&
                     (item['aliases'] as List).every(
                       (a) => a is String && a.length <= 100,
-                    ))),
+                    ))) &&
+            (!item.containsKey('updatedAt') ||
+                (item['updatedAt'] is int && (item['updatedAt'] as int) >= 0)),
       );
     }
     if (key == portableDiscoveryStateKey) {
       return _isSafeDiscoveryStateMap(decoded);
     }
     final rules = decoded['rules'];
+    final deletedAt = decoded['deletedAt'];
     if (decoded.keys.any(
-          (item) => item is! String || !{'v', 'rules'}.contains(item),
+          (item) =>
+              item is! String || !{'v', 'rules', 'deletedAt'}.contains(item),
         ) ||
         rules is! List ||
-        rules.length > 500) {
+        rules.length > 500 ||
+        (deletedAt != null &&
+            !_isSafeStringStampMap(
+              deletedAt,
+              maxEntries: 500,
+              maxKeyChars: 128,
+            ))) {
       return false;
     }
     return rules.every(
@@ -611,8 +637,14 @@ bool _isSafePropertyPayload(String key, String value) {
           item is Map &&
           item.length >= 3 &&
           item.keys.every(
-            (field) =>
-                {'id', 'kind', 'keyword', 'note', 'target'}.contains(field),
+            (field) => {
+              'id',
+              'kind',
+              'keyword',
+              'note',
+              'target',
+              'updatedAt',
+            }.contains(field),
           ) &&
           item['id'] is String &&
           (item['id'] as String).length <= 128 &&
@@ -621,6 +653,8 @@ bool _isSafePropertyPayload(String key, String value) {
           item['keyword'] is String &&
           (item['keyword'] as String).length <= 200 &&
           (!item.containsKey('note') || item['note'] is String) &&
+          (!item.containsKey('updatedAt') ||
+              (item['updatedAt'] is int && (item['updatedAt'] as int) >= 0)) &&
           (!item.containsKey('target') ||
               (item['target'] is String &&
                   {
@@ -670,45 +704,29 @@ bool _safeShelfItem(Map item) {
   return true;
 }
 
-bool _isSafeDiscoveryStateMap(Map decoded) {
-  if (decoded['v'] != 1 ||
-      decoded.keys.any(
-        (item) => item is! String || !{'v', 'seen', 'dismissed'}.contains(item),
-      )) {
+bool _isSafeStringStampMap(
+  Object? raw, {
+  required int maxEntries,
+  required int maxKeyChars,
+}) {
+  if (raw is! Map || raw.length > maxEntries) {
     return false;
   }
-  final seen = decoded['seen'];
-  final dismissed = decoded['dismissed'];
-  if (seen is! List ||
-      dismissed is! List ||
-      seen.length > maxDiscoverySeenIds ||
-      dismissed.length > maxDiscoveryDismissedIds) {
-    return false;
+  for (final entry in raw.entries) {
+    final key = entry.key;
+    final value = entry.value;
+    if (key is! String ||
+        key.trim().isEmpty ||
+        key.length > maxKeyChars ||
+        value is! int ||
+        value <= 0) {
+      return false;
+    }
   }
-  return seen.every((item) => item is int && item > 0) &&
-      dismissed.every((item) => item is int && item > 0);
+  return true;
 }
 
-List<int> _mergeBoundedDiscoveryIds(
-  Iterable<int> existing,
-  Iterable<int> incoming,
-  int cap,
-) {
-  final deduped = <int>[];
-  final seen = <int>{};
-  for (final id in <int>[...existing, ...incoming]) {
-    if (id <= 0) continue;
-    if (seen.remove(id)) {
-      deduped.remove(id);
-    }
-    seen.add(id);
-    deduped.add(id);
-  }
-  if (deduped.length <= cap) {
-    return deduped;
-  }
-  return deduped.sublist(deduped.length - cap);
-}
+bool _isSafeDiscoveryStateMap(Map decoded) => isValidDiscoveryStateMap(decoded);
 
 String? _mergeDiscoveryStateForRestore(String? currentRaw, String incomingRaw) {
   if (currentRaw == null || currentRaw.trim().isEmpty) return incomingRaw;
@@ -722,21 +740,8 @@ String? _mergeDiscoveryStateForRestore(String? currentRaw, String incomingRaw) {
         !_isSafeDiscoveryStateMap(incoming)) {
       return null;
     }
-    final mergedSeen = _mergeBoundedDiscoveryIds(
-      (current['seen'] as List).cast<int>(),
-      (incoming['seen'] as List).cast<int>(),
-      maxDiscoverySeenIds,
-    );
-    final mergedDismissed = _mergeBoundedDiscoveryIds(
-      (current['dismissed'] as List).cast<int>(),
-      (incoming['dismissed'] as List).cast<int>(),
-      maxDiscoveryDismissedIds,
-    );
-    final encoded = jsonEncode(<String, Object?>{
-      'v': 1,
-      'seen': mergedSeen,
-      'dismissed': mergedDismissed,
-    });
+    final merged = mergeDiscoveryStateMaps(current, incoming);
+    final encoded = jsonEncode(merged);
     return encoded.length <= _maxPropertyChars ? encoded : null;
   } on FormatException {
     return null;

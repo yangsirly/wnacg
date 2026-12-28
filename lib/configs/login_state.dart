@@ -152,7 +152,7 @@ Future<(LoginUser, account.AccountSessionToken?)> _loadUserWithToken(
   }
 }
 
-Future<void> _verifyCurrentHost() {
+Future<void> _verifyCurrentHost({bool loadPersistedScope = false}) {
   final seq = ++_requestSeq;
   _loginState = LoginState.logging;
   _loginUser = null;
@@ -163,6 +163,12 @@ Future<void> _verifyCurrentHost() {
 
   final future = () async {
     try {
+      if (loadPersistedScope) {
+        await account.loadPersistedAccountScope();
+        if (seq != _requestSeq) {
+          return;
+        }
+      }
       final (user, token) = await _loadUserWithToken(seq);
       if (seq != _requestSeq) {
         return;
@@ -208,10 +214,9 @@ Future<void> _verifyCurrentHost() {
 /// Safe to invoke asynchronously; broadcasts `loginEvent` when verification
 /// starts and finishes. When no session exists for the current origin,
 /// `account.loginUser` throws `NO_LOGIN` immediately without network I/O.
-Future<void> initLogin() async {
+Future<void> initLogin() {
   _attachHostListener();
-  await account.loadPersistedAccountScope();
-  return _verifyCurrentHost();
+  return _verifyCurrentHost(loadPersistedScope: true);
 }
 
 /// Re-verifies login state against the current mirror. Any older in-flight

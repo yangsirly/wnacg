@@ -11,6 +11,8 @@ import 'package:wnacg/lab/shelf/shelf_repository.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
 
+import 'support/shelf_fakes.dart';
+
 class _CountingShelfKvStore implements ShelfKvStore {
   final Map<String, String> data = <String, String>{};
   int readCalls = 0;
@@ -102,8 +104,7 @@ class _CountingDatabase implements Database {
   );
 }
 
-class _SpyIncrementalShelfRepository
-    implements IncrementalShelfHistoryRepository {
+class _SpyIncrementalShelfRepository extends FakeShelfRepository {
   final List<ShelfHistoryRecord> _allHistories;
   final int pageSize;
   bool failNextPageLoad;
@@ -125,6 +126,7 @@ class _SpyIncrementalShelfRepository
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     loadCalls++;
     final count = pageSize.clamp(0, _allHistories.length);
@@ -200,56 +202,6 @@ class _SpyIncrementalShelfRepository
       storageIssue: current.storageIssue,
     );
   }
-
-  @override
-  Future<ShelfLaterMutationResult> setReadLater(
-    int comicId,
-    bool readLater, {
-    String? titleSnapshot,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> undoLaterMutation(
-    ShelfLaterMutationResult mutation,
-  ) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> setTags(int comicId, Iterable<String> tags) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> removeMarker(int comicId) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> clearAllReadLater() =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> clearAllMarkers() => throw UnimplementedError();
-
-  @override
-  Future<ShelfBatchLaterMutationResult> setReadLaterBatch(
-    Iterable<int> comicIds,
-    bool readLater, {
-    Map<int, String> titleSnapshots = const <int, String>{},
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
-    ShelfBatchLaterMutationResult mutation,
-  ) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> updateTagsBatch(
-    Iterable<int> comicIds, {
-    Iterable<String> addTags = const <String>[],
-    Iterable<String> removeTags = const <String>[],
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> removeMarkersBatch(Iterable<int> comicIds) =>
-      throw UnimplementedError();
 }
 
 Future<void> _seedKeysetTestDatabase({
@@ -699,6 +651,131 @@ void main() {
             scrollable: listScrollable,
           );
           expect(find.text('书架历史 #1'), findsOneWidget);
+        },
+      );
+    });
+
+    group('SqliteShelfRepository.searchHistory', () {
+      late Directory tempDir;
+
+      setUp(() async {
+        tempDir = await Directory.systemTemp.createTemp('wnacg_shelf_search_');
+        await storage.initStorage(root: tempDir.path);
+      });
+
+      tearDown(() async {
+        await storage.closeStorage();
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      test(
+        'searches full view_log past 300-row cap, escapes LIKE wildcards, and includes matching markers and downloads',
+        () async {
+          final kv = _CountingShelfKvStore();
+          final store = ShelfMarkerStore(kv: kv, nowMs: () => 1766570000000);
+          final controller = ShelfLaterController(store: store);
+          final db = storage.db;
+          const baseTs = 1766570000000;
+
+          final batch = db.batch();
+          for (var i = 1; i <= 350; i++) {
+            final title = switch (i) {
+              1 => '星际迷航：远古档案',
+              2 => '100% 纯糖_特辑\\终章',
+              3 => '普通漫画标题',
+              4 => '仅靠标签匹配的旧作',
+              5 => '仅靠下载标签匹配的旧作',
+              _ => '常规历史 #$i',
+            };
+            batch.insert('view_log', <String, Object?>{
+              'comic_id': i,
+              'title': title,
+              'cover': 'https://example.invalid/$i.jpg',
+              'favourite_id': 0,
+              'last_page': 2,
+              'viewed_at': baseTs + i * 1000,
+            });
+          }
+          await batch.commit(noResult: true);
+
+          await controller.setTags(4, const <String>['绝版神作']);
+          await controller.setNote(4, '老书架备注');
+
+          await db.insert('downloads', <String, Object?>{
+            'id': 5,
+            'host': 'https://example.invalid',
+            'cover': 'https://example.invalid/5.jpg',
+            'title': '仅靠下载标签匹配的旧作',
+            'status': downloadStatusSuccess,
+            'cover_download': 0,
+            'fetched_info': 1,
+            'fetch_page': 1,
+            'page_count': 20,
+            'page_down': 20,
+            'deleting': 0,
+            'cover_path': '',
+            'labels_json': '["单行本"]',
+            'tags_json': '["离线珍藏"]',
+            'description': '',
+            'created_at': baseTs,
+            'updated_at': baseTs,
+          });
+
+          final repo = SqliteShelfRepository(
+            controller: controller,
+            databaseProvider: () => db,
+          );
+
+          // Initial load caps at 300 rows, so comic #1..#5 are absent.
+          final initial = await repo.load();
+          expect(initial.histories.any((h) => h.comicId == 1), isFalse);
+          expect(initial.hasMoreHistory, isTrue);
+
+          // Blank query returns empty list.
+          expect(await repo.searchHistory('   '), isEmpty);
+
+          // Full-DB search finds comic #1 past the 300-row cap.
+          final beyondCap = await repo.searchHistory('星际迷航');
+          expect(beyondCap.map((h) => h.comicId).toList(), <int>[1]);
+
+          // Escapes %, _, and \ so wildcards do not match arbitrary titles.
+          expect(
+            (await repo.searchHistory('100%')).map((h) => h.comicId).toList(),
+            <int>[2],
+          );
+          expect(
+            (await repo.searchHistory('纯糖_特辑')).map((h) => h.comicId).toList(),
+            <int>[2],
+          );
+          expect(
+            (await repo.searchHistory(r'特辑\终章')).map((h) => h.comicId).toList(),
+            <int>[2],
+          );
+          expect(await repo.searchHistory('%'), hasLength(1));
+          expect(await repo.searchHistory('_'), hasLength(1));
+          expect(await repo.searchHistory(r'\'), hasLength(1));
+
+          // Matches comic_id text past 300-row cap.
+          final byId = await repo.searchHistory('349');
+          expect(byId.map((h) => h.comicId).toList(), <int>[349]);
+
+          // Matches marker tag and marker note for older comic #4.
+          expect(
+            (await repo.searchHistory('绝版神作')).map((h) => h.comicId).toList(),
+            <int>[4],
+          );
+          expect(
+            (await repo.searchHistory('老书架备注')).map((h) => h.comicId).toList(),
+            <int>[4],
+          );
+
+          // Matches download tag for older comic #5.
+          expect(
+            (await repo.searchHistory('离线珍藏')).map((h) => h.comicId).toList(),
+            <int>[5],
+          );
         },
       );
     });

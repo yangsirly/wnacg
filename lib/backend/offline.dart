@@ -7,6 +7,11 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart' show Database;
 
 import '../basic/entities.dart';
+import 'download_storage.dart'
+    show
+        approvedDownloadsDirPaths,
+        isDownloadPathOnUnavailableVolume,
+        registerDownloadStorageRootChangeListener;
 import 'downloads.dart' show downloadStatusSuccess, downloadsDirName;
 import 'storage.dart';
 
@@ -28,21 +33,34 @@ final RegExp _pathSplitPattern = RegExp(r'[/\\]');
 const int _headerProbeInitialBytes = 4096;
 const int _headerProbeMaxBytes = 64 * 1024;
 
+class _ValidatedDownloadsRootEntry {
+  final String rawDownloadsDir;
+  final String resolvedDownloadsDir;
+
+  const _ValidatedDownloadsRootEntry({
+    required this.rawDownloadsDir,
+    required this.resolvedDownloadsDir,
+  });
+}
+
 class _ValidatedDownloadsRoot {
   final String activeDataDirPath;
   final String canonicalDataDir;
   final String rawDownloadsDir;
   final String resolvedDownloadsDir;
+  final List<_ValidatedDownloadsRootEntry> approvedRoots;
 
   const _ValidatedDownloadsRoot({
     required this.activeDataDirPath,
     required this.canonicalDataDir,
     required this.rawDownloadsDir,
     required this.resolvedDownloadsDir,
+    required this.approvedRoots,
   });
 }
 
 _ValidatedDownloadsRoot? _cachedDownloadsRoot;
+bool _rootChangeListenerRegistered = false;
 
 /// Clears the cached validated downloads root directory.
 ///
@@ -54,6 +72,7 @@ void clearOfflineDownloadsRootCache() {
 int _debugOfflineRootValidationCount = 0;
 int _debugOfflineFullDecodeCount = 0;
 int _debugOfflineHeaderProbeHitCount = 0;
+int _debugOfflinePageQueryCount = 0;
 
 @visibleForTesting
 int get debugOfflineRootValidationCount => _debugOfflineRootValidationCount;
@@ -65,10 +84,14 @@ int get debugOfflineFullDecodeCount => _debugOfflineFullDecodeCount;
 int get debugOfflineHeaderProbeHitCount => _debugOfflineHeaderProbeHitCount;
 
 @visibleForTesting
+int get debugOfflinePageQueryCount => _debugOfflinePageQueryCount;
+
+@visibleForTesting
 void resetOfflineResolverDebugStats() {
   _debugOfflineRootValidationCount = 0;
   _debugOfflineFullDecodeCount = 0;
   _debugOfflineHeaderProbeHitCount = 0;
+  _debugOfflinePageQueryCount = 0;
 }
 
 /// Exception thrown when resolving or validating an offline downloaded image.
@@ -77,11 +100,7 @@ class OfflineDownloadImageException implements Exception {
   final String? uri;
   final Object? cause;
 
-  const OfflineDownloadImageException(
-    this.message, {
-    this.uri,
-    this.cause,
-  });
+  const OfflineDownloadImageException(this.message, {this.uri, this.cause});
 
   @override
   String toString() {
@@ -127,6 +146,195 @@ bool isOfflineDownloadImageUri(String url) {
     return false;
   }
   return trimmed.substring(0, prefix.length).toLowerCase() == prefix;
+}
+
+/// Parses a private `wnacg-download://page/<comicId>/<pageIndex>` URI.
+///
+/// Returns `null` for cover URIs, remote URLs, or malformed offline URIs.
+({int comicId, int pageIndex})? tryParseOfflineDownloadPageUri(String rawUrl) {
+  if (rawUrl.isEmpty || _controlCharsPattern.hasMatch(rawUrl)) {
+    return null;
+  }
+  final pageMatch = _pageUriPattern.firstMatch(rawUrl);
+  if (pageMatch == null) {
+    return null;
+  }
+  final comicId = int.tryParse(pageMatch.group(1)!);
+  final pageIndex = int.tryParse(pageMatch.group(2)!);
+  if (comicId == null || comicId < 0 || pageIndex == null || pageIndex < 0) {
+    return null;
+  }
+  return (comicId: comicId, pageIndex: pageIndex);
+}
+
+/// Immutable database metadata for a single downloaded comic page row.
+class OfflineDownloadPageRecord {
+  final int pageIndex;
+  final String path;
+  final int status;
+  final int width;
+  final int height;
+
+  const OfflineDownloadPageRecord({
+    required this.pageIndex,
+    required this.path,
+    required this.status,
+    required this.width,
+    required this.height,
+  });
+}
+
+/// Immutable single-query snapshot of a downloaded comic's `deleting` flag and
+/// all `download_pages` rows indexed by `page_index`.
+class OfflineDownloadComicPageIndex {
+  final int comicId;
+  final bool found;
+  final bool deleting;
+  final Map<int, OfflineDownloadPageRecord> pagesByIndex;
+
+  OfflineDownloadComicPageIndex({
+    required this.comicId,
+    required this.found,
+    required this.deleting,
+    required Map<int, OfflineDownloadPageRecord> pagesByIndex,
+  }) : pagesByIndex = Map<int, OfflineDownloadPageRecord>.unmodifiable(
+         pagesByIndex,
+       );
+}
+
+/// Loads a comic's `deleting` flag and all `download_pages` metadata in one
+/// SQLite query ordered by `page_index`, without performing disk I/O.
+Future<OfflineDownloadComicPageIndex> loadOfflineDownloadPageIndex(
+  int comicId, {
+  @visibleForTesting Database? databaseOverride,
+}) async {
+  if (comicId < 0) {
+    throw OfflineDownloadImageException('Invalid comic ID: $comicId.');
+  }
+
+  final database = databaseOverride ?? db;
+  _debugOfflinePageQueryCount += 1;
+  final rows = await database.rawQuery(
+    '''
+    SELECT
+      d.id AS comic_id,
+      d.deleting AS deleting,
+      p.page_index AS page_index,
+      p.width AS width,
+      p.height AS height,
+      p.path AS path,
+      p.status AS status
+    FROM $_downloadsTable d
+    LEFT JOIN $_downloadPagesTable p
+      ON p.comic_id = d.id
+    WHERE d.id = ?
+    ORDER BY p.page_index ASC
+    ''',
+    <Object?>[comicId],
+  );
+  if (rows.isEmpty) {
+    return OfflineDownloadComicPageIndex(
+      comicId: comicId,
+      found: false,
+      deleting: false,
+      pagesByIndex: const <int, OfflineDownloadPageRecord>{},
+    );
+  }
+
+  final deleting = _asInt(rows.first['deleting']) != 0;
+  final pagesByIndex = <int, OfflineDownloadPageRecord>{};
+  for (final row in rows) {
+    if (row['page_index'] == null) {
+      continue;
+    }
+    final pageIndex = _asInt(row['page_index']);
+    pagesByIndex[pageIndex] = OfflineDownloadPageRecord(
+      pageIndex: pageIndex,
+      path: _asString(row['path']),
+      status: _asInt(row['status']),
+      width: _asInt(row['width']),
+      height: _asInt(row['height']),
+    );
+  }
+
+  return OfflineDownloadComicPageIndex(
+    comicId: comicId,
+    found: true,
+    deleting: deleting,
+    pagesByIndex: pagesByIndex,
+  );
+}
+
+/// Resolves a private `wnacg-download://page/<comicId>/<pageIndex>` URI using a
+/// preloaded [OfflineDownloadComicPageIndex] while lazily enforcing all file
+/// security checks in [_validateDownloadFile].
+Future<CacheImageResult> resolveOfflineDownloadPageFromIndex({
+  required OfflineDownloadComicPageIndex index,
+  required String rawUrl,
+  bool ignoreFormat = false,
+  bool decodeDimensions = true,
+}) async {
+  final target = _parseOfflineUri(rawUrl);
+  if (target.isCover || target.comicId != index.comicId) {
+    throw OfflineDownloadImageException(
+      'Offline download URI does not match preloaded comic ${index.comicId}.',
+      uri: rawUrl,
+    );
+  }
+  final comicId = target.comicId;
+  final pageIndex = target.pageIndex!;
+
+  if (!index.found) {
+    throw OfflineDownloadImageException(
+      'Download comic $comicId was not found.',
+      uri: rawUrl,
+    );
+  }
+  if (index.deleting) {
+    throw OfflineDownloadImageException(
+      'Download comic $comicId is being deleted.',
+      uri: rawUrl,
+    );
+  }
+
+  final record = index.pagesByIndex[pageIndex];
+  if (record == null) {
+    throw OfflineDownloadImageException(
+      'Download page $comicId#$pageIndex was not found.',
+      uri: rawUrl,
+    );
+  }
+  if (record.status != downloadStatusSuccess) {
+    throw OfflineDownloadImageException(
+      'Download page $comicId#$pageIndex is not completed '
+      '(status=${record.status}).',
+      uri: rawUrl,
+    );
+  }
+
+  final validatedFile = await _validateDownloadFile(
+    rawPath: record.path,
+    rawUrl: rawUrl,
+    label: 'page $comicId#$pageIndex',
+  );
+
+  var width = record.width;
+  var height = record.height;
+  if (decodeDimensions && (width <= 0 || height <= 0)) {
+    final dims = await _resolveDimensionsFromFile(
+      validatedFile,
+      ignoreFormat: ignoreFormat,
+      rawUrl: rawUrl,
+    );
+    width = dims.width;
+    height = dims.height;
+  }
+
+  return CacheImageResult(
+    localPath: validatedFile.path,
+    width: width,
+    height: height,
+  );
 }
 
 /// Loads the offline reading page list for a completed comic download [comicId]
@@ -338,6 +546,7 @@ Future<CacheImageResult> _resolvePageImage({
   required bool ignoreFormat,
   required bool decodeDimensions,
 }) async {
+  _debugOfflinePageQueryCount += 1;
   final rows = await database.rawQuery(
     '''
     SELECT
@@ -413,6 +622,10 @@ Future<CacheImageResult> _resolvePageImage({
 Future<_ValidatedDownloadsRoot> _getValidatedDownloadsRoot({
   required String rawUrl,
 }) async {
+  if (!_rootChangeListenerRegistered) {
+    _rootChangeListenerRegistered = true;
+    registerDownloadStorageRootChangeListener(clearOfflineDownloadsRootCache);
+  }
   final rootDir = dataDir;
   final activeDataDirPath = rootDir.path;
   final cached = _cachedDownloadsRoot;
@@ -429,23 +642,79 @@ Future<_ValidatedDownloadsRoot> _getValidatedDownloadsRoot({
     p.join(canonicalDataDir, downloadsDirName),
   );
 
+  final approvedRoots = <_ValidatedDownloadsRootEntry>[];
+  String resolvedInternalDownloadsDir = canonicalDownloadsDir;
+
   final downloadsDirType = await FileSystemEntity.type(
     canonicalDownloadsDir,
     followLinks: false,
   );
-  if (downloadsDirType != FileSystemEntityType.directory) {
-    throw OfflineDownloadImageException(
-      'Downloads directory is missing or is not a real directory.',
-      uri: rawUrl,
+  if (downloadsDirType == FileSystemEntityType.directory) {
+    final resolved = p.normalize(
+      await Directory(canonicalDownloadsDir).resolveSymbolicLinks(),
+    );
+    if (!p.isWithin(canonicalDataDir, resolved)) {
+      throw OfflineDownloadImageException(
+        'Downloads directory resolves outside application storage.',
+        uri: rawUrl,
+      );
+    }
+    resolvedInternalDownloadsDir = resolved;
+    approvedRoots.add(
+      _ValidatedDownloadsRootEntry(
+        rawDownloadsDir: rawDownloadsDir,
+        resolvedDownloadsDir: resolved,
+      ),
     );
   }
 
-  final resolvedDownloadsDir = p.normalize(
-    await Directory(canonicalDownloadsDir).resolveSymbolicLinks(),
-  );
-  if (!p.isWithin(canonicalDataDir, resolvedDownloadsDir)) {
+  // Also include any mounted approved external app-specific download roots.
+  for (final candidateDirPath in approvedDownloadsDirPaths(
+    fallbackDataDirPath: activeDataDirPath,
+  )) {
+    final normCandidate = p.normalize(candidateDirPath);
+    if (normCandidate == rawDownloadsDir ||
+        normCandidate == canonicalDownloadsDir) {
+      continue;
+    }
+    try {
+      final parentRoot = Directory(p.dirname(normCandidate));
+      if (!await parentRoot.exists()) {
+        continue;
+      }
+      final canonicalParent = p.normalize(
+        await parentRoot.resolveSymbolicLinks(),
+      );
+      final extDownloadsDir = p.normalize(
+        p.join(canonicalParent, downloadsDirName),
+      );
+      final extType = await FileSystemEntity.type(
+        extDownloadsDir,
+        followLinks: false,
+      );
+      if (extType != FileSystemEntityType.directory) {
+        continue;
+      }
+      final resolvedExt = p.normalize(
+        await Directory(extDownloadsDir).resolveSymbolicLinks(),
+      );
+      if (!p.isWithin(canonicalParent, resolvedExt)) {
+        continue;
+      }
+      approvedRoots.add(
+        _ValidatedDownloadsRootEntry(
+          rawDownloadsDir: normCandidate,
+          resolvedDownloadsDir: resolvedExt,
+        ),
+      );
+    } catch (_) {
+      // Unmounted or inaccessible external volume; skip gracefully.
+    }
+  }
+
+  if (approvedRoots.isEmpty) {
     throw OfflineDownloadImageException(
-      'Downloads directory resolves outside application storage.',
+      'Downloads directory is missing or is not a real directory.',
       uri: rawUrl,
     );
   }
@@ -454,7 +723,10 @@ Future<_ValidatedDownloadsRoot> _getValidatedDownloadsRoot({
     activeDataDirPath: activeDataDirPath,
     canonicalDataDir: canonicalDataDir,
     rawDownloadsDir: rawDownloadsDir,
-    resolvedDownloadsDir: resolvedDownloadsDir,
+    resolvedDownloadsDir: resolvedInternalDownloadsDir,
+    approvedRoots: List<_ValidatedDownloadsRootEntry>.unmodifiable(
+      approvedRoots,
+    ),
   );
   try {
     if (dataDir.path == activeDataDirPath) {
@@ -486,10 +758,16 @@ Future<File> _validateDownloadFile({
     );
   }
 
+  if (isDownloadPathOnUnavailableVolume(trimmed)) {
+    throw OfflineDownloadImageException(
+      'Offline $label storage volume is unavailable (SD card may be removed).',
+      uri: rawUrl,
+    );
+  }
+
   final root = await _getValidatedDownloadsRoot(rawUrl: rawUrl);
   final canonicalDataDir = root.canonicalDataDir;
-  final rawDownloadsDir = root.rawDownloadsDir;
-  final resolvedDownloadsDir = root.resolvedDownloadsDir;
+  final resolvedInternalDownloadsDir = root.resolvedDownloadsDir;
 
   final isAbsolute = p.isAbsolute(trimmed);
   final candidatePath = isAbsolute
@@ -497,9 +775,12 @@ Future<File> _validateDownloadFile({
       : p.normalize(p.join(canonicalDataDir, trimmed));
 
   final passesPreCheck = isAbsolute
-      ? (p.isWithin(resolvedDownloadsDir, candidatePath) ||
-          p.isWithin(rawDownloadsDir, candidatePath))
-      : p.isWithin(resolvedDownloadsDir, candidatePath);
+      ? root.approvedRoots.any(
+          (entry) =>
+              p.isWithin(entry.resolvedDownloadsDir, candidatePath) ||
+              p.isWithin(entry.rawDownloadsDir, candidatePath),
+        )
+      : p.isWithin(resolvedInternalDownloadsDir, candidatePath);
   if (!passesPreCheck) {
     throw OfflineDownloadImageException(
       'Offline $label references a path outside the downloads directory.',
@@ -537,7 +818,10 @@ Future<File> _validateDownloadFile({
     );
   }
 
-  if (!p.isWithin(resolvedDownloadsDir, canonicalFilePath)) {
+  final withinApprovedRoot = root.approvedRoots.any(
+    (entry) => p.isWithin(entry.resolvedDownloadsDir, canonicalFilePath),
+  );
+  if (!withinApprovedRoot) {
     throw OfflineDownloadImageException(
       'Offline $label resolves outside the downloads directory.',
       uri: rawUrl,

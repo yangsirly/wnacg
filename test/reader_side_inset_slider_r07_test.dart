@@ -413,7 +413,22 @@ void main() {
 
       // 1. Accessibility increase on landscape slider persists once.
       final landscapeSlider = await openSettingsAndFindSlider(tester, '横屏留白');
-      final node = tester.getSemantics(landscapeSlider);
+      SemanticsNode? findActionNode(SemanticsNode root, SemanticsAction action) {
+        if (root.getSemanticsData().hasAction(action)) return root;
+        SemanticsNode? found;
+        root.visitChildren((child) {
+          found ??= findActionNode(child, action);
+          return found == null;
+        });
+        return found;
+      }
+
+      final node =
+          findActionNode(
+            tester.getSemantics(landscapeSlider),
+            SemanticsAction.increase,
+          ) ??
+          tester.getSemantics(landscapeSlider);
       expect(
         node.getSemanticsData().hasAction(SemanticsAction.increase),
         isTrue,
@@ -522,6 +537,11 @@ void main() {
       );
       await tester.pump(const Duration(seconds: 1));
 
+      await tester.tap(
+        find.byKey(const ValueKey<String>('reader_setting_tab_display')),
+      );
+      await tester.pumpAndSettle();
+
       final sheetScrollable = find.descendant(
         of: find.byType(ListView),
         matching: find.byType(Scrollable),
@@ -537,6 +557,11 @@ void main() {
       expect(trimTheme.brightness, Brightness.dark);
       expect(trimTheme.colorScheme.onSurface, Colors.white);
       expect(trimTheme.listTileTheme.textColor, Colors.white);
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('reader_setting_tab_layout')),
+      );
+      await tester.pumpAndSettle();
 
       final scrollSlider = await scrollToSliderInOpenSettings(
         tester,

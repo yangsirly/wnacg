@@ -83,13 +83,24 @@ class SharedWork {
       readingListCompositeKey(id, sourceHost: sourceHost);
 }
 
-/// Encodes [works] as a compact, single-line payload.
+/// Result of single-pass reading list encoding with its normalized works.
+class EncodedReadingList {
+  const EncodedReadingList({required this.encoded, required this.works});
+
+  final String encoded;
+  final List<SharedWork> works;
+}
+
+/// Validates, deduplicates, and canonicalizes [works] in a single pass,
+/// returning both the compact encoded payload and the normalized work list.
 ///
 /// Uses legacy `WNACG1:` (`[id, title]`, deduped by `id`) when no entry has a
 /// non-empty [SharedWork.sourceHost]. Uses `WNACG3:` (`[id, title, host]`,
 /// deduped by composite key `host#id`) whenever any entry carries host
 /// provenance so cross-site items with the same numeric id are preserved.
-String encodeReadingList(Iterable<SharedWork> works) {
+EncodedReadingList encodeReadingListWithNormalizedWorks(
+  Iterable<SharedWork> works,
+) {
   final snapshot = works.toList(growable: false);
   final includeHost = snapshot.any(
     (work) => canonicalizeReadingListHost(work.sourceHost).isNotEmpty,
@@ -97,6 +108,7 @@ String encodeReadingList(Iterable<SharedWork> works) {
   if (!includeHost) {
     final seenIds = <int>{};
     final entries = <List<Object>>[];
+    final normalizedWorks = <SharedWork>[];
     for (final work in snapshot) {
       _validateId(work.id);
       _validateTitle(work.title);
@@ -107,14 +119,19 @@ String encodeReadingList(Iterable<SharedWork> works) {
         throw const FormatException('列表过大');
       }
       entries.add(<Object>[work.id, work.title]);
+      normalizedWorks.add(SharedWork(id: work.id, title: work.title));
     }
     final json = jsonEncode(entries);
     final body = base64Url.encode(utf8.encode(json));
-    return '$_prefixV1$body';
+    return EncodedReadingList(
+      encoded: '$_prefixV1$body',
+      works: List<SharedWork>.unmodifiable(normalizedWorks),
+    );
   }
 
   final seenKeys = <String>{};
   final entries = <List<Object>>[];
+  final normalizedWorks = <SharedWork>[];
   for (final work in snapshot) {
     _validateId(work.id);
     _validateTitle(work.title);
@@ -127,10 +144,26 @@ String encodeReadingList(Iterable<SharedWork> works) {
       throw const FormatException('列表过大');
     }
     entries.add(<Object>[work.id, work.title, host]);
+    normalizedWorks.add(
+      SharedWork(id: work.id, title: work.title, sourceHost: host),
+    );
   }
   final json = jsonEncode(entries);
   final body = base64Url.encode(utf8.encode(json));
-  return '$_prefixV3$body';
+  return EncodedReadingList(
+    encoded: '$_prefixV3$body',
+    works: List<SharedWork>.unmodifiable(normalizedWorks),
+  );
+}
+
+/// Encodes [works] as a compact, single-line payload.
+///
+/// Uses legacy `WNACG1:` (`[id, title]`, deduped by `id`) when no entry has a
+/// non-empty [SharedWork.sourceHost]. Uses `WNACG3:` (`[id, title, host]`,
+/// deduped by composite key `host#id`) whenever any entry carries host
+/// provenance so cross-site items with the same numeric id are preserved.
+String encodeReadingList(Iterable<SharedWork> works) {
+  return encodeReadingListWithNormalizedWorks(works).encoded;
 }
 
 /// Decodes a `WNACG1:` or `WNACG3:` reading list payload.

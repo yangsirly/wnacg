@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:wnacg/backend/download_storage.dart'
+    show isDownloadPathOnUnavailableVolume;
 import 'package:wnacg/backend/downloads.dart'
     show downloadStatusFailed, downloadStatusPaused, downloadStatusSuccess;
 import 'package:wnacg/basic/entities.dart';
@@ -39,6 +41,10 @@ class DownloadInfoCard extends StatelessWidget {
     final bool isDeleting = comic.deleting;
     final bool isFailed = !isDeleting && comic.status == downloadStatusFailed;
     final bool isSuccess = !isDeleting && comic.status == downloadStatusSuccess;
+    final bool isVolumeUnavailable =
+        !isDeleting &&
+        comic.coverPath.isNotEmpty &&
+        isDownloadPathOnUnavailableVolume(comic.coverPath);
     final bool isPaused = !isDeleting && comic.status == downloadStatusPaused;
     final bool isPreparing =
         !isDeleting &&
@@ -49,6 +55,8 @@ class DownloadInfoCard extends StatelessWidget {
 
     final String statusText = isDeleting
         ? "删除中"
+        : isVolumeUnavailable
+        ? "存储卷不可用"
         : isFailed
         ? "下载失败"
         : isSuccess
@@ -59,7 +67,7 @@ class DownloadInfoCard extends StatelessWidget {
         ? "准备中"
         : "下载中";
 
-    final Color statusColor = (isDeleting || isFailed)
+    final Color statusColor = (isDeleting || isFailed || isVolumeUnavailable)
         ? colorScheme.error
         : isSuccess
         ? (theme.brightness == Brightness.dark
@@ -156,6 +164,17 @@ class DownloadInfoCard extends StatelessWidget {
                       ),
                   ],
                 ),
+                if (isVolumeUnavailable) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '所在 SD 卡或外部存储未挂载，重新插入后可继续阅读',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colorScheme.error,
+                    ),
+                  ),
+                ],
                 if (isFailed &&
                     (errorReason.isNotEmpty || errorHostLabel.isNotEmpty)) ...[
                   const SizedBox(height: 4),

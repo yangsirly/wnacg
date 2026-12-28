@@ -66,7 +66,10 @@ class _FakeBackupEngine extends LocalBackupEngine {
   int restores = 0;
 
   @override
-  Future<Uint8List> exportBackup({Set<LocalBackupCategory>? categories}) async {
+  Future<Uint8List> exportBackup({
+    Set<LocalBackupCategory>? categories,
+    List<String>? warnings,
+  }) async {
     exports++;
     lastExportCategories = categories;
     return _syntheticBackupBytes;
@@ -97,7 +100,10 @@ class _FakeBackupEngine extends LocalBackupEngine {
 
 class _ThrowingEngine extends LocalBackupEngine {
   @override
-  Future<Uint8List> exportBackup({Set<LocalBackupCategory>? categories}) async {
+  Future<Uint8List> exportBackup({
+    Set<LocalBackupCategory>? categories,
+    List<String>? warnings,
+  }) async {
     throw StateError('simulated export failure');
   }
 }

@@ -9,6 +9,7 @@ import 'package:wnacg/lab/discover/feed_exclusions.dart';
 import 'package:wnacg/lab/discover/recommend_preference_bridge.dart';
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
 import 'package:wnacg/lab/recommend/recommend_store.dart';
+import 'package:wnacg/screens/components/feed_exclusion_controller.dart';
 
 class _MemoryTagKv implements RecommendKvStore {
   final Map<String, String> values = <String, String>{};
@@ -66,28 +67,90 @@ void main() {
     expect(reads, 2);
   });
 
-  test('disabled helper is a no-op and requires no metadata work', () async {
-    final feed = [_comic(1, 'blocked'), _comic(2, 'visible')];
-    final result = await filterLoadedFeed(
-      enabled: false,
-      origin: origin,
-      source: source,
-      comics: feed,
-      rules: DiscoverRuleSet(const [
-        DiscoverRule(
-          id: 'exclude',
-          kind: DiscoverRuleKind.exclude,
-          keyword: 'blocked',
-        ),
-      ]),
-      matcher: matcher,
+  Future<List<ComicSimple>> filterWithController({
+    required bool enabled,
+    required DiscoverSource feedSource,
+    required List<ComicSimple> comics,
+    required DiscoverRuleSet rules,
+    BridgedRecommendPreferences bridgedPreferences =
+        BridgedRecommendPreferences.empty,
+    DiscoverFilterMetadataIndex? metadataIndex,
+    ComicTagCache? tagCache,
+    int page = 1,
+  }) async {
+    final controller = FeedExclusionController(
+      source: feedSource,
+      discoverFeedExclusionsEnabledReader: () => enabled,
+      loadSourceRules: (_) async => rules,
+      loadBridgedPreferences: () async => bridgedPreferences,
+      ensureMatcherLoaded: () async => matcher,
+      metadataIndex: metadataIndex ?? DiscoverFilterMetadataIndex(),
+      tagCache: tagCache,
     );
-    expect(identical(result, feed), isTrue);
-    expect(discoverFeedExclusionsEnabled, isFalse);
-  });
+    try {
+      await controller.preparePage(
+        origin: origin,
+        scopeKey: feedSource.id,
+        comics: comics,
+        page: page,
+      );
+      controller.syncLoadedItems(feedSource.id, comics, origin: origin);
+      final itemFilter = controller.itemFilterFor(feedSource.id);
+      if (itemFilter == null) {
+        return comics;
+      }
+      return List<ComicSimple>.unmodifiable(comics.where(itemFilter));
+    } finally {
+      controller.dispose();
+    }
+  }
 
   test(
-    'enabled helper applies exclusions only, honors exceptions and order',
+    'disabled controller is a no-op and requires no metadata work',
+    () async {
+      final feed = [_comic(1, 'blocked'), _comic(2, 'visible')];
+      var ruleLoads = 0;
+      var matcherLoads = 0;
+      final controller = FeedExclusionController(
+        source: source,
+        discoverFeedExclusionsEnabledReader: () => false,
+        loadSourceRules: (_) async {
+          ruleLoads++;
+          return DiscoverRuleSet(const [
+            DiscoverRule(
+              id: 'exclude',
+              kind: DiscoverRuleKind.exclude,
+              keyword: 'blocked',
+            ),
+          ]);
+        },
+        loadBridgedPreferences: () async => BridgedRecommendPreferences.empty,
+        ensureMatcherLoaded: () async {
+          matcherLoads++;
+          return matcher;
+        },
+        metadataIndex: DiscoverFilterMetadataIndex(),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.preparePage(
+        origin: origin,
+        scopeKey: source.id,
+        comics: feed,
+      );
+      controller.syncLoadedItems(source.id, feed, origin: origin);
+
+      expect(controller.hasActiveExclusions, isFalse);
+      expect(controller.itemFilterFor(source.id), isNull);
+      expect(controller.hiddenCountFor(source.id), 0);
+      expect(ruleLoads, 0);
+      expect(matcherLoads, 0);
+      expect(discoverFeedExclusionsEnabled, isFalse);
+    },
+  );
+
+  test(
+    'enabled controller applies exclusions only, honors exceptions and order',
     () async {
       final feed = [
         _comic(1, 'first visible'),
@@ -95,29 +158,31 @@ void main() {
         _comic(3, 'keep blocked item'),
         _comic(4, 'subscription only'),
       ];
-      final result = await filterLoadedFeed(
+      final rules = DiscoverRuleSet(const [
+        DiscoverRule(
+          id: 'block',
+          kind: DiscoverRuleKind.exclude,
+          keyword: 'blocked',
+        ),
+        DiscoverRule(
+          id: 'keep',
+          kind: DiscoverRuleKind.keepException,
+          keyword: 'keep',
+        ),
+        DiscoverRule(
+          id: 'sub',
+          kind: DiscoverRuleKind.subscribe,
+          keyword: 'subscription',
+        ),
+      ]);
+      final built = buildFeedExclusionRuleSet(rules: rules);
+      expect(built.rules.map((r) => r.id), <String>['block', 'keep']);
+
+      final result = await filterWithController(
         enabled: true,
-        origin: origin,
-        source: source,
+        feedSource: source,
         comics: feed,
-        rules: DiscoverRuleSet(const [
-          DiscoverRule(
-            id: 'block',
-            kind: DiscoverRuleKind.exclude,
-            keyword: 'blocked',
-          ),
-          DiscoverRule(
-            id: 'keep',
-            kind: DiscoverRuleKind.keepException,
-            keyword: 'keep',
-          ),
-          DiscoverRule(
-            id: 'sub',
-            kind: DiscoverRuleKind.subscribe,
-            keyword: 'subscription',
-          ),
-        ]),
-        matcher: matcher,
+        rules: rules,
         page: 2,
       );
       expect(result.map((comic) => comic.id), [1, 3, 4]);
@@ -128,10 +193,9 @@ void main() {
     'all excluded items produce an empty view without mutating the feed',
     () async {
       final feed = [_comic(6, 'blocked one'), _comic(7, 'blocked two')];
-      final result = await filterLoadedFeed(
+      final result = await filterWithController(
         enabled: true,
-        origin: origin,
-        source: source,
+        feedSource: source,
         comics: feed,
         rules: DiscoverRuleSet(const [
           DiscoverRule(
@@ -140,7 +204,6 @@ void main() {
             keyword: 'blocked',
           ),
         ]),
-        matcher: matcher,
         page: 3,
       );
       expect(result, isEmpty);
@@ -150,10 +213,9 @@ void main() {
 
   test('unknown local metadata remains visible', () async {
     final feed = [_comic(5, 'ordinary title')];
-    final result = await filterLoadedFeed(
+    final result = await filterWithController(
       enabled: true,
-      origin: origin,
-      source: source,
+      feedSource: source,
       comics: feed,
       rules: DiscoverRuleSet(const [
         DiscoverRule(
@@ -163,13 +225,12 @@ void main() {
           target: DiscoverRuleTarget.tag,
         ),
       ]),
-      matcher: matcher,
     );
     expect(result.map((comic) => comic.id), [5]);
   });
 
   test(
-    'filterLoadedFeed excludes comics whose excluded tags exist only in ComicTagCache for Updates and Rank',
+    'FeedExclusionController excludes comics whose excluded tags exist only in ComicTagCache for Updates and Rank',
     () async {
       final kv = _MemoryTagKv();
       final writerCache = ComicTagCache(kv: kv);
@@ -204,17 +265,16 @@ void main() {
         final emptyRamIndex = DiscoverFilterMetadataIndex();
         expect(emptyRamIndex.needsMetadata, isFalse);
         final readerCache = ComicTagCache(kv: kv);
-        final visible = await filterLoadedFeed(
+        final visible = await filterWithController(
           enabled: true,
-          origin: origin,
-          source: feedSource,
+          feedSource: feedSource,
           comics: feed,
           rules: DiscoverRuleSet.empty,
-          matcher: matcher,
           bridgedPreferences: bridged,
           metadataIndex: emptyRamIndex,
           tagCache: readerCache,
         );
+        expect(emptyRamIndex.needsMetadata, isTrue);
         expect(visible.map((comic) => comic.id), <int>[
           11,
           12,

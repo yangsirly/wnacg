@@ -28,6 +28,7 @@ void main() {
       'appOrientation',
       'dragRegionLock',
       'readerOrientation',
+      'search_exclusion_templates_v1',
     };
     const expectedSyncOnlyKeys = <String>{
       'recommend_tombstones_v1',
@@ -36,7 +37,7 @@ void main() {
     };
 
     test('registry counts and shared key coverage match specification', () {
-      expect(portableSettingsKeys.length, 62);
+      expect(portableSettingsKeys.length, 68);
       expect(portableThemeKeys.length, 4);
       expect(portableThemeKeys, contains(portableThemeModeKey));
       expect(deviceLocalBackupPropertyKeys, expectedDeviceLocalKeys);
@@ -47,7 +48,12 @@ void main() {
         containsAll(<String>[
           'full_screen_show_battery',
           'full_screen_show_clock',
+          'pagedAutoTurnInterval',
           'readerAutoMarginTrimPaged',
+          'readerEinkFlashColor',
+          'readerEinkFlashDurationMs',
+          'readerEinkFlashEnabled',
+          'readerEinkFlashInterval',
           'readerFilterCustomEnabled',
           'readerFilterCustomRed',
           'readerFilterCustomGreen',
@@ -55,6 +61,7 @@ void main() {
           'readerFilterCustomAlpha',
           'readerFilterCustomBlendMode',
           'readerInvertWidePageSplit',
+          'readerLandscapeZoom',
           'readerNavigatePan',
           'readerRotateWidePages',
           'readerScaleType',
@@ -70,8 +77,8 @@ void main() {
         ]),
       );
       expect(cloudSyncSettingsKeys, same(portableSettingsKeys));
-      expect(cloudSyncReadablePropertyKeys.length, 78);
-      expect(localBackupAllowedPropertyKeys.length, 81);
+      expect(cloudSyncReadablePropertyKeys.length, 84);
+      expect(localBackupAllowedPropertyKeys.length, 88);
       expect(
         localBackupAllowedPropertyKeys,
         contains(portableDiscoveryStateKey),

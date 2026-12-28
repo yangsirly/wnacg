@@ -1103,10 +1103,6 @@ final RegExp _aiTldLettersPattern = RegExp(r'^[a-z]{2,63}$');
 
 /// Reason why an AI colorized image URL was blocked by client security policy.
 enum AiColorImageBlockReason {
-  /// Retained for compatibility with callers that classify legacy cache errors.
-  /// Official AI responses are no longer rejected merely for using a new CDN.
-  untrustedCdnHost,
-
   /// URL is malformed, non-HTTPS, non-standard port, IP/local host, or carries
   /// embedded credentials.
   invalidOrNonHttpsUrl,

@@ -59,6 +59,7 @@ const Set<String> portableSettingsKeys = <String>{
   'full_screen_page_number_position',
   'gestureSpeed',
   'noReaderAnime',
+  'pagedAutoTurnInterval',
   'pager_column_number',
   'pager_controller_mode',
   'pager_view_mode',
@@ -66,6 +67,10 @@ const Set<String> portableSettingsKeys = <String>{
   'readerAutoMarginTrim',
   'readerAutoMarginTrimPaged',
   'readerDirection',
+  'readerEinkFlashColor',
+  'readerEinkFlashDurationMs',
+  'readerEinkFlashEnabled',
+  'readerEinkFlashInterval',
   'readerFilterCustomEnabled',
   'readerFilterCustomRed',
   'readerFilterCustomGreen',
@@ -73,6 +78,7 @@ const Set<String> portableSettingsKeys = <String>{
   'readerFilterCustomAlpha',
   'readerFilterCustomBlendMode',
   'readerInvertWidePageSplit',
+  'readerLandscapeZoom',
   'readerNavigatePan',
   'readerRotateWidePages',
   'readerScaleType',
@@ -121,6 +127,7 @@ const Set<String> deviceLocalBackupPropertyKeys = <String>{
   'appOrientation',
   'dragRegionLock',
   'readerOrientation',
+  'search_exclusion_templates_v1',
 };
 
 /// Resolves a portable logical property key to the active account-scoped

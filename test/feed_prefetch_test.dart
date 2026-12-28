@@ -934,6 +934,12 @@ void main() {
     testWidgets(
       'AppScreen tab switch, RankScreen sub-tab switch, route cover & app pause cancel queued prefetch, ignore stale results, and preserve scroll position',
       (tester) async {
+        tester.view.physicalSize = const Size(420, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
         final imageNet = _ControllableImageNetwork(defaultBytes: samplePng);
         final holdCoverGate = Completer<void>();
         final heldCoverUrls = <String>[];
@@ -963,7 +969,7 @@ void main() {
         // BrowserScreen keys its ComicPager by site/tag/cate; scope readiness
         // and scroll lookup to this stable site key instead of a list row.
         final updatesPager = find.byKey(
-          ValueKey<String>('${host_config.host}::'),
+          ValueKey<String>('${host_config.host}:updates::'),
         );
         final updatesScrollable = find.descendant(
           of: updatesPager,
@@ -1090,7 +1096,9 @@ void main() {
           // Scroll 日榜 to trigger 日榜 page 2 prefetch, then immediately switch to 周榜!
           final rankScrollable = find.descendant(
             of: find.byType(RankScreen),
-            matching: find.byType(Scrollable),
+            matching: find.byWidgetPredicate(
+              (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+            ),
           );
           await tester.drag(rankScrollable, const Offset(0, -850));
           await tester.pump();
@@ -1535,12 +1543,12 @@ void main() {
         await tester.drag(scrollable, const Offset(0, -400));
         await pumpUntil(
           tester,
-          () => find.text('连接不上啦, 请检查网络').evaluate().isNotEmpty,
+          () => find.byKey(comicPagerRetryKey).evaluate().isNotEmpty,
         );
 
         // Restore network and tap retry -> loads page 2 cleanly!
         failPage2 = false;
-        await tester.tap(find.text('连接不上啦, 请检查网络'));
+        await tester.tap(find.byKey(comicPagerRetryKey));
         await pumpUntil(
           tester,
           () => find.text('已加载 2 / 3 页').evaluate().isNotEmpty,

@@ -251,6 +251,80 @@ class DetailEnrichProgress {
   /// Number of uncached detail requests settled (succeeded, empty, or failed).
   int get completedCount => fetchedCount + emptyTagCount + failedCount;
 
+  /// Returns a copy preserving all progress, telemetry, and metadata fields
+  /// except those explicitly overridden.
+  DetailEnrichProgress copyWith({
+    int? cacheHits,
+    int? fetchedCount,
+    int? emptyTagCount,
+    int? fetchAttempted,
+    int? budget,
+    int? totalTargets,
+    int? olderCandidateCount,
+    int? olderEnrichedCount,
+    int? failedCount,
+    int? excludedCount,
+    int? filteredLowScoreCount,
+    bool? rateLimited,
+    bool? cancelled,
+    bool? cacheCorrupted,
+    String? cacheErrorMessage,
+    Duration? retryAfterApplied,
+    int? retryCountdownSeconds,
+    int? retryAttempt,
+    int? maxRetryAttempts,
+    bool? analyzeAll,
+    String? lastErrorMessage,
+    DetailEnrichPhase? phase,
+    DetailEnrichStopReason? stopReason,
+    bool? isProgressOnly,
+    List<DiscoveryPick>? picks,
+    Set<int>? enrichedIds,
+    Set<int>? excludedIds,
+    Set<int>? filteredLowScoreIds,
+    Map<int, List<String>>? resolvedTagsById,
+    Map<int, int>? resolvedPageCountById,
+    Map<int, int>? resolvedFavoriteCountById,
+  }) {
+    return DetailEnrichProgress(
+      cacheHits: cacheHits ?? this.cacheHits,
+      fetchedCount: fetchedCount ?? this.fetchedCount,
+      emptyTagCount: emptyTagCount ?? this.emptyTagCount,
+      fetchAttempted: fetchAttempted ?? this.fetchAttempted,
+      budget: budget ?? this.budget,
+      totalTargets: totalTargets ?? this.totalTargets,
+      olderCandidateCount: olderCandidateCount ?? this.olderCandidateCount,
+      olderEnrichedCount: olderEnrichedCount ?? this.olderEnrichedCount,
+      failedCount: failedCount ?? this.failedCount,
+      excludedCount: excludedCount ?? this.excludedCount,
+      filteredLowScoreCount:
+          filteredLowScoreCount ?? this.filteredLowScoreCount,
+      rateLimited: rateLimited ?? this.rateLimited,
+      cancelled: cancelled ?? this.cancelled,
+      cacheCorrupted: cacheCorrupted ?? this.cacheCorrupted,
+      cacheErrorMessage: cacheErrorMessage ?? this.cacheErrorMessage,
+      retryAfterApplied: retryAfterApplied ?? this.retryAfterApplied,
+      retryCountdownSeconds:
+          retryCountdownSeconds ?? this.retryCountdownSeconds,
+      retryAttempt: retryAttempt ?? this.retryAttempt,
+      maxRetryAttempts: maxRetryAttempts ?? this.maxRetryAttempts,
+      analyzeAll: analyzeAll ?? this.analyzeAll,
+      lastErrorMessage: lastErrorMessage ?? this.lastErrorMessage,
+      phase: phase ?? this.phase,
+      stopReason: stopReason ?? this.stopReason,
+      isProgressOnly: isProgressOnly ?? this.isProgressOnly,
+      picks: picks ?? this.picks,
+      enrichedIds: enrichedIds ?? this.enrichedIds,
+      excludedIds: excludedIds ?? this.excludedIds,
+      filteredLowScoreIds: filteredLowScoreIds ?? this.filteredLowScoreIds,
+      resolvedTagsById: resolvedTagsById ?? this.resolvedTagsById,
+      resolvedPageCountById:
+          resolvedPageCountById ?? this.resolvedPageCountById,
+      resolvedFavoriteCountById:
+          resolvedFavoriteCountById ?? this.resolvedFavoriteCountById,
+    );
+  }
+
   /// Human-readable phase label for async progress display.
   String get stageLabel => switch (phase) {
     DetailEnrichPhase.cacheLookup => '读取已有标签',
@@ -520,6 +594,7 @@ Future<DetailEnrichProgress> enrichAndRerankDiscoveryPicks({
           budget: effectiveTargetBudget,
           nowUtc: nowUtc,
           minAgeDays: effectiveOlderMinAgeDays,
+          olderQuotaRatio: sessionConfig.olderEnrichQuotaRatio,
         )
       : (uncachedTargets.length <= effectiveTargetBudget
             ? uncachedTargets
@@ -1375,10 +1450,12 @@ List<DiscoveryPick> selectEnrichTargets({
     return a.coarseIndex.compareTo(b.coarseIndex);
   });
   final older = <DiscoveryPick>[for (final entry in olderEntries) entry.pick];
-  final olderTargetCount = math.min(
-    older.length,
-    math.max(1, (targetLimit * olderQuotaRatio).floor()),
-  );
+  final olderTargetCount = olderQuotaRatio <= 0
+      ? 0
+      : math.min(
+          older.length,
+          math.max(1, (targetLimit * olderQuotaRatio).floor()),
+        );
   final freshTargetLimit = targetLimit - olderTargetCount;
   final selected = <DiscoveryPick>[];
   final selectedIds = <int>{};
@@ -1434,6 +1511,67 @@ List<DiscoveryPick> selectEnrichTargets({
     }
   }
   return selected;
+}
+
+/// Synchronously re-scores and re-diversifies [coarsePicks] locally using
+/// already-resolved Stage-2 detail metadata from [previousResult] under
+/// [sessionConfig], issuing zero network requests.
+DetailEnrichProgress rerankWideDetailEnrichmentLocally({
+  required DetailEnrichProgress previousResult,
+  required TagPreferenceProfile profile,
+  required List<DiscoveryPick> coarsePicks,
+  WideDiscoverySessionConfig sessionConfig =
+      WideDiscoverySessionConfig.defaults,
+  bool applyFavoriteQuality = true,
+  bool applyTagRarity = true,
+  bool filterLowScore = true,
+  int? minPageCount,
+  Map<String, int>? tagMaxPages,
+  Set<int> priorSeenIds = const <int>{},
+  List<DiscoveryPick> priorPicks = const <DiscoveryPick>[],
+  List<WatchedArtist> watchedArtists = const <WatchedArtist>[],
+  DateTime? nowUtc,
+  BridgedDiscoverExclusions? discoverExclusions,
+  DiscoverDetailMetadata? Function(int workId)? discoverMetadataLookup,
+}) {
+  final effectiveNowUtc = nowUtc ?? DateTime.now().toUtc();
+  final effectiveMinPageCount = minPageCount ?? sessionConfig.minPageCount;
+  final reranked = _rerankWithEngine(
+    profile: profile,
+    coarsePicks: coarsePicks,
+    resolvedTagsById: previousResult.resolvedTagsById,
+    resolvedPageCountById: previousResult.resolvedPageCountById,
+    resolvedFavoriteCountById: previousResult.resolvedFavoriteCountById,
+    applyFavoriteQuality: applyFavoriteQuality,
+    applyTagRarity: applyTagRarity,
+    filterLowScore: filterLowScore,
+    minPageCount: effectiveMinPageCount,
+    sessionConfig: sessionConfig,
+    tagMaxPages: tagMaxPages,
+    priorSeenIds: priorSeenIds,
+    priorPicks: priorPicks,
+    watchedArtists: watchedArtists,
+    nowUtc: effectiveNowUtc,
+    engine: const TagRecommendationEngine(),
+    discoverExclusions: discoverExclusions,
+    discoverMetadataLookup: discoverMetadataLookup,
+  );
+  final validEnrichedIds = <int>{
+    for (final id in previousResult.enrichedIds)
+      if (previousResult.resolvedTagsById.containsKey(id)) id,
+  };
+  final mergedExcludedIds = <int>{
+    ...previousResult.excludedIds,
+    ...reranked.excludedIds,
+  };
+  return previousResult.copyWith(
+    picks: reranked.picks,
+    enrichedIds: Set<int>.unmodifiable(validEnrichedIds),
+    excludedIds: Set<int>.unmodifiable(mergedExcludedIds),
+    excludedCount: mergedExcludedIds.length,
+    filteredLowScoreCount: reranked.filteredLowScoreCount,
+    filteredLowScoreIds: reranked.filteredLowScoreIds,
+  );
 }
 
 _RerankOutput _rerankWithEngine({
@@ -1515,10 +1653,10 @@ _RerankOutput _rerankWithEngine({
         ? profile.tagKey(matchedTags.first)
         : '';
     final effectiveTags = resolvedTagsById[ranked.workId] ?? matchedTags;
-    final canonicalEffectiveTags = <String>[
+    final canonicalEffectiveTags = <String>{
       for (final raw in effectiveTags)
         if (profile.tagKey(raw).isNotEmpty) profile.tagKey(raw),
-    ];
+    };
     if (sessionConfig.isMutedForTags(canonicalEffectiveTags)) {
       if (ranked.workId > 0) {
         gatedOutIds.add(ranked.workId);
@@ -1647,11 +1785,19 @@ _RerankOutput _rerankWithEngine({
   final initialTagExposure = state.initialTagExposure;
 
   final ordered = <DiscoveryPick>[
-    ..._diversifyTier(unseenPositives, initialTagExposure: initialTagExposure),
-    ..._diversifyTier(seenPositives, initialTagExposure: initialTagExposure),
-    ..._diversifyTier(neutrals),
-    ..._diversifyTier(negatives),
-    ..._diversifyTier(disliked),
+    ..._diversifyTier(
+      unseenPositives,
+      initialTagExposure: initialTagExposure,
+      sessionConfig: sessionConfig,
+    ),
+    ..._diversifyTier(
+      seenPositives,
+      initialTagExposure: initialTagExposure,
+      sessionConfig: sessionConfig,
+    ),
+    ..._diversifyTier(neutrals, sessionConfig: sessionConfig),
+    ..._diversifyTier(negatives, sessionConfig: sessionConfig),
+    ..._diversifyTier(disliked, sessionConfig: sessionConfig),
   ];
 
   if (!filterLowScore) {
@@ -1730,6 +1876,8 @@ List<String> _buildMatchedTags({
 List<DiscoveryPick> _diversifyTier(
   List<_RerankEntry> entries, {
   Map<String, int> initialTagExposure = const <String, int>{},
+  WideDiscoverySessionConfig sessionConfig =
+      WideDiscoverySessionConfig.defaults,
 }) {
   final n = entries.length;
   if (n <= 1) {
@@ -1880,8 +2028,8 @@ List<DiscoveryPick> _diversifyTier(
   String lastPrimaryKey = '';
   bool? lastWasOlderTier;
   var olderSelectedCount = 0;
-  const olderSlotCadence = 6;
-  const maxPeriodicOlderSlot = 150;
+  final olderSlotCadence = sessionConfig.olderSlotCadence;
+  final maxPeriodicOlderSlot = sessionConfig.maxPeriodicOlderSlot;
 
   int popBestFromHeap(
     _TierMaxHeap heap, {
@@ -1992,9 +2140,12 @@ List<DiscoveryPick> _diversifyTier(
   final selected = <DiscoveryPick>[];
   for (var slotIndex = 0; slotIndex < n; slotIndex++) {
     final isOlderCadenceSlot =
+        olderSlotCadence > 0 &&
         slotIndex < maxPeriodicOlderSlot &&
         (slotIndex + 1) % olderSlotCadence == 0;
-    final expectedOlderCount = (slotIndex + 1) ~/ olderSlotCadence;
+    final expectedOlderCount = olderSlotCadence > 0
+        ? (slotIndex + 1) ~/ olderSlotCadence
+        : 0;
     final reserveOlderSlot =
         isOlderCadenceSlot && olderSelectedCount < expectedOlderCount;
 
@@ -2311,21 +2462,27 @@ List<DiscoveryPick> diversifyTierForTest(
   entries, {
   Map<String, int> initialTagExposure = const <String, int>{},
   Map<int, double> creatorBoostById = const <int, double>{},
+  WideDiscoverySessionConfig sessionConfig =
+      WideDiscoverySessionConfig.defaults,
 }) {
-  return _diversifyTier(<_RerankEntry>[
-    for (final e in entries)
-      _RerankEntry(
-        pick: e.pick,
-        primaryKey: e.primaryKey,
-        positiveKeys: e.positiveKeys,
-        positiveMatchCount: e.positiveMatchCount,
-        negativeMatchCount: e.negativeMatchCount,
-        coarseIndex: e.coarseIndex,
-        isEnriched: e.isEnriched,
-        isOlderTier: e.isOlderTier,
-        creatorBoost: creatorBoostById[e.pick.comic.id] ?? 0.0,
-      ),
-  ], initialTagExposure: initialTagExposure);
+  return _diversifyTier(
+    <_RerankEntry>[
+      for (final e in entries)
+        _RerankEntry(
+          pick: e.pick,
+          primaryKey: e.primaryKey,
+          positiveKeys: e.positiveKeys,
+          positiveMatchCount: e.positiveMatchCount,
+          negativeMatchCount: e.negativeMatchCount,
+          coarseIndex: e.coarseIndex,
+          isEnriched: e.isEnriched,
+          isOlderTier: e.isOlderTier,
+          creatorBoost: creatorBoostById[e.pick.comic.id] ?? 0.0,
+        ),
+    ],
+    initialTagExposure: initialTagExposure,
+    sessionConfig: sessionConfig,
+  );
 }
 
 /// Test-only entry point for verifying [_effectiveTierScore] mean positive-route

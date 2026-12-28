@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 
-import '../basic/commons.dart';
 import '../basic/methods.dart';
 import 'enum_config_helper.dart';
 
@@ -48,22 +47,6 @@ String readerDirectionName(ReaderDirection direction, BuildContext context) {
     case ReaderDirection.rightToLeft:
       return "从右到左";
   }
-}
-
-Future<ReaderDirection?> pickReaderDirection(
-  BuildContext context, {
-  ReaderDirection? currentValue,
-}) {
-  final Map<String, ReaderDirection> map = {};
-  for (var element in ReaderDirection.values) {
-    map[readerDirectionName(element, context)] = element;
-  }
-  return chooseMapDialog(
-    context,
-    title: "请选择阅读器方向",
-    values: map,
-    currentValue: currentValue ?? readerDirectionNotifier.value,
-  );
 }
 
 Future<void> chooseReaderDirection(BuildContext context) async {

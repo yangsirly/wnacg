@@ -487,4 +487,258 @@ void main() {
       expect(info.status, downloadStatusSuccess);
     },
   );
+
+  test(
+    'checkDownloadIntegrity rejects symlinked parent outside downloads, symlinked leaf files, and empty files',
+    () async {
+      final root = await createTempDir('wnacg_integrity_symlinks_');
+      await initStorage(root: root.path);
+
+      const comicId = 81006;
+      await seedCompletedComic(comicId: comicId, totalPages: 5);
+
+      final comicDir = p.join(dataDir.path, downloadsDirName, '$comicId');
+      final pagesDir = p.join(comicDir, 'pages');
+
+      // Page 0 remains a valid regular JPEG file.
+      final validPage0 = p.join(pagesDir, '00000.jpg');
+
+      // Page 1: symlinked leaf file pointing to a valid JPEG inside downloads/.
+      final page1Path = p.join(pagesDir, '00001.jpg');
+      await File(page1Path).delete();
+      await Link(page1Path).create(validPage0);
+
+      // Page 2: empty (0-byte) regular file.
+      await File(p.join(pagesDir, '00002.jpg')).writeAsBytes(const <int>[]);
+
+      // Page 3: symlinked parent directory escaping outside downloads/.
+      final outsideDir = Directory(p.join(root.path, 'outside_pages'));
+      await outsideDir.create(recursive: true);
+      await File(
+        p.join(outsideDir.path, '00003.jpg'),
+      ).writeAsBytes(_validJpeg1x1, flush: true);
+      final escapedParentLink = Link(p.join(comicDir, 'escaped_pages'));
+      await escapedParentLink.create(outsideDir.path);
+      await db.update(
+        'download_pages',
+        <String, Object?>{'path': p.join(escapedParentLink.path, '00003.jpg')},
+        where: 'comic_id = ? AND page_index = ?',
+        whereArgs: <Object?>[comicId, 3],
+      );
+
+      // Page 4: symlinked parent directory staying inside downloads/.
+      final aliasParentLink = Link(p.join(comicDir, 'alias_pages'));
+      await aliasParentLink.create(pagesDir);
+      await db.update(
+        'download_pages',
+        <String, Object?>{'path': p.join(aliasParentLink.path, '00004.jpg')},
+        where: 'comic_id = ? AND page_index = ?',
+        whereArgs: <Object?>[comicId, 4],
+      );
+
+      final report = await checkDownloadIntegrity(id: comicId);
+      expect(report.isHealthy, isFalse);
+      expect(report.totalPages, 5);
+      expect(report.intactPages, 2);
+      expect(report.missingOrCorruptPageIndices, <int>[1, 2, 3]);
+      expect(report.inspectedUpdatedAt, 1000);
+    },
+  );
+
+  test(
+    'repairDownloadIntegrity reuses a fresh report when updated_at matches without rescanning disk',
+    () async {
+      final root = await createTempDir('wnacg_integrity_reuse_');
+      await initStorage(root: root.path);
+      await setDownloadThread(count: 2);
+
+      const comicId = 81007;
+      await seedCompletedComic(comicId: comicId, totalPages: 4);
+
+      final pagesDir = p.join(
+        dataDir.path,
+        downloadsDirName,
+        '$comicId',
+        'pages',
+      );
+
+      final mockCache = File(p.join(root.path, 'repaired_reuse.jpg'));
+      await mockCache.writeAsBytes(_validJpeg1x1, flush: true);
+      final requestedUrls = <String>[];
+
+      configureDownloadManager(
+        maxRetryAttempts: 1,
+        retryBaseDelay: Duration.zero,
+        dataSource: DownloadDataSource(
+          fetchComicInfo: ({required host, required id}) async =>
+              throw StateError('Info already fetched'),
+          fetchComicPages: ({required host, required id}) async =>
+              throw StateError('Pages already fetched'),
+          cacheImage: ({required host, required url}) async {
+            requestedUrls.add(url);
+            return CacheImageResult(
+              localPath: mockCache.path,
+              width: 1,
+              height: 1,
+            );
+          },
+        ),
+      );
+
+      // 1. Healthy fresh report reuse: deleting page 2 on disk without bumping
+      // updated_at proves repairDownloadIntegrity reuses the passed report
+      // instead of rescanning disk.
+      final healthyReport = await checkDownloadIntegrity(id: comicId);
+      expect(healthyReport.isHealthy, isTrue);
+      expect(healthyReport.inspectedUpdatedAt, 1000);
+
+      await File(p.join(pagesDir, '00002.jpg')).delete();
+
+      final reusedHealthy = await repairDownloadIntegrity(
+        id: comicId,
+        host: _host,
+        report: healthyReport,
+      );
+      await waitForDownloadsIdle().timeout(_deadline);
+      expect(identical(reusedHealthy, healthyReport), isTrue);
+      expect(reusedHealthy.isHealthy, isTrue);
+      expect(requestedUrls, isEmpty);
+
+      // 2. Damaged fresh report reuse: check detects page 2 missing, and
+      // repair reuses the passed report and downloads only page 2.
+      final damagedReport = await checkDownloadIntegrity(id: comicId);
+      expect(damagedReport.inspectedUpdatedAt, 1000);
+      expect(damagedReport.missingOrCorruptPageIndices, <int>[2]);
+
+      final repairReport = await repairDownloadIntegrity(
+        id: comicId,
+        host: _host,
+        report: damagedReport,
+      );
+      await waitForDownloadsIdle().timeout(_deadline);
+
+      expect(identical(repairReport, damagedReport), isTrue);
+      expect(repairReport.missingOrCorruptPageIndices, <int>[2]);
+      expect(requestedUrls, <String>['$_host/$comicId/p2.jpg']);
+    },
+  );
+
+  test(
+    'repairDownloadIntegrity falls back to rescan when report is stale, mismatched, or lacks inspectedUpdatedAt',
+    () async {
+      final root = await createTempDir('wnacg_integrity_stale_');
+      await initStorage(root: root.path);
+      await setDownloadThread(count: 2);
+
+      const comicId = 81008;
+      await seedCompletedComic(comicId: comicId, totalPages: 4);
+
+      final pagesDir = p.join(
+        dataDir.path,
+        downloadsDirName,
+        '$comicId',
+        'pages',
+      );
+
+      final mockCache = File(p.join(root.path, 'repaired_stale.jpg'));
+      await mockCache.writeAsBytes(_validJpeg1x1, flush: true);
+      final requestedUrls = <String>[];
+
+      configureDownloadManager(
+        maxRetryAttempts: 1,
+        retryBaseDelay: Duration.zero,
+        dataSource: DownloadDataSource(
+          fetchComicInfo: ({required host, required id}) async =>
+              throw StateError('Info already fetched'),
+          fetchComicPages: ({required host, required id}) async =>
+              throw StateError('Pages already fetched'),
+          cacheImage: ({required host, required url}) async {
+            requestedUrls.add(url);
+            return CacheImageResult(
+              localPath: mockCache.path,
+              width: 1,
+              height: 1,
+            );
+          },
+        ),
+      );
+
+      // 1. Stale updated_at: checkReport says healthy at updated_at=1000,
+      // then page 1 is deleted and updated_at advances to 2000.
+      final staleReport = await checkDownloadIntegrity(id: comicId);
+      expect(staleReport.isHealthy, isTrue);
+      expect(staleReport.inspectedUpdatedAt, 1000);
+
+      await File(p.join(pagesDir, '00001.jpg')).delete();
+      await db.update(
+        'downloads',
+        <String, Object?>{'updated_at': 2000},
+        where: 'id = ?',
+        whereArgs: <Object?>[comicId],
+      );
+
+      final repairedStale = await repairDownloadIntegrity(
+        id: comicId,
+        host: _host,
+        report: staleReport,
+      );
+      await waitForDownloadsIdle().timeout(_deadline);
+      expect(repairedStale.isHealthy, isFalse);
+      expect(repairedStale.missingOrCorruptPageIndices, <int>[1]);
+      expect(repairedStale.inspectedUpdatedAt, 2000);
+      expect(requestedUrls, <String>['$_host/$comicId/p1.jpg']);
+
+      // 2. Mismatched comicId: falls back to rescan.
+      requestedUrls.clear();
+      await File(p.join(pagesDir, '00002.jpg')).delete();
+      final currentUpdatedAt =
+          (await db.query(
+                'downloads',
+                columns: const <String>['updated_at'],
+                where: 'id = ?',
+                whereArgs: <Object?>[comicId],
+                limit: 1,
+              )).first['updated_at']
+              as int;
+      final wrongComicReport = DownloadIntegrityReport(
+        comicId: comicId + 999,
+        totalPages: 4,
+        intactPages: 4,
+        missingOrCorruptPageIndices: const <int>[],
+        coverExpected: false,
+        coverIntact: true,
+        inspectedUpdatedAt: currentUpdatedAt,
+      );
+
+      final repairedWrongComic = await repairDownloadIntegrity(
+        id: comicId,
+        host: _host,
+        report: wrongComicReport,
+      );
+      await waitForDownloadsIdle().timeout(_deadline);
+      expect(repairedWrongComic.missingOrCorruptPageIndices, <int>[2]);
+      expect(requestedUrls, <String>['$_host/$comicId/p2.jpg']);
+
+      // 3. Missing inspectedUpdatedAt: falls back to rescan.
+      requestedUrls.clear();
+      await File(p.join(pagesDir, '00003.jpg')).delete();
+      const noTimestampReport = DownloadIntegrityReport(
+        comicId: comicId,
+        totalPages: 4,
+        intactPages: 4,
+        missingOrCorruptPageIndices: <int>[],
+        coverExpected: false,
+        coverIntact: true,
+      );
+
+      final repairedNoTimestamp = await repairDownloadIntegrity(
+        id: comicId,
+        host: _host,
+        report: noTimestampReport,
+      );
+      await waitForDownloadsIdle().timeout(_deadline);
+      expect(repairedNoTimestamp.missingOrCorruptPageIndices, <int>[3]);
+      expect(requestedUrls, <String>['$_host/$comicId/p3.jpg']);
+    },
+  );
 }

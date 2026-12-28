@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:wnacg/backend/portable_property_registry.dart';
+import 'package:wnacg/lab/recommend/discovery_state_codec.dart'
+    show mergeDiscoveryStateMaps;
 import 'package:wnacg/lab/share/reading_list_codec.dart';
 
 /// Bucket names and the pure export / merge / materialize engine.
@@ -201,6 +203,8 @@ class CloudSyncMergeLimits {
     this.maxRemovedTagTombstonesPerStyle = 150,
     this.maxFolderClearTombstones = 64,
     this.maxUndismissedTombstones = 500,
+    this.maxDeletedRuleTombstones = 500,
+    this.maxDeletedAuthorTombstones = 200,
     this.tombstoneRetentionMs = 90 * 24 * 60 * 60 * 1000,
   });
 
@@ -226,6 +230,8 @@ class CloudSyncMergeLimits {
   final int maxRemovedTagTombstonesPerStyle;
   final int maxFolderClearTombstones;
   final int maxUndismissedTombstones;
+  final int maxDeletedRuleTombstones;
+  final int maxDeletedAuthorTombstones;
   final int tombstoneRetentionMs;
 }
 
@@ -329,11 +335,13 @@ class CloudSyncMaterialized {
     required this.properties,
     this.history,
     this.viewLogCleanNotice,
+    this.hasUnmatchedWholeFolder = false,
   });
 
   final Map<String, String> properties;
   final List<CloudSyncHistoryRow>? history;
   final String? viewLogCleanNotice;
+  final bool hasUnmatchedWholeFolder;
 }
 
 CloudSyncExported exportCloudSyncBuckets({
@@ -758,13 +766,16 @@ CloudSyncMaterialized materializeCloudSyncBuckets({
     _putTheme(properties, cloudSyncThemeDarkKey, themes['dark']);
     _putTheme(properties, cloudSyncThemeCustomsKey, themes['customs']);
   }
+  var hasUnmatchedWholeFolder = false;
   if (buckets.containsKey('recommend') ||
       buckets.containsKey('recommend_folder')) {
-    properties[cloudSyncRecommendKey] = stitchRecommendProperty(
+    final stitched = stitchRecommendPropertyDetailed(
       currentRaw: currentProperties[cloudSyncRecommendKey],
       recommend: buckets['recommend'],
       folder: buckets['recommend_folder'],
     );
+    properties[cloudSyncRecommendKey] = stitched.property;
+    hasUnmatchedWholeFolder = stitched.hasUnmatchedWholeFolder;
     final materializedTombstones = _materializeRecommendTombstones(
       currentRaw: currentProperties[cloudSyncRecommendTombstonesKey],
       recommend: buckets['recommend'],
@@ -841,6 +852,7 @@ CloudSyncMaterialized materializeCloudSyncBuckets({
     properties: properties,
     history: history,
     viewLogCleanNotice: viewLogCleanNotice,
+    hasUnmatchedWholeFolder: hasUnmatchedWholeFolder,
   );
 }
 
@@ -848,11 +860,22 @@ String stitchRecommendProperty({
   required String? currentRaw,
   Map<String, Object?>? recommend,
   Map<String, Object?>? folder,
+}) => stitchRecommendPropertyDetailed(
+  currentRaw: currentRaw,
+  recommend: recommend,
+  folder: folder,
+).property;
+
+({String property, bool hasUnmatchedWholeFolder})
+stitchRecommendPropertyDetailed({
+  required String? currentRaw,
+  Map<String, Object?>? recommend,
+  Map<String, Object?>? folder,
 }) {
   if (recommend != null &&
       recommend['cleared'] == true &&
       !_recommendHasPayload(recommend)) {
-    return '';
+    return (property: '', hasUnmatchedWholeFolder: false);
   }
   final current = currentRaw == null || currentRaw.trim().isEmpty
       ? null
@@ -860,18 +883,23 @@ String stitchRecommendProperty({
   final folderEntries = _folderEntryMap(folder);
   final hasRecommendBucket = recommend != null;
   final base = recommend ?? _recommendDocFromProperty(current);
+  final hasPendingFolderEntries = folderEntries.values.any(
+    (entry) => !entry.cleared && entry.ids.isNotEmpty,
+  );
   if (base.isEmpty || !_recommendHasPayload(base)) {
     if (hasRecommendBucket && base['cleared'] == true) {
-      return '';
+      return (property: '', hasUnmatchedWholeFolder: false);
     }
     if (current == null) {
-      return '';
+      return (property: '', hasUnmatchedWholeFolder: hasPendingFolderEntries);
     }
   }
+  var hasUnmatchedWholeFolder = false;
   final version = _asInt(base['v']);
   if (version == 2 || (version == 0 && base['styles'] is List)) {
     final currentStylesById = _indexStylesById(current);
     final styles = <Map<String, Object?>>[];
+    final matchedFolderStyleIds = <String>{};
     final rawStyles = base['styles'];
     if (rawStyles is List) {
       for (final raw in rawStyles) {
@@ -899,21 +927,23 @@ String stitchRecommendProperty({
           rawFolder = null;
         }
         if (rawFolder != null) {
-          final isMismatchedSelfDescribing =
-              rawFolder['whole'] == true &&
-              bucketEntry != null &&
-              !bucketEntry.cleared &&
-              !bucketEntry.isLegacyList &&
-              (bucketEntry.fid != _asInt(rawFolder['fid']) ||
-                  bucketEntry.at != _asInt(rawFolder['at']));
-          final ids = _stitchedFolderIds(
+          final resolved = _resolveStitchedFolderIds(
             bucketEntry: bucketEntry,
             rawFolder: rawFolder,
             currentFolder: currentStyle?['folder'],
           );
-          if (isMismatchedSelfDescribing && ids.isEmpty) {
-            style.remove('folder');
+          if (resolved.unmatched) {
+            hasUnmatchedWholeFolder = true;
+            if (currentStyle?['folder'] is Map) {
+              style['folder'] = _copyMap(currentStyle!['folder']);
+            } else {
+              style.remove('folder');
+            }
           } else {
+            if (bucketEntry != null) {
+              matchedFolderStyleIds.add(id);
+            }
+            final ids = resolved.ids;
             final ftags = _ftagsFor(currentStyle?['folder'], ids);
             final folderMap = <String, Object?>{};
             rawFolder.forEach((key, value) {
@@ -930,22 +960,37 @@ String stitchRecommendProperty({
             style['folder'] = folderMap;
           }
         } else {
+          if (bucketEntry != null &&
+              !bucketEntry.cleared &&
+              bucketEntry.ids.isNotEmpty) {
+            hasUnmatchedWholeFolder = true;
+          }
           style.remove('folder');
         }
         styles.add(style);
       }
     }
-    return jsonEncode(<String, Object?>{
-      'v': 2,
-      'enabled': base['enabled'] == true,
-      'activeStyleId': _string(base['activeStyleId']).isEmpty
-          ? 'default'
-          : _string(base['activeStyleId']),
-      'styles': styles,
-      if (_asInt(base['at']) > 0) 'at': _asInt(base['at']),
-      if (_asInt(base['rev']) > 0) 'rev': _asInt(base['rev']),
-      if (_asInt(base['seq']) > 0) 'seq': _asInt(base['seq']),
-    });
+    for (final entry in folderEntries.entries) {
+      if (!matchedFolderStyleIds.contains(entry.key) &&
+          !entry.value.cleared &&
+          entry.value.ids.isNotEmpty) {
+        hasUnmatchedWholeFolder = true;
+      }
+    }
+    return (
+      property: jsonEncode(<String, Object?>{
+        'v': 2,
+        'enabled': base['enabled'] == true,
+        'activeStyleId': _string(base['activeStyleId']).isEmpty
+            ? 'default'
+            : _string(base['activeStyleId']),
+        'styles': styles,
+        if (_asInt(base['at']) > 0) 'at': _asInt(base['at']),
+        if (_asInt(base['rev']) > 0) 'rev': _asInt(base['rev']),
+        if (_asInt(base['seq']) > 0) 'seq': _asInt(base['seq']),
+      }),
+      hasUnmatchedWholeFolder: hasUnmatchedWholeFolder,
+    );
   }
   var folderMap = _copyMap(base['folder']);
   if (folderMap != null && _isSyntheticFolderMissingPageBounds(folderMap)) {
@@ -959,31 +1004,46 @@ String stitchRecommendProperty({
     folderMap = null;
   }
   if (folderMap != null) {
-    final ids = _stitchedFolderIds(
+    final resolved = _resolveStitchedFolderIds(
       bucketEntry: defaultBucketEntry,
       rawFolder: folderMap,
       currentFolder: current?['folder'],
     );
-    final ftags = _ftagsFor(current?['folder'], ids);
-    folderMap.remove('ftags');
-    folderMap.remove('ids');
-    if (ids.isNotEmpty) {
-      folderMap['ids'] = ids;
+    if (resolved.unmatched) {
+      hasUnmatchedWholeFolder = true;
+      folderMap = current?['folder'] is Map
+          ? _copyMap(current!['folder'])
+          : null;
+    } else {
+      final ids = resolved.ids;
+      final ftags = _ftagsFor(current?['folder'], ids);
+      folderMap.remove('ftags');
+      folderMap.remove('ids');
+      if (ids.isNotEmpty) {
+        folderMap['ids'] = ids;
+      }
+      if (ftags != null) {
+        folderMap['ftags'] = ftags;
+      }
     }
-    if (ftags != null) {
-      folderMap['ftags'] = ftags;
-    }
+  } else if (defaultBucketEntry != null &&
+      !defaultBucketEntry.cleared &&
+      defaultBucketEntry.ids.isNotEmpty) {
+    hasUnmatchedWholeFolder = true;
   }
-  return jsonEncode(
-    _cleanRecommendRoot(<String, Object?>{
-      'v': 1,
-      'enabled': base['enabled'] == true,
-      if (base['feedback'] is Map) 'feedback': base['feedback'],
-      'folder': ?folderMap,
-      if (base['imported'] is Map) 'imported': base['imported'],
-      if (base['imp'] is bool) 'imp': base['imp'],
-      if (_asInt(base['at']) > 0) 'at': _asInt(base['at']),
-    }),
+  return (
+    property: jsonEncode(
+      _cleanRecommendRoot(<String, Object?>{
+        'v': 1,
+        'enabled': base['enabled'] == true,
+        if (base['feedback'] is Map) 'feedback': base['feedback'],
+        'folder': ?folderMap,
+        if (base['imported'] is Map) 'imported': base['imported'],
+        if (base['imp'] is bool) 'imp': base['imp'],
+        if (_asInt(base['at']) > 0) 'at': _asInt(base['at']),
+      }),
+    ),
+    hasUnmatchedWholeFolder: hasUnmatchedWholeFolder,
   );
 }
 
@@ -1916,11 +1976,13 @@ CloudSyncMergeResult _mergeDiscover(
   final localRules = local['rules'] is Map ? local['rules'] as Map : null;
   final remoteRules = remote['rules'] is Map ? remote['rules'] as Map : null;
   for (final source in const <String>['updates', 'rank']) {
-    final left = _rulesOf(localRules?[source]);
-    final right = _rulesOf(remoteRules?[source]);
-    final merged = _unionRules(left, right);
-    if (merged.isNotEmpty) {
-      rules[source] = <String, Object?>{'v': 1, 'rules': merged};
+    final mergedSource = _mergeRuleSource(
+      localRules?[source],
+      remoteRules?[source],
+      limits,
+    );
+    if (mergedSource != null) {
+      rules[source] = mergedSource;
     }
   }
   final hasCreators = local['creators'] != null || remote['creators'] != null;
@@ -1958,9 +2020,13 @@ Map<String, Object?> _mergeCreators(
 ) {
   final local = _copyMap(localRaw) ?? <String, Object?>{};
   final remote = _copyMap(remoteRaw) ?? <String, Object?>{};
+  final deletedAuthors = _mergeStringStampMaps(
+    _cleanLowerStringStampMap(local['deletedAuthors']),
+    _cleanLowerStringStampMap(remote['deletedAuthors']),
+  );
   final authors = <Map<String, Object?>>[];
-  final names = <String>{};
-  void addAuthors(Object? raw, {required bool allowExistingAliases}) {
+  final authorsByKey = <String, Map<String, Object?>>{};
+  void addAuthors(Object? raw, {required bool isRemote}) {
     if (raw is! List) {
       return;
     }
@@ -1969,18 +2035,22 @@ Map<String, Object?> _mergeCreators(
       if (author == null) {
         continue;
       }
-      final name = _string(author['name']);
+      final name = _string(author['name']).trim();
       if (name.isEmpty) {
         continue;
       }
       final key = name.toLowerCase();
-      if (!names.add(key)) {
-        if (!allowExistingAliases) {
-          continue;
+      final authorAt = _asInt(author['updatedAt']);
+      final existing = authorsByKey[key];
+      if (existing != null) {
+        final existingAt = _asInt(existing['updatedAt']);
+        final nextAt = authorAt > existingAt ? authorAt : existingAt;
+        if (nextAt > 0) {
+          existing['updatedAt'] = nextAt;
         }
-        final existing = authors.firstWhere(
-          (entry) => _string(entry['name']).toLowerCase() == key,
-        );
+        if (isRemote && authorAt > existingAt) {
+          existing['name'] = name;
+        }
         existing['aliases'] = _unionStrings(
           _stringList(existing['aliases']),
           _stringList(author['aliases']),
@@ -1989,10 +2059,7 @@ Map<String, Object?> _mergeCreators(
         );
         continue;
       }
-      if (authors.length >= limits.maxAuthors) {
-        continue;
-      }
-      authors.add(<String, Object?>{
+      final entry = <String, Object?>{
         'name': name,
         'aliases': _unionStrings(
           _stringList(author['aliases']),
@@ -2000,12 +2067,50 @@ Map<String, Object?> _mergeCreators(
           12,
           maxChars: 100,
         ),
-      });
+        if (authorAt > 0) 'updatedAt': authorAt,
+      };
+      authorsByKey[key] = entry;
+      authors.add(entry);
     }
   }
 
-  addAuthors(local['authors'], allowExistingAliases: false);
-  addAuthors(remote['authors'], allowExistingAliases: true);
+  addAuthors(local['authors'], isRemote: false);
+  addAuthors(remote['authors'], isRemote: true);
+
+  final survivingAuthors = <Map<String, Object?>>[];
+  final survivingNames = <String>{};
+  var maxAt = 0;
+  for (final stamp in deletedAuthors.values) {
+    if (stamp > maxAt) {
+      maxAt = stamp;
+    }
+  }
+  for (final author in authors) {
+    final key = _string(author['name']).toLowerCase();
+    final authorAt = _asInt(author['updatedAt']);
+    if (authorAt > maxAt) {
+      maxAt = authorAt;
+    }
+    final delAt = deletedAuthors[key] ?? 0;
+    if (delAt > 0 && delAt >= authorAt) {
+      continue;
+    }
+    if (authorAt > delAt) {
+      deletedAuthors.remove(key);
+    }
+    if (survivingAuthors.length >= limits.maxAuthors) {
+      continue;
+    }
+    survivingNames.add(key);
+    survivingAuthors.add(author);
+  }
+  _pruneStringStampMap(
+    deletedAuthors,
+    maxCount: limits.maxDeletedAuthorTombstones,
+    referenceNowMs: maxAt,
+    retentionMs: limits.tombstoneRetentionMs,
+  );
+
   final hits = <Map<String, Object?>>[];
   final seenIds = <int>{};
   void addHits(Object? raw) {
@@ -2019,7 +2124,9 @@ Map<String, Object?> _mergeCreators(
       }
       final id = _asInt(hit['id']);
       final artist = _string(hit['artist']);
-      if (id <= 0 || artist.isEmpty || !names.contains(artist.toLowerCase())) {
+      if (id <= 0 ||
+          artist.isEmpty ||
+          !survivingNames.contains(artist.toLowerCase())) {
         continue;
       }
       if (!seenIds.add(id)) {
@@ -2038,7 +2145,12 @@ Map<String, Object?> _mergeCreators(
 
   addHits(local['hits']);
   addHits(remote['hits']);
-  return <String, Object?>{'v': 1, 'authors': authors, 'hits': hits};
+  return <String, Object?>{
+    'v': 1,
+    'authors': survivingAuthors,
+    'hits': hits,
+    if (deletedAuthors.isNotEmpty) 'deletedAuthors': deletedAuthors,
+  };
 }
 
 Map<String, Object?> _mergeDiscoveryState(
@@ -2046,99 +2158,90 @@ Map<String, Object?> _mergeDiscoveryState(
   Object? remoteRaw,
   CloudSyncMergeLimits limits,
 ) {
-  final local = _copyMap(localRaw) ?? <String, Object?>{};
-  final remote = _copyMap(remoteRaw) ?? <String, Object?>{};
-  final dismissedAt = _mergePositiveIntStampMaps(
-    _cleanPositiveIntStampMap(local['dismissedAt']),
-    _cleanPositiveIntStampMap(remote['dismissedAt']),
+  return mergeDiscoveryStateMaps(
+    localRaw,
+    remoteRaw,
+    maxSeen: limits.maxSeen,
+    maxDismissed: limits.maxDismissed,
+    maxUndismissedTombstones: limits.maxUndismissedTombstones,
+    tombstoneRetentionMs: limits.tombstoneRetentionMs,
   );
-  final undismissed = _mergePositiveIntStampMaps(
-    _cleanPositiveIntStampMap(local['undismissed']),
-    _cleanPositiveIntStampMap(remote['undismissed']),
+}
+
+Map<String, Object?>? _mergeRuleSource(
+  Object? localRaw,
+  Object? remoteRaw,
+  CloudSyncMergeLimits limits,
+) {
+  final localMap = localRaw is Map ? localRaw : null;
+  final remoteMap = remoteRaw is Map ? remoteRaw : null;
+  final localRules = _rulesOf(localMap);
+  final remoteRules = _rulesOf(remoteMap);
+  final deletedAt = _mergeStringStampMaps(
+    _cleanStringStampMap(localMap?['deletedAt']),
+    _cleanStringStampMap(remoteMap?['deletedAt']),
   );
-  final rawDismissed = _unionTailIds(
-    local['dismissed'],
-    remote['dismissed'],
-    limits.maxDismissed + limits.maxUndismissedTombstones,
-  );
-  final dismissed = <int>[];
-  for (final id in rawDismissed) {
-    final key = '$id';
-    final dAt = dismissedAt[key] ?? 0;
-    final uAt = undismissed[key] ?? 0;
-    if (uAt > 0 && uAt >= dAt) {
-      dismissedAt.remove(key);
+
+  final order = <String>[];
+  final byId = <String, Map<String, Object?>>{};
+  for (final rule in localRules) {
+    final id = _string(rule['id']).trim();
+    if (id.isEmpty || byId.containsKey(id)) {
       continue;
     }
-    if (dAt > uAt) {
-      undismissed.remove(key);
-    }
-    dismissed.add(id);
+    byId[id] = rule;
+    order.add(id);
   }
-  final boundedDismissed = dismissed.length <= limits.maxDismissed
-      ? dismissed
-      : dismissed.sublist(dismissed.length - limits.maxDismissed);
-  final dismissedKeys = <String>{for (final id in boundedDismissed) '$id'};
-  dismissedAt.removeWhere((key, _) => !dismissedKeys.contains(key));
-  final maxAt = <int>[
-    0,
-    ...dismissedAt.values,
-    ...undismissed.values,
-  ].reduce((a, b) => a > b ? a : b);
+  for (final rule in remoteRules) {
+    final id = _string(rule['id']).trim();
+    if (id.isEmpty) {
+      continue;
+    }
+    final existing = byId[id];
+    if (existing == null) {
+      byId[id] = rule;
+      order.add(id);
+    } else if (_asInt(rule['updatedAt']) > _asInt(existing['updatedAt'])) {
+      byId[id] = rule;
+    }
+  }
+
+  var maxAt = 0;
+  for (final stamp in deletedAt.values) {
+    if (stamp > maxAt) {
+      maxAt = stamp;
+    }
+  }
+  final mergedRules = <Map<String, Object?>>[];
+  for (final id in order) {
+    final rule = byId[id]!;
+    final ruleAt = _asInt(rule['updatedAt']);
+    if (ruleAt > maxAt) {
+      maxAt = ruleAt;
+    }
+    final delAt = deletedAt[id] ?? 0;
+    if (delAt > 0 && delAt >= ruleAt) {
+      continue;
+    }
+    if (ruleAt > delAt) {
+      deletedAt.remove(id);
+    }
+    mergedRules.add(rule);
+  }
   _pruneStringStampMap(
-    undismissed,
-    maxCount: limits.maxUndismissedTombstones,
+    deletedAt,
+    maxCount: limits.maxDeletedRuleTombstones,
     referenceNowMs: maxAt,
     retentionMs: limits.tombstoneRetentionMs,
   );
+  if (mergedRules.isEmpty && deletedAt.isEmpty) {
+    return null;
+  }
   return <String, Object?>{
     'v': 1,
-    'seen': _unionTailIds(local['seen'], remote['seen'], limits.maxSeen),
-    'dismissed': boundedDismissed,
-    if (dismissedAt.isNotEmpty) 'dismissedAt': dismissedAt,
-    if (undismissed.isNotEmpty) 'undismissed': undismissed,
+    'rules': mergedRules,
+    if (deletedAt.isNotEmpty) 'deletedAt': deletedAt,
   };
-}
-
-List<int> _unionTailIds(Object? local, Object? remote, int cap) {
-  final out = <int>[];
-  final seen = <int>{};
-  for (final raw in <Object?>[...?_asList(local), ...?_asList(remote)]) {
-    final id = _asInt(raw);
-    if (id <= 0 || !seen.add(id)) {
-      continue;
-    }
-    out.add(id);
-  }
-  if (out.length <= cap) {
-    return out;
-  }
-  return out.sublist(out.length - cap);
-}
-
-List<Map<String, Object?>> _unionRules(
-  List<Map<String, Object?>> local,
-  List<Map<String, Object?>> remote,
-) {
-  final order = <String>[];
-  final byId = <String, Map<String, Object?>>{};
-  for (final rule in local) {
-    final id = _string(rule['id']);
-    if (id.isEmpty || byId.containsKey(id)) {
-      continue;
-    }
-    byId[id] = rule;
-    order.add(id);
-  }
-  for (final rule in remote) {
-    final id = _string(rule['id']);
-    if (id.isEmpty || byId.containsKey(id)) {
-      continue;
-    }
-    byId[id] = rule;
-    order.add(id);
-  }
-  return <Map<String, Object?>>[for (final id in order) byId[id]!];
 }
 
 Map<String, Object?> _historyDocument(
@@ -2266,7 +2369,7 @@ Map<String, Object?> _exportDiscover(
   };
 }
 
-List<int> _stitchedFolderIds({
+({List<int> ids, bool unmatched}) _resolveStitchedFolderIds({
   required _FolderBucketEntry? bucketEntry,
   required Map rawFolder,
   required Object? currentFolder,
@@ -2284,27 +2387,33 @@ List<int> _stitchedFolderIds({
       } else if (bucketEntry.fid == rawFid && bucketEntry.at == rawAt) {
         ids = bucketEntry.ids;
       } else {
-        ids = const <int>[];
+        return (ids: const <int>[], unmatched: true);
       }
     } else {
       ids = _idsOf(rawFolder);
-    }
-    if (ids.isEmpty &&
-        currentFolder is Map &&
-        _asInt(currentFolder['fid']) == rawFid &&
-        _asInt(currentFolder['at']) == rawAt) {
-      ids = _idsOf(currentFolder);
+      if (ids.isEmpty &&
+          currentFolder is Map &&
+          _asInt(currentFolder['fid']) == rawFid &&
+          _asInt(currentFolder['at']) == rawAt) {
+        ids = _idsOf(currentFolder);
+      }
+      if (ids.isEmpty) {
+        if (rawLim > 0 && rawLim - rawMiss <= 0) {
+          return (ids: const <int>[], unmatched: false);
+        }
+        return (ids: const <int>[], unmatched: true);
+      }
     }
     if (rawLim > 0) {
       final allowed = rawLim - rawMiss;
       if (allowed <= 0) {
-        return const <int>[];
+        return (ids: const <int>[], unmatched: false);
       }
       if (ids.length > allowed) {
         ids = ids.sublist(0, allowed);
       }
     }
-    return ids;
+    return (ids: ids, unmatched: false);
   }
   ids = _idsOf(rawFolder);
   if (ids.isEmpty &&
@@ -2313,7 +2422,7 @@ List<int> _stitchedFolderIds({
       _asInt(currentFolder['at']) == rawAt) {
     ids = _idsOf(currentFolder);
   }
-  return ids;
+  return (ids: ids, unmatched: false);
 }
 
 bool _isSyntheticFolderMissingPageBounds(Map rawFolder) {
@@ -2487,14 +2596,26 @@ bool _discoverHasPayload(Map<String, Object?> document) {
   }
   final rules = document['rules'];
   if (rules is Map && rules.isNotEmpty) {
-    return true;
+    for (final source in const <String>['updates', 'rank']) {
+      final entry = rules[source];
+      if (entry is Map) {
+        final list = entry['rules'];
+        final deletedAt = entry['deletedAt'];
+        if ((list is List && list.isNotEmpty) ||
+            (deletedAt is Map && deletedAt.isNotEmpty)) {
+          return true;
+        }
+      }
+    }
   }
   final creators = document['creators'];
   if (creators is Map) {
     final authors = creators['authors'];
     final hits = creators['hits'];
+    final deletedAuthors = creators['deletedAuthors'];
     if ((authors is List && authors.isNotEmpty) ||
-        (hits is List && hits.isNotEmpty)) {
+        (hits is List && hits.isNotEmpty) ||
+        (deletedAuthors is Map && deletedAuthors.isNotEmpty)) {
       return true;
     }
   }
@@ -2975,10 +3096,23 @@ Map<String, int> _cleanPositiveIntStampMap(Object? raw) {
   return out;
 }
 
-Map<String, int> _mergePositiveIntStampMaps(
-  Map<String, int> a,
-  Map<String, int> b,
-) => _mergeStringStampMaps(a, b);
+Map<String, int> _cleanLowerStringStampMap(Object? raw) {
+  if (raw is! Map) {
+    return <String, int>{};
+  }
+  final out = <String, int>{};
+  for (final entry in raw.entries) {
+    final key = entry.key.toString().trim().toLowerCase();
+    final at = _asInt(entry.value);
+    if (key.isNotEmpty && at > 0) {
+      final prev = out[key] ?? 0;
+      if (at > prev) {
+        out[key] = at;
+      }
+    }
+  }
+  return out;
+}
 
 Map<String, int> _cleanStringStampMap(Object? raw) {
   if (raw is! Map) {
@@ -3336,9 +3470,11 @@ void _putRules(Map<String, String> properties, String key, Object? value) {
   if (value is! Map) {
     return;
   }
+  final deletedAt = _cleanStringStampMap(value['deletedAt']);
   properties[key] = jsonEncode(<String, Object?>{
     'v': 1,
     'rules': value['rules'] is List ? value['rules'] : const <Object>[],
+    if (deletedAt.isNotEmpty) 'deletedAt': deletedAt,
   });
 }
 

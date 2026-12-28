@@ -9,6 +9,8 @@ import 'package:wnacg/lab/shelf/shelf_repository.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
 
+import 'support/shelf_fakes.dart';
+
 class _RecordingKvStore implements ShelfKvStore {
   final Map<String, String> data = <String, String>{};
   int writeCount = 0;
@@ -23,7 +25,7 @@ class _RecordingKvStore implements ShelfKvStore {
   }
 }
 
-class _BatchFakeShelfRepository implements ShelfRepository {
+class _BatchFakeShelfRepository extends FakeShelfRepository {
   final List<ShelfHistoryRecord> histories;
   final List<ShelfDownloadRecord> downloads;
   final _RecordingKvStore kv;
@@ -60,19 +62,20 @@ class _BatchFakeShelfRepository implements ShelfRepository {
     _seeded = true;
     final seed = _initialMarkers;
     if (seed != null) {
-      await _effectiveStore.saveMarkers(seed);
+      await seedShelfMarkers(kv, seed);
       kv.writeCount = 0;
     }
   }
 
   Future<Map<int, ShelfMarker>> currentMarkers() async {
     await _ensureSeeded();
-    return _effectiveStore.loadMarkers();
+    return (await _effectiveStore.inspectMarkers()).markers;
   }
 
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     await _ensureSeeded();
     final inspection = await _effectiveStore.inspectMarkers();
@@ -234,7 +237,7 @@ void main() {
       () async {
         final kv = _RecordingKvStore();
         final store = ShelfMarkerStore(kv: kv, nowMs: () => 1766570000000);
-        await store.saveMarkers(const <int, ShelfMarker>{
+        await seedShelfMarkers(kv, const <int, ShelfMarker>{
           1: ShelfMarker(readLater: false, tags: <String>['保留A'], updatedAt: 1),
           2: ShelfMarker(
             readLater: true,
@@ -280,7 +283,7 @@ void main() {
       () async {
         final kv = _RecordingKvStore();
         final store = ShelfMarkerStore(kv: kv, nowMs: () => 1766570000000);
-        await store.saveMarkers(const <int, ShelfMarker>{
+        await seedShelfMarkers(kv, const <int, ShelfMarker>{
           10: ShelfMarker(
             readLater: true,
             tags: <String>['保留甲', '待移除'],
@@ -313,7 +316,7 @@ void main() {
       () async {
         final kv = _RecordingKvStore();
         final store = ShelfMarkerStore(kv: kv, nowMs: () => 1766570000000);
-        await store.saveMarkers(const <int, ShelfMarker>{
+        await seedShelfMarkers(kv, const <int, ShelfMarker>{
           1: ShelfMarker(readLater: true, tags: <String>['A'], updatedAt: 1),
           2: ShelfMarker(readLater: true, tags: <String>['B'], updatedAt: 1),
           3: ShelfMarker(readLater: true, tags: <String>['C'], updatedAt: 1),

@@ -71,6 +71,9 @@ const Key discoveryOpenRecommendButtonKey = Key(
 const Key discoveryAppBarOpenPreferencesButtonKey = Key(
   'RECOMMEND_DISCOVERY_APPBAR_OPEN_PREFERENCES',
 );
+const Key discoveryAppBarOpenInsightsButtonKey = Key(
+  'RECOMMEND_DISCOVERY_APPBAR_OPEN_INSIGHTS',
+);
 
 enum _RecommendStatsMenuAction { enable, view, reset, disable }
 
@@ -1527,7 +1530,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.visibility_off_outlined),
                   title: const Text('仅隐藏此作品'),
-                  subtitle: const Text('不影响标签偏好，可在偏好洞察的「已隐藏」中恢复'),
+                  subtitle: const Text('不影响标签偏好，可在偏好分析的「已隐藏」中恢复'),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     _dismissPick(pick.comic);
@@ -3343,36 +3346,14 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     );
   }
 
-  DetailEnrichProgress _replaceEnrichResultPicks(
-    DetailEnrichProgress source,
-    List<DiscoveryPick> nextPicks,
-  ) {
-    return DetailEnrichProgress(
-      cacheHits: source.cacheHits,
-      fetchedCount: source.fetchedCount,
-      fetchAttempted: source.fetchAttempted,
-      budget: source.budget,
-      failedCount: source.failedCount,
-      excludedCount: source.excludedCount,
-      rateLimited: source.rateLimited,
-      cancelled: source.cancelled,
-      stopReason: source.stopReason,
-      picks: List<DiscoveryPick>.unmodifiable(nextPicks),
-      enrichedIds: source.enrichedIds,
-      excludedIds: source.excludedIds,
-      resolvedTagsById: source.resolvedTagsById,
-      resolvedPageCountById: source.resolvedPageCountById,
-      resolvedFavoriteCountById: source.resolvedFavoriteCountById,
-      lastErrorMessage: source.lastErrorMessage,
-    );
-  }
-
   void _applyWideSessionConfig(WideDiscoverySessionConfig nextConfig) {
     if (_wideSessionConfig == nextConfig) {
       return;
     }
     setState(() {
       _wideSessionConfig = nextConfig;
+      _wideEnriching = false;
+      _wideHasDeferredRerank = false;
       final session = _wideSession;
       if (session != null) {
         final enriched = _wideEnrichResult;
@@ -3383,16 +3364,51 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
           resolvedFavoriteCountById:
               enriched?.resolvedFavoriteCountById ?? const <int, int>{},
         );
-        if (_wideEnrichResult != null) {
-          _wideEnrichResult = _replaceEnrichResultPicks(
-            _wideEnrichResult!,
-            session.picks,
-          );
-        }
-        if (_wideDisplayedEnrichResult != null) {
-          _wideDisplayedEnrichResult = _replaceEnrichResultPicks(
-            _wideDisplayedEnrichResult!,
-            session.picks,
+        if (enriched != null) {
+          final snap = widget.controller.snapshot;
+          final profile = snap.ranking?.profile;
+          final watchedArtists = _activeWatchedArtists(snap);
+          final rerankedEnrich = profile != null
+              ? rerankWideDetailEnrichmentLocally(
+                  previousResult: enriched,
+                  profile: profile,
+                  coarsePicks: session.picks,
+                  sessionConfig: nextConfig,
+                  tagMaxPages: session.observedTagMaxPages,
+                  priorSeenIds: session.priorSeenIds,
+                  watchedArtists: watchedArtists,
+                  discoverExclusions: _discoverExclusions,
+                  discoverMetadataLookup: _lookupDiscoverMetadata,
+                )
+              : enriched.copyWith(
+                  picks: List<DiscoveryPick>.unmodifiable(session.picks),
+                );
+          _wideEnrichResult = rerankedEnrich;
+          final displayed = _wideDisplayedEnrichResult;
+          if (displayed != null) {
+            _wideDisplayedEnrichResult = identical(displayed, enriched)
+                ? rerankedEnrich
+                : (profile != null
+                      ? rerankWideDetailEnrichmentLocally(
+                          previousResult: displayed,
+                          profile: profile,
+                          coarsePicks: session.picks,
+                          sessionConfig: nextConfig,
+                          tagMaxPages: session.observedTagMaxPages,
+                          priorSeenIds: session.priorSeenIds,
+                          watchedArtists: watchedArtists,
+                          discoverExclusions: _discoverExclusions,
+                          discoverMetadataLookup: _lookupDiscoverMetadata,
+                        )
+                      : displayed.copyWith(
+                          picks: List<DiscoveryPick>.unmodifiable(
+                            session.picks,
+                          ),
+                        ));
+          }
+        } else if (_wideDisplayedEnrichResult != null) {
+          _wideDisplayedEnrichResult = _wideDisplayedEnrichResult!.copyWith(
+            picks: List<DiscoveryPick>.unmodifiable(session.picks),
           );
         }
       }
@@ -3400,7 +3416,12 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
         _lastAccountScope,
       );
       if (stored != null) {
+        stored.wideEnrichEpoch++;
+        stored.wideEnriching = false;
+        stored.wideEnrichRetryCountdownSeconds = 0;
         stored.wideSessionConfig = nextConfig;
+        stored.widePendingRerankResult = null;
+        stored.wideHasDeferredRerank = false;
         if (_wideEnrichResult != null) {
           stored.wideEnrichResult = _wideEnrichResult;
         }
@@ -3879,6 +3900,19 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     );
   }
 
+  void _openPreferenceInsightsScreen(BuildContext context) {
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => PreferenceInsightsScreen(
+            controller: widget.controller,
+            discoveryStateStore: _stateStore,
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final snap = widget.controller.snapshot;
@@ -3893,6 +3927,12 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
               icon: const Icon(Icons.delete_sweep_outlined),
               onPressed: () => unawaited(_confirmAndClearSession(context)),
             ),
+          IconButton(
+            key: discoveryAppBarOpenInsightsButtonKey,
+            tooltip: '偏好分析',
+            icon: const Icon(Icons.insights_outlined),
+            onPressed: () => _openPreferenceInsightsScreen(context),
+          ),
           IconButton(
             key: discoveryAppBarOpenPreferencesButtonKey,
             tooltip: '阅读偏好',

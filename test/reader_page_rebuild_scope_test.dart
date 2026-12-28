@@ -22,6 +22,7 @@ import 'package:wnacg/configs/full_screen_page_number.dart';
 import 'package:wnacg/configs/gesture_speed.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/no_reader_anime.dart';
+import 'package:wnacg/configs/reader_chapter_transition.dart';
 import 'package:wnacg/configs/reader_controller_type.dart';
 import 'package:wnacg/configs/reader_direction.dart';
 import 'package:wnacg/configs/reader_scroll_by_screen_percentage.dart';
@@ -333,6 +334,11 @@ void main() {
           pageCount: pageCount,
         );
 
+        await tester.runAsync(() => setReaderShowChapterTransition(false));
+        addTearDown(() {
+          readerShowChapterTransitionNotifier.value = true;
+        });
+
         await tester.pumpWidget(
           MaterialApp(
             theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
@@ -409,6 +415,11 @@ void main() {
           direction: ReaderDirection.leftToRight,
           pageCount: pageCount,
         );
+
+        await tester.runAsync(() => setReaderShowChapterTransition(false));
+        addTearDown(() {
+          readerShowChapterTransitionNotifier.value = true;
+        });
 
         await tester.pumpWidget(
           MaterialApp(

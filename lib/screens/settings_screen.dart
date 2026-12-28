@@ -25,6 +25,7 @@ import '../configs/auto_clean.dart';
 import '../configs/content_convert.dart';
 import '../configs/download_foreground_notice.dart';
 import '../configs/download_read_auto_clean.dart';
+import '../configs/download_storage_location.dart';
 import '../configs/feed_network.dart';
 import '../configs/full_screen_page_number.dart';
 import '../configs/image_cache_clean.dart';
@@ -38,6 +39,7 @@ import '../configs/reader_background.dart';
 import '../configs/reader_controller_type.dart';
 import '../configs/reader_direction.dart';
 import '../configs/reader_display_cutout.dart';
+import '../configs/reader_eink_flash.dart';
 import '../configs/reader_keep_screen_on.dart';
 import '../configs/reader_orientation.dart';
 import '../configs/reader_tap_zone.dart';
@@ -501,8 +503,10 @@ class _SettingsCategoryScreenState extends State<SettingsCategoryScreen> {
             _slot('reading_display_cutout', readerShowInCutoutSetting()),
           _slot('reading_background', readerBackgroundSetting()),
           _slot('reading_scale_type', readerScaleTypeSetting()),
+          _slot('reading_landscape_zoom', readerLandscapeZoomSetting()),
           _slot('reading_zoom_start', readerZoomStartSetting()),
           _slot('reading_navigate_pan', readerNavigatePanSetting()),
+          _slot('reading_eink_flash', readerEinkFlashSetting()),
           _slot('reading_controller_type', readerControllerTypeSetting()),
           readerTapZoneModeGateBanner(),
           _slot('reading_tap_zone_preset', readerTapZonePresetSetting()),
@@ -526,6 +530,12 @@ class _SettingsCategoryScreenState extends State<SettingsCategoryScreen> {
                   ),
                 );
               },
+            ),
+          ),
+          _slot(
+            'storage_download_location',
+            downloadStorageLocationSetting(
+              downloadSizeController: _downloadStorageController,
             ),
           ),
           if (Platform.isAndroid)

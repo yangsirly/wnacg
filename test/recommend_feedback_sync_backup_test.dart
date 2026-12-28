@@ -1054,4 +1054,184 @@ void main() {
       );
     }
   });
+
+  group('Empty sync payload purges SQLite recommend_feedback', () {
+    for (final accountScope in <String?>[
+      null,
+      'https://example.invalid::uid=clear_sync_user',
+    ]) {
+      final scopeLabel = accountScope == null ? 'guest' : 'logged-in';
+
+      test(
+        '$scopeLabel: Cloud Sync clear payload purges SQLite feedback, clears migration flag, prevents resurrection on re-enable/backup, and preserves other scopes',
+        () async {
+          const otherAccount = 'https://example.invalid::uid=other_scope_user';
+          final scopeId = recommendAccountScopeId(accountScope);
+          final otherScopeId = recommendAccountScopeId(otherAccount);
+          final recommendKey = recommendStorageKeyForScope(accountScope);
+
+          final store = RecommendStore(
+            scopeProvider: () => accountScope,
+            legacyOriginScopesProvider: () => const <String>[],
+            nowMs: () => 50000,
+          );
+          final otherStore = RecommendStore(
+            scopeProvider: () => otherAccount,
+            legacyOriginScopesProvider: () => const <String>[],
+            nowMs: () => 51000,
+          );
+          final localSync = StorageCloudSyncLocalStore(
+            scopeProvider: () => accountScope,
+          );
+
+          // Seed feedback in target scope and an unrelated scope.
+          await store.setEnabled(true);
+          await store.setFeedback(
+            workId: 801,
+            vote: TagFeedbackVote.like,
+            tags: const <String>['纯爱'],
+          );
+          await store.setFeedback(
+            workId: 802,
+            vote: TagFeedbackVote.dislike,
+            tags: const <String>['恐怖'],
+          );
+
+          await otherStore.setEnabled(true);
+          await otherStore.setFeedback(
+            workId: 901,
+            vote: TagFeedbackVote.like,
+            tags: const <String>['科幻'],
+          );
+
+          final flagKey =
+              '${storage.recommendFeedbackMigratedKeyPrefix}$scopeId';
+          final otherFlagKey =
+              '${storage.recommendFeedbackMigratedKeyPrefix}$otherScopeId';
+          expect(await storage.readProperty(flagKey), equals('1'));
+          expect(
+            await storage.readRecommendFeedbackRows(scopeId),
+            hasLength(2),
+          );
+
+          // Warm in-memory cache on `store` before Cloud Sync clears it.
+          final beforeClear = (await store.inspectState()).state;
+          expect(beforeClear.feedback.keys, containsAll(<int>[801, 802]));
+
+          // Cloud Sync propagates a cleared recommend bucket as `value: ''`.
+          final epochBefore = storage.recommendFeedbackSyncEpoch;
+          await localSync.writeProperties(<String, String>{
+            portableRecommendKey: '',
+          });
+
+          // Scoped SQLite rows and migration flag must be purged, epoch bumped.
+          expect(storage.recommendFeedbackSyncEpoch, greaterThan(epochBefore));
+          expect(await storage.readRecommendFeedbackRows(scopeId), isEmpty);
+          expect(await storage.readProperty(flagKey), equals(''));
+          expect(await storage.readProperty(recommendKey), equals(''));
+
+          // Cached and fresh RecommendStore instances both see empty state.
+          final afterClearCached = (await store.inspectState()).state;
+          expect(afterClearCached.enabled, isFalse);
+          expect(afterClearCached.feedback, isEmpty);
+
+          final afterClearFresh = (await RecommendStore(
+            scopeProvider: () => accountScope,
+            legacyOriginScopesProvider: () => const <String>[],
+          ).inspectState()).state;
+          expect(afterClearFresh.enabled, isFalse);
+          expect(afterClearFresh.feedback, isEmpty);
+
+          // Re-enabling recommendations must stay empty and not resurrect rows.
+          await store.setEnabled(true);
+          final afterReenableCached = (await store.inspectState()).state;
+          expect(afterReenableCached.enabled, isTrue);
+          expect(afterReenableCached.feedback, isEmpty);
+
+          final afterReenableFresh = (await RecommendStore(
+            scopeProvider: () => accountScope,
+            legacyOriginScopesProvider: () => const <String>[],
+          ).inspectState()).state;
+          expect(afterReenableFresh.enabled, isTrue);
+          expect(afterReenableFresh.feedback, isEmpty);
+
+          // readBackupProperties must not resurrect deleted feedback.
+          final backupProps = await storage.readBackupProperties(<String>{
+            recommendKey,
+          });
+          final backupJson =
+              jsonDecode(backupProps[recommendKey]!) as Map<String, Object?>;
+          expect(backupJson['feedback'], isNull);
+
+          // Unrelated scope must remain completely untouched.
+          final otherRows = await storage.readRecommendFeedbackRows(
+            otherScopeId,
+          );
+          expect(otherRows, hasLength(1));
+          expect(otherRows.single.workId, equals(901));
+          expect(await storage.readProperty(otherFlagKey), equals('1'));
+        },
+      );
+    }
+
+    test(
+      'merge-mode applyBackup preserves existing SQLite feedback on empty merged payload while authoritative applyBackup purges it',
+      () async {
+        const accountScope = 'https://example.invalid::uid=apply_backup_empty';
+        final scopeId = recommendAccountScopeId(accountScope);
+        final recommendKey = recommendStorageKeyForScope(accountScope);
+        final flagKey = '${storage.recommendFeedbackMigratedKeyPrefix}$scopeId';
+
+        final store = RecommendStore(
+          scopeProvider: () => accountScope,
+          legacyOriginScopesProvider: () => const <String>[],
+          nowMs: () => 60000,
+        );
+        await store.setEnabled(true);
+        await store.setFeedback(
+          workId: 911,
+          vote: TagFeedbackVote.like,
+          tags: const <String>['日常'],
+        );
+        expect(await storage.readRecommendFeedbackRows(scopeId), hasLength(1));
+        expect(await storage.readProperty(flagKey), equals('1'));
+
+        // Merge-mode applyBackup sets preserveExistingIfNoFeedback: true, so
+        // an empty recommend payload must leave existing SQLite rows and flag intact.
+        final epochBeforeMerge = storage.recommendFeedbackSyncEpoch;
+        await storage.applyBackup(
+          history: const <storage.StorageBackupHistoryEntry>[],
+          properties: <String, String>{recommendKey: ''},
+          mergeProperties: <String, String? Function(String?, String)>{
+            recommendKey: (existing, incoming) => '',
+          },
+          recommendPropertyKey: recommendKey,
+          recommendAccountScope: scopeId,
+        );
+
+        expect(storage.recommendFeedbackSyncEpoch, equals(epochBeforeMerge));
+        final rowsAfterMerge = await storage.readRecommendFeedbackRows(scopeId);
+        expect(rowsAfterMerge, hasLength(1));
+        expect(rowsAfterMerge.single.workId, equals(911));
+        expect(await storage.readProperty(flagKey), equals('1'));
+
+        // Authoritative (non-merge) applyBackup sets preserveExistingIfNoFeedback: false,
+        // so an empty recommend payload must purge SQLite rows and clear the migration flag.
+        final epochBeforeReplace = storage.recommendFeedbackSyncEpoch;
+        await storage.applyBackup(
+          history: const <storage.StorageBackupHistoryEntry>[],
+          properties: <String, String>{recommendKey: ''},
+          recommendPropertyKey: recommendKey,
+          recommendAccountScope: scopeId,
+        );
+
+        expect(
+          storage.recommendFeedbackSyncEpoch,
+          equals(epochBeforeReplace + 1),
+        );
+        expect(await storage.readRecommendFeedbackRows(scopeId), isEmpty);
+        expect(await storage.readProperty(flagKey), equals(''));
+      },
+    );
+  });
 }

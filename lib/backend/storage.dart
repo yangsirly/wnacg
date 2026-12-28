@@ -10,6 +10,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show databaseFactoryFfi, sqfliteFfiInit;
 import 'package:wnacg/basic/serial_async_queue.dart';
 
+import 'download_storage.dart' show resetDownloadStorageRuntimeState;
 import 'offline.dart' show clearOfflineDownloadsRootCache;
 
 /// Current SQLite schema version for the pure-Dart storage layer.
@@ -949,6 +950,7 @@ Future<void> _closeUnlocked() async {
   _activeDataDirPath = null;
   debugOnAfterRecommendTagCacheRead = null;
   clearOfflineDownloadsRootCache();
+  resetDownloadStorageRuntimeState();
 
   if (closingDb != null) {
     final tracker = _pendingDbWrites[closingDb];
@@ -2241,7 +2243,16 @@ Future<bool?> _syncBackupRecommendFeedbackToSqlite(
   bool preserveExistingIfNoFeedback = false,
 }) async {
   if (rawJson.trim().isEmpty) {
-    return null;
+    if (preserveExistingIfNoFeedback) {
+      return null;
+    }
+    await _replaceRecommendFeedbackScopeInTransaction(
+      txn,
+      accountScope: accountScope,
+      rows: const <RecommendFeedbackRow>[],
+      markMigratedWhenEmpty: false,
+    );
+    return false;
   }
   final Object? decoded;
   try {

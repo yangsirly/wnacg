@@ -38,6 +38,21 @@ const List<String> _fullDownloadColumns = <String>[
   'updated_at',
 ];
 
+const List<String> _shelfDownloadColumns = <String>[
+  'id',
+  'title',
+  'status',
+  'cover_download',
+  'fetched_info',
+  'fetch_page',
+  'page_count',
+  'page_down',
+  'cover_path',
+  'tags_json',
+  'created_at',
+  'updated_at',
+];
+
 const List<String> _projectedDownloadColumns = <String>[
   'id',
   'title',
@@ -57,6 +72,18 @@ const List<String> _fullHistoryColumns = <String>[
   'last_page',
   'viewed_at',
 ];
+
+const List<String> _shelfHistoryColumns = <String>[
+  'comic_id',
+  'title',
+  "CASE WHEN title = '' THEN cover ELSE '' END AS cover",
+  'last_page',
+  'viewed_at',
+];
+
+const String _shelfHistorySelectClause =
+    "comic_id, title, CASE WHEN title = '' THEN cover ELSE '' END AS cover, "
+    'last_page, viewed_at';
 
 const List<String> _projectedHistoryColumns = <String>[
   'comic_id',
@@ -148,7 +175,20 @@ class ShelfSnapshot {
 
 /// Local-only repository backing [ShelfScreen].
 abstract class ShelfRepository {
-  Future<ShelfSnapshot> load({int historyLimit = defaultShelfHistoryLimit});
+  Future<ShelfSnapshot> load({
+    int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
+  });
+
+  Future<ShelfSnapshot> loadMoreHistory(
+    ShelfSnapshot current, {
+    int pageSize = shelfHistoryPageIncrement,
+  });
+
+  /// Searches the full local reading history (`view_log`) without the
+  /// [defaultShelfHistoryLimit] cap, matching titles, comic IDs, and
+  /// associated marker/download metadata.
+  Future<List<ShelfHistoryRecord>> searchHistory(String query);
 
   Future<ShelfLaterMutationResult> setReadLater(
     int comicId,
@@ -161,6 +201,12 @@ abstract class ShelfRepository {
   );
 
   Future<Map<int, ShelfMarker>> setTags(int comicId, Iterable<String> tags);
+
+  Future<ShelfNoteMutationResult> setNote(int comicId, String? note);
+
+  Future<Map<int, ShelfMarker>> undoNoteMutation(
+    ShelfNoteMutationResult mutation,
+  );
 
   Future<Map<int, ShelfMarker>> removeMarker(int comicId);
 
@@ -185,74 +231,7 @@ abstract class ShelfRepository {
   });
 
   Future<Map<int, ShelfMarker>> removeMarkersBatch(Iterable<int> comicIds);
-}
 
-/// Optional capability interface for [ShelfRepository] implementations that
-/// support incremental keyset pagination of browsing history.
-abstract class IncrementalShelfHistoryRepository implements ShelfRepository {
-  Future<ShelfSnapshot> loadMoreHistory(
-    ShelfSnapshot current, {
-    int pageSize = shelfHistoryPageIncrement,
-  });
-}
-
-/// Optional capability interface for [ShelfRepository] implementations that
-/// support per-comic local note mutations.
-abstract class ShelfNoteRepository implements ShelfRepository {
-  Future<ShelfNoteMutationResult> setNote(int comicId, String? note);
-
-  Future<Map<int, ShelfMarker>> undoNoteMutation(
-    ShelfNoteMutationResult mutation,
-  );
-}
-
-/// Backward-compatible per-comic note entry point for any [ShelfRepository].
-extension ShelfRepositoryNoteExtension on ShelfRepository {
-  Future<ShelfNoteMutationResult> setNote(int comicId, String? note) {
-    final self = this;
-    if (self is ShelfNoteRepository) {
-      return self.setNote(comicId, note);
-    }
-    throw UnsupportedError('ShelfRepository does not support setNote.');
-  }
-
-  Future<Map<int, ShelfMarker>> undoNoteMutation(
-    ShelfNoteMutationResult mutation,
-  ) {
-    final self = this;
-    if (self is ShelfNoteRepository) {
-      return self.undoNoteMutation(mutation);
-    }
-    throw UnsupportedError(
-      'ShelfRepository does not support undoNoteMutation.',
-    );
-  }
-}
-
-/// Backward-compatible incremental pagination entry point for any
-/// [ShelfRepository]. Repositories implementing
-/// [IncrementalShelfHistoryRepository] run keyset pagination; legacy
-/// implementations and test fakes fall back to [ShelfRepository.load].
-extension ShelfRepositoryHistoryPagination on ShelfRepository {
-  Future<ShelfSnapshot> loadMoreHistory(
-    ShelfSnapshot current, {
-    int pageSize = shelfHistoryPageIncrement,
-  }) {
-    final self = this;
-    if (self is IncrementalShelfHistoryRepository) {
-      return self.loadMoreHistory(current, pageSize: pageSize);
-    }
-    final safePageSize = pageSize < 1 ? shelfHistoryPageIncrement : pageSize;
-    final baseLimit = current.loadedHistoryLimit < 1
-        ? defaultShelfHistoryLimit
-        : current.loadedHistoryLimit;
-    return load(historyLimit: baseLimit + safePageSize);
-  }
-}
-
-/// Optional capability interface for [ShelfRepository] implementations that
-/// support atomic global custom-tag rename, merge, and delete.
-abstract class GlobalTagShelfRepository implements ShelfRepository {
   Future<ShelfGlobalTagMutationResult> renameTagGlobally(
     String oldTag,
     String newTag,
@@ -266,128 +245,10 @@ abstract class GlobalTagShelfRepository implements ShelfRepository {
   Future<ShelfGlobalTagMutationResult> deleteTagGlobally(String tag);
 }
 
-/// Backward-compatible global tag operations for any [ShelfRepository].
-/// Repositories implementing [GlobalTagShelfRepository] execute an atomic
-/// serialized transaction; legacy test fakes fall back to [updateTagsBatch].
-extension ShelfRepositoryGlobalTags on ShelfRepository {
-  Future<ShelfGlobalTagMutationResult> renameTagGlobally(
-    String oldTag,
-    String newTag,
-  ) async {
-    final self = this;
-    if (self is GlobalTagShelfRepository) {
-      return self.renameTagGlobally(oldTag, newTag);
-    }
-    final normalizedOld = normalizeShelfTag(oldTag);
-    final normalizedNew = normalizeShelfTag(newTag);
-    if (normalizedOld == null || normalizedNew == null) {
-      throw const FormatException('标签名称不能为空');
-    }
-    final oldKey = normalizedOld.toLowerCase();
-    final snapshot = await load();
-    final affectedIds = <int>[
-      for (final entry in snapshot.markers.entries)
-        if (entry.value.tags.any((t) => t.toLowerCase() == oldKey)) entry.key,
-    ];
-    if (affectedIds.isEmpty) {
-      return ShelfGlobalTagMutationResult(
-        markers: snapshot.markers,
-        affectedCount: 0,
-      );
-    }
-    final nextMarkers = await updateTagsBatch(
-      affectedIds,
-      addTags: <String>[normalizedNew],
-      removeTags: <String>[normalizedOld],
-    );
-    return ShelfGlobalTagMutationResult(
-      markers: nextMarkers,
-      affectedCount: affectedIds.length,
-    );
-  }
-
-  Future<ShelfGlobalTagMutationResult> mergeTags(
-    String sourceTag,
-    String targetTag,
-  ) async {
-    final self = this;
-    if (self is GlobalTagShelfRepository) {
-      return self.mergeTags(sourceTag, targetTag);
-    }
-    final normalizedSource = normalizeShelfTag(sourceTag);
-    final normalizedTarget = normalizeShelfTag(targetTag);
-    if (normalizedSource == null || normalizedTarget == null) {
-      throw const FormatException('标签名称不能为空');
-    }
-    final sourceKey = normalizedSource.toLowerCase();
-    final targetKey = normalizedTarget.toLowerCase();
-    if (sourceKey == targetKey) {
-      throw const FormatException('源标签和目标标签不能相同');
-    }
-    final snapshot = await load();
-    final affectedIds = <int>[
-      for (final entry in snapshot.markers.entries)
-        if (entry.value.tags.any((t) => t.toLowerCase() == sourceKey))
-          entry.key,
-    ];
-    if (affectedIds.isEmpty) {
-      return ShelfGlobalTagMutationResult(
-        markers: snapshot.markers,
-        affectedCount: 0,
-      );
-    }
-    final nextMarkers = await updateTagsBatch(
-      affectedIds,
-      addTags: <String>[normalizedTarget],
-      removeTags: <String>[normalizedSource],
-    );
-    return ShelfGlobalTagMutationResult(
-      markers: nextMarkers,
-      affectedCount: affectedIds.length,
-    );
-  }
-
-  Future<ShelfGlobalTagMutationResult> deleteTagGlobally(String tag) async {
-    final self = this;
-    if (self is GlobalTagShelfRepository) {
-      return self.deleteTagGlobally(tag);
-    }
-    final normalized = normalizeShelfTag(tag);
-    if (normalized == null) {
-      throw const FormatException('标签名称不能为空');
-    }
-    final targetKey = normalized.toLowerCase();
-    final snapshot = await load();
-    final affectedIds = <int>[
-      for (final entry in snapshot.markers.entries)
-        if (entry.value.tags.any((t) => t.toLowerCase() == targetKey))
-          entry.key,
-    ];
-    if (affectedIds.isEmpty) {
-      return ShelfGlobalTagMutationResult(
-        markers: snapshot.markers,
-        affectedCount: 0,
-      );
-    }
-    final nextMarkers = await updateTagsBatch(
-      affectedIds,
-      removeTags: <String>[normalized],
-    );
-    return ShelfGlobalTagMutationResult(
-      markers: nextMarkers,
-      affectedCount: affectedIds.length,
-    );
-  }
-}
-
 /// Default repository reading existing SQLite `view_log` and `downloads` tables
 /// on demand (read-only) and persisting minimal shelf markers in the existing
 /// `properties` KV table.
-class SqliteShelfRepository
-    implements
-        IncrementalShelfHistoryRepository,
-        ShelfNoteRepository,
-        GlobalTagShelfRepository {
+class SqliteShelfRepository implements ShelfRepository {
   final ShelfLaterController _controller;
   final Database Function() _databaseProvider;
 
@@ -407,15 +268,29 @@ class SqliteShelfRepository
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     final safeLimit = historyLimit < 1
         ? defaultShelfHistoryLimit
         : historyLimit;
     final database = _databaseProvider();
 
-    final markers = await _controller.ensureLoaded(forceReload: true);
-    final downloads = await _queryActiveDownloads(database);
-    final historyPage = await _queryRecentHistories(database, safeLimit);
+    final markersFuture = _controller.ensureLoaded(
+      forceReload: forceReloadMarkers,
+    );
+    final downloadsFuture = _queryActiveDownloads(database);
+    final historyPageFuture = _queryRecentHistories(database, safeLimit);
+
+    final stage1 = await Future.wait<Object>(<Future<Object>>[
+      markersFuture,
+      downloadsFuture,
+      historyPageFuture,
+    ]);
+
+    final markers = stage1[0] as Map<int, ShelfMarker>;
+    final downloads = stage1[1] as List<ShelfDownloadRecord>;
+    final historyPage =
+        stage1[2] as ({List<ShelfHistoryRecord> records, bool hasMore});
 
     final historyById = <int, ShelfHistoryRecord>{
       for (final record in historyPage.records) record.comicId: record,
@@ -521,6 +396,70 @@ class SqliteShelfRepository
     );
   }
 
+  @override
+  Future<List<ShelfHistoryRecord>> searchHistory(String query) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) {
+      return const <ShelfHistoryRecord>[];
+    }
+    final lowered = trimmed.toLowerCase();
+    final pattern = '%${_escapeSqlLike(lowered)}%';
+    final database = _databaseProvider();
+
+    final rows = await database.query(
+      _viewLogTable,
+      columns: _fullHistoryColumns,
+      where:
+          '$_browsingHistoryWhereClause AND '
+          "(LOWER(title) LIKE ? ESCAPE '\\' OR "
+          "CAST(comic_id AS TEXT) LIKE ? ESCAPE '\\')",
+      whereArgs: <Object>[pattern, pattern],
+      orderBy: 'viewed_at DESC, comic_id DESC',
+    );
+
+    final historyById = <int, ShelfHistoryRecord>{
+      for (final row in rows) _asInt(row['comic_id']): _mapHistoryRow(row),
+    };
+
+    final markers = await _controller.ensureLoaded(forceReload: false);
+    final downloads = await _queryActiveDownloads(database);
+
+    final extraIds = <int>{};
+    for (final entry in markers.entries) {
+      final comicId = entry.key;
+      if (historyById.containsKey(comicId)) continue;
+      if (_markerMatchesQuery(comicId, entry.value, lowered)) {
+        extraIds.add(comicId);
+      }
+    }
+    for (final download in downloads) {
+      if (historyById.containsKey(download.id)) continue;
+      if (_downloadMatchesQuery(download, lowered)) {
+        extraIds.add(download.id);
+      }
+    }
+
+    if (extraIds.isNotEmpty) {
+      final supplemental = await _queryViewLogsByIds(
+        database,
+        extraIds.toList(growable: false),
+      );
+      for (final record in supplemental) {
+        if (record.hasViewRecord) {
+          historyById[record.comicId] = record;
+        }
+      }
+    }
+
+    final results = historyById.values.toList(growable: false)
+      ..sort((a, b) {
+        final cmp = b.viewedAt.compareTo(a.viewedAt);
+        if (cmp != 0) return cmp;
+        return b.comicId.compareTo(a.comicId);
+      });
+    return List<ShelfHistoryRecord>.unmodifiable(results);
+  }
+
   /// Lightweight read-only query returning every positive `comic_id` present in
   /// `view_log` with `viewed_at > 0` without hydrating full [ShelfItem] rows or
   /// capping at [defaultShelfHistoryLimit].
@@ -604,67 +543,6 @@ class SqliteShelfRepository
     }
     final database = _databaseProvider();
     return _queryViewLogsByIdsProjected(database, ids);
-  }
-
-  /// Projected read-only [ShelfSnapshot] loader for recommendation scoring.
-  ///
-  /// Equivalent to [load] for scoring, exclusion, and title display while
-  /// omitting unused cover/host/label payload columns and avoiding temp B-tree
-  /// sorting on `downloads`.
-  Future<ShelfSnapshot> loadProjected({
-    int historyLimit = defaultShelfHistoryLimit,
-    bool forceReloadMarkers = false,
-  }) async {
-    final safeLimit = historyLimit < 1
-        ? defaultShelfHistoryLimit
-        : historyLimit;
-    final core = await loadProjectedCore(
-      historyLimit: safeLimit,
-      forceReloadMarkers: forceReloadMarkers,
-    );
-
-    final historyById = <int, ShelfHistoryRecord>{
-      for (final record in core.recentHistories) record.comicId: record,
-    };
-
-    final missingIds = <int>{
-      for (final d in core.downloads)
-        if (!historyById.containsKey(d.id)) d.id,
-      for (final id in core.markers.keys)
-        if (!historyById.containsKey(id)) id,
-    }.toList(growable: false);
-
-    if (missingIds.isNotEmpty) {
-      final supplemental = await loadProjectedViewLogsByIds(missingIds);
-      for (final record in supplemental) {
-        historyById[record.comicId] = record;
-      }
-    }
-
-    final histories = historyById.values.toList(growable: false);
-    final items = mergeShelfItems(
-      histories: histories,
-      downloads: core.downloads,
-      markers: core.markers,
-    );
-
-    final historyCursor = core.recentHistories.isNotEmpty
-        ? ShelfHistoryCursor(
-            viewedAt: core.recentHistories.last.viewedAt,
-            comicId: core.recentHistories.last.comicId,
-          )
-        : null;
-
-    return ShelfSnapshot(
-      histories: histories,
-      downloads: core.downloads,
-      markers: Map<int, ShelfMarker>.unmodifiable(core.markers),
-      items: items,
-      hasMoreHistory: core.hasMoreHistory,
-      loadedHistoryLimit: safeLimit,
-      historyCursor: historyCursor,
-      storageIssue: core.storageIssue,
-    );
   }
 
   /// Single-row primary-key lookup returning the full [ShelfDownloadRecord]
@@ -915,11 +793,10 @@ class SqliteShelfRepository
   ) async {
     final rows = await database.query(
       _downloadsTable,
-      columns: _fullDownloadColumns,
+      columns: _shelfDownloadColumns,
       where: 'deleting = 0',
-      orderBy: 'created_at DESC, id DESC',
     );
-    return rows.map(_mapDownloadRow).toList(growable: false);
+    return rows.map(_mapShelfDownloadRow).toList(growable: false);
   }
 
   Future<List<ShelfDownloadRecord>> _queryActiveDownloadsProjected(
@@ -937,7 +814,7 @@ class SqliteShelfRepository
   _queryRecentHistories(Database database, int limit) async {
     final rows = await database.query(
       _viewLogTable,
-      columns: _fullHistoryColumns,
+      columns: _shelfHistoryColumns,
       where: _browsingHistoryWhereClause,
       orderBy: 'viewed_at DESC, comic_id DESC',
       limit: limit + 1,
@@ -975,7 +852,7 @@ class SqliteShelfRepository
   ) async {
     final rows = await database.query(
       _viewLogTable,
-      columns: _fullHistoryColumns,
+      columns: _shelfHistoryColumns,
       where:
           '$_browsingHistoryWhereClause AND '
           '(viewed_at < ? OR (viewed_at = ? AND comic_id < ?))',
@@ -1003,7 +880,7 @@ class SqliteShelfRepository
       final chunk = ids.sublist(start, end);
       final placeholders = List<String>.filled(chunk.length, '?').join(', ');
       final rows = await database.rawQuery(
-        'SELECT comic_id, title, cover, last_page, viewed_at '
+        'SELECT $_shelfHistorySelectClause '
         'FROM $_viewLogTable WHERE comic_id IN ($placeholders)',
         chunk,
       );
@@ -1078,6 +955,27 @@ class SqliteShelfRepository
     );
   }
 
+  ShelfDownloadRecord _mapShelfDownloadRow(Map<String, Object?> row) {
+    return ShelfDownloadRecord(
+      id: _asInt(row['id']),
+      host: '',
+      cover: '',
+      title: _asString(row['title']),
+      status: _asInt(row['status']),
+      coverDownload: _asBool(row['cover_download']),
+      fetchedInfo: _asBool(row['fetched_info']),
+      fetchPage: _asBool(row['fetch_page']),
+      pageCount: _asInt(row['page_count']),
+      pageDown: _asInt(row['page_down']),
+      deleting: false,
+      coverPath: _asString(row['cover_path']),
+      labels: const <String>[],
+      tags: _decodeStringList(_asString(row['tags_json'])),
+      createdAt: _asInt(row['created_at']),
+      updatedAt: _asInt(row['updated_at']),
+    );
+  }
+
   ShelfDownloadRecord _mapProjectedDownloadRow(Map<String, Object?> row) {
     return ShelfDownloadRecord(
       id: _asInt(row['id']),
@@ -1105,6 +1003,46 @@ int _asInt(Object? value) {
   if (value is num) return value.toInt();
   if (value is String) return int.tryParse(value) ?? 0;
   return 0;
+}
+
+String _escapeSqlLike(String input) {
+  return input
+      .replaceAll(r'\', r'\\')
+      .replaceAll('%', r'\%')
+      .replaceAll('_', r'\_');
+}
+
+bool _markerMatchesQuery(int comicId, ShelfMarker marker, String loweredQuery) {
+  if (marker.isEmpty) return false;
+  if (comicId.toString().contains(loweredQuery)) return true;
+  if (marker.titleSnapshot.isNotEmpty &&
+      marker.titleSnapshot.toLowerCase().contains(loweredQuery)) {
+    return true;
+  }
+  if (marker.note.isNotEmpty &&
+      marker.note.toLowerCase().contains(loweredQuery)) {
+    return true;
+  }
+  for (final tag in marker.tags) {
+    if (tag.toLowerCase().contains(loweredQuery)) return true;
+  }
+  return false;
+}
+
+bool _downloadMatchesQuery(ShelfDownloadRecord download, String loweredQuery) {
+  if (download.deleting) return false;
+  if (download.id.toString().contains(loweredQuery)) return true;
+  if (download.title.isNotEmpty &&
+      download.title.toLowerCase().contains(loweredQuery)) {
+    return true;
+  }
+  for (final tag in download.tags) {
+    if (tag.toLowerCase().contains(loweredQuery)) return true;
+  }
+  for (final label in download.labels) {
+    if (label.toLowerCase().contains(loweredQuery)) return true;
+  }
+  return false;
 }
 
 bool _asBool(Object? value) => _asInt(value) != 0;

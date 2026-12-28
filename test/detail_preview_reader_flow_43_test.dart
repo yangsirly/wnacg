@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:wnacg/backend/cache.dart' as cache;
 import 'package:wnacg/backend/downloads.dart' as downloads_backend;
+import 'package:wnacg/backend/jm_id_lookup.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/commons.dart' show routeObserver;
@@ -215,10 +216,16 @@ void main() {
     cache.configureImageCacheForTest(
       httpClientFactory: () => throw const SocketException('Offline image'),
     );
+    configureJmIdLookupForTest(
+      resolver: ({required String title, String? author}) async => null,
+      loadProperty: (_) async => '',
+      saveProperty: (_, _) async {},
+    );
     resetContentConvertForTest();
   });
 
   tearDown(() async {
+    resetJmIdLookupForTest();
     downloads_backend.resetDownloadManagerConfig();
     cache.resetImageCacheForTest();
     resetContentConvertForTest();

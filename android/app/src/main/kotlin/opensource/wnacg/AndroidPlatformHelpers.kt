@@ -37,4 +37,72 @@ internal object AndroidPlatformHelpers {
     ): Int {
         return if (showInCutout) shortEdgesMode else neverMode
     }
+
+    internal data class StorageVolumeCandidate(
+        val canonicalPath: String,
+        val isInternal: Boolean,
+        val isRemovable: Boolean,
+        val isEmulated: Boolean,
+        val mounted: Boolean,
+        val writable: Boolean,
+        val totalBytes: Long,
+        val availableBytes: Long,
+        val systemDescription: String? = null,
+    )
+
+    internal fun buildDownloadVolumeMaps(
+        candidates: List<StorageVolumeCandidate>,
+    ): List<Map<String, Any>> {
+        val seenPaths = LinkedHashSet<String>()
+        val result = ArrayList<Map<String, Any>>()
+        var sdCardCount = 0
+        var externalCount = 0
+
+        for (candidate in candidates) {
+            val normalizedPath = candidate.canonicalPath.trim()
+            if (normalizedPath.isEmpty() || !candidate.mounted) {
+                continue
+            }
+            if (!seenPaths.add(normalizedPath)) {
+                continue
+            }
+            val label = when {
+                candidate.isInternal -> "内部存储"
+                candidate.isRemovable -> {
+                    sdCardCount += 1
+                    val desc = candidate.systemDescription?.trim().orEmpty()
+                    if (desc.isNotEmpty() && !desc.equals("Internal shared storage", ignoreCase = true)) {
+                        desc
+                    } else if (sdCardCount == 1) {
+                        "SD 卡"
+                    } else {
+                        "SD 卡 $sdCardCount"
+                    }
+                }
+                else -> {
+                    externalCount += 1
+                    val desc = candidate.systemDescription?.trim().orEmpty()
+                    if (desc.isNotEmpty() && !desc.equals("Internal shared storage", ignoreCase = true)) {
+                        desc
+                    } else if (externalCount == 1) {
+                        "外部存储"
+                    } else {
+                        "外部存储 $externalCount"
+                    }
+                }
+            }
+            result.add(
+                mapOf(
+                    "path" to normalizedPath,
+                    "label" to label,
+                    "totalBytes" to candidate.totalBytes.coerceAtLeast(0L),
+                    "availableBytes" to candidate.availableBytes.coerceAtLeast(0L),
+                    "writable" to candidate.writable,
+                    "isInternal" to candidate.isInternal,
+                    "isRemovable" to candidate.isRemovable,
+                ),
+            )
+        }
+        return result
+    }
 }

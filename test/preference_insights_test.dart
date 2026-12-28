@@ -209,7 +209,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(preferenceInsightsOptInOffKey), findsOneWidget);
-      expect(find.byKey(preferenceInsightsTabBarKey), findsNothing);
+      expect(find.byKey(preferenceInsightsTabBarKey), findsOneWidget);
       expect(localSpy.loadCalls, 0);
       expect(folderFake.listCalls, 0);
       expect(folderFake.fetchCalls, 0);
@@ -238,7 +238,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(preferenceInsightsOptInOffKey), findsOneWidget);
-      expect(find.byKey(preferenceInsightsTabBarKey), findsNothing);
+      expect(find.byKey(preferenceInsightsTabBarKey), findsOneWidget);
 
       await controller.setEnabled(true);
       await tester.pumpAndSettle();

@@ -366,7 +366,7 @@ void main() {
 
       // LabScreen exposes 发现筛选 & 画师关注; 阅读偏好 moved to 我的书架 AppBar.
       expect(discoverEnabled.value, isFalse);
-      expect(find.byKey(labRecommendEntryKey), findsNothing);
+      expect(find.byKey(const Key('LAB_RECOMMEND_ENTRY')), findsNothing);
       expect(find.text('阅读偏好'), findsNothing);
       expect(find.byKey(labDiscoverSwitchKey), findsOneWidget);
       expect(find.text('发现筛选'), findsOneWidget);
@@ -494,7 +494,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.byKey(labRecommendEntryKey), findsNothing);
+      expect(find.byKey(const Key('LAB_RECOMMEND_ENTRY')), findsNothing);
       expect(find.text('阅读偏好'), findsNothing);
 
       // Discover route stays gated until explicitly enabled.
@@ -827,8 +827,14 @@ void main() {
       );
       expect(find.byKey(favouritePartitionSelectorKey), findsOneWidget);
       expect(folderTrigger, findsOneWidget);
-      expect(find.byKey(favouritePartitionManageButtonKey), findsNothing);
-      expect(find.byKey(favouriteLocalShelfEntryKey), findsNothing);
+      expect(
+        find.byKey(const Key('FAVOURITE_PARTITION_MANAGE_BUTTON')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('FAVOURITE_LOCAL_SHELF_ENTRY')),
+        findsNothing,
+      );
       expect(find.text('本地书架'), findsNothing);
       expect(find.text('浏览历史'), findsNothing);
       expect(find.text('实验室'), findsNothing);

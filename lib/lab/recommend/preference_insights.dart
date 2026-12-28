@@ -15,8 +15,11 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:wnacg/backend/storage.dart' show db;
+import 'package:wnacg/basic/entities.dart' show ComicSimple;
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
+import 'package:wnacg/screens/comic_info_screen.dart';
 
 import '../discover/discover_filter.dart'
     show DiscoverFilterMetadataIndex, discoverFilterMetadata;
@@ -41,6 +44,91 @@ const Key preferenceInsightsHiddenRestoreAllButtonKey = Key(
 
 Key preferenceInsightsHiddenRestoreButtonKey(int workId) =>
     Key('PREF_INSIGHT_HIDDEN_RESTORE_$workId');
+Key preferenceInsightsHiddenItemKey(int workId) =>
+    Key('PREF_INSIGHT_HIDDEN_ITEM_$workId');
+
+/// Locally resolved title and cover metadata for a hidden work row.
+class HiddenWorkLocalInfo {
+  final String title;
+  final String cover;
+
+  const HiddenWorkLocalInfo({this.title = '', this.cover = ''});
+}
+
+typedef HiddenWorkLocalInfoLoader =
+    Future<Map<int, HiddenWorkLocalInfo>> Function(
+      String origin,
+      List<int> ids,
+    );
+
+/// SELECT-only bounded local lookup across `view_log` and `downloads`.
+/// Zero network requests; fails open to an empty map on any DB error.
+Future<Map<int, HiddenWorkLocalInfo>> _readHiddenWorkLocalInfoBatch(
+  String origin,
+  List<int> ids,
+) async {
+  final uniqueIds = ids.where((id) => id > 0).toSet().toList(growable: false);
+  if (uniqueIds.isEmpty) {
+    return const <int, HiddenWorkLocalInfo>{};
+  }
+  final result = <int, HiddenWorkLocalInfo>{};
+  try {
+    final database = db;
+    for (var start = 0; start < uniqueIds.length; start += 200) {
+      final chunk = uniqueIds.skip(start).take(200).toList(growable: false);
+      final placeholders = List<String>.filled(chunk.length, '?').join(',');
+      final viewRows = await database.rawQuery(
+        'SELECT comic_id, title, cover FROM view_log '
+        'WHERE comic_id IN ($placeholders)',
+        chunk,
+      );
+      for (final row in viewRows) {
+        final id = row['comic_id'];
+        if (id is! int || id <= 0) continue;
+        final title = (row['title'] is String ? row['title'] as String : '')
+            .trim();
+        final cover = (row['cover'] is String ? row['cover'] as String : '')
+            .trim();
+        if (title.isNotEmpty || cover.isNotEmpty) {
+          result[id] = HiddenWorkLocalInfo(title: title, cover: cover);
+        }
+      }
+      final downloadRows = await database.rawQuery(
+        'SELECT id, title, cover FROM downloads '
+        'WHERE deleting = 0 AND id IN ($placeholders)',
+        chunk,
+      );
+      for (final row in downloadRows) {
+        final id = row['id'];
+        if (id is! int || id <= 0) continue;
+        final dlTitle = (row['title'] is String ? row['title'] as String : '')
+            .trim();
+        final dlCover = (row['cover'] is String ? row['cover'] as String : '')
+            .trim();
+        if (dlTitle.isEmpty && dlCover.isEmpty) continue;
+        final existing = result[id];
+        if (existing == null) {
+          result[id] = HiddenWorkLocalInfo(title: dlTitle, cover: dlCover);
+        } else {
+          final mergedTitle = existing.title.isNotEmpty
+              ? existing.title
+              : dlTitle;
+          final mergedCover = existing.cover.isNotEmpty
+              ? existing.cover
+              : dlCover;
+          result[id] = HiddenWorkLocalInfo(
+            title: mergedTitle,
+            cover: mergedCover,
+          );
+        }
+      }
+    }
+  } catch (_) {
+    // Fail open to numeric ID fallback if SQLite is unavailable.
+  }
+  return result;
+}
+
 const Key preferenceInsightsSummaryCardKey = Key('PREF_INSIGHT_SUMMARY_CARD');
 const Key preferenceInsightsSearchFieldKey = Key('PREF_INSIGHT_SEARCH_FIELD');
 const Key preferenceInsightsSearchClearKey = Key('PREF_INSIGHT_SEARCH_CLEAR');
@@ -540,6 +628,7 @@ class PreferenceInsightsScreen extends StatelessWidget {
   final DiscoveryStateStore? discoveryStateStore;
   final DiscoverFilterMetadataIndex? metadataIndexForTest;
   final String Function()? originProviderForTest;
+  final HiddenWorkLocalInfoLoader? localWorkInfoLoaderForTest;
 
   const PreferenceInsightsScreen({
     super.key,
@@ -547,6 +636,7 @@ class PreferenceInsightsScreen extends StatelessWidget {
     this.discoveryStateStore,
     this.metadataIndexForTest,
     this.originProviderForTest,
+    this.localWorkInfoLoaderForTest,
   });
 
   @override
@@ -557,6 +647,7 @@ class PreferenceInsightsScreen extends StatelessWidget {
       discoveryStateStore: discoveryStateStore,
       metadataIndexForTest: metadataIndexForTest,
       originProviderForTest: originProviderForTest,
+      localWorkInfoLoaderForTest: localWorkInfoLoaderForTest,
     );
   }
 }
@@ -566,6 +657,7 @@ class _PreferenceInsightsBody extends StatefulWidget {
   final DiscoveryStateStore? discoveryStateStore;
   final DiscoverFilterMetadataIndex? metadataIndexForTest;
   final String Function()? originProviderForTest;
+  final HiddenWorkLocalInfoLoader? localWorkInfoLoaderForTest;
 
   const _PreferenceInsightsBody({
     super.key,
@@ -573,6 +665,7 @@ class _PreferenceInsightsBody extends StatefulWidget {
     this.discoveryStateStore,
     this.metadataIndexForTest,
     this.originProviderForTest,
+    this.localWorkInfoLoaderForTest,
   });
 
   @override
@@ -588,6 +681,9 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
   final Set<String> _expandedTags = <String>{};
 
   DiscoveryPersistentState _discoveryState = DiscoveryPersistentState.empty;
+  Map<int, HiddenWorkLocalInfo> _hiddenLocalInfoById =
+      const <int, HiddenWorkLocalInfo>{};
+  int _hiddenLocalInfoGen = 0;
   bool _hiddenMutating = false;
   int _activeTab = 0;
   String _searchQuery = '';
@@ -636,8 +732,36 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
       setState(() {
         _discoveryState = loaded;
       });
+      unawaited(_loadHiddenWorksLocalInfo(loaded.dismissedOrder));
     } catch (_) {
       // Corrupt or unreadable state degrades safely without blocking insights.
+    }
+  }
+
+  Future<void> _loadHiddenWorksLocalInfo(List<int> dismissedOrder) async {
+    final gen = ++_hiddenLocalInfoGen;
+    if (dismissedOrder.isEmpty) {
+      if (mounted && _hiddenLocalInfoById.isNotEmpty) {
+        setState(() {
+          _hiddenLocalInfoById = const <int, HiddenWorkLocalInfo>{};
+        });
+      }
+      return;
+    }
+    final origin = widget.originProviderForTest?.call() ?? host_config.host;
+    final normalizedOrigin = normalizeDiscoverOrigin(origin);
+    final loader =
+        widget.localWorkInfoLoaderForTest ?? _readHiddenWorkLocalInfoBatch;
+    try {
+      final loaded = await loader(normalizedOrigin, dismissedOrder);
+      if (!mounted || gen != _hiddenLocalInfoGen) {
+        return;
+      }
+      setState(() {
+        _hiddenLocalInfoById = loaded;
+      });
+    } catch (_) {
+      // Fail open to discoverFilterMetadata / numeric ID fallback.
     }
   }
 
@@ -1125,7 +1249,6 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
   Widget build(BuildContext context) {
     final controller = widget.controller;
     final snap = controller.snapshot;
-    final enabled = snap.isEnabled;
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final validFeedbackCount = snap.stored.feedback.values
@@ -1159,20 +1282,17 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
         : '反馈记录';
     final hiddenCount = _discoveryState.dismissedOrder.length;
     final hiddenTabLabel = hiddenCount > 0 ? '已隐藏（$hiddenCount）' : '已隐藏';
-    final tabHeight = enabled
-        ? _measureTabHeight(
-            context,
-            labels: <String>['标签偏好', feedbackTabLabel, hiddenTabLabel],
-            labelStyle: DefaultTextStyle.of(
-              context,
-            ).style.merge(theme.textTheme.titleSmall).merge(tabLabelStyle),
-            maxWidth: math.max(
-              1.0,
-              (screenWidth - MediaQuery.paddingOf(context).horizontal) / 3 -
-                  20.0,
-            ),
-          )
-        : 0.0;
+    final tabHeight = _measureTabHeight(
+      context,
+      labels: <String>['标签偏好', feedbackTabLabel, hiddenTabLabel],
+      labelStyle: DefaultTextStyle.of(
+        context,
+      ).style.merge(theme.textTheme.titleSmall).merge(tabLabelStyle),
+      maxWidth: math.max(
+        1.0,
+        (screenWidth - MediaQuery.paddingOf(context).horizontal) / 3 - 20.0,
+      ),
+    );
     const titleText = Text(
       '偏好分析',
       maxLines: 1,
@@ -1202,54 +1322,52 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
         backgroundColor: cs.surface,
         foregroundColor: cs.onSurface,
         surfaceTintColor: Colors.transparent,
-        bottom: enabled
-            ? TabBar(
-                key: preferenceInsightsTabBarKey,
-                controller: _tabController,
-                labelColor: cs.onSurface,
-                unselectedLabelColor: cs.onSurfaceVariant,
-                labelPadding: const EdgeInsets.symmetric(horizontal: 12),
-                labelStyle: tabLabelStyle,
-                unselectedLabelStyle: tabUnselectedLabelStyle,
-                indicatorColor: cs.onSurface,
-                onTap: (index) {
-                  if (_activeTab != index) {
-                    setState(() {
-                      _activeTab = index;
-                    });
-                  }
-                },
-                tabs: [
-                  Tab(
-                    key: preferenceInsightsTagsTabKey,
-                    height: tabHeight,
-                    child: const Text(
-                      '标签偏好',
-                      softWrap: true,
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                  Tab(
-                    key: preferenceInsightsFeedbackTabKey,
-                    height: tabHeight,
-                    child: Text(
-                      feedbackTabLabel,
-                      softWrap: true,
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                  Tab(
-                    key: preferenceInsightsHiddenTabKey,
-                    height: tabHeight,
-                    child: Text(
-                      hiddenTabLabel,
-                      softWrap: true,
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                ],
-              )
-            : null,
+        bottom: TabBar(
+          key: preferenceInsightsTabBarKey,
+          controller: _tabController,
+          labelColor: cs.onSurface,
+          unselectedLabelColor: cs.onSurfaceVariant,
+          labelPadding: const EdgeInsets.symmetric(horizontal: 12),
+          labelStyle: tabLabelStyle,
+          unselectedLabelStyle: tabUnselectedLabelStyle,
+          indicatorColor: cs.onSurface,
+          onTap: (index) {
+            if (_activeTab != index) {
+              setState(() {
+                _activeTab = index;
+              });
+            }
+          },
+          tabs: [
+            Tab(
+              key: preferenceInsightsTagsTabKey,
+              height: tabHeight,
+              child: const Text(
+                '标签偏好',
+                softWrap: true,
+                textAlign: TextAlign.center,
+              ),
+            ),
+            Tab(
+              key: preferenceInsightsFeedbackTabKey,
+              height: tabHeight,
+              child: Text(
+                feedbackTabLabel,
+                softWrap: true,
+                textAlign: TextAlign.center,
+              ),
+            ),
+            Tab(
+              key: preferenceInsightsHiddenTabKey,
+              height: tabHeight,
+              child: Text(
+                hiddenTabLabel,
+                softWrap: true,
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ],
+        ),
       ),
       body: SafeArea(child: _buildBody(context, snap)),
     );
@@ -1321,6 +1439,10 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
       );
     }
 
+    if (_activeTab == 2) {
+      return _buildHiddenWorksTab(context, snap);
+    }
+
     if (!snap.isEnabled) {
       return _buildOptInOffView(context, snap);
     }
@@ -1360,15 +1482,42 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
     return _buildTagsTab(context, snap);
   }
 
-  String? _resolveHiddenWorkTitleLocally(int workId) {
+  ({String? title, String cover}) _resolveHiddenWorkLocalInfo(int workId) {
     final origin = widget.originProviderForTest?.call() ?? host_config.host;
     final normalizedOrigin = normalizeDiscoverOrigin(origin);
     final index = widget.metadataIndexForTest ?? discoverFilterMetadata;
     final metaTitle = index.forOriginAndId(normalizedOrigin, workId)?.title;
+    final localInfo = _hiddenLocalInfoById[workId];
+    final cover = localInfo?.cover ?? '';
     if (metaTitle != null && metaTitle.trim().isNotEmpty) {
-      return metaTitle.trim();
+      return (title: metaTitle.trim(), cover: cover);
     }
-    return null;
+    final dbTitle = localInfo?.title;
+    if (dbTitle != null && dbTitle.trim().isNotEmpty) {
+      return (title: dbTitle.trim(), cover: cover);
+    }
+    return (title: null, cover: cover);
+  }
+
+  void _openHiddenWorkPreview(
+    int workId, {
+    required String? title,
+    required String cover,
+  }) {
+    if (!mounted || workId <= 0) {
+      return;
+    }
+    final comic = ComicSimple(
+      id: workId,
+      cover: cover,
+      title: (title != null && title.isNotEmpty) ? title : '作品 #$workId',
+      favouriteId: 0,
+    );
+    unawaited(
+      Navigator.of(
+        context,
+      ).push(MaterialPageRoute<void>(builder: (_) => ComicInfoScreen(comic))),
+    );
   }
 
   Future<void> _restoreHiddenWork(int workId) async {
@@ -1541,50 +1690,59 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
             itemCount: dismissedReversed.length,
             itemBuilder: (context, index) {
               final workId = dismissedReversed[index];
-              final resolvedTitle = _resolveHiddenWorkTitleLocally(workId);
+              final resolved = _resolveHiddenWorkLocalInfo(workId);
+              final resolvedTitle = resolved.title;
               return Card(
+                clipBehavior: Clip.antiAlias,
                 margin: const EdgeInsets.only(bottom: 8),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            if (resolvedTitle != null)
-                              CcText(
-                                resolvedTitle,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  fontWeight: FontWeight.w500,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: InkWell(
+                        key: preferenceInsightsHiddenItemKey(workId),
+                        onTap: () => _openHiddenWorkPreview(
+                          workId,
+                          title: resolvedTitle,
+                          cover: resolved.cover,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (resolvedTitle != null)
+                                CcText(
+                                  resolvedTitle,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                )
+                              else
+                                Text(
+                                  '作品 #$workId',
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w500,
+                                  ),
                                 ),
-                              )
-                            else
-                              Text(
-                                '作品 #$workId',
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  fontWeight: FontWeight.w500,
+                              if (resolvedTitle != null) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  'ID: $workId',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: muted,
+                                  ),
                                 ),
-                              ),
-                            if (resolvedTitle != null) ...[
-                              const SizedBox(height: 2),
-                              Text(
-                                'ID: $workId',
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: muted,
-                                ),
-                              ),
+                              ],
                             ],
-                          ],
+                          ),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      OutlinedButton(
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: OutlinedButton(
                         key: preferenceInsightsHiddenRestoreButtonKey(workId),
                         style: OutlinedButton.styleFrom(
                           visualDensity: VisualDensity.compact,
@@ -1595,8 +1753,8 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
                             : () => unawaited(_restoreHiddenWork(workId)),
                         child: const Text('恢复'),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               );
             },

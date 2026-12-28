@@ -580,9 +580,9 @@ void main() {
         debugPrint(galleryNonFs.toSummaryLine());
 
         // Gallery + topToBottom puts each 720x1024 (360x512dp) image centered
-        // in a full PageView slot (792 - 45 = 747dp), leaving 235dp (705px@3) black gap!
-        expect(galleryNonFs.paintedGapDp, closeTo(235.0, 2.0));
-        expect(galleryNonFs.centerBlackRowsBetween, inInclusiveRange(700, 710));
+        // in a full PageView slot (792 - 56 = 736dp), leaving 224dp (672px@3) black gap!
+        expect(galleryNonFs.paintedGapDp, closeTo(224.0, 2.0));
+        expect(galleryNonFs.centerBlackRowsBetween, inInclusiveRange(667, 677));
 
         await unmountAndFlush(tester);
 
@@ -810,6 +810,10 @@ void main() {
               direction: ReaderDirection.topToBottom,
               controllerType: ReaderControllerType.controller,
             );
+            // The gap formula below measures unzoomed, letterboxed pages.
+            if (mode == ReaderType.gallery) {
+              await setReaderLandscapeZoom(false);
+            }
           });
 
           await pumpReader(
@@ -1110,6 +1114,10 @@ void main() {
               direction: ReaderDirection.topToBottom,
               controllerType: ReaderControllerType.controller,
             );
+            // The gap calculation assumes an unzoomed landscape result.
+            if (mode == ReaderType.gallery) {
+              await setReaderLandscapeZoom(false);
+            }
             await seedCachedSpecs(origSpecs);
             await seedCachedSpecs(colorSpecs);
           });
@@ -1191,10 +1199,10 @@ void main() {
           expect(aiStub.requestedActs, contains('mcolor_result'));
           expect(aiStub.requestedActs, contains('mtr_result'));
           if (mode == ReaderType.gallery) {
-            // Toolbar visible (45dp bottom bar -> 747dp gallery height):
-            // Page 0 height=512dp, Page 1 height=240dp -> gap = ((747-512)+(747-240))/2 = 371dp!
-            expect(m.paintedGapDp, closeTo(371.0, 3.0));
-            expect(m.centerBlackRowsBetween, greaterThan(1100));
+            // Toolbar visible (56dp bottom bar -> 736dp gallery height):
+            // Page 0 height=512dp, Page 1 height=240dp -> gap = ((736-512)+(736-240))/2 = 360dp!
+            expect(m.paintedGapDp, closeTo(360.0, 3.0));
+            expect(m.centerBlackRowsBetween, greaterThan(1070));
           } else {
             expect(m.prevPaintedRect.height, closeTo(512.0, 1.0));
             expect(m.nextPaintedRect.height, closeTo(240.0, 1.0));

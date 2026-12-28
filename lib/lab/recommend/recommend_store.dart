@@ -1085,6 +1085,85 @@ class RecommendStore {
     }
   }
 
+  Future<RecommendStoredState> _persistFeedbackEntryUnlocked({
+    required RecommendStoredState current,
+    required String accountScope,
+    required int workId,
+    required RecommendFeedbackEntry? nextEntry,
+    required int nowMs,
+  }) async {
+    final nextFeedback = Map<int, RecommendFeedbackEntry>.of(current.feedback);
+    if (nextEntry == null) {
+      nextFeedback.remove(workId);
+    } else {
+      nextFeedback[workId] = nextEntry;
+    }
+
+    final RecommendStoredState saved;
+    if (_useSqliteTables) {
+      await _ensureFeedbackMigratedUnlocked(accountScope, current);
+      if (nextEntry == null) {
+        await storage.deleteRecommendFeedbackRow(
+          accountScope: accountScope,
+          styleId: current.activeStyleId,
+          workId: workId,
+        );
+      } else {
+        await storage.upsertRecommendFeedbackRow(
+          storage.RecommendFeedbackRow(
+            accountScope: accountScope,
+            styleId: current.activeStyleId,
+            workId: workId,
+            vote: nextEntry.vote == TagFeedbackVote.like ? 1 : -1,
+            tagsJson: jsonEncode(nextEntry.tags),
+            updatedAt: nextEntry.updatedAtMs,
+          ),
+        );
+      }
+      final cleanedFeedback = _cleanFeedbackMap(nextFeedback);
+      if (cleanedFeedback.length < nextFeedback.length) {
+        for (final evictedId in nextFeedback.keys) {
+          if (!cleanedFeedback.containsKey(evictedId)) {
+            await storage.deleteRecommendFeedbackRow(
+              accountScope: accountScope,
+              styleId: current.activeStyleId,
+              workId: evictedId,
+            );
+          }
+        }
+      }
+      saved = current.copyWith(
+        feedback: Map<int, RecommendFeedbackEntry>.unmodifiable(
+          cleanedFeedback,
+        ),
+        updatedAtMs: nowMs,
+      );
+      _cachedState = saved;
+      _cachedStorageKey = currentStorageKey;
+      _cachedDb = storage.db;
+      _cachedFeedbackSyncEpoch = storage.recommendFeedbackSyncEpoch;
+    } else {
+      saved = await _writeStateUnlocked(
+        current.copyWith(feedback: nextFeedback, updatedAtMs: nowMs),
+      );
+    }
+
+    await _updateTombstonesUnlocked(
+      accountScope,
+      (t) => nextEntry == null
+          ? t.recordRetractedFeedback(
+              styleId: current.activeStyleId,
+              workId: workId,
+              atMs: nowMs,
+            )
+          : t.clearRetractedFeedback(
+              styleId: current.activeStyleId,
+              workId: workId,
+            ),
+    );
+    return saved;
+  }
+
   /// Records explicit like/dislike feedback for a tagged work, or retracts
   /// feedback when [vote] is [TagFeedbackVote.neutral].
   ///
@@ -1116,99 +1195,21 @@ class RecommendStore {
       final current = await _loadEnabledForWriteUnlocked();
       final accountScope = currentAccountScope;
       final previousEntry = current.feedback[workId];
-      final nextFeedback = Map<int, RecommendFeedbackEntry>.of(
-        current.feedback,
-      );
       final now = _nowMs();
-      RecommendFeedbackEntry? nextEntry;
-      if (vote == TagFeedbackVote.neutral) {
-        nextFeedback.remove(workId);
-      } else {
-        nextEntry = RecommendFeedbackEntry(
-          workId: workId,
-          vote: vote,
-          tags: normalizedTags,
-          updatedAtMs: now,
-        );
-        nextFeedback[workId] = nextEntry;
-      }
-      if (_useSqliteTables) {
-        await _ensureFeedbackMigratedUnlocked(accountScope, current);
-        if (nextEntry == null) {
-          await storage.deleteRecommendFeedbackRow(
-            accountScope: accountScope,
-            styleId: current.activeStyleId,
-            workId: workId,
-          );
-        } else {
-          await storage.upsertRecommendFeedbackRow(
-            storage.RecommendFeedbackRow(
-              accountScope: accountScope,
-              styleId: current.activeStyleId,
+      final nextEntry = vote == TagFeedbackVote.neutral
+          ? null
+          : RecommendFeedbackEntry(
               workId: workId,
-              vote: nextEntry.vote == TagFeedbackVote.like ? 1 : -1,
-              tagsJson: jsonEncode(nextEntry.tags),
-              updatedAt: nextEntry.updatedAtMs,
-            ),
-          );
-        }
-        final cleanedFeedback = _cleanFeedbackMap(nextFeedback);
-        if (cleanedFeedback.length < nextFeedback.length) {
-          for (final evictedId in nextFeedback.keys) {
-            if (!cleanedFeedback.containsKey(evictedId)) {
-              await storage.deleteRecommendFeedbackRow(
-                accountScope: accountScope,
-                styleId: current.activeStyleId,
-                workId: evictedId,
-              );
-            }
-          }
-        }
-        final saved = current.copyWith(
-          feedback: Map<int, RecommendFeedbackEntry>.unmodifiable(
-            cleanedFeedback,
-          ),
-          updatedAtMs: now,
-        );
-        _cachedState = saved;
-        _cachedStorageKey = currentStorageKey;
-        _cachedDb = storage.db;
-        _cachedFeedbackSyncEpoch = storage.recommendFeedbackSyncEpoch;
-        await _updateTombstonesUnlocked(
-          accountScope,
-          (t) => nextEntry == null
-              ? t.recordRetractedFeedback(
-                  styleId: current.activeStyleId,
-                  workId: workId,
-                  atMs: now,
-                )
-              : t.clearRetractedFeedback(
-                  styleId: current.activeStyleId,
-                  workId: workId,
-                ),
-        );
-        return RecommendFeedbackMutationResult(
-          workId: workId,
-          previousEntry: previousEntry,
-          currentEntry: saved.feedback[workId],
-          state: saved,
-        );
-      }
-      final saved = await _writeStateUnlocked(
-        current.copyWith(feedback: nextFeedback, updatedAtMs: now),
-      );
-      await _updateTombstonesUnlocked(
-        accountScope,
-        (t) => nextEntry == null
-            ? t.recordRetractedFeedback(
-                styleId: current.activeStyleId,
-                workId: workId,
-                atMs: now,
-              )
-            : t.clearRetractedFeedback(
-                styleId: current.activeStyleId,
-                workId: workId,
-              ),
+              vote: vote,
+              tags: normalizedTags,
+              updatedAtMs: now,
+            );
+      final saved = await _persistFeedbackEntryUnlocked(
+        current: current,
+        accountScope: accountScope,
+        workId: workId,
+        nextEntry: nextEntry,
+        nowMs: now,
       );
       return RecommendFeedbackMutationResult(
         workId: workId,
@@ -1229,91 +1230,15 @@ class RecommendStore {
       if (mutation.state.activeStyleId != current.activeStyleId) {
         throw StateError('当前风格已切换，已阻止撤销旧风格的反馈');
       }
-      final nextFeedback = Map<int, RecommendFeedbackEntry>.of(
-        current.feedback,
-      );
       final prev = mutation.previousEntry;
-      if (prev == null || !prev.isValid) {
-        nextFeedback.remove(mutation.workId);
-      } else {
-        nextFeedback[mutation.workId] = prev;
-      }
-      final now = _nowMs();
-      if (_useSqliteTables) {
-        final accountScope = currentAccountScope;
-        await _ensureFeedbackMigratedUnlocked(accountScope, current);
-        if (prev == null || !prev.isValid) {
-          await storage.deleteRecommendFeedbackRow(
-            accountScope: accountScope,
-            styleId: current.activeStyleId,
-            workId: mutation.workId,
-          );
-        } else {
-          await storage.upsertRecommendFeedbackRow(
-            storage.RecommendFeedbackRow(
-              accountScope: accountScope,
-              styleId: current.activeStyleId,
-              workId: mutation.workId,
-              vote: prev.vote == TagFeedbackVote.like ? 1 : -1,
-              tagsJson: jsonEncode(prev.tags),
-              updatedAt: prev.updatedAtMs,
-            ),
-          );
-        }
-        final cleanedFeedback = _cleanFeedbackMap(nextFeedback);
-        if (cleanedFeedback.length < nextFeedback.length) {
-          for (final evictedId in nextFeedback.keys) {
-            if (!cleanedFeedback.containsKey(evictedId)) {
-              await storage.deleteRecommendFeedbackRow(
-                accountScope: accountScope,
-                styleId: current.activeStyleId,
-                workId: evictedId,
-              );
-            }
-          }
-        }
-        final saved = current.copyWith(
-          feedback: Map<int, RecommendFeedbackEntry>.unmodifiable(
-            cleanedFeedback,
-          ),
-          updatedAtMs: now,
-        );
-        _cachedState = saved;
-        _cachedStorageKey = currentStorageKey;
-        _cachedDb = storage.db;
-        _cachedFeedbackSyncEpoch = storage.recommendFeedbackSyncEpoch;
-        await _updateTombstonesUnlocked(
-          accountScope,
-          (t) => prev != null && prev.isValid
-              ? t.clearRetractedFeedback(
-                  styleId: current.activeStyleId,
-                  workId: mutation.workId,
-                )
-              : t.recordRetractedFeedback(
-                  styleId: current.activeStyleId,
-                  workId: mutation.workId,
-                  atMs: now,
-                ),
-        );
-        return saved;
-      }
-      final saved = await _writeStateUnlocked(
-        current.copyWith(feedback: nextFeedback, updatedAtMs: now),
+      final nextEntry = prev != null && prev.isValid ? prev : null;
+      return _persistFeedbackEntryUnlocked(
+        current: current,
+        accountScope: currentAccountScope,
+        workId: mutation.workId,
+        nextEntry: nextEntry,
+        nowMs: _nowMs(),
       );
-      await _updateTombstonesUnlocked(
-        currentAccountScope,
-        (t) => prev != null && prev.isValid
-            ? t.clearRetractedFeedback(
-                styleId: current.activeStyleId,
-                workId: mutation.workId,
-              )
-            : t.recordRetractedFeedback(
-                styleId: current.activeStyleId,
-                workId: mutation.workId,
-                atMs: now,
-              ),
-      );
-      return saved;
     });
   }
 

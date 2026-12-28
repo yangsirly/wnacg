@@ -13,6 +13,11 @@ import '../configs/host.dart' as host_config;
 import '../lab/recommend/comic_tag_cache.dart';
 import '../screens/components/error_types.dart';
 import 'cache.dart' as cache;
+import 'download_storage.dart'
+    show
+        activeDownloadsDirPath,
+        approvedDownloadsDirPaths,
+        isDownloadPathOnUnavailableVolume;
 import 'site.dart' as site;
 import 'storage.dart';
 
@@ -508,6 +513,7 @@ class DownloadIntegrityReport {
   final List<int> missingOrCorruptPageIndices;
   final bool coverExpected;
   final bool coverIntact;
+  final int? inspectedUpdatedAt;
 
   const DownloadIntegrityReport({
     required this.comicId,
@@ -516,6 +522,7 @@ class DownloadIntegrityReport {
     required this.missingOrCorruptPageIndices,
     required this.coverExpected,
     required this.coverIntact,
+    this.inspectedUpdatedAt,
   });
 
   /// Number of missing or corrupt pages detected.
@@ -548,8 +555,9 @@ Future<DownloadIntegrityReport> checkDownloadIntegrity({required int id}) {
 Future<DownloadIntegrityReport> repairDownloadIntegrity({
   required int id,
   String? host,
+  DownloadIntegrityReport? report,
 }) {
-  return _manager.repairDownloadIntegrity(id: id, host: host);
+  return _manager.repairDownloadIntegrity(id: id, host: host, report: report);
 }
 
 /// Resumes a paused download (`status == 3`) back to pending (`status == 0`),
@@ -652,6 +660,12 @@ Future<Map<int, int>> downloadSizeBytesByIds({
 /// completely separate from temporary `image_cache`.
 Future<int> totalDownloadsSizeBytes({bool forceRefresh = false}) {
   return _manager.totalDownloadsSizeBytes(forceRefresh: forceRefresh);
+}
+
+/// Clears the in-memory per-comic download size cache (e.g. after switching or
+/// migrating download storage volumes).
+void invalidateDownloadSizeCache() {
+  _manager.invalidateSizeCache();
 }
 
 /// Returns the set of comic IDs that have completed local downloads
@@ -1355,12 +1369,16 @@ class _DownloadManager {
         }
       }
     }
-    final bytes = await _directorySizeBytes(_comicDirectory(id));
+    final bytes = await _comicTotalDirectorySizeBytes(id);
     _comicSizeBytesCache[id] = bytes;
     if (id > 0) {
       await _persistComicSizes(database, <int, int>{id: bytes});
     }
     return bytes;
+  }
+
+  void invalidateSizeCache() {
+    _comicSizeBytesCache.clear();
   }
 
   Future<Map<int, int>> downloadSizeBytesByIds({
@@ -1408,7 +1426,7 @@ class _DownloadManager {
         idsToScan,
         maxConcurrency: _downloadSizeDirConcurrency,
         task: (id) async {
-          final bytes = await _directorySizeBytes(_comicDirectory(id));
+          final bytes = await _comicTotalDirectorySizeBytes(id);
           _comicSizeBytesCache[id] = bytes;
           result[id] = bytes;
           scanned[id] = bytes;
@@ -1422,34 +1440,47 @@ class _DownloadManager {
   Future<int> totalDownloadsSizeBytes({bool forceRefresh = false}) async {
     final database = _ensureBoundToCurrentStorage();
     final basePath = _boundDataDirPath ?? dataDir.path;
-    final downloadsRoot = Directory(p.join(basePath, downloadsDirName));
-    if (!await downloadsRoot.exists()) {
+    final downloadsRoots = approvedDownloadsDirPaths(
+      fallbackDataDirPath: basePath,
+    ).map(Directory.new).toList(growable: false);
+
+    final existingRoots = <Directory>[];
+    for (final root in downloadsRoots) {
+      try {
+        if (await root.exists()) {
+          existingRoots.add(root);
+        }
+      } catch (_) {}
+    }
+    if (existingRoots.isEmpty) {
       _comicSizeBytesCache.clear();
       return 0;
     }
 
     var total = 0;
     final seenComicIds = <int>{};
-    final comicDirs = <int, Directory>{};
+    final comicDirs = <int, List<Directory>>{};
     final nonNumericDirs = <Directory>[];
     final topLevelFiles = <File>[];
 
-    try {
-      await for (final entity in downloadsRoot.list(followLinks: false)) {
-        if (entity is Directory) {
-          final comicId = int.tryParse(p.basename(entity.path));
-          if (comicId != null && comicId > 0) {
-            seenComicIds.add(comicId);
-            comicDirs[comicId] = entity;
-          } else {
-            nonNumericDirs.add(entity);
+    for (final downloadsRoot in existingRoots) {
+      try {
+        await for (final entity in downloadsRoot.list(followLinks: false)) {
+          if (entity is Directory) {
+            final comicId = int.tryParse(p.basename(entity.path));
+            if (comicId != null && comicId > 0) {
+              seenComicIds.add(comicId);
+              comicDirs.putIfAbsent(comicId, () => <Directory>[]).add(entity);
+            } else {
+              nonNumericDirs.add(entity);
+            }
+          } else if (entity is File) {
+            topLevelFiles.add(entity);
           }
-        } else if (entity is File) {
-          topLevelFiles.add(entity);
         }
+      } on FileSystemException {
+        // Skip inaccessible/unmounted root without failing the whole scan.
       }
-    } on FileSystemException {
-      return total;
     }
 
     final comicIdsToScan = <int>[];
@@ -1485,7 +1516,10 @@ class _DownloadManager {
         comicIdsToScan,
         maxConcurrency: _downloadSizeDirConcurrency,
         task: (comicId) async {
-          final dirBytes = await _directorySizeBytes(comicDirs[comicId]!);
+          var dirBytes = 0;
+          for (final dir in comicDirs[comicId]!) {
+            dirBytes += await _directorySizeBytes(dir);
+          }
           _comicSizeBytesCache[comicId] = dirBytes;
           scannedToPersist[comicId] = dirBytes;
           total += dirBytes;
@@ -2418,8 +2452,8 @@ class _DownloadManager {
   Future<
     ({
       String canonicalDataDir,
-      String rawDownloadsDir,
-      String resolvedDownloadsDir,
+      List<({String rawDownloadsDir, String resolvedDownloadsDir})>
+      approvedRoots,
     })?
   >
   _resolveDownloadsStorageBounds() async {
@@ -2430,28 +2464,76 @@ class _DownloadManager {
       final canonicalDataDir = p.normalize(
         await rootDir.resolveSymbolicLinks(),
       );
-      final rawDownloadsDir = p.normalize(p.join(rawDataDir, downloadsDirName));
-      final canonicalDownloadsDir = p.normalize(
+      final rawInternalDownloads = p.normalize(
+        p.join(rawDataDir, downloadsDirName),
+      );
+      final canonicalInternalDownloads = p.normalize(
         p.join(canonicalDataDir, downloadsDirName),
       );
-      final downloadsDirType = await FileSystemEntity.type(
-        canonicalDownloadsDir,
+      final approvedRoots =
+          <({String rawDownloadsDir, String resolvedDownloadsDir})>[];
+
+      final internalType = await FileSystemEntity.type(
+        canonicalInternalDownloads,
         followLinks: false,
       );
-      if (downloadsDirType != FileSystemEntityType.directory) {
+      if (internalType == FileSystemEntityType.directory) {
+        final resolvedInternal = p.normalize(
+          await Directory(canonicalInternalDownloads).resolveSymbolicLinks(),
+        );
+        if (p.isWithin(canonicalDataDir, resolvedInternal)) {
+          approvedRoots.add((
+            rawDownloadsDir: rawInternalDownloads,
+            resolvedDownloadsDir: resolvedInternal,
+          ));
+        }
+      }
+
+      for (final candidateDirPath in approvedDownloadsDirPaths(
+        fallbackDataDirPath: basePath,
+      )) {
+        final normCandidate = p.normalize(candidateDirPath);
+        if (normCandidate == rawInternalDownloads ||
+            normCandidate == canonicalInternalDownloads) {
+          continue;
+        }
+        try {
+          final parentRoot = Directory(p.dirname(normCandidate));
+          if (!await parentRoot.exists()) {
+            continue;
+          }
+          final canonicalParent = p.normalize(
+            await parentRoot.resolveSymbolicLinks(),
+          );
+          final extDownloadsDir = p.normalize(
+            p.join(canonicalParent, downloadsDirName),
+          );
+          final extType = await FileSystemEntity.type(
+            extDownloadsDir,
+            followLinks: false,
+          );
+          if (extType != FileSystemEntityType.directory) {
+            continue;
+          }
+          final resolvedExt = p.normalize(
+            await Directory(extDownloadsDir).resolveSymbolicLinks(),
+          );
+          if (!p.isWithin(canonicalParent, resolvedExt)) {
+            continue;
+          }
+          approvedRoots.add((
+            rawDownloadsDir: normCandidate,
+            resolvedDownloadsDir: resolvedExt,
+          ));
+        } catch (_) {
+          // Unmounted external volume; skip without failing internal roots.
+        }
+      }
+
+      if (approvedRoots.isEmpty) {
         return null;
       }
-      final resolvedDownloadsDir = p.normalize(
-        await Directory(canonicalDownloadsDir).resolveSymbolicLinks(),
-      );
-      if (!p.isWithin(canonicalDataDir, resolvedDownloadsDir)) {
-        return null;
-      }
-      return (
-        canonicalDataDir: canonicalDataDir,
-        rawDownloadsDir: rawDownloadsDir,
-        resolvedDownloadsDir: resolvedDownloadsDir,
-      );
+      return (canonicalDataDir: canonicalDataDir, approvedRoots: approvedRoots);
     } catch (_) {
       return null;
     }
@@ -2471,6 +2553,7 @@ class _DownloadManager {
         'fetch_page',
         'page_count',
         'deleting',
+        'updated_at',
       ],
       where: 'id = ?',
       whereArgs: <Object?>[comicId],
@@ -2489,6 +2572,7 @@ class _DownloadManager {
     final coverPath = _asString(row['cover_path']);
     final coverExpected = coverDownload || coverUrl.isNotEmpty;
     final storedPageCount = _asInt(row['page_count']);
+    final inspectedUpdatedAt = _asInt(row['updated_at']);
 
     final pageRows = await database.query(
       _downloadPagesTable,
@@ -2499,6 +2583,7 @@ class _DownloadManager {
     );
 
     final bounds = await _resolveDownloadsStorageBounds();
+    final canonicalParentCache = <String, Future<String?>>{};
     Future<bool> validatePath(String rawPath) {
       if (bounds == null) {
         return Future<bool>.value(false);
@@ -2506,8 +2591,8 @@ class _DownloadManager {
       return _validateIntegrityFile(
         rawPath,
         canonicalDataDir: bounds.canonicalDataDir,
-        rawDownloadsDir: bounds.rawDownloadsDir,
-        resolvedDownloadsDir: bounds.resolvedDownloadsDir,
+        approvedRoots: bounds.approvedRoots,
+        canonicalParentCache: canonicalParentCache,
       );
     }
 
@@ -2561,6 +2646,7 @@ class _DownloadManager {
       missingOrCorruptPageIndices: List<int>.unmodifiable(damagedIndices),
       coverExpected: coverExpected,
       coverIntact: coverIntact,
+      inspectedUpdatedAt: inspectedUpdatedAt,
     );
   }
 
@@ -2579,16 +2665,42 @@ class _DownloadManager {
   Future<DownloadIntegrityReport> repairDownloadIntegrity({
     required int id,
     String? host,
+    DownloadIntegrityReport? report,
   }) async {
     final database = _ensureBoundToCurrentStorage();
     final resolvedHost = _resolveActiveMirrorHost(host);
     var shouldEnqueue = false;
 
-    final report = await _runComicIoLock(id, () async {
+    final inspectedReport = await _runComicIoLock(id, () async {
       if (!_isStorageActive(database)) {
         throw StateError('Download storage is no longer active.');
       }
-      final inspected = await _inspectComicIntegrityLocked(database, id);
+
+      DownloadIntegrityReport? reusable;
+      if (report != null &&
+          report.comicId == id &&
+          report.inspectedUpdatedAt != null) {
+        final rows = await database.query(
+          _downloadsTable,
+          columns: const <String>['deleting', 'updated_at'],
+          where: 'id = ?',
+          whereArgs: <Object?>[id],
+          limit: 1,
+        );
+        if (rows.isEmpty) {
+          throw StateError('Download comic $id was not found.');
+        }
+        final row = rows.first;
+        if (_asBool(row['deleting'])) {
+          throw StateError('Download comic $id is being deleted.');
+        }
+        if (_asInt(row['updated_at']) == report.inspectedUpdatedAt) {
+          reusable = report;
+        }
+      }
+
+      final inspected =
+          reusable ?? await _inspectComicIntegrityLocked(database, id);
       if (inspected.isHealthy) {
         return inspected;
       }
@@ -2660,7 +2772,7 @@ class _DownloadManager {
       _pump();
     }
 
-    return report;
+    return inspectedReport;
   }
 
   Future<void> _pauseDownloadsByIdsInternal(
@@ -3421,6 +3533,16 @@ class _DownloadManager {
     final coverPath = _asString(row['cover_path']);
     final fetchedInfo = _asBool(row['fetched_info']);
     final fetchPage = _asBool(row['fetch_page']);
+
+    // Do not wipe DB paths when a comic's external storage volume (e.g. SD card)
+    // is currently unmounted.
+    if (coverPath.isNotEmpty &&
+        isDownloadPathOnUnavailableVolume(
+          coverPath,
+          fallbackDataDirPath: _boundDataDirPath,
+        )) {
+      return null;
+    }
 
     // Reconcile cover file on disk asynchronously.
     if (coverDownload && !await _isValidFile(coverPath)) {
@@ -4338,7 +4460,23 @@ class _DownloadManager {
 
   Directory _comicDirectory(int comicId) {
     final basePath = _boundDataDirPath ?? dataDir.path;
-    return Directory(p.join(basePath, downloadsDirName, '$comicId'));
+    final activeRoot = activeDownloadsDirPath(fallbackDataDirPath: basePath);
+    return Directory(p.join(activeRoot, '$comicId'));
+  }
+
+  List<Directory> _comicDirectoriesAcrossApprovedRoots(int comicId) {
+    final basePath = _boundDataDirPath ?? dataDir.path;
+    return approvedDownloadsDirPaths(fallbackDataDirPath: basePath)
+        .map((root) => Directory(p.join(root, '$comicId')))
+        .toList(growable: false);
+  }
+
+  Future<int> _comicTotalDirectorySizeBytes(int comicId) async {
+    var total = 0;
+    for (final dir in _comicDirectoriesAcrossApprovedRoots(comicId)) {
+      total += await _directorySizeBytes(dir);
+    }
+    return total;
   }
 
   Directory _comicPagesDirectory(int comicId) {
@@ -4347,15 +4485,16 @@ class _DownloadManager {
 
   Future<void> _deleteComicDirOnly(int comicId) async {
     _comicSizeBytesCache.remove(comicId);
-    final dir = _comicDirectory(comicId);
-    if (await dir.exists()) {
-      try {
-        await dir.delete(recursive: true);
-      } catch (_) {
-        // Best-effort recursive removal; retry once after a microtask yield.
-        await Future<void>.delayed(Duration.zero);
-        if (await dir.exists()) {
+    for (final dir in _comicDirectoriesAcrossApprovedRoots(comicId)) {
+      if (await dir.exists()) {
+        try {
           await dir.delete(recursive: true);
+        } catch (_) {
+          // Best-effort recursive removal; retry once after a microtask yield.
+          await Future<void>.delayed(Duration.zero);
+          if (await dir.exists()) {
+            await dir.delete(recursive: true);
+          }
         }
       }
     }
@@ -4666,8 +4805,9 @@ final RegExp _integrityPathSplitPattern = RegExp(r'[/\\]');
 Future<bool> _validateIntegrityFile(
   String rawPath, {
   required String canonicalDataDir,
-  required String rawDownloadsDir,
-  required String resolvedDownloadsDir,
+  required List<({String rawDownloadsDir, String resolvedDownloadsDir})>
+  approvedRoots,
+  Map<String, Future<String?>>? canonicalParentCache,
 }) async {
   final trimmed = rawPath.trim();
   if (trimmed.isEmpty || _integrityControlCharsPattern.hasMatch(trimmed)) {
@@ -4684,30 +4824,53 @@ Future<bool> _validateIntegrityFile(
       ? p.normalize(trimmed)
       : p.normalize(p.join(canonicalDataDir, trimmed));
   final passesPreCheck = isAbsolute
-      ? (p.isWithin(resolvedDownloadsDir, candidatePath) ||
-            p.isWithin(rawDownloadsDir, candidatePath))
-      : p.isWithin(resolvedDownloadsDir, candidatePath);
+      ? approvedRoots.any(
+          (entry) =>
+              p.isWithin(entry.resolvedDownloadsDir, candidatePath) ||
+              p.isWithin(entry.rawDownloadsDir, candidatePath),
+        )
+      : approvedRoots.any(
+          (entry) => p.isWithin(entry.resolvedDownloadsDir, candidatePath),
+        );
   if (!passesPreCheck) {
     return false;
   }
 
   try {
+    final parentDir = p.dirname(candidatePath);
+    final fileName = p.basename(candidatePath);
+    if (fileName.isEmpty || fileName == '.' || fileName == '..') {
+      return false;
+    }
+
+    Future<String?> resolveParent() async {
+      try {
+        return p.normalize(await Directory(parentDir).resolveSymbolicLinks());
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final canonicalParent = canonicalParentCache != null
+        ? await canonicalParentCache.putIfAbsent(parentDir, resolveParent)
+        : await resolveParent();
+    if (canonicalParent == null) {
+      return false;
+    }
+
+    final canonicalFilePath = p.normalize(p.join(canonicalParent, fileName));
+    final withinApproved = approvedRoots.any(
+      (entry) => p.isWithin(entry.resolvedDownloadsDir, canonicalFilePath),
+    );
+    if (!withinApproved) {
+      return false;
+    }
+
     final entityType = await FileSystemEntity.type(
-      candidatePath,
+      canonicalFilePath,
       followLinks: false,
     );
     if (entityType != FileSystemEntityType.file) {
-      return false;
-    }
-
-    final canonicalFilePath = p.normalize(
-      await File(candidatePath).resolveSymbolicLinks(),
-    );
-    if (!p.isWithin(resolvedDownloadsDir, canonicalFilePath)) {
-      return false;
-    }
-
-    if (!await _isValidFile(canonicalFilePath)) {
       return false;
     }
 

@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:wnacg/backend/account.dart' as account;
 import 'package:wnacg/backend/downloads.dart' as downloads;
+import 'package:wnacg/backend/jm_id_lookup.dart';
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/cates.dart';
@@ -339,11 +340,20 @@ void main() {
       expect(requestedUris.last.queryParameters.containsKey('p'), isFalse);
       expect(requestedUris.last.queryParameters.containsKey('c'), isFalse);
       expect(find.text('搜索页1-heat_week_DESC'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
     });
 
     testWidgets(
         'ComicInfoScreen makes single detail GET, shows uploader & description, and tracks series download status by chapter IDs',
         (WidgetTester tester) async {
+      configureJmIdLookupForTest(
+        resolver: ({required String title, String? author}) async => null,
+        loadProperty: (_) async => '',
+        saveProperty: (_, _) async {},
+      );
+      addTearDown(resetJmIdLookupForTest);
       final requestedUris = <String>[];
       site.setSiteHttpClient(
         MockClient((request) async {
@@ -488,45 +498,25 @@ void main() {
       expect(find.text('简介'), findsOneWidget);
       expect(find.text('第一行简介\n第二行简介'), findsOneWidget);
 
-      // Newest chapters start collapsed and must not be in the tree yet.
+      // Chapters stay closed until the floating directory button opens the modal sheet.
       expect(find.text('第1話 合集第一章'), findsNothing);
       expect(find.text('第2話 合集第二章'), findsNothing);
 
-      // Bring the real chapter header toggle into view (scrolling clear of the
-      // tags sliver) and verify it is hittable before tapping it.
-      final chapterToggle = find.byKey(comicInfoChapterToggleKey);
-      await tester.scrollUntilVisible(
-        chapterToggle,
-        200,
-        scrollable: detailScroll,
-      );
-      await tester.ensureVisible(chapterToggle);
-      await tester.pumpAndSettle();
-      expect(find.text('章节 (2)'), findsOneWidget);
-      expect(chapterToggle.hitTestable(), findsOneWidget);
-      expect(find.text('第1話 合集第一章'), findsNothing);
-      expect(find.text('第2話 合集第二章'), findsNothing);
-
-      await tester.tap(chapterToggle);
+      final directoryButton = find.byKey(comicInfoDirectoryButtonKey);
+      expect(directoryButton, findsOneWidget);
+      expect(directoryButton.hitTestable(), findsOneWidget);
+      await tester.tap(directoryButton);
       await tester.pumpAndSettle();
 
+      expect(find.byKey(comicInfoChapterSheetKey), findsOneWidget);
       final firstChapter = find.text('第1話 合集第一章');
       final secondChapter = find.text('第2話 合集第二章');
-      await tester.scrollUntilVisible(
-        firstChapter,
-        200,
-        scrollable: detailScroll,
-      );
-      await tester.pumpAndSettle();
-      expect(firstChapter, findsOneWidget);
-      await tester.scrollUntilVisible(
-        secondChapter,
-        200,
-        scrollable: detailScroll,
-      );
-      await tester.pumpAndSettle();
       expect(firstChapter, findsOneWidget);
       expect(secondChapter, findsOneWidget);
+
+      await tester.tap(find.byKey(comicInfoChapterSheetCloseKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(comicInfoChapterSheetKey), findsNothing);
 
       // Initially 0/2 chapters downloaded -> offers downloading all 2 chapters.
       expect(find.byKey(const Key('DOWNLOAD_BUTTON')), findsOneWidget);
@@ -572,6 +562,8 @@ void main() {
       );
       expect(find.byKey(const Key('DOWNLOAD_DONE_BUTTON')), findsOneWidget);
       expect(find.byKey(const Key('DOWNLOAD_BUTTON')), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 11));
     });
   });
 }

@@ -1044,66 +1044,47 @@ class AccountService {
     );
   }
 
-  Future<FavoritesPartitionResult> _favoritesPartitions({
-    required String host,
-    required bool includeVerifiedNumericFolderNames,
+  Future<
+    ({
+      _HttpResult result,
+      bool fromVerifiedLanding,
+      _LoadedSessionPage? verifiedLanding,
+    })
+  >
+  _loadFavoritesEntryResponse({
+    required String origin,
+    required Uri originUri,
+    required String cookieHeader,
+    bool tagFavoriteListIssue = false,
   }) async {
-    final origin = normalizeHttpsOrigin(host);
-    final cookie = await _requireStoredCookie(origin);
-    final originUri = Uri.parse(origin);
     final cachedFav = _existingCacheFor(origin)?.favoritesListUri;
     if (cachedFav != null) {
       final result = await _sendAuthenticated(
         originUri: originUri,
         initialUri: cachedFav,
-        cookieHeader: cookie,
+        cookieHeader: cookieHeader,
         method: 'GET',
         referer: '$origin/',
+        tagFavoriteListIssue: tagFavoriteListIssue,
       );
-      final snapshot = await runSiteHtmlParse(
-        _parseFavoritesPartitionsPageTask,
-        _FavoritesPartitionsParseRequest(
-          body: result.body,
-          pageUri: result.uri,
-          originUri: originUri,
-          includeVerifiedNumericFolderNames: includeVerifiedNumericFolderNames,
-        ),
-        html: result.body,
-      );
-      _applyDiscoveredRoutes(origin, snapshot.discoveredRoutes);
-      _applyPartitionCacheUpdates(
-        origin,
-        snapshot.partitionsResult.cachePartitionUris,
-      );
-      return FavoritesPartitionResult(
-        partitionList: snapshot.partitionsResult.partitions,
+      return (
+        result: result,
+        fromVerifiedLanding: false,
+        verifiedLanding: null,
       );
     }
 
     final verified = await _verifySession(
       originUri: originUri,
-      cookieHeader: cookie,
+      cookieHeader: cookieHeader,
     );
     final landing = verified.landingPage;
     if (landing.parsed.looksLikeFavoritesPage) {
       _cacheFor(origin).favoritesListUri = landing.result.uri;
-      final snapshot = await runSiteHtmlParse(
-        _parseFavoritesPartitionsPageTask,
-        _FavoritesPartitionsParseRequest(
-          body: landing.result.body,
-          pageUri: landing.result.uri,
-          originUri: originUri,
-          includeVerifiedNumericFolderNames: includeVerifiedNumericFolderNames,
-          checkAuthGuards: false,
-        ),
-        html: landing.result.body,
-      );
-      _applyPartitionCacheUpdates(
-        origin,
-        snapshot.partitionsResult.cachePartitionUris,
-      );
-      return FavoritesPartitionResult(
-        partitionList: snapshot.partitionsResult.partitions,
+      return (
+        result: landing.result,
+        fromVerifiedLanding: true,
+        verifiedLanding: landing,
       );
     }
 
@@ -1121,18 +1102,37 @@ class AccountService {
       cookieHeader: verified.effectiveCookie,
       method: 'GET',
       referer: landing.result.uri.toString(),
+      tagFavoriteListIssue: tagFavoriteListIssue,
+    );
+    return (result: result, fromVerifiedLanding: false, verifiedLanding: null);
+  }
+
+  Future<FavoritesPartitionResult> _favoritesPartitions({
+    required String host,
+    required bool includeVerifiedNumericFolderNames,
+  }) async {
+    final origin = normalizeHttpsOrigin(host);
+    final cookie = await _requireStoredCookie(origin);
+    final originUri = Uri.parse(origin);
+    final entry = await _loadFavoritesEntryResponse(
+      origin: origin,
+      originUri: originUri,
+      cookieHeader: cookie,
     );
     final snapshot = await runSiteHtmlParse(
       _parseFavoritesPartitionsPageTask,
       _FavoritesPartitionsParseRequest(
-        body: result.body,
-        pageUri: result.uri,
+        body: entry.result.body,
+        pageUri: entry.result.uri,
         originUri: originUri,
         includeVerifiedNumericFolderNames: includeVerifiedNumericFolderNames,
+        checkAuthGuards: !entry.fromVerifiedLanding,
       ),
-      html: result.body,
+      html: entry.result.body,
     );
-    _applyDiscoveredRoutes(origin, snapshot.discoveredRoutes);
+    if (!entry.fromVerifiedLanding) {
+      _applyDiscoveredRoutes(origin, snapshot.discoveredRoutes);
+    }
     _applyPartitionCacheUpdates(
       origin,
       snapshot.partitionsResult.cachePartitionUris,
@@ -1152,17 +1152,12 @@ class AccountService {
     bool verifySelectedFolder = false,
     AccountSessionToken? expectedSession,
   }) {
-    return _pinned(
-      host,
-      expectedSession,
-      () => _favoriteList(
-        host: host,
-        partitionId: partitionId,
-        page: page,
-        verifySelectedFolder: verifySelectedFolder,
-      ),
-      readOnly: true,
-    );
+    return favoritePageReader(
+      host: host,
+      partitionId: partitionId,
+      verifySelectedFolder: verifySelectedFolder,
+      expectedSession: expectedSession,
+    )(page);
   }
 
   /// Returns a fresh, read-only per-scan page loader pinned to [host], the
@@ -1278,61 +1273,6 @@ class AccountService {
     );
   }
 
-  Future<FetchComicResult> _favoriteList({
-    required String host,
-    required int partitionId,
-    required int page,
-    required bool verifySelectedFolder,
-  }) async {
-    if (verifySelectedFolder && partitionId <= 0) {
-      throw AccountException.unsupportedRoute('回查只支持所选收藏夹');
-    }
-    final origin = normalizeHttpsOrigin(host);
-    final originUri = Uri.parse(origin);
-    final safePage = page < 1 ? 1 : page;
-    var usedDesktopFallback = false;
-
-    final base = await _loadFavoriteBasePage(
-      origin: origin,
-      originUri: originUri,
-      partitionId: partitionId,
-      verifySelectedFolder: verifySelectedFolder,
-      onDesktopFallbackUsed: () => usedDesktopFallback = true,
-    );
-    if (safePage == 1 || safePage > base.parsed.maxPage) {
-      return safePage == 1
-          ? base.parsed
-          : FetchComicResult(
-              comics: const <ComicSimple>[],
-              currentPage: safePage,
-              maxPage: base.parsed.maxPage,
-            );
-    }
-
-    final pageUri = _resolveConfirmedPaginationUriFromSnapshot(
-      snapshot: base.pagination,
-      targetPage: safePage,
-      partitionId: partitionId > 0 ? partitionId : null,
-    );
-    if (pageUri == null) {
-      throw AccountException.unsupportedRoute('未在收藏夹页面中确认第 $safePage 页的分页链接路由');
-    }
-
-    final pageResult = await _loadFavoriteNumberedPage(
-      originUri: originUri,
-      baseUri: base.pageUri,
-      cookieHeader: base.effectiveCookie,
-      pageUri: pageUri,
-      targetPage: safePage,
-      partitionId: partitionId,
-      verifySelectedFolder: verifySelectedFolder,
-      usedDesktopFallback: usedDesktopFallback,
-      onDesktopFallbackUsed: () => usedDesktopFallback = true,
-      referer: base.pageUri.toString(),
-    );
-    return pageResult.parsed;
-  }
-
   Future<_FavoriteBasePageResult> _loadFavoriteBasePage({
     required String origin,
     required Uri originUri,
@@ -1345,99 +1285,32 @@ class AccountService {
     final cachedPartitionUri = partitionId > 0
         ? _existingCacheFor(origin)?.partitionUris[partitionId]
         : null;
-    final cachedFav = _existingCacheFor(origin)?.favoritesListUri;
-
-    final _FavoriteBasePageParseOutcome initialOutcome;
-    if (cachedFav != null) {
-      final result = await _sendAuthenticated(
+    final entry = await _loadFavoritesEntryResponse(
+      origin: origin,
+      originUri: originUri,
+      cookieHeader: cookie,
+      tagFavoriteListIssue: true,
+    );
+    final initialOutcome = await runSiteHtmlParse(
+      _parseFavoriteBasePageTask,
+      _FavoriteBasePageParseRequest(
+        body: entry.result.body,
+        pageUri: entry.result.uri,
         originUri: originUri,
-        initialUri: cachedFav,
-        cookieHeader: cookie,
-        method: 'GET',
-        referer: '$origin/',
-        tagFavoriteListIssue: true,
-      );
-      initialOutcome = await runSiteHtmlParse(
-        _parseFavoriteBasePageTask,
-        _FavoriteBasePageParseRequest(
-          body: result.body,
-          pageUri: result.uri,
-          originUri: originUri,
-          statusCode: result.statusCode,
-          redirected: result.redirected,
-          responseUserAgent: result.userAgent,
-          effectiveCookie: result.effectiveCookie,
-          isMobileClient: isMobileClient,
-          partitionId: partitionId,
-          verifySelectedFolder: verifySelectedFolder,
-          cachedPartitionUri: cachedPartitionUri,
-          checkAuthGuards: true,
-        ),
-        html: result.body,
-      );
+        statusCode: entry.result.statusCode,
+        redirected: entry.result.redirected,
+        responseUserAgent: entry.result.userAgent,
+        effectiveCookie: entry.result.effectiveCookie,
+        isMobileClient: isMobileClient,
+        partitionId: partitionId,
+        verifySelectedFolder: verifySelectedFolder,
+        cachedPartitionUri: cachedPartitionUri,
+        checkAuthGuards: !entry.fromVerifiedLanding,
+      ),
+      html: entry.result.body,
+    );
+    if (!entry.fromVerifiedLanding) {
       _applyDiscoveredRoutes(origin, initialOutcome.discoveredRoutes);
-    } else {
-      final verified = await _verifySession(
-        originUri: originUri,
-        cookieHeader: cookie,
-      );
-      final landing = verified.landingPage;
-      if (landing.parsed.looksLikeFavoritesPage) {
-        _cacheFor(origin).favoritesListUri = landing.result.uri;
-        initialOutcome = await runSiteHtmlParse(
-          _parseFavoriteBasePageTask,
-          _FavoriteBasePageParseRequest(
-            body: landing.result.body,
-            pageUri: landing.result.uri,
-            originUri: originUri,
-            statusCode: landing.result.statusCode,
-            redirected: landing.result.redirected,
-            responseUserAgent: landing.result.userAgent,
-            effectiveCookie: landing.result.effectiveCookie,
-            isMobileClient: isMobileClient,
-            partitionId: partitionId,
-            verifySelectedFolder: verifySelectedFolder,
-            cachedPartitionUri: cachedPartitionUri,
-            checkAuthGuards: false,
-          ),
-          html: landing.result.body,
-        );
-      } else {
-        final discoveredFav =
-            _existingCacheFor(origin)?.favoritesListUri ??
-            landing.parsed.confirmedFavoritesLink;
-        if (discoveredFav == null) {
-          throw AccountException.unsupportedRoute('未在已登录页面中确认收藏夹列表入口链接');
-        }
-        _cacheFor(origin).favoritesListUri = discoveredFav;
-        final result = await _sendAuthenticated(
-          originUri: originUri,
-          initialUri: discoveredFav,
-          cookieHeader: verified.effectiveCookie,
-          method: 'GET',
-          referer: landing.result.uri.toString(),
-          tagFavoriteListIssue: true,
-        );
-        initialOutcome = await runSiteHtmlParse(
-          _parseFavoriteBasePageTask,
-          _FavoriteBasePageParseRequest(
-            body: result.body,
-            pageUri: result.uri,
-            originUri: originUri,
-            statusCode: result.statusCode,
-            redirected: result.redirected,
-            responseUserAgent: result.userAgent,
-            effectiveCookie: result.effectiveCookie,
-            isMobileClient: isMobileClient,
-            partitionId: partitionId,
-            verifySelectedFolder: verifySelectedFolder,
-            cachedPartitionUri: cachedPartitionUri,
-            checkAuthGuards: true,
-          ),
-          html: result.body,
-        );
-        _applyDiscoveredRoutes(origin, initialOutcome.discoveredRoutes);
-      }
     }
 
     _applyPartitionCacheUpdates(
@@ -2683,73 +2556,35 @@ class AccountService {
   Future<_LoadedSessionPage> _loadConfirmedFavoritesPage({
     required Uri originUri,
     required String cookieHeader,
-    bool tagFavoriteListIssue = false,
     _PartitionManageTarget? manageTarget,
   }) async {
     final origin = originUri.toString();
-    final cachedFav = _existingCacheFor(origin)?.favoritesListUri;
-    if (cachedFav != null) {
-      final page = await _fetchSessionPage(
-        originUri: originUri,
-        targetUri: cachedFav,
-        cookieHeader: cookieHeader,
-        referer: '$origin/',
-        tagFavoriteListIssue: tagFavoriteListIssue,
-        manageTarget: manageTarget,
-      );
-      _assertAuthenticatedSessionPage(
-        page.parsed,
-        challengeMessage: 'Verification challenge returned on favorites page',
-      );
-      _applyDiscoveredRoutes(origin, page.parsed.discoveredRoutes);
-      return page;
-    }
-
-    final verified = await _verifySession(
+    final entry = await _loadFavoritesEntryResponse(
+      origin: origin,
       originUri: originUri,
       cookieHeader: cookieHeader,
     );
-    final landing = verified.landingPage;
-    if (landing.parsed.looksLikeFavoritesPage) {
-      _cacheFor(origin).favoritesListUri = landing.result.uri;
-      if (manageTarget == null) {
-        return landing;
-      }
-      final manageParsed = await runSiteHtmlParse(
-        _parseSessionPageTask,
-        _SessionPageParseRequest(
-          body: landing.result.body,
-          pageUri: landing.result.uri,
-          originUri: originUri,
-          manageTarget: manageTarget,
-        ),
-        html: landing.result.body,
+    if (entry.fromVerifiedLanding && manageTarget == null) {
+      return entry.verifiedLanding!;
+    }
+    final parsed = await runSiteHtmlParse(
+      _parseSessionPageTask,
+      _SessionPageParseRequest(
+        body: entry.result.body,
+        pageUri: entry.result.uri,
+        originUri: originUri,
+        manageTarget: manageTarget,
+      ),
+      html: entry.result.body,
+    );
+    if (!entry.fromVerifiedLanding) {
+      _assertAuthenticatedSessionPage(
+        parsed,
+        challengeMessage: 'Verification challenge returned on favorites page',
       );
-      return _LoadedSessionPage(result: landing.result, parsed: manageParsed);
+      _applyDiscoveredRoutes(origin, parsed.discoveredRoutes);
     }
-
-    final discoveredFav =
-        _existingCacheFor(origin)?.favoritesListUri ??
-        landing.parsed.confirmedFavoritesLink;
-    if (discoveredFav == null) {
-      throw AccountException.unsupportedRoute('未在已登录页面中确认收藏夹列表入口链接');
-    }
-
-    _cacheFor(origin).favoritesListUri = discoveredFav;
-    final favPage = await _fetchSessionPage(
-      originUri: originUri,
-      targetUri: discoveredFav,
-      cookieHeader: verified.effectiveCookie,
-      referer: landing.result.uri.toString(),
-      tagFavoriteListIssue: tagFavoriteListIssue,
-      manageTarget: manageTarget,
-    );
-    _assertAuthenticatedSessionPage(
-      favPage.parsed,
-      challengeMessage: 'Verification challenge returned on favorites page',
-    );
-    _applyDiscoveredRoutes(origin, favPage.parsed.discoveredRoutes);
-    return favPage;
+    return _LoadedSessionPage(result: entry.result, parsed: parsed);
   }
 
   Future<List<_PartitionManagePageSnapshot>>

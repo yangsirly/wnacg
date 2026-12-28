@@ -285,7 +285,11 @@ void main() {
                   caps.isAndroidPlatform,
                   platform == TargetPlatform.android,
                 );
-                expect(caps.isTwoPageMode, type == ReaderType.twoPageGallery);
+                expect(
+                  caps.isTwoPageMode,
+                  type == ReaderType.twoPageGallery ||
+                      type == ReaderType.autoTwoPageGallery,
+                );
                 expect(caps.showSideInsetSection, isTrue);
                 expect(caps.showContinuousScrollSection, isContinuous);
                 expect(
@@ -299,12 +303,14 @@ void main() {
                 expect(
                   caps.showWidePageControls,
                   type == ReaderType.gallery ||
-                      type == ReaderType.twoPageGallery,
+                      type == ReaderType.twoPageGallery ||
+                      type == ReaderType.autoTwoPageGallery,
                 );
                 expect(
                   caps.showPagedScaleControls,
                   type == ReaderType.gallery ||
-                      type == ReaderType.twoPageGallery,
+                      type == ReaderType.twoPageGallery ||
+                      type == ReaderType.autoTwoPageGallery,
                 );
                 expect(caps.showDesktopWheelSection, !isMobile);
                 expect(

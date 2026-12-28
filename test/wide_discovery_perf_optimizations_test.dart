@@ -12,6 +12,7 @@ import 'package:wnacg/lab/recommend/discover_exclusion_bridge.dart';
 import 'package:wnacg/lab/recommend/discovery_mixer.dart';
 import 'package:wnacg/lab/recommend/recommend_helpers.dart';
 import 'package:wnacg/lab/recommend/tag_engine.dart';
+import 'package:wnacg/lab/recommend/tag_exposure.dart';
 import 'package:wnacg/lab/recommend/wide_detail_enrichment.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_rank.dart';
 import 'package:wnacg/lab/recommend/wide_discovery_session.dart';
@@ -1132,4 +1133,645 @@ void main() {
       },
     );
   });
+
+  group('Stage-2 wide discovery single-pass diversification parity and perf', () {
+    List<DiscoveryPick> referenceRankWidePicksBaseline3Pass({
+      required TagPreferenceProfile profile,
+      required Map<String, List<ComicSimple>> byTag,
+      required Set<int> excludedIds,
+      required Set<int> seenIds,
+      required Set<int> deeperIds,
+      Set<int> priorSeenIds = const <int>{},
+      int limit = 18,
+      int? maxPerTag,
+      List<DiscoveryPick> priorPicks = const <DiscoveryPick>[],
+    }) {
+      if (limit <= 0 || byTag.isEmpty) {
+        return const <DiscoveryPick>[];
+      }
+      final base = mixDiscovery(
+        profile: profile,
+        byTag: byTag,
+        excludedIds: excludedIds,
+        seenIds: seenIds,
+        limit: 360,
+      );
+      if (base.isEmpty) {
+        return const <DiscoveryPick>[];
+      }
+
+      final positives = <_RefWideCandidate>[];
+      final seenPositives = <_RefWideCandidate>[];
+      for (var i = 0; i < base.length; i++) {
+        final pick = base[i];
+        final canonicalTags = <String>[];
+        final seenTags = <String>{};
+        for (final label in pick.matchedTags) {
+          final key = profile.tagKey(label);
+          if (key.isEmpty || !seenTags.add(key)) {
+            continue;
+          }
+          canonicalTags.add(key);
+        }
+        if (!passesStrictWideFeedGate(
+          workId: pick.comic.id,
+          score: pick.score,
+          tags: pick.matchedTags,
+          profile: profile,
+          excludedIds: excludedIds,
+          hardExcludedIds: const <int>{},
+          pageCount: pick.comic.pageCount,
+          minPageCount: 4,
+          title: pick.comic.title,
+        )) {
+          continue;
+        }
+        final candidate = _RefWideCandidate(
+          pick: pick,
+          rankingScore: quantizeRecommendScore(pick.score),
+          canonicalTags: canonicalTags,
+          tagSetKey: canonicalTags.join('\x00'),
+          baseOrder: i,
+          isPositiveDeep: pick.score > 0.0 && deeperIds.contains(pick.comic.id),
+          titleKey: defaultCanonicalizeTag(pick.comic.title),
+        );
+        if (priorSeenIds.contains(pick.comic.id)) {
+          seenPositives.add(candidate);
+        } else {
+          positives.add(candidate);
+        }
+      }
+
+      final allCandidates = <_RefWideCandidate>[...positives, ...seenPositives];
+      final exposurePlan = TagExposurePlan(
+        profile,
+        allCandidates.map((candidate) => candidate.canonicalTags),
+      );
+      for (final candidate in allCandidates) {
+        candidate.diversityTags = exposurePlan.tags(candidate.canonicalTags);
+      }
+      if (positives.isEmpty && seenPositives.isEmpty) {
+        return const <DiscoveryPick>[];
+      }
+
+      int compareCandidates(_RefWideCandidate a, _RefWideCandidate b) {
+        final byScore = b.rankingScore.compareTo(a.rankingScore);
+        if (byScore != 0) return byScore;
+        final byTagCount = b.canonicalTags.length.compareTo(
+          a.canonicalTags.length,
+        );
+        if (byTagCount != 0) return byTagCount;
+        final byBaseOrder = a.baseOrder.compareTo(b.baseOrder);
+        if (byBaseOrder != 0) return byBaseOrder;
+        return a.pick.comic.id.compareTo(b.pick.comic.id);
+      }
+
+      positives.sort(compareCandidates);
+      seenPositives.sort(compareCandidates);
+
+      final effectiveCap = (maxPerTag != null && maxPerTag > 0)
+          ? maxPerTag
+          : defaultWideMaxPerTag(limit);
+      final tagExposure = <String, int>{};
+      for (final pick in priorPicks) {
+        if (pick.score > 0.0) {
+          recordTagExposure(exposurePlan.tags(pick.matchedTags), tagExposure);
+        }
+      }
+      final setExposure = <String, int>{};
+      final titleExposure = <String, int>{};
+      final lastWasDeepByTag = <String, bool>{};
+
+      bool isPreferredSameScore(
+        _RefWideCandidate candidate,
+        _RefWideCandidate best,
+        Map<String, int> deepCountByTag,
+      ) {
+        if (candidate.primaryTag.isNotEmpty &&
+            candidate.primaryTag == best.primaryTag &&
+            candidate.isPositiveDeep != best.isPositiveDeep &&
+            (deepCountByTag[candidate.primaryTag] ?? 0) >= 2) {
+          final lastWasDeep = lastWasDeepByTag[candidate.primaryTag];
+          if (lastWasDeep != null) {
+            final wantDeep = !lastWasDeep;
+            if (candidate.isPositiveDeep == wantDeep) return true;
+            if (best.isPositiveDeep == wantDeep) return false;
+          }
+        }
+        return compareCandidates(candidate, best) < 0;
+      }
+
+      void selectBaseline3Pass(
+        List<_RefWideCandidate> pool,
+        int maxTake,
+        List<_RefWideCandidate> selected,
+      ) {
+        final reserveUnrepresented = maxTake >= 6;
+        final deepCountByTag = <String, int>{};
+        for (final candidate in pool) {
+          if (candidate.isPositiveDeep && candidate.primaryTag.isNotEmpty) {
+            deepCountByTag[candidate.primaryTag] =
+                (deepCountByTag[candidate.primaryTag] ?? 0) + 1;
+          }
+        }
+        for (var step = 0; step < maxTake; step++) {
+          var hasUncapped = false;
+          var bestExposureRound = 0x3fffffff;
+          for (final candidate in pool) {
+            if (candidate.picked) continue;
+            final exposureRound = tagExposureRound(
+              candidate.diversityTags,
+              tagExposure,
+              effectiveCap,
+            );
+            if (exposureRound < bestExposureRound) {
+              bestExposureRound = exposureRound;
+            }
+            if (exposureRound == 0) hasUncapped = true;
+          }
+
+          var bestAvailableBaseScore = double.negativeInfinity;
+          var bestUnrepresentedBaseScore = double.negativeInfinity;
+          var hasUnrepresented = false;
+          for (final candidate in pool) {
+            if (candidate.picked) continue;
+            final routes = candidate.diversityTags;
+            final exposureRound = tagExposureRound(
+              routes,
+              tagExposure,
+              effectiveCap,
+            );
+            if ((hasUncapped && exposureRound != 0) ||
+                (!hasUncapped && exposureRound != bestExposureRound)) {
+              continue;
+            }
+            final baseScore = candidate.pick.score;
+            if (baseScore > bestAvailableBaseScore) {
+              bestAvailableBaseScore = baseScore;
+            }
+            if (routes.any((tag) => (tagExposure[tag] ?? 0) == 0)) {
+              hasUnrepresented = true;
+              if (baseScore > bestUnrepresentedBaseScore) {
+                bestUnrepresentedBaseScore = baseScore;
+              }
+            }
+          }
+
+          final unrepresentedFloor = bestAvailableBaseScore > 0.0
+              ? bestAvailableBaseScore * 0.5
+              : 0.0;
+          final prioritizeUnrepresented =
+              reserveUnrepresented &&
+              hasUnrepresented &&
+              bestUnrepresentedBaseScore >= unrepresentedFloor;
+
+          _RefWideCandidate? best;
+          var bestEffective = double.negativeInfinity;
+          for (final candidate in pool) {
+            if (candidate.picked) continue;
+            final routes = candidate.diversityTags;
+            final exposureRound = tagExposureRound(
+              routes,
+              tagExposure,
+              effectiveCap,
+            );
+            if ((hasUncapped && exposureRound != 0) ||
+                (!hasUncapped && exposureRound != bestExposureRound)) {
+              continue;
+            }
+            if (prioritizeUnrepresented &&
+                !routes.any((tag) => (tagExposure[tag] ?? 0) == 0)) {
+              continue;
+            }
+            final double factor;
+            if (routes.isEmpty) {
+              factor = 1.0;
+            } else {
+              final repeatedLabelExposure = maximumTagExposure(
+                routes,
+                tagExposure,
+              );
+              final redundantSetExposure = candidate.tagSetKey.isEmpty
+                  ? 0
+                  : (setExposure[candidate.tagSetKey] ?? 0);
+              final repeatedTitleExposure = candidate.titleKey.isEmpty
+                  ? 0
+                  : (titleExposure[candidate.titleKey] ?? 0);
+              factor =
+                  1.0 /
+                  (1.0 +
+                      0.5 * repeatedLabelExposure +
+                      0.5 * redundantSetExposure +
+                      0.75 * repeatedTitleExposure);
+            }
+            final effective = quantizeRecommendScore(
+              candidate.rankingScore * factor,
+            );
+            if (best == null ||
+                effective > bestEffective ||
+                (effective == bestEffective &&
+                    isPreferredSameScore(candidate, best, deepCountByTag))) {
+              best = candidate;
+              bestEffective = effective;
+            }
+          }
+          if (best == null) break;
+          best.picked = true;
+          selected.add(best);
+          recordTagExposure(best.diversityTags, tagExposure);
+          if (best.primaryTag.isNotEmpty) {
+            lastWasDeepByTag[best.primaryTag] = best.isPositiveDeep;
+          }
+          if (best.tagSetKey.isNotEmpty) {
+            setExposure[best.tagSetKey] =
+                (setExposure[best.tagSetKey] ?? 0) + 1;
+          }
+          if (best.titleKey.isNotEmpty) {
+            titleExposure[best.titleKey] =
+                (titleExposure[best.titleKey] ?? 0) + 1;
+          }
+        }
+      }
+
+      final selected = <_RefWideCandidate>[];
+      if (positives.isNotEmpty) {
+        selectBaseline3Pass(
+          positives,
+          math.min(limit, positives.length),
+          selected,
+        );
+      }
+      if (selected.length < limit && seenPositives.isNotEmpty) {
+        selectBaseline3Pass(
+          seenPositives,
+          math.min(limit - selected.length, seenPositives.length),
+          selected,
+        );
+      }
+      return <DiscoveryPick>[for (final c in selected) c.pick];
+    }
+
+    test(
+      'matches baseline 3-pass pick order across priorPicks, seenPositives, empty diversityTags, maxPerTag <= 0, and deep-tag tie alternation',
+      () {
+        // 1. priorPicks + seenPositives + duplicate titles + deep-tag tie alternation
+        final profile = _profile(
+          scores: const <String, double>{
+            'alpha': 1.5,
+            'beta': 1.5,
+            'gamma': 1.1,
+            'delta': 0.85,
+            'weak': 0.3,
+          },
+        );
+        final byTag = <String, List<ComicSimple>>{
+          'alpha': <ComicSimple>[
+            for (var i = 1; i <= 12; i++)
+              _comic(
+                100 + i,
+                title: i % 4 == 0 ? 'Shared Title Alpha' : 'Alpha Work $i',
+              ),
+          ],
+          'beta': <ComicSimple>[
+            for (var i = 1; i <= 12; i++)
+              _comic(
+                200 + i,
+                title: i % 3 == 0 ? 'Shared Title Beta' : 'Beta Work $i',
+              ),
+            // Multi-tag overlap with alpha
+            _comic(101, title: 'Alpha Work 1'),
+            _comic(102, title: 'Alpha Work 2'),
+          ],
+          'gamma': <ComicSimple>[
+            for (var i = 1; i <= 8; i++) _comic(300 + i, title: 'Gamma $i'),
+          ],
+          'delta': <ComicSimple>[
+            for (var i = 1; i <= 6; i++) _comic(400 + i, title: 'Delta $i'),
+          ],
+          'weak': <ComicSimple>[
+            for (var i = 1; i <= 6; i++) _comic(500 + i, title: 'Weak $i'),
+          ],
+        };
+        final deeperIds = <int>{102, 104, 106, 202, 204, 206, 302, 304};
+        final priorSeenIds = <int>{109, 110, 111, 112, 209, 210, 307, 308};
+        final priorPicks = <DiscoveryPick>[
+          DiscoveryPick(
+            comic: _comic(9001),
+            matchedTags: const <String>['alpha'],
+            score: 1.5,
+          ),
+          DiscoveryPick(
+            comic: _comic(9002),
+            matchedTags: const <String>['alpha'],
+            score: 1.5,
+          ),
+          DiscoveryPick(
+            comic: _comic(9003),
+            matchedTags: const <String>['beta'],
+            score: 1.5,
+          ),
+        ];
+
+        for (final maxPerTag in <int?>[null, 2, 1, 0, -3]) {
+          for (final limit in <int>[5, 18, 40]) {
+            final actual = rankWidePicks(
+              profile: profile,
+              byTag: byTag,
+              excludedIds: const <int>{},
+              seenIds: const <int>{},
+              deeperIds: const <int>{},
+              priorSeenIds: priorSeenIds,
+              limit: limit,
+              maxPerTag: maxPerTag,
+              priorPicks: priorPicks,
+            );
+            final expected = referenceRankWidePicksBaseline3Pass(
+              profile: profile,
+              byTag: byTag,
+              excludedIds: const <int>{},
+              seenIds: const <int>{},
+              deeperIds: const <int>{},
+              priorSeenIds: priorSeenIds,
+              limit: limit,
+              maxPerTag: maxPerTag,
+              priorPicks: priorPicks,
+            );
+            expect(
+              actual.map((p) => p.comic.id).toList(),
+              equals(expected.map((p) => p.comic.id).toList()),
+              reason: 'Parity mismatch for maxPerTag=$maxPerTag, limit=$limit',
+            );
+          }
+        }
+
+        // Exact selection parity with deep-tag alternation (deep items naturally
+        // land in first visibility window so _promoteDeepWork does not reorder).
+        final deepParityActual = rankWidePicks(
+          profile: profile,
+          byTag: byTag,
+          excludedIds: const <int>{},
+          seenIds: const <int>{},
+          deeperIds: deeperIds,
+          priorSeenIds: priorSeenIds,
+          limit: 40,
+          maxPerTag: 2,
+          priorPicks: priorPicks,
+        );
+        final deepParityExpected = referenceRankWidePicksBaseline3Pass(
+          profile: profile,
+          byTag: byTag,
+          excludedIds: const <int>{},
+          seenIds: const <int>{},
+          deeperIds: deeperIds,
+          priorSeenIds: priorSeenIds,
+          limit: 40,
+          maxPerTag: 2,
+          priorPicks: priorPicks,
+        );
+        expect(
+          deepParityActual.map((p) => p.comic.id).toList(),
+          equals(deepParityExpected.map((p) => p.comic.id).toList()),
+        );
+
+        // 2. Empty diversityTags (ubiquitous tag >= 80% stripped by TagExposurePlan)
+        // Mixed empty + non-empty diversityTags, and all-empty diversityTags.
+        final ubiquitousProfile = _profile(
+          scores: const <String, double>{
+            'common': 1.0,
+            'rareA': 1.2,
+            'rareB': 1.1,
+          },
+        );
+        final allCommonComics = <ComicSimple>[
+          for (var i = 1; i <= 15; i++) _comic(6000 + i),
+        ];
+        final mixedByTag = <String, List<ComicSimple>>{
+          'common': allCommonComics,
+          'rareA': allCommonComics.sublist(0, 3),
+          'rareB': allCommonComics.sublist(3, 6),
+        };
+        for (final maxPerTag in <int?>[null, 1, 2, 0, -1]) {
+          final actualMixed = rankWidePicks(
+            profile: ubiquitousProfile,
+            byTag: mixedByTag,
+            excludedIds: const <int>{},
+            seenIds: const <int>{},
+            deeperIds: const <int>{},
+            limit: 15,
+            maxPerTag: maxPerTag,
+          );
+          final expectedMixed = referenceRankWidePicksBaseline3Pass(
+            profile: ubiquitousProfile,
+            byTag: mixedByTag,
+            excludedIds: const <int>{},
+            seenIds: const <int>{},
+            deeperIds: const <int>{},
+            limit: 15,
+            maxPerTag: maxPerTag,
+          );
+          expect(
+            actualMixed.map((p) => p.comic.id).toList(),
+            equals(expectedMixed.map((p) => p.comic.id).toList()),
+            reason: 'Mixed empty/non-empty diversityTags maxPerTag=$maxPerTag',
+          );
+        }
+
+        // All-empty diversityTags (every candidate only has ubiquitous 'common').
+        final allEmptyByTag = <String, List<ComicSimple>>{
+          'common': allCommonComics,
+        };
+        for (final maxPerTag in <int?>[null, 2, 0, -1]) {
+          final actualAllEmpty = rankWidePicks(
+            profile: ubiquitousProfile,
+            byTag: allEmptyByTag,
+            excludedIds: const <int>{},
+            seenIds: const <int>{},
+            deeperIds: const <int>{},
+            limit: 15,
+            maxPerTag: maxPerTag,
+          );
+          final expectedAllEmpty = referenceRankWidePicksBaseline3Pass(
+            profile: ubiquitousProfile,
+            byTag: allEmptyByTag,
+            excludedIds: const <int>{},
+            seenIds: const <int>{},
+            deeperIds: const <int>{},
+            limit: 15,
+            maxPerTag: maxPerTag,
+          );
+          expect(
+            actualAllEmpty.map((p) => p.comic.id).toList(),
+            equals(expectedAllEmpty.map((p) => p.comic.id).toList()),
+            reason: 'All-empty diversityTags maxPerTag=$maxPerTag',
+          );
+        }
+      },
+    );
+
+    test(
+      'matches baseline 3-pass pick order at pool=360, limit=120 and achieves significant speedup',
+      () {
+        final rng = math.Random(20261228);
+        final tagNames = <String>[for (var i = 0; i < 16; i++) 'tag_$i'];
+        final scores = <String, double>{
+          for (var i = 0; i < tagNames.length; i++)
+            tagNames[i]: 0.5 + (i % 6) * 0.25,
+        };
+        final profile = _profile(scores: scores);
+
+        final byTag = <String, List<ComicSimple>>{
+          for (final tag in tagNames) tag: <ComicSimple>[],
+        };
+        final priorSeenIds = <int>{};
+        for (var i = 0; i < 360; i++) {
+          final id = 30000 + i;
+          final comic = _comic(
+            id,
+            title: i % 15 == 0 ? 'Repeated Title ${i % 5}' : 'Pool Work $id',
+          );
+          final tagCount = 1 + rng.nextInt(4);
+          final chosen = <String>{};
+          while (chosen.length < tagCount) {
+            chosen.add(tagNames[rng.nextInt(tagNames.length)]);
+          }
+          for (final tag in chosen) {
+            byTag[tag]!.add(comic);
+          }
+          if (i >= 300) {
+            priorSeenIds.add(id);
+          }
+        }
+        final priorPicks = <DiscoveryPick>[
+          for (var i = 0; i < 12; i++)
+            DiscoveryPick(
+              comic: _comic(99000 + i),
+              matchedTags: <String>[tagNames[i % 4]],
+              score: scores[tagNames[i % 4]]!,
+            ),
+        ];
+
+        for (final limit in <int>[60, 120]) {
+          final actual = rankWidePicks(
+            profile: profile,
+            byTag: byTag,
+            excludedIds: const <int>{},
+            seenIds: const <int>{},
+            deeperIds: const <int>{},
+            priorSeenIds: priorSeenIds,
+            limit: limit,
+            priorPicks: priorPicks,
+          );
+          final expected = referenceRankWidePicksBaseline3Pass(
+            profile: profile,
+            byTag: byTag,
+            excludedIds: const <int>{},
+            seenIds: const <int>{},
+            deeperIds: const <int>{},
+            priorSeenIds: priorSeenIds,
+            limit: limit,
+            priorPicks: priorPicks,
+          );
+          expect(actual.length, limit);
+          expect(
+            actual.map((p) => p.comic.id).toList(),
+            equals(expected.map((p) => p.comic.id).toList()),
+            reason: 'Pick order mismatch at pool=360, limit=$limit',
+          );
+          expect(
+            actual.map((p) => p.score).toList(),
+            equals(expected.map((p) => p.score).toList()),
+          );
+        }
+
+        // Warmup + benchmark single-pass vs baseline 3-pass at pool=360, limit=120.
+        for (var i = 0; i < 3; i++) {
+          rankWidePicks(
+            profile: profile,
+            byTag: byTag,
+            excludedIds: const <int>{},
+            seenIds: const <int>{},
+            deeperIds: const <int>{},
+            priorSeenIds: priorSeenIds,
+            limit: 120,
+            priorPicks: priorPicks,
+          );
+          referenceRankWidePicksBaseline3Pass(
+            profile: profile,
+            byTag: byTag,
+            excludedIds: const <int>{},
+            seenIds: const <int>{},
+            deeperIds: const <int>{},
+            priorSeenIds: priorSeenIds,
+            limit: 120,
+            priorPicks: priorPicks,
+          );
+        }
+
+        const iterations = 15;
+        final optWatch = Stopwatch()..start();
+        for (var i = 0; i < iterations; i++) {
+          rankWidePicks(
+            profile: profile,
+            byTag: byTag,
+            excludedIds: const <int>{},
+            seenIds: const <int>{},
+            deeperIds: const <int>{},
+            priorSeenIds: priorSeenIds,
+            limit: 120,
+            priorPicks: priorPicks,
+          );
+        }
+        optWatch.stop();
+
+        final refWatch = Stopwatch()..start();
+        for (var i = 0; i < iterations; i++) {
+          referenceRankWidePicksBaseline3Pass(
+            profile: profile,
+            byTag: byTag,
+            excludedIds: const <int>{},
+            seenIds: const <int>{},
+            deeperIds: const <int>{},
+            priorSeenIds: priorSeenIds,
+            limit: 120,
+            priorPicks: priorPicks,
+          );
+        }
+        refWatch.stop();
+
+        // Single-pass incremental tracking should be substantially faster than
+        // the baseline 3-pass scan at pool=360, limit=120.
+        expect(
+          optWatch.elapsedMicroseconds,
+          lessThan(refWatch.elapsedMicroseconds),
+          reason:
+              'Expected single-pass (${optWatch.elapsedMilliseconds}ms) '
+              'to be faster than 3-pass baseline (${refWatch.elapsedMilliseconds}ms)',
+        );
+      },
+    );
+  });
+}
+
+class _RefWideCandidate {
+  final DiscoveryPick pick;
+  final double rankingScore;
+  final List<String> canonicalTags;
+  final String tagSetKey;
+  final int baseOrder;
+  final bool isPositiveDeep;
+  final String titleKey;
+  List<String> diversityTags = const <String>[];
+  bool picked = false;
+
+  _RefWideCandidate({
+    required this.pick,
+    required this.rankingScore,
+    required this.canonicalTags,
+    required this.tagSetKey,
+    required this.baseOrder,
+    required this.isPositiveDeep,
+    required this.titleKey,
+  });
+
+  String get primaryTag => canonicalTags.isEmpty ? '' : canonicalTags.first;
 }

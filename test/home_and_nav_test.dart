@@ -135,7 +135,7 @@ void main() {
 
   Future<void> openShelfRecords(WidgetTester tester) async {
     final shelf = find.byType(FavouriteScreen);
-    expect(find.byKey(favouriteLocalShelfEntryKey), findsNothing);
+    expect(find.byKey(const Key('FAVOURITE_LOCAL_SHELF_ENTRY')), findsNothing);
     expect(find.text('本地书架'), findsNothing);
     expect(find.text('浏览历史'), findsNothing);
     for (final (key, label, page) in const [
@@ -941,7 +941,10 @@ void main() {
           find.descendant(of: partition, matching: find.text('全部')),
           findsOneWidget,
         );
-        expect(find.byKey(favouritePartitionManageButtonKey), findsNothing);
+        expect(
+          find.byKey(const Key('FAVOURITE_PARTITION_MANAGE_BUTTON')),
+          findsNothing,
+        );
         final accountRequestsBeforeRecords = accountRequests.length;
         await openShelfRecords(tester);
         expect(accountRequests.length, accountRequestsBeforeRecords);

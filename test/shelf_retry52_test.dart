@@ -3,9 +3,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
 import 'package:wnacg/lab/shelf/shelf_repository.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
-import 'package:wnacg/lab/shelf/shelf_store.dart';
 
-class _RetryShelfRepository implements ShelfRepository {
+import 'support/shelf_fakes.dart';
+
+class _RetryShelfRepository extends FakeShelfRepository {
   final List<int> requestedLimits = <int>[];
   int _pageAttempts = 0;
 
@@ -18,7 +19,10 @@ class _RetryShelfRepository implements ShelfRepository {
   );
 
   @override
-  Future<ShelfSnapshot> load({int historyLimit = defaultShelfHistoryLimit}) async {
+  Future<ShelfSnapshot> load({
+    int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
+  }) async {
     requestedLimits.add(historyLimit);
     if (historyLimit > defaultShelfHistoryLimit && _pageAttempts++ == 0) {
       throw StateError('temporary local read failure');
@@ -48,90 +52,35 @@ class _RetryShelfRepository implements ShelfRepository {
       loadedHistoryLimit: historyLimit,
     );
   }
-
-  @override
-  Future<ShelfLaterMutationResult> setReadLater(
-    int comicId,
-    bool readLater, {
-    String? titleSnapshot,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> undoLaterMutation(
-    ShelfLaterMutationResult mutation,
-  ) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> setTags(
-    int comicId,
-    Iterable<String> tags,
-  ) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> removeMarker(int comicId) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> clearAllReadLater() =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> clearAllMarkers() =>
-      throw UnimplementedError();
-
-  @override
-  Future<ShelfBatchLaterMutationResult> setReadLaterBatch(
-    Iterable<int> comicIds,
-    bool readLater, {
-    Map<int, String> titleSnapshots = const <int, String>{},
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> undoBatchLaterMutation(
-    ShelfBatchLaterMutationResult mutation,
-  ) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> updateTagsBatch(
-    Iterable<int> comicIds, {
-    Iterable<String> addTags = const <String>[],
-    Iterable<String> removeTags = const <String>[],
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Map<int, ShelfMarker>> removeMarkersBatch(Iterable<int> comicIds) =>
-      throw UnimplementedError();
 }
 
 void main() {
-  testWidgets('failed history page retains results and retries the same limit', (
-    tester,
-  ) async {
-    final repository = _RetryShelfRepository();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: ShelfScreen(
-          historyOnly: true,
-          repositoryForTest: repository,
+  testWidgets(
+    'failed history page retains results and retries the same limit',
+    (tester) async {
+      final repository = _RetryShelfRepository();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ShelfScreen(historyOnly: true, repositoryForTest: repository),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
+      );
+      await tester.pumpAndSettle();
 
-    expect(find.text('保留的历史'), findsOneWidget);
-    await tester.tap(find.byKey(shelfLoadMoreHistoryButtonKey));
-    await tester.pumpAndSettle();
+      expect(find.text('保留的历史'), findsOneWidget);
+      await tester.tap(find.byKey(shelfLoadMoreHistoryButtonKey));
+      await tester.pumpAndSettle();
 
-    expect(find.text('保留的历史'), findsOneWidget);
-    expect(find.text('加载失败，已有历史仍保留'), findsOneWidget);
-    expect(find.byKey(shelfRetryHistoryButtonKey), findsOneWidget);
+      expect(find.text('保留的历史'), findsOneWidget);
+      expect(find.text('加载失败，已有历史仍保留'), findsOneWidget);
+      expect(find.byKey(shelfRetryHistoryButtonKey), findsOneWidget);
 
-    await tester.tap(find.byKey(shelfRetryHistoryButtonKey));
-    await tester.pumpAndSettle();
+      await tester.tap(find.byKey(shelfRetryHistoryButtonKey));
+      await tester.pumpAndSettle();
 
-    expect(repository.requestedLimits, <int>[300, 600, 600]);
-    expect(find.text('保留的历史'), findsOneWidget);
-    expect(find.text('重试后载入'), findsOneWidget);
-    expect(find.byKey(shelfRetryHistoryButtonKey), findsNothing);
-  });
+      expect(repository.requestedLimits, <int>[300, 600, 600]);
+      expect(find.text('保留的历史'), findsOneWidget);
+      expect(find.text('重试后载入'), findsOneWidget);
+      expect(find.byKey(shelfRetryHistoryButtonKey), findsNothing);
+    },
+  );
 }

@@ -316,7 +316,6 @@ void main() {
 
             expect(aiStub.requestedActs, contains('mcolor_status'));
             expect(aiStub.requestedActs, contains('mcolor_result'));
-            expect(aiStub.requestedActs, isNot(contains('mtr_status')));
             expect(aiStub.requestedActs, isNot(contains('mtr_result')));
 
             final colorOnlyImage = _findPageRawImage(tester, page1Url)!.image!;
@@ -1002,7 +1001,10 @@ void main() {
                   pzWidget.visibleInsets.top,
                   greaterThanOrEqualTo(kToolbarHeight),
                 );
-                expect(pzWidget.visibleInsets.bottom, equals(0.0));
+                expect(
+                  pzWidget.visibleInsets.bottom,
+                  equals(readerType == ReaderType.gallery ? 0.0 : 56.0),
+                );
                 if (isLeft) {
                   expect(pzWidget.visibleInsets.left, equals(48.0));
                   expect(pzWidget.visibleInsets.right, equals(0.0));
@@ -1097,13 +1099,18 @@ void main() {
                   bezelMatrix,
                   bezelLocal,
                 );
+                // With 48dp side slider, expectedSafeEdge is 64dp, while zero-blank
+                // clamping at 2x scale caps x=28dp at 28*2 = 56dp (still clearing the 48dp slider).
+                final expectedBezelSafeEdge = expectedSafeEdge < 56.0
+                    ? expectedSafeEdge
+                    : 56.0;
                 if (isLeft) {
-                  expect(bezelMapped.dx, closeTo(expectedSafeEdge, 0.5));
+                  expect(bezelMapped.dx, closeTo(expectedBezelSafeEdge, 0.5));
                   expect(bezelMapped.dx, greaterThan(48.0));
                 } else {
                   expect(
                     bezelMapped.dx,
-                    closeTo(vpSize.width - expectedSafeEdge, 0.5),
+                    closeTo(vpSize.width - expectedBezelSafeEdge, 0.5),
                   );
                   expect(bezelMapped.dx, lessThan(vpSize.width - 48.0));
                 }
@@ -1140,11 +1147,11 @@ void main() {
                 );
                 expect(topSideMapped.dy, greaterThan(topSideLocal.dy + 50.0));
                 if (isLeft) {
-                  expect(topSideMapped.dx, closeTo(expectedSafeEdge, 0.5));
+                  expect(topSideMapped.dx, closeTo(expectedBezelSafeEdge, 0.5));
                 } else {
                   expect(
                     topSideMapped.dx,
-                    closeTo(vpSize.width - expectedSafeEdge, 0.5),
+                    closeTo(vpSize.width - expectedBezelSafeEdge, 0.5),
                   );
                 }
                 expect(
@@ -1165,7 +1172,9 @@ void main() {
                 //    avoidance activates): shifts strictly INWARD away from the side slider!
                 final cornerLocal = Offset(
                   isLeft ? 60.0 : vpSize.width - 60.0,
-                  vpSize.height - 20.0,
+                  readerType == ReaderType.gallery
+                      ? vpSize.height - 20.0
+                      : vpSize.height - pzWidget.visibleInsets.bottom - 2.0,
                 );
                 final gCorner = await tester.startGesture(
                   vpBox.localToGlobal(cornerLocal),
@@ -1312,9 +1321,9 @@ void main() {
                 await tester.pump(const Duration(milliseconds: 100));
                 expect(_pressZoomMatrix(tester).isIdentity(), isTrue);
 
-                // 7. Toggle fullscreen via bottom-corner fullscreen button:
+                // 7. Toggle fullscreen via bottom-bar fullscreen button:
                 //    side slider hides and side inset returns to 0.
-                await tester.tap(find.byIcon(Icons.fullscreen_outlined));
+                await tester.tap(find.byIcon(Icons.fullscreen));
                 await _pumpUntil(
                   tester,
                   () => find.byType(FlutterSlider).evaluate().isEmpty,

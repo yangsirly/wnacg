@@ -1,5 +1,3 @@
-import 'package:flutter/material.dart';
-
 import '../basic/methods.dart';
 import 'enum_config_helper.dart';
 
@@ -33,16 +31,4 @@ String readerTwoPageDirectionName(ReaderTwoPageDirection direction) {
 Future<void> setReaderTwoPageDirection(ReaderTwoPageDirection value) async {
   _readerTwoPageDirection = value;
   await methods.saveProperty(k: _propertyName, v: '$value');
-}
-
-Future<void> chooseReaderTwoPageDirection(BuildContext context) async {
-  await chooseAndSaveEnumConfig<ReaderTwoPageDirection>(
-    context,
-    title: "请选择双页排列",
-    propertyKey: _propertyName,
-    values: ReaderTwoPageDirection.values,
-    labelBuilder: readerTwoPageDirectionName,
-    currentValue: _readerTwoPageDirection,
-    onSelected: (target) => _readerTwoPageDirection = target,
-  );
 }

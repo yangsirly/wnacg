@@ -9,6 +9,8 @@ import 'package:wnacg/lab/shelf/shelf_repository.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
 
+import 'support/shelf_fakes.dart';
+
 class _ControllableKvStore implements ShelfKvStore {
   final Map<String, String> data = <String, String>{};
   Completer<void>? nextWriteGate;
@@ -36,7 +38,7 @@ class _ControllableKvStore implements ShelfKvStore {
   }
 }
 
-class _LocalShelfRepository implements ShelfRepository {
+class _LocalShelfRepository extends FakeShelfRepository {
   final ShelfLaterController controller;
 
   _LocalShelfRepository(this.controller);
@@ -52,6 +54,7 @@ class _LocalShelfRepository implements ShelfRepository {
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     final markers = await controller.ensureLoaded(forceReload: true);
     final histories = <ShelfHistoryRecord>[history];

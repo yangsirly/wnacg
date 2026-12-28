@@ -34,7 +34,7 @@ void main() {
     final initialSize = tester.getSize(
       find.byKey(const Key('FAVORITE_FEEDBACK_ACTION')),
     );
-    expect(initialSize, const Size(56, 56));
+    expect(initialSize, const Size(50, 50));
     expect(find.byKey(const Key('BUSY_ICON')), findsOneWidget);
     expect(find.bySemanticsLabel('正在加载收藏夹'), findsOneWidget);
 

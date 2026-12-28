@@ -51,6 +51,8 @@ import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
 import 'package:wnacg/screens/comic_reader_screen.dart';
 
+import 'support/shelf_fakes.dart';
+
 const String _testHost = 'https://mirror.example.test';
 
 // Minimal valid 1x1 transparent PNG bytes for offline download fixtures.
@@ -143,10 +145,11 @@ class _InMemoryShelfKvStore implements ShelfKvStore {
   }
 }
 
-class _PagedFakeShelfRepository implements ShelfRepository {
+class _PagedFakeShelfRepository extends FakeShelfRepository {
   final List<ShelfHistoryRecord> allHistories;
   final List<ShelfDownloadRecord> downloads;
-  final ShelfMarkerStore _store;
+  final _InMemoryShelfKvStore _kv = _InMemoryShelfKvStore();
+  late final ShelfMarkerStore _store;
   Map<int, ShelfMarker>? _initialMarkers;
   bool _seeded = false;
 
@@ -163,11 +166,8 @@ class _PagedFakeShelfRepository implements ShelfRepository {
        ),
        downloads = List<ShelfDownloadRecord>.of(
          downloads ?? const <ShelfDownloadRecord>[],
-       ),
-       _store = ShelfMarkerStore(
-         kv: _InMemoryShelfKvStore(),
-         nowMs: () => 1766570000000,
        ) {
+    _store = ShelfMarkerStore(kv: _kv, nowMs: () => 1766570000000);
     if (initialMarkers != null && initialMarkers.isNotEmpty) {
       _initialMarkers = Map<int, ShelfMarker>.of(initialMarkers);
     }
@@ -178,16 +178,17 @@ class _PagedFakeShelfRepository implements ShelfRepository {
     _seeded = true;
     final seed = _initialMarkers;
     if (seed != null) {
-      await _store.saveMarkers(seed);
+      await seedShelfMarkers(_kv, seed);
     }
   }
 
   @override
   Future<ShelfSnapshot> load({
     int historyLimit = defaultShelfHistoryLimit,
+    bool forceReloadMarkers = false,
   }) async {
     await _ensureSeeded();
-    final markers = await _store.loadMarkers();
+    final markers = (await _store.inspectMarkers()).markers;
     final int visibleCount;
     if (pageSize != null) {
       final pages =
@@ -1235,4 +1236,323 @@ void main() {
       );
     },
   );
+
+  group(
+    'ShelfScreen(historyOnly: true) full-DB search, range clear, and inline delete',
+    () {
+      testWidgets(
+        'debounced full-DB search finds items beyond initial page, hides load-more, and discards stale responses',
+        (tester) async {
+          final now = DateTime(2026, 4, 15, 18, 0);
+          final todayMs = DateTime(2026, 4, 15, 10, 0).millisecondsSinceEpoch;
+          final olderMs = DateTime(2025, 11, 8, 10, 0).millisecondsSinceEpoch;
+
+          final firstSearchCompleter = Completer<List<ShelfHistoryRecord>>();
+          final secondSearchCompleter = Completer<List<ShelfHistoryRecord>>();
+          final searchQueries = <String>[];
+
+          final repo = _SearchableFakeShelfRepository(
+            histories: <ShelfHistoryRecord>[
+              ShelfHistoryRecord(
+                comicId: 1,
+                title: '最近阅读漫画 A',
+                cover: '',
+                lastPage: 4,
+                viewedAt: todayMs,
+              ),
+              ShelfHistoryRecord(
+                comicId: 2,
+                title: '星际迷航：深空纪元',
+                cover: '',
+                lastPage: 17,
+                viewedAt: olderMs,
+              ),
+              ShelfHistoryRecord(
+                comicId: 3,
+                title: '星际幻想曲',
+                cover: '',
+                lastPage: 20,
+                viewedAt: olderMs - 1000,
+              ),
+            ],
+            pageSize: 1,
+            onSearch: (query) {
+              searchQueries.add(query);
+              if (searchQueries.length == 1) {
+                return firstSearchCompleter.future;
+              }
+              return secondSearchCompleter.future;
+            },
+          );
+
+          await tester.pumpWidget(
+            MaterialApp(
+              home: ShelfScreen(
+                historyOnly: true,
+                repositoryForTest: repo,
+                nowForTest: () => now,
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          // Initially only page 1 (comic #1) is loaded and load-more is visible.
+          expect(find.text('最近阅读漫画 A'), findsOneWidget);
+          expect(find.text('星际迷航：深空纪元'), findsNothing);
+          expect(find.byKey(shelfLoadMoreHistoryButtonKey), findsOneWidget);
+
+          // Open search and type first query -> debounce fires after 220ms.
+          await tester.tap(find.byKey(shelfSearchButtonKey));
+          await tester.pumpAndSettle();
+          await tester.enterText(find.byKey(shelfSearchFieldKey), '星际');
+          await tester.pump();
+          // Load-more button is hidden immediately while searching.
+          expect(find.byKey(shelfLoadMoreHistoryButtonKey), findsNothing);
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(searchQueries, <String>['星际']);
+
+          // Before first search completes, user refines query to '星际迷航'.
+          await tester.enterText(find.byKey(shelfSearchFieldKey), '星际迷航');
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(searchQueries, <String>['星际', '星际迷航']);
+
+          // Complete second query first, then stale first query.
+          secondSearchCompleter.complete(<ShelfHistoryRecord>[
+            repo.allHistories[1],
+          ]);
+          await tester.pumpAndSettle();
+          expect(find.text('星际迷航：深空纪元'), findsOneWidget);
+          expect(find.text('星际幻想曲'), findsNothing);
+          expect(find.textContaining('全库匹配 1 条历史记录'), findsOneWidget);
+
+          // Stale first response must be discarded and not overwrite results.
+          firstSearchCompleter.complete(<ShelfHistoryRecord>[
+            repo.allHistories[1],
+            repo.allHistories[2],
+          ]);
+          await tester.pumpAndSettle();
+          expect(find.text('星际迷航：深空纪元'), findsOneWidget);
+          expect(find.text('星际幻想曲'), findsNothing);
+          expect(find.textContaining('全库匹配 1 条历史记录'), findsOneWidget);
+
+          // Closing search restores paged list and load-more button.
+          await tester.tap(find.byTooltip('关闭筛选'));
+          await tester.pumpAndSettle();
+          expect(find.text('最近阅读漫画 A'), findsOneWidget);
+          expect(find.byKey(shelfLoadMoreHistoryButtonKey), findsOneWidget);
+        },
+      );
+
+      testWidgets(
+        'range clear dialog offers 24h, 7d, 30d, and all options with expected cutoffs',
+        (tester) async {
+          final now = DateTime(2026, 4, 15, 18, 0);
+          final nowMs = now.millisecondsSinceEpoch;
+          final rangeCalls = <({int? newerThanMs, int? olderThanMs})>[];
+          var clearAllCalls = 0;
+
+          final repo = _PagedFakeShelfRepository(
+            histories: <ShelfHistoryRecord>[
+              ShelfHistoryRecord(
+                comicId: 101,
+                title: '范围清理测试漫画',
+                cover: '',
+                lastPage: 3,
+                viewedAt: nowMs - const Duration(hours: 2).inMilliseconds,
+              ),
+            ],
+          );
+
+          await tester.pumpWidget(
+            MaterialApp(
+              home: ShelfScreen(
+                historyOnly: true,
+                repositoryForTest: repo,
+                nowForTest: () => now,
+                onClearAllHistoryForTest: () async {
+                  clearAllCalls++;
+                },
+                onClearHistoryInRangeForTest:
+                    ({newerThanMs, olderThanMs}) async {
+                      rangeCalls.add((
+                        newerThanMs: newerThanMs,
+                        olderThanMs: olderThanMs,
+                      ));
+                    },
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          Future<void> openClearDialog() async {
+            await tester.tap(find.byKey(shelfMoreMenuButtonKey));
+            await tester.pumpAndSettle();
+            await tester.tap(find.byKey(shelfClearHistoryButtonKey));
+            await tester.pumpAndSettle();
+          }
+
+          // Select last 24 hours.
+          await openClearDialog();
+          expect(find.byKey(shelfClearRange24HoursKey), findsOneWidget);
+          expect(find.byKey(shelfClearRange7DaysKey), findsOneWidget);
+          expect(find.byKey(shelfClearRangeOlder30DaysKey), findsOneWidget);
+          expect(find.byKey(shelfClearRangeAllKey), findsOneWidget);
+          await tester.tap(find.byKey(shelfClearRange24HoursKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('确定'));
+          await tester.pumpAndSettle();
+          expect(rangeCalls, hasLength(1));
+          expect(
+            rangeCalls.last.newerThanMs,
+            nowMs - const Duration(hours: 24).inMilliseconds,
+          );
+          expect(rangeCalls.last.olderThanMs, isNull);
+
+          // Select last 7 days.
+          await openClearDialog();
+          await tester.tap(find.byKey(shelfClearRange7DaysKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('确定'));
+          await tester.pumpAndSettle();
+          expect(rangeCalls, hasLength(2));
+          expect(
+            rangeCalls.last.newerThanMs,
+            nowMs - const Duration(days: 7).inMilliseconds,
+          );
+          expect(rangeCalls.last.olderThanMs, isNull);
+
+          // Select older than 30 days.
+          await openClearDialog();
+          await tester.tap(find.byKey(shelfClearRangeOlder30DaysKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('确定'));
+          await tester.pumpAndSettle();
+          expect(rangeCalls, hasLength(3));
+          expect(rangeCalls.last.newerThanMs, isNull);
+          expect(
+            rangeCalls.last.olderThanMs,
+            nowMs - const Duration(days: 30).inMilliseconds,
+          );
+
+          // Default (全部历史) invokes clearAll.
+          await openClearDialog();
+          await tester.tap(find.text('确定'));
+          await tester.pumpAndSettle();
+          expect(clearAllCalls, 1);
+        },
+      );
+
+      testWidgets(
+        'inline delete removes row immediately with undo snackbar and guards newer sessions',
+        (tester) async {
+          final now = DateTime(2026, 4, 15, 18, 0);
+          final todayMs = DateTime(2026, 4, 15, 10, 0).millisecondsSinceEpoch;
+          final deletedIds = <int>[];
+          var restoreResult = true;
+
+          final repo = _PagedFakeShelfRepository(
+            histories: <ShelfHistoryRecord>[
+              ShelfHistoryRecord(
+                comicId: 501,
+                title: '行内删除测试漫画',
+                cover: '',
+                lastPage: 6,
+                viewedAt: todayMs,
+              ),
+              ShelfHistoryRecord(
+                comicId: 502,
+                title: '保留的历史漫画',
+                cover: '',
+                lastPage: 2,
+                viewedAt: todayMs - 1000,
+              ),
+            ],
+          );
+
+          await tester.pumpWidget(
+            MaterialApp(
+              home: ShelfScreen(
+                historyOnly: true,
+                repositoryForTest: repo,
+                nowForTest: () => now,
+                onDeleteHistoryByIdForTest: (id) async {
+                  deletedIds.add(id);
+                  repo.allHistories.removeWhere((h) => h.comicId == id);
+                },
+                onRestoreHistorySnapshotForTest: (snapshot) async {
+                  if (!restoreResult) return false;
+                  repo.allHistories.insert(
+                    0,
+                    ShelfHistoryRecord(
+                      comicId: snapshot.comicId,
+                      title: snapshot.title,
+                      cover: snapshot.cover,
+                      lastPage: snapshot.lastPage,
+                      viewedAt: snapshot.viewedAt,
+                    ),
+                  );
+                  return true;
+                },
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          final inlineDeleteKey = const ValueKey<String>(
+            'shelf_delete_history_501',
+          );
+          expect(find.byKey(inlineDeleteKey), findsOneWidget);
+
+          // Tap inline delete -> removed immediately without confirmation dialog.
+          await tester.tap(find.byKey(inlineDeleteKey));
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsNothing);
+          expect(deletedIds, <int>[501]);
+          expect(find.text('行内删除测试漫画'), findsNothing);
+          expect(find.text('保留的历史漫画'), findsOneWidget);
+          expect(find.text('撤销'), findsOneWidget);
+
+          // Tap 撤销 -> restores the deleted row.
+          await tester.tap(find.text('撤销'));
+          await tester.pumpAndSettle();
+          expect(find.text('行内删除测试漫画'), findsOneWidget);
+          expect(find.text('已撤销'), findsOneWidget);
+
+          // When a newer session exists, restore returns false and shows notice.
+          restoreResult = false;
+          await tester.tap(find.byKey(inlineDeleteKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('撤销'));
+          await tester.pumpAndSettle();
+          expect(find.text('已有更新的阅读记录，未覆盖'), findsOneWidget);
+
+          // Non-history mode does NOT show inline delete button.
+          await tester.pumpWidget(
+            MaterialApp(
+              home: ShelfScreen(repositoryForTest: repo, nowForTest: () => now),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const ValueKey<String>('shelf_delete_history_502')),
+            findsNothing,
+          );
+        },
+      );
+    },
+  );
+}
+
+class _SearchableFakeShelfRepository extends _PagedFakeShelfRepository {
+  final Future<List<ShelfHistoryRecord>> Function(String query) onSearch;
+
+  _SearchableFakeShelfRepository({
+    required super.histories,
+    super.pageSize,
+    required this.onSearch,
+  });
+
+  @override
+  Future<List<ShelfHistoryRecord>> searchHistory(String query) =>
+      onSearch(query);
 }

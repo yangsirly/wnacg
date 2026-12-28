@@ -25,6 +25,7 @@ import 'package:wnacg/configs/full_screen_page_number.dart';
 import 'package:wnacg/configs/gesture_speed.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/no_reader_anime.dart';
+import 'package:wnacg/configs/reader_chapter_transition.dart';
 import 'package:wnacg/configs/reader_controller_type.dart';
 import 'package:wnacg/configs/reader_direction.dart';
 import 'package:wnacg/configs/reader_scroll_by_screen_percentage.dart';
@@ -220,6 +221,9 @@ Future<void> _deleteDirBestEffort(Directory dir) async {
 }
 
 void main() {
+  setUpAll(() async {
+    await Directory('build/coord43').create(recursive: true);
+  });
   TestWidgetsFlutterBinding.ensureInitialized();
 
   final tempDirs = <Directory>[];
@@ -625,7 +629,9 @@ void main() {
         await tester.runAsync(() async {
           // Delete through the real download API, not direct SQL. No marker
           // may supplement the entry after the download has gone away.
-          expect(await ShelfMarkerStore().loadMarkersStrict(), isEmpty);
+          final markerInspection = await ShelfMarkerStore().inspectMarkers();
+          expect(markerInspection.isHealthy, isTrue);
+          expect(markerInspection.markers, isEmpty);
           await methods.deleteDownloadById(id);
           expect(await File(imagePath).exists(), isFalse);
           expect(await db.query('downloads'), isEmpty);
@@ -730,6 +736,10 @@ void main() {
     }
 
     Future<void> openFullscreenChapter1(WidgetTester tester) async {
+      await tester.runAsync(() => setReaderShowChapterTransition(false));
+      addTearDown(() {
+        readerShowChapterTransitionNotifier.value = true;
+      });
       await tester.pumpWidget(
         MaterialApp(
           home: Builder(

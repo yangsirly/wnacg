@@ -74,8 +74,14 @@ class CloudSyncLocalSnapshot {
 abstract class CloudSyncLocalStore {
   Future<String?> readDeviceMeta();
   Future<CloudSyncLocalSnapshot> read({Set<String>? buckets});
-  Future<void> writeProperties(Map<String, String> properties);
-  Future<void> writeHistory(List<CloudSyncHistoryRow> history);
+  Future<void> writeProperties(
+    Map<String, String> properties, {
+    String? expectedAccountScope,
+  });
+  Future<void> writeHistory(
+    List<CloudSyncHistoryRow> history, {
+    String? expectedAccountScope,
+  });
 }
 
 class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
@@ -168,12 +174,29 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
     return CloudSyncLocalSnapshot(properties: properties, history: historyRows);
   }
 
+  bool _matchesExpectedScope(
+    String? expectedAccountScope,
+    String? activeScope,
+  ) {
+    if (expectedAccountScope == null) {
+      return true;
+    }
+    return recommendAccountScopeId(expectedAccountScope) ==
+        recommendAccountScopeId(activeScope);
+  }
+
   @override
-  Future<void> writeProperties(Map<String, String> properties) async {
+  Future<void> writeProperties(
+    Map<String, String> properties, {
+    String? expectedAccountScope,
+  }) async {
     if (properties.isEmpty) {
       return;
     }
     final activeScope = _scopeProvider();
+    if (!_matchesExpectedScope(expectedAccountScope, activeScope)) {
+      return;
+    }
     final activeScopeId = recommendAccountScopeId(activeScope);
     final physicalProperties = <String, String>{};
     ({String physicalKey, String value})? recommendEntry;
@@ -211,6 +234,9 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
       await storage.runWithSuppressedCloudSyncWriteNotifications(
         () => storage.writeProperties(physicalProperties),
       );
+      if (!_matchesExpectedScope(expectedAccountScope, _scopeProvider())) {
+        return;
+      }
     }
     if (reloadDiscoverEnabledFlag ||
         reloadDiscoverFeedExclusionsFlag ||
@@ -224,6 +250,9 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
         reloadCreatorWatch: reloadCreatorWatchFlag,
         reloadDiscoveryState: reloadDiscoveryStateFlag,
       );
+      if (!_matchesExpectedScope(expectedAccountScope, _scopeProvider())) {
+        return;
+      }
     }
     if (reloadPreferencesFlag) {
       await reloadRestoredConfigs(
@@ -231,11 +260,17 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
         reloadDiscover: false,
         reloadRecommend: false,
       );
+      if (!_matchesExpectedScope(expectedAccountScope, _scopeProvider())) {
+        return;
+      }
     }
     if (recommendEntry != null) {
       final inspection = inspectRecommendPayload(recommendEntry.value);
       if (inspection.issue != null) {
         throw inspection.issue!;
+      }
+      if (!_matchesExpectedScope(expectedAccountScope, _scopeProvider())) {
+        return;
       }
       await storage.runWithSuppressedCloudSyncWriteNotifications(
         () => storage.writeRecommendPropertyAndSyncFeedback(
@@ -244,13 +279,22 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
           accountScope: activeScopeId,
         ),
       );
+      if (!_matchesExpectedScope(expectedAccountScope, _scopeProvider())) {
+        return;
+      }
       await labTagRecommendController.reloadAfterExternalStorageWrite();
     }
   }
 
   @override
-  Future<void> writeHistory(List<CloudSyncHistoryRow> history) async {
+  Future<void> writeHistory(
+    List<CloudSyncHistoryRow> history, {
+    String? expectedAccountScope,
+  }) async {
     if (history.isEmpty) {
+      return;
+    }
+    if (!_matchesExpectedScope(expectedAccountScope, _scopeProvider())) {
       return;
     }
     final result = await storage.runWithSuppressedCloudSyncWriteNotifications(
@@ -267,6 +311,9 @@ class StorageCloudSyncLocalStore implements CloudSyncLocalStore {
         properties: const <String, String>{},
       ),
     );
+    if (!_matchesExpectedScope(expectedAccountScope, _scopeProvider())) {
+      return;
+    }
     if (result.imported > 0) {
       notifyHistoryChangedAfterExternalWrite();
       try {

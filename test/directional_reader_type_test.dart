@@ -1070,7 +1070,7 @@ void main() {
           expect(pillarGallery.scrollDirection, Axis.horizontal);
           expect(
             pillarGallery.backgroundDecoration,
-            const BoxDecoration(color: Colors.black),
+            const BoxDecoration(color: Colors.transparent),
           );
           final pillarImage = tester.widget<Image>(find.byType(Image).first);
           expect(pillarImage.fit, BoxFit.contain);
@@ -1123,7 +1123,7 @@ void main() {
           expect(letterGallery.reverse, isTrue);
           expect(
             letterGallery.backgroundDecoration,
-            const BoxDecoration(color: Colors.black),
+            const BoxDecoration(color: Colors.transparent),
           );
           final letterImage = tester.widget<Image>(find.byType(Image).first);
           expect(letterImage.fit, BoxFit.contain);

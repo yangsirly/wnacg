@@ -12,6 +12,8 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart' show Database;
 import 'package:wnacg/backend/downloads.dart' as downloads;
 import 'package:wnacg/backend/offline.dart' show OfflineDownloadImageException;
+import 'package:wnacg/backend/saf_export.dart'
+    show clearSavedExportDestination;
 import 'package:wnacg/backend/site.dart' as site;
 import 'package:wnacg/backend/storage.dart';
 import 'package:wnacg/basic/commons.dart' show routeObserver;
@@ -1426,11 +1428,14 @@ void main() {
             ], key: ValueKey('export_case_1')),
           ),
         );
-        await tester.tap(find.text('导出到*.cbz'));
+        await tester.tap(find.text('CBZ 漫画包'));
         await pumpUntil(tester, () => find.text('导出失败').evaluate().isNotEmpty);
-        expect(find.text('所选漫画已删除或不在下载列表中，请返回下载列表刷新后重试。'), findsOneWidget);
+        expect(
+          find.text('所选漫画已删除或不在下载列表中，请返回下载列表刷新后重试。（漫画 #999901）'),
+          findsOneWidget,
+        );
+        expect(find.text('出错位置：漫画 ID: 999901'), findsOneWidget);
         expect(find.textContaining('ExportException'), findsNothing);
-        expect(find.textContaining('999901'), findsNothing);
         expect(find.textContaining(outDir.path), findsNothing);
 
         // 2. Incomplete download -> actionable Chinese message.
@@ -1441,12 +1446,16 @@ void main() {
             ], key: ValueKey('export_case_2')),
           ),
         );
-        await tester.tap(find.text('导出到*.jpegs.zip'));
+        await tester.tap(find.text('ZIP 图片压缩包'));
         await pumpUntil(tester, () => find.text('导出失败').evaluate().isNotEmpty);
-        expect(find.text('所选漫画尚未下载完成，仅支持导出已完整下载的漫画。'), findsOneWidget);
+        expect(
+          find.textContaining('所选漫画尚未下载完成，仅支持导出已完整下载的漫画。'),
+          findsOneWidget,
+        );
         expect(find.textContaining('status='), findsNothing);
 
         // 3. SAF content:// URI -> actionable Chinese message without leaking URI.
+        await tester.runAsync(clearSavedExportDestination);
         const safUri =
             'content://com.android.externalstorage.documents/tree/primary%3ADownload';
         FilePicker.platform = _FakeFilePicker(() async => safUri);
@@ -1457,15 +1466,16 @@ void main() {
             ], key: ValueKey('export_case_3')),
           ),
         );
-        await tester.tap(find.text('导出到*.pdf'));
+        await tester.tap(find.text('PDF 文档'));
         await pumpUntil(tester, () => find.text('导出失败').evaluate().isNotEmpty);
         expect(
-          find.text('所选位置暂不支持直接写入，请选择本地具体子文件夹（如 Download/wnacg）后重试。'),
+          find.text('所选导出文件夹不存在或不可写入，请点击“更换文件夹”重新选择后再试。'),
           findsOneWidget,
         );
         expect(find.textContaining('content://'), findsNothing);
 
         // 4. Folder picker throws -> stays idle and shows friendly toast without raw message.
+        await tester.runAsync(clearSavedExportDestination);
         FilePicker.platform = _FakeFilePicker(
           () async => throw Exception('RAW_PICKER_SECRET_ERR'),
         );
@@ -1476,7 +1486,7 @@ void main() {
             ], key: ValueKey('export_case_4')),
           ),
         );
-        await tester.tap(find.text('导出到*.cbz'));
+        await tester.tap(find.text('CBZ 漫画包'));
         await pumpUntil(
           tester,
           () => find.text('无法选择文件夹，请重试').evaluate().isNotEmpty,

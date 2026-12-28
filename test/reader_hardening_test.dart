@@ -21,6 +21,7 @@ import 'package:wnacg/configs/full_screen_page_number.dart';
 import 'package:wnacg/configs/gesture_speed.dart';
 import 'package:wnacg/configs/host.dart';
 import 'package:wnacg/configs/no_reader_anime.dart';
+import 'package:wnacg/configs/reader_chapter_transition.dart';
 import 'package:wnacg/configs/reader_controller_type.dart';
 import 'package:wnacg/configs/reader_direction.dart';
 import 'package:wnacg/configs/reader_scroll_by_screen_percentage.dart';
@@ -564,9 +565,17 @@ void main() {
           tester,
           () =>
               find.byKey(_kPageIndicatorKey).evaluate().isNotEmpty &&
-              find.text('结束阅读').evaluate().isNotEmpty &&
               _noLoadingIconsInReader(tester),
         );
+
+        // Swipe past the last page onto the inline chapter transition page
+        // where the terminal 结束阅读 action lives when transitions are enabled.
+        await tester.fling(
+          find.byType(ComicReaderScreen),
+          const Offset(-400, 0),
+          1200,
+        );
+        await tester.pumpAndSettle();
 
         expect(find.byKey(_kNextChapterKey), findsNothing);
         expect(find.byIcon(Icons.skip_next_outlined), findsNothing);
@@ -608,6 +617,9 @@ void main() {
             ),
           );
 
+          addTearDown(() {
+            readerShowChapterTransitionNotifier.value = true;
+          });
           await tester.runAsync(() async {
             await initStorage(root: root.path);
             await _initReaderConfigs(
@@ -616,6 +628,7 @@ void main() {
               controllerType: ReaderControllerType.controller,
               sliderPosition: ReaderSliderPosition.right,
             );
+            await setReaderShowChapterTransition(false);
             final png = _createTinyPng();
             for (final page in pages) {
               await _seedDiskCacheImage(

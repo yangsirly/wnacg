@@ -79,12 +79,14 @@ Future<void> _tapRetry(WidgetTester tester, PagerControllerMode mode) async {
 void main() {
   late Directory temp;
   setUp(() async {
+    ContentError.debugOperatingSystemOverride = 'android';
     temp = await Directory.systemTemp.createTemp('shelf-failure45-');
     await initStorage(root: temp.path);
     await initPagerViewMode();
     await initPagerColumnCount();
   });
   tearDown(() async {
+    ContentError.debugOperatingSystemOverride = null;
     await closeStorage();
     await temp.delete(recursive: true);
   });

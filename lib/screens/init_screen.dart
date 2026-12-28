@@ -1,6 +1,7 @@
 import 'dart:async';
 import '../backend/cloud_sync/cloud_sync_binding.dart'
     show reloadCloudSyncAfterLoginCheck;
+import '../backend/download_storage.dart' show initDownloadStorageLocation;
 import '../backend/downloads.dart' show resumeDownloads;
 import 'package:flutter/material.dart';
 import 'package:wnacg/configs/doh.dart';
@@ -46,6 +47,10 @@ class _InitScreenState extends State<InitScreen> {
     await initDoh();
     await initDownloadThreadCount();
     await initDownloadForegroundNotice();
+    await _runStartupCleanup(
+      'download storage location',
+      initDownloadStorageLocation,
+    );
     // Restore local opt-in before AppScreen can start any feed capture.
     // Cached, error-tolerant KV read only; never starts network activity.
     await loadDiscoverEnabled();
